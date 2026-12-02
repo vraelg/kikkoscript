@@ -1,15 +1,11 @@
 [package]
-name = "passerine-aspen"
-version = "0.5.1"
-authors = [
-    "Isaac Clayton (slightknack) <slightknack@gmail.com>",
-    "The Passerine Community",
-]
-edition = "2021"
-description = "Passerine's package manager."
-license = "MIT"
-readme = "README.md"
-repository = "https://github.com/vrtbl/aspen"
+name = "kikkoscript-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The KikkoScript CLI (`kk`) and Umibudo package manager."
 
 [dependencies]
 structopt = "0.3"
@@ -18,13 +14,12 @@ toml      = "0.5"
 semver    = "0.10"
 colored   = "2"
 
-# Make it a path dependency for dev.
-passerine = { path = "../passerine" }
-passerine-derive = { path = "../passerine-derive" }
+kikkoscript = { version = "0.1.0", path = "../kikkoscript" }
+kikkoscript-derive = { version = "0.1.0", path = "../kikkoscript-derive" }
 
 [features]
 no_color = ["colored/no-color"]
 
 [[bin]]
-name = "aspen"
+name = "kk"
 path = "src/main.rs"

@@ -1,7 +1,7 @@
 use crate::data::Data;
 
-/// Indicates that a Rust data structure can be serialized to Passerine data,
-/// and that passerine data can be deserialized into that datastructure.
+/// Indicates that a Rust data structure can be serialized to KikkoScript data,
+/// and that KikkoScript data can be deserialized into that datastructure.
 /// The conversion should be round-trip such that `T ==
 /// deserialize(serialize(T))`.
 pub trait Inject

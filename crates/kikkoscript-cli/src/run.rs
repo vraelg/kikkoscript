@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use passerine::{compile, Source};
+use kikkoscript::{compile, Source};
 
 use crate::{manifest::Manifest, ENTRYPOINT, SOURCE};
 

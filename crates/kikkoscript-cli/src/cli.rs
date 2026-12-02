@@ -17,9 +17,9 @@ pub struct Package {
 }
 
 #[derive(StructOpt, Debug)]
-#[structopt(name = "Aspen", bin_name = "aspen", about)]
-pub enum Aspen {
-    /// Creates a new Passerine package
+#[structopt(name = "kk", bin_name = "kk", about)]
+pub enum Cli {
+    /// Creates a new KikkoScript package
     New(Package),
     // Update,
     // Publish,

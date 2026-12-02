@@ -5,7 +5,7 @@
 // pub mod control;
 // pub mod logic;
 
-use passerine_derive::Effect;
+use kikkoscript_derive::Effect;
 
 use crate::common::data::Data;
 

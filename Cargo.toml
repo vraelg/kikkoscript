@@ -1,9 +1,19 @@
 [workspace]
-
+resolver = "2"
 members = [
-    "passerine-common",
-    "passerine-derive",
-    "passerine",
-    "passerine-aspen",
-    # "passerine-qualm",
+    "crates/kikkoscript-common",
+    "crates/kikkoscript-derive",
+    "crates/kikkoscript",
+    "crates/kikkoscript-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/vraelg/kikkoscript"
+authors = [
+    "Andrew Weidenbaum <atweiden@ioiojo.com>",
+    "Gavriel Aela <aela@tuta.com>",
+    "Isaac Clayton (slightknack) <slightknack@gmail.com>",
 ]

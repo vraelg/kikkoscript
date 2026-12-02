@@ -9,10 +9,10 @@ use crate::{closure::Closure, lambda::Lambda};
 
 // TODO: separate VM data from parser data
 
-/// Built-in Passerine datatypes.
+/// Built-in KikkoScript datatypes.
 #[derive(Clone, PartialEq)]
 pub enum Data {
-    // Passerine Data (Atomic)
+    // KikkoScript Data (Atomic)
     /// Float Numbers, represented as double-precision floating points.
     Float(f64),
     // TODO: arbitrary precision integers.
@@ -54,11 +54,11 @@ pub enum Data {
 
 // TODO: manually implement the equality trait
 // NOTE: might have to implement partial equality as well
-// NOTE: equality represents passerine equality, not rust equality
+// NOTE: equality represents KikkoScript equality, not rust equality
 impl Eq for Data {}
 
 impl Display for Data {
-    /// Displays some Passerine Data in a pretty manner, as if it were printed
+    /// Displays some KikkoScript Data in a pretty manner, as if it were printed
     /// to console.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
@@ -91,7 +91,7 @@ impl Display for Data {
 }
 
 impl Debug for Data {
-    /// Displays some Passerine Data following Rust conventions,
+    /// Displays some KikkoScript Data following Rust conventions,
     /// with certain fields omitted.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {

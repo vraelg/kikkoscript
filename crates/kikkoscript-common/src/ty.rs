@@ -3,10 +3,10 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TySymbol(usize);
 
-/// Built-in Passerine datatypes.
+/// Built-in KikkoScript datatypes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
-    // Passerine Data (Atomic)
+    // KikkoScript Data (Atomic)
     Natural,
     Integer,
     Float,

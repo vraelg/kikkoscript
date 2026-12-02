@@ -1,50 +1,24 @@
 #![allow(clippy::needless_return)]
-// TODO: Re-write introductory documentation
 
-//! # Passerine
-//! This repository contains the core of the Passerine Programming Language,
-//! including the compiler, VM, and various utilities.
+//! # KikkoScript
+//! Core compiler, bytecode VM, and Rust embedding interface for the
+//! KikkoScript programming language.
 //!
-//! ## Running Passerine
-//! Passerine is primarily run through Aspen,
-//! Passerine's package manager.
-//! Simply install Aspen, then:
+//! ## Running KikkoScript
+//! KikkoScript packages are managed with the `kk` CLI and `Umibudo.toml`
+//! manifests:
 //! ```bash
-//! $ aspen new first-package
+//! $ kk new first-package
 //! $ cd first-package
-//! $ aspen run
+//! $ kk run
 //! ```
-//! Aspen is the idiomatic way to create and run Passerine packages.
-//! The documentation that follows is about the core compiler itself.
-//! This is only useful if you're trying to embed Passerine in your Rust project
-//! or developing the core Passerine compiler and VM.
-//! If that's the case, read on!
 //!
-//! You can install Passerine by following the instructions at
-//! [passerine.io](https://www.passerine.io/#install).
-//!
-//! ## Embedding Passerine in Rust
-//! > TODO: Clean up crate visibility, create `run` function.
-//!
-//! Add passerine to your `Cargo.toml`:
-//! ```toml
-//! # make sure this is the latest version
-//! passerine = 0.9
-//! ```
-//! Then simply:
-//! ```ignore
-//! // DISCLAIMER: The `run` function used here has not been implemented yet,
-//! //             although the underlying interface is mostly stable.
-//!
-//! use passerine;
-//!
-//! fn main() {
-//!     passerine::run("print \"Hello from Passerine!\"");
-//! }
-//! ```
+//! ## Embedding KikkoScript in Rust
+//! Add `kikkoscript` to your `Cargo.toml` and compile [`Source`] values into
+//! bytecode closures executed by a [`Fiber`].
 //!
 //! ## Overview of the compilation process
-//! > NOTE: For a more detail, read through the documentation
+//! > NOTE: For more detail, read through the documentation
 //! for any of the components mentioned.
 //!
 //! Within the compiler pipeline, source code is represented as a `Source`
@@ -83,11 +57,11 @@
 //! After constructing the CST, bytecode is generated.
 //! Bytecode is just a vector of u8s, interlaced with split numbers.
 //! All the opcodes are defined in `common::opcode`,
-//! And implemented in `compiler::vm::vm`.
+//! And implemented in `vm::fiber`.
 //! A bytecode object is a called a `Lambda`.
 //! The bytecode generator works by walking the CST,
 //! Recursively nesting itself when a new scope is encountered.
-//! To generate bytecode for an CST, use the `compiler::gen::gen` function.
+//! To generate bytecode for an CST, use the `compiler::gen` function.
 //!
 //! ### Execution
 //! The VM can raise `Err(Trace)` if it encounters
@@ -101,7 +75,7 @@
 //!
 //! The `VM` is just a simple light stack-based VM.
 
-pub use passerine_common as common;
+pub use kikkoscript_common as common;
 pub mod compiler;
 pub mod construct;
 pub mod kernel;
@@ -124,7 +98,7 @@ pub use compiler::{
     Parser,
     Reader,
 };
-pub use passerine_derive::Effect;
+pub use kikkoscript_derive::Effect;
 pub use vm::{fiber::Fiber, trace::Trace};
 
 /// Compiles a [`Source`] to some bytecode.

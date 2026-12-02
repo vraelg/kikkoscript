@@ -3,7 +3,7 @@
 // use std::io::{self, Read};
 // use std::io::Write;
 //
-// use passerine::{
+// use kikkoscript::{
 //     common::{closure::Closure, source::Source, lambda::Lambda},
 //     compiler::{lex, parse, desugar, gen, hoist, syntax::Syntax},
 //     vm::vm::VM,

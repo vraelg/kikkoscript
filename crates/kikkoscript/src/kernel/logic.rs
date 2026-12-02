@@ -1,11 +1,11 @@
-use passerine_derive::Effect;
+use kikkoscript_derive::Effect;
 
 use crate::common::Data;
 
 // TODO: implement equality rather than just deriving PartialEq on Data.
 
 // Rust hit it right on the nose with the difference between equality and
-// partial equality TODO: equality vs partial equality in passerine?
+// partial equality TODO: equality vs partial equality in KikkoScript?
 
 #[derive(Effect)]
 pub struct Equal(Data, Data);

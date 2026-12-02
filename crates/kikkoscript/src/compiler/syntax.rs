@@ -117,7 +117,7 @@ mod test {
     #[test]
     fn error() {
         // This is just a demo to check formatting
-        // might not coincide with an actual Passerine error
+        // might not coincide with an actual KikkoScript error
         let source = Rc::new(Source::source("x = \"Hello, world\" -> y + 1"));
         let error = Syntax::error(
             "Unexpected token '\"Hello, world!\"'",

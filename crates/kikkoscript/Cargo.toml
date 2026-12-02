@@ -1,20 +1,15 @@
 [package]
-name = "passerine"
-version = "0.9.2"
-authors = [
-    "Isaac Clayton (slightknack) <slightknack@gmail.com>",
-    "The Passerine Community",
-]
-edition = "2021"
-description = "A small extensible functional scripting language designed for concise expression with little code."
-license = "MIT"
-readme = "README.md"
-repository = "https://github.com/vrtbl/passerine"
+name = "kikkoscript"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "A small, extensible functional scripting language embedded in Rust."
 
-# We only have development dependencies for testing and profiling
 [dependencies]
-# I would put this under dev-dependencies if I could.
+# TODO(milestone-0): gate proptest behind an optional feature so core stays zero-dep.
 proptest-derive = "0.3.0"
 proptest = "1.0.0"
-passerine-common = { path = "../passerine-common" }
-passerine-derive = { path = "../passerine-derive" }
+kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common" }
+kikkoscript-derive = { version = "0.1.0", path = "../kikkoscript-derive" }

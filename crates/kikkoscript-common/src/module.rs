@@ -8,7 +8,7 @@ pub struct Module {
 }
 
 pub const ENTRY_POINT: &str = "main";
-pub const EXTENSION: &str = "pn";
+pub const EXTENSION: &str = "kk";
 
 // TODO: handle symlinks, ugh
 

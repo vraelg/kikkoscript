@@ -192,8 +192,8 @@ impl Compiler {
 
     // TODO: remove FFI!
 
-    // // TODO: make a macro to map Passerine's data model to Rust's
-    // /// Makes a Rust function callable from Passerine,
+    // // TODO: make a macro to map KikkoScript's data model to Rust's
+    // /// Makes a Rust function callable from KikkoScript,
     // /// by keeping a reference to that function.
     // fn ffi(
     //     &mut self,

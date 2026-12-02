@@ -10,7 +10,7 @@ pub enum ArbInt {
     Large(Vec<u128>),
 }
 
-/// Built-in Passerine datatypes.
+/// Built-in KikkoScript datatypes.
 #[derive(Debug, Clone, PartialEq, proptest_derive::Arbitrary)]
 pub enum Lit {
     // TODO: switch to this:
@@ -51,7 +51,7 @@ impl Lit {
 }
 
 impl Display for Lit {
-    /// Displays some Passerine Data in a pretty manner, as if it were printed
+    /// Displays some KikkoScript Data in a pretty manner, as if it were printed
     /// to console.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {

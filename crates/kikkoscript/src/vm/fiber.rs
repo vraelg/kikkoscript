@@ -141,7 +141,7 @@ impl Fiber {
     /// Runs until either success, in which it restores the state of the
     /// previous lambda, Or failure, in which it returns the runtime error.
     /// In the future, fibers will allow for error handling -
-    /// right now, error in Passerine are practically panics.
+    /// right now, errors in KikkoScript are practically panics.
     pub fn run(&mut self) -> Result<(), Trace> {
         // println!("Starting\n{}", self.closure.lambda);
         let mut result = Ok(());

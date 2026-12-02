@@ -17,20 +17,20 @@ pub mod run;
 pub mod test;
 pub mod update;
 
-use crate::{cli::Aspen, status::Status};
+use crate::{cli::Cli, status::Status};
 
-// TODO: handle this passerine side
-pub const MANIFEST: &str = "aspen.toml";
+// TODO: handle this kikkoscript side
+pub const MANIFEST: &str = "Umibudo.toml";
 pub const SOURCE: &str = "src";
-pub const ENTRYPOINT: &str = "main.pn";
+pub const ENTRYPOINT: &str = "main.kk";
 
 fn main() {
-    let subcommand = Aspen::from_args();
+    let subcommand = Cli::from_args();
 
     let result = match subcommand {
-        Aspen::New(package) => new::new(package.path),
-        Aspen::Run(package) => run::run(package.path),
-        Aspen::Repl => repl::repl(),
+        Cli::New(package) => new::new(package.path),
+        Cli::Run(package) => run::run(package.path),
+        Cli::Repl => repl::repl(),
         _ => unimplemented!(),
     };
 

@@ -1,12 +1,11 @@
-# Ignore:
-**/.*
-**/target
-**/Cargo.lock
+# Rust build artifacts
+/target
+**/*.rs.bk
 
-# Protip: create a scratchpad to mess around with stuff!
+# Nix build symlinks
+/result
+/result-*
+
+# Local scratchpads and OS noise
 **/scratchpad
-
-# But not:
-!.gitignore
-!.git
-!.github
+.DS_Store

@@ -1,7 +1,7 @@
-///! Snippet tests for the passerine compiler pipeline as a whole.
+//! Snippet tests for the KikkoScript compiler pipeline as a whole.
 use std::{collections::HashMap, fs, path::PathBuf, rc::Rc};
 
-use passerine::*;
+use kikkoscript::*;
 
 /// Represents specific success/failure modes of a snippet test.
 #[derive(Debug, PartialEq, Eq)]
@@ -218,7 +218,7 @@ fn test_snippet(source: Rc<Source>, strat: &TestStrat) {
 
 fn snippets(dir: &str) {
     let paths = fs::read_dir(dir)
-        .expect("You must be in the base passerine directory, snippets in ./tests/snippets");
+        .expect("You must be in the kikkoscript crate directory, snippets in ./tests/snippets");
 
     let mut to_run: Vec<PathBuf> = vec![];
     for path in paths {

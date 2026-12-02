@@ -1,11 +1,13 @@
 [package]
-name = "passerine-common"
-version = "0.1.0"
-edition = "2021"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+name = "kikkoscript-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Shared IR, runtime data, effect, and source span types for KikkoScript."
 
 [dependencies]
-# I would put this under dev-dependencies if I could.
+# TODO(milestone-0): gate proptest behind an optional feature so core stays zero-dep.
 proptest-derive = "0.3.0"
 proptest = "1.0.0"
