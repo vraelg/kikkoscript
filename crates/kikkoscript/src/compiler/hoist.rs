@@ -57,7 +57,7 @@ impl Hoister {
     /// Also resolves closure captures and closure hoisting.
     pub fn hoist(
         tree: Spanned<CST>,
-        symbols: HashMap<String, SharedSymbol>,
+        _symbols: HashMap<String, SharedSymbol>,
     ) -> Result<(Spanned<SST>, Scope), Syntax> {
         let mut hoister = Hoister::new();
 
@@ -137,7 +137,7 @@ impl Hoister {
             CST::Base(Base::Symbol(name)) => self.symbol(name, tree.span.clone()),
             CST::Base(Base::Block(block)) => self.block(block)?,
             // TODO: hoist as well
-            CST::Base(Base::Label(name)) => {
+            CST::Base(Base::Label(_name)) => {
                 todo!()
                 // SST::label(
                 //     // TODO: change this to the following lines after types:

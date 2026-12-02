@@ -35,5 +35,6 @@ pub enum Ty {
 }
 
 pub struct TyPool {
+    #[allow(dead_code)] // Planned for Milestone 4 Hindley-Milner type inference
     tys: HashMap<TySymbol, Ty>,
 }

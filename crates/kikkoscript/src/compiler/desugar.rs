@@ -78,7 +78,7 @@ impl Desugarer {
                 fun.item
             }
             // TODO: don't ignore type annotations!
-            Sugar::Is(e, _) => {
+            Sugar::Is(_e, _) => {
                 unimplemented!(
                     "type annotations will be implemented when the type checker is implemented"
                 )

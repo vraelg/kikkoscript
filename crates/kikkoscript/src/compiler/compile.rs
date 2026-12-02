@@ -172,6 +172,7 @@ impl Compiler {
     /// Note that currently printing is a baked-in language feature,
     /// but the second the FFI becomes a thing
     /// it'll no longer be one.
+    #[allow(dead_code)]
     fn print(&mut self, expression: Spanned<SST>) -> Result<(), Syntax> {
         self.walk(&expression)?;
         self.lambda.emit(Opcode::Print);
@@ -180,7 +181,8 @@ impl Compiler {
 
     /// Generates a Label construction
     /// that loads the variant, then wraps some data
-    fn label(&mut self, name: UniqueSymbol, expression: Spanned<SST>) -> Result<(), Syntax> {
+    #[allow(dead_code)]
+    fn label(&mut self, _name: UniqueSymbol, _expression: Spanned<SST>) -> Result<(), Syntax> {
         todo!()
         // self.walk(&expression)?;
         // self.lit(Lit::Kind(name.0));
@@ -275,7 +277,7 @@ impl Compiler {
                 self.lit(expected);
                 self.lambda.emit(Opcode::UnData);
             }
-            Pattern::Label(name, pattern) => {
+            Pattern::Label(_name, _pattern) => {
                 todo!()
                 // self.lit(Lit::Kind(name.0));
                 // self.lambda.emit(Opcode::UnLabel);

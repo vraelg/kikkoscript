@@ -1,5 +1,4 @@
 use std::{
-    f64,
     fmt::{Debug, Error, Formatter},
     mem,
 };
@@ -252,7 +251,7 @@ mod test {
     #[test]
     fn other_tests_eq() {
         let tests = vec![
-            Data::Float(f64::consts::PI),
+            Data::Float(std::f64::consts::PI),
             Data::Float(-2.12),
             Data::Float(2.5E10),
             Data::Float(2.5e10),

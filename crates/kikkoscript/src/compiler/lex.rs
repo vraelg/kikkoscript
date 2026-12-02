@@ -64,7 +64,7 @@ impl Lexer {
 
     /// Returns all characters after the current index
     /// position.
-    fn remaining(&self) -> Chars {
+    fn remaining(&self) -> Chars<'_> {
         self.source.contents[self.index..].chars()
     }
 
@@ -380,13 +380,13 @@ mod test {
         #[test]
         fn doesnt_crash(s in "\\PC*") {
             let result = Lexer::lex(Source::source(&s));
-            format!("{:?}", result);
+            let _ = format!("{:?}", result);
         }
 
         #[test]
         fn integers(s in "-?[0-9]+") {
             let result = Lexer::lex(Source::source(&s));
-            format!("{:?}", result);
+            let _ = format!("{:?}", result);
         }
 
         #[test]
@@ -450,7 +450,7 @@ mod test {
     fn escape_code() {
         let s = "\"\\᪠\u{16f4f}";
         let result = Lexer::lex(Source::source(&s));
-        format!("{:?}", result);
+        let _ = format!("{:?}", result);
     }
 
     #[test]

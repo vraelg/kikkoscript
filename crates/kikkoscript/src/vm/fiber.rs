@@ -77,6 +77,7 @@ impl Fiber {
     }
 
     /// Advances IP and returns the current instruction as a byte.
+    #[allow(dead_code)]
     #[inline]
     fn next_byte(&mut self) -> u8 {
         self.next();

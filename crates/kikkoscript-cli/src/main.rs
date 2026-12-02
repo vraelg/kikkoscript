@@ -33,7 +33,6 @@ fn main() {
         Cli::New(package) => new::new(package.path),
         Cli::Run(package) => run::run(package.path),
         Cli::Repl => repl::repl(),
-        _ => unimplemented!(),
     };
 
     if let Err(r) = result {

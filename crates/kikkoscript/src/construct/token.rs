@@ -1,3 +1,5 @@
+#![allow(non_local_definitions)] // proptest-derive 0.3.0 expands impl inside const
+
 use std::fmt::Display;
 
 use crate::common::{lit::Lit, span::Spanned};

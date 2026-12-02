@@ -13,6 +13,14 @@ pub const EXTENSION: &str = "kk";
 // TODO: handle symlinks, ugh
 
 impl Module {
+    pub fn source(&self) -> &Rc<Source> {
+        &self.source
+    }
+
+    pub fn children(&self) -> &[Module] {
+        &self.children
+    }
+
     pub fn new_from_dir(entry_path: &Path) -> Result<Module, String> {
         // grab the entries in the directory
         let paths = fs::read_dir(entry_path).map_err(|_| {

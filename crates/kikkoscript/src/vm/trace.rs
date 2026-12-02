@@ -38,11 +38,3 @@ impl fmt::Display for Trace {
         write!(f, "Runtime {} Error: {}", self.kind, self.message)
     }
 }
-
-#[cfg(test)]
-mod test {
-    use std::rc::Rc;
-
-    use super::*;
-    use crate::common::source::Source;
-}

@@ -322,6 +322,7 @@ mod test {
     fn empty() {
         let source = Source::source("");
         let span = Span::point(&source, 0);
-        format!("{}", span);
+        let formatted = format!("{}", span);
+        assert!(!formatted.is_empty());
     }
 }
