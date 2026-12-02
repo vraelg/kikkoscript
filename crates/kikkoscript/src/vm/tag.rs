@@ -38,7 +38,13 @@ use crate::{common::Data, vm::slot::Slot};
 /// > Thank you!
 pub struct Tagged(u64);
 
+const _: () = assert!(
+    mem::size_of::<usize>() == 8,
+    "Tagged NaN-boxing requires a 64-bit pointer architecture"
+);
+
 const QNAN: u64 = 0x7ffe_0000_0000_0000;
+const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
 const P_FLAG: u64 = 0x8000_0000_0000_0000;
 const P_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 const N_FLAG: u64 = 0x0000_0000_0000_0000; // not initialized
@@ -51,8 +57,15 @@ impl Tagged {
     /// Wraps `Data` to create a new tagged pointer.
     pub fn new(slot: Slot) -> Tagged {
         match slot {
-            // Float
-            Slot::Data(Data::Float(f)) => Tagged(f.to_bits()),
+            // Float: canonicalize all NaNs so arbitrary NaN bit patterns can
+            // never collide with `QNAN` / `P_FLAG` and alias tagged pointers.
+            Slot::Data(Data::Float(f)) => {
+                if f.is_nan() {
+                    Tagged(CANONICAL_NAN)
+                } else {
+                    Tagged(f.to_bits())
+                }
+            }
             // Unit
             Slot::Data(Data::Unit) => Tagged(QNAN | U_FLAG),
             // True and false
@@ -64,9 +77,15 @@ impl Tagged {
             Slot::NotInit => Tagged(QNAN | N_FLAG),
 
             // on the heap
-            // TODO: layout to make sure pointer is the right size when boxing
             other @ Slot::Data(_) | other @ Slot::Suspend { .. } | other @ Slot::Ref(_) => {
-                Tagged(P_FLAG | QNAN | (P_MASK & (Box::into_raw(Box::new(other))) as u64))
+                let raw = Box::into_raw(Box::new(other)) as u64;
+                assert_eq!(
+                    raw & !P_MASK,
+                    0,
+                    "heap pointer exceeds 48-bit NaN-box payload: {:#x}",
+                    raw
+                );
+                Tagged(P_FLAG | QNAN | raw)
             }
         }
     }
@@ -275,34 +294,65 @@ mod test {
     }
 
     #[test]
-    fn no_leak_round() {
-        // TODO: check memory was freed properly
-        let location = "This is a string".to_string();
+    fn hostile_nan_payloads() {
+        // Bit patterns that would collide with tagged pointers, frames, or
+        // booleans if NaN floats were not canonicalized.
+        let hostile_bits = [
+            QNAN | P_FLAG | 0x0000_dead_beef_cafe,
+            QNAN | P_FLAG,
+            QNAN | T_FLAG,
+            QNAN | F_FLAG,
+            QNAN | U_FLAG,
+            QNAN | S_FLAG,
+            QNAN | N_FLAG,
+        ];
 
-        // drop dereferenced data
-        let tagged = Tagged::new(Slot::Data(Data::String(location)));
-        let pointer = tagged.0 & P_MASK;
-        let untagged = tagged.copy().data();
-        // println!("-- Casting...");
-        let data = unsafe { Box::from_raw(pointer as *mut Data) };
-        // println!("before drop: {:?}", data);
-        mem::forget(data);
-        mem::drop(untagged);
-        // println!("after drop: {:?}", data);
+        for bits in hostile_bits {
+            let f = f64::from_bits(bits);
+            assert!(f.is_nan());
+            let tagged = Tagged::new(Slot::Data(Data::Float(f)));
+            match tagged.copy().data() {
+                Data::Float(out) => assert!(out.is_nan()),
+                other => panic!("expected canonical NaN float, got {:?}", other),
+            }
+            drop(tagged);
+        }
+    }
+
+    #[test]
+    fn no_leak_round() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let cell = Rc::new(RefCell::new(Data::String("This is a string".to_string())));
+        let weak = Rc::downgrade(&cell);
+
+        let tagged = Tagged::new(Slot::Ref(cell));
+        assert_eq!(weak.strong_count(), 1);
+
+        let untagged = tagged.copy();
+        assert_eq!(weak.strong_count(), 2);
+
+        drop(untagged);
+        assert_eq!(weak.strong_count(), 1);
+
+        drop(tagged);
+        assert_eq!(weak.strong_count(), 0);
     }
 
     #[test]
     fn no_leak_tagged() {
-        let location = "This is a string".to_string();
+        use std::{cell::RefCell, rc::Rc};
 
-        // drop tagged data
-        let tagged = Tagged::new(Slot::Data(Data::String(location)));
-        let pointer = tagged.0 & P_MASK;
-        let data = unsafe { Box::from_raw(pointer as *mut Data) };
-        // println!("-- Dropping...");
-        // println!("before drop: {:?}", data);
-        mem::forget(data);
-        mem::drop(tagged);
-        // println!("after drop: {:?}", data);
+        let cell = Rc::new(RefCell::new(Data::String("This is a string".to_string())));
+        let weak = Rc::downgrade(&cell);
+
+        let tagged = Tagged::new(Slot::Ref(cell));
+        assert_eq!(weak.strong_count(), 1);
+
+        let unwrapped = tagged.slot();
+        assert_eq!(weak.strong_count(), 1);
+
+        drop(unwrapped);
+        assert_eq!(weak.strong_count(), 0);
     }
 }

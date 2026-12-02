@@ -110,12 +110,9 @@ impl Hoister {
                     scope.locals.remove(&local);
                 }
             }
-            dbg!(&scope);
-            dbg!(&self.unresolved_hoists);
             Some(scope)
         } else {
             unreachable!("no scopes left on stack?");
-            None
         }
     }
 

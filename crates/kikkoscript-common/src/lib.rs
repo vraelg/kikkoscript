@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Contains datastructures and utility functions
 //! common to both the `compiler` and `vm`.
 //!

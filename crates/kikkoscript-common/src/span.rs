@@ -2,7 +2,6 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     ops::Add,
     rc::Rc,
-    usize,
 };
 
 use crate::source::Source;

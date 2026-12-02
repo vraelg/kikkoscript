@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use structopt::StructOpt;
 
 // argument parser and configuation

@@ -64,10 +64,21 @@ impl Prec {
     /// Panics if you try to associate left on `Prec::End`,
     /// as this is the highest precedence.
     pub fn left(&self) -> Prec {
-        if let Prec::End = self {
-            panic!("Can not associate further left")
+        match self {
+            Prec::None => Prec::Assign,
+            Prec::Assign => Prec::Pair,
+            Prec::Pair => Prec::Compose,
+            Prec::Compose => Prec::Lambda,
+            Prec::Lambda => Prec::Logic,
+            Prec::Logic => Prec::AddSub,
+            Prec::AddSub => Prec::MulDiv,
+            Prec::MulDiv => Prec::Pow,
+            Prec::Pow => Prec::Is,
+            Prec::Is => Prec::Call,
+            Prec::Call => Prec::Field,
+            Prec::Field => Prec::End,
+            Prec::End => panic!("Can not associate further left"),
         }
-        return unsafe { mem::transmute(*self as u8 + 1) };
     }
 }
 
@@ -114,7 +125,6 @@ impl Parser {
             TokenTree::Label(_) => self.label(token_tree)?,
             TokenTree::Iden(_) => self.symbol(token_tree)?,
             TokenTree::Form(trees) => {
-                dbg!(&trees);
                 // TODO: handle builtin keywords
                 if let Some(Spanned { item, .. }) = trees.first() {
                     if let TokenTree::Iden(iden) = item {
@@ -122,7 +132,6 @@ impl Parser {
                             // TODO: this deep clone isn't necessary,
                             // we could either pass the vectors owned
                             // or use slices instead.
-                            dbg!(&trees);
                             self.keyword(
                                 &trees[1..]
                                     .into_iter()
@@ -290,10 +299,7 @@ impl Parser {
             Macro => todo!(),
             Type => todo!(),
             Effect => {
-                dbg!(trees);
-                let rest = self.expr(trees, &mut 0, Prec::End);
-
-                dbg!(rest);
+                let _rest = self.expr(trees, &mut 0, Prec::End);
 
                 // if rest.len() != 1 {
                 //     return Err(Syntax::error(

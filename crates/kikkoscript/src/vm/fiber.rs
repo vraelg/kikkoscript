@@ -25,7 +25,8 @@ pub struct Fiber {
     pub ip: usize,
 }
 
-unsafe impl Send for Fiber {}
+// Note: `Fiber` is intentionally `!Send` because `Closure` and `Stack` hold
+// `Rc`/`RefCell` references to bytecode lambdas and captured upvalues.
 
 // NOTE: use Opcode::same and Opcode.to_byte() rather than actual bytes
 // Don't worry, the compiler *should* get rid of this overhead and just use

@@ -32,15 +32,15 @@ pub enum Opcode {
     Closure = 12,
     /// Prints a value.
     Print = 13,
-    ///
+    /// Installs an effect handler.
     Handler = 14,
-    ///
+    /// Raises an algebraic effect.
     Effect = 15,
     /// Constructs a label.
     Label = 16,
     /// Constructs a tuple.
     Tuple = 17,
-    ///
+    /// Constructs a record.
     Record = 18,
     /// Destructures atomic data by asserting it matches exactly.
     UnData = 19,
@@ -69,26 +69,49 @@ pub enum Opcode {
 
 impl Opcode {
     /// Convert a raw byte to an opcode.
-    /// Note that non-opcode bytes should never be interpreted as an opcode.
-    /// Under the hood, this is just a transmute, so the regular cautions apply.
-    /// This *should* never cause a crash
-    /// and if it does, the vm's designed to crash hard
-    /// so it'll be pretty obvious.
+    /// Panics if the byte does not correspond to a valid opcode.
+    #[inline]
     pub fn from_byte(byte: u8) -> Opcode {
-        unsafe { std::mem::transmute(byte) }
+        Opcode::from_byte_safe(byte)
+            .unwrap_or_else(|| panic!("invalid opcode byte: {}", byte))
     }
 
-    /// Convert a raw byte to an opcode.
-    /// Performing a bounds check first.
-    /// Used for bytecode verification,
-    /// Do not use in a hot loop.
+    /// Convert a raw byte to an opcode safely, returning `None` if out of range.
+    #[inline]
     pub fn from_byte_safe(byte: u8) -> Option<Opcode> {
-        // safety: we do a bounds check on the byte
-        if byte <= Opcode::Noop as u8 {
-            Some(Opcode::from_byte(byte))
-        } else {
-            None
-        }
+        Some(match byte {
+            0 => Opcode::Con,
+            1 => Opcode::NotInit,
+            2 => Opcode::Del,
+            3 => Opcode::FFICall,
+            4 => Opcode::Copy,
+            5 => Opcode::Capture,
+            6 => Opcode::Save,
+            7 => Opcode::SaveCap,
+            8 => Opcode::Load,
+            9 => Opcode::LoadCap,
+            10 => Opcode::Call,
+            11 => Opcode::Return,
+            12 => Opcode::Closure,
+            13 => Opcode::Print,
+            14 => Opcode::Handler,
+            15 => Opcode::Effect,
+            16 => Opcode::Label,
+            17 => Opcode::Tuple,
+            18 => Opcode::Record,
+            19 => Opcode::UnData,
+            20 => Opcode::UnLabel,
+            21 => Opcode::UnTuple,
+            22 => Opcode::Add,
+            23 => Opcode::Sub,
+            24 => Opcode::Neg,
+            25 => Opcode::Mul,
+            26 => Opcode::Div,
+            27 => Opcode::Rem,
+            28 => Opcode::Pow,
+            29 => Opcode::Noop,
+            _ => return None,
+        })
     }
 }
 
