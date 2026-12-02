@@ -1,0 +1,80 @@
+{
+  description = "KikkoScript — a small, extensible functional scripting language embedded in Rust";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  };
+
+  outputs = { self, nixpkgs }:
+    let
+      systems = [
+        "aarch64-linux"
+        "x86_64-linux"
+        "aarch64-darwin"
+        "x86_64-darwin"
+      ];
+
+      forAllSystems = f:
+        nixpkgs.lib.genAttrs systems (system:
+          f {
+            inherit system;
+            pkgs = nixpkgs.legacyPackages.${system};
+          });
+    in
+    {
+      packages = forAllSystems ({ pkgs, ... }:
+        let
+          fs = pkgs.lib.fileset;
+          src = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./crates
+            ];
+          };
+
+          kikkoscript = pkgs.rustPlatform.buildRustPackage {
+            pname = "kikkoscript";
+            version = "0.1.0";
+            inherit src;
+
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+            };
+
+            cargoBuildFlags = [ "-p" "kikkoscript-cli" ];
+            cargoTestFlags = [ "--workspace" ];
+
+            meta = {
+              description = "A small, extensible functional scripting language embedded in Rust";
+              homepage = "https://github.com/vraelg/kikkoscript";
+              license = pkgs.lib.licenses.mit;
+              mainProgram = "kk";
+            };
+          };
+        in
+        {
+          default = kikkoscript;
+          inherit kikkoscript;
+        });
+
+      devShells = forAllSystems ({ pkgs, ... }: {
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            rustc
+            cargo
+            clippy
+            rustfmt
+            rust-analyzer
+          ];
+
+          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+        };
+      });
+
+      checks = forAllSystems ({ pkgs, system }: {
+        build = self.packages.${system}.default;
+      });
+    };
+}

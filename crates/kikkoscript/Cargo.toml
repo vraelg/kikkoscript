@@ -8,8 +8,10 @@ authors.workspace = true
 description = "A small, extensible functional scripting language embedded in Rust."
 
 [dependencies]
-# TODO(milestone-0): gate proptest behind an optional feature so core stays zero-dep.
-proptest-derive = "0.3.0"
-proptest = "1.0.0"
 kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common" }
 kikkoscript-derive = { version = "0.1.0", path = "../kikkoscript-derive" }
+
+[dev-dependencies]
+kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common", features = ["proptest"] }
+proptest = "1.0.0"
+proptest-derive = "0.3.0"
