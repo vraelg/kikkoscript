@@ -9,7 +9,7 @@ use crate::{data::Data, lambda::Lambda};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Closure {
     pub lambda: Rc<Lambda>,
-    pub captures: Vec<Rc<RefCell<Data>>>,
+    pub captures: Vec<Rc<RefCell<Option<Data>>>>,
 }
 
 impl Closure {

@@ -1,6 +1,6 @@
 # action: run
 # outcome: success
-# expect: 10.0
+# expect: (2.0, 3.0, 5.0)
 
 last = 0.0
 

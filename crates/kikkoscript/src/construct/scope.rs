@@ -45,20 +45,22 @@ impl<T: Eq + Hash + Clone + Debug> VecSet<T> {
         self.members.get(item).copied()
     }
 
-    // Marks an item as removed. Does not actually remove the item to preserve
-    // indexes in hash map. Returns none if the item existed and was removed.
+    /// Removes an item from the set and compacts indices so `0..self.len()`
+    /// stays dense and contiguous.
     pub fn remove(&mut self, item: &T) -> bool {
-        self.members.remove(item).is_some()
+        if let Some(index) = self.members.remove(item) {
+            self.order.remove(index);
+            for (i, existing) in self.order.iter().enumerate().skip(index) {
+                self.members.insert(existing.clone(), i);
+            }
+            true
+        } else {
+            false
+        }
     }
 
-    // TODO: this function needs to be DELETED:
-
     pub fn items(&self) -> Vec<T> {
-        self.order
-            .iter()
-            .filter(|x| self.contains(x))
-            .cloned()
-            .collect()
+        self.order.clone()
     }
 
     pub fn len(&self) -> usize {
@@ -94,5 +96,26 @@ impl Scope {
 
     pub fn nonlocal_index(&self, unique_symbol: UniqueSymbol) -> Option<usize> {
         self.nonlocals.index_of(&unique_symbol)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vecset_remove_keeps_indices_dense() {
+        let mut set = VecSet::new();
+        set.push(10);
+        set.push(20);
+        set.push(30);
+        assert!(set.remove(&20));
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.index_of(&10), Some(0));
+        assert_eq!(set.index_of(&20), None);
+        assert_eq!(set.index_of(&30), Some(1));
+        set.push(40);
+        assert_eq!(set.index_of(&40), Some(2));
+        assert_eq!(set.items(), vec![10, 30, 40]);
     }
 }

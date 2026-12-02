@@ -73,27 +73,33 @@ impl Lambda {
             Opcode::Con => vec![self.constants.len()],
             Opcode::NotInit => vec![],
             Opcode::Del => vec![],
-            Opcode::FFICall => panic!(),
+            Opcode::FFICall => vec![],
             Opcode::Copy => vec![],
-            // Opcode::Capture => vec![self.decls],
-
-            // TODO: correct bounds check?
+            Opcode::Capture => vec![self.decls],
             Opcode::Save => vec![self.decls],
             Opcode::SaveCap => vec![self.captures.len()],
             Opcode::Load => vec![self.decls],
             Opcode::LoadCap => vec![self.captures.len()],
             Opcode::Call => vec![],
-            Opcode::Return => vec![self.decls],
-            // TODO: correct bounds check?
+            Opcode::Return => vec![self.decls + 1],
             Opcode::Closure => vec![self.constants.len()],
             Opcode::Print => vec![],
+            Opcode::Handler => vec![],
+            Opcode::Effect => vec![],
             Opcode::Label => vec![],
             Opcode::Tuple => vec![usize::MAX], // TODO: stricter bounds
+            Opcode::Record => vec![usize::MAX],
             Opcode::UnData => vec![],
             Opcode::UnLabel => vec![],
             Opcode::UnTuple => vec![usize::MAX], // TODO: stricter bounds
-            Opcode::Noop => vec![],
-            e => panic!("not implemented {:?}", e),
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Neg
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Rem
+            | Opcode::Pow
+            | Opcode::Noop => vec![],
         }
     }
 

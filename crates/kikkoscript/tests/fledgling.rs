@@ -46,7 +46,7 @@ impl Action {
             d if d == "desugar" => Action::Desugar,
             d if d == "hoist" => Action::Hoist,
             g if g == "gen" => Action::Gen,
-            r if r == "run" => Action::Gen, // TODO: actually run code!
+            r if r == "run" => Action::Run,
             invalid => {
                 println!("invalid: '{}'", invalid);
                 panic!("invalid action in strat heading");
@@ -80,30 +80,11 @@ impl TestStrat {
                 o if o == "outcome" => outcome = Some(Outcome::parse(result)),
                 a if a == "action" => action = Some(Action::parse(result)),
                 e if e == "expect" => {
-                    // TODO: implement expectations.
-                    // println!("Warning, expectations are not implemented");
-                    // expect =
-                    // {
-                    //     let (ast, _symbols) =
-                    //         compiler::parse(Source::source(result))
-                    //             .expect("Could not parse result field");
-
-                    //     use construct::tree::{
-                    //         Base,
-                    //         AST,
-                    //     };
-
-                    //     if let AST::Base(Base::Block(ref b)) = ast.item {
-                    //         if let AST::Base(Base::Lit(ref l)) =
-                    //             b.get(0).expect("Expected an
-                    // expression").item         {
-                    //             assert_eq!(l, )
-                    //         }
-                    //     }
-
-                    //     dbg!(ast);
-                    // }
-                    // todo!();
+                    let closure = compile(Source::source(result))
+                        .expect("Could not compile expected expression in test heading");
+                    let value =
+                        run(closure).expect("Could not evaluate expected expression in test heading");
+                    expect = Some(value);
                 }
                 invalid => {
                     println!("invalid: '{}'", invalid);
@@ -171,40 +152,30 @@ fn snippet_outcome(source: Rc<Source>, strat: &TestStrat) -> Outcome {
 
     let lambda = match result {
         Ok(l) => l,
-        Err(_) => return Outcome::Syntax,
+        Err(e) => {
+            eprintln!("{}", e);
+            return Outcome::Syntax;
+        }
     };
 
-    println!("{}", &lambda);
-    println!(
-        "{}",
-        if let Data::Lambda(s) = &lambda.constants[0] {
-            s
-        } else {
-            todo!()
-        }
-    );
+    let mut fiber = Fiber::init(Closure::wrap(lambda));
 
-    let mut Fiber = Fiber::init(Closure::wrap(lambda));
-
-    let run_outcome = match Fiber.run() {
-        Ok(()) => {
+    match fiber.eval() {
+        Ok(top) => {
             if let Some(expected) = &strat.expect {
-                let top = Fiber.stack.pop_data();
                 if expected != &top {
-                    println!("Top: {}", top);
-                    println!("Expected: {}", expected);
+                    println!("Top: {:?}", top);
+                    println!("Expected: {:?}", expected);
                     panic!("Top stack data does not match")
                 }
             }
-            return Outcome::Success;
+            Outcome::Success
         }
         Err(e) => {
             eprintln!("{}", e);
             Outcome::Trace
         }
-    };
-
-    return run_outcome;
+    }
 }
 
 fn test_snippet(source: Rc<Source>, strat: &TestStrat) {
@@ -224,12 +195,13 @@ fn snippets(dir: &str) {
     for path in paths {
         to_run.push(path.expect("Could not read path").path())
     }
+    to_run.sort();
 
     let mut counter = 0;
     println!("\nRunning {} snippet test(s)...", to_run.len());
 
     // TODO: subdirectories of tests
-    while let Some(path) = to_run.pop() {
+    for path in to_run {
         println!("test {}: {}...", counter, path.display());
 
         let source = Source::path(&path).expect("Could not get snippet source");
@@ -245,4 +217,16 @@ fn snippets(dir: &str) {
 #[test]
 fn test_snippets() {
     snippets("./tests/snippets")
+}
+
+#[test]
+fn uninitialized_hoisted_capture_returns_trace_not_panic() {
+    let source = Source::source("f = () -> x\nf ()\nx = 42\n");
+    let closure = compile(source).expect("hoisted forward reference should compile");
+    let err = run(closure).expect_err("calling f before x is initialized should return Trace");
+    assert!(
+        err.to_string().contains("Reference"),
+        "unexpected error: {}",
+        err
+    );
 }

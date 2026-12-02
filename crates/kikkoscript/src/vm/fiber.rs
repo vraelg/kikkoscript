@@ -172,6 +172,16 @@ impl Fiber {
         return result;
     }
 
+    /// Runs this fiber to completion and returns the top-of-stack result value.
+    pub fn eval(&mut self) -> Result<Data, Trace> {
+        self.run()?;
+        if self.stack.has_value_above_frame() {
+            Ok(self.stack.pop_data())
+        } else {
+            Ok(Data::Unit)
+        }
+    }
+
     /// Load a constant and push it onto the stack.
     #[inline]
     fn con(&mut self) -> Result<(), Trace> {
@@ -211,7 +221,7 @@ impl Fiber {
     fn save_cap(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
         let data = self.stack.pop_data();
-        mem::drop(self.closure.captures[index].replace(data));
+        mem::drop(self.closure.captures[index].replace(Some(data)));
         self.done()
     }
 
@@ -219,7 +229,16 @@ impl Fiber {
     #[inline]
     fn load(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
-        let mut data = self.stack.local_data(index);
+        let data = match self.stack.local_data(index) {
+            Some(data) => data,
+            None => {
+                return Err(Trace::error(
+                    "Reference",
+                    "Variable accessed before initialization",
+                    vec![self.current_span()],
+                ))
+            }
+        };
         self.stack.push_data(data);
         self.done()
     }
@@ -228,7 +247,16 @@ impl Fiber {
     #[inline]
     fn load_cap(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
-        let data = self.closure.captures[index].borrow().to_owned();
+        let data = match self.closure.captures[index].borrow().clone() {
+            Some(data) => data,
+            None => {
+                return Err(Trace::error(
+                    "Reference",
+                    "Captured variable accessed before initialization",
+                    vec![self.current_span()],
+                ))
+            }
+        };
         self.stack.push_data(data);
         self.done()
     }
@@ -236,7 +264,7 @@ impl Fiber {
     /// Delete the top item of the stack.
     #[inline]
     fn del(&mut self) -> Result<(), Trace> {
-        mem::drop(self.stack.pop_data());
+        self.stack.discard(1);
         self.done()
     }
 
@@ -380,9 +408,7 @@ impl Fiber {
         // we must do this before we suspend the calling context
         if tail_call {
             let locals = self.next_number();
-            for _ in 0..locals {
-                self.del()?;
-            }
+            self.stack.discard(locals);
         }
 
         // suspend the calling context
@@ -421,9 +447,7 @@ impl Fiber {
 
         // clear all locals
         let locals = self.next_number();
-        for _ in 0..locals {
-            self.del()?;
-        }
+        self.stack.discard(locals);
 
         // restore suspended callee
         let suspend = self.stack.pop_frame(); // remove the frame

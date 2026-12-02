@@ -323,7 +323,9 @@ mod test {
     fn no_leak_round() {
         use std::{cell::RefCell, rc::Rc};
 
-        let cell = Rc::new(RefCell::new(Data::String("This is a string".to_string())));
+        let cell = Rc::new(RefCell::new(Some(Data::String(
+            "This is a string".to_string(),
+        ))));
         let weak = Rc::downgrade(&cell);
 
         let tagged = Tagged::new(Slot::Ref(cell));
@@ -343,7 +345,9 @@ mod test {
     fn no_leak_tagged() {
         use std::{cell::RefCell, rc::Rc};
 
-        let cell = Rc::new(RefCell::new(Data::String("This is a string".to_string())));
+        let cell = Rc::new(RefCell::new(Some(Data::String(
+            "This is a string".to_string(),
+        ))));
         let weak = Rc::downgrade(&cell);
 
         let tagged = Tagged::new(Slot::Ref(cell));

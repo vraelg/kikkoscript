@@ -47,9 +47,11 @@ impl Compiler {
 
     /// Construct a new `Compiler`.
     fn base(scope: Scope) -> Compiler {
+        let mut lambda = Lambda::empty();
+        lambda.decls = scope.locals.len();
         Compiler {
             enclosing: None,
-            lambda: Lambda::empty(),
+            lambda,
             // ffi,
             // ffi_names: vec![],
             scope,

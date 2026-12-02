@@ -1,6 +1,6 @@
 # action: run
 # outcome: success
-# expect: true
+# expect: True
 
 b = False -> True
 
@@ -8,4 +8,4 @@ b = False -> True
 # not (x, y) = ((a, b) . c)
 x, y = "Hello", False |> b
 
-# println y
+y

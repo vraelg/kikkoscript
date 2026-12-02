@@ -27,27 +27,44 @@ pub enum Slot {
     // Uninitialized Data
     NotInit,
 
-    // Refers to a capture stored in the current closure
-    Ref(Rc<RefCell<Data>>),
+    // Refers to a capture stored in the current closure.
+    // Uses `Option<Data>` so hoisted/forward-referenced locals can be captured
+    // before their assignment executes.
+    Ref(Rc<RefCell<Option<Data>>>),
 }
 
 impl Slot {
     pub fn data(self) -> Data {
         match self {
             Slot::Data(d) => d,
-            Slot::Ref(r) => r.borrow().to_owned(),
+            Slot::Ref(r) => r
+                .borrow()
+                .clone()
+                .expect("expected initialized data in capture cell"),
             Slot::Frame | Slot::Suspend(_) | Slot::NotInit => {
                 unreachable!("expected data on top of stack, found {:?}", self)
             }
         }
     }
 
-    pub fn reference(self) -> Rc<RefCell<Data>> {
+    pub fn try_data(self) -> Option<Data> {
         match self {
-            Slot::Data(d) => Rc::new(RefCell::new(d)),
+            Slot::Data(d) => Some(d),
+            Slot::Ref(r) => r.borrow().clone(),
+            Slot::NotInit => None,
+            Slot::Frame | Slot::Suspend(_) => {
+                unreachable!("expected data slot, found {:?}", self)
+            }
+        }
+    }
+
+    pub fn reference(self) -> Rc<RefCell<Option<Data>>> {
+        match self {
+            Slot::Data(d) => Rc::new(RefCell::new(Some(d))),
+            Slot::NotInit => Rc::new(RefCell::new(None)),
             Slot::Ref(r) => r,
-            Slot::Frame | Slot::Suspend(_) | Slot::NotInit => {
-                unreachable!("expected reference on top of stack, found {:?}", self)
+            Slot::Frame | Slot::Suspend(_) => {
+                unreachable!("expected local slot to capture, found {:?}", self)
             }
         }
     }

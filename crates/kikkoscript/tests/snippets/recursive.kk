@@ -1,7 +1,8 @@
 # action: run
 # outcome: success
+# expect: 0
 
 foo = 0
 x = () -> bar foo
-bar = 0
+bar = n -> n
 x ()

@@ -132,51 +132,47 @@ impl Stack {
         return self.frames.len() > 1;
     }
 
-    /// returns a copy of the `Slot` of a local variable on the stack.
-    pub fn local_slot(&mut self, index: usize) -> Slot {
-        let local_index = self.frame_index() + index + 1;
-
-        // a little bit of shuffling involved
-        // I know that something better than this can be done
-        let slot = self.swap(local_index, Tagged::not_init()).slot();
-        let copy = slot.clone();
-        mem::drop(self.swap(local_index, Tagged::new(slot)));
-
-        return copy;
+    /// Pops and discards `count` raw stack slots (including `NotInit` or `Ref`).
+    #[inline]
+    pub fn discard(&mut self, count: usize) {
+        for _ in 0..count {
+            self.pop();
+        }
     }
 
-    pub fn local_ref(&mut self, index: usize) -> Rc<RefCell<Data>> {
+    /// Returns whether the stack currently holds a value above the active frame.
+    #[inline]
+    pub fn has_value_above_frame(&self) -> bool {
+        self.stack.len() > self.frame_index() + 1
+    }
+
+    /// returns a copy of the `Slot` of a local variable on the stack.
+    pub fn local_slot(&self, index: usize) -> Slot {
+        let local_index = self.frame_index() + index + 1;
+        self.stack[local_index].copy()
+    }
+
+    pub fn local_ref(&mut self, index: usize) -> Rc<RefCell<Option<Data>>> {
         let local_index = self.frame_index() + index + 1;
 
-        // a little bit of shuffling involved
-        // I know that something better than this can be done
-        let slot = self
+        let cell = self
             .swap(local_index, Tagged::not_init())
             .slot()
             .reference();
-        let copy = slot.clone();
-        mem::drop(self.swap(local_index, Tagged::new(Slot::Ref(slot))));
+        let copy = Rc::clone(&cell);
+        mem::drop(self.swap(local_index, Tagged::new(Slot::Ref(cell))));
 
-        return copy;
+        copy
     }
 
-    /// Returns a copy of the `Data` stored in a local variable on the stack.
-    pub fn local_data(&mut self, index: usize) -> Data {
+    /// Returns a copy of the `Data` stored in a local variable on the stack,
+    /// without disturbing `Slot::Ref` capture cells.
+    pub fn local_data(&self, index: usize) -> Option<Data> {
         let local_index = self.frame_index() + index + 1;
-
-        // a little bit of shuffling involved
-        // I know that something better than this can be done
-        let data = self.swap(local_index, Tagged::not_init()).slot().data();
-        let copy = data.clone();
-        mem::drop(self.swap(local_index, Tagged::new(Slot::Data(data))));
-
-        return copy;
+        self.stack[local_index].copy().try_data()
     }
 
-    /// Sets a local - note that this function doesn't do much.
-    /// It's a simple swap-and-drop.
-    /// If a new local is being declared,
-    /// it's literally a bounds-check and no-op.
+    /// Sets a local variable from the topmost value on the stack.
     pub fn set_local(&mut self, index: usize) {
         let local_index = self.frame_index() + index + 1;
 
@@ -184,7 +180,6 @@ impl Stack {
             // local is already in the correct spot; we declare it
             n if n == local_index => return,
             n if n < local_index => {
-                // println!("{} < {}", self.stack.len() - 1, local_index);
                 unreachable!("Can not set local that is not yet on stack");
             }
             _ => (),
@@ -193,20 +188,17 @@ impl Stack {
         // get the old local
         let slot = self.swap(local_index, Tagged::not_init()).slot();
 
-        // replace the old value with the new one if on the heap
+        // replace the old value with the new one; preserve heap cells in place
         let tagged = match slot {
-            // if it's data we just grab it
-            Slot::Data(_) => self.stack.pop().unwrap(),
-            // if it is on the heap, we replace in the old value
+            Slot::NotInit | Slot::Data(_) => self.pop(),
             Slot::Ref(ref cell) => {
-                // TODO: check types?
-                mem::drop(cell.replace(self.pop_data()));
+                mem::drop(cell.replace(Some(self.pop_data())));
                 Tagged::new(slot)
-            },
-            // if it's anything else, we're sad.
+            }
             Slot::Frame => unreachable!("Expected data, found frame"),
-            Slot::Suspend(_) => unreachable!("Expected data, found *suspended* frame buried deep in the stack, which makes even less sense, because this should be a local variable"),
-            Slot::NotInit => unreachable!("Expected data, found data. Wait! It's unitialized? Maybe this is allowed?"),
+            Slot::Suspend(_) => unreachable!(
+                "Expected data, found *suspended* frame buried deep in the stack"
+            ),
         };
 
         mem::drop(self.swap(local_index, tagged))
