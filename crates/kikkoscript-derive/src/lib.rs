@@ -43,20 +43,9 @@ pub fn derive_effect(input: TokenStream) -> TokenStream {
             fn deserialize(param: kikkoscript_common::Data) -> Option<Self> { #from }
         }
 
-        // // Data -> Item conversion
-        // impl TryFrom<kikkoscript_common::Data> for #type_name {
-        //     type Error = ();
-        //     fn try_from(param: kikkoscript_common::Data) -> Result<Self, ()> { #from }
-        // }
-
-        // // Item -> Data conversion
-        // impl From<#type_name> for kikkoscript_common::Data {
-        //     fn from(param: #type_name) -> Self { #into }
-        // }
-
-        // // With the above two implemented,
-        // // we can implement inject automatically.
-        // impl kikkoscript_common::Inject for #type_name {}
+        impl kikkoscript_common::EffectType for #type_name {
+            const NAME: &'static str = stringify!(#type_name);
+        }
     };
 
     // Hand the output tokens back to the compiler
@@ -101,6 +90,16 @@ fn derive_struct_unnamed(
     fields: &syn::FieldsUnnamed,
 ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
     let num_fields = fields.unnamed.len();
+    if num_fields == 1 {
+        let from = quote! {
+            kikkoscript_common::Inject::deserialize(param).map(#type_name)
+        };
+        let into = quote! {
+            kikkoscript_common::Inject::serialize(param.0)
+        };
+        return (from, into);
+    }
+
     let from = fields.unnamed.iter().rev().map(|f| {
         quote_spanned! { f.span() =>
             kikkoscript_common::Inject::deserialize(param.pop()?)?

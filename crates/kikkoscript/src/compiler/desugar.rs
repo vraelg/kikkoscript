@@ -41,7 +41,7 @@ impl Desugarer {
             Base::Assign(p, e) => Base::assign(p, Desugarer::walk(*e)),
             Base::BinOp(op, l, r) => Base::binop(op, Desugarer::walk(*l), Desugarer::walk(*r)),
             Base::UnaryOp(op, e) => Base::unary_op(op, Desugarer::walk(*e)),
-            Base::Effect(_) => todo!("need to handle effects"),
+            Base::Effect(s, name) => Base::Effect(s, name),
         }
     }
 

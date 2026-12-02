@@ -121,27 +121,7 @@ impl Parser {
             }
             TokenTree::Label(_) => self.label(token_tree)?,
             TokenTree::Iden(_) => self.symbol(token_tree)?,
-            TokenTree::Form(trees) => {
-                // TODO: handle builtin keywords
-                if let Some(Spanned { item, .. }) = trees.first() {
-                    if let TokenTree::Iden(iden) = item {
-                        if let Some(keyword) = ResIden::try_new(iden) {
-                            // TODO: this deep clone isn't necessary,
-                            // we could either pass the vectors owned
-                            // or use slices instead.
-                            self.keyword(
-                                &trees[1..]
-                                    .into_iter()
-                                    .map(|x| x.clone())
-                                    .collect::<Vec<_>>(),
-                                keyword,
-                            )?;
-                        }
-                    }
-                }
-
-                self.expr(trees, &mut 0, Prec::None)?
-            }
+            TokenTree::Form(trees) => self.expr(trees, &mut 0, Prec::None)?,
             // TODO: instead of expr, use prefix.
             TokenTree::Block(trees) => {
                 let mut expressions = vec![];
@@ -181,6 +161,40 @@ impl Parser {
                     &format!("Unexpected operator `{}`", name),
                     &trees[*trees_idx].span,
                 ));
+            }
+        } else if let TokenTree::Iden(iden) = &trees[*trees_idx].item {
+            if let Some(ResIden::Effect) = ResIden::try_new(iden) {
+                let kw_span = trees[*trees_idx].span.clone();
+                *trees_idx += 1;
+                if *trees_idx >= trees.len() {
+                    return Err(Syntax::error(
+                        "Expected an effect label after `effect`",
+                        &kw_span,
+                    ));
+                }
+                let target = &trees[*trees_idx];
+                match &target.item {
+                    TokenTree::Label(label_name) => {
+                        let name = label_name.clone();
+                        let label_span = target.span.clone();
+                        let sym = self.intern_symbol(&name);
+                        *trees_idx += 1;
+                        Spanned::new(
+                            AST::Base(Base::Effect(sym, name)),
+                            Span::combine(&kw_span, &label_span),
+                        )
+                    }
+                    other => {
+                        return Err(Syntax::error(
+                            &format!("Expected a capitalized effect label, found {}", other),
+                            &target.span,
+                        ))
+                    }
+                }
+            } else {
+                let prefix = self.rule_prefix(&trees[*trees_idx])?;
+                *trees_idx += 1;
+                prefix
             }
         } else {
             let prefix = self.rule_prefix(&trees[*trees_idx])?;

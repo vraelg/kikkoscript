@@ -30,6 +30,10 @@ pub enum Data {
     /// Some bytecode with a context that can be run.
     Closure(Box<Closure>),
 
+    /// A first-class algebraic effect handle that yields to the host scheduler
+    /// (or an enclosing effect handler) when invoked.
+    Effect(String),
+
     // TODO: just remove Kind
     /// `Kind` is the base component of an unconstructed label
     Kind(usize),
@@ -68,11 +72,12 @@ impl Display for Data {
             Data::Float(n) => write!(f, "{}", n),
             Data::Integer(n) => write!(f, "{}", n),
             Data::Boolean(b) => {
-                write!(f, "{}", if *b { "true" } else { "false" })
+                write!(f, "{}", if *b { "True" } else { "False" })
             }
             Data::String(s) => write!(f, "{}", s),
             Data::Lambda(_) => unreachable!("Can not display naked functions"),
             Data::Closure(_) => write!(f, "Function"),
+            Data::Effect(name) => write!(f, "Effect({})", name),
             Data::Kind(_) => unreachable!("Can not display naked labels"),
             Data::Label(n, v) => write!(f, "{} {}", n, v),
             Data::Unit => write!(f, "()"),
@@ -104,6 +109,7 @@ impl Debug for Data {
             Data::Lambda(_) => write!(f, "Function(...)"),
             Data::Closure(_c) => write!(f, "Closure(...)"), /* TODO: how to */
             // differentiate?
+            Data::Effect(name) => write!(f, "Effect({:?})", name),
             Data::Kind(n) => write!(f, "Kind({})", n),
             Data::Label(n, v) => write!(f, "Label({}, {:?})", n, v),
             Data::Unit => write!(f, "Unit"),

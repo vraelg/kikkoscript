@@ -1,26 +1,43 @@
-//! This module provides the standard/core language library
-//! And compiler-magic FFI bindings.
+//! Core algebraic effects and reusable host handlers for KikkoScript.
 
-// pub mod io;
-// pub mod control;
-// pub mod logic;
+use std::io;
 
 use kikkoscript_derive::Effect;
 
-use crate::common::data::Data;
+use crate::common::{data::Data, effect::Effect as RaisedEffect};
 
-#[derive(Effect)]
-pub struct Write(Data);
+#[derive(Effect, Debug, Clone, PartialEq)]
+pub struct Write(pub Data);
 
-// #[derive(Effect)]
-// pub struct Writeln(Data);
+#[derive(Effect, Debug, Clone, PartialEq)]
+pub struct Show(pub Data);
 
-#[derive(Effect)]
-pub struct Show(Data);
-
-#[derive(Effect)]
+#[derive(Effect, Debug, Clone, PartialEq)]
 pub struct Choice {
-    cond: bool,
-    then: Data,
-    other: Data,
+    pub cond: bool,
+    pub then: Data,
+    pub other: Data,
+}
+
+/// Handles the standard kernel effects (`Write`, `Show`, `Choice`), writing
+/// `Write` payloads to `writer`. Returns `None` if `effect` is not one of the
+/// standard kernel effects so a host can chain its own custom handlers.
+pub fn handle_io(effect: &mut RaisedEffect, writer: &mut dyn io::Write) -> Option<Result<Data, String>> {
+    if let Some(Write(data)) = effect.matches::<Write>() {
+        return Some(
+            write!(writer, "{}", data)
+                .map(|()| Data::Unit)
+                .map_err(|e| format!("Write effect IO error: {}", e)),
+        );
+    }
+
+    if let Some(Show(data)) = effect.matches::<Show>() {
+        return Some(Ok(Data::String(format!("{}", data))));
+    }
+
+    if let Some(Choice { cond, then, other }) = effect.matches::<Choice>() {
+        return Some(Ok(if cond { then } else { other }));
+    }
+
+    None
 }

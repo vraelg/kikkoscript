@@ -110,7 +110,14 @@ impl Compiler {
             SST::Base(Base::BinOp(op, left, right)) => self.binop(op, *left, *right),
             SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(op, *expr),
             SST::Base(Base::Module(_)) => todo!("need to handle modules"),
-            SST::Base(Base::Effect(_)) => todo!("need to handle effects"),
+            SST::Base(Base::Effect(symbol, name)) => {
+                let index = self.lambda.index_data(Data::Effect(name));
+                self.lambda.emit(Opcode::Con);
+                self.lambda.emit_bytes(&mut split_number(index));
+                self.resolve_assign(symbol);
+                self.lit(Lit::Unit);
+                Ok(())
+            }
         };
     }
 

@@ -2,16 +2,24 @@ use std::mem;
 
 use crate::{
     common::{
-        closure::Closure, data::Data, lambda::Captured, number::build_number, opcode::Opcode,
-        span::Span,
+        closure::Closure, data::Data, effect::Effect, lambda::Captured, number::build_number,
+        opcode::Opcode, span::Span,
     },
     vm::{slot::Suspend, stack::Stack, trace::Trace},
 };
 
-// TODO: algebraic effects
-// more than just Trace, Runtime - mechanism for raising effects
-// fiber scheduling environment handles FFI, no more holding refs to rust
-// functions. TODO: convert Fiber to Fiber
+/// Result of advancing a [`Fiber`] until it either completes or raises an
+/// algebraic [`Effect`] to its host scheduler.
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    Done(Data),
+    Effect(Effect),
+}
+
+enum Tick {
+    Continue,
+    Yield(Effect),
+}
 
 /// A `Fiber` executes bytecode lambda closures.
 /// (That's a mouthful - think bytecode + some context).
@@ -23,6 +31,7 @@ pub struct Fiber {
     pub closure: Closure,
     pub stack: Stack,
     pub ip: usize,
+    awaiting_effect: bool,
 }
 
 // Note: `Fiber` is intentionally `!Send` because `Closure` and `Stack` hold
@@ -42,6 +51,7 @@ impl Fiber {
             closure,
             stack: Stack::init(),
             ip: 0,
+            awaiting_effect: false,
         };
         fiber.stack.declare(fiber.closure.lambda.decls);
         return fiber;
@@ -97,46 +107,46 @@ impl Fiber {
 
     // core interpreter loop
 
-    /// Dissasembles and interprets a single (potentially fallible) bytecode op.
+    /// Disassembles and interprets a single (potentially fallible) bytecode op.
     /// The op definitions follow in the next `impl` block.
     /// To see what each op does, check `common::opcode::Opcode`.
-    fn step(&mut self) -> Result<(), Trace> {
+    fn step(&mut self) -> Result<Tick, Trace> {
         let opcode = Opcode::from_byte(self.peek_byte());
 
         match opcode {
-            Opcode::Con => self.con(),
-            Opcode::NotInit => self.not_init(),
-            Opcode::Del => self.del(),
-            Opcode::FFICall => self.ffi_call(),
-            Opcode::Copy => self.copy_val(),
-            Opcode::Capture => self.capture(),
-            Opcode::Save => self.save(),
-            Opcode::SaveCap => self.save_cap(),
-            Opcode::Load => self.load(),
-            Opcode::LoadCap => self.load_cap(),
+            Opcode::Con => self.con().map(|()| Tick::Continue),
+            Opcode::NotInit => self.not_init().map(|()| Tick::Continue),
+            Opcode::Del => self.del().map(|()| Tick::Continue),
+            Opcode::FFICall => self.ffi_call().map(|()| Tick::Continue),
+            Opcode::Copy => self.copy_val().map(|()| Tick::Continue),
+            Opcode::Capture => self.capture().map(|()| Tick::Continue),
+            Opcode::Save => self.save().map(|()| Tick::Continue),
+            Opcode::SaveCap => self.save_cap().map(|()| Tick::Continue),
+            Opcode::Load => self.load().map(|()| Tick::Continue),
+            Opcode::LoadCap => self.load_cap().map(|()| Tick::Continue),
             Opcode::Call => self.call(),
-            Opcode::Return => self.return_val(),
-            Opcode::Closure => self.closure(),
-            Opcode::Print => self.print(),
-            Opcode::Label => self.label(),
-            Opcode::Tuple => self.tuple(),
-            Opcode::UnData => self.un_data(),
-            Opcode::UnLabel => self.un_label(),
-            Opcode::UnTuple => self.un_tuple(),
-            Opcode::Add => self.add(),
-            Opcode::Sub => self.sub(),
-            Opcode::Neg => self.neg(),
-            Opcode::Mul => self.mul(),
-            Opcode::Div => self.div(),
-            Opcode::Rem => self.rem(),
-            Opcode::Pow => self.pow(),
-            Opcode::Equal => self.equal(),
-            Opcode::NotEqual => self.not_equal(),
-            Opcode::Less => self.less(),
-            Opcode::Greater => self.greater(),
-            Opcode::LessEqual => self.less_equal(),
-            Opcode::GreaterEqual => self.greater_equal(),
-            Opcode::Noop => self.done(),
+            Opcode::Return => self.return_val().map(|()| Tick::Continue),
+            Opcode::Closure => self.closure().map(|()| Tick::Continue),
+            Opcode::Print => self.print().map(|()| Tick::Continue),
+            Opcode::Label => self.label().map(|()| Tick::Continue),
+            Opcode::Tuple => self.tuple().map(|()| Tick::Continue),
+            Opcode::UnData => self.un_data().map(|()| Tick::Continue),
+            Opcode::UnLabel => self.un_label().map(|()| Tick::Continue),
+            Opcode::UnTuple => self.un_tuple().map(|()| Tick::Continue),
+            Opcode::Add => self.add().map(|()| Tick::Continue),
+            Opcode::Sub => self.sub().map(|()| Tick::Continue),
+            Opcode::Neg => self.neg().map(|()| Tick::Continue),
+            Opcode::Mul => self.mul().map(|()| Tick::Continue),
+            Opcode::Div => self.div().map(|()| Tick::Continue),
+            Opcode::Rem => self.rem().map(|()| Tick::Continue),
+            Opcode::Pow => self.pow().map(|()| Tick::Continue),
+            Opcode::Equal => self.equal().map(|()| Tick::Continue),
+            Opcode::NotEqual => self.not_equal().map(|()| Tick::Continue),
+            Opcode::Less => self.less().map(|()| Tick::Continue),
+            Opcode::Greater => self.greater().map(|()| Tick::Continue),
+            Opcode::LessEqual => self.less_equal().map(|()| Tick::Continue),
+            Opcode::GreaterEqual => self.greater_equal().map(|()| Tick::Continue),
+            Opcode::Noop => self.done().map(|()| Tick::Continue),
             _ => panic!("Opcode Not Implemented"),
         }
     }
@@ -151,47 +161,101 @@ impl Fiber {
         self.stack.push_not_init();
     }
 
-    /// Suspends the current lambda and runs a new one on the Fiber.
-    /// Runs until either success, in which it restores the state of the
-    /// previous lambda, Or failure, in which it returns the runtime error.
-    /// In the future, fibers will allow for error handling -
-    /// right now, errors in KikkoScript are practically panics.
-    pub fn run(&mut self) -> Result<(), Trace> {
-        // println!("Starting\n{}", self.closure.lambda);
-        let mut result = Ok(());
+    fn unwind_trace(&mut self, mut trace: Trace) -> Trace {
+        while self.stack.unwind_frame() {
+            self.unwind();
+            self.ip -= 1;
+            trace.add_context(self.current_span());
+        }
+        trace
+    }
+
+    /// Advances this fiber until it completes or yields an algebraic [`Effect`].
+    ///
+    /// Pass `None` on initial launch, and `Some(value)` when resuming after
+    /// handling a yielded [`Step::Effect`].
+    pub fn resume(&mut self, input: Option<Data>) -> Result<Step, Trace> {
+        if self.awaiting_effect {
+            self.awaiting_effect = false;
+            self.stack.push_data(input.unwrap_or(Data::Unit));
+        }
 
         while !self.is_terminated() {
-            // println!("before: {:#?}", self.stack.stack);
-            // println!("executing: {:?}", Opcode::from_byte(self.peek_byte()));
-            result = self.step();
-            if result.is_err() {
-                break;
+            match self.step() {
+                Ok(Tick::Continue) => {}
+                Ok(Tick::Yield(effect)) => {
+                    self.awaiting_effect = true;
+                    return Ok(Step::Effect(effect));
+                }
+                Err(trace) => return Err(self.unwind_trace(trace)),
             }
-            // println!("---");
         }
-        // println!("after: {:?}", self.stack.stack);
-        // println!("---");
 
-        if let Err(mut trace) = result {
-            while self.stack.unwind_frame() {
-                self.unwind();
-                self.ip -= 1;
-                trace.add_context(self.current_span());
-            }
-
-            result = Err(trace);
+        let value = if self.stack.has_value_above_frame() {
+            self.stack.pop_data()
+        } else {
+            Data::Unit
         };
+        Ok(Step::Done(value))
+    }
 
-        return result;
+    /// Runs this fiber purely without any effect handlers.
+    /// Any raised effect produces an unhandled-effect runtime [`Trace`].
+    pub fn run(&mut self) -> Result<(), Trace> {
+        match self.resume(None)? {
+            Step::Done(val) => {
+                self.stack.push_data(val);
+                Ok(())
+            }
+            Step::Effect(effect) => {
+                let span = self.closure.lambda.index_span(self.ip.saturating_sub(1));
+                let trace = Trace::error(
+                    "Effect",
+                    &format!("Unhandled effect `{}`", effect.name()),
+                    vec![span],
+                );
+                Err(self.unwind_trace(trace))
+            }
+        }
     }
 
     /// Runs this fiber to completion and returns the top-of-stack result value.
     pub fn eval(&mut self) -> Result<Data, Trace> {
-        self.run()?;
-        if self.stack.has_value_above_frame() {
-            Ok(self.stack.pop_data())
-        } else {
-            Ok(Data::Unit)
+        match self.resume(None)? {
+            Step::Done(val) => Ok(val),
+            Step::Effect(effect) => {
+                let span = self.closure.lambda.index_span(self.ip.saturating_sub(1));
+                let trace = Trace::error(
+                    "Effect",
+                    &format!("Unhandled effect `{}`", effect.name()),
+                    vec![span],
+                );
+                Err(self.unwind_trace(trace))
+            }
+        }
+    }
+
+    /// Runs this fiber to completion, delegating any raised effects to `handler`.
+    pub fn eval_with_handler<F>(&mut self, mut handler: F) -> Result<Data, Trace>
+    where
+        F: FnMut(Effect) -> Result<Data, String>,
+    {
+        let mut input = None;
+        loop {
+            match self.resume(input)? {
+                Step::Done(val) => return Ok(val),
+                Step::Effect(effect) => {
+                    let response = match handler(effect) {
+                        Ok(data) => data,
+                        Err(msg) => {
+                            let span = self.closure.lambda.index_span(self.ip.saturating_sub(1));
+                            let trace = Trace::error("Effect", &msg, vec![span]);
+                            return Err(self.unwind_trace(trace));
+                        }
+                    };
+                    input = Some(response);
+                }
+            }
         }
     }
 
@@ -395,12 +459,21 @@ impl Fiber {
         self.done()
     }
 
-    /// Call a function on the top of the stack, passing the next value as an
-    /// argument.
-    fn call(&mut self) -> Result<(), Trace> {
-        // get the function and argument to run
-        let fun = match self.stack.pop_data() {
+    /// Call a function or algebraic effect on the top of the stack, passing the
+    /// next value as an argument.
+    fn call(&mut self) -> Result<Tick, Trace> {
+        // get the callable and argument
+        let callee = self.stack.pop_data();
+        let arg = self.stack.pop_data();
+
+        let fun = match callee {
             Data::Closure(c) => *c,
+            Data::Effect(name) => {
+                // Advance past `Opcode::Call` so resuming continues cleanly
+                // with the handler's return value pushed onto the stack.
+                self.next();
+                return Ok(Tick::Yield(Effect::new(name, arg)));
+            }
             o => {
                 return Err(Trace::error(
                     "Call",
@@ -409,7 +482,6 @@ impl Fiber {
                 ))
             }
         };
-        let arg = self.stack.pop_data();
 
         // TODO: make all programs end in return,
         // so bounds check (i.e. is_terminated) is never required
@@ -446,7 +518,7 @@ impl Fiber {
 
         // println!("{}", self.closure.lambda);
 
-        Ok(())
+        Ok(Tick::Continue)
     }
 
     /// Return a value from a function.

@@ -86,7 +86,7 @@ pub mod vm;
 
 use std::rc::Rc;
 
-pub use common::{closure::Closure, Data, Inject, Source};
+pub use common::{closure::Closure, effect::Effect as RaisedEffect, Data, EffectType, Inject, Source};
 pub use compiler::{
     compile_source,
     syntax::Syntax,
@@ -99,7 +99,10 @@ pub use compiler::{
     Reader,
 };
 pub use kikkoscript_derive::Effect;
-pub use vm::{fiber::Fiber, trace::Trace};
+pub use vm::{
+    fiber::{Fiber, Step},
+    trace::Trace,
+};
 
 /// Compiles a [`Source`] to some bytecode.
 pub fn compile(source: Rc<Source>) -> Result<Closure, Syntax> {
@@ -107,8 +110,19 @@ pub fn compile(source: Rc<Source>) -> Result<Closure, Syntax> {
     return Ok(Closure::wrap(bytecode));
 }
 
-/// Runs a compiled [`Closure`] to completion and returns its resulting [`Data`].
+/// Runs a compiled [`Closure`] purely to completion (any raised effect returns
+/// an unhandled-effect [`Trace`]).
 pub fn run(closure: Closure) -> Result<Data, Trace> {
     let mut fiber = Fiber::init(closure);
     fiber.eval()
+}
+
+/// Runs a compiled [`Closure`] to completion, delegating any algebraic effects
+/// yielded by the [`Fiber`] to `handler`.
+pub fn run_with_handler<F>(closure: Closure, handler: F) -> Result<Data, Trace>
+where
+    F: FnMut(RaisedEffect) -> Result<Data, String>,
+{
+    let mut fiber = Fiber::init(closure);
+    fiber.eval_with_handler(handler)
 }

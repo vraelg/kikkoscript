@@ -60,7 +60,7 @@ pub enum Base<T, S> {
     Assign(Spanned<Pattern<S>>, Box<T>),
     BinOp(BinOp, Box<T>, Box<T>),
     UnaryOp(UnaryOp, Box<T>),
-    Effect(S),
+    Effect(S, String),
 }
 
 impl<T, S> Base<T, S> {

@@ -271,3 +271,66 @@ fn division_by_zero_and_type_mismatch_return_trace() {
         );
     }
 }
+
+#[test]
+fn algebraic_effects_write_show_and_choice() {
+    let src = r#"
+effect Write
+effect Show
+effect Choice
+
+println = item -> {
+    string = Show item + "\n"
+    Write string
+}
+
+fib = n -> {
+    branch = Choice (n <= 1, () -> n, () -> fib (n - 1) + fib (n - 2))
+    branch ()
+}
+
+result = fib 10
+println result
+result
+"#;
+    let closure = compile(Source::source(src)).expect("should compile");
+    let mut output = Vec::new();
+    let value = run_with_handler(closure, |mut eff| {
+        kernel::handle_io(&mut eff, &mut output)
+            .unwrap_or_else(|| Err(format!("Unhandled effect `{}`", eff.name())))
+    })
+    .expect("should execute effects");
+
+    assert_eq!(value, Data::Integer(55));
+    assert_eq!(String::from_utf8(output).unwrap(), "55\n");
+}
+
+#[test]
+fn custom_host_effect_derive_and_unhandled_effect_error() {
+    use kikkoscript::common as kikkoscript_common;
+
+    #[derive(Effect, Debug, PartialEq)]
+    struct AddSecret(i64);
+
+    let src = r#"
+effect AddSecret
+AddSecret 40
+"#;
+    let closure = compile(Source::source(src)).expect("should compile");
+
+    // Running purely without a handler produces an unhandled-effect Trace.
+    let err = run(closure.clone()).expect_err("unhandled effect must error");
+    assert!(err.to_string().contains("Unhandled effect `AddSecret`"));
+
+    // Running with a typed Rust host handler resolves cleanly.
+    let value = run_with_handler(closure, |mut eff| {
+        if let Some(AddSecret(n)) = eff.matches::<AddSecret>() {
+            Ok(Data::Integer(n + 2))
+        } else {
+            Err(format!("Unhandled effect `{}`", eff.name()))
+        }
+    })
+    .expect("custom effect should resolve");
+
+    assert_eq!(value, Data::Integer(42));
+}

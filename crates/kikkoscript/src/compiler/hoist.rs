@@ -155,7 +155,10 @@ impl Hoister {
                 SST::Base(Base::unary_op(op, self.walk(*expr)?))
             }
             CST::Base(Base::Module(_)) => todo!(),
-            CST::Base(Base::Effect(_)) => todo!(),
+            CST::Base(Base::Effect(symbol, name)) => {
+                let unique = self.resolve_assign(symbol, false);
+                SST::Base(Base::Effect(unique, name))
+            }
         };
 
         return Ok(Spanned::new(sst, tree.span));
