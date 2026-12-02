@@ -148,6 +148,12 @@ impl Hoister {
             CST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression)?,
             CST::Lambda(Lambda { arg, body }) => self.lambda(arg, *body)?,
             CST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg)?,
+            CST::Base(Base::BinOp(op, left, right)) => {
+                SST::Base(Base::binop(op, self.walk(*left)?, self.walk(*right)?))
+            }
+            CST::Base(Base::UnaryOp(op, expr)) => {
+                SST::Base(Base::unary_op(op, self.walk(*expr)?))
+            }
             CST::Base(Base::Module(_)) => todo!(),
             CST::Base(Base::Effect(_)) => todo!(),
         };

@@ -39,6 +39,8 @@ impl Desugarer {
             Base::Block(b) => Base::Block(b.into_iter().map(Desugarer::walk).collect()),
             Base::Call(f, a) => Base::call(Desugarer::walk(*f), Desugarer::walk(*a)),
             Base::Assign(p, e) => Base::assign(p, Desugarer::walk(*e)),
+            Base::BinOp(op, l, r) => Base::binop(op, Desugarer::walk(*l), Desugarer::walk(*r)),
+            Base::UnaryOp(op, e) => Base::unary_op(op, Desugarer::walk(*e)),
             Base::Effect(_) => todo!("need to handle effects"),
         }
     }

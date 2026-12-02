@@ -14,7 +14,7 @@ use crate::{
     construct::{
         scope::Scope,
         symbol::UniqueSymbol,
-        tree::{Base, Pattern, ScopedLambda, SST},
+        tree::{Base, BinOp, Pattern, ScopedLambda, UnaryOp, SST},
     },
 };
 
@@ -107,6 +107,8 @@ impl Compiler {
             SST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression),
             SST::ScopedLambda(ScopedLambda { arg, body, scope }) => self.lambda(arg, *body, scope),
             SST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg),
+            SST::Base(Base::BinOp(op, left, right)) => self.binop(op, *left, *right),
+            SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(op, *expr),
             SST::Base(Base::Module(_)) => todo!("need to handle modules"),
             SST::Base(Base::Effect(_)) => todo!("need to handle effects"),
         };
@@ -352,6 +354,44 @@ impl Compiler {
 
         self.lambda.emit_span(&Span::combine(&fun.span, &arg.span));
         self.lambda.emit(Opcode::Call);
+        Ok(())
+    }
+
+    fn binop(
+        &mut self,
+        op: BinOp,
+        left: Spanned<SST>,
+        right: Spanned<SST>,
+    ) -> Result<(), Syntax> {
+        let span = Span::combine(&left.span, &right.span);
+        self.walk(&left)?;
+        self.walk(&right)?;
+        self.lambda.emit_span(&span);
+        let opcode = match op {
+            BinOp::Add => Opcode::Add,
+            BinOp::Sub => Opcode::Sub,
+            BinOp::Mul => Opcode::Mul,
+            BinOp::Div => Opcode::Div,
+            BinOp::Rem => Opcode::Rem,
+            BinOp::Pow => Opcode::Pow,
+            BinOp::Equal => Opcode::Equal,
+            BinOp::NotEqual => Opcode::NotEqual,
+            BinOp::Less => Opcode::Less,
+            BinOp::Greater => Opcode::Greater,
+            BinOp::LessEqual => Opcode::LessEqual,
+            BinOp::GreaterEqual => Opcode::GreaterEqual,
+        };
+        self.lambda.emit(opcode);
+        Ok(())
+    }
+
+    fn unary_op(&mut self, op: UnaryOp, expr: Spanned<SST>) -> Result<(), Syntax> {
+        let span = expr.span.clone();
+        self.walk(&expr)?;
+        self.lambda.emit_span(&span);
+        match op {
+            UnaryOp::Neg => self.lambda.emit(Opcode::Neg),
+        }
         Ok(())
     }
 }

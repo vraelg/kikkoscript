@@ -63,8 +63,20 @@ pub enum Opcode {
     Rem = 27,
     /// Take a number to a power.
     Pow = 28,
+    /// Test equality between two values.
+    Equal = 29,
+    /// Test inequality between two values.
+    NotEqual = 30,
+    /// Compare two numbers (`<`).
+    Less = 31,
+    /// Compare two numbers (`>`).
+    Greater = 32,
+    /// Compare two numbers (`<=`).
+    LessEqual = 33,
+    /// Compare two numbers (`>=`).
+    GreaterEqual = 34,
     /// Does nothing. Must always be last.
-    Noop = 29,
+    Noop = 35,
 }
 
 impl Opcode {
@@ -109,7 +121,13 @@ impl Opcode {
             26 => Opcode::Div,
             27 => Opcode::Rem,
             28 => Opcode::Pow,
-            29 => Opcode::Noop,
+            29 => Opcode::Equal,
+            30 => Opcode::NotEqual,
+            31 => Opcode::Less,
+            32 => Opcode::Greater,
+            33 => Opcode::LessEqual,
+            34 => Opcode::GreaterEqual,
+            35 => Opcode::Noop,
             _ => return None,
         })
     }

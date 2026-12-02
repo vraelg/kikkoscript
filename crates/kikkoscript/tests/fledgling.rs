@@ -230,3 +230,44 @@ fn uninitialized_hoisted_capture_returns_trace_not_panic() {
         err
     );
 }
+
+#[test]
+fn arithmetic_negation_concat_and_comparisons() {
+    let cases: &[(&str, Data)] = &[
+        ("1 + 3 - 2", Data::Integer(2)),
+        ("3.0 % 2.0", Data::Float(1.0)),
+        ("(-3) % 5", Data::Integer(2)),
+        ("x = -4\n(-x)", Data::Integer(4)),
+        ("-2 ** 2", Data::Integer(-4)),
+        ("2 * -3", Data::Integer(-6)),
+        ("10\n- 4", Data::Integer(6)),
+        ("2 ** 3 ** 2", Data::Integer(512)),
+        ("\"Hello, \" + \"KikkoScript!\"", Data::String("Hello, KikkoScript!".into())),
+        ("1 + 2 == 3", Data::Boolean(true)),
+        ("1 != 2", Data::Boolean(true)),
+        ("2 < 3", Data::Boolean(true)),
+        ("3 <= 3", Data::Boolean(true)),
+        ("4 > 5", Data::Boolean(false)),
+        ("5.0 >= 4.5", Data::Boolean(true)),
+    ];
+
+    for (src, expected) in cases {
+        let closure = compile(Source::source(src))
+            .unwrap_or_else(|e| panic!("failed to compile `{}`:\n{}", src, e));
+        let got = run(closure)
+            .unwrap_or_else(|e| panic!("failed to run `{}`:\n{}", src, e));
+        assert_eq!(&got, expected, "mismatch for `{}`", src);
+    }
+}
+
+#[test]
+fn division_by_zero_and_type_mismatch_return_trace() {
+    for src in ["1 / 0", "1.0 / 0.0", "5 % 0", "1 + 2.0", "2 ** -1"] {
+        let closure = compile(Source::source(src)).expect("should compile");
+        assert!(
+            run(closure).is_err(),
+            "expected runtime Trace error for `{}`",
+            src
+        );
+    }
+}

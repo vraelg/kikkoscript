@@ -26,6 +26,27 @@ impl<S> Pattern<S> {
 
 // TODO: impls for boxed items.
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    Equal,
+    NotEqual,
+    Less,
+    Greater,
+    LessEqual,
+    GreaterEqual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Base<T, S> {
     Symbol(S),
@@ -37,6 +58,8 @@ pub enum Base<T, S> {
     Block(Vec<T>),
     Call(Box<T>, Box<T>), // fun, arg
     Assign(Spanned<Pattern<S>>, Box<T>),
+    BinOp(BinOp, Box<T>, Box<T>),
+    UnaryOp(UnaryOp, Box<T>),
     Effect(S),
 }
 
@@ -47,6 +70,14 @@ impl<T, S> Base<T, S> {
 
     pub fn assign(pat: Spanned<Pattern<S>>, expr: T) -> Self {
         Base::Assign(pat, Box::new(expr))
+    }
+
+    pub fn binop(op: BinOp, left: T, right: T) -> Self {
+        Base::BinOp(op, Box::new(left), Box::new(right))
+    }
+
+    pub fn unary_op(op: UnaryOp, expr: T) -> Self {
+        Base::UnaryOp(op, Box::new(expr))
     }
 
     pub fn module(module: T) -> Self {

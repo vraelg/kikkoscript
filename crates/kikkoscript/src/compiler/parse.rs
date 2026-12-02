@@ -1,15 +1,12 @@
-use std::{collections::HashMap, convert::TryFrom, mem, rc::Rc};
+use std::{collections::HashMap, convert::TryFrom};
 
 use crate::{
-    common::{
-        lit::Lit,
-        span::{Span, Spanned},
-    },
-    compiler::{read::Reader, syntax::Syntax},
+    common::span::{Span, Spanned},
+    compiler::syntax::Syntax,
     construct::{
         symbol::SharedSymbol,
-        token::{Delim, ResIden, ResOp, TokenTree, TokenTrees},
-        tree::{Base, Lambda, Pattern, Sugar, AST},
+        token::{ResIden, ResOp, TokenTree, TokenTrees},
+        tree::{Base, BinOp, Lambda, Pattern, Sugar, UnaryOp, AST},
     },
 };
 
@@ -172,8 +169,24 @@ impl Parser {
             ));
         }
 
-        let mut left = self.rule_prefix(&trees[*trees_idx])?;
-        *trees_idx += 1;
+        let mut left = if let TokenTree::Op(name) = &trees[*trees_idx].item {
+            if let ResOp::Sub = Parser::to_op(name, &trees[*trees_idx].span)? {
+                let op_span = trees[*trees_idx].span.clone();
+                *trees_idx += 1;
+                let operand = self.expr(trees, trees_idx, Prec::Pow)?;
+                let span = Span::combine(&op_span, &operand.span);
+                Spanned::new(AST::Base(Base::unary_op(UnaryOp::Neg, operand)), span)
+            } else {
+                return Err(Syntax::error(
+                    &format!("Unexpected operator `{}`", name),
+                    &trees[*trees_idx].span,
+                ));
+            }
+        } else {
+            let prefix = self.rule_prefix(&trees[*trees_idx])?;
+            *trees_idx += 1;
+            prefix
+        };
 
         while *trees_idx < trees.len() {
             if self.prec(&trees[*trees_idx])? < prec {
@@ -235,13 +248,42 @@ impl Parser {
                 }
 
                 // Builtins
-                Add => todo!(),
-                Sub => todo!(),
-                Mul => todo!(),
-                Div => todo!(),
-                Rem => todo!(),
-                Equal => todo!(),
-                Pow => todo!(),
+                Add => self.binop(left, trees, trees_idx, true, Add, |l, r| {
+                    AST::Base(Base::binop(BinOp::Add, l, r))
+                }),
+                Sub => self.binop(left, trees, trees_idx, true, Sub, |l, r| {
+                    AST::Base(Base::binop(BinOp::Sub, l, r))
+                }),
+                Mul => self.binop(left, trees, trees_idx, true, Mul, |l, r| {
+                    AST::Base(Base::binop(BinOp::Mul, l, r))
+                }),
+                Div => self.binop(left, trees, trees_idx, true, Div, |l, r| {
+                    AST::Base(Base::binop(BinOp::Div, l, r))
+                }),
+                Rem => self.binop(left, trees, trees_idx, true, Rem, |l, r| {
+                    AST::Base(Base::binop(BinOp::Rem, l, r))
+                }),
+                Pow => self.binop(left, trees, trees_idx, false, Pow, |l, r| {
+                    AST::Base(Base::binop(BinOp::Pow, l, r))
+                }),
+                Equal => self.binop(left, trees, trees_idx, true, Equal, |l, r| {
+                    AST::Base(Base::binop(BinOp::Equal, l, r))
+                }),
+                NotEqual => self.binop(left, trees, trees_idx, true, NotEqual, |l, r| {
+                    AST::Base(Base::binop(BinOp::NotEqual, l, r))
+                }),
+                Less => self.binop(left, trees, trees_idx, true, Less, |l, r| {
+                    AST::Base(Base::binop(BinOp::Less, l, r))
+                }),
+                Greater => self.binop(left, trees, trees_idx, true, Greater, |l, r| {
+                    AST::Base(Base::binop(BinOp::Greater, l, r))
+                }),
+                LessEqual => self.binop(left, trees, trees_idx, true, LessEqual, |l, r| {
+                    AST::Base(Base::binop(BinOp::LessEqual, l, r))
+                }),
+                GreaterEqual => self.binop(left, trees, trees_idx, true, GreaterEqual, |l, r| {
+                    AST::Base(Base::binop(BinOp::GreaterEqual, l, r))
+                }),
             },
 
             _ => self.call(left, trees, trees_idx),
@@ -268,7 +310,12 @@ impl Parser {
             ResOp::Add | ResOp::Sub => Prec::AddSub,
             ResOp::Mul | ResOp::Div | ResOp::Rem => Prec::MulDiv,
 
-            ResOp::Equal => Prec::Logic,
+            ResOp::Equal
+            | ResOp::NotEqual
+            | ResOp::Less
+            | ResOp::Greater
+            | ResOp::LessEqual
+            | ResOp::GreaterEqual => Prec::Logic,
             ResOp::Pow => Prec::Pow,
         }
     }
@@ -480,10 +527,11 @@ impl Parser {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
-
     use super::*;
-    use crate::{common::source::Source, compiler::lex::Lexer};
+    use crate::{
+        common::source::Source,
+        compiler::{lex::Lexer, read::Reader},
+    };
 
     fn test_source(source: &str) {
         let tokens = Lexer::lex(Source::source(source)).unwrap();

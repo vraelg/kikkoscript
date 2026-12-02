@@ -99,6 +99,12 @@ impl Lambda {
             | Opcode::Div
             | Opcode::Rem
             | Opcode::Pow
+            | Opcode::Equal
+            | Opcode::NotEqual
+            | Opcode::Less
+            | Opcode::Greater
+            | Opcode::LessEqual
+            | Opcode::GreaterEqual
             | Opcode::Noop => vec![],
         }
     }

@@ -123,6 +123,19 @@ impl Fiber {
             Opcode::UnData => self.un_data(),
             Opcode::UnLabel => self.un_label(),
             Opcode::UnTuple => self.un_tuple(),
+            Opcode::Add => self.add(),
+            Opcode::Sub => self.sub(),
+            Opcode::Neg => self.neg(),
+            Opcode::Mul => self.mul(),
+            Opcode::Div => self.div(),
+            Opcode::Rem => self.rem(),
+            Opcode::Pow => self.pow(),
+            Opcode::Equal => self.equal(),
+            Opcode::NotEqual => self.not_equal(),
+            Opcode::Less => self.less(),
+            Opcode::Greater => self.greater(),
+            Opcode::LessEqual => self.less_equal(),
+            Opcode::GreaterEqual => self.greater_equal(),
             Opcode::Noop => self.done(),
             _ => panic!("Opcode Not Implemented"),
         }
@@ -479,6 +492,276 @@ impl Fiber {
 
         self.stack.push_data(Data::Closure(Box::new(closure)));
         self.done()
+    }
+
+    fn add(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) => Data::Float(l + r),
+            (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_add(r).ok_or_else(
+                || {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in addition",
+                        vec![self.current_span()],
+                    )
+                },
+            )?),
+            (Data::String(mut l), Data::String(r)) => {
+                l.push_str(&r);
+                Data::String(l)
+            }
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot add '{}' and '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    fn sub(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) => Data::Float(l - r),
+            (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_sub(r).ok_or_else(
+                || {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in subtraction",
+                        vec![self.current_span()],
+                    )
+                },
+            )?),
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot subtract '{}' from '{}'", r, l),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    fn neg(&mut self) -> Result<(), Trace> {
+        let value = self.stack.pop_data();
+        let result = match value {
+            Data::Float(n) => Data::Float(-n),
+            Data::Integer(n) => Data::Integer(n.checked_neg().ok_or_else(|| {
+                Trace::error(
+                    "Arithmetic",
+                    "Integer overflow in negation",
+                    vec![self.current_span()],
+                )
+            })?),
+            other => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot negate '{}'", other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    fn mul(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) => Data::Float(l * r),
+            (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_mul(r).ok_or_else(
+                || {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in multiplication",
+                        vec![self.current_span()],
+                    )
+                },
+            )?),
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot multiply '{}' and '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    fn div(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(_), Data::Float(r)) if r == 0.0 => {
+                return Err(Trace::error(
+                    "Arithmetic",
+                    "Division by zero",
+                    vec![self.current_span()],
+                ))
+            }
+            (Data::Float(l), Data::Float(r)) => Data::Float(l / r),
+            (Data::Integer(_), Data::Integer(0)) => {
+                return Err(Trace::error(
+                    "Arithmetic",
+                    "Division by zero",
+                    vec![self.current_span()],
+                ))
+            }
+            (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_div(r).ok_or_else(
+                || {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in division",
+                        vec![self.current_span()],
+                    )
+                },
+            )?),
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot divide '{}' by '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    fn rem(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(_), Data::Float(r)) if r == 0.0 => {
+                return Err(Trace::error(
+                    "Arithmetic",
+                    "Division by zero in remainder",
+                    vec![self.current_span()],
+                ))
+            }
+            (Data::Float(l), Data::Float(r)) => Data::Float(l.rem_euclid(r)),
+            (Data::Integer(_), Data::Integer(0)) => {
+                return Err(Trace::error(
+                    "Arithmetic",
+                    "Division by zero in remainder",
+                    vec![self.current_span()],
+                ))
+            }
+            (Data::Integer(l), Data::Integer(r)) => {
+                Data::Integer(l.checked_rem_euclid(r).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in remainder",
+                        vec![self.current_span()],
+                    )
+                })?)
+            }
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot take remainder of '{}' by '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    fn pow(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) => Data::Float(l.powf(r)),
+            (Data::Integer(l), Data::Integer(r)) => {
+                let exp = u32::try_from(r).map_err(|_| {
+                    Trace::error(
+                        "Arithmetic",
+                        &format!("Invalid integer exponent '{}'", r),
+                        vec![self.current_span()],
+                    )
+                })?;
+                Data::Integer(l.checked_pow(exp).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in exponentiation",
+                        vec![self.current_span()],
+                    )
+                })?)
+            }
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot raise '{}' to the power of '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    fn equal(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        self.stack.push_data(Data::Boolean(left == right));
+        self.done()
+    }
+
+    fn not_equal(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        self.stack.push_data(Data::Boolean(left != right));
+        self.done()
+    }
+
+    fn compare_numbers(
+        &mut self,
+        cmp_float: fn(f64, f64) -> bool,
+        cmp_int: fn(i64, i64) -> bool,
+    ) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) => cmp_float(l, r),
+            (Data::Integer(l), Data::Integer(r)) => cmp_int(l, r),
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot compare '{}' and '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(Data::Boolean(result));
+        self.done()
+    }
+
+    fn less(&mut self) -> Result<(), Trace> {
+        self.compare_numbers(|l, r| l < r, |l, r| l < r)
+    }
+
+    fn greater(&mut self) -> Result<(), Trace> {
+        self.compare_numbers(|l, r| l > r, |l, r| l > r)
+    }
+
+    fn less_equal(&mut self) -> Result<(), Trace> {
+        self.compare_numbers(|l, r| l <= r, |l, r| l <= r)
+    }
+
+    fn greater_equal(&mut self) -> Result<(), Trace> {
+        self.compare_numbers(|l, r| l >= r, |l, r| l >= r)
     }
 
     fn ffi_call(&mut self) -> Result<(), Trace> {

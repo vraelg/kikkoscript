@@ -1,5 +1,5 @@
 # action: run
 # outcome: success
-# expect: false
+# expect: False
 
 "Banana" == "Nice"
