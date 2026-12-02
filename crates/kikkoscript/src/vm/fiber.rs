@@ -146,6 +146,8 @@ impl Fiber {
             Opcode::Greater => self.greater().map(|()| Tick::Continue),
             Opcode::LessEqual => self.less_equal().map(|()| Tick::Continue),
             Opcode::GreaterEqual => self.greater_equal().map(|()| Tick::Continue),
+            Opcode::Jump => self.jump().map(|()| Tick::Continue),
+            Opcode::JumpIfFalse => self.jump_if_false().map(|()| Tick::Continue),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
             _ => panic!("Opcode Not Implemented"),
         }
@@ -834,6 +836,42 @@ impl Fiber {
 
     fn greater_equal(&mut self) -> Result<(), Trace> {
         self.compare_numbers(|l, r| l >= r, |l, r| l >= r)
+    }
+
+    #[inline]
+    fn read_jump_target(&mut self) -> usize {
+        let start = self.ip + 1;
+        let bytes = &self.closure.lambda.code[start..start + 4];
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+    }
+
+    #[inline]
+    fn jump(&mut self) -> Result<(), Trace> {
+        self.ip = self.read_jump_target();
+        Ok(())
+    }
+
+    #[inline]
+    fn jump_if_false(&mut self) -> Result<(), Trace> {
+        let target = self.read_jump_target();
+        match self.stack.pop_data() {
+            Data::Boolean(true) => {
+                self.ip += 5;
+                Ok(())
+            }
+            Data::Boolean(false) => {
+                self.ip = target;
+                Ok(())
+            }
+            other => Err(Trace::error(
+                "Type",
+                &format!(
+                    "Condition in `if` expression must be a Boolean, found '{}'",
+                    other
+                ),
+                vec![self.current_span()],
+            )),
+        }
     }
 
     fn ffi_call(&mut self) -> Result<(), Trace> {

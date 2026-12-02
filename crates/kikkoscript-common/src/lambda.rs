@@ -92,6 +92,7 @@ impl Lambda {
             Opcode::UnData => vec![],
             Opcode::UnLabel => vec![],
             Opcode::UnTuple => vec![usize::MAX], // TODO: stricter bounds
+            Opcode::Jump | Opcode::JumpIfFalse => vec![],
             Opcode::Add
             | Opcode::Sub
             | Opcode::Neg
@@ -130,6 +131,22 @@ impl Lambda {
             };
 
             index += 1;
+            if matches!(opcode, Opcode::Jump | Opcode::JumpIfFalse) {
+                if index + 4 > self.code.len() {
+                    return false;
+                }
+                let target = u32::from_le_bytes([
+                    self.code[index],
+                    self.code[index + 1],
+                    self.code[index + 2],
+                    self.code[index + 3],
+                ]) as usize;
+                if target > self.code.len() {
+                    return false;
+                }
+                index += 4;
+                continue;
+            }
             let bounds = self.bounds(opcode);
             let args_result = self.args_safe(index, &bounds);
 
@@ -147,6 +164,20 @@ impl Lambda {
     /// Emits an opcode as a byte.
     pub fn emit(&mut self, op: Opcode) {
         self.code.push(op as u8)
+    }
+
+    /// Emits a placeholder 4-byte jump target and returns its patch offset.
+    pub fn emit_jump(&mut self, op: Opcode) -> usize {
+        self.emit(op);
+        let patch_offset = self.code.len();
+        self.code.extend_from_slice(&0u32.to_le_bytes());
+        patch_offset
+    }
+
+    /// Patches a 4-byte jump target at `patch_offset` to the current bytecode length.
+    pub fn patch_jump(&mut self, patch_offset: usize) {
+        let target = u32::try_from(self.code.len()).expect("bytecode length exceeds u32");
+        self.code[patch_offset..patch_offset + 4].copy_from_slice(&target.to_le_bytes());
     }
 
     /// Emits a series of bytes.
@@ -240,6 +271,21 @@ impl fmt::Display for Lambda {
             write!(f, "{:?}\t", opcode)?;
 
             index += 1;
+            if matches!(opcode, Opcode::Jump | Opcode::JumpIfFalse) {
+                if index + 4 > self.code.len() {
+                    writeln!(f, "\nInvalid Jump target at index {}", index)?;
+                    break;
+                }
+                let target = u32::from_le_bytes([
+                    self.code[index],
+                    self.code[index + 1],
+                    self.code[index + 2],
+                    self.code[index + 3],
+                ]);
+                index += 4;
+                writeln!(f, "{}", target)?;
+                continue;
+            }
             let bounds = self.bounds(opcode);
             let args_result = self.args_safe(index, &bounds);
 

@@ -1,11 +1,14 @@
 use std::{collections::HashMap, convert::TryFrom};
 
 use crate::{
-    common::span::{Span, Spanned},
+    common::{
+        lit::Lit,
+        span::{Span, Spanned},
+    },
     compiler::syntax::Syntax,
     construct::{
         symbol::SharedSymbol,
-        token::{ResIden, ResOp, TokenTree, TokenTrees},
+        token::{ResIden, ResOp, TokenTree},
         tree::{Base, BinOp, Lambda, Pattern, Sugar, UnaryOp, AST},
     },
 };
@@ -138,7 +141,7 @@ impl Parser {
     // TODO: replace hacky trees/trees_idx
     fn expr(
         &mut self,
-        trees: &TokenTrees,
+        trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
         prec: Prec,
     ) -> Result<Spanned<AST>, Syntax> {
@@ -163,38 +166,14 @@ impl Parser {
                 ));
             }
         } else if let TokenTree::Iden(iden) = &trees[*trees_idx].item {
-            if let Some(ResIden::Effect) = ResIden::try_new(iden) {
-                let kw_span = trees[*trees_idx].span.clone();
-                *trees_idx += 1;
-                if *trees_idx >= trees.len() {
-                    return Err(Syntax::error(
-                        "Expected an effect label after `effect`",
-                        &kw_span,
-                    ));
+            match ResIden::try_new(iden) {
+                Some(ResIden::Effect) => self.parse_effect(trees, trees_idx)?,
+                Some(ResIden::If) => self.parse_if(trees, trees_idx)?,
+                _ => {
+                    let prefix = self.rule_prefix(&trees[*trees_idx])?;
+                    *trees_idx += 1;
+                    prefix
                 }
-                let target = &trees[*trees_idx];
-                match &target.item {
-                    TokenTree::Label(label_name) => {
-                        let name = label_name.clone();
-                        let label_span = target.span.clone();
-                        let sym = self.intern_symbol(&name);
-                        *trees_idx += 1;
-                        Spanned::new(
-                            AST::Base(Base::Effect(sym, name)),
-                            Span::combine(&kw_span, &label_span),
-                        )
-                    }
-                    other => {
-                        return Err(Syntax::error(
-                            &format!("Expected a capitalized effect label, found {}", other),
-                            &target.span,
-                        ))
-                    }
-                }
-            } else {
-                let prefix = self.rule_prefix(&trees[*trees_idx])?;
-                *trees_idx += 1;
-                prefix
             }
         } else {
             let prefix = self.rule_prefix(&trees[*trees_idx])?;
@@ -220,7 +199,7 @@ impl Parser {
     fn rule_infix(
         &mut self,
         left: Spanned<AST>,
-        trees: &TokenTrees,
+        trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
         use ResOp::*;
@@ -353,28 +332,111 @@ impl Parser {
         Ok(result)
     }
 
-    /// Try to parse a keyword expression
-    fn keyword(&mut self, trees: &TokenTrees, keyword: ResIden) -> Result<Spanned<AST>, Syntax> {
-        use ResIden::*;
-        match keyword {
-            Macro => todo!(),
-            Type => todo!(),
-            Effect => {
-                let _rest = self.expr(trees, &mut 0, Prec::End);
-
-                // if rest.len() != 1 {
-                //     return Err(Syntax::error(
-                //         "Expected a single type",
-                //         rest.span,
-                //     ));
-                // }
-
-                todo!()
-            }
-            If => todo!(),
-            Match => todo!(),
-            Mod => todo!(),
+    /// Parses an `effect Label` declaration.
+    fn parse_effect(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected an effect label after `effect`",
+                &kw_span,
+            ));
         }
+        let target = &trees[*trees_idx];
+        match &target.item {
+            TokenTree::Label(label_name) => {
+                let name = label_name.clone();
+                let label_span = target.span.clone();
+                let sym = self.intern_symbol(&name);
+                *trees_idx += 1;
+                Ok(Spanned::new(
+                    AST::Base(Base::Effect(sym, name)),
+                    Span::combine(&kw_span, &label_span),
+                ))
+            }
+            other => Err(Syntax::error(
+                &format!("Expected a capitalized effect label, found {}", other),
+                &target.span,
+            )),
+        }
+    }
+
+    /// Parses `if <cond> { <then> } [else { <otherwise> } | else if ...]`.
+    fn parse_if(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1; // consume `if`
+
+        let cond_start = *trees_idx;
+        let mut cond_end = cond_start;
+        while cond_end < trees.len() {
+            if matches!(trees[cond_end].item, TokenTree::Block(_)) {
+                break;
+            }
+            cond_end += 1;
+        }
+        if cond_end == cond_start {
+            return Err(Syntax::error("Expected a condition after `if`", &kw_span));
+        }
+        if cond_end >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a `{ ... }` block after `if` condition",
+                &trees[cond_end - 1].span,
+            ));
+        }
+
+        let cond = self.expr(&trees[cond_start..cond_end], &mut 0, Prec::None)?;
+        *trees_idx = cond_end;
+
+        let then_branch = self.rule_prefix(&trees[*trees_idx])?;
+        *trees_idx += 1;
+
+        let (else_branch, end_span) = if *trees_idx < trees.len()
+            && matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "else")
+        {
+            let else_kw_span = trees[*trees_idx].span.clone();
+            *trees_idx += 1; // consume `else`
+            if *trees_idx >= trees.len() {
+                return Err(Syntax::error(
+                    "Expected `if` or `{ ... }` block after `else`",
+                    &else_kw_span,
+                ));
+            }
+            let branch = match &trees[*trees_idx].item {
+                TokenTree::Iden(s) if s == "if" => self.parse_if(trees, trees_idx)?,
+                TokenTree::Block(_) => {
+                    let b = self.rule_prefix(&trees[*trees_idx])?;
+                    *trees_idx += 1;
+                    b
+                }
+                other => {
+                    return Err(Syntax::error(
+                        &format!("Expected `if` or block after `else`, found {}", other),
+                        &trees[*trees_idx].span,
+                    ))
+                }
+            };
+            let span = branch.span.clone();
+            (branch, span)
+        } else {
+            let span = then_branch.span.clone();
+            (
+                Spanned::new(AST::Base(Base::Lit(Lit::Unit)), span.clone()),
+                span,
+            )
+        };
+
+        Ok(Spanned::new(
+            AST::Base(Base::if_expr(cond, then_branch, else_branch)),
+            Span::combine(&kw_span, &end_span),
+        ))
     }
 
     /// Constructs the AST for a literal, such as a number
@@ -468,7 +530,7 @@ impl Parser {
     fn call(
         &mut self,
         left: Spanned<AST>,
-        trees: &TokenTrees,
+        trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
         let argument = self.expr(trees, trees_idx, Prec::Call.left())?;
@@ -491,7 +553,7 @@ impl Parser {
     fn binop<T>(
         &mut self,
         left: Spanned<T>,
-        trees: &TokenTrees,
+        trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
         is_left: bool,
         op: ResOp,
@@ -510,7 +572,7 @@ impl Parser {
     fn lambda(
         &mut self,
         left: Spanned<AST>,
-        trees: &TokenTrees,
+        trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
         let left_span = left.span.clone();
@@ -526,7 +588,7 @@ impl Parser {
     fn assign(
         &mut self,
         left: Spanned<AST>,
-        trees: &TokenTrees,
+        trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
         let left_span = left.span.clone();

@@ -60,6 +60,7 @@ pub enum Base<T, S> {
     Assign(Spanned<Pattern<S>>, Box<T>),
     BinOp(BinOp, Box<T>, Box<T>),
     UnaryOp(UnaryOp, Box<T>),
+    If(Box<T>, Box<T>, Box<T>), // cond, then, else
     Effect(S, String),
 }
 
@@ -78,6 +79,10 @@ impl<T, S> Base<T, S> {
 
     pub fn unary_op(op: UnaryOp, expr: T) -> Self {
         Base::UnaryOp(op, Box::new(expr))
+    }
+
+    pub fn if_expr(cond: T, then_branch: T, else_branch: T) -> Self {
+        Base::If(Box::new(cond), Box::new(then_branch), Box::new(else_branch))
     }
 
     pub fn module(module: T) -> Self {

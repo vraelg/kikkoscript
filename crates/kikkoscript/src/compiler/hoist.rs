@@ -154,6 +154,11 @@ impl Hoister {
             CST::Base(Base::UnaryOp(op, expr)) => {
                 SST::Base(Base::unary_op(op, self.walk(*expr)?))
             }
+            CST::Base(Base::If(cond, then_branch, else_branch)) => SST::Base(Base::if_expr(
+                self.walk(*cond)?,
+                self.walk(*then_branch)?,
+                self.walk(*else_branch)?,
+            )),
             CST::Base(Base::Module(_)) => todo!(),
             CST::Base(Base::Effect(symbol, name)) => {
                 let unique = self.resolve_assign(symbol, false);

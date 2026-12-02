@@ -109,6 +109,9 @@ impl Compiler {
             SST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg),
             SST::Base(Base::BinOp(op, left, right)) => self.binop(op, *left, *right),
             SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(op, *expr),
+            SST::Base(Base::If(cond, then_branch, else_branch)) => {
+                self.if_expr(*cond, *then_branch, *else_branch)
+            }
             SST::Base(Base::Module(_)) => todo!("need to handle modules"),
             SST::Base(Base::Effect(symbol, name)) => {
                 let index = self.lambda.index_data(Data::Effect(name));
@@ -399,6 +402,26 @@ impl Compiler {
         match op {
             UnaryOp::Neg => self.lambda.emit(Opcode::Neg),
         }
+        Ok(())
+    }
+
+    fn if_expr(
+        &mut self,
+        cond: Spanned<SST>,
+        then_branch: Spanned<SST>,
+        else_branch: Spanned<SST>,
+    ) -> Result<(), Syntax> {
+        let cond_span = cond.span.clone();
+        self.walk(&cond)?;
+        self.lambda.emit_span(&cond_span);
+        let jump_to_else = self.lambda.emit_jump(Opcode::JumpIfFalse);
+
+        self.walk(&then_branch)?;
+        let jump_to_end = self.lambda.emit_jump(Opcode::Jump);
+
+        self.lambda.patch_jump(jump_to_else);
+        self.walk(&else_branch)?;
+        self.lambda.patch_jump(jump_to_end);
         Ok(())
     }
 }

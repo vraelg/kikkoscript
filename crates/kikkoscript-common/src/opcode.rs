@@ -75,8 +75,12 @@ pub enum Opcode {
     LessEqual = 33,
     /// Compare two numbers (`>=`).
     GreaterEqual = 34,
+    /// Unconditionally jump to a 4-byte little-endian bytecode offset.
+    Jump = 35,
+    /// Pop a boolean and jump to a 4-byte little-endian bytecode offset if `False`.
+    JumpIfFalse = 36,
     /// Does nothing. Must always be last.
-    Noop = 35,
+    Noop = 37,
 }
 
 impl Opcode {
@@ -127,7 +131,9 @@ impl Opcode {
             32 => Opcode::Greater,
             33 => Opcode::LessEqual,
             34 => Opcode::GreaterEqual,
-            35 => Opcode::Noop,
+            35 => Opcode::Jump,
+            36 => Opcode::JumpIfFalse,
+            37 => Opcode::Noop,
             _ => return None,
         })
     }

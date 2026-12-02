@@ -334,3 +334,68 @@ AddSecret 40
 
     assert_eq!(value, Data::Integer(42));
 }
+
+#[test]
+fn conditionals_recursion_mutual_recursion_and_tco() {
+    // Native if / else if / else and omitted else
+    let src_if = r#"
+classify = n -> if n < 0 {
+    "neg"
+} else if n == 0 {
+    "zero"
+} else {
+    "pos"
+}
+
+(classify (-5), classify 0, classify 7, if False { 1 })
+"#;
+    let val = run(compile(Source::source(src_if)).unwrap()).unwrap();
+    assert_eq!(
+        val,
+        Data::Tuple(vec![
+            Data::String("neg".into()),
+            Data::String("zero".into()),
+            Data::String("pos".into()),
+            Data::Unit,
+        ])
+    );
+
+    // Recursive Fibonacci
+    let src_fib = r#"
+fib = n -> if n <= 1 { n } else { fib (n - 1) + fib (n - 2) }
+fib 15
+"#;
+    let closure = compile(Source::source(src_fib)).unwrap();
+    assert!(closure.lambda.verify());
+    assert_eq!(run(closure).unwrap(), Data::Integer(610));
+
+    // Mutual recursion (even / odd) via hoisting
+    let src_mutual = r#"
+even = n -> if n == 0 { True } else { odd (n - 1) }
+odd  = n -> if n == 0 { False } else { even (n - 1) }
+(even 34, even 35, odd 35)
+"#;
+    assert_eq!(
+        run(compile(Source::source(src_mutual)).unwrap()).unwrap(),
+        Data::Tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+        ])
+    );
+
+    // Deep tail recursion (10,000 steps) proves TCO inside `else` branch
+    let src_tco = r#"
+countdown = n -> if n == 0 { 0 } else { countdown (n - 1) }
+countdown 10000
+"#;
+    assert_eq!(
+        run(compile(Source::source(src_tco)).unwrap()).unwrap(),
+        Data::Integer(0)
+    );
+
+    // Non-boolean condition returns a clean runtime Type Trace
+    let bad = compile(Source::source("if 123 { 1 } else { 2 }")).unwrap();
+    let err = run(bad).expect_err("non-boolean condition must return Trace");
+    assert!(err.to_string().contains("Boolean"));
+}
