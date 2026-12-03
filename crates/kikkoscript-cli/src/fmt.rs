@@ -1,0 +1,128 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use kikkoscript::format_source;
+
+/// Collects `.kk` source files from `target` (either a single file or a
+/// directory tree, skipping `.git` and `target` build directories).
+fn collect_kk_files(target: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if target.is_file() {
+        out.push(target.to_path_buf());
+        return Ok(());
+    }
+    if !target.is_dir() {
+        return Err(format!("Path '{}' does not exist", target.display()));
+    }
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(target)
+        .map_err(|e| format!("Could not read directory '{}': {}", target.display(), e))?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    entries.sort();
+
+    for entry in entries {
+        if entry.is_dir() {
+            if let Some(name) = entry.file_name().and_then(|n| n.to_str()) {
+                if matches!(name, ".git" | "target" | "result") {
+                    continue;
+                }
+            }
+            collect_kk_files(&entry, out)?;
+        } else if entry.extension().and_then(|e| e.to_str()) == Some("kk") {
+            out.push(entry);
+        }
+    }
+    Ok(())
+}
+
+/// Formats one `.kk` file or every `.kk` file under `path`.
+///
+/// When `check` is `true`, verifies files are already formatted without writing
+/// changes and returns an error listing any unformatted files.
+pub fn fmt(path: PathBuf, check: bool) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_kk_files(&path, &mut files)?;
+    if files.is_empty() {
+        return Err(format!("No `.kk` files found under '{}'", path.display()));
+    }
+
+    let mut unformatted = Vec::new();
+    let mut changed_count = 0usize;
+
+    for file in &files {
+        let original = fs::read_to_string(file)
+            .map_err(|e| format!("Could not read '{}': {}", file.display(), e))?;
+        let formatted = format_source(&original)
+            .map_err(|e| format!("Failed to format '{}':\n{}", file.display(), e))?;
+
+        if original != formatted {
+            if check {
+                unformatted.push(file.display().to_string());
+            } else {
+                fs::write(file, &formatted)
+                    .map_err(|e| format!("Could not write '{}': {}", file.display(), e))?;
+                println!("formatted {}", file.display());
+                changed_count += 1;
+            }
+        }
+    }
+
+    if check {
+        if !unformatted.is_empty() {
+            return Err(format!(
+                "{} file(s) need formatting (run `kk fmt`):\n  {}",
+                unformatted.len(),
+                unformatted.join("\n  ")
+            ));
+        }
+        println!("ok: {} file(s) formatted cleanly", files.len());
+    } else if changed_count == 0 {
+        println!("ok: {} file(s) already formatted", files.len());
+    } else {
+        println!(
+            "formatted {} of {} file(s)",
+            changed_count,
+            files.len()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kikkoscript-fmt-{}-{}", prefix, nanos));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fmt_check_and_write_roundtrip() {
+        let dir = unique_temp_dir("roundtrip");
+        let file = dir.join("sample.kk");
+        fs::write(&file, "add=(a,b)->{\na+b\n}\n").unwrap();
+
+        // --check fails on unformatted file
+        let err = fmt(file.clone(), true).unwrap_err();
+        assert!(err.contains("need formatting"));
+
+        // write mode formats in place
+        fmt(file.clone(), false).unwrap();
+        let after = fs::read_to_string(&file).unwrap();
+        assert_eq!(after, "add = (a, b) -> {\n    a + b\n}\n");
+
+        // --check now passes
+        fmt(file.clone(), true).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

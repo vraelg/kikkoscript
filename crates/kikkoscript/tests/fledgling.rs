@@ -3849,3 +3849,104 @@ f ()
         inferred
     );
 }
+
+#[test]
+fn string_primitives_and_source_formatter() {
+    let src = r#"
+greeting = "  Hello, 世界!  "
+trimmed = str-trim greeting
+parts = str-split ("alpha,beta,gamma", ",")
+joined = str-join (" | ", parts)
+replaced = str-replace ("kikko-beta-v1", "beta", "stable")
+chars = str-chars "AλZ"
+sliced = str-slice ("héllo-world", 1, 5)
+clamped = str-slice ("abc", -5, 99)
+empty-slice = str-slice ("abc", 3, 1)
+lines = str-lines "one\ntwo\nthree"
+words = str-words "  foo   bar  baz  "
+rep = str-repeat ("ab", 3)
+
+(
+    str-len "héllo",
+    trimmed,
+    joined,
+    str-contains ("kikkoscript", "script"),
+    str-starts-with ("kikko-core", "kikko"),
+    str-ends-with ("main.kk", ".kk"),
+    replaced,
+    str-upper "kikko",
+    str-lower "KIKKO",
+    chars,
+    sliced,
+    clamped,
+    empty-slice,
+    to-string 42,
+    to-string (Some 7),
+    str-is-empty "",
+    lines,
+    words,
+    rep,
+)
+"#;
+    let (closure, _) =
+        compile_with_prelude_checked(Source::source(src)).expect("string program should typecheck");
+    assert!(closure.lambda.verify());
+    let val = run(closure).expect("string program should evaluate");
+    assert_eq!(
+        val,
+        Data::Tuple(vec![
+            Data::Integer(5),
+            Data::String("Hello, 世界!".into()),
+            Data::String("alpha | beta | gamma".into()),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::String("kikko-stable-v1".into()),
+            Data::String("KIKKO".into()),
+            Data::String("kikko".into()),
+            Data::list(vec![
+                Data::String("A".into()),
+                Data::String("λ".into()),
+                Data::String("Z".into()),
+            ]),
+            Data::String("éllo".into()),
+            Data::String("abc".into()),
+            Data::String("".into()),
+            Data::String("42".into()),
+            Data::String("Some 7".into()),
+            Data::Boolean(true),
+            Data::list(vec![
+                Data::String("one".into()),
+                Data::String("two".into()),
+                Data::String("three".into()),
+            ]),
+            Data::list(vec![
+                Data::String("foo".into()),
+                Data::String("bar".into()),
+                Data::String("baz".into()),
+            ]),
+            Data::String("ababab".into()),
+        ])
+    );
+
+    // Static type safety: passing non-String to `str-len` is rejected at compile time.
+    assert!(
+        typecheck_with_prelude(Source::source("str-len 123")).is_err(),
+        "str-len on Int must be rejected statically"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source("str-join (\", \", [1, 2])")).is_err(),
+        "str-join on [Int] must be rejected statically"
+    );
+
+    // Opinionated source formatter preserves semantics and is idempotent.
+    let formatted = kikkoscript::format_source(src).expect("format_source should succeed");
+    assert_eq!(
+        kikkoscript::format_source(&formatted).unwrap(),
+        formatted,
+        "format_source must be idempotent"
+    );
+    let (recompiled, _) = compile_with_prelude_checked(Source::source(&formatted))
+        .expect("formatted program should still compile and typecheck");
+    assert_eq!(run(recompiled).unwrap(), val);
+}

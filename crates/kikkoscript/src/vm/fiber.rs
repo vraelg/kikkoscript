@@ -2019,6 +2019,24 @@ impl Fiber {
                 ))),
             }
         };
+        let expect_str = |d: Data, op: &str| -> Result<String, Trace> {
+            match d {
+                Data::String(s) => Ok(s),
+                other => Err(type_err(&format!(
+                    "`{}` expects a String, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_int = |d: Data, op: &str| -> Result<i64, Trace> {
+            match d {
+                Data::Integer(n) => Ok(n),
+                other => Err(type_err(&format!(
+                    "`{}` expects an Int, found '{}'",
+                    op, other
+                ))),
+            }
+        };
         let expect_tuple2 = |d: Data, op: &str| -> Result<(Data, Data), Trace> {
             match d {
                 Data::Tuple(mut elems) if elems.len() == 2 => {
@@ -2230,6 +2248,110 @@ impl Fiber {
                 let s = expect_set(arg, "set-to-list")?;
                 Ok(Data::list(s.iter().cloned().collect()))
             }
+            Builtin::StrLen => {
+                let s = expect_str(arg, "str-len")?;
+                Ok(Data::Integer(s.chars().count() as i64))
+            }
+            Builtin::StrSplit => {
+                let (s_data, delim_data) = expect_tuple2(arg, "str-split")?;
+                let s = expect_str(s_data, "str-split")?;
+                let delim = expect_str(delim_data, "str-split")?;
+                let parts: Vec<Data> = if delim.is_empty() {
+                    s.chars().map(|c| Data::String(c.to_string())).collect()
+                } else {
+                    s.split(&delim)
+                        .map(|part| Data::String(part.to_string()))
+                        .collect()
+                };
+                Ok(Data::list(parts))
+            }
+            Builtin::StrJoin => {
+                let (sep_data, list_data) = expect_tuple2(arg, "str-join")?;
+                let sep = expect_str(sep_data, "str-join")?;
+                let items = match list_data {
+                    Data::List(items) => items,
+                    other => {
+                        return Err(type_err(&format!(
+                            "`str-join` expects a List of Strings, found '{}'",
+                            other
+                        )))
+                    }
+                };
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    match item {
+                        Data::String(s) => parts.push(s.as_str()),
+                        other => {
+                            return Err(type_err(&format!(
+                                "`str-join` expects a List of Strings, found element '{}'",
+                                other
+                            )))
+                        }
+                    }
+                }
+                Ok(Data::String(parts.join(&sep)))
+            }
+            Builtin::StrTrim => {
+                let s = expect_str(arg, "str-trim")?;
+                Ok(Data::String(s.trim().to_string()))
+            }
+            Builtin::StrContains => {
+                let (s_data, sub_data) = expect_tuple2(arg, "str-contains")?;
+                let s = expect_str(s_data, "str-contains")?;
+                let sub = expect_str(sub_data, "str-contains")?;
+                Ok(Data::Boolean(s.contains(&sub)))
+            }
+            Builtin::StrStartsWith => {
+                let (s_data, pre_data) = expect_tuple2(arg, "str-starts-with")?;
+                let s = expect_str(s_data, "str-starts-with")?;
+                let pre = expect_str(pre_data, "str-starts-with")?;
+                Ok(Data::Boolean(s.starts_with(&pre)))
+            }
+            Builtin::StrEndsWith => {
+                let (s_data, suf_data) = expect_tuple2(arg, "str-ends-with")?;
+                let s = expect_str(s_data, "str-ends-with")?;
+                let suf = expect_str(suf_data, "str-ends-with")?;
+                Ok(Data::Boolean(s.ends_with(&suf)))
+            }
+            Builtin::StrReplace => {
+                let (s_data, from_data, to_data) = expect_tuple3(arg, "str-replace")?;
+                let s = expect_str(s_data, "str-replace")?;
+                let from = expect_str(from_data, "str-replace")?;
+                let to = expect_str(to_data, "str-replace")?;
+                Ok(Data::String(s.replace(&from, &to)))
+            }
+            Builtin::StrUpper => {
+                let s = expect_str(arg, "str-upper")?;
+                Ok(Data::String(s.to_uppercase()))
+            }
+            Builtin::StrLower => {
+                let s = expect_str(arg, "str-lower")?;
+                Ok(Data::String(s.to_lowercase()))
+            }
+            Builtin::StrChars => {
+                let s = expect_str(arg, "str-chars")?;
+                let chars: Vec<Data> = s.chars().map(|c| Data::String(c.to_string())).collect();
+                Ok(Data::list(chars))
+            }
+            Builtin::StrSlice => {
+                let (s_data, start_data, end_data) = expect_tuple3(arg, "str-slice")?;
+                let s = expect_str(s_data, "str-slice")?;
+                let start = expect_int(start_data, "str-slice")?;
+                let end = expect_int(end_data, "str-slice")?;
+                let char_len = s.chars().count();
+                let lo = start.max(0) as usize;
+                let hi = end.max(0).min(char_len as i64) as usize;
+                if lo >= hi || lo >= char_len {
+                    Ok(Data::String(String::new()))
+                } else {
+                    let sliced: String = s.chars().skip(lo).take(hi - lo).collect();
+                    Ok(Data::String(sliced))
+                }
+            }
+            Builtin::ToString => match arg {
+                Data::String(s) => Ok(Data::String(s)),
+                other => Ok(Data::String(format!("{}", other))),
+            },
         }
     }
 

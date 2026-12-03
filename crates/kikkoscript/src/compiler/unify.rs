@@ -2207,6 +2207,38 @@ impl Unifier {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, Ty::Set(Box::new(a.clone())), Ty::List(Box::new(a)))
             }
+            Builtin::StrLen => pure_fn(self, Ty::String, Ty::Int),
+            Builtin::StrSplit => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::String, Ty::String]),
+                Ty::List(Box::new(Ty::String)),
+            ),
+            Builtin::StrJoin => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::String, Ty::List(Box::new(Ty::String))]),
+                Ty::String,
+            ),
+            Builtin::StrTrim | Builtin::StrUpper | Builtin::StrLower => {
+                pure_fn(self, Ty::String, Ty::String)
+            }
+            Builtin::StrContains | Builtin::StrStartsWith | Builtin::StrEndsWith => {
+                pure_fn(self, Ty::Tuple(vec![Ty::String, Ty::String]), Ty::Bool)
+            }
+            Builtin::StrReplace => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::String, Ty::String, Ty::String]),
+                Ty::String,
+            ),
+            Builtin::StrChars => pure_fn(self, Ty::String, Ty::List(Box::new(Ty::String))),
+            Builtin::StrSlice => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::String, Ty::Int, Ty::Int]),
+                Ty::String,
+            ),
+            Builtin::ToString => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, a, Ty::String)
+            }
         }
     }
 

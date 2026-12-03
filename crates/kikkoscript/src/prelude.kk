@@ -398,6 +398,27 @@ map-select-keys = (coll, keys) -> reduce (
 
 set-is-subset = (sub, sup) -> every (item -> set-has (sup, item), set-to-list sub)
 
+# --- Pure UTF-8 String Helpers -----------------------------------------------
+
+str-is-empty = text -> str-len text == 0
+
+str-lines = text -> if str-len text == 0 {
+    []
+} else {
+    str-split (text, "\n")
+}
+
+str-words = text -> filter (part -> str-len part > 0, str-split (str-trim text, " "))
+
+str-repeat = (text, count) -> {
+    go = (remaining, acc) -> if remaining <= 0 {
+        acc
+    } else {
+        go (remaining - 1, acc + text)
+    }
+    go (count, "")
+}
+
 # --- Condition-Powered Testing Assertions ------------------------------------
 
 # Signals `Assertion-Failed` (with a `continue` restart) if `cond` is `False`.

@@ -35,6 +35,20 @@ pub enum Builtin {
     SetIntersect,
     SetDiff,
     SetToList,
+    // Pure UTF-8 String & formatting primitives
+    StrLen,
+    StrSplit,
+    StrJoin,
+    StrTrim,
+    StrContains,
+    StrStartsWith,
+    StrEndsWith,
+    StrReplace,
+    StrUpper,
+    StrLower,
+    StrChars,
+    StrSlice,
+    ToString,
 }
 
 impl Builtin {
@@ -62,6 +76,19 @@ impl Builtin {
             "set-intersect" => Builtin::SetIntersect,
             "set-diff" => Builtin::SetDiff,
             "set-to-list" => Builtin::SetToList,
+            "str-len" => Builtin::StrLen,
+            "str-split" => Builtin::StrSplit,
+            "str-join" => Builtin::StrJoin,
+            "str-trim" => Builtin::StrTrim,
+            "str-contains" => Builtin::StrContains,
+            "str-starts-with" => Builtin::StrStartsWith,
+            "str-ends-with" => Builtin::StrEndsWith,
+            "str-replace" => Builtin::StrReplace,
+            "str-upper" => Builtin::StrUpper,
+            "str-lower" => Builtin::StrLower,
+            "str-chars" => Builtin::StrChars,
+            "str-slice" => Builtin::StrSlice,
+            "to-string" => Builtin::ToString,
             _ => return None,
         })
     }
@@ -90,6 +117,19 @@ impl Builtin {
             Builtin::SetIntersect => "set-intersect",
             Builtin::SetDiff => "set-diff",
             Builtin::SetToList => "set-to-list",
+            Builtin::StrLen => "str-len",
+            Builtin::StrSplit => "str-split",
+            Builtin::StrJoin => "str-join",
+            Builtin::StrTrim => "str-trim",
+            Builtin::StrContains => "str-contains",
+            Builtin::StrStartsWith => "str-starts-with",
+            Builtin::StrEndsWith => "str-ends-with",
+            Builtin::StrReplace => "str-replace",
+            Builtin::StrUpper => "str-upper",
+            Builtin::StrLower => "str-lower",
+            Builtin::StrChars => "str-chars",
+            Builtin::StrSlice => "str-slice",
+            Builtin::ToString => "to-string",
         }
     }
 }

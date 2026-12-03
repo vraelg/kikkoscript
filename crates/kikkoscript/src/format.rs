@@ -1,0 +1,584 @@
+//! Opinionated, comment-preserving source formatter for KikkoScript (`.kk`).
+//!
+//! Enforces canonical 4-space indentation, single spaces around operators,
+//! idiomatic record/list/tuple/block spacing, collapsed blank lines, and
+//! deterministic trailing newlines while preserving `#` comments and literal
+//! spellings verbatim.
+
+use std::{path::PathBuf, sync::Arc};
+
+use crate::{
+    common::source::Source,
+    compiler::{lex::Lexer, read::Reader, syntax::Syntax},
+    construct::token::{Delim, Token},
+};
+
+const INDENT_WIDTH: usize = 4;
+
+/// A non-separator source token together with its exact original slice.
+#[derive(Debug, Clone)]
+struct RawToken<'a> {
+    token: Token,
+    text: &'a str,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Clone)]
+enum GapEvent {
+    BlankLine,
+    Comment(String),
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedGap {
+    inline_semi: bool,
+    inline_comment: Option<String>,
+    has_newline: bool,
+    events: Vec<GapEvent>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OpenDelim {
+    close_indent: usize,
+    inner_indent: usize,
+}
+
+/// Formats KikkoScript source code according to the canonical style rules.
+///
+/// Validates that the input lexes cleanly and has balanced delimiters before
+/// formatting, and verifies the formatted result remains balanced. Formatting
+/// is idempotent: `format_source(&format_source(s)?)? == format_source(s)?`.
+pub fn format_source(input: &str) -> Result<String, Syntax> {
+    let normalized_input;
+    let src_str: &str = if input.contains('\r') {
+        normalized_input = input.replace("\r\n", "\n").replace('\r', "\n");
+        &normalized_input
+    } else {
+        input
+    };
+
+    let source = Source::new(src_str, &PathBuf::from("<format>"));
+    let lexed = Lexer::lex(Arc::clone(&source))?;
+    // Ensure all delimiters are balanced before formatting.
+    let _ = Reader::read(lexed.clone())?;
+
+    let raw_tokens: Vec<RawToken<'_>> = lexed
+        .item
+        .into_iter()
+        .filter(|t| !matches!(t.item, Token::Sep))
+        .map(|t| {
+            let end = t.span.end();
+            let start = end - t.span.len();
+            RawToken {
+                token: t.item,
+                text: &src_str[start..end],
+                start,
+                end,
+            }
+        })
+        .collect();
+
+    let formatted = format_tokens(src_str, &raw_tokens);
+
+    // Sanity-check that the formatted output still lexes and balances cleanly.
+    let out_source = Source::new(&formatted, &PathBuf::from("<formatted>"));
+    let out_lexed = Lexer::lex(out_source)?;
+    let _ = Reader::read(out_lexed)?;
+
+    Ok(formatted)
+}
+
+fn parse_gap(gap: &str, has_prev: bool, has_next: bool) -> ParsedGap {
+    let mut parsed = ParsedGap::default();
+    if gap.is_empty() {
+        return parsed;
+    }
+
+    let lines: Vec<&str> = gap.split('\n').collect();
+    parsed.has_newline = lines.len() > 1;
+
+    let start_idx = if has_prev {
+        let first = lines[0];
+        let (before_hash, comment_part) = match first.find('#') {
+            Some(idx) => (&first[..idx], Some(first[idx..].trim_end())),
+            None => (first, None),
+        };
+        if !parsed.has_newline && has_next && before_hash.contains(';') {
+            parsed.inline_semi = true;
+        }
+        if let Some(c) = comment_part {
+            parsed.inline_comment = Some(c.to_string());
+        }
+        1
+    } else {
+        0
+    };
+
+    let end_idx = if has_next && parsed.has_newline {
+        lines.len().saturating_sub(1)
+    } else if !has_next {
+        lines.len()
+    } else {
+        start_idx
+    };
+
+    for &line in &lines[start_idx..end_idx] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !matches!(parsed.events.last(), Some(GapEvent::BlankLine)) {
+                parsed.events.push(GapEvent::BlankLine);
+            }
+        } else if trimmed.starts_with('#') {
+            parsed.events.push(GapEvent::Comment(trimmed.to_string()));
+        }
+    }
+
+    parsed
+}
+
+fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
+    if tokens.is_empty() {
+        // Comment-only or whitespace-only file.
+        let gap = parse_gap(src, false, false);
+        let mut out = String::new();
+        let mut emitted_any = false;
+        let mut pending_blank = false;
+        for ev in gap.events {
+            match ev {
+                GapEvent::BlankLine => {
+                    if emitted_any {
+                        pending_blank = true;
+                    }
+                }
+                GapEvent::Comment(c) => {
+                    if emitted_any {
+                        out.push('\n');
+                        if pending_blank {
+                            out.push('\n');
+                        }
+                    }
+                    out.push_str(&c);
+                    emitted_any = true;
+                    pending_blank = false;
+                }
+            }
+        }
+        if emitted_any {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    let mut out = String::with_capacity(src.len() + 32);
+    let mut delim_stack: Vec<OpenDelim> = Vec::new();
+
+    // Leading comments before the first token.
+    let leading_gap = parse_gap(&src[..tokens[0].start], false, true);
+    let mut emitted_any = false;
+    let mut pending_blank = false;
+    for ev in leading_gap.events {
+        match ev {
+            GapEvent::BlankLine => {
+                if emitted_any {
+                    pending_blank = true;
+                }
+            }
+            GapEvent::Comment(c) => {
+                if emitted_any {
+                    out.push('\n');
+                    if pending_blank {
+                        out.push('\n');
+                    }
+                }
+                out.push_str(&c);
+                emitted_any = true;
+                pending_blank = false;
+            }
+        }
+    }
+    if emitted_any {
+        out.push('\n');
+        if pending_blank {
+            out.push('\n');
+        }
+    }
+
+    // Track line state for spacing, unary `-`, and continuation indent.
+    let mut at_line_start = true;
+    let mut current_line_indent: usize = 0;
+    let mut prev_on_line: Option<&RawToken<'_>> = None;
+    let mut prev_was_unary_minus = false;
+    let mut prev_line_last_tok: Option<&RawToken<'_>> = None;
+    let mut prev_token_in_expr: Option<&RawToken<'_>> = None;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let mut gap = if idx > 0 {
+            parse_gap(&src[tokens[idx - 1].end..tok.start], true, true)
+        } else {
+            ParsedGap::default()
+        };
+
+        if idx > 0 {
+            if gap.inline_semi {
+                out.push(';');
+                prev_on_line = None;
+                prev_was_unary_minus = false;
+                prev_token_in_expr = None;
+                // Add a space before next token on the same line unless it closes a paren/square.
+                if !matches!(tok.token, Token::Close(Delim::Paren | Delim::Square)) {
+                    out.push(' ');
+                }
+            }
+            if let Some(ref comment) = gap.inline_comment {
+                out.push(' ');
+                out.push_str(comment);
+            }
+            if gap.has_newline {
+                // Record the last token of the finishing line for continuation heuristics.
+                prev_line_last_tok = Some(&tokens[idx - 1]);
+                let delim_just_opened_on_prev_line = matches!(tokens[idx - 1].token, Token::Open(_));
+                if !matches!(delim_stack.last(), Some(_))
+                    || matches!(tokens[idx - 1].token, Token::Open(Delim::Curly))
+                {
+                    // Newline is a statement separator at top-level or inside `{ ... }`.
+                    prev_token_in_expr = None;
+                }
+                out.push('\n');
+                at_line_start = true;
+                prev_on_line = None;
+                prev_was_unary_minus = false;
+
+                // Strip leading blank lines right after an opening delimiter.
+                if delim_just_opened_on_prev_line
+                    && matches!(gap.events.first(), Some(GapEvent::BlankLine))
+                {
+                    gap.events.remove(0);
+                }
+                // Strip trailing blank lines right before a closing delimiter.
+                if matches!(tok.token, Token::Close(_))
+                    && matches!(gap.events.last(), Some(GapEvent::BlankLine))
+                {
+                    gap.events.pop();
+                }
+
+                let comment_indent = delim_stack.last().map_or(0, |d| d.inner_indent);
+                for ev in gap.events {
+                    match ev {
+                        GapEvent::BlankLine => {
+                            out.push('\n');
+                            // A blank line ends any previous-line continuation.
+                            prev_line_last_tok = None;
+                        }
+                        GapEvent::Comment(c) => {
+                            push_indent(&mut out, comment_indent);
+                            out.push_str(&c);
+                            out.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+
+        if at_line_start {
+            // Compute the indentation for this new line.
+            let leading_closes = count_leading_closes(src, tokens, idx);
+            let base_indent = if leading_closes > 0 {
+                let target_idx = delim_stack.len().saturating_sub(leading_closes);
+                delim_stack.get(target_idx).map_or(0, |d| d.close_indent)
+            } else {
+                let mut indent = delim_stack.last().map_or(0, |d| d.inner_indent);
+                if should_continuation_indent(prev_line_last_tok, tok, &delim_stack) {
+                    indent += 1;
+                }
+                indent
+            };
+            current_line_indent = base_indent;
+            push_indent(&mut out, current_line_indent);
+            at_line_start = false;
+        } else if let Some(prev) = prev_on_line {
+            if needs_space_between(prev, tok, prev_was_unary_minus) {
+                out.push(' ');
+            }
+        }
+
+        // Determine whether this token is a unary `-` (for spacing with the following token).
+        let is_unary_minus = matches!(&tok.token, Token::Op(op) if op == "-")
+            && is_prefix_position(prev_on_line.or(prev_token_in_expr));
+
+        // Update delimiter stack.
+        match tok.token {
+            Token::Open(_) => {
+                delim_stack.push(OpenDelim {
+                    close_indent: current_line_indent,
+                    inner_indent: current_line_indent + 1,
+                });
+            }
+            Token::Close(_) => {
+                delim_stack.pop();
+            }
+            _ => {}
+        }
+
+        out.push_str(tok.text);
+        prev_on_line = Some(tok);
+        prev_token_in_expr = Some(tok);
+        prev_was_unary_minus = is_unary_minus;
+    }
+
+    // Trailing inline and standalone comments after the last token.
+    let trailing_gap = parse_gap(&src[tokens.last().unwrap().end..], true, false);
+    if let Some(ref comment) = trailing_gap.inline_comment {
+        out.push(' ');
+        out.push_str(comment);
+    }
+    let mut pending_blank = false;
+    for ev in trailing_gap.events {
+        match ev {
+            GapEvent::BlankLine => {
+                pending_blank = true;
+            }
+            GapEvent::Comment(c) => {
+                out.push('\n');
+                if pending_blank {
+                    out.push('\n');
+                }
+                out.push_str(&c);
+                pending_blank = false;
+            }
+        }
+    }
+    out.push('\n');
+    out
+}
+
+fn push_indent(out: &mut String, level: usize) {
+    for _ in 0..(level * INDENT_WIDTH) {
+        out.push(' ');
+    }
+}
+
+/// Counts consecutive closing delimiters starting at `idx` on the same line
+/// (stopping at any newline).
+fn count_leading_closes(src: &str, tokens: &[RawToken<'_>], idx: usize) -> usize {
+    let mut count = 0;
+    let mut i = idx;
+    while i < tokens.len() && matches!(tokens[i].token, Token::Close(_)) {
+        count += 1;
+        if i + 1 < tokens.len() && src[tokens[i].end..tokens[i + 1].start].contains('\n') {
+            break;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
+    matches!(
+        &tok.token,
+        Token::Op(op)
+            if matches!(
+                op.as_str(),
+                "=" | ":="
+                    | "->"
+                    | "|>"
+                    | "+"
+                    | "-"
+                    | "*"
+                    | "/"
+                    | "%"
+                    | "**"
+                    | "=="
+                    | "!="
+                    | "<"
+                    | "<="
+                    | ">"
+                    | ">="
+            )
+    )
+}
+
+fn should_continuation_indent(
+    prev_line_last: Option<&RawToken<'_>>,
+    curr: &RawToken<'_>,
+    delim_stack: &[OpenDelim],
+) -> bool {
+    if let Some(prev) = prev_line_last {
+        if is_continuation_tail_op(prev) {
+            return true;
+        }
+    }
+    if matches!(&curr.token, Token::Op(op) if op == "|>") {
+        return true;
+    }
+    // Multi-line ADT variants outside `{ ... }` (`type Tree a =\n    | Leaf a\n    | Branch ...`).
+    if delim_stack.is_empty() && matches!(&curr.token, Token::Op(op) if op == "|") {
+        return true;
+    }
+    false
+}
+
+fn is_prefix_position(prev: Option<&RawToken<'_>>) -> bool {
+    match prev {
+        None => true,
+        Some(t) => match &t.token {
+            Token::Open(_) | Token::Op(_) => true,
+            Token::Iden(name) => matches!(
+                name.as_str(),
+                "if" | "else"
+                    | "match"
+                    | "raise"
+                    | "warn"
+                    | "defer"
+                    | "handle"
+                    | "restart"
+                    | "mut"
+                    | "in"
+            ),
+            _ => false,
+        },
+    }
+}
+
+fn needs_space_between(prev: &RawToken<'_>, curr: &RawToken<'_>, prev_was_unary_minus: bool) -> bool {
+    // Tight unary `-` (`-1`, `-x`, `(-42)`).
+    if prev_was_unary_minus {
+        return false;
+    }
+
+    // Empty braces `{}` have no interior space.
+    if matches!(prev.token, Token::Open(Delim::Curly))
+        && matches!(curr.token, Token::Close(Delim::Curly))
+    {
+        return false;
+    }
+
+    // No interior padding for `(...)` and `[...]`.
+    if matches!(prev.token, Token::Open(Delim::Paren | Delim::Square)) {
+        return false;
+    }
+    if matches!(curr.token, Token::Close(Delim::Paren | Delim::Square)) {
+        return false;
+    }
+
+    // Tight `,` and `:` before, space after (already handled when `prev` is `,` or `:`).
+    if matches!(&curr.token, Token::Op(op) if op == "," || op == ":") {
+        return false;
+    }
+
+    // Tight field/module access `.` and `::`.
+    if matches!(&prev.token, Token::Op(op) if op == "." || op == "::")
+        || matches!(&curr.token, Token::Op(op) if op == "." || op == "::")
+    {
+        return false;
+    }
+
+    // Spread/rest `..` attaches tightly to following identifier, label, group, or `$`.
+    if matches!(&prev.token, Token::Op(op) if op == "..") {
+        let attaches = matches!(&curr.token, Token::Iden(_) | Token::Label(_) | Token::Open(_))
+            || matches!(&curr.token, Token::Op(op) if op == "$");
+        return !attaches;
+    }
+
+    // Macro splice `$` attaches tightly to its name (`$name`, `$body`).
+    if matches!(&prev.token, Token::Op(op) if op == "$") {
+        return false;
+    }
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compile_source, prelude::PRELUDE_SOURCE, typecheck_with_prelude};
+
+    #[test]
+    fn formats_spacing_and_indentation_idempotently() {
+        let messy = r#"
+# Header comment
+  # Sub comment
+
+
+add=(a,b)->{
+x=a+b
+  y = x - 1 # inline note
+    y + (-2)
+}
+
+rec={host:"localhost",port:8080}
+upd = {..rec,port:9090}
+lst=[1,2,3]
+"#;
+        let expected = "\
+# Header comment
+# Sub comment
+
+add = (a, b) -> {
+    x = a + b
+    y = x - 1 # inline note
+    y + (-2)
+}
+
+rec = { host: \"localhost\", port: 8080 }
+upd = { ..rec, port: 9090 }
+lst = [1, 2, 3]
+";
+        let once = format_source(messy).expect("first format");
+        assert_eq!(once, expected);
+        let twice = format_source(&once).expect("second format");
+        assert_eq!(once, twice, "formatter must be idempotent");
+    }
+
+    #[test]
+    fn preserves_kebab_case_and_unary_vs_binary_minus() {
+        let src = "my-val = -42\nresult = my-val - 10 + (-5)\n";
+        let formatted = format_source(src).expect("format");
+        assert_eq!(formatted, src);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn formats_multiline_adt_and_pipelines() {
+        let src = "\
+type Tree a =
+| Leaf a
+| Branch [Tree a]
+
+total = items
+|> map inc
+|> filter is-even
+";
+        let expected = "\
+type Tree a =
+    | Leaf a
+    | Branch [Tree a]
+
+total = items
+    |> map inc
+    |> filter is-even
+";
+        let once = format_source(src).expect("format");
+        assert_eq!(once, expected);
+        assert_eq!(format_source(&once).unwrap(), expected);
+    }
+
+    #[test]
+    fn formats_entire_prelude_idempotently_and_preserves_typechecking() {
+        let once = format_source(PRELUDE_SOURCE).expect("format prelude");
+        let twice = format_source(&once).expect("reformat prelude");
+        assert_eq!(once, twice, "formatting prelude.kk must be idempotent");
+
+        // Verify the formatted prelude still compiles and typechecks cleanly.
+        let src = Source::new(&once, &PathBuf::from("formatted-prelude.kk"));
+        compile_source(Arc::clone(&src)).expect("formatted prelude should compile");
+        typecheck_with_prelude(Source::new("1 + 2", &PathBuf::from("probe.kk")))
+            .expect("probe typechecks");
+    }
+
+    #[test]
+    fn rejects_unbalanced_source() {
+        let err = format_source("f = (x -> { x + 1 }").unwrap_err();
+        assert!(!format!("{}", err).is_empty());
+    }
+}
