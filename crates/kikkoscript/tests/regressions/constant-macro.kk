@@ -2,6 +2,6 @@
 # outcome: success
 # expect: false
 
-syntax 'not_true { x -> false }
+syntax 'not-true { x -> false }
 
-true . not_true
+true . not-true

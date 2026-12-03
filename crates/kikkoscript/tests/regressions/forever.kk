@@ -4,7 +4,7 @@
 zero = f x -> x
 succ = n f x -> f (n f x)
 
-println_number = number -> {
+print-number = number -> {
     number { x -> println " o " } ()
     println "---"
 }
@@ -17,6 +17,6 @@ syntax 'loop do {
 counter = zero
 
 # loop {
-#     println_number counter
+#     print-number counter
 #     counter = succ counter
 # }

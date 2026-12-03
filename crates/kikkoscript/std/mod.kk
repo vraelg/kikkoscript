@@ -4,7 +4,7 @@ type Bool =
 
 use Bool.{..}
 
-type Option = 
+type Option =
     T =>
     | Some T
     | None
@@ -29,20 +29,20 @@ compiler = mod {
         span: Span
     }
 
-    TokenTrees = [Spanned TokenTree]
+    Token-Trees = [Spanned Token-Tree]
 
-    TokenTree =
+    Token-Tree =
         # Grouping
-        | Block = [Spanned TokenTrees]
-        | List = TokenTrees
-        | Form = TokenTrees
+        | Block = [Spanned Token-Trees]
+        | List = Token-Trees
+        | Form = Token-Trees
         # Leafs
         | Iden = String
-        | Label = String 
+        | Label = String
         | Op = String
         | Lit = Lit
 
-    Lit = 
+    Lit =
         | Nat
         | Float
         | Integer
@@ -54,32 +54,31 @@ compiler = mod {
 
 use compiler.{..}
 
-macro do_twice = token_tree -> {
+macro do-twice = token-tree -> {
     Spanned {
-        item: TokenTree.Block [
-            token_tree,
-            token_tree,
+        item: Token-Tree.Block [
+            token-tree,
+            token-tree,
         ]
-        span: token_tree.span,
+        span: token-tree.span,
     }
-
 }
 
-macro quote = token_tree -> {
-    use TokenTree.{..}
+macro quote = token-tree -> {
+    use Token-Tree.{..}
 
-    match token_tree.item
+    match token-tree.item
         | Block expressions -> {}
         | List tree
         | Form tree
         | Iden iden
         | Label label
-        | Op op -> TokenTree.Group [
-            TokenTree.Iden "TokenTree.Op",
-            TokenTree.Lit (Lit op),
+        | Op op -> Token-Tree.Group [
+            Token-Tree.Iden "Token-Tree.Op",
+            Token-Tree.Lit (Lit op),
         ]
-        | Lit lit -> TokenTree.Group [
-            TokenTree.Iden "TokenTree.Lit",
-            TokenTree.Lit (Lit lit),
+        | Lit lit -> Token-Tree.Group [
+            Token-Tree.Iden "Token-Tree.Lit",
+            Token-Tree.Lit (Lit lit),
         ]
 }

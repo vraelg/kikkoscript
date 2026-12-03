@@ -4,9 +4,9 @@
 
 mut pi = 2.7
 
-update_a = () -> () -> { pi := 3.14 }
+update-pi = () -> () -> { pi := 3.14 }
 
-updater = update_a ()
+updater = update-pi ()
 updater ()
 
 pi

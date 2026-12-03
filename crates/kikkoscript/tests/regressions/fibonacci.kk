@@ -48,7 +48,7 @@ syntax 'while condition do {
     l ()
 }
 
-println_no_line = x -> magic "println" x
+print-no-line = x -> magic "println" x
 
 println "starting"
 

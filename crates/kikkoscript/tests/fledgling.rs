@@ -2472,6 +2472,91 @@ state-res = run-state (10, () -> {
     let pkg = kikkoscript::compile_module_with_prelude(&main_m).unwrap();
     assert!(pkg.lambda.verify());
     assert_eq!(run(pkg).unwrap(), Data::Integer(12));
+
+    // Clojure-to-ML prelude vocabulary (statistically typechecked + Vaporized):
+    let clj_src = r#"
+add-pair = (a, b) -> a + b
+add-ten = partial (add-pair, 10)
+always-seven = constantly 7
+not-even = complement is-even
+
+nums = range (1, 6)
+odds = remove (is-even, nums)
+kept = keep (n -> if is-even n { Some (inc n) } else { None }, nums)
+flattened = concat [[1, 2], [3], [4, 5]]
+spaced = interpose (0, [1, 2, 3])
+branched = if-not (is-zero 0) { "no" } { "yes" }
+
+(
+    add-ten 5,
+    always-seven "ignored",
+    not-even 3,
+    comp (inc, dec) 42,
+    count odds,
+    first odds,
+    rest [10, 20, 30],
+    nth (1, kept),
+    kept,
+    flattened,
+    spaced,
+    every (is-odd, odds),
+    some (is-zero, spaced),
+    sum nums,
+    product nums,
+    mapcat (n -> [n, dec n], [2, 3]),
+    is-some (Some 1),
+    is-none None,
+    is-ok (Ok 1),
+    is-err (Err "x"),
+    branched,
+)
+"#;
+    let (clj_closure, _) =
+        kikkoscript::compile_with_prelude_checked(Source::source(clj_src)).unwrap();
+    assert!(clj_closure.lambda.verify());
+    assert_eq!(
+        run(clj_closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(15),
+            Data::Integer(7),
+            Data::Boolean(true),
+            Data::Integer(42),
+            Data::Integer(3),
+            Data::Integer(1),
+            Data::list(vec![Data::Integer(20), Data::Integer(30)]),
+            Data::Integer(5),
+            Data::list(vec![Data::Integer(3), Data::Integer(5)]),
+            Data::list(vec![
+                Data::Integer(1),
+                Data::Integer(2),
+                Data::Integer(3),
+                Data::Integer(4),
+                Data::Integer(5),
+            ]),
+            Data::list(vec![
+                Data::Integer(1),
+                Data::Integer(0),
+                Data::Integer(2),
+                Data::Integer(0),
+                Data::Integer(3),
+            ]),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Integer(15),
+            Data::Integer(120),
+            Data::list(vec![
+                Data::Integer(2),
+                Data::Integer(1),
+                Data::Integer(3),
+                Data::Integer(2),
+            ]),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::String("yes".into()),
+        ])
+    );
 }
 
 #[test]

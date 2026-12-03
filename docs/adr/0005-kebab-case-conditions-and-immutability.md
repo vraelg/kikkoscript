@@ -36,6 +36,9 @@ row type inference), three foundational ecosystem ergonomics were established:
 - When `Hoister` encounters an undefined hyphenated identifier (such as `x-y`),
   it emits a dedicated `Note` hint reminding the user to put spaces around `-`
   for subtraction (`x - y`).
+- Canonical ecosystem naming rules (universal `kebab-case`, `Title-Kebab`
+  labels/effects/conditions, and Clojure-to-ML naming semantics) are codified in
+  [`docs/style-guide.md`](../style-guide.md).
 
 ### 2. Lisp-Grade Conditions & Restarts Built on Algebraic Effects
 

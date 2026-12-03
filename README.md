@@ -9,31 +9,37 @@ creator Isaac Clayton’s design vision and secondarily by the needs of the Kikk
 project. See [`ATTRIBUTION.md`](./ATTRIBUTION.md) for provenance and full
 upstream credit.
 
-> **Status**: Early bootstrap (`0.1.0`). KikkoScript was adopted from upstream
-> Passerine’s unfinished `big-refactor` branch (`passerine-base`). Our first
-> engineering milestone is completing that compiler/VM pipeline incrementally
-> with a green end-to-end test suite.
+> **Status**: Active (`0.1.0`). KikkoScript is a working, `#![forbid(unsafe_code)]`,
+> zero-runtime-dependency compiler and bytecode VM with static Hindley-Milner +
+> open Rémy row + Koka effect-row type inference, hygienic token-tree macros,
+> Lisp-grade conditions & restarts, static last-use Vaporization, and the `kk`
+> CLI (`run`, `check`, `test`, `repl`).
 
 ## Core Design Pillars
 
-- **Minimal functional core**: Lambda calculus, structural pattern matching,
-  and algebraic/structural types.
+- **Minimal, immutable-by-default functional core**: Lambda calculus,
+  open structural records (`{ ..user, age: inc user.age }`), open nominal
+  labels, fallible pattern matching, explicit `mut` / `:=`, and universal
+  `kebab-case` naming (see [`docs/style-guide.md`](./docs/style-guide.md)).
 - **Hygienic syntactic extension**: Token-tree macro expansion (`lex -> read -> expand`)
-  before parsing and type inference.
-- **Embeddable Rust VM with algebraic-effect FFI**: Lightweight `Fiber`
-  execution yielding typed effects (`#[derive(Effect)]`) to the host scheduler
-  rather than baking ambient IO or raw Rust function pointers into the VM.
-- **Hindley-Milner type inference & vaporization** *(planned)*: Compile-time
-  structural/effect typing and functional-in-place memory reclamation.
+  before parsing and type inference, with cross-file macro exports.
+- **Embeddable Rust VM with algebraic-effect FFI & Lisp-grade conditions**:
+  Lightweight `Send` `Fiber` execution yielding typed effects
+  (`#[derive(Effect)]`) and recoverable conditions (`raise`, `warn`, `restart`,
+  `handle`) rather than baking ambient IO or raw function pointers into the VM.
+- **Hindley-Milner + row/effect type inference & Vaporization**: Zero-annotation
+  static type inference (with optional inline type annotations) plus static
+  last-use `Opcode::Move` Vaporization and Functional-but-in-Place updates.
 
 ## Conventions
 
 | Element | Convention |
 |---|---|
 | Source file extension | `.kk` |
-| CLI binary | `kk` |
+| CLI binary | `kk` (`kk run`, `kk check`, `kk test`, `kk repl`) |
 | Package manifest | `Umibudo.toml` |
 | Entrypoint | `src/main.kk` |
+| Naming style | `kebab-case` values/keys/files; `Title-Kebab` labels/types/effects ([Style Guide](./docs/style-guide.md)) |
 | License | MIT |
 
 ## Workspace Layout
@@ -61,6 +67,8 @@ cargo test
 
 ## Documentation
 
+- [`docs/style-guide.md`](./docs/style-guide.md)
+  — Canonical `kebab-case` & `Title-Kebab` naming guidelines (Clojure semantics translated to ML).
 - [`docs/epics/0001-completing-passerines-core.md`](./docs/epics/0001-completing-passerines-core.md)
   — Living epic: Isaac Clayton self-critique, literate design walkthroughs, and phased roadmap.
 - [`docs/upstream/passerine-vision-audit.md`](./docs/upstream/passerine-vision-audit.md)
@@ -69,6 +77,16 @@ cargo test
   — Adoption, licensing, naming, and workflow precedents.
 - [`docs/adr/0002-architecture-and-roadmap.md`](./docs/adr/0002-architecture-and-roadmap.md)
   — Compiler pipeline, VM/FFI model, and incremental milestones.
+- [`docs/adr/0003-effects-and-acyclical-closures.md`](./docs/adr/0003-effects-and-acyclical-closures.md)
+  — Generative algebraic effects, one-shot handlers, and cycle-free recursive closures.
+- [`docs/adr/0004-hardening-send-fibers-and-type-roadmap.md`](./docs/adr/0004-hardening-send-fibers-and-type-roadmap.md)
+  — `#![forbid(unsafe_code)]`, `Send` fibers, CoW `Arc` data, guardrails, and fuzzing.
+- [`docs/adr/0005-kebab-case-conditions-and-immutability.md`](./docs/adr/0005-kebab-case-conditions-and-immutability.md)
+  — Kebab-cased naming, Lisp-grade conditions & restarts, and immutable-by-default bindings.
+- [`docs/adr/0006-hindley-milner-rows-and-effects.md`](./docs/adr/0006-hindley-milner-rows-and-effects.md)
+  — Hindley-Milner + open Rémy record/variant rows + Koka effect-row type inference.
+- [`docs/adr/0007-vaporization-and-fbip.md`](./docs/adr/0007-vaporization-and-fbip.md)
+  — Static last-use Vaporization (`Opcode::Move`), FbiP updates, and branch-universal TCO.
 
 ## License
 

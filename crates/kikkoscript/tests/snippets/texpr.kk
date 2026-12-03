@@ -14,7 +14,7 @@ fn add(names: [String], age: Nat) -> Nat {
 
 macro define = [signature, ..body] -> {
     if let Tree.Group [name, ..args] = signature {
-        if args::is_empty { args = [()] }
+        if args::is-empty { args = [()] }
         quote {
             $name = ..$args -> {
                 ..($body;)

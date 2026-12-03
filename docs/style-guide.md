@@ -1,0 +1,67 @@
+# KikkoScript Style & Naming Guidelines
+
+KikkoScript marries **Isaac Clayton’s minimal, extensible ML core** with **Rich Hickey’s data-oriented, immutable-by-default Clojure ethos**. This guide defines the canonical naming and style conventions for all `.kk` code across the KikkoScript ecosystem.
+
+---
+
+## 1. Universal `kebab-case` for Values, Functions, Keys, Macros, Restarts, and Files
+
+Use lowercase `kebab-case` everywhere an identifier begins with a lowercase letter:
+
+| Construct | Canonical Style | Avoid |
+|---|---|---|
+| Variables & bindings | `line-count`, `user-record`, `is-ready` | `line_count`, `lineCount` |
+| Functions & parameters | `flat-map`, `unwrap-or`, `first-item` | `flat_map`, `flatMap` |
+| Record field keys | `{ first-name: "Ada", birth-year: 1815 }` | `{ first_name: "Ada" }` |
+| Macros | `macro do-twice = ...`, `macro if-not = ...` | `macro do_twice` |
+| Restart names | `\| use-value v -> ...`, `\| skip-entry _ -> ...` | `use_value`, `useValue` |
+| Test functions (`kk test`) | `test-record-update = () -> ...` | `test_record_update` |
+| Source files & modules | `src/my-math.kk`, `tests/odd-even.kk` | `src/my_math.kk` |
+
+- **Underscore `_` is reserved for wildcard patterns** (`_ -> ...`, `[_, ..rest] -> ...`). Do not use underscores inside multi-word identifiers.
+- **Spaces around subtraction `-`**: Because internal hyphens continue identifiers (`my-var`, `utf-8`), always put spaces around binary subtraction (`x - y`, `n - 1`).
+
+---
+
+## 2. `Title-Kebab` (`Pascal-Kebab`) for Nominal Labels, Types, Conditions, and Effects
+
+In ML syntax, leading uppercase distinguishes constructors, types, and algebraic effects from lowercase values. KikkoScript translates Clojure’s hyphenated domain keywords (such as `:list/empty` or `:http/not-found`) into **`Title-Kebab`** nominal labels:
+
+| Construct | Canonical Style | Avoid |
+|---|---|---|
+| Nominal labels & variants | `Some`, `None`, `Ok`, `Err`, `Token-Tree` | `TokenTree`, `TOKEN_TREE` |
+| Conditions & warnings | `Empty-List`, `Not-Found`, `Index-Out-Of-Bounds`, `Assertion-Failed`, `Zero-Div`, `Missing-Field`, `Match-Fail` | `EmptyList`, `not_found` |
+| Algebraic effects | `Write`, `Show`, `State-Get`, `State-Put`, `Read-Env` | `state_get`, `StateGet` |
+| Inline type annotations | `Int`, `Float`, `Bool`, `String`, `Condition`, `Warning` | `int`, `str` |
+
+By convention, structured conditions wrap an **open record** with kebab-cased keys (including a human-readable `message` field):
+
+```kikkoscript
+raise (Not-Found {
+    key: target-key,
+    message: "Requested key was not present",
+})
+```
+
+---
+
+## 3. Translating Clojure Naming Semantics to the ML World
+
+Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and explicitness about state and effects**. Here is how each Clojure naming convention translates cleanly into KikkoScript’s ML grammar:
+
+| Clojure Convention | KikkoScript (ML Translation) | Rationale |
+|---|---|---|
+| Trailing `?` predicates (`empty?`, `some?`, `even?`, `contains?`) | `is-*` / `has-*` prefixes (`is-empty`, `is-some`, `is-even`, `has-restart`) and `every` / `some` | Keeps `?` and `!` free for ML operator syntax (`!=`, future `?` operators) while reading naturally in prefix application (`if is-empty items { ... }`). |
+| Trailing `!` for mutation / side effects (`swap!`, `reset!`) | Grammar-level `mut` / `:=` for local mutation; uppercase `Effect` tags for host IO (`Write`, `State-Put`) | Mutability and effects are enforced by the compiler and effect-row type system rather than relying only on naming discipline. |
+| `*earmuffs*` for dynamic variables (`*out*`, `*state*`) | Algebraic effects (`Write`, `State-Get`, `State-Put`) and `handle` / `restart` scopes | Delimited effect handlers give lexically composable dynamic context with static effect rows and zero hidden global state. |
+| Domain-neutral data verbs (`identity`, `constantly`, `comp`, `partial`, `complement`, `inc`, `dec`, `first`, `rest`, `nth`, `count`, `reduce`, `map`, `filter`, `remove`, `keep`, `mapcat`, `concat`, `interpose`, `every`, `some`) | Provided directly in [prelude.kk](../crates/kikkoscript/src/prelude.kk) alongside classic ML aliases (`head`, `tail`, `at`, `length`, `fold`, `compose`, `flat-map`, `all`, `any`) | Encourages operating on open immutable values (lists, records, tuples) with small composable functions rather than rigid class hierarchies. |
+| Persistent map updates `(assoc user :age (inc (:age user)))` | Functional record spread updates `{ ..user, age: inc user.age }` | Same open immutable value semantics, compiled via static last-use Vaporization (`Opcode::Move` + `Arc::make_mut`) to mutate in place whenever uniquely owned. |
+
+---
+
+## 4. Immutability, Conditions, and Readability
+
+- **Prefer immutable `=` bindings and pure transforms**: Reach for `mut` / `:=` only for small, well-contained local accumulators (or use `run-state` / tail-recursive Vaporized loops).
+- **Prefer conditions + restarts for recoverable failures**: Library functions that can fail recoverably (like `first`, `rest`, `nth`, `unwrap`) should wrap their `raise` in a `restart` offering a clear recovery protocol (`use-value`, `skip-entry`, `continue`), letting callers choose policy via `handle` or `with-default`.
+- **Prefer readable domain names over cryptic abbreviations**: Use `items`, `coll`, `acc`, `rest-items`, `fallback`, and `pred` over opaque one-letter names except in short generic combinators (`x -> x`, `(f, g) -> ...`).
+- **Keep type annotations optional and intentional**: Let Hindley-Milner + open row inference handle local code; add inline annotations (`(user: { name: String, .. }) -> String`) at public boundaries, module interfaces, or where you want tighter documentation.

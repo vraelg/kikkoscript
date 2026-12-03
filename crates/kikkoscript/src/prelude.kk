@@ -1,6 +1,7 @@
 # KikkoScript Standard Prelude
 #
-# Pure KikkoScript core library built on kebab-case naming, immutable values,
+# Pure KikkoScript core library built on universal kebab-case naming,
+# Clojure-inspired value semantics translated cleanly to ML, immutable data,
 # hygienic token-tree macros, algebraic effects, and Lisp-grade conditions &
 # restarts.
 
@@ -14,213 +15,296 @@ macro unless = [cond, body] -> Form [
     Iden "if", cond, Block [[Lit ()]], Iden "else", body,
 ]
 
-macro and = [a, b] -> Form [
-    Iden "if", a, Block [[b]], Iden "else", Block [[Lit False]],
+macro if-not = [cond, then-branch, else-branch] -> Form [
+    Iden "if", cond, else-branch, Iden "else", then-branch,
 ]
 
-macro or = [a, b] -> Form [
-    Iden "if", a, Block [[Lit True]], Iden "else", Block [[b]],
+macro and = [left, right] -> Form [
+    Iden "if", left, Block [[right]], Iden "else", Block [[Lit False]],
 ]
 
-# --- Core Combinators --------------------------------------------------------
+macro or = [left, right] -> Form [
+    Iden "if", left, Block [[Lit True]], Iden "else", Block [[right]],
+]
 
-identity = x -> x
+# --- Core Value Combinators & Numeric Helpers --------------------------------
 
-const = x -> _ -> x
+identity = value -> value
 
-not = b -> if b { False } else { True }
+constantly = value -> _ -> value
+const = constantly
 
-compose = (f, g) -> x -> f (g x)
+not = flag -> if flag { False } else { True }
 
-# --- Immutable List Operations (Tail-Recursive) ------------------------------
+complement = pred -> value -> not (pred value)
 
-is-empty = xs -> match xs {
+comp = (outer, inner) -> value -> outer (inner value)
+compose = comp
+
+partial = (func, first-arg) -> second-arg -> func (first-arg, second-arg)
+
+inc = n -> n + 1
+
+dec = n -> n - 1
+
+is-zero = n -> n == 0
+
+is-even = n -> n % 2 == 0
+
+is-odd = n -> n % 2 != 0
+
+# --- Immutable Sequence Operations (Vaporized & Tail-Recursive) --------------
+
+is-empty = coll -> match coll {
     | [] -> True
     | _  -> False
 }
 
-length = xs -> {
-    go = (acc, rest) -> match rest {
-        | []        -> acc
-        | [_, ..tl] -> go (acc + 1, tl)
+count = coll -> {
+    go = (total, remaining) -> match remaining {
+        | []               -> total
+        | [_, ..tail-items] -> go (total + 1, tail-items)
     }
-    go (0, xs)
+    go (0, coll)
 }
+length = count
 
-reverse = xs -> {
-    go = (acc, rest) -> match rest {
-        | []        -> acc
-        | [h, ..tl] -> go ([h, ..acc], tl)
+reverse = coll -> {
+    go = (acc, remaining) -> match remaining {
+        | []                   -> acc
+        | [item, ..tail-items] -> go ([item, ..acc], tail-items)
     }
-    go ([], xs)
+    go ([], coll)
 }
 
-fold = (init, f, xs) -> {
-    go = (acc, rest) -> match rest {
-        | []        -> acc
-        | [h, ..tl] -> go (f (acc, h), tl)
+reduce = (init, step, coll) -> {
+    go = (acc, remaining) -> match remaining {
+        | []                   -> acc
+        | [item, ..tail-items] -> go (step (acc, item), tail-items)
     }
-    go (init, xs)
+    go (init, coll)
+}
+fold = reduce
+
+fold-right = (init, step, coll) -> match coll {
+    | []                   -> init
+    | [item, ..tail-items] -> step (item, fold-right (init, step, tail-items))
 }
 
-fold-right = (init, f, xs) -> match xs {
-    | []        -> init
-    | [h, ..tl] -> f (h, fold-right (init, f, tl))
-}
-
-map = (f, xs) -> {
-    go = (acc, rest) -> match rest {
-        | []        -> acc
-        | [h, ..tl] -> go ([..acc, f h], tl)
+map = (transform, coll) -> {
+    go = (acc, remaining) -> match remaining {
+        | []                   -> acc
+        | [item, ..tail-items] -> go ([..acc, transform item], tail-items)
     }
-    go ([], xs)
+    go ([], coll)
 }
 
-filter = (pred, xs) -> {
-    go = (acc, rest) -> match rest {
-        | []        -> acc
-        | [h, ..tl] -> if pred h {
-            go ([..acc, h], tl)
+filter = (pred, coll) -> {
+    go = (acc, remaining) -> match remaining {
+        | []                   -> acc
+        | [item, ..tail-items] -> if pred item {
+            go ([..acc, item], tail-items)
         } else {
-            go (acc, tl)
+            go (acc, tail-items)
         }
     }
-    go ([], xs)
+    go ([], coll)
 }
 
-flat-map = (f, xs) -> {
-    go = (acc, rest) -> match rest {
-        | []        -> acc
-        | [h, ..tl] -> go (acc + f h, tl)
+remove = (pred, coll) -> filter (complement pred, coll)
+
+keep = (transform, coll) -> {
+    go = (acc, remaining) -> match remaining {
+        | []                   -> acc
+        | [item, ..tail-items] -> match transform item {
+            | Some kept -> go ([..acc, kept], tail-items)
+            | None      -> go (acc, tail-items)
+        }
     }
-    go ([], xs)
+    go ([], coll)
 }
 
-any = (pred, xs) -> match xs {
-    | []        -> False
-    | [h, ..tl] -> if pred h { True } else { any (pred, tl) }
+mapcat = (transform, coll) -> {
+    go = (acc, remaining) -> match remaining {
+        | []                   -> acc
+        | [item, ..tail-items] -> go (acc + transform item, tail-items)
+    }
+    go ([], coll)
+}
+flat-map = mapcat
+
+concat = colls -> reduce ([], (acc, coll) -> acc + coll, colls)
+
+interpose = (sep, coll) -> match coll {
+    | []                         -> []
+    | [first-item, ..rest-items] -> {
+        go = (acc, remaining) -> match remaining {
+            | []                   -> acc
+            | [item, ..tail-items] -> go ([..acc, sep, item], tail-items)
+        }
+        go ([first-item], rest-items)
+    }
 }
 
-all = (pred, xs) -> match xs {
-    | []        -> True
-    | [h, ..tl] -> if pred h { all (pred, tl) } else { False }
+some = (pred, coll) -> match coll {
+    | []                   -> False
+    | [item, ..tail-items] -> if pred item { True } else { some (pred, tail-items) }
+}
+any = some
+
+every = (pred, coll) -> match coll {
+    | []                   -> True
+    | [item, ..tail-items] -> if pred item { every (pred, tail-items) } else { False }
+}
+all = every
+
+find = (pred, coll) -> match coll {
+    | []                   -> None
+    | [item, ..tail-items] -> if pred item { Some item } else { find (pred, tail-items) }
 }
 
-find = (pred, xs) -> match xs {
-    | []        -> None
-    | [h, ..tl] -> if pred h { Some h } else { find (pred, tl) }
-}
-
-take = (n, xs) -> {
-    go = (rem, acc, rest) -> if rem <= 0 {
+take = (limit, coll) -> {
+    go = (rem, acc, remaining) -> if rem <= 0 {
         acc
     } else {
-        match rest {
-            | []        -> acc
-            | [h, ..tl] -> go (rem - 1, [..acc, h], tl)
+        match remaining {
+            | []                   -> acc
+            | [item, ..tail-items] -> go (rem - 1, [..acc, item], tail-items)
         }
     }
-    go (n, [], xs)
+    go (limit, [], coll)
 }
 
-drop = (n, xs) -> if n <= 0 {
-    xs
+drop = (limit, coll) -> if limit <= 0 {
+    coll
 } else {
-    match xs {
-        | []        -> []
-        | [_, ..tl] -> drop (n - 1, tl)
+    match coll {
+        | []                -> []
+        | [_, ..tail-items] -> drop (limit - 1, tail-items)
     }
 }
 
 range = (start, end) -> {
-    go = (cur, acc) -> if cur >= end {
+    go = (current, acc) -> if current >= end {
         acc
     } else {
-        go (cur + 1, [..acc, cur])
+        go (current + 1, [..acc, current])
     }
     go (start, [])
 }
 
-zip = (xs, ys) -> {
-    go = (acc, a, b) -> match (a, b) {
-        | ([ha, ..ta], [hb, ..tb]) -> go ([..acc, (ha, hb)], ta, tb)
-        | _                        -> acc
+zip = (left, right) -> {
+    go = (acc, left-rem, right-rem) -> match (left-rem, right-rem) {
+        | ([left-item, ..left-tail], [right-item, ..right-tail]) ->
+            go ([..acc, (left-item, right-item)], left-tail, right-tail)
+        | _ -> acc
     }
-    go ([], xs, ys)
+    go ([], left, right)
 }
+
+sum = nums -> reduce (0, (acc, n) -> acc + n, nums)
+
+product = nums -> reduce (1, (acc, n) -> acc * n, nums)
 
 # --- Condition-First Partial Accessors (with Named Restarts) -----------------
 
-head = xs -> restart (match xs {
-    | [h, .._] -> h
-    | []       -> raise (Empty-List {
-        op: "head",
-        message: "Cannot take `head` of an empty list",
+first = coll -> restart (match coll {
+    | [item, .._] -> item
+    | []          -> raise (Empty-List {
+        op: "first",
+        message: "Cannot take `first` of an empty list",
     })
 }) {
-    | use-value v -> v
+    | use-value value -> value
 }
+head = first
 
-tail = xs -> restart (match xs {
-    | [_, ..tl] -> tl
-    | []        -> raise (Empty-List {
-        op: "tail",
-        message: "Cannot take `tail` of an empty list",
+rest = coll -> restart (match coll {
+    | [_, ..tail-items] -> tail-items
+    | []                -> raise (Empty-List {
+        op: "rest",
+        message: "Cannot take `rest` of an empty list",
     })
 }) {
-    | use-value v -> v
+    | use-value value -> value
 }
+tail = rest
 
-at = (idx, xs) -> restart ({
-    go = (i, rest) -> match rest {
-        | []        -> raise (Index-Out-Of-Bounds {
-            index: idx,
+nth = (index, coll) -> restart ({
+    go = (remaining-idx, remaining) -> match remaining {
+        | [] -> raise (Index-Out-Of-Bounds {
+            index: index,
             message: "List index out of bounds",
         })
-        | [h, ..tl] -> if i == 0 { h } else { go (i - 1, tl) }
+        | [item, ..tail-items] -> if remaining-idx == 0 {
+            item
+        } else {
+            go (remaining-idx - 1, tail-items)
+        }
     }
-    if idx < 0 {
+    if index < 0 {
         raise (Index-Out-Of-Bounds {
-            index: idx,
+            index: index,
             message: "List index cannot be negative",
         })
     } else {
-        go (idx, xs)
+        go (index, coll)
     }
 }) {
-    | use-value v -> v
+    | use-value value -> value
+}
+at = nth
+
+# --- Option & Result Predicates & Helpers ------------------------------------
+
+is-some = opt -> match opt {
+    | Some _ -> True
+    | None   -> False
 }
 
-# --- Option & Result Helpers -------------------------------------------------
-
-unwrap-or = (fallback, val) -> match val {
-    | Some v -> v
-    | Ok v   -> v
-    | _      -> fallback
+is-none = opt -> match opt {
+    | None   -> True
+    | Some _ -> False
 }
 
-unwrap = val -> restart (match val {
-    | Some v -> v
-    | Ok v   -> v
-    | None   -> raise (Unwrap-None {
+is-ok = res -> match res {
+    | Ok _  -> True
+    | Err _ -> False
+}
+
+is-err = res -> match res {
+    | Err _ -> True
+    | Ok _  -> False
+}
+
+unwrap-or = (fallback, value) -> match value {
+    | Some inner -> inner
+    | Ok inner   -> inner
+    | _          -> fallback
+}
+
+unwrap = value -> restart (match value {
+    | Some inner -> inner
+    | Ok inner   -> inner
+    | None       -> raise (Unwrap-None {
         message: "Called `unwrap` on `None`",
     })
-    | Err e  -> raise (Unwrap-Err {
-        error: e,
+    | Err reason -> raise (Unwrap-Err {
+        error: reason,
         message: "Called `unwrap` on `Err`",
     })
 }) {
-    | use-value v -> v
+    | use-value replacement -> replacement
 }
 
-map-option = (f, opt) -> match opt {
-    | Some v -> Some (f v)
-    | None   -> None
+map-option = (transform, opt) -> match opt {
+    | Some inner -> Some (transform inner)
+    | None       -> None
 }
 
-map-ok = (f, res) -> match res {
-    | Ok v  -> Ok (f v)
-    | Err e -> Err e
+map-ok = (transform, res) -> match res {
+    | Ok inner   -> Ok (transform inner)
+    | Err reason -> Err reason
 }
 
 # --- Condition & Warning Combinators -----------------------------------------
@@ -237,7 +321,7 @@ with-default = (fallback, thunk) -> handle (thunk ()) {
 
 # Evaluates `thunk ()` and converts any signaled condition into `Err cond`.
 try-condition = thunk -> handle (Ok (thunk ())) {
-    | Condition c -> Err c
+    | Condition cond -> Err cond
 }
 
 # Silences advisory warnings without interfering with serious conditions.
@@ -247,15 +331,15 @@ ignore-warnings = thunk -> handle (thunk ()) {
 
 # Promotes every advisory `warn` into a serious `raise` condition.
 strict-warnings = thunk -> handle (thunk ()) {
-    | Warning w -> raise w
+    | Warning warning -> raise warning
 }
 
 # Evaluates `thunk ()`, returning `(result, collected-warnings)`.
 collect-warnings = thunk -> {
     mut collected = []
     result = handle (thunk ()) {
-        | Warning w -> {
-            collected := collected + [w]
+        | Warning warning -> {
+            collected := collected + [warning]
             resume ()
         }
     }
@@ -268,18 +352,18 @@ effect State-Get
 effect State-Put
 
 get-state = () -> State-Get ()
-put-state = s -> State-Put s
-modify-state = f -> State-Put (f (State-Get ()))
+put-state = next-state -> State-Put next-state
+modify-state = update -> State-Put (update (State-Get ()))
 
 # Runs a pure stateful computation `(init, thunk)` with zero `mut` bindings,
 # returning `(result, final-state)`.
 run-state = (init, thunk) -> {
     runner = handle {
-        res = thunk ()
-        s -> (res, s)
+        result = thunk ()
+        state -> (result, state)
     } {
-        | State-Get () -> s -> (resume s) s
-        | State-Put s2 -> _ -> (resume ()) s2
+        | State-Get ()         -> state -> (resume state) state
+        | State-Put next-state -> _     -> (resume ()) next-state
     }
     runner init
 }
@@ -287,8 +371,8 @@ run-state = (init, thunk) -> {
 # --- Condition-Powered Testing Assertions ------------------------------------
 
 # Signals `Assertion-Failed` (with a `continue` restart) if `cond` is `False`.
-assert = (cond, msg) -> when (not cond) {
-    restart (raise (Assertion-Failed { message: msg })) {
+assert = (cond, message) -> when (not cond) {
+    restart (raise (Assertion-Failed { message: message })) {
         | continue _ -> ()
     }
 }
@@ -307,7 +391,7 @@ assert-eq = (actual, expected) -> when (actual != expected) {
 
 # Asserts that evaluating `thunk ()` signals a condition (useful for testing
 # custom conditions and error paths).
-assert-raises = (thunk, msg) -> {
+assert-raises = (thunk, message) -> {
     mut caught = False
     handle {
         thunk ()
@@ -318,6 +402,5 @@ assert-raises = (thunk, msg) -> {
             ()
         }
     }
-    assert (caught, msg)
+    assert (caught, message)
 }
-

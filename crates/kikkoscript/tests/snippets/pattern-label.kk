@@ -2,6 +2,6 @@
 # outcome: success
 # expect: "yellow"
 
-my_banana = Banana "yellow"
-Banana color = my_banana
+my-banana = Banana "yellow"
+Banana color = my-banana
 color
