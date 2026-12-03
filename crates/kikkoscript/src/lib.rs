@@ -88,7 +88,9 @@ pub mod vm;
 use std::sync::Arc;
 
 pub use common::{
-    closure::Closure, effect::Effect as RaisedEffect, Data, EffectType, Inject, Module, Source,
+    closure::Closure,
+    effect::{Effect as RaisedEffect, CONDITION_EFFECT_ID, WARNING_EFFECT_ID},
+    Data, EffectType, Inject, Module, Source,
 };
 pub use compiler::{
     compile_module_tree,
@@ -105,7 +107,7 @@ pub use compiler::{
 };
 pub use kikkoscript_derive::Effect;
 pub use vm::{
-    fiber::{Fiber, Step},
+    fiber::{Fiber, ResumeSignal, Step},
     trace::Trace,
 };
 

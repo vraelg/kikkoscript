@@ -7,7 +7,8 @@ use crate::{
         scope::Scope,
         symbol::{SharedSymbol, SymbolTable, UniqueSymbol},
         tree::{
-            Base, HandleArm, Lambda, MatchArm, Pattern, ScopedHandle, ScopedLambda, ScopedModule,
+            Base, HandleArm, HandleArmMatch, HandleCapabilities, Lambda, MatchArm, Pattern,
+            RestartArm, ScopedHandle, ScopedHandleArm, ScopedLambda, ScopedModule, ScopedRestart,
             UseImport, UseItems, CST, SST,
         },
     },
@@ -233,8 +234,11 @@ impl Hoister {
                 let unique = self.resolve_assign(symbol, false);
                 SST::Base(Base::Effect(unique, name))
             }
-            CST::Base(Base::Handle { body, arms, resume }) => {
-                self.handle_expr(*body, arms, resume)?
+            CST::Base(Base::Raise(expr)) => SST::Base(Base::Raise(Box::new(self.walk(*expr)?))),
+            CST::Base(Base::Warn(expr)) => SST::Base(Base::Warn(Box::new(self.walk(*expr)?))),
+            CST::Base(Base::Restart { body, arms }) => self.restart_expr(*body, arms)?,
+            CST::Base(Base::Handle { body, arms, caps }) => {
+                self.handle_expr(*body, arms, caps)?
             }
         };
 
@@ -566,36 +570,57 @@ impl Hoister {
     /// Hoists `handle <body> { | <eff> <pat> -> <arm_body> }` into a
     /// [`ScopedHandle`] consisting of:
     /// 1. A 0-arg body thunk scope capturing outer bindings accessed in `body`.
-    /// 2. A dispatch closure scope binding `(raised_eff, payload, resume)` and
+    /// 2. A dispatch closure scope binding `(raised_eff, payload, resume,
+    ///    invoke-restart, has-restart, available-restarts, decline)` and
     ///    hoisting each handler arm with arm-isolated pattern shadowing.
     fn handle_expr(
         &mut self,
         body: Spanned<CST>,
         arms: Vec<HandleArm<Spanned<CST>, SharedSymbol>>,
-        resume: SharedSymbol,
+        caps: HandleCapabilities<SharedSymbol>,
     ) -> Result<SST, Syntax> {
         // 1. Body thunk scope
         self.enter_scope();
         let sst_body = self.walk(body)?;
         let body_scope = self.exit_scope().unwrap();
 
-        // 2. Dispatch closure scope `(raised_eff, payload, resume)`
+        // 2. Dispatch closure scope
         self.enter_scope();
         let raised_eff_sym = self.symbol_table.push(SharedSymbol(usize::MAX - 1));
         self.local_scope().locals.push(raised_eff_sym);
         let payload_sym = self.symbol_table.push(SharedSymbol(usize::MAX - 2));
         self.local_scope().locals.push(payload_sym);
-        let resume_sym = self.resolve_assign(resume, true);
+        let scoped_caps = HandleCapabilities {
+            resume: self.resolve_assign(caps.resume, true),
+            invoke_restart: self.resolve_assign(caps.invoke_restart, true),
+            has_restart: self.resolve_assign(caps.has_restart, true),
+            available_restarts: self.resolve_assign(caps.available_restarts, true),
+            decline: self.resolve_assign(caps.decline, true),
+        };
 
         let mut sst_arms = Vec::with_capacity(arms.len());
         for arm in arms {
-            let effect = self.walk(arm.effect)?;
+            let matcher = match &arm.effect.item {
+                CST::Base(Base::Label(sym, name))
+                    if !self.unresolved_hoists.contains_key(sym)
+                        && self.try_resolve(*sym).is_none() =>
+                {
+                    if name == "Condition" {
+                        HandleArmMatch::AnyCondition
+                    } else if name == "Warning" {
+                        HandleArmMatch::AnyWarning
+                    } else {
+                        HandleArmMatch::ConditionLabel(name.clone())
+                    }
+                }
+                _ => HandleArmMatch::Effect(self.walk(arm.effect)?),
+            };
             self.local_scope().enter_arm();
             let pattern = self.walk_match_pattern(arm.pattern);
             let arm_body = self.walk(arm.body);
             self.local_scope().exit_arm();
-            sst_arms.push(HandleArm {
-                effect,
+            sst_arms.push(ScopedHandleArm {
+                matcher,
                 pattern,
                 body: arm_body?,
             });
@@ -609,7 +634,49 @@ impl Hoister {
             dispatch_scope,
             raised_eff_sym,
             payload_sym,
-            resume_sym,
+            caps: scoped_caps,
+        }))
+    }
+
+    /// Hoists `restart <body> { | <name> <pat> -> <recovery> }` into a
+    /// [`ScopedRestart`] with an isolated body thunk and a `(name, arg)`
+    /// recovery dispatch closure.
+    fn restart_expr(
+        &mut self,
+        body: Spanned<CST>,
+        arms: Vec<RestartArm<Spanned<CST>, SharedSymbol>>,
+    ) -> Result<SST, Syntax> {
+        self.enter_scope();
+        let sst_body = self.walk(body)?;
+        let body_scope = self.exit_scope().unwrap();
+
+        self.enter_scope();
+        let name_sym = self.symbol_table.push(SharedSymbol(usize::MAX - 3));
+        self.local_scope().locals.push(name_sym);
+        let arg_sym = self.symbol_table.push(SharedSymbol(usize::MAX - 4));
+        self.local_scope().locals.push(arg_sym);
+
+        let mut sst_arms = Vec::with_capacity(arms.len());
+        for arm in arms {
+            self.local_scope().enter_arm();
+            let pattern = self.walk_match_pattern(arm.pattern);
+            let arm_body = self.walk(arm.body);
+            self.local_scope().exit_arm();
+            sst_arms.push(RestartArm {
+                name: arm.name,
+                pattern,
+                body: arm_body?,
+            });
+        }
+        let dispatch_scope = self.exit_scope().unwrap();
+
+        Ok(SST::ScopedRestart(ScopedRestart {
+            body: Box::new(sst_body),
+            body_scope,
+            arms: sst_arms,
+            dispatch_scope,
+            name_sym,
+            arg_sym,
         }))
     }
 

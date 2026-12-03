@@ -39,5 +39,9 @@ pub fn handle_io(effect: &mut RaisedEffect, writer: &mut dyn io::Write) -> Optio
         return Some(Ok(if cond { then } else { other }));
     }
 
+    if effect.is_warning() {
+        return Some(Ok(Data::Unit));
+    }
+
     None
 }

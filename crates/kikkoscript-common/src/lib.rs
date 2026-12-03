@@ -22,7 +22,7 @@ pub mod ty;
 
 pub use closure::Closure;
 pub use data::{ContinuationHandle, Data};
-pub use effect::{Effect, EffectId, EffectType};
+pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFECT_ID};
 pub use inject::Inject;
 pub use module::Module;
 pub use source::Source;

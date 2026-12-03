@@ -32,6 +32,7 @@ use std::{
 // TODO: hoist and resolve types
 use crate::{
     common::{
+        effect::WARNING_EFFECT_ID,
         lambda::{Captured, Lambda},
         lit::Lit,
         number::split_number,
@@ -44,7 +45,8 @@ use crate::{
         scope::Scope,
         symbol::UniqueSymbol,
         tree::{
-            Base, BinOp, MatchArm, Pattern, ScopedHandle, ScopedLambda, ScopedModule, UnaryOp, SST,
+            Base, BinOp, HandleArmMatch, MatchArm, Pattern, ScopedHandle, ScopedLambda,
+            ScopedModule, ScopedRestart, UnaryOp, SST,
         },
     },
 };
@@ -171,6 +173,7 @@ impl Compiler {
                 exports,
             }) => self.module(*body, scope, exports, &sst.span),
             SST::ScopedHandle(handle) => self.handle(handle, &sst.span),
+            SST::ScopedRestart(restart) => self.restart(restart, &sst.span),
             SST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg),
             SST::Base(Base::BinOp(op, left, right)) => self.binop(op, *left, *right),
             SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(op, *expr),
@@ -188,6 +191,21 @@ impl Compiler {
             }
             SST::Base(Base::Handle { .. }) => {
                 unreachable!("handle blocks are lowered to ScopedHandle during hoisting")
+            }
+            SST::Base(Base::Restart { .. }) => {
+                unreachable!("restart blocks are lowered to ScopedRestart during hoisting")
+            }
+            SST::Base(Base::Raise(expr)) => {
+                self.walk(&expr)?;
+                self.lambda.emit_span(&sst.span);
+                self.lambda.emit(Opcode::Raise);
+                Ok(())
+            }
+            SST::Base(Base::Warn(expr)) => {
+                self.walk(&expr)?;
+                self.lambda.emit_span(&sst.span);
+                self.lambda.emit(Opcode::Warn);
+                Ok(())
             }
             SST::Base(Base::Effect(symbol, name)) => {
                 let index = self.lambda.index_data(Data::String(name));
@@ -424,36 +442,77 @@ impl Compiler {
         self.lambda.emit(Opcode::Closure);
         self.lambda.emit_bytes(&mut split_number(body_idx));
 
-        // 2. Compile dispatch closure: `(raised_eff, payload, resume) -> ...`
+        // 2. Compile dispatch closure:
+        //    `(raised_eff, payload, resume, invoke-restart, has-restart, available-restarts, decline) -> ...`
         let dispatch_captures = self.capture_nonlocals(&handle.dispatch_scope);
         self.enter_scope(handle.dispatch_scope);
         {
             self.lambda.captures = dispatch_captures;
             let locals_count = self.scope.locals.len();
 
-            // Unpack parameter tuple `(raised_eff, payload, resume)`
-            self.lambda.emit(Opcode::UnTuple);
-            self.lambda.emit_bytes(&mut split_number(0));
-            self.resolve_assign(handle.raised_eff_sym);
-            self.lambda.emit(Opcode::UnTuple);
-            self.lambda.emit_bytes(&mut split_number(1));
-            self.resolve_assign(handle.payload_sym);
-            self.lambda.emit(Opcode::UnTuple);
-            self.lambda.emit_bytes(&mut split_number(2));
-            self.resolve_assign(handle.resume_sym);
+            // Unpack the 7-tuple passed by `Fiber::drive_handled`
+            let unpack_syms = [
+                handle.raised_eff_sym,
+                handle.payload_sym,
+                handle.caps.resume,
+                handle.caps.invoke_restart,
+                handle.caps.has_restart,
+                handle.caps.available_restarts,
+                handle.caps.decline,
+            ];
+            for (idx, sym) in unpack_syms.into_iter().enumerate() {
+                self.lambda.emit(Opcode::UnTuple);
+                self.lambda.emit_bytes(&mut split_number(idx));
+                self.resolve_assign(sym);
+            }
             self.lambda.emit(Opcode::Del);
 
             for arm in handle.arms {
-                // Compare raised nominal `EffectId` against the arm's effect value
-                self.symbol(handle.raised_eff_sym);
-                self.walk(&arm.effect)?;
-                self.lambda.emit(Opcode::Equal);
-                let eff_mismatch = self.lambda.emit_jump(Opcode::JumpIfFalse);
+                let (eff_mismatch, payload_pattern) = match arm.matcher {
+                    HandleArmMatch::Effect(eff_expr) => {
+                        self.symbol(handle.raised_eff_sym);
+                        self.walk(&eff_expr)?;
+                        self.lambda.emit(Opcode::Equal);
+                        (
+                            self.lambda.emit_jump(Opcode::JumpIfFalse),
+                            arm.pattern,
+                        )
+                    }
+                    HandleArmMatch::AnyCondition => {
+                        self.symbol(handle.raised_eff_sym);
+                        self.lambda.emit(Opcode::IsCondition);
+                        (
+                            self.lambda.emit_jump(Opcode::JumpIfFalse),
+                            arm.pattern,
+                        )
+                    }
+                    HandleArmMatch::AnyWarning => {
+                        self.symbol(handle.raised_eff_sym);
+                        let warn_idx = self
+                            .lambda
+                            .index_data(Data::Effect(WARNING_EFFECT_ID, "Warning".into()));
+                        self.lambda.emit(Opcode::Con);
+                        self.lambda.emit_bytes(&mut split_number(warn_idx));
+                        self.lambda.emit(Opcode::Equal);
+                        (
+                            self.lambda.emit_jump(Opcode::JumpIfFalse),
+                            arm.pattern,
+                        )
+                    }
+                    HandleArmMatch::ConditionLabel(tag) => {
+                        self.symbol(handle.raised_eff_sym);
+                        self.lambda.emit(Opcode::IsCondition);
+                        let pat_span = arm.pattern.span.clone();
+                        (
+                            self.lambda.emit_jump(Opcode::JumpIfFalse),
+                            Spanned::new(Pattern::Label(tag, Box::new(arm.pattern)), pat_span),
+                        )
+                    }
+                };
 
-                // Fallibly match the raised payload against the arm's pattern
                 self.symbol(handle.payload_sym);
                 let mut pat_fails = Vec::new();
-                self.destructure_fallible(arm.pattern, &mut pat_fails);
+                self.destructure_fallible(payload_pattern, &mut pat_fails);
 
                 // Matched! Evaluate arm body and tail-return directly.
                 self.walk(&arm.body)?;
@@ -466,13 +525,11 @@ impl Compiler {
                 }
             }
 
-            // Fallthrough: no arm matched -> re-raise in enclosing scope and
-            // tail-resume the inner continuation with the outer handler's reply.
-            self.symbol(handle.payload_sym);
-            self.symbol(handle.raised_eff_sym);
-            self.lambda.emit_span(span);
-            self.lambda.emit(Opcode::Call);
-            self.symbol(handle.resume_sym);
+            // Fallthrough: no arm matched -> call `decline ()` in tail position,
+            // forwarding the original effect (with all live restarts intact) to
+            // enclosing handlers / host and forwarding their ResumeSignal back.
+            self.lit(Lit::Unit);
+            self.symbol(handle.caps.decline);
             self.lambda.emit_span(span);
             self.lambda.emit(Opcode::Call);
             self.lambda.emit(Opcode::Return);
@@ -485,6 +542,97 @@ impl Compiler {
 
         self.lambda.emit_span(span);
         self.lambda.emit(Opcode::Handler);
+        Ok(())
+    }
+
+    /// Compiles `restart <body> { | <name> <pat> -> <recovery> }`.
+    ///
+    /// Emits `body_thunk`, the offered restart names list, and the `(name, arg)`
+    /// recovery dispatch closure onto the stack, followed by `Opcode::Restart`.
+    fn restart(
+        &mut self,
+        restart: ScopedRestart<Spanned<SST>>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        // 1. Body thunk: `() -> <body>`
+        let body_captures = self.capture_nonlocals(&restart.body_scope);
+        self.enter_scope(restart.body_scope);
+        {
+            self.lambda.captures = body_captures;
+            self.lambda.emit(Opcode::Del);
+            self.setup_scope_recursion(&restart.body);
+            self.walk(&restart.body)?;
+            self.lambda.emit(Opcode::Return);
+            self.lambda
+                .emit_bytes(&mut split_number(self.scope.locals.len()));
+        }
+        let body_lambda = self.exit_scope().lambda;
+        let body_idx = self.lambda.index_data(Data::Lambda(Arc::new(body_lambda)));
+        self.lambda.emit(Opcode::Closure);
+        self.lambda.emit_bytes(&mut split_number(body_idx));
+
+        // 2. Ordered, deduplicated restart names offered by this scope
+        let mut names = Vec::new();
+        for arm in &restart.arms {
+            if !names.iter().any(|n| n == &arm.name) {
+                names.push(arm.name.clone());
+            }
+        }
+        let names_data = Data::list(names.into_iter().map(Data::String).collect());
+        let names_idx = self.lambda.index_data(names_data);
+        self.lambda.emit(Opcode::Con);
+        self.lambda.emit_bytes(&mut split_number(names_idx));
+
+        // 3. Recovery dispatch closure: `(name, arg) -> ...`
+        let dispatch_captures = self.capture_nonlocals(&restart.dispatch_scope);
+        self.enter_scope(restart.dispatch_scope);
+        {
+            self.lambda.captures = dispatch_captures;
+            let locals_count = self.scope.locals.len();
+
+            self.lambda.emit(Opcode::UnTuple);
+            self.lambda.emit_bytes(&mut split_number(0));
+            self.resolve_assign(restart.name_sym);
+            self.lambda.emit(Opcode::UnTuple);
+            self.lambda.emit_bytes(&mut split_number(1));
+            self.resolve_assign(restart.arg_sym);
+            self.lambda.emit(Opcode::Del);
+
+            for arm in restart.arms {
+                self.symbol(restart.name_sym);
+                let name_idx = self.lambda.index_data(Data::String(arm.name));
+                self.lambda.emit(Opcode::Con);
+                self.lambda.emit_bytes(&mut split_number(name_idx));
+                self.lambda.emit(Opcode::Equal);
+                let name_mismatch = self.lambda.emit_jump(Opcode::JumpIfFalse);
+
+                self.symbol(restart.arg_sym);
+                let mut pat_fails = Vec::new();
+                self.destructure_fallible(arm.pattern, &mut pat_fails);
+
+                self.walk(&arm.body)?;
+                self.lambda.emit(Opcode::Return);
+                self.lambda.emit_bytes(&mut split_number(locals_count));
+
+                self.lambda.patch_jump(name_mismatch);
+                for patch in pat_fails {
+                    self.lambda.patch_jump(patch);
+                }
+            }
+
+            self.symbol(restart.arg_sym);
+            self.lambda.emit_span(span);
+            self.lambda.emit(Opcode::MatchFail);
+            self.lambda.emit(Opcode::Return);
+            self.lambda.emit_bytes(&mut split_number(locals_count));
+        }
+        let dispatch_lambda = self.exit_scope().lambda;
+        let dispatch_idx = self.lambda.index_data(Data::Lambda(Arc::new(dispatch_lambda)));
+        self.lambda.emit(Opcode::Closure);
+        self.lambda.emit_bytes(&mut split_number(dispatch_idx));
+
+        self.lambda.emit_span(span);
+        self.lambda.emit(Opcode::Restart);
         Ok(())
     }
 
@@ -1059,7 +1207,11 @@ fn collect_writes_and_defs<'a>(
                     collect_writes_and_defs(val, scope, in_this_scope, write_counts, lambda_defs);
                 }
             }
-            Base::Field(rec, _) | Base::Module(rec) | Base::UnaryOp(_, rec) => {
+            Base::Field(rec, _)
+            | Base::Module(rec)
+            | Base::UnaryOp(_, rec)
+            | Base::Raise(rec)
+            | Base::Warn(rec) => {
                 collect_writes_and_defs(rec, scope, in_this_scope, write_counts, lambda_defs);
             }
             Base::Call(a, b) | Base::BinOp(_, a, b) => {
@@ -1076,6 +1228,13 @@ fn collect_writes_and_defs<'a>(
                 for arm in arms {
                     count_pattern_writes(&arm.pattern.item, write_counts);
                     collect_writes_and_defs(&arm.body, scope, in_this_scope, write_counts, lambda_defs);
+                }
+            }
+            Base::Restart { body, arms } => {
+                collect_writes_and_defs(body, scope, false, write_counts, lambda_defs);
+                for arm in arms {
+                    count_pattern_writes(&arm.pattern.item, write_counts);
+                    collect_writes_and_defs(&arm.body, scope, false, write_counts, lambda_defs);
                 }
             }
             Base::Handle { body, arms, .. } => {
@@ -1110,7 +1269,16 @@ fn collect_writes_and_defs<'a>(
         SST::ScopedHandle(sh) => {
             collect_writes_and_defs(&sh.body, scope, false, write_counts, lambda_defs);
             for arm in &sh.arms {
-                collect_writes_and_defs(&arm.effect, scope, false, write_counts, lambda_defs);
+                if let HandleArmMatch::Effect(eff) = &arm.matcher {
+                    collect_writes_and_defs(eff, scope, false, write_counts, lambda_defs);
+                }
+                count_pattern_writes(&arm.pattern.item, write_counts);
+                collect_writes_and_defs(&arm.body, scope, false, write_counts, lambda_defs);
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            collect_writes_and_defs(&sr.body, scope, false, write_counts, lambda_defs);
+            for arm in &sr.arms {
                 count_pattern_writes(&arm.pattern.item, write_counts);
                 collect_writes_and_defs(&arm.body, scope, false, write_counts, lambda_defs);
             }
@@ -1126,6 +1294,10 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             sh.body_scope.nonlocals.contains(&target)
                 || sh.dispatch_scope.nonlocals.contains(&target)
         }
+        SST::ScopedRestart(sr) => {
+            sr.body_scope.nonlocals.contains(&target)
+                || sr.dispatch_scope.nonlocals.contains(&target)
+        }
         SST::Base(base) => match base {
             Base::Wildcard
             | Base::Symbol(_)
@@ -1139,9 +1311,11 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             Base::Record(fields) => fields
                 .iter()
                 .any(|(_, v)| captures_in_nested_scopes(v, target)),
-            Base::Field(rec, _) | Base::Module(rec) | Base::UnaryOp(_, rec) => {
-                captures_in_nested_scopes(rec, target)
-            }
+            Base::Field(rec, _)
+            | Base::Module(rec)
+            | Base::UnaryOp(_, rec)
+            | Base::Raise(rec)
+            | Base::Warn(rec) => captures_in_nested_scopes(rec, target),
             Base::Assign(_, e) => captures_in_nested_scopes(e, target),
             Base::Call(a, b) | Base::BinOp(_, a, b) => {
                 captures_in_nested_scopes(a, target) || captures_in_nested_scopes(b, target)
@@ -1153,6 +1327,10 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             }
             Base::Match(scrutinee, arms) => {
                 captures_in_nested_scopes(scrutinee, target)
+                    || arms.iter().any(|a| captures_in_nested_scopes(&a.body, target))
+            }
+            Base::Restart { body, arms } => {
+                captures_in_nested_scopes(body, target)
                     || arms.iter().any(|a| captures_in_nested_scopes(&a.body, target))
             }
             Base::Handle { body, arms, .. } => {

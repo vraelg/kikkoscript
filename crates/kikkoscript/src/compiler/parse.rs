@@ -10,8 +10,8 @@ use crate::{
         symbol::SharedSymbol,
         token::{ResIden, ResOp, TokenTree},
         tree::{
-            Base, BinOp, HandleArm, Lambda, MatchArm, Pattern, Sugar, UnaryOp, UseImport,
-            UseItems, AST,
+            Base, BinOp, HandleArm, HandleCapabilities, Lambda, MatchArm, Pattern, RestartArm,
+            Sugar, UnaryOp, UseImport, UseItems, AST,
         },
     },
 };
@@ -302,6 +302,9 @@ impl Parser {
             match ResIden::try_new(iden) {
                 Some(ResIden::Effect) => self.parse_effect(trees, trees_idx)?,
                 Some(ResIden::Handle) => self.parse_handle(trees, trees_idx)?,
+                Some(ResIden::Raise) => self.parse_raise(trees, trees_idx, false)?,
+                Some(ResIden::Warn) => self.parse_raise(trees, trees_idx, true)?,
+                Some(ResIden::Restart) => self.parse_restart(trees, trees_idx)?,
                 Some(ResIden::If) => self.parse_if(trees, trees_idx)?,
                 Some(ResIden::Match) => self.parse_match(trees, trees_idx)?,
                 Some(ResIden::Mod) => self.parse_mod(trees, trees_idx)?,
@@ -876,12 +879,189 @@ impl Parser {
             ));
         }
 
-        let resume = self.intern_symbol("resume");
+        let caps = HandleCapabilities {
+            resume: self.intern_symbol("resume"),
+            invoke_restart: self.intern_symbol("invoke-restart"),
+            has_restart: self.intern_symbol("has-restart"),
+            available_restarts: self.intern_symbol("available-restarts"),
+            decline: self.intern_symbol("decline"),
+        };
         Ok(Spanned::new(
             AST::Base(Base::Handle {
                 body: Box::new(body),
                 arms,
-                resume,
+                caps,
+            }),
+            Span::combine(&kw_span, &block_span),
+        ))
+    }
+
+    /// Parses `raise <expr>` or `warn <expr>` condition signaling expressions.
+    fn parse_raise(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        is_warning: bool,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if *trees_idx >= trees.len() {
+            let kw = if is_warning { "warn" } else { "raise" };
+            return Err(Syntax::error(
+                &format!("Expected a condition expression after `{}`", kw),
+                &kw_span,
+            ));
+        }
+        let expr = self.expr(trees, trees_idx, Prec::Lambda)?;
+        let span = Span::combine(&kw_span, &expr.span);
+        let node = if is_warning {
+            AST::Base(Base::Warn(Box::new(expr)))
+        } else {
+            AST::Base(Base::Raise(Box::new(expr)))
+        };
+        Ok(Spanned::new(node, span))
+    }
+
+    /// Parses `restart <body> { | <restart-name> <pattern> -> <recovery> }`.
+    fn parse_restart(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+
+        let body_start = *trees_idx;
+        if body_start >= trees.len() {
+            return Err(Syntax::error(
+                "Expected an expression and `{ ... }` restart block after `restart`",
+                &kw_span,
+            ));
+        }
+
+        let (body, arms_block_idx) = if matches!(trees[body_start].item, TokenTree::Block(_))
+            && trees
+                .get(body_start + 1)
+                .is_some_and(|next| matches!(next.item, TokenTree::Block(_)))
+        {
+            let lines = match &trees[body_start].item {
+                TokenTree::Block(lines) => lines,
+                _ => unreachable!(),
+            };
+            let body = self.parse_block(lines, &trees[body_start].span)?;
+            (body, body_start + 1)
+        } else {
+            let mut idx = body_start + 1;
+            while idx < trees.len() && !matches!(trees[idx].item, TokenTree::Block(_)) {
+                idx += 1;
+            }
+            if idx >= trees.len() {
+                return Err(Syntax::error(
+                    "Expected a `{ ... }` restart block after `restart` expression",
+                    &trees[trees.len() - 1].span,
+                ));
+            }
+            let body = self.expr(&trees[body_start..idx], &mut 0, Prec::None)?;
+            (body, idx)
+        };
+
+        let block_tree = &trees[arms_block_idx];
+        let block_span = block_tree.span.clone();
+        let lines = match &block_tree.item {
+            TokenTree::Block(lines) => lines,
+            _ => unreachable!(),
+        };
+        *trees_idx = arms_block_idx + 1;
+
+        let mut arms = Vec::new();
+        for line in lines {
+            let tokens = &line.item;
+            let mut slice_start = 0;
+            let mut arm_slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
+            for (idx, tok) in tokens.iter().enumerate() {
+                if matches!(&tok.item, TokenTree::Op(op) if op == "|") {
+                    if idx > slice_start {
+                        arm_slices.push(&tokens[slice_start..idx]);
+                    }
+                    slice_start = idx + 1;
+                }
+            }
+            if slice_start < tokens.len() {
+                arm_slices.push(&tokens[slice_start..]);
+            }
+
+            for mut slice in arm_slices {
+                if let Some(last) = slice.last() {
+                    if matches!(&last.item, TokenTree::Op(op) if op == ",") {
+                        slice = &slice[..slice.len() - 1];
+                    }
+                }
+                if slice.is_empty() {
+                    continue;
+                }
+
+                let arrow_idx = slice
+                    .iter()
+                    .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "->"))
+                    .ok_or_else(|| {
+                        let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
+                        Syntax::error(
+                            "Expected `restart-name pattern -> body` inside `restart` arm",
+                            &span,
+                        )
+                    })?;
+
+                let lhs = &slice[..arrow_idx];
+                let rhs = &slice[arrow_idx + 1..];
+                if lhs.is_empty() || rhs.is_empty() {
+                    let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
+                    return Err(Syntax::error(
+                        "Expected `restart-name pattern -> body` inside `restart` arm",
+                        &span,
+                    ));
+                }
+
+                let name = match &lhs[0].item {
+                    TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                    other => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Expected a restart name identifier in `restart` arm, found {}",
+                                other
+                            ),
+                            &lhs[0].span,
+                        ))
+                    }
+                };
+
+                let pattern = if lhs.len() == 1 {
+                    Spanned::new(Pattern::Wildcard, lhs[0].span.clone())
+                } else {
+                    let pat_ast = self.expr(&lhs[1..], &mut 0, Prec::None)?;
+                    Pattern::try_from_spanned(pat_ast)
+                        .map_err(|(msg, span)| Syntax::error(&msg, &span))?
+                };
+
+                let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
+                arms.push(RestartArm {
+                    name,
+                    pattern,
+                    body: arm_body,
+                });
+            }
+        }
+
+        if arms.is_empty() {
+            return Err(Syntax::error(
+                "`restart` block must contain at least one recovery arm",
+                &block_span,
+            ));
+        }
+
+        Ok(Spanned::new(
+            AST::Base(Base::Restart {
+                body: Box::new(body),
+                arms,
             }),
             Span::combine(&kw_span, &block_span),
         ))

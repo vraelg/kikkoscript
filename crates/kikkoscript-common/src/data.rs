@@ -51,6 +51,18 @@ pub enum Data {
     /// arm.
     Continuation(ContinuationHandle),
 
+    /// Callable bound to `invoke-restart` inside a `handle` arm; consumes the
+    /// shared one-shot continuation and dispatches to a named live restart.
+    RestartInvoker(ContinuationHandle),
+
+    /// Callable bound to `has-restart` inside a `handle` arm; checks whether a
+    /// named restart is active on the live stack.
+    RestartChecker(Arc<Vec<String>>),
+
+    /// Callable bound to `decline` inside a `handle` arm; forwards the active
+    /// effect/condition (preserving its live restarts) to enclosing handlers.
+    Decliner(ContinuationHandle),
+
     /// `Kind` is a bare nominal tag name used by `Label` / `UnLabel` / `TryUnLabel`.
     Kind(String),
     /// A Label is a nominal tag wrapping an inner value (or `Data::Unit` for
@@ -105,6 +117,9 @@ impl Display for Data {
             Data::Closure(_) => write!(f, "Function"),
             Data::Effect(_, name) => write!(f, "Effect({})", name),
             Data::Continuation(_) => write!(f, "Continuation"),
+            Data::RestartInvoker(_) => write!(f, "RestartInvoker"),
+            Data::RestartChecker(_) => write!(f, "RestartChecker"),
+            Data::Decliner(_) => write!(f, "Decliner"),
             Data::Kind(n) => write!(f, "{}", n),
             Data::Label(n, v) => {
                 if **v == Data::Unit {
@@ -166,6 +181,9 @@ impl Debug for Data {
             Data::Closure(_c) => write!(f, "Closure(...)"),
             Data::Effect(id, name) => write!(f, "Effect({}, {:?})", id.0, name),
             Data::Continuation(_) => write!(f, "Continuation(...)"),
+            Data::RestartInvoker(_) => write!(f, "RestartInvoker(...)"),
+            Data::RestartChecker(r) => write!(f, "RestartChecker({:?})", r),
+            Data::Decliner(_) => write!(f, "Decliner(...)"),
             Data::Kind(n) => write!(f, "Kind({:?})", n),
             Data::Label(n, v) => write!(f, "Label({:?}, {:?})", n, v),
             Data::Unit => write!(f, "Unit"),

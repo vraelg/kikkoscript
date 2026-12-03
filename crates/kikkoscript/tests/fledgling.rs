@@ -1573,7 +1573,8 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
     let token_pool = prop::sample::select(vec![
         "x", "y", "f", "Some", "None", "0", "1", "\"s\"", "_", "()",
         "=", "->", "|", ":", ".", "..", ",", "+", "-", "*", "==",
-        "if", "else", "match", "mod", "use", "effect", "handle", "macro", "type",
+        "if", "else", "match", "mod", "use", "effect", "handle", "restart",
+        "raise", "warn", "macro", "type",
         "{", "}", "[", "]", "(", ")", "{ x = 1 }", "(x)", "[x]", "\n", ";",
     ]);
     let program_strategy = prop::collection::vec(token_pool, 0..16)
@@ -1593,7 +1594,18 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
         .unwrap();
 
     // 3. Former compiler panic inputs must return clean `Err(Syntax)`, never panic
-    for bad in ["(-)", "x: Int", "a b = 1", "type Foo", "x = effect"] {
+    for bad in [
+        "(-)",
+        "x: Int",
+        "a b = 1",
+        "type Foo",
+        "x = effect",
+        "raise",
+        "warn",
+        "restart",
+        "restart 1",
+        "restart 1 {}",
+    ] {
         assert!(compile(Source::source(bad)).is_err(), "`{}` should return Syntax error", bad);
     }
 }
@@ -1671,5 +1683,380 @@ do-twice { step-count = step-count + 1 }
         msg.contains("kebab-case") && msg.contains("x - y"),
         "expected subtraction hint, got:\n{}",
         msg
+    );
+}
+
+#[test]
+fn conditions_system_restarts_policies_and_introspection() {
+    // Classic Common Lisp three-role log parser:
+    //   - `parse-entry` detects bad entries and offers `use-value` + `skip-entry` restarts
+    //   - `parse-all` wraps the batch and offers an outer `abort-batch` restart
+    //   - High-level callers choose completely different recovery policies without
+    //     touching either low-level function.
+    let src = r#"
+parse-entry = raw -> restart {
+    match raw {
+        | "10" -> Ok 10
+        | "30" -> Ok 30
+        | other -> raise (Malformed-Entry { raw: other })
+    }
+} {
+    | use-value v  -> Ok v
+    | skip-entry _ -> Skipped
+}
+
+parse-all = items -> restart {
+    loop = xs -> match xs {
+        | [] -> []
+        | [head, ..tail] -> [parse-entry head] + loop tail
+    }
+    loop items
+} {
+    | abort-batch reason -> [Aborted reason]
+}
+
+entries = ["10", "bad", "30"]
+
+# Policy 1: substitute a fallback value via parameterized restart
+with-fallback = handle (parse-all entries) {
+    | Malformed-Entry _ -> invoke-restart ("use-value", 0)
+}
+
+# Policy 2: skip malformed entries via zero-arg restart shorthand
+with-skip = handle (parse-all entries) {
+    | Malformed-Entry _ -> invoke-restart "skip-entry"
+}
+
+# Policy 3: abort the entire batch via the outer `parse-all` restart
+with-abort = handle (parse-all entries) {
+    | Malformed-Entry { raw: r } -> invoke-restart ("abort-batch", r)
+}
+
+# Policy 4: dynamically inspect active restarts (innermost first!)
+observed-restarts = []
+has-skip = False
+has-nope = True
+with-introspect = handle (parse-all entries) {
+    | Malformed-Entry _ -> {
+        observed-restarts = available-restarts
+        has-skip = has-restart "skip-entry"
+        has-nope = has-restart "does-not-exist"
+        if has-restart "use-value" {
+            invoke-restart ("use-value", 99)
+        } else {
+            invoke-restart "skip-entry"
+        }
+    }
+}
+
+# Policy 5: handler-case style direct abort (omit resume / invoke-restart)
+with-direct-abort = handle (parse-all entries) {
+    | Malformed-Entry { raw: r } -> Failed r
+}
+
+(
+    with-fallback,
+    with-skip,
+    with-abort,
+    observed-restarts,
+    has-skip,
+    has-nope,
+    with-introspect,
+    with-direct-abort,
+)
+"#;
+    let closure = compile(Source::source(src)).expect("conditions program should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::list(vec![
+                Data::Label("Ok".into(), Box::new(Data::Integer(10))),
+                Data::Label("Ok".into(), Box::new(Data::Integer(0))),
+                Data::Label("Ok".into(), Box::new(Data::Integer(30))),
+            ]),
+            Data::list(vec![
+                Data::Label("Ok".into(), Box::new(Data::Integer(10))),
+                Data::Label("Skipped".into(), Box::new(Data::Unit)),
+                Data::Label("Ok".into(), Box::new(Data::Integer(30))),
+            ]),
+            Data::list(vec![Data::Label(
+                "Aborted".into(),
+                Box::new(Data::String("bad".into())),
+            )]),
+            Data::list(vec![
+                Data::String("use-value".into()),
+                Data::String("skip-entry".into()),
+                Data::String("abort-batch".into()),
+            ]),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::list(vec![
+                Data::Label("Ok".into(), Box::new(Data::Integer(10))),
+                Data::Label("Ok".into(), Box::new(Data::Integer(99))),
+                Data::Label("Ok".into(), Box::new(Data::Integer(30))),
+            ]),
+            Data::Label("Failed".into(), Box::new(Data::String("bad".into()))),
+        ])
+    );
+}
+
+#[test]
+fn conditions_decline_observation_warnings_and_effect_isolation() {
+    // 1. Non-unwinding observation with `decline ()` across an unrelated
+    //    intermediate `effect Ask` handler preserves all live restarts!
+    let src_decline = r#"
+effect Ask
+
+audit-log = []
+result = handle (
+    handle (
+        handle (
+            restart {
+                base = Ask ()
+                val = raise (Bad-Input { seen: base })
+                base + val
+            } {
+                | use-value v -> v + 100
+            }
+        ) {
+            | Ask () -> resume 7
+        }
+    ) {
+        | Bad-Input { seen: s } -> {
+            audit-log = audit-log + [s]
+            decline ()
+        }
+    }
+) {
+    | Bad-Input { seen: s } -> invoke-restart ("use-value", s * 2)
+}
+
+# Non-tail `decline ()` also wraps the resumed result cleanly
+wrapped = handle (
+    handle (
+        restart (raise (Step 5)) {
+            | use-value v -> v
+        }
+    ) {
+        | Step _ -> (decline ()) + 1000
+    }
+) {
+    | Step n -> invoke-restart ("use-value", n * 2)
+}
+
+(audit-log, result, wrapped)
+"#;
+    let closure = compile(Source::source(src_decline)).expect("decline program should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::list(vec![Data::Integer(7)]),
+            Data::Integer(114),
+            Data::Integer(1010),
+        ])
+    );
+
+    // 2. Advisory `warn`, `| Warning w -> ...`, strict-warnings promotion,
+    //    and `| Condition c -> ...` catch-all isolated from lexical `effect Ask`.
+    let src_warnings = r#"
+effect Ask
+
+# Unhandled warning auto-resumes with ()
+unhandled-warn = {
+    warn (Deprecated { api: "v1" })
+    42
+}
+
+# `| Warning w -> ...` intercepts warnings while leaving `raise` untouched
+seen-warnings = []
+warning-filter = handle (
+    handle {
+        warn (Deprecated { api: "old-fn" })
+        raise (Serious 9)
+    } {
+        | Warning w -> {
+            seen-warnings = seen-warnings + [w]
+            resume ()
+        }
+    }
+) {
+    | Serious n -> resume (n * 2)
+}
+
+# Strict warnings mode: promote `Warning` to a serious `raise` condition
+strict-warnings = handle (
+    handle {
+        warn (Deprecated { api: "strict-api" })
+        999
+    } {
+        | Warning w -> raise w
+    }
+) {
+    | Deprecated { api: name } -> name
+}
+
+# `| Condition c -> ...` catches any condition without swallowing `effect Ask`
+catch-all = handle (
+    handle {
+        a = Ask ()
+        b = raise (Custom-Err a)
+        a + b
+    } {
+        | Condition c -> match c {
+            | Custom-Err n -> resume (n * 10)
+            | _ -> decline ()
+        }
+    }
+) {
+    | Ask () -> resume 3
+}
+
+(unhandled-warn, seen-warnings, warning-filter, strict-warnings, catch-all)
+"#;
+    let closure = compile(Source::source(src_warnings)).expect("warnings program should compile");
+    assert!(closure.lambda.verify());
+    let mut dep_fields = std::collections::BTreeMap::new();
+    dep_fields.insert("api".into(), Data::String("old-fn".into()));
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(42),
+            Data::list(vec![Data::Label(
+                "Deprecated".into(),
+                Box::new(Data::record(dep_fields)),
+            )]),
+            Data::Integer(18),
+            Data::String("strict-api".into()),
+            Data::Integer(33),
+        ])
+    );
+}
+
+#[test]
+fn conditions_builtin_vm_recovery_and_rust_host_restarts() {
+    // 1. Built-in recoverable VM conditions: Zero-Div (/ and %), Missing-Field, Match-Fail
+    let src_builtin = r#"
+div-rec = handle (10 / 0 + 5) {
+    | Zero-Div { dividend: d, op: "/" } -> resume d
+}
+rem-rec = handle (10 % 0) {
+    | Zero-Div { op: "%" } -> resume 0
+}
+fdiv-rec = handle (10.0 / 0.0) {
+    | Zero-Div _ -> resume 1.5
+}
+field-rec = handle ({ host: "localhost" }.port) {
+    | Missing-Field { field: "port" } -> resume 8080
+}
+match-rec = handle (match Some 7 { | None -> 0 }) {
+    | Match-Fail { value: Some n } -> resume (n * 100)
+}
+(div-rec, rem-rec, fdiv-rec, field-rec, match-rec)
+"#;
+    let closure = compile(Source::source(src_builtin)).expect("builtin recovery should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(15),
+            Data::Integer(0),
+            Data::Float(1.5),
+            Data::Integer(8080),
+            Data::Integer(700),
+        ])
+    );
+
+    // 2. Unhandled condition inside `restart` reports descriptive message + available restarts
+    let err_unhandled = run(compile(Source::source(
+        r#"
+restart (10 / 0) {
+    | use-value v -> v
+    | use-zero _  -> 0
+}
+"#,
+    ))
+    .unwrap())
+    .expect_err("unhandled Zero-Div must error");
+    let err_msg = err_unhandled.to_string();
+    assert!(
+        err_msg.contains("Zero-Div")
+            && err_msg.contains("use-value")
+            && err_msg.contains("use-zero"),
+        "expected Zero-Div with available restarts, got:\n{}",
+        err_msg
+    );
+
+    // 3. Rust host interactive restart recovery across an OS thread boundary!
+    let src_host = r#"
+restart {
+    restart {
+        raise (Config-Missing { key: "port" })
+    } {
+        | use-value v -> v
+    }
+} {
+    | use-default _ -> 3000
+}
+"#;
+    let closure = compile(Source::source(src_host)).unwrap();
+    assert!(closure.lambda.verify());
+    let mut fiber = Fiber::init(closure);
+    match fiber.resume(None).unwrap() {
+        Step::Effect(eff) => {
+            assert!(eff.is_condition());
+            assert!(!eff.is_warning());
+            assert_eq!(eff.restarts(), &["use-value".to_string(), "use-default".to_string()]);
+        }
+        Step::Done(v) => panic!("expected condition, got {:?}", v),
+    }
+
+    // Move suspended Fiber with nested PendingResume::Restart frames to another OS thread
+    let recovered = std::thread::spawn(move || {
+        fiber
+            .resume_signal(Some(kikkoscript::ResumeSignal::InvokeRestart(
+                "use-value".into(),
+                Data::Integer(8443),
+            )))
+            .unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(recovered, Step::Done(Data::Integer(8443)));
+
+    // 4. Error guardrails: nonexistent restart & double-consumption after resume
+    let err_missing_restart = run(compile(Source::source(
+        r#"
+handle (raise (Oops 1)) {
+    | Oops _ -> invoke-restart ("nope", 0)
+}
+"#,
+    ))
+    .unwrap())
+    .expect_err("nonexistent restart must return crisp Trace error");
+    assert!(
+        err_missing_restart.to_string().contains("Restart")
+            && err_missing_restart.to_string().contains("nope"),
+        "unexpected error:\n{}",
+        err_missing_restart
+    );
+
+    let err_double_use = run(compile(Source::source(
+        r#"
+handle (raise (Oops 1)) {
+    | Oops _ -> {
+        a = resume 10
+        decline ()
+    }
+}
+"#,
+    ))
+    .unwrap())
+    .expect_err("calling decline after resume must error");
+    assert!(
+        err_double_use.to_string().contains("already been invoked"),
+        "unexpected error:\n{}",
+        err_double_use
     );
 }

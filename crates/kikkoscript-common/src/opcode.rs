@@ -106,8 +106,17 @@ pub enum Opcode {
     /// Initializes a cycle-free [`RecGroup`] across `count` local slots:
     /// `InitRecGroup <count> <local_0> ... <local_{count-1}>`.
     InitRecGroup = 49,
+    /// Pops a condition value and signals a fatal condition (`CONDITION_EFFECT_ID`).
+    Raise = 50,
+    /// Pops a warning value and signals an advisory warning (`WARNING_EFFECT_ID`).
+    Warn = 51,
+    /// Pops restart dispatch closure, restart names list, and body thunk,
+    /// installing a live `restart` scope around the body.
+    Restart = 52,
+    /// Pops a value and pushes `True` if it is a Condition or Warning effect.
+    IsCondition = 53,
     /// Does nothing. Must always be last.
-    Noop = 50,
+    Noop = 54,
 }
 
 impl Opcode {
@@ -173,7 +182,11 @@ impl Opcode {
             47 => Opcode::TryRecordField,
             48 => Opcode::LoadSelf,
             49 => Opcode::InitRecGroup,
-            50 => Opcode::Noop,
+            50 => Opcode::Raise,
+            51 => Opcode::Warn,
+            52 => Opcode::Restart,
+            53 => Opcode::IsCondition,
+            54 => Opcode::Noop,
             _ => return None,
         })
     }

@@ -120,6 +120,10 @@ impl Lambda {
             | Opcode::GreaterEqual
             | Opcode::LoadSelf
             | Opcode::InitRecGroup
+            | Opcode::Raise
+            | Opcode::Warn
+            | Opcode::Restart
+            | Opcode::IsCondition
             | Opcode::Noop => vec![],
         }
     }

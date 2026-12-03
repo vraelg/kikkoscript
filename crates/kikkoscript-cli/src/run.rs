@@ -20,7 +20,7 @@ pub fn run(path: PathBuf) -> Result<(), String> {
         if let Some(res) = kernel::handle_io(&mut effect, &mut stdout) {
             res
         } else {
-            Err(format!("Unhandled effect `{}`", effect.name()))
+            Err(effect.format_unhandled())
         }
     })
     .map_err(|e| e.to_string())?;

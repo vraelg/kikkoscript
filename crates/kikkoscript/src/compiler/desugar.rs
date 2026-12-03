@@ -3,7 +3,7 @@ use crate::{
     compiler::syntax::Syntax,
     construct::{
         symbol::SharedSymbol,
-        tree::{Base, BinOp, HandleArm, Lambda, MatchArm, Sugar, AST, CST},
+        tree::{Base, BinOp, HandleArm, Lambda, MatchArm, RestartArm, Sugar, AST, CST},
     },
 };
 
@@ -138,7 +138,22 @@ impl Desugarer {
                     .collect::<Result<Vec<_>, Syntax>>()?,
             ),
             Base::Effect(s, name) => Base::Effect(s, name),
-            Base::Handle { body, arms, resume } => Base::Handle {
+            Base::Raise(e) => Base::Raise(Box::new(Desugarer::walk(*e)?)),
+            Base::Warn(e) => Base::Warn(Box::new(Desugarer::walk(*e)?)),
+            Base::Restart { body, arms } => Base::Restart {
+                body: Box::new(Desugarer::walk(*body)?),
+                arms: arms
+                    .into_iter()
+                    .map(|arm| {
+                        Ok(RestartArm {
+                            name: arm.name,
+                            pattern: arm.pattern,
+                            body: Desugarer::walk(arm.body)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Syntax>>()?,
+            },
+            Base::Handle { body, arms, caps } => Base::Handle {
                 body: Box::new(Desugarer::walk(*body)?),
                 arms: arms
                     .into_iter()
@@ -150,7 +165,7 @@ impl Desugarer {
                         })
                     })
                     .collect::<Result<Vec<_>, Syntax>>()?,
-                resume,
+                caps,
             },
         })
     }

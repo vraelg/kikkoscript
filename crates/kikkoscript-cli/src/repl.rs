@@ -63,11 +63,10 @@ impl ReplSession {
         let closure = compile(Source::source(&program)).map_err(|e| e.to_string())?;
         let mut performed_io = false;
         let val = run_with_handler(closure, |mut eff| {
-            if eff.name() == "Write" {
+            if eff.name() == "Write" || eff.is_warning() {
                 performed_io = true;
             }
-            kernel::handle_io(&mut eff, out)
-                .unwrap_or_else(|| Err(format!("Unhandled effect `{}`", eff.name())))
+            kernel::handle_io(&mut eff, out).unwrap_or_else(|| Err(eff.format_unhandled()))
         })
         .map_err(|e| e.to_string())?;
 
@@ -175,5 +174,21 @@ mod tests {
         );
         // `Write "once\n"` must not have been replayed during `fib 10`.
         assert_eq!(String::from_utf8(out).unwrap(), "once\n");
+
+        // Unhandled `warn` auto-resumes with `()` and does not break the session,
+        // while unhandled conditions report their structured message + restarts.
+        let mut out2 = Vec::new();
+        assert_eq!(
+            session.eval("warn (Deprecated \"old\")", &mut out2).unwrap(),
+            None
+        );
+        let err = session
+            .eval("restart (10 / 0) { | use-zero _ -> 0 }", &mut out2)
+            .expect_err("unhandled Zero-Div should format cleanly in REPL");
+        assert!(
+            err.contains("Zero-Div") && err.contains("use-zero"),
+            "unexpected REPL condition error:\n{}",
+            err
+        );
     }
 }

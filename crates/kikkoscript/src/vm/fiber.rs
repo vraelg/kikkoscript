@@ -21,11 +21,46 @@ use crate::{
 /// stack-overflow [`Trace`] instead of exhausting host memory.
 pub const DEFAULT_MAX_FRAMES: usize = 1024;
 
+/// Control signal fed into a suspended [`Fiber`] via [`Fiber::resume_signal`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResumeSignal {
+    /// Normal value resumption (e.g. `resume 42`).
+    Value(Data),
+    /// Lisp-style restart invocation targeting a live `restart` scope on the
+    /// suspended stack (e.g. `invoke-restart ("use-value", 0)`).
+    InvokeRestart(String, Data),
+}
+
 /// One-shot delimited continuation state stored inside [`ContinuationHandle`].
 struct Continuation {
     fiber: Fiber,
     dispatch: Closure,
     span: Span,
+    /// Exact original effect/condition (including active `restarts`) so
+    /// `decline ()` and handler fallthrough forward it losslessly.
+    original_effect: Effect,
+}
+
+#[derive(Debug)]
+enum PendingResume {
+    /// A `handle` block declined/forwarded an effect upward and is awaiting
+    /// the outer handler's [`ResumeSignal`] to pass back into `child`.
+    Forward {
+        child: Box<Fiber>,
+        dispatch: Closure,
+        span: Span,
+        tail_call: bool,
+    },
+    /// A `restart` scope appended its restart names to a bubbling condition
+    /// and yielded it upward; on resume, either catches a matching
+    /// `InvokeRestart` or forwards the signal down into `child`.
+    Restart {
+        child: Box<Fiber>,
+        names: Vec<String>,
+        dispatch: Closure,
+        span: Span,
+        tail_call: bool,
+    },
 }
 
 /// Result of advancing a [`Fiber`] until it either completes or raises an
@@ -52,6 +87,7 @@ pub struct Fiber {
     pub stack: Stack,
     pub ip: usize,
     awaiting_effect: bool,
+    pending: Option<PendingResume>,
     max_frames: usize,
     step_budget: Option<usize>,
 }
@@ -71,6 +107,7 @@ impl Fiber {
             stack: Stack::init(),
             ip: 0,
             awaiting_effect: false,
+            pending: None,
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
         };
@@ -194,7 +231,7 @@ impl Fiber {
             Opcode::Handler => self.handler(),
             Opcode::List => self.list().map(|()| Tick::Continue),
             Opcode::Record => self.record().map(|()| Tick::Continue),
-            Opcode::Field => self.field().map(|()| Tick::Continue),
+            Opcode::Field => self.field(),
             Opcode::UnData => self.un_data().map(|()| Tick::Continue),
             Opcode::UnLabel => self.un_label().map(|()| Tick::Continue),
             Opcode::UnTuple => self.un_tuple().map(|()| Tick::Continue),
@@ -205,8 +242,8 @@ impl Fiber {
             Opcode::Sub => self.sub().map(|()| Tick::Continue),
             Opcode::Neg => self.neg().map(|()| Tick::Continue),
             Opcode::Mul => self.mul().map(|()| Tick::Continue),
-            Opcode::Div => self.div().map(|()| Tick::Continue),
-            Opcode::Rem => self.rem().map(|()| Tick::Continue),
+            Opcode::Div => self.div(),
+            Opcode::Rem => self.rem(),
             Opcode::Pow => self.pow().map(|()| Tick::Continue),
             Opcode::Equal => self.equal().map(|()| Tick::Continue),
             Opcode::NotEqual => self.not_equal().map(|()| Tick::Continue),
@@ -221,9 +258,13 @@ impl Fiber {
             Opcode::TryTupleLen => self.try_tuple_len().map(|()| Tick::Continue),
             Opcode::TryListLen => self.try_list_len().map(|()| Tick::Continue),
             Opcode::TryRecordField => self.try_record_field().map(|()| Tick::Continue),
-            Opcode::MatchFail => self.match_fail().map(|()| Tick::Continue),
+            Opcode::MatchFail => self.match_fail(),
             Opcode::LoadSelf => self.load_self().map(|()| Tick::Continue),
             Opcode::InitRecGroup => self.init_rec_group().map(|()| Tick::Continue),
+            Opcode::Raise => self.raise_condition(false),
+            Opcode::Warn => self.raise_condition(true),
+            Opcode::Restart => self.restart(),
+            Opcode::IsCondition => self.is_condition().map(|()| Tick::Continue),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
         }
     }
@@ -252,9 +293,54 @@ impl Fiber {
     /// Pass `None` on initial launch, and `Some(value)` when resuming after
     /// handling a yielded [`Step::Effect`].
     pub fn resume(&mut self, input: Option<Data>) -> Result<Step, Trace> {
+        self.resume_signal(input.map(ResumeSignal::Value))
+    }
+
+    /// Advances this fiber with a full [`ResumeSignal`] (supporting both value
+    /// resumption and Lisp-style [`ResumeSignal::InvokeRestart`]).
+    pub fn resume_signal(&mut self, input: Option<ResumeSignal>) -> Result<Step, Trace> {
         if self.awaiting_effect {
             self.awaiting_effect = false;
-            self.stack.push_data(input.unwrap_or(Data::Unit));
+            let signal = input.unwrap_or(ResumeSignal::Value(Data::Unit));
+
+            if let Some(pending) = self.pending.take() {
+                let tick = match pending {
+                    PendingResume::Forward {
+                        child,
+                        dispatch,
+                        span,
+                        tail_call,
+                    } => self.drive_handled(*child, dispatch, span, Some(signal), tail_call),
+                    PendingResume::Restart {
+                        child,
+                        names,
+                        dispatch,
+                        span,
+                        tail_call,
+                    } => self.resume_restart(*child, names, dispatch, span, signal, tail_call),
+                };
+                match tick {
+                    Ok(Tick::Continue) => {}
+                    Ok(Tick::Yield(effect)) => {
+                        self.awaiting_effect = true;
+                        return Ok(Step::Effect(effect));
+                    }
+                    Err(trace) => return Err(self.unwind_trace(trace)),
+                }
+            } else {
+                match signal {
+                    ResumeSignal::Value(val) => self.stack.push_data(val),
+                    ResumeSignal::InvokeRestart(name, _) => {
+                        let span = self.closure.lambda.index_span(self.ip.saturating_sub(1));
+                        let trace = Trace::error(
+                            "Restart",
+                            &format!("No active restart named `{}` on the live stack", name),
+                            vec![span],
+                        );
+                        return Err(self.unwind_trace(trace));
+                    }
+                }
+            }
         }
 
         while !self.is_terminated() {
@@ -287,38 +373,53 @@ impl Fiber {
         Ok(Step::Done(value))
     }
 
-    /// Runs this fiber purely without any effect handlers.
-    /// Any raised effect produces an unhandled-effect runtime [`Trace`].
-    pub fn run(&mut self) -> Result<(), Trace> {
-        match self.resume(None)? {
-            Step::Done(val) => {
-                self.stack.push_data(val);
-                Ok(())
-            }
-            Step::Effect(effect) => {
-                let span = self.closure.lambda.index_span(self.ip.saturating_sub(1));
-                let trace = Trace::error(
-                    "Effect",
-                    &format!("Unhandled effect `{}`", effect.name()),
-                    vec![span],
-                );
-                Err(self.unwind_trace(trace))
-            }
+    fn collect_pending_spans(&self, spans: &mut Vec<Span>) {
+        if let Some(pending) = &self.pending {
+            let child = match pending {
+                PendingResume::Forward { child, .. } => child,
+                PendingResume::Restart { child, .. } => child,
+            };
+            child.collect_pending_spans(spans);
+            let child_span = child.closure.lambda.index_span(child.ip.saturating_sub(1));
+            spans.push(child_span);
         }
+    }
+
+    fn unhandled_effect_trace(&mut self, effect: &Effect) -> Trace {
+        let mut spans = Vec::new();
+        self.collect_pending_spans(&mut spans);
+        spans.push(self.closure.lambda.index_span(self.ip.saturating_sub(1)));
+        let kind = if effect.is_condition() {
+            "Condition"
+        } else {
+            "Effect"
+        };
+        let trace = Trace::error(kind, &effect.format_unhandled(), spans);
+        self.unwind_trace(trace)
+    }
+
+    /// Runs this fiber purely without any effect handlers.
+    /// Any raised effect or serious condition produces a runtime [`Trace`];
+    /// advisory warnings auto-resume with `()`.
+    pub fn run(&mut self) -> Result<(), Trace> {
+        let val = self.eval()?;
+        self.stack.push_data(val);
+        Ok(())
     }
 
     /// Runs this fiber to completion and returns the top-of-stack result value.
     pub fn eval(&mut self) -> Result<Data, Trace> {
-        match self.resume(None)? {
-            Step::Done(val) => Ok(val),
-            Step::Effect(effect) => {
-                let span = self.closure.lambda.index_span(self.ip.saturating_sub(1));
-                let trace = Trace::error(
-                    "Effect",
-                    &format!("Unhandled effect `{}`", effect.name()),
-                    vec![span],
-                );
-                Err(self.unwind_trace(trace))
+        let mut input = None;
+        loop {
+            match self.resume_signal(input)? {
+                Step::Done(val) => return Ok(val),
+                Step::Effect(effect) => {
+                    if effect.is_warning() {
+                        input = Some(ResumeSignal::Value(Data::Unit));
+                        continue;
+                    }
+                    return Err(self.unhandled_effect_trace(&effect));
+                }
             }
         }
     }
@@ -580,7 +681,117 @@ impl Fiber {
         self.done()
     }
 
-    /// Installs an in-language deep effect handler (`handle <body> { ... }`).
+    /// Signals a Lisp-style condition (`raise`) or advisory warning (`warn`).
+    fn raise_condition(&mut self, is_warning: bool) -> Result<Tick, Trace> {
+        let cond = self.stack.pop_data();
+        self.next();
+        let eff = if is_warning {
+            Effect::warning(cond)
+        } else {
+            Effect::condition(cond)
+        };
+        Ok(Tick::Yield(eff))
+    }
+
+    /// Checks whether the top-of-stack value is a Condition or Warning effect.
+    #[inline]
+    fn is_condition(&mut self) -> Result<(), Trace> {
+        let val = self.stack.pop_data();
+        let matched = matches!(val, Data::Effect(id, _) if id.is_condition());
+        self.stack.push_data(Data::Boolean(matched));
+        self.done()
+    }
+
+    /// Installs a `restart <body> { | <name> <pat> -> <recovery> }` scope.
+    fn restart(&mut self) -> Result<Tick, Trace> {
+        let dispatch = match self.stack.pop_data() {
+            Data::Closure(c) => *c,
+            other => unreachable!("Expected restart dispatch Closure, found {:?}", other),
+        };
+        let names = match self.stack.pop_data() {
+            Data::List(items) => items
+                .iter()
+                .map(|d| match d {
+                    Data::String(s) => s.clone(),
+                    other => unreachable!("Expected String restart name, found {:?}", other),
+                })
+                .collect::<Vec<String>>(),
+            other => unreachable!("Expected restart names List, found {:?}", other),
+        };
+        let body_thunk = match self.stack.pop_data() {
+            Data::Closure(c) => *c,
+            other => unreachable!("Expected restart body thunk Closure, found {:?}", other),
+        };
+        let span = self.current_span();
+
+        self.next();
+        let tail_call =
+            !self.is_terminated() && Opcode::Return == Opcode::from_byte(self.peek_byte());
+
+        let mut child = Fiber::init_call(body_thunk, Data::Unit, span.clone());
+        child.max_frames = self.max_frames;
+        child.step_budget = self.step_budget;
+        self.drive_restart(child, names, dispatch, span, None, tail_call)
+    }
+
+    fn drive_restart(
+        &mut self,
+        mut child: Fiber,
+        names: Vec<String>,
+        dispatch: Closure,
+        span: Span,
+        resume_input: Option<ResumeSignal>,
+        tail_call: bool,
+    ) -> Result<Tick, Trace> {
+        child.step_budget = self.step_budget;
+        let stepped = child.resume_signal(resume_input);
+        self.step_budget = child.step_budget;
+        match stepped? {
+            Step::Done(val) => {
+                self.stack.push_data(val);
+                Ok(Tick::Continue)
+            }
+            Step::Effect(mut effect) => {
+                if effect.is_condition() {
+                    effect.add_restarts(&names);
+                }
+                self.pending = Some(PendingResume::Restart {
+                    child: Box::new(child),
+                    names,
+                    dispatch,
+                    span,
+                    tail_call,
+                });
+                Ok(Tick::Yield(effect))
+            }
+        }
+    }
+
+    fn resume_restart(
+        &mut self,
+        child: Fiber,
+        names: Vec<String>,
+        dispatch: Closure,
+        span: Span,
+        signal: ResumeSignal,
+        tail_call: bool,
+    ) -> Result<Tick, Trace> {
+        match signal {
+            ResumeSignal::InvokeRestart(ref name, ref arg)
+                if names.iter().any(|offered| offered == name) =>
+            {
+                // This `restart` scope owns `name`: drop the suspended inner
+                // fiber cleanly and run the matching recovery arm.
+                drop(child);
+                let dispatch_arg = Data::Tuple(vec![Data::String(name.clone()), arg.clone()]);
+                self.enter_closure(dispatch, dispatch_arg, tail_call)?;
+                Ok(Tick::Continue)
+            }
+            other => self.drive_restart(child, names, dispatch, span, Some(other), tail_call),
+        }
+    }
+
+    /// Installs an in-language deep effect/condition handler (`handle <body> { ... }`).
     /// Pops `dispatch_fn` and `body_thunk` off the stack and starts executing
     /// `body_thunk ()` inside a child [`Fiber`].
     fn handler(&mut self) -> Result<Tick, Trace> {
@@ -605,20 +816,20 @@ impl Fiber {
     }
 
     /// Advances a handled child [`Fiber`] until it completes or yields an
-    /// effect. If an effect is raised, wraps the suspended child in a one-shot
-    /// [`ContinuationHandle`] and enters `dispatch((eff, payload, resume))`
-    /// in the current fiber (preserving tail-call optimization when `tail_call`
-    /// is true).
+    /// effect/condition. If yielded, wraps the suspended child in a one-shot
+    /// [`ContinuationHandle`] and enters `dispatch` with all 7 handler
+    /// capabilities (`raised_eff`, `payload`, `resume`, `invoke-restart`,
+    /// `has-restart`, `available-restarts`, `decline`).
     fn drive_handled(
         &mut self,
         mut child: Fiber,
         dispatch: Closure,
         span: Span,
-        resume_input: Option<Data>,
+        resume_input: Option<ResumeSignal>,
         tail_call: bool,
     ) -> Result<Tick, Trace> {
         child.step_budget = self.step_budget;
-        let stepped = child.resume(resume_input);
+        let stepped = child.resume_signal(resume_input);
         self.step_budget = child.step_budget;
         match stepped? {
             Step::Done(val) => {
@@ -626,6 +837,11 @@ impl Fiber {
                 Ok(Tick::Continue)
             }
             Step::Effect(effect) => {
+                let original_effect = effect.clone();
+                let restarts_vec = effect.restarts().to_vec();
+                let restarts_arc = Arc::new(restarts_vec.clone());
+                let available_restarts =
+                    Data::list(restarts_vec.into_iter().map(Data::String).collect());
                 let raised_eff = Data::Effect(effect.id(), effect.name().to_owned());
                 let payload = effect.into_data();
                 let cont = ContinuationHandle(Arc::new(Mutex::new(Some(Box::new(
@@ -633,12 +849,17 @@ impl Fiber {
                         fiber: child,
                         dispatch: dispatch.clone(),
                         span,
+                        original_effect,
                     },
                 )))));
                 let dispatch_arg = Data::Tuple(vec![
                     raised_eff,
                     payload,
-                    Data::Continuation(cont),
+                    Data::Continuation(cont.clone()),
+                    Data::RestartInvoker(cont.clone()),
+                    Data::RestartChecker(restarts_arc),
+                    available_restarts,
+                    Data::Decliner(cont),
                 ]);
                 self.enter_closure(dispatch, dispatch_arg, tail_call)?;
                 Ok(Tick::Continue)
@@ -731,9 +952,104 @@ impl Fiber {
                     cont.fiber,
                     cont.dispatch,
                     cont.span,
-                    Some(arg),
+                    Some(ResumeSignal::Value(arg)),
                     tail_call,
                 );
+            }
+            Data::RestartInvoker(handle) => {
+                let (restart_name, restart_arg) = match arg {
+                    Data::String(name) => (name, Data::Unit),
+                    Data::Tuple(mut elems) if elems.len() == 2 => {
+                        let val = elems.pop().unwrap();
+                        let name = match elems.pop().unwrap() {
+                            Data::String(s) => s,
+                            other => {
+                                return Err(Trace::error(
+                                    "Restart",
+                                    &format!(
+                                        "Expected restart name String as first tuple element, found '{}'",
+                                        other
+                                    ),
+                                    vec![self.current_span()],
+                                ))
+                            }
+                        };
+                        (name, val)
+                    }
+                    other => {
+                        return Err(Trace::error(
+                            "Restart",
+                            &format!(
+                                "Expected `invoke-restart (\"name\", value)` or `invoke-restart \"name\"`, found '{}'",
+                                other
+                            ),
+                            vec![self.current_span()],
+                        ))
+                    }
+                };
+
+                let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
+                    Trace::error(
+                        "Effect",
+                        "One-shot continuation has already been invoked or declined",
+                        vec![self.current_span()],
+                    )
+                })?;
+                let cont = *boxed
+                    .downcast::<Continuation>()
+                    .expect("ContinuationHandle must contain a Continuation");
+
+                self.next();
+                let tail_call = !self.is_terminated()
+                    && Opcode::Return == Opcode::from_byte(self.peek_byte());
+
+                return self.drive_handled(
+                    cont.fiber,
+                    cont.dispatch,
+                    cont.span,
+                    Some(ResumeSignal::InvokeRestart(restart_name, restart_arg)),
+                    tail_call,
+                );
+            }
+            Data::RestartChecker(names) => {
+                let name = match arg {
+                    Data::String(s) => s,
+                    other => {
+                        return Err(Trace::error(
+                            "Restart",
+                            &format!("`has-restart` expects a restart name String, found '{}'", other),
+                            vec![self.current_span()],
+                        ))
+                    }
+                };
+                self.stack
+                    .push_data(Data::Boolean(names.iter().any(|n| n == &name)));
+                self.next();
+                return Ok(Tick::Continue);
+            }
+            Data::Decliner(handle) => {
+                let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
+                    Trace::error(
+                        "Effect",
+                        "Cannot `decline`: continuation has already been invoked",
+                        vec![self.current_span()],
+                    )
+                })?;
+                let cont = *boxed
+                    .downcast::<Continuation>()
+                    .expect("ContinuationHandle must contain a Continuation");
+
+                self.next();
+                let tail_call = !self.is_terminated()
+                    && Opcode::Return == Opcode::from_byte(self.peek_byte());
+
+                self.pending = Some(PendingResume::Forward {
+                    child: Box::new(cont.fiber),
+                    dispatch: cont.dispatch,
+                    span: cont.span,
+                    tail_call,
+                });
+                return Ok(Tick::Yield(cont.original_effect));
             }
             o => {
                 return Err(Trace::error(
@@ -915,24 +1231,42 @@ impl Fiber {
         self.done()
     }
 
-    fn div(&mut self) -> Result<(), Trace> {
+    fn zero_div_condition(dividend: Data, divisor: Data, op: &str) -> Effect {
+        let mut fields = BTreeMap::new();
+        fields.insert("dividend".into(), dividend);
+        fields.insert("divisor".into(), divisor);
+        fields.insert("op".into(), Data::String(op.into()));
+        fields.insert(
+            "message".into(),
+            Data::String(if op == "%" {
+                "Division by zero in remainder".into()
+            } else {
+                "Division by zero".into()
+            }),
+        );
+        Effect::condition(Data::Label("Zero-Div".into(), Box::new(Data::record(fields))))
+    }
+
+    fn div(&mut self) -> Result<Tick, Trace> {
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = match (left, right) {
-            (Data::Float(_), Data::Float(r)) if r == 0.0 => {
-                return Err(Trace::error(
-                    "Arithmetic",
-                    "Division by zero",
-                    vec![self.current_span()],
-                ))
+            (Data::Float(l), Data::Float(r)) if r == 0.0 => {
+                self.next();
+                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                    Data::Float(l),
+                    Data::Float(r),
+                    "/",
+                )));
             }
             (Data::Float(l), Data::Float(r)) => Data::Float(l / r),
-            (Data::Integer(_), Data::Integer(0)) => {
-                return Err(Trace::error(
-                    "Arithmetic",
-                    "Division by zero",
-                    vec![self.current_span()],
-                ))
+            (Data::Integer(l), Data::Integer(0)) => {
+                self.next();
+                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                    Data::Integer(l),
+                    Data::Integer(0),
+                    "/",
+                )));
             }
             (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_div(r).ok_or_else(
                 || {
@@ -952,27 +1286,30 @@ impl Fiber {
             }
         };
         self.stack.push_data(result);
-        self.done()
+        self.done()?;
+        Ok(Tick::Continue)
     }
 
-    fn rem(&mut self) -> Result<(), Trace> {
+    fn rem(&mut self) -> Result<Tick, Trace> {
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = match (left, right) {
-            (Data::Float(_), Data::Float(r)) if r == 0.0 => {
-                return Err(Trace::error(
-                    "Arithmetic",
-                    "Division by zero in remainder",
-                    vec![self.current_span()],
-                ))
+            (Data::Float(l), Data::Float(r)) if r == 0.0 => {
+                self.next();
+                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                    Data::Float(l),
+                    Data::Float(r),
+                    "%",
+                )));
             }
             (Data::Float(l), Data::Float(r)) => Data::Float(l.rem_euclid(r)),
-            (Data::Integer(_), Data::Integer(0)) => {
-                return Err(Trace::error(
-                    "Arithmetic",
-                    "Division by zero in remainder",
-                    vec![self.current_span()],
-                ))
+            (Data::Integer(l), Data::Integer(0)) => {
+                self.next();
+                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                    Data::Integer(l),
+                    Data::Integer(0),
+                    "%",
+                )));
             }
             (Data::Integer(l), Data::Integer(r)) => {
                 Data::Integer(l.checked_rem_euclid(r).ok_or_else(|| {
@@ -992,7 +1329,8 @@ impl Fiber {
             }
         };
         self.stack.push_data(result);
-        self.done()
+        self.done()?;
+        Ok(Tick::Continue)
     }
 
     fn pow(&mut self) -> Result<(), Trace> {
@@ -1176,16 +1514,20 @@ impl Fiber {
         Ok(())
     }
 
-    fn match_fail(&mut self) -> Result<(), Trace> {
+    fn match_fail(&mut self) -> Result<Tick, Trace> {
         let unmatched = self.stack.pop_data();
-        Err(Trace::error(
-            "Pattern Matching",
-            &format!(
-                "Non-exhaustive match: value '{}' did not match any arm",
-                unmatched
-            ),
-            vec![self.current_span()],
-        ))
+        let message = format!(
+            "Non-exhaustive match: value '{}' did not match any arm",
+            unmatched
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert("value".into(), unmatched);
+        fields.insert("message".into(), Data::String(message));
+        self.next();
+        Ok(Tick::Yield(Effect::condition(Data::Label(
+            "Match-Fail".into(),
+            Box::new(Data::record(fields)),
+        ))))
     }
 
     #[inline]
@@ -1312,7 +1654,7 @@ impl Fiber {
         self.done()
     }
 
-    fn field(&mut self) -> Result<(), Trace> {
+    fn field(&mut self) -> Result<Tick, Trace> {
         let key = match self.stack.pop_data() {
             Data::String(s) => s,
             other => unreachable!("Expected String field name, found {:?}", other),
@@ -1327,15 +1669,25 @@ impl Fiber {
                 ))
             }
         };
-        let value = record.get(&key).cloned().ok_or_else(|| {
-            Trace::error(
-                "Field",
-                &format!("Record has no field `{}`", key),
-                vec![self.current_span()],
-            )
-        })?;
-        self.stack.push_data(value);
-        self.done()
+        match record.get(&key).cloned() {
+            Some(value) => {
+                self.stack.push_data(value);
+                self.done()?;
+                Ok(Tick::Continue)
+            }
+            None => {
+                let message = format!("Record has no field `{}`", key);
+                let mut fields = BTreeMap::new();
+                fields.insert("field".into(), Data::String(key));
+                fields.insert("record".into(), Data::Record(record));
+                fields.insert("message".into(), Data::String(message));
+                self.next();
+                Ok(Tick::Yield(Effect::condition(Data::Label(
+                    "Missing-Field".into(),
+                    Box::new(Data::record(fields)),
+                ))))
+            }
+        }
     }
 
     fn un_record(&mut self) -> Result<(), Trace> {
