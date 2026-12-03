@@ -1,10 +1,32 @@
-use std::{collections::HashMap, fmt::Debug, hash::Hash};
+//! Lexical [`Scope`] tracking for local variables, closure captures, and
+//! isolated `match`-arm bindings.
+//!
+//! A `match` arm executes inside its enclosing function’s stack frame (avoiding
+//! per-arm closure allocation and preserving tail-call optimization), yet its
+//! pattern variables must be lexically isolated from sibling arms and allowed
+//! to shadow outer variables of the same name.
+//!
+//! [`Scope`] achieves this cleanly:
+//! - Every pattern variable receives a fresh [`UniqueSymbol`] stored in
+//!   `locals` (reserving a real slot in the enclosing frame so nested closures
+//!   inside the arm can capture it normally).
+//! - While walking an arm, its bindings are pushed onto `arm_shadows` so name
+//!   resolution sees them before outer variables.
+//! - When leaving the arm, the shadow map is popped and those unique symbols
+//!   are added to `expired_arm_locals`: they keep their stack slots in
+//!   `locals`, while future name lookups ignore them so sibling arms resolve
+//!   outer variables instead.
 
-use crate::construct::symbol::UniqueSymbol;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Debug,
+    hash::Hash,
+};
+
+use crate::construct::symbol::{SharedSymbol, UniqueSymbol};
 
 /// Represents an ordered set of elements with O(1) membership checking.
-/// Note that this is insert-only.
-/// Should be treated like an allocation pool.
+/// Keeps indices dense (`0..self.len()`) across insertions and removals.
 #[derive(Clone, PartialEq)]
 pub struct VecSet<T: Eq + Hash + Clone> {
     order: Vec<T>,
@@ -28,8 +50,6 @@ impl<T: Eq + Hash + Clone + Debug> VecSet<T> {
         }
     }
 
-    /// Push a member onto the Vec.
-    /// Does not check if the member already exists in the Vec.
     pub fn push(&mut self, item: T) {
         if !self.contains(&item) {
             self.members.insert(item.clone(), self.order.len());
@@ -72,6 +92,11 @@ impl<T: Eq + Hash + Clone + Debug> VecSet<T> {
 pub struct Scope {
     pub locals: VecSet<UniqueSymbol>,
     pub nonlocals: VecSet<UniqueSymbol>,
+    /// Stack of active `match`-arm lexical bindings shadowing outer locals.
+    arm_shadows: Vec<HashMap<SharedSymbol, UniqueSymbol>>,
+    /// Unique locals belonging to completed `match` arms (still occupying frame
+    /// slots for codegen, but invisible to later name lookups).
+    expired_arm_locals: HashSet<UniqueSymbol>,
 }
 
 impl Scope {
@@ -79,7 +104,43 @@ impl Scope {
         Scope {
             locals: VecSet::new(),
             nonlocals: VecSet::new(),
+            arm_shadows: Vec::new(),
+            expired_arm_locals: HashSet::new(),
         }
+    }
+
+    pub fn enter_arm(&mut self) {
+        self.arm_shadows.push(HashMap::new());
+    }
+
+    pub fn bind_arm_local(&mut self, shared: SharedSymbol, unique: UniqueSymbol) {
+        self.locals.push(unique);
+        if let Some(frame) = self.arm_shadows.last_mut() {
+            if let Some(previous) = frame.insert(shared, unique) {
+                self.expired_arm_locals.insert(previous);
+            }
+        }
+    }
+
+    pub fn exit_arm(&mut self) {
+        if let Some(frame) = self.arm_shadows.pop() {
+            for unique in frame.into_values() {
+                self.expired_arm_locals.insert(unique);
+            }
+        }
+    }
+
+    pub fn lookup_arm_shadow(&self, shared: SharedSymbol) -> Option<UniqueSymbol> {
+        for frame in self.arm_shadows.iter().rev() {
+            if let Some(&unique) = frame.get(&shared) {
+                return Some(unique);
+            }
+        }
+        None
+    }
+
+    pub fn is_expired_arm_local(&self, unique: UniqueSymbol) -> bool {
+        self.expired_arm_locals.contains(&unique)
     }
 
     pub fn is_local(&self, unique_symbol: UniqueSymbol) -> bool {

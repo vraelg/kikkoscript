@@ -92,7 +92,12 @@ impl Lambda {
             Opcode::UnData => vec![],
             Opcode::UnLabel => vec![],
             Opcode::UnTuple => vec![usize::MAX], // TODO: stricter bounds
-            Opcode::Jump | Opcode::JumpIfFalse => vec![],
+            Opcode::Jump
+            | Opcode::JumpIfFalse
+            | Opcode::TryUnData
+            | Opcode::TryUnLabel
+            | Opcode::TryTupleLen
+            | Opcode::MatchFail => vec![],
             Opcode::Add
             | Opcode::Sub
             | Opcode::Neg
@@ -131,7 +136,10 @@ impl Lambda {
             };
 
             index += 1;
-            if matches!(opcode, Opcode::Jump | Opcode::JumpIfFalse) {
+            if matches!(
+                opcode,
+                Opcode::Jump | Opcode::JumpIfFalse | Opcode::TryUnData | Opcode::TryUnLabel
+            ) {
                 if index + 4 > self.code.len() {
                     return false;
                 }
@@ -145,6 +153,22 @@ impl Lambda {
                     return false;
                 }
                 index += 4;
+                continue;
+            }
+            if opcode == Opcode::TryTupleLen {
+                if index + 8 > self.code.len() {
+                    return false;
+                }
+                let target = u32::from_le_bytes([
+                    self.code[index + 4],
+                    self.code[index + 5],
+                    self.code[index + 6],
+                    self.code[index + 7],
+                ]) as usize;
+                if target > self.code.len() {
+                    return false;
+                }
+                index += 8;
                 continue;
             }
             let bounds = self.bounds(opcode);
@@ -169,6 +193,17 @@ impl Lambda {
     /// Emits a placeholder 4-byte jump target and returns its patch offset.
     pub fn emit_jump(&mut self, op: Opcode) -> usize {
         self.emit(op);
+        let patch_offset = self.code.len();
+        self.code.extend_from_slice(&0u32.to_le_bytes());
+        patch_offset
+    }
+
+    /// Emits `TryTupleLen <expected_len: u32> <fail_target: u32>` and returns
+    /// the patch offset of `<fail_target>`.
+    pub fn emit_try_tuple_len(&mut self, expected_len: usize) -> usize {
+        self.emit(Opcode::TryTupleLen);
+        let len = u32::try_from(expected_len).expect("tuple pattern length exceeds u32");
+        self.code.extend_from_slice(&len.to_le_bytes());
         let patch_offset = self.code.len();
         self.code.extend_from_slice(&0u32.to_le_bytes());
         patch_offset
@@ -271,7 +306,10 @@ impl fmt::Display for Lambda {
             write!(f, "{:?}\t", opcode)?;
 
             index += 1;
-            if matches!(opcode, Opcode::Jump | Opcode::JumpIfFalse) {
+            if matches!(
+                opcode,
+                Opcode::Jump | Opcode::JumpIfFalse | Opcode::TryUnData | Opcode::TryUnLabel
+            ) {
                 if index + 4 > self.code.len() {
                     writeln!(f, "\nInvalid Jump target at index {}", index)?;
                     break;
@@ -284,6 +322,27 @@ impl fmt::Display for Lambda {
                 ]);
                 index += 4;
                 writeln!(f, "{}", target)?;
+                continue;
+            }
+            if opcode == Opcode::TryTupleLen {
+                if index + 8 > self.code.len() {
+                    writeln!(f, "\nInvalid TryTupleLen operand at index {}", index)?;
+                    break;
+                }
+                let len = u32::from_le_bytes([
+                    self.code[index],
+                    self.code[index + 1],
+                    self.code[index + 2],
+                    self.code[index + 3],
+                ]);
+                let target = u32::from_le_bytes([
+                    self.code[index + 4],
+                    self.code[index + 5],
+                    self.code[index + 6],
+                    self.code[index + 7],
+                ]);
+                index += 8;
+                writeln!(f, "{}\t{}", len, target)?;
                 continue;
             }
             let bounds = self.bounds(opcode);

@@ -79,8 +79,16 @@ pub enum Opcode {
     Jump = 35,
     /// Pop a boolean and jump to a 4-byte little-endian bytecode offset if `False`.
     JumpIfFalse = 36,
+    /// Fallibly match top-of-stack against expected literal; jump to 4-byte offset on mismatch.
+    TryUnData = 37,
+    /// Fallibly unwrap a `Data::Label` matching `Data::Kind`; push inner or jump to 4-byte offset.
+    TryUnLabel = 38,
+    /// Fallibly check top-of-stack is a `Data::Tuple` of exact 4-byte length; pop & jump to 4-byte offset on mismatch.
+    TryTupleLen = 39,
+    /// Pop unmatched scrutinee and raise a non-exhaustive match runtime `Trace`.
+    MatchFail = 40,
     /// Does nothing. Must always be last.
-    Noop = 37,
+    Noop = 41,
 }
 
 impl Opcode {
@@ -133,7 +141,11 @@ impl Opcode {
             34 => Opcode::GreaterEqual,
             35 => Opcode::Jump,
             36 => Opcode::JumpIfFalse,
-            37 => Opcode::Noop,
+            37 => Opcode::TryUnData,
+            38 => Opcode::TryUnLabel,
+            39 => Opcode::TryTupleLen,
+            40 => Opcode::MatchFail,
+            41 => Opcode::Noop,
             _ => return None,
         })
     }

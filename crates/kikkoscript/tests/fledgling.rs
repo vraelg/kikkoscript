@@ -399,3 +399,102 @@ countdown 10000
     let err = run(bad).expect_err("non-boolean condition must return Trace");
     assert!(err.to_string().contains("Boolean"));
 }
+
+#[test]
+fn labels_wildcards_and_fallible_match_pattern_matching() {
+    // First-class label constructors, bare None, and ML-style `|` match arms
+    let src_opt = r#"
+apply = f -> f 41
+unwrap_or = (opt, default) -> match opt {
+    | Some n -> n + 1
+    | None   -> default
+}
+
+(unwrap_or (apply Some, 0), unwrap_or (None, 99))
+"#;
+    let closure = compile(Source::source(src_opt)).unwrap();
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![Data::Integer(42), Data::Integer(99)])
+    );
+
+    // Deep nested backtracking: verifies exact stack cleanup across failed tuple/label arms
+    let src_nested = r#"
+classify = v -> match v {
+    Some (1, (2, x)) -> x + 100
+    Some (1, (3, x)) -> x + 200
+    Some (a, (_, b)) -> a + b
+    Ok (Err msg)     -> msg
+    (-1)             -> -10
+    _                -> 0
+}
+
+(
+    classify (Some (1, (2, 5))),
+    classify (Some (1, (3, 7))),
+    classify (Some (9, (8, 6))),
+    classify (Ok (Err "boom")),
+    classify (-1),
+    classify "anything",
+)
+"#;
+    let closure = compile(Source::source(src_nested)).unwrap();
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(105),
+            Data::Integer(207),
+            Data::Integer(15),
+            Data::String("boom".into()),
+            Data::Integer(-10),
+            Data::Integer(0),
+        ])
+    );
+
+    // Arm shadowing does NOT leak to sibling arms or outer scope,
+    // and closures inside an arm capture the arm's shadowed binding cleanly.
+    let src_scope = r#"
+x = 10
+make_getter = v -> match v {
+    | Some x -> () -> x * 2
+    | None   -> () -> x
+}
+
+g1 = make_getter (Some 7)
+g2 = make_getter None
+(g1 (), g2 (), x)
+"#;
+    assert_eq!(
+        run(compile(Source::source(src_scope)).unwrap()).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(14),
+            Data::Integer(10),
+            Data::Integer(10),
+        ])
+    );
+
+    // Multiple wildcards in destructuring assignment
+    let src_wild = "(_, _, keep, _) = (1, 2, 3, 4)\nkeep";
+    assert_eq!(
+        run(compile(Source::source(src_wild)).unwrap()).unwrap(),
+        Data::Integer(3)
+    );
+
+    // Wildcard used as a value is rejected at compile time
+    assert!(compile(Source::source("x = _")).is_err());
+
+    // ML-style `|` bars allow unparenthesized negative literal patterns too
+    let src_bar_neg = "match (-1) {\n | -1 -> 100\n | _ -> 0\n}";
+    assert_eq!(
+        run(compile(Source::source(src_bar_neg)).unwrap()).unwrap(),
+        Data::Integer(100)
+    );
+
+    // Non-exhaustive match raises a clean runtime Trace error
+    let src_fail = "match Some 1 { | None -> 0 }";
+    let err = run(compile(Source::source(src_fail)).unwrap())
+        .expect_err("non-exhaustive match must return Trace");
+    assert!(err.to_string().contains("Non-exhaustive match"));
+}

@@ -296,7 +296,7 @@ execute Isaac’s `std/mod.kk` representation of `Spanned<TokenTree>`:
 ## Part IV — Living Progress Tracker
 
 - [x] **Bootstrap (`1236830..0553123`)**: Adoption, Nix flake, zero-dep core, safety audit, VM execution, math/comparisons, host algebraic-effect FFI, `if/else`, persistent `kk repl`.
-- [ ] **Phase 1**: Labels, `Pattern::Wildcard` (`_`), and full fallible `match` pattern matching.
+- [x] **Phase 1**: Labels, `Pattern::Wildcard` (`_`), and full fallible `match` pattern matching (`pattern_label.kk`, `a_match.kk`, nested backtracking, arm-isolated scoping, verified bytecode).
 - [ ] **Phase 2**: Lists, Records, field access (`r.x`), and `mod` modules / multi-file `.kk` loading.
 - [ ] **Phase 3**: Hygienic token-tree macros (`compiler/expand.rs`).
 - [ ] **Phase 4**: In-language `handle` effect handlers, cycle-free closures, and `Send`-safe fibers.

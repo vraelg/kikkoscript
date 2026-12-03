@@ -149,6 +149,10 @@ impl Fiber {
             Opcode::GreaterEqual => self.greater_equal().map(|()| Tick::Continue),
             Opcode::Jump => self.jump().map(|()| Tick::Continue),
             Opcode::JumpIfFalse => self.jump_if_false().map(|()| Tick::Continue),
+            Opcode::TryUnData => self.try_un_data().map(|()| Tick::Continue),
+            Opcode::TryUnLabel => self.try_un_label().map(|()| Tick::Continue),
+            Opcode::TryTupleLen => self.try_tuple_len().map(|()| Tick::Continue),
+            Opcode::MatchFail => self.match_fail().map(|()| Tick::Continue),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
             _ => panic!("Opcode Not Implemented"),
         }
@@ -369,7 +373,7 @@ impl Fiber {
     #[inline]
     fn label(&mut self) -> Result<(), Trace> {
         let kind = match self.stack.pop_data() {
-            Data::Kind(n) => n,
+            Data::Kind(name) => name,
             _ => unreachable!(),
         };
         let data = self.stack.pop_data();
@@ -410,7 +414,7 @@ impl Fiber {
 
     fn un_label(&mut self) -> Result<(), Trace> {
         let kind = match self.stack.pop_data() {
-            Data::Kind(n) => n,
+            Data::Kind(name) => name,
             _ => unreachable!(),
         };
 
@@ -471,6 +475,12 @@ impl Fiber {
 
         let fun = match callee {
             Data::Closure(c) => *c,
+            Data::Label(name, inner) if *inner == Data::Unit => {
+                // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
+                self.stack.push_data(Data::Label(name, Box::new(arg)));
+                self.next();
+                return Ok(Tick::Continue);
+            }
             Data::Effect(name) => {
                 // Advance past `Opcode::Call` so resuming continues cleanly
                 // with the handler's return value pushed onto the stack.
@@ -873,6 +883,75 @@ impl Fiber {
                 vec![self.current_span()],
             )),
         }
+    }
+
+    #[inline]
+    fn try_un_data(&mut self) -> Result<(), Trace> {
+        let target = self.read_jump_target();
+        let expected = self.stack.pop_data();
+        let actual = self.stack.pop_data();
+        if actual == expected {
+            self.ip += 5;
+        } else {
+            self.ip = target;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn try_un_label(&mut self) -> Result<(), Trace> {
+        let target = self.read_jump_target();
+        let kind = match self.stack.pop_data() {
+            Data::Kind(name) => name,
+            _ => unreachable!("Expected Data::Kind for TryUnLabel"),
+        };
+        match self.stack.pop_data() {
+            Data::Label(name, inner) if name == kind => {
+                self.stack.push_data(*inner);
+                self.ip += 5;
+            }
+            _ => {
+                self.ip = target;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn try_tuple_len(&mut self) -> Result<(), Trace> {
+        let start = self.ip + 1;
+        let expected_len = u32::from_le_bytes([
+            self.closure.lambda.code[start],
+            self.closure.lambda.code[start + 1],
+            self.closure.lambda.code[start + 2],
+            self.closure.lambda.code[start + 3],
+        ]) as usize;
+        let target = u32::from_le_bytes([
+            self.closure.lambda.code[start + 4],
+            self.closure.lambda.code[start + 5],
+            self.closure.lambda.code[start + 6],
+            self.closure.lambda.code[start + 7],
+        ]) as usize;
+
+        match self.stack.pop_data() {
+            Data::Tuple(elems) if elems.len() == expected_len => {
+                self.stack.push_data(Data::Tuple(elems));
+                self.ip += 9;
+            }
+            _ => {
+                self.ip = target;
+            }
+        }
+        Ok(())
+    }
+
+    fn match_fail(&mut self) -> Result<(), Trace> {
+        let unmatched = self.stack.pop_data();
+        Err(Trace::error(
+            "Pattern Matching",
+            &format!("Non-exhaustive match: value '{}' did not match any arm", unmatched),
+            vec![self.current_span()],
+        ))
     }
 
     fn ffi_call(&mut self) -> Result<(), Trace> {

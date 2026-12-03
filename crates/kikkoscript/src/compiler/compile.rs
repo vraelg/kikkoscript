@@ -1,3 +1,28 @@
+//! Bytecode generator lowering scoped syntax trees ([`SST`]) into [`Lambda`]s.
+//!
+//! ## Pattern-Matching Stack Discipline
+//!
+//! Irrefutable patterns (assignments and lambda parameters) are compiled by
+//! [`Compiler::destructure`], which consumes the top-of-stack value and raises
+//! a runtime [`Trace`](crate::vm::trace::Trace) on mismatch.
+//!
+//! Fallible `match` arms are compiled by [`Compiler::match_expr`] and
+//! [`Compiler::destructure_fallible`]:
+//!
+//! ```text
+//! Before arm i:        [..., S]
+//!   Copy               [..., S, S]         (duplicate scrutinee S)
+//!   destructure_fallible:
+//!     - on match:      [..., S]            (arm locals bound; copy consumed)
+//!     - on failure:    [..., S]            (cleanup trampolines restore S and jump to arm i+1)
+//!   Del                [...]               (pop saved S now that arm i succeeded)
+//!   <arm body>         [..., result_i]
+//!   Jump match_end     [..., result_i]
+//!
+//! After final arm fails:
+//!   MatchFail                              (pops S and raises non-exhaustive match Trace)
+//! ```
+
 use std::{mem, rc::Rc};
 
 // TODO: hoist and resolve types
@@ -14,7 +39,7 @@ use crate::{
     construct::{
         scope::Scope,
         symbol::UniqueSymbol,
-        tree::{Base, BinOp, Pattern, ScopedLambda, UnaryOp, SST},
+        tree::{Base, BinOp, MatchArm, Pattern, ScopedLambda, UnaryOp, SST},
     },
 };
 
@@ -96,13 +121,18 @@ impl Compiler {
 
         // push left, push right, push center
         return match sst.item.clone() {
+            SST::Base(Base::Wildcard) => unreachable!("wildcards are rejected during hoisting"),
             SST::Base(Base::Lit(lit)) => Ok(self.lit(lit)),
             SST::Base(Base::Symbol(unique)) => Ok(self.symbol(unique)),
             SST::Base(Base::Block(block)) => self.block(block),
-            // SST::Base(Base::Label(name, expression)) => {
-            //     self.label(name, *expression)
-            // },
-            SST::Base(Base::Label(_)) => todo!(),
+            SST::Base(Base::Label(_, name)) => {
+                let index = self
+                    .lambda
+                    .index_data(Data::Label(name, Box::new(Data::Unit)));
+                self.lambda.emit(Opcode::Con);
+                self.lambda.emit_bytes(&mut split_number(index));
+                Ok(())
+            }
             SST::Base(Base::Tuple(tuple)) => self.tuple(tuple),
             SST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression),
             SST::ScopedLambda(ScopedLambda { arg, body, scope }) => self.lambda(arg, *body, scope),
@@ -111,6 +141,9 @@ impl Compiler {
             SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(op, *expr),
             SST::Base(Base::If(cond, then_branch, else_branch)) => {
                 self.if_expr(*cond, *then_branch, *else_branch)
+            }
+            SST::Base(Base::Match(scrutinee, arms)) => {
+                self.match_expr(*scrutinee, arms, &sst.span)
             }
             SST::Base(Base::Module(_)) => todo!("need to handle modules"),
             SST::Base(Base::Effect(symbol, name)) => {
@@ -262,14 +295,15 @@ impl Compiler {
         self.lambda.emit_bytes(&mut split_number(index));
     }
 
-    /// Destructures a pattern into
-    /// a series of unpack and assign instructions.
-    /// Instructions match against the topmost stack item.
-    /// Does delete the data that is matched against.
+    /// Destructures an irrefutable pattern into a series of unpack and assign
+    /// instructions. Consumes the topmost stack value.
     fn destructure(&mut self, pattern: Spanned<Pattern<UniqueSymbol>>, redeclare: bool) {
         self.lambda.emit_span(&pattern.span);
 
         match pattern.item {
+            Pattern::Wildcard => {
+                self.lambda.emit(Opcode::Del);
+            }
             Pattern::Symbol(unique_symbol) => {
                 self.resolve_assign(unique_symbol);
             }
@@ -277,11 +311,12 @@ impl Compiler {
                 self.lit(expected);
                 self.lambda.emit(Opcode::UnData);
             }
-            Pattern::Label(_name, _pattern) => {
-                todo!()
-                // self.lit(Lit::Kind(name.0));
-                // self.lambda.emit(Opcode::UnLabel);
-                // self.destructure(*pattern, redeclare);
+            Pattern::Label(name, pattern) => {
+                let kind_index = self.lambda.index_data(Data::Kind(name));
+                self.lambda.emit(Opcode::Con);
+                self.lambda.emit_bytes(&mut split_number(kind_index));
+                self.lambda.emit(Opcode::UnLabel);
+                self.destructure(*pattern, redeclare);
             }
             Pattern::Tuple(tuple) => {
                 for (index, sub_pattern) in tuple.into_iter().enumerate() {
@@ -294,6 +329,100 @@ impl Compiler {
             }
             Pattern::Chain(_) => todo!("handle pattern chains"),
         }
+    }
+
+    /// Destructures a fallible `match`-arm pattern against the top-of-stack
+    /// value. On match, consumes the tested value and falls through; on
+    /// mismatch, consumes the tested value and appends a jump patch offset to
+    /// `fail_jumps` targeting the caller's failure handler.
+    fn destructure_fallible(
+        &mut self,
+        pattern: Spanned<Pattern<UniqueSymbol>>,
+        fail_jumps: &mut Vec<usize>,
+    ) {
+        self.lambda.emit_span(&pattern.span);
+
+        match pattern.item {
+            Pattern::Wildcard => {
+                self.lambda.emit(Opcode::Del);
+            }
+            Pattern::Symbol(unique_symbol) => {
+                self.resolve_assign(unique_symbol);
+            }
+            Pattern::Lit(expected) => {
+                self.lit(expected);
+                fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnData));
+            }
+            Pattern::Label(name, inner) => {
+                let kind_index = self.lambda.index_data(Data::Kind(name));
+                self.lambda.emit(Opcode::Con);
+                self.lambda.emit_bytes(&mut split_number(kind_index));
+                fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnLabel));
+                self.destructure_fallible(*inner, fail_jumps);
+            }
+            Pattern::Tuple(elems) => {
+                let len = elems.len();
+                fail_jumps.push(self.lambda.emit_try_tuple_len(len));
+
+                let mut inner_fails = Vec::new();
+                for (index, sub_pattern) in elems.into_iter().enumerate() {
+                    self.lambda.emit(Opcode::UnTuple);
+                    self.lambda.emit_bytes(&mut split_number(index));
+                    self.destructure_fallible(sub_pattern, &mut inner_fails);
+                }
+                // Matched every element: pop the parent tuple.
+                self.lambda.emit(Opcode::Del);
+
+                if !inner_fails.is_empty() {
+                    let skip_cleanup = self.lambda.emit_jump(Opcode::Jump);
+                    for patch in inner_fails {
+                        self.lambda.patch_jump(patch);
+                    }
+                    // Cleanup trampoline: pop parent tuple before jumping to outer failure target.
+                    self.lambda.emit(Opcode::Del);
+                    fail_jumps.push(self.lambda.emit_jump(Opcode::Jump));
+                    self.lambda.patch_jump(skip_cleanup);
+                }
+            }
+            Pattern::Chain(_) => todo!("handle pattern chains"),
+        }
+    }
+
+    fn match_expr(
+        &mut self,
+        scrutinee: Spanned<SST>,
+        arms: Vec<MatchArm<Spanned<SST>, UniqueSymbol>>,
+        match_span: &Span,
+    ) -> Result<(), Syntax> {
+        self.walk(&scrutinee)?;
+
+        let mut end_jumps = Vec::with_capacity(arms.len());
+
+        for arm in arms {
+            self.lambda.emit(Opcode::Copy);
+            let mut fail_jumps = Vec::new();
+            self.destructure_fallible(arm.pattern, &mut fail_jumps);
+
+            // Pattern succeeded: drop the preserved scrutinee and evaluate the arm body.
+            self.lambda.emit(Opcode::Del);
+            self.walk(&arm.body)?;
+            end_jumps.push(self.lambda.emit_jump(Opcode::Jump));
+
+            // Pattern failed: stack still holds `[..., scrutinee]` for the next arm.
+            for patch in fail_jumps {
+                self.lambda.patch_jump(patch);
+            }
+        }
+
+        // Fallthrough: no arm matched.
+        self.lambda.emit_span(match_span);
+        self.lambda.emit(Opcode::MatchFail);
+
+        for patch in end_jumps {
+            self.lambda.patch_jump(patch);
+        }
+
+        Ok(())
     }
 
     /// Assign a value to a variable.

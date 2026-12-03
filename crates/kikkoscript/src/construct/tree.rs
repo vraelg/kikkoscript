@@ -1,7 +1,20 @@
-use std::convert::TryFrom;
+//! Core syntax trees (`AST`, `CST`, `SST`) and structural [`Pattern`]s.
+//!
+//! KikkoScript keeps its intermediate representations deliberately uniform by
+//! parameterizing [`Base<T, S>`] over both the child tree type `T` and the
+//! symbol representation `S`:
+//!
+//! - **`AST`** (`SharedSymbol`): parsed tree including surface [`Sugar`] forms.
+//! - **`CST`** (`SharedSymbol`): desugared tree where forms, pipes, and groups
+//!   have been lowered to core lambda-calculus and pattern-matching primitives.
+//! - **`SST`** (`UniqueSymbol`): lexically scoped tree where every variable
+//!   reference has a unique identifier and each lambda carries its [`Scope`].
+//!
+//! Patterns mirror expressions: a pattern is first parsed as an [`AST`] and
+//! then validated into a [`Pattern`] by [`Pattern::try_from_spanned`].
 
 use crate::{
-    common::{lit::Lit, span::Spanned},
+    common::{lit::Lit, span::{Span, Spanned}},
     construct::{
         scope::Scope,
         symbol::{SharedSymbol, UniqueSymbol},
@@ -11,20 +24,31 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pattern<S> {
+    /// Discard pattern `_` — matches any value without binding a local.
+    Wildcard,
+    /// Variable binding pattern `x`.
     Symbol(S),
+    /// Exact literal value pattern (`0`, `"hi"`, `True`, `()`).
     Lit(Lit),
-    Label(Spanned<S>, Box<Spanned<Self>>),
+    /// Nominal label pattern (`Banana color`, `Some (a, b)`, or bare `None`
+    /// which desugars to `Label("None", Lit(Unit))`).
+    Label(String, Box<Spanned<Self>>),
+    /// Fixed-length tuple destructuring pattern `(a, b)`.
     Tuple(Vec<Spanned<Self>>),
     Chain(Vec<Spanned<Self>>),
 }
 
 impl<S> Pattern<S> {
-    pub fn label(symbol: Spanned<S>, pattern: Spanned<Self>) -> Self {
-        Pattern::Label(symbol, Box::new(pattern))
+    pub fn label(name: String, pattern: Spanned<Self>) -> Self {
+        Pattern::Label(name, Box::new(pattern))
     }
 }
 
-// TODO: impls for boxed items.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm<T, S> {
+    pub pattern: Spanned<Pattern<S>>,
+    pub body: T,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
@@ -49,8 +73,12 @@ pub enum UnaryOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Base<T, S> {
+    Wildcard,
     Symbol(S),
-    Label(S),
+    /// Capitalized nominal tag carrying both its interned symbol (so `Hoister`
+    /// can resolve `effect Write` or shadowed local bindings) and its tag name
+    /// (when used unbound as a structural `Data::Label`).
+    Label(S, String),
     Lit(Lit),
     Tuple(Vec<T>),
     Module(Box<T>),
@@ -61,6 +89,7 @@ pub enum Base<T, S> {
     BinOp(BinOp, Box<T>, Box<T>),
     UnaryOp(UnaryOp, Box<T>),
     If(Box<T>, Box<T>, Box<T>), // cond, then, else
+    Match(Box<T>, Vec<MatchArm<T, S>>),
     Effect(S, String),
 }
 
@@ -85,13 +114,13 @@ impl<T, S> Base<T, S> {
         Base::If(Box::new(cond), Box::new(then_branch), Box::new(else_branch))
     }
 
+    pub fn match_expr(scrutinee: T, arms: Vec<MatchArm<T, S>>) -> Self {
+        Base::Match(Box::new(scrutinee), arms)
+    }
+
     pub fn module(module: T) -> Self {
         Base::Module(Box::new(module))
     }
-
-    // pub fn ffi(name: &str, expr: T) -> Self {
-    //     Base::FFI(name.to_string(), Box::new(expr))
-    // }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,13 +128,9 @@ pub enum Sugar<T> {
     Group(Box<T>),
     Form(Vec<T>),
     Keyword(ResIden),
-    // Pattern(Pattern<S>),
-    // Record,
-    Is(Box<T>, Box<T>), // expr, type
-    // A function composition
-    Comp(Box<T>, Box<T>), // arg, function
-    Field(Box<T>, Box<T>), /* struct, field
-                           * TODO: math operators */
+    Is(Box<T>, Box<T>),    // expr, type
+    Comp(Box<T>, Box<T>),  // arg, function
+    Field(Box<T>, Box<T>), // struct, field
 }
 
 impl<T> Sugar<T> {
@@ -148,44 +173,79 @@ pub enum AST {
     Lambda(Lambda<Spanned<AST>>),
 }
 
-impl TryFrom<AST> for Pattern<SharedSymbol> {
-    type Error = String;
-
-    /// Tries to convert an `AST` into a `Pattern`.
-    /// Patterns mirror the `AST`s they are designed to
-    /// destructure. During parsing, they are just
-    /// parsed as `AST`s - When the compiler can
-    /// determine that an AST is actually a pattern,
-    /// It performs this conversion.
-    fn try_from(ast: AST) -> Result<Self, Self::Error> {
-        // if true { todo!("SharedSymbol lookup"); }
-        Ok(match ast {
+impl Pattern<SharedSymbol> {
+    /// Converts a spanned [`AST`] expression into a spanned [`Pattern`].
+    ///
+    /// Patterns mirror the expressions that construct values:
+    /// - `_` becomes [`Pattern::Wildcard`].
+    /// - Bare labels like `None` match unit-tagged labels (`Label("None", Lit(Unit))`).
+    /// - Applied labels like `Banana color` or `Some (a, b)` destructure
+    ///   `Data::Label(name, inner)` and recursively match `inner`.
+    /// - Negative numeric literals like `-1` or `-2.5` fold directly into
+    ///   [`Pattern::Lit`] so they can appear in `match` arms.
+    pub fn try_from_spanned(
+        ast: Spanned<AST>,
+    ) -> Result<Spanned<Pattern<SharedSymbol>>, (String, Span)> {
+        let Spanned { item, span } = ast;
+        let pattern = match item {
+            AST::Base(Base::Wildcard) => Pattern::Wildcard,
             AST::Base(Base::Symbol(s)) => Pattern::Symbol(s),
             AST::Base(Base::Lit(d)) => Pattern::Lit(d),
-            AST::Base(Base::Label(k)) => Err(format!(
-                "This Label used in a pattern does not unwrap any data.\n\
-                    To match a Label and ignore its contents, use `{:?} _`",
-                k,
-            ))?,
+            AST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => match inner.item {
+                AST::Base(Base::Lit(Lit::Integer(n))) => {
+                    let neg = n
+                        .checked_neg()
+                        .ok_or_else(|| ("Integer literal overflow in pattern".into(), span.clone()))?;
+                    Pattern::Lit(Lit::Integer(neg))
+                }
+                AST::Base(Base::Lit(Lit::Float(f))) => Pattern::Lit(Lit::Float(-f)),
+                _ => {
+                    return Err((
+                        "Only numeric literals can be negated inside a pattern".into(),
+                        span,
+                    ))
+                }
+            },
+            AST::Base(Base::Label(_, name)) => Pattern::Label(
+                name,
+                Box::new(Spanned::new(Pattern::Lit(Lit::Unit), span.clone())),
+            ),
             AST::Base(Base::Tuple(t)) => {
-                let mut patterns = vec![];
-                for item in t {
-                    patterns.push(item.try_map(Pattern::try_from)?);
+                let mut patterns = Vec::with_capacity(t.len());
+                for elem in t {
+                    patterns.push(Pattern::try_from_spanned(elem)?);
                 }
                 Pattern::Tuple(patterns)
             }
-
-            // AST::Sugar(Sugar::Pattern(p)) => p,
-            AST::Sugar(Sugar::Form(f)) => {
-                let mut patterns = vec![];
-                for item in f {
-                    patterns.push(item.try_map(Pattern::try_from)?);
+            AST::Sugar(Sugar::Form(mut form)) => {
+                // Label application pattern: `Banana color`, `Some (a, b)`, `Some Ok x`.
+                if form.len() >= 2 && matches!(form[0].item, AST::Base(Base::Label(_, _))) {
+                    let head = form.remove(0);
+                    let name = match head.item {
+                        AST::Base(Base::Label(_, name)) => name,
+                        _ => unreachable!(),
+                    };
+                    let rest = if form.len() == 1 {
+                        form.pop().unwrap()
+                    } else {
+                        let rest_span = Spanned::build(&form).unwrap();
+                        Spanned::new(AST::Sugar(Sugar::Form(form)), rest_span)
+                    };
+                    let inner = Pattern::try_from_spanned(rest)?;
+                    Pattern::Label(name, Box::new(inner))
+                } else {
+                    let mut patterns = Vec::with_capacity(form.len());
+                    for elem in form {
+                        patterns.push(Pattern::try_from_spanned(elem)?);
+                    }
+                    Pattern::Chain(patterns)
                 }
-                Pattern::Chain(patterns)
             }
-            AST::Sugar(Sugar::Group(e)) => e.try_map(Pattern::try_from)?.item,
-            _ => Err("Unexpected construct inside pattern")?,
-        })
+            AST::Sugar(Sugar::Group(e)) => return Pattern::try_from_spanned(*e),
+            _ => return Err(("Unexpected construct inside pattern".into(), span)),
+        };
+
+        Ok(Spanned::new(pattern, span))
     }
 }
 

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, convert::TryFrom};
+use std::collections::HashMap;
 
 use crate::{
     common::{
@@ -9,7 +9,7 @@ use crate::{
     construct::{
         symbol::SharedSymbol,
         token::{ResIden, ResOp, TokenTree},
-        tree::{Base, BinOp, Lambda, Pattern, Sugar, UnaryOp, AST},
+        tree::{Base, BinOp, Lambda, MatchArm, Pattern, Sugar, UnaryOp, AST},
     },
 };
 
@@ -169,6 +169,7 @@ impl Parser {
             match ResIden::try_new(iden) {
                 Some(ResIden::Effect) => self.parse_effect(trees, trees_idx)?,
                 Some(ResIden::If) => self.parse_if(trees, trees_idx)?,
+                Some(ResIden::Match) => self.parse_match(trees, trees_idx)?,
                 _ => {
                     let prefix = self.rule_prefix(&trees[*trees_idx])?;
                     *trees_idx += 1;
@@ -439,6 +440,122 @@ impl Parser {
         ))
     }
 
+    /// Parses `match <scrutinee> { [|] <pattern> -> <body> ... }`.
+    ///
+    /// Accepts newline-separated arms, `|`-prefixed ML-style arms, and optional
+    /// trailing/inline commas between arms.
+    fn parse_match(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1; // consume `match`
+
+        let scrut_start = *trees_idx;
+        let mut scrut_end = scrut_start;
+        while scrut_end < trees.len() {
+            if matches!(trees[scrut_end].item, TokenTree::Block(_)) {
+                break;
+            }
+            scrut_end += 1;
+        }
+        if scrut_end == scrut_start {
+            return Err(Syntax::error(
+                "Expected a value to match on after `match`",
+                &kw_span,
+            ));
+        }
+        if scrut_end >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a `{ ... }` block of match arms",
+                &trees[scrut_end - 1].span,
+            ));
+        }
+
+        let scrutinee = self.expr(&trees[scrut_start..scrut_end], &mut 0, Prec::None)?;
+        let block_tree = &trees[scrut_end];
+        let block_span = block_tree.span.clone();
+        let lines = match &block_tree.item {
+            TokenTree::Block(lines) => lines,
+            _ => unreachable!(),
+        };
+        *trees_idx = scrut_end + 1;
+
+        let mut arms = Vec::new();
+        for line in lines {
+            // Split each line on top-level `|` delimiters so both
+            // newline-separated arms and `| pat -> body` arms work seamlessly.
+            let mut slice_start = 0;
+            let tokens = &line.item;
+            let mut arm_slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
+            for (idx, tok) in tokens.iter().enumerate() {
+                if matches!(&tok.item, TokenTree::Op(op) if op == "|") {
+                    if idx > slice_start {
+                        arm_slices.push(&tokens[slice_start..idx]);
+                    }
+                    slice_start = idx + 1;
+                }
+            }
+            if slice_start < tokens.len() {
+                arm_slices.push(&tokens[slice_start..]);
+            }
+
+            for mut slice in arm_slices {
+                if let Some(last) = slice.last() {
+                    if matches!(&last.item, TokenTree::Op(op) if op == ",") {
+                        slice = &slice[..slice.len() - 1];
+                    }
+                }
+                if slice.is_empty() {
+                    continue;
+                }
+
+                let arm_ast = self.expr(slice, &mut 0, Prec::None)?;
+                let arm_span = arm_ast.span.clone();
+                match arm_ast.item {
+                    AST::Lambda(Lambda { arg, body }) => {
+                        arms.push(MatchArm {
+                            pattern: arg,
+                            body: *body,
+                        });
+                    }
+                    AST::Base(Base::Tuple(elems))
+                        if !elems.is_empty()
+                            && elems.iter().all(|e| matches!(e.item, AST::Lambda(_))) =>
+                    {
+                        for elem in elems {
+                            if let AST::Lambda(Lambda { arg, body }) = elem.item {
+                                arms.push(MatchArm {
+                                    pattern: arg,
+                                    body: *body,
+                                });
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(Syntax::error(
+                            "Expected a `pattern -> body` arm inside `match`",
+                            &arm_span,
+                        ))
+                    }
+                }
+            }
+        }
+
+        if arms.is_empty() {
+            return Err(Syntax::error(
+                "`match` expression must contain at least one arm",
+                &block_span,
+            ));
+        }
+
+        Ok(Spanned::new(
+            AST::Base(Base::match_expr(scrutinee, arms)),
+            Span::combine(&kw_span, &block_span),
+        ))
+    }
+
     /// Constructs the AST for a literal, such as a number
     /// or string.
     fn literal(&mut self, tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
@@ -467,11 +584,10 @@ impl Parser {
         }
     }
 
-    /// Parses a Label.
+    /// Parses a capitalized nominal `Label` (or bound `effect` name).
     fn label(&mut self, tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
-        // TODO: keep track of labels for typedefs?
-        let symbol = if let TokenTree::Label(label) = &tree.item {
-            self.intern_symbol(label)
+        let (symbol, name) = if let TokenTree::Label(label) = &tree.item {
+            (self.intern_symbol(label), label.clone())
         } else {
             return Err(Syntax::error(
                 &format!("Expected a label, found {}", &tree.item),
@@ -479,7 +595,7 @@ impl Parser {
             ));
         };
         Ok(Spanned::new(
-            AST::Base(Base::Symbol(symbol)),
+            AST::Base(Base::Label(symbol, name)),
             tree.span.clone(),
         ))
     }
@@ -497,6 +613,12 @@ impl Parser {
     /// pass.
     fn symbol(&mut self, tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
         let symbol = if let TokenTree::Iden(iden) = &tree.item {
+            if iden == "_" {
+                return Ok(Spanned::new(
+                    AST::Base(Base::Wildcard),
+                    tree.span.clone(),
+                ));
+            }
             if let Some(keyword) = ResIden::try_new(iden) {
                 // TODO: if there is a keyword left in the tree
                 // during desugaring, that is an error
@@ -575,10 +697,8 @@ impl Parser {
         trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
-        let left_span = left.span.clone();
-        let pattern = left
-            .try_map(Pattern::try_from)
-            .map_err(|e| Syntax::error(&e, &left_span))?;
+        let pattern = Pattern::try_from_spanned(left)
+            .map_err(|(msg, span)| Syntax::error(&msg, &span))?;
         self.binop(pattern, trees, trees_idx, false, ResOp::Lambda, |l, r| {
             AST::Lambda(Lambda::new(l, r))
         })
@@ -591,10 +711,8 @@ impl Parser {
         trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
-        let left_span = left.span.clone();
-        let pattern = left
-            .try_map(Pattern::<SharedSymbol>::try_from)
-            .map_err(|e| Syntax::error(&e, &left_span))?;
+        let pattern = Pattern::try_from_spanned(left)
+            .map_err(|(msg, span)| Syntax::error(&msg, &span))?;
         self.binop(pattern, trees, trees_idx, false, ResOp::Assign, |l, r| {
             AST::Base(Base::assign(l, r))
         })

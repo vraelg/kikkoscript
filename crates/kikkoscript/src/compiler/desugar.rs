@@ -2,7 +2,7 @@ use crate::{
     common::{Span, Spanned},
     construct::{
         symbol::SharedSymbol,
-        tree::{Base, Lambda, Sugar, AST, CST},
+        tree::{Base, Lambda, MatchArm, Sugar, AST, CST},
     },
 };
 
@@ -31,8 +31,9 @@ impl Desugarer {
 
     fn walk_base(b: SharedBase<AST>) -> SharedBase<CST> {
         match b {
+            Base::Wildcard => Base::Wildcard,
             Base::Symbol(s) => Base::Symbol(s),
-            Base::Label(l) => Base::Label(l),
+            Base::Label(s, name) => Base::Label(s, name),
             Base::Lit(l) => Base::Lit(l),
             Base::Tuple(t) => Base::Tuple(t.into_iter().map(Desugarer::walk).collect()),
             Base::Module(m) => Base::module(Desugarer::walk(*m)),
@@ -45,6 +46,15 @@ impl Desugarer {
                 Desugarer::walk(*c),
                 Desugarer::walk(*t),
                 Desugarer::walk(*e),
+            ),
+            Base::Match(scrutinee, arms) => Base::match_expr(
+                Desugarer::walk(*scrutinee),
+                arms.into_iter()
+                    .map(|arm| MatchArm {
+                        pattern: arm.pattern,
+                        body: Desugarer::walk(arm.body),
+                    })
+                    .collect(),
             ),
             Base::Effect(s, name) => Base::Effect(s, name),
         }

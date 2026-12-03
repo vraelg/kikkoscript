@@ -6,7 +6,7 @@ use crate::{
     construct::{
         scope::Scope,
         symbol::{SharedSymbol, SymbolTable, UniqueSymbol},
-        tree::{Base, Lambda, Pattern, ScopedLambda, CST, SST},
+        tree::{Base, Lambda, MatchArm, Pattern, ScopedLambda, CST, SST},
     },
 };
 
@@ -133,16 +133,29 @@ impl Hoister {
     /// `self.assign`, `self.lambda`, and `self.symbol`.
     fn walk(&mut self, tree: Spanned<CST>) -> Result<Spanned<SST>, Syntax> {
         let sst: SST = match tree.item {
+            CST::Base(Base::Wildcard) => {
+                return Err(Syntax::error(
+                    "`_` is a wildcard pattern and cannot be used as a value",
+                    &tree.span,
+                ));
+            }
             CST::Base(Base::Lit(data)) => SST::Base(Base::Lit(data)),
             CST::Base(Base::Symbol(name)) => self.symbol(name, tree.span.clone()),
             CST::Base(Base::Block(block)) => self.block(block)?,
-            // TODO: hoist as well
-            CST::Base(Base::Label(_name)) => {
-                todo!()
-                // SST::label(
-                //     // TODO: change this to the following lines after types:
-                //     self.resolve_symbol(name, cst.span.clone()),
-                // )
+            // A capitalized `Label` resolves to a lexical binding if declared
+            // in scope (such as `effect Write`); otherwise it remains an
+            // unbound structural nominal tag (such as `Some`, `None`, `Ok`).
+            CST::Base(Base::Label(sym, name)) => {
+                if let Some(unique) = self
+                    .unresolved_hoists
+                    .get(&sym)
+                    .map(|u| u.item)
+                    .or_else(|| self.try_resolve(sym))
+                {
+                    SST::Base(Base::Symbol(unique))
+                } else {
+                    SST::Base(Base::Label(UniqueSymbol(0), name))
+                }
             }
             CST::Base(Base::Tuple(tuple)) => self.tuple(tuple)?,
             CST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression)?,
@@ -159,6 +172,7 @@ impl Hoister {
                 self.walk(*then_branch)?,
                 self.walk(*else_branch)?,
             )),
+            CST::Base(Base::Match(scrutinee, arms)) => self.match_expr(*scrutinee, arms)?,
             CST::Base(Base::Module(_)) => todo!(),
             CST::Base(Base::Effect(symbol, name)) => {
                 let unique = self.resolve_assign(symbol, false);
@@ -178,16 +192,12 @@ impl Hoister {
         declare: bool,
     ) -> Spanned<Pattern<UniqueSymbol>> {
         let item = match pattern.item {
+            Pattern::Wildcard => Pattern::Wildcard,
             Pattern::Symbol(name) => Pattern::Symbol(self.resolve_assign(name, declare)),
             Pattern::Lit(l) => Pattern::Lit(l),
-            Pattern::Label(n, p) => Pattern::Label(
-                // TODO: This is temoprary. Makes first use the definition.
-                // Once we have types, change the following line to:
-                // self.resolve_symbol(n, pattern.span.clone()),
-                // until then, this will do:
-                Spanned::new(self.resolve_assign(n.item, false), n.span),
-                Box::new(self.walk_pattern(*p, declare)),
-            ),
+            Pattern::Label(name, p) => {
+                Pattern::Label(name, Box::new(self.walk_pattern(*p, declare)))
+            }
             Pattern::Tuple(t) => Pattern::Tuple(
                 t.into_iter()
                     .map(|c| self.walk_pattern(c, declare))
@@ -199,12 +209,70 @@ impl Hoister {
         return Spanned::new(item, pattern.span);
     }
 
+    /// Walks a `match` arm pattern, allocating fresh arm-scoped `UniqueSymbol`s
+    /// that shadow outer bindings only for the duration of this arm.
+    fn walk_match_pattern(
+        &mut self,
+        pattern: Spanned<Pattern<SharedSymbol>>,
+    ) -> Spanned<Pattern<UniqueSymbol>> {
+        let item = match pattern.item {
+            Pattern::Wildcard => Pattern::Wildcard,
+            Pattern::Symbol(shared) => {
+                let unique = self.symbol_table.push(shared);
+                self.local_scope().bind_arm_local(shared, unique);
+                Pattern::Symbol(unique)
+            }
+            Pattern::Lit(l) => Pattern::Lit(l),
+            Pattern::Label(name, p) => {
+                Pattern::Label(name, Box::new(self.walk_match_pattern(*p)))
+            }
+            Pattern::Tuple(t) => Pattern::Tuple(
+                t.into_iter()
+                    .map(|c| self.walk_match_pattern(c))
+                    .collect::<Vec<_>>(),
+            ),
+            Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
+        };
+
+        Spanned::new(item, pattern.span)
+    }
+
+    fn match_expr(
+        &mut self,
+        scrutinee: Spanned<CST>,
+        arms: Vec<MatchArm<Spanned<CST>, SharedSymbol>>,
+    ) -> Result<SST, Syntax> {
+        let sst_scrutinee = self.walk(scrutinee)?;
+        let mut sst_arms = Vec::with_capacity(arms.len());
+
+        for arm in arms {
+            self.local_scope().enter_arm();
+            let pattern = self.walk_match_pattern(arm.pattern);
+            let body = self.walk(arm.body);
+            self.local_scope().exit_arm();
+            sst_arms.push(MatchArm {
+                pattern,
+                body: body?,
+            });
+        }
+
+        Ok(SST::Base(Base::match_expr(sst_scrutinee, sst_arms)))
+    }
+
     // TODO: local_symbol and nonlocal_symbol are so bad, I can't even.
 
     /// Looks to see whether a name is defined as a local in
-    /// the current scope.
+    /// the current scope (checking active `match`-arm shadows first and
+    /// skipping expired bindings from finished sibling arms).
     fn local_symbol(&self, name: SharedSymbol) -> Option<UniqueSymbol> {
-        for local in self.borrow_local_scope().locals.items().iter() {
+        let scope = self.borrow_local_scope();
+        if let Some(unique) = scope.lookup_arm_shadow(name) {
+            return Some(unique);
+        }
+        for local in scope.locals.items().iter() {
+            if scope.is_expired_arm_local(*local) {
+                continue;
+            }
             let local_name = self.symbol_table.name(local);
             if local_name == name {
                 return Some(*local);

@@ -34,12 +34,11 @@ pub enum Data {
     /// (or an enclosing effect handler) when invoked.
     Effect(String),
 
-    // TODO: just remove Kind
-    /// `Kind` is the base component of an unconstructed label
-    Kind(usize),
-    /// A Label is similar to a type, and wraps some data.
-    /// in the future labels will have associated namespaces.
-    Label(usize, Box<Data>),
+    /// `Kind` is a bare nominal tag name used by `Label` / `UnLabel` / `TryUnLabel`.
+    Kind(String),
+    /// A Label is a nominal tag wrapping an inner value (or `Data::Unit` for
+    /// zero-argument variants such as `None`).
+    Label(String, Box<Data>),
 
     // TODO: equivalence between Unit and Tuple(vec![])?
 
@@ -78,8 +77,14 @@ impl Display for Data {
             Data::Lambda(_) => unreachable!("Can not display naked functions"),
             Data::Closure(_) => write!(f, "Function"),
             Data::Effect(name) => write!(f, "Effect({})", name),
-            Data::Kind(_) => unreachable!("Can not display naked labels"),
-            Data::Label(n, v) => write!(f, "{} {}", n, v),
+            Data::Kind(n) => write!(f, "{}", n),
+            Data::Label(n, v) => {
+                if **v == Data::Unit {
+                    write!(f, "{}", n)
+                } else {
+                    write!(f, "{} {}", n, v)
+                }
+            }
             Data::Unit => write!(f, "()"),
             Data::Tuple(t) => write!(
                 f,
@@ -110,8 +115,8 @@ impl Debug for Data {
             Data::Closure(_c) => write!(f, "Closure(...)"), /* TODO: how to */
             // differentiate?
             Data::Effect(name) => write!(f, "Effect({:?})", name),
-            Data::Kind(n) => write!(f, "Kind({})", n),
-            Data::Label(n, v) => write!(f, "Label({}, {:?})", n, v),
+            Data::Kind(n) => write!(f, "Kind({:?})", n),
+            Data::Label(n, v) => write!(f, "Label({:?}, {:?})", n, v),
             Data::Unit => write!(f, "Unit"),
             Data::Tuple(t) => write!(f, "Tuple({:?})", t),
             // TODO: create representation
