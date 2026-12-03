@@ -8,17 +8,11 @@ pub mod manifest;
 pub mod status;
 
 // command implementations
-pub mod add;
-pub mod bench;
 pub mod check;
-pub mod debug;
-pub mod doc;
 pub mod new;
-pub mod publish;
 pub mod repl;
 pub mod run;
 pub mod test;
-pub mod update;
 
 use crate::{cli::Cli, status::Status};
 

@@ -21,17 +21,12 @@ pub struct Package {
 pub enum Cli {
     /// Creates a new KikkoScript package
     New(Package),
-    // Update,
-    // Publish,
     /// Statically type-checks a `.kk` file or package
     Check(Package),
     /// Runs KikkoScript tests in a `.kk` file or package
     Test(Package),
-    /// Runs the specified package
+    /// Runs the specified `.kk` file or package
     Run(Package),
+    /// Starts an interactive KikkoScript REPL with condition debugging
     Repl,
-    // Test,
-    // Bench,
-    // Doc,
-    // Debug,
 }
