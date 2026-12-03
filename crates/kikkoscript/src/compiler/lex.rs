@@ -269,6 +269,35 @@ impl Lexer {
         }
     }
 
+    /// Consumes a kebab-case identifier or nominal label starting with `first`.
+    ///
+    /// Internal hyphens (`-`) continue the identifier only when immediately
+    /// followed by an alphanumeric character, so `my-var`, `utf-8`, and
+    /// `Not-Found` lex as single tokens while `a - b`, `x->y`, `foo--`, and
+    /// trailing `foo-` leave `-` / `->` as operators.
+    fn take_ident_len(&self, first: char) -> usize {
+        let mut len = first.len_utf8();
+        let mut chars = self.source.contents[self.index + len..].chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_alphanumeric() || ch == '_' {
+                chars.next();
+                len += ch.len_utf8();
+            } else if ch == '-' {
+                let mut lookahead = chars.clone();
+                lookahead.next(); // skip '-'
+                if lookahead.peek().is_some_and(|next| next.is_alphanumeric()) {
+                    chars.next();
+                    len += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        len
+    }
+
     /// Parses the next token.
     /// Expects all whitespace and comments to be stripped.
     fn next_token(&mut self) -> Result<Spanned<Token>, Syntax> {
@@ -295,27 +324,24 @@ impl Lexer {
             '}' => (Token::Close(Delim::Curly), 1),
             ']' => (Token::Close(Delim::Square), 1),
 
-            // Label
+            // Label (supports PascalCase and kebab-case, e.g. `Some`, `Zero-Div`)
             c if c.is_alphabetic() && c.is_uppercase() => {
-                self.take_while(
-                    &mut once(c).chain(remaining).peekable(),
-                    |s| match s {
-                        // TODO: In the future, booleans in prelude as ADTs
-                        "True" => Token::Lit(Lit::Boolean(true)),
-                        "False" => Token::Lit(Lit::Boolean(false)),
-                        _ => Token::Label(s.to_string()),
-                    },
-                    |n| n.is_alphanumeric() || n == '_'
-                )
+                let len = self.take_ident_len(c);
+                let text = self.grab_from_index(len);
+                let tok = match text {
+                    // TODO: In the future, booleans in prelude as ADTs
+                    "True" => Token::Lit(Lit::Boolean(true)),
+                    "False" => Token::Lit(Lit::Boolean(false)),
+                    _ => Token::Label(text.to_string()),
+                };
+                (tok, len)
             },
 
-            // Iden
+            // Iden (supports snake_case and kebab-case, e.g. `my-var`, `utf-8`)
             c if c.is_alphabetic() || c == '_' => {
-                self.take_while(
-                    &mut once(c).chain(remaining).peekable(),
-                    |s| Token::Iden(s.to_string()),
-                    |n| n.is_alphanumeric() || n == '_'
-                )
+                let len = self.take_ident_len(c);
+                let text = self.grab_from_index(len);
+                (Token::Iden(text.to_string()), len)
             },
 
             // Number literal:

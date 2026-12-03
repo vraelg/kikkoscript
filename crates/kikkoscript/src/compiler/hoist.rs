@@ -102,10 +102,21 @@ impl Hoister {
             ));
 
             // TODO: sort by occurence, earliest first?
-            for (_symbol, spanned) in hoister.unresolved_hoists.iter() {
-                // TODO: hints to correct to similar names, etc.
-                // dbg!(&spanned.span);
-                error = error.add_note(Note::new(spanned.span.clone()));
+            for (symbol, spanned) in hoister.unresolved_hoists.iter() {
+                let note = match hoister.shared_names.get(symbol) {
+                    Some(name) if name.contains('-') => {
+                        let spaced = name.replace('-', " - ");
+                        Note::new_with_hint(
+                            &format!(
+                                "Identifiers support kebab-case (`{}`); put spaces around `-` for subtraction (`{}`)",
+                                name, spaced
+                            ),
+                            &spanned.span,
+                        )
+                    }
+                    _ => Note::new(spanned.span.clone()),
+                };
+                error = error.add_note(note);
             }
 
             Err(error)

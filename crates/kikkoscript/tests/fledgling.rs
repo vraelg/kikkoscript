@@ -1597,3 +1597,79 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
         assert!(compile(Source::source(bad)).is_err(), "`{}` should return Syntax error", bad);
     }
 }
+
+#[test]
+fn kebab_case_naming_and_subtraction_hint() {
+    let src = r#"
+macro do-twice = [expr] -> Block [expr, expr]
+
+my-math = mod {
+    base-10 = 10
+    sub-one = n->n - 1
+    diff-pair = (first-val, second-val) -> first-val - second-val
+}
+
+use my-math.{base-10, sub-one, diff-pair}
+
+user-profile = {
+    first-name: "Ada",
+    retry-count: 3,
+}
+
+describe-status = st -> match st {
+    | Not-Found { item-id: id } -> id
+    | Ok-Result val             -> val
+}
+
+step-count = 0
+do-twice { step-count = step-count + 1 }
+
+(
+    sub-one base-10,
+    diff-pair (base-10, 1-2),
+    user-profile.first-name,
+    user-profile.retry-count,
+    describe-status (Not-Found { item-id: 404 }),
+    describe-status (Ok-Result 200),
+    step-count,
+)
+"#;
+    let closure = compile(Source::source(src)).expect("kebab-case program should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(9),
+            Data::Integer(11),
+            Data::String("Ada".into()),
+            Data::Integer(3),
+            Data::Integer(404),
+            Data::Integer(200),
+            Data::Integer(2),
+        ])
+    );
+
+    // Multi-file kebab-case module (`my-math.kk`) via `Module::from_parts`
+    let child = Module::from_parts(
+        Source::new("double-it = n -> n * 2\n", &PathBuf::from("src/my-math.kk")),
+        vec![],
+    );
+    let root = Module::from_parts(
+        Source::new("use my-math.{double-it}\ndouble-it 21\n", &PathBuf::from("src/main.kk")),
+        vec![child],
+    );
+    assert_eq!(
+        run(compile_module(&root).unwrap()).unwrap(),
+        Data::Integer(42)
+    );
+
+    // Unspaced `x-y` produces a friendly kebab-case subtraction hint
+    let err = compile(Source::source("x = 5\ny = 3\nx-y"))
+        .expect_err("undefined kebab-case `x-y` must error with subtraction hint");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("kebab-case") && msg.contains("x - y"),
+        "expected subtraction hint, got:\n{}",
+        msg
+    );
+}
