@@ -230,6 +230,10 @@ pub enum Base<T, S> {
     Raise(Box<T>),
     /// `warn <expr>` — signal a non-fatal advisory warning.
     Warn(Box<T>),
+    /// `defer <expr>` — register a lexically scoped cleanup expression that
+    /// runs LIFO on normal exit, runtime error, or aborted continuation /
+    /// restart drop.
+    Defer(Box<T>),
     /// `restart <body> { | <name> <pat> -> <recovery> }` — install named
     /// recovery strategies on the live stack.
     Restart {
@@ -745,4 +749,5 @@ pub enum SST {
     ScopedModule(ScopedModule<Spanned<SST>>),
     ScopedHandle(ScopedHandle<Spanned<SST>>),
     ScopedRestart(ScopedRestart<Spanned<SST>>),
+    ScopedDefer(ScopedLambda<Spanned<SST>>),
 }

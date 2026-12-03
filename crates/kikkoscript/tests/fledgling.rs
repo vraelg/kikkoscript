@@ -3723,3 +3723,129 @@ shadowed = (() -> {
         .unwrap();
     assert_eq!(rust_set, [1, 2, 3].into_iter().collect());
 }
+
+#[test]
+fn defer_cleanup_on_normal_return_errors_restarts_and_aborted_continuations() {
+    use kikkoscript::{compile_with_prelude_checked, Host};
+
+    // 1. LIFO order on normal function return + tail-position safety (defer runs
+    //    AFTER the returned expression/callee completes, not before!) + root defer
+    //    + effectful `defer` emitting `Write` to the Rust Host!
+    let mut out = Vec::new();
+    let val: (i64, String, i64, String) = {
+        let mut host = Host::new().with_io(&mut out);
+        let src = r#"
+effect Write
+
+# Normal return LIFO order (including tail-call expression inside function!)
+work = () -> {
+    defer (Write "work-1,")
+    defer (Write "work-2,")
+    Write "work-body,"
+    10
+}
+work-res = work ()
+
+# Aborting `handle` arm (never calls `resume`): inner `defer`s MUST still run LIFO!
+aborted = handle {
+    defer (Write "handle-outer,")
+    inner = () -> {
+        defer (Write "handle-inner,")
+        raise (Boom "stop")
+        Write "unreachable,"
+    }
+    inner ()
+} {
+    | Boom msg -> {
+        Write "handler-arm,"
+        msg
+    }
+}
+
+# `invoke-restart` drops the suspended inner fiber: inner `defer` runs BEFORE
+# the restart recovery arm executes!
+restarted = handle {
+    restart {
+        defer (Write "restart-defer,")
+        raise (Need-Fix 1)
+    } {
+        | recover v -> {
+            Write "restart-arm,"
+            v + 40
+        }
+    }
+} {
+    | Need-Fix n -> invoke-restart ("recover", n + 1)
+}
+
+# Resuming continuation normally runs `defer` only once at normal exit!
+resumed = handle {
+    defer (Write "resumed-defer,")
+    v = handle (raise (Ask-Val ())) {
+        | Ask-Val () -> resume "ok"
+    }
+    Write "resumed-after,"
+    v
+} {
+    | Condition _ -> "unexpected"
+}
+
+defer (Write "root-defer")
+(work-res, aborted, restarted, resumed)
+"#;
+        let raw = host.eval_str(src).expect("defer script must succeed");
+        match raw {
+            Data::Tuple(items) => {
+                assert_eq!(items.len(), 4);
+                (
+                    i64::deserialize(items[0].clone()).unwrap(),
+                    String::deserialize(items[1].clone()).unwrap(),
+                    i64::deserialize(items[2].clone()).unwrap(),
+                    String::deserialize(items[3].clone()).unwrap(),
+                )
+            }
+            other => panic!("expected 4-tuple, got {:?}", other),
+        }
+    };
+
+    assert_eq!(val, (10, "stop".into(), 42, "ok".into()));
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "work-body,work-2,work-1,\
+         handler-arm,handle-inner,handle-outer,\
+         restart-defer,restart-arm,\
+         resumed-after,resumed-defer,\
+         root-defer"
+    );
+
+    // 2. Runtime error unwind still runs registered `defer` cleanups LIFO!
+    let mut err_out = Vec::new();
+    let err_res = {
+        let mut host = Host::new().with_io(&mut err_out);
+        host.eval_str(
+            r#"
+effect Write
+f = () -> {
+    defer (Write "err-1,")
+    defer (Write "err-2,")
+    1 / 0
+}
+f ()
+"#,
+        )
+    };
+    assert!(err_res.is_err(), "division by zero must still fail");
+    assert_eq!(String::from_utf8(err_out).unwrap(), "err-2,err-1,");
+
+    // 3. Static effect-row tracking: effects inside `defer` are tracked on the
+    //    enclosing function's effect row!
+    let (_, inferred) = compile_with_prelude_checked(Source::source(
+        "effect Close\nf = () -> { defer (Close ()); 1 }\nf\n",
+    ))
+    .unwrap();
+    assert!(
+        inferred.to_string().contains("Close"),
+        "expected Close effect in inferred type, got: {}",
+        inferred
+    );
+}

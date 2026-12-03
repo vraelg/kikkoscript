@@ -299,6 +299,17 @@ impl Hoister {
             }
             CST::Base(Base::Raise(expr)) => SST::Base(Base::Raise(Box::new(self.walk(*expr)?))),
             CST::Base(Base::Warn(expr)) => SST::Base(Base::Warn(Box::new(self.walk(*expr)?))),
+            CST::Base(Base::Defer(expr)) => {
+                let body_span = expr.span.clone();
+                self.enter_scope();
+                let sst_body = self.walk(*expr)?;
+                let scope = self.exit_scope().unwrap();
+                SST::ScopedDefer(ScopedLambda::new(
+                    Spanned::new(Pattern::Wildcard, body_span),
+                    sst_body,
+                    scope,
+                ))
+            }
             CST::Base(Base::Restart { body, arms }) => self.restart_expr(*body, arms)?,
             CST::Base(Base::Handle { body, arms, caps }) => {
                 self.handle_expr(*body, arms, caps)?

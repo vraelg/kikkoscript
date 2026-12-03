@@ -194,6 +194,13 @@ impl Compiler {
             }) => self.module(*body, scope, exports, &sst.span),
             SST::ScopedHandle(handle) => self.handle(handle, &sst.span),
             SST::ScopedRestart(restart) => self.restart(restart, &sst.span),
+            SST::ScopedDefer(defer_thunk) => {
+                self.lambda(defer_thunk.arg, *defer_thunk.body, defer_thunk.scope)?;
+                self.lambda.emit_span(&sst.span);
+                self.lambda.emit(Opcode::Defer);
+                self.lit(Lit::Unit);
+                Ok(())
+            }
             SST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg),
             SST::Base(Base::BinOp(op, left, right)) => self.binop(op, *left, *right),
             SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(op, *expr),
@@ -214,6 +221,9 @@ impl Compiler {
             }
             SST::Base(Base::Restart { .. }) => {
                 unreachable!("restart blocks are lowered to ScopedRestart during hoisting")
+            }
+            SST::Base(Base::Defer(_)) => {
+                unreachable!("defer blocks are lowered to ScopedDefer during hoisting")
             }
             SST::Base(Base::Raise(expr)) => {
                 self.walk(&expr)?;
@@ -1323,7 +1333,8 @@ fn collect_writes_and_defs<'a>(
             | Base::UnaryOp(_, rec)
             | Base::TypeAscribe(rec, _)
             | Base::Raise(rec)
-            | Base::Warn(rec) => {
+            | Base::Warn(rec)
+            | Base::Defer(rec) => {
                 collect_writes_and_defs(rec, scope, in_this_scope, write_counts, lambda_defs);
             }
             Base::Call(a, b) | Base::BinOp(_, a, b) => {
@@ -1397,12 +1408,15 @@ fn collect_writes_and_defs<'a>(
                 collect_writes_and_defs(&arm.body, scope, false, write_counts, lambda_defs);
             }
         }
+        SST::ScopedDefer(sd) => {
+            collect_writes_and_defs(&sd.body, scope, false, write_counts, lambda_defs);
+        }
     }
 }
 
 fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
     match &sst.item {
-        SST::ScopedLambda(sl) => sl.scope.nonlocals.contains(&target),
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => sl.scope.nonlocals.contains(&target),
         SST::ScopedModule(sm) => sm.scope.nonlocals.contains(&target),
         SST::ScopedHandle(sh) => {
             sh.body_scope.nonlocals.contains(&target)
@@ -1438,7 +1452,8 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::UnaryOp(_, rec)
             | Base::TypeAscribe(rec, _)
             | Base::Raise(rec)
-            | Base::Warn(rec) => captures_in_nested_scopes(rec, target),
+            | Base::Warn(rec)
+            | Base::Defer(rec) => captures_in_nested_scopes(rec, target),
             Base::Assign(_, e) | Base::DeclareMut(_, e) | Base::MutAssign(_, e) => {
                 captures_in_nested_scopes(e, target)
             }

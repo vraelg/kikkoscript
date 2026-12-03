@@ -99,6 +99,12 @@ impl Builtin {
 #[derive(Clone)]
 pub struct ContinuationHandle(pub Arc<Mutex<Option<Box<dyn Any + Send>>>>);
 
+impl Debug for ContinuationHandle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "ContinuationHandle")
+    }
+}
+
 impl PartialEq for ContinuationHandle {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)

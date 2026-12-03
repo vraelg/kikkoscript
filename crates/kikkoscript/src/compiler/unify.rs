@@ -1435,7 +1435,11 @@ impl Unifier {
 
                 Base::Match(scrutinee, arms) => self.infer_match(scrutinee, arms, eff, span),
 
-                Base::Module(_) | Base::Use(_) | Base::Handle { .. } | Base::Restart { .. } => {
+                Base::Module(_)
+                | Base::Use(_)
+                | Base::Handle { .. }
+                | Base::Restart { .. }
+                | Base::Defer(_) => {
                     unreachable!("Lowered during hoisting before unification")
                 }
             },
@@ -1444,6 +1448,10 @@ impl Unifier {
             SST::ScopedModule(sm) => self.infer_module(sm, eff),
             SST::ScopedHandle(sh) => self.infer_handle(sh, eff, span),
             SST::ScopedRestart(sr) => self.infer_restart(sr, eff),
+            SST::ScopedDefer(sl) => {
+                let _ = self.infer(&sl.body, eff)?;
+                Ok(Ty::Unit)
+            }
         }
     }
 
@@ -2731,7 +2739,7 @@ fn is_non_expansive(sst: &Spanned<SST>) -> bool {
     match &sst.item {
         SST::ScopedLambda(_) => true,
         SST::ScopedModule(sm) => is_non_expansive(&sm.body),
-        SST::ScopedHandle(_) | SST::ScopedRestart(_) => false,
+        SST::ScopedHandle(_) | SST::ScopedRestart(_) | SST::ScopedDefer(_) => false,
         SST::Base(base) => match base {
             Base::Lit(_)
             | Base::Symbol(_)
@@ -2843,6 +2851,7 @@ fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymbol>) {
             | Base::TypeAscribe(r, _)
             | Base::Raise(r)
             | Base::Warn(r)
+            | Base::Defer(r)
             | Base::Assign(_, r)
             | Base::DeclareMut(_, r)
             | Base::MutAssign(_, r) => collect_sst_refs(r, refs),
@@ -2875,7 +2884,7 @@ fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymbol>) {
                 }
             }
         },
-        SST::ScopedLambda(sl) => collect_sst_refs(&sl.body, refs),
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => collect_sst_refs(&sl.body, refs),
         SST::ScopedModule(sm) => collect_sst_refs(&sm.body, refs),
         SST::ScopedHandle(sh) => {
             collect_sst_refs(&sh.body, refs);

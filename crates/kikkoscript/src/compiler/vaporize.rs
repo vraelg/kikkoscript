@@ -143,7 +143,7 @@ pub fn analyze_restart_dispatch_moves(
 /// by closures and are never moved.
 fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymbol>) {
     match &sst.item {
-        SST::ScopedLambda(sl) => {
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
             for sym in sl.scope.nonlocals.items() {
                 captured.insert(sym);
             }
@@ -200,6 +200,7 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
             | Base::TypeAscribe(r, _)
             | Base::Raise(r)
             | Base::Warn(r)
+            | Base::Defer(r)
             | Base::Assign(_, r)
             | Base::DeclareMut(_, r)
             | Base::MutAssign(_, r) => collect_captured_locals(r, captured),
@@ -247,7 +248,8 @@ fn number_symbol_sites(
         SST::ScopedLambda(_)
         | SST::ScopedModule(_)
         | SST::ScopedHandle(_)
-        | SST::ScopedRestart(_) => {}
+        | SST::ScopedRestart(_)
+        | SST::ScopedDefer(_) => {}
         SST::Base(base) => match base {
             Base::Symbol(_) => {
                 site_ids.insert(sst as *const Spanned<SST>, *next_site);
@@ -282,6 +284,7 @@ fn number_symbol_sites(
             | Base::TypeAscribe(r, _)
             | Base::Raise(r)
             | Base::Warn(r)
+            | Base::Defer(r)
             | Base::Assign(_, r) => {
                 number_symbol_sites(r, site_ids, next_site);
             }
@@ -328,7 +331,8 @@ fn analyze_backward(
         SST::ScopedLambda(_)
         | SST::ScopedModule(_)
         | SST::ScopedHandle(_)
-        | SST::ScopedRestart(_) => {}
+        | SST::ScopedRestart(_)
+        | SST::ScopedDefer(_) => {}
         SST::Base(base) => match base {
             Base::Symbol(sym) => {
                 let is_local = scope.is_local(*sym);
@@ -371,7 +375,8 @@ fn analyze_backward(
             | Base::UnaryOp(_, r)
             | Base::TypeAscribe(r, _)
             | Base::Raise(r)
-            | Base::Warn(r) => {
+            | Base::Warn(r)
+            | Base::Defer(r) => {
                 analyze_backward(r, scope, captured, site_ids, live, move_sites);
             }
             Base::Assign(pat, expr) => {

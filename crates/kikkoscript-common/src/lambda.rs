@@ -126,6 +126,7 @@ impl Lambda {
             | Opcode::Warn
             | Opcode::Restart
             | Opcode::IsCondition
+            | Opcode::Defer
             | Opcode::Noop => vec![],
         }
     }

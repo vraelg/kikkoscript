@@ -152,6 +152,7 @@ impl Desugarer {
             Base::TypeAscribe(e, ty) => Base::TypeAscribe(Box::new(Desugarer::walk(*e)?), ty),
             Base::Raise(e) => Base::Raise(Box::new(Desugarer::walk(*e)?)),
             Base::Warn(e) => Base::Warn(Box::new(Desugarer::walk(*e)?)),
+            Base::Defer(e) => Base::Defer(Box::new(Desugarer::walk(*e)?)),
             Base::Restart { body, arms } => Base::Restart {
                 body: Box::new(Desugarer::walk(*body)?),
                 arms: arms

@@ -122,8 +122,12 @@ pub enum Opcode {
     /// `count` `(key, value)` pairs, mutating in-place via `Arc::make_mut` when
     /// uniquely owned.
     RecordUpdate = 55,
+    /// Pops a zero-arg cleanup closure and registers it to run LIFO when the
+    /// current frame exits (normal return, runtime error, or aborted
+    /// continuation / restart drop).
+    Defer = 56,
     /// Does nothing. Must always be last.
-    Noop = 56,
+    Noop = 57,
 }
 
 impl Opcode {
@@ -195,7 +199,8 @@ impl Opcode {
             53 => Opcode::IsCondition,
             54 => Opcode::Move,
             55 => Opcode::RecordUpdate,
-            56 => Opcode::Noop,
+            56 => Opcode::Defer,
+            57 => Opcode::Noop,
             _ => return None,
         })
     }

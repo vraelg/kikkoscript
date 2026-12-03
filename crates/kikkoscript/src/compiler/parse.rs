@@ -353,6 +353,7 @@ impl Parser {
                 Some(ResIden::Raise) => self.parse_raise(trees, trees_idx, false)?,
                 Some(ResIden::Warn) => self.parse_raise(trees, trees_idx, true)?,
                 Some(ResIden::Restart) => self.parse_restart(trees, trees_idx)?,
+                Some(ResIden::Defer) => self.parse_defer(trees, trees_idx)?,
                 Some(ResIden::Mut) => self.parse_mut(trees, trees_idx)?,
                 Some(ResIden::If) => self.parse_if(trees, trees_idx)?,
                 Some(ResIden::Match) => self.parse_match(trees, trees_idx)?,
@@ -1167,6 +1168,25 @@ impl Parser {
             AST::Base(Base::Raise(Box::new(expr)))
         };
         Ok(Spanned::new(node, span))
+    }
+
+    /// Parses `defer <cleanup-expr>`.
+    fn parse_defer(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a cleanup expression after `defer` (e.g. `defer (Close h)` or `defer { ... }`)",
+                &kw_span,
+            ));
+        }
+        let expr = self.expr(trees, trees_idx, Prec::None)?;
+        let span = Span::combine(&kw_span, &expr.span);
+        Ok(Spanned::new(AST::Base(Base::Defer(Box::new(expr))), span))
     }
 
     /// Parses `restart <body> { | <restart-name> <pattern> -> <recovery> }`.

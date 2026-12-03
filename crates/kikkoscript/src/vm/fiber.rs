@@ -41,6 +41,33 @@ struct Continuation {
     original_effect: Effect,
 }
 
+#[derive(Debug, Default)]
+struct FrameExit {
+    /// LIFO cleanup closures registered by `defer` in this call frame.
+    defers: Vec<(Closure, Span)>,
+    /// If this frame is an active `handle` dispatch closure, tracks its
+    /// suspended child continuation so aborting without calling `resume` /
+    /// `invoke-restart` / `decline` still runs the child's pending `defer`s.
+    owned_cont: Option<ContinuationHandle>,
+}
+
+#[derive(Debug)]
+enum CleanupFinish {
+    /// Finished frame cleanups during `Opcode::Return`; push `val` onto the
+    /// restored caller stack and keep running.
+    PushReturn(Data),
+    /// Finished root-frame cleanups right before top-level completion.
+    CompleteRoot(Data),
+    /// Finished aborted inner-fiber cleanups before entering a `restart` arm.
+    EnterRestart {
+        dispatch: Closure,
+        arg: Data,
+        tail_locals: Option<usize>,
+    },
+    /// Finished all pending cleanups during error unwinding; return `trace`.
+    PropagateError(Trace),
+}
+
 #[derive(Debug)]
 enum PendingResume {
     /// A `handle` block declined/forwarded an effect upward and is awaiting
@@ -61,6 +88,13 @@ enum PendingResume {
         span: Span,
         tail_locals: Option<usize>,
     },
+    /// Running one or more `defer` cleanup thunks (one of which yielded an
+    /// algebraic effect) before finishing a return, restart, or error unwind.
+    Cleanup {
+        queue: Vec<(Closure, Span)>,
+        active: Box<Fiber>,
+        finish: CleanupFinish,
+    },
 }
 
 /// Result of advancing a [`Fiber`] until it either completes or raises an
@@ -74,6 +108,7 @@ pub enum Step {
 enum Tick {
     Continue,
     Yield(Effect),
+    Done(Data),
 }
 
 /// A `Fiber` executes bytecode lambda closures.
@@ -88,6 +123,7 @@ pub struct Fiber {
     pub ip: usize,
     awaiting_effect: bool,
     pending: Option<PendingResume>,
+    frame_exits: Vec<FrameExit>,
     max_frames: usize,
     step_budget: Option<usize>,
 }
@@ -108,6 +144,7 @@ impl Fiber {
             ip: 0,
             awaiting_effect: false,
             pending: None,
+            frame_exits: vec![FrameExit::default()],
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
         };
@@ -223,7 +260,7 @@ impl Fiber {
             Opcode::Move => self.move_local().map(|()| Tick::Continue),
             Opcode::LoadCap => self.load_cap().map(|()| Tick::Continue),
             Opcode::Call => self.call(),
-            Opcode::Return => self.return_val().map(|()| Tick::Continue),
+            Opcode::Return => self.return_val(),
             Opcode::Closure => self.closure().map(|()| Tick::Continue),
             Opcode::Print => self.print().map(|()| Tick::Continue),
             Opcode::Label => self.label().map(|()| Tick::Continue),
@@ -267,6 +304,7 @@ impl Fiber {
             Opcode::Warn => self.raise_condition(true),
             Opcode::Restart => self.restart(),
             Opcode::IsCondition => self.is_condition().map(|()| Tick::Continue),
+            Opcode::Defer => self.register_defer().map(|()| Tick::Continue),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
         }
     }
@@ -320,6 +358,11 @@ impl Fiber {
                         span,
                         tail_locals,
                     } => self.resume_restart(*child, names, dispatch, span, signal, tail_locals),
+                    PendingResume::Cleanup {
+                        queue,
+                        active,
+                        finish,
+                    } => self.run_cleanup_queue(queue, Some((active, signal)), finish),
                 };
                 match tick {
                     Ok(Tick::Continue) => {}
@@ -327,7 +370,8 @@ impl Fiber {
                         self.awaiting_effect = true;
                         return Ok(Step::Effect(effect));
                     }
-                    Err(trace) => return Err(self.unwind_trace(trace)),
+                    Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
+                    Err(trace) => return self.handle_error_with_defers(trace),
                 }
             } else {
                 match signal {
@@ -339,7 +383,7 @@ impl Fiber {
                             &format!("No active restart named `{}` on the live stack", name),
                             vec![span],
                         );
-                        return Err(self.unwind_trace(trace));
+                        return self.handle_error_with_defers(trace);
                     }
                 }
             }
@@ -353,7 +397,7 @@ impl Fiber {
                         "Fiber exceeded its configured instruction step budget",
                         vec![self.current_span()],
                     );
-                    return Err(self.unwind_trace(trace));
+                    return self.handle_error_with_defers(trace);
                 }
                 *remaining -= 1;
             }
@@ -363,7 +407,8 @@ impl Fiber {
                     self.awaiting_effect = true;
                     return Ok(Step::Effect(effect));
                 }
-                Err(trace) => return Err(self.unwind_trace(trace)),
+                Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
+                Err(trace) => return self.handle_error_with_defers(trace),
             }
         }
 
@@ -372,7 +417,147 @@ impl Fiber {
         } else {
             Data::Unit
         };
+
+        let mut exec_order = Vec::new();
+        while let Some(exit) = self.frame_exits.pop() {
+            Self::drain_frame_exit_defers(exit, &mut exec_order);
+        }
+        if !exec_order.is_empty() {
+            exec_order.reverse();
+            match self.run_cleanup_queue(exec_order, None, CleanupFinish::CompleteRoot(value)) {
+                Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
+                Ok(Tick::Yield(effect)) => {
+                    self.awaiting_effect = true;
+                    return Ok(Step::Effect(effect));
+                }
+                Ok(Tick::Continue) => unreachable!("CompleteRoot must yield or return Done"),
+                Err(trace) => return Err(trace),
+            }
+        }
+
         Ok(Step::Done(value))
+    }
+
+    /// Unwinds the error trace and drains any remaining `defer` cleanups across
+    /// all live frames (innermost-first) before returning `Err(trace)`.
+    fn handle_error_with_defers(&mut self, trace: Trace) -> Result<Step, Trace> {
+        let mut exec_order = Vec::new();
+        self.drain_all_defers(&mut exec_order);
+        let unwound = self.unwind_trace(trace);
+        if exec_order.is_empty() {
+            return Err(unwound);
+        }
+        exec_order.reverse();
+        match self.run_cleanup_queue(exec_order, None, CleanupFinish::PropagateError(unwound)) {
+            Ok(Tick::Yield(effect)) => {
+                self.awaiting_effect = true;
+                Ok(Step::Effect(effect))
+            }
+            Ok(Tick::Done(val)) => Ok(Step::Done(val)),
+            Ok(Tick::Continue) => unreachable!("PropagateError must yield or return Err"),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Recursively collects every pending `defer` cleanup from `self` and any
+    /// nested child fibers in exact innermost-first execution order.
+    fn drain_all_defers(&mut self, exec_order: &mut Vec<(Closure, Span)>) {
+        if let Some(pending) = self.pending.take() {
+            match pending {
+                PendingResume::Forward { mut child, .. }
+                | PendingResume::Restart { mut child, .. } => {
+                    child.drain_all_defers(exec_order);
+                }
+                PendingResume::Cleanup {
+                    mut queue,
+                    mut active,
+                    ..
+                } => {
+                    active.drain_all_defers(exec_order);
+                    while let Some(item) = queue.pop() {
+                        exec_order.push(item);
+                    }
+                }
+            }
+        }
+        while let Some(exit) = self.frame_exits.pop() {
+            Self::drain_frame_exit_defers(exit, exec_order);
+        }
+    }
+
+    /// Drains a single frame's `defer` cleanups and any unconsumed aborted
+    /// handler continuation's inner `defer`s in innermost-first execution order.
+    fn drain_frame_exit_defers(mut exit: FrameExit, exec_order: &mut Vec<(Closure, Span)>) {
+        if let Some(handle) = exit.owned_cont.take() {
+            // Only abort if no returned closure (such as `run-state` or a
+            // generator coroutine) still holds a live `resume` reference.
+            if Arc::strong_count(&handle.0) == 1 {
+                if let Some(boxed) = handle.0.lock().unwrap().take() {
+                    let mut cont = *boxed
+                        .downcast::<Continuation>()
+                        .expect("ContinuationHandle must contain a Continuation");
+                    cont.fiber.drain_all_defers(exec_order);
+                }
+            }
+        }
+        while let Some(item) = exit.defers.pop() {
+            exec_order.push(item);
+        }
+    }
+
+    /// Runs a LIFO stack (`queue.pop()`) of `defer` cleanup closures, yielding
+    /// any algebraic effects they raise to outer handlers/hosts before running
+    /// `finish`.
+    fn run_cleanup_queue(
+        &mut self,
+        mut queue: Vec<(Closure, Span)>,
+        mut active_resume: Option<(Box<Fiber>, ResumeSignal)>,
+        finish: CleanupFinish,
+    ) -> Result<Tick, Trace> {
+        loop {
+            let (mut child, input) = if let Some((active, sig)) = active_resume.take() {
+                (*active, Some(sig))
+            } else if let Some((cleanup_closure, span)) = queue.pop() {
+                let mut f = Fiber::init_call(cleanup_closure, Data::Unit, span);
+                f.max_frames = self.max_frames;
+                (f, None)
+            } else {
+                break;
+            };
+
+            child.step_budget = self.step_budget;
+            let stepped = child.resume_signal(input);
+            self.step_budget = child.step_budget;
+
+            match stepped? {
+                Step::Done(_) => {}
+                Step::Effect(effect) => {
+                    self.pending = Some(PendingResume::Cleanup {
+                        queue,
+                        active: Box::new(child),
+                        finish,
+                    });
+                    return Ok(Tick::Yield(effect));
+                }
+            }
+        }
+
+        match finish {
+            CleanupFinish::PushReturn(val) => {
+                self.stack.push_data(val);
+                Ok(Tick::Continue)
+            }
+            CleanupFinish::CompleteRoot(val) => Ok(Tick::Done(val)),
+            CleanupFinish::EnterRestart {
+                dispatch,
+                arg,
+                tail_locals,
+            } => {
+                self.enter_closure(dispatch, arg, tail_locals)?;
+                Ok(Tick::Continue)
+            }
+            CleanupFinish::PropagateError(trace) => Err(trace),
+        }
     }
 
     fn collect_pending_spans(&self, spans: &mut Vec<Span>) {
@@ -380,6 +565,7 @@ impl Fiber {
             let child = match pending {
                 PendingResume::Forward { child, .. } => child,
                 PendingResume::Restart { child, .. } => child,
+                PendingResume::Cleanup { active, .. } => active,
             };
             child.collect_pending_spans(spans);
             let child_span = child.closure.lambda.index_span(child.ip.saturating_sub(1));
@@ -387,7 +573,7 @@ impl Fiber {
         }
     }
 
-    fn unhandled_effect_trace(&mut self, effect: &Effect) -> Trace {
+    fn build_unhandled_effect_trace(&self, effect: &Effect) -> Trace {
         let mut spans = Vec::new();
         self.collect_pending_spans(&mut spans);
         spans.push(self.closure.lambda.index_span(self.ip.saturating_sub(1)));
@@ -396,8 +582,7 @@ impl Fiber {
         } else {
             "Effect"
         };
-        let trace = Trace::error(kind, &effect.format_unhandled(), spans);
-        self.unwind_trace(trace)
+        Trace::error(kind, &effect.format_unhandled(), spans)
     }
 
     /// Runs this fiber purely without any effect handlers.
@@ -411,19 +596,7 @@ impl Fiber {
 
     /// Runs this fiber to completion and returns the top-of-stack result value.
     pub fn eval(&mut self) -> Result<Data, Trace> {
-        let mut input = None;
-        loop {
-            match self.resume_signal(input)? {
-                Step::Done(val) => return Ok(val),
-                Step::Effect(effect) => {
-                    if effect.is_warning() {
-                        input = Some(ResumeSignal::Value(Data::Unit));
-                        continue;
-                    }
-                    return Err(self.unhandled_effect_trace(&effect));
-                }
-            }
-        }
+        self.eval_with_signal_handler(|_| None)
     }
 
     /// Runs this fiber to completion, delegating any raised effects to `handler`.
@@ -431,40 +604,29 @@ impl Fiber {
     where
         F: FnMut(Effect) -> Result<Data, String>,
     {
-        let mut input = None;
-        loop {
-            match self.resume(input)? {
-                Step::Done(val) => return Ok(val),
-                Step::Effect(effect) => {
-                    let response = match handler(effect) {
-                        Ok(data) => data,
-                        Err(msg) => {
-                            let span = self.closure.lambda.index_span(self.ip.saturating_sub(1));
-                            let trace = Trace::error("Effect", &msg, vec![span]);
-                            return Err(self.unwind_trace(trace));
-                        }
-                    };
-                    input = Some(response);
-                }
-            }
-        }
+        self.eval_with_signal_handler(|eff| {
+            Some(handler(eff.clone()).map(ResumeSignal::Value))
+        })
     }
 
     /// Runs this fiber to completion, delegating raised effects, warnings, and
     /// Lisp-style conditions to `handler` with full [`ResumeSignal`] support.
     ///
     /// Returning `None` declines the effect (auto-resuming advisory warnings
-    /// with `()` and turning unhandled effects/conditions into traced errors).
+    /// with `()` and turning unhandled effects/conditions into traced errors
+    /// after running all registered `defer` cleanups LIFO).
     pub fn eval_with_signal_handler<F>(&mut self, mut handler: F) -> Result<Data, Trace>
     where
         F: FnMut(&mut Effect) -> Option<Result<ResumeSignal, String>>,
     {
-        let mut input = None;
+        let mut step = self.resume_signal(None)?;
         loop {
-            match self.resume_signal(input)? {
+            match step {
                 Step::Done(val) => return Ok(val),
                 Step::Effect(mut effect) => match handler(&mut effect) {
-                    Some(Ok(signal)) => input = Some(signal),
+                    Some(Ok(signal)) => {
+                        step = self.resume_signal(Some(signal))?;
+                    }
                     Some(Err(msg)) => {
                         let mut spans = Vec::new();
                         self.collect_pending_spans(&mut spans);
@@ -475,13 +637,16 @@ impl Fiber {
                             "Effect"
                         };
                         let trace = Trace::error(kind, &msg, spans);
-                        return Err(self.unwind_trace(trace));
+                        self.awaiting_effect = false;
+                        step = self.handle_error_with_defers(trace)?;
                     }
                     None => {
                         if effect.is_warning() {
-                            input = Some(ResumeSignal::Value(Data::Unit));
+                            step = self.resume_signal(Some(ResumeSignal::Value(Data::Unit)))?;
                         } else {
-                            return Err(self.unhandled_effect_trace(&effect));
+                            let trace = self.build_unhandled_effect_trace(&effect);
+                            self.awaiting_effect = false;
+                            step = self.handle_error_with_defers(trace)?;
                         }
                     }
                 },
@@ -828,7 +993,7 @@ impl Fiber {
 
     fn resume_restart(
         &mut self,
-        child: Fiber,
+        mut child: Fiber,
         names: Vec<String>,
         dispatch: Closure,
         span: Span,
@@ -839,12 +1004,28 @@ impl Fiber {
             ResumeSignal::InvokeRestart(ref name, ref arg)
                 if names.iter().any(|offered| offered == name) =>
             {
-                // This `restart` scope owns `name`: drop the suspended inner
-                // fiber cleanly and run the matching recovery arm.
+                // This `restart` scope owns `name`: drain any pending `defer`
+                // cleanups from the suspended inner fiber before dropping it
+                // and entering the matching recovery arm.
+                let mut exec_order = Vec::new();
+                child.drain_all_defers(&mut exec_order);
                 drop(child);
                 let dispatch_arg = Data::Tuple(vec![Data::String(name.clone()), arg.clone()]);
-                self.enter_closure(dispatch, dispatch_arg, tail_locals)?;
-                Ok(Tick::Continue)
+                if exec_order.is_empty() {
+                    self.enter_closure(dispatch, dispatch_arg, tail_locals)?;
+                    Ok(Tick::Continue)
+                } else {
+                    exec_order.reverse();
+                    self.run_cleanup_queue(
+                        exec_order,
+                        None,
+                        CleanupFinish::EnterRestart {
+                            dispatch,
+                            arg: dispatch_arg,
+                            tail_locals,
+                        },
+                    )
+                }
             }
             other => self.drive_restart(child, names, dispatch, span, Some(other), tail_locals),
         }
@@ -917,9 +1098,12 @@ impl Fiber {
                     Data::RestartInvoker(cont.clone()),
                     Data::RestartChecker(restarts_arc),
                     available_restarts,
-                    Data::Decliner(cont),
+                    Data::Decliner(cont.clone()),
                 ]);
                 self.enter_closure(dispatch, dispatch_arg, tail_locals)?;
+                if let Some(exit) = self.frame_exits.last_mut() {
+                    exit.owned_cont = Some(cont);
+                }
                 Ok(Tick::Continue)
             }
         }
@@ -929,7 +1113,16 @@ impl Fiber {
     /// `Opcode::Return`, or following a chain of unconditional `Opcode::Jump`
     /// instructions (e.g. `if` `then`-branch or any `match` arm) directly to
     /// `Opcode::Return`. Returns `Some(locals)` to discard when true.
+    ///
+    /// Automatically disables frame reuse when the current frame has pending
+    /// `defer` cleanups or an unconsumed handler continuation so those cleanups
+    /// run *after* the callee returns.
     fn tail_return_locals(&self) -> Option<usize> {
+        if let Some(exit) = self.frame_exits.last() {
+            if !exit.defers.is_empty() || exit.owned_cont.is_some() {
+                return None;
+            }
+        }
         let code = &self.closure.lambda.code;
         let mut pc = self.ip;
         for _ in 0..64 {
@@ -1000,6 +1193,7 @@ impl Fiber {
         // that context is intrinsic to the Fiber itself.
         if tail_locals.is_none() {
             self.stack.push_frame(suspend);
+            self.frame_exits.push(FrameExit::default());
         }
 
         // set up the stack for the function call
@@ -1048,6 +1242,11 @@ impl Fiber {
                     .downcast::<Continuation>()
                     .expect("ContinuationHandle must contain a Continuation");
 
+                if let Some(exit) = self.frame_exits.last_mut() {
+                    if exit.owned_cont.as_ref() == Some(&handle) {
+                        exit.owned_cont = None;
+                    }
+                }
                 self.next();
                 let tail_locals = self.tail_return_locals();
 
@@ -1102,6 +1301,11 @@ impl Fiber {
                     .downcast::<Continuation>()
                     .expect("ContinuationHandle must contain a Continuation");
 
+                if let Some(exit) = self.frame_exits.last_mut() {
+                    if exit.owned_cont.as_ref() == Some(&handle) {
+                        exit.owned_cont = None;
+                    }
+                }
                 self.next();
                 let tail_locals = self.tail_return_locals();
 
@@ -1141,6 +1345,11 @@ impl Fiber {
                     .downcast::<Continuation>()
                     .expect("ContinuationHandle must contain a Continuation");
 
+                if let Some(exit) = self.frame_exits.last_mut() {
+                    if exit.owned_cont.as_ref() == Some(&handle) {
+                        exit.owned_cont = None;
+                    }
+                }
                 self.next();
                 let tail_locals = self.tail_return_locals();
 
@@ -1170,12 +1379,27 @@ impl Fiber {
         Ok(Tick::Continue)
     }
 
+    /// Registers a zero-arg cleanup closure (`defer <expr>`) to execute LIFO
+    /// when the current frame exits (normally, on error, or on aborted
+    /// continuation / restart drop).
+    fn register_defer(&mut self) -> Result<(), Trace> {
+        let closure = match self.stack.pop_data() {
+            Data::Closure(c) => *c,
+            other => unreachable!("Expected defer cleanup Closure, found {:?}", other),
+        };
+        let span = self.current_span();
+        if let Some(exit) = self.frame_exits.last_mut() {
+            exit.defers.push((closure, span));
+        }
+        self.done()
+    }
+
     /// Return a value from a function.
     /// End the execution of the current lambda.
     /// Takes the number of locals on the stack
     /// Relpaces the last frame with the value on the top of the stack.
     /// Expects the stack to be a `[..., Frame, Local 1, ..., Local N, Data]`
-    fn return_val(&mut self) -> Result<(), Trace> {
+    fn return_val(&mut self) -> Result<Tick, Trace> {
         // the value to be returned
         let val = self.stack.pop_data();
 
@@ -1188,9 +1412,19 @@ impl Fiber {
         self.ip = suspend.ip;
         self.closure = suspend.closure;
 
-        // push return value
-        self.stack.push_data(val); // push the return value
-        Ok(())
+        // drain any `defer` cleanups (and aborted handler continuations)
+        // belonging to the exiting frame before delivering `val` to the caller.
+        let mut exec_order = Vec::new();
+        if let Some(exit) = self.frame_exits.pop() {
+            Self::drain_frame_exit_defers(exit, &mut exec_order);
+        }
+        if exec_order.is_empty() {
+            self.stack.push_data(val);
+            Ok(Tick::Continue)
+        } else {
+            exec_order.reverse();
+            self.run_cleanup_queue(exec_order, None, CleanupFinish::PushReturn(val))
+        }
     }
 
     fn closure(&mut self) -> Result<(), Trace> {
