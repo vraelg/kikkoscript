@@ -236,7 +236,12 @@ impl Compiler {
                 self.lit(Lit::Unit);
                 Ok(())
             }
-            // Type ascriptions are statically verified in `Unifier` and erased here.
+            // Type declarations & ascriptions are statically verified in `Unifier`
+            // and erased here with zero runtime overhead.
+            SST::Base(Base::TypeDecl(_)) => {
+                self.lit(Lit::Unit);
+                Ok(())
+            }
             SST::Base(Base::TypeAscribe(expr, _)) => self.walk(&expr),
         };
     }
@@ -1281,7 +1286,12 @@ fn collect_writes_and_defs<'a>(
 ) {
     match &sst.item {
         SST::Base(base) => match base {
-            Base::Wildcard | Base::Symbol(_) | Base::Label(_, _) | Base::Lit(_) | Base::Use(_) => {}
+            Base::Wildcard
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Lit(_)
+            | Base::TypeDecl(_)
+            | Base::Use(_) => {}
             Base::Effect(sym, _) => {
                 *write_counts.entry(*sym).or_insert(0) += 1;
             }
@@ -1401,6 +1411,7 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::Label(_, _)
             | Base::Lit(_)
             | Base::Effect(_, _)
+            | Base::TypeDecl(_)
             | Base::Use(_) => false,
             Base::Tuple(items) | Base::List(items) | Base::Block(items) => {
                 items.iter().any(|i| captures_in_nested_scopes(i, target))

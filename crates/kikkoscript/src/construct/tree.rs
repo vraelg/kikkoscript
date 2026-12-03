@@ -47,6 +47,35 @@ pub enum TypeExpr {
         ret: Box<Spanned<TypeExpr>>,
         effects: Option<Vec<String>>,
     },
+    /// Named (built-in or user-declared) type constructor application,
+    /// e.g. `Json`, `Tree Int`, `Either Int String`.
+    Named(String, Vec<Spanned<TypeExpr>>),
+}
+
+/// A single constructor arm inside `type Name a ... = | Ctor Payload`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantDef {
+    pub name: String,
+    pub payload: Option<Spanned<TypeExpr>>,
+    pub span: Span,
+}
+
+/// Body of a `type Name a ... = ...` declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeDeclBody {
+    /// Closed nominal algebraic data type (`| Ctor1 T | Ctor2`).
+    Adt(Vec<VariantDef>),
+    /// Transparent type alias (`type Point = { x: Int, y: Int }`).
+    Alias(Spanned<TypeExpr>),
+}
+
+/// Surface & IR representation of a named type declaration (`type Tree a = ...`).
+/// Verified statically by `Unifier` and erased to `()` at bytecode generation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeDecl {
+    pub name: String,
+    pub params: Vec<SharedSymbol>,
+    pub body: TypeDeclBody,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +215,8 @@ pub enum Base<T, S> {
     If(Box<T>, Box<T>, Box<T>), // cond, then, else
     Match(Box<T>, Vec<MatchArm<T, S>>),
     Effect(S, String),
+    /// Named algebraic data type or type alias declaration (`type Tree a = ...`).
+    TypeDecl(TypeDecl),
     /// Optional inline type ascription (`expr: Type`), verified by `Unifier`
     /// and erased cleanly during bytecode generation.
     TypeAscribe(Box<T>, Spanned<TypeExpr>),
@@ -426,16 +457,30 @@ impl TypeExpr {
                 "Float" => TypeExpr::Float,
                 "Bool" => TypeExpr::Bool,
                 "String" => TypeExpr::String,
-                other => {
-                    return Err((
-                        format!(
-                            "Unknown type `{}` (built-in types are Int, Float, Bool, String, (), [T], (A, B), {{ k: T }}, A -> B)",
-                            other
-                        ),
-                        span,
-                    ))
-                }
+                _ => TypeExpr::Named(name, Vec::new()),
             },
+            AST::Sugar(Sugar::Form(mut items)) => {
+                if items.is_empty() {
+                    return Err(("Empty type application".into(), span));
+                }
+                let head = items.remove(0);
+                match head.item {
+                    AST::Base(Base::Label(_, name)) => {
+                        let mut args = Vec::with_capacity(items.len());
+                        for item in items {
+                            args.push(TypeExpr::try_from_ast(item)?);
+                        }
+                        TypeExpr::Named(name, args)
+                    }
+                    _ => {
+                        return Err((
+                            "Type application must start with a capitalized type name (e.g. `Tree Int`)"
+                                .into(),
+                            head.span,
+                        ))
+                    }
+                }
+            }
             AST::Base(Base::Tuple(elems)) => {
                 let mut out = Vec::with_capacity(elems.len());
                 for elem in elems {
@@ -535,21 +580,18 @@ impl TypeExpr {
             Pattern::Lit(Lit::Unit) => TypeExpr::Unit,
             Pattern::Wildcard => TypeExpr::Wildcard,
             Pattern::Symbol(sym) => TypeExpr::Var(sym),
-            Pattern::Label(name, inner) if matches!(inner.item, Pattern::Lit(Lit::Unit)) => {
-                match name.as_str() {
-                    "Int" => TypeExpr::Int,
-                    "Float" => TypeExpr::Float,
-                    "Bool" => TypeExpr::Bool,
-                    "String" => TypeExpr::String,
-                    other => {
-                        return Err((
-                            format!(
-                                "Unknown type `{}` in function parameter type",
-                                other
-                            ),
-                            span,
-                        ))
+            Pattern::Label(name, inner) => {
+                if matches!(inner.item, Pattern::Lit(Lit::Unit)) {
+                    match name.as_str() {
+                        "Int" => TypeExpr::Int,
+                        "Float" => TypeExpr::Float,
+                        "Bool" => TypeExpr::Bool,
+                        "String" => TypeExpr::String,
+                        _ => TypeExpr::Named(name, Vec::new()),
                     }
+                } else {
+                    let arg = TypeExpr::try_from_pattern(*inner)?;
+                    TypeExpr::Named(name, vec![arg])
                 }
             }
             Pattern::Tuple(elems) => {

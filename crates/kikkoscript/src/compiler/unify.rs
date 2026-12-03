@@ -32,15 +32,32 @@ use crate::{
         span::{Span, Spanned},
         ty::{EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind},
     },
-    compiler::{hoist::HoistMeta, syntax::Syntax},
+    compiler::{exhaust, hoist::HoistMeta, syntax::Syntax},
     construct::{
         symbol::{SharedSymbol, UniqueSymbol},
         tree::{
             Base, BinOp, HandleArmMatch, MatchArm, Pattern, ScopedHandle, ScopedLambda,
-            ScopedModule, ScopedRestart, TypeExpr, UnaryOp, SST,
+            ScopedModule, ScopedRestart, TypeDecl, TypeDeclBody, TypeExpr, UnaryOp, SST,
         },
     },
 };
+
+#[derive(Debug, Clone)]
+struct AdtDef {
+    name: String,
+    params: Vec<SharedSymbol>,
+    constructors: BTreeMap<String, Option<Spanned<TypeExpr>>>,
+    ctor_order: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum TypeDef {
+    Adt(AdtDef),
+    Alias {
+        params: Vec<SharedSymbol>,
+        target: Spanned<TypeExpr>,
+    },
+}
 
 #[derive(Debug, Clone)]
 enum TyVarState {
@@ -79,13 +96,17 @@ pub struct Unifier {
     ann_var_scopes: Vec<HashMap<SharedSymbol, Ty>>,
     /// Active effect tags in scope keyed by effect name (for `/ Eff` annotations).
     effect_tags_by_name: HashMap<String, EffectTag>,
+    /// Named algebraic data types and transparent type aliases declared via `type`.
+    type_defs: HashMap<String, TypeDef>,
+    /// Reverse index from ADT constructor name (`"Leaf"`) to owning ADT (`"Tree"`).
+    ctor_to_adt: HashMap<String, String>,
+    /// Guard depth for transparent `type` alias expansion to catch cyclic aliases.
+    alias_depth: usize,
 }
 
 impl Unifier {
-    /// Infers and verifies the static type and residual effect row of a hoisted
-    /// [`SST`] program.
-    pub fn check(sst: &Spanned<SST>, meta: &HoistMeta) -> Result<InferredType, Syntax> {
-        let mut unifier = Unifier {
+    fn new(meta: &HoistMeta) -> Self {
+        Unifier {
             ty_vars: Vec::new(),
             row_vars: Vec::new(),
             level: 0,
@@ -98,7 +119,16 @@ impl Unifier {
             symbol_names: meta.symbol_names.clone(),
             ann_var_scopes: vec![HashMap::new()],
             effect_tags_by_name: HashMap::new(),
-        };
+            type_defs: HashMap::new(),
+            ctor_to_adt: HashMap::new(),
+            alias_depth: 0,
+        }
+    }
+
+    /// Infers and verifies the static type and residual effect row of a hoisted
+    /// [`SST`] program.
+    pub fn check(sst: &Spanned<SST>, meta: &HoistMeta) -> Result<InferredType, Syntax> {
+        let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
         unifier.level += 1;
@@ -118,20 +148,7 @@ impl Unifier {
         sst: &Spanned<SST>,
         meta: &HoistMeta,
     ) -> Result<(InferredType, HashMap<String, Scheme>), Syntax> {
-        let mut unifier = Unifier {
-            ty_vars: Vec::new(),
-            row_vars: Vec::new(),
-            level: 0,
-            next_effect_id: 100,
-            env: HashMap::new(),
-            module_schemes: HashMap::new(),
-            nested_module_schemes: HashMap::new(),
-            invoke_restart_syms: HashSet::new(),
-            mutable_symbols: meta.mutable_symbols.clone(),
-            symbol_names: meta.symbol_names.clone(),
-            ann_var_scopes: vec![HashMap::new()],
-            effect_tags_by_name: HashMap::new(),
-        };
+        let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
         let ty = unifier.infer(sst, &root_eff)?;
@@ -234,6 +251,9 @@ impl Unifier {
             },
             Ty::Record(row) => Ty::Record(self.resolve_field_row(&row)),
             Ty::Variant(row) => Ty::Variant(self.resolve_field_row(&row)),
+            Ty::Named(name, args) => {
+                Ty::Named(name, args.iter().map(|a| self.resolve_ty(a)).collect())
+            }
             Ty::EffectHandle { tag, arg, ret } => Ty::EffectHandle {
                 tag,
                 arg: Box::new(self.resolve_ty(&arg)),
@@ -379,6 +399,11 @@ impl Unifier {
                     }
                 }
             }
+            Ty::Named(_, args) => {
+                for a in &args {
+                    self.collect_unbound_vars(a, min_level_exclusive, ty_out, row_out);
+                }
+            }
             Ty::EffectHandle { arg, ret, .. } => {
                 self.collect_unbound_vars(&arg, min_level_exclusive, ty_out, row_out);
                 self.collect_unbound_vars(&ret, min_level_exclusive, ty_out, row_out);
@@ -440,6 +465,11 @@ impl Unifier {
                     }
                 }
             }
+            Ty::Named(_, args) => {
+                for a in &args {
+                    self.clamp_levels(a, max_level);
+                }
+            }
             Ty::EffectHandle { arg, ret, .. } => {
                 self.clamp_levels(&arg, max_level);
                 self.clamp_levels(&ret, max_level);
@@ -497,6 +527,12 @@ impl Unifier {
             },
             Ty::Record(row) => Ty::Record(self.apply_subst_field_row(&row, ty_subst, row_subst)),
             Ty::Variant(row) => Ty::Variant(self.apply_subst_field_row(&row, ty_subst, row_subst)),
+            Ty::Named(name, args) => Ty::Named(
+                name,
+                args.iter()
+                    .map(|a| self.apply_subst(a, ty_subst, row_subst))
+                    .collect(),
+            ),
             Ty::EffectHandle { tag, arg, ret } => Ty::EffectHandle {
                 tag,
                 arg: Box::new(self.apply_subst(&arg, ty_subst, row_subst)),
@@ -589,6 +625,13 @@ impl Unifier {
 
             (Ty::Record(r1), Ty::Record(r2)) => self.unify_field_row(&r1, &r2, false, span),
             (Ty::Variant(r1), Ty::Variant(r2)) => self.unify_field_row(&r1, &r2, true, span),
+
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.unify(x, y, span)?;
+                }
+                Ok(())
+            }
 
             (
                 Ty::EffectHandle {
@@ -809,6 +852,12 @@ impl Unifier {
                 }
                 Ok(())
             }
+            Ty::Named(_, args) => {
+                for a in &args {
+                    self.occurs_and_adjust_ty(target_var, target_level, a, span)?;
+                }
+                Ok(())
+            }
             Ty::EffectHandle { arg, ret, .. } => {
                 self.occurs_and_adjust_ty(target_var, target_level, &arg, span)?;
                 self.occurs_and_adjust_ty(target_var, target_level, &ret, span)
@@ -876,6 +925,12 @@ impl Unifier {
                 }
                 for v in fields.values() {
                     self.occurs_row_in_ty(target_row, target_level, v, span)?;
+                }
+                Ok(())
+            }
+            Ty::Named(_, args) => {
+                for a in &args {
+                    self.occurs_row_in_ty(target_row, target_level, a, span)?;
                 }
                 Ok(())
             }
@@ -1185,8 +1240,23 @@ impl Unifier {
 
                 // In hoisted SST, bound labels (such as `effect Write`) have
                 // already been lowered to `Base::Symbol(unique)`, so any
-                // remaining `Base::Label(_, name)` is an unbound nominal tag.
+                // remaining `Base::Label(_, name)` is either a declared ADT
+                // constructor or an unbound open nominal tag.
                 Base::Label(_, name) => {
+                    if let Some((payload_ty, adt_ty, is_nullary)) =
+                        self.instantiate_adt_ctor(name)?
+                    {
+                        if is_nullary {
+                            return Ok(adt_ty);
+                        } else {
+                            let fn_eff = self.fresh_effect_row();
+                            return Ok(Ty::Function {
+                                arg: Box::new(payload_ty),
+                                ret: Box::new(adt_ty),
+                                effect: fn_eff,
+                            });
+                        }
+                    }
                     let tail = self.fresh_field_row();
                     Ok(Ty::Variant(FieldRow::Extend {
                         label: name.clone(),
@@ -1284,6 +1354,12 @@ impl Unifier {
                     Ok(Ty::Unit)
                 }
 
+                Base::TypeDecl(td) => {
+                    self.register_type_decl(td, span)?;
+                    self.validate_type_decl(td, span)?;
+                    Ok(Ty::Unit)
+                }
+
                 Base::TypeAscribe(expr, ty_expr) => {
                     let expr_ty = self.infer(expr, eff)?;
                     let ann_ty = self.resolve_type_expr(ty_expr)?;
@@ -1360,6 +1436,19 @@ impl Unifier {
     fn infer_block(&mut self, stmts: &[Spanned<SST>], eff: &EffectRow) -> Result<Ty, Syntax> {
         if stmts.is_empty() {
             return Ok(Ty::Unit);
+        }
+
+        // Pre-register all `type` declarations in this block so mutually
+        // recursive ADTs and forward type references resolve cleanly.
+        for stmt in stmts {
+            if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
+                self.register_type_decl(td, &stmt.span)?;
+            }
+        }
+        for stmt in stmts {
+            if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
+                self.validate_type_decl(td, &stmt.span)?;
+            }
         }
 
         // Pre-bind any forward-referenced top-level symbols in this block (such
@@ -1716,7 +1805,212 @@ impl Unifier {
                     effect: eff_row,
                 })
             }
+            TypeExpr::Named(name, args) => {
+                let def = self.type_defs.get(name).cloned().ok_or_else(|| {
+                    Syntax::error(
+                        &format!(
+                            "Unknown type `{}` (built-in types are Int, Float, Bool, String, (), [T], (A, B), {{ k: T }}, A -> B, or declare `type {} = ...`)",
+                            name, name
+                        ),
+                        &te.span,
+                    )
+                })?;
+                match def {
+                    TypeDef::Adt(adt) => {
+                        if args.len() != adt.params.len() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Type `{}` expects {} type argument(s), found {}",
+                                    name,
+                                    adt.params.len(),
+                                    args.len()
+                                ),
+                                &te.span,
+                            ));
+                        }
+                        let mut resolved = Vec::with_capacity(args.len());
+                        for arg in args {
+                            resolved.push(self.resolve_type_expr(arg)?);
+                        }
+                        Ok(Ty::Named(name.clone(), resolved))
+                    }
+                    TypeDef::Alias { params, target } => {
+                        if args.len() != params.len() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Type alias `{}` expects {} type argument(s), found {}",
+                                    name,
+                                    params.len(),
+                                    args.len()
+                                ),
+                                &te.span,
+                            ));
+                        }
+                        if self.alias_depth >= 32 {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cyclic type alias `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
+                                    name, name
+                                ),
+                                &te.span,
+                            ));
+                        }
+                        let mut resolved = Vec::with_capacity(args.len());
+                        for arg in args {
+                            resolved.push(self.resolve_type_expr(arg)?);
+                        }
+                        let mut scope = HashMap::new();
+                        for (param, ty) in params.iter().zip(resolved.into_iter()) {
+                            scope.insert(*param, ty);
+                        }
+                        self.alias_depth += 1;
+                        self.ann_var_scopes.push(scope);
+                        let res = self.resolve_type_expr(&target);
+                        self.ann_var_scopes.pop();
+                        self.alias_depth -= 1;
+                        res
+                    }
+                }
+            }
         }
+    }
+
+    fn register_type_decl(&mut self, td: &TypeDecl, span: &Span) -> Result<(), Syntax> {
+        if matches!(td.name.as_str(), "Int" | "Float" | "Bool" | "String") {
+            return Err(Syntax::error(
+                &format!("Cannot redefine built-in primitive type `{}`", td.name),
+                span,
+            ));
+        }
+        match &td.body {
+            TypeDeclBody::Adt(variants) => {
+                let mut constructors = BTreeMap::new();
+                let mut ctor_order = Vec::with_capacity(variants.len());
+                for v in variants {
+                    constructors.insert(v.name.clone(), v.payload.clone());
+                    ctor_order.push(v.name.clone());
+                    self.ctor_to_adt.insert(v.name.clone(), td.name.clone());
+                }
+                self.type_defs.insert(
+                    td.name.clone(),
+                    TypeDef::Adt(AdtDef {
+                        name: td.name.clone(),
+                        params: td.params.clone(),
+                        constructors,
+                        ctor_order,
+                    }),
+                );
+            }
+            TypeDeclBody::Alias(target) => {
+                self.type_defs.insert(
+                    td.name.clone(),
+                    TypeDef::Alias {
+                        params: td.params.clone(),
+                        target: target.clone(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_type_decl(&mut self, td: &TypeDecl, _span: &Span) -> Result<(), Syntax> {
+        let mut scope = HashMap::new();
+        for &p in &td.params {
+            scope.insert(p, self.fresh_ty_var(VarKind::Any));
+        }
+        self.ann_var_scopes.push(scope);
+        let res = match &td.body {
+            TypeDeclBody::Adt(variants) => {
+                let mut out = Ok(());
+                for v in variants {
+                    if let Some(payload_te) = &v.payload {
+                        if let Err(err) = self.resolve_type_expr(payload_te) {
+                            out = Err(err);
+                            break;
+                        }
+                    }
+                }
+                out
+            }
+            TypeDeclBody::Alias(target) => self.resolve_type_expr(target).map(|_| ()),
+        };
+        self.ann_var_scopes.pop();
+        res
+    }
+
+    /// Instantiates a declared ADT constructor with fresh type parameters,
+    /// returning `Some((payload_ty, adt_ty, is_nullary))` or `None` if `tag` is
+    /// an unbound open nominal label.
+    fn instantiate_adt_ctor(&mut self, tag: &str) -> Result<Option<(Ty, Ty, bool)>, Syntax> {
+        let adt_name = match self.ctor_to_adt.get(tag) {
+            Some(name) => name.clone(),
+            None => return Ok(None),
+        };
+        let adt = match self.type_defs.get(&adt_name) {
+            Some(TypeDef::Adt(def)) => def.clone(),
+            _ => return Ok(None),
+        };
+        let mut param_tys = Vec::with_capacity(adt.params.len());
+        let mut scope = HashMap::new();
+        for &p in &adt.params {
+            let fresh = self.fresh_ty_var(VarKind::Any);
+            scope.insert(p, fresh.clone());
+            param_tys.push(fresh);
+        }
+        let payload_opt = adt.constructors.get(tag).cloned().flatten();
+        let is_nullary = payload_opt.is_none();
+        self.ann_var_scopes.push(scope);
+        let payload_ty = match payload_opt {
+            Some(te) => self.resolve_type_expr(&te),
+            None => Ok(Ty::Unit),
+        };
+        self.ann_var_scopes.pop();
+        let payload_ty = payload_ty?;
+        Ok(Some((
+            payload_ty,
+            Ty::Named(adt.name, param_tys),
+            is_nullary,
+        )))
+    }
+
+    /// Instantiates all constructors of `adt_name` with concrete `type_args`
+    /// for Maranget exhaustiveness checking (`exhaust::check_match`).
+    fn resolve_adt_ctors_for_exhaust(
+        &mut self,
+        adt_name: &str,
+        type_args: &[Ty],
+    ) -> Option<Vec<(String, Ty, bool)>> {
+        let adt = match self.type_defs.get(adt_name) {
+            Some(TypeDef::Adt(def)) => def.clone(),
+            _ => return None,
+        };
+        if adt.params.len() != type_args.len() {
+            return None;
+        }
+        let mut scope = HashMap::new();
+        for (&p, ty) in adt.params.iter().zip(type_args.iter()) {
+            scope.insert(p, ty.clone());
+        }
+        self.ann_var_scopes.push(scope);
+        let mut out = Vec::with_capacity(adt.ctor_order.len());
+        for ctor_name in &adt.ctor_order {
+            let payload_opt = adt.constructors.get(ctor_name).cloned().flatten();
+            let is_nullary = payload_opt.is_none();
+            let payload_ty = match payload_opt {
+                Some(te) => match self.resolve_type_expr(&te) {
+                    Ok(t) => self.resolve_ty(&t),
+                    Err(_) => {
+                        self.ann_var_scopes.pop();
+                        return None;
+                    }
+                },
+                None => Ty::Unit,
+            };
+            out.push((ctor_name.clone(), payload_ty, is_nullary));
+        }
+        self.ann_var_scopes.pop();
+        Some(out)
     }
 
     fn infer_module(
@@ -1774,9 +2068,18 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        // Direct nominal label construction: `Some 42`, `Not-Found { item-id: 404 }`
+        // Direct nominal label or declared ADT constructor application:
+        // `Leaf 42`, `Branch [Leaf 1]`, `Some 42`, `Not-Found { item-id: 404 }`
         if let SST::Base(Base::Label(_, tag)) = &fun.item {
             let arg_ty = self.infer(arg, eff)?;
+            if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag)? {
+                if is_nullary {
+                    self.unify(&arg_ty, &Ty::Unit, &arg.span)?;
+                } else {
+                    self.unify(&arg_ty, &payload_ty, &arg.span)?;
+                }
+                return Ok(adt_ty);
+            }
             let tail = self.fresh_field_row();
             return Ok(Ty::Variant(FieldRow::Extend {
                 label: tag.clone(),
@@ -1891,11 +2194,16 @@ impl Unifier {
         let scrut_ty = self.infer(scrutinee, eff)?;
         let result_ty = self.fresh_ty_var(VarKind::Any);
 
-        // Determine whether this `match` dispatches on nominal labels, and
-        // whether a catch-all arm (`_` or variable) keeps the variant row open.
-        let has_label_arm = arms
-            .iter()
-            .any(|a| matches!(a.pattern.item, Pattern::Label(_, _)));
+        // Determine whether this `match` dispatches on declared ADT constructors
+        // vs. open nominal labels, and whether a catch-all arm keeps an open
+        // variant row open.
+        let has_declared_adt_arm = arms.iter().any(|a| {
+            matches!(&a.pattern.item, Pattern::Label(tag, _) if self.ctor_to_adt.contains_key(tag))
+        }) || matches!(self.prune_ty(&scrut_ty), Ty::Named(_, _));
+        let has_label_arm = !has_declared_adt_arm
+            && arms
+                .iter()
+                .any(|a| matches!(a.pattern.item, Pattern::Label(_, _)));
         let has_catch_all = arms
             .iter()
             .any(|a| matches!(a.pattern.item, Pattern::Wildcard | Pattern::Symbol(_)));
@@ -1933,6 +2241,11 @@ impl Unifier {
             let expected_variant = Ty::Variant(FieldRow::from_fields(variant_fields, tail));
             self.unify(&scrut_ty, &expected_variant, span)?;
 
+            let resolved_scrut = self.resolve_ty(&scrut_ty);
+            exhaust::check_match(arms, &resolved_scrut, span, &mut |name, args| {
+                self.resolve_adt_ctors_for_exhaust(name, args)
+            })?;
+
             for (arm, bound) in arms.iter().zip(arm_bindings.into_iter()) {
                 for (sym, ty) in bound {
                     self.env.insert(sym, Scheme::mono(ty));
@@ -1952,6 +2265,11 @@ impl Unifier {
             let body_ty = self.infer(&arm.body, eff)?;
             self.unify(&result_ty, &body_ty, &arm.body.span)?;
         }
+
+        let resolved_scrut = self.resolve_ty(&scrut_ty);
+        exhaust::check_match(arms, &resolved_scrut, span, &mut |name, args| {
+            self.resolve_adt_ctors_for_exhaust(name, args)
+        })?;
 
         Ok(result_ty)
     }
@@ -2146,19 +2464,28 @@ impl Unifier {
                 self.unify(expected, &lit_ty, span)
             }
             Pattern::Label(tag, inner) => {
-                let payload_ty = self.fresh_ty_var(VarKind::Any);
-                let tail = if allow_open_label {
-                    self.fresh_field_row()
+                if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag)? {
+                    self.unify(expected, &adt_ty, span)?;
+                    if is_nullary {
+                        self.bind_pattern(inner, &Ty::Unit, out, allow_open_label)
+                    } else {
+                        self.bind_pattern(inner, &payload_ty, out, allow_open_label)
+                    }
                 } else {
-                    FieldRow::Empty
-                };
-                let variant_ty = Ty::Variant(FieldRow::Extend {
-                    label: tag.clone(),
-                    ty: Box::new(payload_ty.clone()),
-                    tail: Box::new(tail),
-                });
-                self.unify(expected, &variant_ty, span)?;
-                self.bind_pattern(inner, &payload_ty, out, allow_open_label)
+                    let payload_ty = self.fresh_ty_var(VarKind::Any);
+                    let tail = if allow_open_label {
+                        self.fresh_field_row()
+                    } else {
+                        FieldRow::Empty
+                    };
+                    let variant_ty = Ty::Variant(FieldRow::Extend {
+                        label: tag.clone(),
+                        ty: Box::new(payload_ty.clone()),
+                        tail: Box::new(tail),
+                    });
+                    self.unify(expected, &variant_ty, span)?;
+                    self.bind_pattern(inner, &payload_ty, out, allow_open_label)
+                }
             }
             Pattern::Tuple(elems) => {
                 let mut elem_tys = Vec::with_capacity(elems.len());
@@ -2217,7 +2544,11 @@ fn is_non_expansive(sst: &Spanned<SST>) -> bool {
         SST::ScopedModule(sm) => is_non_expansive(&sm.body),
         SST::ScopedHandle(_) | SST::ScopedRestart(_) => false,
         SST::Base(base) => match base {
-            Base::Lit(_) | Base::Symbol(_) | Base::Label(_, _) | Base::Effect(_, _) => true,
+            Base::Lit(_)
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::TypeDecl(_) => true,
             Base::TypeAscribe(e, _) => is_non_expansive(e),
             Base::Tuple(xs) | Base::List(xs) => xs.iter().all(is_non_expansive),
             Base::Record(fs) => fs.iter().all(|(_, v)| is_non_expansive(v)),
@@ -2290,7 +2621,12 @@ fn collect_bound_schemes(
 fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymbol>) {
     match &sst.item {
         SST::Base(base) => match base {
-            Base::Wildcard | Base::Lit(_) | Base::Label(_, _) | Base::Effect(_, _) | Base::Use(_) => {}
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::TypeDecl(_)
+            | Base::Use(_) => {}
             Base::Symbol(sym) => {
                 refs.insert(*sym);
             }

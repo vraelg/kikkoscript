@@ -175,6 +175,7 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
             | Base::Label(_, _)
             | Base::Lit(_)
             | Base::Effect(_, _)
+            | Base::TypeDecl(_)
             | Base::Use(_) => {}
             Base::Tuple(xs) | Base::List(xs) | Base::Block(xs) => {
                 for x in xs {
@@ -255,6 +256,7 @@ fn number_symbol_sites(
             | Base::Lit(_)
             | Base::Label(_, _)
             | Base::Effect(_, _)
+            | Base::TypeDecl(_)
             | Base::Use(_) => {}
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 for x in xs {
@@ -339,6 +341,7 @@ fn analyze_backward(
             Base::Wildcard
             | Base::Lit(_)
             | Base::Label(_, _)
+            | Base::TypeDecl(_)
             | Base::Use(_) => {}
             Base::Effect(sym, _) => {
                 live.remove(sym);

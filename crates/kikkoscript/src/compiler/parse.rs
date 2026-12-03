@@ -11,7 +11,7 @@ use crate::{
         token::{ResIden, ResOp, TokenTree},
         tree::{
             Base, BinOp, HandleArm, HandleCapabilities, Lambda, MatchArm, Pattern, RestartArm,
-            Sugar, UnaryOp, UseImport, UseItems, AST,
+            Sugar, TypeDecl, TypeDeclBody, TypeExpr, UnaryOp, UseImport, UseItems, VariantDef, AST,
         },
     },
 };
@@ -337,6 +337,7 @@ impl Parser {
             }
         } else if let TokenTree::Iden(iden) = &trees[*trees_idx].item {
             match ResIden::try_new(iden) {
+                Some(ResIden::Type) => self.parse_type_decl(trees, trees_idx)?,
                 Some(ResIden::Effect) => self.parse_effect(trees, trees_idx)?,
                 Some(ResIden::Handle) => self.parse_handle(trees, trees_idx)?,
                 Some(ResIden::Raise) => self.parse_raise(trees, trees_idx, false)?,
@@ -538,6 +539,203 @@ impl Parser {
     }
 
     /// Parses an `effect Label` declaration.
+    /// Parses `type Name [a b ...] = | Ctor1 Payload | Ctor2` (closed ADT)
+    /// or `type Name [a ...] = TypeExpr` (transparent type alias).
+    fn parse_type_decl(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a capitalized type name after `type`",
+                &kw_span,
+            ));
+        }
+
+        let name = match &trees[*trees_idx].item {
+            TokenTree::Label(label) => label.clone(),
+            other => {
+                return Err(Syntax::error(
+                    &format!("Expected a capitalized type name after `type`, found {}", other),
+                    &trees[*trees_idx].span,
+                ))
+            }
+        };
+        *trees_idx += 1;
+
+        let mut params = Vec::new();
+        let mut seen_params = std::collections::HashSet::new();
+        while *trees_idx < trees.len() {
+            match &trees[*trees_idx].item {
+                TokenTree::Op(op) if op == "=" => {
+                    *trees_idx += 1;
+                    break;
+                }
+                TokenTree::Iden(param_name) => {
+                    if !seen_params.insert(param_name.clone()) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Duplicate type parameter `{}` in `type {}`",
+                                param_name, name
+                            ),
+                            &trees[*trees_idx].span,
+                        ));
+                    }
+                    params.push(self.intern_symbol(param_name));
+                    *trees_idx += 1;
+                }
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a lowercase type parameter or `=` in `type {}`, found {}",
+                            name, other
+                        ),
+                        &trees[*trees_idx].span,
+                    ))
+                }
+            }
+        }
+
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                &format!("Expected type definition after `=` in `type {}`", name),
+                &trees[trees.len() - 1].span,
+            ));
+        }
+
+        let rhs = &trees[*trees_idx..];
+        let end_span = rhs.last().unwrap().span.clone();
+        *trees_idx = trees.len();
+
+        let is_braced_adt = rhs.len() == 1
+            && matches!(&rhs[0].item, TokenTree::Block(lines) if lines
+                .iter()
+                .find(|l| !l.item.is_empty())
+                .and_then(|l| l.item.first())
+                .is_some_and(|t| matches!(&t.item, TokenTree::Op(op) if op == "|")));
+
+        let body = if is_braced_adt {
+            let lines = match &rhs[0].item {
+                TokenTree::Block(lines) => lines,
+                _ => unreachable!(),
+            };
+            let mut variants = Vec::new();
+            let mut seen_ctors = std::collections::HashSet::new();
+            for line in lines {
+                self.parse_variant_line(&line.item, &name, &mut seen_ctors, &mut variants)?;
+            }
+            if variants.is_empty() {
+                return Err(Syntax::error(
+                    &format!("`type {}` must declare at least one constructor", name),
+                    &rhs[0].span,
+                ));
+            }
+            TypeDeclBody::Adt(variants)
+        } else if matches!(&rhs[0].item, TokenTree::Op(op) if op == "|") {
+            let mut variants = Vec::new();
+            let mut seen_ctors = std::collections::HashSet::new();
+            self.parse_variant_line(rhs, &name, &mut seen_ctors, &mut variants)?;
+            if variants.is_empty() {
+                return Err(Syntax::error(
+                    &format!("`type {}` must declare at least one constructor", name),
+                    &rhs[0].span,
+                ));
+            }
+            TypeDeclBody::Adt(variants)
+        } else {
+            let mut rhs_idx = 0;
+            let rhs_ast = self.expr(rhs, &mut rhs_idx, Prec::None)?;
+            if rhs_idx < rhs.len() {
+                return Err(Syntax::error(
+                    "Unexpected trailing tokens in `type` alias definition",
+                    &rhs[rhs_idx].span,
+                ));
+            }
+            let ty_expr = TypeExpr::try_from_ast(rhs_ast)
+                .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+            TypeDeclBody::Alias(ty_expr)
+        };
+
+        Ok(Spanned::new(
+            AST::Base(Base::TypeDecl(TypeDecl { name, params, body })),
+            Span::combine(&kw_span, &end_span),
+        ))
+    }
+
+    fn parse_variant_line(
+        &mut self,
+        tokens: &[Spanned<TokenTree>],
+        type_name: &str,
+        seen_ctors: &mut std::collections::HashSet<String>,
+        out: &mut Vec<VariantDef>,
+    ) -> Result<(), Syntax> {
+        let mut slice_start = 0;
+        let mut slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            if matches!(&tok.item, TokenTree::Op(op) if op == "|") {
+                if idx > slice_start {
+                    slices.push(&tokens[slice_start..idx]);
+                }
+                slice_start = idx + 1;
+            }
+        }
+        if slice_start < tokens.len() {
+            slices.push(&tokens[slice_start..]);
+        }
+
+        for slice in slices {
+            if slice.is_empty() {
+                continue;
+            }
+            let ctor_span = Spanned::build(slice).unwrap();
+            let ctor_name = match &slice[0].item {
+                TokenTree::Label(label) => label.clone(),
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a capitalized constructor name after `|` in `type {}`, found {}",
+                            type_name, other
+                        ),
+                        &slice[0].span,
+                    ))
+                }
+            };
+            if !seen_ctors.insert(ctor_name.clone()) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Duplicate constructor `{}` in `type {}`",
+                        ctor_name, type_name
+                    ),
+                    &slice[0].span,
+                ));
+            }
+            let payload = if slice.len() == 1 {
+                None
+            } else {
+                let mut payload_idx = 0;
+                let payload_ast = self.expr(&slice[1..], &mut payload_idx, Prec::None)?;
+                if payload_idx < slice.len() - 1 {
+                    return Err(Syntax::error(
+                        "Unexpected trailing tokens in variant constructor payload type",
+                        &slice[1 + payload_idx].span,
+                    ));
+                }
+                let ty_expr = TypeExpr::try_from_ast(payload_ast)
+                    .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                Some(ty_expr)
+            };
+            out.push(VariantDef {
+                name: ctor_name,
+                payload,
+                span: ctor_span,
+            });
+        }
+        Ok(())
+    }
+
     fn parse_effect(
         &mut self,
         trees: &[Spanned<TokenTree>],

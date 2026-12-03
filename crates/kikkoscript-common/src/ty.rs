@@ -192,6 +192,9 @@ pub enum Ty {
     Record(FieldRow),
     /// Open nominal variant `[Tag Ty, ... | r]`.
     Variant(FieldRow),
+    /// Named (possibly parametric and iso-recursive) algebraic data type
+    /// declared via `type Name a ... = | Ctor ...`.
+    Named(String, Vec<Ty>),
     /// First-class algebraic effect handle (`effect Ask`).
     EffectHandle {
         tag: EffectTag,
@@ -449,6 +452,26 @@ impl PrettyPrinter {
                     None => format!("[ {} ]", parts.join(" | ")),
                 }
             }
+            Ty::Named(name, args) => {
+                if args.is_empty() {
+                    name.clone()
+                } else {
+                    let parts: Vec<String> = args
+                        .iter()
+                        .map(|a| {
+                            let needs_parens = matches!(a, Ty::Function { .. })
+                                || matches!(a, Ty::Named(_, sub) if !sub.is_empty());
+                            let rendered = self.fmt_ty(a, false);
+                            if needs_parens {
+                                format!("({})", rendered)
+                            } else {
+                                rendered
+                            }
+                        })
+                        .collect();
+                    format!("{} {}", name, parts.join(" "))
+                }
+            }
             Ty::EffectHandle { tag, arg, ret } => {
                 format!(
                     "Effect {} ({} -> {})",
@@ -521,6 +544,11 @@ fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
             let (fields, _) = row.flatten();
             for v in fields.values() {
                 count_eff_vars_in_ty(v, counts);
+            }
+        }
+        Ty::Named(_, args) => {
+            for a in args {
+                count_eff_vars_in_ty(a, counts);
             }
         }
         Ty::EffectHandle { arg, ret, .. } => {

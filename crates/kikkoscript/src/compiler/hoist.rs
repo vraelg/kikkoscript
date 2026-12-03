@@ -289,6 +289,7 @@ impl Hoister {
                 let unique = self.resolve_bind(symbol, false, false);
                 SST::Base(Base::Effect(unique, name))
             }
+            CST::Base(Base::TypeDecl(td)) => SST::Base(Base::TypeDecl(td)),
             CST::Base(Base::TypeAscribe(expr, ty)) => {
                 SST::Base(Base::TypeAscribe(Box::new(self.walk(*expr)?), ty))
             }
@@ -869,9 +870,11 @@ impl Hoister {
     /// but checks that the symbol is unresolved first.
     fn resolve_symbol(&mut self, name: SharedSymbol, span: Span) -> UniqueSymbol {
         // if we've seen the symbol before but don't know where it's
-        // defined
-        if let Some(unique_symbol) = self.unresolved_hoists.get(&name) {
-            return unique_symbol.item;
+        // defined, make sure the current (possibly sibling/nested) closure
+        // scope chain captures it too.
+        if let Some(unique_symbol) = self.unresolved_hoists.get(&name).map(|u| u.item) {
+            self.capture_all(unique_symbol);
+            return unique_symbol;
         }
 
         // if we haven't seen the symbol before,

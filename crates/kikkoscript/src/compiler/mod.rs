@@ -23,6 +23,7 @@ pub use desugar::Desugarer;
 pub mod hoist;
 pub use hoist::{HoistMeta, Hoister};
 
+pub mod exhaust;
 pub mod unify;
 pub use unify::Unifier;
 

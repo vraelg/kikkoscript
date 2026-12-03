@@ -3388,3 +3388,206 @@ recovered = first []
 
     let _ = fs::remove_dir_all(&sandbox_base);
 }
+
+#[test]
+fn named_recursive_types_and_match_exhaustiveness() {
+    use kikkoscript::{compile_with_prelude_checked, typecheck, typecheck_with_prelude};
+
+    // 1. Parametric recursive ADT (`Tree a`), first-class constructor `Leaf`,
+    //    multi-line `Json` ADT, mutually recursive ADTs, and transparent aliases!
+    let src = r#"
+type Tree a =
+    | Leaf a
+    | Branch [Tree a]
+
+type Json =
+    | J-Null
+    | J-Bool Bool
+    | J-Int Int
+    | J-Str String
+    | J-Arr [Json]
+    | J-Obj [(String, Json)]
+
+type Expr =
+    | E-Num Int
+    | E-Run Stmt
+
+type Stmt =
+    | S-Expr Expr
+    | S-Done
+
+type Point = { x: Int, y: Int }
+type Pair a = (a, a)
+
+tree-sum = (t: Tree Int) -> match t {
+    | Leaf n    -> n
+    | Branch xs -> reduce (0, (acc, child) -> acc + tree-sum child, xs)
+}
+
+tree-map = (f, t) -> match t {
+    | Leaf v    -> Leaf (f v)
+    | Branch xs -> Branch (map (child -> tree-map (f, child), xs))
+}
+
+json-nodes = (j: Json) -> match j {
+    | J-Null     -> 1
+    | J-Bool _   -> 1
+    | J-Int _    -> 1
+    | J-Str _    -> 1
+    | J-Arr xs   -> 1 + reduce (0, (acc, item) -> acc + json-nodes item, xs)
+    | J-Obj kvs  -> 1 + reduce (0, (acc, pair) -> { (_, v) = pair; acc + json-nodes v }, kvs)
+}
+
+eval-expr = e -> match e {
+    | E-Num n -> n
+    | E-Run s -> eval-stmt s
+}
+
+eval-stmt = s -> match s {
+    | S-Expr e -> eval-expr e
+    | S-Done   -> 0
+}
+
+add-point = (p: Point) -> p.x + p.y
+swap-pair = (p: Pair a) -> { (l, r) = p; (r, l) }
+
+leaves = map (Leaf, [1, 2, 3])
+sample-tree = Branch [Leaf 10, Branch leaves]
+doubled-tree = tree-map (n -> n * 2, sample-tree)
+
+sample-json = J-Obj [
+    ("ok", J-Bool True),
+    ("items", J-Arr [J-Null, J-Int 7, J-Str "hi"]),
+]
+
+(
+    tree-sum sample-tree,
+    tree-sum doubled-tree,
+    json-nodes sample-json,
+    eval-expr (E-Run (S-Expr (E-Num 99))),
+    eval-expr (E-Run S-Done),
+    add-point { x: 3, y: 4 },
+    swap-pair (1, 2),
+)
+"#;
+    let (closure, inferred) = compile_with_prelude_checked(Source::source(src))
+        .expect("recursive types & exhaustive matches should typecheck");
+    assert!(closure.lambda.verify());
+    assert_eq!(inferred.to_string(), "(Int, Int, Int, Int, Int, Int, (Int, Int))");
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(16),
+            Data::Integer(32),
+            Data::Integer(6),
+            Data::Integer(99),
+            Data::Integer(0),
+            Data::Integer(7),
+            Data::Tuple(vec![Data::Integer(2), Data::Integer(1)]),
+        ])
+    );
+
+    // Heterogeneous Tree rejected statically:
+    assert!(typecheck(Source::source(
+        "type Tree a = | Leaf a | Branch [Tree a]\nBranch [Leaf 1, Leaf \"oops\"]\n"
+    ))
+    .is_err());
+
+    // Cyclic type alias rejected cleanly:
+    let cyclic = typecheck(Source::source("type Loop = Loop\nx: Loop = 1\n"))
+        .expect_err("cyclic alias must fail");
+    assert!(
+        cyclic.to_string().contains("Cyclic type alias"),
+        "expected cyclic alias diagnostic, got:\n{}",
+        cyclic
+    );
+
+    // 2. Compile-time exhaustiveness checks with concrete counterexamples:
+    let bool_err = typecheck(Source::source("match True { | True -> 1 }"))
+        .expect_err("missing False arm must fail");
+    assert!(
+        bool_err.to_string().contains("Non-exhaustive match")
+            && bool_err.to_string().contains("False"),
+        "got:\n{}",
+        bool_err
+    );
+
+    let adt_err = typecheck(Source::source(
+        "type Tree a = | Leaf a | Branch [Tree a]\nf = t -> match t { | Leaf x -> x }\n",
+    ))
+    .expect_err("missing Branch arm must fail");
+    assert!(
+        adt_err.to_string().contains("Non-exhaustive match")
+            && adt_err.to_string().contains("Branch _"),
+        "got:\n{}",
+        adt_err
+    );
+
+    let nested_adt_err = typecheck(Source::source(
+        "type Tree a = | Leaf a | Branch [Tree a]\nf = t -> match t { | Leaf True -> 1 | Branch _ -> 0 }\n",
+    ))
+    .expect_err("missing Leaf False must fail");
+    assert!(
+        nested_adt_err.to_string().contains("Leaf False"),
+        "got:\n{}",
+        nested_adt_err
+    );
+
+    let list_err = typecheck(Source::source("f = xs -> match xs { | [] -> 0 | [x] -> x }"))
+        .expect_err("missing [_, _, .._] must fail");
+    assert!(
+        list_err.to_string().contains("[_, _, .._]"),
+        "got:\n{}",
+        list_err
+    );
+
+    let tuple_err = typecheck(Source::source(
+        "f = p -> match p { | (True, True) -> 1 | (True, False) -> 2 | (False, False) -> 3 }",
+    ))
+    .expect_err("missing (False, True) must fail");
+    assert!(
+        tuple_err.to_string().contains("(False, True)"),
+        "got:\n{}",
+        tuple_err
+    );
+
+    let rec_err = typecheck(Source::source("f = r -> match r { | { ok: True } -> 1 }"))
+        .expect_err("missing { ok: False } must fail");
+    assert!(
+        rec_err.to_string().contains("{ ok: False }"),
+        "got:\n{}",
+        rec_err
+    );
+
+    let int_err = typecheck(Source::source("f = n -> match n { | 0 -> \"zero\" | 1 -> \"one\" }"))
+        .expect_err("infinite Int match without wildcard must fail");
+    assert!(
+        int_err.to_string().contains("Non-exhaustive match"),
+        "got:\n{}",
+        int_err
+    );
+
+    // 3. Compile-time redundancy / unreachable arm checks:
+    for (label, bad_src) in [
+        ("arm after wildcard", "match 5 { | _ -> 1 | 5 -> 2 }"),
+        ("duplicate Bool", "match True { | True -> 1 | True -> 2 | False -> 3 }"),
+        ("duplicate Int literal", "match 1 { | 1 -> \"a\" | 1 -> \"b\" | _ -> \"c\" }"),
+        (
+            "narrow list after cons",
+            "f = xs -> match xs { | [] -> 0 | [h, .._] -> h | [only] -> only }",
+        ),
+        (
+            "duplicate ADT arm",
+            "type Box a = | Wrap a\nf = b -> match b { | Wrap x -> x | Wrap _ -> 0 }\n",
+        ),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_src))
+            .expect_err(&format!("expected redundant arm error for: {}", label));
+        assert!(
+            err.to_string().contains("Unreachable match arm"),
+            "expected Unreachable match arm for {}, got:\n{}",
+            label,
+            err
+        );
+    }
+}
