@@ -21,9 +21,10 @@ pub mod desugar;
 pub use desugar::Desugarer;
 
 pub mod hoist;
-pub use hoist::Hoister;
+pub use hoist::{HoistMeta, Hoister};
 
-// pub mod unify;
+pub mod unify;
+pub use unify::Unifier;
 
 pub mod compile;
 pub use compile::Compiler;
@@ -37,7 +38,7 @@ use std::{
 };
 
 use crate::{
-    common::{lambda::Lambda, Module, Source, Span, Spanned},
+    common::{lambda::Lambda, ty::InferredType, Module, Source, Span, Spanned},
     construct::{
         scope::Scope,
         symbol::SharedSymbol,
@@ -111,6 +112,60 @@ pub fn compile_ast(
 ) -> Result<Arc<Lambda>, Syntax> {
     let cst = Desugarer::desugar(ast)?;
     compile_cst(cst, symbols)
+}
+
+/// Runs desugaring, hoisting, and static Hindley-Milner + Rémy row + effect-row
+/// type inference on an [`AST`], returning its inferred type and residual
+/// effects without generating bytecode.
+pub fn typecheck_ast(
+    ast: Spanned<AST>,
+    symbols: HashMap<String, SharedSymbol>,
+) -> Result<InferredType, Syntax> {
+    let cst = Desugarer::desugar(ast)?;
+    let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
+    Unifier::check(&sst, &meta)
+}
+
+/// Runs static type & effect inference before compiling an [`AST`] into
+/// verified bytecode.
+pub fn compile_ast_checked(
+    ast: Spanned<AST>,
+    symbols: HashMap<String, SharedSymbol>,
+) -> Result<(Arc<Lambda>, InferredType), Syntax> {
+    let cst = Desugarer::desugar(ast)?;
+    let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
+    let inferred = Unifier::check(&sst, &meta)?;
+    let lambda = compile_sst(sst, scope)?;
+    Ok((lambda, inferred))
+}
+
+/// Infers and verifies the static type and residual effects of `source`.
+pub fn typecheck_source(source: Arc<Source>) -> Result<InferredType, Syntax> {
+    let (ast, symbols) = parse(source)?;
+    typecheck_ast(ast, symbols)
+}
+
+/// Type-checks and compiles `source` into bytecode.
+pub fn compile_source_checked(source: Arc<Source>) -> Result<(Arc<Lambda>, InferredType), Syntax> {
+    let (ast, symbols) = parse(source)?;
+    compile_ast_checked(ast, symbols)
+}
+
+/// Infers and verifies the static type and residual effects of a multi-file
+/// [`Module`] tree.
+pub fn typecheck_module_tree(module: &Module) -> Result<InferredType, Syntax> {
+    let mut symbols = HashMap::new();
+    let (ast, _) = build_module_block(module, &MacroModule::default(), &mut symbols)?;
+    typecheck_ast(ast, symbols)
+}
+
+/// Type-checks and compiles a multi-file [`Module`] tree into bytecode.
+pub fn compile_module_tree_checked(
+    module: &Module,
+) -> Result<(Arc<Lambda>, InferredType), Syntax> {
+    let mut symbols = HashMap::new();
+    let (ast, _) = build_module_block(module, &MacroModule::default(), &mut symbols)?;
+    compile_ast_checked(ast, symbols)
 }
 
 #[inline(always)]

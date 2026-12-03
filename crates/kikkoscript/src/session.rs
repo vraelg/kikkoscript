@@ -16,9 +16,10 @@ use std::{
 
 use crate::{
     common::{
-        closure::Closure, data::Data, effect::Effect as RaisedEffect, lit::Lit, Source, Spanned,
+        closure::Closure, data::Data, effect::Effect as RaisedEffect, lit::Lit, ty::InferredType,
+        Source, Spanned,
     },
-    compiler::{compile_ast, Expander, Lexer, MacroModule, Parser, Reader, Syntax},
+    compiler::{compile_ast, typecheck_ast, Expander, Lexer, MacroModule, Parser, Reader, Syntax},
     construct::{
         symbol::SharedSymbol,
         tree::{Base, Lambda, Pattern, UseItems, AST},
@@ -67,6 +68,9 @@ pub struct Session {
     values: BTreeMap<String, Data>,
     mutable_names: HashSet<String>,
     macros: MacroModule,
+    /// Committed declaration sources kept purely for zero-execution static
+    /// `:type` inference across prompts.
+    type_history: Vec<Arc<Source>>,
 }
 
 impl Session {
@@ -94,6 +98,7 @@ impl Session {
         self.values.clear();
         self.mutable_names.clear();
         self.macros = MacroModule::default();
+        self.type_history.clear();
     }
 
     /// Resets this session back to a clean standard prelude environment.
@@ -133,6 +138,41 @@ impl Session {
         sandbox.eval_str(code)
     }
 
+    /// Statically infers the Hindley-Milner + Rémy row + effect-row type of
+    /// `expr` in the context of this session’s persisted bindings and macros
+    /// **without** executing any runtime code.
+    pub fn type_of(&self, expr: &str) -> Result<InferredType, SessionError> {
+        let mut symbols: HashMap<String, SharedSymbol> = HashMap::new();
+        let mut macro_env = MacroModule::default();
+        let mut stmts: Vec<Spanned<AST>> = Vec::new();
+
+        for hist_src in &self.type_history {
+            let toks = Lexer::lex(Arc::clone(hist_src))?;
+            let tree = Reader::read(toks)?;
+            let (expanded, new_macs) = Expander::expand_with_env(tree, &macro_env)?;
+            merge_macro_module(&mut macro_env, new_macs);
+            let parsed = Parser::parse_with_symbols(expanded, &mut symbols)?;
+            match parsed.item {
+                AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
+                other => stmts.push(Spanned::new(other, parsed.span)),
+            }
+        }
+
+        let expr_src = Source::source(expr);
+        let expr_toks = Lexer::lex(expr_src)?;
+        let expr_tree = Reader::read(expr_toks)?;
+        let (expr_expanded, _) = Expander::expand_with_env(expr_tree, &macro_env)?;
+        let expr_ast = Parser::parse_with_symbols(expr_expanded, &mut symbols)?;
+        let expr_span = expr_ast.span.clone();
+        match expr_ast.item {
+            AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
+            other => stmts.push(Spanned::new(other, expr_ast.span)),
+        }
+
+        let combined = Spanned::new(AST::Base(Base::Block(stmts)), expr_span);
+        Ok(typecheck_ast(combined, symbols)?)
+    }
+
     /// Compiles and evaluates `source` incrementally against this session,
     /// delegating any yielded effects or conditions to `on_effect` (which
     /// receives a read-only reference to `&Session` and may reply with either
@@ -144,7 +184,7 @@ impl Session {
     where
         F: FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     {
-        let tokens = Lexer::lex(source)?;
+        let tokens = Lexer::lex(Arc::clone(&source))?;
         let tree = Reader::read(tokens)?;
         let (expanded, new_macros) = Expander::expand_with_env(tree, &self.macros)?;
 
@@ -159,6 +199,9 @@ impl Session {
 
         // Purely macro-only or comment-only input: persist macros and finish.
         if raw_stmts.is_empty() {
+            if !new_macros.is_empty() {
+                self.type_history.push(source);
+            }
             merge_macro_module(&mut self.macros, new_macros);
             return Ok(Data::Unit);
         }
@@ -348,6 +391,7 @@ impl Session {
             other => unreachable!("Expected REPL (result, exports) Tuple, found {:?}", other),
         };
 
+        let introduced_bindings = !newly_bound.is_empty() || !new_macros.is_empty();
         for (k, v) in updated_map.iter() {
             self.values.insert(k.clone(), v.clone());
         }
@@ -359,6 +403,9 @@ impl Session {
             }
         }
         merge_macro_module(&mut self.macros, new_macros);
+        if introduced_bindings {
+            self.type_history.push(source);
+        }
 
         Ok(result)
     }

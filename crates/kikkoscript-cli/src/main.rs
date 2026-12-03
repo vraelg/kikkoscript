@@ -10,6 +10,7 @@ pub mod status;
 // command implementations
 pub mod add;
 pub mod bench;
+pub mod check;
 pub mod debug;
 pub mod doc;
 pub mod new;
@@ -31,6 +32,7 @@ fn main() {
 
     let result = match subcommand {
         Cli::New(package) => new::new(package.path),
+        Cli::Check(package) => check::check(package.path),
         Cli::Run(package) => run::run(package.path),
         Cli::Repl => repl::repl(),
     };

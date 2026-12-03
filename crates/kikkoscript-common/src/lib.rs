@@ -27,3 +27,4 @@ pub use inject::Inject;
 pub use module::Module;
 pub use source::Source;
 pub use span::{Span, Spanned};
+pub use ty::{EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind};

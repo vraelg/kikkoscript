@@ -92,25 +92,34 @@ use std::sync::Arc;
 pub use common::{
     closure::Closure,
     effect::{Effect as RaisedEffect, CONDITION_EFFECT_ID, WARNING_EFFECT_ID},
+    ty::{EffectRow, EffectTag, FieldRow, InferredType, Scheme, Ty, VarKind},
     Data, EffectType, Inject, Module, Source,
 };
 pub use compiler::{
     compile_module_tree,
+    compile_module_tree_checked,
     compile_source,
+    compile_source_checked,
     syntax::Syntax,
+    typecheck_module_tree,
+    typecheck_source,
     // TODO:
     Compiler,
     Desugarer,
     Expander,
+    HoistMeta,
     Hoister,
     Lexer,
     MacroModule,
     Parser,
     Reader,
+    Unifier,
 };
 pub use kikkoscript_derive::Effect;
 pub use prelude::{
-    compile_module_with_prelude, compile_with_prelude, prelude_source, PRELUDE_SOURCE,
+    compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
+    compile_with_prelude_checked, prelude_source, typecheck_module_with_prelude,
+    typecheck_with_prelude, PRELUDE_SOURCE,
 };
 pub use session::{Session, SessionError};
 pub use vm::{
@@ -124,11 +133,34 @@ pub fn compile(source: Arc<Source>) -> Result<Closure, Syntax> {
     return Ok(Closure::wrap(bytecode));
 }
 
+/// Statically type-checks a [`Source`] without the standard prelude.
+pub fn typecheck(source: Arc<Source>) -> Result<InferredType, Syntax> {
+    typecheck_source(source)
+}
+
+/// Statically type-checks and compiles a [`Source`] without the standard prelude.
+pub fn compile_checked(source: Arc<Source>) -> Result<(Closure, InferredType), Syntax> {
+    let (bytecode, inferred) = compile_source_checked(source)?;
+    Ok((Closure::wrap(bytecode), inferred))
+}
+
 /// Compiles a multi-file [`Module`] tree (loaded via [`Module::new_from_dir`]
 /// or constructed in memory via [`Module::from_parts`]) to bytecode.
 pub fn compile_module(module: &Module) -> Result<Closure, Syntax> {
     let bytecode = compile_module_tree(module)?;
     Ok(Closure::wrap(bytecode))
+}
+
+/// Statically type-checks a multi-file [`Module`] tree without the standard prelude.
+pub fn typecheck_module(module: &Module) -> Result<InferredType, Syntax> {
+    typecheck_module_tree(module)
+}
+
+/// Statically type-checks and compiles a multi-file [`Module`] tree without the
+/// standard prelude.
+pub fn compile_module_checked(module: &Module) -> Result<(Closure, InferredType), Syntax> {
+    let (bytecode, inferred) = compile_module_tree_checked(module)?;
+    Ok((Closure::wrap(bytecode), inferred))
 }
 
 /// Runs a compiled [`Closure`] purely to completion (any raised effect returns

@@ -40,4 +40,11 @@ impl SymbolTable {
         self.interns.push(shared);
         return UniqueSymbol(index);
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (UniqueSymbol, &SharedSymbol)> {
+        self.interns
+            .iter()
+            .enumerate()
+            .map(|(idx, shared)| (UniqueSymbol(idx), shared))
+    }
 }

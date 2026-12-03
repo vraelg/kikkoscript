@@ -1582,13 +1582,16 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
 
     runner
         .run(&program_strategy, |src| {
-            if let Ok(closure) = compile(Source::source(&src)) {
+            let source = Source::source(&src);
+            if let Ok(closure) = compile(Arc::clone(&source)) {
                 prop_assert!(
                     closure.lambda.verify(),
                     "compiled lambda failed recursive verify() for:\n{}",
                     src
                 );
             }
+            // Static HM + row + effect unifier must also never panic on any input!
+            let _ = kikkoscript::typecheck(source);
             Ok(())
         })
         .unwrap();
@@ -2532,4 +2535,337 @@ m = mod {
     // 5. Failed prompt leaves session completely uncorrupted
     assert!(session.eval_str("1 + \"bad\"").is_err());
     assert_eq!(session.eval_str("cached + 1").unwrap(), Data::Integer(42));
+}
+
+#[test]
+fn hm_type_inference_polymorphism_and_constrained_operators() {
+    use kikkoscript::{compile_checked, typecheck};
+
+    // 1. Polymorphic functions, direct recursion, mutual recursion, and
+    //    constrained `Add` / `Num` operators all infer cleanly without annotations.
+    let src = r#"
+id = x -> x
+add = (a, b) -> a + b
+sq = x -> x * x
+fib = n -> if n <= 1 { n } else { fib (n - 1) + fib (n - 2) }
+even = n -> if n == 0 { True } else { odd (n - 1) }
+odd  = n -> if n == 0 { False } else { even (n - 1) }
+
+(
+    id 1,
+    id "hi",
+    add (1, 2),
+    add ("a", "b"),
+    add ([1], [2]),
+    sq 5,
+    sq 2.5,
+    fib 6,
+    even 4,
+)
+"#;
+    let (closure, inferred) =
+        compile_checked(Source::source(src)).expect("valid polymorphic program must type-check");
+    assert!(inferred.effects.is_empty(), "program should be pure");
+    assert_eq!(
+        inferred.to_string(),
+        "(Int, String, Int, String, [Int], Int, Float, Int, Bool)"
+    );
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(1),
+            Data::String("hi".into()),
+            Data::Integer(3),
+            Data::String("ab".into()),
+            Data::list(vec![Data::Integer(1), Data::Integer(2)]),
+            Data::Integer(25),
+            Data::Float(6.25),
+            Data::Integer(8),
+            Data::Boolean(true),
+        ])
+    );
+
+    // Constrained operator schemes pretty-print cleanly!
+    assert_eq!(
+        typecheck(Source::source("(a, b) -> a + b")).unwrap().to_string(),
+        "Add a => (a, a) -> a"
+    );
+    assert_eq!(
+        typecheck(Source::source("x -> x * x")).unwrap().to_string(),
+        "Num a => a -> a"
+    );
+
+    // 2. Static type errors caught BEFORE execution
+    assert!(typecheck(Source::source("1 + \"hi\"")).is_err());
+    assert!(typecheck(Source::source("True + False")).is_err());
+    assert!(typecheck(Source::source("\"a\" - \"b\"")).is_err());
+    assert!(typecheck(Source::source("if 123 { 1 } else { 2 }")).is_err());
+    assert!(typecheck(Source::source("if True { 1 } else { \"no\" }")).is_err());
+    assert!(typecheck(Source::source("(1, 2) == (1, 2, 3)")).is_err());
+
+    // 3. Occurs check catches unguarded infinite type (`x -> x x`)
+    let err_inf = typecheck(Source::source("x -> x x")).expect_err("x -> x x must fail occurs check");
+    assert!(
+        err_inf.to_string().contains("Infinite type"),
+        "expected infinite type error, got:\n{}",
+        err_inf
+    );
+}
+
+#[test]
+fn remy_open_records_variants_polymorphic_modules_and_mut_soundness() {
+    use kikkoscript::{compile_checked, typecheck};
+
+    // 1. Open Rémy structural records + open nominal variants + polymorphic modules
+    let src = r#"
+get-x = r -> r.x
+
+m = mod {
+    id = x -> x
+    pair = x -> (x, x)
+}
+use m.{id}
+
+describe = st -> match st {
+    | Not-Found { item-id: n } -> n
+    | Ok-Result n              -> n
+}
+
+opts = [Some 1, None]
+
+(
+    get-x { x: 10, y: 20, extra: True },
+    get-x { x: "open", other: 99 },
+    m.id 42,
+    m.id "poly",
+    id True,
+    id [1, 2],
+    describe (Not-Found { item-id: 404, url: "/x" }),
+    describe (Ok-Result 200),
+    opts,
+)
+"#;
+    let (closure, inferred) =
+        compile_checked(Source::source(src)).expect("open rows & poly modules must type-check");
+    assert!(inferred.effects.is_empty());
+    assert!(inferred.to_string().contains("None | Some Int"));
+    assert!(run(closure).is_ok());
+
+    // Open record function prints with Rémy row variable `r`
+    assert_eq!(
+        typecheck(Source::source("r -> r.x")).unwrap().to_string(),
+        "{ x: a | r } -> a"
+    );
+
+    // Missing field caught statically
+    let err_field = typecheck(Source::source("{ host: \"localhost\" }.port"))
+        .expect_err("missing field must fail static type check");
+    assert!(
+        err_field.to_string().contains("missing required field"),
+        "unexpected error:\n{}",
+        err_field
+    );
+
+    // Unhandled variant label caught statically when match has no wildcard `_`
+    let err_var = typecheck(Source::source(
+        "match (Other 1) { | Some x -> x | None -> 0 }",
+    ))
+    .expect_err("unhandled variant must fail static match check");
+    assert!(
+        err_var.to_string().contains("Unhandled variant"),
+        "unexpected error:\n{}",
+        err_var
+    );
+    // Adding a wildcard `_` opens the variant row cleanly
+    assert_eq!(
+        typecheck(Source::source(
+            "match (Other 1) { | Some x -> x | None -> 0 | _ -> -1 }"
+        ))
+        .unwrap()
+        .to_string(),
+        "Int"
+    );
+
+    // 2. Monomorphic `mut` soundness (Value Restriction) vs. immutable shadowing
+    let err_mut_poly = typecheck(Source::source(
+        r#"
+mut bucket = []
+bucket := [1]
+bucket := ["oops"]
+bucket
+"#,
+    ))
+    .expect_err("mutating a mutable list with incompatible element types must fail");
+    assert!(
+        err_mut_poly.to_string().contains("Type mismatch"),
+        "unexpected error:\n{}",
+        err_mut_poly
+    );
+
+    // Same-scope immutable shadowing across types is 100% sound!
+    assert_eq!(
+        typecheck(Source::source("v = 1\nv = \"str\"\nv = n -> n + 1\nv 41"))
+            .unwrap()
+            .to_string(),
+        "Int"
+    );
+}
+
+#[test]
+fn effect_row_inference_discharge_conditions_and_full_prelude() {
+    use kikkoscript::{
+        compile_module_with_prelude_checked, compile_with_prelude_checked, prelude_source,
+        typecheck, typecheck_with_prelude, Session,
+    };
+
+    // 1. Generative nominal effect isolation: handling `m1.Read` discharges
+    //    ONLY `m1.Read`, leaving `m2.Read` in the residual effect row!
+    let src_partial_discharge = r#"
+m1 = mod {
+    effect Read
+    get = () -> Read ()
+}
+m2 = mod {
+    effect Read
+    get = () -> Read ()
+}
+handle (m1.get () + m2.get ()) {
+    | m1.Read () -> resume 10
+}
+"#;
+    let partial = typecheck(Source::source(src_partial_discharge)).unwrap();
+    assert_eq!(partial.effects.len(), 1);
+    assert_eq!(partial.effects.iter().next().unwrap().name, "Read");
+
+    // Handling BOTH discharges everything -> pure `Int`!
+    let src_full_discharge = r#"
+m1 = mod {
+    effect Read
+    get = () -> Read ()
+}
+m2 = mod {
+    effect Read
+    get = () -> Read ()
+}
+handle {
+    handle (m1.get () + m2.get ()) {
+        | m1.Read () -> resume 10
+    }
+} {
+    | m2.Read () -> resume 32
+}
+"#;
+    let full = typecheck(Source::source(src_full_discharge)).unwrap();
+    assert_eq!(full.to_string(), "Int");
+    assert!(full.effects.is_empty());
+
+    // 2. First-class effect passed into higher-order `map`: `map (Ask, [1, 2])`
+    let src_ho_eff = r#"
+effect Ask
+map (Ask, [1, 2, 3])
+"#;
+    let ho_eff = typecheck_with_prelude(Source::source(src_ho_eff)).unwrap();
+    assert!(
+        ho_eff.effects.iter().any(|t| t.name == "Ask"),
+        "expected Ask in effect row, got: {}",
+        ho_eff
+    );
+
+    // 3. Conditions, warnings, and restarts in the type/effect system
+    let cond_res = typecheck(Source::source("raise (Bad 1)")).unwrap();
+    assert!(cond_res.effects.iter().any(|t| t.name == "Condition"));
+
+    let warn_res = typecheck(Source::source("warn (Old 1)")).unwrap();
+    assert_eq!(warn_res.to_string(), "() / <Warning>");
+
+    // Restart arm return type mismatch caught statically
+    assert!(typecheck(Source::source(
+        "restart (1 + 2) { | use-str s -> \"wrong\" }"
+    ))
+    .is_err());
+
+    // `invoke-restart` accepts both zero-arg String and `(String, val)` in the
+    // SAME handler arm, while rejecting invalid argument types like `Int`!
+    let ok_restarts = typecheck(Source::source(
+        r#"
+handle (
+    restart (raise (Bad 1)) {
+        | use-value v -> v
+        | skip _      -> 0
+    }
+) {
+    | Bad _ -> if has-restart "use-value" {
+        invoke-restart ("use-value", 42)
+    } else {
+        invoke-restart "skip"
+    }
+}
+"#,
+    ))
+    .expect("both invoke-restart forms must type-check in one arm");
+    assert_eq!(ok_restarts.scheme.to_string(), "Int");
+
+    assert!(typecheck(Source::source(
+        "handle (raise (Bad 1)) { | Bad _ -> invoke-restart 123 }"
+    ))
+    .is_err());
+
+    // 4. ENTIRE `prelude.kk` standard library passes static HM + row + effect checking!
+    let prelude_ty =
+        typecheck(prelude_source()).expect("entire pure-KikkoScript prelude.kk must type-check!");
+    assert!(prelude_ty.effects.is_empty());
+
+    // Verify exact inferred types of key prelude functions via `Session::type_of`
+    let session = Session::with_prelude().unwrap();
+    assert_eq!(session.type_of("length").unwrap().to_string(), "[a] -> Int");
+    assert_eq!(
+        session.type_of("map").unwrap().to_string(),
+        "(a -> b / e, [a]) -> [b] / e"
+    );
+    assert_eq!(
+        session.type_of("filter").unwrap().to_string(),
+        "(a -> Bool / e, [a]) -> [a] / e"
+    );
+    assert_eq!(
+        session.type_of("head").unwrap().to_string(),
+        "[a] -> a / <Condition>"
+    );
+    assert_eq!(
+        session.type_of("run-state").unwrap().to_string(),
+        "(a, () -> b / <State-Get, State-Put | e>) -> (b, a) / e"
+    );
+    assert_eq!(
+        session.type_of("with-default (0, () -> head [])").unwrap().to_string(),
+        "Int"
+    );
+    assert_eq!(
+        session.type_of("map (Some, [1, 2])").unwrap().to_string(),
+        "[[ Some Int | r ]]"
+    );
+
+    // 5. End-to-end checked compile + run with prelude and multi-file module tree
+    let (checked_closure, checked_ty) = compile_with_prelude_checked(Source::source(
+        "run-state (10, () -> { a = get-state (); put-state (a + 5); a * 2 })",
+    ))
+    .unwrap();
+    assert_eq!(checked_ty.to_string(), "(Int, Int)");
+    assert_eq!(
+        run(checked_closure).unwrap(),
+        Data::Tuple(vec![Data::Integer(20), Data::Integer(15)])
+    );
+
+    let child = Module::from_parts(
+        Source::new("double-all = xs -> map (x -> x * 2, xs)\n", &PathBuf::from("src/m.kk")),
+        vec![],
+    );
+    let root = Module::from_parts(
+        Source::new("use m.{double-all}\ndouble-all [1, 2, 3]\n", &PathBuf::from("src/main.kk")),
+        vec![child],
+    );
+    let (pkg_closure, pkg_ty) = compile_module_with_prelude_checked(&root).unwrap();
+    assert_eq!(pkg_ty.to_string(), "[Int]");
+    assert_eq!(
+        run(pkg_closure).unwrap(),
+        Data::list(vec![Data::Integer(2), Data::Integer(4), Data::Integer(6)])
+    );
 }

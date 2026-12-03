@@ -56,6 +56,14 @@ impl ReplSession {
             .map_err(|e| e.to_string())
     }
 
+    fn type_of(&self, expr: &str) -> Result<String, String> {
+        self.session
+            .type_of(expr)
+            .map(|t| t.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
     fn eval(&mut self, input: &str, out: &mut dyn Write) -> Result<Option<Data>, String> {
         self.eval_interactive(input, out, |_, _| None)
     }
@@ -132,7 +140,7 @@ fn parse_restart_choice(
 
 pub fn repl() -> Result<(), String> {
     println!(
-        "KikkoScript {} REPL (prelude loaded; commands: :clear, :help, :quit / Ctrl-D)",
+        "KikkoScript {} REPL (prelude loaded; commands: :type, :clear, :help, :quit / Ctrl-D)",
         env!("CARGO_PKG_VERSION")
     );
 
@@ -170,11 +178,22 @@ pub fn repl() -> Result<(), String> {
                 println!("Cleared session bindings (standard prelude preserved).");
                 continue;
             }
+            if let Some(expr) = trimmed
+                .strip_prefix(":type ")
+                .or_else(|| trimmed.strip_prefix(":t "))
+            {
+                match session.type_of(expr.trim()) {
+                    Ok(ty) => println!(": {}", ty),
+                    Err(err) => eprintln!("{}", err),
+                }
+                continue;
+            }
             if trimmed == ":help" || trimmed == ":h" {
                 println!("Commands:");
-                println!("  :clear   Reset user bindings (keeps standard prelude)");
-                println!("  :help    Show this help");
-                println!("  :quit    Exit the REPL");
+                println!("  :type <expr>  Infer static type and effect row (alias: :t)");
+                println!("  :clear        Reset user bindings (keeps standard prelude)");
+                println!("  :help         Show this help");
+                println!("  :quit         Exit the REPL");
                 println!("When an unhandled condition offers restarts, enter `<index>` or `<index> <expr>` to recover, or `a` to abort.");
                 continue;
             }
@@ -309,5 +328,24 @@ mod tests {
             session.eval("fallback", &mut out).unwrap(),
             Some(Data::Integer(40))
         );
+    }
+
+    #[test]
+    fn repl_type_command_infers_prelude_user_bindings_and_catches_errors() {
+        let mut session = ReplSession::new().unwrap();
+        let mut out = Vec::new();
+
+        assert_eq!(session.type_of("length").unwrap(), "[a] -> Int");
+        assert_eq!(
+            session.type_of("head").unwrap(),
+            "[a] -> a / <Condition>"
+        );
+
+        assert_eq!(session.eval("double = x -> x * 2", &mut out).unwrap(), None);
+        assert_eq!(session.type_of("double").unwrap(), "Int -> Int");
+        assert_eq!(session.eval("sq = x -> x * x", &mut out).unwrap(), None);
+        assert_eq!(session.type_of("sq").unwrap(), "Num a => a -> a");
+        assert_eq!(session.type_of("double 21").unwrap(), "Int");
+        assert!(session.type_of("1 + \"bad\"").is_err());
     }
 }

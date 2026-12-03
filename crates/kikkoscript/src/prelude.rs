@@ -9,9 +9,10 @@
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use crate::{
-    common::{closure::Closure, lambda::Lambda, Module, Source, Spanned},
+    common::{closure::Closure, lambda::Lambda, ty::InferredType, Module, Source, Spanned},
     compiler::{
-        build_module_block, compile_ast, Expander, Lexer, MacroModule, Parser, Reader, Syntax,
+        build_module_block, compile_ast, compile_ast_checked, typecheck_ast, Expander, Lexer,
+        MacroModule, Parser, Reader, Syntax,
     },
     construct::{
         symbol::SharedSymbol,
@@ -43,10 +44,11 @@ pub(crate) fn parse_prelude(
     Ok((stmts, macros))
 }
 
-/// Compiles a single [`Source`] with the standard prelude in scope (both
-/// runtime bindings and hygienic macros) while preserving exact user source
-/// [`Span`]s in diagnostics.
-pub fn compile_source_with_prelude(source: Arc<Source>) -> Result<Arc<Lambda>, Syntax> {
+/// Builds the combined AST for `source` prefixed by the standard prelude while
+/// preserving exact user [`Span`](crate::common::Span)s.
+fn build_source_with_prelude_ast(
+    source: Arc<Source>,
+) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
     let mut symbols = HashMap::new();
     let (mut stmts, prelude_macros) = parse_prelude(&mut symbols)?;
 
@@ -61,13 +63,12 @@ pub fn compile_source_with_prelude(source: Arc<Source>) -> Result<Arc<Lambda>, S
         other => stmts.push(Spanned::new(other, user_ast.span)),
     }
 
-    let combined = Spanned::new(AST::Base(Base::Block(stmts)), user_span);
-    compile_ast(combined, symbols)
+    Ok((Spanned::new(AST::Base(Base::Block(stmts)), user_span), symbols))
 }
 
-/// Compiles a multi-file [`Module`] tree with the standard prelude in scope
-/// across the root module and every child `.kk` module.
-pub fn compile_module_tree_with_prelude(module: &Module) -> Result<Arc<Lambda>, Syntax> {
+fn build_module_with_prelude_ast(
+    module: &Module,
+) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
     let mut symbols = HashMap::new();
     let (mut stmts, prelude_macros) = parse_prelude(&mut symbols)?;
 
@@ -79,8 +80,54 @@ pub fn compile_module_tree_with_prelude(module: &Module) -> Result<Arc<Lambda>, 
         other => stmts.push(Spanned::new(other, mod_ast.span)),
     }
 
-    let combined = Spanned::new(AST::Base(Base::Block(stmts)), mod_span);
+    Ok((Spanned::new(AST::Base(Base::Block(stmts)), mod_span), symbols))
+}
+
+/// Compiles a single [`Source`] with the standard prelude in scope (both
+/// runtime bindings and hygienic macros) while preserving exact user source
+/// [`Span`](crate::common::Span)s in diagnostics.
+pub fn compile_source_with_prelude(source: Arc<Source>) -> Result<Arc<Lambda>, Syntax> {
+    let (combined, symbols) = build_source_with_prelude_ast(source)?;
     compile_ast(combined, symbols)
+}
+
+/// Statically type-checks `source` with the standard prelude in scope.
+pub fn typecheck_with_prelude(source: Arc<Source>) -> Result<InferredType, Syntax> {
+    let (combined, symbols) = build_source_with_prelude_ast(source)?;
+    typecheck_ast(combined, symbols)
+}
+
+/// Statically type-checks and compiles `source` with the standard prelude.
+pub fn compile_with_prelude_checked(
+    source: Arc<Source>,
+) -> Result<(Closure, InferredType), Syntax> {
+    let (combined, symbols) = build_source_with_prelude_ast(source)?;
+    let (lambda, inferred) = compile_ast_checked(combined, symbols)?;
+    Ok((Closure::wrap(lambda), inferred))
+}
+
+/// Compiles a multi-file [`Module`] tree with the standard prelude in scope
+/// across the root module and every child `.kk` module.
+pub fn compile_module_tree_with_prelude(module: &Module) -> Result<Arc<Lambda>, Syntax> {
+    let (combined, symbols) = build_module_with_prelude_ast(module)?;
+    compile_ast(combined, symbols)
+}
+
+/// Statically type-checks a multi-file [`Module`] tree with the standard
+/// prelude in scope.
+pub fn typecheck_module_with_prelude(module: &Module) -> Result<InferredType, Syntax> {
+    let (combined, symbols) = build_module_with_prelude_ast(module)?;
+    typecheck_ast(combined, symbols)
+}
+
+/// Statically type-checks and compiles a multi-file [`Module`] tree with the
+/// standard prelude.
+pub fn compile_module_with_prelude_checked(
+    module: &Module,
+) -> Result<(Closure, InferredType), Syntax> {
+    let (combined, symbols) = build_module_with_prelude_ast(module)?;
+    let (lambda, inferred) = compile_ast_checked(combined, symbols)?;
+    Ok((Closure::wrap(lambda), inferred))
 }
 
 /// Compiles a [`Source`] with the standard prelude into an executable [`Closure`].

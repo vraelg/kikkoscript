@@ -45,6 +45,16 @@ impl ModuleShape {
     }
 }
 
+/// Metadata produced alongside a hoisted [`SST`] for downstream static
+/// analysis (`Unifier`).
+#[derive(Debug, Clone, Default)]
+pub struct HoistMeta {
+    /// Every `UniqueSymbol` declared explicitly mutable via `mut pat = expr`.
+    pub mutable_symbols: HashSet<UniqueSymbol>,
+    /// Human-readable source name for each `UniqueSymbol` (used in type errors).
+    pub symbol_names: HashMap<UniqueSymbol, String>,
+}
+
 /// Keeps track of:
 /// 1. Local and nonlocal variables in each scope.
 /// 2. All variables declared.
@@ -91,6 +101,17 @@ impl Hoister {
         tree: Spanned<CST>,
         symbols: HashMap<String, SharedSymbol>,
     ) -> Result<(Spanned<SST>, Scope), Syntax> {
+        let (sst, scope, _) = Hoister::hoist_with_meta(tree, symbols)?;
+        Ok((sst, scope))
+    }
+
+    /// Hoists `tree` into a scoped syntax tree (`SST`), returning its root
+    /// [`Scope`] and [`HoistMeta`] (`mutable_symbols` + `symbol_names`) for
+    /// Hindley-Milner type & effect inference (`Unifier`).
+    pub fn hoist_with_meta(
+        tree: Spanned<CST>,
+        symbols: HashMap<String, SharedSymbol>,
+    ) -> Result<(Spanned<SST>, Scope, HoistMeta), Syntax> {
         let mut hoister = Hoister::new(symbols);
 
         let sst = hoister.walk(tree)?;
@@ -125,7 +146,17 @@ impl Hoister {
 
             Err(error)
         } else {
-            Ok((sst, scope))
+            let mut symbol_names = HashMap::new();
+            for (unique, shared) in hoister.symbol_table.iter() {
+                if let Some(name) = hoister.shared_names.get(shared) {
+                    symbol_names.insert(unique, name.clone());
+                }
+            }
+            let meta = HoistMeta {
+                mutable_symbols: hoister.mutable_symbols,
+                symbol_names,
+            };
+            Ok((sst, scope, meta))
         }
     }
 

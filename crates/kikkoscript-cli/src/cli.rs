@@ -23,6 +23,8 @@ pub enum Cli {
     New(Package),
     // Update,
     // Publish,
+    /// Statically type-checks a `.kk` file or package
+    Check(Package),
     /// Runs the specified package
     Run(Package),
     Repl,
