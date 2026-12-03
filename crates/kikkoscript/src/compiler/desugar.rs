@@ -2,7 +2,7 @@ use crate::{
     common::{Span, Spanned},
     construct::{
         symbol::SharedSymbol,
-        tree::{Base, Lambda, MatchArm, Sugar, AST, CST},
+        tree::{Base, BinOp, Lambda, MatchArm, Sugar, AST, CST},
     },
 };
 
@@ -22,20 +22,88 @@ impl Desugarer {
         // TODO: use this destructuring pattern throughout codebase!
         let Spanned { item, span } = ast;
         let item = match item {
-            AST::Base(b) => CST::Base(Desugarer::walk_base(b)),
+            AST::Base(b) => CST::Base(Desugarer::walk_base(b, &span)),
             AST::Lambda(l) => CST::Lambda(Desugarer::walk_lambda(l)),
             AST::Sugar(s) => Desugarer::walk_sugar(s),
         };
         return Spanned::new(item, span);
     }
 
-    fn walk_base(b: SharedBase<AST>) -> SharedBase<CST> {
+    /// Lowers a list literal into `Base::List`, desugaring any `..spread`
+    /// segments into left-associated list concatenation (`+`) so `[x, ..xs]`
+    /// is symmetric between pattern matching and list construction.
+    fn walk_list(items: Vec<Spanned<AST>>, list_span: &Span) -> SharedBase<CST> {
+        let has_spread = items
+            .iter()
+            .any(|item| matches!(item.item, AST::Sugar(Sugar::Spread(_))));
+
+        if !has_spread {
+            return Base::List(items.into_iter().map(Desugarer::walk).collect());
+        }
+
+        let mut chunks: Vec<Spanned<CST>> = Vec::new();
+        let mut current: Vec<Spanned<CST>> = Vec::new();
+
+        for item in items {
+            let item_span = item.span;
+            match item.item {
+                AST::Sugar(Sugar::Spread(inner)) => {
+                    if !current.is_empty() {
+                        let chunk_span = Spanned::build(&current).unwrap_or_else(|| list_span.clone());
+                        chunks.push(Spanned::new(
+                            CST::Base(Base::List(std::mem::take(&mut current))),
+                            chunk_span,
+                        ));
+                    }
+                    chunks.push(Desugarer::walk(*inner));
+                }
+                other => {
+                    current.push(Desugarer::walk(Spanned::new(other, item_span)));
+                }
+            }
+        }
+
+        if !current.is_empty() {
+            let chunk_span = Spanned::build(&current).unwrap_or_else(|| list_span.clone());
+            chunks.push(Spanned::new(CST::Base(Base::List(current)), chunk_span));
+        }
+
+        // Start from `[] + chunk` if there is only a single spread `[..xs]`
+        // so the runtime still validates that `xs` is a list.
+        if chunks.len() == 1 {
+            let only = chunks.pop().unwrap();
+            let empty = Spanned::new(CST::Base(Base::List(vec![])), list_span.clone());
+            return Base::binop(BinOp::Add, empty, only);
+        }
+
+        let mut iter = chunks.into_iter();
+        let mut acc = iter.next().unwrap();
+        for next in iter {
+            let combined = Span::combine(&acc.span, &next.span);
+            acc = Spanned::new(CST::Base(Base::binop(BinOp::Add, acc, next)), combined);
+        }
+
+        match acc.item {
+            CST::Base(base) => base,
+            _ => unreachable!("list spread concatenation always yields a Base node"),
+        }
+    }
+
+    fn walk_base(b: SharedBase<AST>, span: &Span) -> SharedBase<CST> {
         match b {
             Base::Wildcard => Base::Wildcard,
             Base::Symbol(s) => Base::Symbol(s),
             Base::Label(s, name) => Base::Label(s, name),
             Base::Lit(l) => Base::Lit(l),
             Base::Tuple(t) => Base::Tuple(t.into_iter().map(Desugarer::walk).collect()),
+            Base::List(items) => Desugarer::walk_list(items, span),
+            Base::Record(fields) => Base::Record(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k, Desugarer::walk(v)))
+                    .collect(),
+            ),
+            Base::Field(rec, name) => Base::field(Desugarer::walk(*rec), name),
             Base::Module(m) => Base::module(Desugarer::walk(*m)),
             Base::Block(b) => Base::Block(b.into_iter().map(Desugarer::walk).collect()),
             Base::Call(f, a) => Base::call(Desugarer::walk(*f), Desugarer::walk(*a)),
@@ -97,7 +165,10 @@ impl Desugarer {
                 CST::Base(Base::call(Desugarer::walk(*fun), Desugarer::walk(*arg)))
             }
             Sugar::Field(_, _) => {
-                unimplemented!("field access will be implemented when structs are implemented")
+                unimplemented!("field access is lowered directly by the parser")
+            }
+            Sugar::Spread(_) => {
+                unimplemented!("spread `..` is only supported inside list patterns")
             }
             Sugar::Keyword(_) => todo!(),
         }

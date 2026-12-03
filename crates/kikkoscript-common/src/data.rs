@@ -47,10 +47,10 @@ pub enum Data {
     Unit, // an empty typle
     /// A non-empty Tuple.
     Tuple(Vec<Data>),
-    // // TODO: Hashmap?
-    // // I mean, it's overkill for small things
-    // // yet if people have very big records, yk.
-    Record(BTreeMap<usize, Data>),
+    /// A growable list `[a, b, c]`.
+    List(Vec<Data>),
+    /// A structural record (and module export map) `{ x: 1, y: 2 }`.
+    Record(BTreeMap<String, Data>),
     Map(BTreeMap<Data, Data>),
     // ArbInt(ArbInt),
 }
@@ -94,6 +94,24 @@ impl Display for Data {
                     .collect::<Vec<String>>()
                     .join(", ")
             ),
+            Data::List(items) => write!(
+                f,
+                "[{}]",
+                items
+                    .iter()
+                    .map(|i| format!("{}", i))
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            ),
+            Data::Record(fields) => write!(
+                f,
+                "{{ {} }}",
+                fields
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k, v))
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            ),
             // TODO: create representation
             _ => panic!("Representation is not yet implemented for this"),
         }
@@ -119,6 +137,8 @@ impl Debug for Data {
             Data::Label(n, v) => write!(f, "Label({:?}, {:?})", n, v),
             Data::Unit => write!(f, "Unit"),
             Data::Tuple(t) => write!(f, "Tuple({:?})", t),
+            Data::List(items) => write!(f, "List({:?})", items),
+            Data::Record(fields) => write!(f, "Record({:?})", fields),
             // TODO: create representation
             _ => panic!("Representation is not yet implemented for this"),
         }

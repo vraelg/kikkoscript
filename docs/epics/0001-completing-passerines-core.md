@@ -249,15 +249,27 @@ math.square point.x + math.square point.y
 ```
 
 - **Lists**: `TokenTree::List` (already grouped by `Reader`) -> `Data::List(Vec<Data>)`,
-  supporting `[a, b, c]` construction and `[head, ..tail]` / `[]` pattern
-  matching.
+  supporting `[a, b, c]` construction, `[a, b] + [c, d]` concatenation,
+  `[head, ..tail]` / `[]` pattern matching (both irrefutable assignment and
+  fallible `match` via `TryListLen`, `UnList`, `UnListSlice`), and symmetric
+  expression-position spread `[x, ..xs]` desugared in `Desugarer::walk_list`
+  into left-associated `+` concatenation with zero extra opcodes.
 - **Records & Field Access**: `Data::Record(BTreeMap<String, Data>)`, record
-  literals `{ x: 1, y: 2 }`, and `r.x` field projection (`Sugar::Field` is
-  already parsed in `parse.rs`!).
-- **Modules**: `mod { ... }` evaluates a scoped block and exports its top-level
-  local bindings as a `Record` (unifying modules and records cleanly, just as in
-  `texpr.kk:57-63`). Multi-file `.kk` loading via `kikkoscript_common::Module`
-  builds directly on this representation.
+  literals `{ x: 1, y: 2 }` (disambiguated at the `TokenTree::Block` level by
+  `Parser::try_parse_record` before `Prec::Is` can mis-bind `x: 1 + 2`),
+  `r.x` field projection (`Base::Field` / `Opcode::Field`, plus lexer lookahead
+  so `42.x` and `1..5` never get mis-lexed as trailing-dot floats), and
+  structural record pattern matching (`UnRecord`, `TryRecordField`).
+- **Modules**: `mod { ... }` hoists into `SST::ScopedModule`, binding
+  top-level assignments and `effect` declarations strictly module-locally
+  (`Hoister::resolve_assign_module_local`) so modules never clobber outer
+  bindings of the same name and transient `match`-arm bindings never leak into
+  exports. At runtime, `Compiler::module` compiles an immediately-invoked
+  scoped closure that evaluates the module body and returns a `Data::Record` of
+  its exports—unifying modules, records, and ML-style parameterized functors
+  (`make_adder = base -> mod { ... }`) cleanly, just as in `texpr.kk:57-63`.
+  Multi-file `.kk` loading via `kikkoscript_common::Module` builds directly on
+  this representation.
 
 ---
 
@@ -296,8 +308,9 @@ execute Isaac’s `std/mod.kk` representation of `Spanned<TokenTree>`:
 ## Part IV — Living Progress Tracker
 
 - [x] **Bootstrap (`1236830..0553123`)**: Adoption, Nix flake, zero-dep core, safety audit, VM execution, math/comparisons, host algebraic-effect FFI, `if/else`, persistent `kk repl`.
-- [x] **Phase 1**: Labels, `Pattern::Wildcard` (`_`), and full fallible `match` pattern matching (`pattern_label.kk`, `a_match.kk`, nested backtracking, arm-isolated scoping, verified bytecode).
-- [ ] **Phase 2**: Lists, Records, field access (`r.x`), and `mod` modules / multi-file `.kk` loading.
+- [x] **Phase 1 (`98de256`)**: Labels, `Pattern::Wildcard` (`_`), and full fallible `match` pattern matching (`pattern_label.kk`, `a_match.kk`, nested backtracking, arm-isolated scoping, verified bytecode).
+- [x] **Phase 2a**: Lists `[...]` (with symmetric `..spread` patterns and construction), structural Records `{ k: v }`, field access (`r.k`), and isolated `mod { ... }` modules / ML-style functors.
+- [ ] **Phase 2b**: Multi-file `.kk` module loading and `use` imports (`Umibudo.toml` workspace resolution).
 - [ ] **Phase 3**: Hygienic token-tree macros (`compiler/expand.rs`).
 - [ ] **Phase 4**: In-language `handle` effect handlers, cycle-free closures, and `Send`-safe fibers.
 - [ ] **Phase 5**: Hindley-Milner + effect type inference (`unify.rs`) and vaporization.

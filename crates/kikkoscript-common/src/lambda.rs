@@ -88,15 +88,22 @@ impl Lambda {
             Opcode::Effect => vec![],
             Opcode::Label => vec![],
             Opcode::Tuple => vec![usize::MAX], // TODO: stricter bounds
+            Opcode::List => vec![usize::MAX],
             Opcode::Record => vec![usize::MAX],
             Opcode::UnData => vec![],
             Opcode::UnLabel => vec![],
             Opcode::UnTuple => vec![usize::MAX], // TODO: stricter bounds
+            Opcode::UnList => vec![usize::MAX],
+            Opcode::UnListSlice => vec![usize::MAX],
+            Opcode::Field => vec![],
+            Opcode::UnRecord => vec![],
             Opcode::Jump
             | Opcode::JumpIfFalse
             | Opcode::TryUnData
             | Opcode::TryUnLabel
             | Opcode::TryTupleLen
+            | Opcode::TryListLen
+            | Opcode::TryRecordField
             | Opcode::MatchFail => vec![],
             Opcode::Add
             | Opcode::Sub
@@ -138,7 +145,11 @@ impl Lambda {
             index += 1;
             if matches!(
                 opcode,
-                Opcode::Jump | Opcode::JumpIfFalse | Opcode::TryUnData | Opcode::TryUnLabel
+                Opcode::Jump
+                    | Opcode::JumpIfFalse
+                    | Opcode::TryUnData
+                    | Opcode::TryUnLabel
+                    | Opcode::TryRecordField
             ) {
                 if index + 4 > self.code.len() {
                     return false;
@@ -169,6 +180,22 @@ impl Lambda {
                     return false;
                 }
                 index += 8;
+                continue;
+            }
+            if opcode == Opcode::TryListLen {
+                if index + 9 > self.code.len() {
+                    return false;
+                }
+                let target = u32::from_le_bytes([
+                    self.code[index + 5],
+                    self.code[index + 6],
+                    self.code[index + 7],
+                    self.code[index + 8],
+                ]) as usize;
+                if target > self.code.len() {
+                    return false;
+                }
+                index += 9;
                 continue;
             }
             let bounds = self.bounds(opcode);
@@ -204,6 +231,18 @@ impl Lambda {
         self.emit(Opcode::TryTupleLen);
         let len = u32::try_from(expected_len).expect("tuple pattern length exceeds u32");
         self.code.extend_from_slice(&len.to_le_bytes());
+        let patch_offset = self.code.len();
+        self.code.extend_from_slice(&0u32.to_le_bytes());
+        patch_offset
+    }
+
+    /// Emits `TryListLen <expected_len: u32> <exact: u8> <fail_target: u32>`
+    /// and returns the patch offset of `<fail_target>`.
+    pub fn emit_try_list_len(&mut self, expected_len: usize, exact: bool) -> usize {
+        self.emit(Opcode::TryListLen);
+        let len = u32::try_from(expected_len).expect("list pattern length exceeds u32");
+        self.code.extend_from_slice(&len.to_le_bytes());
+        self.code.push(u8::from(exact));
         let patch_offset = self.code.len();
         self.code.extend_from_slice(&0u32.to_le_bytes());
         patch_offset
@@ -308,7 +347,11 @@ impl fmt::Display for Lambda {
             index += 1;
             if matches!(
                 opcode,
-                Opcode::Jump | Opcode::JumpIfFalse | Opcode::TryUnData | Opcode::TryUnLabel
+                Opcode::Jump
+                    | Opcode::JumpIfFalse
+                    | Opcode::TryUnData
+                    | Opcode::TryUnLabel
+                    | Opcode::TryRecordField
             ) {
                 if index + 4 > self.code.len() {
                     writeln!(f, "\nInvalid Jump target at index {}", index)?;
@@ -343,6 +386,28 @@ impl fmt::Display for Lambda {
                 ]);
                 index += 8;
                 writeln!(f, "{}\t{}", len, target)?;
+                continue;
+            }
+            if opcode == Opcode::TryListLen {
+                if index + 9 > self.code.len() {
+                    writeln!(f, "\nInvalid TryListLen operand at index {}", index)?;
+                    break;
+                }
+                let len = u32::from_le_bytes([
+                    self.code[index],
+                    self.code[index + 1],
+                    self.code[index + 2],
+                    self.code[index + 3],
+                ]);
+                let exact = self.code[index + 4];
+                let target = u32::from_le_bytes([
+                    self.code[index + 5],
+                    self.code[index + 6],
+                    self.code[index + 7],
+                    self.code[index + 8],
+                ]);
+                index += 9;
+                writeln!(f, "{}\t{}\t{}", len, exact, target)?;
                 continue;
             }
             let bounds = self.bounds(opcode);

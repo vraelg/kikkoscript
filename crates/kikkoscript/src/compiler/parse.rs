@@ -92,19 +92,141 @@ pub struct Parser {
 
 impl Parser {
     /// Parses a token tree into a syntax tree.
-    /// This will produce a module as opposed to a block.
+    /// Top-level `TokenTree::Block` is always parsed as a module/program block
+    /// rather than a record literal.
     /// Also returns the symbol interning table.
     pub fn parse(
         token_tree: Spanned<TokenTree>,
     ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
-        // build base parser
         let mut parser = Parser {
             symbols: HashMap::new(),
         };
 
-        let ast = parser.rule_prefix(&token_tree)?;
+        let ast = match &token_tree.item {
+            TokenTree::Block(lines) => parser.parse_block(lines, &token_tree.span)?,
+            _ => parser.rule_prefix(&token_tree)?,
+        };
 
         Ok((ast, parser.symbols))
+    }
+
+    fn parse_block(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let mut expressions = Vec::with_capacity(lines.len());
+        for line in lines {
+            expressions.push(self.expr(&line.item, &mut 0, Prec::None)?);
+        }
+        Ok(Spanned::new(AST::Base(Base::Block(expressions)), span.clone()))
+    }
+
+    /// Checks whether an explicit `{ ... }` block consists solely of
+    /// `field: value` entries (separated by commas and/or newlines) and parses
+    /// it as a structural [`Base::Record`] if so.
+    fn try_parse_record(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        span: &Span,
+    ) -> Result<Option<Spanned<AST>>, Syntax> {
+        if lines.is_empty() {
+            return Ok(None);
+        }
+
+        let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
+        for line in lines {
+            let tokens = &line.item;
+            let mut start = 0;
+            for (idx, tok) in tokens.iter().enumerate() {
+                if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                    if idx > start {
+                        entries.push(&tokens[start..idx]);
+                    }
+                    start = idx + 1;
+                }
+            }
+            if start < tokens.len() {
+                entries.push(&tokens[start..]);
+            }
+        }
+
+        if entries.is_empty() {
+            return Ok(None);
+        }
+
+        let all_record_fields = entries.iter().all(|entry| {
+            entry.len() >= 3
+                && matches!(entry[0].item, TokenTree::Iden(_) | TokenTree::Label(_))
+                && matches!(&entry[1].item, TokenTree::Op(op) if op == ":")
+        });
+
+        if !all_record_fields {
+            return Ok(None);
+        }
+
+        let mut fields = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let key = match &entry[0].item {
+                TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                _ => unreachable!(),
+            };
+            let val = self.expr(&entry[2..], &mut 0, Prec::None)?;
+            fields.push((key, val));
+        }
+
+        Ok(Some(Spanned::new(
+            AST::Base(Base::Record(fields)),
+            span.clone(),
+        )))
+    }
+
+    fn parse_list(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        if trees.is_empty() {
+            return Ok(Spanned::new(AST::Base(Base::List(vec![])), span.clone()));
+        }
+
+        let mut slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
+        let mut start = 0;
+        for (idx, tok) in trees.iter().enumerate() {
+            if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                if idx > start {
+                    slices.push(&trees[start..idx]);
+                }
+                start = idx + 1;
+            }
+        }
+        if start < trees.len() {
+            slices.push(&trees[start..]);
+        }
+
+        let mut items = Vec::with_capacity(slices.len());
+        for slice in slices {
+            if let Some(first) = slice.first() {
+                if matches!(&first.item, TokenTree::Op(op) if op == "..") {
+                    if slice.len() < 2 {
+                        return Err(Syntax::error(
+                            "Expected a pattern after `..`",
+                            &first.span,
+                        ));
+                    }
+                    let inner = self.expr(&slice[1..], &mut 0, Prec::None)?;
+                    let combined = Span::combine(&first.span, &inner.span);
+                    items.push(Spanned::new(
+                        AST::Sugar(Sugar::Spread(Box::new(inner))),
+                        combined,
+                    ));
+                    continue;
+                }
+            }
+            items.push(self.expr(slice, &mut 0, Prec::None)?);
+        }
+
+        Ok(Spanned::new(AST::Base(Base::List(items)), span.clone()))
     }
 
     // TODO: rename to `walk` or something?
@@ -125,15 +247,14 @@ impl Parser {
             TokenTree::Label(_) => self.label(token_tree)?,
             TokenTree::Iden(_) => self.symbol(token_tree)?,
             TokenTree::Form(trees) => self.expr(trees, &mut 0, Prec::None)?,
-            // TODO: instead of expr, use prefix.
-            TokenTree::Block(trees) => {
-                let mut expressions = vec![];
-                for tree in trees {
-                    expressions.push(self.expr(&tree.item, &mut 0, Prec::None)?);
+            TokenTree::Block(lines) => {
+                if let Some(record) = self.try_parse_record(lines, &token_tree.span)? {
+                    record
+                } else {
+                    self.parse_block(lines, &token_tree.span)?
                 }
-                Spanned::new(AST::Base(Base::Block(expressions)), token_tree.span.clone())
             }
-            TokenTree::List(_) => unimplemented!(),
+            TokenTree::List(trees) => self.parse_list(trees, &token_tree.span)?,
         };
         Ok(result)
     }
@@ -170,6 +291,7 @@ impl Parser {
                 Some(ResIden::Effect) => self.parse_effect(trees, trees_idx)?,
                 Some(ResIden::If) => self.parse_if(trees, trees_idx)?,
                 Some(ResIden::Match) => self.parse_match(trees, trees_idx)?,
+                Some(ResIden::Mod) => self.parse_mod(trees, trees_idx)?,
                 _ => {
                     let prefix = self.rule_prefix(&trees[*trees_idx])?;
                     *trees_idx += 1;
@@ -218,9 +340,29 @@ impl Parser {
                 Is => self.binop(left, trees, trees_idx, true, Is, |l, r| {
                     AST::Sugar(Sugar::is(l, r))
                 }),
-                Field => self.binop(left, trees, trees_idx, true, Field, |l, r| {
-                    AST::Sugar(Sugar::field(l, r))
-                }),
+                Field => {
+                    let dot_span = tree.span.clone();
+                    *trees_idx += 1;
+                    if *trees_idx >= trees.len() {
+                        return Err(Syntax::error("Expected a field name after `.`", &dot_span));
+                    }
+                    let field_tok = &trees[*trees_idx];
+                    let field_name = match &field_tok.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!("Expected a field identifier after `.`, found {}", other),
+                                &field_tok.span,
+                            ))
+                        }
+                    };
+                    let span = Span::combine(&left.span, &field_tok.span);
+                    *trees_idx += 1;
+                    Ok(Spanned::new(
+                        AST::Base(Base::field(left, field_name)),
+                        span,
+                    ))
+                }
 
                 // Tuples
                 Pair => {
@@ -552,6 +694,36 @@ impl Parser {
 
         Ok(Spanned::new(
             AST::Base(Base::match_expr(scrutinee, arms)),
+            Span::combine(&kw_span, &block_span),
+        ))
+    }
+
+    /// Parses `mod { ... }` module definitions.
+    fn parse_mod(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error("Expected `{ ... }` block after `mod`", &kw_span));
+        }
+        let block_tok = &trees[*trees_idx];
+        let lines = match &block_tok.item {
+            TokenTree::Block(lines) => lines,
+            other => {
+                return Err(Syntax::error(
+                    &format!("Expected `{{ ... }}` block after `mod`, found {}", other),
+                    &block_tok.span,
+                ))
+            }
+        };
+        let block_span = block_tok.span.clone();
+        *trees_idx += 1;
+        let block = self.parse_block(lines, &block_span)?;
+        Ok(Spanned::new(
+            AST::Base(Base::module(block)),
             Span::combine(&kw_span, &block_span),
         ))
     }

@@ -39,7 +39,7 @@ use crate::{
     construct::{
         scope::Scope,
         symbol::UniqueSymbol,
-        tree::{Base, BinOp, MatchArm, Pattern, ScopedLambda, UnaryOp, SST},
+        tree::{Base, BinOp, MatchArm, Pattern, ScopedLambda, ScopedModule, UnaryOp, SST},
     },
 };
 
@@ -134,8 +134,16 @@ impl Compiler {
                 Ok(())
             }
             SST::Base(Base::Tuple(tuple)) => self.tuple(tuple),
+            SST::Base(Base::List(items)) => self.list(items),
+            SST::Base(Base::Record(fields)) => self.record(fields),
+            SST::Base(Base::Field(rec, name)) => self.field(*rec, name, &sst.span),
             SST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression),
             SST::ScopedLambda(ScopedLambda { arg, body, scope }) => self.lambda(arg, *body, scope),
+            SST::ScopedModule(ScopedModule {
+                body,
+                scope,
+                exports,
+            }) => self.module(*body, scope, exports, &sst.span),
             SST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg),
             SST::Base(Base::BinOp(op, left, right)) => self.binop(op, *left, *right),
             SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(op, *expr),
@@ -145,7 +153,9 @@ impl Compiler {
             SST::Base(Base::Match(scrutinee, arms)) => {
                 self.match_expr(*scrutinee, arms, &sst.span)
             }
-            SST::Base(Base::Module(_)) => todo!("need to handle modules"),
+            SST::Base(Base::Module(_)) => {
+                unreachable!("modules are lowered to ScopedModule during hoisting")
+            }
             SST::Base(Base::Effect(symbol, name)) => {
                 let index = self.lambda.index_data(Data::Effect(name));
                 self.lambda.emit(Opcode::Con);
@@ -238,6 +248,97 @@ impl Compiler {
         Ok(())
     }
 
+    fn list(&mut self, items: Vec<Spanned<SST>>) -> Result<(), Syntax> {
+        let length = items.len();
+        for item in items {
+            self.walk(&item)?;
+        }
+        self.lambda.emit(Opcode::List);
+        self.lambda.emit_bytes(&mut split_number(length));
+        Ok(())
+    }
+
+    fn record(&mut self, fields: Vec<(String, Spanned<SST>)>) -> Result<(), Syntax> {
+        let count = fields.len();
+        for (name, value) in fields {
+            let key_index = self.lambda.index_data(Data::String(name));
+            self.lambda.emit(Opcode::Con);
+            self.lambda.emit_bytes(&mut split_number(key_index));
+            self.walk(&value)?;
+        }
+        self.lambda.emit(Opcode::Record);
+        self.lambda.emit_bytes(&mut split_number(count));
+        Ok(())
+    }
+
+    fn field(&mut self, record: Spanned<SST>, name: String, span: &Span) -> Result<(), Syntax> {
+        self.walk(&record)?;
+        let key_index = self.lambda.index_data(Data::String(name));
+        self.lambda.emit(Opcode::Con);
+        self.lambda.emit_bytes(&mut split_number(key_index));
+        self.lambda.emit_span(span);
+        self.lambda.emit(Opcode::Field);
+        Ok(())
+    }
+
+    /// Compiles `mod { ... }` by compiling an immediately-invoked scoped thunk
+    /// that evaluates its body and returns a `Data::Record` of its exported
+    /// top-level bindings.
+    fn module(
+        &mut self,
+        body: Spanned<SST>,
+        scope: Scope,
+        exports: Vec<(String, UniqueSymbol)>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let mut captures = vec![];
+        for nonlocal in scope.nonlocals.items().iter() {
+            let captured = if self.scope.is_local(*nonlocal) {
+                let index = self.scope.local_index(*nonlocal).unwrap();
+                self.lambda.emit(Opcode::Capture);
+                self.lambda.emit_bytes(&mut split_number(index));
+                Captured::Local(index)
+            } else {
+                Captured::Nonlocal(self.scope.nonlocal_index(*nonlocal).unwrap())
+            };
+            captures.push(captured);
+        }
+
+        self.enter_scope(scope);
+        {
+            self.lambda.captures = captures;
+            // Discard unit arg passed to module thunk.
+            self.lambda.emit(Opcode::Del);
+            self.walk(&body)?;
+            // Discard body's final value; module evaluates to its export record.
+            self.lambda.emit(Opcode::Del);
+
+            let export_count = exports.len();
+            for (name, unique) in exports {
+                let key_index = self.lambda.index_data(Data::String(name));
+                self.lambda.emit(Opcode::Con);
+                self.lambda.emit_bytes(&mut split_number(key_index));
+                self.symbol(unique);
+            }
+            self.lambda.emit(Opcode::Record);
+            self.lambda.emit_bytes(&mut split_number(export_count));
+
+            self.lambda.emit(Opcode::Return);
+            self.lambda
+                .emit_bytes(&mut split_number(self.scope.locals.len()));
+        }
+        let lambda = self.exit_scope().lambda;
+
+        // Immediately call the module closure with `()`.
+        self.lit(Lit::Unit);
+        let lambda_index = self.lambda.index_data(Data::Lambda(Rc::new(lambda)));
+        self.lambda.emit(Opcode::Closure);
+        self.lambda.emit_bytes(&mut split_number(lambda_index));
+        self.lambda.emit_span(span);
+        self.lambda.emit(Opcode::Call);
+        Ok(())
+    }
+
     // TODO: remove FFI!
 
     // // TODO: make a macro to map KikkoScript's data model to Rust's
@@ -327,6 +428,41 @@ impl Compiler {
                 // Delete the tuple moved to the top of the stack.
                 self.lambda.emit(Opcode::Del);
             }
+            Pattern::List { head, rest } => {
+                let head_len = head.len();
+                let exact = rest.is_none();
+                // Verify the scrutinee is a list with exact length (no `..rest`)
+                // or at least `head_len` elements (with `..rest`) before unpacking.
+                self.lambda.emit(Opcode::Copy);
+                let fail = self.lambda.emit_try_list_len(head_len, exact);
+                let ok = self.lambda.emit_jump(Opcode::Jump);
+                self.lambda.patch_jump(fail);
+                self.lambda.emit(Opcode::MatchFail);
+                self.lambda.patch_jump(ok);
+                self.lambda.emit(Opcode::Del);
+
+                for (index, sub_pattern) in head.into_iter().enumerate() {
+                    self.lambda.emit(Opcode::UnList);
+                    self.lambda.emit_bytes(&mut split_number(index));
+                    self.destructure(sub_pattern, redeclare);
+                }
+                if let Some(rest_pat) = rest {
+                    self.lambda.emit(Opcode::UnListSlice);
+                    self.lambda.emit_bytes(&mut split_number(head_len));
+                    self.destructure(*rest_pat, redeclare);
+                }
+                self.lambda.emit(Opcode::Del);
+            }
+            Pattern::Record(fields) => {
+                for (name, sub_pattern) in fields {
+                    let key_index = self.lambda.index_data(Data::String(name));
+                    self.lambda.emit(Opcode::Con);
+                    self.lambda.emit_bytes(&mut split_number(key_index));
+                    self.lambda.emit(Opcode::UnRecord);
+                    self.destructure(sub_pattern, redeclare);
+                }
+                self.lambda.emit(Opcode::Del);
+            }
             Pattern::Chain(_) => todo!("handle pattern chains"),
         }
     }
@@ -379,6 +515,55 @@ impl Compiler {
                         self.lambda.patch_jump(patch);
                     }
                     // Cleanup trampoline: pop parent tuple before jumping to outer failure target.
+                    self.lambda.emit(Opcode::Del);
+                    fail_jumps.push(self.lambda.emit_jump(Opcode::Jump));
+                    self.lambda.patch_jump(skip_cleanup);
+                }
+            }
+            Pattern::List { head, rest } => {
+                let head_len = head.len();
+                let exact = rest.is_none();
+                fail_jumps.push(self.lambda.emit_try_list_len(head_len, exact));
+
+                let mut inner_fails = Vec::new();
+                for (index, sub_pattern) in head.into_iter().enumerate() {
+                    self.lambda.emit(Opcode::UnList);
+                    self.lambda.emit_bytes(&mut split_number(index));
+                    self.destructure_fallible(sub_pattern, &mut inner_fails);
+                }
+                if let Some(rest_pat) = rest {
+                    self.lambda.emit(Opcode::UnListSlice);
+                    self.lambda.emit_bytes(&mut split_number(head_len));
+                    self.destructure_fallible(*rest_pat, &mut inner_fails);
+                }
+                self.lambda.emit(Opcode::Del);
+
+                if !inner_fails.is_empty() {
+                    let skip_cleanup = self.lambda.emit_jump(Opcode::Jump);
+                    for patch in inner_fails {
+                        self.lambda.patch_jump(patch);
+                    }
+                    self.lambda.emit(Opcode::Del);
+                    fail_jumps.push(self.lambda.emit_jump(Opcode::Jump));
+                    self.lambda.patch_jump(skip_cleanup);
+                }
+            }
+            Pattern::Record(fields) => {
+                let mut inner_fails = Vec::new();
+                for (name, sub_pattern) in fields {
+                    let key_index = self.lambda.index_data(Data::String(name));
+                    self.lambda.emit(Opcode::Con);
+                    self.lambda.emit_bytes(&mut split_number(key_index));
+                    inner_fails.push(self.lambda.emit_jump(Opcode::TryRecordField));
+                    self.destructure_fallible(sub_pattern, &mut inner_fails);
+                }
+                self.lambda.emit(Opcode::Del);
+
+                if !inner_fails.is_empty() {
+                    let skip_cleanup = self.lambda.emit_jump(Opcode::Jump);
+                    for patch in inner_fails {
+                        self.lambda.patch_jump(patch);
+                    }
                     self.lambda.emit(Opcode::Del);
                     fail_jumps.push(self.lambda.emit_jump(Opcode::Jump));
                     self.lambda.patch_jump(skip_cleanup);

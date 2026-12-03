@@ -233,8 +233,12 @@ impl Lexer {
             .1;
 
         match remaining.next() {
-            // There's a decimal point, so we parse as a float
-            Some('.') => {
+            // There's a decimal point (not `..` range and not `.field` access),
+            // so we parse as a float.
+            Some('.')
+                if !matches!(remaining.peek(), Some(&'.') | Some(&'_'))
+                    && !remaining.peek().is_some_and(|c| c.is_alphabetic()) =>
+            {
                 len += 1; // for the '.'
                 len += self
                     .take_while(&mut remaining, |_| (), |n| n.is_digit(10))

@@ -87,8 +87,22 @@ pub enum Opcode {
     TryTupleLen = 39,
     /// Pop unmatched scrutinee and raise a non-exhaustive match runtime `Trace`.
     MatchFail = 40,
+    /// Constructs a list from N values on the stack.
+    List = 41,
+    /// Pushes element `index` of a list (leaving the list on the stack).
+    UnList = 42,
+    /// Pushes `list[start..]` as a new list (leaving the original list on the stack).
+    UnListSlice = 43,
+    /// Fallibly check top-of-stack is a `Data::List` matching `(len: u32, exact: u8)`; pop & jump on mismatch.
+    TryListLen = 44,
+    /// Pops field name string and record, pushes field value.
+    Field = 45,
+    /// Pops field name string, reads field from record on top of stack (leaving record on stack).
+    UnRecord = 46,
+    /// Fallibly checks top-of-stack is a `Data::Record` containing the field named on top; pushes field or jumps.
+    TryRecordField = 47,
     /// Does nothing. Must always be last.
-    Noop = 41,
+    Noop = 48,
 }
 
 impl Opcode {
@@ -145,7 +159,14 @@ impl Opcode {
             38 => Opcode::TryUnLabel,
             39 => Opcode::TryTupleLen,
             40 => Opcode::MatchFail,
-            41 => Opcode::Noop,
+            41 => Opcode::List,
+            42 => Opcode::UnList,
+            43 => Opcode::UnListSlice,
+            44 => Opcode::TryListLen,
+            45 => Opcode::Field,
+            46 => Opcode::UnRecord,
+            47 => Opcode::TryRecordField,
+            48 => Opcode::Noop,
             _ => return None,
         })
     }

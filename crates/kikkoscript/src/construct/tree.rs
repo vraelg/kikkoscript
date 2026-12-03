@@ -35,6 +35,13 @@ pub enum Pattern<S> {
     Label(String, Box<Spanned<Self>>),
     /// Fixed-length tuple destructuring pattern `(a, b)`.
     Tuple(Vec<Spanned<Self>>),
+    /// List destructuring pattern (`[]`, `[a, b]`, `[head, ..tail]`).
+    List {
+        head: Vec<Spanned<Self>>,
+        rest: Option<Box<Spanned<Self>>>,
+    },
+    /// Structural record destructuring pattern (`{ x: a, y: b }`).
+    Record(Vec<(String, Spanned<Self>)>),
     Chain(Vec<Spanned<Self>>),
 }
 
@@ -81,6 +88,9 @@ pub enum Base<T, S> {
     Label(S, String),
     Lit(Lit),
     Tuple(Vec<T>),
+    List(Vec<T>),
+    Record(Vec<(String, T)>),
+    Field(Box<T>, String),
     Module(Box<T>),
 
     Block(Vec<T>),
@@ -121,6 +131,10 @@ impl<T, S> Base<T, S> {
     pub fn module(module: T) -> Self {
         Base::Module(Box::new(module))
     }
+
+    pub fn field(record: T, name: String) -> Self {
+        Base::Field(Box::new(record), name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -128,6 +142,7 @@ pub enum Sugar<T> {
     Group(Box<T>),
     Form(Vec<T>),
     Keyword(ResIden),
+    Spread(Box<T>),        // `..rest` inside list patterns
     Is(Box<T>, Box<T>),    // expr, type
     Comp(Box<T>, Box<T>),  // arg, function
     Field(Box<T>, Box<T>), // struct, field
@@ -217,6 +232,33 @@ impl Pattern<SharedSymbol> {
                 }
                 Pattern::Tuple(patterns)
             }
+            AST::Base(Base::List(elems)) => {
+                let mut head = Vec::new();
+                let mut rest = None;
+                let total = elems.len();
+                for (idx, elem) in elems.into_iter().enumerate() {
+                    if let AST::Sugar(Sugar::Spread(inner)) = elem.item {
+                        if idx + 1 != total {
+                            return Err((
+                                "Spread pattern `..rest` must be the last element of a list pattern"
+                                    .into(),
+                                elem.span,
+                            ));
+                        }
+                        rest = Some(Box::new(Pattern::try_from_spanned(*inner)?));
+                    } else {
+                        head.push(Pattern::try_from_spanned(elem)?);
+                    }
+                }
+                Pattern::List { head, rest }
+            }
+            AST::Base(Base::Record(fields)) => {
+                let mut pats = Vec::with_capacity(fields.len());
+                for (name, val) in fields {
+                    pats.push((name, Pattern::try_from_spanned(val)?));
+                }
+                Pattern::Record(pats)
+            }
             AST::Sugar(Sugar::Form(mut form)) => {
                 // Label application pattern: `Banana color`, `Some (a, b)`, `Some Ok x`.
                 if form.len() >= 2 && matches!(form[0].item, AST::Base(Base::Label(_, _))) {
@@ -273,7 +315,15 @@ impl<T> ScopedLambda<T> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ScopedModule<T> {
+    pub body: Box<T>,
+    pub scope: Scope,
+    pub exports: Vec<(String, UniqueSymbol)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum SST {
     Base(Base<Spanned<SST>, UniqueSymbol>),
     ScopedLambda(ScopedLambda<Spanned<SST>>),
+    ScopedModule(ScopedModule<Spanned<SST>>),
 }

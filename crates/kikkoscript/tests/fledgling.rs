@@ -498,3 +498,259 @@ g2 = make_getter None
         .expect_err("non-exhaustive match must return Trace");
     assert!(err.to_string().contains("Non-exhaustive match"));
 }
+
+#[test]
+fn lists_spread_and_recursive_pattern_matching() {
+    // Construction, multiline trailing comma, `+` concatenation, and symmetric `..spread`
+    let src_ops = r#"
+xs = [
+    1,
+    2,
+    3,
+]
+ys = [4, 5]
+([0, ..xs, ..ys, 6], [] + [7], [..xs])
+"#;
+    let closure = compile(Source::source(src_ops)).expect("list literals should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::List((0..=6).map(Data::Integer).collect()),
+            Data::List(vec![Data::Integer(7)]),
+            Data::List(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
+        ])
+    );
+
+    // Recursive `sum`, `map`, and `filter` using `[head, ..tail]` patterns & spread construction
+    let src_rec = r#"
+sum = xs -> match xs {
+    | []        -> 0
+    | [x, ..ys] -> x + sum ys
+}
+
+map = (f, xs) -> match xs {
+    | []        -> []
+    | [x, ..ys] -> [f x, ..(map (f, ys))]
+}
+
+describe = xs -> match xs {
+    | []            -> "empty"
+    | [x]           -> "one"
+    | [1, 2]        -> "one-two"
+    | [1, ..rest]   -> "starts-one"
+    | [_, _, .._]   -> "many"
+}
+
+doubled = map (x -> x * 2, [1, 2, 3, 4])
+(
+    sum doubled,
+    doubled,
+    describe [],
+    describe [9],
+    describe [1, 2],
+    describe [1, 2, 3],
+    describe [9, 8, 7],
+)
+"#;
+    let closure = compile(Source::source(src_rec)).expect("recursive lists should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(20),
+            Data::List(vec![
+                Data::Integer(2),
+                Data::Integer(4),
+                Data::Integer(6),
+                Data::Integer(8),
+            ]),
+            Data::String("empty".into()),
+            Data::String("one".into()),
+            Data::String("one-two".into()),
+            Data::String("starts-one".into()),
+            Data::String("many".into()),
+        ])
+    );
+
+    // Irrefutable list destructuring succeeds on matching length and errors cleanly on mismatch
+    let src_destr = r#"
+[a, b] = [10, 20]
+[head, ..tail] = [1, 2, 3]
+(a, b, head, tail)
+"#;
+    assert_eq!(
+        run(compile(Source::source(src_destr)).unwrap()).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(10),
+            Data::Integer(20),
+            Data::Integer(1),
+            Data::List(vec![Data::Integer(2), Data::Integer(3)]),
+        ])
+    );
+
+    for bad in [
+        "[a, b] = [1, 2, 3]",
+        "[] = [1]",
+        "[] = 42",
+        "[..42]",
+    ] {
+        let closure = compile(Source::source(bad)).unwrap();
+        assert!(run(closure).is_err(), "expected runtime Trace error for `{}`", bad);
+    }
+
+    // Spread not in final position is rejected at compile time
+    assert!(compile(Source::source("[..a, b] = [1, 2]")).is_err());
+}
+
+#[test]
+fn records_field_access_and_structural_match() {
+    // Structural records, precedence (`k: 1 + 2`), multiline without/with commas,
+    // lambda fields, and `std/mod.kk`-style labeled records (`Spanned { item: ..., span: ... }`)
+    let src = r#"
+point = { x: 1 + 2, y: 3 * 4 }
+ops = {
+    inc: n -> n + 1
+    scale: (k, n) -> k * n,
+}
+
+node = Spanned {
+    item: Block [
+        10,
+        20,
+    ]
+    span: {
+        offset: 0
+        length: 8,
+    }
+}
+
+inspect = v -> match v {
+    | Spanned { item: Block [a, ..rest], span: { length: len } } -> (a, rest, len)
+    | { x: 0, y: y } -> (y, [], 0)
+    | { x: x, y: y } -> (x + y, [], 1)
+    | _ -> (-1, [], -1)
+}
+
+{ x: px, y: py } = point
+(
+    px,
+    py,
+    point.x + point.y,
+    ops.inc (ops.scale (2, point.x)),
+    inspect node,
+    inspect { x: 0, y: 7 },
+    inspect { x: 3, y: 4, extra: True },
+    inspect { only_x: 1 },
+    inspect 99,
+)
+"#;
+    let closure = compile(Source::source(src)).expect("records should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(3),
+            Data::Integer(12),
+            Data::Integer(15),
+            Data::Integer(7),
+            Data::Tuple(vec![
+                Data::Integer(10),
+                Data::List(vec![Data::Integer(20)]),
+                Data::Integer(8),
+            ]),
+            Data::Tuple(vec![Data::Integer(7), Data::List(vec![]), Data::Integer(0)]),
+            Data::Tuple(vec![Data::Integer(7), Data::List(vec![]), Data::Integer(1)]),
+            Data::Tuple(vec![Data::Integer(-1), Data::List(vec![]), Data::Integer(-1)]),
+            Data::Tuple(vec![Data::Integer(-1), Data::List(vec![]), Data::Integer(-1)]),
+        ])
+    );
+
+    // Missing field & non-record field access produce clean runtime Trace errors
+    for bad in ["r = { a: 1 }\nr.missing", "42.x"] {
+        let closure = compile(Source::source(bad)).unwrap();
+        assert!(run(closure).is_err(), "expected runtime Trace error for `{}`", bad);
+    }
+}
+
+#[test]
+fn modules_isolation_mutual_recursion_and_functors() {
+    // Scope isolation, re-binding inside mod, sibling capture, mutual recursion,
+    // nested modules, parameterized modules (ML functors), and non-leaking match locals
+    let src = r#"
+x = 10
+
+math = mod {
+    x = 20
+    y = x + 1
+    count = 1
+    count = count + 4
+    square = n -> n * n
+    cube = n -> n * square n
+    even = n -> if n == 0 { True } else { odd (n - 1) }
+    odd  = n -> if n == 0 { False } else { even (n - 1) }
+    derived = match x {
+        | secret -> secret * 2
+    }
+}
+
+make_adder = base -> mod {
+    add = n -> n + base
+    twice = n -> add (add n)
+}
+
+outer = mod {
+    inner = mod {
+        value = x + 5
+    }
+}
+
+add3 = make_adder 3
+add10 = make_adder 10
+
+(
+    x,
+    math.x,
+    math.y,
+    math.count,
+    math.cube 3,
+    math.even 8,
+    math.odd 9,
+    math.derived,
+    add3.twice 1,
+    add10.add 5,
+    outer.inner.value,
+)
+"#;
+    let closure = compile(Source::source(src)).expect("modules should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(10),
+            Data::Integer(20),
+            Data::Integer(21),
+            Data::Integer(5),
+            Data::Integer(27),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Integer(40),
+            Data::Integer(7),
+            Data::Integer(15),
+            Data::Integer(15),
+        ])
+    );
+
+    // Transient `match`-arm bindings inside `mod` must NOT leak into module exports
+    let src_no_leak = r#"
+m = mod {
+    val = match 5 {
+        | secret -> secret + 1
+    }
+}
+m.secret
+"#;
+    let err = run(compile(Source::source(src_no_leak)).unwrap())
+        .expect_err("match arm local must not be exported from mod");
+    assert!(err.to_string().contains("no field `secret`"));
+}

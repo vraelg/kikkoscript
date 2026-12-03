@@ -1,4 +1,4 @@
-use std::mem;
+use std::{collections::BTreeMap, mem};
 
 use crate::{
     common::{
@@ -131,9 +131,15 @@ impl Fiber {
             Opcode::Print => self.print().map(|()| Tick::Continue),
             Opcode::Label => self.label().map(|()| Tick::Continue),
             Opcode::Tuple => self.tuple().map(|()| Tick::Continue),
+            Opcode::List => self.list().map(|()| Tick::Continue),
+            Opcode::Record => self.record().map(|()| Tick::Continue),
+            Opcode::Field => self.field().map(|()| Tick::Continue),
             Opcode::UnData => self.un_data().map(|()| Tick::Continue),
             Opcode::UnLabel => self.un_label().map(|()| Tick::Continue),
             Opcode::UnTuple => self.un_tuple().map(|()| Tick::Continue),
+            Opcode::UnList => self.un_list().map(|()| Tick::Continue),
+            Opcode::UnListSlice => self.un_list_slice().map(|()| Tick::Continue),
+            Opcode::UnRecord => self.un_record().map(|()| Tick::Continue),
             Opcode::Add => self.add().map(|()| Tick::Continue),
             Opcode::Sub => self.sub().map(|()| Tick::Continue),
             Opcode::Neg => self.neg().map(|()| Tick::Continue),
@@ -152,6 +158,8 @@ impl Fiber {
             Opcode::TryUnData => self.try_un_data().map(|()| Tick::Continue),
             Opcode::TryUnLabel => self.try_un_label().map(|()| Tick::Continue),
             Opcode::TryTupleLen => self.try_tuple_len().map(|()| Tick::Continue),
+            Opcode::TryListLen => self.try_list_len().map(|()| Tick::Continue),
+            Opcode::TryRecordField => self.try_record_field().map(|()| Tick::Continue),
             Opcode::MatchFail => self.match_fail().map(|()| Tick::Continue),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
             _ => panic!("Opcode Not Implemented"),
@@ -597,6 +605,10 @@ impl Fiber {
                 l.push_str(&r);
                 Data::String(l)
             }
+            (Data::List(mut l), Data::List(mut r)) => {
+                l.append(&mut r);
+                Data::List(l)
+            }
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
@@ -949,9 +961,215 @@ impl Fiber {
         let unmatched = self.stack.pop_data();
         Err(Trace::error(
             "Pattern Matching",
-            &format!("Non-exhaustive match: value '{}' did not match any arm", unmatched),
+            &format!(
+                "Non-exhaustive match: value '{}' did not match any arm",
+                unmatched
+            ),
             vec![self.current_span()],
         ))
+    }
+
+    #[inline]
+    fn list(&mut self) -> Result<(), Trace> {
+        let count = self.next_number();
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(self.stack.pop_data());
+        }
+        items.reverse();
+        self.stack.push_data(Data::List(items));
+        self.done()
+    }
+
+    fn un_list(&mut self) -> Result<(), Trace> {
+        let index = self.next_number();
+        let list = match self.stack.pop_data() {
+            Data::List(l) => l,
+            other => {
+                return Err(Trace::error(
+                    "Pattern Matching",
+                    &format!("The data '{}' is not a list", other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        if index >= list.len() {
+            return Err(Trace::error(
+                "Indexing",
+                &format!(
+                    "The list '{}' has length {}, so index {} is out of bounds",
+                    Data::List(list.clone()),
+                    list.len(),
+                    index
+                ),
+                vec![self.current_span()],
+            ));
+        }
+        let elem = list[index].clone();
+        self.stack.push_data(Data::List(list));
+        self.stack.push_data(elem);
+        self.done()
+    }
+
+    fn un_list_slice(&mut self) -> Result<(), Trace> {
+        let start = self.next_number();
+        let list = match self.stack.pop_data() {
+            Data::List(l) => l,
+            other => {
+                return Err(Trace::error(
+                    "Pattern Matching",
+                    &format!("The data '{}' is not a list", other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        if start > list.len() {
+            return Err(Trace::error(
+                "Pattern Matching",
+                &format!(
+                    "The list '{}' has length {}, fewer than {} required elements",
+                    Data::List(list.clone()),
+                    list.len(),
+                    start
+                ),
+                vec![self.current_span()],
+            ));
+        }
+        let tail = list[start..].to_vec();
+        self.stack.push_data(Data::List(list));
+        self.stack.push_data(Data::List(tail));
+        self.done()
+    }
+
+    #[inline]
+    fn try_list_len(&mut self) -> Result<(), Trace> {
+        let start = self.ip + 1;
+        let expected_len = u32::from_le_bytes([
+            self.closure.lambda.code[start],
+            self.closure.lambda.code[start + 1],
+            self.closure.lambda.code[start + 2],
+            self.closure.lambda.code[start + 3],
+        ]) as usize;
+        let exact = self.closure.lambda.code[start + 4] != 0;
+        let target = u32::from_le_bytes([
+            self.closure.lambda.code[start + 5],
+            self.closure.lambda.code[start + 6],
+            self.closure.lambda.code[start + 7],
+            self.closure.lambda.code[start + 8],
+        ]) as usize;
+
+        match self.stack.pop_data() {
+            Data::List(items)
+                if (exact && items.len() == expected_len)
+                    || (!exact && items.len() >= expected_len) =>
+            {
+                self.stack.push_data(Data::List(items));
+                self.ip += 10;
+            }
+            _ => {
+                self.ip = target;
+            }
+        }
+        Ok(())
+    }
+
+    fn record(&mut self) -> Result<(), Trace> {
+        let count = self.next_number();
+        let mut pairs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let val = self.stack.pop_data();
+            let key = match self.stack.pop_data() {
+                Data::String(s) => s,
+                other => unreachable!("Expected String record key, found {:?}", other),
+            };
+            pairs.push((key, val));
+        }
+        pairs.reverse();
+        let mut map = BTreeMap::new();
+        for (k, v) in pairs {
+            map.insert(k, v);
+        }
+        self.stack.push_data(Data::Record(map));
+        self.done()
+    }
+
+    fn field(&mut self) -> Result<(), Trace> {
+        let key = match self.stack.pop_data() {
+            Data::String(s) => s,
+            other => unreachable!("Expected String field name, found {:?}", other),
+        };
+        let record = match self.stack.pop_data() {
+            Data::Record(map) => map,
+            other => {
+                return Err(Trace::error(
+                    "Field",
+                    &format!("Cannot access field `{}` on non-record '{}'", key, other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        let value = record.get(&key).cloned().ok_or_else(|| {
+            Trace::error(
+                "Field",
+                &format!("Record has no field `{}`", key),
+                vec![self.current_span()],
+            )
+        })?;
+        self.stack.push_data(value);
+        self.done()
+    }
+
+    fn un_record(&mut self) -> Result<(), Trace> {
+        let key = match self.stack.pop_data() {
+            Data::String(s) => s,
+            other => unreachable!("Expected String field name, found {:?}", other),
+        };
+        let record = match self.stack.pop_data() {
+            Data::Record(map) => map,
+            other => {
+                return Err(Trace::error(
+                    "Pattern Matching",
+                    &format!("The data '{}' is not a record", other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        let value = record.get(&key).cloned().ok_or_else(|| {
+            Trace::error(
+                "Pattern Matching",
+                &format!("Record does not contain required field `{}`", key),
+                vec![self.current_span()],
+            )
+        })?;
+        self.stack.push_data(Data::Record(record));
+        self.stack.push_data(value);
+        self.done()
+    }
+
+    #[inline]
+    fn try_record_field(&mut self) -> Result<(), Trace> {
+        let target = self.read_jump_target();
+        let key = match self.stack.pop_data() {
+            Data::String(s) => s,
+            other => unreachable!("Expected String field name, found {:?}", other),
+        };
+        match self.stack.pop_data() {
+            Data::Record(map) => {
+                if let Some(val) = map.get(&key).cloned() {
+                    self.stack.push_data(Data::Record(map));
+                    self.stack.push_data(val);
+                    self.ip += 5;
+                } else {
+                    self.stack.push_data(Data::Record(map));
+                    self.ip = target;
+                }
+            }
+            other => {
+                self.stack.push_data(other);
+                self.ip = target;
+            }
+        }
+        Ok(())
     }
 
     fn ffi_call(&mut self) -> Result<(), Trace> {

@@ -6,7 +6,7 @@ use crate::{
     construct::{
         scope::Scope,
         symbol::{SharedSymbol, SymbolTable, UniqueSymbol},
-        tree::{Base, Lambda, MatchArm, Pattern, ScopedLambda, CST, SST},
+        tree::{Base, Lambda, MatchArm, Pattern, ScopedLambda, ScopedModule, CST, SST},
     },
 };
 
@@ -34,32 +34,37 @@ pub struct Hoister {
     /// Maps integers (index in vector) to string
     /// representation of symbol.
     symbol_table: SymbolTable,
+    /// Reverse lookup from `SharedSymbol` to its original source name (used
+    /// for exporting named bindings from `mod { ... }` scopes).
+    shared_names: HashMap<SharedSymbol, String>,
     /// Keeps track of variables that were referenced before
     /// assignment.
     unresolved_hoists: HashMap<SharedSymbol, Spanned<UniqueSymbol>>,
 }
 
 impl Hoister {
-    /// Creates a new hoisted in a root scope.
+    /// Creates a new hoister in a root scope.
     /// Note that the hoister will always have a root scope.
-    fn new() -> Hoister {
+    fn new(symbols: HashMap<String, SharedSymbol>) -> Hoister {
+        let shared_names = symbols.into_iter().map(|(k, v)| (v, k)).collect();
         Hoister {
             scopes: vec![Scope::new()],
             symbol_table: SymbolTable::new(),
+            shared_names,
             unresolved_hoists: HashMap::new(),
         }
     }
 
-    /// Simple function that a scoped syntax tree (`SST`)
-    /// from an `CST`. Replaces all symbols with unique
+    /// Simple function that produces a scoped syntax tree (`SST`)
+    /// from a `CST`. Replaces all symbols with unique
     /// identifiers; symbols by the same name in
     /// different scopes will get different identifiers.
     /// Also resolves closure captures and closure hoisting.
     pub fn hoist(
         tree: Spanned<CST>,
-        _symbols: HashMap<String, SharedSymbol>,
+        symbols: HashMap<String, SharedSymbol>,
     ) -> Result<(Spanned<SST>, Scope), Syntax> {
-        let mut hoister = Hoister::new();
+        let mut hoister = Hoister::new(symbols);
 
         let sst = hoister.walk(tree)?;
         let scope = hoister.scopes.pop().unwrap();
@@ -158,6 +163,21 @@ impl Hoister {
                 }
             }
             CST::Base(Base::Tuple(tuple)) => self.tuple(tuple)?,
+            CST::Base(Base::List(items)) => {
+                let mut sst_items = Vec::with_capacity(items.len());
+                for item in items {
+                    sst_items.push(self.walk(item)?);
+                }
+                SST::Base(Base::List(sst_items))
+            }
+            CST::Base(Base::Record(fields)) => {
+                let mut sst_fields = Vec::with_capacity(fields.len());
+                for (name, val) in fields {
+                    sst_fields.push((name, self.walk(val)?));
+                }
+                SST::Base(Base::Record(sst_fields))
+            }
+            CST::Base(Base::Field(rec, name)) => SST::Base(Base::field(self.walk(*rec)?, name)),
             CST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression)?,
             CST::Lambda(Lambda { arg, body }) => self.lambda(arg, *body)?,
             CST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg)?,
@@ -173,7 +193,7 @@ impl Hoister {
                 self.walk(*else_branch)?,
             )),
             CST::Base(Base::Match(scrutinee, arms)) => self.match_expr(*scrutinee, arms)?,
-            CST::Base(Base::Module(_)) => todo!(),
+            CST::Base(Base::Module(body)) => self.module(*body)?,
             CST::Base(Base::Effect(symbol, name)) => {
                 let unique = self.resolve_assign(symbol, false);
                 SST::Base(Base::Effect(unique, name))
@@ -203,6 +223,19 @@ impl Hoister {
                     .map(|c| self.walk_pattern(c, declare))
                     .collect::<Vec<_>>(),
             ),
+            Pattern::List { head, rest } => Pattern::List {
+                head: head
+                    .into_iter()
+                    .map(|c| self.walk_pattern(c, declare))
+                    .collect(),
+                rest: rest.map(|r| Box::new(self.walk_pattern(*r, declare))),
+            },
+            Pattern::Record(fields) => Pattern::Record(
+                fields
+                    .into_iter()
+                    .map(|(k, p)| (k, self.walk_pattern(p, declare)))
+                    .collect(),
+            ),
             Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
         };
 
@@ -231,10 +264,142 @@ impl Hoister {
                     .map(|c| self.walk_match_pattern(c))
                     .collect::<Vec<_>>(),
             ),
+            Pattern::List { head, rest } => Pattern::List {
+                head: head
+                    .into_iter()
+                    .map(|c| self.walk_match_pattern(c))
+                    .collect(),
+                rest: rest.map(|r| Box::new(self.walk_match_pattern(*r))),
+            },
+            Pattern::Record(fields) => Pattern::Record(
+                fields
+                    .into_iter()
+                    .map(|(k, p)| (k, self.walk_match_pattern(p)))
+                    .collect(),
+            ),
             Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
         };
 
         Spanned::new(item, pattern.span)
+    }
+
+    /// Resolves an assignment target inside a `mod { ... }` top-level scope.
+    ///
+    /// Unlike ordinary assignments (which can capture and mutate a binding from
+    /// an enclosing function), top-level definitions inside `mod { ... }` are
+    /// always scoped to the module itself so they export cleanly and never
+    /// clobber identically named bindings in outer scopes:
+    /// 1. If a sibling function inside the module already referenced `name`
+    ///    before its definition, resolve that pending hoist into this module.
+    /// 2. If `name` is already local to this module, reuse the existing slot
+    ///    (so re-binding `x = 1; x = x + 1` exports `x` once).
+    /// 3. Otherwise allocate a fresh module-local symbol, shadowing any outer
+    ///    binding of the same name.
+    fn resolve_assign_module_local(&mut self, name: SharedSymbol) -> UniqueSymbol {
+        if let Some(unique_symbol) = self.unresolved_hoists.get(&name) {
+            if self.local_symbol(name).is_none() {
+                let unique_symbol = unique_symbol.item;
+                self.uncapture_all(unique_symbol);
+                self.unresolved_hoists.remove(&name);
+                self.local_scope().locals.push(unique_symbol);
+                return unique_symbol;
+            }
+        }
+
+        if let Some(unique_symbol) = self.local_symbol(name) {
+            return unique_symbol;
+        }
+
+        let unique_symbol = self.symbol_table.push(name);
+        self.local_scope().locals.push(unique_symbol);
+        unique_symbol
+    }
+
+    fn walk_module_pattern(
+        &mut self,
+        pattern: Spanned<Pattern<SharedSymbol>>,
+    ) -> Spanned<Pattern<UniqueSymbol>> {
+        let item = match pattern.item {
+            Pattern::Wildcard => Pattern::Wildcard,
+            Pattern::Symbol(name) => Pattern::Symbol(self.resolve_assign_module_local(name)),
+            Pattern::Lit(l) => Pattern::Lit(l),
+            Pattern::Label(name, p) => {
+                Pattern::Label(name, Box::new(self.walk_module_pattern(*p)))
+            }
+            Pattern::Tuple(t) => Pattern::Tuple(
+                t.into_iter()
+                    .map(|c| self.walk_module_pattern(c))
+                    .collect(),
+            ),
+            Pattern::List { head, rest } => Pattern::List {
+                head: head
+                    .into_iter()
+                    .map(|c| self.walk_module_pattern(c))
+                    .collect(),
+                rest: rest.map(|r| Box::new(self.walk_module_pattern(*r))),
+            },
+            Pattern::Record(fields) => Pattern::Record(
+                fields
+                    .into_iter()
+                    .map(|(k, p)| (k, self.walk_module_pattern(p)))
+                    .collect(),
+            ),
+            Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
+        };
+
+        Spanned::new(item, pattern.span)
+    }
+
+    /// Hoists a `mod { ... }` block into an isolated [`ScopedModule`].
+    ///
+    /// Top-level `pattern = expr` bindings and `effect` declarations inside the
+    /// module body are bound module-locally and collected into `exports` (while
+    /// skipping transient `match`-arm bindings). Expressions inside the module
+    /// may still read and capture variables from enclosing lexical scopes,
+    /// enabling ML-style parameterized modules (functors).
+    fn module(&mut self, body: Spanned<CST>) -> Result<SST, Syntax> {
+        self.enter_scope();
+        let sst_body = match body.item {
+            CST::Base(Base::Block(stmts)) => {
+                let mut sst_stmts = Vec::with_capacity(stmts.len());
+                for stmt in stmts {
+                    let span = stmt.span;
+                    let item = match stmt.item {
+                        CST::Base(Base::Assign(pattern, expression)) => {
+                            let sst_pattern = self.walk_module_pattern(pattern);
+                            let sst_expression = self.walk(*expression)?;
+                            SST::Base(Base::assign(sst_pattern, sst_expression))
+                        }
+                        CST::Base(Base::Effect(symbol, name)) => {
+                            let unique = self.resolve_assign_module_local(symbol);
+                            SST::Base(Base::Effect(unique, name))
+                        }
+                        other => self.walk(Spanned::new(other, span.clone()))?.item,
+                    };
+                    sst_stmts.push(Spanned::new(item, span));
+                }
+                Spanned::new(SST::Base(Base::Block(sst_stmts)), body.span)
+            }
+            _ => self.walk(body)?,
+        };
+        let scope = self.exit_scope().unwrap();
+
+        let mut exports = Vec::new();
+        for local in scope.locals.items() {
+            if scope.is_expired_arm_local(local) {
+                continue;
+            }
+            let shared = self.symbol_table.name(&local);
+            if let Some(name) = self.shared_names.get(&shared) {
+                exports.push((name.clone(), local));
+            }
+        }
+
+        Ok(SST::ScopedModule(ScopedModule {
+            body: Box::new(sst_body),
+            scope,
+            exports,
+        }))
     }
 
     fn match_expr(
