@@ -96,6 +96,7 @@ pub use compiler::{
     // TODO:
     Compiler,
     Desugarer,
+    Expander,
     Hoister,
     Lexer,
     Parser,

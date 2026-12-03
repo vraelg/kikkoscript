@@ -1,9 +1,14 @@
-use std::{collections::BTreeMap, mem};
+use std::{collections::BTreeMap, mem, rc::Rc};
 
 use crate::{
     common::{
-        closure::Closure, data::Data, effect::Effect, lambda::Captured, number::build_number,
-        opcode::Opcode, span::Span,
+        closure::Closure,
+        data::Data,
+        effect::Effect,
+        lambda::{Captured, Lambda},
+        number::{build_number, split_number},
+        opcode::Opcode,
+        span::Span,
     },
     vm::{slot::Suspend, stack::Stack, trace::Trace},
 };
@@ -55,6 +60,27 @@ impl Fiber {
         };
         fiber.stack.declare(fiber.closure.lambda.decls);
         return fiber;
+    }
+
+    /// Invokes a compiled [`Closure`] with a single argument inside a fresh,
+    /// pure [`Fiber`] using a 3-instruction trampoline (`Con arg`, `Con callee`,
+    /// `Call`). Used by compile-time macro expansion (`Expander`).
+    pub fn call_closure(callee: Closure, arg: Data, call_span: Span) -> Result<Data, Trace> {
+        let mut trampoline = Lambda::empty();
+        let callee_idx = trampoline.constants.len();
+        trampoline.constants.push(Data::Closure(Box::new(callee)));
+        let arg_idx = trampoline.constants.len();
+        trampoline.constants.push(arg);
+
+        trampoline.emit_span(&call_span);
+        trampoline.emit(Opcode::Con);
+        trampoline.emit_bytes(&mut split_number(arg_idx));
+        trampoline.emit(Opcode::Con);
+        trampoline.emit_bytes(&mut split_number(callee_idx));
+        trampoline.emit(Opcode::Call);
+
+        let mut fiber = Fiber::init(Closure::wrap(Rc::new(trampoline)));
+        fiber.eval()
     }
 
     /// Advances to the next instruction.

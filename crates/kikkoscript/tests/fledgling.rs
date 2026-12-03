@@ -939,3 +939,167 @@ use geom.constants.{..}
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn hygienic_token_tree_macros_expand_and_preserve_hygiene() {
+    // 1. Isaac's `std/mod.kk` `do_twice`, hygienic `swap` (including `swap tmp y`!),
+    //    nested macro `rot` calling `swap` (from upstream `macro_in_macro.kk`),
+    //    defining macro `defconst`, short-circuit `or_else`, variadic recursive `sum_all`,
+    //    token inspection (`tok.item`), and RHS invocations after `=` and `->`.
+    let src = r#"
+macro do_twice = [expr] -> Spanned {
+    item: Block [expr, expr]
+    span: expr.span,
+}
+
+macro swap = [a, b] -> Block [
+    [Iden "tmp", Op "=", a],
+    [a, Op "=", b],
+    [b, Op "=", Iden "tmp"],
+]
+
+macro rot = [a, b, c] -> Block [
+    [Iden "swap", a, b],
+    [Iden "swap", b, c],
+]
+
+macro defconst = [name, val] -> Form [name, Op "=", val]
+
+macro or_else = [a, b] -> Form [
+    Iden "if", a, Block [[Lit True]], Iden "else", Block [[b]],
+]
+
+macro sum_all = {
+    fold_add = xs -> match xs {
+        | []        -> Lit 0
+        | [x]       -> x
+        | [x, ..ys] -> Form [x, Op "+", fold_add ys]
+    }
+    xs -> fold_add xs
+}
+
+macro iden_name = [tok] -> match tok.item {
+    | Iden name -> Ok (Lit name)
+    | _         -> Err "expected an identifier"
+}
+
+# `do_twice` executes body twice
+counter = 0
+do_twice { counter = counter + 1 }
+
+# Hygiene test A: caller has `tmp`, macro introduces `tmp` -> caller's `tmp` untouched
+tmp = 100
+x = 1
+y = 2
+swap x y
+
+# Hygiene test B: caller literally passes `tmp` INTO `swap tmp y`!
+t_before = tmp
+swap tmp y
+# Now `tmp == 1` (old y was 1 after first swap) and `y == 100` (old tmp)
+
+# Nested macro `rot` calling `swap` twice
+a = 10
+b = 20
+c = 30
+rot a b c
+
+# Defining macro binds caller-supplied name
+defconst answer 42
+
+# Short-circuiting macro does NOT evaluate `1 / 0`
+short_ok = or_else True (1 / 0)
+
+# Variadic recursive macro in `=`, `->`, `match`, and `(...)` positions
+total = sum_all 1 2 3 4 5
+empty_sum = (sum_all)
+add_via_macro = n -> sum_all n 10 20
+name_str = iden_name hello_world
+
+(
+    counter,
+    t_before,
+    tmp,
+    x,
+    y,
+    a,
+    b,
+    c,
+    answer,
+    short_ok,
+    total,
+    empty_sum,
+    add_via_macro 5,
+    name_str,
+)
+"#;
+    let closure = compile(Source::source(src)).expect("macros should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(2),
+            Data::Integer(100),
+            Data::Integer(1),
+            Data::Integer(2),
+            Data::Integer(100),
+            Data::Integer(20),
+            Data::Integer(30),
+            Data::Integer(10),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Integer(15),
+            Data::Integer(0),
+            Data::Integer(35),
+            Data::String("hello_world".into()),
+        ])
+    );
+
+    // Custom compile-time `Err` from a macro reports a clean Syntax error
+    let src_err = r#"
+macro expect_iden = [tok] -> match tok.item {
+    | Iden name -> Ok (Lit name)
+    | _         -> Err "must pass an identifier"
+}
+expect_iden 123
+"#;
+    let err = compile(Source::source(src_err)).expect_err("macro Err must fail compile");
+    assert!(
+        err.to_string().contains("must pass an identifier"),
+        "unexpected error: {}",
+        err
+    );
+
+    // Infinite macro recursion hits depth guard cleanly (no stack overflow)
+    let src_inf = r#"
+macro loop_forever = [] -> Form [Iden "loop_forever"]
+(loop_forever)
+"#;
+    let inf_err = compile(Source::source(src_inf)).expect_err("infinite macro must fail");
+    assert!(inf_err.to_string().contains("maximum expansion depth"));
+
+    // Macros are pure: raising a runtime effect during expansion fails cleanly
+    let src_impure = r#"
+macro impure = [] -> {
+    effect Write
+    Write "side effect!"
+    Lit 1
+}
+(impure)
+"#;
+    let impure_err = compile(Source::source(src_impure)).expect_err("impure macro must fail");
+    assert!(impure_err.to_string().contains("Unhandled effect"));
+
+    // Macros are lexically scoped to the block where they are declared
+    let src_scoped = r#"
+inside = {
+    macro only_here = [] -> Lit 7
+    (only_here)
+}
+(only_here)
+"#;
+    assert!(
+        compile(Source::source(src_scoped)).is_err(),
+        "block-scoped macro must not leak outside its block"
+    );
+}

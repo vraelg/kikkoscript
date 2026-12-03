@@ -308,6 +308,12 @@ impl Parser {
                 Some(ResIden::Match) => self.parse_match(trees, trees_idx)?,
                 Some(ResIden::Mod) => self.parse_mod(trees, trees_idx)?,
                 Some(ResIden::Use) => self.parse_use(trees, trees_idx)?,
+                Some(ResIden::Macro) => {
+                    return Err(Syntax::error(
+                        "Unexpected `macro` keyword; declare macros at statement level as `macro name = args -> body`",
+                        &trees[*trees_idx].span,
+                    ))
+                }
                 _ => {
                     let prefix = self.rule_prefix(&trees[*trees_idx])?;
                     *trees_idx += 1;

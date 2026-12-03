@@ -51,6 +51,11 @@ impl Span {
         self.length
     }
 
+    /// Returns `true` if both spans originate from the same [`Source`].
+    pub fn same_source(&self, other: &Span) -> bool {
+        self.source == other.source
+    }
+
     /// Creates a new `Span` which spans the space of the
     /// previous two. ```plain
     /// hello this is cool

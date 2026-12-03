@@ -11,8 +11,8 @@ pub use lex::Lexer;
 pub mod read;
 pub use read::Reader;
 
-// pub mod expand;
-// pub use expand::Expander;
+pub mod expand;
+pub use expand::Expander;
 
 pub mod parse;
 pub use parse::Parser;
@@ -58,8 +58,14 @@ pub fn read(source: Rc<Source>) -> Result<Spanned<TokenTree>, Syntax> {
 }
 
 #[inline(always)]
-pub fn parse(source: Rc<Source>) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+pub fn expand(source: Rc<Source>) -> Result<Spanned<TokenTree>, Syntax> {
     let token_tree = read(source)?;
+    Expander::expand(token_tree)
+}
+
+#[inline(always)]
+pub fn parse(source: Rc<Source>) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+    let token_tree = expand(source)?;
     Parser::parse(token_tree)
 }
 
@@ -116,7 +122,8 @@ pub fn compile_token_tree(token_tree: Spanned<TokenTree>) -> Result<Rc<Lambda>, 
 #[inline(always)]
 pub fn compile_tokens(tokens: Spanned<Tokens>) -> Result<Rc<Lambda>, Syntax> {
     let token_tree = Reader::read(tokens)?;
-    compile_token_tree(token_tree)
+    let expanded = Expander::expand(token_tree)?;
+    compile_token_tree(expanded)
 }
 
 #[inline(always)]
@@ -169,7 +176,8 @@ fn build_module_block(
 ) -> Result<Spanned<AST>, Syntax> {
     let tokens = Lexer::lex(Rc::clone(module.source()))?;
     let token_tree = Reader::read(tokens)?;
-    let parsed = Parser::parse_with_symbols(token_tree, symbols)?;
+    let expanded = Expander::expand(token_tree)?;
+    let parsed = Parser::parse_with_symbols(expanded, symbols)?;
 
     if module.children().is_empty() {
         return Ok(parsed);

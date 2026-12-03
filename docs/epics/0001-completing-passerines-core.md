@@ -282,12 +282,25 @@ math.square point.x + math.square point.y
 
 ### Phase 3: Hygienic Token-Tree Macros (`compiler/expand.rs`)
 
-With Labels, Lists, Records, and `match` operational, KikkoScript can finally
-execute Isaac’s `std/mod.kk` representation of `Spanned<TokenTree>`:
-- Expose `TokenTree` values to compile-time `macro` functions running on a
-  pure, sandboxed `Fiber` during compilation (`lex -> read -> expand -> parse`).
-- Enforce hygiene via lexical syntax scopes so macro-introduced bindings never
-  accidentally capture user variables.
+With Labels, Lists, Records, and `match` operational, KikkoScript now executes
+Isaac’s `std/mod.kk` representation of `Spanned<TokenTree>` directly at compile
+time in `Expander` (`lex -> read -> expand -> parse`):
+- **Sandboxed Execution (`Fiber::call_closure`)**: Each `macro name = args -> body`
+  declaration is compiled and evaluated inside a pure `Fiber` via a 3-instruction
+  trampoline (`Con arg`, `Con callee`, `Call`). Macros are lexically block-scoped,
+  guarded by `MAX_EXPANSION_DEPTH = 64`, cannot perform runtime effects, and can
+  signal custom compile-time diagnostics by returning `Err "message"` (or unwrap
+  `Ok tree` / `Spanned { item, span }` / bare `TokenTree` labels).
+- **Provenance-Tracked Automatic Hygiene**: Caller-supplied arguments are encoded
+  as `{ item: <TokenTree>, span: <span_id> }` referencing the invocation’s span
+  table (`is_macro_origin = false`), while tokens freshly constructed by a macro
+  carry `is_macro_origin = true`. Before splicing an expansion back into the
+  token tree, `Expander` alpha-renames every macro-origin binder (assignments,
+  lambda parameters, `match` arm patterns) to `<name>#m<id>`—a spelling the
+  lexer can never produce from user source (`#` begins a comment). This makes
+  even `swap tmp y` and nested macros (`rot` calling `swap`) 100% hygienic while
+  letting defining macros (`defconst answer 42`) intentionally bind caller-origin
+  names.
 
 ---
 
@@ -317,7 +330,7 @@ execute Isaac’s `std/mod.kk` representation of `Spanned<TokenTree>`:
 - [x] **Bootstrap (`1236830..0553123`)**: Adoption, Nix flake, zero-dep core, safety audit, VM execution, math/comparisons, host algebraic-effect FFI, `if/else`, persistent `kk repl`.
 - [x] **Phase 1 (`98de256`)**: Labels, `Pattern::Wildcard` (`_`), and full fallible `match` pattern matching (`pattern_label.kk`, `a_match.kk`, nested backtracking, arm-isolated scoping, verified bytecode).
 - [x] **Phase 2a (`fd5953d`)**: Lists `[...]` (with symmetric `..spread` patterns and construction), structural Records `{ k: v }`, field access (`r.k`), and isolated `mod { ... }` modules / ML-style functors.
-- [x] **Phase 2b**: Multi-file `.kk` module loading (`Module::new_from_dir`, `compile_module_tree`, topological import sorting, cycle detection), `use` imports (`use m.x`, `use m.{a, b: c}`, static `use m.{..}`), and `kk run` package support.
-- [ ] **Phase 3**: Hygienic token-tree macros (`compiler/expand.rs`).
+- [x] **Phase 2b (`e5e7dce`)**: Multi-file `.kk` module loading (`Module::new_from_dir`, `compile_module_tree`, topological import sorting, cycle detection), `use` imports (`use m.x`, `use m.{a, b: c}`, static `use m.{..}`), and `kk run` package support.
+- [x] **Phase 3**: Hygienic token-tree macros (`compiler/expand.rs`, `Fiber::call_closure` sandboxed execution, `Spanned { item, span }` provenance tracking, automatic binder hygiene, `Ok`/`Err` compile-time diagnostics).
 - [ ] **Phase 4**: In-language `handle` effect handlers, cycle-free closures, and `Send`-safe fibers.
 - [ ] **Phase 5**: Hindley-Milner + effect type inference (`unify.rs`) and vaporization.
