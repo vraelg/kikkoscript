@@ -1221,6 +1221,26 @@ impl Unifier {
                     Ok(Ty::Record(FieldRow::from_fields(map, None)))
                 }
 
+                Base::RecordUpdate(base, fields) => {
+                    let base_ty = self.infer(base, eff)?;
+                    let open_row = self.fresh_field_row();
+                    self.unify(&base_ty, &Ty::Record(open_row), &base.span)?;
+
+                    let mut updated_vals = Vec::with_capacity(fields.len());
+                    for (name, val) in fields {
+                        updated_vals.push((name.clone(), self.infer(val, eff)?));
+                    }
+
+                    let (mut result_fields, tail) = match self.prune_ty(&base_ty) {
+                        Ty::Record(row) => self.flatten_field_row(&row),
+                        _ => (BTreeMap::new(), Some(self.fresh_field_row_var())),
+                    };
+                    for (name, val_ty) in updated_vals {
+                        result_fields.insert(name, val_ty);
+                    }
+                    Ok(Ty::Record(FieldRow::from_fields(result_fields, tail)))
+                }
+
                 Base::Field(rec, field) => {
                     // Preserve polymorphic schemes when projecting directly from
                     // a statically known module (e.g. `m.id 1`, `m.id "hi"`).
@@ -2201,6 +2221,9 @@ fn is_non_expansive(sst: &Spanned<SST>) -> bool {
             Base::TypeAscribe(e, _) => is_non_expansive(e),
             Base::Tuple(xs) | Base::List(xs) => xs.iter().all(is_non_expansive),
             Base::Record(fs) => fs.iter().all(|(_, v)| is_non_expansive(v)),
+            Base::RecordUpdate(base, fs) => {
+                is_non_expansive(base) && fs.iter().all(|(_, v)| is_non_expansive(v))
+            }
             Base::Call(f, a) => {
                 matches!(&f.item, SST::Base(Base::Label(_, _))) && is_non_expansive(a)
             }
@@ -2277,6 +2300,12 @@ fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymbol>) {
                 }
             }
             Base::Record(fs) => {
+                for (_, v) in fs {
+                    collect_sst_refs(v, refs);
+                }
+            }
+            Base::RecordUpdate(base, fs) => {
+                collect_sst_refs(base, refs);
                 for (_, v) in fs {
                     collect_sst_refs(v, refs);
                 }

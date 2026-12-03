@@ -26,6 +26,9 @@ pub use hoist::{HoistMeta, Hoister};
 pub mod unify;
 pub use unify::Unifier;
 
+pub mod vaporize;
+pub use vaporize::MovePlan;
+
 pub mod compile;
 pub use compile::Compiler;
 

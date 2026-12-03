@@ -40,7 +40,13 @@ use crate::{
         span::{Span, Spanned},
         Data,
     },
-    compiler::syntax::Syntax,
+    compiler::{
+        syntax::Syntax,
+        vaporize::{
+            analyze_handle_dispatch_moves, analyze_restart_dispatch_moves, analyze_scope_moves,
+            MovePlan,
+        },
+    },
     construct::{
         scope::Scope,
         symbol::UniqueSymbol,
@@ -68,13 +74,19 @@ pub struct Compiler {
     /// Single-definition self-recursive local bindings in the current scope
     /// eligible for `Opcode::LoadSelf`.
     load_self_candidates: HashSet<UniqueSymbol>,
+    /// Static last-use Vaporization move plan for the current scope (ADR-0007).
+    move_plan: MovePlan,
+    /// Preorder count of `Base::Symbol` nodes visited in the current scope.
+    sym_visit_count: usize,
 }
 
 impl Compiler {
     pub fn compile(tree: Spanned<SST>, scope: Scope) -> Result<Arc<Lambda>, Syntax> {
         let mut compiler = Compiler::base(scope);
         compiler.setup_scope_recursion(&tree);
+        compiler.move_plan = analyze_scope_moves(&tree, &compiler.scope, &[]);
         compiler.walk(&tree)?;
+        debug_assert_eq!(compiler.sym_visit_count, compiler.move_plan.total_sites);
         return Ok(Arc::new(compiler.lambda));
     }
 
@@ -88,6 +100,8 @@ impl Compiler {
             scope,
             self_symbol: None,
             load_self_candidates: HashSet::new(),
+            move_plan: MovePlan::default(),
+            sym_visit_count: 0,
         }
     }
 
@@ -151,7 +165,7 @@ impl Compiler {
         return match sst.item.clone() {
             SST::Base(Base::Wildcard) => unreachable!("wildcards are rejected during hoisting"),
             SST::Base(Base::Lit(lit)) => Ok(self.lit(lit)),
-            SST::Base(Base::Symbol(unique)) => Ok(self.symbol(unique)),
+            SST::Base(Base::Symbol(unique)) => Ok(self.symbol_from_walk(unique)),
             SST::Base(Base::Block(block)) => self.block(block),
             SST::Base(Base::Label(_, name)) => {
                 let index = self
@@ -164,6 +178,9 @@ impl Compiler {
             SST::Base(Base::Tuple(tuple)) => self.tuple(tuple),
             SST::Base(Base::List(items)) => self.list(items),
             SST::Base(Base::Record(fields)) => self.record(fields),
+            SST::Base(Base::RecordUpdate(base, fields)) => {
+                self.record_update(*base, fields, &sst.span)
+            }
             SST::Base(Base::Field(rec, name)) => self.field(*rec, name, &sst.span),
             SST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression),
             SST::Base(Base::DeclareMut(_, _) | Base::MutAssign(_, _)) => {
@@ -227,7 +244,34 @@ impl Compiler {
     // TODO: closures are just lambdas + records
     // refactor as such?
 
-    /// Resolves a symbol lookup, e.g. something like `x`.
+    /// Resolves a `Base::Symbol` visited via `walk`, emitting `Opcode::Move`
+    /// when static last-use Vaporization proves the local slot is dead after
+    /// this read.
+    fn symbol_from_walk(&mut self, unique_symbol: UniqueSymbol) {
+        let site = self.sym_visit_count;
+        self.sym_visit_count += 1;
+
+        if self.self_symbol == Some(unique_symbol) {
+            self.lambda.emit(Opcode::LoadSelf);
+            return;
+        }
+
+        if let Some(i) = self.scope.local_index(unique_symbol) {
+            if self.move_plan.should_move(site) {
+                self.lambda.emit(Opcode::Move);
+            } else {
+                self.lambda.emit(Opcode::Load);
+            }
+            self.lambda.emit_bytes(&mut split_number(i));
+        } else if let Some(i) = self.scope.nonlocal_index(unique_symbol) {
+            self.lambda.emit(Opcode::LoadCap);
+            self.lambda.emit_bytes(&mut split_number(i));
+        } else {
+            todo!()
+        }
+    }
+
+    /// Resolves a synthetic symbol lookup (never increments `sym_visit_count`).
     fn symbol(&mut self, unique_symbol: UniqueSymbol) {
         if self.self_symbol == Some(unique_symbol) {
             self.lambda.emit(Opcode::LoadSelf);
@@ -333,6 +377,29 @@ impl Compiler {
         Ok(())
     }
 
+    /// Compiles `{ ..base, k1: v1, ... }`. Evaluates field values first and
+    /// `base` last so `{ ..user, age: user.age + 1 }` reads `user.age` safely
+    /// and then moves `user` via `Opcode::Move` for zero-copy in-place update!
+    fn record_update(
+        &mut self,
+        base: Spanned<SST>,
+        fields: Vec<(String, Spanned<SST>)>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let count = fields.len();
+        for (name, value) in fields {
+            let key_index = self.lambda.index_data(Data::String(name));
+            self.lambda.emit(Opcode::Con);
+            self.lambda.emit_bytes(&mut split_number(key_index));
+            self.walk(&value)?;
+        }
+        self.walk(&base)?;
+        self.lambda.emit_span(span);
+        self.lambda.emit(Opcode::RecordUpdate);
+        self.lambda.emit_bytes(&mut split_number(count));
+        Ok(())
+    }
+
     fn field(&mut self, record: Spanned<SST>, name: String, span: &Span) -> Result<(), Syntax> {
         self.walk(&record)?;
         let key_index = self.lambda.index_data(Data::String(name));
@@ -372,7 +439,10 @@ impl Compiler {
             // Discard unit arg passed to module thunk.
             self.lambda.emit(Opcode::Del);
             self.setup_scope_recursion(&body);
+            let export_syms: Vec<UniqueSymbol> = exports.iter().map(|(_, u)| *u).collect();
+            self.move_plan = analyze_scope_moves(&body, &self.scope, &export_syms);
             self.walk(&body)?;
+            debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             // Discard body's final value; module evaluates to its export record.
             self.lambda.emit(Opcode::Del);
 
@@ -437,7 +507,9 @@ impl Compiler {
             self.lambda.captures = body_captures;
             self.lambda.emit(Opcode::Del); // discard unit arg
             self.setup_scope_recursion(&handle.body);
+            self.move_plan = analyze_scope_moves(&handle.body, &self.scope, &[]);
             self.walk(&handle.body)?;
+            debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             self.lambda.emit(Opcode::Return);
             self.lambda
                 .emit_bytes(&mut split_number(self.scope.locals.len()));
@@ -453,6 +525,7 @@ impl Compiler {
         self.enter_scope(handle.dispatch_scope);
         {
             self.lambda.captures = dispatch_captures;
+            self.move_plan = analyze_handle_dispatch_moves(&handle.arms, &self.scope);
             let locals_count = self.scope.locals.len();
 
             // Unpack the 7-tuple passed by `Fiber::drive_handled`
@@ -539,6 +612,7 @@ impl Compiler {
             self.lambda.emit(Opcode::Call);
             self.lambda.emit(Opcode::Return);
             self.lambda.emit_bytes(&mut split_number(locals_count));
+            debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
         }
         let dispatch_lambda = self.exit_scope().lambda;
         let dispatch_idx = self.lambda.index_data(Data::Lambda(Arc::new(dispatch_lambda)));
@@ -566,7 +640,9 @@ impl Compiler {
             self.lambda.captures = body_captures;
             self.lambda.emit(Opcode::Del);
             self.setup_scope_recursion(&restart.body);
+            self.move_plan = analyze_scope_moves(&restart.body, &self.scope, &[]);
             self.walk(&restart.body)?;
+            debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             self.lambda.emit(Opcode::Return);
             self.lambda
                 .emit_bytes(&mut split_number(self.scope.locals.len()));
@@ -593,6 +669,7 @@ impl Compiler {
         self.enter_scope(restart.dispatch_scope);
         {
             self.lambda.captures = dispatch_captures;
+            self.move_plan = analyze_restart_dispatch_moves(&restart.arms, &self.scope);
             let locals_count = self.scope.locals.len();
 
             self.lambda.emit(Opcode::UnTuple);
@@ -630,6 +707,7 @@ impl Compiler {
             self.lambda.emit(Opcode::MatchFail);
             self.lambda.emit(Opcode::Return);
             self.lambda.emit_bytes(&mut split_number(locals_count));
+            debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
         }
         let dispatch_lambda = self.exit_scope().lambda;
         let dispatch_idx = self.lambda.index_data(Data::Lambda(Arc::new(dispatch_lambda)));
@@ -973,11 +1051,13 @@ impl Compiler {
             // Match the argument against the pattern, binding parameters
             self.destructure(pattern, true);
 
-            // Analyze nested recursive closures in this function's body
+            // Analyze nested recursive closures and last-use move sites
             self.setup_scope_recursion(&expression);
+            self.move_plan = analyze_scope_moves(&expression, &self.scope, &[]);
 
             // Walk the function body
             self.walk(&expression)?;
+            debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
 
             // Return the result
             self.lambda.emit(Opcode::Return);
@@ -1215,6 +1295,12 @@ fn collect_writes_and_defs<'a>(
                     collect_writes_and_defs(val, scope, in_this_scope, write_counts, lambda_defs);
                 }
             }
+            Base::RecordUpdate(base, fields) => {
+                for (_, val) in fields {
+                    collect_writes_and_defs(val, scope, in_this_scope, write_counts, lambda_defs);
+                }
+                collect_writes_and_defs(base, scope, in_this_scope, write_counts, lambda_defs);
+            }
             Base::Field(rec, _)
             | Base::Module(rec)
             | Base::UnaryOp(_, rec)
@@ -1322,6 +1408,12 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             Base::Record(fields) => fields
                 .iter()
                 .any(|(_, v)| captures_in_nested_scopes(v, target)),
+            Base::RecordUpdate(base, fields) => {
+                captures_in_nested_scopes(base, target)
+                    || fields
+                        .iter()
+                        .any(|(_, v)| captures_in_nested_scopes(v, target))
+            }
             Base::Field(rec, _)
             | Base::Module(rec)
             | Base::UnaryOp(_, rec)

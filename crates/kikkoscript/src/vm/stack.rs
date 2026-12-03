@@ -175,6 +175,26 @@ impl Stack {
         }
     }
 
+    /// Moves `Data` out of a dead non-captured local slot onto the operand
+    /// stack, replacing it with `Slot::NotInit` so uniquely owned `Arc`
+    /// collections keep `Arc::strong_count == 1` for in-place CoW reuse
+    /// (Vaporization / FbiP). Safely falls back to cloning for shared cells.
+    pub fn move_local_data(&mut self, index: usize) -> Option<Data> {
+        let local_index = self.frame_index() + index + 1;
+        match &self.stack[local_index] {
+            Slot::Data(_) => match mem::replace(&mut self.stack[local_index], Slot::NotInit) {
+                Slot::Data(d) => Some(d),
+                _ => unreachable!(),
+            },
+            Slot::Ref(r) => r.lock().unwrap().clone(),
+            Slot::RecSlot { group, slot } => RecGroup::load_with_owner(group, *slot),
+            Slot::NotInit => None,
+            Slot::Frame | Slot::Suspend(_) => {
+                unreachable!("expected data slot at local index {}", index)
+            }
+        }
+    }
+
     /// Sets a local variable from the topmost value on the stack.
     pub fn set_local(&mut self, index: usize) {
         let local_index = self.frame_index() + index + 1;

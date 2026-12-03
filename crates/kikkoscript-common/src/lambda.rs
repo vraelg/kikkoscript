@@ -79,6 +79,7 @@ impl Lambda {
             Opcode::Save => vec![self.decls],
             Opcode::SaveCap => vec![self.captures.len()],
             Opcode::Load => vec![self.decls],
+            Opcode::Move => vec![self.decls],
             Opcode::LoadCap => vec![self.captures.len()],
             Opcode::Call => vec![],
             Opcode::Return => vec![self.decls + 1],
@@ -90,6 +91,7 @@ impl Lambda {
             Opcode::Tuple => vec![usize::MAX], // TODO: stricter bounds
             Opcode::List => vec![usize::MAX],
             Opcode::Record => vec![usize::MAX],
+            Opcode::RecordUpdate => vec![usize::MAX],
             Opcode::UnData => vec![],
             Opcode::UnLabel => vec![],
             Opcode::UnTuple => vec![usize::MAX], // TODO: stricter bounds
@@ -238,6 +240,63 @@ impl Lambda {
         }
 
         return true;
+    }
+
+    /// Recursively counts occurrences of `target` opcode across this `Lambda`
+    /// and all nested `Data::Lambda` constants.
+    pub fn count_opcode(&self, target: Opcode) -> usize {
+        let mut count = 0usize;
+        let mut index = 0usize;
+        while index < self.code.len() {
+            let Some(opcode) = Opcode::from_byte_safe(self.code[index]) else {
+                break;
+            };
+            if opcode == target {
+                count += 1;
+            }
+            index += 1;
+            if matches!(
+                opcode,
+                Opcode::Jump
+                    | Opcode::JumpIfFalse
+                    | Opcode::TryUnData
+                    | Opcode::TryUnLabel
+                    | Opcode::TryRecordField
+            ) {
+                index += 4;
+                continue;
+            }
+            if opcode == Opcode::TryTupleLen {
+                index += 8;
+                continue;
+            }
+            if opcode == Opcode::TryListLen {
+                index += 9;
+                continue;
+            }
+            if opcode == Opcode::InitRecGroup {
+                if let Some((count_args, consumed)) = self.args_safe(index, &[usize::MAX]) {
+                    index += consumed;
+                    let slot_bounds = vec![self.decls; count_args[0]];
+                    if let Some((_, c)) = self.args_safe(index, &slot_bounds) {
+                        index += c;
+                    }
+                }
+                continue;
+            }
+            let bounds = self.bounds(opcode);
+            if let Some((_, consumed)) = self.args_safe(index, &bounds) {
+                index += consumed;
+            } else {
+                break;
+            }
+        }
+        for constant in &self.constants {
+            if let Data::Lambda(inner) = constant {
+                count += inner.count_opcode(target);
+            }
+        }
+        count
     }
 
     /// Emits an opcode as a byte.

@@ -109,6 +109,13 @@ impl Desugarer {
                     .map(|(k, v)| Ok((k, Desugarer::walk(v)?)))
                     .collect::<Result<Vec<_>, Syntax>>()?,
             ),
+            Base::RecordUpdate(base, fields) => Base::RecordUpdate(
+                Box::new(Desugarer::walk(*base)?),
+                fields
+                    .into_iter()
+                    .map(|(k, v)| Ok((k, Desugarer::walk(v)?)))
+                    .collect::<Result<Vec<_>, Syntax>>()?,
+            ),
             Base::Field(rec, name) => Base::field(Desugarer::walk(*rec)?, name),
             Base::Module(m) => Base::module(Desugarer::walk(*m)?),
             Base::Use(spec) => Base::Use(spec),

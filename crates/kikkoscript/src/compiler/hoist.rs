@@ -246,6 +246,14 @@ impl Hoister {
                 }
                 SST::Base(Base::Record(sst_fields))
             }
+            CST::Base(Base::RecordUpdate(base, fields)) => {
+                let sst_base = self.walk(*base)?;
+                let mut sst_fields = Vec::with_capacity(fields.len());
+                for (name, val) in fields {
+                    sst_fields.push((name, self.walk(val)?));
+                }
+                SST::Base(Base::RecordUpdate(Box::new(sst_base), sst_fields))
+            }
             CST::Base(Base::Field(rec, name)) => SST::Base(Base::field(self.walk(*rec)?, name)),
             CST::Base(Base::Assign(pattern, expression)) => {
                 self.assign(pattern, *expression, false)?

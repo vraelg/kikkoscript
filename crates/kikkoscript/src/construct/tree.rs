@@ -165,6 +165,9 @@ pub enum Base<T, S> {
     Tuple(Vec<T>),
     List(Vec<T>),
     Record(Vec<(String, T)>),
+    /// Functional record update `{ ..base, k1: v1, ... }` (copy-on-write,
+    /// vaporized in-place when `base` is at its static last use).
+    RecordUpdate(Box<T>, Vec<(String, T)>),
     Field(Box<T>, String),
     Module(Box<T>),
     Use(UseImport<S>),

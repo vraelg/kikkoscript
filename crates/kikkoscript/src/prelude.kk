@@ -70,17 +70,17 @@ fold-right = (init, f, xs) -> match xs {
 
 map = (f, xs) -> {
     go = (acc, rest) -> match rest {
-        | []        -> reverse acc
-        | [h, ..tl] -> go ([f h, ..acc], tl)
+        | []        -> acc
+        | [h, ..tl] -> go ([..acc, f h], tl)
     }
     go ([], xs)
 }
 
 filter = (pred, xs) -> {
     go = (acc, rest) -> match rest {
-        | []        -> reverse acc
+        | []        -> acc
         | [h, ..tl] -> if pred h {
-            go ([h, ..acc], tl)
+            go ([..acc, h], tl)
         } else {
             go (acc, tl)
         }
@@ -113,11 +113,11 @@ find = (pred, xs) -> match xs {
 
 take = (n, xs) -> {
     go = (rem, acc, rest) -> if rem <= 0 {
-        reverse acc
+        acc
     } else {
         match rest {
-            | []        -> reverse acc
-            | [h, ..tl] -> go (rem - 1, [h, ..acc], tl)
+            | []        -> acc
+            | [h, ..tl] -> go (rem - 1, [..acc, h], tl)
         }
     }
     go (n, [], xs)
@@ -134,17 +134,17 @@ drop = (n, xs) -> if n <= 0 {
 
 range = (start, end) -> {
     go = (cur, acc) -> if cur >= end {
-        reverse acc
+        acc
     } else {
-        go (cur + 1, [cur, ..acc])
+        go (cur + 1, [..acc, cur])
     }
     go (start, [])
 }
 
 zip = (xs, ys) -> {
     go = (acc, a, b) -> match (a, b) {
-        | ([ha, ..ta], [hb, ..tb]) -> go ([(ha, hb), ..acc], ta, tb)
-        | _                        -> reverse acc
+        | ([ha, ..ta], [hb, ..tb]) -> go ([..acc, (ha, hb)], ta, tb)
+        | _                        -> acc
     }
     go ([], xs, ys)
 }

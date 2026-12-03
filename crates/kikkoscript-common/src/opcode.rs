@@ -2,7 +2,7 @@
 /// Under the hood, it's just a byte.
 /// This allows non opcode bytes to be inserted in bytecode streams.
 #[repr(u8)]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opcode {
     /// Load a constant.
     Con = 0,
@@ -115,8 +115,15 @@ pub enum Opcode {
     Restart = 52,
     /// Pops a value and pushes `True` if it is a Condition or Warning effect.
     IsCondition = 53,
+    /// Moves a local variable onto the stack (clearing the dead slot so
+    /// uniquely owned CoW collections stay `Arc::strong_count == 1`).
+    Move = 54,
+    /// Functional record update `{ ..base, k1: v1, ... }`: pops base record and
+    /// `count` `(key, value)` pairs, mutating in-place via `Arc::make_mut` when
+    /// uniquely owned.
+    RecordUpdate = 55,
     /// Does nothing. Must always be last.
-    Noop = 54,
+    Noop = 56,
 }
 
 impl Opcode {
@@ -186,7 +193,9 @@ impl Opcode {
             51 => Opcode::Warn,
             52 => Opcode::Restart,
             53 => Opcode::IsCondition,
-            54 => Opcode::Noop,
+            54 => Opcode::Move,
+            55 => Opcode::RecordUpdate,
+            56 => Opcode::Noop,
             _ => return None,
         })
     }

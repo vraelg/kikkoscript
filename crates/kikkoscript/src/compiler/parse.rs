@@ -180,6 +180,28 @@ impl Parser {
                     .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "=" || op == ":="))
         };
 
+        // Functional record update: `{ ..base, k1: v1, ... }`
+        if entries.len() >= 2
+            && entries[0].len() >= 2
+            && matches!(&entries[0][0].item, TokenTree::Op(op) if op == "..")
+            && entries[1..].iter().all(|e| is_record_field(e))
+        {
+            let base = self.expr(&entries[0][1..], &mut 0, Prec::None)?;
+            let mut fields = Vec::with_capacity(entries.len() - 1);
+            for entry in &entries[1..] {
+                let key = match &entry[0].item {
+                    TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                    _ => unreachable!(),
+                };
+                let val = self.expr(&entry[2..], &mut 0, Prec::None)?;
+                fields.push((key, val));
+            }
+            return Ok(Some(Spanned::new(
+                AST::Base(Base::RecordUpdate(Box::new(base), fields)),
+                span.clone(),
+            )));
+        }
+
         let is_open_tail = entries.len() >= 2
             && entries.last().is_some_and(|last| {
                 last.len() == 1 && matches!(&last[0].item, TokenTree::Op(op) if op == "..")

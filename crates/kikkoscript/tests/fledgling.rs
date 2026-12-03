@@ -2960,3 +2960,137 @@ from-block = {
     let assert_ty = typecheck_with_prelude(Source::source("assert-eq (1, 1)")).unwrap();
     assert_eq!(assert_ty.to_string(), "() / <Condition>");
 }
+
+#[test]
+fn vaporization_last_use_moves_fbip_and_record_updates() {
+    use kikkoscript::{
+        common::opcode::Opcode, compile_checked, compile_with_prelude_checked, typecheck,
+    };
+
+    // 1. Static bytecode proof: dead last-use locals emit `Opcode::Move`
+    let dead_append = compile(Source::source("xs = [1, 2]\nxs + [3]")).unwrap();
+    assert!(dead_append.lambda.verify());
+    assert_eq!(dead_append.lambda.count_opcode(Opcode::Move), 1);
+    assert_eq!(dead_append.lambda.count_opcode(Opcode::Load), 0);
+    assert_eq!(
+        run(dead_append).unwrap(),
+        Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)])
+    );
+
+    // 2. Aliasing safety proof: live `xs` uses `Load` first, `Move` at final read;
+    //    immutable value semantics are 100% preserved!
+    let aliased = compile(Source::source("xs = [1, 2]\nys = xs + [3]\n(xs, ys)")).unwrap();
+    assert!(aliased.lambda.verify());
+    assert_eq!(aliased.lambda.count_opcode(Opcode::Load), 1); // first `xs`
+    assert_eq!(aliased.lambda.count_opcode(Opcode::Move), 2); // final `xs` and `ys`
+    assert_eq!(
+        run(aliased).unwrap(),
+        Data::Tuple(vec![
+            Data::list(vec![Data::Integer(1), Data::Integer(2)]),
+            Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
+        ])
+    );
+
+    // 3. Captured locals are NEVER moved (always `Load`)
+    let captured = compile(Source::source("xs = [1, 2]\nf = () -> xs\n(xs + [3], f ())")).unwrap();
+    assert!(captured.lambda.verify());
+    assert_eq!(
+        run(captured).unwrap(),
+        Data::Tuple(vec![
+            Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
+            Data::list(vec![Data::Integer(1), Data::Integer(2)]),
+        ])
+    );
+
+    // 4. Functional record update `{ ..user, age: user.age + 1 }`:
+    //    reads `user.age` via `Load`, then moves `user` via `Move` into `RecordUpdate`,
+    //    AND extends open record types cleanly in `Unifier`!
+    let rec_src = r#"
+user = { name: "Ada", age: 36 }
+older = { ..user, age: user.age + 1 }
+
+# Aliased record update preserves original immutably (CoW copy)
+cfg = { host: "localhost", port: 8080 }
+prod = { ..cfg, port: 443, tls: True }
+
+# Branch liveness: `xs` moved in BOTH branches when dead after `if`,
+# and preserved in BOTH branches when live after `if`.
+pick = (flag, xs) -> if flag { [..xs, 1] } else { [..xs, 2] }
+keep = (flag, xs) -> {
+    next = if flag { [..xs, 1] } else { [..xs, 2] }
+    (xs, next)
+}
+
+# `mut` kill-set Vaporization: each `:=` kills previous `s`, moving `s` in-place!
+mut s = "kikko"
+s := s + "-"
+s := s + "script"
+
+(older, cfg.port, prod.port, prod.tls, pick (True, [0]), keep (False, [0]), s)
+"#;
+    let (rec_closure, rec_ty) =
+        compile_checked(Source::source(rec_src)).expect("record update program must type-check");
+    assert!(rec_closure.lambda.verify());
+    assert!(rec_closure.lambda.count_opcode(Opcode::RecordUpdate) >= 2);
+    assert!(rec_closure.lambda.count_opcode(Opcode::Move) >= 6);
+    assert!(
+        rec_ty.to_string().contains("age: Int") && rec_ty.to_string().contains("name: String"),
+        "unexpected record update type: {}",
+        rec_ty
+    );
+    assert_eq!(
+        run(rec_closure).unwrap(),
+        Data::Tuple(vec![
+            Data::record(
+                [
+                    ("age".into(), Data::Integer(37)),
+                    ("name".into(), Data::String("Ada".into())),
+                ]
+                .into_iter()
+                .collect()
+            ),
+            Data::Integer(8080),
+            Data::Integer(443),
+            Data::Boolean(true),
+            Data::list(vec![Data::Integer(0), Data::Integer(1)]),
+            Data::Tuple(vec![
+                Data::list(vec![Data::Integer(0)]),
+                Data::list(vec![Data::Integer(0), Data::Integer(2)]),
+            ]),
+            Data::String("kikko-script".into()),
+        ])
+    );
+
+    // Record update on a non-record fails static type checking
+    assert!(typecheck(Source::source("{ ..42, a: 1 }")).is_err());
+
+    // 5. Large-scale O(N) FbiP scale test:
+    //    10,000-element Vaporized list pipeline (`range` -> `map` -> `filter`) +
+    //    5,000-step Functional-but-in-Place record update loop!
+    let scale_src = r#"
+xs = range (0, 10000)
+evens = filter (n -> n % 2 == 0, xs)
+
+bump = (n, rec) -> if n == 0 {
+    rec
+} else {
+    bump (n - 1, { ..rec, count: rec.count + 1 })
+}
+final-rec = bump (5000, { count: 0, tag: "fbip" })
+
+(length xs, length evens, final-rec.count, final-rec.tag)
+"#;
+    let (scale_closure, scale_ty) =
+        compile_with_prelude_checked(Source::source(scale_src)).unwrap();
+    assert!(scale_closure.lambda.verify());
+    assert_eq!(scale_ty.to_string(), "(Int, Int, Int, String)");
+    assert_eq!(
+        run(scale_closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(10000),
+            Data::Integer(5000),
+            Data::Integer(5000),
+            Data::String("fbip".into()),
+        ])
+    );
+}

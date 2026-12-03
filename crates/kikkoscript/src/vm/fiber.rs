@@ -49,7 +49,7 @@ enum PendingResume {
         child: Box<Fiber>,
         dispatch: Closure,
         span: Span,
-        tail_call: bool,
+        tail_locals: Option<usize>,
     },
     /// A `restart` scope appended its restart names to a bubbling condition
     /// and yielded it upward; on resume, either catches a matching
@@ -59,7 +59,7 @@ enum PendingResume {
         names: Vec<String>,
         dispatch: Closure,
         span: Span,
-        tail_call: bool,
+        tail_locals: Option<usize>,
     },
 }
 
@@ -220,6 +220,7 @@ impl Fiber {
             Opcode::Save => self.save().map(|()| Tick::Continue),
             Opcode::SaveCap => self.save_cap().map(|()| Tick::Continue),
             Opcode::Load => self.load().map(|()| Tick::Continue),
+            Opcode::Move => self.move_local().map(|()| Tick::Continue),
             Opcode::LoadCap => self.load_cap().map(|()| Tick::Continue),
             Opcode::Call => self.call(),
             Opcode::Return => self.return_val().map(|()| Tick::Continue),
@@ -231,6 +232,7 @@ impl Fiber {
             Opcode::Handler => self.handler(),
             Opcode::List => self.list().map(|()| Tick::Continue),
             Opcode::Record => self.record().map(|()| Tick::Continue),
+            Opcode::RecordUpdate => self.record_update().map(|()| Tick::Continue),
             Opcode::Field => self.field(),
             Opcode::UnData => self.un_data().map(|()| Tick::Continue),
             Opcode::UnLabel => self.un_label().map(|()| Tick::Continue),
@@ -309,15 +311,15 @@ impl Fiber {
                         child,
                         dispatch,
                         span,
-                        tail_call,
-                    } => self.drive_handled(*child, dispatch, span, Some(signal), tail_call),
+                        tail_locals,
+                    } => self.drive_handled(*child, dispatch, span, Some(signal), tail_locals),
                     PendingResume::Restart {
                         child,
                         names,
                         dispatch,
                         span,
-                        tail_call,
-                    } => self.resume_restart(*child, names, dispatch, span, signal, tail_call),
+                        tail_locals,
+                    } => self.resume_restart(*child, names, dispatch, span, signal, tail_locals),
                 };
                 match tick {
                     Ok(Tick::Continue) => {}
@@ -531,6 +533,25 @@ impl Fiber {
         self.done()
     }
 
+    /// Moves a local variable's value onto the stack at its static last use,
+    /// preserving `Arc::strong_count == 1` for Functional-but-in-Place CoW reuse.
+    #[inline]
+    fn move_local(&mut self) -> Result<(), Trace> {
+        let index = self.next_number();
+        let data = match self.stack.move_local_data(index) {
+            Some(data) => data,
+            None => {
+                return Err(Trace::error(
+                    "Reference",
+                    "Variable accessed before initialization",
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(data);
+        self.done()
+    }
+
     /// Load a captured variable from the current closure.
     #[inline]
     fn load_cap(&mut self) -> Result<(), Trace> {
@@ -725,13 +746,12 @@ impl Fiber {
         let span = self.current_span();
 
         self.next();
-        let tail_call =
-            !self.is_terminated() && Opcode::Return == Opcode::from_byte(self.peek_byte());
+        let tail_locals = self.tail_return_locals();
 
         let mut child = Fiber::init_call(body_thunk, Data::Unit, span.clone());
         child.max_frames = self.max_frames;
         child.step_budget = self.step_budget;
-        self.drive_restart(child, names, dispatch, span, None, tail_call)
+        self.drive_restart(child, names, dispatch, span, None, tail_locals)
     }
 
     fn drive_restart(
@@ -741,7 +761,7 @@ impl Fiber {
         dispatch: Closure,
         span: Span,
         resume_input: Option<ResumeSignal>,
-        tail_call: bool,
+        tail_locals: Option<usize>,
     ) -> Result<Tick, Trace> {
         child.step_budget = self.step_budget;
         let stepped = child.resume_signal(resume_input);
@@ -760,7 +780,7 @@ impl Fiber {
                     names,
                     dispatch,
                     span,
-                    tail_call,
+                    tail_locals,
                 });
                 Ok(Tick::Yield(effect))
             }
@@ -774,7 +794,7 @@ impl Fiber {
         dispatch: Closure,
         span: Span,
         signal: ResumeSignal,
-        tail_call: bool,
+        tail_locals: Option<usize>,
     ) -> Result<Tick, Trace> {
         match signal {
             ResumeSignal::InvokeRestart(ref name, ref arg)
@@ -784,10 +804,10 @@ impl Fiber {
                 // fiber cleanly and run the matching recovery arm.
                 drop(child);
                 let dispatch_arg = Data::Tuple(vec![Data::String(name.clone()), arg.clone()]);
-                self.enter_closure(dispatch, dispatch_arg, tail_call)?;
+                self.enter_closure(dispatch, dispatch_arg, tail_locals)?;
                 Ok(Tick::Continue)
             }
-            other => self.drive_restart(child, names, dispatch, span, Some(other), tail_call),
+            other => self.drive_restart(child, names, dispatch, span, Some(other), tail_locals),
         }
     }
 
@@ -806,13 +826,12 @@ impl Fiber {
         let span = self.current_span();
 
         self.next();
-        let tail_call =
-            !self.is_terminated() && Opcode::Return == Opcode::from_byte(self.peek_byte());
+        let tail_locals = self.tail_return_locals();
 
         let mut child = Fiber::init_call(body_thunk, Data::Unit, span.clone());
         child.max_frames = self.max_frames;
         child.step_budget = self.step_budget;
-        self.drive_handled(child, dispatch, span, None, tail_call)
+        self.drive_handled(child, dispatch, span, None, tail_locals)
     }
 
     /// Advances a handled child [`Fiber`] until it completes or yields an
@@ -826,7 +845,7 @@ impl Fiber {
         dispatch: Closure,
         span: Span,
         resume_input: Option<ResumeSignal>,
-        tail_call: bool,
+        tail_locals: Option<usize>,
     ) -> Result<Tick, Trace> {
         child.step_budget = self.step_budget;
         let stepped = child.resume_signal(resume_input);
@@ -861,17 +880,58 @@ impl Fiber {
                     available_restarts,
                     Data::Decliner(cont),
                 ]);
-                self.enter_closure(dispatch, dispatch_arg, tail_call)?;
+                self.enter_closure(dispatch, dispatch_arg, tail_locals)?;
                 Ok(Tick::Continue)
             }
         }
     }
 
+    /// Checks whether `self.ip` is in tail position — either directly at
+    /// `Opcode::Return`, or following a chain of unconditional `Opcode::Jump`
+    /// instructions (e.g. `if` `then`-branch or any `match` arm) directly to
+    /// `Opcode::Return`. Returns `Some(locals)` to discard when true.
+    fn tail_return_locals(&self) -> Option<usize> {
+        let code = &self.closure.lambda.code;
+        let mut pc = self.ip;
+        for _ in 0..64 {
+            if pc >= code.len() {
+                return None;
+            }
+            match Opcode::from_byte_safe(code[pc])? {
+                Opcode::Return => {
+                    if pc + 1 >= code.len() {
+                        return None;
+                    }
+                    let (locals, _) = build_number(&code[pc + 1..]);
+                    return Some(locals);
+                }
+                Opcode::Jump => {
+                    if pc + 5 > code.len() {
+                        return None;
+                    }
+                    pc = u32::from_le_bytes([
+                        code[pc + 1],
+                        code[pc + 2],
+                        code[pc + 3],
+                        code[pc + 4],
+                    ]) as usize;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Transitions this fiber into calling `fun(arg)`, reusing the current
-    /// frame when `tail_call` is true. Expects `self.ip` to already point past
-    /// the invoking opcode.
-    fn enter_closure(&mut self, fun: Closure, arg: Data, tail_call: bool) -> Result<(), Trace> {
-        if !tail_call && self.stack.frame_depth() >= self.max_frames {
+    /// frame when `tail_locals` is `Some(locals)`. Expects `self.ip` to already
+    /// point past the invoking opcode.
+    fn enter_closure(
+        &mut self,
+        fun: Closure,
+        arg: Data,
+        tail_locals: Option<usize>,
+    ) -> Result<(), Trace> {
+        if tail_locals.is_none() && self.stack.frame_depth() >= self.max_frames {
             return Err(Trace::error(
                 "StackOverflow",
                 &format!(
@@ -884,8 +944,7 @@ impl Fiber {
 
         // clear the stack if there's a tail call
         // we must do this before we suspend the calling context
-        if tail_call {
-            let locals = self.next_number();
+        if let Some(locals) = tail_locals {
             self.stack.discard(locals);
         }
 
@@ -900,7 +959,7 @@ impl Fiber {
         // if there's a tail call, we don't bother pushing a new frame
         // the topmost frame doesn't carry any context;
         // that context is intrinsic to the Fiber itself.
-        if !tail_call {
+        if tail_locals.is_none() {
             self.stack.push_frame(suspend);
         }
 
@@ -945,15 +1004,14 @@ impl Fiber {
                     .expect("ContinuationHandle must contain a Continuation");
 
                 self.next();
-                let tail_call = !self.is_terminated()
-                    && Opcode::Return == Opcode::from_byte(self.peek_byte());
+                let tail_locals = self.tail_return_locals();
 
                 return self.drive_handled(
                     cont.fiber,
                     cont.dispatch,
                     cont.span,
                     Some(ResumeSignal::Value(arg)),
-                    tail_call,
+                    tail_locals,
                 );
             }
             Data::RestartInvoker(handle) => {
@@ -1000,15 +1058,14 @@ impl Fiber {
                     .expect("ContinuationHandle must contain a Continuation");
 
                 self.next();
-                let tail_call = !self.is_terminated()
-                    && Opcode::Return == Opcode::from_byte(self.peek_byte());
+                let tail_locals = self.tail_return_locals();
 
                 return self.drive_handled(
                     cont.fiber,
                     cont.dispatch,
                     cont.span,
                     Some(ResumeSignal::InvokeRestart(restart_name, restart_arg)),
-                    tail_call,
+                    tail_locals,
                 );
             }
             Data::RestartChecker(names) => {
@@ -1040,14 +1097,13 @@ impl Fiber {
                     .expect("ContinuationHandle must contain a Continuation");
 
                 self.next();
-                let tail_call = !self.is_terminated()
-                    && Opcode::Return == Opcode::from_byte(self.peek_byte());
+                let tail_locals = self.tail_return_locals();
 
                 self.pending = Some(PendingResume::Forward {
                     child: Box::new(cont.fiber),
                     dispatch: cont.dispatch,
                     span: cont.span,
-                    tail_call,
+                    tail_locals,
                 });
                 return Ok(Tick::Yield(cont.original_effect));
             }
@@ -1063,10 +1119,9 @@ impl Fiber {
         // TODO: make all programs end in return,
         // so bounds check (i.e. is_terminated) is never required
         self.next();
-        let tail_call =
-            !self.is_terminated() && Opcode::Return == Opcode::from_byte(self.peek_byte());
+        let tail_locals = self.tail_return_locals();
 
-        self.enter_closure(fun, arg, tail_call)?;
+        self.enter_closure(fun, arg, tail_locals)?;
         Ok(Tick::Continue)
     }
 
@@ -1139,9 +1194,15 @@ impl Fiber {
                 Data::String(l)
             }
             (Data::List(mut l), Data::List(r)) => {
-                // Copy-on-write: appends in-place when uniquely owned (`Arc::strong_count == 1`).
+                // Functional-but-in-place CoW: appends in-place when `l` is
+                // uniquely owned (`Arc::strong_count == 1`, enabled by static
+                // `Opcode::Move`) and moves RHS elements without cloning when
+                // `r` is also uniquely owned.
                 let target = Arc::make_mut(&mut l);
-                target.extend(r.iter().cloned());
+                match Arc::try_unwrap(r) {
+                    Ok(rhs_vec) => target.extend(rhs_vec),
+                    Err(rhs_arc) => target.extend(rhs_arc.iter().cloned()),
+                }
                 Data::List(l)
             }
             (l, r) => {
@@ -1651,6 +1712,42 @@ impl Fiber {
             map.insert(k, v);
         }
         self.stack.push_data(Data::record(map));
+        self.done()
+    }
+
+    /// Functional record update (`{ ..base, k1: v1, ... }`).
+    /// Expects stack `[..., k1, v1, ..., kn, vn, base_record]`. Mutates
+    /// `base_record` in-place via `Arc::make_mut` when uniquely owned.
+    fn record_update(&mut self) -> Result<(), Trace> {
+        let count = self.next_number();
+        let mut map = match self.stack.pop_data() {
+            Data::Record(map) => map,
+            other => {
+                return Err(Trace::error(
+                    "Record",
+                    &format!(
+                        "Cannot spread non-record '{}' inside `{{ ..base, ... }}`",
+                        other
+                    ),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        let mut pairs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let val = self.stack.pop_data();
+            let key = match self.stack.pop_data() {
+                Data::String(s) => s,
+                other => unreachable!("Expected String record key, found {:?}", other),
+            };
+            pairs.push((key, val));
+        }
+        pairs.reverse();
+        let target = Arc::make_mut(&mut map);
+        for (k, v) in pairs {
+            target.insert(k, v);
+        }
+        self.stack.push_data(Data::Record(map));
         self.done()
     }
 
