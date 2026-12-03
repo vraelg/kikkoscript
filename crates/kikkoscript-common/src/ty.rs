@@ -205,6 +205,11 @@ pub enum Ty {
         arg: Box<Ty>,
         ret: Box<Ty>,
     },
+    /// First-class open protocol handle (`protocol Describe = { ... }`).
+    ProtocolHandle {
+        id: u64,
+        name: String,
+    },
 }
 
 /// Polymorphic type scheme (`forall a b r e. ty`).
@@ -513,6 +518,7 @@ impl PrettyPrinter {
                     self.fmt_ty(ret, false)
                 )
             }
+            Ty::ProtocolHandle { name, .. } => format!("Protocol {}", name),
         }
     }
 
@@ -592,5 +598,6 @@ fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
             count_eff_vars_in_ty(arg, counts);
             count_eff_vars_in_ty(ret, counts);
         }
+        Ty::ProtocolHandle { .. } => {}
     }
 }

@@ -10,8 +10,9 @@ use crate::{
         symbol::SharedSymbol,
         token::{ResIden, ResOp, TokenTree},
         tree::{
-            Base, BinOp, HandleArm, HandleCapabilities, Lambda, MatchArm, Pattern, RestartArm,
-            Sugar, TypeDecl, TypeDeclBody, TypeExpr, UnaryOp, UseImport, UseItems, VariantDef, AST,
+            Base, BinOp, HandleArm, HandleCapabilities, Lambda, MatchArm, Pattern, ProtocolDecl,
+            ProtocolMethodSig, RestartArm, Sugar, TypeDecl, TypeDeclBody, TypeExpr, UnaryOp,
+            UseImport, UseItems, VariantDef, AST,
         },
     },
 };
@@ -348,6 +349,8 @@ impl Parser {
         } else if let TokenTree::Iden(iden) = &trees[*trees_idx].item {
             match ResIden::try_new(iden) {
                 Some(ResIden::Type) => self.parse_type_decl(trees, trees_idx)?,
+                Some(ResIden::Protocol) => self.parse_protocol(trees, trees_idx)?,
+                Some(ResIden::Extend) => self.parse_extend(trees, trees_idx)?,
                 Some(ResIden::Effect) => self.parse_effect(trees, trees_idx)?,
                 Some(ResIden::Handle) => self.parse_handle(trees, trees_idx)?,
                 Some(ResIden::Raise) => self.parse_raise(trees, trees_idx, false)?,
@@ -673,6 +676,323 @@ impl Parser {
         Ok(Spanned::new(
             AST::Base(Base::TypeDecl(TypeDecl { name, params, body })),
             Span::combine(&kw_span, &end_span),
+        ))
+    }
+
+    /// Parses `protocol Name = { method: Type, ... }` (with optional `=`).
+    fn parse_protocol(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a capitalized protocol name after `protocol`",
+                &kw_span,
+            ));
+        }
+
+        let name_tok = &trees[*trees_idx];
+        let name = match &name_tok.item {
+            TokenTree::Label(label) => label.clone(),
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected a capitalized protocol name after `protocol`, found {}",
+                        other
+                    ),
+                    &name_tok.span,
+                ))
+            }
+        };
+        let proto_sym = Spanned::new(self.intern_symbol(&name), name_tok.span.clone());
+        *trees_idx += 1;
+
+        // Accept optional `=` (`protocol Describe = { ... }` or `protocol Describe { ... }`).
+        if *trees_idx < trees.len()
+            && matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == "=")
+        {
+            *trees_idx += 1;
+        }
+
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                &format!("Expected `{{ method: Type, ... }}` body for `protocol {}`", name),
+                &kw_span,
+            ));
+        }
+
+        let block_tok = &trees[*trees_idx];
+        let block_span = block_tok.span.clone();
+        let lines = match &block_tok.item {
+            TokenTree::Block(lines) => lines,
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected `{{ ... }}` method signature block for `protocol {}`, found {}",
+                        name, other
+                    ),
+                    &block_span,
+                ))
+            }
+        };
+        *trees_idx += 1;
+
+        let mut methods = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for line in lines {
+            let tokens = &line.item;
+            let mut slice_start = 0;
+            let mut slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
+            for (idx, tok) in tokens.iter().enumerate() {
+                if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                    if idx > slice_start {
+                        slices.push(&tokens[slice_start..idx]);
+                    }
+                    slice_start = idx + 1;
+                }
+            }
+            if slice_start < tokens.len() {
+                slices.push(&tokens[slice_start..]);
+            }
+
+            for entry in slices {
+                if entry.is_empty() {
+                    continue;
+                }
+                let method_name = match &entry[0].item {
+                    TokenTree::Iden(s) if ResIden::try_new(s).is_none() => s.clone(),
+                    other => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Expected a lowercase method name in `protocol {}`, found {}",
+                                name, other
+                            ),
+                            &entry[0].span,
+                        ))
+                    }
+                };
+                if !seen.insert(method_name.clone()) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Duplicate method `{}` in `protocol {}`",
+                            method_name, name
+                        ),
+                        &entry[0].span,
+                    ));
+                }
+                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op) if op == ":") {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected `method: Type` signature for `{}` in `protocol {}`",
+                            method_name, name
+                        ),
+                        &entry[0].span,
+                    ));
+                }
+                let ty_tokens = &entry[2..];
+                let mut ty_idx = 0;
+                let ty_ast = self.expr(ty_tokens, &mut ty_idx, Prec::None)?;
+                if ty_idx < ty_tokens.len() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unexpected trailing tokens in type signature of `{}.{}`",
+                            name, method_name
+                        ),
+                        &ty_tokens[ty_idx].span,
+                    ));
+                }
+                let ty_expr = TypeExpr::try_from_ast(ty_ast)
+                    .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                let method_sym = Spanned::new(self.intern_symbol(&method_name), entry[0].span.clone());
+                methods.push(ProtocolMethodSig {
+                    name: method_name,
+                    sym: method_sym,
+                    ty: ty_expr,
+                });
+            }
+        }
+
+        if methods.is_empty() {
+            return Err(Syntax::error(
+                &format!("`protocol {}` must declare at least one method", name),
+                &block_span,
+            ));
+        }
+
+        Ok(Spanned::new(
+            AST::Base(Base::Protocol(ProtocolDecl {
+                name,
+                sym: proto_sym,
+                methods,
+            })),
+            Span::combine(&kw_span, &block_span),
+        ))
+    }
+
+    /// Parses `extend Target with Proto { method = fn, ... }`.
+    fn parse_extend(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a target type or label name after `extend`",
+                &kw_span,
+            ));
+        }
+
+        let target_tok = &trees[*trees_idx];
+        let target_span = target_tok.span.clone();
+        let target = match &target_tok.item {
+            TokenTree::Label(label) => label.clone(),
+            TokenTree::Lit(Lit::Unit) => "Unit".to_string(),
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected a capitalized type or label name after `extend` (e.g. `Int`, `String`, `Tree`, `Db-Pool`, `Any`), found {}",
+                        other
+                    ),
+                    &target_span,
+                ))
+            }
+        };
+        *trees_idx += 1;
+
+        if *trees_idx >= trees.len()
+            || !matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "with")
+        {
+            let err_span = trees
+                .get(*trees_idx)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| target_span.clone());
+            return Err(Syntax::error(
+                &format!("Expected `with <Protocol>` after `extend {}`", target),
+                &err_span,
+            ));
+        }
+        *trees_idx += 1;
+
+        let proto_start = *trees_idx;
+        let mut block_idx = proto_start;
+        while block_idx < trees.len() && !matches!(trees[block_idx].item, TokenTree::Block(_)) {
+            block_idx += 1;
+        }
+        if block_idx == proto_start || block_idx >= trees.len() {
+            let err_span = trees
+                .get(proto_start)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| target_span.clone());
+            return Err(Syntax::error(
+                &format!(
+                    "Expected `<Protocol> {{ method = fn, ... }}` after `extend {} with`",
+                    target
+                ),
+                &err_span,
+            ));
+        }
+
+        let mut p_idx = 0;
+        let proto_slice = &trees[proto_start..block_idx];
+        let protocol = self.expr(proto_slice, &mut p_idx, Prec::None)?;
+        if p_idx < proto_slice.len() {
+            return Err(Syntax::error(
+                "Unexpected tokens between protocol name and `{ ... }` in `extend`",
+                &proto_slice[p_idx].span,
+            ));
+        }
+
+        let block_tok = &trees[block_idx];
+        let block_span = block_tok.span.clone();
+        let lines = match &block_tok.item {
+            TokenTree::Block(lines) => lines,
+            _ => unreachable!(),
+        };
+        *trees_idx = block_idx + 1;
+
+        let mut methods = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for line in lines {
+            let tokens = &line.item;
+            let mut slice_start = 0;
+            let mut slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
+            for (idx, tok) in tokens.iter().enumerate() {
+                if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                    if idx > slice_start {
+                        slices.push(&tokens[slice_start..idx]);
+                    }
+                    slice_start = idx + 1;
+                }
+            }
+            if slice_start < tokens.len() {
+                slices.push(&tokens[slice_start..]);
+            }
+
+            for entry in slices {
+                if entry.is_empty() {
+                    continue;
+                }
+                let method_name = match &entry[0].item {
+                    TokenTree::Iden(s) if ResIden::try_new(s).is_none() => s.clone(),
+                    other => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Expected a method name `name = fn` inside `extend {}`, found {}",
+                                target, other
+                            ),
+                            &entry[0].span,
+                        ))
+                    }
+                };
+                if !seen.insert(method_name.clone()) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Duplicate method `{}` inside `extend {}`",
+                            method_name, target
+                        ),
+                        &entry[0].span,
+                    ));
+                }
+                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op) if op == "=") {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected `{} = <function>` inside `extend {}`",
+                            method_name, target
+                        ),
+                        &entry[0].span,
+                    ));
+                }
+                let impl_tokens = &entry[2..];
+                let mut impl_idx = 0;
+                let impl_ast = self.expr(impl_tokens, &mut impl_idx, Prec::None)?;
+                if impl_idx < impl_tokens.len() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unexpected trailing tokens in implementation of `{}` inside `extend {}`",
+                            method_name, target
+                        ),
+                        &impl_tokens[impl_idx].span,
+                    ));
+                }
+                methods.push((method_name, impl_ast));
+            }
+        }
+
+        Ok(Spanned::new(
+            AST::Base(Base::Extend {
+                target,
+                target_span,
+                protocol: Box::new(protocol),
+                methods,
+            }),
+            Span::combine(&kw_span, &block_span),
         ))
     }
 

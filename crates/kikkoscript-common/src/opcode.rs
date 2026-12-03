@@ -126,8 +126,15 @@ pub enum Opcode {
     /// current frame exits (normal return, runtime error, or aborted
     /// continuation / restart drop).
     Defer = 56,
+    /// Pops a protocol name string and pushes a fresh generative `Data::Protocol`.
+    Protocol = 57,
+    /// Pops a method name string and a `Data::Protocol`, pushing a callable `Data::ProtocolMethod`.
+    ProtocolMethod = 58,
+    /// Registers `count` `(method_name, closure)` implementations on a protocol
+    /// for a list of target dispatch tags, pushing `Data::Unit`.
+    ExtendProtocol = 59,
     /// Does nothing. Must always be last.
-    Noop = 57,
+    Noop = 60,
 }
 
 impl Opcode {
@@ -200,7 +207,10 @@ impl Opcode {
             54 => Opcode::Move,
             55 => Opcode::RecordUpdate,
             56 => Opcode::Defer,
-            57 => Opcode::Noop,
+            57 => Opcode::Protocol,
+            58 => Opcode::ProtocolMethod,
+            59 => Opcode::ExtendProtocol,
+            60 => Opcode::Noop,
             _ => return None,
         })
     }

@@ -84,6 +84,8 @@ impl Display for TokenTree {
 pub enum ResIden {
     Macro,
     Type,
+    Protocol,
+    Extend,
     Effect,
     Handle,
     Raise,
@@ -103,6 +105,8 @@ impl ResIden {
         Some(match name {
             "macro" => Macro,
             "type" => Type,
+            "protocol" => Protocol,
+            "extend" => Extend,
             "effect" => Effect,
             "handle" => Handle,
             "raise" => Raise,

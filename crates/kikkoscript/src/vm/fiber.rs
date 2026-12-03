@@ -7,7 +7,7 @@ use std::{
 use crate::{
     common::{
         closure::{Closure, Upvalue},
-        data::{Builtin, ContinuationHandle, Data},
+        data::{Builtin, ContinuationHandle, Data, ProtocolHandle},
         effect::{Effect, EffectId},
         lambda::{Captured, Lambda},
         number::{build_number, split_number},
@@ -305,6 +305,9 @@ impl Fiber {
             Opcode::Restart => self.restart(),
             Opcode::IsCondition => self.is_condition().map(|()| Tick::Continue),
             Opcode::Defer => self.register_defer().map(|()| Tick::Continue),
+            Opcode::Protocol => self.protocol().map(|()| Tick::Continue),
+            Opcode::ProtocolMethod => self.protocol_method().map(|()| Tick::Continue),
+            Opcode::ExtendProtocol => self.extend_protocol().map(|()| Tick::Continue),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
         }
     }
@@ -1207,12 +1210,45 @@ impl Fiber {
     /// argument.
     fn call(&mut self) -> Result<Tick, Trace> {
         // get the callable and argument
-        let callee = self.stack.pop_data();
+        let mut callee = self.stack.pop_data();
         let arg = self.stack.pop_data();
 
-        let fun = match callee {
-            Data::Closure(c) => *c,
-            Data::Label(name, inner) if *inner == Data::Unit => {
+        let fun = loop {
+            match callee {
+                Data::Closure(c) => break *c,
+                Data::ProtocolMethod(proto, method) => {
+                    let tag = Self::protocol_dispatch_tag(&arg).to_string();
+                    let found = {
+                        let map = proto.0.impls.lock().unwrap();
+                        map.get(&(method.clone(), tag.clone()))
+                            .or_else(|| map.get(&(method.clone(), "Any".to_string())))
+                            .cloned()
+                    };
+                    match found {
+                        Some(impl_fn) => {
+                            callee = impl_fn;
+                            continue;
+                        }
+                        None => {
+                            let message = format!(
+                                "Protocol `{}.{}` is not implemented for `{}`",
+                                proto.0.name, method, tag
+                            );
+                            let mut fields = BTreeMap::new();
+                            fields.insert("protocol".into(), Data::String(proto.0.name.clone()));
+                            fields.insert("method".into(), Data::String(method));
+                            fields.insert("tag".into(), Data::String(tag));
+                            fields.insert("value".into(), arg);
+                            fields.insert("message".into(), Data::String(message));
+                            self.next();
+                            return Ok(Tick::Yield(Effect::condition(Data::Label(
+                                "Protocol-Not-Implemented".into(),
+                                Box::new(Data::record(fields)),
+                            ))));
+                        }
+                    }
+                }
+                Data::Label(name, inner) if *inner == Data::Unit => {
                 // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
                 self.stack.push_data(Data::Label(name, Box::new(arg)));
                 self.next();
@@ -1368,6 +1404,7 @@ impl Fiber {
                     vec![self.current_span()],
                 ))
             }
+            }
         };
 
         // TODO: make all programs end in return,
@@ -1391,6 +1428,94 @@ impl Fiber {
         if let Some(exit) = self.frame_exits.last_mut() {
             exit.defers.push((closure, span));
         }
+        self.done()
+    }
+
+    fn protocol_dispatch_tag(val: &Data) -> &str {
+        match val {
+            Data::Unit => "Unit",
+            Data::Boolean(_) => "Bool",
+            Data::Integer(_) => "Int",
+            Data::Float(_) => "Float",
+            Data::String(_) => "String",
+            Data::Label(tag, _) | Data::Kind(tag) => tag.as_str(),
+            Data::Tuple(_) => "Tuple",
+            Data::List(_) => "List",
+            Data::Record(_) => "Record",
+            Data::Map(_) => "Map",
+            Data::Set(_) => "Set",
+            Data::Closure(_)
+            | Data::Lambda(_)
+            | Data::Builtin(_)
+            | Data::ProtocolMethod(_, _) => "Function",
+            Data::Effect(_, _) => "Effect",
+            Data::Protocol(_) => "Protocol",
+            _ => "Value",
+        }
+    }
+
+    fn protocol(&mut self) -> Result<(), Trace> {
+        let name = match self.stack.pop_data() {
+            Data::String(name) => name,
+            other => unreachable!("Expected String protocol name, found {:?}", other),
+        };
+        self.stack
+            .push_data(Data::Protocol(ProtocolHandle::fresh(name)));
+        self.done()
+    }
+
+    fn protocol_method(&mut self) -> Result<(), Trace> {
+        let method = match self.stack.pop_data() {
+            Data::String(name) => name,
+            other => unreachable!("Expected String protocol method name, found {:?}", other),
+        };
+        let proto = match self.stack.pop_data() {
+            Data::Protocol(p) => p,
+            other => unreachable!("Expected Data::Protocol handle, found {:?}", other),
+        };
+        self.stack.push_data(Data::ProtocolMethod(proto, method));
+        self.done()
+    }
+
+    fn extend_protocol(&mut self) -> Result<(), Trace> {
+        let count = self.next_number();
+        let mut pairs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let impl_fn = self.stack.pop_data();
+            let method_name = match self.stack.pop_data() {
+                Data::String(s) => s,
+                other => unreachable!("Expected String method name, found {:?}", other),
+            };
+            pairs.push((method_name, impl_fn));
+        }
+        pairs.reverse();
+
+        let tags = match self.stack.pop_data() {
+            Data::List(items) => items,
+            other => unreachable!("Expected target tags List, found {:?}", other),
+        };
+        let proto = match self.stack.pop_data() {
+            Data::Protocol(p) => p,
+            other => {
+                return Err(Trace::error(
+                    "Protocol",
+                    &format!("Cannot `extend` non-protocol value '{}'", other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+
+        let mut table = proto.0.impls.lock().unwrap();
+        for (method_name, impl_fn) in pairs {
+            for tag_data in tags.iter() {
+                if let Data::String(tag) = tag_data {
+                    table.insert((method_name.clone(), tag.clone()), impl_fn.clone());
+                }
+            }
+        }
+        drop(table);
+
+        self.stack.push_data(Data::Unit);
         self.done()
     }
 

@@ -3950,3 +3950,193 @@ rep = str-repeat ("ab", 3)
         .expect("formatted program should still compile and typecheck");
     assert_eq!(run(recompiled).unwrap(), val);
 }
+
+#[test]
+fn open_protocols_adt_dispatch_lifecycle_and_conditions() {
+    // 1. Primitives, recursive ADTs, higher-order `map`, cross-module extend,
+    //    `Any` fallback, and recoverable `Protocol-Not-Implemented` condition!
+    let src = r#"
+type Tree a =
+    | Leaf a
+    | Branch [Tree a]
+
+fmt-mod = mod {
+    protocol Describe = {
+        describe: a -> String
+    }
+
+    extend Int with Describe {
+        describe = n -> "Int(" + to-string n + ")"
+    }
+
+    extend String with Describe {
+        describe = s -> "Str(" + s + ")"
+    }
+}
+
+use fmt-mod.{Describe, describe}
+
+extend Tree with Describe {
+    describe = node -> match node {
+        | Leaf v -> "Leaf(" + to-string v + ")"
+        | Branch kids -> "Branch[" + str-join (", ", map (describe, kids)) + "]"
+    }
+}
+
+# Built-in function used directly as protocol implementation
+extend Bool with Describe {
+    describe = to-string
+}
+
+# Wildcard `Any` fallback on a separate protocol
+protocol Tag-Name = {
+    tag-name: a -> String
+}
+extend Int with Tag-Name {
+    tag-name = _ -> "int"
+}
+extend Any with Tag-Name {
+    tag-name = _ -> "other"
+}
+
+tree = Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]
+
+# Missing implementation raises recoverable `Protocol-Not-Implemented` condition
+recovered = handle (describe 3.5) {
+    | Protocol-Not-Implemented { protocol: p, method: m, tag: t } ->
+        resume (p + "." + m + ":" + t)
+}
+
+(
+    describe 42,
+    describe "kikko",
+    describe True,
+    describe tree,
+    map (describe, [1, 2]),
+    tag-name 99,
+    tag-name "hello",
+    recovered,
+)
+"#;
+    let (closure, _) = compile_with_prelude_checked(Source::source(src))
+        .expect("protocol program should typecheck");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::String("Int(42)".into()),
+            Data::String("Str(kikko)".into()),
+            Data::String("True".into()),
+            Data::String("Branch[Leaf(1), Branch[Leaf(2), Leaf(3)]]".into()),
+            Data::list(vec![
+                Data::String("Int(1)".into()),
+                Data::String("Int(2)".into()),
+            ]),
+            Data::String("int".into()),
+            Data::String("other".into()),
+            Data::String("Describe.describe:Float".into()),
+        ])
+    );
+
+    // 2. Mini Integrant-style `Lifecycle` protocol paired with `defer` and `Write`!
+    let mut out = Vec::new();
+    let port = {
+        let mut host = Host::new().with_io(&mut out);
+        let lifecycle_src = r#"
+effect Write
+
+protocol Lifecycle = {
+    start: a -> a
+    stop: a -> ()
+}
+
+extend Db-Pool with Lifecycle {
+    start = Db-Pool cfg -> {
+        Write ("start:db:" + cfg.url + ",")
+        Db-Pool { ..cfg, connected: True }
+    }
+    stop = Db-Pool cfg -> Write ("stop:db:" + cfg.url + ",")
+}
+
+extend Http-Server with Lifecycle {
+    start = Http-Server cfg -> {
+        Write ("start:http:" + to-string cfg.port + ",")
+        Http-Server { ..cfg, listening: True }
+    }
+    stop = Http-Server cfg -> Write ("stop:http:" + to-string cfg.port + ",")
+}
+
+boot = () -> {
+    db = start (Db-Pool { url: "pg://local", connected: False })
+    defer (stop db)
+    srv = start (Http-Server { port: 8080, listening: False })
+    defer (stop srv)
+    match srv {
+        | Http-Server cfg -> cfg.port
+    }
+}
+
+boot ()
+"#;
+        i64::deserialize(
+            host.eval_str(lifecycle_src)
+                .expect("lifecycle program must succeed"),
+        )
+        .unwrap()
+    };
+    assert_eq!(port, 8080);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "start:db:pg://local,start:http:8080,stop:http:8080,stop:db:pg://local,"
+    );
+
+    // 3. Static type-checker rejections for invalid `protocol` / `extend` usage.
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "protocol P = { f: a -> String }\nextend Int with P { g = x -> \"no\" }\n"
+        ))
+        .is_err(),
+        "unknown protocol method in extend must be rejected"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "protocol P = { f: a -> String, g: a -> Int }\nextend Int with P { f = x -> \"ok\" }\n"
+        ))
+        .is_err(),
+        "missing required protocol method in extend must be rejected"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "protocol P = { f: a -> String }\nextend Int with P { f = n -> n + 1 }\n"
+        ))
+        .is_err(),
+        "wrong return type in protocol extend must be rejected"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "protocol P = { id-self: a -> a }\nextend Db-Pool with P { id-self = Db-Pool _ -> Http-Server 1 }\n"
+        ))
+        .is_err(),
+        "mismatched nominal tag return type in a -> a method must be rejected"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "type Color = | Red | Blue\nprotocol P = { show: a -> String }\nextend Color with P { show = c -> match c { | Red -> \"r\" } }\n"
+        ))
+        .is_err(),
+        "non-exhaustive ADT match inside protocol extend must be rejected"
+    );
+
+    // 4. Incremental `Session` persistence across separate prompts!
+    let mut session = Session::with_prelude().unwrap();
+    session
+        .eval_str("protocol Render = { render: a -> String }")
+        .unwrap();
+    session
+        .eval_str("extend Int with Render { render = n -> \"#\" + to-string n }")
+        .unwrap();
+    assert_eq!(
+        session.eval_str("render 7").unwrap(),
+        Data::String("#7".into())
+    );
+}

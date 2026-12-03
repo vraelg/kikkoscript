@@ -11,8 +11,8 @@ use crate::{
         symbol::{SharedSymbol, SymbolTable, UniqueSymbol},
         tree::{
             Base, HandleArm, HandleArmMatch, HandleCapabilities, Lambda, MatchArm, Pattern,
-            RestartArm, ScopedHandle, ScopedHandleArm, ScopedLambda, ScopedModule, ScopedRestart,
-            UseImport, UseItems, CST, SST,
+            ProtocolDecl, ProtocolMethodSig, RestartArm, ScopedHandle, ScopedHandleArm,
+            ScopedLambda, ScopedModule, ScopedRestart, UseImport, UseItems, CST, SST,
         },
     },
 };
@@ -294,6 +294,41 @@ impl Hoister {
             }
             CST::Base(Base::Builtin(b)) => SST::Base(Base::Builtin(b)),
             CST::Base(Base::TypeDecl(td)) => SST::Base(Base::TypeDecl(td)),
+            CST::Base(Base::Protocol(decl)) => {
+                let proto_unique = self.resolve_bind(decl.sym.item, false, false);
+                let mut methods = Vec::with_capacity(decl.methods.len());
+                for m in decl.methods {
+                    let m_unique = self.resolve_bind(m.sym.item, false, false);
+                    methods.push(ProtocolMethodSig {
+                        name: m.name,
+                        sym: Spanned::new(m_unique, m.sym.span),
+                        ty: m.ty,
+                    });
+                }
+                SST::Base(Base::Protocol(ProtocolDecl {
+                    name: decl.name,
+                    sym: Spanned::new(proto_unique, decl.sym.span),
+                    methods,
+                }))
+            }
+            CST::Base(Base::Extend {
+                target,
+                target_span,
+                protocol,
+                methods,
+            }) => {
+                let sst_proto = self.walk(*protocol)?;
+                let mut sst_methods = Vec::with_capacity(methods.len());
+                for (m_name, m_expr) in methods {
+                    sst_methods.push((m_name, self.walk(m_expr)?));
+                }
+                SST::Base(Base::Extend {
+                    target,
+                    target_span,
+                    protocol: Box::new(sst_proto),
+                    methods: sst_methods,
+                })
+            }
             CST::Base(Base::TypeAscribe(expr, ty)) => {
                 SST::Base(Base::TypeAscribe(Box::new(self.walk(*expr)?), ty))
             }

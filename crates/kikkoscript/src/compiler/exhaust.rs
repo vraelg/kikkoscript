@@ -265,7 +265,8 @@ where
         | Ty::Set(_)
         | Ty::Var(_)
         | Ty::Function { .. }
-        | Ty::EffectHandle { .. } => None,
+        | Ty::EffectHandle { .. }
+        | Ty::ProtocolHandle { .. } => None,
     }
 }
 

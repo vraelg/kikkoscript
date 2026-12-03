@@ -149,6 +149,21 @@ impl Desugarer {
             Base::Effect(s, name) => Base::Effect(s, name),
             Base::Builtin(b) => Base::Builtin(b),
             Base::TypeDecl(td) => Base::TypeDecl(td),
+            Base::Protocol(decl) => Base::Protocol(decl),
+            Base::Extend {
+                target,
+                target_span,
+                protocol,
+                methods,
+            } => Base::Extend {
+                target,
+                target_span,
+                protocol: Box::new(Desugarer::walk(*protocol)?),
+                methods: methods
+                    .into_iter()
+                    .map(|(m, e)| Ok((m, Desugarer::walk(e)?)))
+                    .collect::<Result<Vec<_>, Syntax>>()?,
+            },
             Base::TypeAscribe(e, ty) => Base::TypeAscribe(Box::new(Desugarer::walk(*e)?), ty),
             Base::Raise(e) => Base::Raise(Box::new(Desugarer::walk(*e)?)),
             Base::Warn(e) => Base::Warn(Box::new(Desugarer::walk(*e)?)),

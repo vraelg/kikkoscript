@@ -238,6 +238,12 @@ impl Session {
                 AST::Base(Base::Effect(_, name)) => {
                     newly_bound.insert(name.clone(), false);
                 }
+                AST::Base(Base::Protocol(decl)) => {
+                    newly_bound.insert(decl.name.clone(), false);
+                    for m in &decl.methods {
+                        newly_bound.insert(m.name.clone(), false);
+                    }
+                }
                 AST::Base(Base::Use(spec)) => {
                     if let UseItems::Named(entries) = &spec.items {
                         for (_, local_sym) in entries {
@@ -292,6 +298,9 @@ impl Session {
                     | Base::DeclareMut(_, _)
                     | Base::MutAssign(_, _)
                     | Base::Effect(_, _)
+                    | Base::TypeDecl(_)
+                    | Base::Protocol(_)
+                    | Base::Extend { .. }
                     | Base::Use(_)
             )
         );

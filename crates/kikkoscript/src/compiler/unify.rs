@@ -37,8 +37,9 @@ use crate::{
     construct::{
         symbol::{SharedSymbol, UniqueSymbol},
         tree::{
-            Base, BinOp, HandleArmMatch, MatchArm, Pattern, ScopedHandle, ScopedLambda,
-            ScopedModule, ScopedRestart, TypeDecl, TypeDeclBody, TypeExpr, UnaryOp, SST,
+            Base, BinOp, HandleArmMatch, MatchArm, Pattern, ProtocolDecl, ScopedHandle,
+            ScopedLambda, ScopedModule, ScopedRestart, TypeDecl, TypeDeclBody, TypeExpr, UnaryOp,
+            SST,
         },
     },
 };
@@ -58,6 +59,12 @@ enum TypeDef {
         params: Vec<SharedSymbol>,
         target: Spanned<TypeExpr>,
     },
+}
+
+#[derive(Debug, Clone)]
+struct ProtocolDef {
+    name: String,
+    methods: Vec<(String, Spanned<TypeExpr>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +110,10 @@ pub struct Unifier {
     ctor_to_adt: HashMap<String, String>,
     /// Guard depth for transparent `type` alias expansion to catch cyclic aliases.
     alias_depth: usize,
+    /// Next generative static identity for `protocol Name = { ... }`.
+    next_protocol_id: u64,
+    /// Declared open protocols keyed by static protocol ID.
+    protocols: HashMap<u64, ProtocolDef>,
 }
 
 impl Unifier {
@@ -123,6 +134,8 @@ impl Unifier {
             type_defs: HashMap::new(),
             ctor_to_adt: HashMap::new(),
             alias_depth: 0,
+            next_protocol_id: 1,
+            protocols: HashMap::new(),
         }
     }
 
@@ -164,6 +177,16 @@ impl Unifier {
                     SST::Base(Base::Effect(sym, name)) => {
                         if let Some(scheme) = unifier.env.get(sym) {
                             named.insert(name.clone(), unifier.resolve_scheme(scheme));
+                        }
+                    }
+                    SST::Base(Base::Protocol(decl)) => {
+                        if let Some(scheme) = unifier.env.get(&decl.sym.item) {
+                            named.insert(decl.name.clone(), unifier.resolve_scheme(scheme));
+                        }
+                        for m in &decl.methods {
+                            if let Some(scheme) = unifier.env.get(&m.sym.item) {
+                                named.insert(m.name.clone(), unifier.resolve_scheme(scheme));
+                            }
                         }
                     }
                     _ => {}
@@ -262,6 +285,7 @@ impl Unifier {
                 arg: Box::new(self.resolve_ty(&arg)),
                 ret: Box::new(self.resolve_ty(&ret)),
             },
+            Ty::ProtocolHandle { id, name } => Ty::ProtocolHandle { id, name },
         }
     }
 
@@ -415,6 +439,7 @@ impl Unifier {
                 self.collect_unbound_vars(&arg, min_level_exclusive, ty_out, row_out);
                 self.collect_unbound_vars(&ret, min_level_exclusive, ty_out, row_out);
             }
+            Ty::ProtocolHandle { .. } => {}
         }
     }
 
@@ -485,6 +510,7 @@ impl Unifier {
                 self.clamp_levels(&arg, max_level);
                 self.clamp_levels(&ret, max_level);
             }
+            Ty::ProtocolHandle { .. } => {}
         }
     }
 
@@ -554,6 +580,7 @@ impl Unifier {
                 arg: Box::new(self.apply_subst(&arg, ty_subst, row_subst)),
                 ret: Box::new(self.apply_subst(&ret, ty_subst, row_subst)),
             },
+            Ty::ProtocolHandle { id, name } => Ty::ProtocolHandle { id, name },
         }
     }
 
@@ -739,6 +766,11 @@ impl Unifier {
                 self.unify(&constructed, &fr, span)
             }
 
+            (
+                Ty::ProtocolHandle { id: id1, .. },
+                Ty::ProtocolHandle { id: id2, .. },
+            ) if id1 == id2 => Ok(()),
+
             (left, right) => Err(Syntax::error(
                 &format!(
                     "Type mismatch: cannot unify `{}` with `{}`",
@@ -888,6 +920,7 @@ impl Unifier {
                 self.occurs_and_adjust_ty(target_var, target_level, &arg, span)?;
                 self.occurs_and_adjust_ty(target_var, target_level, &ret, span)
             }
+            Ty::ProtocolHandle { .. } => Ok(()),
         }
     }
 
@@ -970,6 +1003,7 @@ impl Unifier {
                 self.occurs_row_in_ty(target_row, target_level, &arg, span)?;
                 self.occurs_row_in_ty(target_row, target_level, &ret, span)
             }
+            Ty::ProtocolHandle { .. } => Ok(()),
         }
     }
 
@@ -1337,10 +1371,38 @@ impl Unifier {
                         Ty::Record(row) => self.flatten_field_row(&row),
                         _ => (BTreeMap::new(), Some(self.fresh_field_row_var())),
                     };
+                    // For open record parameters (`{ ..rec, k: v }`), split any
+                    // updated key not yet observed on `base` out of its row tail
+                    // so Rémy row disjointness is preserved and `a -> a` updates
+                    // never form a self-referential row cycle. Closed records
+                    // (`tail == None`) may freely extend with new fields.
+                    let out_tail = if let Some(base_tail) = tail {
+                        let mut extra_on_base = BTreeMap::new();
+                        for (name, _) in &updated_vals {
+                            if !result_fields.contains_key(name) {
+                                extra_on_base
+                                    .insert(name.clone(), self.fresh_ty_var(VarKind::Any));
+                            }
+                        }
+                        if extra_on_base.is_empty() {
+                            Some(base_tail)
+                        } else {
+                            let rest_tail = self.fresh_field_row_var();
+                            let min_lvl = self.row_level(base_tail);
+                            self.row_vars[rest_tail.0] =
+                                RowVarState::UnboundField { level: min_lvl };
+                            self.row_vars[base_tail.0] = RowVarState::LinkField(
+                                FieldRow::from_fields(extra_on_base, Some(rest_tail)),
+                            );
+                            Some(rest_tail)
+                        }
+                    } else {
+                        None
+                    };
                     for (name, val_ty) in updated_vals {
                         result_fields.insert(name, val_ty);
                     }
-                    Ok(Ty::Record(FieldRow::from_fields(result_fields, tail)))
+                    Ok(Ty::Record(FieldRow::from_fields(result_fields, out_tail)))
                 }
 
                 Base::Field(rec, field) => {
@@ -1391,6 +1453,21 @@ impl Unifier {
                 Base::TypeDecl(td) => {
                     self.register_type_decl(td, span)?;
                     self.validate_type_decl(td, span)?;
+                    Ok(Ty::Unit)
+                }
+
+                Base::Protocol(decl) => {
+                    self.infer_protocol(decl)?;
+                    Ok(Ty::Unit)
+                }
+
+                Base::Extend {
+                    target,
+                    target_span,
+                    protocol,
+                    methods,
+                } => {
+                    self.infer_extend(target, target_span, protocol, methods, eff, span)?;
                     Ok(Ty::Unit)
                 }
 
@@ -2006,6 +2083,175 @@ impl Unifier {
         };
         self.ann_var_scopes.pop();
         res
+    }
+
+    fn infer_protocol(&mut self, decl: &ProtocolDecl<UniqueSymbol>) -> Result<(), Syntax> {
+        let id = self.next_protocol_id;
+        self.next_protocol_id += 1;
+
+        let mut method_defs = Vec::with_capacity(decl.methods.len());
+        for m in &decl.methods {
+            self.level += 1;
+            self.ann_var_scopes.push(HashMap::new());
+            let resolved = self.resolve_type_expr(&m.ty);
+            self.ann_var_scopes.pop();
+            let resolved = match resolved {
+                Ok(ty) => ty,
+                Err(err) => {
+                    self.level -= 1;
+                    return Err(err);
+                }
+            };
+            if !matches!(self.prune_ty(&resolved), Ty::Function { .. }) {
+                self.level -= 1;
+                return Err(Syntax::error(
+                    &format!(
+                        "Protocol method `{}.{}` must have a function type (e.g. `a -> String`), found `{}`",
+                        decl.name,
+                        m.name,
+                        self.resolve_ty(&resolved)
+                    ),
+                    &m.ty.span,
+                ));
+            }
+            self.level -= 1;
+            let scheme = self.generalize(&resolved);
+            self.env.insert(m.sym.item, scheme);
+            method_defs.push((m.name.clone(), m.ty.clone()));
+        }
+
+        self.protocols.insert(
+            id,
+            ProtocolDef {
+                name: decl.name.clone(),
+                methods: method_defs,
+            },
+        );
+        self.env.insert(
+            decl.sym.item,
+            Scheme::mono(Ty::ProtocolHandle {
+                id,
+                name: decl.name.clone(),
+            }),
+        );
+        Ok(())
+    }
+
+    fn resolve_extend_target_ty(&mut self, target: &str) -> Result<Ty, Syntax> {
+        match target {
+            "Int" => Ok(Ty::Int),
+            "Float" => Ok(Ty::Float),
+            "Bool" => Ok(Ty::Bool),
+            "String" => Ok(Ty::String),
+            "Unit" => Ok(Ty::Unit),
+            "List" => Ok(Ty::List(Box::new(self.fresh_ty_var(VarKind::Any)))),
+            "Map" => Ok(Ty::Map(
+                Box::new(self.fresh_ty_var(VarKind::Any)),
+                Box::new(self.fresh_ty_var(VarKind::Any)),
+            )),
+            "Set" => Ok(Ty::Set(Box::new(self.fresh_ty_var(VarKind::Any)))),
+            "Record" => Ok(Ty::Record(self.fresh_field_row())),
+            "Tuple" | "Function" | "Any" => Ok(self.fresh_ty_var(VarKind::Any)),
+            other => {
+                if let Some(TypeDef::Adt(adt)) = self.type_defs.get(other).cloned() {
+                    let params = adt
+                        .params
+                        .iter()
+                        .map(|_| self.fresh_ty_var(VarKind::Any))
+                        .collect();
+                    return Ok(Ty::Named(adt.name, params));
+                }
+                if let Some((_, adt_ty, _)) = self.instantiate_adt_ctor(other)? {
+                    return Ok(adt_ty);
+                }
+                Ok(Ty::Variant(FieldRow::Extend {
+                    label: other.to_string(),
+                    ty: Box::new(self.fresh_ty_var(VarKind::Any)),
+                    tail: Box::new(FieldRow::Empty),
+                }))
+            }
+        }
+    }
+
+    fn infer_extend(
+        &mut self,
+        target: &str,
+        target_span: &Span,
+        protocol: &Spanned<SST>,
+        methods: &[(String, Spanned<SST>)],
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let proto_ty = self.infer(protocol, eff)?;
+        let proto_id = match self.prune_ty(&proto_ty) {
+            Ty::ProtocolHandle { id, .. } => id,
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected a protocol handle after `with`, found `{}`",
+                        self.resolve_ty(&other)
+                    ),
+                    &protocol.span,
+                ))
+            }
+        };
+        let proto_def = self.protocols.get(&proto_id).cloned().ok_or_else(|| {
+            Syntax::error("Unknown protocol handle in `extend`", &protocol.span)
+        })?;
+
+        let sig_map: HashMap<&str, &Spanned<TypeExpr>> = proto_def
+            .methods
+            .iter()
+            .map(|(n, ty)| (n.as_str(), ty))
+            .collect();
+
+        let mut provided: HashSet<&str> = HashSet::new();
+        for (m_name, m_expr) in methods {
+            if !sig_map.contains_key(m_name.as_str()) {
+                return Err(Syntax::error(
+                    &format!("Protocol `{}` has no method `{}`", proto_def.name, m_name),
+                    &m_expr.span,
+                ));
+            }
+            provided.insert(m_name.as_str());
+        }
+        for (req_name, _) in &proto_def.methods {
+            if !provided.contains(req_name.as_str()) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Missing implementation of method `{}` when extending `{}` with protocol `{}`",
+                        req_name, target, proto_def.name
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        for (m_name, m_expr) in methods {
+            let target_ty = self.resolve_extend_target_ty(target)?;
+            let sig_te = sig_map[m_name.as_str()];
+
+            self.ann_var_scopes.push(HashMap::new());
+            let sig_ty = self.resolve_type_expr(sig_te);
+            self.ann_var_scopes.pop();
+            let sig_ty = sig_ty?;
+
+            let (sig_arg, sig_ret, sig_eff) = match self.prune_ty(&sig_ty) {
+                Ty::Function { arg, ret, effect } => (*arg, *ret, effect),
+                _ => unreachable!("Protocol methods are validated to be functions"),
+            };
+            self.unify(&sig_arg, &target_ty, target_span)?;
+
+            let impl_ty = self.infer(m_expr, eff)?;
+            let expected_fn = Ty::Function {
+                arg: Box::new(sig_arg),
+                ret: Box::new(sig_ret),
+                effect: sig_eff,
+            };
+            self.unify(&impl_ty, &expected_fn, &m_expr.span)?;
+        }
+
+        Ok(())
     }
 
     /// Instantiates a declared ADT constructor with fresh type parameters,
@@ -2778,7 +3024,8 @@ fn is_non_expansive(sst: &Spanned<SST>) -> bool {
             | Base::Label(_, _)
             | Base::Effect(_, _)
             | Base::Builtin(_)
-            | Base::TypeDecl(_) => true,
+            | Base::TypeDecl(_)
+            | Base::Protocol(_) => true,
             Base::TypeAscribe(e, _) => is_non_expansive(e),
             Base::Tuple(xs) | Base::List(xs) => xs.iter().all(is_non_expansive),
             Base::Record(fs) => fs.iter().all(|(_, v)| is_non_expansive(v)),
@@ -2857,7 +3104,16 @@ fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymbol>) {
             | Base::Effect(_, _)
             | Base::Builtin(_)
             | Base::TypeDecl(_)
+            | Base::Protocol(_)
             | Base::Use(_) => {}
+            Base::Extend {
+                protocol, methods, ..
+            } => {
+                collect_sst_refs(protocol, refs);
+                for (_, expr) in methods {
+                    collect_sst_refs(expr, refs);
+                }
+            }
             Base::Symbol(sym) => {
                 refs.insert(*sym);
             }

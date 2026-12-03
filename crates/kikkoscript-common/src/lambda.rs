@@ -92,6 +92,7 @@ impl Lambda {
             Opcode::List => vec![usize::MAX],
             Opcode::Record => vec![usize::MAX],
             Opcode::RecordUpdate => vec![usize::MAX],
+            Opcode::ExtendProtocol => vec![usize::MAX],
             Opcode::UnData => vec![],
             Opcode::UnLabel => vec![],
             Opcode::UnTuple => vec![usize::MAX], // TODO: stricter bounds
@@ -127,6 +128,8 @@ impl Lambda {
             | Opcode::Restart
             | Opcode::IsCondition
             | Opcode::Defer
+            | Opcode::Protocol
+            | Opcode::ProtocolMethod
             | Opcode::Noop => vec![],
         }
     }

@@ -145,6 +145,22 @@ pub struct RestartArm<T, S> {
     pub body: T,
 }
 
+/// A single method signature inside `protocol Name = { method: Type, ... }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtocolMethodSig<S> {
+    pub name: String,
+    pub sym: Spanned<S>,
+    pub ty: Spanned<TypeExpr>,
+}
+
+/// An open protocol declaration (`protocol Name = { m1: T1, ... }`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtocolDecl<S> {
+    pub name: String,
+    pub sym: Spanned<S>,
+    pub methods: Vec<ProtocolMethodSig<S>>,
+}
+
 /// What bindings a `use` import brings into the current lexical scope.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UseItems<S> {
@@ -223,6 +239,16 @@ pub enum Base<T, S> {
     Builtin(Builtin),
     /// Named algebraic data type or type alias declaration (`type Tree a = ...`).
     TypeDecl(TypeDecl),
+    /// Lexically scoped open protocol declaration (`protocol Name = { ... }`).
+    Protocol(ProtocolDecl<S>),
+    /// Extends a built-in type, declared ADT, or nominal label with a protocol
+    /// (`extend Target with Proto { method = fn, ... }`).
+    Extend {
+        target: String,
+        target_span: Span,
+        protocol: Box<T>,
+        methods: Vec<(String, T)>,
+    },
     /// Optional inline type ascription (`expr: Type`), verified by `Unifier`
     /// and erased cleanly during bytecode generation.
     TypeAscribe(Box<T>, Spanned<TypeExpr>),

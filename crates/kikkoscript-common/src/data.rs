@@ -4,7 +4,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     f64,
     fmt::{Debug, Display, Formatter, Result},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        Arc, Mutex,
+    },
 };
 
 use crate::{closure::Closure, effect::EffectId, lambda::Lambda};
@@ -165,6 +168,57 @@ impl PartialOrd for ContinuationHandle {
     }
 }
 
+static NEXT_PROTOCOL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Runtime dispatch table for a lexically scoped open `protocol`.
+pub struct ProtocolInner {
+    pub id: u64,
+    pub name: String,
+    /// Maps `(method_name, dispatch_tag)` to the implementation `Data::Closure`.
+    pub impls: Mutex<BTreeMap<(String, String), Data>>,
+}
+
+/// First-class, generative handle to an open protocol (`protocol Name = { ... }`).
+#[derive(Clone)]
+pub struct ProtocolHandle(pub Arc<ProtocolInner>);
+
+impl ProtocolHandle {
+    pub fn fresh(name: String) -> Self {
+        let id = NEXT_PROTOCOL_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        ProtocolHandle(Arc::new(ProtocolInner {
+            id,
+            name,
+            impls: Mutex::new(BTreeMap::new()),
+        }))
+    }
+}
+
+impl Debug for ProtocolHandle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "ProtocolHandle({}, {:?})", self.0.id, self.0.name)
+    }
+}
+
+impl PartialEq for ProtocolHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id == other.0.id
+    }
+}
+
+impl Eq for ProtocolHandle {}
+
+impl Ord for ProtocolHandle {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.id.cmp(&other.0.id)
+    }
+}
+
+impl PartialOrd for ProtocolHandle {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 // TODO: separate VM data from parser data
 
 /// Built-in KikkoScript datatypes.
@@ -190,6 +244,12 @@ pub enum Data {
 
     /// First-class built-in pure VM primitive (e.g. `map-assoc`, `set-union`).
     Builtin(Builtin),
+
+    /// A lexically scoped open protocol handle (`protocol Describe = { ... }`).
+    Protocol(ProtocolHandle),
+
+    /// A first-class callable method bound to a [`ProtocolHandle`].
+    ProtocolMethod(ProtocolHandle, String),
 
     /// A first-class algebraic effect handle with a generative nominal
     /// [`EffectId`] that yields to an enclosing `handle` block or host
@@ -279,6 +339,8 @@ impl Data {
             Data::RestartInvoker(_) => 17,
             Data::RestartChecker(_) => 18,
             Data::Decliner(_) => 19,
+            Data::Protocol(_) => 20,
+            Data::ProtocolMethod(_, _) => 21,
         }
     }
 }
@@ -336,6 +398,10 @@ impl Ord for Data {
             | (Data::RestartInvoker(a), Data::RestartInvoker(b))
             | (Data::Decliner(a), Data::Decliner(b)) => a.cmp(b),
             (Data::RestartChecker(a), Data::RestartChecker(b)) => a.as_slice().cmp(b.as_slice()),
+            (Data::Protocol(a), Data::Protocol(b)) => a.cmp(b),
+            (Data::ProtocolMethod(p1, m1), Data::ProtocolMethod(p2, m2)) => {
+                p1.cmp(p2).then_with(|| m1.cmp(m2))
+            }
             _ => unreachable!("discriminant_rank matched identically"),
         }
     }
@@ -361,6 +427,8 @@ impl Display for Data {
             Data::Lambda(_) => write!(f, "Lambda"),
             Data::Closure(_) => write!(f, "Function"),
             Data::Builtin(b) => write!(f, "Builtin({})", b.name()),
+            Data::Protocol(p) => write!(f, "Protocol({})", p.0.name),
+            Data::ProtocolMethod(p, m) => write!(f, "ProtocolMethod({}.{})", p.0.name, m),
             Data::Effect(_, name) => write!(f, "Effect({})", name),
             Data::Continuation(_) => write!(f, "Continuation"),
             Data::RestartInvoker(_) => write!(f, "RestartInvoker"),
@@ -435,6 +503,8 @@ impl Debug for Data {
             Data::Lambda(_) => write!(f, "Function(...)"),
             Data::Closure(_c) => write!(f, "Closure(...)"),
             Data::Builtin(b) => write!(f, "Builtin({:?})", b),
+            Data::Protocol(p) => write!(f, "Protocol({:?})", p),
+            Data::ProtocolMethod(p, m) => write!(f, "ProtocolMethod({:?}, {:?})", p, m),
             Data::Effect(id, name) => write!(f, "Effect({}, {:?})", id.0, name),
             Data::Continuation(_) => write!(f, "Continuation(...)"),
             Data::RestartInvoker(_) => write!(f, "RestartInvoker(...)"),
