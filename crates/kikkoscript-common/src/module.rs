@@ -2,6 +2,7 @@ use std::{fs, path::Path, rc::Rc};
 
 use crate::source::Source;
 
+#[derive(Debug, Clone)]
 pub struct Module {
     source: Rc<Source>,
     children: Vec<Module>,
@@ -13,12 +14,35 @@ pub const EXTENSION: &str = "kk";
 // TODO: handle symlinks, ugh
 
 impl Module {
+    /// Constructs a `Module` directly from an in-memory [`Source`] and child
+    /// modules (useful for embedded hosts and virtual module trees).
+    pub fn from_parts(source: Rc<Source>, children: Vec<Module>) -> Module {
+        Module { source, children }
+    }
+
     pub fn source(&self) -> &Rc<Source> {
         &self.source
     }
 
     pub fn children(&self) -> &[Module] {
         &self.children
+    }
+
+    /// Derives this module's identifier from its source path:
+    /// - A directory entrypoint `<dir>/main.kk` is named `<dir>`.
+    /// - A file module `<name>.kk` is named `<name>`.
+    pub fn name(&self) -> Option<String> {
+        let stem = self.source.path.file_stem()?.to_str()?;
+        if stem == ENTRY_POINT {
+            self.source
+                .path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+        } else {
+            Some(stem.to_owned())
+        }
     }
 
     pub fn new_from_dir(entry_path: &Path) -> Result<Module, String> {
@@ -94,6 +118,7 @@ impl Module {
             )
         })?;
 
+        children.sort_by(|a, b| a.name().cmp(&b.name()));
         Ok(Module { source, children })
     }
 }

@@ -6,7 +6,10 @@ use crate::{
     construct::{
         scope::Scope,
         symbol::{SharedSymbol, SymbolTable, UniqueSymbol},
-        tree::{Base, Lambda, MatchArm, Pattern, ScopedLambda, ScopedModule, CST, SST},
+        tree::{
+            Base, Lambda, MatchArm, Pattern, ScopedLambda, ScopedModule, UseImport, UseItems, CST,
+            SST,
+        },
     },
 };
 
@@ -24,6 +27,23 @@ use crate::{
 // integer 2. Build up a table of which symbols are
 // accessible in what scopes.
 
+/// Compile-time export layout of a statically known `mod { ... }` binding,
+/// enabling wildcard imports (`use math.{..}`, `use outer.inner.{..}`) and
+/// re-exported submodules while preserving 100% static lexical scoping.
+#[derive(Debug, Clone)]
+struct ModuleShape {
+    exports: Vec<(String, SharedSymbol, Option<ModuleShape>)>,
+}
+
+impl ModuleShape {
+    fn find_field(&self, name: &str) -> Option<ModuleShape> {
+        self.exports
+            .iter()
+            .find(|(field, _, _)| field == name)
+            .and_then(|(_, _, sub)| sub.clone())
+    }
+}
+
 /// Keeps track of:
 /// 1. Local and nonlocal variables in each scope.
 /// 2. All variables declared.
@@ -37,6 +57,8 @@ pub struct Hoister {
     /// Reverse lookup from `SharedSymbol` to its original source name (used
     /// for exporting named bindings from `mod { ... }` scopes).
     shared_names: HashMap<SharedSymbol, String>,
+    /// Static export layouts of known module bindings (used for `use m.{..}`).
+    module_shapes: HashMap<UniqueSymbol, ModuleShape>,
     /// Keeps track of variables that were referenced before
     /// assignment.
     unresolved_hoists: HashMap<SharedSymbol, Spanned<UniqueSymbol>>,
@@ -51,6 +73,7 @@ impl Hoister {
             scopes: vec![Scope::new()],
             symbol_table: SymbolTable::new(),
             shared_names,
+            module_shapes: HashMap::new(),
             unresolved_hoists: HashMap::new(),
         }
     }
@@ -194,6 +217,7 @@ impl Hoister {
             )),
             CST::Base(Base::Match(scrutinee, arms)) => self.match_expr(*scrutinee, arms)?,
             CST::Base(Base::Module(body)) => self.module(*body)?,
+            CST::Base(Base::Use(spec)) => self.use_import(spec, tree.span.clone())?,
             CST::Base(Base::Effect(symbol, name)) => {
                 let unique = self.resolve_assign(symbol, false);
                 SST::Base(Base::Effect(unique, name))
@@ -350,6 +374,106 @@ impl Hoister {
         Spanned::new(item, pattern.span)
     }
 
+    /// Computes the compile-time [`ModuleShape`] of a hoisted expression when
+    /// it refers to a statically known `mod { ... }` (directly, via an alias,
+    /// or via nested field projections such as `outer.inner`).
+    fn shape_of_sst(&self, sst: &SST) -> Option<ModuleShape> {
+        match sst {
+            SST::ScopedModule(module) => {
+                let exports = module
+                    .exports
+                    .iter()
+                    .map(|(name, unique)| {
+                        let shared = self.symbol_table.name(unique);
+                        let sub = self.module_shapes.get(unique).cloned();
+                        (name.clone(), shared, sub)
+                    })
+                    .collect();
+                Some(ModuleShape { exports })
+            }
+            SST::Base(Base::Symbol(unique)) => self.module_shapes.get(unique).cloned(),
+            SST::Base(Base::Field(rec, field)) => {
+                self.shape_of_sst(&rec.item)?.find_field(field)
+            }
+            _ => None,
+        }
+    }
+
+    fn record_shape(&mut self, pattern: &Pattern<UniqueSymbol>, rhs: &SST) {
+        if let Pattern::Symbol(unique) = pattern {
+            if let Some(shape) = self.shape_of_sst(rhs) {
+                self.module_shapes.insert(*unique, shape);
+            }
+        }
+    }
+
+    /// Lowers a `use` import into a local structural record destructuring
+    /// (`Base::Assign(Pattern::Record(...), target_expr)`).
+    ///
+    /// Imported names are always bound locally via `resolve_assign_module_local`
+    /// so `use` inside a function or `mod { ... }` never mutates an identically
+    /// named binding in an enclosing scope. Wildcard imports (`use m.{..}`)
+    /// expand against `self.module_shapes` at hoist time, requiring zero runtime
+    /// dynamic scope lookup.
+    fn use_import(&mut self, spec: UseImport<SharedSymbol>, span: Span) -> Result<SST, Syntax> {
+        let root_unique = self.resolve_symbol(spec.root.item, spec.root.span.clone());
+        let mut target = Spanned::new(SST::Base(Base::Symbol(root_unique)), spec.root.span);
+        for seg in spec.path {
+            let combined = Span::combine(&target.span, &seg.span);
+            target = Spanned::new(SST::Base(Base::field(target, seg.item)), combined);
+        }
+
+        let target_shape = self.shape_of_sst(&target.item);
+
+        match spec.items {
+            UseItems::Named(entries) => {
+                let mut record_pats = Vec::with_capacity(entries.len());
+                for (field_name, local_sym) in entries {
+                    let unique = self.resolve_assign_module_local(local_sym.item);
+                    if let Some(sub) = target_shape
+                        .as_ref()
+                        .and_then(|s| s.find_field(&field_name))
+                    {
+                        self.module_shapes.insert(unique, sub);
+                    }
+                    record_pats.push((field_name, Spanned::new(Pattern::Symbol(unique), local_sym.span)));
+                }
+                Ok(SST::Base(Base::assign(
+                    Spanned::new(Pattern::Record(record_pats), span),
+                    target,
+                )))
+            }
+            UseItems::Wildcard => {
+                let shape = target_shape.ok_or_else(|| {
+                    Syntax::error(
+                        "Wildcard import `use ...{..}` requires a statically known module; list fields explicitly like `use m.{a, b}`",
+                        &span,
+                    )
+                })?;
+
+                if shape.exports.is_empty() {
+                    return Ok(SST::Base(Base::assign(
+                        Spanned::new(Pattern::Wildcard, span),
+                        target,
+                    )));
+                }
+
+                let mut record_pats = Vec::with_capacity(shape.exports.len());
+                for (field_name, shared, sub) in shape.exports {
+                    let unique = self.resolve_assign_module_local(shared);
+                    if let Some(sub_shape) = sub {
+                        self.module_shapes.insert(unique, sub_shape);
+                    }
+                    record_pats.push((field_name, Spanned::new(Pattern::Symbol(unique), span.clone())));
+                }
+                Ok(SST::Base(Base::assign(
+                    Spanned::new(Pattern::Record(record_pats), span),
+                    target,
+                )))
+            }
+        }
+    }
+
     /// Hoists a `mod { ... }` block into an isolated [`ScopedModule`].
     ///
     /// Top-level `pattern = expr` bindings and `effect` declarations inside the
@@ -368,6 +492,7 @@ impl Hoister {
                         CST::Base(Base::Assign(pattern, expression)) => {
                             let sst_pattern = self.walk_module_pattern(pattern);
                             let sst_expression = self.walk(*expression)?;
+                            self.record_shape(&sst_pattern.item, &sst_expression.item);
                             SST::Base(Base::assign(sst_pattern, sst_expression))
                         }
                         CST::Base(Base::Effect(symbol, name)) => {
@@ -612,6 +737,7 @@ impl Hoister {
     ) -> Result<SST, Syntax> {
         let sst_pattern = self.walk_pattern(pattern, false);
         let sst_expression = self.walk(expression)?;
+        self.record_shape(&sst_pattern.item, &sst_expression.item);
 
         return Ok(SST::Base(Base::assign(sst_pattern, sst_expression)));
     }

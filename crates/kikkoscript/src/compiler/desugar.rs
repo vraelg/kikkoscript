@@ -105,6 +105,7 @@ impl Desugarer {
             ),
             Base::Field(rec, name) => Base::field(Desugarer::walk(*rec), name),
             Base::Module(m) => Base::module(Desugarer::walk(*m)),
+            Base::Use(spec) => Base::Use(spec),
             Base::Block(b) => Base::Block(b.into_iter().map(Desugarer::walk).collect()),
             Base::Call(f, a) => Base::call(Desugarer::walk(*f), Desugarer::walk(*a)),
             Base::Assign(p, e) => Base::assign(p, Desugarer::walk(*e)),

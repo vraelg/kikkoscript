@@ -754,3 +754,188 @@ m.secret
         .expect_err("match arm local must not be exported from mod");
     assert!(err.to_string().contains("no field `secret`"));
 }
+
+#[test]
+fn use_imports_named_aliased_wildcard_and_scoped() {
+    let src = r#"
+math = mod {
+    pi = 3
+    square = n -> n * n
+}
+
+outer = mod {
+    inner = mod {
+        secret = 7
+        bump = n -> n + secret
+    }
+}
+
+reexport = mod {
+    use math.{..}
+    quad = n -> square (square n)
+}
+
+# Wildcard import from re-exported module & nested submodule
+use reexport.{quad}
+use outer.inner.{..}
+
+# Aliased import and single-item import
+use math.{square: sq}
+use math.pi
+
+# Function-scoped `use` must NOT clobber outer `square`
+square = n -> n + 100
+use_inside_fn = () -> {
+    use math.{square}
+    square 4
+}
+
+# Explicit `use` also works on functor-returned runtime records
+make_adder = base -> mod {
+    add = n -> n + base
+    twice = n -> add (add n)
+}
+add5 = make_adder 5
+use add5.{add, twice: add_twice}
+
+(
+    quad 2,
+    bump 3,
+    sq 5,
+    pi,
+    use_inside_fn (),
+    square 4,
+    add 1,
+    add_twice 1,
+)
+"#;
+    let closure = compile(Source::source(src)).expect("use imports should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(16),
+            Data::Integer(10),
+            Data::Integer(25),
+            Data::Integer(3),
+            Data::Integer(16),
+            Data::Integer(104),
+            Data::Integer(6),
+            Data::Integer(11),
+        ])
+    );
+
+    // Wildcard import of a module that exports an `effect`
+    let src_eff = r#"
+io = mod {
+    effect Write
+    say = msg -> Write msg
+}
+use io.{..}
+Write "a"
+say "b"
+"#;
+    let closure = compile(Source::source(src_eff)).expect("effect export/use should compile");
+    let mut out = Vec::new();
+    run_with_handler(closure, |mut eff| {
+        kernel::handle_io(&mut eff, &mut out)
+            .unwrap_or_else(|| Err(format!("Unhandled effect `{}`", eff.name())))
+    })
+    .unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "ab");
+
+    // Wildcard import on a non-static runtime record returns a clear Syntax error
+    let src_dyn_wildcard = r#"
+r = { a: 1, b: 2 }
+use r.{..}
+a
+"#;
+    let err = compile(Source::source(src_dyn_wildcard))
+        .expect_err("wildcard import of non-static record must fail at compile time");
+    assert!(err.to_string().contains("statically known module"));
+}
+
+#[test]
+fn multi_file_module_tree_loading_and_cycle_detection() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("kikkoscript_mod_test_{}", nonce));
+    let src_dir = root.join("src");
+    let geom_dir = src_dir.join("geom");
+    fs::create_dir_all(&geom_dir).unwrap();
+
+    // `a.kk` depends at top-level on `b.kk` even though `a` < `b` alphabetically.
+    fs::write(
+        src_dir.join("a.kk"),
+        "use b.{base}\ncomputed = base * 2\n",
+    )
+    .unwrap();
+    fs::write(src_dir.join("b.kk"), "base = 21\n").unwrap();
+    fs::write(
+        geom_dir.join("constants.kk"),
+        "pi = 3\n",
+    )
+    .unwrap();
+    fs::write(
+        geom_dir.join("main.kk"),
+        "use constants.{pi}\nuse a.{computed}\narea = r -> pi * r * r\nfrom_a = computed\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("main.kk"),
+        r#"
+use a.{computed}
+use geom.{area, from_a}
+use geom.constants.{..}
+
+(computed, area 4, from_a, pi)
+"#,
+    )
+    .unwrap();
+
+    let module = Module::new_from_dir(&src_dir).expect("should load multi-file module tree");
+    let closure = compile_module(&module).expect("multi-file module tree should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(42),
+            Data::Integer(48),
+            Data::Integer(42),
+            Data::Integer(3),
+        ])
+    );
+
+    // Runtime Trace inside a child file preserves the child file's path
+    let boom_root = root.join("boom_pkg");
+    fs::create_dir_all(&boom_root).unwrap();
+    fs::write(boom_root.join("boom.kk"), "fail = () -> 1 / 0\n").unwrap();
+    fs::write(boom_root.join("main.kk"), "boom.fail ()\n").unwrap();
+    let boom_mod = Module::new_from_dir(&boom_root).unwrap();
+    let boom_err = run(compile_module(&boom_mod).unwrap()).expect_err("must raise Trace");
+    assert!(
+        boom_err.to_string().contains("boom.kk"),
+        "expected Trace to reference boom.kk, got:\n{}",
+        boom_err
+    );
+
+    // Circular top-level `use` imports are rejected cleanly at compile time
+    let cyc_root = root.join("cyc_pkg");
+    fs::create_dir_all(&cyc_root).unwrap();
+    fs::write(cyc_root.join("x.kk"), "use y.{b}\na = b + 1\n").unwrap();
+    fs::write(cyc_root.join("y.kk"), "use x.{a}\nb = a + 1\n").unwrap();
+    fs::write(cyc_root.join("main.kk"), "x.a\n").unwrap();
+    let cyc_mod = Module::new_from_dir(&cyc_root).unwrap();
+    let cyc_err = compile_module(&cyc_mod).expect_err("circular imports must fail");
+    assert!(
+        cyc_err.to_string().contains("Circular"),
+        "expected circular import error, got:\n{}",
+        cyc_err
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

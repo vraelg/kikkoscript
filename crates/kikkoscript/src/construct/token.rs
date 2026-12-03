@@ -88,6 +88,7 @@ pub enum ResIden {
     If,
     Match,
     Mod,
+    Use,
 }
 
 impl ResIden {
@@ -100,6 +101,7 @@ impl ResIden {
             "if" => If,
             "match" => Match,
             "mod" => Mod,
+            "use" => Use,
             _ => {
                 return None;
             }

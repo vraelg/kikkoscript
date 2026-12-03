@@ -156,6 +156,9 @@ impl Compiler {
             SST::Base(Base::Module(_)) => {
                 unreachable!("modules are lowered to ScopedModule during hoisting")
             }
+            SST::Base(Base::Use(_)) => {
+                unreachable!("use imports are lowered to assignments during hoisting")
+            }
             SST::Base(Base::Effect(symbol, name)) => {
                 let index = self.lambda.index_data(Data::Effect(name));
                 self.lambda.emit(Opcode::Con);

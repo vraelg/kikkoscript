@@ -57,6 +57,26 @@ pub struct MatchArm<T, S> {
     pub body: T,
 }
 
+/// What bindings a `use` import brings into the current lexical scope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UseItems<S> {
+    /// `use path.{..}` — import every exported binding of a statically known module.
+    Wildcard,
+    /// `use path.{a, b: alias}` or `use path.a` — import specific fields
+    /// `(source_field_name, local_binding_symbol)`.
+    Named(Vec<(String, Spanned<S>)>),
+}
+
+/// A module/record import declaration such as `use math.{pi, square: sq}`,
+/// `use math.square`, or `use math.{..}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UseImport<S> {
+    pub root_name: String,
+    pub root: Spanned<S>,
+    pub path: Vec<Spanned<String>>,
+    pub items: UseItems<S>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -92,6 +112,7 @@ pub enum Base<T, S> {
     Record(Vec<(String, T)>),
     Field(Box<T>, String),
     Module(Box<T>),
+    Use(UseImport<S>),
 
     Block(Vec<T>),
     Call(Box<T>, Box<T>), // fun, arg

@@ -9,7 +9,9 @@ use crate::{
     construct::{
         symbol::SharedSymbol,
         token::{ResIden, ResOp, TokenTree},
-        tree::{Base, BinOp, Lambda, MatchArm, Pattern, Sugar, UnaryOp, AST},
+        tree::{
+            Base, BinOp, Lambda, MatchArm, Pattern, Sugar, UnaryOp, UseImport, UseItems, AST,
+        },
     },
 };
 
@@ -98,16 +100,29 @@ impl Parser {
     pub fn parse(
         token_tree: Spanned<TokenTree>,
     ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+        let mut symbols = HashMap::new();
+        let ast = Parser::parse_with_symbols(token_tree, &mut symbols)?;
+        Ok((ast, symbols))
+    }
+
+    /// Parses a token tree using a shared symbol interning table so multiple
+    /// source files in a [`Module`](crate::common::Module) tree share unified
+    /// [`SharedSymbol`] identities.
+    pub fn parse_with_symbols(
+        token_tree: Spanned<TokenTree>,
+        symbols: &mut HashMap<String, SharedSymbol>,
+    ) -> Result<Spanned<AST>, Syntax> {
         let mut parser = Parser {
-            symbols: HashMap::new(),
+            symbols: std::mem::take(symbols),
         };
 
-        let ast = match &token_tree.item {
-            TokenTree::Block(lines) => parser.parse_block(lines, &token_tree.span)?,
-            _ => parser.rule_prefix(&token_tree)?,
+        let result = match &token_tree.item {
+            TokenTree::Block(lines) => parser.parse_block(lines, &token_tree.span),
+            _ => parser.rule_prefix(&token_tree),
         };
 
-        Ok((ast, parser.symbols))
+        *symbols = parser.symbols;
+        result
     }
 
     fn parse_block(
@@ -292,6 +307,7 @@ impl Parser {
                 Some(ResIden::If) => self.parse_if(trees, trees_idx)?,
                 Some(ResIden::Match) => self.parse_match(trees, trees_idx)?,
                 Some(ResIden::Mod) => self.parse_mod(trees, trees_idx)?,
+                Some(ResIden::Use) => self.parse_use(trees, trees_idx)?,
                 _ => {
                     let prefix = self.rule_prefix(&trees[*trees_idx])?;
                     *trees_idx += 1;
@@ -726,6 +742,194 @@ impl Parser {
             AST::Base(Base::module(block)),
             Span::combine(&kw_span, &block_span),
         ))
+    }
+
+    /// Parses `use` module/record imports:
+    /// - `use math.square`
+    /// - `use outer.inner.{pi, square: sq}`
+    /// - `use math.{..}`
+    fn parse_use(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a module path after `use` (e.g. `use math.{pi, square}`)",
+                &kw_span,
+            ));
+        }
+
+        let root_tok = &trees[*trees_idx];
+        let root_name = match &root_tok.item {
+            TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+            other => {
+                return Err(Syntax::error(
+                    &format!("Expected a module identifier after `use`, found {}", other),
+                    &root_tok.span,
+                ))
+            }
+        };
+        let root_sym = self.intern_symbol(&root_name);
+        let root = Spanned::new(root_sym, root_tok.span.clone());
+        let mut last_span = root_tok.span.clone();
+        *trees_idx += 1;
+
+        let mut path: Vec<Spanned<String>> = Vec::new();
+        let mut block_items: Option<UseItems<SharedSymbol>> = None;
+
+        while *trees_idx < trees.len() {
+            if !matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == ".") {
+                break;
+            }
+            let dot_span = trees[*trees_idx].span.clone();
+            *trees_idx += 1;
+
+            if *trees_idx >= trees.len() {
+                return Err(Syntax::error(
+                    "Expected a field name or `{ ... }` import list after `.`",
+                    &dot_span,
+                ));
+            }
+
+            let next_tok = &trees[*trees_idx];
+            match &next_tok.item {
+                TokenTree::Iden(s) | TokenTree::Label(s) => {
+                    path.push(Spanned::new(s.clone(), next_tok.span.clone()));
+                    last_span = next_tok.span.clone();
+                    *trees_idx += 1;
+                }
+                TokenTree::Block(lines) => {
+                    block_items = Some(self.parse_use_block(lines, &next_tok.span)?);
+                    last_span = next_tok.span.clone();
+                    *trees_idx += 1;
+                    break;
+                }
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a module segment or `{{ ... }}` after `.`, found {}",
+                            other
+                        ),
+                        &next_tok.span,
+                    ))
+                }
+            }
+        }
+
+        let items = if let Some(items) = block_items {
+            items
+        } else if let Some(leaf) = path.pop() {
+            let local_sym = self.intern_symbol(&leaf.item);
+            UseItems::Named(vec![(leaf.item, Spanned::new(local_sym, leaf.span))])
+        } else {
+            return Err(Syntax::error(
+                "Expected `.item` or `.{ ... }` in `use` import (e.g. `use math.{..}`)",
+                &Span::combine(&kw_span, &last_span),
+            ));
+        };
+
+        Ok(Spanned::new(
+            AST::Base(Base::Use(UseImport {
+                root_name,
+                root,
+                path,
+                items,
+            })),
+            Span::combine(&kw_span, &last_span),
+        ))
+    }
+
+    fn parse_use_block(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        block_span: &Span,
+    ) -> Result<UseItems<SharedSymbol>, Syntax> {
+        let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
+        for line in lines {
+            let tokens = &line.item;
+            let mut start = 0;
+            for (idx, tok) in tokens.iter().enumerate() {
+                if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                    if idx > start {
+                        entries.push(&tokens[start..idx]);
+                    }
+                    start = idx + 1;
+                }
+            }
+            if start < tokens.len() {
+                entries.push(&tokens[start..]);
+            }
+        }
+
+        if entries.is_empty() {
+            return Err(Syntax::error(
+                "Import list `{}` cannot be empty; specify names or `{..}`",
+                block_span,
+            ));
+        }
+
+        if entries.len() == 1
+            && entries[0].len() == 1
+            && matches!(&entries[0][0].item, TokenTree::Op(op) if op == "..")
+        {
+            return Ok(UseItems::Wildcard);
+        }
+
+        let mut named = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                [tok] => {
+                    let name = match &tok.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!("Expected an import name, found {}", other),
+                                &tok.span,
+                            ))
+                        }
+                    };
+                    let sym = self.intern_symbol(&name);
+                    named.push((name, Spanned::new(sym, tok.span.clone())));
+                }
+                [src_tok, colon_tok, alias_tok]
+                    if matches!(&colon_tok.item, TokenTree::Op(op) if op == ":") =>
+                {
+                    let src_name = match &src_tok.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!("Expected an imported field name, found {}", other),
+                                &src_tok.span,
+                            ))
+                        }
+                    };
+                    let alias_name = match &alias_tok.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!("Expected an alias identifier after `:`, found {}", other),
+                                &alias_tok.span,
+                            ))
+                        }
+                    };
+                    let alias_sym = self.intern_symbol(&alias_name);
+                    named.push((src_name, Spanned::new(alias_sym, alias_tok.span.clone())));
+                }
+                _ => {
+                    let span = Spanned::build(entry).unwrap_or_else(|| block_span.clone());
+                    return Err(Syntax::error(
+                        "Invalid import entry; expected `name`, `name: alias`, or `..`",
+                        &span,
+                    ));
+                }
+            }
+        }
+
+        Ok(UseItems::Named(named))
     }
 
     /// Constructs the AST for a literal, such as a number

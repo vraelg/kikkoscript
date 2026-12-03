@@ -86,8 +86,11 @@ pub mod vm;
 
 use std::rc::Rc;
 
-pub use common::{closure::Closure, effect::Effect as RaisedEffect, Data, EffectType, Inject, Source};
+pub use common::{
+    closure::Closure, effect::Effect as RaisedEffect, Data, EffectType, Inject, Module, Source,
+};
 pub use compiler::{
+    compile_module_tree,
     compile_source,
     syntax::Syntax,
     // TODO:
@@ -108,6 +111,13 @@ pub use vm::{
 pub fn compile(source: Rc<Source>) -> Result<Closure, Syntax> {
     let bytecode = compile_source(source)?;
     return Ok(Closure::wrap(bytecode));
+}
+
+/// Compiles a multi-file [`Module`] tree (loaded via [`Module::new_from_dir`]
+/// or constructed in memory via [`Module::from_parts`]) to bytecode.
+pub fn compile_module(module: &Module) -> Result<Closure, Syntax> {
+    let bytecode = compile_module_tree(module)?;
+    Ok(Closure::wrap(bytecode))
 }
 
 /// Runs a compiled [`Closure`] purely to completion (any raised effect returns

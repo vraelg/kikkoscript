@@ -269,7 +269,14 @@ math.square point.x + math.square point.y
   its exports—unifying modules, records, and ML-style parameterized functors
   (`make_adder = base -> mod { ... }`) cleanly, just as in `texpr.kk:57-63`.
   Multi-file `.kk` loading via `kikkoscript_common::Module` builds directly on
-  this representation.
+  this representation: `compiler::compile_module_tree` parses each sibling file
+  (`<name>.kk`) or subdirectory (`<dir>/main.kk`) with its own `Source` (so
+  diagnostic spans preserve the exact origin file), topologically sorts sibling
+  modules by top-level `use` dependencies with cycle detection, and wraps each
+  child as `<name> = mod { ... }`. `use` imports (`use m.x`, `use m.{a, b: c}`,
+  `use m.{..}`) lower inside `Hoister::use_import` into local-only record
+  destructuring, expanding wildcard imports statically via `ModuleShape` with
+  zero runtime dynamic scope lookup.
 
 ---
 
@@ -309,8 +316,8 @@ execute Isaac’s `std/mod.kk` representation of `Spanned<TokenTree>`:
 
 - [x] **Bootstrap (`1236830..0553123`)**: Adoption, Nix flake, zero-dep core, safety audit, VM execution, math/comparisons, host algebraic-effect FFI, `if/else`, persistent `kk repl`.
 - [x] **Phase 1 (`98de256`)**: Labels, `Pattern::Wildcard` (`_`), and full fallible `match` pattern matching (`pattern_label.kk`, `a_match.kk`, nested backtracking, arm-isolated scoping, verified bytecode).
-- [x] **Phase 2a**: Lists `[...]` (with symmetric `..spread` patterns and construction), structural Records `{ k: v }`, field access (`r.k`), and isolated `mod { ... }` modules / ML-style functors.
-- [ ] **Phase 2b**: Multi-file `.kk` module loading and `use` imports (`Umibudo.toml` workspace resolution).
+- [x] **Phase 2a (`fd5953d`)**: Lists `[...]` (with symmetric `..spread` patterns and construction), structural Records `{ k: v }`, field access (`r.k`), and isolated `mod { ... }` modules / ML-style functors.
+- [x] **Phase 2b**: Multi-file `.kk` module loading (`Module::new_from_dir`, `compile_module_tree`, topological import sorting, cycle detection), `use` imports (`use m.x`, `use m.{a, b: c}`, static `use m.{..}`), and `kk run` package support.
 - [ ] **Phase 3**: Hygienic token-tree macros (`compiler/expand.rs`).
 - [ ] **Phase 4**: In-language `handle` effect handlers, cycle-free closures, and `Send`-safe fibers.
 - [ ] **Phase 5**: Hindley-Milner + effect type inference (`unify.rs`) and vaporization.
