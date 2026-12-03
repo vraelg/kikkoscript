@@ -305,6 +305,7 @@ impl Parser {
                 Some(ResIden::Raise) => self.parse_raise(trees, trees_idx, false)?,
                 Some(ResIden::Warn) => self.parse_raise(trees, trees_idx, true)?,
                 Some(ResIden::Restart) => self.parse_restart(trees, trees_idx)?,
+                Some(ResIden::Mut) => self.parse_mut(trees, trees_idx)?,
                 Some(ResIden::If) => self.parse_if(trees, trees_idx)?,
                 Some(ResIden::Match) => self.parse_match(trees, trees_idx)?,
                 Some(ResIden::Mod) => self.parse_mod(trees, trees_idx)?,
@@ -354,6 +355,7 @@ impl Parser {
             TokenTree::Op(name) => match Parser::to_op(name, &tree.span)? {
                 // Pattern-based
                 Assign => self.assign(left, trees, trees_idx),
+                MutAssign => self.mut_assign(left, trees, trees_idx),
                 Lambda => self.lambda(left, trees, trees_idx),
 
                 // Simple binops
@@ -459,7 +461,7 @@ impl Parser {
 
     fn op_prec(op: ResOp) -> Prec {
         match op {
-            ResOp::Assign => Prec::Assign,
+            ResOp::Assign | ResOp::MutAssign => Prec::Assign,
             ResOp::Lambda => Prec::Lambda,
             ResOp::Pair => Prec::Pair,
             ResOp::Field => Prec::Field,
@@ -1433,7 +1435,7 @@ impl Parser {
         })
     }
 
-    /// Parses an assignment, associates right.
+    /// Parses an immutable lexical binding (`pattern = expr`), associates right.
     fn assign(
         &mut self,
         left: Spanned<AST>,
@@ -1445,6 +1447,84 @@ impl Parser {
         self.binop(pattern, trees, trees_idx, false, ResOp::Assign, |l, r| {
             AST::Base(Base::assign(l, r))
         })
+    }
+
+    /// Parses an explicit mutation (`pattern := expr`), associates right.
+    fn mut_assign(
+        &mut self,
+        left: Spanned<AST>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let pattern = Pattern::try_from_spanned(left)
+            .map_err(|(msg, span)| Syntax::error(&msg, &span))?;
+        self.binop(pattern, trees, trees_idx, false, ResOp::MutAssign, |l, r| {
+            AST::Base(Base::mut_assign(l, r))
+        })
+    }
+
+    /// Parses an explicit mutable declaration (`mut <pattern> = <expr>`).
+    fn parse_mut(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1; // consume `mut`
+
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a binding pattern after `mut` (e.g. `mut count = 0`)",
+                &kw_span,
+            ));
+        }
+
+        let lhs = self.expr(trees, trees_idx, Prec::Assign.left())?;
+        let pattern = Pattern::try_from_spanned(lhs)
+            .map_err(|(msg, span)| Syntax::error(&msg, &span))?;
+        if !pattern_binds_symbol(&pattern.item) {
+            return Err(Syntax::error(
+                "`mut` declaration must bind at least one variable",
+                &pattern.span,
+            ));
+        }
+
+        if *trees_idx >= trees.len()
+            || !matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == "=")
+        {
+            let err_span = trees
+                .get(*trees_idx)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| pattern.span.clone());
+            return Err(Syntax::error(
+                "Expected `=` after `mut` binding pattern (e.g. `mut count = 0`)",
+                &err_span,
+            ));
+        }
+        *trees_idx += 1; // consume `=`
+
+        let rhs = self.expr(trees, trees_idx, Prec::Assign)?;
+        let span = Span::combine(&kw_span, &rhs.span);
+        Ok(Spanned::new(
+            AST::Base(Base::declare_mut(pattern, rhs)),
+            span,
+        ))
+    }
+}
+
+fn pattern_binds_symbol<S>(pattern: &Pattern<S>) -> bool {
+    match pattern {
+        Pattern::Symbol(_) => true,
+        Pattern::Label(_, inner) => pattern_binds_symbol(&inner.item),
+        Pattern::Tuple(elems) | Pattern::Chain(elems) => {
+            elems.iter().any(|e| pattern_binds_symbol(&e.item))
+        }
+        Pattern::List { head, rest } => {
+            head.iter().any(|e| pattern_binds_symbol(&e.item))
+                || rest.as_ref().is_some_and(|r| pattern_binds_symbol(&r.item))
+        }
+        Pattern::Record(fields) => fields.iter().any(|(_, p)| pattern_binds_symbol(&p.item)),
+        Pattern::Wildcard | Pattern::Lit(_) => false,
     }
 }
 

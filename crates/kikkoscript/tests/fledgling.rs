@@ -1128,14 +1128,14 @@ res_abort = handle (Fail "boom" + 999) {
 }
 
 # Mocking `Write` purely in-language with stateful log accumulation
-log = []
+mut log = []
 res_log = handle {
     Write "hello "
     Write "world"
     42
 } {
     | Write msg -> {
-        log = [..log, msg]
+        log := [..log, msg]
         resume ()
     }
 }
@@ -1225,7 +1225,7 @@ effect Write
 effect Log
 effect Ask
 
-logs = []
+mut logs = []
 val = handle {
     handle {
         Write "host:"
@@ -1238,7 +1238,7 @@ val = handle {
     }
 } {
     | Log msg -> {
-        logs = [..logs, msg]
+        logs := [..logs, msg]
         resume ()
     }
 }
@@ -1267,10 +1267,10 @@ count = n -> if n == 0 { 0 } else {
     Tick ()
     count (n - 1)
 }
-ticks = 0
+mut ticks = 0
 handle count 10000 {
     | Tick () -> {
-        ticks = ticks + 1
+        ticks := ticks + 1
         resume ()
     }
 }
@@ -1572,8 +1572,8 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
     // 2. Grammar-dense token soup combining KikkoScript keywords, operators, and brackets
     let token_pool = prop::sample::select(vec![
         "x", "y", "f", "Some", "None", "0", "1", "\"s\"", "_", "()",
-        "=", "->", "|", ":", ".", "..", ",", "+", "-", "*", "==",
-        "if", "else", "match", "mod", "use", "effect", "handle", "restart",
+        "=", ":=", "->", "|", ":", ".", "..", ",", "+", "-", "*", "==",
+        "mut", "if", "else", "match", "mod", "use", "effect", "handle", "restart",
         "raise", "warn", "macro", "type",
         "{", "}", "[", "]", "(", ")", "{ x = 1 }", "(x)", "[x]", "\n", ";",
     ]);
@@ -1605,6 +1605,10 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
         "restart",
         "restart 1",
         "restart 1 {}",
+        "mut",
+        "mut x",
+        "mut 1 = 2",
+        "x := 1",
     ] {
         assert!(compile(Source::source(bad)).is_err(), "`{}` should return Syntax error", bad);
     }
@@ -1733,14 +1737,14 @@ with-abort = handle (parse-all entries) {
 }
 
 # Policy 4: dynamically inspect active restarts (innermost first!)
-observed-restarts = []
-has-skip = False
-has-nope = True
+mut observed-restarts = []
+mut has-skip = False
+mut has-nope = True
 with-introspect = handle (parse-all entries) {
     | Malformed-Entry _ -> {
-        observed-restarts = available-restarts
-        has-skip = has-restart "skip-entry"
-        has-nope = has-restart "does-not-exist"
+        observed-restarts := available-restarts
+        has-skip := has-restart "skip-entry"
+        has-nope := has-restart "does-not-exist"
         if has-restart "use-value" {
             invoke-restart ("use-value", 99)
         } else {
@@ -1808,7 +1812,7 @@ fn conditions_decline_observation_warnings_and_effect_isolation() {
     let src_decline = r#"
 effect Ask
 
-audit-log = []
+mut audit-log = []
 result = handle (
     handle (
         handle (
@@ -1824,7 +1828,7 @@ result = handle (
         }
     ) {
         | Bad-Input { seen: s } -> {
-            audit-log = audit-log + [s]
+            audit-log := audit-log + [s]
             decline ()
         }
     }
@@ -1870,14 +1874,14 @@ unhandled-warn = {
 }
 
 # `| Warning w -> ...` intercepts warnings while leaving `raise` untouched
-seen-warnings = []
+mut seen-warnings = []
 warning-filter = handle (
     handle {
         warn (Deprecated { api: "old-fn" })
         raise (Serious 9)
     } {
         | Warning w -> {
-            seen-warnings = seen-warnings + [w]
+            seen-warnings := seen-warnings + [w]
             resume ()
         }
     }
@@ -2058,5 +2062,159 @@ handle (raise (Oops 1)) {
         err_double_use.to_string().contains("already been invoked"),
         "unexpected error:\n{}",
         err_double_use
+    );
+}
+
+#[test]
+fn immutability_by_default_explicit_mut_and_state_effect() {
+    let src = r#"
+# 1. Plain `=` inside a closure shadows locally and NEVER mutates outer bindings
+pi = 2.7
+try-shadow = () -> () -> {
+    pi = 3.14
+    pi
+}
+inner-pi = try-shadow () ()
+
+# 2. Same-scope shadowing preserves values captured by earlier closures
+x = 1
+read-old = () -> x
+x = x + 10
+read-new = () -> x
+
+# 3. Type-changing shadowing in the same scope
+v = 10
+v = "ten"
+v = n -> n + 1
+v-res = v 41
+
+# 4. Branch-scoped shadowing in `if` and `match` never leaks out
+base = 100
+from-if = if True {
+    base = 200
+    base
+} else {
+    300
+}
+from-match = match Some 5 {
+    | Some base -> {
+        base = base + 10
+        base
+    }
+    | None -> 0
+}
+
+# 5. Shadowed top-level module bindings export their final value cleanly
+shadow-mod = mod {
+    val = 1
+    val = val + 41
+}
+
+# 6. Explicit `mut` + `:=` works across closures, `if` branches, and tuple swaps,
+#    while plain `=` in a nested function still shadows instead of mutating!
+mut count = 0
+inc = () -> { count := count + 1 }
+shadow-not-mutate = () -> {
+    count = 999
+    count
+}
+inc ()
+shadowed-count = shadow-not-mutate ()
+if True { count := count + 1 }
+mut (a, b) = (10, 20)
+(a, b) := (b, a)
+
+# 7. Idiomatic pure zero-`mut` state via algebraic effects!
+effect Get
+effect Put
+
+# Pure state-passing handler (Rich Hickey + Isaac Clayton style, zero `mut`!)
+with-state = (init, thunk) -> {
+    runner = handle {
+        res = thunk ()
+        s -> (res, s)
+    } {
+        | Get () -> s -> (resume s) s
+        | Put s2 -> _ -> (resume ()) s2
+    }
+    runner init
+}
+
+state-result = with-state (10, () -> {
+    first = Get ()
+    Put (first * 2)
+    second = Get ()
+    Put (second + 5)
+    first + second
+})
+
+(
+    inner-pi,
+    pi,
+    read-old (),
+    read-new (),
+    v-res,
+    base,
+    from-if,
+    from-match,
+    shadow-mod.val,
+    count,
+    shadowed-count,
+    (a, b),
+    state-result,
+)
+"#;
+    let closure = compile(Source::source(src)).expect("immutability test program should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Float(3.14),
+            Data::Float(2.7),
+            Data::Integer(1),
+            Data::Integer(11),
+            Data::Integer(42),
+            Data::Integer(100),
+            Data::Integer(200),
+            Data::Integer(15),
+            Data::Integer(42),
+            Data::Integer(2),
+            Data::Integer(999),
+            Data::Tuple(vec![Data::Integer(20), Data::Integer(10)]),
+            Data::Tuple(vec![Data::Integer(30), Data::Integer(25)]),
+        ])
+    );
+
+    // 8. Attempting `:=` on an immutable binding yields a crisp compile-time error
+    let err_immut = compile(Source::source("x = 1\nx := 2"))
+        .expect_err("mutating immutable variable must fail at compile time");
+    let msg_immut = err_immut.to_string();
+    assert!(
+        msg_immut.contains("Cannot mutate immutable variable `x`")
+            && msg_immut.contains("mut x = ..."),
+        "unexpected immutable mutation error:\n{}",
+        msg_immut
+    );
+
+    // 9. Attempting `:=` on an immutable variable from an inner closure also fails
+    let err_closure = compile(Source::source("x = 1\nf = () -> { x := 2 }\nf ()"))
+        .expect_err("mutating outer immutable variable from closure must fail");
+    assert!(
+        err_closure
+            .to_string()
+            .contains("Cannot mutate immutable variable `x`"),
+        "unexpected closure mutation error:\n{}",
+        err_closure
+    );
+
+    // 10. Attempting `:=` on an undeclared variable yields a clear compile-time error
+    let err_undef = compile(Source::source("ghost := 42"))
+        .expect_err("mutating undeclared variable must fail");
+    assert!(
+        err_undef
+            .to_string()
+            .contains("Cannot mutate undeclared variable `ghost`"),
+        "unexpected undeclared mutation error:\n{}",
+        err_undef
     );
 }

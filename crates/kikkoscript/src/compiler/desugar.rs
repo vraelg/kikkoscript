@@ -119,6 +119,8 @@ impl Desugarer {
             ),
             Base::Call(f, a) => Base::call(Desugarer::walk(*f)?, Desugarer::walk(*a)?),
             Base::Assign(p, e) => Base::assign(p, Desugarer::walk(*e)?),
+            Base::DeclareMut(p, e) => Base::declare_mut(p, Desugarer::walk(*e)?),
+            Base::MutAssign(p, e) => Base::mut_assign(p, Desugarer::walk(*e)?),
             Base::BinOp(op, l, r) => Base::binop(op, Desugarer::walk(*l)?, Desugarer::walk(*r)?),
             Base::UnaryOp(op, e) => Base::unary_op(op, Desugarer::walk(*e)?),
             Base::If(c, t, e) => Base::if_expr(

@@ -89,6 +89,7 @@ pub enum ResIden {
     Raise,
     Warn,
     Restart,
+    Mut,
     If,
     Match,
     Mod,
@@ -106,6 +107,7 @@ impl ResIden {
             "raise" => Raise,
             "warn" => Warn,
             "restart" => Restart,
+            "mut" => Mut,
             "if" => If,
             "match" => Match,
             "mod" => Mod,
@@ -120,6 +122,7 @@ impl ResIden {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResOp {
     Assign,
+    MutAssign,
     Lambda,
     Equal,
     NotEqual,
@@ -144,6 +147,7 @@ impl ResOp {
         use ResOp::*;
         Some(match name {
             "=" => Assign,
+            ":=" => MutAssign,
             "->" => Lambda,
             "==" => Equal,
             "!=" => NotEqual,

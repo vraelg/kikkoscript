@@ -142,7 +142,13 @@ pub enum Base<T, S> {
 
     Block(Vec<T>),
     Call(Box<T>, Box<T>), // fun, arg
+    /// Immutable lexical binding (`pattern = expr`), always creating a fresh
+    /// local binding in the current scope.
     Assign(Spanned<Pattern<S>>, Box<T>),
+    /// Explicitly mutable lexical binding (`mut pattern = expr`).
+    DeclareMut(Spanned<Pattern<S>>, Box<T>),
+    /// Explicit mutation (`pattern := expr`) of an existing `mut` binding.
+    MutAssign(Spanned<Pattern<S>>, Box<T>),
     BinOp(BinOp, Box<T>, Box<T>),
     UnaryOp(UnaryOp, Box<T>),
     If(Box<T>, Box<T>, Box<T>), // cond, then, else
@@ -175,6 +181,14 @@ impl<T, S> Base<T, S> {
 
     pub fn assign(pat: Spanned<Pattern<S>>, expr: T) -> Self {
         Base::Assign(pat, Box::new(expr))
+    }
+
+    pub fn declare_mut(pat: Spanned<Pattern<S>>, expr: T) -> Self {
+        Base::DeclareMut(pat, Box::new(expr))
+    }
+
+    pub fn mut_assign(pat: Spanned<Pattern<S>>, expr: T) -> Self {
+        Base::MutAssign(pat, Box::new(expr))
     }
 
     pub fn binop(op: BinOp, left: T, right: T) -> Self {

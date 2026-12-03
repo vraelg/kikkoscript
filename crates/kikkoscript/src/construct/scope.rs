@@ -113,6 +113,10 @@ impl Scope {
         self.arm_shadows.push(HashMap::new());
     }
 
+    pub fn is_in_arm(&self) -> bool {
+        !self.arm_shadows.is_empty()
+    }
+
     pub fn bind_arm_local(&mut self, shared: SharedSymbol, unique: UniqueSymbol) {
         self.locals.push(unique);
         if let Some(frame) = self.arm_shadows.last_mut() {

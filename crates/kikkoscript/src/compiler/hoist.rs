@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     common::span::{Span, Spanned},
@@ -60,6 +60,8 @@ pub struct Hoister {
     shared_names: HashMap<SharedSymbol, String>,
     /// Static export layouts of known module bindings (used for `use m.{..}`).
     module_shapes: HashMap<UniqueSymbol, ModuleShape>,
+    /// Bindings explicitly declared mutable via `mut pattern = expr`.
+    mutable_symbols: HashSet<UniqueSymbol>,
     /// Keeps track of variables that were referenced before
     /// assignment.
     unresolved_hoists: HashMap<SharedSymbol, Spanned<UniqueSymbol>>,
@@ -75,6 +77,7 @@ impl Hoister {
             symbol_table: SymbolTable::new(),
             shared_names,
             module_shapes: HashMap::new(),
+            mutable_symbols: HashSet::new(),
             unresolved_hoists: HashMap::new(),
         }
     }
@@ -146,7 +149,7 @@ impl Hoister {
         if let Some(mut scope) = self.scopes.pop() {
             for local in scope.locals.items() {
                 let name = self.symbol_table.name(&local);
-                if self.unresolved_hoists.contains_key(&name) {
+                if self.unresolved_hoists.get(&name).map(|s| s.item) == Some(local) {
                     scope.locals.remove(&local);
                 }
             }
@@ -213,7 +216,15 @@ impl Hoister {
                 SST::Base(Base::Record(sst_fields))
             }
             CST::Base(Base::Field(rec, name)) => SST::Base(Base::field(self.walk(*rec)?, name)),
-            CST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression)?,
+            CST::Base(Base::Assign(pattern, expression)) => {
+                self.assign(pattern, *expression, false)?
+            }
+            CST::Base(Base::DeclareMut(pattern, expression)) => {
+                self.assign(pattern, *expression, true)?
+            }
+            CST::Base(Base::MutAssign(pattern, expression)) => {
+                self.mut_assign(pattern, *expression)?
+            }
             CST::Lambda(Lambda { arg, body }) => self.lambda(arg, *body)?,
             CST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg)?,
             CST::Base(Base::BinOp(op, left, right)) => {
@@ -222,16 +233,21 @@ impl Hoister {
             CST::Base(Base::UnaryOp(op, expr)) => {
                 SST::Base(Base::unary_op(op, self.walk(*expr)?))
             }
-            CST::Base(Base::If(cond, then_branch, else_branch)) => SST::Base(Base::if_expr(
-                self.walk(*cond)?,
-                self.walk(*then_branch)?,
-                self.walk(*else_branch)?,
-            )),
+            CST::Base(Base::If(cond, then_branch, else_branch)) => {
+                let sst_cond = self.walk(*cond)?;
+                self.local_scope().enter_arm();
+                let sst_then = self.walk(*then_branch);
+                self.local_scope().exit_arm();
+                self.local_scope().enter_arm();
+                let sst_else = self.walk(*else_branch);
+                self.local_scope().exit_arm();
+                SST::Base(Base::if_expr(sst_cond, sst_then?, sst_else?))
+            }
             CST::Base(Base::Match(scrutinee, arms)) => self.match_expr(*scrutinee, arms)?,
             CST::Base(Base::Module(body)) => self.module(*body)?,
             CST::Base(Base::Use(spec)) => self.use_import(spec, tree.span.clone())?,
             CST::Base(Base::Effect(symbol, name)) => {
-                let unique = self.resolve_assign(symbol, false);
+                let unique = self.resolve_bind(symbol, false, false);
                 SST::Base(Base::Effect(unique, name))
             }
             CST::Base(Base::Raise(expr)) => SST::Base(Base::Raise(Box::new(self.walk(*expr)?))),
@@ -245,43 +261,118 @@ impl Hoister {
         return Ok(Spanned::new(sst, tree.span));
     }
 
-    /// Walks a pattern. If `declare` is true, we shadow
-    /// variables in existing scopes and creates a new
-    /// variable in the local scope.
+    /// Walks a binding pattern, allocating fresh local `UniqueSymbol`s in the
+    /// current scope (shadowing any earlier or outer binding without mutating
+    /// it). When `is_mut` is `true`, newly bound symbols are registered in
+    /// `self.mutable_symbols` so `:=` may mutate them.
     fn walk_pattern(
         &mut self,
         pattern: Spanned<Pattern<SharedSymbol>>,
-        declare: bool,
+        is_mut: bool,
+        always_fresh: bool,
     ) -> Spanned<Pattern<UniqueSymbol>> {
         let item = match pattern.item {
             Pattern::Wildcard => Pattern::Wildcard,
-            Pattern::Symbol(name) => Pattern::Symbol(self.resolve_assign(name, declare)),
+            Pattern::Symbol(name) => {
+                Pattern::Symbol(self.resolve_bind(name, is_mut, always_fresh))
+            }
             Pattern::Lit(l) => Pattern::Lit(l),
             Pattern::Label(name, p) => {
-                Pattern::Label(name, Box::new(self.walk_pattern(*p, declare)))
+                Pattern::Label(name, Box::new(self.walk_pattern(*p, is_mut, always_fresh)))
             }
             Pattern::Tuple(t) => Pattern::Tuple(
                 t.into_iter()
-                    .map(|c| self.walk_pattern(c, declare))
+                    .map(|c| self.walk_pattern(c, is_mut, always_fresh))
                     .collect::<Vec<_>>(),
             ),
             Pattern::List { head, rest } => Pattern::List {
                 head: head
                     .into_iter()
-                    .map(|c| self.walk_pattern(c, declare))
+                    .map(|c| self.walk_pattern(c, is_mut, always_fresh))
                     .collect(),
-                rest: rest.map(|r| Box::new(self.walk_pattern(*r, declare))),
+                rest: rest.map(|r| Box::new(self.walk_pattern(*r, is_mut, always_fresh))),
             },
             Pattern::Record(fields) => Pattern::Record(
                 fields
                     .into_iter()
-                    .map(|(k, p)| (k, self.walk_pattern(p, declare)))
+                    .map(|(k, p)| (k, self.walk_pattern(p, is_mut, always_fresh)))
                     .collect(),
             ),
             Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
         };
 
-        return Spanned::new(item, pattern.span);
+        Spanned::new(item, pattern.span)
+    }
+
+    /// Walks the LHS pattern of an explicit mutation (`pattern := expr`),
+    /// verifying that every bound target resolves to an existing `mut` binding.
+    fn walk_mut_pattern(
+        &mut self,
+        pattern: Spanned<Pattern<SharedSymbol>>,
+    ) -> Result<Spanned<Pattern<UniqueSymbol>>, Syntax> {
+        let span = pattern.span;
+        let item = match pattern.item {
+            Pattern::Wildcard => Pattern::Wildcard,
+            Pattern::Symbol(shared) => {
+                let name = self
+                    .shared_names
+                    .get(&shared)
+                    .map(|s| s.as_str())
+                    .unwrap_or("variable")
+                    .to_string();
+                match self.try_resolve(shared) {
+                    Some(unique) if self.mutable_symbols.contains(&unique) => {
+                        Pattern::Symbol(unique)
+                    }
+                    Some(_) => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot mutate immutable variable `{}`; declare it with `mut {} = ...` or model state with an algebraic effect",
+                                name, name
+                            ),
+                            &span,
+                        ))
+                    }
+                    None => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot mutate undeclared variable `{}`; declare it first with `mut {} = ...`",
+                                name, name
+                            ),
+                            &span,
+                        ))
+                    }
+                }
+            }
+            Pattern::Lit(l) => Pattern::Lit(l),
+            Pattern::Label(name, p) => {
+                Pattern::Label(name, Box::new(self.walk_mut_pattern(*p)?))
+            }
+            Pattern::Tuple(t) => Pattern::Tuple(
+                t.into_iter()
+                    .map(|c| self.walk_mut_pattern(c))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Pattern::List { head, rest } => Pattern::List {
+                head: head
+                    .into_iter()
+                    .map(|c| self.walk_mut_pattern(c))
+                    .collect::<Result<Vec<_>, _>>()?,
+                rest: match rest {
+                    Some(r) => Some(Box::new(self.walk_mut_pattern(*r)?)),
+                    None => None,
+                },
+            },
+            Pattern::Record(fields) => Pattern::Record(
+                fields
+                    .into_iter()
+                    .map(|(k, p)| Ok((k, self.walk_mut_pattern(p)?)))
+                    .collect::<Result<Vec<_>, Syntax>>()?,
+            ),
+            Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
+        };
+
+        Ok(Spanned::new(item, span))
     }
 
     /// Walks a `match` arm pattern, allocating fresh arm-scoped `UniqueSymbol`s
@@ -317,73 +408,6 @@ impl Hoister {
                 fields
                     .into_iter()
                     .map(|(k, p)| (k, self.walk_match_pattern(p)))
-                    .collect(),
-            ),
-            Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
-        };
-
-        Spanned::new(item, pattern.span)
-    }
-
-    /// Resolves an assignment target inside a `mod { ... }` top-level scope.
-    ///
-    /// Unlike ordinary assignments (which can capture and mutate a binding from
-    /// an enclosing function), top-level definitions inside `mod { ... }` are
-    /// always scoped to the module itself so they export cleanly and never
-    /// clobber identically named bindings in outer scopes:
-    /// 1. If a sibling function inside the module already referenced `name`
-    ///    before its definition, resolve that pending hoist into this module.
-    /// 2. If `name` is already local to this module, reuse the existing slot
-    ///    (so re-binding `x = 1; x = x + 1` exports `x` once).
-    /// 3. Otherwise allocate a fresh module-local symbol, shadowing any outer
-    ///    binding of the same name.
-    fn resolve_assign_module_local(&mut self, name: SharedSymbol) -> UniqueSymbol {
-        if let Some(unique_symbol) = self.unresolved_hoists.get(&name) {
-            if self.local_symbol(name).is_none() {
-                let unique_symbol = unique_symbol.item;
-                self.uncapture_all(unique_symbol);
-                self.unresolved_hoists.remove(&name);
-                self.local_scope().locals.push(unique_symbol);
-                return unique_symbol;
-            }
-        }
-
-        if let Some(unique_symbol) = self.local_symbol(name) {
-            return unique_symbol;
-        }
-
-        let unique_symbol = self.symbol_table.push(name);
-        self.local_scope().locals.push(unique_symbol);
-        unique_symbol
-    }
-
-    fn walk_module_pattern(
-        &mut self,
-        pattern: Spanned<Pattern<SharedSymbol>>,
-    ) -> Spanned<Pattern<UniqueSymbol>> {
-        let item = match pattern.item {
-            Pattern::Wildcard => Pattern::Wildcard,
-            Pattern::Symbol(name) => Pattern::Symbol(self.resolve_assign_module_local(name)),
-            Pattern::Lit(l) => Pattern::Lit(l),
-            Pattern::Label(name, p) => {
-                Pattern::Label(name, Box::new(self.walk_module_pattern(*p)))
-            }
-            Pattern::Tuple(t) => Pattern::Tuple(
-                t.into_iter()
-                    .map(|c| self.walk_module_pattern(c))
-                    .collect(),
-            ),
-            Pattern::List { head, rest } => Pattern::List {
-                head: head
-                    .into_iter()
-                    .map(|c| self.walk_module_pattern(c))
-                    .collect(),
-                rest: rest.map(|r| Box::new(self.walk_module_pattern(*r))),
-            },
-            Pattern::Record(fields) => Pattern::Record(
-                fields
-                    .into_iter()
-                    .map(|(k, p)| (k, self.walk_module_pattern(p)))
                     .collect(),
             ),
             Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
@@ -447,7 +471,7 @@ impl Hoister {
             UseItems::Named(entries) => {
                 let mut record_pats = Vec::with_capacity(entries.len());
                 for (field_name, local_sym) in entries {
-                    let unique = self.resolve_assign_module_local(local_sym.item);
+                    let unique = self.resolve_bind(local_sym.item, false, false);
                     if let Some(sub) = target_shape
                         .as_ref()
                         .and_then(|s| s.find_field(&field_name))
@@ -478,7 +502,7 @@ impl Hoister {
 
                 let mut record_pats = Vec::with_capacity(shape.exports.len());
                 for (field_name, shared, sub) in shape.exports {
-                    let unique = self.resolve_assign_module_local(shared);
+                    let unique = self.resolve_bind(shared, false, false);
                     if let Some(sub_shape) = sub {
                         self.module_shapes.insert(unique, sub_shape);
                     }
@@ -501,40 +525,21 @@ impl Hoister {
     /// enabling ML-style parameterized modules (functors).
     fn module(&mut self, body: Spanned<CST>) -> Result<SST, Syntax> {
         self.enter_scope();
-        let sst_body = match body.item {
-            CST::Base(Base::Block(stmts)) => {
-                let mut sst_stmts = Vec::with_capacity(stmts.len());
-                for stmt in stmts {
-                    let span = stmt.span;
-                    let item = match stmt.item {
-                        CST::Base(Base::Assign(pattern, expression)) => {
-                            let sst_pattern = self.walk_module_pattern(pattern);
-                            let sst_expression = self.walk(*expression)?;
-                            self.record_shape(&sst_pattern.item, &sst_expression.item);
-                            SST::Base(Base::assign(sst_pattern, sst_expression))
-                        }
-                        CST::Base(Base::Effect(symbol, name)) => {
-                            let unique = self.resolve_assign_module_local(symbol);
-                            SST::Base(Base::Effect(unique, name))
-                        }
-                        other => self.walk(Spanned::new(other, span.clone()))?.item,
-                    };
-                    sst_stmts.push(Spanned::new(item, span));
-                }
-                Spanned::new(SST::Base(Base::Block(sst_stmts)), body.span)
-            }
-            _ => self.walk(body)?,
-        };
+        let sst_body = self.walk(body)?;
         let scope = self.exit_scope().unwrap();
 
-        let mut exports = Vec::new();
+        let mut exports: Vec<(String, UniqueSymbol)> = Vec::new();
         for local in scope.locals.items() {
             if scope.is_expired_arm_local(local) {
                 continue;
             }
             let shared = self.symbol_table.name(&local);
             if let Some(name) = self.shared_names.get(&shared) {
-                exports.push((name.clone(), local));
+                if let Some(existing) = exports.iter_mut().find(|(n, _)| n == name) {
+                    existing.1 = local;
+                } else {
+                    exports.push((name.clone(), local));
+                }
             }
         }
 
@@ -591,11 +596,11 @@ impl Hoister {
         let payload_sym = self.symbol_table.push(SharedSymbol(usize::MAX - 2));
         self.local_scope().locals.push(payload_sym);
         let scoped_caps = HandleCapabilities {
-            resume: self.resolve_assign(caps.resume, true),
-            invoke_restart: self.resolve_assign(caps.invoke_restart, true),
-            has_restart: self.resolve_assign(caps.has_restart, true),
-            available_restarts: self.resolve_assign(caps.available_restarts, true),
-            decline: self.resolve_assign(caps.decline, true),
+            resume: self.resolve_bind(caps.resume, false, true),
+            invoke_restart: self.resolve_bind(caps.invoke_restart, false, true),
+            has_restart: self.resolve_bind(caps.has_restart, false, true),
+            available_restarts: self.resolve_bind(caps.available_restarts, false, true),
+            decline: self.resolve_bind(caps.decline, false, true),
         };
 
         let mut sst_arms = Vec::with_capacity(arms.len());
@@ -690,7 +695,7 @@ impl Hoister {
         if let Some(unique) = scope.lookup_arm_shadow(name) {
             return Some(unique);
         }
-        for local in scope.locals.items().iter() {
+        for local in scope.locals.items().iter().rev() {
             if scope.is_expired_arm_local(*local) {
                 continue;
             }
@@ -760,45 +765,49 @@ impl Hoister {
         return None;
     }
 
-    /// Returns the unique usize of a local symbol.
-    /// If a variable is referenced before assignment,
-    /// this function will define it in all lexical scopes
-    /// once this variable is discovered, we remove the
-    /// definitions in all scopes below this one.
-    fn resolve_assign(&mut self, name: SharedSymbol, redeclare: bool) -> UniqueSymbol {
-        // if we've seen the symbol before but don't know where it's
-        // defined
-        if let Some(unique_symbol) = self.unresolved_hoists.get(&name) {
-            if self.local_symbol(name).is_none() {
-                // dbg!(self.nonlocal_symbol(name));
-                // dbg!(&name);
-                // dbg!(&self.symbol_table);
-                // dbg!(&self.scopes);
-                // // dbg!(&self.try_resolve(name));
-                // // panic!();
-                // // this is a definition; we've resolved it!
-                let unique_symbol = unique_symbol.item;
-                self.uncapture_all(unique_symbol);
-                self.unresolved_hoists.remove(&name);
-                self.local_scope().locals.push(unique_symbol);
-                return unique_symbol;
+    /// Binds a fresh local variable in the current scope (immutable unless
+    /// `is_mut` is `true`).
+    ///
+    /// If `name` was forward-referenced inside a closure in this scope (e.g.
+    /// direct or mutual recursion) and `always_fresh` is `false`, resolves that
+    /// pending hoist into the current scope. Otherwise allocates a brand-new
+    /// `UniqueSymbol`, shadowing any earlier or outer binding without mutating
+    /// it.
+    fn resolve_bind(
+        &mut self,
+        name: SharedSymbol,
+        is_mut: bool,
+        always_fresh: bool,
+    ) -> UniqueSymbol {
+        if !always_fresh {
+            if let Some(unique_symbol) = self.unresolved_hoists.get(&name) {
+                if self.local_symbol(name).is_none() {
+                    let unique_symbol = unique_symbol.item;
+                    self.uncapture_all(unique_symbol);
+                    self.unresolved_hoists.remove(&name);
+                    if self.local_scope().is_in_arm() {
+                        self.local_scope().bind_arm_local(name, unique_symbol);
+                    } else {
+                        self.local_scope().locals.push(unique_symbol);
+                    }
+                    if is_mut {
+                        self.mutable_symbols.insert(unique_symbol);
+                    }
+                    return unique_symbol;
+                }
             }
         }
 
-        // if we haven't seen the symbol before,
-        // we search backwards through scopes and build a hoisting
-        // chain
-        if !redeclare {
-            if let Some(unique_symbol) = self.try_resolve(name) {
-                return unique_symbol;
-            }
-        }
-
-        // if we didn't find it by searching backwards, we declare
-        // it in the current scope
         let unique_symbol = self.symbol_table.push(name);
-        self.local_scope().locals.push(unique_symbol);
-        return unique_symbol;
+        if self.local_scope().is_in_arm() {
+            self.local_scope().bind_arm_local(name, unique_symbol);
+        } else {
+            self.local_scope().locals.push(unique_symbol);
+        }
+        if is_mut {
+            self.mutable_symbols.insert(unique_symbol);
+        }
+        unique_symbol
     }
 
     /// This function wraps try_resolve,
@@ -858,32 +867,47 @@ impl Hoister {
         Ok(SST::Base(Base::Tuple(expressions)))
     }
 
-    /// Walks an assignment.
-    /// Delegates to `walk_pattern` for capturing.
-    /// Assignments can capture existing variables
+    /// Walks an immutable (`pattern = expr`) or mutable (`mut pattern = expr`)
+    /// lexical binding. Evaluates `expression` before binding `pattern` so
+    /// shadowing (`x = x + 1`, `b, a = a, b`) sees prior values while
+    /// forward-referenced recursive lambdas resolve through `unresolved_hoists`.
     fn assign(
         &mut self,
         pattern: Spanned<Pattern<SharedSymbol>>,
         expression: Spanned<CST>,
+        is_mut: bool,
     ) -> Result<SST, Syntax> {
-        let sst_pattern = self.walk_pattern(pattern, false);
         let sst_expression = self.walk(expression)?;
+        let sst_pattern = self.walk_pattern(pattern, is_mut, false);
         self.record_shape(&sst_pattern.item, &sst_expression.item);
 
-        return Ok(SST::Base(Base::assign(sst_pattern, sst_expression)));
+        Ok(SST::Base(Base::assign(sst_pattern, sst_expression)))
     }
 
-    /// Walks a function definition.
-    /// Like `assign`, delegates to `walk_pattern` for
-    /// capturing. But any paramaters will shadow those
-    /// in outer scopes.
+    /// Walks an explicit mutation (`pattern := expr`), lowering to an SST
+    /// `Base::Assign` targeting the existing mutable `UniqueSymbol`s after
+    /// verifying every target was declared with `mut`.
+    fn mut_assign(
+        &mut self,
+        pattern: Spanned<Pattern<SharedSymbol>>,
+        expression: Spanned<CST>,
+    ) -> Result<SST, Syntax> {
+        let sst_expression = self.walk(expression)?;
+        let sst_pattern = self.walk_mut_pattern(pattern)?;
+        self.record_shape(&sst_pattern.item, &sst_expression.item);
+
+        Ok(SST::Base(Base::assign(sst_pattern, sst_expression)))
+    }
+
+    /// Walks a function definition. Lambda parameters always introduce fresh
+    /// immutable bindings shadowing any outer names.
     fn lambda(
         &mut self,
         pattern: Spanned<Pattern<SharedSymbol>>,
         expression: Spanned<CST>,
     ) -> Result<SST, Syntax> {
         self.enter_scope();
-        let arg = self.walk_pattern(pattern, true);
+        let arg = self.walk_pattern(pattern, false, true);
         let body = Box::new(self.walk(expression)?);
         let scope = self.exit_scope().unwrap();
 

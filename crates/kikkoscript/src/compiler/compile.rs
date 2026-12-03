@@ -166,6 +166,9 @@ impl Compiler {
             SST::Base(Base::Record(fields)) => self.record(fields),
             SST::Base(Base::Field(rec, name)) => self.field(*rec, name, &sst.span),
             SST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression),
+            SST::Base(Base::DeclareMut(_, _) | Base::MutAssign(_, _)) => {
+                unreachable!("mutable declarations and mutations are lowered to Assign during hoisting")
+            }
             SST::ScopedLambda(ScopedLambda { arg, body, scope }) => self.lambda(arg, *body, scope),
             SST::ScopedModule(ScopedModule {
                 body,
@@ -1245,7 +1248,9 @@ fn collect_writes_and_defs<'a>(
                     collect_writes_and_defs(&arm.body, scope, false, write_counts, lambda_defs);
                 }
             }
-            Base::Assign(pattern, expr) => {
+            Base::Assign(pattern, expr)
+            | Base::DeclareMut(pattern, expr)
+            | Base::MutAssign(pattern, expr) => {
                 count_pattern_writes(&pattern.item, write_counts);
                 if in_this_scope {
                     if let Pattern::Symbol(sym) = pattern.item {
@@ -1316,7 +1321,9 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::UnaryOp(_, rec)
             | Base::Raise(rec)
             | Base::Warn(rec) => captures_in_nested_scopes(rec, target),
-            Base::Assign(_, e) => captures_in_nested_scopes(e, target),
+            Base::Assign(_, e) | Base::DeclareMut(_, e) | Base::MutAssign(_, e) => {
+                captures_in_nested_scopes(e, target)
+            }
             Base::Call(a, b) | Base::BinOp(_, a, b) => {
                 captures_in_nested_scopes(a, target) || captures_in_nested_scopes(b, target)
             }

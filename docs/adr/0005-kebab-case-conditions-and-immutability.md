@@ -96,14 +96,24 @@ and one-shot delimited continuations:
     and `Effect::restarts()`, and can drive recovery via
     `Fiber::resume_signal(Some(ResumeSignal::InvokeRestart(name, val)))`.
 
-### 3. Rich Hickey Critic Charter (Ongoing)
+### 3. Immutable-by-Default Bindings & Rich Hickey Critic Charter
 
-Every major design milestone will be audited against Rich Hickey’s core
-principles alongside Isaac Clayton’s Passerine vision:
+Every major design milestone is audited against Rich Hickey’s core principles
+alongside Isaac Clayton’s mature Passerine vision (inductive values, algebraic
+effects, and Functional-but-in-Place vaporization):
+
 - **Open data over closed hierarchies**: Keep records and nominal labels open,
   structural, and pattern-matchable (conditions themselves are plain open
   labeled records).
-- **Values over hidden mutable state**: Before Phase 5b’s Hindley-Milner type
-  checker (`unify.rs`), transition lexical bindings to immutable-by-default
-  (with explicit mutability or Value Restriction and algebraic `State` effects)
-  so polymorphism is sound and closure captures remain cycle-free.
+- **Immutable values by default (`=`), explicit mutation (`mut` / `:=`)**:
+  - Plain `pattern = expr` ALWAYS introduces a fresh immutable lexical binding
+    in the current scope (shadowing earlier or outer bindings without ever
+    silently mutating them; closures always capture lexical values, and `if` /
+    `match` branch locals never leak outward).
+  - Mutable bindings must be opted into visibly with `mut pattern = expr`, and
+    mutated explicitly with `pattern := expr` (familiar from OCaml and Koka).
+    Applying `:=` to an immutable or undeclared variable is a compile-time
+    `Syntax` error recommending `mut` or an algebraic `State` effect.
+  - This guarantees that every plain `=` binding is single-assignment and
+    polymorphism-safe for Phase 5b’s Hindley-Milner type checker (`unify.rs`)
+    while preserving universal cycle-free `LoadSelf` / `RecGroup` recursion.
