@@ -79,6 +79,7 @@
 pub use kikkoscript_common as common;
 pub mod compiler;
 pub mod construct;
+pub mod host;
 pub mod kernel;
 pub mod prelude;
 pub mod session;
@@ -115,6 +116,7 @@ pub use compiler::{
     Reader,
     Unifier,
 };
+pub use host::{Host, HostError, SANDBOX_MAX_FRAMES};
 pub use kikkoscript_derive::Effect;
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,

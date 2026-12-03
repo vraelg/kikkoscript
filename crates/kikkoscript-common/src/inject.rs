@@ -1,3 +1,5 @@
+use std::{collections::BTreeMap, sync::Arc};
+
 use crate::data::Data;
 
 /// Indicates that a Rust data structure can be serialized to KikkoScript data,
@@ -42,7 +44,10 @@ impl_inject! {
 
 impl_inject! {
     () where
-    from => { assert_eq!(from, Data::Unit); Some(()) },
+    from => match from {
+        Data::Unit => Some(()),
+        _ => None,
+    },
     _into => Data::Unit,
 }
 
@@ -90,13 +95,171 @@ impl_inject! {
     into => Data::String(into),
 }
 
-// Tuples
+// Lists (`Vec<T>`)
 
-// impl_inject! {
-//     Vec<Data> where
-//     from => match from {
-//         Data::Tuple(t) => t.to_owned(),
-//         _ => panic!(),
-//     },
-//     into => Data::Tuple(into),
-// }
+impl<T: Inject> Inject for Vec<T> {
+    fn serialize(items: Self) -> Data {
+        Data::list(items.into_iter().map(T::serialize).collect())
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::List(items) => {
+                let raw = match Arc::try_unwrap(items) {
+                    Ok(vec) => vec,
+                    Err(shared) => (*shared).clone(),
+                };
+                raw.into_iter().map(T::deserialize).collect()
+            }
+            _ => None,
+        }
+    }
+}
+
+// Open Records (`BTreeMap<String, T>`)
+
+impl<T: Inject> Inject for BTreeMap<String, T> {
+    fn serialize(fields: Self) -> Data {
+        let map = fields
+            .into_iter()
+            .map(|(k, v)| (k, T::serialize(v)))
+            .collect();
+        Data::record(map)
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::Record(fields) => {
+                let raw = match Arc::try_unwrap(fields) {
+                    Ok(map) => map,
+                    Err(shared) => (*shared).clone(),
+                };
+                let mut out = BTreeMap::new();
+                for (k, v) in raw {
+                    out.insert(k, T::deserialize(v)?);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+}
+
+// Option (`Some v` / `None`)
+
+impl<T: Inject> Inject for Option<T> {
+    fn serialize(item: Self) -> Data {
+        match item {
+            Some(v) => Data::Label("Some".into(), Box::new(T::serialize(v))),
+            None => Data::Label("None".into(), Box::new(Data::Unit)),
+        }
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::Label(tag, inner) if tag == "Some" => T::deserialize(*inner).map(Some),
+            Data::Label(tag, inner) if tag == "None" && *inner == Data::Unit => Some(None),
+            _ => None,
+        }
+    }
+}
+
+// Result (`Ok v` / `Err e`)
+
+impl<T: Inject, E: Inject> Inject for Result<T, E> {
+    fn serialize(item: Self) -> Data {
+        match item {
+            Ok(v) => Data::Label("Ok".into(), Box::new(T::serialize(v))),
+            Err(e) => Data::Label("Err".into(), Box::new(E::serialize(e))),
+        }
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::Label(tag, inner) if tag == "Ok" => T::deserialize(*inner).map(Ok),
+            Data::Label(tag, inner) if tag == "Err" => E::deserialize(*inner).map(Err),
+            _ => None,
+        }
+    }
+}
+
+// Tuples `(A, B)` and `(A, B, C)`
+
+impl<A: Inject, B: Inject> Inject for (A, B) {
+    fn serialize((a, b): Self) -> Data {
+        Data::Tuple(vec![A::serialize(a), B::serialize(b)])
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::Tuple(mut items) if items.len() == 2 => {
+                let b = B::deserialize(items.pop()?)?;
+                let a = A::deserialize(items.pop()?)?;
+                Some((a, b))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<A: Inject, B: Inject, C: Inject> Inject for (A, B, C) {
+    fn serialize((a, b, c): Self) -> Data {
+        Data::Tuple(vec![A::serialize(a), B::serialize(b), C::serialize(c)])
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::Tuple(mut items) if items.len() == 3 => {
+                let c = C::deserialize(items.pop()?)?;
+                let b = B::deserialize(items.pop()?)?;
+                let a = A::deserialize(items.pop()?)?;
+                Some((a, b, c))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_round_trips_collections_options_results_and_tuples() {
+        assert_eq!(<()>::deserialize(Data::Integer(1)), None);
+        assert_eq!(<()>::deserialize(<()>::serialize(())), Some(()));
+
+        let nums = vec![1_i64, 2, 3];
+        assert_eq!(Vec::<i64>::deserialize(Vec::serialize(nums.clone())), Some(nums));
+
+        let mut map = BTreeMap::new();
+        map.insert("host-name".to_string(), "kikko".to_string());
+        map.insert("env".to_string(), "nixos".to_string());
+        assert_eq!(
+            BTreeMap::<String, String>::deserialize(BTreeMap::serialize(map.clone())),
+            Some(map)
+        );
+
+        let some_val: Option<i64> = Some(42);
+        let none_val: Option<i64> = None;
+        assert_eq!(Option::<i64>::deserialize(Option::serialize(some_val)), Some(Some(42)));
+        assert_eq!(Option::<i64>::deserialize(Option::serialize(none_val)), Some(None));
+
+        let ok_val: Result<i64, String> = Ok(7);
+        let err_val: Result<i64, String> = Err("oops".into());
+        assert_eq!(
+            Result::<i64, String>::deserialize(Result::serialize(ok_val)),
+            Some(Ok(7))
+        );
+        assert_eq!(
+            Result::<i64, String>::deserialize(Result::serialize(err_val)),
+            Some(Err("oops".into()))
+        );
+
+        let pair = (String::from("k"), 9_i64);
+        assert_eq!(
+            <(String, i64)>::deserialize(<(String, i64)>::serialize(pair.clone())),
+            Some(pair)
+        );
+    }
+}

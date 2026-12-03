@@ -19,6 +19,28 @@ pub struct Choice {
     pub other: Data,
 }
 
+/// Structured logging host capability (`effect Log`; accepts either
+/// `Log { level: "info", message: "..." }` or `Log ("info", "...")`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+pub struct Log {
+    pub level: String,
+    pub message: String,
+}
+
+/// Sandboxed environment lookup host capability (`effect Read-Env`).
+/// Hosts explicitly decide which keys (if any) are visible; the VM itself
+/// never reads ambient process environment variables.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Read-Env")]
+pub struct ReadEnv(pub String);
+
+/// Sandboxed file read host capability (`effect Read-File`).
+/// Hosts explicitly enforce path allowlists / root jails; the VM itself has
+/// zero direct filesystem access.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Read-File")]
+pub struct ReadFile(pub String);
+
 /// Handles the standard kernel effects (`Write`, `Show`, `Choice`), writing
 /// `Write` payloads to `writer`. Returns `None` if `effect` is not one of the
 /// standard kernel effects so a host can chain its own custom handlers.

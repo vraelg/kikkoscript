@@ -3179,3 +3179,212 @@ final-rec = bump (5000, { count: 0, tag: "fbip" })
         ])
     );
 }
+
+#[test]
+fn host_sandbox_typed_effects_kebab_records_and_restarts() {
+    use std::collections::BTreeMap;
+    use kikkoscript::{
+        kernel::{Log, ReadEnv},
+        Host, HostError, ResumeSignal,
+    };
+
+    // 1. Compile-time proof that `HostError` is `Error + Send + Sync`.
+    fn assert_err_send_sync<E: std::error::Error + Send + Sync>() {}
+    assert_err_send_sync::<HostError>();
+
+    // 2. Custom `#[derive(Effect)]` with `#[effect(name = "Title-Kebab")]`
+    //    and kebab-cased open-record serialization/deserialization!
+    #[derive(kikkoscript::Effect, Debug, Clone, PartialEq)]
+    #[effect(name = "Fetch-Pkg")]
+    struct FetchPkg {
+        pkg_name: String,
+        max_retries: i64,
+    }
+
+    #[derive(kikkoscript::Effect, Debug, Clone, PartialEq)]
+    struct PkgInfo {
+        resolved_name: String,
+        attempt_limit: i64,
+    }
+
+    let mut logs: Vec<Log> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut io_out: Vec<u8> = Vec::new();
+
+    let mut env = BTreeMap::new();
+    env.insert("KIKKO_ENV".into(), "nixos-prod".into());
+
+    // Prepare a temporary sandboxed root directory with a readable file and a
+    // sibling file outside the root to verify traversal rejection.
+    let sandbox_base = std::env::temp_dir().join(format!(
+        "kikkoscript-host-sandbox-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&sandbox_base);
+    let jailed_root = sandbox_base.join("jailed");
+    let pkg_dir = sandbox_base.join("pkg");
+    fs::create_dir_all(&jailed_root).unwrap();
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(jailed_root.join("greeting.txt"), "hello-from-jail").unwrap();
+    fs::write(sandbox_base.join("secret.txt"), "top-secret").unwrap();
+
+    fs::write(
+        pkg_dir.join("helpers.kk"),
+        "format-banner = name -> \"[\" + name + \"]\"\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("main.kk"),
+        "use helpers.{format-banner}\nformat-banner \"kikko\"\n",
+    )
+    .unwrap();
+
+    let result: (String, Option<String>, Option<String>, String, bool, bool, i64) = {
+        let mut host = Host::new()
+            .with_io(&mut io_out)
+            .with_env_map(env)
+            .with_read_root(&jailed_root)
+            .on_effect::<Log, (), _>(|entry| {
+                logs.push(entry);
+                Ok(())
+            })
+            .on_effect::<FetchPkg, PkgInfo, _>(|req| {
+                Ok(PkgInfo {
+                    resolved_name: format!("nix://{}", req.pkg_name),
+                    attempt_limit: req.max_retries + 1,
+                })
+            })
+            .on_warning(|eff| {
+                warnings.push(eff.data().unwrap().to_string());
+                Ok(ResumeSignal::Value(Data::Unit))
+            })
+            .on_condition(|eff| {
+                if eff.restarts().iter().any(|r| r == "use-value") {
+                    Some(Ok(ResumeSignal::InvokeRestart(
+                        "use-value".into(),
+                        Data::Integer(777),
+                    )))
+                } else {
+                    None
+                }
+            });
+
+        let script = r#"
+effect Write
+effect Log
+effect Read-Env
+effect Read-File
+effect Fetch-Pkg
+
+Write "booting\n"
+Log { level: "info", message: "starting-kikko" }
+warn (Deprecated-Flag { flag: "old-mode" })
+
+# Open record passed into `Fetch-Pkg` (extra `extra-tag` field tolerated!)
+info = Fetch-Pkg { pkg-name: "kikko-core", max-retries: 2, extra-tag: True }
+
+env-hit = Read-Env "KIKKO_ENV"
+env-miss = Read-Env "SECRET_UNLISTED"
+
+good-file = unwrap-ok ("missing", Read-File "greeting.txt")
+escaped-blocked = is-err (Read-File "../secret.txt")
+abs-blocked = is-err (Read-File "/etc/hostname")
+
+# Unhandled `first []` bubbles out to Rust `.on_condition`, which invokes `use-value 777`!
+recovered = first []
+
+(
+    info.resolved-name,
+    env-hit,
+    env-miss,
+    good-file,
+    escaped-blocked,
+    abs-blocked,
+    recovered + info.attempt-limit,
+)
+"#;
+        // Deserialize a 7-tuple via nested tuples or BTreeMap/Vec; verify typed return!
+        let raw = host.eval_str(script).expect("host script must succeed");
+        match raw {
+            Data::Tuple(items) => {
+                assert_eq!(items.len(), 7);
+                (
+                    String::deserialize(items[0].clone()).unwrap(),
+                    Option::<String>::deserialize(items[1].clone()).unwrap(),
+                    Option::<String>::deserialize(items[2].clone()).unwrap(),
+                    String::deserialize(items[3].clone()).unwrap(),
+                    bool::deserialize(items[4].clone()).unwrap(),
+                    bool::deserialize(items[5].clone()).unwrap(),
+                    i64::deserialize(items[6].clone()).unwrap(),
+                )
+            }
+            other => panic!("expected 7-tuple, got {:?}", other),
+        }
+    };
+
+    assert_eq!(
+        result,
+        (
+            "nix://kikko-core".into(),
+            Some("nixos-prod".into()),
+            None,
+            "hello-from-jail".into(),
+            true,
+            true,
+            780,
+        )
+    );
+    assert_eq!(String::from_utf8(io_out).unwrap(), "booting\n");
+    assert_eq!(
+        logs,
+        vec![Log {
+            level: "info".into(),
+            message: "starting-kikko".into(),
+        }]
+    );
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("Deprecated-Flag"));
+
+    // 3. Direct typed deserialization (`eval_str_as`, `eval_module_dir_as`) and
+    //    `HostError::TypeMismatch`.
+    let mut typed_host = Host::new();
+    let doubled: Vec<i64> = typed_host
+        .eval_str_as("map (n -> n * 2, range (1, 5))")
+        .unwrap();
+    assert_eq!(doubled, vec![2, 4, 6, 8]);
+
+    let banner: String = typed_host.eval_module_dir_as(&pkg_dir).unwrap();
+    assert_eq!(banner, "[kikko]");
+
+    let mismatch = typed_host.eval_str_as::<i64>("\"not-an-int\"").unwrap_err();
+    assert!(matches!(mismatch, HostError::TypeMismatch { .. }));
+
+    // 4. Static type-checking catches bugs BEFORE running bytecode.
+    let type_err = typed_host.eval_str("1 + \"oops\"").unwrap_err();
+    assert!(matches!(type_err, HostError::Syntax(_)));
+
+    // 5. Resource sandboxing halts infinite loops cleanly via step budget,
+    //    and denies unregistered capabilities by default!
+    let mut sandbox = Host::sandbox(500);
+    let budget_err = sandbox
+        .eval_str("spin = n -> spin (n + 1)\nspin 0\n")
+        .unwrap_err();
+    match budget_err {
+        HostError::Runtime(trace) => assert!(
+            trace.to_string().contains("Budget"),
+            "expected Budget trace, got:\n{}",
+            trace
+        ),
+        other => panic!("expected Budget runtime trace, got {:?}", other),
+    }
+
+    let denied_err = sandbox
+        .eval_str("effect Read-Env\nRead-Env \"PATH\"\n")
+        .unwrap_err();
+    assert!(matches!(denied_err, HostError::Runtime(_)));
+
+    // Silence unused import warning by verifying `ReadEnv::NAME == "Read-Env"`.
+    assert_eq!(<ReadEnv as kikkoscript::EffectType>::NAME, "Read-Env");
+
+    let _ = fs::remove_dir_all(&sandbox_base);
+}

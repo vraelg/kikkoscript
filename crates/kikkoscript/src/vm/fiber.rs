@@ -450,6 +450,45 @@ impl Fiber {
         }
     }
 
+    /// Runs this fiber to completion, delegating raised effects, warnings, and
+    /// Lisp-style conditions to `handler` with full [`ResumeSignal`] support.
+    ///
+    /// Returning `None` declines the effect (auto-resuming advisory warnings
+    /// with `()` and turning unhandled effects/conditions into traced errors).
+    pub fn eval_with_signal_handler<F>(&mut self, mut handler: F) -> Result<Data, Trace>
+    where
+        F: FnMut(&mut Effect) -> Option<Result<ResumeSignal, String>>,
+    {
+        let mut input = None;
+        loop {
+            match self.resume_signal(input)? {
+                Step::Done(val) => return Ok(val),
+                Step::Effect(mut effect) => match handler(&mut effect) {
+                    Some(Ok(signal)) => input = Some(signal),
+                    Some(Err(msg)) => {
+                        let mut spans = Vec::new();
+                        self.collect_pending_spans(&mut spans);
+                        spans.push(self.closure.lambda.index_span(self.ip.saturating_sub(1)));
+                        let kind = if effect.is_condition() {
+                            "Condition"
+                        } else {
+                            "Effect"
+                        };
+                        let trace = Trace::error(kind, &msg, spans);
+                        return Err(self.unwind_trace(trace));
+                    }
+                    None => {
+                        if effect.is_warning() {
+                            input = Some(ResumeSignal::Value(Data::Unit));
+                        } else {
+                            return Err(self.unhandled_effect_trace(&effect));
+                        }
+                    }
+                },
+            }
+        }
+    }
+
     /// Load a constant and push it onto the stack.
     #[inline]
     fn con(&mut self) -> Result<(), Trace> {

@@ -277,6 +277,16 @@ is-err = res -> match res {
     | Ok _  -> False
 }
 
+unwrap-option = (fallback, opt) -> match opt {
+    | Some inner -> inner
+    | None       -> fallback
+}
+
+unwrap-ok = (fallback, res) -> match res {
+    | Ok inner -> inner
+    | Err _    -> fallback
+}
+
 unwrap-or = (fallback, value) -> match value {
     | Some inner -> inner
     | Ok inner   -> inner
