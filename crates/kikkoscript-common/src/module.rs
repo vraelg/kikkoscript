@@ -1,10 +1,10 @@
-use std::{fs, path::Path, rc::Rc};
+use std::{fs, path::Path, sync::Arc};
 
 use crate::source::Source;
 
 #[derive(Debug, Clone)]
 pub struct Module {
-    source: Rc<Source>,
+    source: Arc<Source>,
     children: Vec<Module>,
 }
 
@@ -16,11 +16,11 @@ pub const EXTENSION: &str = "kk";
 impl Module {
     /// Constructs a `Module` directly from an in-memory [`Source`] and child
     /// modules (useful for embedded hosts and virtual module trees).
-    pub fn from_parts(source: Rc<Source>, children: Vec<Module>) -> Module {
+    pub fn from_parts(source: Arc<Source>, children: Vec<Module>) -> Module {
         Module { source, children }
     }
 
-    pub fn source(&self) -> &Rc<Source> {
+    pub fn source(&self) -> &Arc<Source> {
         &self.source
     }
 
@@ -56,7 +56,7 @@ impl Module {
 
         // incrementally build up the struct
         let entry_point_name = format!("{}.{}", ENTRY_POINT, EXTENSION);
-        let mut entry: Option<Rc<Source>> = None;
+        let mut entry: Option<Arc<Source>> = None;
         let mut children = vec![];
 
         for path in paths {

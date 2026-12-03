@@ -832,7 +832,7 @@ mod test_super {
         let tokens = Lexer::lex(Source::source(source)).unwrap();
         let token_tree = Reader::read(tokens).unwrap();
         let (ast, symbols) = Parser::parse(token_tree).unwrap();
-        let cst = Desugarer::desugar(ast);
+        let cst = Desugarer::desugar(ast).unwrap();
         let result = Hoister::hoist(cst, symbols);
         dbg!(&result);
         return result.is_ok();

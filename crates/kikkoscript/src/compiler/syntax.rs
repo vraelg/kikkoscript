@@ -107,10 +107,10 @@ impl fmt::Display for Syntax {
     }
 }
 
+impl std::error::Error for Syntax {}
+
 #[cfg(test)]
 mod test {
-    use std::rc::Rc;
-
     use super::*;
     use crate::common::source::Source;
 
@@ -118,7 +118,7 @@ mod test {
     fn error() {
         // This is just a demo to check formatting
         // might not coincide with an actual KikkoScript error
-        let source = Rc::new(Source::source("x = \"Hello, world\" -> y + 1"));
+        let source = Source::source("x = \"Hello, world\" -> y + 1");
         let error = Syntax::error(
             "Unexpected token '\"Hello, world!\"'",
             &Span::new(&source, 4, 14),

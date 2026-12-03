@@ -26,7 +26,7 @@
 use std::{
     collections::{HashMap, HashSet},
     mem,
-    rc::Rc,
+    sync::Arc,
 };
 
 // TODO: hoist and resolve types
@@ -69,11 +69,11 @@ pub struct Compiler {
 }
 
 impl Compiler {
-    pub fn compile(tree: Spanned<SST>, scope: Scope) -> Result<Rc<Lambda>, Syntax> {
+    pub fn compile(tree: Spanned<SST>, scope: Scope) -> Result<Arc<Lambda>, Syntax> {
         let mut compiler = Compiler::base(scope);
         compiler.setup_scope_recursion(&tree);
         compiler.walk(&tree)?;
-        return Ok(Rc::new(compiler.lambda));
+        return Ok(Arc::new(compiler.lambda));
     }
 
     /// Construct a new `Compiler`.
@@ -371,7 +371,7 @@ impl Compiler {
 
         // Immediately call the module closure with `()`.
         self.lit(Lit::Unit);
-        let lambda_index = self.lambda.index_data(Data::Lambda(Rc::new(lambda)));
+        let lambda_index = self.lambda.index_data(Data::Lambda(Arc::new(lambda)));
         self.lambda.emit(Opcode::Closure);
         self.lambda.emit_bytes(&mut split_number(lambda_index));
         self.lambda.emit_span(span);
@@ -420,7 +420,7 @@ impl Compiler {
                 .emit_bytes(&mut split_number(self.scope.locals.len()));
         }
         let body_lambda = self.exit_scope().lambda;
-        let body_idx = self.lambda.index_data(Data::Lambda(Rc::new(body_lambda)));
+        let body_idx = self.lambda.index_data(Data::Lambda(Arc::new(body_lambda)));
         self.lambda.emit(Opcode::Closure);
         self.lambda.emit_bytes(&mut split_number(body_idx));
 
@@ -479,7 +479,7 @@ impl Compiler {
             self.lambda.emit_bytes(&mut split_number(locals_count));
         }
         let dispatch_lambda = self.exit_scope().lambda;
-        let dispatch_idx = self.lambda.index_data(Data::Lambda(Rc::new(dispatch_lambda)));
+        let dispatch_idx = self.lambda.index_data(Data::Lambda(Arc::new(dispatch_lambda)));
         self.lambda.emit(Opcode::Closure);
         self.lambda.emit_bytes(&mut split_number(dispatch_idx));
 
@@ -831,7 +831,7 @@ impl Compiler {
         }
         let lambda = self.exit_scope().lambda;
 
-        let lambda_index = self.lambda.index_data(Data::Lambda(Rc::new(lambda)));
+        let lambda_index = self.lambda.index_data(Data::Lambda(Arc::new(lambda)));
         self.lambda.emit(Opcode::Closure);
         self.lambda.emit_bytes(&mut split_number(lambda_index));
 

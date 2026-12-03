@@ -1,7 +1,7 @@
 use std::{
     fmt::{self, Debug, Display, Formatter},
     ops::Add,
-    rc::Rc,
+    sync::Arc,
 };
 
 use crate::source::Source;
@@ -13,7 +13,7 @@ use crate::source::Source;
 /// reporting.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Span {
-    source: Rc<Source>,
+    source: Arc<Source>,
     offset: usize,
     length: usize,
 }
@@ -23,9 +23,9 @@ impl Span {
     /// All `Span`s have access to the `Source` from whence
     /// they came, So they can't be misinterpreted or
     /// miscombined.
-    pub fn new(source: &Rc<Source>, offset: usize, length: usize) -> Span {
+    pub fn new(source: &Arc<Source>, offset: usize, length: usize) -> Span {
         Span {
-            source: Rc::clone(source),
+            source: Arc::clone(source),
             offset,
             length,
         }
@@ -33,9 +33,9 @@ impl Span {
 
     /// A `Span` that points at a specific point in the
     /// source. Has a length of `0`.
-    pub fn point(source: &Rc<Source>, offset: usize) -> Span {
+    pub fn point(source: &Arc<Source>, offset: usize) -> Span {
         Span {
-            source: Rc::clone(source),
+            source: Arc::clone(source),
             offset,
             length: 0,
         }

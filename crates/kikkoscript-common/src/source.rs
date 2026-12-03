@@ -2,7 +2,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    rc::Rc,
+    sync::Arc,
 };
 
 // TODO: make path optional
@@ -27,8 +27,8 @@ impl Source {
     /// match the source.
     /// `Source::path` or `Source::source` should be used
     /// instead.
-    pub fn new(source: &str, path: &Path) -> Rc<Source> {
-        Rc::new(Source {
+    pub fn new(source: &str, path: &Path) -> Arc<Source> {
+        Arc::new(Source {
             contents: source.to_string(),
             path: path.to_owned(),
         })
@@ -36,7 +36,7 @@ impl Source {
 
     /// Build a `Source` from a path.
     /// This will read a file to create a new source.
-    pub fn path(path: &Path) -> std::io::Result<Rc<Source>> {
+    pub fn path(path: &Path) -> std::io::Result<Arc<Source>> {
         let mut source = String::new();
         let mut file = File::open(path)?;
         file.read_to_string(&mut source)?;
@@ -46,7 +46,7 @@ impl Source {
 
     /// Build an empty `Source` containing just a string.
     /// Note that this source will point towards `./source`.
-    pub fn source(source: &str) -> Rc<Source> {
+    pub fn source(source: &str) -> Arc<Source> {
         Source::new(source, &PathBuf::from("./source"))
     }
 }

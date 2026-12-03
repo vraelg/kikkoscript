@@ -6,5 +6,4 @@ pub mod fiber;
 
 pub mod slot;
 pub mod stack;
-pub mod tag;
 pub mod trace;

@@ -38,3 +38,5 @@ impl fmt::Display for Trace {
         write!(f, "Runtime {} Error: {}", self.kind, self.message)
     }
 }
+
+impl std::error::Error for Trace {}

@@ -1,4 +1,8 @@
-use std::{cell::RefCell, collections::BTreeMap, mem, rc::Rc};
+use std::{
+    collections::BTreeMap,
+    mem,
+    sync::{Arc, Mutex},
+};
 
 use crate::{
     common::{
@@ -12,6 +16,10 @@ use crate::{
     },
     vm::{slot::Suspend, stack::Stack, trace::Trace},
 };
+
+/// Default maximum non-tail call-frame depth before a [`Fiber`] raises a clean
+/// stack-overflow [`Trace`] instead of exhausting host memory.
+pub const DEFAULT_MAX_FRAMES: usize = 1024;
 
 /// One-shot delimited continuation state stored inside [`ContinuationHandle`].
 struct Continuation {
@@ -37,17 +45,16 @@ enum Tick {
 /// (That's a mouthful - think bytecode + some context).
 /// Fiber initialization overhead is tiny,
 /// and each Fiber's state is self-contained,
-/// so more than one can be spawned if needed.
+/// so more than one can be spawned—and moved safely across Rust threads (`Send`)—if needed.
 #[derive(Debug)]
 pub struct Fiber {
     pub closure: Closure,
     pub stack: Stack,
     pub ip: usize,
     awaiting_effect: bool,
+    max_frames: usize,
+    step_budget: Option<usize>,
 }
-
-// Note: `Fiber` is intentionally `!Send` because `Closure` and `Stack` hold
-// `Rc`/`RefCell` references to bytecode lambdas and captured upvalues.
 
 // NOTE: use Opcode::same and Opcode.to_byte() rather than actual bytes
 // Don't worry, the compiler *should* get rid of this overhead and just use
@@ -64,9 +71,24 @@ impl Fiber {
             stack: Stack::init(),
             ip: 0,
             awaiting_effect: false,
+            max_frames: DEFAULT_MAX_FRAMES,
+            step_budget: None,
         };
         fiber.stack.declare(fiber.closure.lambda.decls);
         return fiber;
+    }
+
+    /// Configures the maximum non-tail call-frame depth for this [`Fiber`].
+    pub fn with_max_frames(mut self, max_frames: usize) -> Self {
+        self.max_frames = max_frames;
+        self
+    }
+
+    /// Configures an optional VM instruction step budget for this [`Fiber`].
+    /// If exhausted, execution halts cleanly with a runtime `Budget` [`Trace`].
+    pub fn with_step_budget(mut self, budget: usize) -> Self {
+        self.step_budget = Some(budget);
+        self
     }
 
     /// Builds a fresh [`Fiber`] ready to call `callee(arg)` via a 3-instruction
@@ -85,7 +107,7 @@ impl Fiber {
         trampoline.emit_bytes(&mut split_number(callee_idx));
         trampoline.emit(Opcode::Call);
 
-        Fiber::init(Closure::wrap(Rc::new(trampoline)))
+        Fiber::init(Closure::wrap(Arc::new(trampoline)))
     }
 
     /// Invokes a compiled [`Closure`] with a single argument inside a fresh,
@@ -236,6 +258,17 @@ impl Fiber {
         }
 
         while !self.is_terminated() {
+            if let Some(ref mut remaining) = self.step_budget {
+                if *remaining == 0 {
+                    let trace = Trace::error(
+                        "Budget",
+                        "Fiber exceeded its configured instruction step budget",
+                        vec![self.current_span()],
+                    );
+                    return Err(self.unwind_trace(trace));
+                }
+                *remaining -= 1;
+            }
             match self.step() {
                 Ok(Tick::Continue) => {}
                 Ok(Tick::Yield(effect)) => {
@@ -565,7 +598,9 @@ impl Fiber {
         let tail_call =
             !self.is_terminated() && Opcode::Return == Opcode::from_byte(self.peek_byte());
 
-        let child = Fiber::init_call(body_thunk, Data::Unit, span.clone());
+        let mut child = Fiber::init_call(body_thunk, Data::Unit, span.clone());
+        child.max_frames = self.max_frames;
+        child.step_budget = self.step_budget;
         self.drive_handled(child, dispatch, span, None, tail_call)
     }
 
@@ -582,7 +617,10 @@ impl Fiber {
         resume_input: Option<Data>,
         tail_call: bool,
     ) -> Result<Tick, Trace> {
-        match child.resume(resume_input)? {
+        child.step_budget = self.step_budget;
+        let stepped = child.resume(resume_input);
+        self.step_budget = child.step_budget;
+        match stepped? {
             Step::Done(val) => {
                 self.stack.push_data(val);
                 Ok(Tick::Continue)
@@ -590,7 +628,7 @@ impl Fiber {
             Step::Effect(effect) => {
                 let raised_eff = Data::Effect(effect.id(), effect.name().to_owned());
                 let payload = effect.into_data();
-                let cont = ContinuationHandle(Rc::new(RefCell::new(Some(Box::new(
+                let cont = ContinuationHandle(Arc::new(Mutex::new(Some(Box::new(
                     Continuation {
                         fiber: child,
                         dispatch: dispatch.clone(),
@@ -602,7 +640,7 @@ impl Fiber {
                     payload,
                     Data::Continuation(cont),
                 ]);
-                self.enter_closure(dispatch, dispatch_arg, tail_call);
+                self.enter_closure(dispatch, dispatch_arg, tail_call)?;
                 Ok(Tick::Continue)
             }
         }
@@ -611,7 +649,18 @@ impl Fiber {
     /// Transitions this fiber into calling `fun(arg)`, reusing the current
     /// frame when `tail_call` is true. Expects `self.ip` to already point past
     /// the invoking opcode.
-    fn enter_closure(&mut self, fun: Closure, arg: Data, tail_call: bool) {
+    fn enter_closure(&mut self, fun: Closure, arg: Data, tail_call: bool) -> Result<(), Trace> {
+        if !tail_call && self.stack.frame_depth() >= self.max_frames {
+            return Err(Trace::error(
+                "StackOverflow",
+                &format!(
+                    "Maximum call stack depth ({}) exceeded",
+                    self.max_frames
+                ),
+                vec![self.current_span()],
+            ));
+        }
+
         // clear the stack if there's a tail call
         // we must do this before we suspend the calling context
         if tail_call {
@@ -637,6 +686,7 @@ impl Fiber {
         // set up the stack for the function call
         self.stack.declare(self.closure.lambda.decls);
         self.stack.push_data(arg);
+        Ok(())
     }
 
     /// Call a function, label constructor, algebraic effect, or delimited
@@ -662,7 +712,7 @@ impl Fiber {
                 return Ok(Tick::Yield(Effect::new(id, name, arg)));
             }
             Data::Continuation(handle) => {
-                let boxed = handle.0.borrow_mut().take().ok_or_else(|| {
+                let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
                     Trace::error(
                         "Effect",
                         "One-shot continuation `resume` has already been invoked",
@@ -700,7 +750,7 @@ impl Fiber {
         let tail_call =
             !self.is_terminated() && Opcode::Return == Opcode::from_byte(self.peek_byte());
 
-        self.enter_closure(fun, arg, tail_call);
+        self.enter_closure(fun, arg, tail_call)?;
         Ok(Tick::Continue)
     }
 
@@ -735,7 +785,7 @@ impl Fiber {
             _ => unreachable!("Expected a lambda to be wrapped with a closure"),
         };
 
-        let mut closure = Closure::wrap(Rc::clone(&lambda));
+        let mut closure = Closure::wrap(Arc::clone(&lambda));
 
         for captured in lambda.captures.iter() {
             let reference = match captured {
@@ -772,8 +822,10 @@ impl Fiber {
                 l.push_str(&r);
                 Data::String(l)
             }
-            (Data::List(mut l), Data::List(mut r)) => {
-                l.append(&mut r);
+            (Data::List(mut l), Data::List(r)) => {
+                // Copy-on-write: appends in-place when uniquely owned (`Arc::strong_count == 1`).
+                let target = Arc::make_mut(&mut l);
+                target.extend(r.iter().cloned());
                 Data::List(l)
             }
             (l, r) => {
@@ -1144,7 +1196,7 @@ impl Fiber {
             items.push(self.stack.pop_data());
         }
         items.reverse();
-        self.stack.push_data(Data::List(items));
+        self.stack.push_data(Data::list(items));
         self.done()
     }
 
@@ -1204,7 +1256,7 @@ impl Fiber {
         }
         let tail = list[start..].to_vec();
         self.stack.push_data(Data::List(list));
-        self.stack.push_data(Data::List(tail));
+        self.stack.push_data(Data::list(tail));
         self.done()
     }
 
@@ -1256,7 +1308,7 @@ impl Fiber {
         for (k, v) in pairs {
             map.insert(k, v);
         }
-        self.stack.push_data(Data::Record(map));
+        self.stack.push_data(Data::record(map));
         self.done()
     }
 
@@ -1340,19 +1392,10 @@ impl Fiber {
     }
 
     fn ffi_call(&mut self) -> Result<(), Trace> {
-        panic!("FFI is depracated");
-        // let index = self.next_number();
-        // let ffi_function = &self.closure.lambda.ffi[index];
-        //
-        // let argument = self.stack.pop_data();
-        // let returned = match ffi_function.call(argument) {
-        //     Ok(d) => d,
-        //     Err(e) => return Err(Trace::error(
-        //         "FFI Call", &e, vec![self.current_span()],
-        //     )),
-        // };
-        //
-        // self.stack.push_data(returned);
-        // self.done()
+        Err(Trace::error(
+            "FFI",
+            "Legacy FFI opcode is deprecated; use algebraic effects instead",
+            vec![self.current_span()],
+        ))
     }
 }

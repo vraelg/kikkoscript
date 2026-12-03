@@ -251,14 +251,10 @@ impl Parser {
         let result = match &token_tree.item {
             TokenTree::Lit(_) => self.literal(token_tree)?,
             TokenTree::Op(name) => {
-                if let ResOp::Sub = Parser::to_op(name, &token_tree.span)? {
-                    todo!()
-                } else {
-                    return Err(Syntax::error(
-                        &format!("Unexpected operator `{}`", name),
-                        &token_tree.span,
-                    ));
-                }
+                return Err(Syntax::error(
+                    &format!("Unexpected operator `{}`", name),
+                    &token_tree.span,
+                ));
             }
             TokenTree::Label(_) => self.label(token_tree)?,
             TokenTree::Iden(_) => self.symbol(token_tree)?,

@@ -225,6 +225,14 @@ impl Lambda {
             }
         }
 
+        for constant in &self.constants {
+            if let Data::Lambda(inner) = constant {
+                if !inner.verify() {
+                    return false;
+                }
+            }
+        }
+
         return true;
     }
 

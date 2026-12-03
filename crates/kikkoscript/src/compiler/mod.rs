@@ -33,7 +33,7 @@ pub use syntax::Syntax;
 
 use std::{
     collections::{BTreeSet, HashMap},
-    rc::Rc,
+    sync::Arc,
 };
 
 use crate::{
@@ -47,50 +47,50 @@ use crate::{
 };
 
 #[inline(always)]
-pub fn lex(source: Rc<Source>) -> Result<Spanned<Tokens>, Syntax> {
+pub fn lex(source: Arc<Source>) -> Result<Spanned<Tokens>, Syntax> {
     Lexer::lex(source)
 }
 
 #[inline(always)]
-pub fn read(source: Rc<Source>) -> Result<Spanned<TokenTree>, Syntax> {
+pub fn read(source: Arc<Source>) -> Result<Spanned<TokenTree>, Syntax> {
     let tokens = lex(source)?;
     Reader::read(tokens)
 }
 
 #[inline(always)]
-pub fn expand(source: Rc<Source>) -> Result<Spanned<TokenTree>, Syntax> {
+pub fn expand(source: Arc<Source>) -> Result<Spanned<TokenTree>, Syntax> {
     let token_tree = read(source)?;
     Expander::expand(token_tree)
 }
 
 #[inline(always)]
-pub fn parse(source: Rc<Source>) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+pub fn parse(source: Arc<Source>) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
     let token_tree = expand(source)?;
     Parser::parse(token_tree)
 }
 
 #[inline(always)]
 pub fn desugar(
-    source: Rc<Source>,
+    source: Arc<Source>,
 ) -> Result<(Spanned<CST>, HashMap<String, SharedSymbol>), Syntax> {
     let (ast, symbols) = parse(source)?;
-    Ok((Desugarer::desugar(ast), symbols))
+    Ok((Desugarer::desugar(ast)?, symbols))
 }
 
 #[inline(always)]
-pub fn hoist(source: Rc<Source>) -> Result<(Spanned<SST>, Scope), Syntax> {
+pub fn hoist(source: Arc<Source>) -> Result<(Spanned<SST>, Scope), Syntax> {
     let (cst, symbols) = desugar(source)?;
     Hoister::hoist(cst, symbols)
 }
 
 #[inline(always)]
-pub fn gen(source: Rc<Source>) -> Result<Rc<Lambda>, Syntax> {
+pub fn gen(source: Arc<Source>) -> Result<Arc<Lambda>, Syntax> {
     let (sst, scope) = hoist(source)?;
     Compiler::compile(sst, scope)
 }
 
 #[inline(always)]
-pub fn compile_sst(sst: Spanned<SST>, scope: Scope) -> Result<Rc<Lambda>, Syntax> {
+pub fn compile_sst(sst: Spanned<SST>, scope: Scope) -> Result<Arc<Lambda>, Syntax> {
     Compiler::compile(sst, scope)
 }
 
@@ -99,7 +99,7 @@ pub fn compile_sst(sst: Spanned<SST>, scope: Scope) -> Result<Rc<Lambda>, Syntax
 pub fn compile_cst(
     cst: Spanned<CST>,
     symbols: HashMap<String, SharedSymbol>,
-) -> Result<Rc<Lambda>, Syntax> {
+) -> Result<Arc<Lambda>, Syntax> {
     let (sst, scope) = Hoister::hoist(cst, symbols)?;
     compile_sst(sst, scope)
 }
@@ -108,26 +108,26 @@ pub fn compile_cst(
 pub fn compile_ast(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
-) -> Result<Rc<Lambda>, Syntax> {
-    let cst = Desugarer::desugar(ast);
+) -> Result<Arc<Lambda>, Syntax> {
+    let cst = Desugarer::desugar(ast)?;
     compile_cst(cst, symbols)
 }
 
 #[inline(always)]
-pub fn compile_token_tree(token_tree: Spanned<TokenTree>) -> Result<Rc<Lambda>, Syntax> {
+pub fn compile_token_tree(token_tree: Spanned<TokenTree>) -> Result<Arc<Lambda>, Syntax> {
     let (ast, symbols) = Parser::parse(token_tree)?;
     compile_ast(ast, symbols)
 }
 
 #[inline(always)]
-pub fn compile_tokens(tokens: Spanned<Tokens>) -> Result<Rc<Lambda>, Syntax> {
+pub fn compile_tokens(tokens: Spanned<Tokens>) -> Result<Arc<Lambda>, Syntax> {
     let token_tree = Reader::read(tokens)?;
     let expanded = Expander::expand(token_tree)?;
     compile_token_tree(expanded)
 }
 
 #[inline(always)]
-pub fn compile_source(source: Rc<Source>) -> Result<Rc<Lambda>, Syntax> {
+pub fn compile_source(source: Arc<Source>) -> Result<Arc<Lambda>, Syntax> {
     let tokens = Lexer::lex(source)?;
     compile_tokens(tokens)
 }
@@ -140,7 +140,7 @@ pub fn compile_source(source: Rc<Source>) -> Result<Rc<Lambda>, Syntax> {
 /// into a lexical `<name> = mod { ... }` binding, and topologically ordered
 /// according to top-level `use` dependencies so sibling modules initialize
 /// before their consumers.
-pub fn compile_module_tree(module: &Module) -> Result<Rc<Lambda>, Syntax> {
+pub fn compile_module_tree(module: &Module) -> Result<Arc<Lambda>, Syntax> {
     let mut symbols = HashMap::new();
     let ast = build_module_block(module, &mut symbols)?;
     compile_ast(ast, symbols)
@@ -174,7 +174,7 @@ fn build_module_block(
     module: &Module,
     symbols: &mut HashMap<String, SharedSymbol>,
 ) -> Result<Spanned<AST>, Syntax> {
-    let tokens = Lexer::lex(Rc::clone(module.source()))?;
+    let tokens = Lexer::lex(Arc::clone(module.source()))?;
     let token_tree = Reader::read(tokens)?;
     let expanded = Expander::expand(token_tree)?;
     let parsed = Parser::parse_with_symbols(expanded, symbols)?;

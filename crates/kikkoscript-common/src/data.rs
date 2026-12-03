@@ -1,10 +1,9 @@
 use std::{
     any::Any,
-    cell::RefCell,
     collections::BTreeMap,
     f64,
     fmt::{Debug, Display, Formatter, Result},
-    rc::Rc,
+    sync::{Arc, Mutex},
 };
 
 use crate::{closure::Closure, effect::EffectId, lambda::Lambda};
@@ -12,11 +11,11 @@ use crate::{closure::Closure, effect::EffectId, lambda::Lambda};
 /// Opaque, pointer-identity handle to a one-shot delimited continuation
 /// captured by an in-language `handle` block (downcast inside `Fiber`).
 #[derive(Clone)]
-pub struct ContinuationHandle(pub Rc<RefCell<Option<Box<dyn Any>>>>);
+pub struct ContinuationHandle(pub Arc<Mutex<Option<Box<dyn Any + Send>>>>);
 
 impl PartialEq for ContinuationHandle {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -37,8 +36,8 @@ pub enum Data {
     /// A UTF-8 encoded string.
     String(String),
 
-    /// Represents a function, ie.e some bytecode without a context.
-    Lambda(Rc<Lambda>),
+    /// Represents a function, i.e. some bytecode without a context.
+    Lambda(Arc<Lambda>),
 
     /// Some bytecode with a context that can be run.
     Closure(Box<Closure>),
@@ -65,12 +64,25 @@ pub enum Data {
     Unit, // an empty typle
     /// A non-empty Tuple.
     Tuple(Vec<Data>),
-    /// A growable list `[a, b, c]`.
-    List(Vec<Data>),
-    /// A structural record (and module export map) `{ x: 1, y: 2 }`.
-    Record(BTreeMap<String, Data>),
-    Map(BTreeMap<Data, Data>),
+    /// A growable copy-on-write list `[a, b, c]`.
+    List(Arc<Vec<Data>>),
+    /// A copy-on-write structural record (and module export map) `{ x: 1, y: 2 }`.
+    Record(Arc<BTreeMap<String, Data>>),
+    /// Key-value map.
+    Map(Arc<BTreeMap<Data, Data>>),
     // ArbInt(ArbInt),
+}
+
+impl Data {
+    /// Convenience constructor for a copy-on-write `Data::List`.
+    pub fn list(items: Vec<Data>) -> Data {
+        Data::List(Arc::new(items))
+    }
+
+    /// Convenience constructor for a copy-on-write `Data::Record`.
+    pub fn record(fields: BTreeMap<String, Data>) -> Data {
+        Data::Record(Arc::new(fields))
+    }
 }
 
 // TODO: manually implement the equality trait
@@ -83,16 +95,13 @@ impl Display for Data {
     /// to console.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
-            // Data::Heaped(_) => unreachable!("Can not display heaped data"),
-            // Data::NotInit => unreachable!("Can not display uninitialized
-            // data"),
             Data::Float(n) => write!(f, "{}", n),
             Data::Integer(n) => write!(f, "{}", n),
             Data::Boolean(b) => {
                 write!(f, "{}", if *b { "True" } else { "False" })
             }
             Data::String(s) => write!(f, "{}", s),
-            Data::Lambda(_) => unreachable!("Can not display naked functions"),
+            Data::Lambda(_) => write!(f, "Lambda"),
             Data::Closure(_) => write!(f, "Function"),
             Data::Effect(_, name) => write!(f, "Effect({})", name),
             Data::Continuation(_) => write!(f, "Continuation"),
@@ -131,8 +140,15 @@ impl Display for Data {
                     .collect::<Vec<String>>()
                     .join(", ")
             ),
-            // TODO: create representation
-            _ => panic!("Representation is not yet implemented for this"),
+            Data::Map(entries) => write!(
+                f,
+                "{{ {} }}",
+                entries
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k, v))
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            ),
         }
     }
 }
@@ -142,15 +158,12 @@ impl Debug for Data {
     /// with certain fields omitted.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
-            // Data::Heaped(h) => write!(f, "Heaped({:?})", h),
-            // Data::NotInit => write!(f, "NotInit"),
             Data::Float(n) => write!(f, "Float({:?})", n),
             Data::Integer(n) => write!(f, "Integer({:?})", n),
             Data::Boolean(b) => write!(f, "Boolean({:?})", b),
             Data::String(s) => write!(f, "String({:?})", s),
             Data::Lambda(_) => write!(f, "Function(...)"),
-            Data::Closure(_c) => write!(f, "Closure(...)"), /* TODO: how to */
-            // differentiate?
+            Data::Closure(_c) => write!(f, "Closure(...)"),
             Data::Effect(id, name) => write!(f, "Effect({}, {:?})", id.0, name),
             Data::Continuation(_) => write!(f, "Continuation(...)"),
             Data::Kind(n) => write!(f, "Kind({:?})", n),
@@ -159,8 +172,7 @@ impl Debug for Data {
             Data::Tuple(t) => write!(f, "Tuple({:?})", t),
             Data::List(items) => write!(f, "List({:?})", items),
             Data::Record(fields) => write!(f, "Record({:?})", fields),
-            // TODO: create representation
-            _ => panic!("Representation is not yet implemented for this"),
+            Data::Map(entries) => write!(f, "Map({:?})", entries),
         }
     }
 }

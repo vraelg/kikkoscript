@@ -1,7 +1,6 @@
 use std::{
-    cell::RefCell,
     fmt::{Debug, Formatter, Result},
-    rc::Rc,
+    sync::{Arc, Mutex},
 };
 
 use crate::common::{
@@ -16,30 +15,30 @@ pub struct Suspend {
     pub closure: Closure,
 }
 
-/// Represents the value a slot on the VM can take.
+/// Represents the value a slot on the VM stack can take.
 #[derive(Clone)]
 pub enum Slot {
-    // The topmost frame is stored in the VM.
+    /// The topmost frame is stored in the VM.
     Frame,
-    // All other frames are suspended.
+    /// All other frames are suspended.
     Suspend(Suspend),
 
-    // Data
+    /// Inline value (integers, floats, booleans, unit, and O(1) Arc collections).
     Data(Data),
 
-    // Uninitialized Data
+    /// Uninitialized local slot.
     NotInit,
 
-    // Refers to a capture stored in the current closure.
-    // Uses `Option<Data>` so hoisted/forward-referenced locals can be captured
-    // before their assignment executes.
-    Ref(Rc<RefCell<Option<Data>>>),
+    /// Refers to a captured variable stored on the heap.
+    /// Uses `Option<Data>` so hoisted/forward-referenced locals can be captured
+    /// before their assignment executes.
+    Ref(Arc<Mutex<Option<Data>>>),
 
-    // Refers to a slot inside a cycle-free mutually recursive `RecGroup`.
-    // The stack frame owns a strong `Rc<RecGroup>`, while sibling closures
-    // capture `Upvalue::WeakGroup` back-edges so dropping the last external
-    // closure frees the entire cycle cleanly.
-    RecSlot { group: Rc<RecGroup>, slot: usize },
+    /// Refers to a slot inside a cycle-free mutually recursive `RecGroup`.
+    /// The stack frame owns a strong `Arc<RecGroup>`, while sibling closures
+    /// capture `Upvalue::WeakGroup` back-edges so dropping the last external
+    /// closure frees the entire cycle cleanly.
+    RecSlot { group: Arc<RecGroup>, slot: usize },
 }
 
 impl Slot {
@@ -47,7 +46,8 @@ impl Slot {
         match self {
             Slot::Data(d) => d,
             Slot::Ref(r) => r
-                .borrow()
+                .lock()
+                .unwrap()
                 .clone()
                 .expect("expected initialized data in capture cell"),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(&group, slot)
@@ -61,7 +61,7 @@ impl Slot {
     pub fn try_data(self) -> Option<Data> {
         match self {
             Slot::Data(d) => Some(d),
-            Slot::Ref(r) => r.borrow().clone(),
+            Slot::Ref(r) => r.lock().unwrap().clone(),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(&group, slot),
             Slot::NotInit => None,
             Slot::Frame | Slot::Suspend(_) => {
@@ -74,23 +74,23 @@ impl Slot {
         match self {
             Slot::RecSlot { group, slot } => {
                 let upvalue = Upvalue::WeakGroup {
-                    group: Rc::downgrade(&group),
+                    group: Arc::downgrade(&group),
                     slot,
                 };
                 (Slot::RecSlot { group, slot }, upvalue)
             }
             Slot::Ref(r) => {
-                let upvalue = Upvalue::Strong(Rc::clone(&r));
+                let upvalue = Upvalue::Strong(Arc::clone(&r));
                 (Slot::Ref(r), upvalue)
             }
             Slot::Data(d) => {
-                let r = Rc::new(RefCell::new(Some(d)));
-                let upvalue = Upvalue::Strong(Rc::clone(&r));
+                let r = Arc::new(Mutex::new(Some(d)));
+                let upvalue = Upvalue::Strong(Arc::clone(&r));
                 (Slot::Ref(r), upvalue)
             }
             Slot::NotInit => {
-                let r = Rc::new(RefCell::new(None));
-                let upvalue = Upvalue::Strong(Rc::clone(&r));
+                let r = Arc::new(Mutex::new(None));
+                let upvalue = Upvalue::Strong(Arc::clone(&r));
                 (Slot::Ref(r), upvalue)
             }
             Slot::Frame | Slot::Suspend(_) => {
@@ -106,7 +106,7 @@ impl Debug for Slot {
             Slot::Frame => write!(f, "Frame"),
             Slot::Suspend(s) => write!(f, "Suspend({})", s.ip),
             Slot::Data(d) => write!(f, "Data({:?})", d),
-            Slot::Ref(r) => write!(f, "Ref({:?})", r),
+            Slot::Ref(_) => write!(f, "Ref(...)"),
             Slot::RecSlot { slot, .. } => write!(f, "RecSlot({})", slot),
             Slot::NotInit => write!(f, "NotInit"),
         }

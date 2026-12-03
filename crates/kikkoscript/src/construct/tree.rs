@@ -312,11 +312,11 @@ impl Pattern<SharedSymbol> {
                     let inner = Pattern::try_from_spanned(rest)?;
                     Pattern::Label(name, Box::new(inner))
                 } else {
-                    let mut patterns = Vec::with_capacity(form.len());
-                    for elem in form {
-                        patterns.push(Pattern::try_from_spanned(elem)?);
-                    }
-                    Pattern::Chain(patterns)
+                    return Err((
+                        "Chained patterns like `a b` are not yet supported; use tuples `(a, b)` or curried lambdas `a -> b -> ...`"
+                            .into(),
+                        span,
+                    ));
                 }
             }
             AST::Sugar(Sugar::Group(e)) => return Pattern::try_from_spanned(*e),

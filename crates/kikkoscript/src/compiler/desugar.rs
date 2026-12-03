@@ -1,5 +1,6 @@
 use crate::{
     common::{Span, Spanned},
+    compiler::syntax::Syntax,
     construct::{
         symbol::SharedSymbol,
         tree::{Base, BinOp, HandleArm, Lambda, MatchArm, Sugar, AST, CST},
@@ -11,34 +12,34 @@ pub struct Desugarer;
 type SharedBase<T> = Base<Spanned<T>, SharedSymbol>;
 
 impl Desugarer {
-    // TODO: just rename walk to desugar?
-    // TODO: is this pass infallible?
-    // Maybe make Result once more things are added...
-    pub fn desugar(ast: Spanned<AST>) -> Spanned<CST> {
+    pub fn desugar(ast: Spanned<AST>) -> Result<Spanned<CST>, Syntax> {
         Desugarer::walk(ast)
     }
 
-    fn walk(ast: Spanned<AST>) -> Spanned<CST> {
-        // TODO: use this destructuring pattern throughout codebase!
+    fn walk(ast: Spanned<AST>) -> Result<Spanned<CST>, Syntax> {
         let Spanned { item, span } = ast;
         let item = match item {
-            AST::Base(b) => CST::Base(Desugarer::walk_base(b, &span)),
-            AST::Lambda(l) => CST::Lambda(Desugarer::walk_lambda(l)),
-            AST::Sugar(s) => Desugarer::walk_sugar(s),
+            AST::Base(b) => CST::Base(Desugarer::walk_base(b, &span)?),
+            AST::Lambda(l) => CST::Lambda(Desugarer::walk_lambda(l)?),
+            AST::Sugar(s) => Desugarer::walk_sugar(s, &span)?,
         };
-        return Spanned::new(item, span);
+        Ok(Spanned::new(item, span))
     }
 
     /// Lowers a list literal into `Base::List`, desugaring any `..spread`
     /// segments into left-associated list concatenation (`+`) so `[x, ..xs]`
     /// is symmetric between pattern matching and list construction.
-    fn walk_list(items: Vec<Spanned<AST>>, list_span: &Span) -> SharedBase<CST> {
+    fn walk_list(items: Vec<Spanned<AST>>, list_span: &Span) -> Result<SharedBase<CST>, Syntax> {
         let has_spread = items
             .iter()
             .any(|item| matches!(item.item, AST::Sugar(Sugar::Spread(_))));
 
         if !has_spread {
-            return Base::List(items.into_iter().map(Desugarer::walk).collect());
+            let mut walked = Vec::with_capacity(items.len());
+            for item in items {
+                walked.push(Desugarer::walk(item)?);
+            }
+            return Ok(Base::List(walked));
         }
 
         let mut chunks: Vec<Spanned<CST>> = Vec::new();
@@ -49,16 +50,17 @@ impl Desugarer {
             match item.item {
                 AST::Sugar(Sugar::Spread(inner)) => {
                     if !current.is_empty() {
-                        let chunk_span = Spanned::build(&current).unwrap_or_else(|| list_span.clone());
+                        let chunk_span =
+                            Spanned::build(&current).unwrap_or_else(|| list_span.clone());
                         chunks.push(Spanned::new(
                             CST::Base(Base::List(std::mem::take(&mut current))),
                             chunk_span,
                         ));
                     }
-                    chunks.push(Desugarer::walk(*inner));
+                    chunks.push(Desugarer::walk(*inner)?);
                 }
                 other => {
-                    current.push(Desugarer::walk(Spanned::new(other, item_span)));
+                    current.push(Desugarer::walk(Spanned::new(other, item_span))?);
                 }
             }
         }
@@ -73,7 +75,7 @@ impl Desugarer {
         if chunks.len() == 1 {
             let only = chunks.pop().unwrap();
             let empty = Spanned::new(CST::Base(Base::List(vec![])), list_span.clone());
-            return Base::binop(BinOp::Add, empty, only);
+            return Ok(Base::binop(BinOp::Add, empty, only));
         }
 
         let mut iter = chunks.into_iter();
@@ -84,106 +86,118 @@ impl Desugarer {
         }
 
         match acc.item {
-            CST::Base(base) => base,
+            CST::Base(base) => Ok(base),
             _ => unreachable!("list spread concatenation always yields a Base node"),
         }
     }
 
-    fn walk_base(b: SharedBase<AST>, span: &Span) -> SharedBase<CST> {
-        match b {
+    fn walk_base(b: SharedBase<AST>, span: &Span) -> Result<SharedBase<CST>, Syntax> {
+        Ok(match b {
             Base::Wildcard => Base::Wildcard,
             Base::Symbol(s) => Base::Symbol(s),
             Base::Label(s, name) => Base::Label(s, name),
             Base::Lit(l) => Base::Lit(l),
-            Base::Tuple(t) => Base::Tuple(t.into_iter().map(Desugarer::walk).collect()),
-            Base::List(items) => Desugarer::walk_list(items, span),
+            Base::Tuple(t) => Base::Tuple(
+                t.into_iter()
+                    .map(Desugarer::walk)
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Base::List(items) => Desugarer::walk_list(items, span)?,
             Base::Record(fields) => Base::Record(
                 fields
                     .into_iter()
-                    .map(|(k, v)| (k, Desugarer::walk(v)))
-                    .collect(),
+                    .map(|(k, v)| Ok((k, Desugarer::walk(v)?)))
+                    .collect::<Result<Vec<_>, Syntax>>()?,
             ),
-            Base::Field(rec, name) => Base::field(Desugarer::walk(*rec), name),
-            Base::Module(m) => Base::module(Desugarer::walk(*m)),
+            Base::Field(rec, name) => Base::field(Desugarer::walk(*rec)?, name),
+            Base::Module(m) => Base::module(Desugarer::walk(*m)?),
             Base::Use(spec) => Base::Use(spec),
-            Base::Block(b) => Base::Block(b.into_iter().map(Desugarer::walk).collect()),
-            Base::Call(f, a) => Base::call(Desugarer::walk(*f), Desugarer::walk(*a)),
-            Base::Assign(p, e) => Base::assign(p, Desugarer::walk(*e)),
-            Base::BinOp(op, l, r) => Base::binop(op, Desugarer::walk(*l), Desugarer::walk(*r)),
-            Base::UnaryOp(op, e) => Base::unary_op(op, Desugarer::walk(*e)),
+            Base::Block(b) => Base::Block(
+                b.into_iter()
+                    .map(Desugarer::walk)
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Base::Call(f, a) => Base::call(Desugarer::walk(*f)?, Desugarer::walk(*a)?),
+            Base::Assign(p, e) => Base::assign(p, Desugarer::walk(*e)?),
+            Base::BinOp(op, l, r) => Base::binop(op, Desugarer::walk(*l)?, Desugarer::walk(*r)?),
+            Base::UnaryOp(op, e) => Base::unary_op(op, Desugarer::walk(*e)?),
             Base::If(c, t, e) => Base::if_expr(
-                Desugarer::walk(*c),
-                Desugarer::walk(*t),
-                Desugarer::walk(*e),
+                Desugarer::walk(*c)?,
+                Desugarer::walk(*t)?,
+                Desugarer::walk(*e)?,
             ),
             Base::Match(scrutinee, arms) => Base::match_expr(
-                Desugarer::walk(*scrutinee),
+                Desugarer::walk(*scrutinee)?,
                 arms.into_iter()
-                    .map(|arm| MatchArm {
-                        pattern: arm.pattern,
-                        body: Desugarer::walk(arm.body),
+                    .map(|arm| {
+                        Ok(MatchArm {
+                            pattern: arm.pattern,
+                            body: Desugarer::walk(arm.body)?,
+                        })
                     })
-                    .collect(),
+                    .collect::<Result<Vec<_>, Syntax>>()?,
             ),
             Base::Effect(s, name) => Base::Effect(s, name),
             Base::Handle { body, arms, resume } => Base::Handle {
-                body: Box::new(Desugarer::walk(*body)),
+                body: Box::new(Desugarer::walk(*body)?),
                 arms: arms
                     .into_iter()
-                    .map(|arm| HandleArm {
-                        effect: Desugarer::walk(arm.effect),
-                        pattern: arm.pattern,
-                        body: Desugarer::walk(arm.body),
+                    .map(|arm| {
+                        Ok(HandleArm {
+                            effect: Desugarer::walk(arm.effect)?,
+                            pattern: arm.pattern,
+                            body: Desugarer::walk(arm.body)?,
+                        })
                     })
-                    .collect(),
+                    .collect::<Result<Vec<_>, Syntax>>()?,
                 resume,
             },
-        }
+        })
     }
 
-    fn walk_lambda(l: Lambda<Spanned<AST>>) -> Lambda<Spanned<CST>> {
+    fn walk_lambda(l: Lambda<Spanned<AST>>) -> Result<Lambda<Spanned<CST>>, Syntax> {
         let Lambda { arg, body } = l;
-        let body = Desugarer::walk(*body);
-        return Lambda::new(arg, body);
+        let body = Desugarer::walk(*body)?;
+        Ok(Lambda::new(arg, body))
     }
 
-    fn walk_sugar(s: Sugar<Spanned<AST>>) -> CST {
+    fn walk_sugar(s: Sugar<Spanned<AST>>, span: &Span) -> Result<CST, Syntax> {
         match s {
-            Sugar::Group(g) => Desugarer::walk(*g).item,
-            // TODO: just do this during parsing haha
-            // turn a form into a call:
+            Sugar::Group(g) => Ok(Desugarer::walk(*g)?.item),
             Sugar::Form(f) => {
-                // we know the form can not be empty...
-                // and must have at least two items...
                 assert!(f.len() >= 2);
                 let mut form_items = f.into_iter();
-                let mut fun = Desugarer::walk(form_items.next().unwrap());
+                let mut fun = Desugarer::walk(form_items.next().unwrap())?;
 
                 for arg in form_items {
-                    let arg = Desugarer::walk(arg);
-                    let span = Span::combine(&fun.span, &arg.span);
+                    let arg = Desugarer::walk(arg)?;
+                    let combined = Span::combine(&fun.span, &arg.span);
                     let call = SharedBase::call(fun, arg);
-                    fun = Spanned::new(CST::Base(call), span);
+                    fun = Spanned::new(CST::Base(call), combined);
                 }
 
-                fun.item
+                Ok(fun.item)
             }
-            // TODO: don't ignore type annotations!
-            Sugar::Is(_e, _) => {
-                unimplemented!(
-                    "type annotations will be implemented when the type checker is implemented"
-                )
-            }
-            Sugar::Comp(arg, fun) => {
-                CST::Base(Base::call(Desugarer::walk(*fun), Desugarer::walk(*arg)))
-            }
-            Sugar::Field(_, _) => {
-                unimplemented!("field access is lowered directly by the parser")
-            }
-            Sugar::Spread(_) => {
-                unimplemented!("spread `..` is only supported inside list patterns")
-            }
-            Sugar::Keyword(_) => todo!(),
+            Sugar::Is(_e, _) => Err(Syntax::error(
+                "Type annotations (`:`) are not yet supported outside record literals",
+                span,
+            )),
+            Sugar::Comp(arg, fun) => Ok(CST::Base(Base::call(
+                Desugarer::walk(*fun)?,
+                Desugarer::walk(*arg)?,
+            ))),
+            Sugar::Field(_, _) => Err(Syntax::error(
+                "Unexpected unlowered field access expression",
+                span,
+            )),
+            Sugar::Spread(_) => Err(Syntax::error(
+                "Spread `..` is only valid inside list literals and list patterns",
+                span,
+            )),
+            Sugar::Keyword(kw) => Err(Syntax::error(
+                &format!("Unexpected keyword `{:?}` in expression position", kw),
+                span,
+            )),
         }
     }
 }

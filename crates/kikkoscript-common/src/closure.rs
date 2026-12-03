@@ -1,47 +1,44 @@
-use std::{
-    cell::RefCell,
-    rc::{Rc, Weak},
-};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::{data::Data, lambda::Lambda};
 
 /// Shared slot table owning a set of mutually recursive closures (e.g.
 /// `even`/`odd`).
 ///
-/// External handles to any closure in the group hold a strong `Rc<RecGroup>`
+/// External handles to any closure in the group hold a strong `Arc<RecGroup>`
 /// inside [`Closure::rec_groups`]. Intra-group captures between siblings hold a
 /// [`Upvalue::WeakGroup`] (`Weak<RecGroup>`), and the closures stored inside
-/// `slots` have their own `Rc<RecGroup>` stripped so the group never owns
+/// `slots` have their own `Arc<RecGroup>` stripped so the group never owns
 /// itself. When the last external reference drops, the entire cycle frees
 /// deterministically with zero leaked memory.
 #[derive(Debug)]
 pub struct RecGroup {
-    pub slots: RefCell<Vec<Option<Data>>>,
+    pub slots: Mutex<Vec<Option<Data>>>,
 }
 
 impl RecGroup {
-    pub fn new(size: usize) -> Rc<RecGroup> {
-        Rc::new(RecGroup {
-            slots: RefCell::new(vec![None; size]),
+    pub fn new(size: usize) -> Arc<RecGroup> {
+        Arc::new(RecGroup {
+            slots: Mutex::new(vec![None; size]),
         })
     }
 
     /// Stores `data` into `slot`, stripping any strong reference back to
-    /// `self_rc` so `RecGroup` remains strictly acyclical.
-    pub fn store_stripped(self_rc: &Rc<RecGroup>, slot: usize, mut data: Data) {
+    /// `self_arc` so `RecGroup` remains strictly acyclical.
+    pub fn store_stripped(self_arc: &Arc<RecGroup>, slot: usize, mut data: Data) {
         if let Data::Closure(ref mut closure) = data {
-            closure.rec_groups.retain(|g| !Rc::ptr_eq(g, self_rc));
+            closure.rec_groups.retain(|g| !Arc::ptr_eq(g, self_arc));
         }
-        self_rc.slots.borrow_mut()[slot] = Some(data);
+        self_arc.slots.lock().unwrap()[slot] = Some(data);
     }
 
-    /// Loads `slot`, attaching a strong ownership handle to `self_rc` on any
+    /// Loads `slot`, attaching a strong ownership handle to `self_arc` on any
     /// returned `Data::Closure` so the caller keeps the group alive for as long
     /// as the closure remains reachable.
-    pub fn load_with_owner(self_rc: &Rc<RecGroup>, slot: usize) -> Option<Data> {
-        let mut data = self_rc.slots.borrow()[slot].clone()?;
+    pub fn load_with_owner(self_arc: &Arc<RecGroup>, slot: usize) -> Option<Data> {
+        let mut data = self_arc.slots.lock().unwrap()[slot].clone()?;
         if let Data::Closure(ref mut closure) = data {
-            closure.retain_rec_group(Rc::clone(self_rc));
+            closure.retain_rec_group(Arc::clone(self_arc));
         }
         Some(data)
     }
@@ -51,7 +48,7 @@ impl RecGroup {
 #[derive(Debug, Clone)]
 pub enum Upvalue {
     /// Standard mutable/immutable capture cell.
-    Strong(Rc<RefCell<Option<Data>>>),
+    Strong(Arc<Mutex<Option<Data>>>),
     /// Cycle-free weak back-edge into a mutually recursive [`RecGroup`].
     WeakGroup { group: Weak<RecGroup>, slot: usize },
 }
@@ -61,7 +58,7 @@ impl Upvalue {
     /// binding has not yet been initialized.
     pub fn load(&self) -> Option<Data> {
         match self {
-            Upvalue::Strong(cell) => cell.borrow().clone(),
+            Upvalue::Strong(cell) => cell.lock().unwrap().clone(),
             Upvalue::WeakGroup { group, slot } => {
                 let strong = group
                     .upgrade()
@@ -75,7 +72,7 @@ impl Upvalue {
     pub fn store(&self, data: Data) {
         match self {
             Upvalue::Strong(cell) => {
-                let _ = cell.replace(Some(data));
+                *cell.lock().unwrap() = Some(data);
             }
             Upvalue::WeakGroup { group, slot } => {
                 let strong = group
@@ -90,7 +87,7 @@ impl Upvalue {
 impl PartialEq for Upvalue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Upvalue::Strong(a), Upvalue::Strong(b)) => Rc::ptr_eq(a, b),
+            (Upvalue::Strong(a), Upvalue::Strong(b)) => Arc::ptr_eq(a, b),
             (
                 Upvalue::WeakGroup { group: ga, slot: sa },
                 Upvalue::WeakGroup { group: gb, slot: sb },
@@ -106,11 +103,11 @@ impl PartialEq for Upvalue {
 /// It holds a set of references to variables it captures.
 #[derive(Debug, Clone)]
 pub struct Closure {
-    pub lambda: Rc<Lambda>,
+    pub lambda: Arc<Lambda>,
     pub captures: Vec<Upvalue>,
     /// Strong ownership handles to any [`RecGroup`]s referenced weakly by this
     /// closure (empty for non-recursive closures, so zero allocation overhead).
-    pub rec_groups: Vec<Rc<RecGroup>>,
+    pub rec_groups: Vec<Arc<RecGroup>>,
 }
 
 impl PartialEq for Closure {
@@ -122,7 +119,7 @@ impl PartialEq for Closure {
 impl Closure {
     /// Constructs a new `Closure` by wrapping a `Lambda`.
     /// This closure has no captured variables when constructed.
-    pub fn wrap(lambda: Rc<Lambda>) -> Closure {
+    pub fn wrap(lambda: Arc<Lambda>) -> Closure {
         Closure {
             lambda,
             captures: vec![],
@@ -132,8 +129,8 @@ impl Closure {
 
     /// Ensures `group` is retained in `self.rec_groups` (deduplicated by
     /// pointer identity).
-    pub fn retain_rec_group(&mut self, group: Rc<RecGroup>) {
-        if !self.rec_groups.iter().any(|g| Rc::ptr_eq(g, &group)) {
+    pub fn retain_rec_group(&mut self, group: Arc<RecGroup>) {
+        if !self.rec_groups.iter().any(|g| Arc::ptr_eq(g, &group)) {
             self.rec_groups.push(group);
         }
     }
@@ -145,20 +142,20 @@ mod tests {
 
     #[test]
     fn rec_group_drops_without_leaking_mutual_closures() {
-        let l1 = Rc::new(Lambda::empty());
-        let l2 = Rc::new(Lambda::empty());
-        let w1 = Rc::downgrade(&l1);
-        let w2 = Rc::downgrade(&l2);
+        let l1 = Arc::new(Lambda::empty());
+        let l2 = Arc::new(Lambda::empty());
+        let w1 = Arc::downgrade(&l1);
+        let w2 = Arc::downgrade(&l2);
 
         let group = RecGroup::new(2);
         let mut c1 = Closure::wrap(l1);
         c1.captures.push(Upvalue::WeakGroup {
-            group: Rc::downgrade(&group),
+            group: Arc::downgrade(&group),
             slot: 1,
         });
         let mut c2 = Closure::wrap(l2);
         c2.captures.push(Upvalue::WeakGroup {
-            group: Rc::downgrade(&group),
+            group: Arc::downgrade(&group),
             slot: 0,
         });
 
@@ -168,8 +165,8 @@ mod tests {
         let external = RecGroup::load_with_owner(&group, 0).unwrap();
         drop(group);
 
-        // External handle holds a clone of `c1`'s `Rc<Lambda>` (count 2) and
-        // keeps `group` alive, which holds `c2`'s `Rc<Lambda>` (count 1).
+        // External handle holds a clone of `c1`'s `Arc<Lambda>` (count 2) and
+        // keeps `group` alive, which holds `c2`'s `Arc<Lambda>` (count 1).
         assert_eq!(w1.strong_count(), 2);
         assert_eq!(w2.strong_count(), 1);
 

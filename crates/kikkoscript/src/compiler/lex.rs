@@ -1,7 +1,7 @@
 use std::{
     f64,
     iter::{once, Iterator, Peekable},
-    rc::Rc,
+    sync::Arc,
     str::{Chars, FromStr},
 };
 
@@ -23,7 +23,7 @@ macro_rules! RemainingIter {
 
 #[derive(Debug)]
 pub struct Lexer {
-    source: Rc<Source>,
+    source: Arc<Source>,
     index: usize,
     tokens: Tokens,
 }
@@ -31,7 +31,7 @@ pub struct Lexer {
 impl Lexer {
     // TODO: lexer needs to return all macro declarations
     /// Lexes a source file into a stream of tokens.
-    pub fn lex(source: Rc<Source>) -> Result<Spanned<Tokens>, Syntax> {
+    pub fn lex(source: Arc<Source>) -> Result<Spanned<Tokens>, Syntax> {
         // get a span that spans the entire source file:
         let span = Span::new(&source, 0, source.contents.len());
 

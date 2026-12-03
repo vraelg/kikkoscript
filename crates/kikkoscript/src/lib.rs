@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![allow(clippy::needless_return)]
 
 //! # KikkoScript
@@ -84,7 +85,7 @@ pub mod vm;
 // exported functions:
 // TODO: clean up exports
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub use common::{
     closure::Closure, effect::Effect as RaisedEffect, Data, EffectType, Inject, Module, Source,
@@ -109,7 +110,7 @@ pub use vm::{
 };
 
 /// Compiles a [`Source`] to some bytecode.
-pub fn compile(source: Rc<Source>) -> Result<Closure, Syntax> {
+pub fn compile(source: Arc<Source>) -> Result<Closure, Syntax> {
     let bytecode = compile_source(source)?;
     return Ok(Closure::wrap(bytecode));
 }

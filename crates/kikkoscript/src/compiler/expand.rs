@@ -341,7 +341,7 @@ impl Expander {
         }
 
         let mut span_table: Vec<Span> = Vec::new();
-        let encoded_args = Data::List(
+        let encoded_args = Data::list(
             args.iter()
                 .map(|arg| encode_spanned_tree(arg, &mut span_table))
                 .collect(),
@@ -376,11 +376,11 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
     let item = match &tree.item {
         TokenTree::Block(lines) => Data::Label(
             "Block".into(),
-            Box::new(Data::List(
+            Box::new(Data::list(
                 lines
                     .iter()
                     .map(|line| {
-                        Data::List(
+                        Data::list(
                             line.item
                                 .iter()
                                 .map(|tok| encode_spanned_tree(tok, span_table))
@@ -392,7 +392,7 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
         ),
         TokenTree::List(items) => Data::Label(
             "List".into(),
-            Box::new(Data::List(
+            Box::new(Data::list(
                 items
                     .iter()
                     .map(|tok| encode_spanned_tree(tok, span_table))
@@ -401,7 +401,7 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
         ),
         TokenTree::Form(items) => Data::Label(
             "Form".into(),
-            Box::new(Data::List(
+            Box::new(Data::list(
                 items
                     .iter()
                     .map(|tok| encode_spanned_tree(tok, span_table))
@@ -417,7 +417,7 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
     let mut fields = BTreeMap::new();
     fields.insert("item".into(), item);
     fields.insert("span".into(), Data::Integer(span_id));
-    Data::Record(fields)
+    Data::record(fields)
 }
 
 /// Decodes a KikkoScript [`Data`] value returned by a macro into a [`RawTree`].
@@ -445,8 +445,8 @@ fn decode_raw_tree(
         Data::Label(tag, inner) if tag == "Spanned" => {
             decode_raw_tree(*inner, span_table, call_span, is_caller_origin)
         }
-        Data::Record(mut map) => {
-            let item = map.remove("item").ok_or_else(|| {
+        Data::Record(map) => {
+            let item = map.get("item").cloned().ok_or_else(|| {
                 Syntax::error(
                     "Macro returned a record without an `item` field",
                     call_span,
@@ -472,19 +472,25 @@ fn decode_raw_tree(
                     }
                 };
                 let mut lines = Vec::with_capacity(lines_data.len());
-                for line_val in lines_data {
+                for line_val in lines_data.iter() {
                     match line_val {
                         Data::List(toks) => {
                             let mut line = Vec::with_capacity(toks.len());
-                            for tok in toks {
+                            for tok in toks.iter() {
                                 // Each child determines its own caller provenance.
-                                line.push(decode_raw_tree(tok, span_table, call_span, false)?);
+                                line.push(decode_raw_tree(
+                                    tok.clone(),
+                                    span_table,
+                                    call_span,
+                                    false,
+                                )?);
                             }
                             let lspan = raw_span_union(&line, call_span);
                             lines.push(Spanned::new(line, lspan));
                         }
                         single => {
-                            let tok = decode_raw_tree(single, span_table, call_span, false)?;
+                            let tok =
+                                decode_raw_tree(single.clone(), span_table, call_span, false)?;
                             let lspan = tok.span.clone();
                             lines.push(Spanned::new(vec![tok], lspan));
                         }
@@ -580,8 +586,8 @@ fn decode_raw_list(
         }
     };
     let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        out.push(decode_raw_tree(item, span_table, call_span, false)?);
+    for item in items.iter() {
+        out.push(decode_raw_tree(item.clone(), span_table, call_span, false)?);
     }
     Ok(out)
 }

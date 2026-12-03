@@ -1,5 +1,5 @@
 //! Snippet tests for the KikkoScript compiler pipeline as a whole.
-use std::{collections::HashMap, fs, path::PathBuf, rc::Rc};
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
 
 use kikkoscript::*;
 
@@ -101,7 +101,7 @@ impl TestStrat {
     }
 
     /// Parses the Test Strat from a given snippet.
-    pub fn snippet(source: &Rc<Source>) -> TestStrat {
+    pub fn snippet(source: &Arc<Source>) -> TestStrat {
         let mut heading = HashMap::new();
         let lines = source.contents.lines();
 
@@ -139,7 +139,7 @@ fn outcome<T>(t: Result<T, Syntax>) -> Outcome {
     }
 }
 
-fn snippet_outcome(source: Rc<Source>, strat: &TestStrat) -> Outcome {
+fn snippet_outcome(source: Arc<Source>, strat: &TestStrat) -> Outcome {
     let result = match strat.action {
         Action::Lex => return outcome(compiler::lex(source)),
         Action::Parse => return outcome(compiler::parse(source)),
@@ -178,7 +178,7 @@ fn snippet_outcome(source: Rc<Source>, strat: &TestStrat) -> Outcome {
     }
 }
 
-fn test_snippet(source: Rc<Source>, strat: &TestStrat) {
+fn test_snippet(source: Arc<Source>, strat: &TestStrat) {
     let outcome = snippet_outcome(source, strat);
     if outcome != strat.outcome {
         println!("expected outcome {:?}", strat.outcome);
@@ -516,9 +516,9 @@ ys = [4, 5]
     assert_eq!(
         run(closure).unwrap(),
         Data::Tuple(vec![
-            Data::List((0..=6).map(Data::Integer).collect()),
-            Data::List(vec![Data::Integer(7)]),
-            Data::List(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
+            Data::list((0..=6).map(Data::Integer).collect()),
+            Data::list(vec![Data::Integer(7)]),
+            Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
         ])
     );
 
@@ -559,7 +559,7 @@ doubled = map (x -> x * 2, [1, 2, 3, 4])
         run(closure).unwrap(),
         Data::Tuple(vec![
             Data::Integer(20),
-            Data::List(vec![
+            Data::list(vec![
                 Data::Integer(2),
                 Data::Integer(4),
                 Data::Integer(6),
@@ -585,7 +585,7 @@ doubled = map (x -> x * 2, [1, 2, 3, 4])
             Data::Integer(10),
             Data::Integer(20),
             Data::Integer(1),
-            Data::List(vec![Data::Integer(2), Data::Integer(3)]),
+            Data::list(vec![Data::Integer(2), Data::Integer(3)]),
         ])
     );
 
@@ -656,13 +656,13 @@ inspect = v -> match v {
             Data::Integer(7),
             Data::Tuple(vec![
                 Data::Integer(10),
-                Data::List(vec![Data::Integer(20)]),
+                Data::list(vec![Data::Integer(20)]),
                 Data::Integer(8),
             ]),
-            Data::Tuple(vec![Data::Integer(7), Data::List(vec![]), Data::Integer(0)]),
-            Data::Tuple(vec![Data::Integer(7), Data::List(vec![]), Data::Integer(1)]),
-            Data::Tuple(vec![Data::Integer(-1), Data::List(vec![]), Data::Integer(-1)]),
-            Data::Tuple(vec![Data::Integer(-1), Data::List(vec![]), Data::Integer(-1)]),
+            Data::Tuple(vec![Data::Integer(7), Data::list(vec![]), Data::Integer(0)]),
+            Data::Tuple(vec![Data::Integer(7), Data::list(vec![]), Data::Integer(1)]),
+            Data::Tuple(vec![Data::Integer(-1), Data::list(vec![]), Data::Integer(-1)]),
+            Data::Tuple(vec![Data::Integer(-1), Data::list(vec![]), Data::Integer(-1)]),
         ])
     );
 
@@ -1204,14 +1204,14 @@ yielded = collect first_step
             Data::Integer(110),
             Data::String("caught: boom".into()),
             Data::Integer(42),
-            Data::List(vec![
+            Data::list(vec![
                 Data::String("hello ".into()),
                 Data::String("world".into()),
             ]),
             Data::Integer(22),
             Data::Integer(42),
             Data::Integer(42),
-            Data::List(vec![
+            Data::list(vec![
                 Data::Integer(10),
                 Data::Integer(20),
                 Data::Integer(30),
@@ -1255,7 +1255,7 @@ val = handle {
         got,
         Data::Tuple(vec![
             Data::Integer(42),
-            Data::List(vec![Data::String("inner".into())]),
+            Data::list(vec![Data::String("inner".into())]),
         ])
     );
     assert_eq!(String::from_utf8(host_out).unwrap(), "host:done");
@@ -1298,11 +1298,11 @@ handle (Ping ()) {
 
 #[test]
 fn recursive_closures_drop_with_zero_leaks() {
-    use std::rc::Weak;
+    use std::sync::Weak;
     use kikkoscript::common::lambda::Lambda;
 
-    fn collect_weak_lambdas(lambda: &Rc<Lambda>, out: &mut Vec<Weak<Lambda>>) {
-        out.push(Rc::downgrade(lambda));
+    fn collect_weak_lambdas(lambda: &Arc<Lambda>, out: &mut Vec<Weak<Lambda>>) {
+        out.push(Arc::downgrade(lambda));
         for constant in &lambda.constants {
             if let Data::Lambda(inner) = constant {
                 collect_weak_lambdas(inner, out);
@@ -1435,5 +1435,165 @@ make_even ()
             i,
             w.strong_count()
         );
+    }
+}
+
+#[test]
+fn send_fibers_cross_thread_and_std_errors() {
+    fn assert_send<T: Send>() {}
+    fn assert_send_sync_error<T: std::error::Error + Send + Sync + 'static>() {}
+
+    assert_send::<Fiber>();
+    assert_send::<Closure>();
+    assert_send::<Data>();
+    assert_send::<RaisedEffect>();
+    assert_send::<Module>();
+    assert_send_sync_error::<Syntax>();
+    assert_send_sync_error::<Trace>();
+
+    // Suspend a Fiber mid-execution on the main thread, move it across an OS
+    // thread boundary via `std::thread::spawn`, and resume it on the worker thread!
+    let src = r#"
+effect Ask
+a = Ask ()
+b = Ask ()
+a * 10 + b
+"#;
+    let closure = compile(Source::source(src)).unwrap();
+    let mut fiber = Fiber::init(closure);
+
+    // Step 1 on main thread -> suspends at first `Ask ()`
+    match fiber.resume(None).unwrap() {
+        Step::Effect(eff) => assert_eq!(eff.name(), "Ask"),
+        Step::Done(v) => panic!("expected first Ask effect, got {:?}", v),
+    }
+
+    // Move live suspended `Fiber` to OS thread #2, answer first Ask with 4,
+    // suspend at second Ask, and move it back to main thread!
+    let mut fiber = std::thread::spawn(move || {
+        match fiber.resume(Some(Data::Integer(4))).unwrap() {
+            Step::Effect(eff) => assert_eq!(eff.name(), "Ask"),
+            Step::Done(v) => panic!("expected second Ask effect, got {:?}", v),
+        }
+        fiber
+    })
+    .join()
+    .unwrap();
+
+    // Finish on main thread with second Ask = 2 -> 4 * 10 + 2 = 42
+    match fiber.resume(Some(Data::Integer(2))).unwrap() {
+        Step::Done(val) => assert_eq!(val, Data::Integer(42)),
+        Step::Effect(eff) => panic!("unexpected effect {:?}", eff),
+    }
+
+    // Verify `?` ergonomics into `Box<dyn std::error::Error + Send + Sync>`
+    fn host_wrapper(src: &str) -> Result<Data, Box<dyn std::error::Error + Send + Sync>> {
+        let closure = compile(Source::source(src))?;
+        let val = run(closure)?;
+        Ok(val)
+    }
+    assert!(host_wrapper("1 +").is_err());
+    assert!(host_wrapper("1 / 0").is_err());
+    assert_eq!(host_wrapper("20 + 22").unwrap(), Data::Integer(42));
+}
+
+#[test]
+fn fiber_guardrails_max_frames_and_step_budget() {
+    // Non-tail infinite recursion hits `max_frames` cleanly (no OOM / crash)
+    let src_overflow = r#"
+boom = n -> 1 + boom (n + 1)
+boom 0
+"#;
+    let closure = compile(Source::source(src_overflow)).unwrap();
+    let mut fiber = Fiber::init(closure).with_max_frames(64);
+    let err = fiber.eval().expect_err("must hit StackOverflow guardrail");
+    assert!(
+        err.to_string().contains("StackOverflow"),
+        "unexpected error: {}",
+        err
+    );
+
+    // Infinite tail-recursive loop hits `step_budget` cleanly
+    let src_spin = r#"
+spin = n -> spin (n + 1)
+spin 0
+"#;
+    let closure = compile(Source::source(src_spin)).unwrap();
+    let mut fiber = Fiber::init(closure).with_step_budget(500);
+    let err = fiber.eval().expect_err("must hit Budget guardrail");
+    assert!(
+        err.to_string().contains("Budget"),
+        "unexpected error: {}",
+        err
+    );
+
+    // Step budget also bounds execution inside `handle` child fibers!
+    let src_handled_spin = r#"
+effect Never
+spin = n -> spin (n + 1)
+handle (spin 0) {
+    | Never () -> resume ()
+}
+"#;
+    let closure = compile(Source::source(src_handled_spin)).unwrap();
+    let mut fiber = Fiber::init(closure).with_step_budget(500);
+    let err = fiber.eval().expect_err("must hit Budget inside handle");
+    assert!(
+        err.to_string().contains("Budget"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[test]
+fn compiler_fuzz_never_panics_and_verifies_recursively() {
+    use proptest::prelude::*;
+
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases: 250,
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    });
+
+    // 1. Arbitrary Unicode strings
+    runner
+        .run(&".*", |src| {
+            if let Ok(closure) = compile(Source::source(&src)) {
+                prop_assert!(
+                    closure.lambda.verify(),
+                    "compiled lambda failed recursive verify() for:\n{}",
+                    src
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // 2. Grammar-dense token soup combining KikkoScript keywords, operators, and brackets
+    let token_pool = prop::sample::select(vec![
+        "x", "y", "f", "Some", "None", "0", "1", "\"s\"", "_", "()",
+        "=", "->", "|", ":", ".", "..", ",", "+", "-", "*", "==",
+        "if", "else", "match", "mod", "use", "effect", "handle", "macro", "type",
+        "{", "}", "[", "]", "(", ")", "{ x = 1 }", "(x)", "[x]", "\n", ";",
+    ]);
+    let program_strategy = prop::collection::vec(token_pool, 0..16)
+        .prop_map(|parts| parts.join(" "));
+
+    runner
+        .run(&program_strategy, |src| {
+            if let Ok(closure) = compile(Source::source(&src)) {
+                prop_assert!(
+                    closure.lambda.verify(),
+                    "compiled lambda failed recursive verify() for:\n{}",
+                    src
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // 3. Former compiler panic inputs must return clean `Err(Syntax)`, never panic
+    for bad in ["(-)", "x: Int", "a b = 1", "type Foo", "x = effect"] {
+        assert!(compile(Source::source(bad)).is_err(), "`{}` should return Syntax error", bad);
     }
 }
