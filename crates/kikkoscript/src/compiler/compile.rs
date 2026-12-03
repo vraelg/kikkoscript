@@ -23,7 +23,11 @@
 //!   MatchFail                              (pops S and raises non-exhaustive match Trace)
 //! ```
 
-use std::{mem, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    mem,
+    rc::Rc,
+};
 
 // TODO: hoist and resolve types
 use crate::{
@@ -54,20 +58,20 @@ pub struct Compiler {
     enclosing: Option<Box<Compiler>>,
     /// The current bytecode emission target.
     lambda: Lambda,
-    /// Names of symbols,
-    // symbol_table: Vec<String>,
-    /// The foreign functional interface used to bind values
-    // ffi:       FFI,
-    /// The FFI functions that have been bound in this scope.
-    // ffi_names: Vec<String>,
-    // determined in hoisting
+    /// Determined in hoisting.
     scope: Scope,
+    /// If compiling a directly self-recursive lambda (`f = pat -> ... f ...`),
+    /// references to this symbol emit `Opcode::LoadSelf` instead of capturing.
+    self_symbol: Option<UniqueSymbol>,
+    /// Single-definition self-recursive local bindings in the current scope
+    /// eligible for `Opcode::LoadSelf`.
+    load_self_candidates: HashSet<UniqueSymbol>,
 }
 
 impl Compiler {
     pub fn compile(tree: Spanned<SST>, scope: Scope) -> Result<Rc<Lambda>, Syntax> {
-        // let ffi = ffi_core();
         let mut compiler = Compiler::base(scope);
+        compiler.setup_scope_recursion(&tree);
         compiler.walk(&tree)?;
         return Ok(Rc::new(compiler.lambda));
     }
@@ -79,9 +83,29 @@ impl Compiler {
         Compiler {
             enclosing: None,
             lambda,
-            // ffi,
-            // ffi_names: vec![],
             scope,
+            self_symbol: None,
+            load_self_candidates: HashSet::new(),
+        }
+    }
+
+    /// Analyzes the current scope's `SST` for recursive closure cycles (ADR-0003):
+    /// - Direct self-recursive bindings (`f = pat -> ... f ...`, never mutated
+    ///   and not captured by nested child closures) use `Opcode::LoadSelf`
+    ///   with zero heap capture cells.
+    /// - Mutually recursive or nested-capture cyclic bindings (`even`/`odd`)
+    ///   emit `Opcode::InitRecGroup` so sibling captures hold cycle-free
+    ///   `Weak<RecGroup>` back-edges.
+    fn setup_scope_recursion(&mut self, body: &Spanned<SST>) {
+        let analysis = analyze_scope_cycles(body, &self.scope);
+        self.load_self_candidates = analysis.load_self;
+        if !analysis.rec_group_locals.is_empty() {
+            self.lambda.emit(Opcode::InitRecGroup);
+            self.lambda
+                .emit_bytes(&mut split_number(analysis.rec_group_locals.len()));
+            for local_idx in analysis.rec_group_locals {
+                self.lambda.emit_bytes(&mut split_number(local_idx));
+            }
         }
     }
 
@@ -180,8 +204,13 @@ impl Compiler {
     // TODO: closures are just lambdas + records
     // refactor as such?
 
-    /// Resovles a symbol lookup, e.g. something like `x`.
+    /// Resolves a symbol lookup, e.g. something like `x`.
     fn symbol(&mut self, unique_symbol: UniqueSymbol) {
+        if self.self_symbol == Some(unique_symbol) {
+            self.lambda.emit(Opcode::LoadSelf);
+            return;
+        }
+
         let index = if let Some(i) = self.scope.local_index(unique_symbol) {
             self.lambda.emit(Opcode::Load);
             i
@@ -319,6 +348,7 @@ impl Compiler {
             self.lambda.captures = captures;
             // Discard unit arg passed to module thunk.
             self.lambda.emit(Opcode::Del);
+            self.setup_scope_recursion(&body);
             self.walk(&body)?;
             // Discard body's final value; module evaluates to its export record.
             self.lambda.emit(Opcode::Del);
@@ -383,6 +413,7 @@ impl Compiler {
         {
             self.lambda.captures = body_captures;
             self.lambda.emit(Opcode::Del); // discard unit arg
+            self.setup_scope_recursion(&handle.body);
             self.walk(&handle.body)?;
             self.lambda.emit(Opcode::Return);
             self.lambda
@@ -734,6 +765,25 @@ impl Compiler {
         pattern: Spanned<Pattern<UniqueSymbol>>,
         expression: Spanned<SST>,
     ) -> Result<(), Syntax> {
+        if let Pattern::Symbol(target_sym) = pattern.item {
+            if self.load_self_candidates.contains(&target_sym) {
+                if let SST::ScopedLambda(ScopedLambda {
+                    arg,
+                    body,
+                    mut scope,
+                }) = expression.item
+                {
+                    // Tier 1 cycle elimination: drop self from captures and
+                    // emit `Opcode::LoadSelf` inside the lambda body.
+                    scope.nonlocals.remove(&target_sym);
+                    self.lambda_with_self(arg, *body, scope, Some(target_sym))?;
+                    self.destructure(pattern, false);
+                    self.lit(Lit::Unit);
+                    return Ok(());
+                }
+            }
+        }
+
         // eval the expression
         self.walk(&expression)?;
         self.destructure(pattern, false);
@@ -748,41 +798,39 @@ impl Compiler {
         expression: Spanned<SST>,
         scope: Scope,
     ) -> Result<(), Syntax> {
-        // build a list of captures at the boundary
-        let mut captures = vec![];
-        for nonlocal in scope.nonlocals.items().iter() {
-            let captured = if self.scope.is_local(*nonlocal) {
-                let index = self.scope.local_index(*nonlocal).unwrap();
-                self.lambda.emit(Opcode::Capture);
-                self.lambda.emit_bytes(&mut split_number(index));
-                Captured::Local(index)
-            } else {
-                Captured::Nonlocal(self.scope.nonlocal_index(*nonlocal).unwrap())
-            };
-            captures.push(captured);
-        }
+        self.lambda_with_self(pattern, expression, scope, None)
+    }
 
-        // just so the parallel is visually apparent
+    fn lambda_with_self(
+        &mut self,
+        pattern: Spanned<Pattern<UniqueSymbol>>,
+        expression: Spanned<SST>,
+        scope: Scope,
+        self_symbol: Option<UniqueSymbol>,
+    ) -> Result<(), Syntax> {
+        let captures = self.capture_nonlocals(&scope);
+
         self.enter_scope(scope);
         {
-            // push locals and captures into lambda
+            self.self_symbol = self_symbol;
             self.lambda.captures = captures;
 
-            // match the argument against the pattern, binding variables
+            // Match the argument against the pattern, binding parameters
             self.destructure(pattern, true);
 
-            // enter a new scope and walk the function body
+            // Analyze nested recursive closures in this function's body
+            self.setup_scope_recursion(&expression);
+
+            // Walk the function body
             self.walk(&expression)?;
 
-            // return the result
+            // Return the result
             self.lambda.emit(Opcode::Return);
             self.lambda
                 .emit_bytes(&mut split_number(self.scope.locals.len()));
         }
         let lambda = self.exit_scope().lambda;
 
-        // push the lambda object onto the callee's stack.
-        // todo!("insert lambda as data");
         let lambda_index = self.lambda.index_data(Data::Lambda(Rc::new(lambda)));
         self.lambda.emit(Opcode::Closure);
         self.lambda.emit_bytes(&mut split_number(lambda_index));
@@ -860,4 +908,260 @@ impl Compiler {
     }
 }
 
-// TODO: tests
+struct ScopeRecursion {
+    load_self: HashSet<UniqueSymbol>,
+    rec_group_locals: Vec<usize>,
+}
+
+/// Identifies recursive closure cycles within a single lexical scope (ADR-0003).
+///
+/// - **Tier 1 (`load_self`)**: Immutable single-definition functions that only
+///   reference themselves directly (not via any sibling cycle and not captured
+///   by a deeper nested closure).
+/// - **Tier 2 (`rec_group_locals`)**: Immutable single-definition functions
+///   participating in a mutual recursion cycle (`even`/`odd`) or captured by a
+///   nested closure inside themselves, which are backed by a cycle-free
+///   `RecGroup` with `Weak` intra-group back-edges.
+fn analyze_scope_cycles(body: &Spanned<SST>, scope: &Scope) -> ScopeRecursion {
+    let mut write_counts: HashMap<UniqueSymbol, usize> = HashMap::new();
+    let mut lambda_defs: Vec<(UniqueSymbol, &ScopedLambda<Spanned<SST>>)> = Vec::new();
+
+    collect_writes_and_defs(body, scope, true, &mut write_counts, &mut lambda_defs);
+
+    // Only single-definition, never-mutated local lambda bindings qualify.
+    let candidates: Vec<(UniqueSymbol, &ScopedLambda<Spanned<SST>>)> = lambda_defs
+        .into_iter()
+        .filter(|(sym, _)| write_counts.get(sym) == Some(&1))
+        .collect();
+
+    if candidates.is_empty() {
+        return ScopeRecursion {
+            load_self: HashSet::new(),
+            rec_group_locals: Vec::new(),
+        };
+    }
+
+    let cand_set: HashSet<UniqueSymbol> = candidates.iter().map(|(s, _)| *s).collect();
+    let mut edges: HashMap<UniqueSymbol, Vec<UniqueSymbol>> = HashMap::new();
+    for (sym, sl) in &candidates {
+        let targets: Vec<UniqueSymbol> = sl
+            .scope
+            .nonlocals
+            .items()
+            .iter()
+            .copied()
+            .filter(|n| cand_set.contains(n))
+            .collect();
+        edges.insert(*sym, targets);
+    }
+
+    let mut load_self = HashSet::new();
+    let mut rec_group_locals = Vec::new();
+
+    for (sym, sl) in &candidates {
+        if !can_reach(*sym, *sym, &edges) {
+            continue;
+        }
+
+        // Check if `sym` participates in a mutual cycle with any `other != sym`.
+        let in_mutual_cycle = candidates
+            .iter()
+            .any(|(other, _)| *other != *sym && can_reach(*sym, *other, &edges) && can_reach(*other, *sym, &edges));
+
+        // Check if a deeper nested closure/module/handle inside `sl.body`
+        // captures `sym` (in which case `Opcode::LoadSelf` wouldn't refer to `sym`).
+        let captured_by_nested = captures_in_nested_scopes(&sl.body, *sym);
+
+        if !in_mutual_cycle && !captured_by_nested {
+            load_self.insert(*sym);
+        } else if let Some(local_idx) = scope.local_index(*sym) {
+            rec_group_locals.push(local_idx);
+        }
+    }
+
+    rec_group_locals.sort_unstable();
+    rec_group_locals.dedup();
+
+    ScopeRecursion {
+        load_self,
+        rec_group_locals,
+    }
+}
+
+fn can_reach(
+    start: UniqueSymbol,
+    goal: UniqueSymbol,
+    edges: &HashMap<UniqueSymbol, Vec<UniqueSymbol>>,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack: Vec<UniqueSymbol> = edges.get(&start).cloned().unwrap_or_default();
+    while let Some(node) = stack.pop() {
+        if node == goal {
+            return true;
+        }
+        if visited.insert(node) {
+            if let Some(nexts) = edges.get(&node) {
+                stack.extend(nexts.iter().copied());
+            }
+        }
+    }
+    false
+}
+
+fn count_pattern_writes(pattern: &Pattern<UniqueSymbol>, counts: &mut HashMap<UniqueSymbol, usize>) {
+    match pattern {
+        Pattern::Symbol(sym) => {
+            *counts.entry(*sym).or_insert(0) += 1;
+        }
+        Pattern::Label(_, inner) => count_pattern_writes(&inner.item, counts),
+        Pattern::Tuple(elems) | Pattern::Chain(elems) => {
+            for elem in elems {
+                count_pattern_writes(&elem.item, counts);
+            }
+        }
+        Pattern::List { head, rest } => {
+            for elem in head {
+                count_pattern_writes(&elem.item, counts);
+            }
+            if let Some(rest_pat) = rest {
+                count_pattern_writes(&rest_pat.item, counts);
+            }
+        }
+        Pattern::Record(fields) => {
+            for (_, pat) in fields {
+                count_pattern_writes(&pat.item, counts);
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+    }
+}
+
+fn collect_writes_and_defs<'a>(
+    sst: &'a Spanned<SST>,
+    scope: &Scope,
+    in_this_scope: bool,
+    write_counts: &mut HashMap<UniqueSymbol, usize>,
+    lambda_defs: &mut Vec<(UniqueSymbol, &'a ScopedLambda<Spanned<SST>>)>,
+) {
+    match &sst.item {
+        SST::Base(base) => match base {
+            Base::Wildcard | Base::Symbol(_) | Base::Label(_, _) | Base::Lit(_) | Base::Use(_) => {}
+            Base::Effect(sym, _) => {
+                *write_counts.entry(*sym).or_insert(0) += 1;
+            }
+            Base::Tuple(items) | Base::List(items) | Base::Block(items) => {
+                for item in items {
+                    collect_writes_and_defs(item, scope, in_this_scope, write_counts, lambda_defs);
+                }
+            }
+            Base::Record(fields) => {
+                for (_, val) in fields {
+                    collect_writes_and_defs(val, scope, in_this_scope, write_counts, lambda_defs);
+                }
+            }
+            Base::Field(rec, _) | Base::Module(rec) | Base::UnaryOp(_, rec) => {
+                collect_writes_and_defs(rec, scope, in_this_scope, write_counts, lambda_defs);
+            }
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                collect_writes_and_defs(a, scope, in_this_scope, write_counts, lambda_defs);
+                collect_writes_and_defs(b, scope, in_this_scope, write_counts, lambda_defs);
+            }
+            Base::If(c, t, e) => {
+                collect_writes_and_defs(c, scope, in_this_scope, write_counts, lambda_defs);
+                collect_writes_and_defs(t, scope, in_this_scope, write_counts, lambda_defs);
+                collect_writes_and_defs(e, scope, in_this_scope, write_counts, lambda_defs);
+            }
+            Base::Match(scrutinee, arms) => {
+                collect_writes_and_defs(scrutinee, scope, in_this_scope, write_counts, lambda_defs);
+                for arm in arms {
+                    count_pattern_writes(&arm.pattern.item, write_counts);
+                    collect_writes_and_defs(&arm.body, scope, in_this_scope, write_counts, lambda_defs);
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                collect_writes_and_defs(body, scope, false, write_counts, lambda_defs);
+                for arm in arms {
+                    collect_writes_and_defs(&arm.effect, scope, false, write_counts, lambda_defs);
+                    count_pattern_writes(&arm.pattern.item, write_counts);
+                    collect_writes_and_defs(&arm.body, scope, false, write_counts, lambda_defs);
+                }
+            }
+            Base::Assign(pattern, expr) => {
+                count_pattern_writes(&pattern.item, write_counts);
+                if in_this_scope {
+                    if let Pattern::Symbol(sym) = pattern.item {
+                        if scope.is_local(sym) {
+                            if let SST::ScopedLambda(sl) = &expr.item {
+                                lambda_defs.push((sym, sl));
+                            }
+                        }
+                    }
+                }
+                collect_writes_and_defs(expr, scope, in_this_scope, write_counts, lambda_defs);
+            }
+        },
+        SST::ScopedLambda(sl) => {
+            count_pattern_writes(&sl.arg.item, write_counts);
+            collect_writes_and_defs(&sl.body, scope, false, write_counts, lambda_defs);
+        }
+        SST::ScopedModule(sm) => {
+            collect_writes_and_defs(&sm.body, scope, false, write_counts, lambda_defs);
+        }
+        SST::ScopedHandle(sh) => {
+            collect_writes_and_defs(&sh.body, scope, false, write_counts, lambda_defs);
+            for arm in &sh.arms {
+                collect_writes_and_defs(&arm.effect, scope, false, write_counts, lambda_defs);
+                count_pattern_writes(&arm.pattern.item, write_counts);
+                collect_writes_and_defs(&arm.body, scope, false, write_counts, lambda_defs);
+            }
+        }
+    }
+}
+
+fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
+    match &sst.item {
+        SST::ScopedLambda(sl) => sl.scope.nonlocals.contains(&target),
+        SST::ScopedModule(sm) => sm.scope.nonlocals.contains(&target),
+        SST::ScopedHandle(sh) => {
+            sh.body_scope.nonlocals.contains(&target)
+                || sh.dispatch_scope.nonlocals.contains(&target)
+        }
+        SST::Base(base) => match base {
+            Base::Wildcard
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Lit(_)
+            | Base::Effect(_, _)
+            | Base::Use(_) => false,
+            Base::Tuple(items) | Base::List(items) | Base::Block(items) => {
+                items.iter().any(|i| captures_in_nested_scopes(i, target))
+            }
+            Base::Record(fields) => fields
+                .iter()
+                .any(|(_, v)| captures_in_nested_scopes(v, target)),
+            Base::Field(rec, _) | Base::Module(rec) | Base::UnaryOp(_, rec) => {
+                captures_in_nested_scopes(rec, target)
+            }
+            Base::Assign(_, e) => captures_in_nested_scopes(e, target),
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                captures_in_nested_scopes(a, target) || captures_in_nested_scopes(b, target)
+            }
+            Base::If(c, t, e) => {
+                captures_in_nested_scopes(c, target)
+                    || captures_in_nested_scopes(t, target)
+                    || captures_in_nested_scopes(e, target)
+            }
+            Base::Match(scrutinee, arms) => {
+                captures_in_nested_scopes(scrutinee, target)
+                    || arms.iter().any(|a| captures_in_nested_scopes(&a.body, target))
+            }
+            Base::Handle { body, arms, .. } => {
+                captures_in_nested_scopes(body, target)
+                    || arms.iter().any(|a| {
+                        captures_in_nested_scopes(&a.effect, target)
+                            || captures_in_nested_scopes(&a.body, target)
+                    })
+            }
+        },
+    }
+}

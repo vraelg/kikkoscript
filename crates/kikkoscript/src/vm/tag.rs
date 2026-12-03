@@ -76,7 +76,10 @@ impl Tagged {
             Slot::NotInit => Tagged(QNAN | N_FLAG),
 
             // on the heap
-            other @ Slot::Data(_) | other @ Slot::Suspend { .. } | other @ Slot::Ref(_) => {
+            other @ Slot::Data(_)
+            | other @ Slot::Suspend { .. }
+            | other @ Slot::Ref(_)
+            | other @ Slot::RecSlot { .. } => {
                 let raw = Box::into_raw(Box::new(other)) as u64;
                 assert_eq!(
                     raw & !P_MASK,

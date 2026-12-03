@@ -2,7 +2,7 @@ use std::{cell::RefCell, collections::BTreeMap, mem, rc::Rc};
 
 use crate::{
     common::{
-        closure::Closure,
+        closure::{Closure, Upvalue},
         data::{ContinuationHandle, Data},
         effect::{Effect, EffectId},
         lambda::{Captured, Lambda},
@@ -200,6 +200,8 @@ impl Fiber {
             Opcode::TryListLen => self.try_list_len().map(|()| Tick::Continue),
             Opcode::TryRecordField => self.try_record_field().map(|()| Tick::Continue),
             Opcode::MatchFail => self.match_fail().map(|()| Tick::Continue),
+            Opcode::LoadSelf => self.load_self().map(|()| Tick::Continue),
+            Opcode::InitRecGroup => self.init_rec_group().map(|()| Tick::Continue),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
         }
     }
@@ -330,11 +332,33 @@ impl Fiber {
     }
 
     /// Moves the top value on the stack to the heap,
-    /// replacing it with a reference to the heapified value.
+    /// replacing it with a reference to the heapified value (preserving
+    /// existing `Slot::RecSlot` cells intact).
     #[inline]
     fn capture(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
-        self.stack.local_ref(index); // move value to the heap
+        let _ = self.stack.local_upvalue(index);
+        self.done()
+    }
+
+    /// Initializes a cycle-free [`RecGroup`] across `count` local slots in the
+    /// current stack frame.
+    fn init_rec_group(&mut self) -> Result<(), Trace> {
+        let count = self.next_number();
+        let mut locals = Vec::with_capacity(count);
+        for _ in 0..count {
+            locals.push(self.next_number());
+        }
+        self.stack.init_rec_group(&locals);
+        self.done()
+    }
+
+    /// Pushes a clone of the currently executing closure onto the stack
+    /// (cycle-free direct self-recursion).
+    #[inline]
+    fn load_self(&mut self) -> Result<(), Trace> {
+        self.stack
+            .push_data(Data::Closure(Box::new(self.closure.clone())));
         self.done()
     }
 
@@ -351,7 +375,7 @@ impl Fiber {
     fn save_cap(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
         let data = self.stack.pop_data();
-        mem::drop(self.closure.captures[index].replace(Some(data)));
+        self.closure.captures[index].store(data);
         self.done()
     }
 
@@ -377,7 +401,7 @@ impl Fiber {
     #[inline]
     fn load_cap(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
-        let data = match self.closure.captures[index].borrow().clone() {
+        let data = match self.closure.captures[index].load() {
             Some(data) => data,
             None => {
                 return Err(Trace::error(
@@ -711,13 +735,18 @@ impl Fiber {
             _ => unreachable!("Expected a lambda to be wrapped with a closure"),
         };
 
-        let mut closure = Closure::wrap(lambda);
+        let mut closure = Closure::wrap(Rc::clone(&lambda));
 
-        for captured in closure.lambda.captures.iter() {
+        for captured in lambda.captures.iter() {
             let reference = match captured {
-                Captured::Local(index) => self.stack.local_ref(*index),
+                Captured::Local(index) => self.stack.local_upvalue(*index),
                 Captured::Nonlocal(upvalue) => self.closure.captures[*upvalue].clone(),
             };
+            if let Upvalue::WeakGroup { ref group, .. } = reference {
+                if let Some(strong) = group.upgrade() {
+                    closure.retain_rec_group(strong);
+                }
+            }
             closure.captures.push(reference)
         }
 

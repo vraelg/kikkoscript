@@ -101,8 +101,13 @@ pub enum Opcode {
     UnRecord = 46,
     /// Fallibly checks top-of-stack is a `Data::Record` containing the field named on top; pushes field or jumps.
     TryRecordField = 47,
+    /// Pushes a clone of the currently executing closure (cycle-free direct self-recursion).
+    LoadSelf = 48,
+    /// Initializes a cycle-free [`RecGroup`] across `count` local slots:
+    /// `InitRecGroup <count> <local_0> ... <local_{count-1}>`.
+    InitRecGroup = 49,
     /// Does nothing. Must always be last.
-    Noop = 48,
+    Noop = 50,
 }
 
 impl Opcode {
@@ -166,7 +171,9 @@ impl Opcode {
             45 => Opcode::Field,
             46 => Opcode::UnRecord,
             47 => Opcode::TryRecordField,
-            48 => Opcode::Noop,
+            48 => Opcode::LoadSelf,
+            49 => Opcode::InitRecGroup,
+            50 => Opcode::Noop,
             _ => return None,
         })
     }

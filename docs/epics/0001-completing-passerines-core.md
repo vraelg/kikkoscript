@@ -316,11 +316,14 @@ for the complete architecture decision record:
     `Opcode::Handler`, first-class `resume` backed by `ContinuationHandle`),
     automatic outer/host forwarding via `resume (raised_eff payload)`, O(1)
     tail-resumptive stack reuse, and first-class generator coroutines.
-- **Phase 4b (Next)**:
-  - Eliminate the recursive-closure `Rc<RefCell<...>>` memory leak discovered in
-    our self-critique via `Opcode::LoadSelf` (direct self-recursion) and
-    `Weak`-backed fixpoint groups (mutual recursion), paving the way for
-    `Arc`-backed `Send` fibers (Issue #46) and vaporization.
+- **Phase 4b (Done)**:
+  - Eliminated the recursive-closure `Rc<RefCell<...>>` memory leak via
+    `Opcode::LoadSelf` (direct self-recursion with zero heap capture cells) and
+    `Opcode::InitRecGroup` + `Upvalue::WeakGroup` / `RecGroup` (cycle-free
+    `Weak` sibling back-edges for mutual recursion and nested self-captures),
+    also fixing recursive `Closure::eq` stack overflow. Verified with
+    deterministic `Weak<Lambda>::strong_count() == 0` drop-leak tests across
+    direct recursion, mutual recursion, escaping closures, and module functors.
 
 ---
 
@@ -340,6 +343,6 @@ for the complete architecture decision record:
 - [x] **Phase 2a (`fd5953d`)**: Lists `[...]` (with symmetric `..spread` patterns and construction), structural Records `{ k: v }`, field access (`r.k`), and isolated `mod { ... }` modules / ML-style functors.
 - [x] **Phase 2b (`e5e7dce`)**: Multi-file `.kk` module loading (`Module::new_from_dir`, `compile_module_tree`, topological import sorting, cycle detection), `use` imports (`use m.x`, `use m.{a, b: c}`, static `use m.{..}`), and `kk run` package support.
 - [x] **Phase 3 (`e3fcc7c`)**: Hygienic token-tree macros (`compiler/expand.rs`, `Fiber::call_closure` sandboxed execution, `Spanned { item, span }` provenance tracking, automatic binder hygiene, `Ok`/`Err` compile-time diagnostics).
-- [x] **Phase 4a**: ADR-0003, generative nominal `EffectId` (`Opcode::Effect`), in-language deep `handle` / `resume` delimited continuations (`Opcode::Handler`), O(1) tail-resumptive handlers, nested host forwarding, and first-class generator coroutines.
-- [ ] **Phase 4b**: Cycle-free recursive closures (breaking the `Rc<RefCell<...>>` memory leak) and `Send`-safe fiber roadmap.
-- [ ] **Phase 5**: Hindley-Milner + effect type inference (`unify.rs`) and vaporization.
+- [x] **Phase 4a (`c6435af`)**: ADR-0003, generative nominal `EffectId` (`Opcode::Effect`), in-language deep `handle` / `resume` delimited continuations (`Opcode::Handler`), O(1) tail-resumptive handlers, nested host forwarding, and first-class generator coroutines.
+- [x] **Phase 4b**: Cycle-free recursive closures (`Opcode::LoadSelf` + `RecGroup`/`Weak` back-edges, proven leak-free via `Weak<Lambda>` drop tests, plus stack-safe recursive `Closure::eq`).
+- [ ] **Phase 5**: Hindley-Milner + effect type inference (`unify.rs`), persistent incremental REPL environment, `Send`-safe fiber architecture, and vaporization.

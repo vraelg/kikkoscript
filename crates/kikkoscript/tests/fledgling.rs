@@ -1295,3 +1295,145 @@ handle (Ping ()) {
         .expect_err("double-resume must raise Trace");
     assert!(err.to_string().contains("already been invoked"));
 }
+
+#[test]
+fn recursive_closures_drop_with_zero_leaks() {
+    use std::rc::Weak;
+    use kikkoscript::common::lambda::Lambda;
+
+    fn collect_weak_lambdas(lambda: &Rc<Lambda>, out: &mut Vec<Weak<Lambda>>) {
+        out.push(Rc::downgrade(lambda));
+        for constant in &lambda.constants {
+            if let Data::Lambda(inner) = constant {
+                collect_weak_lambdas(inner, out);
+            }
+        }
+    }
+
+    let cases: &[(&str, Data)] = &[
+        // 1. Tier 1 (`Opcode::LoadSelf`): direct self-recursion + equality check (no stack overflow!)
+        (
+            r#"
+fib = n -> if n <= 1 { n } else { fib (n - 1) + fib (n - 2) }
+(fib 12, fib == fib)
+"#,
+            Data::Tuple(vec![Data::Integer(144), Data::Boolean(true)]),
+        ),
+        // 2. Tier 2 (`RecGroup`): top-level mutual recursion + equality comparison
+        (
+            r#"
+even = n -> if n == 0 { True } else { odd (n - 1) }
+odd  = n -> if n == 0 { False } else { even (n - 1) }
+(even 20, odd 21, even == even, even != odd)
+"#,
+            Data::Tuple(vec![
+                Data::Boolean(true),
+                Data::Boolean(true),
+                Data::Boolean(true),
+                Data::Boolean(true),
+            ]),
+        ),
+        // 3. Tier 2 returned out of a function (external owner keeps group alive, then drops cleanly)
+        (
+            r#"
+make_even = () -> {
+    even = n -> if n == 0 { True } else { odd (n - 1) }
+    odd  = n -> if n == 0 { False } else { even (n - 1) }
+    even
+}
+e = make_even ()
+e 34
+"#,
+            Data::Boolean(true),
+        ),
+        // 4. Tier 2 captured by an escaping child closure
+        (
+            r#"
+make_checker = k -> {
+    even = n -> if n == 0 { True } else { odd (n - 1) }
+    odd  = n -> if n == 0 { False } else { even (n - 1) }
+    () -> even k
+}
+check = make_checker 18
+check ()
+"#,
+            Data::Boolean(true),
+        ),
+        // 5. Direct self-recursion captured by a nested closure inside itself
+        (
+            r#"
+countdown = n -> {
+    step = () -> countdown (n - 1)
+    if n == 0 { 0 } else { step () }
+}
+countdown 25
+"#,
+            Data::Integer(0),
+        ),
+        // 6. Mutual recursion exported from a parameterized module functor
+        (
+            r#"
+make_parity = () -> mod {
+    even = n -> if n == 0 { True } else { odd (n - 1) }
+    odd  = n -> if n == 0 { False } else { even (n - 1) }
+}
+p = make_parity ()
+(p.even 10, p.odd 11)
+"#,
+            Data::Tuple(vec![Data::Boolean(true), Data::Boolean(true)]),
+        ),
+    ];
+
+    for (src, expected) in cases {
+        let closure = compile(Source::source(src)).expect("recursive case should compile");
+        assert!(closure.lambda.verify());
+
+        let mut weaks = Vec::new();
+        collect_weak_lambdas(&closure.lambda, &mut weaks);
+        assert!(weaks.len() >= 2, "expected at least one nested lambda");
+
+        let result = run(closure).expect("recursive case should run");
+        assert_eq!(&result, expected, "unexpected result for:\n{}", src);
+        drop(result);
+
+        for (i, w) in weaks.iter().enumerate() {
+            assert_eq!(
+                w.strong_count(),
+                0,
+                "MEMORY LEAK: lambda #{} still has strong_count={} after drop in:\n{}",
+                i,
+                w.strong_count(),
+                src
+            );
+        }
+    }
+
+    // 7. Also verify returning a live recursive closure keeps it alive until dropped!
+    let src_live = r#"
+make_even = () -> {
+    even = n -> if n == 0 { True } else { odd (n - 1) }
+    odd  = n -> if n == 0 { False } else { even (n - 1) }
+    even
+}
+make_even ()
+"#;
+    let closure = compile(Source::source(src_live)).unwrap();
+    let mut weaks = Vec::new();
+    collect_weak_lambdas(&closure.lambda, &mut weaks);
+    let returned_closure = run(closure).unwrap();
+    // Root lambda has dropped, while returned `even` keeps the RecGroup alive!
+    assert!(
+        weaks.iter().any(|w| w.strong_count() > 0),
+        "returned closure must keep its lambdas alive"
+    );
+    drop(returned_closure);
+    for (i, w) in weaks.iter().enumerate() {
+        assert_eq!(
+            w.strong_count(),
+            0,
+            "MEMORY LEAK: returned lambda #{} leaked with strong_count={}",
+            i,
+            w.strong_count()
+        );
+    }
+}

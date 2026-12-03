@@ -118,6 +118,8 @@ impl Lambda {
             | Opcode::Greater
             | Opcode::LessEqual
             | Opcode::GreaterEqual
+            | Opcode::LoadSelf
+            | Opcode::InitRecGroup
             | Opcode::Noop => vec![],
         }
     }
@@ -196,6 +198,20 @@ impl Lambda {
                     return false;
                 }
                 index += 9;
+                continue;
+            }
+            if opcode == Opcode::InitRecGroup {
+                let (count_args, consumed) = match self.args_safe(index, &[usize::MAX]) {
+                    Some(v) => v,
+                    None => return false,
+                };
+                index += consumed;
+                let count = count_args[0];
+                let slot_bounds = vec![self.decls; count];
+                match self.args_safe(index, &slot_bounds) {
+                    Some((_slots, c)) => index += c,
+                    None => return false,
+                }
                 continue;
             }
             let bounds = self.bounds(opcode);
@@ -408,6 +424,37 @@ impl fmt::Display for Lambda {
                 ]);
                 index += 9;
                 writeln!(f, "{}\t{}\t{}", len, exact, target)?;
+                continue;
+            }
+            if opcode == Opcode::InitRecGroup {
+                let (count_args, consumed) = match self.args_safe(index, &[usize::MAX]) {
+                    Some(v) => v,
+                    None => {
+                        writeln!(f, "\nInvalid InitRecGroup count at index {}", index)?;
+                        break;
+                    }
+                };
+                index += consumed;
+                let count = count_args[0];
+                let slot_bounds = vec![self.decls; count];
+                let (slots, consumed) = match self.args_safe(index, &slot_bounds) {
+                    Some(v) => v,
+                    None => {
+                        writeln!(f, "\nInvalid InitRecGroup slots at index {}", index)?;
+                        break;
+                    }
+                };
+                index += consumed;
+                writeln!(
+                    f,
+                    "{}\t[{}]",
+                    count,
+                    slots
+                        .iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )?;
                 continue;
             }
             let bounds = self.bounds(opcode);

@@ -1,7 +1,10 @@
-use std::{cell::RefCell, mem, rc::Rc};
+use std::{mem, rc::Rc};
 
 use crate::{
-    common::Data,
+    common::{
+        closure::{RecGroup, Upvalue},
+        Data,
+    },
     vm::{
         slot::{Slot, Suspend},
         tag::Tagged,
@@ -152,21 +155,37 @@ impl Stack {
         self.stack[local_index].copy()
     }
 
-    pub fn local_ref(&mut self, index: usize) -> Rc<RefCell<Option<Data>>> {
+    /// Installs a cycle-free [`RecGroup`] across the given local indices in
+    /// the active stack frame.
+    pub fn init_rec_group(&mut self, local_indices: &[usize]) {
+        let group = RecGroup::new(local_indices.len());
+        let frame = self.frame_index();
+        for (slot, &index) in local_indices.iter().enumerate() {
+            let local_index = frame + index + 1;
+            mem::drop(self.swap(
+                local_index,
+                Tagged::new(Slot::RecSlot {
+                    group: Rc::clone(&group),
+                    slot,
+                }),
+            ));
+        }
+    }
+
+    pub fn local_upvalue(&mut self, index: usize) -> Upvalue {
         let local_index = self.frame_index() + index + 1;
 
-        let cell = self
+        let (preserved_slot, upvalue) = self
             .swap(local_index, Tagged::not_init())
             .slot()
-            .reference();
-        let copy = Rc::clone(&cell);
-        mem::drop(self.swap(local_index, Tagged::new(Slot::Ref(cell))));
+            .into_upvalue();
+        mem::drop(self.swap(local_index, Tagged::new(preserved_slot)));
 
-        copy
+        upvalue
     }
 
     /// Returns a copy of the `Data` stored in a local variable on the stack,
-    /// without disturbing `Slot::Ref` capture cells.
+    /// without disturbing `Slot::Ref` or `Slot::RecSlot` cells.
     pub fn local_data(&self, index: usize) -> Option<Data> {
         let local_index = self.frame_index() + index + 1;
         self.stack[local_index].copy().try_data()
@@ -193,6 +212,13 @@ impl Stack {
             Slot::NotInit | Slot::Data(_) => self.pop(),
             Slot::Ref(ref cell) => {
                 mem::drop(cell.replace(Some(self.pop_data())));
+                Tagged::new(slot)
+            }
+            Slot::RecSlot {
+                ref group,
+                slot: rec_slot,
+            } => {
+                RecGroup::store_stripped(group, rec_slot, self.pop_data());
                 Tagged::new(slot)
             }
             Slot::Frame => unreachable!("Expected data, found frame"),
