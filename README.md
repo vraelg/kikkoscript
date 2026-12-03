@@ -61,6 +61,8 @@ cargo test
 
 ## Documentation
 
+- [`docs/epics/0001-completing-passerines-core.md`](./docs/epics/0001-completing-passerines-core.md)
+  — Living epic: Isaac Clayton self-critique, literate design walkthroughs, and phased roadmap.
 - [`docs/upstream/passerine-vision-audit.md`](./docs/upstream/passerine-vision-audit.md)
   — Primary-source audit of Isaac Clayton’s essays, commits, and code.
 - [`docs/adr/0001-bootstrap-and-conventions.md`](./docs/adr/0001-bootstrap-and-conventions.md)

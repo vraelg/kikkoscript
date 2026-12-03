@@ -1,0 +1,303 @@
+# Epic 0001: Completing Passerine’s Core (From Bootstrap to Self-Hosting Macros)
+
+> **Purpose**: This living epic records KikkoScript’s foundational architecture,
+> an unvarnished critique of our initial bootstrap commits through original
+> creator Isaac Clayton’s (`slightknack`) eyes, and a literate roadmap guiding
+> KikkoScript from a working lambda-and-arithmetic VM into the full language
+> Passerine was built to become.
+
+---
+
+## Part I — Self-Critique Through Isaac Clayton’s Eyes
+
+Before charging ahead after our first six engineering commits
+(`07fcb7f..0553123`), we paused and asked a hard question: **if Isaac Clayton
+cloned `vraelg/kikkoscript` today and reviewed our commits against his own
+essays, `README.md`, `std/mod.kk`, and `big-refactor` git log, what would he
+actually think?**
+
+### What Isaac Would Genuinely Like
+
+1. **Disciplined, incremental execution (`e1c5d47`)**: In July 2022
+   (`40489aa:README.md`), Isaac wrote his clearest postmortem lesson:
+   *"Don't let refactors turn into rewrites!"* Keeping `cargo test` green at
+   every commit—and actually finishing the broken `big-refactor` pipeline so
+   snippets execute—honors that lesson directly.
+2. **Closing real safety holes (`07fcb7f`)**: Removing the unsound
+   `unsafe impl Send for Fiber {}` over `Rc`, replacing raw `mem::transmute`
+   calls, canonicalizing hostile `NaN` payloads in `vm/tag.rs`, and restoring
+   true zero external runtime dependencies on `kikkoscript-common` and
+   `kikkoscript` by gating `proptest` behind an optional feature.
+3. **Making `Fiber` yield `#[derive(Effect)]` to Rust (`ab3fc0e`)**: This
+   directly realizes the comment Isaac left at the top of `fiber.rs`
+   (`"fiber scheduling environment handles FFI, no more holding refs to rust functions"`)
+   and his `std/kernel.kk` (`effect Write`, `effect Show`, `effect Choice`).
+
+### Where Isaac Would Push Back Hard
+
+#### 1. "Why did you bolt imperative `if/else` and 12 builtin operators onto the core *before* Labels and `match`?"
+- Passerine’s manifesto (`passerine-base:README.md`) is explicit:
+  *"At its core, Passerine is lambda-calculus with pattern-matching, structural
+  types, fiber-based concurrency, and syntactic extension."*
+- In `fd7177e`, we implemented `if <cond> { ... } else { ... }` with dedicated
+  jump opcodes before implementing **Labels** (`Some 7`, `None`) or **`match`
+  pattern matching**. Worse, `parse_if` scanned forward to the first
+  `TokenTree::Block`, treating `{ ... }` like C/Rust statement braces rather
+  than uniform Passerine expressions.
+- In Passerine, branching belongs to **pattern matching** (`match cond { True -> a | False -> b }`);
+  `if` is a convenience form (or macro) over pattern matching, not the foundation
+  of control flow.
+- **Course correction**: Keep `if`/`else` working (no destructive churn), but
+  immediately make **Labels + fallible pattern matching (`match`)** the
+  first-class center of the language, and resist adding any more ad-hoc
+  statement syntax to `Base` when a unified core construct or macro should carry
+  it.
+
+#### 2. "Your `effect` implementation is one-shot host FFI—not yet Algebraic Effects or Coroutines"
+- Commit `ab3fc0e` lets KikkoScript call a Rust host via `Step::Effect`, which
+  is a great FFI bridge, **but**:
+  - KikkoScript code cannot yet write its own `handle` blocks to intercept
+    effects in-language (e.g., testing/mocking `Write`, implementing `State` or
+    `Fail`, or writing user-space schedulers).
+  - Using `Data::Effect(String)` works for a single file, but two modules that
+    both declare `effect Read` will collide by name once modules exist. Effects
+    need scoped/nominal identity (`EffectId` or module-qualified tags).
+  - Fibers are not yet first-class values inside KikkoScript (`Ty::Fiber { takes, yields }`),
+    so Isaac’s *"All You Need are Coroutines and Pattern Matching"* concurrency
+    model is only half-built.
+
+#### 3. "You quietly introduced a reference-cycle memory leak on every recursive closure—and made `Fiber` `!Send` without a plan for #46"
+- Look at what happens right now in `crates/kikkoscript-common/src/closure.rs`
+  whenever any recursive function is defined:
+
+```text
+  local slot (fib) ──▶ Rc<RefCell<Option<Data>>> ◀──┐
+                                │                    │
+                                ▼                    │ (CYCLE!)
+                       Data::Closure(fib)            │
+                        └─ captures[0] ──────────────┘
+```
+
+- Because `fib` captures its own mutable `Rc<RefCell<Option<Data>>>` cell and
+  stores `Data::Closure(fib)` inside that same cell, **every recursive function
+  leaks memory permanently when its scope exits**.
+- This is *precisely* why Isaac wrote in his Vaporization FAQ
+  (`passerine-base:README.md:83-97`) that closure captures must eventually
+  become **immutable and acyclical** (with explicit self-recursion or
+  fixed-point combinators, plus last-use SSA annotations for functional-in-place
+  updates).
+- Similarly, removing `unsafe impl Send for Fiber {}` fixed UB today, **but**
+  upstream Issue #46 (`f8fabd0`) existed for a real reason: multi-threaded Rust
+  hosts and work-stealing fiber schedulers eventually need fibers to move across
+  threads safely (`Arc<Lambda>` + isolated per-fiber data).
+
+#### 4. "You haven’t built the data structures needed for the macro system that `big-refactor` was created for!"
+- Git commit `3433dc6` (`2021-06-14`) reveals the literal reason `big-refactor`
+  started: *"started big refactor so we can have the other macros."*
+- Inspect `crates/kikkoscript/std/mod.kk` (authored by Isaac himself):
+  a KikkoScript macro is a compile-time function that receives a `Spanned<TokenTree>`
+  and transforms it using **Labels**, **Records**, **Lists**, and **`match`**:
+
+```kikkoscript
+# From Isaac's crates/kikkoscript/std/mod.kk:
+macro quote = token_tree -> {
+    match token_tree.item
+        | Block expressions -> ...
+        | List tree -> ...
+        | Iden iden -> ...
+}
+```
+
+- That reveals the **true architectural dependency order**—we cannot finish
+  `compiler/expand.rs` until KikkoScript can represent and pattern-match over
+  Labels, Lists, and Records!
+
+#### 5. "Your REPL works by re-running history—fine for bootstrap, not for real programs"
+- `crates/kikkoscript-cli/src/repl.rs` currently replays accumulated definition
+  lines on each prompt. That is clean and honest for Milestone 1, but eventually
+  the REPL must execute incremental chunks against a persistent root
+  environment (matching Isaac’s `// TODO` in `lambda.rs:18-19`).
+
+---
+
+## Part II — The True Dependency Graph of Passerine’s Core
+
+Rather than picking features opportunistically, every next phase unlocks the
+next layer of Isaac’s design:
+
+```mermaid
+flowchart TD
+    P0["Bootstrap Complete (0553123)\nLambdas, Closures, Tuples, Math, if/else, Host Effects, REPL"]
+    P1["Phase 1: Labels, Wildcards & Fallible match\nNominal tags, Pattern::Wildcard, match arms with stack-safe backtracking"]
+    P2["Phase 2: Lists, Records, Field Access & mod Modules\n[a, b], { k: v }, r.k, mod { ... }, multi-file .kk loading"]
+    P3["Phase 3: Hygienic Token-Tree Macros (expand.rs)\nCompile-time KikkoScript functions over Spanned<TokenTree>"]
+    P4["Phase 4: In-Language Effect Handlers, Fibers & Cycle-Free Closures\nhandle blocks, scoped EffectId, breaking Rc cycles, Send-safe fibers"]
+    P5["Phase 5: Hindley-Milner + Effect Inference (unify.rs) & Vaporization\nStructural/row types, implicit-conversion traits, last-use SSA"]
+
+    P0 --> P1
+    P1 --> P2
+    P2 --> P3
+    P1 --> P4
+    P2 --> P4
+    P3 --> P5
+    P4 --> P5
+```
+
+---
+
+## Part III — Literate Walkthrough of Upcoming Phases
+
+### Phase 1: Labels, Wildcards (`_`), and Fallible Pattern Matching (`match`)
+
+#### Design Rationale
+In Passerine, a capitalized identifier like `Banana` or `Some` or `None` is a
+**Label**—a lightweight nominal tag that prevents structurally identical data
+(e.g., `Celsius 20.0` vs. `Fahrenheit 20.0`) from being confused.
+
+There is one subtle interaction with `effect` declarations: both effects
+(`effect Write`) and labels (`Some 7`, `None`) use capitalized identifiers
+(`Token::Label`). We resolve this cleanly in `Hoister` without special-casing
+the parser:
+
+1. **`Parser`** produces `Base::Label(SharedSymbol, String)` for every
+   capitalized token (`TokenTree::Label`), while `effect Name` produces
+   `Base::Effect(SharedSymbol, String)`.
+2. **`Hoister`** checks whether a `Base::Label(sym, name)` is bound in an
+   enclosing lexical scope (for instance, declared by `effect Write` or
+   assigned as a local binding):
+   - If **bound in scope**, it resolves to `Base::Symbol(unique)`—so `Write "hi"`
+     invokes the declared effect!
+   - If **unbound**, it remains `Base::Label(name)`—a structural nominal tag!
+3. **Runtime representation (`Data::Label`)**:
+   - A bare label `None` evaluates to `Data::Label("None", Box::new(Data::Unit))`.
+   - Calling a unit-payload label `Some` with an argument `7` (`Call(Some, 7)`)
+     constructs `Data::Label("Some", Box::new(Data::Integer(7)))`.
+   - This makes constructors **first-class functions** (`apply = f -> f 7; apply Some`
+     yields `Some 7`) *and* lets zero-argument variants like `None` act directly
+     as values without needing `None ()`!
+
+#### Literate Pattern Matching & Stack Discipline (`match`)
+KikkoScript supports both brace-block arms and ML-style leading `|` arms,
+matching Isaac’s `texpr.kk` and `std/mod.kk`:
+
+```kikkoscript
+# Both forms parse identically:
+match result {
+    | Ok (a, b) -> a + b
+    | Err _     -> 0
+}
+
+match value {
+    Some x -> x
+    None   -> 0
+}
+```
+
+How does fallible pattern matching compile onto our stack-based `Fiber` VM
+without allocating closures per arm or breaking tail-call optimization?
+
+Suppose the scrutinee value `S` has just been evaluated onto the stack:
+
+```text
+Before arm i:        [..., S]
+  Copy               [..., S, S]          (duplicate S for testing arm i)
+  <test pattern_i>   on match:   [..., S] (bindings stored in arm's unique locals)
+                     on failure: [..., S] (jumps to arm_{i+1}, stack depth restored!)
+  Del                [...]                (pop saved S now that arm i matched)
+  <eval body_i>      [..., result_i]
+  Jump match_end     [..., result_i]
+
+After last arm fails:
+  MatchFail          (raises runtime Trace: non-exhaustive match)
+```
+
+For nested compound patterns—such as `Some (1, (x, 2))`—each nested container
+layer pushes a local cleanup trampoline (`Del` to discard the partially
+unpacked parent tuple, then jump to the outer failure target). That guarantees
+two invariants:
+
+1. **Exact stack restoration**: Regardless of how deeply a pattern fails,
+   entering the next arm always sees `[..., S]`.
+2. **Lexical isolation without closure allocation**: Each arm runs inside the
+   enclosing function’s frame with fresh `UniqueSymbol`s generated by `Hoister`,
+   so arm variables never collide across arms and tail calls inside arm bodies
+   keep full TCO.
+
+#### New Bytecode Opcodes (Minimal & Verified)
+To keep `Lambda::verify` airtight, we add only four focused opcodes:
+- `TryUnData <target>`: pop `expected` and `val`; if `val != expected`, jump to `<target>`.
+- `TryUnLabel <target>`: pop `kind` and `val`; if `val` is `Data::Label(n, inner)` matching `kind`, push `inner`; otherwise jump to `<target>`.
+- `TryTupleLen <len> <target>`: peek top; if it is `Data::Tuple` of exact length `<len>`, leave it on stack; otherwise pop it and jump to `<target>`.
+- `MatchFail`: pop unmatched scrutinee and raise a `Trace::error("Pattern Matching", ...)` with the `match` expression’s source span.
+
+---
+
+### Phase 2: Lists `[...]`, Records `{ k: v }`, Field Access `r.k`, and `mod` Modules
+
+Once Phase 1 lands, Phase 2 completes the structural data layer from
+`CONSTRUCT.md` (`beb686d`) and `texpr.kk`:
+
+```kikkoscript
+math = mod {
+    pi = 3.14159
+    square = x -> x * x
+}
+
+point = { x: 3, y: 4 }
+nums  = [1, 2, 3]
+math.square point.x + math.square point.y
+```
+
+- **Lists**: `TokenTree::List` (already grouped by `Reader`) -> `Data::List(Vec<Data>)`,
+  supporting `[a, b, c]` construction and `[head, ..tail]` / `[]` pattern
+  matching.
+- **Records & Field Access**: `Data::Record(BTreeMap<String, Data>)`, record
+  literals `{ x: 1, y: 2 }`, and `r.x` field projection (`Sugar::Field` is
+  already parsed in `parse.rs`!).
+- **Modules**: `mod { ... }` evaluates a scoped block and exports its top-level
+  local bindings as a `Record` (unifying modules and records cleanly, just as in
+  `texpr.kk:57-63`). Multi-file `.kk` loading via `kikkoscript_common::Module`
+  builds directly on this representation.
+
+---
+
+### Phase 3: Hygienic Token-Tree Macros (`compiler/expand.rs`)
+
+With Labels, Lists, Records, and `match` operational, KikkoScript can finally
+execute Isaac’s `std/mod.kk` representation of `Spanned<TokenTree>`:
+- Expose `TokenTree` values to compile-time `macro` functions running on a
+  pure, sandboxed `Fiber` during compilation (`lex -> read -> expand -> parse`).
+- Enforce hygiene via lexical syntax scopes so macro-introduced bindings never
+  accidentally capture user variables.
+
+---
+
+### Phase 4: In-Language Effect Handlers, First-Class Fibers, and Acyclical Closures
+
+- Implement `handle <expr> { | EffectName arg -> ... }` (`Opcode::Handler`) so
+  KikkoScript programs can intercept and compose effects natively.
+- Replace string-keyed `Data::Effect(String)` with scoped nominal effect
+  identity while retaining zero-copy `#[derive(Effect)]` host matching.
+- Eliminate the recursive-closure `Rc<RefCell<...>>` memory leak discovered in
+  our self-critique (ADR-0003 when we enter Phase 4), paving the way for
+  `Arc`-backed `Send` fibers (Issue #46) and vaporization.
+
+---
+
+### Phase 5: Hindley-Milner + Effect Type Inference (`unify.rs`) & Vaporization
+
+- Implement structural + effect-row Hindley-Milner unification (`<arg> -> <body> / <effect>`
+  per `crates/kikkoscript-common/src/ty.rs`).
+- Explore Isaac’s *Traits as Implicit Conversion* (Feb 2022) and SSA last-use
+  annotations for functional-in-place vaporization.
+
+---
+
+## Part IV — Living Progress Tracker
+
+- [x] **Bootstrap (`1236830..0553123`)**: Adoption, Nix flake, zero-dep core, safety audit, VM execution, math/comparisons, host algebraic-effect FFI, `if/else`, persistent `kk repl`.
+- [ ] **Phase 1**: Labels, `Pattern::Wildcard` (`_`), and full fallible `match` pattern matching.
+- [ ] **Phase 2**: Lists, Records, field access (`r.x`), and `mod` modules / multi-file `.kk` loading.
+- [ ] **Phase 3**: Hygienic token-tree macros (`compiler/expand.rs`).
+- [ ] **Phase 4**: In-language `handle` effect handlers, cycle-free closures, and `Send`-safe fibers.
+- [ ] **Phase 5**: Hindley-Milner + effect type inference (`unify.rs`) and vaporization.
