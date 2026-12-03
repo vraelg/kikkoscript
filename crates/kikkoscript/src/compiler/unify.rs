@@ -34,10 +34,10 @@ use crate::{
     },
     compiler::{hoist::HoistMeta, syntax::Syntax},
     construct::{
-        symbol::UniqueSymbol,
+        symbol::{SharedSymbol, UniqueSymbol},
         tree::{
             Base, BinOp, HandleArmMatch, MatchArm, Pattern, ScopedHandle, ScopedLambda,
-            ScopedModule, ScopedRestart, UnaryOp, SST,
+            ScopedModule, ScopedRestart, TypeExpr, UnaryOp, SST,
         },
     },
 };
@@ -75,6 +75,10 @@ pub struct Unifier {
     mutable_symbols: HashSet<UniqueSymbol>,
     /// Human-readable source names for diagnostics.
     symbol_names: HashMap<UniqueSymbol, String>,
+    /// Scoped type-variable bindings for inline annotations (e.g. `(x: a) -> x: a`).
+    ann_var_scopes: Vec<HashMap<SharedSymbol, Ty>>,
+    /// Active effect tags in scope keyed by effect name (for `/ Eff` annotations).
+    effect_tags_by_name: HashMap<String, EffectTag>,
 }
 
 impl Unifier {
@@ -92,6 +96,8 @@ impl Unifier {
             invoke_restart_syms: HashSet::new(),
             mutable_symbols: meta.mutable_symbols.clone(),
             symbol_names: meta.symbol_names.clone(),
+            ann_var_scopes: vec![HashMap::new()],
+            effect_tags_by_name: HashMap::new(),
         };
 
         let root_eff = unifier.fresh_effect_row();
@@ -123,6 +129,8 @@ impl Unifier {
             invoke_restart_syms: HashSet::new(),
             mutable_symbols: meta.mutable_symbols.clone(),
             symbol_names: meta.symbol_names.clone(),
+            ann_var_scopes: vec![HashMap::new()],
+            effect_tags_by_name: HashMap::new(),
         };
 
         let root_eff = unifier.fresh_effect_row();
@@ -1244,6 +1252,7 @@ impl Unifier {
 
                 Base::Effect(sym, name) => {
                     let tag = self.fresh_effect_tag(name.clone());
+                    self.effect_tags_by_name.insert(name.clone(), tag.clone());
                     let arg = self.fresh_ty_var(VarKind::Any);
                     let ret = self.fresh_ty_var(VarKind::Any);
                     let eff_ty = Ty::EffectHandle {
@@ -1253,6 +1262,13 @@ impl Unifier {
                     };
                     self.env.insert(*sym, Scheme::mono(eff_ty));
                     Ok(Ty::Unit)
+                }
+
+                Base::TypeAscribe(expr, ty_expr) => {
+                    let expr_ty = self.infer(expr, eff)?;
+                    let ann_ty = self.resolve_type_expr(ty_expr)?;
+                    self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
+                    Ok(ann_ty)
                 }
 
                 Base::Raise(expr) => {
@@ -1459,11 +1475,24 @@ impl Unifier {
             }
         }
 
-        // Case 1: Single symbol binding (`x = expr`, `mut x = expr`, or `x := expr`).
-        if let Pattern::Symbol(sym) = pat.item {
+        // Case 1: Single symbol binding (`x = expr`, `x: T = expr`, `mut x = expr`, or `x := expr`).
+        let single_sym_and_ann: Option<(UniqueSymbol, Option<&Spanned<TypeExpr>>)> = match &pat.item
+        {
+            Pattern::Symbol(sym) => Some((*sym, None)),
+            Pattern::Typed(inner, ty_ann) => match &inner.item {
+                Pattern::Symbol(sym) => Some((*sym, Some(ty_ann))),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((sym, ty_ann)) = single_sym_and_ann {
             // Re-assignment of an existing `mut` variable (`x := expr`).
             if let Some(existing) = self.env.get(&sym).cloned() {
                 let rhs_ty = self.infer(expr, eff)?;
+                if let Some(ann) = ty_ann {
+                    let ann_ty = self.resolve_type_expr(ann)?;
+                    self.unify(&rhs_ty, &ann_ty, &ann.span)?;
+                }
                 self.unify(&existing.ty, &rhs_ty, &pat.span)?;
                 return Ok(());
             }
@@ -1479,8 +1508,15 @@ impl Unifier {
             if non_exp {
                 self.level += 1;
             }
+            self.ann_var_scopes.push(HashMap::new());
+            let ann_ty = match ty_ann {
+                Some(ann) => Some(self.resolve_type_expr(ann)?),
+                None => None,
+            };
             let placeholder = if is_self_rec {
-                let v = self.fresh_ty_var(VarKind::Any);
+                let v = ann_ty
+                    .clone()
+                    .unwrap_or_else(|| self.fresh_ty_var(VarKind::Any));
                 self.env.insert(sym, Scheme::mono(v.clone()));
                 Some(v)
             } else {
@@ -1501,7 +1537,11 @@ impl Unifier {
                 }
                 _ => (self.infer(expr, eff)?, None, None),
             };
+            self.ann_var_scopes.pop();
 
+            if let Some(ann) = ann_ty {
+                self.unify(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+            }
             if let Some(p) = placeholder {
                 self.unify(&p, &rhs_ty, &pat.span)?;
             }
@@ -1554,21 +1594,109 @@ impl Unifier {
     }
 
     fn infer_lambda(&mut self, sl: &ScopedLambda<Spanned<SST>>) -> Result<Ty, Syntax> {
+        self.ann_var_scopes.push(HashMap::new());
         let arg_ty = self.fresh_ty_var(VarKind::Any);
         let mut bound = Vec::new();
-        self.bind_pattern(&sl.arg, &arg_ty, &mut bound, false)?;
+        let bind_res = self.bind_pattern(&sl.arg, &arg_ty, &mut bound, false);
+        if let Err(err) = bind_res {
+            self.ann_var_scopes.pop();
+            return Err(err);
+        }
         for (sym, ty) in bound {
             self.env.insert(sym, Scheme::mono(ty));
         }
 
         let body_eff = self.fresh_effect_row();
-        let ret_ty = self.infer(&sl.body, &body_eff)?;
+        let ret_ty = self.infer(&sl.body, &body_eff);
+        self.ann_var_scopes.pop();
+        let ret_ty = ret_ty?;
 
         Ok(Ty::Function {
             arg: Box::new(arg_ty),
             ret: Box::new(ret_ty),
             effect: body_eff,
         })
+    }
+
+    /// Lowers a surface [`TypeExpr`] annotation into a unification [`Ty`],
+    /// sharing lowercase type variables (`a`, `b`) within the current lexical
+    /// annotation scope.
+    fn resolve_type_expr(&mut self, te: &Spanned<TypeExpr>) -> Result<Ty, Syntax> {
+        match &te.item {
+            TypeExpr::Unit => Ok(Ty::Unit),
+            TypeExpr::Int => Ok(Ty::Int),
+            TypeExpr::Float => Ok(Ty::Float),
+            TypeExpr::Bool => Ok(Ty::Bool),
+            TypeExpr::String => Ok(Ty::String),
+            TypeExpr::Wildcard => Ok(self.fresh_ty_var(VarKind::Any)),
+            TypeExpr::Var(sym) => {
+                if let Some(scope) = self.ann_var_scopes.last() {
+                    if let Some(ty) = scope.get(sym) {
+                        return Ok(ty.clone());
+                    }
+                }
+                let fresh = self.fresh_ty_var(VarKind::Any);
+                if let Some(scope) = self.ann_var_scopes.last_mut() {
+                    scope.insert(*sym, fresh.clone());
+                }
+                Ok(fresh)
+            }
+            TypeExpr::Tuple(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    out.push(self.resolve_type_expr(elem)?);
+                }
+                Ok(Ty::Tuple(out))
+            }
+            TypeExpr::List(inner) => Ok(Ty::List(Box::new(self.resolve_type_expr(inner)?))),
+            TypeExpr::Record { fields, open } => {
+                let mut map = BTreeMap::new();
+                for (name, fty) in fields {
+                    map.insert(name.clone(), self.resolve_type_expr(fty)?);
+                }
+                let tail = if *open {
+                    Some(self.fresh_field_row_var())
+                } else {
+                    None
+                };
+                Ok(Ty::Record(FieldRow::from_fields(map, tail)))
+            }
+            TypeExpr::Function { arg, ret, effects } => {
+                let arg_ty = self.resolve_type_expr(arg)?;
+                let ret_ty = self.resolve_type_expr(ret)?;
+                let eff_row = match effects {
+                    None => self.fresh_effect_row(),
+                    Some(names) => {
+                        let mut tags = BTreeSet::new();
+                        for name in names {
+                            let tag = match name.as_str() {
+                                "Condition" => EffectTag::condition(),
+                                "Warning" => EffectTag::warning(),
+                                other => self.effect_tags_by_name.get(other).cloned().ok_or_else(
+                                    || {
+                                        Syntax::error(
+                                            &format!(
+                                                "Unknown effect `{}` in type annotation (declare `effect {}` first)",
+                                                other, other
+                                            ),
+                                            &te.span,
+                                        )
+                                    },
+                                )?,
+                            };
+                            tags.insert(tag);
+                        }
+                        let tail = Some(self.fresh_effect_row_var());
+                        EffectRow::from_tags(tags, tail)
+                    }
+                };
+                Ok(Ty::Function {
+                    arg: Box::new(arg_ty),
+                    ret: Box::new(ret_ty),
+                    effect: eff_row,
+                })
+            }
+        }
     }
 
     fn infer_module(
@@ -2051,6 +2179,11 @@ impl Unifier {
                 }
                 Ok(())
             }
+            Pattern::Typed(inner, ty_expr) => {
+                let ann_ty = self.resolve_type_expr(ty_expr)?;
+                self.unify(expected, &ann_ty, &ty_expr.span)?;
+                self.bind_pattern(inner, &ann_ty, out, allow_open_label)
+            }
             Pattern::Chain(_) => Err(Syntax::error("Chained patterns are not supported", span)),
         }
     }
@@ -2065,6 +2198,7 @@ fn is_non_expansive(sst: &Spanned<SST>) -> bool {
         SST::ScopedHandle(_) | SST::ScopedRestart(_) => false,
         SST::Base(base) => match base {
             Base::Lit(_) | Base::Symbol(_) | Base::Label(_, _) | Base::Effect(_, _) => true,
+            Base::TypeAscribe(e, _) => is_non_expansive(e),
             Base::Tuple(xs) | Base::List(xs) => xs.iter().all(is_non_expansive),
             Base::Record(fs) => fs.iter().all(|(_, v)| is_non_expansive(v)),
             Base::Call(f, a) => {
@@ -2089,6 +2223,7 @@ fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<UniqueSymbol>) ->
                 || rest.as_ref().is_some_and(|r| pattern_has_mut(&r.item, muts))
         }
         Pattern::Record(fs) => fs.iter().any(|(_, p)| pattern_has_mut(&p.item, muts)),
+        Pattern::Typed(inner, _) => pattern_has_mut(&inner.item, muts),
         Pattern::Wildcard | Pattern::Lit(_) => false,
     }
 }
@@ -2124,6 +2259,7 @@ fn collect_bound_schemes(
                 collect_bound_schemes(p, unifier, out);
             }
         }
+        Pattern::Typed(inner, _) => collect_bound_schemes(inner, unifier, out),
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
@@ -2148,6 +2284,7 @@ fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymbol>) {
             Base::Field(r, _)
             | Base::Module(r)
             | Base::UnaryOp(_, r)
+            | Base::TypeAscribe(r, _)
             | Base::Raise(r)
             | Base::Warn(r)
             | Base::Assign(_, r)

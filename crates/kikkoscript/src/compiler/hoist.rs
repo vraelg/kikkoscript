@@ -281,6 +281,9 @@ impl Hoister {
                 let unique = self.resolve_bind(symbol, false, false);
                 SST::Base(Base::Effect(unique, name))
             }
+            CST::Base(Base::TypeAscribe(expr, ty)) => {
+                SST::Base(Base::TypeAscribe(Box::new(self.walk(*expr)?), ty))
+            }
             CST::Base(Base::Raise(expr)) => SST::Base(Base::Raise(Box::new(self.walk(*expr)?))),
             CST::Base(Base::Warn(expr)) => SST::Base(Base::Warn(Box::new(self.walk(*expr)?))),
             CST::Base(Base::Restart { body, arms }) => self.restart_expr(*body, arms)?,
@@ -329,6 +332,9 @@ impl Hoister {
                     .map(|(k, p)| (k, self.walk_pattern(p, is_mut, always_fresh)))
                     .collect(),
             ),
+            Pattern::Typed(inner, ty) => {
+                Pattern::Typed(Box::new(self.walk_pattern(*inner, is_mut, always_fresh)), ty)
+            }
             Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
         };
 
@@ -400,6 +406,9 @@ impl Hoister {
                     .map(|(k, p)| Ok((k, self.walk_mut_pattern(p)?)))
                     .collect::<Result<Vec<_>, Syntax>>()?,
             ),
+            Pattern::Typed(inner, ty) => {
+                Pattern::Typed(Box::new(self.walk_mut_pattern(*inner)?), ty)
+            }
             Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
         };
 
@@ -441,6 +450,9 @@ impl Hoister {
                     .map(|(k, p)| (k, self.walk_match_pattern(p)))
                     .collect(),
             ),
+            Pattern::Typed(inner, ty) => {
+                Pattern::Typed(Box::new(self.walk_match_pattern(*inner)), ty)
+            }
             Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
         };
 
@@ -473,10 +485,14 @@ impl Hoister {
     }
 
     fn record_shape(&mut self, pattern: &Pattern<UniqueSymbol>, rhs: &SST) {
-        if let Pattern::Symbol(unique) = pattern {
-            if let Some(shape) = self.shape_of_sst(rhs) {
-                self.module_shapes.insert(*unique, shape);
+        match pattern {
+            Pattern::Symbol(unique) => {
+                if let Some(shape) = self.shape_of_sst(rhs) {
+                    self.module_shapes.insert(*unique, shape);
+                }
             }
+            Pattern::Typed(inner, _) => self.record_shape(&inner.item, rhs),
+            _ => {}
         }
     }
 

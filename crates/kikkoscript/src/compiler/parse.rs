@@ -171,18 +171,31 @@ impl Parser {
             return Ok(None);
         }
 
-        let all_record_fields = entries.iter().all(|entry| {
+        let is_record_field = |entry: &[Spanned<TokenTree>]| {
             entry.len() >= 3
                 && matches!(entry[0].item, TokenTree::Iden(_) | TokenTree::Label(_))
                 && matches!(&entry[1].item, TokenTree::Op(op) if op == ":")
-        });
+                && !entry[2..]
+                    .iter()
+                    .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "=" || op == ":="))
+        };
 
-        if !all_record_fields {
+        let is_open_tail = entries.len() >= 2
+            && entries.last().is_some_and(|last| {
+                last.len() == 1 && matches!(&last[0].item, TokenTree::Op(op) if op == "..")
+            });
+        let field_entries = if is_open_tail {
+            &entries[..entries.len() - 1]
+        } else {
+            &entries[..]
+        };
+
+        if !field_entries.iter().all(|e| is_record_field(e)) {
             return Ok(None);
         }
 
-        let mut fields = Vec::with_capacity(entries.len());
-        for entry in entries {
+        let mut fields = Vec::with_capacity(field_entries.len());
+        for entry in field_entries {
             let key = match &entry[0].item {
                 TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
                 _ => unreachable!(),
@@ -191,10 +204,12 @@ impl Parser {
             fields.push((key, val));
         }
 
-        Ok(Some(Spanned::new(
-            AST::Base(Base::Record(fields)),
-            span.clone(),
-        )))
+        let node = if is_open_tail {
+            AST::Sugar(Sugar::OpenRecord(fields))
+        } else {
+            AST::Base(Base::Record(fields))
+        };
+        Ok(Some(Spanned::new(node, span.clone())))
     }
 
     fn parse_list(
@@ -1524,6 +1539,7 @@ fn pattern_binds_symbol<S>(pattern: &Pattern<S>) -> bool {
                 || rest.as_ref().is_some_and(|r| pattern_binds_symbol(&r.item))
         }
         Pattern::Record(fields) => fields.iter().any(|(_, p)| pattern_binds_symbol(&p.item)),
+        Pattern::Typed(inner, _) => pattern_binds_symbol(&inner.item),
         Pattern::Wildcard | Pattern::Lit(_) => false,
     }
 }

@@ -25,6 +25,8 @@ pub enum Cli {
     // Publish,
     /// Statically type-checks a `.kk` file or package
     Check(Package),
+    /// Runs KikkoScript tests in a `.kk` file or package
+    Test(Package),
     /// Runs the specified package
     Run(Package),
     Repl,

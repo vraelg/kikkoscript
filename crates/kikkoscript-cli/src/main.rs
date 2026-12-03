@@ -33,6 +33,7 @@ fn main() {
     let result = match subcommand {
         Cli::New(package) => new::new(package.path),
         Cli::Check(package) => check::check(package.path),
+        Cli::Test(package) => test::test(package.path),
         Cli::Run(package) => run::run(package.path),
         Cli::Repl => repl::repl(),
     };

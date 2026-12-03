@@ -22,6 +22,33 @@ use crate::{
     },
 };
 
+/// Surface type annotation syntax (`Int`, `[a]`, `{ x: Int, .. }`,
+/// `Int -> String`, `(() -> Int) / Condition`).
+///
+/// Erased completely at bytecode generation (`Compiler`) for zero runtime cost
+/// and verified statically by [`Unifier`](crate::compiler::Unifier).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeExpr {
+    Unit,
+    Int,
+    Float,
+    Bool,
+    String,
+    Wildcard,
+    Var(SharedSymbol),
+    Tuple(Vec<Spanned<TypeExpr>>),
+    List(Box<Spanned<TypeExpr>>),
+    Record {
+        fields: Vec<(String, Spanned<TypeExpr>)>,
+        open: bool,
+    },
+    Function {
+        arg: Box<Spanned<TypeExpr>>,
+        ret: Box<Spanned<TypeExpr>>,
+        effects: Option<Vec<String>>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pattern<S> {
     /// Discard pattern `_` — matches any value without binding a local.
@@ -42,6 +69,8 @@ pub enum Pattern<S> {
     },
     /// Structural record destructuring pattern (`{ x: a, y: b }`).
     Record(Vec<(String, Spanned<Self>)>),
+    /// Optional inline type annotation on a pattern (`x: Int`, `(a: Int, b: Int)`).
+    Typed(Box<Spanned<Self>>, Spanned<TypeExpr>),
     Chain(Vec<Spanned<Self>>),
 }
 
@@ -154,6 +183,9 @@ pub enum Base<T, S> {
     If(Box<T>, Box<T>, Box<T>), // cond, then, else
     Match(Box<T>, Vec<MatchArm<T, S>>),
     Effect(S, String),
+    /// Optional inline type ascription (`expr: Type`), verified by `Unifier`
+    /// and erased cleanly during bytecode generation.
+    TypeAscribe(Box<T>, Spanned<TypeExpr>),
     /// `raise <expr>` — signal a serious/fatal condition.
     Raise(Box<T>),
     /// `warn <expr>` — signal a non-fatal advisory warning.
@@ -222,6 +254,7 @@ pub enum Sugar<T> {
     Form(Vec<T>),
     Keyword(ResIden),
     Spread(Box<T>),        // `..rest` inside list patterns
+    OpenRecord(Vec<(String, T)>), // `{ x: Int, .. }` open structural record type
     Is(Box<T>, Box<T>),    // expr, type
     Comp(Box<T>, Box<T>),  // arg, function
     Field(Box<T>, Box<T>), // struct, field
@@ -363,10 +396,215 @@ impl Pattern<SharedSymbol> {
                 }
             }
             AST::Sugar(Sugar::Group(e)) => return Pattern::try_from_spanned(*e),
+            AST::Sugar(Sugar::Is(lhs, rhs)) => {
+                let pat = Pattern::try_from_spanned(*lhs)?;
+                let ty = TypeExpr::try_from_ast(*rhs)?;
+                Pattern::Typed(Box::new(pat), ty)
+            }
             _ => return Err(("Unexpected construct inside pattern".into(), span)),
         };
 
         Ok(Spanned::new(pattern, span))
+    }
+}
+
+impl TypeExpr {
+    /// Parses a surface [`AST`] node in type position (the RHS of `:`) into a
+    /// structured [`TypeExpr`].
+    pub fn try_from_ast(ast: Spanned<AST>) -> Result<Spanned<TypeExpr>, (String, Span)> {
+        let Spanned { item, span } = ast;
+        let ty = match item {
+            AST::Sugar(Sugar::Group(inner)) => return TypeExpr::try_from_ast(*inner),
+            AST::Base(Base::Lit(Lit::Unit)) => TypeExpr::Unit,
+            AST::Base(Base::Wildcard) => TypeExpr::Wildcard,
+            AST::Base(Base::Symbol(sym)) => TypeExpr::Var(sym),
+            AST::Base(Base::Label(_, name)) => match name.as_str() {
+                "Int" => TypeExpr::Int,
+                "Float" => TypeExpr::Float,
+                "Bool" => TypeExpr::Bool,
+                "String" => TypeExpr::String,
+                other => {
+                    return Err((
+                        format!(
+                            "Unknown type `{}` (built-in types are Int, Float, Bool, String, (), [T], (A, B), {{ k: T }}, A -> B)",
+                            other
+                        ),
+                        span,
+                    ))
+                }
+            },
+            AST::Base(Base::Tuple(elems)) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    out.push(TypeExpr::try_from_ast(elem)?);
+                }
+                TypeExpr::Tuple(out)
+            }
+            AST::Base(Base::List(mut elems)) => {
+                if elems.len() != 1 {
+                    return Err((
+                        "List type annotation must have exactly one element type, e.g. `[Int]`"
+                            .into(),
+                        span,
+                    ));
+                }
+                let inner = TypeExpr::try_from_ast(elems.pop().unwrap())?;
+                TypeExpr::List(Box::new(inner))
+            }
+            AST::Base(Base::Record(fields)) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (name, val) in fields {
+                    out.push((name, TypeExpr::try_from_ast(val)?));
+                }
+                TypeExpr::Record {
+                    fields: out,
+                    open: false,
+                }
+            }
+            AST::Sugar(Sugar::OpenRecord(fields)) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (name, val) in fields {
+                    out.push((name, TypeExpr::try_from_ast(val)?));
+                }
+                TypeExpr::Record {
+                    fields: out,
+                    open: true,
+                }
+            }
+            AST::Lambda(Lambda { arg, body }) => {
+                let arg_ty = TypeExpr::try_from_pattern(arg)?;
+                // Support both `(() -> Int / Condition)` and `((() -> Int) / Condition)`.
+                match body.item {
+                    AST::Base(Base::BinOp(BinOp::Div, ret_ast, eff_ast)) => {
+                        let ret_ty = TypeExpr::try_from_ast(*ret_ast)?;
+                        let effs = parse_effect_list(*eff_ast)?;
+                        TypeExpr::Function {
+                            arg: Box::new(arg_ty),
+                            ret: Box::new(ret_ty),
+                            effects: Some(effs),
+                        }
+                    }
+                    other => {
+                        let ret_ty = TypeExpr::try_from_ast(Spanned::new(other, body.span))?;
+                        TypeExpr::Function {
+                            arg: Box::new(arg_ty),
+                            ret: Box::new(ret_ty),
+                            effects: None,
+                        }
+                    }
+                }
+            }
+            AST::Base(Base::BinOp(BinOp::Div, lhs, eff_ast)) => {
+                let lhs_ty = TypeExpr::try_from_ast(*lhs)?;
+                let effs = parse_effect_list(*eff_ast)?;
+                match lhs_ty.item {
+                    TypeExpr::Function { arg, ret, .. } => TypeExpr::Function {
+                        arg,
+                        ret,
+                        effects: Some(effs),
+                    },
+                    _ => {
+                        return Err((
+                            "Effect row `/ Effect` may only annotate a function type (e.g. `(() -> Int) / Condition`)"
+                                .into(),
+                            span,
+                        ))
+                    }
+                }
+            }
+            _ => {
+                return Err((
+                    "Invalid type annotation (expected Int, Float, Bool, String, (), [T], (A, B), { k: T }, or A -> B)"
+                        .into(),
+                    span,
+                ))
+            }
+        };
+
+        Ok(Spanned::new(ty, span))
+    }
+
+    fn try_from_pattern(
+        pat: Spanned<Pattern<SharedSymbol>>,
+    ) -> Result<Spanned<TypeExpr>, (String, Span)> {
+        let Spanned { item, span } = pat;
+        let ty = match item {
+            Pattern::Lit(Lit::Unit) => TypeExpr::Unit,
+            Pattern::Wildcard => TypeExpr::Wildcard,
+            Pattern::Symbol(sym) => TypeExpr::Var(sym),
+            Pattern::Label(name, inner) if matches!(inner.item, Pattern::Lit(Lit::Unit)) => {
+                match name.as_str() {
+                    "Int" => TypeExpr::Int,
+                    "Float" => TypeExpr::Float,
+                    "Bool" => TypeExpr::Bool,
+                    "String" => TypeExpr::String,
+                    other => {
+                        return Err((
+                            format!(
+                                "Unknown type `{}` in function parameter type",
+                                other
+                            ),
+                            span,
+                        ))
+                    }
+                }
+            }
+            Pattern::Tuple(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    out.push(TypeExpr::try_from_pattern(elem)?);
+                }
+                TypeExpr::Tuple(out)
+            }
+            Pattern::List { mut head, rest } if rest.is_none() && head.len() == 1 => {
+                let inner = TypeExpr::try_from_pattern(head.pop().unwrap())?;
+                TypeExpr::List(Box::new(inner))
+            }
+            Pattern::Record(fields) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (name, sub) in fields {
+                    out.push((name, TypeExpr::try_from_pattern(sub)?));
+                }
+                TypeExpr::Record {
+                    fields: out,
+                    open: false,
+                }
+            }
+            _ => {
+                return Err((
+                    "Invalid parameter type inside function type annotation".into(),
+                    span,
+                ))
+            }
+        };
+        Ok(Spanned::new(ty, span))
+    }
+}
+
+fn parse_effect_list(ast: Spanned<AST>) -> Result<Vec<String>, (String, Span)> {
+    match ast.item {
+        AST::Sugar(Sugar::Group(inner)) => parse_effect_list(*inner),
+        AST::Base(Base::Label(_, name)) => Ok(vec![name]),
+        AST::Base(Base::Tuple(elems)) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for elem in elems {
+                match elem.item {
+                    AST::Base(Base::Label(_, name)) => out.push(name),
+                    _ => {
+                        return Err((
+                            "Expected a capitalized effect name inside effect row".into(),
+                            elem.span,
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Err((
+            "Expected a capitalized effect name (e.g. `Condition`, `Ask`, or `(Ask, Write)`)"
+                .into(),
+            ast.span,
+        )),
     }
 }
 

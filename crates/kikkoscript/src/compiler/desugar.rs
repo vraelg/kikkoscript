@@ -3,7 +3,7 @@ use crate::{
     compiler::syntax::Syntax,
     construct::{
         symbol::SharedSymbol,
-        tree::{Base, BinOp, HandleArm, Lambda, MatchArm, RestartArm, Sugar, AST, CST},
+        tree::{Base, BinOp, HandleArm, Lambda, MatchArm, RestartArm, Sugar, TypeExpr, AST, CST},
     },
 };
 
@@ -140,6 +140,7 @@ impl Desugarer {
                     .collect::<Result<Vec<_>, Syntax>>()?,
             ),
             Base::Effect(s, name) => Base::Effect(s, name),
+            Base::TypeAscribe(e, ty) => Base::TypeAscribe(Box::new(Desugarer::walk(*e)?), ty),
             Base::Raise(e) => Base::Raise(Box::new(Desugarer::walk(*e)?)),
             Base::Warn(e) => Base::Warn(Box::new(Desugarer::walk(*e)?)),
             Base::Restart { body, arms } => Base::Restart {
@@ -195,8 +196,14 @@ impl Desugarer {
 
                 Ok(fun.item)
             }
-            Sugar::Is(_e, _) => Err(Syntax::error(
-                "Type annotations (`:`) are not yet supported outside record literals",
+            Sugar::Is(expr, ty_ast) => {
+                let desugared = Desugarer::walk(*expr)?;
+                let ty = TypeExpr::try_from_ast(*ty_ast)
+                    .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                Ok(CST::Base(Base::TypeAscribe(Box::new(desugared), ty)))
+            }
+            Sugar::OpenRecord(_) => Err(Syntax::error(
+                "Open record row `..` is only valid in type annotations (e.g. `{ x: Int, .. }`)",
                 span,
             )),
             Sugar::Comp(arg, fun) => Ok(CST::Base(Base::call(

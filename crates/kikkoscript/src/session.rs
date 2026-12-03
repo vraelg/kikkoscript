@@ -488,6 +488,7 @@ fn collect_pattern_names(
                 collect_pattern_names(&p.item, sym_to_name, is_mut, out);
             }
         }
+        Pattern::Typed(inner, _) => collect_pattern_names(&inner.item, sym_to_name, is_mut, out),
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }

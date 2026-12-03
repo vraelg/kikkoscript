@@ -219,6 +219,8 @@ impl Compiler {
                 self.lit(Lit::Unit);
                 Ok(())
             }
+            // Type ascriptions are statically verified in `Unifier` and erased here.
+            SST::Base(Base::TypeAscribe(expr, _)) => self.walk(&expr),
         };
     }
 
@@ -763,6 +765,7 @@ impl Compiler {
                 }
                 self.lambda.emit(Opcode::Del);
             }
+            Pattern::Typed(inner, _) => self.destructure(*inner, redeclare),
             Pattern::Chain(_) => todo!("handle pattern chains"),
         }
     }
@@ -869,6 +872,7 @@ impl Compiler {
                     self.lambda.patch_jump(skip_cleanup);
                 }
             }
+            Pattern::Typed(inner, _) => self.destructure_fallible(*inner, fail_jumps),
             Pattern::Chain(_) => todo!("handle pattern chains"),
         }
     }
@@ -1183,6 +1187,7 @@ fn count_pattern_writes(pattern: &Pattern<UniqueSymbol>, counts: &mut HashMap<Un
                 count_pattern_writes(&pat.item, counts);
             }
         }
+        Pattern::Typed(inner, _) => count_pattern_writes(&inner.item, counts),
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
@@ -1213,6 +1218,7 @@ fn collect_writes_and_defs<'a>(
             Base::Field(rec, _)
             | Base::Module(rec)
             | Base::UnaryOp(_, rec)
+            | Base::TypeAscribe(rec, _)
             | Base::Raise(rec)
             | Base::Warn(rec) => {
                 collect_writes_and_defs(rec, scope, in_this_scope, write_counts, lambda_defs);
@@ -1319,6 +1325,7 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             Base::Field(rec, _)
             | Base::Module(rec)
             | Base::UnaryOp(_, rec)
+            | Base::TypeAscribe(rec, _)
             | Base::Raise(rec)
             | Base::Warn(rec) => captures_in_nested_scopes(rec, target),
             Base::Assign(_, e) | Base::DeclareMut(_, e) | Base::MutAssign(_, e) => {

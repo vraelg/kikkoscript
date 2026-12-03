@@ -283,3 +283,41 @@ run-state = (init, thunk) -> {
     }
     runner init
 }
+
+# --- Condition-Powered Testing Assertions ------------------------------------
+
+# Signals `Assertion-Failed` (with a `continue` restart) if `cond` is `False`.
+assert = (cond, msg) -> when (not cond) {
+    restart (raise (Assertion-Failed { message: msg })) {
+        | continue _ -> ()
+    }
+}
+
+# Signals `Assertion-Failed` with structured `actual` / `expected` fields when
+# `actual != expected`.
+assert-eq = (actual, expected) -> when (actual != expected) {
+    restart (raise (Assertion-Failed {
+        actual: actual,
+        expected: expected,
+        message: "Assertion failed: values are not equal",
+    })) {
+        | continue _ -> ()
+    }
+}
+
+# Asserts that evaluating `thunk ()` signals a condition (useful for testing
+# custom conditions and error paths).
+assert-raises = (thunk, msg) -> {
+    mut caught = False
+    handle {
+        thunk ()
+        ()
+    } {
+        | Condition _ -> {
+            caught := True
+            ()
+        }
+    }
+    assert (caught, msg)
+}
+

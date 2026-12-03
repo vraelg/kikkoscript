@@ -2869,3 +2869,94 @@ handle (
         Data::list(vec![Data::Integer(2), Data::Integer(4), Data::Integer(6)])
     );
 }
+
+#[test]
+fn inline_type_annotations_records_functions_and_effects() {
+    use kikkoscript::{compile_with_prelude_checked, typecheck, typecheck_with_prelude};
+
+    let src = r#"
+# Variable, mutable variable, expression ascription, and parameter annotations
+answer: Int = (40 + 2): Int
+mut counter: Int = 0
+counter := counter + 1
+
+# Parameter + return annotations with polymorphic type variables (`a`, `b`)
+swap-pair = (x: a, y: b) -> (y, x): (b, a)
+
+# Open structural record annotation `{ name: String, .. }` accepts extra fields!
+greet = (user: { name: String, .. }) -> "Hi, " + user.name
+
+# Exact closed record annotation `{ x: Int, y: Int }`
+origin: { x: Int, y: Int } = { x: 0, y: 0 }
+
+# Higher-order function parameter annotation + effect row annotation
+apply-twice = (f: (Int -> Int), n: Int) -> f (f n)
+safe-run = (f: (() -> Int / Condition)) -> with-default (0, f)
+
+# Unparenthesized typed parameter (`x: Int -> ...`) & recursive signature annotation
+inc = x: Int -> x + 1
+fact: (Int -> Int) = n -> if n <= 1 { 1 } else { n * fact (n - 1) }
+
+# Block containing a single annotated binding must NOT be misparsed as a record!
+from-block = {
+    inner: Int = 7
+    inc inner
+}
+
+(
+    answer,
+    counter,
+    swap-pair (1, "ok"),
+    greet { name: "Ada", age: 36, active: True },
+    origin.x,
+    apply-twice (n -> n + 3, 10),
+    safe-run (() -> head []),
+    fact 5,
+    from-block,
+)
+"#;
+    let (closure, inferred) = compile_with_prelude_checked(Source::source(src))
+        .expect("annotated program must type-check");
+    assert!(closure.lambda.verify());
+    assert!(inferred.effects.is_empty());
+    assert_eq!(
+        inferred.to_string(),
+        "(Int, Int, (String, Int), String, Int, Int, Int, Int, Int)"
+    );
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(42),
+            Data::Integer(1),
+            Data::Tuple(vec![Data::String("ok".into()), Data::Integer(1)]),
+            Data::String("Hi, Ada".into()),
+            Data::Integer(0),
+            Data::Integer(16),
+            Data::Integer(0),
+            Data::Integer(120),
+            Data::Integer(8),
+        ])
+    );
+
+    // Mismatched inline annotations fail statically
+    assert!(typecheck(Source::source("x: String = 42")).is_err());
+    assert!(typecheck(Source::source("(1 + 2): Bool")).is_err());
+    assert!(typecheck(Source::source("f = (x: Int) -> x: String")).is_err());
+    // Closed record annotation rejects extra fields, while open `{ x: Int, .. }` accepts them!
+    assert!(typecheck(Source::source(
+        "r: { x: Int } = { x: 1, extra: 2 }\nr"
+    ))
+    .is_err());
+    assert!(typecheck(Source::source(
+        "r: { x: Int, .. } = { x: 1, extra: 2 }\nr.x"
+    ))
+    .is_ok());
+    // Type annotation restricting `Add a` to `Int` rejects `String`
+    assert!(typecheck(Source::source(
+        "add-ints = (a: Int, b: Int) -> a + b\nadd-ints (\"a\", \"b\")"
+    ))
+    .is_err());
+    // Prelude assertion helpers also type-check cleanly
+    let assert_ty = typecheck_with_prelude(Source::source("assert-eq (1, 1)")).unwrap();
+    assert_eq!(assert_ty.to_string(), "() / <Condition>");
+}
