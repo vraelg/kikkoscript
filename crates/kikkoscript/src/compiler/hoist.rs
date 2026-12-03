@@ -7,8 +7,8 @@ use crate::{
         scope::Scope,
         symbol::{SharedSymbol, SymbolTable, UniqueSymbol},
         tree::{
-            Base, Lambda, MatchArm, Pattern, ScopedLambda, ScopedModule, UseImport, UseItems, CST,
-            SST,
+            Base, HandleArm, Lambda, MatchArm, Pattern, ScopedHandle, ScopedLambda, ScopedModule,
+            UseImport, UseItems, CST, SST,
         },
     },
 };
@@ -221,6 +221,9 @@ impl Hoister {
             CST::Base(Base::Effect(symbol, name)) => {
                 let unique = self.resolve_assign(symbol, false);
                 SST::Base(Base::Effect(unique, name))
+            }
+            CST::Base(Base::Handle { body, arms, resume }) => {
+                self.handle_expr(*body, arms, resume)?
             }
         };
 
@@ -547,6 +550,56 @@ impl Hoister {
         }
 
         Ok(SST::Base(Base::match_expr(sst_scrutinee, sst_arms)))
+    }
+
+    /// Hoists `handle <body> { | <eff> <pat> -> <arm_body> }` into a
+    /// [`ScopedHandle`] consisting of:
+    /// 1. A 0-arg body thunk scope capturing outer bindings accessed in `body`.
+    /// 2. A dispatch closure scope binding `(raised_eff, payload, resume)` and
+    ///    hoisting each handler arm with arm-isolated pattern shadowing.
+    fn handle_expr(
+        &mut self,
+        body: Spanned<CST>,
+        arms: Vec<HandleArm<Spanned<CST>, SharedSymbol>>,
+        resume: SharedSymbol,
+    ) -> Result<SST, Syntax> {
+        // 1. Body thunk scope
+        self.enter_scope();
+        let sst_body = self.walk(body)?;
+        let body_scope = self.exit_scope().unwrap();
+
+        // 2. Dispatch closure scope `(raised_eff, payload, resume)`
+        self.enter_scope();
+        let raised_eff_sym = self.symbol_table.push(SharedSymbol(usize::MAX - 1));
+        self.local_scope().locals.push(raised_eff_sym);
+        let payload_sym = self.symbol_table.push(SharedSymbol(usize::MAX - 2));
+        self.local_scope().locals.push(payload_sym);
+        let resume_sym = self.resolve_assign(resume, true);
+
+        let mut sst_arms = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let effect = self.walk(arm.effect)?;
+            self.local_scope().enter_arm();
+            let pattern = self.walk_match_pattern(arm.pattern);
+            let arm_body = self.walk(arm.body);
+            self.local_scope().exit_arm();
+            sst_arms.push(HandleArm {
+                effect,
+                pattern,
+                body: arm_body?,
+            });
+        }
+        let dispatch_scope = self.exit_scope().unwrap();
+
+        Ok(SST::ScopedHandle(ScopedHandle {
+            body: Box::new(sst_body),
+            body_scope,
+            arms: sst_arms,
+            dispatch_scope,
+            raised_eff_sym,
+            payload_sym,
+            resume_sym,
+        }))
     }
 
     // TODO: local_symbol and nonlocal_symbol are so bad, I can't even.

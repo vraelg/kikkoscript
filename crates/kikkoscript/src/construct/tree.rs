@@ -57,6 +57,14 @@ pub struct MatchArm<T, S> {
     pub body: T,
 }
 
+/// A single arm inside `handle <expr> { | <effect> <pattern> -> <body> }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandleArm<T, S> {
+    pub effect: T,
+    pub pattern: Spanned<Pattern<S>>,
+    pub body: T,
+}
+
 /// What bindings a `use` import brings into the current lexical scope.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UseItems<S> {
@@ -122,6 +130,13 @@ pub enum Base<T, S> {
     If(Box<T>, Box<T>, Box<T>), // cond, then, else
     Match(Box<T>, Vec<MatchArm<T, S>>),
     Effect(S, String),
+    /// `handle <body> { | <eff> <pat> -> <arm_body> }` carrying the interned
+    /// symbol for `resume` so `Hoister` binds it lexically inside every arm.
+    Handle {
+        body: Box<T>,
+        arms: Vec<HandleArm<T, S>>,
+        resume: S,
+    },
 }
 
 impl<T, S> Base<T, S> {
@@ -342,9 +357,23 @@ pub struct ScopedModule<T> {
     pub exports: Vec<(String, UniqueSymbol)>,
 }
 
+/// Hoisted `handle` expression lowered into a scoped body thunk and a scoped
+/// `(raised_eff, payload, resume)` dispatch closure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopedHandle<T> {
+    pub body: Box<T>,
+    pub body_scope: Scope,
+    pub arms: Vec<HandleArm<T, UniqueSymbol>>,
+    pub dispatch_scope: Scope,
+    pub raised_eff_sym: UniqueSymbol,
+    pub payload_sym: UniqueSymbol,
+    pub resume_sym: UniqueSymbol,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SST {
     Base(Base<Spanned<SST>, UniqueSymbol>),
     ScopedLambda(ScopedLambda<Spanned<SST>>),
     ScopedModule(ScopedModule<Spanned<SST>>),
+    ScopedHandle(ScopedHandle<Spanned<SST>>),
 }

@@ -304,15 +304,23 @@ time in `Expander` (`lex -> read -> expand -> parse`):
 
 ---
 
-### Phase 4: In-Language Effect Handlers, First-Class Fibers, and Acyclical Closures
+### Phase 4: In-Language Effect Handlers, First-Class Continuations, and Acyclical Closures
 
-- Implement `handle <expr> { | EffectName arg -> ... }` (`Opcode::Handler`) so
-  KikkoScript programs can intercept and compose effects natively.
-- Replace string-keyed `Data::Effect(String)` with scoped nominal effect
-  identity while retaining zero-copy `#[derive(Effect)]` host matching.
-- Eliminate the recursive-closure `Rc<RefCell<...>>` memory leak discovered in
-  our self-critique (ADR-0003 when we enter Phase 4), paving the way for
-  `Arc`-backed `Send` fibers (Issue #46) and vaporization.
+See [`docs/adr/0003-effects-and-acyclical-closures.md`](../adr/0003-effects-and-acyclical-closures.md)
+for the complete architecture decision record:
+- **Phase 4a (Done)**:
+  - Generative nominal effect identity (`EffectId` allocated at runtime by
+    `Opcode::Effect`), preventing collisions across modules and parameterized
+    functors while keeping `#[derive(Effect)]` Rust host matching zero-friction.
+  - Deep one-shot delimited effect handlers (`handle <expr> { | Eff pat -> ... }`,
+    `Opcode::Handler`, first-class `resume` backed by `ContinuationHandle`),
+    automatic outer/host forwarding via `resume (raised_eff payload)`, O(1)
+    tail-resumptive stack reuse, and first-class generator coroutines.
+- **Phase 4b (Next)**:
+  - Eliminate the recursive-closure `Rc<RefCell<...>>` memory leak discovered in
+    our self-critique via `Opcode::LoadSelf` (direct self-recursion) and
+    `Weak`-backed fixpoint groups (mutual recursion), paving the way for
+    `Arc`-backed `Send` fibers (Issue #46) and vaporization.
 
 ---
 
@@ -331,6 +339,7 @@ time in `Expander` (`lex -> read -> expand -> parse`):
 - [x] **Phase 1 (`98de256`)**: Labels, `Pattern::Wildcard` (`_`), and full fallible `match` pattern matching (`pattern_label.kk`, `a_match.kk`, nested backtracking, arm-isolated scoping, verified bytecode).
 - [x] **Phase 2a (`fd5953d`)**: Lists `[...]` (with symmetric `..spread` patterns and construction), structural Records `{ k: v }`, field access (`r.k`), and isolated `mod { ... }` modules / ML-style functors.
 - [x] **Phase 2b (`e5e7dce`)**: Multi-file `.kk` module loading (`Module::new_from_dir`, `compile_module_tree`, topological import sorting, cycle detection), `use` imports (`use m.x`, `use m.{a, b: c}`, static `use m.{..}`), and `kk run` package support.
-- [x] **Phase 3**: Hygienic token-tree macros (`compiler/expand.rs`, `Fiber::call_closure` sandboxed execution, `Spanned { item, span }` provenance tracking, automatic binder hygiene, `Ok`/`Err` compile-time diagnostics).
-- [ ] **Phase 4**: In-language `handle` effect handlers, cycle-free closures, and `Send`-safe fibers.
+- [x] **Phase 3 (`e3fcc7c`)**: Hygienic token-tree macros (`compiler/expand.rs`, `Fiber::call_closure` sandboxed execution, `Spanned { item, span }` provenance tracking, automatic binder hygiene, `Ok`/`Err` compile-time diagnostics).
+- [x] **Phase 4a**: ADR-0003, generative nominal `EffectId` (`Opcode::Effect`), in-language deep `handle` / `resume` delimited continuations (`Opcode::Handler`), O(1) tail-resumptive handlers, nested host forwarding, and first-class generator coroutines.
+- [ ] **Phase 4b**: Cycle-free recursive closures (breaking the `Rc<RefCell<...>>` memory leak) and `Send`-safe fiber roadmap.
 - [ ] **Phase 5**: Hindley-Milner + effect type inference (`unify.rs`) and vaporization.

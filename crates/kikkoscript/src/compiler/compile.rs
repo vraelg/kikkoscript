@@ -39,7 +39,9 @@ use crate::{
     construct::{
         scope::Scope,
         symbol::UniqueSymbol,
-        tree::{Base, BinOp, MatchArm, Pattern, ScopedLambda, ScopedModule, UnaryOp, SST},
+        tree::{
+            Base, BinOp, MatchArm, Pattern, ScopedHandle, ScopedLambda, ScopedModule, UnaryOp, SST,
+        },
     },
 };
 
@@ -144,6 +146,7 @@ impl Compiler {
                 scope,
                 exports,
             }) => self.module(*body, scope, exports, &sst.span),
+            SST::ScopedHandle(handle) => self.handle(handle, &sst.span),
             SST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg),
             SST::Base(Base::BinOp(op, left, right)) => self.binop(op, *left, *right),
             SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(op, *expr),
@@ -159,10 +162,14 @@ impl Compiler {
             SST::Base(Base::Use(_)) => {
                 unreachable!("use imports are lowered to assignments during hoisting")
             }
+            SST::Base(Base::Handle { .. }) => {
+                unreachable!("handle blocks are lowered to ScopedHandle during hoisting")
+            }
             SST::Base(Base::Effect(symbol, name)) => {
-                let index = self.lambda.index_data(Data::Effect(name));
+                let index = self.lambda.index_data(Data::String(name));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(index));
+                self.lambda.emit(Opcode::Effect);
                 self.resolve_assign(symbol);
                 self.lit(Lit::Unit);
                 Ok(())
@@ -339,6 +346,114 @@ impl Compiler {
         self.lambda.emit_bytes(&mut split_number(lambda_index));
         self.lambda.emit_span(span);
         self.lambda.emit(Opcode::Call);
+        Ok(())
+    }
+
+    fn capture_nonlocals(&mut self, scope: &Scope) -> Vec<Captured> {
+        let mut captures = Vec::with_capacity(scope.nonlocals.len());
+        for nonlocal in scope.nonlocals.items().iter() {
+            let captured = if self.scope.is_local(*nonlocal) {
+                let index = self.scope.local_index(*nonlocal).unwrap();
+                self.lambda.emit(Opcode::Capture);
+                self.lambda.emit_bytes(&mut split_number(index));
+                Captured::Local(index)
+            } else {
+                Captured::Nonlocal(self.scope.nonlocal_index(*nonlocal).unwrap())
+            };
+            captures.push(captured);
+        }
+        captures
+    }
+
+    /// Compiles an in-language `handle <body> { | Eff pat -> arm_body }` block.
+    ///
+    /// Emits two closures onto the stack followed by `Opcode::Handler`:
+    /// 1. `body_thunk = () -> <body>`, executed inside a child [`Fiber`].
+    /// 2. `dispatch_fn = (raised_eff, payload, resume) -> ...`, which matches
+    ///    the raised nominal `EffectId` and payload pattern, binds `resume` to
+    ///    the one-shot delimited continuation, and directly tail-returns from
+    ///    every arm so tail-resumptive handlers run in O(1) stack space. If no
+    ///    arm matches, the fallthrough emits `resume (raised_eff payload)`,
+    ///    transparently forwarding the effect to any enclosing `handle` block
+    ///    or Rust host scheduler.
+    fn handle(&mut self, handle: ScopedHandle<Spanned<SST>>, span: &Span) -> Result<(), Syntax> {
+        // 1. Compile body thunk: `() -> <body>`
+        let body_captures = self.capture_nonlocals(&handle.body_scope);
+        self.enter_scope(handle.body_scope);
+        {
+            self.lambda.captures = body_captures;
+            self.lambda.emit(Opcode::Del); // discard unit arg
+            self.walk(&handle.body)?;
+            self.lambda.emit(Opcode::Return);
+            self.lambda
+                .emit_bytes(&mut split_number(self.scope.locals.len()));
+        }
+        let body_lambda = self.exit_scope().lambda;
+        let body_idx = self.lambda.index_data(Data::Lambda(Rc::new(body_lambda)));
+        self.lambda.emit(Opcode::Closure);
+        self.lambda.emit_bytes(&mut split_number(body_idx));
+
+        // 2. Compile dispatch closure: `(raised_eff, payload, resume) -> ...`
+        let dispatch_captures = self.capture_nonlocals(&handle.dispatch_scope);
+        self.enter_scope(handle.dispatch_scope);
+        {
+            self.lambda.captures = dispatch_captures;
+            let locals_count = self.scope.locals.len();
+
+            // Unpack parameter tuple `(raised_eff, payload, resume)`
+            self.lambda.emit(Opcode::UnTuple);
+            self.lambda.emit_bytes(&mut split_number(0));
+            self.resolve_assign(handle.raised_eff_sym);
+            self.lambda.emit(Opcode::UnTuple);
+            self.lambda.emit_bytes(&mut split_number(1));
+            self.resolve_assign(handle.payload_sym);
+            self.lambda.emit(Opcode::UnTuple);
+            self.lambda.emit_bytes(&mut split_number(2));
+            self.resolve_assign(handle.resume_sym);
+            self.lambda.emit(Opcode::Del);
+
+            for arm in handle.arms {
+                // Compare raised nominal `EffectId` against the arm's effect value
+                self.symbol(handle.raised_eff_sym);
+                self.walk(&arm.effect)?;
+                self.lambda.emit(Opcode::Equal);
+                let eff_mismatch = self.lambda.emit_jump(Opcode::JumpIfFalse);
+
+                // Fallibly match the raised payload against the arm's pattern
+                self.symbol(handle.payload_sym);
+                let mut pat_fails = Vec::new();
+                self.destructure_fallible(arm.pattern, &mut pat_fails);
+
+                // Matched! Evaluate arm body and tail-return directly.
+                self.walk(&arm.body)?;
+                self.lambda.emit(Opcode::Return);
+                self.lambda.emit_bytes(&mut split_number(locals_count));
+
+                self.lambda.patch_jump(eff_mismatch);
+                for patch in pat_fails {
+                    self.lambda.patch_jump(patch);
+                }
+            }
+
+            // Fallthrough: no arm matched -> re-raise in enclosing scope and
+            // tail-resume the inner continuation with the outer handler's reply.
+            self.symbol(handle.payload_sym);
+            self.symbol(handle.raised_eff_sym);
+            self.lambda.emit_span(span);
+            self.lambda.emit(Opcode::Call);
+            self.symbol(handle.resume_sym);
+            self.lambda.emit_span(span);
+            self.lambda.emit(Opcode::Call);
+            self.lambda.emit(Opcode::Return);
+            self.lambda.emit_bytes(&mut split_number(locals_count));
+        }
+        let dispatch_lambda = self.exit_scope().lambda;
+        let dispatch_idx = self.lambda.index_data(Data::Lambda(Rc::new(dispatch_lambda)));
+        self.lambda.emit(Opcode::Closure);
+        self.lambda.emit_bytes(&mut split_number(dispatch_idx));
+
+        self.lambda.emit_span(span);
+        self.lambda.emit(Opcode::Handler);
         Ok(())
     }
 

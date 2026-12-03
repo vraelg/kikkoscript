@@ -2,7 +2,7 @@ use crate::{
     common::{Span, Spanned},
     construct::{
         symbol::SharedSymbol,
-        tree::{Base, BinOp, Lambda, MatchArm, Sugar, AST, CST},
+        tree::{Base, BinOp, HandleArm, Lambda, MatchArm, Sugar, AST, CST},
     },
 };
 
@@ -126,6 +126,18 @@ impl Desugarer {
                     .collect(),
             ),
             Base::Effect(s, name) => Base::Effect(s, name),
+            Base::Handle { body, arms, resume } => Base::Handle {
+                body: Box::new(Desugarer::walk(*body)),
+                arms: arms
+                    .into_iter()
+                    .map(|arm| HandleArm {
+                        effect: Desugarer::walk(arm.effect),
+                        pattern: arm.pattern,
+                        body: Desugarer::walk(arm.body),
+                    })
+                    .collect(),
+                resume,
+            },
         }
     }
 

@@ -21,8 +21,8 @@ pub mod span;
 pub mod ty;
 
 pub use closure::Closure;
-pub use data::Data;
-pub use effect::{Effect, EffectType};
+pub use data::{ContinuationHandle, Data};
+pub use effect::{Effect, EffectId, EffectType};
 pub use inject::Inject;
 pub use module::Module;
 pub use source::Source;

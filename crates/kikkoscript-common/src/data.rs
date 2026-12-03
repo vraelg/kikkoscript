@@ -1,11 +1,24 @@
 use std::{
+    any::Any,
+    cell::RefCell,
     collections::BTreeMap,
     f64,
     fmt::{Debug, Display, Formatter, Result},
     rc::Rc,
 };
 
-use crate::{closure::Closure, lambda::Lambda};
+use crate::{closure::Closure, effect::EffectId, lambda::Lambda};
+
+/// Opaque, pointer-identity handle to a one-shot delimited continuation
+/// captured by an in-language `handle` block (downcast inside `Fiber`).
+#[derive(Clone)]
+pub struct ContinuationHandle(pub Rc<RefCell<Option<Box<dyn Any>>>>);
+
+impl PartialEq for ContinuationHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 // TODO: separate VM data from parser data
 
@@ -30,9 +43,14 @@ pub enum Data {
     /// Some bytecode with a context that can be run.
     Closure(Box<Closure>),
 
-    /// A first-class algebraic effect handle that yields to the host scheduler
-    /// (or an enclosing effect handler) when invoked.
-    Effect(String),
+    /// A first-class algebraic effect handle with a generative nominal
+    /// [`EffectId`] that yields to an enclosing `handle` block or host
+    /// scheduler when invoked.
+    Effect(EffectId, String),
+
+    /// A one-shot delimited continuation bound to `resume` inside a `handle`
+    /// arm.
+    Continuation(ContinuationHandle),
 
     /// `Kind` is a bare nominal tag name used by `Label` / `UnLabel` / `TryUnLabel`.
     Kind(String),
@@ -76,7 +94,8 @@ impl Display for Data {
             Data::String(s) => write!(f, "{}", s),
             Data::Lambda(_) => unreachable!("Can not display naked functions"),
             Data::Closure(_) => write!(f, "Function"),
-            Data::Effect(name) => write!(f, "Effect({})", name),
+            Data::Effect(_, name) => write!(f, "Effect({})", name),
+            Data::Continuation(_) => write!(f, "Continuation"),
             Data::Kind(n) => write!(f, "{}", n),
             Data::Label(n, v) => {
                 if **v == Data::Unit {
@@ -132,7 +151,8 @@ impl Debug for Data {
             Data::Lambda(_) => write!(f, "Function(...)"),
             Data::Closure(_c) => write!(f, "Closure(...)"), /* TODO: how to */
             // differentiate?
-            Data::Effect(name) => write!(f, "Effect({:?})", name),
+            Data::Effect(id, name) => write!(f, "Effect({}, {:?})", id.0, name),
+            Data::Continuation(_) => write!(f, "Continuation(...)"),
             Data::Kind(n) => write!(f, "Kind({:?})", n),
             Data::Label(n, v) => write!(f, "Label({:?}, {:?})", n, v),
             Data::Unit => write!(f, "Unit"),

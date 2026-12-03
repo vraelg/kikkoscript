@@ -1,10 +1,10 @@
-use std::{collections::BTreeMap, mem, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, mem, rc::Rc};
 
 use crate::{
     common::{
         closure::Closure,
-        data::Data,
-        effect::Effect,
+        data::{ContinuationHandle, Data},
+        effect::{Effect, EffectId},
         lambda::{Captured, Lambda},
         number::{build_number, split_number},
         opcode::Opcode,
@@ -12,6 +12,13 @@ use crate::{
     },
     vm::{slot::Suspend, stack::Stack, trace::Trace},
 };
+
+/// One-shot delimited continuation state stored inside [`ContinuationHandle`].
+struct Continuation {
+    fiber: Fiber,
+    dispatch: Closure,
+    span: Span,
+}
 
 /// Result of advancing a [`Fiber`] until it either completes or raises an
 /// algebraic [`Effect`] to its host scheduler.
@@ -62,10 +69,9 @@ impl Fiber {
         return fiber;
     }
 
-    /// Invokes a compiled [`Closure`] with a single argument inside a fresh,
-    /// pure [`Fiber`] using a 3-instruction trampoline (`Con arg`, `Con callee`,
-    /// `Call`). Used by compile-time macro expansion (`Expander`).
-    pub fn call_closure(callee: Closure, arg: Data, call_span: Span) -> Result<Data, Trace> {
+    /// Builds a fresh [`Fiber`] ready to call `callee(arg)` via a 3-instruction
+    /// trampoline (`Con arg`, `Con callee`, `Call`).
+    pub fn init_call(callee: Closure, arg: Data, call_span: Span) -> Fiber {
         let mut trampoline = Lambda::empty();
         let callee_idx = trampoline.constants.len();
         trampoline.constants.push(Data::Closure(Box::new(callee)));
@@ -79,8 +85,13 @@ impl Fiber {
         trampoline.emit_bytes(&mut split_number(callee_idx));
         trampoline.emit(Opcode::Call);
 
-        let mut fiber = Fiber::init(Closure::wrap(Rc::new(trampoline)));
-        fiber.eval()
+        Fiber::init(Closure::wrap(Rc::new(trampoline)))
+    }
+
+    /// Invokes a compiled [`Closure`] with a single argument inside a fresh,
+    /// pure [`Fiber`]. Used by compile-time macro expansion (`Expander`).
+    pub fn call_closure(callee: Closure, arg: Data, call_span: Span) -> Result<Data, Trace> {
+        Fiber::init_call(callee, arg, call_span).eval()
     }
 
     /// Advances to the next instruction.
@@ -157,6 +168,8 @@ impl Fiber {
             Opcode::Print => self.print().map(|()| Tick::Continue),
             Opcode::Label => self.label().map(|()| Tick::Continue),
             Opcode::Tuple => self.tuple().map(|()| Tick::Continue),
+            Opcode::Effect => self.effect().map(|()| Tick::Continue),
+            Opcode::Handler => self.handler(),
             Opcode::List => self.list().map(|()| Tick::Continue),
             Opcode::Record => self.record().map(|()| Tick::Continue),
             Opcode::Field => self.field().map(|()| Tick::Continue),
@@ -188,7 +201,6 @@ impl Fiber {
             Opcode::TryRecordField => self.try_record_field().map(|()| Tick::Continue),
             Opcode::MatchFail => self.match_fail().map(|()| Tick::Continue),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
-            _ => panic!("Opcode Not Implemented"),
         }
     }
 
@@ -500,42 +512,82 @@ impl Fiber {
         self.done()
     }
 
-    /// Call a function or algebraic effect on the top of the stack, passing the
-    /// next value as an argument.
-    fn call(&mut self) -> Result<Tick, Trace> {
-        // get the callable and argument
-        let callee = self.stack.pop_data();
-        let arg = self.stack.pop_data();
-
-        let fun = match callee {
-            Data::Closure(c) => *c,
-            Data::Label(name, inner) if *inner == Data::Unit => {
-                // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
-                self.stack.push_data(Data::Label(name, Box::new(arg)));
-                self.next();
-                return Ok(Tick::Continue);
-            }
-            Data::Effect(name) => {
-                // Advance past `Opcode::Call` so resuming continues cleanly
-                // with the handler's return value pushed onto the stack.
-                self.next();
-                return Ok(Tick::Yield(Effect::new(name, arg)));
-            }
-            o => {
-                return Err(Trace::error(
-                    "Call",
-                    &format!("The data '{}' is not a function and can not be called", o),
-                    vec![self.current_span()],
-                ))
-            }
+    /// Allocates a fresh generative [`EffectId`] for an `effect Name`
+    /// declaration, popping its name string and pushing `Data::Effect(id, name)`.
+    fn effect(&mut self) -> Result<(), Trace> {
+        let name = match self.stack.pop_data() {
+            Data::String(name) => name,
+            other => unreachable!("Expected String effect name, found {:?}", other),
         };
+        self.stack.push_data(Data::Effect(EffectId::fresh(), name));
+        self.done()
+    }
 
-        // TODO: make all programs end in return,
-        // so bounds check (i.e. is_terminated) is never required
+    /// Installs an in-language deep effect handler (`handle <body> { ... }`).
+    /// Pops `dispatch_fn` and `body_thunk` off the stack and starts executing
+    /// `body_thunk ()` inside a child [`Fiber`].
+    fn handler(&mut self) -> Result<Tick, Trace> {
+        let dispatch = match self.stack.pop_data() {
+            Data::Closure(c) => *c,
+            other => unreachable!("Expected handler dispatch Closure, found {:?}", other),
+        };
+        let body_thunk = match self.stack.pop_data() {
+            Data::Closure(c) => *c,
+            other => unreachable!("Expected handle body thunk Closure, found {:?}", other),
+        };
+        let span = self.current_span();
+
         self.next();
         let tail_call =
             !self.is_terminated() && Opcode::Return == Opcode::from_byte(self.peek_byte());
 
+        let child = Fiber::init_call(body_thunk, Data::Unit, span.clone());
+        self.drive_handled(child, dispatch, span, None, tail_call)
+    }
+
+    /// Advances a handled child [`Fiber`] until it completes or yields an
+    /// effect. If an effect is raised, wraps the suspended child in a one-shot
+    /// [`ContinuationHandle`] and enters `dispatch((eff, payload, resume))`
+    /// in the current fiber (preserving tail-call optimization when `tail_call`
+    /// is true).
+    fn drive_handled(
+        &mut self,
+        mut child: Fiber,
+        dispatch: Closure,
+        span: Span,
+        resume_input: Option<Data>,
+        tail_call: bool,
+    ) -> Result<Tick, Trace> {
+        match child.resume(resume_input)? {
+            Step::Done(val) => {
+                self.stack.push_data(val);
+                Ok(Tick::Continue)
+            }
+            Step::Effect(effect) => {
+                let raised_eff = Data::Effect(effect.id(), effect.name().to_owned());
+                let payload = effect.into_data();
+                let cont = ContinuationHandle(Rc::new(RefCell::new(Some(Box::new(
+                    Continuation {
+                        fiber: child,
+                        dispatch: dispatch.clone(),
+                        span,
+                    },
+                )))));
+                let dispatch_arg = Data::Tuple(vec![
+                    raised_eff,
+                    payload,
+                    Data::Continuation(cont),
+                ]);
+                self.enter_closure(dispatch, dispatch_arg, tail_call);
+                Ok(Tick::Continue)
+            }
+        }
+    }
+
+    /// Transitions this fiber into calling `fun(arg)`, reusing the current
+    /// frame when `tail_call` is true. Expects `self.ip` to already point past
+    /// the invoking opcode.
+    fn enter_closure(&mut self, fun: Closure, arg: Data, tail_call: bool) {
         // clear the stack if there's a tail call
         // we must do this before we suspend the calling context
         if tail_call {
@@ -559,12 +611,72 @@ impl Fiber {
         }
 
         // set up the stack for the function call
-        // self.stack.push_frame(suspend);
         self.stack.declare(self.closure.lambda.decls);
         self.stack.push_data(arg);
+    }
 
-        // println!("{}", self.closure.lambda);
+    /// Call a function, label constructor, algebraic effect, or delimited
+    /// continuation on the top of the stack, passing the next value as an
+    /// argument.
+    fn call(&mut self) -> Result<Tick, Trace> {
+        // get the callable and argument
+        let callee = self.stack.pop_data();
+        let arg = self.stack.pop_data();
 
+        let fun = match callee {
+            Data::Closure(c) => *c,
+            Data::Label(name, inner) if *inner == Data::Unit => {
+                // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
+                self.stack.push_data(Data::Label(name, Box::new(arg)));
+                self.next();
+                return Ok(Tick::Continue);
+            }
+            Data::Effect(id, name) => {
+                // Advance past `Opcode::Call` so resuming continues cleanly
+                // with the handler's return value pushed onto the stack.
+                self.next();
+                return Ok(Tick::Yield(Effect::new(id, name, arg)));
+            }
+            Data::Continuation(handle) => {
+                let boxed = handle.0.borrow_mut().take().ok_or_else(|| {
+                    Trace::error(
+                        "Effect",
+                        "One-shot continuation `resume` has already been invoked",
+                        vec![self.current_span()],
+                    )
+                })?;
+                let cont = *boxed
+                    .downcast::<Continuation>()
+                    .expect("ContinuationHandle must contain a Continuation");
+
+                self.next();
+                let tail_call = !self.is_terminated()
+                    && Opcode::Return == Opcode::from_byte(self.peek_byte());
+
+                return self.drive_handled(
+                    cont.fiber,
+                    cont.dispatch,
+                    cont.span,
+                    Some(arg),
+                    tail_call,
+                );
+            }
+            o => {
+                return Err(Trace::error(
+                    "Call",
+                    &format!("The data '{}' is not a function and can not be called", o),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+
+        // TODO: make all programs end in return,
+        // so bounds check (i.e. is_terminated) is never required
+        self.next();
+        let tail_call =
+            !self.is_terminated() && Opcode::Return == Opcode::from_byte(self.peek_byte());
+
+        self.enter_closure(fun, arg, tail_call);
         Ok(Tick::Continue)
     }
 

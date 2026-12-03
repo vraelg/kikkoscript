@@ -1103,3 +1103,195 @@ inside = {
         "block-scoped macro must not leak outside its block"
     );
 }
+
+#[test]
+fn in_language_algebraic_effect_handlers_continuations_and_generators() {
+    // 1. Fallible payload patterns, resuming, aborting, stateful logging,
+    //    deep post-processing, scoped nominal `EffectId` isolation, and
+    //    first-class generator coroutines (`Yield` -> `Next (val, () -> resume ())`).
+    let src = r#"
+effect Ask
+effect Fail
+effect Write
+effect Bump
+effect Yield
+
+# Resuming + fallible payload patterns
+res_ask = handle (Ask 0 + Ask 5) {
+    | Ask 0 -> resume 100
+    | Ask n -> resume (n * 2)
+}
+
+# Aborting handler (try/catch style)
+res_abort = handle (Fail "boom" + 999) {
+    | Fail msg -> "caught: " + msg
+}
+
+# Mocking `Write` purely in-language with stateful log accumulation
+log = []
+res_log = handle {
+    Write "hello "
+    Write "world"
+    42
+} {
+    | Write msg -> {
+        log = [..log, msg]
+        resume ()
+    }
+}
+
+# Deep post-processing handler: each `Bump ()` resumes with 10 and adds 1 on return
+res_post = handle (Bump () + Bump ()) {
+    | Bump () -> resume 10 + 1
+}
+
+# Scoped nominal `EffectId` isolation across modules AND functor instances
+m1 = mod {
+    effect Read
+    get = () -> Read ()
+}
+m2 = mod {
+    effect Read
+    get = () -> Read ()
+}
+res_scoped = handle {
+    handle (m1.get () + m2.get ()) {
+        | m1.Read () -> resume 10
+    }
+} {
+    | m2.Read () -> resume 32
+}
+
+make_cell = () -> mod {
+    effect Get
+    get = () -> Get ()
+}
+c1 = make_cell ()
+c2 = make_cell ()
+res_gen_id = handle {
+    handle (c1.get () * c2.get ()) {
+        | c1.Get () -> resume 6
+    }
+} {
+    | c2.Get () -> resume 7
+}
+
+# First-class generator coroutine by capturing `resume` in a closure!
+gen = () -> {
+    Yield 10
+    Yield 20
+    Yield 30
+}
+collect = step -> match step {
+    | Done ()          -> []
+    | Next (val, next) -> [val, ..(collect (next ()))]
+}
+first_step = handle {
+    gen ()
+    Done ()
+} {
+    | Yield x -> Next (x, () -> resume ())
+}
+yielded = collect first_step
+
+(res_ask, res_abort, res_log, log, res_post, res_scoped, res_gen_id, yielded)
+"#;
+    let closure = compile(Source::source(src)).expect("handle expressions should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(110),
+            Data::String("caught: boom".into()),
+            Data::Integer(42),
+            Data::List(vec![
+                Data::String("hello ".into()),
+                Data::String("world".into()),
+            ]),
+            Data::Integer(22),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::List(vec![
+                Data::Integer(10),
+                Data::Integer(20),
+                Data::Integer(30),
+            ]),
+        ])
+    );
+
+    // 2. Nested forwarding through inner `handle` -> outer `handle` -> Rust host `Write`!
+    let src_nested_host = r#"
+effect Write
+effect Log
+effect Ask
+
+logs = []
+val = handle {
+    handle {
+        Write "host:"
+        Log "inner"
+        a = Ask ()
+        Write "done"
+        a + 1
+    } {
+        | Ask () -> resume 41
+    }
+} {
+    | Log msg -> {
+        logs = [..logs, msg]
+        resume ()
+    }
+}
+(val, logs)
+"#;
+    let closure = compile(Source::source(src_nested_host)).unwrap();
+    let mut host_out = Vec::new();
+    let got = run_with_handler(closure, |mut eff| {
+        kernel::handle_io(&mut eff, &mut host_out)
+            .unwrap_or_else(|| Err(format!("Unhandled effect `{}`", eff.name())))
+    })
+    .unwrap();
+    assert_eq!(
+        got,
+        Data::Tuple(vec![
+            Data::Integer(42),
+            Data::List(vec![Data::String("inner".into())]),
+        ])
+    );
+    assert_eq!(String::from_utf8(host_out).unwrap(), "host:done");
+
+    // 3. 10,000 tail-resumptive effects run in O(1) stack space via TCO
+    let src_tco_eff = r#"
+effect Tick
+count = n -> if n == 0 { 0 } else {
+    Tick ()
+    count (n - 1)
+}
+ticks = 0
+handle count 10000 {
+    | Tick () -> {
+        ticks = ticks + 1
+        resume ()
+    }
+}
+ticks
+"#;
+    let closure = compile(Source::source(src_tco_eff)).unwrap();
+    assert!(closure.lambda.verify());
+    assert_eq!(run(closure).unwrap(), Data::Integer(10000));
+
+    // 4. Invoking a one-shot continuation twice raises a clean runtime Trace
+    let src_double_resume = r#"
+effect Ping
+handle (Ping ()) {
+    | Ping () -> {
+        r = resume
+        r ()
+        r ()
+    }
+}
+"#;
+    let err = run(compile(Source::source(src_double_resume)).unwrap())
+        .expect_err("double-resume must raise Trace");
+    assert!(err.to_string().contains("already been invoked"));
+}
