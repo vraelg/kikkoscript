@@ -71,9 +71,35 @@ struct RawTree {
     span: Span,
 }
 
+/// Compile-time macro exports produced by a `mod { ... }` block, a file module
+/// (`foo.kk` / `bar/main.kk`), or a prelude/REPL environment.
+#[derive(Debug, Clone, Default)]
+pub struct MacroModule {
+    /// Macros directly declared at top level (`macro name = ...`).
+    pub macros: HashMap<String, Closure>,
+    /// Nested submodules exporting macros (`m = mod { ... }` or child `.kk` files).
+    pub submodules: HashMap<String, MacroModule>,
+}
+
+impl MacroModule {
+    pub fn is_empty(&self) -> bool {
+        self.macros.is_empty() && self.submodules.is_empty()
+    }
+
+    pub fn lookup_path(&self, path: &[String]) -> Option<&MacroModule> {
+        let mut cur = self;
+        for seg in path {
+            cur = cur.submodules.get(seg)?;
+        }
+        Some(cur)
+    }
+}
+
 pub struct Expander {
     /// Stack of lexically scoped macro definitions (`macro name = fn`).
     scopes: Vec<HashMap<String, Closure>>,
+    /// Stack of lexically scoped module macro tables (`m = mod { ... }` / siblings).
+    module_scopes: Vec<HashMap<String, MacroModule>>,
     /// Monotonic counter tagging each macro expansion for hygienic renaming.
     next_expansion_id: usize,
 }
@@ -81,17 +107,49 @@ pub struct Expander {
 impl Expander {
     /// Expands all `macro` definitions and invocations in `token_tree`.
     pub fn expand(token_tree: Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syntax> {
+        let (expanded, _) = Expander::expand_with_env(token_tree, &MacroModule::default())?;
+        Ok(expanded)
+    }
+
+    /// Expands `token_tree` with pre-populated macros and submodules from `env`,
+    /// returning both the expanded [`TokenTree`] and the [`MacroModule`] of
+    /// top-level macros and submodules defined by `token_tree`.
+    pub fn expand_with_env(
+        token_tree: Spanned<TokenTree>,
+        env: &MacroModule,
+    ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
         let mut expander = Expander {
-            scopes: vec![HashMap::new()],
+            scopes: vec![env.macros.clone()],
+            module_scopes: vec![env.submodules.clone()],
             next_expansion_id: 1,
         };
-        expander.walk(token_tree, 0)
+
+        let Spanned { item, span } = token_tree;
+        match item {
+            TokenTree::Block(lines) => {
+                let (expanded, exported) = expander.expand_scoped_block(lines, span, 0)?;
+                Ok((expanded, exported))
+            }
+            other => {
+                let expanded = expander.walk(Spanned::new(other, span), 0)?;
+                Ok((expanded, MacroModule::default()))
+            }
+        }
     }
 
     fn lookup(&self, name: &str) -> Option<Closure> {
         for scope in self.scopes.iter().rev() {
             if let Some(closure) = scope.get(name) {
                 return Some(closure.clone());
+            }
+        }
+        None
+    }
+
+    fn lookup_module(&self, name: &str) -> Option<MacroModule> {
+        for scope in self.module_scopes.iter().rev() {
+            if let Some(m) = scope.get(name) {
+                return Some(m.clone());
             }
         }
         None
@@ -104,6 +162,27 @@ impl Expander {
             .insert(name, closure);
     }
 
+    fn define_module(&mut self, name: String, module: MacroModule) {
+        self.module_scopes
+            .last_mut()
+            .expect("expander always has at least one module scope")
+            .insert(name, module);
+    }
+
+    fn expand_scoped_block(
+        &mut self,
+        lines: Vec<Spanned<TokenTrees>>,
+        block_span: Span,
+        depth: usize,
+    ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
+        self.scopes.push(HashMap::new());
+        self.module_scopes.push(HashMap::new());
+        let result = self.expand_block(lines, block_span, depth);
+        let macros = self.scopes.pop().unwrap_or_default();
+        let submodules = self.module_scopes.pop().unwrap_or_default();
+        Ok((result?, MacroModule { macros, submodules }))
+    }
+
     fn walk(
         &mut self,
         token_tree: Spanned<TokenTree>,
@@ -113,10 +192,8 @@ impl Expander {
 
         match item {
             TokenTree::Block(lines) => {
-                self.scopes.push(HashMap::new());
-                let result = self.expand_block(lines, span, depth);
-                self.scopes.pop();
-                result
+                let (expanded, _) = self.expand_scoped_block(lines, span, depth)?;
+                Ok(expanded)
             }
             TokenTree::Form(form) => self.expand_form(form, span, depth),
             TokenTree::List(trees) => {
@@ -157,6 +234,58 @@ impl Expander {
                 continue;
             }
 
+            // `use m.mac` / `use m.{mac, val}` / `use m.{..}`: import compile-time
+            // macros from known modules and strip macro-only items before parsing.
+            if matches!(&tokens[0].item, TokenTree::Iden(s) if s == "use") {
+                if let Some(remaining) = self.process_use_line(tokens, &line_span)? {
+                    out_lines.push(Spanned::new(remaining, line_span));
+                }
+                continue;
+            }
+
+            // `<name> = mod { ... }`: expand module body and export its top-level macros.
+            if tokens.len() == 4
+                && matches!(&tokens[1].item, TokenTree::Op(op) if op == "=")
+                && matches!(&tokens[2].item, TokenTree::Iden(s) if s == "mod")
+                && matches!(&tokens[3].item, TokenTree::Block(_))
+            {
+                if let TokenTree::Iden(mod_name) = &tokens[0].item {
+                    let mod_name = mod_name.clone();
+                    let mut iter = tokens.into_iter();
+                    let name_tok = iter.next().unwrap();
+                    let eq_tok = iter.next().unwrap();
+                    let mod_kw = iter.next().unwrap();
+                    let block_tok = iter.next().unwrap();
+                    let inner_lines = match block_tok.item {
+                        TokenTree::Block(ls) => ls,
+                        _ => unreachable!(),
+                    };
+                    let (expanded_block, exported) =
+                        self.expand_scoped_block(inner_lines, block_tok.span, depth)?;
+                    if !exported.is_empty() {
+                        self.define_module(mod_name, exported);
+                    }
+                    out_lines.push(Spanned::new(
+                        vec![name_tok, eq_tok, mod_kw, expanded_block],
+                        line_span,
+                    ));
+                    continue;
+                }
+            }
+
+            // `<alias> = <known_mod>`: propagate compile-time module macro exports across aliases.
+            if tokens.len() == 3
+                && matches!(&tokens[1].item, TokenTree::Op(op) if op == "=")
+            {
+                if let (TokenTree::Iden(alias), TokenTree::Iden(src)) =
+                    (&tokens[0].item, &tokens[2].item)
+                {
+                    if let Some(m) = self.lookup_module(src) {
+                        self.define_module(alias.clone(), m);
+                    }
+                }
+            }
+
             // Line-head macro invocation: `swap a b`, `do_twice { ... }`, `defconst x 42`
             if let TokenTree::Iden(name) = &tokens[0].item {
                 if let Some(macro_fn) = self.lookup(name) {
@@ -181,7 +310,7 @@ impl Expander {
                 }
             }
 
-            // RHS macro invocation after `=` or `->` (e.g. `res = unless False { 42 }`
+            // RHS macro invocation after `=`, `:=`, or `->` (e.g. `res = unless False { 42 }`
             // or `f = x -> double_ast x`).
             if let Some(split_idx) = self.find_rhs_macro_split(&tokens) {
                 let mut prefix = Vec::with_capacity(split_idx + 2);
@@ -219,12 +348,175 @@ impl Expander {
         Ok(Spanned::new(TokenTree::Block(out_lines), block_span))
     }
 
-    /// Finds the rightmost `=` or `->` in a statement line whose immediately
-    /// following token invokes a registered macro.
+    /// Processes a `use <root>[.<seg>]*.(<item> | { ... })` line during macro
+    /// expansion. Imports any matching macros/submodules into the current
+    /// expander scope, and returns `None` when every imported entry was a
+    /// compile-time-only macro (or returns the filtered runtime `use` line).
+    fn process_use_line(
+        &mut self,
+        tokens: TokenTrees,
+        _line_span: &Span,
+    ) -> Result<Option<TokenTrees>, Syntax> {
+        if tokens.len() < 4 {
+            return Ok(Some(tokens));
+        }
+
+        let root_name = match &tokens[1].item {
+            TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+            _ => return Ok(Some(tokens)),
+        };
+
+        let Some(root_mod) = self.lookup_module(&root_name) else {
+            return Ok(Some(tokens));
+        };
+
+        // Parse `.seg1.seg2...` ending in either a single identifier or a `{ ... }` block.
+        let mut path: Vec<String> = Vec::new();
+        let mut idx = 2;
+        let mut block_idx: Option<usize> = None;
+
+        while idx + 1 < tokens.len()
+            && matches!(&tokens[idx].item, TokenTree::Op(op) if op == ".")
+        {
+            match &tokens[idx + 1].item {
+                TokenTree::Iden(s) | TokenTree::Label(s) => {
+                    path.push(s.clone());
+                    idx += 2;
+                }
+                TokenTree::Block(_) => {
+                    block_idx = Some(idx + 1);
+                    idx += 2;
+                    break;
+                }
+                _ => return Ok(Some(tokens)),
+            }
+        }
+
+        // Trailing tokens after a valid `use` path — let Parser diagnose syntax errors.
+        if idx != tokens.len() {
+            return Ok(Some(tokens));
+        }
+
+        if let Some(b_idx) = block_idx {
+            let Some(target_mod) = root_mod.lookup_path(&path).cloned() else {
+                return Ok(Some(tokens));
+            };
+
+            let block_span = tokens[b_idx].span.clone();
+            let block_lines = match &tokens[b_idx].item {
+                TokenTree::Block(lines) => lines,
+                _ => unreachable!(),
+            };
+
+            // Flatten comma-separated entries inside `{ ... }`.
+            let mut entries: Vec<Vec<Spanned<TokenTree>>> = Vec::new();
+            for line in block_lines {
+                let mut start = 0;
+                for (i, tok) in line.item.iter().enumerate() {
+                    if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                        if i > start {
+                            entries.push(line.item[start..i].to_vec());
+                        }
+                        start = i + 1;
+                    }
+                }
+                if start < line.item.len() {
+                    entries.push(line.item[start..].to_vec());
+                }
+            }
+
+            // Wildcard `use m.{..}`: import all compile-time macros & submodules,
+            // and keep the `use` line so `Hoister` imports all runtime exports too.
+            if entries.len() == 1
+                && entries[0].len() == 1
+                && matches!(&entries[0][0].item, TokenTree::Op(op) if op == "..")
+            {
+                for (k, v) in target_mod.macros {
+                    self.define(k, v);
+                }
+                for (k, sub) in target_mod.submodules {
+                    self.define_module(k, sub);
+                }
+                return Ok(Some(tokens));
+            }
+
+            let mut remaining_entries: Vec<Vec<Spanned<TokenTree>>> = Vec::new();
+            let mut imported_any_macro = false;
+
+            for entry in entries {
+                let parsed_entry = match entry.as_slice() {
+                    [tok] => match &tok.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => Some((s.clone(), s.clone())),
+                        _ => None,
+                    },
+                    [orig, colon, alias]
+                        if matches!(&colon.item, TokenTree::Op(op) if op == ":") =>
+                    {
+                        match (&orig.item, &alias.item) {
+                            (
+                                TokenTree::Iden(o) | TokenTree::Label(o),
+                                TokenTree::Iden(a) | TokenTree::Label(a),
+                            ) => Some((o.clone(), a.clone())),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+
+                if let Some((orig, local)) = parsed_entry {
+                    if let Some(mac) = target_mod.macros.get(&orig) {
+                        self.define(local, mac.clone());
+                        imported_any_macro = true;
+                        continue;
+                    }
+                    if let Some(sub) = target_mod.submodules.get(&orig) {
+                        self.define_module(local, sub.clone());
+                    }
+                }
+                remaining_entries.push(entry);
+            }
+
+            if !imported_any_macro {
+                return Ok(Some(tokens));
+            }
+            if remaining_entries.is_empty() {
+                return Ok(None);
+            }
+
+            // Rebuild `{ ... }` block containing only the remaining runtime items.
+            let rebuilt_lines: Vec<Spanned<TokenTrees>> = remaining_entries
+                .into_iter()
+                .map(|entry| {
+                    let s = Spanned::build(&entry).unwrap_or_else(|| block_span.clone());
+                    Spanned::new(entry, s)
+                })
+                .collect();
+            let mut out = tokens;
+            out[b_idx] = Spanned::new(TokenTree::Block(rebuilt_lines), block_span);
+            Ok(Some(out))
+        } else if let Some(leaf) = path.pop() {
+            let Some(target_mod) = root_mod.lookup_path(&path).cloned() else {
+                return Ok(Some(tokens));
+            };
+            if let Some(mac) = target_mod.macros.get(&leaf) {
+                self.define(leaf, mac.clone());
+                return Ok(None);
+            }
+            if let Some(sub) = target_mod.submodules.get(&leaf) {
+                self.define_module(leaf, sub.clone());
+            }
+            Ok(Some(tokens))
+        } else {
+            Ok(Some(tokens))
+        }
+    }
+
+    /// Finds the rightmost `=`, `:=`, or `->` in a statement line whose
+    /// immediately following token invokes a registered macro.
     fn find_rhs_macro_split(&self, tokens: &[Spanned<TokenTree>]) -> Option<usize> {
         let mut candidate = None;
         for (idx, tok) in tokens.iter().enumerate() {
-            if matches!(&tok.item, TokenTree::Op(op) if op == "=" || op == "->") {
+            if matches!(&tok.item, TokenTree::Op(op) if op == "=" || op == ":=" || op == "->") {
                 if let Some(next) = tokens.get(idx + 1) {
                     if let TokenTree::Iden(name) = &next.item {
                         if self.lookup(name).is_some() {

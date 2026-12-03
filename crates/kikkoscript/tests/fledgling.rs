@@ -2218,3 +2218,318 @@ state-result = with-state (10, () -> {
         err_undef
     );
 }
+
+#[test]
+fn cross_file_and_module_macro_exports() {
+    // 1. Inline `mod { ... }` exporting both macros and runtime functions,
+    //    imported selectively, with aliases, and via wildcard `use m.{..}`.
+    let src_inline = r#"
+helpers = mod {
+    macro when = [cond, body] -> Form [
+        Iden "if", cond, body, Iden "else", Block [[Lit ()]],
+    ]
+    macro unless = [cond, body] -> Form [
+        Iden "if", cond, Block [[Lit ()]], Iden "else", body,
+    ]
+    triple = n -> n * 3
+}
+
+use helpers.{when, unless: if-not, triple}
+
+mut acc = 0
+when True { acc := acc + triple 5 }
+when False { acc := acc + 1000 }
+if-not False { acc := acc + 2 }
+if-not True { acc := acc + 1000 }
+
+# Module alias + wildcard import brings both macros and runtime functions
+alias = helpers
+from-wildcard = {
+    use alias.{..}
+    unless False { triple 4 }
+}
+
+(acc, from-wildcard)
+"#;
+    let closure = compile(Source::source(src_inline)).expect("inline module macros should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![Data::Integer(17), Data::Integer(12)])
+    );
+
+    // 2. Multi-file `.kk` package:
+    //    - `src/ctrl.kk` defines pure macros (macro-only module!)
+    //    - `src/logic.kk` imports macros from sibling `ctrl.kk` AND exports runtime + macro
+    //    - `src/main.kk` imports from both `ctrl` (wildcard) and `logic` (mixed macro+value)
+    let ctrl_mod = Module::from_parts(
+        Source::new(
+            r#"
+macro when = [cond, body] -> Form [
+    Iden "if", cond, body, Iden "else", Block [[Lit ()]],
+]
+macro or-else = [a, b] -> Form [
+    Iden "if", a, Block [[Lit True]], Iden "else", Block [[b]],
+]
+"#,
+            &PathBuf::from("src/ctrl.kk"),
+        ),
+        vec![],
+    );
+    let logic_mod = Module::from_parts(
+        Source::new(
+            r#"
+use ctrl.{when, or-else}
+
+macro add-ten = [expr] -> Form [expr, Op "+", Lit 10]
+
+bump-if = (flag, n) -> {
+    mut out = n
+    when (or-else flag False) {
+        out := out + 1
+    }
+    out
+}
+"#,
+            &PathBuf::from("src/logic.kk"),
+        ),
+        vec![],
+    );
+    let main_mod = Module::from_parts(
+        Source::new(
+            r#"
+use ctrl.{..}
+use logic.{add-ten, bump-if}
+
+mut total = add-ten (bump-if (True, 5))
+when (or-else False True) {
+    total := total + bump-if (False, 20)
+}
+total
+"#,
+            &PathBuf::from("src/main.kk"),
+        ),
+        vec![logic_mod, ctrl_mod],
+    );
+
+    let pkg_closure = compile_module(&main_mod).expect("multi-file macro package should compile");
+    assert!(pkg_closure.lambda.verify());
+    assert_eq!(run(pkg_closure).unwrap(), Data::Integer(36));
+}
+
+#[test]
+fn standard_prelude_lists_conditions_state_and_macros() {
+    let src = r#"
+# Short-circuiting prelude macros (must NOT trigger 1 / 0)
+sc-and = and False (1 / 0)
+sc-or  = or True (1 / 0)
+w-val  = when True { 7 }
+u-val  = unless False { 8 }
+
+# Combinators & tail-recursive immutable list ops
+nums = range (1, 6)
+evens-doubled = map (x -> x * 2, filter (x -> x % 2 == 0, nums))
+sum = fold (0, (acc, x) -> acc + x, nums)
+right-diff = fold-right (0, (x, acc) -> x - acc, [1, 2, 3])
+flat = flat-map (x -> [x, x * 10], [1, 2])
+found = find (x -> x > 3, nums)
+zipped = zip (take (2, nums), drop (3, nums))
+comp = compose (x -> x + 1, x -> x * 2) 10
+
+# Condition-first partial accessors & restarts
+h-ok = head nums
+t-ok = tail [10, 20, 30]
+a-ok = at (2, [10, 20, 30])
+h-fallback = with-default (99, () -> head [])
+a-fallback = with-default (-1, () -> at (9, [1, 2]))
+u-fallback = with-default ("safe", () -> unwrap None)
+err-caught = match try-condition (() -> unwrap (Err "boom")) {
+    | Err (Unwrap-Err { error: e }) -> e
+    | _ -> "unexpected"
+}
+
+# Warning combinators
+(warn-res, warn-list) = collect-warnings (() -> {
+    warn (Deprecated "old-a")
+    warn (Deprecated "old-b")
+    123
+})
+strict-res = match try-condition (() -> strict-warnings (() -> { warn (Old 1); 0 })) {
+    | Err (Old n) -> n
+    | _ -> -1
+}
+
+# Pure algebraic State combinator (zero `mut`)
+state-res = run-state (10, () -> {
+    a = get-state ()
+    modify-state (s -> s * 3)
+    b = get-state ()
+    put-state (b + 1)
+    a + b
+})
+
+(
+    sc-and,
+    sc-or,
+    w-val,
+    u-val,
+    evens-doubled,
+    sum,
+    right-diff,
+    flat,
+    found,
+    zipped,
+    comp,
+    length nums,
+    any (x -> x == 4, nums),
+    all (x -> x > 0, nums),
+    h-ok,
+    t-ok,
+    a-ok,
+    h-fallback,
+    a-fallback,
+    u-fallback,
+    err-caught,
+    warn-res,
+    length warn-list,
+    strict-res,
+    state-res,
+)
+"#;
+    let closure = kikkoscript::compile_with_prelude(Source::source(src))
+        .expect("prelude program should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Integer(7),
+            Data::Integer(8),
+            Data::list(vec![Data::Integer(4), Data::Integer(8)]),
+            Data::Integer(15),
+            Data::Integer(2),
+            Data::list(vec![
+                Data::Integer(1),
+                Data::Integer(10),
+                Data::Integer(2),
+                Data::Integer(20),
+            ]),
+            Data::Label("Some".into(), Box::new(Data::Integer(4))),
+            Data::list(vec![
+                Data::Tuple(vec![Data::Integer(1), Data::Integer(4)]),
+                Data::Tuple(vec![Data::Integer(2), Data::Integer(5)]),
+            ]),
+            Data::Integer(21),
+            Data::Integer(5),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Integer(1),
+            Data::list(vec![Data::Integer(20), Data::Integer(30)]),
+            Data::Integer(30),
+            Data::Integer(99),
+            Data::Integer(-1),
+            Data::String("safe".into()),
+            Data::String("boom".into()),
+            Data::Integer(123),
+            Data::Integer(2),
+            Data::Integer(1),
+            Data::Tuple(vec![Data::Integer(40), Data::Integer(31)]),
+        ])
+    );
+
+    // User diagnostic line numbers must NOT be shifted by prelude source length!
+    let err = kikkoscript::compile_with_prelude(Source::new(
+        "ok-val = 1\nmissing-ident\n",
+        &PathBuf::from("user.kk"),
+    ))
+    .expect_err("undefined ident must fail");
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("In user.kk:") && err_str.contains("2 | missing-ident"),
+        "expected preserved user line 2, got:\n{}",
+        err_str
+    );
+
+    // Multi-file package with prelude: both child modules and main get prelude!
+    let util = Module::from_parts(
+        Source::new(
+            "sum-evens = xs -> fold (0, (a, b) -> a + b, filter (x -> x % 2 == 0, xs))\n",
+            &PathBuf::from("src/util.kk"),
+        ),
+        vec![],
+    );
+    let main_m = Module::from_parts(
+        Source::new(
+            "use util.{sum-evens}\nwhen True { sum-evens (range (1, 7)) }\n",
+            &PathBuf::from("src/main.kk"),
+        ),
+        vec![util],
+    );
+    let pkg = kikkoscript::compile_module_with_prelude(&main_m).unwrap();
+    assert!(pkg.lambda.verify());
+    assert_eq!(run(pkg).unwrap(), Data::Integer(12));
+}
+
+#[test]
+fn incremental_session_persistence_macros_mut_and_wildcard_use() {
+    let mut session = kikkoscript::Session::with_prelude().unwrap();
+
+    // 1. Effectful binding evaluates STRICTLY ONCE (never replayed on later prompts)
+    session.eval_str("effect Ask").unwrap();
+    let mut ask_calls = 0usize;
+    let res = session
+        .eval_source(Source::source("cached = Ask ()"), |eff, _| {
+            assert_eq!(eff.name(), "Ask");
+            ask_calls += 1;
+            Ok(kikkoscript::ResumeSignal::Value(Data::Integer(41)))
+        })
+        .unwrap();
+    assert_eq!(res, Data::Unit);
+    assert_eq!(ask_calls, 1);
+    assert_eq!(session.eval_str("cached + 1").unwrap(), Data::Integer(42));
+    assert_eq!(session.eval_str("cached + 2").unwrap(), Data::Integer(43));
+    assert_eq!(ask_calls, 1, "persisted binding must never replay side effects");
+
+    // 2. Persisted module exports both runtime values AND macros via `use m.{..}`
+    session
+        .eval_str(
+            r#"
+m = mod {
+    macro plus-one = [e] -> Form [e, Op "+", Lit 1]
+    double = x -> x * 2
+}
+"#,
+        )
+        .unwrap();
+    session.eval_str("use m.{..}").unwrap();
+    assert_eq!(
+        session.eval_str("plus-one (double 20)").unwrap(),
+        Data::Integer(41)
+    );
+
+    // 3. Explicit `mut` persists across prompts, and immutable shadowing locks it again
+    session.eval_str("mut counter = 0").unwrap();
+    session.eval_str("counter := counter + 5").unwrap();
+    assert_eq!(session.eval_str("counter").unwrap(), Data::Integer(5));
+    session.eval_str("counter = 100").unwrap();
+    assert!(
+        session.eval_str("counter := 101").is_err(),
+        "shadowing `mut counter` with plain `=` must make it immutable"
+    );
+    assert_eq!(session.eval_str("counter").unwrap(), Data::Integer(100));
+
+    // 4. Redefining a recursive function recurses into the NEW definition
+    session
+        .eval_str("f = n -> if n == 0 { 0 } else { 1 + f (n - 1) }")
+        .unwrap();
+    assert_eq!(session.eval_str("f 3").unwrap(), Data::Integer(3));
+    session
+        .eval_str("f = n -> if n == 0 { 0 } else { 10 + f (n - 1) }")
+        .unwrap();
+    assert_eq!(session.eval_str("f 3").unwrap(), Data::Integer(30));
+
+    // 5. Failed prompt leaves session completely uncorrupted
+    assert!(session.eval_str("1 + \"bad\"").is_err());
+    assert_eq!(session.eval_str("cached + 1").unwrap(), Data::Integer(42));
+}

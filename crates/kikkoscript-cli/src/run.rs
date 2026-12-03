@@ -1,6 +1,9 @@
 use std::{io, path::PathBuf};
 
-use kikkoscript::{compile, compile_module, kernel, run_with_handler, Data, Module, Source};
+use kikkoscript::{
+    compile_module_with_prelude, compile_with_prelude, kernel, run_with_handler, Data, Module,
+    Source,
+};
 
 use crate::{manifest::Manifest, SOURCE};
 
@@ -8,11 +11,11 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     let closure = if path.is_file() {
         let source = Source::path(&path)
             .map_err(|_| format!("Could not find source file '{}'", path.display()))?;
-        compile(source).map_err(|e| e.to_string())?
+        compile_with_prelude(source).map_err(|e| e.to_string())?
     } else {
         let (_manifest, root) = Manifest::package(&path)?;
         let module = Module::new_from_dir(&root.join(SOURCE))?;
-        compile_module(&module).map_err(|e| e.to_string())?
+        compile_module_with_prelude(&module).map_err(|e| e.to_string())?
     };
 
     let mut stdout = io::stdout();

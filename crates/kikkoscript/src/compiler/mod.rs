@@ -12,7 +12,7 @@ pub mod read;
 pub use read::Reader;
 
 pub mod expand;
-pub use expand::Expander;
+pub use expand::{Expander, MacroModule};
 
 pub mod parse;
 pub use parse::Parser;
@@ -141,8 +141,17 @@ pub fn compile_source(source: Arc<Source>) -> Result<Arc<Lambda>, Syntax> {
 /// according to top-level `use` dependencies so sibling modules initialize
 /// before their consumers.
 pub fn compile_module_tree(module: &Module) -> Result<Arc<Lambda>, Syntax> {
+    compile_module_tree_with_macros(module, &MacroModule::default())
+}
+
+/// Compiles a multi-file [`Module`] tree with an optional initial
+/// [`MacroModule`] environment (e.g. from the standard prelude).
+pub fn compile_module_tree_with_macros(
+    module: &Module,
+    initial_macros: &MacroModule,
+) -> Result<Arc<Lambda>, Syntax> {
     let mut symbols = HashMap::new();
-    let ast = build_module_block(module, &mut symbols)?;
+    let (ast, _) = build_module_block(module, initial_macros, &mut symbols)?;
     compile_ast(ast, symbols)
 }
 
@@ -156,34 +165,43 @@ fn intern_shared(symbols: &mut HashMap<String, SharedSymbol>, name: &str) -> Sha
     }
 }
 
-/// Collects top-level `use <root>...` references from a module block AST so
-/// sibling modules can be topologically ordered before evaluation.
-fn collect_top_level_uses(ast: &Spanned<AST>) -> Vec<(String, Span)> {
+/// Collects top-level `use <root>...` references directly from a `TokenTree`
+/// so sibling modules can be topologically sorted *before* macro expansion
+/// (allowing a module to expand macros imported from a sibling `.kk` file!).
+fn collect_top_level_uses_from_tree(tree: &Spanned<TokenTree>) -> Vec<(String, Span)> {
     let mut uses = Vec::new();
-    if let AST::Base(Base::Block(stmts)) = &ast.item {
-        for stmt in stmts {
-            if let AST::Base(Base::Use(spec)) = &stmt.item {
-                uses.push((spec.root_name.clone(), stmt.span.clone()));
+    if let TokenTree::Block(lines) = &tree.item {
+        for line in lines {
+            if line.item.len() >= 2
+                && matches!(&line.item[0].item, TokenTree::Iden(s) if s == "use")
+            {
+                if let TokenTree::Iden(root) | TokenTree::Label(root) = &line.item[1].item {
+                    uses.push((root.clone(), line.span.clone()));
+                }
             }
         }
     }
     uses
 }
 
-fn build_module_block(
+pub(crate) fn build_module_block(
     module: &Module,
+    inherited_macros: &MacroModule,
     symbols: &mut HashMap<String, SharedSymbol>,
-) -> Result<Spanned<AST>, Syntax> {
+) -> Result<(Spanned<AST>, MacroModule), Syntax> {
     let tokens = Lexer::lex(Arc::clone(module.source()))?;
-    let token_tree = Reader::read(tokens)?;
-    let expanded = Expander::expand(token_tree)?;
-    let parsed = Parser::parse_with_symbols(expanded, symbols)?;
+    let root_tree = Reader::read(tokens)?;
 
     if module.children().is_empty() {
-        return Ok(parsed);
+        let (expanded, exported_macros) = Expander::expand_with_env(root_tree, inherited_macros)?;
+        let parsed = Parser::parse_with_symbols(expanded, symbols)?;
+        return Ok((parsed, exported_macros));
     }
 
-    let mut child_asts: HashMap<String, Spanned<AST>> = HashMap::new();
+    // Pre-read sibling modules' token trees (without expanding yet) so we can
+    // topologically order them before macro expansion.
+    let mut child_refs: HashMap<String, &Module> = HashMap::new();
+    let mut child_trees: HashMap<String, Spanned<TokenTree>> = HashMap::new();
     let mut child_names: Vec<String> = Vec::with_capacity(module.children().len());
 
     for child in module.children() {
@@ -193,15 +211,17 @@ fn build_module_block(
                 child.source().path.display()
             ))
         })?;
-        if child_asts.contains_key(&name) {
+        if child_refs.contains_key(&name) {
             return Err(Syntax::error_no_note(&format!(
                 "Duplicate child module name `{}` (both `{}.kk` and `{}/main.kk` exist)",
                 name, name, name
             )));
         }
-        let child_ast = build_module_block(child, symbols)?;
+        let child_toks = Lexer::lex(Arc::clone(child.source()))?;
+        let child_tree = Reader::read(child_toks)?;
         child_names.push(name.clone());
-        child_asts.insert(name, child_ast);
+        child_refs.insert(name.clone(), child);
+        child_trees.insert(name, child_tree);
     }
 
     // Topological sort of sibling modules using Kahn's algorithm with
@@ -213,9 +233,9 @@ fn build_module_block(
     let mut use_spans: HashMap<String, Span> = HashMap::new();
 
     for name in &child_names {
-        let ast = &child_asts[name];
+        let tree = &child_trees[name];
         let mut seen_deps = BTreeSet::new();
-        for (dep, span) in collect_top_level_uses(ast) {
+        for (dep, span) in collect_top_level_uses_from_tree(tree) {
             if dep != *name && sibling_set.contains(&dep) && seen_deps.insert(dep.clone()) {
                 *in_degree.get_mut(name).unwrap() += 1;
                 dependents.entry(dep).or_default().push(name.clone());
@@ -246,12 +266,11 @@ fn build_module_block(
     }
 
     if ordered.len() != child_names.len() {
-        let cyclic: Vec<String> = in_degree
+        let mut cyclic_sorted: Vec<String> = in_degree
             .into_iter()
             .filter(|(_, deg)| *deg > 0)
             .map(|(n, _)| n)
             .collect();
-        let mut cyclic_sorted = cyclic;
         cyclic_sorted.sort();
         let message = format!(
             "Circular top-level `use` import between modules: {}",
@@ -266,9 +285,21 @@ fn build_module_block(
         return Err(Syntax::error_no_note(&message));
     }
 
+    // Expand and parse children in topological order, threading exported macros
+    // forward to dependent siblings and the parent module.
+    let mut sibling_env = inherited_macros.clone();
+    let mut own_submodules: HashMap<String, MacroModule> = HashMap::new();
     let mut stmts = Vec::new();
+
     for name in ordered {
-        let child_ast = child_asts.remove(&name).unwrap();
+        let child = child_refs[&name];
+        let (child_ast, child_macros) = build_module_block(child, &sibling_env, symbols)?;
+        if !child_macros.is_empty() {
+            sibling_env
+                .submodules
+                .insert(name.clone(), child_macros.clone());
+            own_submodules.insert(name.clone(), child_macros);
+        }
         let span = child_ast.span.clone();
         let sym = intern_shared(symbols, &name);
         let mod_expr = Spanned::new(AST::Base(Base::module(child_ast)), span.clone());
@@ -276,11 +307,20 @@ fn build_module_block(
         stmts.push(Spanned::new(AST::Base(Base::assign(pat, mod_expr)), span));
     }
 
+    let (expanded_root, mut root_macros) = Expander::expand_with_env(root_tree, &sibling_env)?;
+    for (sub_name, sub_macros) in own_submodules {
+        root_macros.submodules.entry(sub_name).or_insert(sub_macros);
+    }
+    let parsed = Parser::parse_with_symbols(expanded_root, symbols)?;
+
     let root_span = parsed.span.clone();
     match parsed.item {
         AST::Base(Base::Block(mut own_stmts)) => stmts.append(&mut own_stmts),
         other => stmts.push(Spanned::new(other, parsed.span)),
     }
 
-    Ok(Spanned::new(AST::Base(Base::Block(stmts)), root_span))
+    Ok((
+        Spanned::new(AST::Base(Base::Block(stmts)), root_span),
+        root_macros,
+    ))
 }

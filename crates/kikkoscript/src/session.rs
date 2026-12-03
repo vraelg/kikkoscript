@@ -1,0 +1,455 @@
+//! Incremental persistent evaluation [`Session`] for REPLs and interactive
+//! Rust hosts.
+//!
+//! Unlike naive source-replay REPLs, [`Session`] evaluates each definition
+//! **once**, persists its resulting [`Data`] values, mutable binding flags,
+//! algebraic effect handles (preserving generative [`EffectId`](crate::common::effect::EffectId)s),
+//! and compiled compile-time macros ([`MacroModule`]) across prompts, and
+//! supports Lisp-style interactive condition & restart recovery via
+//! [`ResumeSignal`].
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
+
+use crate::{
+    common::{
+        closure::Closure, data::Data, effect::Effect as RaisedEffect, lit::Lit, Source, Spanned,
+    },
+    compiler::{compile_ast, Expander, Lexer, MacroModule, Parser, Reader, Syntax},
+    construct::{
+        symbol::SharedSymbol,
+        tree::{Base, Lambda, Pattern, UseItems, AST},
+    },
+    prelude::prelude_source,
+    vm::{
+        fiber::{Fiber, ResumeSignal, Step},
+        trace::Trace,
+    },
+};
+
+/// Error produced while compiling or evaluating a snippet inside a [`Session`].
+#[derive(Debug)]
+pub enum SessionError {
+    Syntax(Syntax),
+    Trace(Trace),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SessionError::Syntax(s) => write!(f, "{}", s),
+            SessionError::Trace(t) => write!(f, "{}", t),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+impl From<Syntax> for SessionError {
+    fn from(s: Syntax) -> Self {
+        SessionError::Syntax(s)
+    }
+}
+
+impl From<Trace> for SessionError {
+    fn from(t: Trace) -> Self {
+        SessionError::Trace(t)
+    }
+}
+
+/// Persistent incremental evaluation environment holding evaluated top-level
+/// bindings, explicit `mut` tracking, and compiled compile-time macros.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    values: BTreeMap<String, Data>,
+    mutable_names: HashSet<String>,
+    macros: MacroModule,
+}
+
+impl Session {
+    /// Creates an empty [`Session`] without the standard prelude.
+    pub fn new() -> Self {
+        Session::default()
+    }
+
+    /// Creates a [`Session`] with KikkoScript's built-in standard prelude
+    /// compiled and evaluated once into the persistent environment.
+    pub fn with_prelude() -> Result<Self, SessionError> {
+        let mut session = Session::new();
+        session.eval_source(prelude_source(), |eff, _| {
+            if eff.is_warning() {
+                Ok(ResumeSignal::Value(Data::Unit))
+            } else {
+                Err(eff.format_unhandled())
+            }
+        })?;
+        Ok(session)
+    }
+
+    /// Clears all persisted values, mutable bindings, and macros.
+    pub fn clear(&mut self) {
+        self.values.clear();
+        self.mutable_names.clear();
+        self.macros = MacroModule::default();
+    }
+
+    /// Resets this session back to a clean standard prelude environment.
+    pub fn reset_with_prelude(&mut self) -> Result<(), SessionError> {
+        *self = Session::with_prelude()?;
+        Ok(())
+    }
+
+    /// Returns the persisted top-level runtime bindings.
+    pub fn values(&self) -> &BTreeMap<String, Data> {
+        &self.values
+    }
+
+    /// Returns the persisted compile-time macros and module macro exports.
+    pub fn macros(&self) -> &MacroModule {
+        &self.macros
+    }
+
+    /// Purely evaluates a snippet string, persisting any top-level bindings and
+    /// macros. Advisory `warn` conditions auto-resume with `()`; unhandled
+    /// effects or serious conditions return a [`SessionError::Trace`].
+    pub fn eval_str(&mut self, code: &str) -> Result<Data, SessionError> {
+        self.eval_source(Source::source(code), |eff, _| {
+            if eff.is_warning() {
+                Ok(ResumeSignal::Value(Data::Unit))
+            } else {
+                Err(eff.format_unhandled())
+            }
+        })
+    }
+
+    /// Evaluates an expression against this session's current bindings and
+    /// macros **without** mutating the session state. Useful for evaluating
+    /// interactive restart arguments inside a condition debugger prompt.
+    pub fn eval_expr_readonly(&self, code: &str) -> Result<Data, SessionError> {
+        let mut sandbox = self.clone();
+        sandbox.eval_str(code)
+    }
+
+    /// Compiles and evaluates `source` incrementally against this session,
+    /// delegating any yielded effects or conditions to `on_effect` (which
+    /// receives a read-only reference to `&Session` and may reply with either
+    /// [`ResumeSignal::Value`] or [`ResumeSignal::InvokeRestart`]).
+    ///
+    /// If compilation fails or evaluation aborts with an error, the session's
+    /// persisted state remains completely unchanged.
+    pub fn eval_source<F>(&mut self, source: Arc<Source>, mut on_effect: F) -> Result<Data, SessionError>
+    where
+        F: FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
+    {
+        let tokens = Lexer::lex(source)?;
+        let tree = Reader::read(tokens)?;
+        let (expanded, new_macros) = Expander::expand_with_env(tree, &self.macros)?;
+
+        let mut symbols: HashMap<String, SharedSymbol> = HashMap::new();
+        let user_ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
+        let user_span = user_ast.span.clone();
+
+        let raw_stmts = match user_ast.item {
+            AST::Base(Base::Block(stmts)) => stmts,
+            other => vec![Spanned::new(other, user_ast.span)],
+        };
+
+        // Purely macro-only or comment-only input: persist macros and finish.
+        if raw_stmts.is_empty() {
+            merge_macro_module(&mut self.macros, new_macros);
+            return Ok(Data::Unit);
+        }
+
+        // Expand any top-level `use <persisted_mod>.{..}` wildcards against the
+        // persisted `Data::Record` keys so wildcard imports work across prompts.
+        let mut stmts = Vec::with_capacity(raw_stmts.len());
+        for stmt in raw_stmts {
+            stmts.push(self.expand_persisted_wildcard_use(stmt, &mut symbols));
+        }
+
+        // Map SharedSymbol -> name for collecting newly bound top-level names.
+        let sym_to_name: HashMap<SharedSymbol, String> =
+            symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
+
+        // Collect newly bound top-level variables (`name -> is_mut`) and detect
+        // top-level recursive function redefinitions (`f = pat -> ...`).
+        let mut newly_bound: BTreeMap<String, bool> = BTreeMap::new();
+        let mut top_level_lambda_defs: HashSet<String> = HashSet::new();
+
+        for stmt in &stmts {
+            match &stmt.item {
+                AST::Base(Base::Assign(pat, rhs)) => {
+                    if let (Pattern::Symbol(sym), AST::Lambda(_)) = (&pat.item, &rhs.item) {
+                        if let Some(name) = sym_to_name.get(sym) {
+                            top_level_lambda_defs.insert(name.clone());
+                        }
+                    }
+                    collect_pattern_names(&pat.item, &sym_to_name, false, &mut newly_bound);
+                }
+                AST::Base(Base::DeclareMut(pat, _)) => {
+                    collect_pattern_names(&pat.item, &sym_to_name, true, &mut newly_bound);
+                }
+                AST::Base(Base::Effect(_, name)) => {
+                    newly_bound.insert(name.clone(), false);
+                }
+                AST::Base(Base::Use(spec)) => {
+                    if let UseItems::Named(entries) = &spec.items {
+                        for (_, local_sym) in entries {
+                            if let Some(name) = sym_to_name.get(&local_sym.item) {
+                                newly_bound.insert(name.clone(), false);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Build wrapper lambda:
+        // `__repl_env -> {
+        //     <unpack persisted bindings>
+        //     <user statements>
+        //     (__repl_result, { <updated bindings> })
+        // }`
+        let env_sym = intern_sym(&mut symbols, "__repl_env");
+        let res_sym = intern_sym(&mut symbols, "__repl_result");
+
+        let mut wrapper_stmts: Vec<Spanned<AST>> = Vec::new();
+        for name in self.values.keys() {
+            // Skip pre-loading a name being redefined as a top-level function
+            // so recursive self-calls bind to the new definition.
+            if top_level_lambda_defs.contains(name) {
+                continue;
+            }
+            let var_sym = intern_sym(&mut symbols, name);
+            let env_ref = Spanned::new(AST::Base(Base::Symbol(env_sym)), user_span.clone());
+            let field_read = Spanned::new(
+                AST::Base(Base::field(env_ref, name.clone())),
+                user_span.clone(),
+            );
+            let pat = Spanned::new(Pattern::Symbol(var_sym), user_span.clone());
+            let bind_node = if self.mutable_names.contains(name) {
+                Base::declare_mut(pat, field_read)
+            } else {
+                Base::assign(pat, field_read)
+            };
+            wrapper_stmts.push(Spanned::new(AST::Base(bind_node), user_span.clone()));
+        }
+
+        let last_stmt = stmts.pop().unwrap();
+        wrapper_stmts.extend(stmts);
+
+        let last_is_statement = matches!(
+            &last_stmt.item,
+            AST::Base(
+                Base::Assign(_, _)
+                    | Base::DeclareMut(_, _)
+                    | Base::MutAssign(_, _)
+                    | Base::Effect(_, _)
+                    | Base::Use(_)
+            )
+        );
+        if last_is_statement {
+            wrapper_stmts.push(last_stmt);
+            let res_pat = Spanned::new(Pattern::Symbol(res_sym), user_span.clone());
+            let unit_expr = Spanned::new(AST::Base(Base::Lit(Lit::Unit)), user_span.clone());
+            wrapper_stmts.push(Spanned::new(
+                AST::Base(Base::assign(res_pat, unit_expr)),
+                user_span.clone(),
+            ));
+        } else {
+            let last_span = last_stmt.span.clone();
+            let res_pat = Spanned::new(Pattern::Symbol(res_sym), last_span.clone());
+            wrapper_stmts.push(Spanned::new(
+                AST::Base(Base::assign(res_pat, last_stmt)),
+                last_span,
+            ));
+        }
+
+        // Export every newly bound name PLUS every previously persisted `mut`
+        // variable (in case the snippet mutated it via `:=`).
+        let mut export_names: BTreeMap<String, ()> = BTreeMap::new();
+        for name in newly_bound.keys() {
+            export_names.insert(name.clone(), ());
+        }
+        for name in &self.mutable_names {
+            export_names.insert(name.clone(), ());
+        }
+
+        let mut export_fields = Vec::with_capacity(export_names.len());
+        for name in export_names.keys() {
+            let sym = intern_sym(&mut symbols, name);
+            export_fields.push((
+                name.clone(),
+                Spanned::new(AST::Base(Base::Symbol(sym)), user_span.clone()),
+            ));
+        }
+
+        let out_tuple = Spanned::new(
+            AST::Base(Base::Tuple(vec![
+                Spanned::new(AST::Base(Base::Symbol(res_sym)), user_span.clone()),
+                Spanned::new(AST::Base(Base::Record(export_fields)), user_span.clone()),
+            ])),
+            user_span.clone(),
+        );
+        wrapper_stmts.push(out_tuple);
+
+        let wrapper_body = Spanned::new(AST::Base(Base::Block(wrapper_stmts)), user_span.clone());
+        let wrapper_lambda = Spanned::new(
+            AST::Lambda(Lambda::new(
+                Spanned::new(Pattern::Symbol(env_sym), user_span.clone()),
+                wrapper_body,
+            )),
+            user_span.clone(),
+        );
+
+        let outer_lambda = compile_ast(wrapper_lambda, symbols)?;
+        let wrapper_closure = match Fiber::init(Closure::wrap(outer_lambda)).eval()? {
+            Data::Closure(c) => *c,
+            other => unreachable!("Expected compiled REPL wrapper Closure, found {:?}", other),
+        };
+
+        // Evaluate inside a fresh Fiber passing the current persisted record.
+        let mut fiber = Fiber::init_call(
+            wrapper_closure,
+            Data::record(self.values.clone()),
+            user_span.clone(),
+        );
+        let mut input: Option<ResumeSignal> = None;
+        let final_val = loop {
+            match fiber.resume_signal(input)? {
+                Step::Done(val) => break val,
+                Step::Effect(eff) => {
+                    let response = match on_effect(eff, self) {
+                        Ok(sig) => sig,
+                        Err(msg) => {
+                            let trace = Trace::error("Condition", &msg, vec![user_span]);
+                            return Err(SessionError::Trace(trace));
+                        }
+                    };
+                    input = Some(response);
+                }
+            }
+        };
+
+        // Commit updated bindings and macros only after clean completion.
+        let (result, updated_map) = match final_val {
+            Data::Tuple(mut elems) if elems.len() == 2 => {
+                let rec = match elems.pop().unwrap() {
+                    Data::Record(map) => map,
+                    other => unreachable!("Expected REPL export Record, found {:?}", other),
+                };
+                let res = elems.pop().unwrap();
+                (res, rec)
+            }
+            other => unreachable!("Expected REPL (result, exports) Tuple, found {:?}", other),
+        };
+
+        for (k, v) in updated_map.iter() {
+            self.values.insert(k.clone(), v.clone());
+        }
+        for (name, is_mut) in newly_bound {
+            if is_mut {
+                self.mutable_names.insert(name);
+            } else {
+                self.mutable_names.remove(&name);
+            }
+        }
+        merge_macro_module(&mut self.macros, new_macros);
+
+        Ok(result)
+    }
+
+    /// Rewrites `use <persisted_mod>[.<seg>]*.{..}` into an explicit named
+    /// import using the persisted `Data::Record`'s keys so wildcard imports
+    /// work seamlessly across REPL prompts.
+    fn expand_persisted_wildcard_use(
+        &self,
+        stmt: Spanned<AST>,
+        symbols: &mut HashMap<String, SharedSymbol>,
+    ) -> Spanned<AST> {
+        let span = stmt.span.clone();
+        match stmt.item {
+            AST::Base(Base::Use(mut spec)) if matches!(spec.items, UseItems::Wildcard) => {
+                let mut cur = self.values.get(&spec.root_name);
+                for seg in &spec.path {
+                    cur = match cur {
+                        Some(Data::Record(map)) => map.get(&seg.item),
+                        _ => None,
+                    };
+                }
+                if let Some(Data::Record(map)) = cur {
+                    if !map.is_empty() {
+                        let entries = map
+                            .keys()
+                            .map(|k| {
+                                let sym = intern_sym(symbols, k);
+                                (k.clone(), Spanned::new(sym, span.clone()))
+                            })
+                            .collect();
+                        spec.items = UseItems::Named(entries);
+                    }
+                }
+                Spanned::new(AST::Base(Base::Use(spec)), span)
+            }
+            other => Spanned::new(other, span),
+        }
+    }
+}
+
+fn intern_sym(symbols: &mut HashMap<String, SharedSymbol>, name: &str) -> SharedSymbol {
+    if let Some(&sym) = symbols.get(name) {
+        sym
+    } else {
+        let sym = SharedSymbol(symbols.len());
+        symbols.insert(name.to_owned(), sym);
+        sym
+    }
+}
+
+fn collect_pattern_names(
+    pattern: &Pattern<SharedSymbol>,
+    sym_to_name: &HashMap<SharedSymbol, String>,
+    is_mut: bool,
+    out: &mut BTreeMap<String, bool>,
+) {
+    match pattern {
+        Pattern::Symbol(sym) => {
+            if let Some(name) = sym_to_name.get(sym) {
+                out.insert(name.clone(), is_mut);
+            }
+        }
+        Pattern::Label(_, inner) => collect_pattern_names(&inner.item, sym_to_name, is_mut, out),
+        Pattern::Tuple(elems) | Pattern::Chain(elems) => {
+            for elem in elems {
+                collect_pattern_names(&elem.item, sym_to_name, is_mut, out);
+            }
+        }
+        Pattern::List { head, rest } => {
+            for elem in head {
+                collect_pattern_names(&elem.item, sym_to_name, is_mut, out);
+            }
+            if let Some(r) = rest {
+                collect_pattern_names(&r.item, sym_to_name, is_mut, out);
+            }
+        }
+        Pattern::Record(fields) => {
+            for (_, p) in fields {
+                collect_pattern_names(&p.item, sym_to_name, is_mut, out);
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+    }
+}
+
+fn merge_macro_module(target: &mut MacroModule, incoming: MacroModule) {
+    for (k, v) in incoming.macros {
+        target.macros.insert(k, v);
+    }
+    for (k, sub) in incoming.submodules {
+        target.submodules.insert(k, sub);
+    }
+}

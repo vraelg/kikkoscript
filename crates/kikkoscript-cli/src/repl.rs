@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, Write};
 
-use kikkoscript::{compile, kernel, run_with_handler, Data, Source};
+use kikkoscript::{kernel, Data, RaisedEffect, ResumeSignal, Session, Source};
 
 fn is_balanced(input: &str) -> bool {
     let mut depth: isize = 0;
@@ -37,43 +37,54 @@ fn is_balanced(input: &str) -> bool {
     !in_string && depth <= 0
 }
 
+/// Interactive REPL wrapper backed by an incremental [`Session`] (with the
+/// standard prelude pre-loaded once and Common Lisp-style interactive restart
+/// recovery when an unhandled condition offers live restarts).
 struct ReplSession {
-    definitions: Vec<String>,
+    session: Session,
 }
 
 impl ReplSession {
-    fn new() -> Self {
-        ReplSession {
-            definitions: Vec::new(),
-        }
+    fn new() -> Result<Self, String> {
+        let session = Session::with_prelude().map_err(|e| e.to_string())?;
+        Ok(ReplSession { session })
     }
 
-    fn clear(&mut self) {
-        self.definitions.clear();
+    fn clear(&mut self) -> Result<(), String> {
+        self.session
+            .reset_with_prelude()
+            .map_err(|e| e.to_string())
     }
 
     fn eval(&mut self, input: &str, out: &mut dyn Write) -> Result<Option<Data>, String> {
-        let mut program = String::new();
-        for def in &self.definitions {
-            program.push_str(def);
-            program.push('\n');
-        }
-        program.push_str(input);
+        self.eval_interactive(input, out, |_, _| None)
+    }
 
-        let closure = compile(Source::source(&program)).map_err(|e| e.to_string())?;
-        let mut performed_io = false;
-        let val = run_with_handler(closure, |mut eff| {
-            if eff.name() == "Write" || eff.is_warning() {
-                performed_io = true;
-            }
-            kernel::handle_io(&mut eff, out).unwrap_or_else(|| Err(eff.format_unhandled()))
-        })
-        .map_err(|e| e.to_string())?;
+    fn eval_interactive<F>(
+        &mut self,
+        input: &str,
+        out: &mut dyn Write,
+        mut pick_restart: F,
+    ) -> Result<Option<Data>, String>
+    where
+        F: FnMut(&RaisedEffect, &Session) -> Option<ResumeSignal>,
+    {
+        let val = self
+            .session
+            .eval_source(Source::source(input), |mut eff, snap| {
+                if let Some(res) = kernel::handle_io(&mut eff, out) {
+                    return res.map(ResumeSignal::Value);
+                }
+                if eff.is_condition() && !eff.restarts().is_empty() {
+                    if let Some(signal) = pick_restart(&eff, snap) {
+                        return Ok(signal);
+                    }
+                }
+                Err(eff.format_unhandled())
+            })
+            .map_err(|e| e.to_string())?;
 
         if val == Data::Unit {
-            if !performed_io {
-                self.definitions.push(input.trim_end().to_string());
-            }
             Ok(None)
         } else {
             Ok(Some(val))
@@ -81,16 +92,54 @@ impl ReplSession {
     }
 }
 
+/// Parses a user's interactive restart selection (`"<idx>"`, `"<idx> <expr>"`,
+/// `"a"`, or `"abort"`) against `restarts` and evaluates any optional argument
+/// expression in the current read-only [`Session`] snapshot.
+fn parse_restart_choice(
+    line: &str,
+    restarts: &[String],
+    session: &Session,
+) -> Result<Option<ResumeSignal>, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed == "a" || trimmed == "abort" {
+        return Ok(None);
+    }
+
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let idx_str = parts.next().unwrap();
+    let arg_expr = parts.next().map(str::trim).filter(|s| !s.is_empty());
+
+    let idx: usize = idx_str
+        .parse()
+        .map_err(|_| format!("Invalid restart index `{}`; enter 0..{} or `a` to abort", idx_str, restarts.len()))?;
+    let name = restarts.get(idx).ok_or_else(|| {
+        format!(
+            "Restart index {} out of range (0..{})",
+            idx,
+            restarts.len()
+        )
+    })?;
+
+    let arg = match arg_expr {
+        Some(expr) => session
+            .eval_expr_readonly(expr)
+            .map_err(|e| format!("Failed to evaluate restart argument `{}`:\n{}", expr, e))?,
+        None => Data::Unit,
+    };
+
+    Ok(Some(ResumeSignal::InvokeRestart(name.clone(), arg)))
+}
+
 pub fn repl() -> Result<(), String> {
     println!(
-        "KikkoScript {} REPL (commands: :clear, :quit / Ctrl-D)",
+        "KikkoScript {} REPL (prelude loaded; commands: :clear, :help, :quit / Ctrl-D)",
         env!("CARGO_PKG_VERSION")
     );
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut reader = stdin.lock();
-    let mut session = ReplSession::new();
+    let mut session = ReplSession::new()?;
     let mut buffer = String::new();
 
     loop {
@@ -117,8 +166,16 @@ pub fn repl() -> Result<(), String> {
                 break;
             }
             if trimmed == ":clear" {
-                session.clear();
-                println!("Cleared session bindings.");
+                session.clear()?;
+                println!("Cleared session bindings (standard prelude preserved).");
+                continue;
+            }
+            if trimmed == ":help" || trimmed == ":h" {
+                println!("Commands:");
+                println!("  :clear   Reset user bindings (keeps standard prelude)");
+                println!("  :help    Show this help");
+                println!("  :quit    Exit the REPL");
+                println!("When an unhandled condition offers restarts, enter `<index>` or `<index> <expr>` to recover, or `a` to abort.");
                 continue;
             }
         }
@@ -128,7 +185,28 @@ pub fn repl() -> Result<(), String> {
             continue;
         }
 
-        match session.eval(&buffer, &mut stdout) {
+        let eval_res = session.eval_interactive(&buffer, &mut stdout, |eff, snap| {
+            eprintln!("Condition: {}", eff.format_unhandled());
+            eprintln!("Available restarts:");
+            for (i, name) in eff.restarts().iter().enumerate() {
+                eprintln!("  [{}] {}", i, name);
+            }
+            eprintln!("  [a] abort");
+            loop {
+                eprint!("restart> ");
+                let _ = io::stderr().flush();
+                let mut choice = String::new();
+                match reader.read_line(&mut choice) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(_) => match parse_restart_choice(&choice, eff.restarts(), snap) {
+                        Ok(signal) => return signal,
+                        Err(msg) => eprintln!("{}", msg),
+                    },
+                }
+            }
+        });
+
+        match eval_res {
             Ok(Some(val)) => println!("= {}", val),
             Ok(None) => {}
             Err(err) => eprintln!("{}", err),
@@ -154,7 +232,7 @@ mod tests {
 
     #[test]
     fn repl_session_persists_definitions_without_replaying_io() {
-        let mut session = ReplSession::new();
+        let mut session = ReplSession::new().unwrap();
         let mut out = Vec::new();
 
         assert_eq!(session.eval("effect Write", &mut out).unwrap(), None);
@@ -175,9 +253,21 @@ mod tests {
         // `Write "once\n"` must not have been replayed during `fib 10`.
         assert_eq!(String::from_utf8(out).unwrap(), "once\n");
 
+        // Prelude functions and macros are pre-loaded!
+        let mut out2 = Vec::new();
+        assert_eq!(
+            session
+                .eval("map (x -> x * 2, filter (x -> x > 2, range (1, 5)))", &mut out2)
+                .unwrap(),
+            Some(Data::list(vec![Data::Integer(6), Data::Integer(8)]))
+        );
+        assert_eq!(
+            session.eval("when True { 42 }", &mut out2).unwrap(),
+            Some(Data::Integer(42))
+        );
+
         // Unhandled `warn` auto-resumes with `()` and does not break the session,
         // while unhandled conditions report their structured message + restarts.
-        let mut out2 = Vec::new();
         assert_eq!(
             session.eval("warn (Deprecated \"old\")", &mut out2).unwrap(),
             None
@@ -189,6 +279,35 @@ mod tests {
             err.contains("Zero-Div") && err.contains("use-zero"),
             "unexpected REPL condition error:\n{}",
             err
+        );
+    }
+
+    #[test]
+    fn repl_interactive_condition_debugger_invokes_restart_with_evaluated_arg() {
+        let mut session = ReplSession::new().unwrap();
+        let mut out = Vec::new();
+
+        // Define a session binding `fallback = 40` and trigger prelude `head []`
+        // (which signals `Empty-List` offering the `use-value` restart).
+        assert_eq!(session.eval("fallback = 40", &mut out).unwrap(), None);
+
+        let recovered = session
+            .eval_interactive("head [] + 2", &mut out, |eff, snap| {
+                assert_eq!(eff.restarts(), &["use-value".to_string()]);
+                // Simulate the user typing `0 fallback` at the `restart>` prompt!
+                parse_restart_choice("0 fallback", eff.restarts(), snap).unwrap()
+            })
+            .unwrap();
+        assert_eq!(recovered, Some(Data::Integer(42)));
+
+        // Simulate user choosing `a` (abort) -> returns clean error, session intact.
+        let aborted = session.eval_interactive("head []", &mut out, |eff, snap| {
+            parse_restart_choice("a", eff.restarts(), snap).unwrap()
+        });
+        assert!(aborted.is_err());
+        assert_eq!(
+            session.eval("fallback", &mut out).unwrap(),
+            Some(Data::Integer(40))
         );
     }
 }
