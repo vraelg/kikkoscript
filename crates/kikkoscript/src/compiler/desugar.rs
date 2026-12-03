@@ -147,6 +147,7 @@ impl Desugarer {
                     .collect::<Result<Vec<_>, Syntax>>()?,
             ),
             Base::Effect(s, name) => Base::Effect(s, name),
+            Base::Builtin(b) => Base::Builtin(b),
             Base::TypeDecl(td) => Base::TypeDecl(td),
             Base::TypeAscribe(e, ty) => Base::TypeAscribe(Box::new(Desugarer::walk(*e)?), ty),
             Base::Raise(e) => Base::Raise(Box::new(Desugarer::walk(*e)?)),

@@ -295,7 +295,17 @@ impl Parser {
             }
             TokenTree::Label(_) => self.label(token_tree)?,
             TokenTree::Iden(_) => self.symbol(token_tree)?,
-            TokenTree::Form(trees) => self.expr(trees, &mut 0, Prec::None)?,
+            TokenTree::Form(trees) => {
+                let inner = self.expr(trees, &mut 0, Prec::None)?;
+                if matches!(inner.item, AST::Base(Base::Tuple(_))) {
+                    Spanned::new(
+                        AST::Sugar(Sugar::Group(Box::new(inner))),
+                        token_tree.span.clone(),
+                    )
+                } else {
+                    inner
+                }
+            }
             TokenTree::Block(lines) => {
                 if let Some(record) = self.try_parse_record(lines, &token_tree.span)? {
                     record

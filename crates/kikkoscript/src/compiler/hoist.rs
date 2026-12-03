@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    common::span::{Span, Spanned},
+    common::{
+        data::Builtin,
+        span::{Span, Spanned},
+    },
     compiler::syntax::{Note, Syntax},
     construct::{
         scope::Scope,
@@ -289,6 +292,7 @@ impl Hoister {
                 let unique = self.resolve_bind(symbol, false, false);
                 SST::Base(Base::Effect(unique, name))
             }
+            CST::Base(Base::Builtin(b)) => SST::Base(Base::Builtin(b)),
             CST::Base(Base::TypeDecl(td)) => SST::Base(Base::TypeDecl(td)),
             CST::Base(Base::TypeAscribe(expr, ty)) => {
                 SST::Base(Base::TypeAscribe(Box::new(self.walk(*expr)?), ty))
@@ -899,6 +903,15 @@ impl Hoister {
     /// Replaces a symbol name with a unique identifier for
     /// that symbol
     fn symbol(&mut self, name: SharedSymbol, span: Span) -> SST {
+        if !self.unresolved_hoists.contains_key(&name) && self.try_resolve(name).is_none() {
+            if let Some(builtin) = self
+                .shared_names
+                .get(&name)
+                .and_then(|s| Builtin::from_name(s))
+            {
+                return SST::Base(Base::Builtin(builtin));
+            }
+        }
         // if we are hoisting the variable,
         // mark the variable as being used before its lexical
         // definition

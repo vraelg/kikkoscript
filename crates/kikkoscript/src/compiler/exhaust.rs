@@ -258,9 +258,14 @@ where
                     .collect(),
             )
         }
-        Ty::Int | Ty::Float | Ty::String | Ty::Var(_) | Ty::Function { .. } | Ty::EffectHandle { .. } => {
-            None
-        }
+        Ty::Int
+        | Ty::Float
+        | Ty::String
+        | Ty::Map(_, _)
+        | Ty::Set(_)
+        | Ty::Var(_)
+        | Ty::Function { .. }
+        | Ty::EffectHandle { .. } => None,
     }
 }
 

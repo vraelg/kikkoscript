@@ -3591,3 +3591,135 @@ sample-json = J-Obj [
         );
     }
 }
+
+#[test]
+fn immutable_maps_and_sets_vaporized_structural_eq_and_inject() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use kikkoscript::{compile_with_prelude_checked, typecheck, Host};
+
+    let src = r#"
+# 1. Immutable Maps with inline type annotations & aliasing CoW safety
+m1: Map String Int = map-from [("a", 1), ("b", 2)]
+m2 = map-assoc (m1, "c", 3)
+m3 = map-dissoc (m2, "a")
+m4 = map-merge (m3, map-from [("b", 20), ("d", 4)])
+m5 = map-update (m4, "b", 0, n -> n + 5)
+m6 = map-select-keys (m5, ["b", "d", "missing"])
+m7 = map-filter (entry -> { (_, v) = entry; v >= 10 }, m5)
+
+# Compound structural keys (tuples & records) with universal structural equality!
+coord-a = map-assoc (map-empty (), (1, "north"), 100)
+coord-b = map-from [((1, "north"), 100)]
+same-coord-map = coord-a == coord-b
+
+# 2. Immutable Sets with algebraic set operations & structural equality
+s1: Set Int = set-from [3, 1, 2, 2, 3]
+s2 = set-conj (s1, 4)
+s3 = set-disj (s2, 1)
+s-other = set-from [3, 4, 5]
+s-union = set-union (s3, s-other)
+s-inter = set-intersect (s3, s-other)
+s-diff = set-diff (s3, s-other)
+
+# 3. Vaporized scale test: 5,000-entry Map and 5,000-element Set built via TCO
+build-map = (n, acc) -> if n == 0 {
+    acc
+} else {
+    build-map (n - 1, map-assoc (acc, n, n * 2))
+}
+big-map = build-map (5000, map-empty ())
+
+build-set = (n, acc) -> if n == 0 {
+    acc
+} else {
+    build-set (n - 1, set-conj (acc, n))
+}
+big-set = build-set (5000, set-empty ())
+
+# 4. Built-ins are 100% shadowable inside lexical closure scopes
+shadowed = (() -> {
+    map-count = n -> n + 100
+    map-count 5
+}) ()
+
+(
+    map-count m1,
+    map-has (m1, "c"),
+    map-get (m5, "b"),
+    map-get (m5, "nope"),
+    map-keys m6,
+    map-vals m6,
+    map-entries m7,
+    same-coord-map,
+    set-to-list s1,
+    set-to-list s-union,
+    set-to-list s-inter,
+    set-to-list s-diff,
+    set-is-subset (s-inter, s-union),
+    s-union == set-from [2, 3, 4, 5],
+    map-count big-map,
+    map-get-or (big-map, 2500, -1),
+    set-count big-set,
+    set-has (big-set, 4999),
+    shadowed,
+)
+"#;
+    let (closure, _) =
+        compile_with_prelude_checked(Source::source(src)).expect("Map/Set program must typecheck");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(2),
+            Data::Boolean(false),
+            Data::Label("Some".into(), Box::new(Data::Integer(25))),
+            Data::Label("None".into(), Box::new(Data::Unit)),
+            Data::list(vec![Data::String("b".into()), Data::String("d".into())]),
+            Data::list(vec![Data::Integer(25), Data::Integer(4)]),
+            Data::list(vec![Data::Tuple(vec![
+                Data::String("b".into()),
+                Data::Integer(25),
+            ])]),
+            Data::Boolean(true),
+            Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
+            Data::list(vec![
+                Data::Integer(2),
+                Data::Integer(3),
+                Data::Integer(4),
+                Data::Integer(5),
+            ]),
+            Data::list(vec![Data::Integer(3), Data::Integer(4)]),
+            Data::list(vec![Data::Integer(2)]),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Integer(5000),
+            Data::Integer(5000),
+            Data::Integer(5000),
+            Data::Boolean(true),
+            Data::Integer(105),
+        ])
+    );
+
+    // Static HM type errors caught for mismatched Map/Set element/key types:
+    assert!(typecheck(Source::source(
+        "m = map-from [(\"a\", 1)]\nmap-assoc (m, 99, 2)\n"
+    ))
+    .is_err());
+    assert!(typecheck(Source::source(
+        "s = set-from [1, 2]\nset-conj (s, \"oops\")\n"
+    ))
+    .is_err());
+
+    // Direct Rust Host + Inject round-trip for BTreeMap and BTreeSet!
+    let mut host = Host::new();
+    let rust_map: BTreeMap<String, i64> = host
+        .eval_str_as("map-from [(\"port\", 8080), (\"workers\", 4)]")
+        .unwrap();
+    assert_eq!(rust_map.get("port"), Some(&8080));
+    assert_eq!(rust_map.get("workers"), Some(&4));
+
+    let rust_set: BTreeSet<i64> = host
+        .eval_str_as("set-union (set-from [1, 2], set-from [2, 3])")
+        .unwrap();
+    assert_eq!(rust_set, [1, 2, 3].into_iter().collect());
+}

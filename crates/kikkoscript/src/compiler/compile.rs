@@ -236,6 +236,12 @@ impl Compiler {
                 self.lit(Lit::Unit);
                 Ok(())
             }
+            SST::Base(Base::Builtin(builtin)) => {
+                let index = self.lambda.index_data(Data::Builtin(builtin));
+                self.lambda.emit(Opcode::Con);
+                self.lambda.emit_bytes(&mut split_number(index));
+                Ok(())
+            }
             // Type declarations & ascriptions are statically verified in `Unifier`
             // and erased here with zero runtime overhead.
             SST::Base(Base::TypeDecl(_)) => {
@@ -1290,6 +1296,7 @@ fn collect_writes_and_defs<'a>(
             | Base::Symbol(_)
             | Base::Label(_, _)
             | Base::Lit(_)
+            | Base::Builtin(_)
             | Base::TypeDecl(_)
             | Base::Use(_) => {}
             Base::Effect(sym, _) => {
@@ -1411,6 +1418,7 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::Label(_, _)
             | Base::Lit(_)
             | Base::Effect(_, _)
+            | Base::Builtin(_)
             | Base::TypeDecl(_)
             | Base::Use(_) => false,
             Base::Tuple(items) | Base::List(items) | Base::Block(items) => {

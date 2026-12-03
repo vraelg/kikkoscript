@@ -378,6 +378,26 @@ run-state = (init, thunk) -> {
     runner init
 }
 
+# --- Immutable Map & Set Helpers ---------------------------------------------
+
+map-get-or = (coll, key, fallback) -> unwrap-option (fallback, map-get (coll, key))
+
+map-update = (coll, key, fallback, transform) ->
+    map-assoc (coll, key, transform (map-get-or (coll, key, fallback)))
+
+map-filter = (pred, coll) -> map-from (filter (pred, map-entries coll))
+
+map-select-keys = (coll, keys) -> reduce (
+    map-empty (),
+    (acc, key) -> match map-get (coll, key) {
+        | Some value -> map-assoc (acc, key, value)
+        | None       -> acc
+    },
+    keys,
+)
+
+set-is-subset = (sub, sup) -> every (item -> set-has (sup, item), set-to-list sub)
+
 # --- Condition-Powered Testing Assertions ------------------------------------
 
 # Signals `Assertion-Failed` (with a `continue` restart) if `cond` is `False`.

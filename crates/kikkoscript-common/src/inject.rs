@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use crate::data::Data;
 
@@ -116,7 +119,7 @@ impl<T: Inject> Inject for Vec<T> {
     }
 }
 
-// Open Records (`BTreeMap<String, T>`)
+// Open Records & String-keyed Maps (`BTreeMap<String, T>`)
 
 impl<T: Inject> Inject for BTreeMap<String, T> {
     fn serialize(fields: Self) -> Data {
@@ -137,6 +140,44 @@ impl<T: Inject> Inject for BTreeMap<String, T> {
                 let mut out = BTreeMap::new();
                 for (k, v) in raw {
                     out.insert(k, T::deserialize(v)?);
+                }
+                Some(out)
+            }
+            Data::Map(entries) => {
+                let raw = match Arc::try_unwrap(entries) {
+                    Ok(map) => map,
+                    Err(shared) => (*shared).clone(),
+                };
+                let mut out = BTreeMap::new();
+                for (k, v) in raw {
+                    let key = String::deserialize(k)?;
+                    out.insert(key, T::deserialize(v)?);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+}
+
+// Ordered Sets (`BTreeSet<T>`)
+
+impl<T: Inject + Ord> Inject for BTreeSet<T> {
+    fn serialize(items: Self) -> Data {
+        let set = items.into_iter().map(T::serialize).collect();
+        Data::set(set)
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::Set(items) => {
+                let raw = match Arc::try_unwrap(items) {
+                    Ok(set) => set,
+                    Err(shared) => (*shared).clone(),
+                };
+                let mut out = BTreeSet::new();
+                for item in raw {
+                    out.insert(T::deserialize(item)?);
                 }
                 Some(out)
             }

@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{
     common::{
+        data::Builtin,
         lit::Lit,
         span::{Span, Spanned},
         ty::{EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind},
@@ -244,6 +245,8 @@ impl Unifier {
             Ty::Var(id) => Ty::Var(id),
             Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| self.resolve_ty(e)).collect()),
             Ty::List(elem) => Ty::List(Box::new(self.resolve_ty(&elem))),
+            Ty::Map(k, v) => Ty::Map(Box::new(self.resolve_ty(&k)), Box::new(self.resolve_ty(&v))),
+            Ty::Set(elem) => Ty::Set(Box::new(self.resolve_ty(&elem))),
             Ty::Function { arg, ret, effect } => Ty::Function {
                 arg: Box::new(self.resolve_ty(&arg)),
                 ret: Box::new(self.resolve_ty(&ret)),
@@ -371,8 +374,12 @@ impl Unifier {
                     self.collect_unbound_vars(e, min_level_exclusive, ty_out, row_out);
                 }
             }
-            Ty::List(elem) => {
+            Ty::List(elem) | Ty::Set(elem) => {
                 self.collect_unbound_vars(&elem, min_level_exclusive, ty_out, row_out);
+            }
+            Ty::Map(k, v) => {
+                self.collect_unbound_vars(&k, min_level_exclusive, ty_out, row_out);
+                self.collect_unbound_vars(&v, min_level_exclusive, ty_out, row_out);
             }
             Ty::Function { arg, ret, effect } => {
                 self.collect_unbound_vars(&arg, min_level_exclusive, ty_out, row_out);
@@ -439,7 +446,11 @@ impl Unifier {
                     self.clamp_levels(e, max_level);
                 }
             }
-            Ty::List(elem) => self.clamp_levels(&elem, max_level),
+            Ty::List(elem) | Ty::Set(elem) => self.clamp_levels(&elem, max_level),
+            Ty::Map(k, v) => {
+                self.clamp_levels(&k, max_level);
+                self.clamp_levels(&v, max_level);
+            }
             Ty::Function { arg, ret, effect } => {
                 self.clamp_levels(&arg, max_level);
                 self.clamp_levels(&ret, max_level);
@@ -520,6 +531,11 @@ impl Unifier {
                     .collect(),
             ),
             Ty::List(elem) => Ty::List(Box::new(self.apply_subst(&elem, ty_subst, row_subst))),
+            Ty::Map(k, v) => Ty::Map(
+                Box::new(self.apply_subst(&k, ty_subst, row_subst)),
+                Box::new(self.apply_subst(&v, ty_subst, row_subst)),
+            ),
+            Ty::Set(elem) => Ty::Set(Box::new(self.apply_subst(&elem, ty_subst, row_subst))),
             Ty::Function { arg, ret, effect } => Ty::Function {
                 arg: Box::new(self.apply_subst(&arg, ty_subst, row_subst)),
                 ret: Box::new(self.apply_subst(&ret, ty_subst, row_subst)),
@@ -604,7 +620,11 @@ impl Unifier {
                 Ok(())
             }
 
-            (Ty::List(x), Ty::List(y)) => self.unify(&x, &y, span),
+            (Ty::List(x), Ty::List(y)) | (Ty::Set(x), Ty::Set(y)) => self.unify(&x, &y, span),
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                self.unify(&k1, &k2, span)?;
+                self.unify(&v1, &v2, span)
+            }
 
             (
                 Ty::Function {
@@ -824,7 +844,13 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Ty::List(elem) => self.occurs_and_adjust_ty(target_var, target_level, &elem, span),
+            Ty::List(elem) | Ty::Set(elem) => {
+                self.occurs_and_adjust_ty(target_var, target_level, &elem, span)
+            }
+            Ty::Map(k, v) => {
+                self.occurs_and_adjust_ty(target_var, target_level, &k, span)?;
+                self.occurs_and_adjust_ty(target_var, target_level, &v, span)
+            }
             Ty::Function { arg, ret, effect } => {
                 self.occurs_and_adjust_ty(target_var, target_level, &arg, span)?;
                 self.occurs_and_adjust_ty(target_var, target_level, &ret, span)?;
@@ -888,7 +914,13 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Ty::List(elem) => self.occurs_row_in_ty(target_row, target_level, &elem, span),
+            Ty::List(elem) | Ty::Set(elem) => {
+                self.occurs_row_in_ty(target_row, target_level, &elem, span)
+            }
+            Ty::Map(k, v) => {
+                self.occurs_row_in_ty(target_row, target_level, &k, span)?;
+                self.occurs_row_in_ty(target_row, target_level, &v, span)
+            }
             Ty::Function { arg, ret, effect } => {
                 self.occurs_row_in_ty(target_row, target_level, &arg, span)?;
                 self.occurs_row_in_ty(target_row, target_level, &ret, span)?;
@@ -1354,6 +1386,8 @@ impl Unifier {
                     Ok(Ty::Unit)
                 }
 
+                Base::Builtin(b) => Ok(self.infer_builtin(*b)),
+
                 Base::TypeDecl(td) => {
                     self.register_type_decl(td, span)?;
                     self.validate_type_decl(td, span)?;
@@ -1805,6 +1839,33 @@ impl Unifier {
                     effect: eff_row,
                 })
             }
+            TypeExpr::Named(name, args) if name == "Map" => {
+                if args.len() != 2 {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Built-in type `Map` expects 2 type arguments (`Map k v`), found {}",
+                            args.len()
+                        ),
+                        &te.span,
+                    ));
+                }
+                let k = self.resolve_type_expr(&args[0])?;
+                let v = self.resolve_type_expr(&args[1])?;
+                Ok(Ty::Map(Box::new(k), Box::new(v)))
+            }
+            TypeExpr::Named(name, args) if name == "Set" => {
+                if args.len() != 1 {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Built-in type `Set` expects 1 type argument (`Set a`), found {}",
+                            args.len()
+                        ),
+                        &te.span,
+                    ));
+                }
+                let e = self.resolve_type_expr(&args[0])?;
+                Ok(Ty::Set(Box::new(e)))
+            }
             TypeExpr::Named(name, args) => {
                 let def = self.type_defs.get(name).cloned().ok_or_else(|| {
                     Syntax::error(
@@ -1876,7 +1937,7 @@ impl Unifier {
     }
 
     fn register_type_decl(&mut self, td: &TypeDecl, span: &Span) -> Result<(), Syntax> {
-        if matches!(td.name.as_str(), "Int" | "Float" | "Bool" | "String") {
+        if matches!(td.name.as_str(), "Int" | "Float" | "Bool" | "String" | "Map" | "Set") {
             return Err(Syntax::error(
                 &format!("Cannot redefine built-in primitive type `{}`", td.name),
                 span,
@@ -2011,6 +2072,134 @@ impl Unifier {
         }
         self.ann_var_scopes.pop();
         Some(out)
+    }
+
+    /// Instantiates a fresh pure polymorphic function type for a built-in
+    /// immutable `Map` or `Set` VM primitive.
+    fn infer_builtin(&mut self, builtin: Builtin) -> Ty {
+        let pure_fn = |u: &mut Self, arg: Ty, ret: Ty| Ty::Function {
+            arg: Box::new(arg),
+            ret: Box::new(ret),
+            effect: u.fresh_effect_row(),
+        };
+        match builtin {
+            Builtin::MapEmpty => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Unit, Ty::Map(Box::new(k), Box::new(v)))
+            }
+            Builtin::MapFrom => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let arg = Ty::List(Box::new(Ty::Tuple(vec![k.clone(), v.clone()])));
+                pure_fn(self, arg, Ty::Map(Box::new(k), Box::new(v)))
+            }
+            Builtin::MapGet => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let mut fields = BTreeMap::new();
+                fields.insert("Some".to_string(), v.clone());
+                fields.insert("None".to_string(), Ty::Unit);
+                let opt = Ty::Variant(FieldRow::from_fields(fields, None));
+                let arg = Ty::Tuple(vec![Ty::Map(Box::new(k.clone()), Box::new(v)), k]);
+                pure_fn(self, arg, opt)
+            }
+            Builtin::MapAssoc => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v.clone()));
+                pure_fn(self, Ty::Tuple(vec![map_ty.clone(), k, v]), map_ty)
+            }
+            Builtin::MapDissoc => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
+                pure_fn(self, Ty::Tuple(vec![map_ty.clone(), k]), map_ty)
+            }
+            Builtin::MapMerge => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k), Box::new(v));
+                pure_fn(
+                    self,
+                    Ty::Tuple(vec![map_ty.clone(), map_ty.clone()]),
+                    map_ty,
+                )
+            }
+            Builtin::MapHas => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
+                pure_fn(self, Ty::Tuple(vec![map_ty, k]), Ty::Bool)
+            }
+            Builtin::MapCount => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Map(Box::new(k), Box::new(v)), Ty::Int)
+            }
+            Builtin::MapKeys => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(
+                    self,
+                    Ty::Map(Box::new(k.clone()), Box::new(v)),
+                    Ty::List(Box::new(k)),
+                )
+            }
+            Builtin::MapVals => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(
+                    self,
+                    Ty::Map(Box::new(k), Box::new(v.clone())),
+                    Ty::List(Box::new(v)),
+                )
+            }
+            Builtin::MapEntries => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(
+                    self,
+                    Ty::Map(Box::new(k.clone()), Box::new(v.clone())),
+                    Ty::List(Box::new(Ty::Tuple(vec![k, v]))),
+                )
+            }
+            Builtin::SetEmpty => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Unit, Ty::Set(Box::new(a)))
+            }
+            Builtin::SetFrom => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::List(Box::new(a.clone())), Ty::Set(Box::new(a)))
+            }
+            Builtin::SetConj | Builtin::SetDisj => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let set_ty = Ty::Set(Box::new(a.clone()));
+                pure_fn(self, Ty::Tuple(vec![set_ty.clone(), a]), set_ty)
+            }
+            Builtin::SetHas => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let set_ty = Ty::Set(Box::new(a.clone()));
+                pure_fn(self, Ty::Tuple(vec![set_ty, a]), Ty::Bool)
+            }
+            Builtin::SetCount => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Set(Box::new(a)), Ty::Int)
+            }
+            Builtin::SetUnion | Builtin::SetIntersect | Builtin::SetDiff => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let set_ty = Ty::Set(Box::new(a));
+                pure_fn(
+                    self,
+                    Ty::Tuple(vec![set_ty.clone(), set_ty.clone()]),
+                    set_ty,
+                )
+            }
+            Builtin::SetToList => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Set(Box::new(a.clone())), Ty::List(Box::new(a)))
+            }
+        }
     }
 
     fn infer_module(
@@ -2548,6 +2737,7 @@ fn is_non_expansive(sst: &Spanned<SST>) -> bool {
             | Base::Symbol(_)
             | Base::Label(_, _)
             | Base::Effect(_, _)
+            | Base::Builtin(_)
             | Base::TypeDecl(_) => true,
             Base::TypeAscribe(e, _) => is_non_expansive(e),
             Base::Tuple(xs) | Base::List(xs) => xs.iter().all(is_non_expansive),
@@ -2625,6 +2815,7 @@ fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymbol>) {
             | Base::Lit(_)
             | Base::Label(_, _)
             | Base::Effect(_, _)
+            | Base::Builtin(_)
             | Base::TypeDecl(_)
             | Base::Use(_) => {}
             Base::Symbol(sym) => {

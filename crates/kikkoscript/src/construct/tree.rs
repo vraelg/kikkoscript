@@ -14,7 +14,11 @@
 //! then validated into a [`Pattern`] by [`Pattern::try_from_spanned`].
 
 use crate::{
-    common::{lit::Lit, span::{Span, Spanned}},
+    common::{
+        data::Builtin,
+        lit::Lit,
+        span::{Span, Spanned},
+    },
     construct::{
         scope::Scope,
         symbol::{SharedSymbol, UniqueSymbol},
@@ -215,6 +219,8 @@ pub enum Base<T, S> {
     If(Box<T>, Box<T>, Box<T>), // cond, then, else
     Match(Box<T>, Vec<MatchArm<T, S>>),
     Effect(S, String),
+    /// First-class built-in pure VM primitive (e.g. `map-assoc`, `set-union`).
+    Builtin(Builtin),
     /// Named algebraic data type or type alias declaration (`type Tree a = ...`).
     TypeDecl(TypeDecl),
     /// Optional inline type ascription (`expr: Type`), verified by `Unifier`

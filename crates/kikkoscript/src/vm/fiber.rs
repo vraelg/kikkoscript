@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     mem,
     sync::{Arc, Mutex},
 };
@@ -7,7 +7,7 @@ use std::{
 use crate::{
     common::{
         closure::{Closure, Upvalue},
-        data::{ContinuationHandle, Data},
+        data::{Builtin, ContinuationHandle, Data},
         effect::{Effect, EffectId},
         lambda::{Captured, Lambda},
         number::{build_number, split_number},
@@ -1024,6 +1024,12 @@ impl Fiber {
                 self.next();
                 return Ok(Tick::Continue);
             }
+            Data::Builtin(builtin) => {
+                let res = self.call_builtin(builtin, arg)?;
+                self.stack.push_data(res);
+                self.next();
+                return Ok(Tick::Continue);
+            }
             Data::Effect(id, name) => {
                 // Advance past `Opcode::Call` so resuming continues cleanly
                 // with the handler's return value pushed onto the stack.
@@ -1752,6 +1758,245 @@ impl Fiber {
         }
         self.stack.push_data(Data::record(map));
         self.done()
+    }
+
+    /// Executes a built-in pure immutable `Map` or `Set` primitive.
+    /// Mutating-style transforms (`map-assoc`, `map-dissoc`, `map-merge`,
+    /// `set-conj`, `set-disj`, `set-union`, `set-diff`) take ownership of
+    /// moved `Arc` collections and reuse storage in-place via `Arc::make_mut`
+    /// whenever uniquely owned.
+    fn call_builtin(&self, builtin: Builtin, arg: Data) -> Result<Data, Trace> {
+        let type_err = |msg: &str| Trace::error("Type", msg, vec![self.current_span()]);
+        let expect_map = |d: Data, op: &str| -> Result<Arc<BTreeMap<Data, Data>>, Trace> {
+            match d {
+                Data::Map(m) => Ok(m),
+                other => Err(type_err(&format!(
+                    "`{}` expects a Map, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_set = |d: Data, op: &str| -> Result<Arc<BTreeSet<Data>>, Trace> {
+            match d {
+                Data::Set(s) => Ok(s),
+                other => Err(type_err(&format!(
+                    "`{}` expects a Set, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_tuple2 = |d: Data, op: &str| -> Result<(Data, Data), Trace> {
+            match d {
+                Data::Tuple(mut elems) if elems.len() == 2 => {
+                    let b = elems.pop().unwrap();
+                    let a = elems.pop().unwrap();
+                    Ok((a, b))
+                }
+                other => Err(type_err(&format!(
+                    "`{}` expects a 2-tuple, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_tuple3 = |d: Data, op: &str| -> Result<(Data, Data, Data), Trace> {
+            match d {
+                Data::Tuple(mut elems) if elems.len() == 3 => {
+                    let c = elems.pop().unwrap();
+                    let b = elems.pop().unwrap();
+                    let a = elems.pop().unwrap();
+                    Ok((a, b, c))
+                }
+                other => Err(type_err(&format!(
+                    "`{}` expects a 3-tuple, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+
+        match builtin {
+            Builtin::MapEmpty => match arg {
+                Data::Unit => Ok(Data::map(BTreeMap::new())),
+                other => Err(type_err(&format!(
+                    "`map-empty` expects `()`, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::MapFrom => match arg {
+                Data::List(items) => {
+                    let raw = match Arc::try_unwrap(items) {
+                        Ok(v) => v,
+                        Err(shared) => (*shared).clone(),
+                    };
+                    let mut out = BTreeMap::new();
+                    for item in raw {
+                        let (k, v) = expect_tuple2(item, "map-from")?;
+                        out.insert(k, v);
+                    }
+                    Ok(Data::map(out))
+                }
+                other => Err(type_err(&format!(
+                    "`map-from` expects a list of `(key, value)` pairs, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::MapGet => {
+                let (m_data, key) = expect_tuple2(arg, "map-get")?;
+                let m = expect_map(m_data, "map-get")?;
+                match m.get(&key).cloned() {
+                    Some(v) => Ok(Data::Label("Some".into(), Box::new(v))),
+                    None => Ok(Data::Label("None".into(), Box::new(Data::Unit))),
+                }
+            }
+            Builtin::MapAssoc => {
+                let (m_data, key, val) = expect_tuple3(arg, "map-assoc")?;
+                let mut m = expect_map(m_data, "map-assoc")?;
+                Arc::make_mut(&mut m).insert(key, val);
+                Ok(Data::Map(m))
+            }
+            Builtin::MapDissoc => {
+                let (m_data, key) = expect_tuple2(arg, "map-dissoc")?;
+                let mut m = expect_map(m_data, "map-dissoc")?;
+                if m.contains_key(&key) {
+                    Arc::make_mut(&mut m).remove(&key);
+                }
+                Ok(Data::Map(m))
+            }
+            Builtin::MapMerge => {
+                let (l_data, r_data) = expect_tuple2(arg, "map-merge")?;
+                let mut left = expect_map(l_data, "map-merge")?;
+                let right = expect_map(r_data, "map-merge")?;
+                if !right.is_empty() {
+                    let target = Arc::make_mut(&mut left);
+                    match Arc::try_unwrap(right) {
+                        Ok(owned) => {
+                            for (k, v) in owned {
+                                target.insert(k, v);
+                            }
+                        }
+                        Err(shared) => {
+                            for (k, v) in shared.iter() {
+                                target.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
+                Ok(Data::Map(left))
+            }
+            Builtin::MapHas => {
+                let (m_data, key) = expect_tuple2(arg, "map-has")?;
+                let m = expect_map(m_data, "map-has")?;
+                Ok(Data::Boolean(m.contains_key(&key)))
+            }
+            Builtin::MapCount => {
+                let m = expect_map(arg, "map-count")?;
+                Ok(Data::Integer(m.len() as i64))
+            }
+            Builtin::MapKeys => {
+                let m = expect_map(arg, "map-keys")?;
+                Ok(Data::list(m.keys().cloned().collect()))
+            }
+            Builtin::MapVals => {
+                let m = expect_map(arg, "map-vals")?;
+                Ok(Data::list(m.values().cloned().collect()))
+            }
+            Builtin::MapEntries => {
+                let m = expect_map(arg, "map-entries")?;
+                Ok(Data::list(
+                    m.iter()
+                        .map(|(k, v)| Data::Tuple(vec![k.clone(), v.clone()]))
+                        .collect(),
+                ))
+            }
+            Builtin::SetEmpty => match arg {
+                Data::Unit => Ok(Data::set(BTreeSet::new())),
+                other => Err(type_err(&format!(
+                    "`set-empty` expects `()`, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::SetFrom => match arg {
+                Data::List(items) => {
+                    let out: BTreeSet<Data> = match Arc::try_unwrap(items) {
+                        Ok(v) => v.into_iter().collect(),
+                        Err(shared) => shared.iter().cloned().collect(),
+                    };
+                    Ok(Data::set(out))
+                }
+                other => Err(type_err(&format!(
+                    "`set-from` expects a List, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::SetConj => {
+                let (s_data, item) = expect_tuple2(arg, "set-conj")?;
+                let mut s = expect_set(s_data, "set-conj")?;
+                if !s.contains(&item) {
+                    Arc::make_mut(&mut s).insert(item);
+                }
+                Ok(Data::Set(s))
+            }
+            Builtin::SetDisj => {
+                let (s_data, item) = expect_tuple2(arg, "set-disj")?;
+                let mut s = expect_set(s_data, "set-disj")?;
+                if s.contains(&item) {
+                    Arc::make_mut(&mut s).remove(&item);
+                }
+                Ok(Data::Set(s))
+            }
+            Builtin::SetHas => {
+                let (s_data, item) = expect_tuple2(arg, "set-has")?;
+                let s = expect_set(s_data, "set-has")?;
+                Ok(Data::Boolean(s.contains(&item)))
+            }
+            Builtin::SetCount => {
+                let s = expect_set(arg, "set-count")?;
+                Ok(Data::Integer(s.len() as i64))
+            }
+            Builtin::SetUnion => {
+                let (l_data, r_data) = expect_tuple2(arg, "set-union")?;
+                let mut left = expect_set(l_data, "set-union")?;
+                let right = expect_set(r_data, "set-union")?;
+                if !right.is_empty() {
+                    let target = Arc::make_mut(&mut left);
+                    match Arc::try_unwrap(right) {
+                        Ok(owned) => {
+                            for item in owned {
+                                target.insert(item);
+                            }
+                        }
+                        Err(shared) => {
+                            for item in shared.iter() {
+                                target.insert(item.clone());
+                            }
+                        }
+                    }
+                }
+                Ok(Data::Set(left))
+            }
+            Builtin::SetIntersect => {
+                let (l_data, r_data) = expect_tuple2(arg, "set-intersect")?;
+                let left = expect_set(l_data, "set-intersect")?;
+                let right = expect_set(r_data, "set-intersect")?;
+                let out: BTreeSet<Data> = left.intersection(&right).cloned().collect();
+                Ok(Data::set(out))
+            }
+            Builtin::SetDiff => {
+                let (l_data, r_data) = expect_tuple2(arg, "set-diff")?;
+                let mut left = expect_set(l_data, "set-diff")?;
+                let right = expect_set(r_data, "set-diff")?;
+                if !right.is_empty() && !left.is_empty() {
+                    let target = Arc::make_mut(&mut left);
+                    for item in right.iter() {
+                        target.remove(item);
+                    }
+                }
+                Ok(Data::Set(left))
+            }
+            Builtin::SetToList => {
+                let s = expect_set(arg, "set-to-list")?;
+                Ok(Data::list(s.iter().cloned().collect()))
+            }
+        }
     }
 
     /// Functional record update (`{ ..base, k1: v1, ... }`).

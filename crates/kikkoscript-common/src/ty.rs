@@ -183,6 +183,10 @@ pub enum Ty {
     Var(TyVarId),
     Tuple(Vec<Ty>),
     List(Box<Ty>),
+    /// First-class immutable associative map `Map k v`.
+    Map(Box<Ty>, Box<Ty>),
+    /// First-class immutable ordered set `Set a`.
+    Set(Box<Ty>),
     Function {
         arg: Box<Ty>,
         ret: Box<Ty>,
@@ -388,6 +392,35 @@ impl PrettyPrinter {
                 format!("({})", parts.join(", "))
             }
             Ty::List(elem) => format!("[{}]", self.fmt_ty(elem, false)),
+            Ty::Map(k, v) => {
+                let fmt_arg = |printer: &mut Self, t: &Ty| {
+                    let needs_parens = matches!(
+                        t,
+                        Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_)
+                    ) || matches!(t, Ty::Named(_, sub) if !sub.is_empty());
+                    let s = printer.fmt_ty(t, false);
+                    if needs_parens {
+                        format!("({})", s)
+                    } else {
+                        s
+                    }
+                };
+                let ks = fmt_arg(self, k);
+                let vs = fmt_arg(self, v);
+                format!("Map {} {}", ks, vs)
+            }
+            Ty::Set(elem) => {
+                let needs_parens = matches!(
+                    elem.as_ref(),
+                    Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_)
+                ) || matches!(elem.as_ref(), Ty::Named(_, sub) if !sub.is_empty());
+                let es = self.fmt_ty(elem, false);
+                if needs_parens {
+                    format!("Set ({})", es)
+                } else {
+                    format!("Set {}", es)
+                }
+            }
             Ty::Function { arg, ret, effect } => {
                 let arg_s = self.fmt_ty(arg, true);
                 let ret_s = self.fmt_ty(ret, false);
@@ -531,7 +564,11 @@ fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
                 count_eff_vars_in_ty(e, counts);
             }
         }
-        Ty::List(elem) => count_eff_vars_in_ty(elem, counts),
+        Ty::List(elem) | Ty::Set(elem) => count_eff_vars_in_ty(elem, counts),
+        Ty::Map(k, v) => {
+            count_eff_vars_in_ty(k, counts);
+            count_eff_vars_in_ty(v, counts);
+        }
         Ty::Function { arg, ret, effect } => {
             count_eff_vars_in_ty(arg, counts);
             count_eff_vars_in_ty(ret, counts);
