@@ -94,6 +94,20 @@ pub struct Parser {
 }
 
 impl Parser {
+    fn symbol_name(&self, sym: SharedSymbol) -> Option<&str> {
+        self.symbols
+            .iter()
+            .find_map(|(name, &id)| (id == sym).then_some(name.as_str()))
+    }
+
+    fn ast_to_pattern(
+        &self,
+        ast: Spanned<AST>,
+    ) -> Result<Spanned<Pattern<SharedSymbol>>, Syntax> {
+        Pattern::try_from_spanned_with(ast, &|sym| self.symbol_name(sym))
+            .map_err(|(msg, sp)| Syntax::error(&msg, &sp))
+    }
+
     /// Parses a token tree into a syntax tree.
     /// Top-level `TokenTree::Block` is always parsed as a module/program block
     /// rather than a record literal.
@@ -171,7 +185,7 @@ impl Parser {
             return Ok(None);
         }
 
-        let is_record_field = |entry: &[Spanned<TokenTree>]| {
+        let is_explicit_field = |entry: &[Spanned<TokenTree>]| {
             entry.len() >= 3
                 && matches!(entry[0].item, TokenTree::Iden(_) | TokenTree::Label(_))
                 && matches!(&entry[1].item, TokenTree::Op(op) if op == ":")
@@ -179,8 +193,18 @@ impl Parser {
                     .iter()
                     .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "=" || op == ":="))
         };
+        let is_punned_field = |entry: &[Spanned<TokenTree>]| {
+            entry.len() == 1
+                && matches!(
+                    &entry[0].item,
+                    TokenTree::Iden(s) if s != "_" && ResIden::try_new(s).is_none()
+                )
+        };
+        let is_record_field = |entry: &[Spanned<TokenTree>]| {
+            is_explicit_field(entry) || is_punned_field(entry)
+        };
 
-        // Functional record update: `{ ..base, k1: v1, ... }`
+        // Functional record update: `{ ..base, k1: v1, k2, ... }`
         if entries.len() >= 2
             && entries[0].len() >= 2
             && matches!(&entries[0][0].item, TokenTree::Op(op) if op == "..")
@@ -189,12 +213,21 @@ impl Parser {
             let base = self.expr(&entries[0][1..], &mut 0, Prec::None)?;
             let mut fields = Vec::with_capacity(entries.len() - 1);
             for entry in &entries[1..] {
-                let key = match &entry[0].item {
-                    TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
-                    _ => unreachable!(),
-                };
-                let val = self.expr(&entry[2..], &mut 0, Prec::None)?;
-                fields.push((key, val));
+                if entry.len() == 1 {
+                    let key = match &entry[0].item {
+                        TokenTree::Iden(s) => s.clone(),
+                        _ => unreachable!(),
+                    };
+                    let sym = self.intern_symbol(&key);
+                    fields.push((key, Spanned::new(AST::Base(Base::Symbol(sym)), entry[0].span.clone())));
+                } else {
+                    let key = match &entry[0].item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        _ => unreachable!(),
+                    };
+                    let val = self.expr(&entry[2..], &mut 0, Prec::None)?;
+                    fields.push((key, val));
+                }
             }
             return Ok(Some(Spanned::new(
                 AST::Base(Base::RecordUpdate(Box::new(base), fields)),
@@ -215,15 +248,30 @@ impl Parser {
         if !field_entries.iter().all(|e| is_record_field(e)) {
             return Ok(None);
         }
+        // Without a trailing `..`, require at least one explicit `k: v` entry here
+        // so expression blocks like `{ x }` stay blocks (all-punned record patterns
+        // `{ target, amount }` are resolved unambiguously in `Pattern::try_from_spanned_with`).
+        if !is_open_tail && !field_entries.iter().any(|e| is_explicit_field(e)) {
+            return Ok(None);
+        }
 
         let mut fields = Vec::with_capacity(field_entries.len());
         for entry in field_entries {
-            let key = match &entry[0].item {
-                TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
-                _ => unreachable!(),
-            };
-            let val = self.expr(&entry[2..], &mut 0, Prec::None)?;
-            fields.push((key, val));
+            if entry.len() == 1 {
+                let key = match &entry[0].item {
+                    TokenTree::Iden(s) => s.clone(),
+                    _ => unreachable!(),
+                };
+                let sym = self.intern_symbol(&key);
+                fields.push((key, Spanned::new(AST::Base(Base::Symbol(sym)), entry[0].span.clone())));
+            } else {
+                let key = match &entry[0].item {
+                    TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                    _ => unreachable!(),
+                };
+                let val = self.expr(&entry[2..], &mut 0, Prec::None)?;
+                fields.push((key, val));
+            }
         }
 
         let node = if is_open_tail {
@@ -1273,8 +1321,7 @@ impl Parser {
                         ));
                     }
                     let pat_ast = self.expr(&slice[..if_idx], &mut 0, Prec::None)?;
-                    let pattern = Pattern::try_from_spanned(pat_ast)
-                        .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                    let pattern = self.ast_to_pattern(pat_ast)?;
                     let guard = self.expr(&slice[if_idx + 1..arrow_idx], &mut 0, Prec::None)?;
                     let body = self.expr(&slice[arrow_idx + 1..], &mut 0, Prec::None)?;
                     arms.push(MatchArm {
@@ -1470,8 +1517,7 @@ impl Parser {
                     Spanned::new(Pattern::Wildcard, eff.span.clone())
                 } else {
                     let pat_ast = self.expr(&lhs[pat_start..], &mut 0, Prec::None)?;
-                    Pattern::try_from_spanned(pat_ast)
-                        .map_err(|(msg, span)| Syntax::error(&msg, &span))?
+                    self.ast_to_pattern(pat_ast)?
                 };
 
                 let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
@@ -1668,8 +1714,7 @@ impl Parser {
                     Spanned::new(Pattern::Wildcard, lhs[0].span.clone())
                 } else {
                     let pat_ast = self.expr(&lhs[1..], &mut 0, Prec::None)?;
-                    Pattern::try_from_spanned(pat_ast)
-                        .map_err(|(msg, span)| Syntax::error(&msg, &span))?
+                    self.ast_to_pattern(pat_ast)?
                 };
 
                 let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
@@ -2056,8 +2101,7 @@ impl Parser {
         trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
-        let pattern = Pattern::try_from_spanned(left)
-            .map_err(|(msg, span)| Syntax::error(&msg, &span))?;
+        let pattern = self.ast_to_pattern(left)?;
         self.binop(pattern, trees, trees_idx, false, ResOp::Lambda, |l, r| {
             AST::Lambda(Lambda::new(l, r))
         })
@@ -2070,8 +2114,7 @@ impl Parser {
         trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
-        let pattern = Pattern::try_from_spanned(left)
-            .map_err(|(msg, span)| Syntax::error(&msg, &span))?;
+        let pattern = self.ast_to_pattern(left)?;
         self.binop(pattern, trees, trees_idx, false, ResOp::Assign, |l, r| {
             AST::Base(Base::assign(l, r))
         })
@@ -2084,8 +2127,7 @@ impl Parser {
         trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
-        let pattern = Pattern::try_from_spanned(left)
-            .map_err(|(msg, span)| Syntax::error(&msg, &span))?;
+        let pattern = self.ast_to_pattern(left)?;
         self.binop(pattern, trees, trees_idx, false, ResOp::MutAssign, |l, r| {
             AST::Base(Base::mut_assign(l, r))
         })
@@ -2108,8 +2150,7 @@ impl Parser {
         }
 
         let lhs = self.expr(trees, trees_idx, Prec::Assign.left())?;
-        let pattern = Pattern::try_from_spanned(lhs)
-            .map_err(|(msg, span)| Syntax::error(&msg, &span))?;
+        let pattern = self.ast_to_pattern(lhs)?;
         if !pattern_binds_symbol(&pattern.item) {
             return Err(Syntax::error(
                 "`mut` declaration must bind at least one variable",

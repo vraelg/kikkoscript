@@ -318,40 +318,9 @@ impl Expander {
                 }
             }
 
-            // RHS macro invocation after `=`, `:=`, or `->` (e.g. `res = unless False { 42 }`
-            // or `f = x -> double_ast x`).
-            if let Some(split_idx) = self.find_rhs_macro_split(&tokens) {
-                let mut prefix = Vec::with_capacity(split_idx + 2);
-                for tok in &tokens[..=split_idx] {
-                    prefix.push(self.walk(tok.clone(), depth)?);
-                }
-                let call_tokens = &tokens[split_idx + 1..];
-                let call_span = Spanned::build(call_tokens).unwrap_or_else(|| line_span.clone());
-                let name = match &call_tokens[0].item {
-                    TokenTree::Iden(s) => s.clone(),
-                    _ => unreachable!(),
-                };
-                let macro_fn = self.lookup(&name).unwrap();
-                let expanded = self.invoke_macro(
-                    &name,
-                    macro_fn,
-                    &call_tokens[1..],
-                    &call_span,
-                    depth,
-                )?;
-                let expanded = self.walk(expanded, depth + 1)?;
-                prefix.push(expanded);
-                out_lines.push(Spanned::new(prefix, line_span));
-                continue;
-            }
-
-            // Ordinary statement line: lower any compile-time `quote { ... }`
-            // quasiquotes and recursively walk nested trees.
-            let lowered = self.lower_quotes_in_tokens(tokens)?;
-            let mut walked = Vec::with_capacity(lowered.len());
-            for tok in lowered {
-                walked.push(self.walk(tok, depth)?);
-            }
+            // Ordinary statement line: lower `quote { ... }`, expand inline macros
+            // after `if`, `else`, `defer`, `=`, `:=`, `->`, and recursively walk.
+            let walked = self.expand_inline_macros(tokens, &line_span, depth)?;
             out_lines.push(Spanned::new(walked, line_span));
         }
 
@@ -521,22 +490,122 @@ impl Expander {
         }
     }
 
-    /// Finds the rightmost `=`, `:=`, or `->` in a statement line whose
-    /// immediately following token invokes a registered macro.
-    fn find_rhs_macro_split(&self, tokens: &[Spanned<TokenTree>]) -> Option<usize> {
-        let mut candidate = None;
-        for (idx, tok) in tokens.iter().enumerate() {
-            if matches!(&tok.item, TokenTree::Op(op) if op == "=" || op == ":=" || op == "->") {
-                if let Some(next) = tokens.get(idx + 1) {
-                    if let TokenTree::Iden(name) = &next.item {
-                        if self.lookup(name).is_some() {
-                            candidate = Some(idx);
+    /// Lowers `quote { ... }` templates and expands unambiguous inline macros
+    /// within a token sequence:
+    /// - `if <macro> <args...> { ... }` and match guards `| pat if <macro> <args...> -> ...`
+    /// - `else <macro> <args...>`
+    /// - `defer <macro> <args...>`
+    /// - RHS of `=`, `:=`, and `->` (e.g., `res = unless False { 42 }`, `f = x -> and x True`)
+    fn expand_inline_macros(
+        &mut self,
+        tokens: TokenTrees,
+        line_span: &Span,
+        depth: usize,
+    ) -> Result<TokenTrees, Syntax> {
+        let lowered = self.lower_quotes_in_tokens(tokens)?;
+        let mut out = Vec::with_capacity(lowered.len());
+        let mut i = 0;
+
+        while i < lowered.len() {
+            // 1. `if <macro> <args...> (<Block> | "->")`: unambiguous condition boundary.
+            if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "if") && i + 1 < lowered.len() {
+                if let TokenTree::Iden(name) = &lowered[i + 1].item {
+                    if let Some(macro_fn) = self.lookup(name) {
+                        if let Some(end_rel) = lowered[i + 2..].iter().position(|t| {
+                            matches!(&t.item, TokenTree::Block(_))
+                                || matches!(&t.item, TokenTree::Op(op) if op == "->")
+                        }) {
+                            let end_idx = i + 2 + end_rel;
+                            let call_slice = &lowered[i + 1..end_idx];
+                            let call_span =
+                                Spanned::build(call_slice).unwrap_or_else(|| line_span.clone());
+                            let expanded = self.invoke_macro(
+                                name,
+                                macro_fn,
+                                &lowered[i + 2..end_idx],
+                                &call_span,
+                                depth,
+                            )?;
+                            let expanded = self.walk(expanded, depth + 1)?;
+                            out.push(lowered[i].clone());
+                            out.push(expanded);
+                            i = end_idx;
+                            continue;
                         }
                     }
                 }
             }
+
+            // 2. `else <macro> <args...>`: splice `if`-headed forms flat so `parse_if`
+            //    handles `else if-not ...` / `else unless ...`, and wrap plain values
+            //    in a `{ ... }` block so `parse_if` accepts any expression macro after `else`.
+            if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "else") && i + 1 < lowered.len()
+            {
+                if let TokenTree::Iden(name) = &lowered[i + 1].item {
+                    if let Some(macro_fn) = self.lookup(name) {
+                        let call_tokens = &lowered[i + 1..];
+                        let call_span =
+                            Spanned::build(call_tokens).unwrap_or_else(|| line_span.clone());
+                        let expanded = self.invoke_macro(
+                            name,
+                            macro_fn,
+                            &call_tokens[1..],
+                            &call_span,
+                            depth,
+                        )?;
+                        let expanded = self.walk(expanded, depth + 1)?;
+                        out.push(lowered[i].clone());
+                        match expanded.item {
+                            TokenTree::Block(_) => out.push(expanded),
+                            TokenTree::Form(inner)
+                                if inner
+                                    .first()
+                                    .is_some_and(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if")) =>
+                            {
+                                out.extend(inner);
+                            }
+                            _ => {
+                                let exp_span = expanded.span.clone();
+                                out.push(Spanned::new(
+                                    TokenTree::Block(vec![Spanned::new(vec![expanded], exp_span.clone())]),
+                                    exp_span,
+                                ));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // 3. `=`, `:=`, `->`, or `defer` followed immediately by a macro invocation.
+            let is_rhs_trigger = matches!(&lowered[i].item, TokenTree::Op(op) if op == "=" || op == ":=" || op == "->")
+                || matches!(&lowered[i].item, TokenTree::Iden(s) if s == "defer");
+            if is_rhs_trigger && i + 1 < lowered.len() {
+                if let TokenTree::Iden(name) = &lowered[i + 1].item {
+                    if let Some(macro_fn) = self.lookup(name) {
+                        let call_tokens = &lowered[i + 1..];
+                        let call_span =
+                            Spanned::build(call_tokens).unwrap_or_else(|| line_span.clone());
+                        let expanded = self.invoke_macro(
+                            name,
+                            macro_fn,
+                            &call_tokens[1..],
+                            &call_span,
+                            depth,
+                        )?;
+                        let expanded = self.walk(expanded, depth + 1)?;
+                        out.push(lowered[i].clone());
+                        out.push(expanded);
+                        break;
+                    }
+                }
+            }
+
+            out.push(self.walk(lowered[i].clone(), depth)?);
+            i += 1;
         }
-        candidate
+
+        Ok(out)
     }
 
     fn expand_form(
@@ -554,11 +623,7 @@ impl Expander {
             }
         }
 
-        let lowered = self.lower_quotes_in_tokens(form)?;
-        let mut walked = Vec::with_capacity(lowered.len());
-        for tok in lowered {
-            walked.push(self.walk(tok, depth)?);
-        }
+        let walked = self.expand_inline_macros(form, &span, depth)?;
         Ok(Spanned::new(TokenTree::Form(walked), span))
     }
 

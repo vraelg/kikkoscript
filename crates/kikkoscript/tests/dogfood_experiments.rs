@@ -533,3 +533,93 @@ tag = match v {{
         }
     }
 }
+
+#[test]
+fn record_pattern_punning_and_inline_macro_positions() {
+    let src = r##"
+# 1. All-punned, single-punned, mixed, and open-tail record patterns
+{ host, port } = { host: "kikko.local", port: 8080, extra: True }
+{ only-one } = { only-one: 99, other: "ignored" }
+{ kind, amount: qty } = { kind: "gold", amount: 7 }
+{ tag, .. } = { tag: "v1", sha: "abc" }
+
+# 2. Punned record literals (mixed with explicit field) and punned record updates
+bonus = 5
+built = { host, port: port + 1, bonus }
+updated = { ..built, port, extra: False }
+
+# 3. Record pattern punning in lambdas, match arms, and match guards + inline `if and/or` macros!
+sum-fields = { host, port } -> "#{host}:#{port}"
+classify = rec -> match rec {
+    | { target, amount } if and (amount > 0) (target != "") -> "ok:#{target}:#{amount}"
+    | { target } if or (target == "boss") (target == "admin") -> "special:#{target}"
+    | _ -> "skip"
+}
+
+# 4. Inline macros after `if`, `else`, and `defer` without extra parens!
+mut trace = []
+check-branch = (a, b, c) -> {
+    defer when a { trace := [..trace, "cleaned"] }
+    if and a b {
+        "both"
+    } else if or b c {
+        "either"
+    } else if-not c {
+        "neither"
+    } {
+        "unreachable"
+    }
+}
+
+# 5. Single-identifier `{ x }` in expression position STILL behaves as a block!
+blk-val = if True { only-one } else { 0 }
+
+(
+    host,
+    port,
+    only-one,
+    kind,
+    qty,
+    tag,
+    built.port,
+    updated.port,
+    sum-fields updated,
+    classify { target: "orc", amount: 12 },
+    classify { target: "boss", amount: 0 },
+    classify { target: "", amount: 5 },
+    check-branch (True, True, False),
+    check-branch (False, False, True),
+    check-branch (False, False, False),
+    trace,
+    blk-val,
+)
+"##;
+
+    typecheck_with_prelude(Source::source(src))
+        .expect("record pattern punning & inline macros must type-check under HM");
+    typecheck_with_prelude_union(Source::source(src))
+        .expect("record pattern punning & inline macros must type-check under Simple-Sub");
+    let res = eval_kk(src);
+    assert_eq!(
+        res,
+        Data::Tuple(vec![
+            Data::String("kikko.local".into()),
+            Data::Integer(8080),
+            Data::Integer(99),
+            Data::String("gold".into()),
+            Data::Integer(7),
+            Data::String("v1".into()),
+            Data::Integer(8081),
+            Data::Integer(8080),
+            Data::String("kikko.local:8080".into()),
+            Data::String("ok:orc:12".into()),
+            Data::String("special:boss".into()),
+            Data::String("skip".into()),
+            Data::String("both".into()),
+            Data::String("either".into()),
+            Data::String("neither".into()),
+            Data::List(std::sync::Arc::new(vec![Data::String("cleaned".into())])),
+            Data::Integer(99),
+        ])
+    );
+}

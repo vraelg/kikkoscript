@@ -386,6 +386,16 @@ impl Pattern<SharedSymbol> {
     pub fn try_from_spanned(
         ast: Spanned<AST>,
     ) -> Result<Spanned<Pattern<SharedSymbol>>, (String, Span)> {
+        Self::try_from_spanned_with(ast, &|_| None)
+    }
+
+    /// Converts an expression [`AST`] in pattern position into a [`Pattern`],
+    /// using `resolve_name` to support shorthand record-pattern punning
+    /// (`{ target, amount }` -> `{ target: target, amount: amount }`).
+    pub fn try_from_spanned_with<'a>(
+        ast: Spanned<AST>,
+        resolve_name: &dyn Fn(SharedSymbol) -> Option<&'a str>,
+    ) -> Result<Spanned<Pattern<SharedSymbol>>, (String, Span)> {
         let Spanned { item, span } = ast;
         let pattern = match item {
             AST::Base(Base::Wildcard) => Pattern::Wildcard,
@@ -413,7 +423,7 @@ impl Pattern<SharedSymbol> {
             AST::Base(Base::Tuple(t)) => {
                 let mut patterns = Vec::with_capacity(t.len());
                 for elem in t {
-                    patterns.push(Pattern::try_from_spanned(elem)?);
+                    patterns.push(Pattern::try_from_spanned_with(elem, resolve_name)?);
                 }
                 Pattern::Tuple(patterns)
             }
@@ -430,17 +440,56 @@ impl Pattern<SharedSymbol> {
                                 elem.span,
                             ));
                         }
-                        rest = Some(Box::new(Pattern::try_from_spanned(*inner)?));
+                        rest = Some(Box::new(Pattern::try_from_spanned_with(
+                            *inner,
+                            resolve_name,
+                        )?));
                     } else {
-                        head.push(Pattern::try_from_spanned(elem)?);
+                        head.push(Pattern::try_from_spanned_with(elem, resolve_name)?);
                     }
                 }
                 Pattern::List { head, rest }
             }
-            AST::Base(Base::Record(fields)) => {
+            AST::Base(Base::Record(fields)) | AST::Sugar(Sugar::OpenRecord(fields)) => {
                 let mut pats = Vec::with_capacity(fields.len());
                 for (name, val) in fields {
-                    pats.push((name, Pattern::try_from_spanned(val)?));
+                    pats.push((name, Pattern::try_from_spanned_with(val, resolve_name)?));
+                }
+                Pattern::Record(pats)
+            }
+            AST::Base(Base::Block(exprs)) if !exprs.is_empty() => {
+                // Shorthand record-pattern punning: `{ target, amount }` or `{ target }`.
+                // Blocks are never otherwise valid patterns, so bare identifiers inside
+                // `{ ... }` in pattern position unambiguously desugar to `{ k: k }`.
+                let mut pats = Vec::new();
+                for expr in exprs {
+                    let items = match expr.item {
+                        AST::Base(Base::Tuple(elems)) => elems,
+                        other => vec![Spanned::new(other, expr.span)],
+                    };
+                    for item in items {
+                        match item.item {
+                            AST::Base(Base::Symbol(sym)) => {
+                                let name = resolve_name(sym).ok_or_else(|| {
+                                    (
+                                        "Cannot resolve punned record pattern field name".into(),
+                                        item.span.clone(),
+                                    )
+                                })?;
+                                pats.push((
+                                    name.to_string(),
+                                    Spanned::new(Pattern::Symbol(sym), item.span),
+                                ));
+                            }
+                            _ => {
+                                return Err((
+                                    "Unexpected construct inside record pattern; use `{ field }` or `{ field: pat }`"
+                                        .into(),
+                                    item.span,
+                                ))
+                            }
+                        }
+                    }
                 }
                 Pattern::Record(pats)
             }
@@ -458,7 +507,7 @@ impl Pattern<SharedSymbol> {
                         let rest_span = Spanned::build(&form).unwrap();
                         Spanned::new(AST::Sugar(Sugar::Form(form)), rest_span)
                     };
-                    let inner = Pattern::try_from_spanned(rest)?;
+                    let inner = Pattern::try_from_spanned_with(rest, resolve_name)?;
                     Pattern::Label(name, Box::new(inner))
                 } else {
                     return Err((
@@ -468,9 +517,11 @@ impl Pattern<SharedSymbol> {
                     ));
                 }
             }
-            AST::Sugar(Sugar::Group(e)) => return Pattern::try_from_spanned(*e),
+            AST::Sugar(Sugar::Group(e)) => {
+                return Pattern::try_from_spanned_with(*e, resolve_name);
+            }
             AST::Sugar(Sugar::Is(lhs, rhs)) => {
-                let pat = Pattern::try_from_spanned(*lhs)?;
+                let pat = Pattern::try_from_spanned_with(*lhs, resolve_name)?;
                 let ty = TypeExpr::try_from_ast(*rhs)?;
                 Pattern::Typed(Box::new(pat), ty)
             }
