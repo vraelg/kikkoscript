@@ -42,24 +42,24 @@ pub fn split_number(n: usize) -> Vec<u8> {
 pub fn build_number(bytes: &[u8]) -> (usize, usize) /* (index, eaten) */ {
     let mut i: usize = 0;
     let mut e = 0;
-    let chunk = 0b1000_0000;
+    let chunk: u8 = 0b1000_0000;
 
-    for byte in bytes {
-        // shift left by 7
+    for &byte in bytes {
+        // shift left by 7 without panicking on malformed varints
         e += 1;
-        i *= chunk as usize;
+        i = i.saturating_mul(chunk as usize);
 
         // check if this byte is the last byte in the sequence
         // you pass remaining bytecode, so early breaking is important
-        if byte >= &chunk {
-            i += (byte - chunk) as usize;
+        if byte >= chunk {
+            i = i.saturating_add((byte - chunk) as usize);
             break;
         } else {
-            i += *byte as usize;
+            i = i.saturating_add(byte as usize);
         }
     }
 
-    return (i, e);
+    (i, e)
 }
 
 #[cfg(test)]

@@ -82,12 +82,16 @@ impl Prec {
     }
 }
 
+const MAX_PARSE_DEPTH: usize = 128;
+
 #[derive(Debug)]
 pub struct Parser {
     /// Symbols with the same name are interned.
     /// We don't do this during lexing so that token-based
     /// macros can work with strings.
     symbols: HashMap<String, SharedSymbol>,
+    /// Current expression recursion depth (guards against flat unary/right-assoc stack overflow).
+    depth: usize,
 }
 
 impl Parser {
@@ -126,6 +130,7 @@ impl Parser {
     ) -> Result<Spanned<AST>, Syntax> {
         let mut parser = Parser {
             symbols: core::mem::take(symbols),
+            depth: 0,
         };
 
         let result = match &token_tree.item {
@@ -341,14 +346,18 @@ impl Parser {
             TokenTree::Label(_) => self.label(token_tree)?,
             TokenTree::Iden(_) => self.symbol(token_tree)?,
             TokenTree::Form(trees) => {
-                let inner = self.expr(trees, &mut 0, Prec::None)?;
-                if matches!(inner.item, AST::Base(Base::Tuple(_))) {
-                    Spanned::new(
-                        AST::Sugar(Sugar::Group(Box::new(inner))),
-                        token_tree.span.clone(),
-                    )
+                if trees.is_empty() {
+                    Spanned::new(AST::Base(Base::Lit(Lit::Unit)), token_tree.span.clone())
                 } else {
-                    inner
+                    let inner = self.expr(trees, &mut 0, Prec::None)?;
+                    if matches!(inner.item, AST::Base(Base::Tuple(_))) {
+                        Spanned::new(
+                            AST::Sugar(Sugar::Group(Box::new(inner))),
+                            token_tree.span.clone(),
+                        )
+                    } else {
+                        inner
+                    }
                 }
             }
             TokenTree::Block(lines) => {
@@ -371,11 +380,33 @@ impl Parser {
         prec: Prec,
     ) -> Result<Spanned<AST>, Syntax> {
         if *trees_idx >= trees.len() {
+            let span = trees
+                .last()
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| Span::point(&crate::common::source::Source::source(""), 0));
+            return Err(Syntax::error("Expected an expression", &span));
+        }
+        if self.depth >= MAX_PARSE_DEPTH {
             return Err(Syntax::error(
-                "Expected an expression",
-                &trees.last().unwrap().span,
+                &format!(
+                    "Maximum expression nesting depth ({}) exceeded",
+                    MAX_PARSE_DEPTH
+                ),
+                &trees[*trees_idx].span,
             ));
         }
+        self.depth += 1;
+        let res = self.expr_inner(trees, trees_idx, prec);
+        self.depth -= 1;
+        res
+    }
+
+    fn expr_inner(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        prec: Prec,
+    ) -> Result<Spanned<AST>, Syntax> {
 
         let mut left = if let TokenTree::Op(name) = &trees[*trees_idx].item {
             if let ResOp::Sub = Parser::to_op(name, &trees[*trees_idx].span)? {

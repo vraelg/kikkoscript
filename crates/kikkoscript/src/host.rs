@@ -487,6 +487,35 @@ impl<'a> Host<'a> {
                     rel
                 )));
             }
+            // Re-verify post-open that the canonical path still stays inside the
+            // root and wasn't symlink-swapped between `canonicalize` and `open`.
+            let post_canonical = match fs::canonicalize(&canonical_target) {
+                Ok(p) => p,
+                Err(err) => return Ok(Err(format!("Unable to verify '{}': {}", rel, err))),
+            };
+            if !post_canonical.starts_with(&canonical_root) {
+                return Ok(Err(format!(
+                    "Access denied: '{}' escapes sandbox root",
+                    rel
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let path_meta = match fs::symlink_metadata(&post_canonical) {
+                    Ok(m) => m,
+                    Err(err) => return Ok(Err(format!("Unable to verify '{}': {}", rel, err))),
+                };
+                if path_meta.file_type().is_symlink()
+                    || path_meta.dev() != meta.dev()
+                    || path_meta.ino() != meta.ino()
+                {
+                    return Ok(Err(format!(
+                        "Access denied: '{}' changed concurrently while opening",
+                        rel
+                    )));
+                }
+            }
             if meta.len() > max_bytes as u64 {
                 return Ok(Err(format!(
                     "Access denied: '{}' exceeds sandbox read limit ({} > {} bytes)",

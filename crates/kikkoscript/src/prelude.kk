@@ -439,7 +439,21 @@ str-lines = text -> if str-len text == 0 {
     str-split (text, "\n")
 }
 
-str-words = text -> filter (part -> str-len part > 0, str-split (str-trim text, " "))
+str-words = text -> {
+    go = (remaining, cur, acc) -> match remaining {
+        | [] -> if str-len cur > 0 { [..acc, cur] } else { acc }
+        | [ch, ..rest] -> if str-len (str-trim ch) == 0 {
+            if str-len cur > 0 {
+                go (rest, "", [..acc, cur])
+            } else {
+                go (rest, "", acc)
+            }
+        } else {
+            go (rest, cur + ch, acc)
+        }
+    }
+    go (str-chars text, "", [])
+}
 
 str-repeat = (text, count) -> {
     go = (remaining, acc) -> if remaining <= 0 {

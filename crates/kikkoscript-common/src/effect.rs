@@ -122,13 +122,18 @@ impl Effect {
 
     /// Attempts to match and deserialize this effect into a typed Rust struct
     /// implementing [`EffectType`] (typically via `#[derive(Effect)]`).
+    /// Leaves the underlying payload intact if deserialization fails so
+    /// downstream handlers can still inspect the effect.
     pub fn matches<T: EffectType>(&mut self) -> Option<T> {
         if self.name != T::NAME {
             return None;
         }
-        let data = self.unmatched_data.take()?;
+        let data = self.unmatched_data.as_ref()?.clone();
         match T::deserialize(data) {
-            Some(typed) => Some(typed),
+            Some(typed) => {
+                self.unmatched_data = None;
+                Some(typed)
+            }
             None => None,
         }
     }

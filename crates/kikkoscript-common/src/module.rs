@@ -5,9 +5,12 @@ use alloc::{
     vec::Vec,
 };
 #[cfg(feature = "std")]
-use alloc::{format, vec};
+use alloc::{collections::BTreeSet, format, vec};
 #[cfg(feature = "std")]
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::source::Source;
 
@@ -19,8 +22,6 @@ pub struct Module {
 
 pub const ENTRY_POINT: &str = "main";
 pub const EXTENSION: &str = "kk";
-
-// TODO: handle symlinks, ugh
 
 impl Module {
     /// Constructs a `Module` directly from an in-memory [`Source`] and child
@@ -78,6 +79,28 @@ impl Module {
 
     #[cfg(feature = "std")]
     pub fn new_from_dir(entry_path: &Path) -> Result<Module, String> {
+        let mut visited = BTreeSet::new();
+        Self::new_from_dir_visited(entry_path, &mut visited)
+    }
+
+    #[cfg(feature = "std")]
+    fn new_from_dir_visited(
+        entry_path: &Path,
+        visited: &mut BTreeSet<PathBuf>,
+    ) -> Result<Module, String> {
+        let canonical = fs::canonicalize(entry_path).map_err(|_| {
+            format!(
+                "The path `{}` could not be read as a directory",
+                entry_path.display()
+            )
+        })?;
+        if !visited.insert(canonical.clone()) {
+            return Err(format!(
+                "Cyclic directory symlink detected while loading module `{}`",
+                entry_path.display()
+            ));
+        }
+
         // grab the entries in the directory
         let paths = fs::read_dir(entry_path).map_err(|_| {
             format!(
@@ -109,7 +132,7 @@ impl Module {
             // grab the module at the given path
             let module = if path.is_dir() {
                 if path.join(&entry_point_name).exists() {
-                    Module::new_from_dir(&path)?
+                    Module::new_from_dir_visited(&path, visited)?
                 } else {
                     continue;
                 }
@@ -141,6 +164,8 @@ impl Module {
             // append the module to the list of child modules
             children.push(module);
         }
+
+        visited.remove(&canonical);
 
         let source = entry.ok_or_else(|| {
             format!(

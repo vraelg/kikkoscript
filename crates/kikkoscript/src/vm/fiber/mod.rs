@@ -15,6 +15,7 @@ use crate::{
 
 mod builtins;
 mod effects;
+mod grapheme;
 mod ops;
 
 /// Default maximum non-tail call-frame depth before a [`Fiber`] raises a clean
@@ -213,6 +214,70 @@ impl Fiber {
         Ok(())
     }
 
+    /// Charges the approximate heap footprint of a host-injected [`Data`] value
+    /// (such as a `ReadFile` response string or `HostFn` return value) against
+    /// this fiber's memory budget.
+    pub fn charge_host_value(&mut self, val: &Data) -> Result<(), Trace> {
+        if self.memory_budget.is_none() {
+            return Ok(());
+        }
+        let mut bytes: usize = 0;
+        let mut stack: Vec<&Data> = vec![val];
+        let mut visited: usize = 0;
+        while let Some(node) = stack.pop() {
+            visited += 1;
+            if visited > 65_536 {
+                break;
+            }
+            match node {
+                Data::String(s) | Data::Kind(s) => bytes = bytes.saturating_add(s.len()),
+                Data::Bytes(b) => bytes = bytes.saturating_add(b.len()),
+                Data::FloatArray(v) => {
+                    bytes = bytes.saturating_add(v.len().saturating_mul(core::mem::size_of::<f64>()))
+                }
+                Data::Rat(_) => bytes = bytes.saturating_add(core::mem::size_of::<crate::common::rat::Rat>()),
+                Data::Label(lbl) => {
+                    bytes = bytes.saturating_add(lbl.0.len() + core::mem::size_of::<Data>());
+                    stack.push(&lbl.1);
+                }
+                Data::Tuple(t) => {
+                    bytes = bytes.saturating_add(t.len().saturating_mul(core::mem::size_of::<Data>()));
+                    for item in t.iter() {
+                        stack.push(item);
+                    }
+                }
+                Data::List(ls) => {
+                    bytes = bytes.saturating_add(ls.len().saturating_mul(core::mem::size_of::<Data>()));
+                    for item in ls.iter() {
+                        stack.push(item);
+                    }
+                }
+                Data::Record(rec) => {
+                    bytes = bytes.saturating_add(rec.len().saturating_mul(core::mem::size_of::<Data>() + 24));
+                    for (k, v) in rec.iter() {
+                        bytes = bytes.saturating_add(k.len());
+                        stack.push(v);
+                    }
+                }
+                Data::Map(m) => {
+                    bytes = bytes.saturating_add(m.len().saturating_mul(core::mem::size_of::<Data>() * 2 + 24));
+                    for (k, v) in m.iter() {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+                Data::Set(s) => {
+                    bytes = bytes.saturating_add(s.len().saturating_mul(core::mem::size_of::<Data>() + 24));
+                    for item in s.iter() {
+                        stack.push(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.charge_bytes(bytes)
+    }
+
     /// Builds a fresh [`Fiber`] ready to call `callee(arg)` via a 3-instruction
     /// trampoline (`Con arg`, `Con callee`, `Call`).
     pub fn init_call(callee: Closure, arg: Data, call_span: Span) -> Fiber {
@@ -398,6 +463,8 @@ impl Fiber {
     /// Advances this fiber with a full [`ResumeSignal`] (supporting both value
     /// resumption and Lisp-style [`ResumeSignal::InvokeRestart`]).
     pub fn resume_signal(&mut self, input: Option<ResumeSignal>) -> Result<Step, Trace> {
+        let mut pending_error: Option<Trace> = None;
+
         if self.awaiting_effect {
             self.awaiting_effect = false;
             self.rearm_declined_prompts();
@@ -405,7 +472,11 @@ impl Fiber {
 
             match signal {
                 ResumeSignal::Value(val) => {
-                    self.stack.push_data(val);
+                    if let Err(trace) = self.charge_host_value(&val) {
+                        pending_error = Some(trace);
+                    } else {
+                        self.stack.push_data(val);
+                    }
                 }
                 ResumeSignal::InvokeRestart(name, arg) => match self.dispatch_restart(name, arg) {
                     Ok(Tick::Continue) => {}
@@ -414,28 +485,50 @@ impl Fiber {
                         return Ok(Step::Effect(effect));
                     }
                     Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
-                    Err(trace) => return self.handle_error_with_defers(trace),
+                    Err(trace) => pending_error = Some(trace),
                 },
             }
         }
 
-        self.drive_loop()
+        self.drive_loop(pending_error)
     }
 
-    /// Flat, single-stack interpreter loop executing bytecode, segmented
-    /// continuation prompts, and LIFO `defer` cleanups without recursive Rust
-    /// `Fiber` calls.
-    fn drive_loop(&mut self) -> Result<Step, Trace> {
+    /// Returns `true` when this fiber has exhausted its configured step or
+    /// memory budget (or is handling a budget/resource exhaustion trace), in
+    /// which case untrusted user `defer` bodies must NOT run.
+    #[inline]
+    fn is_budget_exhausted(&self, trace: &Trace) -> bool {
+        matches!(trace.kind(), "Budget" | "Resource")
+            || self.step_budget == Some(0)
+            || self
+                .memory_budget
+                .map(|limit| self.allocated_bytes >= limit)
+                .unwrap_or(false)
+    }
+
+    /// Flat, 100% iterative single-stack interpreter loop executing bytecode,
+    /// segmented continuation prompts, and LIFO `defer` cleanups without any
+    /// recursive Rust calls between error unwinding and execution.
+    fn drive_loop(&mut self, mut pending_error: Option<Trace>) -> Result<Step, Trace> {
         loop {
+            if let Some(trace) = pending_error.take() {
+                match self.prepare_error_with_defers(trace) {
+                    Ok(Some(step)) => return Ok(step),
+                    Ok(None) => {}
+                    Err(unwound) => return Err(unwound),
+                }
+            }
+
+            let mut step_error: Option<Trace> = None;
             while !self.is_terminated() {
                 if let Some(ref mut remaining) = self.step_budget {
                     if *remaining == 0 {
-                        let trace = Trace::error(
+                        step_error = Some(Trace::error(
                             "Budget",
                             "Fiber exceeded its configured instruction step budget",
                             vec![self.current_span()],
-                        );
-                        return self.handle_error_with_defers(trace);
+                        ));
+                        break;
                     }
                     *remaining -= 1;
                 }
@@ -450,12 +543,23 @@ impl Fiber {
                                 return Ok(Step::Effect(escaped));
                             }
                             Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
-                            Err(trace) => return self.handle_error_with_defers(trace),
+                            Err(trace) => {
+                                step_error = Some(trace);
+                                break;
+                            }
                         }
                     }
                     Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
-                    Err(trace) => return self.handle_error_with_defers(trace),
+                    Err(trace) => {
+                        step_error = Some(trace);
+                        break;
+                    }
                 }
+            }
+
+            if let Some(trace) = step_error {
+                pending_error = Some(trace);
+                continue;
             }
 
             let value = if self.stack.has_value_above_frame() {
@@ -486,29 +590,40 @@ impl Fiber {
         }
     }
 
-    /// Unwinds the error trace and runs any pending `defer` cleanups across
-    /// all live frames and prompts (innermost-first) directly on this fiber
-    /// before returning `Err(trace)`.
-    fn handle_error_with_defers(&mut self, trace: Trace) -> Result<Step, Trace> {
+    /// Prepares error unwinding and schedules pending `defer` cleanups onto
+    /// the current fiber without recursing into `drive_loop`.
+    /// Returns `Ok(None)` when `drive_loop` should continue running cleanups,
+    /// `Ok(Some(step))` on immediate yield/completion, or `Err(unwound)` when
+    /// no cleanups remain (or when step/memory budgets are exhausted).
+    fn prepare_error_with_defers(&mut self, trace: Trace) -> Result<Option<Step>, Trace> {
+        let skip_defers = self.is_budget_exhausted(&trace);
         let mut exec_order = Vec::new();
         self.drain_all_defers(&mut exec_order);
         let unwound = self.unwind_trace(trace);
         // After unwinding to root frame, keep `frame_exits` aligned with `stack.frames` (len 1).
         self.frame_exits.clear();
         self.frame_exits.push(FrameExit::default());
-        if exec_order.is_empty() {
+        if skip_defers || exec_order.is_empty() {
             return Err(unwound);
         }
         exec_order.reverse();
         match self.start_cleanup_queue(exec_order, CleanupFinish::PropagateError(unwound)) {
-            Ok(Tick::Continue) => self.drive_loop(),
+            Ok(Tick::Continue) => Ok(None),
             Ok(Tick::Yield(effect)) => {
                 self.awaiting_effect = true;
-                Ok(Step::Effect(effect))
+                Ok(Some(Step::Effect(effect)))
             }
-            Ok(Tick::Done(val)) => Ok(Step::Done(val)),
+            Ok(Tick::Done(val)) => Ok(Some(Step::Done(val))),
             Err(err) => Err(err),
         }
+    }
+
+    /// Unwinds the error trace and runs any pending `defer` cleanups across
+    /// all live frames and prompts (innermost-first) directly on this fiber
+    /// before returning `Err(trace)`.
+    pub fn abort_with_defers(&mut self, trace: Trace) -> Result<Step, Trace> {
+        self.awaiting_effect = false;
+        self.drive_loop(Some(trace))
     }
 
     /// Collects every pending `defer` cleanup from `self` (live frames,
@@ -698,16 +813,14 @@ impl Fiber {
                             "Effect"
                         };
                         let trace = Trace::error(kind, &msg, spans);
-                        self.awaiting_effect = false;
-                        step = self.handle_error_with_defers(trace)?;
+                        step = self.abort_with_defers(trace)?;
                     }
                     None => {
                         if effect.is_warning() {
                             step = self.resume_signal(Some(ResumeSignal::Value(Data::Unit)))?;
                         } else {
                             let trace = self.build_unhandled_effect_trace(&effect);
-                            self.awaiting_effect = false;
-                            step = self.handle_error_with_defers(trace)?;
+                            step = self.abort_with_defers(trace)?;
                         }
                     }
                 },
@@ -858,6 +971,11 @@ impl Fiber {
             Data::Lambda(lambda) => lambda,
             _ => unreachable!("Expected a lambda to be wrapped with a closure"),
         };
+
+        self.charge_bytes(
+            core::mem::size_of::<Closure>()
+                .saturating_add(lambda.captures.len().saturating_mul(core::mem::size_of::<Upvalue>())),
+        )?;
 
         let mut closure = Closure::wrap(Arc::clone(&lambda));
 

@@ -163,6 +163,16 @@ impl Reader {
     }
 
     fn enter_group(&mut self, delim: Spanned<Delim>) -> Result<Spanned<TokenTree>, Syntax> {
+        const MAX_NESTING_DEPTH: usize = 128;
+        if self.opening.len() >= MAX_NESTING_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Maximum delimiter nesting depth ({}) exceeded",
+                    MAX_NESTING_DEPTH
+                ),
+                &delim.span,
+            ));
+        }
         self.opening.push(delim.clone());
 
         let tree = match delim.item {
@@ -189,7 +199,7 @@ impl Reader {
         let error = Syntax::error(
             &format!(
                 "Mismatched opening {} and closing {}",
-                closing_delim.item, opening_delim.item,
+                opening_delim.item, closing_delim.item,
             ),
             &Span::combine(&opening_delim.span, &closing_delim.span),
         )

@@ -16,6 +16,7 @@ use crate::{
 };
 
 const OP_CHARS: &str = "!$%&*+,-./:<=>?@^|~";
+const MAX_INTERPOLATION_DEPTH: usize = 64;
 
 macro_rules! RemainingIter {
     () => { Peekable<impl Iterator<Item = char>> };
@@ -26,6 +27,7 @@ pub struct Lexer {
     source: Arc<Source>,
     index: usize,
     end: usize,
+    depth: usize,
     tokens: Tokens,
 }
 
@@ -35,17 +37,32 @@ impl Lexer {
     pub fn lex(source: Arc<Source>) -> Result<Spanned<Tokens>, Syntax> {
         let len = source.contents.len();
         let span = Span::new(&source, 0, len);
-        let tokens = Self::lex_range(source, 0, len)?;
+        let tokens = Self::lex_range(source, 0, len, 0)?;
         Ok(Spanned::new(tokens, span))
     }
 
     /// Lexes byte slice `start..end` of `source`, preserving exact original
     /// source spans (used recursively for `#{expr}` string interpolation).
-    fn lex_range(source: Arc<Source>, start: usize, end: usize) -> Result<Tokens, Syntax> {
+    fn lex_range(
+        source: Arc<Source>,
+        start: usize,
+        end: usize,
+        depth: usize,
+    ) -> Result<Tokens, Syntax> {
+        if depth > MAX_INTERPOLATION_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Maximum string interpolation nesting depth ({}) exceeded",
+                    MAX_INTERPOLATION_DEPTH
+                ),
+                &Span::point(&source, start),
+            ));
+        }
         let mut lexer = Lexer {
             source,
             index: start,
             end,
+            depth,
             tokens: vec![],
         };
 
@@ -146,52 +163,113 @@ impl Lexer {
         (wrap(inside), len)
     }
 
-    fn string(&self, remaining: RemainingIter!()) -> Result<(Token, usize), Syntax> {
-        // expects opening quote to have been parsed
-        let mut len = 1;
-        let mut escape = false;
+    /// Decodes a string escape sequence starting immediately after `\` at byte
+    /// offset `pos`, returning `(decoded_char, next_byte_pos)`.
+    /// Supports `\"`, `\\`, `\#`, `\n`, `\r`, `\t`, `\0`, `\xHH`, and `\u{H...}`.
+    fn decode_escape(&self, pos: usize) -> Result<(char, usize), Syntax> {
+        if pos >= self.end {
+            return Err(Syntax::error(
+                "Unexpected end of source after `\\` in string literal",
+                &Span::point(&self.source, pos),
+            ));
+        }
+        let ch = self.source.contents[pos..self.end].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        match ch {
+            '"' => Ok(('"', pos + 1)),
+            '\\' => Ok(('\\', pos + 1)),
+            '#' => Ok(('#', pos + 1)),
+            'n' => Ok(('\n', pos + 1)),
+            'r' => Ok(('\r', pos + 1)),
+            't' => Ok(('\t', pos + 1)),
+            '0' => Ok(('\0', pos + 1)),
+            'x' => {
+                let hex_start = pos + 1;
+                let hex_end = hex_start.saturating_add(2);
+                if hex_end > self.end || !self.source.contents.is_char_boundary(hex_end) {
+                    return Err(Syntax::error(
+                        "Expected 2 hexadecimal digits after `\\x` escape",
+                        &Span::new(&self.source, pos.saturating_sub(1), self.end - pos.saturating_sub(1)),
+                    ));
+                }
+                let hex = &self.source.contents[hex_start..hex_end];
+                let byte = u8::from_str_radix(hex, 16).map_err(|_| {
+                    Syntax::error(
+                        &format!("Invalid hexadecimal escape `\\x{}`", hex),
+                        &Span::new(&self.source, pos.saturating_sub(1), 4),
+                    )
+                })?;
+                Ok((char::from(byte), hex_end))
+            }
+            'u' => {
+                let brace_pos = pos + 1;
+                if brace_pos >= self.end
+                    || !self.source.contents[brace_pos..self.end].starts_with('{')
+                {
+                    return Err(Syntax::error(
+                        "Expected `{...}` after `\\u` Unicode escape (e.g. `\\u{1F600}`)",
+                        &Span::new(&self.source, pos.saturating_sub(1), 2),
+                    ));
+                }
+                let hex_start = brace_pos + 1;
+                let rest = &self.source.contents[hex_start..self.end];
+                let Some(close_rel) = rest.find('}') else {
+                    return Err(Syntax::error(
+                        "Unclosed `\\u{...}` Unicode escape in string literal",
+                        &Span::new(&self.source, pos.saturating_sub(1), 3),
+                    ));
+                };
+                let hex = &rest[..close_rel];
+                if hex.is_empty() || hex.len() > 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Invalid Unicode escape `\\u{{{}}}` (expected 1 to 6 hex digits)",
+                            hex
+                        ),
+                        &Span::new(&self.source, pos.saturating_sub(1), 4 + close_rel),
+                    ));
+                }
+                let code = u32::from_str_radix(hex, 16).unwrap();
+                let decoded = char::from_u32(code).ok_or_else(|| {
+                    Syntax::error(
+                        &format!("Invalid Unicode scalar value `\\u{{{}}}`", hex),
+                        &Span::new(&self.source, pos.saturating_sub(1), 4 + close_rel),
+                    )
+                })?;
+                Ok((decoded, hex_start + close_rel + 1))
+            }
+            o => Err(Syntax::error_with_note(
+                &format!("Unknown escape code `\\{}` in string literal", o),
+                Note::new_with_hint(
+                    "To include a single backslash `\\`, escape it first: `\\\\`",
+                    &Span::new(&self.source, pos, ch_len),
+                ),
+            )),
+        }
+    }
+
+    fn string(&self) -> Result<(Token, usize), Syntax> {
+        let mut pos = self.index + 1; // skip opening '"'
         let mut string = String::new();
 
-        for c in remaining {
+        while pos < self.end {
+            let c = self.source.contents[pos..self.end].chars().next().unwrap();
             let bytes = c.len_utf8();
-            len += bytes;
-            if escape {
-                escape = false;
-                // TODO: nesting expression inside strings for splicing
-                // TODO: \x and \u{..} for ascii and unicode
-                // TODO: maybe add parsing escape codes to later step?
-                string.push(match c {
-                    '"' => '"',
-                    '\\' => '\\',
-                    '#' => '#',
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    '0' => '\0',
-                    o => {
-                        return Err(
-                            Syntax::error_with_note(
-                                &format!("Unknown escape code `\\{}` in string literal", o),
-                                Note::new_with_hint(
-                                    "To include a single backslash `\\`, escape it first: `\\\\`",
-                                    &Span::new(&self.source, self.index + len - bytes, bytes),
-                                ),
-                            ), // TODO: add help note about backslash escape
-                        )
-                    }
-                })
+            if c == '\\' {
+                let (decoded, next_pos) = self.decode_escape(pos + 1)?;
+                string.push(decoded);
+                pos = next_pos;
+            } else if c == '"' {
+                return Ok((Token::Lit(Lit::String(string)), (pos + 1) - self.index));
             } else {
-                match c {
-                    '\\' => escape = true,
-                    '\"' => return Ok((Token::Lit(Lit::String(string)), len)),
-                    c => string.push(c),
-                }
+                string.push(c);
+                pos += bytes;
             }
         }
 
         Err(Syntax::error(
             "Unexpected end of source while parsing string literal",
-            &Span::point(&self.source, self.index + len),
+            &Span::point(&self.source, pos),
         ))
     }
 
@@ -231,7 +309,6 @@ impl Lexer {
         let mut lit_buf = String::new();
         let mut lit_start = pos;
         let mut part_count = 0usize;
-        let mut escape = false;
 
         let push_lit_part = |tokens: &mut Tokens,
                              source: &Arc<Source>,
@@ -257,34 +334,10 @@ impl Lexer {
             let ch = self.source.contents[pos..self.end].chars().next().unwrap();
             let ch_len = ch.len_utf8();
 
-            if escape {
-                escape = false;
-                let unescaped = match ch {
-                    '"' => '"',
-                    '\\' => '\\',
-                    '#' => '#',
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    '0' => '\0',
-                    o => {
-                        return Err(Syntax::error_with_note(
-                            &format!("Unknown escape code `\\{}` in string literal", o),
-                            Note::new_with_hint(
-                                "To include a single backslash `\\`, escape it first: `\\\\`",
-                                &Span::new(&self.source, pos, ch_len),
-                            ),
-                        ))
-                    }
-                };
-                lit_buf.push(unescaped);
-                pos += ch_len;
-                continue;
-            }
-
             if ch == '\\' {
-                escape = true;
-                pos += 1;
+                let (unescaped, next_pos) = self.decode_escape(pos + 1)?;
+                lit_buf.push(unescaped);
+                pos = next_pos;
                 continue;
             }
 
@@ -369,7 +422,8 @@ impl Lexer {
                     ));
                 }
 
-                let inner_tokens = Self::lex_range(Arc::clone(&self.source), expr_start, expr_end)?;
+                let inner_tokens =
+                    Self::lex_range(Arc::clone(&self.source), expr_start, expr_end, self.depth + 1)?;
                 if part_count > 0 {
                     self.tokens
                         .push(Spanned::new(Token::Op("+".to_string()), expr_span.clone()));
@@ -539,41 +593,61 @@ impl Lexer {
         let mut len = self
             .take_while(&mut remaining, |_| (), |n| n.is_digit(10))
             .1;
+        let mut is_float = false;
 
-        match remaining.next() {
-            // There's a decimal point (not `..` range and not `.field` access),
-            // so we parse as a float.
-            Some('.')
-                if !matches!(remaining.peek(), Some(&'.') | Some(&'_'))
-                    && !remaining.peek().is_some_and(|c| c.is_alphabetic()) =>
+        // Optional decimal fraction (not `..` range and not `.field` access)
+        if matches!(remaining.peek(), Some(&'.')) {
+            let after_dot = &self.source.contents[self.index + len + 1..self.end];
+            let next_after_dot = after_dot.chars().next();
+            if !matches!(next_after_dot, Some('.') | Some('_'))
+                && !next_after_dot.is_some_and(|c| c.is_alphabetic())
             {
-                len += 1; // for the '.'
+                remaining.next(); // consume '.'
+                len += 1;
                 len += self
                     .take_while(&mut remaining, |_| (), |n| n.is_digit(10))
                     .1;
-                let float = f64::from_str(self.grab_from_index(len)).map_err(|_| {
-                    Syntax::error(
-                        "Float literal does not fit in a 64-bit floating-point number",
-                        &Span::new(&self.source, self.index, len),
-                    )
-                })?;
-                Ok((Token::Lit(Lit::Float(float)), len))
+                is_float = true;
             }
-            // There's an 'e', so we parse using scientific notation
-            Some('e') => Err(Syntax::error(
-                "Scientific notation for floating-point is WIP!",
-                &Span::point(&self.source, self.index),
-            )),
-            // Nothing of use, wrap up what we have so far
-            _ => {
-                let integer = i64::from_str(self.grab_from_index(len)).map_err(|_| {
-                    Syntax::error(
-                        "Decimal literal too large to fit in a signed 64-bit integer",
-                        &Span::new(&self.source, self.index, len),
-                    )
-                })?;
-                Ok((Token::Lit(Lit::Integer(integer)), len))
+        }
+
+        // Optional scientific notation exponent (`e`/`E` with optional `+`/`-` and digits)
+        if matches!(remaining.peek(), Some(&'e') | Some(&'E')) {
+            remaining.next();
+            len += 1;
+            if matches!(remaining.peek(), Some(&'+') | Some(&'-')) {
+                remaining.next();
+                len += 1;
             }
+            let exp_digits = self
+                .take_while(&mut remaining, |_| (), |n| n.is_digit(10))
+                .1;
+            if exp_digits == 0 {
+                return Err(Syntax::error(
+                    "Expected exponent digits in floating-point literal",
+                    &Span::new(&self.source, self.index, len),
+                ));
+            }
+            len += exp_digits;
+            is_float = true;
+        }
+
+        if is_float {
+            let float = f64::from_str(self.grab_from_index(len)).map_err(|_| {
+                Syntax::error(
+                    "Float literal does not fit in a 64-bit floating-point number",
+                    &Span::new(&self.source, self.index, len),
+                )
+            })?;
+            Ok((Token::Lit(Lit::Float(float)), len))
+        } else {
+            let integer = i64::from_str(self.grab_from_index(len)).map_err(|_| {
+                Syntax::error(
+                    "Decimal literal too large to fit in a signed 64-bit integer",
+                    &Span::new(&self.source, self.index, len),
+                )
+            })?;
+            Ok((Token::Lit(Lit::Integer(integer)), len))
         }
     }
 
@@ -681,7 +755,7 @@ impl Lexer {
             }
 
             // String
-            '"' => self.string(remaining)?,
+            '"' => self.string()?,
 
             // TODO: choose characters for operator set
             // don't have both a list and `is_ascii_punctuation`

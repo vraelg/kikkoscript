@@ -61,8 +61,20 @@ impl Fiber {
     }
 
     /// Splices a detached [`StackSegment`] back onto this fiber's live call
-    /// stack, relocating all frame indices and prompt base frames.
-    fn splice_segment(&mut self, mut seg: StackSegment) {
+    /// stack, relocating all frame indices and prompt base frames while
+    /// enforcing `self.max_frames`.
+    fn splice_segment(&mut self, mut seg: StackSegment) -> Result<(), Trace> {
+        let resulting_frames = self.stack.frame_depth().saturating_add(seg.frames.len());
+        if resulting_frames > self.max_frames {
+            return Err(Trace::error(
+                "StackOverflow",
+                &format!(
+                    "Maximum call stack depth ({}) exceeded while resuming continuation",
+                    self.max_frames
+                ),
+                vec![self.current_span()],
+            ));
+        }
         let old_closure = mem::replace(&mut self.closure, seg.closure);
         let old_ip = mem::replace(&mut self.ip, seg.ip);
         let caller_suspend = Suspend {
@@ -77,6 +89,7 @@ impl Fiber {
             p.base_frame += base_frame_offset;
         }
         self.prompts.extend(seg.prompts);
+        Ok(())
     }
 
     /// Dispatches a yielded [`Effect`] outward across live [`Prompt`]s starting
@@ -122,6 +135,12 @@ impl Fiber {
                     }
                     let seg_closure = mem::replace(&mut self.closure, caller_suspend.closure);
                     let seg_ip = mem::replace(&mut self.ip, caller_suspend.ip);
+
+                    let seg_bytes = seg_frames
+                        .len()
+                        .saturating_mul(core::mem::size_of::<usize>())
+                        .saturating_add(seg_slots.len().saturating_mul(core::mem::size_of::<crate::vm::slot::Slot>()));
+                    self.charge_bytes(seg_bytes)?;
 
                     let segment = StackSegment {
                         closure: seg_closure,
@@ -411,11 +430,34 @@ impl Fiber {
         let mut callee = self.stack.pop_data();
         let arg = self.stack.pop_data();
         let mut pinned_protocols: Vec<ProtocolHandle> = Vec::new();
+        const MAX_PROTOCOL_HOPS: usize = 16;
+        let mut protocol_hops: usize = 0;
 
         let fun = loop {
             match callee {
                 Data::Closure(c) => break *c,
                 Data::ProtocolMethod(pm) => {
+                    protocol_hops += 1;
+                    if protocol_hops > MAX_PROTOCOL_HOPS {
+                        return Err(Trace::error(
+                            "Protocol",
+                            &format!(
+                                "Protocol dispatch exceeded maximum delegation depth ({})",
+                                MAX_PROTOCOL_HOPS
+                            ),
+                            vec![self.current_span()],
+                        ));
+                    }
+                    if let Some(ref mut remaining) = self.step_budget {
+                        if *remaining == 0 {
+                            return Err(Trace::error(
+                                "Budget",
+                                "Fiber exceeded its configured instruction step budget",
+                                vec![self.current_span()],
+                            ));
+                        }
+                        *remaining -= 1;
+                    }
                     let (proto_ref, method) = *pm;
                     let Some(proto) = proto_ref.upgrade() else {
                         return Err(Trace::error(
@@ -481,6 +523,7 @@ impl Fiber {
                     let res = hf.invoke(arg).map_err(|msg| {
                         Trace::error("HostFn", &msg, vec![self.current_span()])
                     })?;
+                    self.charge_host_value(&res)?;
                     self.stack.push_data(res);
                     self.next();
                     return Ok(Tick::Continue);
@@ -535,7 +578,7 @@ impl Fiber {
                             declined: false,
                         },
                     });
-                    self.splice_segment(cont.segment);
+                    self.splice_segment(cont.segment)?;
                     self.stack.push_data(arg);
                     return Ok(Tick::Continue);
                 }
@@ -606,7 +649,7 @@ impl Fiber {
                             declined: false,
                         },
                     });
-                    self.splice_segment(cont.segment);
+                    self.splice_segment(cont.segment)?;
                     return self.dispatch_restart(restart_name, restart_arg);
                 }
                 Data::RestartChecker(names) => {
@@ -661,7 +704,7 @@ impl Fiber {
                             declined: true,
                         },
                     });
-                    self.splice_segment(cont.segment);
+                    self.splice_segment(cont.segment)?;
                     return self.dispatch_yield(cont.original_effect, declined_prompt_idx);
                 }
                 o => {
@@ -682,7 +725,15 @@ impl Fiber {
         self.enter_closure(fun, arg, tail_locals)?;
         if !pinned_protocols.is_empty() {
             if let Some(exit) = self.frame_exits.last_mut() {
-                exit.pinned_protocols.extend(pinned_protocols);
+                for proto in pinned_protocols {
+                    if !exit
+                        .pinned_protocols
+                        .iter()
+                        .any(|existing| Arc::ptr_eq(&existing.0, &proto.0))
+                    {
+                        exit.pinned_protocols.push(proto);
+                    }
+                }
             }
         }
         Ok(Tick::Continue)
@@ -696,6 +747,7 @@ impl Fiber {
             Data::Closure(c) => *c,
             other => unreachable!("Expected defer cleanup Closure, found {:?}", other),
         };
+        self.charge_bytes(core::mem::size_of::<(Closure, crate::common::span::Span)>())?;
         let span = self.current_span();
         if let Some(exit) = self.frame_exits.last_mut() {
             exit.defers.push((closure, span));
@@ -829,6 +881,13 @@ impl Fiber {
                 Data::record(fields),
             ))));
         }
+
+        self.charge_bytes(
+            pairs
+                .len()
+                .saturating_mul(tags.len().max(1))
+                .saturating_mul(core::mem::size_of::<Data>() + 48),
+        )?;
 
         let mut replaced = Vec::new();
         {

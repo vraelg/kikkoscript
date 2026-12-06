@@ -1544,10 +1544,10 @@ evens = filter (x -> x % 2 == 0, rev)
 mapped = map (x -> x + 1, evens)
 (len, count rev, count mapped, first mapped)
 "#;
-    let mut host = Host::sandbox(2_000_000).with_memory_budget(256 * 1024);
+    let mut host = Host::sandbox(2_000_000).with_memory_budget(1024 * 1024);
     let val = host
         .eval_str(linear_src)
-        .expect("2,000-element O(N) list pipeline should fit in 256 KB budget");
+        .expect("2,000-element O(N) list pipeline should fit in 1 MB budget");
     assert_eq!(
         val,
         Data::tuple(vec![

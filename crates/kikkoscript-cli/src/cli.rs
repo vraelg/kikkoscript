@@ -86,9 +86,18 @@ impl Cli {
         match cmd {
             "-h" | "--help" | "help" => Ok(Cli::Help),
             "-V" | "--version" => Ok(Cli::Version),
-            "new" => Ok(Cli::New(parse_package("new", rest)?)),
-            "test" => Ok(Cli::Test(parse_package("test", rest)?)),
-            "run" => Ok(Cli::Run(parse_package("run", rest)?)),
+            "new" => match parse_package("new", rest)? {
+                Some(pkg) => Ok(Cli::New(pkg)),
+                None => Ok(Cli::Help),
+            },
+            "test" => match parse_package("test", rest)? {
+                Some(pkg) => Ok(Cli::Test(pkg)),
+                None => Ok(Cli::Help),
+            },
+            "run" => match parse_package("run", rest)? {
+                Some(pkg) => Ok(Cli::Run(pkg)),
+                None => Ok(Cli::Help),
+            },
             "repl" => {
                 if rest.iter().any(|a| a == "-h" || a == "--help") {
                     return Ok(Cli::Help);
@@ -108,11 +117,11 @@ impl Cli {
     }
 }
 
-fn parse_package(cmd: &str, args: &[String]) -> Result<Package, String> {
+fn parse_package(cmd: &str, args: &[String]) -> Result<Option<Package>, String> {
     let mut path: Option<String> = None;
     for arg in args {
         if arg == "-h" || arg == "--help" {
-            return Err(HELP_TEXT.to_string());
+            return Ok(None);
         }
         if arg.starts_with('-') {
             return Err(format!("Unknown flag `{}` for `kk {}`", arg, cmd));
@@ -126,7 +135,7 @@ fn parse_package(cmd: &str, args: &[String]) -> Result<Package, String> {
         path = Some(arg.clone());
     }
     let resolved = package_dir(OsStr::new(path.as_deref().unwrap_or(".")));
-    Ok(Package { path: resolved })
+    Ok(Some(Package { path: resolved }))
 }
 
 fn parse_check(args: &[String]) -> Result<Cli, String> {
@@ -234,6 +243,9 @@ mod tests {
                 types: TypeSystem::Hm,
             })
         );
+        assert_eq!(Cli::parse_args(&s(&["new", "--help"])).unwrap(), Cli::Help);
+        assert_eq!(Cli::parse_args(&s(&["run", "--help"])).unwrap(), Cli::Help);
+        assert_eq!(Cli::parse_args(&s(&["test", "-h"])).unwrap(), Cli::Help);
         assert!(Cli::parse_args(&s(&["bogus"])).is_err());
         assert!(Cli::parse_args(&s(&["check", "--types=nope"])).is_err());
     }

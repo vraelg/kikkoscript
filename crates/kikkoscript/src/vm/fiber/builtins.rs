@@ -130,6 +130,7 @@ impl Fiber {
                         "rat",
                     )));
                 }
+                self.charge_bytes(core::mem::size_of::<Rat>())?;
                 match Rat::new(num as i128, den as i128) {
                     Ok(r) => Ok(BuiltinOutcome::Value(Data::rat(r))),
                     Err(msg) => Ok(BuiltinOutcome::Condition(simple_condition(
@@ -141,6 +142,7 @@ impl Fiber {
             }
             Builtin::RatFromInt => {
                 let n = expect_int(arg, "rat-from-int")?;
+                self.charge_bytes(core::mem::size_of::<Rat>())?;
                 Ok(BuiltinOutcome::Value(Data::rat(Rat::from_int(n))))
             }
             Builtin::RatNum => {
@@ -384,6 +386,13 @@ impl Fiber {
             }
             Builtin::BytesWriteU32Be => {
                 let n = expect_int(arg, "bytes-write-u32-be")?;
+                if !(0..=(u32::MAX as i64)).contains(&n) {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Invalid-Range",
+                        "bytes-write-u32-be",
+                        format!("Value {} is outside unsigned 32-bit range 0..=4294967295", n),
+                    )));
+                }
                 self.charge_bytes(4)?;
                 Ok(BuiltinOutcome::Value(Data::bytes(
                     (n as u32).to_be_bytes().to_vec(),
@@ -417,7 +426,15 @@ impl Fiber {
             }
 
             Builtin::F64Zeros => {
-                let len = expect_int(arg, "f64-zeros")?.max(0) as usize;
+                let raw_len = expect_int(arg, "f64-zeros")?;
+                if raw_len < 0 {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Invalid-Length",
+                        "f64-zeros",
+                        format!("F64Array length {} cannot be negative", raw_len),
+                    )));
+                }
+                let len = raw_len as usize;
                 self.charge_bytes(len.saturating_mul(core::mem::size_of::<f64>()))?;
                 Ok(BuiltinOutcome::Value(Data::float_array(vec![0.0; len])))
             }
@@ -564,6 +581,30 @@ impl Fiber {
                 }
                 Ok(BuiltinOutcome::Value(Data::FloatArray(vals)))
             }
+            Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::FloatToInt => {
+                let op = builtin.name();
+                let f = expect_float(arg, op)?;
+                let v = match builtin {
+                    Builtin::Floor => math::floor(f),
+                    Builtin::Ceil => math::ceil(f),
+                    Builtin::Round => math::round(f),
+                    Builtin::FloatToInt => f,
+                    _ => unreachable!(),
+                };
+                // `i64::MIN as f64 == -2^63` (exact); `i64::MAX as f64` rounds up to `2^63`.
+                const TWO_POW_63: f64 = 9223372036854775808.0;
+                if !v.is_finite() || v < (i64::MIN as f64) || v >= TWO_POW_63 {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Invalid-Float",
+                        op,
+                        format!(
+                            "`{}` cannot convert non-finite or out-of-range Float '{}' to Int (i64)",
+                            op, f
+                        ),
+                    )));
+                }
+                Ok(BuiltinOutcome::Value(Data::Integer(v as i64)))
+            }
             other => self.call_builtin(other, arg).map(BuiltinOutcome::Value),
         }
     }
@@ -652,6 +693,11 @@ impl Fiber {
             },
             Builtin::MapFrom => match arg {
                 Data::List(items) => {
+                    self.charge_bytes(
+                        items
+                            .len()
+                            .saturating_mul(core::mem::size_of::<Data>() * 2 + 24),
+                    )?;
                     let raw = items.into_vec();
                     let mut out = BTreeMap::new();
                     for item in raw {
@@ -676,6 +722,13 @@ impl Fiber {
             Builtin::MapAssoc => {
                 let (m_data, key, val) = expect_tuple3(arg, "map-assoc")?;
                 let mut m = expect_map(m_data, "map-assoc")?;
+                let entry_bytes = core::mem::size_of::<Data>() * 2 + 24;
+                let needed = if m.strong_count() == 1 {
+                    entry_bytes
+                } else {
+                    m.len().saturating_add(1).saturating_mul(entry_bytes)
+                };
+                self.charge_bytes(needed)?;
                 m.make_mut().insert(key, val);
                 Ok(Data::Map(m))
             }
@@ -683,6 +736,12 @@ impl Fiber {
                 let (m_data, key) = expect_tuple2(arg, "map-dissoc")?;
                 let mut m = expect_map(m_data, "map-dissoc")?;
                 if m.contains_key(&key) {
+                    if m.strong_count() > 1 {
+                        self.charge_bytes(
+                            m.len()
+                                .saturating_mul(core::mem::size_of::<Data>() * 2 + 24),
+                        )?;
+                    }
                     m.make_mut().remove(&key);
                 }
                 Ok(Data::Map(m))
@@ -692,6 +751,15 @@ impl Fiber {
                 let mut left = expect_map(l_data, "map-merge")?;
                 let right = expect_map(r_data, "map-merge")?;
                 if !right.is_empty() {
+                    let entry_bytes = core::mem::size_of::<Data>() * 2 + 24;
+                    let needed = if left.strong_count() == 1 {
+                        right.len().saturating_mul(entry_bytes)
+                    } else {
+                        left.len()
+                            .saturating_add(right.len())
+                            .saturating_mul(entry_bytes)
+                    };
+                    self.charge_bytes(needed)?;
                     let target = left.make_mut();
                     if right.strong_count() == 1 {
                         for (k, v) in right.into_btree_map() {
@@ -716,14 +784,17 @@ impl Fiber {
             }
             Builtin::MapKeys => {
                 let m = expect_map(arg, "map-keys")?;
+                self.charge_bytes(m.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 Ok(Data::list(m.keys().cloned().collect()))
             }
             Builtin::MapVals => {
                 let m = expect_map(arg, "map-vals")?;
+                self.charge_bytes(m.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 Ok(Data::list(m.values().cloned().collect()))
             }
             Builtin::MapEntries => {
                 let m = expect_map(arg, "map-entries")?;
+                self.charge_bytes(m.len().saturating_mul(core::mem::size_of::<Data>() * 3))?;
                 Ok(Data::list(
                     m.iter()
                         .map(|(k, v)| Data::tuple(vec![k.clone(), v.clone()]))
@@ -739,6 +810,11 @@ impl Fiber {
             },
             Builtin::SetFrom => match arg {
                 Data::List(items) => {
+                    self.charge_bytes(
+                        items
+                            .len()
+                            .saturating_mul(core::mem::size_of::<Data>() + 24),
+                    )?;
                     let out: BTreeSet<Data> = items.into_vec().into_iter().collect();
                     Ok(Data::set(out))
                 }
@@ -751,6 +827,13 @@ impl Fiber {
                 let (s_data, item) = expect_tuple2(arg, "set-conj")?;
                 let mut s = expect_set(s_data, "set-conj")?;
                 if !s.contains(&item) {
+                    let entry_bytes = core::mem::size_of::<Data>() + 24;
+                    let needed = if s.strong_count() == 1 {
+                        entry_bytes
+                    } else {
+                        s.len().saturating_add(1).saturating_mul(entry_bytes)
+                    };
+                    self.charge_bytes(needed)?;
                     s.make_mut().insert(item);
                 }
                 Ok(Data::Set(s))
@@ -759,6 +842,11 @@ impl Fiber {
                 let (s_data, item) = expect_tuple2(arg, "set-disj")?;
                 let mut s = expect_set(s_data, "set-disj")?;
                 if s.contains(&item) {
+                    if s.strong_count() > 1 {
+                        self.charge_bytes(
+                            s.len().saturating_mul(core::mem::size_of::<Data>() + 24),
+                        )?;
+                    }
                     s.make_mut().remove(&item);
                 }
                 Ok(Data::Set(s))
@@ -777,6 +865,15 @@ impl Fiber {
                 let mut left = expect_set(l_data, "set-union")?;
                 let right = expect_set(r_data, "set-union")?;
                 if !right.is_empty() {
+                    let entry_bytes = core::mem::size_of::<Data>() + 24;
+                    let needed = if left.strong_count() == 1 {
+                        right.len().saturating_mul(entry_bytes)
+                    } else {
+                        left.len()
+                            .saturating_add(right.len())
+                            .saturating_mul(entry_bytes)
+                    };
+                    self.charge_bytes(needed)?;
                     let target = left.make_mut();
                     if right.strong_count() == 1 {
                         for item in right.into_btree_set() {
@@ -794,6 +891,8 @@ impl Fiber {
                 let (l_data, r_data) = expect_tuple2(arg, "set-intersect")?;
                 let left = expect_set(l_data, "set-intersect")?;
                 let right = expect_set(r_data, "set-intersect")?;
+                let cap = left.len().min(right.len());
+                self.charge_bytes(cap.saturating_mul(core::mem::size_of::<Data>() + 24))?;
                 let out: BTreeSet<Data> = left.intersection(&right).cloned().collect();
                 Ok(Data::set(out))
             }
@@ -802,6 +901,12 @@ impl Fiber {
                 let mut left = expect_set(l_data, "set-diff")?;
                 let right = expect_set(r_data, "set-diff")?;
                 if !right.is_empty() && !left.is_empty() {
+                    if left.strong_count() > 1 {
+                        self.charge_bytes(
+                            left.len()
+                                .saturating_mul(core::mem::size_of::<Data>() + 24),
+                        )?;
+                    }
                     let target = left.make_mut();
                     for item in right.iter() {
                         target.remove(item);
@@ -811,6 +916,7 @@ impl Fiber {
             }
             Builtin::SetToList => {
                 let s = expect_set(arg, "set-to-list")?;
+                self.charge_bytes(s.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 Ok(Data::list(s.iter().cloned().collect()))
             }
             Builtin::StrLen => {
@@ -876,7 +982,9 @@ impl Fiber {
             }
             Builtin::StrTrim => {
                 let s = expect_str(arg, "str-trim")?;
-                Ok(Data::string(s.trim()))
+                let trimmed = s.trim();
+                self.charge_bytes(trimmed.len())?;
+                Ok(Data::string(trimmed))
             }
             Builtin::StrContains => {
                 let (s_data, sub_data) = expect_tuple2(arg, "str-contains")?;
@@ -943,10 +1051,10 @@ impl Fiber {
             }
             Builtin::StrGraphemes => {
                 let s = expect_str(arg, "str-graphemes")?;
-                let clusters = split_graphemes(&s);
-                self.charge_bytes(
-                    s.len().saturating_add(clusters.len().saturating_mul(core::mem::size_of::<Data>())),
-                )?;
+                // Pre-charge input bytes before running UAX #29 segmentation.
+                self.charge_bytes(s.len())?;
+                let clusters = super::grapheme::split_graphemes(&s);
+                self.charge_bytes(clusters.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 Ok(Data::list(clusters.into_iter().map(Data::string).collect()))
             }
             Builtin::StrSlice => {
@@ -960,9 +1068,12 @@ impl Fiber {
                 if lo >= hi || lo >= char_len {
                     Ok(Data::string(""))
                 } else {
-                    let sliced: String = s.chars().skip(lo).take(hi - lo).collect();
-                    self.charge_bytes(sliced.len())?;
-                    Ok(Data::string(sliced))
+                    // Pre-charge exact slice byte length before allocating.
+                    let byte_lo = s.char_indices().nth(lo).map(|(b, _)| b).unwrap_or(s.len());
+                    let byte_hi = s.char_indices().nth(hi).map(|(b, _)| b).unwrap_or(s.len());
+                    let slice = &s[byte_lo..byte_hi];
+                    self.charge_bytes(slice.len())?;
+                    Ok(Data::string(slice))
                 }
             }
             Builtin::ToString => match arg {
@@ -1048,8 +1159,12 @@ impl Fiber {
                         Ok(Data::Integer(x.clamp(min_b, max_b)))
                     }
                     (Data::Float(x), Data::Float(a), Data::Float(b)) => {
-                        let (min_b, max_b) = if a <= b { (a, b) } else { (b, a) };
-                        Ok(Data::Float(x.clamp(min_b, max_b)))
+                        if x.is_nan() || a.is_nan() || b.is_nan() {
+                            Ok(Data::Float(f64::NAN))
+                        } else {
+                            let (min_b, max_b) = if a <= b { (a, b) } else { (b, a) };
+                            Ok(Data::Float(x.clamp(min_b, max_b)))
+                        }
                     }
                     (Data::Rat(x), Data::Rat(a), Data::Rat(b)) => {
                         let (min_b, max_b) = if *a <= *b { (*a, *b) } else { (*b, *a) };
@@ -1061,18 +1176,6 @@ impl Fiber {
                     ))),
                 }
             }
-            Builtin::Floor => match arg {
-                Data::Float(f) => Ok(Data::Integer(math::floor(f) as i64)),
-                other => Err(type_err(&format!("`floor` expects a Float, found '{}'", other))),
-            },
-            Builtin::Ceil => match arg {
-                Data::Float(f) => Ok(Data::Integer(math::ceil(f) as i64)),
-                other => Err(type_err(&format!("`ceil` expects a Float, found '{}'", other))),
-            },
-            Builtin::Round => match arg {
-                Data::Float(f) => Ok(Data::Integer(math::round(f) as i64)),
-                other => Err(type_err(&format!("`round` expects a Float, found '{}'", other))),
-            },
             Builtin::Sqrt => match arg {
                 Data::Float(f) => Ok(Data::Float(math::sqrt(f))),
                 other => Err(type_err(&format!("`sqrt` expects a Float, found '{}'", other))),
@@ -1101,13 +1204,6 @@ impl Fiber {
                 Data::Integer(n) => Ok(Data::Float(n as f64)),
                 other => Err(type_err(&format!(
                     "`int-to-float` expects an Int, found '{}'",
-                    other
-                ))),
-            },
-            Builtin::FloatToInt => match arg {
-                Data::Float(f) => Ok(Data::Integer(f as i64)),
-                other => Err(type_err(&format!(
-                    "`float-to-int` expects a Float, found '{}'",
                     other
                 ))),
             },
@@ -1212,7 +1308,11 @@ impl Fiber {
                     other
                 ))),
             },
-            Builtin::RatNew
+            Builtin::Floor
+            | Builtin::Ceil
+            | Builtin::Round
+            | Builtin::FloatToInt
+            | Builtin::RatNew
             | Builtin::RatFromInt
             | Builtin::RatNum
             | Builtin::RatDen
@@ -1248,84 +1348,4 @@ impl Fiber {
             | Builtin::F64Scale => unreachable!("handled in call_builtin_tick"),
         }
     }
-}
-
-/// Zero-dependency UAX #29 extended grapheme cluster splitter handling CRLF,
-/// Unicode combining marks, variation selectors, Fitzpatrick emoji skin-tone
-/// modifiers, emoji tags, Regional Indicator flag pairs (`🇺🇸`), and ZWJ emoji
-/// sequences (`👨‍👩‍👧‍👦`).
-fn split_graphemes(s: &str) -> Vec<String> {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.is_empty() {
-        return Vec::new();
-    }
-
-    let is_regional = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
-    let is_extend = |c: char| {
-        matches!(
-            c as u32,
-            0x0300..=0x036F      // Combining Diacritical Marks
-            | 0x0483..=0x0489    // Cyrillic combining
-            | 0x0591..=0x05BD    // Hebrew accents/points
-            | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7
-            | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670
-            | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963
-            | 0x1AB0..=0x1AFF    // Combining Diacritical Marks Extended
-            | 0x1DC0..=0x1DFF    // Combining Diacritical Marks Supplement
-            | 0x20D0..=0x20FF    // Combining Diacritical Marks for Symbols (incl. keycap 20E3)
-            | 0xFE00..=0xFE0F    // Variation Selectors
-            | 0xFE20..=0xFE2F    // Combining Half Marks
-            | 0x1F3FB..=0x1F3FF  // Emoji Fitzpatrick skin-tone modifiers
-            | 0xE0020..=0xE007F  // Tag characters (subdivision flags)
-            | 0xE0100..=0xE01EF  // Variation Selectors Supplement
-        )
-    };
-
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        cur.clear();
-        cur.push(c);
-        i += 1;
-
-        // GB3: CR × LF
-        if c == '\r' && i < chars.len() && chars[i] == '\n' {
-            cur.push(chars[i]);
-            i += 1;
-            out.push(cur.clone());
-            continue;
-        }
-
-        // GB12/13: Regional Indicator pairs (flags such as 🇺🇸)
-        if is_regional(c) && i < chars.len() && is_regional(chars[i]) {
-            cur.push(chars[i]);
-            i += 1;
-        }
-
-        // GB9 / GB11: Attach trailing Extend chars and ZWJ + joined base (+ its Extends)
-        while i < chars.len() {
-            let next = chars[i];
-            if is_extend(next) {
-                cur.push(next);
-                i += 1;
-            } else if next == '\u{200D}' {
-                // Zero-Width Joiner binds the following emoji/character into the same cluster.
-                cur.push(next);
-                i += 1;
-                if i < chars.len() && chars[i] != '\r' && chars[i] != '\n' {
-                    cur.push(chars[i]);
-                    i += 1;
-                }
-            } else {
-                break;
-            }
-        }
-
-        out.push(cur.clone());
-    }
-
-    out
 }

@@ -62,21 +62,56 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
     // Ensure all delimiters are balanced before formatting.
     let _ = Reader::read(lexed.clone())?;
 
-    let raw_tokens: Vec<RawToken<'_>> = lexed
+    let lexed_items: Vec<_> = lexed
         .item
         .into_iter()
         .filter(|t| !matches!(t.item, Token::Sep))
-        .map(|t| {
-            let end = t.span.end();
-            let start = end - t.span.len();
-            RawToken {
-                token: t.item,
-                text: &src_str[start..end],
-                start,
-                end,
-            }
-        })
         .collect();
+    let mut raw_tokens: Vec<RawToken<'_>> = Vec::with_capacity(lexed_items.len());
+    let mut i = 0;
+    while i < lexed_items.len() {
+        let t = &lexed_items[i];
+        let end = t.span.end();
+        let start = end.saturating_sub(t.span.len());
+        let text = &src_str[start..end];
+        // Interpolated strings (`"hi #{name}"`) lex into a synthetic parenthesized
+        // concatenation stream whose opening `(` and closing `)` span the `"` quotes.
+        // Collapse the synthetic tokens back into a single verbatim string token.
+        if matches!(t.item, Token::Open(Delim::Paren)) && text == "\"" {
+            let open_start = start;
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            let mut close_end = end;
+            while j < lexed_items.len() && depth > 0 {
+                match lexed_items[j].item {
+                    Token::Open(Delim::Paren) => depth += 1,
+                    Token::Close(Delim::Paren) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_end = lexed_items[j].span.end();
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            raw_tokens.push(RawToken {
+                token: Token::Lit(crate::common::lit::Lit::String(String::new())),
+                text: &src_str[open_start..close_end],
+                start: open_start,
+                end: close_end,
+            });
+            i = j;
+            continue;
+        }
+        raw_tokens.push(RawToken {
+            token: t.item.clone(),
+            text,
+            start,
+            end,
+        });
+        i += 1;
+    }
 
     let formatted = format_tokens(src_str, &raw_tokens);
 
@@ -212,7 +247,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
     let mut prev_token_in_expr: Option<&RawToken<'_>> = None;
 
     for (idx, tok) in tokens.iter().enumerate() {
-        let mut gap = if idx > 0 {
+        let mut gap = if idx > 0 && tokens[idx - 1].end <= tok.start {
             parse_gap(&src[tokens[idx - 1].end..tok.start], true, true)
         } else {
             ParsedGap::default()
@@ -319,7 +354,11 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             _ => {}
         }
 
-        out.push_str(tok.text);
+        if tok.text.starts_with("Q:to/") {
+            emit_heredoc(&mut out, tok.text, current_line_indent);
+        } else {
+            out.push_str(tok.text);
+        }
         prev_on_line = Some(tok);
         prev_token_in_expr = Some(tok);
         prev_was_unary_minus = is_unary_minus;
@@ -355,6 +394,47 @@ fn push_indent(out: &mut String, level: usize) {
     for _ in 0..(level * INDENT_WIDTH) {
         out.push(' ');
     }
+}
+
+/// Emits a `Q:to/DELIM/\n...\nDELIM` heredoc re-indented cleanly to
+/// `base_indent + 1` while preserving its exact runtime dedented string value
+/// and remaining idempotent across repeated formatting passes.
+fn emit_heredoc(out: &mut String, text: &str, base_indent: usize) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.len() < 2 {
+        out.push_str(text);
+        return;
+    }
+    let header = lines[0].trim_end_matches([' ', '\t']);
+    let closing = lines[lines.len() - 1];
+    let trimmed_closing = closing.trim_start_matches([' ', '\t']);
+    let old_indent = &closing[..closing.len() - trimmed_closing.len()];
+    let delim = trimmed_closing.trim_end_matches([' ', '\t']);
+
+    out.push_str(header);
+    for &body_line in &lines[1..lines.len() - 1] {
+        let dedented = if let Some(stripped) = body_line.strip_prefix(old_indent) {
+            stripped
+        } else {
+            let mut matched = 0;
+            for (a, b) in body_line.bytes().zip(old_indent.bytes()) {
+                if a == b {
+                    matched += 1;
+                } else {
+                    break;
+                }
+            }
+            &body_line[matched..]
+        };
+        out.push('\n');
+        if !dedented.is_empty() {
+            push_indent(out, base_indent + 1);
+            out.push_str(dedented);
+        }
+    }
+    out.push('\n');
+    push_indent(out, base_indent + 1);
+    out.push_str(delim);
 }
 
 /// Counts consecutive closing delimiters starting at `idx` on the same line
@@ -573,6 +653,28 @@ total = items
         compile_source(Arc::clone(&src)).expect("formatted prelude should compile");
         typecheck_with_prelude(Source::named("1 + 2", "probe.kk"))
             .expect("probe typechecks");
+    }
+
+    #[test]
+    fn formats_interpolated_strings_and_heredocs_idempotently() {
+        let src = r#"name = "world"
+msg = "hello #{name}, nested #{"ok #{1 + 2}"}!"
+doc = Q:to/END/
+  line 1
+    line 2
+  END
+(msg, doc)
+"#;
+        let once = format_source(src).expect("format interpolated strings and heredocs");
+        let twice = format_source(&once).expect("second pass must succeed");
+        assert_eq!(once, twice, "formatting interpolated strings and heredocs must be idempotent");
+        assert!(once.contains(r#""hello #{name}, nested #{"ok #{1 + 2}"}!""#));
+        assert!(once.contains("Q:to/END/"));
+
+        // Verify formatted output evaluates identically to the original source!
+        let orig_val = crate::run(crate::compile_with_prelude(Source::source(src)).unwrap()).unwrap();
+        let fmt_val = crate::run(crate::compile_with_prelude(Source::source(&once)).unwrap()).unwrap();
+        assert_eq!(orig_val, fmt_val);
     }
 
     #[test]

@@ -398,18 +398,21 @@ impl Lambda {
     }
 
     /// Look up the nearest span at or before the index of a specific bytecode
-    /// op.
+    /// op. Falls back gracefully to the first span or an empty span so callers
+    /// never panic on synthetic or offset-0 lambdas.
     pub fn index_span(&self, index: usize) -> Span {
         let mut best = None;
 
         for (i, span) in self.spans.iter() {
-            if i > &index {
+            if *i > index {
                 break;
             }
             best = Some(span);
         }
 
-        return best.unwrap().clone();
+        best.or_else(|| self.spans.first().map(|(_, s)| s))
+            .cloned()
+            .unwrap_or_else(|| Span::point(&crate::source::Source::source(""), 0))
     }
 
     // /// Adds a ffi function to the ffi table,

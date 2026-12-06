@@ -774,7 +774,15 @@ impl Unifier {
                 pure_fn(self, Ty::Tuple(vec![n.clone(), n.clone(), n.clone()]), n)
             }
             Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::FloatToInt => {
-                pure_fn(self, Ty::Float, Ty::Int)
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Float),
+                    ret: Box::new(Ty::Int),
+                    effect: eff,
+                }
             }
             Builtin::Sqrt
             | Builtin::Exp
@@ -954,10 +962,29 @@ impl Unifier {
                     Ty::Variant(FieldRow::from_fields(fields, tail)),
                 )
             }
-            Builtin::BytesWriteU32Be | Builtin::BytesWriteU64Be => {
-                pure_fn(self, Ty::Int, Ty::Bytes)
+            Builtin::BytesWriteU32Be => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Int),
+                    ret: Box::new(Ty::Bytes),
+                    effect: eff,
+                }
             }
-            Builtin::F64Zeros => pure_fn(self, Ty::Int, Ty::FloatArray),
+            Builtin::BytesWriteU64Be => pure_fn(self, Ty::Int, Ty::Bytes),
+            Builtin::F64Zeros => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Int),
+                    ret: Box::new(Ty::FloatArray),
+                    effect: eff,
+                }
+            }
             Builtin::F64FromList => pure_fn(self, Ty::List(Box::new(Ty::Float)), Ty::FloatArray),
             Builtin::F64ToList => pure_fn(self, Ty::FloatArray, Ty::List(Box::new(Ty::Float))),
             Builtin::F64Len => pure_fn(self, Ty::FloatArray, Ty::Int),

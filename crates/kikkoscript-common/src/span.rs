@@ -117,19 +117,28 @@ impl Span {
         self.source.path_display()
     }
 
+    fn clamp_index(&self, index: usize) -> usize {
+        let mut idx = index.min(self.source.contents.len());
+        while idx > 0 && !self.source.contents.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
     pub fn line(&self, index: usize) -> usize {
-        let lines = self.source.contents[..index].split('\n').count();
-        return lines.saturating_sub(1);
+        let idx = self.clamp_index(index);
+        let lines = self.source.contents[..idx].split('\n').count();
+        lines.saturating_sub(1)
     }
 
     pub fn col(&self, index: usize) -> usize {
-        let lines = &self.source.contents[..index]
+        let idx = self.clamp_index(index);
+        self.source.contents[..idx]
             .split('\n')
             .last()
             .unwrap_or("")
             .chars()
-            .count();
-        return *lines;
+            .count()
     }
 
     pub fn format(&self) -> FormattedSpan {
@@ -192,19 +201,20 @@ impl FormattedSpan {
         self.lines.len() != 1
     }
 
+    /// 1-indexed ending line number of this formatted span.
     pub fn end(&self) -> usize {
-        (self.start - 1) + self.lines.len()
+        self.start.saturating_add(self.lines.len().max(1))
     }
 
     pub fn gutter_padding(&self) -> usize {
-        self.start.add(1).to_string().len()
+        self.end().max(self.start.add(1)).to_string().len()
     }
 
-    /// If a single line span, returns the number of carrots
+    /// If a single line span, returns the number of carets
     /// between cols.
     pub fn carrots(&self) -> Option<usize> {
         if self.lines.len() == 1 {
-            Some(self.end_col - self.start_col)
+            Some(self.end_col.saturating_sub(self.start_col))
         } else {
             None
         }
@@ -223,18 +233,21 @@ impl Display for FormattedSpan {
         writeln!(f, "{} |", " ".repeat(self.gutter_padding()))?;
 
         if !self.is_multiline() {
-            writeln!(f, "{} | {}", self.start + 1, self.lines[0])?;
+            let line_no = (self.start + 1).to_string();
+            let padding = " ".repeat(self.gutter_padding().saturating_sub(line_no.len()));
+            writeln!(f, "{}{} | {}", padding, line_no, self.lines[0])?;
             writeln!(
                 f,
                 "{} | {}{}",
                 " ".repeat(self.gutter_padding()),
                 " ".repeat(self.start_col),
-                "^".repeat(self.carrots().unwrap().max(1)),
+                "^".repeat(self.carrots().unwrap_or(1).max(1)),
             )?;
         } else {
+            let width = self.gutter_padding();
             for (index, line) in self.lines.iter().enumerate() {
-                let line_no = (self.start + index).to_string();
-                let padding = " ".repeat(self.gutter_padding() - line_no.len());
+                let line_no = (self.start + index + 1).to_string();
+                let padding = " ".repeat(width.saturating_sub(line_no.len()));
                 writeln!(f, "{}{} > {}", line_no, padding, line)?;
             }
         }

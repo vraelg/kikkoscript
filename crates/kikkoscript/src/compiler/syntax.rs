@@ -77,27 +77,30 @@ impl fmt::Display for Syntax {
             let formatted = note.span.format();
 
             if let Some(ref hint) = note.hint {
+                let pad = " ".repeat(formatted.gutter_padding());
                 if formatted.is_multiline() {
                     writeln!(f, "{}", formatted)?;
-                    writeln!(f, "{} |- note: {} ", formatted.gutter_padding(), hint)?;
-                    writeln!(f, "{} |", " ".repeat(formatted.gutter_padding()))?;
+                    writeln!(f, "{} |- note: {}", pad, hint)?;
+                    writeln!(f, "{} |", pad)?;
                 } else {
                     writeln!(
                         f,
                         "In {}:{}:{}",
-                        formatted.path, formatted.start, formatted.start_col
+                        formatted.path,
+                        formatted.start + 1,
+                        formatted.start_col + 1
                     )?;
-                    writeln!(f, "{} |", " ".repeat(formatted.gutter_padding()))?;
+                    writeln!(f, "{} |", pad)?;
                     writeln!(f, "{} | {}", formatted.start + 1, formatted.lines[0])?;
                     writeln!(
                         f,
                         "{} | {}{} note: {}",
-                        " ".repeat(formatted.gutter_padding()),
+                        pad,
                         " ".repeat(formatted.start_col),
-                        "^".repeat(formatted.carrots().unwrap()),
+                        "^".repeat(formatted.carrots().unwrap_or(1).max(1)),
                         hint,
                     )?;
-                    writeln!(f, "{} |", " ".repeat(formatted.gutter_padding()))?;
+                    writeln!(f, "{} |", pad)?;
                 }
             } else {
                 write!(f, "{}", formatted)?;

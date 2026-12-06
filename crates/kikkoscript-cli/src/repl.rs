@@ -3,38 +3,129 @@ use std::io::{self, BufRead, Write};
 use kikkoscript::{kernel, Data, RaisedEffect, ResumeSignal, Session, Source};
 
 fn is_balanced(input: &str) -> bool {
-    let mut depth: isize = 0;
-    let mut in_string = false;
-    let mut escape = false;
-    let mut in_comment = false;
+    // Track nested string / interpolation contexts on a small state stack so
+    // `"hello #{"world"}"` and `Q:to/END/\n...\nEND` heredocs are balanced accurately.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Code { brace_depth: usize },
+        String,
+    }
 
-    for ch in input.chars() {
-        if in_comment {
-            if ch == '\n' {
-                in_comment = false;
+    let bytes = input.as_bytes();
+    let mut stack: Vec<Mode> = vec![Mode::Code { brace_depth: 0 }];
+    let mut overall_depth: isize = 0;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let mode = *stack.last().unwrap();
+        match mode {
+            Mode::String => {
+                let b = bytes[i];
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if b == b'"' {
+                    stack.pop();
+                    i += 1;
+                    continue;
+                }
+                if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    stack.push(Mode::Code { brace_depth: 1 });
+                    i += 2;
+                    continue;
+                }
+                i += 1;
             }
-            continue;
-        }
-        if in_string {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_string = false;
+            Mode::Code { brace_depth } => {
+                // Check for Raku-style indented heredoc `Q:to/DELIM/\n...\nDELIM`.
+                if input[i..].starts_with("Q:to/") {
+                    let after = &input[i + 5..];
+                    if let Some(slash_off) = after.find('/') {
+                        let delim = &after[..slash_off];
+                        if !delim.is_empty()
+                            && !delim.contains('\n')
+                            && !delim.chars().any(char::is_whitespace)
+                        {
+                            let header_end = i + 5 + slash_off + 1;
+                            if let Some(nl_off) = input[header_end..].find('\n') {
+                                let mut cursor = header_end + nl_off + 1;
+                                let mut closed = false;
+                                while cursor <= bytes.len() {
+                                    let (line_end, next_cursor) =
+                                        match input[cursor..].find('\n') {
+                                            Some(off) => (cursor + off, cursor + off + 1),
+                                            None => (bytes.len(), bytes.len() + 1),
+                                        };
+                                    let line = input[cursor..line_end].trim();
+                                    if line == delim {
+                                        i = next_cursor.min(bytes.len());
+                                        closed = true;
+                                        break;
+                                    }
+                                    if next_cursor > bytes.len() {
+                                        break;
+                                    }
+                                    cursor = next_cursor;
+                                }
+                                if !closed {
+                                    return false;
+                                }
+                                continue;
+                            } else {
+                                return false;
+                            }
+                        }
+                    }
+                }
+
+                let b = bytes[i];
+                if b == b'#' {
+                    // Skip line comment up to '\n'.
+                    if let Some(nl_off) = input[i..].find('\n') {
+                        i += nl_off + 1;
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+                if b == b'"' {
+                    stack.push(Mode::String);
+                    i += 1;
+                    continue;
+                }
+                if stack.len() > 1 {
+                    // Inside a `#{...}` interpolation expression.
+                    match b {
+                        b'{' => {
+                            *stack.last_mut().unwrap() = Mode::Code {
+                                brace_depth: brace_depth + 1,
+                            };
+                        }
+                        b'}' => {
+                            if brace_depth <= 1 {
+                                stack.pop();
+                            } else {
+                                *stack.last_mut().unwrap() = Mode::Code {
+                                    brace_depth: brace_depth - 1,
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match b {
+                        b'(' | b'{' | b'[' => overall_depth += 1,
+                        b')' | b'}' | b']' => overall_depth -= 1,
+                        _ => {}
+                    }
+                }
+                i += 1;
             }
-            continue;
-        }
-        match ch {
-            '#' => in_comment = true,
-            '"' => in_string = true,
-            '(' | '{' | '[' => depth += 1,
-            ')' | '}' | ']' => depth -= 1,
-            _ => {}
         }
     }
 
-    !in_string && depth <= 0
+    stack.len() == 1 && overall_depth <= 0
 }
 
 /// Interactive REPL wrapper backed by an incremental [`Session`] (with the
@@ -247,6 +338,13 @@ mod tests {
         assert!(is_balanced("f = x -> {\n  x + 1\n}"));
         assert!(is_balanced("\"unclosed { inside string\""));
         assert!(is_balanced("1 # { in comment\n"));
+        // Nested string interpolation quotes & braces
+        assert!(is_balanced("\"hello #{\"world\"}\""));
+        assert!(!is_balanced("\"hello #{\"world\""));
+        assert!(!is_balanced("\"hello #{1 + (2\""));
+        // Raku-style indented heredocs
+        assert!(!is_balanced("doc = Q:to/END/\n    line 1\n"));
+        assert!(is_balanced("doc = Q:to/END/\n    line 1\n    END\n"));
     }
 
     #[test]

@@ -28,6 +28,11 @@ impl Trace {
     pub fn add_context(&mut self, span: Span) {
         self.spans.push(span);
     }
+
+    /// Returns the error category string (e.g. `"Budget"`, `"Resource"`, `"Type"`).
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
 }
 
 impl fmt::Display for Trace {

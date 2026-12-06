@@ -16,7 +16,7 @@
 //!
 //! At compile time:
 //! 1. Each argument token tree is encoded as a structural record
-//!    `{ item: <TokenTree>, span: <Int> }` matching `std/mod.kk`, where
+//!    `{ item: <TokenTree>, span: <Int> }`, where
 //!    `<TokenTree>` is one of the nominal labels `Block`, `List`, `Form`,
 //!    `Iden`, `Label`, `Op`, or `Lit`.
 //! 2. The macro function is invoked in a fresh, pure [`Fiber`] (macros cannot
@@ -46,10 +46,14 @@ use crate::{
     vm::fiber::Fiber,
 };
 
-/// Upper bound on nested / recursive macro expansions to prevent runaway
-/// compile-time recursion.
 /// Maximum nested macro expansion depth before failing with a compile error.
 const MAX_EXPANSION_DEPTH: usize = 64;
+/// Maximum total macro invocations per compilation unit (stops macro-bomb loops).
+const MAX_TOTAL_EXPANSIONS: usize = 4_096;
+/// Maximum AST/token nodes decoded from a single macro result (stops DAG amplification).
+const MAX_DECODED_NODES: usize = 100_000;
+/// Maximum structural nesting depth during expansion or macro decoding.
+const MAX_TREE_DEPTH: usize = 128;
 /// Maximum VM call-frame depth permitted while evaluating a single macro call.
 const MAX_MACRO_FRAMES: usize = 256;
 /// Maximum VM instruction steps permitted per macro invocation (prevents
@@ -109,6 +113,10 @@ pub struct Expander {
     module_scopes: Vec<HashMap<String, MacroModule>>,
     /// Monotonic counter tagging each macro expansion for hygienic renaming.
     next_expansion_id: usize,
+    /// Cumulative number of macro invocations executed in this compilation.
+    total_expansions: usize,
+    /// Current structural tree recursion depth.
+    tree_depth: usize,
 }
 
 impl Expander {
@@ -129,6 +137,8 @@ impl Expander {
             scopes: vec![env.macros.clone()],
             module_scopes: vec![env.submodules.clone()],
             next_expansion_id: 1,
+            total_expansions: 0,
+            tree_depth: 0,
         };
 
         let Spanned { item, span } = token_tree;
@@ -191,6 +201,23 @@ impl Expander {
     }
 
     fn walk(
+        &mut self,
+        token_tree: Spanned<TokenTree>,
+        depth: usize,
+    ) -> Result<Spanned<TokenTree>, Syntax> {
+        if self.tree_depth >= MAX_TREE_DEPTH {
+            return Err(Syntax::error(
+                &format!("Maximum syntax nesting depth ({}) exceeded", MAX_TREE_DEPTH),
+                &token_tree.span,
+            ));
+        }
+        self.tree_depth += 1;
+        let res = self.walk_inner(token_tree, depth);
+        self.tree_depth -= 1;
+        res
+    }
+
+    fn walk_inner(
         &mut self,
         token_tree: Spanned<TokenTree>,
         depth: usize,
@@ -695,12 +722,17 @@ impl Expander {
         let expanded_rhs = self.walk(rhs_block, depth)?;
 
         let lambda = compile_token_tree(expanded_rhs)?;
-        let evaluated = Fiber::init(Closure::wrap(lambda)).eval().map_err(|trace| {
-            Syntax::error(
-                &format!("Error while evaluating macro `{}` definition:\n{}", name, trace),
-                &rhs_span,
-            )
-        })?;
+        let evaluated = Fiber::init(Closure::wrap(lambda))
+            .with_max_frames(MAX_MACRO_FRAMES)
+            .with_step_budget(MAX_MACRO_STEPS)
+            .with_memory_budget(MAX_MACRO_MEMORY_BYTES)
+            .eval()
+            .map_err(|trace| {
+                Syntax::error(
+                    &format!("Error while evaluating macro `{}` definition:\n{}", name, trace),
+                    &rhs_span,
+                )
+            })?;
 
         match evaluated {
             Data::Closure(closure) => {
@@ -734,6 +766,16 @@ impl Expander {
                 call_span,
             ));
         }
+        self.total_expansions += 1;
+        if self.total_expansions > MAX_TOTAL_EXPANSIONS {
+            return Err(Syntax::error(
+                &format!(
+                    "Macro expansion limit ({}) exceeded while expanding `{}`",
+                    MAX_TOTAL_EXPANSIONS, name
+                ),
+                call_span,
+            ));
+        }
 
         let mut span_table: Vec<Span> = Vec::new();
         let encoded_args = Data::list(
@@ -757,7 +799,15 @@ impl Expander {
             )
         })?;
 
-        let raw = decode_raw_tree(result_data, &span_table, call_span, false)?;
+        let mut remaining_nodes = MAX_DECODED_NODES;
+        let raw = decode_raw_tree(
+            result_data,
+            &span_table,
+            call_span,
+            false,
+            &mut remaining_nodes,
+            0,
+        )?;
         let expansion_id = self.next_expansion_id;
         self.next_expansion_id += 1;
 
@@ -831,11 +881,38 @@ fn decode_raw_tree(
     span_table: &[Span],
     call_span: &Span,
     is_caller_origin: bool,
+    remaining_nodes: &mut usize,
+    depth: usize,
 ) -> Result<RawTree, Syntax> {
+    if depth >= MAX_TREE_DEPTH {
+        return Err(Syntax::error(
+            &format!(
+                "Macro output exceeded maximum syntax nesting depth ({})",
+                MAX_TREE_DEPTH
+            ),
+            call_span,
+        ));
+    }
+    if *remaining_nodes == 0 {
+        return Err(Syntax::error(
+            &format!(
+                "Macro output exceeded maximum decoded token node limit ({})",
+                MAX_DECODED_NODES
+            ),
+            call_span,
+        ));
+    }
+    *remaining_nodes -= 1;
+
     match data {
-        Data::Label(lbl) if lbl.0 == "Ok" => {
-            decode_raw_tree(lbl.into_parts().1, span_table, call_span, is_caller_origin)
-        }
+        Data::Label(lbl) if lbl.0 == "Ok" => decode_raw_tree(
+            lbl.into_parts().1,
+            span_table,
+            call_span,
+            is_caller_origin,
+            remaining_nodes,
+            depth + 1,
+        ),
         Data::Label(lbl) if lbl.0 == "Err" => {
             let msg = match lbl.into_parts().1 {
                 Data::String(s) => s.into_string(),
@@ -843,9 +920,14 @@ fn decode_raw_tree(
             };
             Err(Syntax::error(&msg, call_span))
         }
-        Data::Label(lbl) if lbl.0 == "Spanned" => {
-            decode_raw_tree(lbl.into_parts().1, span_table, call_span, is_caller_origin)
-        }
+        Data::Label(lbl) if lbl.0 == "Spanned" => decode_raw_tree(
+            lbl.into_parts().1,
+            span_table,
+            call_span,
+            is_caller_origin,
+            remaining_nodes,
+            depth + 1,
+        ),
         Data::Record(map) => {
             let item = map.get("item").cloned().ok_or_else(|| {
                 Syntax::error(
@@ -859,7 +941,14 @@ fn decode_raw_tree(
                 }
                 _ => (call_span.clone(), false),
             };
-            decode_raw_tree(item, span_table, &node_span, caller)
+            decode_raw_tree(
+                item,
+                span_table,
+                &node_span,
+                caller,
+                remaining_nodes,
+                depth + 1,
+            )
         }
         Data::Label(lbl) => {
             let (tag, inner) = lbl.into_parts();
@@ -874,11 +963,11 @@ fn decode_raw_tree(
                             ))
                         }
                     };
-                    let mut lines = Vec::with_capacity(lines_data.len());
+                    let mut lines = Vec::with_capacity(lines_data.len().min(*remaining_nodes));
                     for line_val in lines_data.iter() {
                         match line_val {
                             Data::List(toks) => {
-                                let mut line = Vec::with_capacity(toks.len());
+                                let mut line = Vec::with_capacity(toks.len().min(*remaining_nodes));
                                 for tok in toks.iter() {
                                     // Each child determines its own caller provenance.
                                     line.push(decode_raw_tree(
@@ -886,14 +975,22 @@ fn decode_raw_tree(
                                         span_table,
                                         call_span,
                                         false,
+                                        remaining_nodes,
+                                        depth + 1,
                                     )?);
                                 }
                                 let lspan = raw_span_union(&line, call_span);
                                 lines.push(Spanned::new(line, lspan));
                             }
                             single => {
-                                let tok =
-                                    decode_raw_tree(single.clone(), span_table, call_span, false)?;
+                                let tok = decode_raw_tree(
+                                    single.clone(),
+                                    span_table,
+                                    call_span,
+                                    false,
+                                    remaining_nodes,
+                                    depth + 1,
+                                )?;
                                 let lspan = tok.span.clone();
                                 lines.push(Spanned::new(vec![tok], lspan));
                             }
@@ -905,14 +1002,28 @@ fn decode_raw_tree(
                     })
                 }
                 "List" => {
-                    let items = decode_raw_list(inner, "List", span_table, call_span)?;
+                    let items = decode_raw_list(
+                        inner,
+                        "List",
+                        span_table,
+                        call_span,
+                        remaining_nodes,
+                        depth + 1,
+                    )?;
                     Ok(RawTree {
                         kind: RawKind::List(items),
                         span: call_span.clone(),
                     })
                 }
                 "Form" => {
-                    let items = decode_raw_list(inner, "Form", span_table, call_span)?;
+                    let items = decode_raw_list(
+                        inner,
+                        "Form",
+                        span_table,
+                        call_span,
+                        remaining_nodes,
+                        depth + 1,
+                    )?;
                     Ok(RawTree {
                         kind: RawKind::Form(items),
                         span: call_span.clone(),
@@ -979,6 +1090,8 @@ fn decode_raw_list(
     tag: &str,
     span_table: &[Span],
     call_span: &Span,
+    remaining_nodes: &mut usize,
+    depth: usize,
 ) -> Result<Vec<RawTree>, Syntax> {
     let items = match data {
         Data::List(items) => items,
@@ -989,9 +1102,16 @@ fn decode_raw_list(
             ))
         }
     };
-    let mut out = Vec::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len().min(*remaining_nodes));
     for item in items.iter() {
-        out.push(decode_raw_tree(item.clone(), span_table, call_span, false)?);
+        out.push(decode_raw_tree(
+            item.clone(),
+            span_table,
+            call_span,
+            false,
+            remaining_nodes,
+            depth,
+        )?);
     }
     Ok(out)
 }

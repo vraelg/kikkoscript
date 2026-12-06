@@ -726,4 +726,213 @@ a + ":" + b
     assert_eq!(async_res, "resolved(alpha):resolved(beta)");
 }
 
+#[test]
+fn security_and_panic_hardening_audit_regressions() {
+    use kikkoscript::{
+        common::{
+            effect::{Effect as RaisedEffect, EffectType},
+            span::Span,
+            Module,
+        },
+        compile_with_prelude,
+    };
+
+    // 1. Macro definition-time infinite loop is bounded (closes register_macro bypass).
+    let macro_def_dos = r#"
+macro bad = {
+    loop = x -> loop x
+    loop 0
+}
+1
+"#;
+    assert!(
+        compile_with_prelude(Source::source(macro_def_dos)).is_err(),
+        "infinite loop during macro definition must hit macro step budget"
+    );
+
+    // 2. Macro DAG amplification bomb is caught by MAX_DECODED_NODES.
+    let macro_dag_dos = r#"
+macro boom = [_] -> {
+    dup = (n, t) -> if n == 0 { t } else { dup (n - 1, Form [t, t]) }
+    dup (22, Lit 1)
+}
+boom 0
+"#;
+    assert!(
+        compile_with_prelude(Source::source(macro_dag_dos)).is_err(),
+        "exponential macro DAG output must be rejected by node limit"
+    );
+
+    // 3. Mutual protocol delegation cycle halts cleanly via MAX_PROTOCOL_HOPS.
+    let proto_cycle = r#"
+protocol P = { f: Int -> Int }
+protocol Q = { g: Int -> Int }
+extend Int with P { f = g }
+extend Int with Q { g = f }
+f 1
+"#;
+    let mut host = Host::sandbox(100_000);
+    let err = host
+        .eval_str(proto_cycle)
+        .expect_err("mutual protocol cycle must fail cleanly");
+    assert!(
+        err.to_string().contains("delegation depth"),
+        "unexpected protocol cycle error: {}",
+        err
+    );
+
+    // 4. Budget exhaustion does NOT execute user `defer` bodies or overflow Rust stack.
+    #[derive(Effect)]
+    struct Ping;
+    let mut deferred_ran = false;
+    let budget_defer = r#"
+effect Ping
+loop = x -> loop (x + 1)
+defer (Ping ())
+loop 0
+"#;
+    let mut strict = Host::sandbox(500).on_effect::<Ping, (), _>(|_| {
+        deferred_ran = true;
+        Ok(())
+    });
+    let err = strict
+        .eval_str(budget_defer)
+        .expect_err("infinite loop must hit step budget");
+    drop(strict);
+    assert!(err.to_string().contains("Budget"));
+    assert!(
+        !deferred_ran,
+        "untrusted user `defer` must NOT execute after step budget exhaustion"
+    );
+
+    // 5. Map/Set allocations respect sandbox memory budget.
+    let map_bomb = r#"
+build = (n, m) -> if n == 0 { m } else { build (n - 1, map-assoc (m, n, n)) }
+build (500, map-empty ())
+"#;
+    let mut mem_host = Host::sandbox(200_000).with_memory_budget(4096);
+    assert!(
+        mem_host.eval_str(map_bomb).is_err(),
+        "Map growth exceeding memory budget must fail cleanly"
+    );
+
+    // 6. Deep nesting & flat unary chains return clean Syntax errors (no stack overflow).
+    let deep_parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+    assert!(compile_with_prelude(Source::source(&deep_parens)).is_err());
+    let flat_unary = format!("{}1", "- ".repeat(200));
+    assert!(compile_with_prelude(Source::source(&flat_unary)).is_err());
+    let deep_interp = format!("{}1{}", "\"#{".repeat(80), "}\"".repeat(80));
+    assert!(compile_with_prelude(Source::source(&deep_interp)).is_err());
+
+    // 7. Empty parenthesized whitespace `(   )` parses cleanly as `()` (no panic).
+    let mut h = Host::sandbox(50_000);
+    assert_eq!(h.eval_str("(   )").unwrap(), Data::Unit);
+
+    // 8. `clamp` with NaN returns NaN (no panic); `floor`/`bytes-write-u32-be`/`f64-zeros`
+    //    raise recoverable conditions on invalid inputs instead of silently corrupting.
+    let numeric_guards = r#"
+nan-val = sqrt (-1.0)
+clamped-nan = clamp (nan-val, 0.0, 1.0)
+f-rec = handle { floor nan-val } { | Condition (Invalid-Float _) -> -1 }
+u32-rec = handle { bytes-write-u32-be (-5) } { | Condition (Invalid-Range _) -> bytes-empty () }
+z-rec = handle { f64-zeros (-3) } { | Condition (Invalid-Length _) -> f64-zeros 0 }
+(clamped-nan != 0.0, f-rec, bytes-len u32-rec, f64-len z-rec)
+"#;
+    assert_eq!(
+        h.eval_str(numeric_guards).unwrap(),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Integer(-1),
+            Data::Integer(0),
+            Data::Integer(0),
+        ])
+    );
+
+    // 9. Lexer `\xHH`, `\u{...}` escapes, scientific floats, and full-whitespace `str-words`.
+    let lex_and_words = r#"
+s = "\x41\u{1F600}"
+sci = (1e5 == 100000.0, 1.5e-2 == 0.015, 2.5E+3 == 2500.0)
+ws = str-words "  foo\tbar\nbaz\r\nqux\u{00A0}end  "
+(s, sci, ws)
+"#;
+    assert_eq!(
+        h.eval_str(lex_and_words).unwrap(),
+        Data::tuple(vec![
+            Data::string("A😀"),
+            Data::tuple(vec![
+                Data::Boolean(true),
+                Data::Boolean(true),
+                Data::Boolean(true),
+            ]),
+            Data::list(vec![
+                Data::string("foo"),
+                Data::string("bar"),
+                Data::string("baz"),
+                Data::string("qux"),
+                Data::string("end"),
+            ]),
+        ])
+    );
+
+    // 10. Diagnostics: multiline span across lines 9..12 never panics, and
+    //     mismatched delimiter order names opening then closing properly.
+    let lines12 = Source::source("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n");
+    let multi = Span::new(&lines12, 16, 10).format();
+    let rendered_multi = format!("{}", multi);
+    assert!(rendered_multi.contains("10 >") && rendered_multi.contains("12 >"));
+
+    let mismatch_err = compile_with_prelude(Source::source("( 1 ]")).unwrap_err().to_string();
+    assert!(
+        mismatch_err.contains("Mismatched opening parenthesis and closing square bracket"),
+        "expected un-swapped delimiter error, got:\n{}",
+        mismatch_err
+    );
+
+    // 11. `Effect::matches` preserves payload when deserialization fails.
+    struct ExpectInt(#[allow(dead_code)] i64);
+    impl kikkoscript::common::Inject for ExpectInt {
+        fn serialize(this: Self) -> Data {
+            Data::Integer(this.0)
+        }
+        fn deserialize(data: Data) -> Option<Self> {
+            match data {
+                Data::Integer(n) => Some(ExpectInt(n)),
+                _ => None,
+            }
+        }
+    }
+    impl EffectType for ExpectInt {
+        const NAME: &'static str = "TestEff";
+    }
+    let mut eff = RaisedEffect::new(
+        kikkoscript::common::effect::EffectId::fresh(),
+        "TestEff",
+        Data::string("not-an-int"),
+    );
+    assert!(eff.matches::<ExpectInt>().is_none());
+    assert_eq!(
+        eff.data(),
+        Some(&Data::string("not-an-int")),
+        "failed Effect::matches must leave unmatched_data intact"
+    );
+
+    // 12. `Module::new_from_dir` rejects cyclic directory symlinks cleanly (Unix).
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "kikko_symlink_cycle_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.kk"), "1\n").unwrap();
+        let sub = dir.join("loopdir");
+        std::os::unix::fs::symlink(&dir, &sub).unwrap();
+        let res = Module::new_from_dir(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let msg = res.expect_err("symlink directory cycle must return Err");
+        assert!(msg.contains("Cyclic"), "expected cycle error, got: {}", msg);
+    }
+}
+
 

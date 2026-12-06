@@ -32,6 +32,7 @@ impl Fiber {
             _ => unreachable!(),
         };
         let data = self.stack.pop_data();
+        self.charge_bytes(core::mem::size_of::<(String, Data)>().saturating_add(kind.len()))?;
         self.stack.push_data(Data::label(kind, data));
         self.done()
     }
@@ -39,7 +40,8 @@ impl Fiber {
     #[inline]
     pub(super) fn tuple(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
-        let mut items = vec![];
+        self.charge_bytes(index.saturating_mul(core::mem::size_of::<Data>()))?;
+        let mut items = Vec::with_capacity(index);
         for _ in 0..index {
             items.push(self.stack.pop_data())
         }
@@ -671,6 +673,7 @@ impl Fiber {
     #[inline]
     pub(super) fn list(&mut self) -> Result<(), Trace> {
         let count = self.next_number();
+        self.charge_bytes(count.saturating_mul(core::mem::size_of::<Data>()))?;
         let mut items = Vec::with_capacity(count);
         for _ in 0..count {
             items.push(self.stack.pop_data());

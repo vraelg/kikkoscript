@@ -1,0 +1,799 @@
+//! Zero-dependency, `#![no_std]`-compatible Unicode UAX #29 Extended Grapheme
+//! Cluster splitter implementing rules GB1–GB13 and GB999 (including Hangul
+//! Jamo composition, Indic conjuncts GB9c, `Extended_Pictographic` ZWJ GB11,
+//! Control/CR/LF isolation GB4/GB5, SpacingMark/Prepend GB9a/GB9b, and
+//! Regional Indicator pairing GB12/GB13).
+
+use crate::compat::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gcb {
+    Other,
+    Cr,
+    Lf,
+    Control,
+    Extend,
+    Zwj,
+    RegionalIndicator,
+    Prepend,
+    SpacingMark,
+    L,
+    V,
+    T,
+    Lv,
+    Lvt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Incb {
+    None,
+    Consonant,
+    Linker,
+    Extend,
+}
+
+#[inline]
+fn in_ranges(cp: u32, table: &[(u32, u32)]) -> bool {
+    table
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                core::cmp::Ordering::Greater
+            } else if cp > hi {
+                core::cmp::Ordering::Less
+            } else {
+                core::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Core UAX #29 `Control` code points (excluding CR, LF, ZWJ, ZWNJ, and Prepend).
+const CONTROL_RANGES: &[(u32, u32)] = &[
+    (0x0000, 0x0009),
+    (0x000B, 0x000C),
+    (0x000E, 0x001F),
+    (0x007F, 0x009F),
+    (0x00AD, 0x00AD),
+    (0x061C, 0x061C),
+    (0x180E, 0x180E),
+    (0x200B, 0x200B),
+    (0x200E, 0x200F),
+    (0x2028, 0x202E),
+    (0x2060, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF0, 0xFFFB),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE001F),
+    (0xE0080, 0xE00FF),
+    (0xE01F0, 0xE0FFF),
+];
+
+/// Core UAX #29 `Prepend` code points.
+const PREPEND_RANGES: &[(u32, u32)] = &[
+    (0x0600, 0x0605),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x0D4E, 0x0D4E),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x111C2, 0x111C3),
+    (0x1193F, 0x1193F),
+    (0x11941, 0x11941),
+    (0x11A3A, 0x11A3A),
+    (0x11A84, 0x11A89),
+    (0x11D46, 0x11D46),
+    (0x11F02, 0x11F02),
+];
+
+/// Core UAX #29 `Extend` code points (combining marks, variation selectors,
+/// emoji Fitzpatrick skin-tone modifiers, ZWNJ, and subdivision tag chars).
+const EXTEND_RANGES: &[(u32, u32)] = &[
+    (0x0300, 0x036F),
+    (0x0483, 0x0489),
+    (0x0591, 0x05BD),
+    (0x05BF, 0x05BF),
+    (0x05C1, 0x05C2),
+    (0x05C4, 0x05C5),
+    (0x05C7, 0x05C7),
+    (0x0610, 0x061A),
+    (0x064B, 0x065F),
+    (0x0670, 0x0670),
+    (0x06D6, 0x06DC),
+    (0x06DF, 0x06E4),
+    (0x06E7, 0x06E8),
+    (0x06EA, 0x06ED),
+    (0x0711, 0x0711),
+    (0x0730, 0x074A),
+    (0x07A6, 0x07B0),
+    (0x07EB, 0x07F3),
+    (0x07FD, 0x07FD),
+    (0x0816, 0x0819),
+    (0x081B, 0x0823),
+    (0x0825, 0x0827),
+    (0x0829, 0x082D),
+    (0x0859, 0x085B),
+    (0x0898, 0x089F),
+    (0x08CA, 0x08E1),
+    (0x08E3, 0x0902),
+    (0x093A, 0x093A),
+    (0x093C, 0x093C),
+    (0x0941, 0x0948),
+    (0x094D, 0x094D),
+    (0x0951, 0x0957),
+    (0x0962, 0x0963),
+    (0x0981, 0x0981),
+    (0x09BC, 0x09BC),
+    (0x09BE, 0x09BE),
+    (0x09C1, 0x09C4),
+    (0x09CD, 0x09CD),
+    (0x09D7, 0x09D7),
+    (0x09E2, 0x09E3),
+    (0x09FE, 0x09FE),
+    (0x0A01, 0x0A02),
+    (0x0A3C, 0x0A3C),
+    (0x0A41, 0x0A42),
+    (0x0A47, 0x0A48),
+    (0x0A4B, 0x0A4D),
+    (0x0A51, 0x0A51),
+    (0x0A70, 0x0A71),
+    (0x0A75, 0x0A75),
+    (0x0A81, 0x0A82),
+    (0x0ABC, 0x0ABC),
+    (0x0AC1, 0x0AC5),
+    (0x0AC7, 0x0AC8),
+    (0x0ACD, 0x0ACD),
+    (0x0AE2, 0x0AE3),
+    (0x0AFA, 0x0AFF),
+    (0x0B01, 0x0B01),
+    (0x0B3C, 0x0B3C),
+    (0x0B3E, 0x0B3F),
+    (0x0B41, 0x0B44),
+    (0x0B4D, 0x0B4D),
+    (0x0B55, 0x0B57),
+    (0x0B62, 0x0B63),
+    (0x0B82, 0x0B82),
+    (0x0BBE, 0x0BBE),
+    (0x0BC0, 0x0BC0),
+    (0x0BCD, 0x0BCD),
+    (0x0BD7, 0x0BD7),
+    (0x0C00, 0x0C00),
+    (0x0C04, 0x0C04),
+    (0x0C3C, 0x0C3C),
+    (0x0C3E, 0x0C40),
+    (0x0C46, 0x0C48),
+    (0x0C4A, 0x0C4D),
+    (0x0C55, 0x0C56),
+    (0x0C62, 0x0C63),
+    (0x0C81, 0x0C81),
+    (0x0CBC, 0x0CBC),
+    (0x0CBF, 0x0CBF),
+    (0x0CC2, 0x0CC2),
+    (0x0CC6, 0x0CC6),
+    (0x0CCC, 0x0CCD),
+    (0x0CD5, 0x0CD6),
+    (0x0CE2, 0x0CE3),
+    (0x0D00, 0x0D01),
+    (0x0D3B, 0x0D3C),
+    (0x0D3E, 0x0D3E),
+    (0x0D41, 0x0D44),
+    (0x0D4D, 0x0D4D),
+    (0x0D57, 0x0D57),
+    (0x0D62, 0x0D63),
+    (0x0D81, 0x0D81),
+    (0x0DCA, 0x0DCA),
+    (0x0DCF, 0x0DCF),
+    (0x0DD2, 0x0DD4),
+    (0x0DD6, 0x0DD6),
+    (0x0DDF, 0x0DDF),
+    (0x0E31, 0x0E31),
+    (0x0E34, 0x0E3A),
+    (0x0E47, 0x0E4E),
+    (0x0EB1, 0x0EB1),
+    (0x0EB4, 0x0EBC),
+    (0x0EC8, 0x0ECE),
+    (0x0F18, 0x0F19),
+    (0x0F35, 0x0F35),
+    (0x0F37, 0x0F37),
+    (0x0F39, 0x0F39),
+    (0x0F71, 0x0F7E),
+    (0x0F80, 0x0F84),
+    (0x0F86, 0x0F87),
+    (0x0F8D, 0x0F97),
+    (0x0F99, 0x0FBC),
+    (0x0FC6, 0x0FC6),
+    (0x102D, 0x1030),
+    (0x1032, 0x1037),
+    (0x1039, 0x103A),
+    (0x103D, 0x103E),
+    (0x1058, 0x1059),
+    (0x105E, 0x1060),
+    (0x1071, 0x1074),
+    (0x1082, 0x1082),
+    (0x1085, 0x1086),
+    (0x108D, 0x108D),
+    (0x109D, 0x109D),
+    (0x135D, 0x135F),
+    (0x1712, 0x1714),
+    (0x1732, 0x1733),
+    (0x1752, 0x1753),
+    (0x1772, 0x1773),
+    (0x17B4, 0x17B5),
+    (0x17B7, 0x17BD),
+    (0x17C6, 0x17C6),
+    (0x17C9, 0x17D3),
+    (0x17DD, 0x17DD),
+    (0x180B, 0x180D),
+    (0x180F, 0x180F),
+    (0x1885, 0x1886),
+    (0x18A9, 0x18A9),
+    (0x1920, 0x1922),
+    (0x1927, 0x1928),
+    (0x1932, 0x1932),
+    (0x1939, 0x193B),
+    (0x1A17, 0x1A18),
+    (0x1A1B, 0x1A1B),
+    (0x1A56, 0x1A56),
+    (0x1A58, 0x1A5E),
+    (0x1A60, 0x1A60),
+    (0x1A62, 0x1A62),
+    (0x1A65, 0x1A6C),
+    (0x1A73, 0x1A7C),
+    (0x1A7F, 0x1A7F),
+    (0x1AB0, 0x1AFF),
+    (0x1B00, 0x1B03),
+    (0x1B34, 0x1B34),
+    (0x1B36, 0x1B3A),
+    (0x1B3C, 0x1B3C),
+    (0x1B42, 0x1B42),
+    (0x1B6B, 0x1B73),
+    (0x1B80, 0x1B81),
+    (0x1BA2, 0x1BA5),
+    (0x1BA8, 0x1BA9),
+    (0x1BAB, 0x1BAD),
+    (0x1BE6, 0x1BE6),
+    (0x1BE8, 0x1BE9),
+    (0x1BED, 0x1BED),
+    (0x1BEF, 0x1BF1),
+    (0x1C2C, 0x1C33),
+    (0x1C36, 0x1C37),
+    (0x1CD0, 0x1CD2),
+    (0x1CD4, 0x1CE0),
+    (0x1CE2, 0x1CE8),
+    (0x1CED, 0x1CED),
+    (0x1CF4, 0x1CF4),
+    (0x1CF8, 0x1CF9),
+    (0x1DC0, 0x1DFF),
+    (0x200C, 0x200C), // ZWNJ
+    (0x20D0, 0x20F0), // Combining Diacritical Marks for Symbols (incl. keycap 20E3)
+    (0x2CEF, 0x2CF1),
+    (0x2D7F, 0x2D7F),
+    (0x2DE0, 0x2DFF),
+    (0x302A, 0x302F),
+    (0x3099, 0x309A), // Kana voiced sound marks
+    (0xA66F, 0xA672),
+    (0xA674, 0xA67D),
+    (0xA69E, 0xA69F),
+    (0xA6F0, 0xA6F1),
+    (0xA802, 0xA802),
+    (0xA806, 0xA806),
+    (0xA80B, 0xA80B),
+    (0xA825, 0xA826),
+    (0xA82C, 0xA82C),
+    (0xA8C4, 0xA8C5),
+    (0xA8E0, 0xA8F1),
+    (0xA8FF, 0xA8FF),
+    (0xA926, 0xA92D),
+    (0xA947, 0xA951),
+    (0xA980, 0xA982),
+    (0xA9B3, 0xA9B3),
+    (0xA9B6, 0xA9B9),
+    (0xA9BC, 0xA9BD),
+    (0xA9E5, 0xA9E5),
+    (0xAA29, 0xAA2E),
+    (0xAA31, 0xAA32),
+    (0xAA35, 0xAA36),
+    (0xAA43, 0xAA43),
+    (0xAA4C, 0xAA4C),
+    (0xAA7C, 0xAA7C),
+    (0xAAB0, 0xAAB0),
+    (0xAAB2, 0xAAB4),
+    (0xAAB7, 0xAAB8),
+    (0xAABE, 0xAABF),
+    (0xAAC1, 0xAAC1),
+    (0xAAEC, 0xAAED),
+    (0xAAF6, 0xAAF6),
+    (0xABE5, 0xABE5),
+    (0xABE8, 0xABE8),
+    (0xABED, 0xABED),
+    (0xFB1E, 0xFB1E),
+    (0xFE00, 0xFE0F), // Variation Selectors
+    (0xFE20, 0xFE2F), // Combining Half Marks
+    (0xFF9E, 0xFF9F), // Halfwidth Katakana voiced marks
+    (0x101FD, 0x101FD),
+    (0x102E0, 0x102E0),
+    (0x10376, 0x1037A),
+    (0x10A01, 0x10A03),
+    (0x10A05, 0x10A06),
+    (0x10A0C, 0x10A0F),
+    (0x10A38, 0x10A3A),
+    (0x10A3F, 0x10A3F),
+    (0x10AE5, 0x10AE6),
+    (0x10D24, 0x10D27),
+    (0x10EAB, 0x10EAC),
+    (0x10EFD, 0x10EFF),
+    (0x10F46, 0x10F50),
+    (0x10F82, 0x10F85),
+    (0x11001, 0x11001),
+    (0x11038, 0x11046),
+    (0x11070, 0x11070),
+    (0x11073, 0x11074),
+    (0x1107F, 0x11081),
+    (0x110B3, 0x110B6),
+    (0x110B9, 0x110BA),
+    (0x110C2, 0x110C2),
+    (0x11100, 0x11102),
+    (0x11127, 0x1112B),
+    (0x1112D, 0x11134),
+    (0x11173, 0x11173),
+    (0x11180, 0x11181),
+    (0x111B6, 0x111BE),
+    (0x111C9, 0x111CC),
+    (0x111CF, 0x111CF),
+    (0x1122F, 0x11231),
+    (0x11234, 0x11234),
+    (0x11236, 0x11237),
+    (0x1123E, 0x1123E),
+    (0x11241, 0x11241),
+    (0x112DF, 0x112DF),
+    (0x112E3, 0x112EA),
+    (0x11300, 0x11301),
+    (0x1133B, 0x1133C),
+    (0x1133E, 0x1133E),
+    (0x11340, 0x11340),
+    (0x11357, 0x11357),
+    (0x11366, 0x1136C),
+    (0x11370, 0x11374),
+    (0x11438, 0x1143F),
+    (0x11442, 0x11444),
+    (0x11446, 0x11446),
+    (0x1145E, 0x1145E),
+    (0x114B0, 0x114B0),
+    (0x114B3, 0x114B8),
+    (0x114BA, 0x114BA),
+    (0x114BD, 0x114BD),
+    (0x114BF, 0x114C0),
+    (0x114C2, 0x114C3),
+    (0x115AF, 0x115B5),
+    (0x115BC, 0x115BD),
+    (0x115BF, 0x115C0),
+    (0x115DC, 0x115DD),
+    (0x11633, 0x1163A),
+    (0x1163D, 0x1163D),
+    (0x1163F, 0x11640),
+    (0x116AB, 0x116AB),
+    (0x116AD, 0x116AD),
+    (0x116B0, 0x116B5),
+    (0x116B7, 0x116B7),
+    (0x1171D, 0x1171F),
+    (0x11722, 0x11725),
+    (0x11727, 0x1172B),
+    (0x1182F, 0x11837),
+    (0x11839, 0x1183A),
+    (0x1193B, 0x1193E),
+    (0x11943, 0x11943),
+    (0x119D4, 0x119D7),
+    (0x119DA, 0x119DB),
+    (0x119E0, 0x119E0),
+    (0x11A01, 0x11A0A),
+    (0x11A33, 0x11A38),
+    (0x11A3B, 0x11A3E),
+    (0x11A47, 0x11A47),
+    (0x11A51, 0x11A56),
+    (0x11A59, 0x11A5B),
+    (0x11A8A, 0x11A96),
+    (0x11A98, 0x11A99),
+    (0x11C30, 0x11C36),
+    (0x11C38, 0x11C3D),
+    (0x11C3F, 0x11C3F),
+    (0x11C92, 0x11CA7),
+    (0x11CAA, 0x11CB0),
+    (0x11CB2, 0x11CB3),
+    (0x11CB5, 0x11CB6),
+    (0x11D31, 0x11D36),
+    (0x11D3A, 0x11D3A),
+    (0x11D3C, 0x11D3D),
+    (0x11D3F, 0x11D45),
+    (0x11D47, 0x11D47),
+    (0x11D90, 0x11D91),
+    (0x11D95, 0x11D95),
+    (0x11D97, 0x11D97),
+    (0x11EF3, 0x11EF4),
+    (0x11F00, 0x11F01),
+    (0x11F36, 0x11F3A),
+    (0x11F40, 0x11F40),
+    (0x11F42, 0x11F42),
+    (0x13440, 0x13440),
+    (0x13447, 0x13455),
+    (0x16AF0, 0x16AF4),
+    (0x16B30, 0x16B36),
+    (0x16F4F, 0x16F4F),
+    (0x16F8F, 0x16F92),
+    (0x16FE4, 0x16FE4),
+    (0x1BC9D, 0x1BC9E),
+    (0x1CF00, 0x1CF2D),
+    (0x1CF30, 0x1CF46),
+    (0x1D165, 0x1D169),
+    (0x1D16E, 0x1D172),
+    (0x1D17B, 0x1D182),
+    (0x1D185, 0x1D18B),
+    (0x1D1AA, 0x1D1AD),
+    (0x1D242, 0x1D244),
+    (0x1DA00, 0x1DA36),
+    (0x1DA3B, 0x1DA6C),
+    (0x1DA75, 0x1DA75),
+    (0x1DA84, 0x1DA84),
+    (0x1DA9B, 0x1DA9F),
+    (0x1DAA1, 0x1DAAF),
+    (0x1E000, 0x1E006),
+    (0x1E008, 0x1E018),
+    (0x1E01B, 0x1E021),
+    (0x1E023, 0x1E024),
+    (0x1E026, 0x1E02A),
+    (0x1E08F, 0x1E08F),
+    (0x1E130, 0x1E136),
+    (0x1E2AE, 0x1E2AE),
+    (0x1E2EC, 0x1E2EF),
+    (0x1E4EC, 0x1E4EF),
+    (0x1E8D0, 0x1E8D6),
+    (0x1E944, 0x1E94A),
+    (0x1F3FB, 0x1F3FF), // Emoji Fitzpatrick skin-tone modifiers
+    (0xE0020, 0xE007F), // Tag characters (subdivision flags)
+    (0xE0100, 0xE01EF), // Variation Selectors Supplement
+];
+
+/// Core UAX #29 `SpacingMark` code points (Indic/Southeast Asian vowel signs).
+const SPACING_MARK_RANGES: &[(u32, u32)] = &[
+    (0x0903, 0x0903),
+    (0x093B, 0x093B),
+    (0x093E, 0x0940),
+    (0x0949, 0x094C),
+    (0x094E, 0x094F),
+    (0x0982, 0x0983),
+    (0x09BF, 0x09C0),
+    (0x09C7, 0x09C8),
+    (0x09CB, 0x09CC),
+    (0x0A03, 0x0A03),
+    (0x0A3E, 0x0A40),
+    (0x0A83, 0x0A83),
+    (0x0ABE, 0x0AC0),
+    (0x0AC9, 0x0AC9),
+    (0x0ACB, 0x0ACC),
+    (0x0B02, 0x0B03),
+    (0x0B40, 0x0B40),
+    (0x0B47, 0x0B48),
+    (0x0B4B, 0x0B4C),
+    (0x0BBF, 0x0BBF),
+    (0x0BC1, 0x0BC2),
+    (0x0BC6, 0x0BC8),
+    (0x0BCA, 0x0BCC),
+    (0x0C01, 0x0C03),
+    (0x0C41, 0x0C44),
+    (0x0C82, 0x0C83),
+    (0x0CBE, 0x0CBE),
+    (0x0CC0, 0x0CC1),
+    (0x0CC3, 0x0CC4),
+    (0x0CC7, 0x0CC8),
+    (0x0CCA, 0x0CCB),
+    (0x0D02, 0x0D03),
+    (0x0D3F, 0x0D40),
+    (0x0D46, 0x0D48),
+    (0x0D4A, 0x0D4C),
+    (0x0D82, 0x0D83),
+    (0x0DD0, 0x0DD1),
+    (0x0DD8, 0x0DDE),
+    (0x0DF2, 0x0DF3),
+    (0x0E33, 0x0E33),
+    (0x0EB3, 0x0EB3),
+    (0x0F3E, 0x0F3F),
+    (0x0F7F, 0x0F7F),
+    (0x1031, 0x1031),
+    (0x103B, 0x103C),
+    (0x1056, 0x1057),
+    (0x1084, 0x1084),
+    (0x17B6, 0x17B6),
+    (0x17BE, 0x17C5),
+    (0x17C7, 0x17C8),
+];
+
+/// Unicode `Extended_Pictographic` ranges (for GB11 ZWJ emoji sequences).
+const EXTENDED_PICTOGRAPHIC_RANGES: &[(u32, u32)] = &[
+    (0x00A9, 0x00A9),
+    (0x00AE, 0x00AE),
+    (0x203C, 0x203C),
+    (0x2049, 0x2049),
+    (0x2122, 0x2122),
+    (0x2139, 0x2139),
+    (0x2194, 0x2199),
+    (0x21A9, 0x21AA),
+    (0x231A, 0x231B),
+    (0x2328, 0x2328),
+    (0x2388, 0x2388),
+    (0x23CF, 0x23CF),
+    (0x23E9, 0x23F3),
+    (0x23F8, 0x23FA),
+    (0x24C2, 0x24C2),
+    (0x25AA, 0x25AB),
+    (0x25B6, 0x25B6),
+    (0x25C0, 0x25C0),
+    (0x25FB, 0x25FE),
+    (0x2600, 0x27BF),
+    (0x2934, 0x2935),
+    (0x2B05, 0x2B07),
+    (0x2B1B, 0x2B1C),
+    (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55),
+    (0x3030, 0x3030),
+    (0x303D, 0x303D),
+    (0x3297, 0x3297),
+    (0x3299, 0x3299),
+    (0x1F000, 0x1FAFF),
+    (0x1FC00, 0x1FFFD),
+];
+
+/// Indic Conjunct_Break = Linker (viramas/halants for GB9c).
+const INCB_LINKER: &[(u32, u32)] = &[
+    (0x094D, 0x094D), // Devanagari virama
+    (0x09CD, 0x09CD), // Bengali virama
+    (0x0ACD, 0x0ACD), // Gujarati virama
+    (0x0B4D, 0x0B4D), // Oriya virama
+    (0x0C4D, 0x0C4D), // Telugu virama
+    (0x0D4D, 0x0D4D), // Malayalam virama
+];
+
+/// Indic Conjunct_Break = Consonant (core Devanagari/Bengali/Gujarati/Oriya/Telugu/Malayalam).
+const INCB_CONSONANT: &[(u32, u32)] = &[
+    (0x0915, 0x0939),
+    (0x0958, 0x095F),
+    (0x0978, 0x097F),
+    (0x0995, 0x09A8),
+    (0x09AA, 0x09B0),
+    (0x09B2, 0x09B2),
+    (0x09B6, 0x09B9),
+    (0x09DC, 0x09DD),
+    (0x09DF, 0x09DF),
+    (0x09F0, 0x09F1),
+    (0x0A95, 0x0AA8),
+    (0x0AAA, 0x0AB0),
+    (0x0AB2, 0x0AB3),
+    (0x0AB5, 0x0AB9),
+    (0x0B15, 0x0B28),
+    (0x0B2A, 0x0B30),
+    (0x0B32, 0x0B33),
+    (0x0B35, 0x0B39),
+    (0x0B5C, 0x0B5D),
+    (0x0B5F, 0x0B5F),
+    (0x0B71, 0x0B71),
+    (0x0C15, 0x0C28),
+    (0x0C2A, 0x0C39),
+    (0x0C58, 0x0C5A),
+    (0x0D15, 0x0D3A),
+];
+
+#[inline]
+fn is_extended_pictographic(c: char) -> bool {
+    in_ranges(c as u32, EXTENDED_PICTOGRAPHIC_RANGES)
+}
+
+#[inline]
+fn classify_gcb(c: char) -> Gcb {
+    let cp = c as u32;
+    if cp == 0x000D {
+        return Gcb::Cr;
+    }
+    if cp == 0x000A {
+        return Gcb::Lf;
+    }
+    if cp == 0x200D {
+        return Gcb::Zwj;
+    }
+    if (0x1F1E6..=0x1F1FF).contains(&cp) {
+        return Gcb::RegionalIndicator;
+    }
+    // Hangul syllables U+AC00..=U+D7A3: LV when (cp - 0xAC00) % 28 == 0, else LVT.
+    if (0xAC00..=0xD7A3).contains(&cp) {
+        return if (cp - 0xAC00) % 28 == 0 {
+            Gcb::Lv
+        } else {
+            Gcb::Lvt
+        };
+    }
+    // Hangul Jamo L, V, T
+    if (0x1100..=0x115F).contains(&cp) || (0xA960..=0xA97C).contains(&cp) {
+        return Gcb::L;
+    }
+    if (0x1160..=0x11A7).contains(&cp) || (0xD7B0..=0xD7C6).contains(&cp) {
+        return Gcb::V;
+    }
+    if (0x11A8..=0x11FF).contains(&cp) || (0xD7CB..=0xD7FB).contains(&cp) {
+        return Gcb::T;
+    }
+    if in_ranges(cp, PREPEND_RANGES) {
+        return Gcb::Prepend;
+    }
+    if in_ranges(cp, CONTROL_RANGES) {
+        return Gcb::Control;
+    }
+    if in_ranges(cp, EXTEND_RANGES) {
+        return Gcb::Extend;
+    }
+    if in_ranges(cp, SPACING_MARK_RANGES) {
+        return Gcb::SpacingMark;
+    }
+    Gcb::Other
+}
+
+#[inline]
+fn classify_incb(c: char, gcb: Gcb) -> Incb {
+    let cp = c as u32;
+    if in_ranges(cp, INCB_LINKER) {
+        Incb::Linker
+    } else if in_ranges(cp, INCB_CONSONANT) {
+        Incb::Consonant
+    } else if gcb == Gcb::Extend || gcb == Gcb::Zwj {
+        Incb::Extend
+    } else {
+        Incb::None
+    }
+}
+
+/// Splits `s` into UAX #29 Extended Grapheme Clusters.
+pub(super) fn split_graphemes(s: &str) -> Vec<String> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut iter = s.char_indices();
+    let (mut cluster_start, first_char) = match iter.next() {
+        Some(pair) => pair,
+        None => return out,
+    };
+
+    let mut prev_gcb = classify_gcb(first_char);
+    let mut ri_odd = prev_gcb == Gcb::RegionalIndicator;
+
+    // GB11 state: 0 = idle, 1 = saw ExtPict (+ Extend*), 2 = saw ExtPict Extend* ZWJ
+    let mut gb11_state: u8 = if is_extended_pictographic(first_char) {
+        1
+    } else {
+        0
+    };
+
+    // GB9c state: 0 = idle, 1 = saw Consonant (+ Extend*), 2 = saw Consonant ... Linker ...
+    let mut gb9c_state: u8 = if classify_incb(first_char, prev_gcb) == Incb::Consonant {
+        1
+    } else {
+        0
+    };
+
+    for (idx, c) in iter {
+        let cur_gcb = classify_gcb(c);
+        let cur_ext_pic = is_extended_pictographic(c);
+        let cur_incb = classify_incb(c, cur_gcb);
+
+        let should_break = match (prev_gcb, cur_gcb) {
+            // GB3: CR × LF
+            (Gcb::Cr, Gcb::Lf) => false,
+            // GB4: (Control | CR | LF) ÷
+            (Gcb::Control | Gcb::Cr | Gcb::Lf, _) => true,
+            // GB5: ÷ (Control | CR | LF)
+            (_, Gcb::Control | Gcb::Cr | Gcb::Lf) => true,
+            // GB6: L × (L | V | LV | LVT)
+            (Gcb::L, Gcb::L | Gcb::V | Gcb::Lv | Gcb::Lvt) => false,
+            // GB7: (LV | V) × (V | T)
+            (Gcb::Lv | Gcb::V, Gcb::V | Gcb::T) => false,
+            // GB8: (LVT | T) × T
+            (Gcb::Lvt | Gcb::T, Gcb::T) => false,
+            // GB9: × (Extend | ZWJ)
+            (_, Gcb::Extend | Gcb::Zwj) => false,
+            // GB9a: × SpacingMark
+            (_, Gcb::SpacingMark) => false,
+            // GB9b: Prepend ×
+            (Gcb::Prepend, _) => false,
+            // GB9c: InCB=Consonant [InCB=Extend InCB=Linker]* InCB=Linker [InCB=Extend InCB=Linker]* × InCB=Consonant
+            _ if gb9c_state == 2 && cur_incb == Incb::Consonant => false,
+            // GB11: Extended_Pictographic Extend* ZWJ × Extended_Pictographic
+            _ if gb11_state == 2 && cur_ext_pic => false,
+            // GB12 / GB13: odd Regional_Indicator × Regional_Indicator
+            (Gcb::RegionalIndicator, Gcb::RegionalIndicator) if ri_odd => false,
+            // GB999: Any ÷ Any
+            _ => true,
+        };
+
+        if should_break {
+            out.push(s[cluster_start..idx].to_string());
+            cluster_start = idx;
+            ri_odd = cur_gcb == Gcb::RegionalIndicator;
+            gb11_state = if cur_ext_pic { 1 } else { 0 };
+            gb9c_state = if cur_incb == Incb::Consonant { 1 } else { 0 };
+        } else {
+            if cur_gcb == Gcb::RegionalIndicator {
+                ri_odd = !ri_odd;
+            } else {
+                ri_odd = false;
+            }
+
+            // Advance GB11 state machine
+            gb11_state = match gb11_state {
+                1 => match cur_gcb {
+                    Gcb::Extend => 1,
+                    Gcb::Zwj => 2,
+                    _ if cur_ext_pic => 1,
+                    _ => 0,
+                },
+                2 => {
+                    if cur_ext_pic {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                _ => {
+                    if cur_ext_pic {
+                        1
+                    } else {
+                        0
+                    }
+                }
+            };
+
+            // Advance GB9c state machine
+            gb9c_state = match (gb9c_state, cur_incb) {
+                (_, Incb::Consonant) => 1,
+                (1 | 2, Incb::Linker) => 2,
+                (1, Incb::Extend) => 1,
+                (2, Incb::Extend) => 2,
+                _ => 0,
+            };
+        }
+
+        prev_gcb = cur_gcb;
+    }
+
+    out.push(s[cluster_start..].to_string());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_graphemes;
+
+    #[test]
+    fn uax29_rules_gb3_through_gb13() {
+        // GB3 + GB4 + GB5: CRLF stays together; combining mark NEVER glues to LF!
+        assert_eq!(split_graphemes("\r\n\u{0301}a"), vec!["\r\n", "\u{0301}", "a"]);
+        assert_eq!(split_graphemes("a\n\u{0301}"), vec!["a", "\n", "\u{0301}"]);
+
+        // GB6-GB8: Korean Hangul Jamo L + V + T composes into 1 cluster
+        assert_eq!(split_graphemes("\u{1100}\u{1161}\u{11A8}"), vec!["\u{1100}\u{1161}\u{11A8}"]);
+        // Precomposed LV + trailing T stays 1 cluster
+        assert_eq!(split_graphemes("\u{AC00}\u{11A8}"), vec!["\u{AC00}\u{11A8}"]);
+
+        // GB9 + GB9a: combining acute + spacing marks
+        assert_eq!(split_graphemes("e\u{0301}"), vec!["e\u{0301}"]);
+
+        // GB9c: Devanagari conjunct (ka + virama + ssa) is 1 grapheme cluster
+        assert_eq!(split_graphemes("\u{0915}\u{094D}\u{0937}"), vec!["\u{0915}\u{094D}\u{0937}"]);
+
+        // GB11: ZWJ joins Extended_Pictographic emoji, NEVER ASCII letters!
+        assert_eq!(split_graphemes("a\u{200D}b"), vec!["a\u{200D}", "b"]);
+        assert_eq!(split_graphemes("👨‍👩‍👧‍👦"), vec!["👨‍👩‍👧‍👦"]);
+        assert_eq!(split_graphemes("👩🏽‍💻"), vec!["👩🏽‍💻"]);
+
+        // GB12/GB13: Regional Indicator flag pairs + odd third flag
+        assert_eq!(split_graphemes("🇺🇸🇯🇵🇺"), vec!["🇺🇸", "🇯🇵", "🇺"]);
+    }
+}
