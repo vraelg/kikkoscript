@@ -146,24 +146,59 @@ mod pure_core {
         2.0 * sum + (k as f64) * core::f64::consts::LN_2
     }
 
+    /// Pure-`core` power function matching IEEE-754 / C99 special values
+    /// (`pow(1.0, NaN) == 1.0`, `pow(x, 0.0) == 1.0`, `pow(-1.0, ±inf) == 1.0`,
+    /// infinite exponents, and exact parity for negative bases up to and above `2^53`).
     pub fn powf(base: f64, exponent: f64) -> f64 {
-        if exponent == 0.0 {
+        if exponent == 0.0 || base == 1.0 {
             return 1.0;
         }
+        if base.is_nan() || exponent.is_nan() {
+            return f64::NAN;
+        }
+        if exponent.is_infinite() {
+            let abs_b = base.abs();
+            if abs_b == 1.0 {
+                return 1.0;
+            }
+            return if (abs_b > 1.0) == exponent.is_sign_positive() {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+        }
         if base == 0.0 {
-            return if exponent > 0.0 { 0.0 } else { f64::INFINITY };
+            let odd_neg_int = exponent.abs() < 9_007_199_254_740_992.0
+                && exponent == floor(exponent)
+                && ((exponent as i64) & 1 != 0);
+            let neg_zero = base.is_sign_negative() && odd_neg_int;
+            return if exponent > 0.0 {
+                if neg_zero { -0.0 } else { 0.0 }
+            } else if neg_zero {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
         }
         if base < 0.0 {
-            let rounded = round(exponent);
-            if (exponent - rounded).abs() == 0.0 {
+            // Every IEEE-754 f64 with |e| >= 2^53 is an even integer.
+            if exponent.abs() >= 9_007_199_254_740_992.0 {
+                return exp(exponent * ln(-base));
+            }
+            let floored = floor(exponent);
+            if exponent == floored {
                 let mag = exp(exponent * ln(-base));
-                return if (rounded as i64) % 2 != 0 { -mag } else { mag };
+                return if ((floored as i64) & 1) != 0 { -mag } else { mag };
             }
             return f64::NAN;
         }
         exp(exponent * ln(base))
     }
 
+    /// Pure-`core` sine via `TAU` range reduction and 12-term Taylor series.
+    /// Precision note: achieves ~1e-12 relative accuracy for `|x| < 1e7`;
+    /// extreme magnitudes (`|x| >= 1e15`, e.g. `1e20`) do not carry multi-word
+    /// Payne-Hanek tables so `#![no_std]` builds stay zero-dep and tiny.
     pub fn sin(x: f64) -> f64 {
         if !x.is_finite() {
             return f64::NAN;
@@ -317,6 +352,16 @@ mod tests {
         for (b, e) in [(2.0, 10.0), (9.0, 0.5), (-2.0, 3.0), (-2.0, 4.0), (5.0, 0.0)] {
             assert_close(pure_core::powf(b, e), b.powf(e), 1e-12, "powf");
         }
+        // IEEE-754 powf special cases
+        assert_eq!(pure_core::powf(1.0, f64::NAN), 1.0);
+        assert_eq!(pure_core::powf(f64::NAN, 0.0), 1.0);
+        assert_eq!(pure_core::powf(-1.0, f64::INFINITY), 1.0);
+        assert_eq!(pure_core::powf(-1.0, f64::NEG_INFINITY), 1.0);
+        assert_eq!(pure_core::powf(2.0, f64::INFINITY), f64::INFINITY);
+        assert_eq!(pure_core::powf(2.0, f64::NEG_INFINITY), 0.0);
+        assert_eq!(pure_core::powf(0.5, f64::NEG_INFINITY), f64::INFINITY);
+        assert_eq!(pure_core::powf(-2.0, 9007199254740992.0), f64::INFINITY);
+        assert!(pure_core::powf(-2.0, 0.5).is_nan());
         for x in [-10.0, -1.5, -0.25, 0.0, 0.5, 1.0, 3.141592653589793, 25.0] {
             assert_close(pure_core::sin(x), x.sin(), 1e-12, "sin");
             assert_close(pure_core::cos(x), x.cos(), 1e-12, "cos");

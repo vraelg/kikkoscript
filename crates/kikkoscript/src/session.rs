@@ -386,7 +386,8 @@ impl Session {
 
         // Commit updated bindings and macros only after clean completion.
         let (result, updated_map) = match final_val {
-            Data::Tuple(mut elems) if elems.len() == 2 => {
+            Data::Tuple(elems) if elems.len() == 2 => {
+                let mut elems = elems.into_vec();
                 let rec = match elems.pop().unwrap() {
                     Data::Record(map) => map,
                     other => unreachable!("Expected REPL export Record, found {:?}", other),

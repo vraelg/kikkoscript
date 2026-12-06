@@ -2,15 +2,17 @@ use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
     format,
-    string::String,
+    string::{String, ToString},
     sync::{Arc, Weak},
+    vec,
     vec::Vec,
 };
 use core::{
     any::Any,
     cmp::Ordering,
-    f64,
-    fmt::{Debug, Display, Formatter, Result},
+    fmt::{Debug, Display, Formatter, Result, Write as FmtWrite},
+    hash::Hash,
+    ops::Deref,
     sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
 };
 
@@ -141,6 +143,8 @@ pub enum Builtin {
     F64Dot,
     F64Add,
     F64Scale,
+    // O(N) Vaporized list reversal
+    ListReverse,
 }
 
 impl Builtin {
@@ -245,6 +249,7 @@ impl Builtin {
             "f64-dot" => Builtin::F64Dot,
             "f64-add" => Builtin::F64Add,
             "f64-scale" => Builtin::F64Scale,
+            "list-reverse" => Builtin::ListReverse,
             _ => return None,
         })
     }
@@ -350,6 +355,7 @@ impl Builtin {
             Builtin::F64Dot => "f64-dot",
             Builtin::F64Add => "f64-add",
             Builtin::F64Scale => "f64-scale",
+            Builtin::ListReverse => "list-reverse",
         }
     }
 }
@@ -782,10 +788,10 @@ impl RecordData {
     }
 
     /// Consumes `self` into a [`BTreeMap<String, Data>`].
-    pub fn into_btree_map(self) -> BTreeMap<String, Data> {
-        match self {
-            RecordData::Small(v) => v.into_iter().collect(),
-            RecordData::Large(m) => m,
+    pub fn into_btree_map(mut self) -> BTreeMap<String, Data> {
+        match &mut self {
+            RecordData::Small(v) => core::mem::take(v).into_iter().collect(),
+            RecordData::Large(m) => core::mem::take(m),
         }
     }
 
@@ -851,27 +857,651 @@ impl From<BTreeMap<String, Data>> for RecordData {
     }
 }
 
-// TODO: separate VM data from parser data
+impl Drop for RecordData {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match self {
+            RecordData::Small(v) => {
+                if v.is_empty() {
+                    return;
+                }
+                for (_, d) in core::mem::take(v) {
+                    stack.push(d);
+                }
+            }
+            RecordData::Large(m) => {
+                if m.is_empty() {
+                    return;
+                }
+                for (_, d) in core::mem::take(m) {
+                    stack.push(d);
+                }
+            }
+        }
+        drain_drop_stack(stack);
+    }
+}
+
+/// Copy-on-write, O(1)-clonable UTF-8 string (`8` bytes inline, supporting
+/// in-place Vaporized `Arc::make_mut` appends when uniquely owned).
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SharedString(pub Arc<String>);
+
+impl SharedString {
+    #[inline]
+    pub fn new(s: String) -> Self {
+        SharedString(Arc::new(s))
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline]
+    pub fn make_mut(&mut self) -> &mut String {
+        Arc::make_mut(&mut self.0)
+    }
+
+    #[inline]
+    pub fn into_string(self) -> String {
+        match Arc::try_unwrap(self.0) {
+            Ok(s) => s,
+            Err(shared) => (*shared).clone(),
+        }
+    }
+}
+
+impl Deref for SharedString {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for SharedString {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<String> for SharedString {
+    #[inline]
+    fn from(s: String) -> Self {
+        SharedString(Arc::new(s))
+    }
+}
+
+impl From<&str> for SharedString {
+    #[inline]
+    fn from(s: &str) -> Self {
+        SharedString(Arc::new(s.to_string()))
+    }
+}
+
+impl From<SharedString> for String {
+    #[inline]
+    fn from(s: SharedString) -> Self {
+        s.into_string()
+    }
+}
+
+impl PartialEq<str> for SharedString {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SharedString {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<SharedString> for &str {
+    #[inline]
+    fn eq(&self, other: &SharedString) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<String> for SharedString {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<SharedString> for String {
+    #[inline]
+    fn eq(&self, other: &SharedString) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Display for SharedString {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Display::fmt(self.as_str(), f)
+    }
+}
+
+impl Debug for SharedString {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Debug::fmt(self.as_str(), f)
+    }
+}
+
+/// O(1)-sliceable, copy-on-write list view (`16` bytes inline).
+///
+/// `[head, ..tail]` (`Opcode::UnListSlice`) advances `offset` in O(1) time with
+/// zero heap allocation, turning all recursive list traversals from `O(N^2)`
+/// into true `O(N)`. Uniquely owned zero-offset lists still mutate in-place via
+/// `Arc::make_mut` during Vaporized appends and reversals.
+#[derive(Clone)]
+pub struct ListSlice {
+    data: Arc<Vec<Data>>,
+    offset: usize,
+}
+
+impl ListSlice {
+    #[inline]
+    pub fn new(items: Vec<Data>) -> Self {
+        ListSlice {
+            data: Arc::new(items),
+            offset: 0,
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Data] {
+        &self.data[self.offset..]
+    }
+
+    #[inline]
+    pub fn slice_from(&self, start: usize) -> Self {
+        let new_offset = self.offset.saturating_add(start).min(self.data.len());
+        ListSlice {
+            data: Arc::clone(&self.data),
+            offset: new_offset,
+        }
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.data)
+    }
+
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data) && self.offset == other.offset
+    }
+
+    /// Consumes `self` into an owned `Vec<Data>` (zero-copy when uniquely owned
+    /// at offset `0`).
+    pub fn into_vec(mut self) -> Vec<Data> {
+        let off = self.offset;
+        let data = core::mem::replace(&mut self.data, Arc::new(Vec::new()));
+        self.offset = 0;
+        match Arc::try_unwrap(data) {
+            Ok(mut v) => {
+                if off > 0 {
+                    v.drain(..off);
+                }
+                v
+            }
+            Err(shared) => shared[off..].to_vec(),
+        }
+    }
+
+    /// Functional-but-in-place list concatenation: reuses `self`'s buffer when
+    /// uniquely owned at offset `0` and moves `rhs` elements when uniquely owned.
+    pub fn extend_owned(&mut self, rhs: ListSlice) {
+        if self.offset == 0 && Arc::strong_count(&self.data) == 1 {
+            let target = Arc::make_mut(&mut self.data);
+            if rhs.offset == 0 && Arc::strong_count(&rhs.data) == 1 {
+                target.extend(rhs.into_vec());
+            } else {
+                target.extend_from_slice(rhs.as_slice());
+            }
+        } else {
+            let mut out = Vec::with_capacity(self.len().saturating_add(rhs.len()));
+            out.extend_from_slice(self.as_slice());
+            if rhs.offset == 0 && Arc::strong_count(&rhs.data) == 1 {
+                out.extend(rhs.into_vec());
+            } else {
+                out.extend_from_slice(rhs.as_slice());
+            }
+            self.data = Arc::new(out);
+            self.offset = 0;
+        }
+    }
+
+    /// Reverses the list in O(N) time (in-place when uniquely owned at offset `0`).
+    pub fn reverse_in_place(&mut self) {
+        if self.offset == 0 && Arc::strong_count(&self.data) == 1 {
+            Arc::make_mut(&mut self.data).reverse();
+        } else {
+            let mut v = self.as_slice().to_vec();
+            v.reverse();
+            self.data = Arc::new(v);
+            self.offset = 0;
+        }
+    }
+}
+
+impl Deref for ListSlice {
+    type Target = [Data];
+    #[inline]
+    fn deref(&self) -> &[Data] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<Data>> for ListSlice {
+    #[inline]
+    fn from(v: Vec<Data>) -> Self {
+        ListSlice::new(v)
+    }
+}
+
+impl core::iter::FromIterator<Data> for ListSlice {
+    #[inline]
+    fn from_iter<T: IntoIterator<Item = Data>>(iter: T) -> Self {
+        ListSlice::new(iter.into_iter().collect())
+    }
+}
+
+impl PartialEq for ListSlice {
+    fn eq(&self, other: &Self) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for ListSlice {}
+
+impl Ord for ListSlice {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.ptr_eq(other) {
+            return Ordering::Equal;
+        }
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl PartialOrd for ListSlice {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Debug for ListSlice {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl Drop for ListSlice {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.data) == 1 && !self.data.is_empty() {
+            let elems = core::mem::take(Arc::make_mut(&mut self.data));
+            self.offset = 0;
+            drain_drop_stack(elems);
+        }
+    }
+}
+
+/// Copy-on-write, O(1)-clonable tuple (`8` bytes inline) with iterative `Drop`.
+#[derive(Clone)]
+pub struct SharedTuple(pub Arc<Vec<Data>>);
+
+impl SharedTuple {
+    #[inline]
+    pub fn new(elems: Vec<Data>) -> Self {
+        SharedTuple(Arc::new(elems))
+    }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn into_vec(mut self) -> Vec<Data> {
+        let arc = core::mem::replace(&mut self.0, Arc::new(Vec::new()));
+        match Arc::try_unwrap(arc) {
+            Ok(v) => v,
+            Err(shared) => (*shared).clone(),
+        }
+    }
+}
+
+impl Deref for SharedTuple {
+    type Target = [Data];
+    #[inline]
+    fn deref(&self) -> &[Data] {
+        self.0.as_slice()
+    }
+}
+
+impl From<Vec<Data>> for SharedTuple {
+    #[inline]
+    fn from(v: Vec<Data>) -> Self {
+        SharedTuple::new(v)
+    }
+}
+
+impl core::iter::FromIterator<Data> for SharedTuple {
+    #[inline]
+    fn from_iter<T: IntoIterator<Item = Data>>(iter: T) -> Self {
+        SharedTuple::new(iter.into_iter().collect())
+    }
+}
+
+impl PartialEq for SharedTuple {
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other) || self.0.as_slice() == other.0.as_slice()
+    }
+}
+
+impl Eq for SharedTuple {}
+
+impl Ord for SharedTuple {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.ptr_eq(other) {
+            return Ordering::Equal;
+        }
+        self.0.as_slice().cmp(other.0.as_slice())
+    }
+}
+
+impl PartialOrd for SharedTuple {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Debug for SharedTuple {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Debug::fmt(self.0.as_slice(), f)
+    }
+}
+
+impl Drop for SharedTuple {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) == 1 && !self.0.is_empty() {
+            let elems = core::mem::take(Arc::make_mut(&mut self.0));
+            drain_drop_stack(elems);
+        }
+    }
+}
+
+/// Copy-on-write `Map` handle (`8` bytes inline) with iterative `Drop`.
+#[derive(Clone)]
+pub struct SharedMap(pub Arc<BTreeMap<Data, Data>>);
+
+impl SharedMap {
+    #[inline]
+    pub fn new(entries: BTreeMap<Data, Data>) -> Self {
+        SharedMap(Arc::new(entries))
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline]
+    pub fn make_mut(&mut self) -> &mut BTreeMap<Data, Data> {
+        Arc::make_mut(&mut self.0)
+    }
+
+    pub fn into_btree_map(mut self) -> BTreeMap<Data, Data> {
+        let arc = core::mem::replace(&mut self.0, Arc::new(BTreeMap::new()));
+        match Arc::try_unwrap(arc) {
+            Ok(m) => m,
+            Err(shared) => (*shared).clone(),
+        }
+    }
+}
+
+impl Deref for SharedMap {
+    type Target = BTreeMap<Data, Data>;
+    #[inline]
+    fn deref(&self) -> &BTreeMap<Data, Data> {
+        &self.0
+    }
+}
+
+impl Debug for SharedMap {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Debug::fmt(&*self.0, f)
+    }
+}
+
+impl Drop for SharedMap {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) == 1 && !self.0.is_empty() {
+            let map = core::mem::take(Arc::make_mut(&mut self.0));
+            let mut stack = Vec::with_capacity(map.len() * 2);
+            for (k, v) in map {
+                stack.push(k);
+                stack.push(v);
+            }
+            drain_drop_stack(stack);
+        }
+    }
+}
+
+/// Copy-on-write `Set` handle (`8` bytes inline) with iterative `Drop`.
+#[derive(Clone)]
+pub struct SharedSet(pub Arc<BTreeSet<Data>>);
+
+impl SharedSet {
+    #[inline]
+    pub fn new(items: BTreeSet<Data>) -> Self {
+        SharedSet(Arc::new(items))
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline]
+    pub fn make_mut(&mut self) -> &mut BTreeSet<Data> {
+        Arc::make_mut(&mut self.0)
+    }
+
+    pub fn into_btree_set(mut self) -> BTreeSet<Data> {
+        let arc = core::mem::replace(&mut self.0, Arc::new(BTreeSet::new()));
+        match Arc::try_unwrap(arc) {
+            Ok(s) => s,
+            Err(shared) => (*shared).clone(),
+        }
+    }
+}
+
+impl Deref for SharedSet {
+    type Target = BTreeSet<Data>;
+    #[inline]
+    fn deref(&self) -> &BTreeSet<Data> {
+        &self.0
+    }
+}
+
+impl Debug for SharedSet {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Debug::fmt(&*self.0, f)
+    }
+}
+
+impl Drop for SharedSet {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) == 1 && !self.0.is_empty() {
+            let set = core::mem::take(Arc::make_mut(&mut self.0));
+            drain_drop_stack(set.into_iter().collect());
+        }
+    }
+}
+
+/// Boxed nominal label `(tag, payload)` (`8` bytes inline) with iterative `Drop`.
+#[derive(Clone)]
+pub struct LabelBox {
+    inner: Box<(String, Data)>,
+}
+
+impl LabelBox {
+    #[inline]
+    pub fn new(name: String, payload: Data) -> Self {
+        LabelBox {
+            inner: Box::new((name, payload)),
+        }
+    }
+
+    pub fn into_parts(mut self) -> (String, Data) {
+        let name = core::mem::take(&mut self.inner.0);
+        let val = core::mem::replace(&mut self.inner.1, Data::Unit);
+        (name, val)
+    }
+}
+
+impl Deref for LabelBox {
+    type Target = (String, Data);
+    #[inline]
+    fn deref(&self) -> &(String, Data) {
+        &self.inner
+    }
+}
+
+impl AsRef<(String, Data)> for LabelBox {
+    #[inline]
+    fn as_ref(&self) -> &(String, Data) {
+        &self.inner
+    }
+}
+
+impl Debug for LabelBox {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Debug::fmt(&*self.inner, f)
+    }
+}
+
+impl Drop for LabelBox {
+    fn drop(&mut self) {
+        if !matches!(self.inner.1, Data::Unit) {
+            let inner = core::mem::replace(&mut self.inner.1, Data::Unit);
+            drain_drop_stack(vec![inner]);
+        }
+    }
+}
+
+/// Iteratively detaches and drops arbitrarily deep nested [`Data`] trees on a
+/// heap worklist so destroying deeply nested structures never overflows the
+/// native Rust stack.
+fn drain_drop_stack(mut stack: Vec<Data>) {
+    while let Some(mut node) = stack.pop() {
+        match &mut node {
+            Data::Label(lbl) => {
+                if !matches!(lbl.inner.1, Data::Unit) {
+                    stack.push(core::mem::replace(&mut lbl.inner.1, Data::Unit));
+                }
+            }
+            Data::Tuple(t) => {
+                if Arc::strong_count(&t.0) == 1 && !t.0.is_empty() {
+                    stack.extend(core::mem::take(Arc::make_mut(&mut t.0)));
+                }
+            }
+            Data::List(ls) => {
+                if Arc::strong_count(&ls.data) == 1 && !ls.data.is_empty() {
+                    stack.extend(core::mem::take(Arc::make_mut(&mut ls.data)));
+                    ls.offset = 0;
+                }
+            }
+            Data::Record(rec) => {
+                if Arc::strong_count(rec) == 1 && !rec.is_empty() {
+                    match Arc::make_mut(rec) {
+                        RecordData::Small(v) => {
+                            for (_, d) in core::mem::take(v) {
+                                stack.push(d);
+                            }
+                        }
+                        RecordData::Large(m) => {
+                            for (_, d) in core::mem::take(m) {
+                                stack.push(d);
+                            }
+                        }
+                    }
+                }
+            }
+            Data::Map(m) => {
+                if Arc::strong_count(&m.0) == 1 && !m.0.is_empty() {
+                    for (k, v) in core::mem::take(Arc::make_mut(&mut m.0)) {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+            }
+            Data::Set(s) => {
+                if Arc::strong_count(&s.0) == 1 && !s.0.is_empty() {
+                    stack.extend(core::mem::take(Arc::make_mut(&mut s.0)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Built-in KikkoScript datatypes.
 ///
-/// Cold/wide variants (`ProtocolMethod`, `Effect`, `Label`) are boxed so every
-/// `Data` value stays compact (`<= 32` bytes in 100% safe Rust).
-#[derive(Clone, PartialEq)]
+/// All heap/wide variants are thin `Arc`/`Box` handles (`<= 16` bytes), keeping
+/// every `Data` value compact (`<= 24` bytes in 100% `#![forbid(unsafe_code)]`
+/// Rust) with O(1) cloning and iterative stack-safe `Eq`, `Ord`, `Display`, and
+/// `Drop`.
+#[derive(Clone)]
 pub enum Data {
     // KikkoScript Data (Atomic)
     /// Float Numbers, represented as double-precision floating points.
     Float(f64),
-    // TODO: arbitrary precision integers.
-    /// Integers, currently 64-bit.
+    /// Signed 64-bit integer.
     Integer(i64),
-    /// Exact normalized rational number (`i128 / u128`, boxed to stay <= 32B).
+    /// Exact normalized rational number (`i128 / u128`, boxed to stay compact).
     Rat(Box<Rat>),
 
-    /// A boolean, like true or false.
+    /// A boolean (`True` or `False`).
     Boolean(bool),
-    /// A UTF-8 encoded string.
-    String(String),
+    /// Copy-on-write UTF-8 encoded string (O(1) clone).
+    String(SharedString),
     /// Copy-on-write immutable byte buffer `Bytes`.
     Bytes(Arc<Vec<u8>>),
     /// Copy-on-write dense contiguous `f64` array `F64Array`.
@@ -914,34 +1544,31 @@ pub enum Data {
     Decliner(ContinuationHandle),
 
     /// `Kind` is a bare nominal tag name used by `Label` / `UnLabel` / `TryUnLabel`.
-    Kind(String),
+    Kind(SharedString),
     /// A Label is a nominal tag wrapping an inner value (or `Data::Unit` for
     /// zero-argument variants such as `None`).
-    Label(Box<(String, Data)>),
-
-    // TODO: equivalence between Unit and Tuple(vec![])?
+    Label(LabelBox),
 
     // Compound Datatypes
     /// The empty tuple `()`.
     Unit,
-    /// A non-empty Tuple.
-    Tuple(Vec<Data>),
-    /// A growable copy-on-write list `[a, b, c]`.
-    List(Arc<Vec<Data>>),
+    /// Copy-on-write non-empty tuple `(a, b)` (O(1) clone).
+    Tuple(SharedTuple),
+    /// Copy-on-write O(1)-sliceable list `[a, b, c]`.
+    List(ListSlice),
     /// A copy-on-write structural record (and module export map) `{ x: 1, y: 2 }`.
     Record(Arc<RecordData>),
     /// Copy-on-write immutable associative map `Map k v`.
-    Map(Arc<BTreeMap<Data, Data>>),
+    Map(SharedMap),
     /// Copy-on-write immutable ordered set `Set a`.
-    Set(Arc<BTreeSet<Data>>),
+    Set(SharedSet),
     /// Opaque, safe `Send + Sync` Rust host object (`DBPool`, `Regex`, etc.).
     UserData(UserDataHandle),
     /// First-class inline native Rust callback registered by [`Host::with_fn`].
     HostFn(HostFnHandle),
-    // ArbInt(ArbInt),
 }
 
-const _: () = assert!(core::mem::size_of::<Data>() <= 32);
+const _: () = assert!(core::mem::size_of::<Data>() <= 24);
 
 impl Data {
     /// Convenience constructor for an opaque Rust [`UserDataHandle`].
@@ -964,9 +1591,10 @@ impl Data {
     {
         Data::HostFn(HostFnHandle::new(name, func))
     }
+
     /// Convenience constructor for a nominal `Data::Label`.
     pub fn label(name: impl Into<String>, value: Data) -> Data {
-        Data::Label(Box::new((name.into(), value)))
+        Data::Label(LabelBox::new(name.into(), value))
     }
 
     /// Convenience constructor for a first-class `Data::Effect`.
@@ -979,9 +1607,26 @@ impl Data {
         Data::ProtocolMethod(Box::new((proto, method.into())))
     }
 
-    /// Convenience constructor for a copy-on-write `Data::List`.
+    /// Convenience constructor for a copy-on-write `Data::String`.
+    #[inline]
+    pub fn string(s: impl Into<SharedString>) -> Data {
+        Data::String(s.into())
+    }
+
+    /// Convenience constructor for a copy-on-write `Data::Kind`.
+    #[inline]
+    pub fn kind(s: impl Into<SharedString>) -> Data {
+        Data::Kind(s.into())
+    }
+
+    /// Convenience constructor for a copy-on-write `Data::Tuple`.
+    pub fn tuple(items: Vec<Data>) -> Data {
+        Data::Tuple(SharedTuple::new(items))
+    }
+
+    /// Convenience constructor for a copy-on-write O(1)-sliceable `Data::List`.
     pub fn list(items: Vec<Data>) -> Data {
-        Data::List(Arc::new(items))
+        Data::List(ListSlice::new(items))
     }
 
     /// Convenience constructor for a copy-on-write `Data::Record`.
@@ -997,12 +1642,12 @@ impl Data {
 
     /// Convenience constructor for a copy-on-write `Data::Map`.
     pub fn map(entries: BTreeMap<Data, Data>) -> Data {
-        Data::Map(Arc::new(entries))
+        Data::Map(SharedMap::new(entries))
     }
 
     /// Convenience constructor for a copy-on-write `Data::Set`.
     pub fn set(items: BTreeSet<Data>) -> Data {
-        Data::Set(Arc::new(items))
+        Data::Set(SharedSet::new(items))
     }
 
     /// Convenience constructor for an exact `Data::Rat`.
@@ -1051,82 +1696,376 @@ impl Data {
             Data::HostFn(_) => 26,
         }
     }
+
+    /// Iterative, streaming, memory-bounded formatter used by `to-string` so
+    /// deeply nested trees or shared `Arc` DAGs never overflow the Rust stack
+    /// or allocate gigabytes before hitting a sandbox `memory_budget`.
+    pub fn format_bounded(&self, max_bytes: usize) -> core::result::Result<String, ()> {
+        let mut out = String::new();
+        self.write_iterative(&mut out, Some(max_bytes))?;
+        Ok(out)
+    }
+
+    fn write_iterative<W: FmtWrite>(
+        &self,
+        out: &mut W,
+        max_bytes: Option<usize>,
+    ) -> core::result::Result<(), ()> {
+        enum Task<'a> {
+            Lit(&'a str),
+            Owned(String),
+            Val(&'a Data),
+        }
+
+        let mut written = 0usize;
+        let mut push_str = |s: &str, out: &mut W| -> core::result::Result<(), ()> {
+            written = written.saturating_add(s.len());
+            if let Some(limit) = max_bytes {
+                if written > limit {
+                    return Err(());
+                }
+            }
+            out.write_str(s).map_err(|_| ())
+        };
+
+        let mut stack = vec![Task::Val(self)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Lit(s) => push_str(s, out)?,
+                Task::Owned(s) => push_str(&s, out)?,
+                Task::Val(val) => match val {
+                    Data::Float(n) => push_str(&format!("{}", n), out)?,
+                    Data::Integer(n) => push_str(&format!("{}", n), out)?,
+                    Data::Rat(r) => push_str(&format!("{}", r), out)?,
+                    Data::Boolean(b) => push_str(if *b { "True" } else { "False" }, out)?,
+                    Data::String(s) => push_str(s.as_str(), out)?,
+                    Data::Bytes(buf) => {
+                        let mut tmp = format!("#<bytes {}:", buf.len());
+                        for b in buf.iter().take(16) {
+                            let _ = write!(tmp, " {:02x}", b);
+                        }
+                        if buf.len() > 16 {
+                            tmp.push_str(" ...");
+                        }
+                        tmp.push('>');
+                        push_str(&tmp, out)?;
+                    }
+                    Data::FloatArray(vals) => {
+                        push_str("f64[", out)?;
+                        for (idx, v) in vals.iter().enumerate() {
+                            if idx > 0 {
+                                push_str(", ", out)?;
+                            }
+                            push_str(&format!("{}", v), out)?;
+                        }
+                        push_str("]", out)?;
+                    }
+                    Data::Lambda(_) => push_str("Lambda", out)?,
+                    Data::Closure(_) => push_str("Function", out)?,
+                    Data::Builtin(b) => push_str(&format!("Builtin({})", b.name()), out)?,
+                    Data::Protocol(p) => push_str(&format!("Protocol({})", p.0.name), out)?,
+                    Data::ProtocolMethod(pm) => {
+                        push_str(&format!("ProtocolMethod({}.{})", pm.0.name(), pm.1), out)?;
+                    }
+                    Data::Effect(eff) => push_str(&format!("Effect({})", eff.1), out)?,
+                    Data::Continuation(_) => push_str("Continuation", out)?,
+                    Data::RestartInvoker(_) => push_str("RestartInvoker", out)?,
+                    Data::RestartChecker(_) => push_str("RestartChecker", out)?,
+                    Data::Decliner(_) => push_str("Decliner", out)?,
+                    Data::Kind(n) => push_str(n.as_str(), out)?,
+                    Data::Label(lbl) => {
+                        if matches!(lbl.1, Data::Unit) {
+                            push_str(&lbl.0, out)?;
+                        } else {
+                            stack.push(Task::Val(&lbl.1));
+                            stack.push(Task::Lit(" "));
+                            stack.push(Task::Lit(&lbl.0));
+                        }
+                    }
+                    Data::Unit => push_str("()", out)?,
+                    Data::Tuple(t) => {
+                        stack.push(Task::Lit(")"));
+                        for (idx, item) in t.iter().enumerate().rev() {
+                            stack.push(Task::Val(item));
+                            if idx > 0 {
+                                stack.push(Task::Lit(", "));
+                            }
+                        }
+                        stack.push(Task::Lit("("));
+                    }
+                    Data::List(items) => {
+                        stack.push(Task::Lit("]"));
+                        for (idx, item) in items.iter().enumerate().rev() {
+                            stack.push(Task::Val(item));
+                            if idx > 0 {
+                                stack.push(Task::Lit(", "));
+                            }
+                        }
+                        stack.push(Task::Lit("["));
+                    }
+                    Data::Record(fields) => {
+                        let entries: Vec<(&String, &Data)> = fields.iter().collect();
+                        stack.push(Task::Lit(" }"));
+                        for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
+                            stack.push(Task::Val(v));
+                            stack.push(Task::Lit(": "));
+                            stack.push(Task::Owned(k.clone()));
+                            if idx > 0 {
+                                stack.push(Task::Lit(", "));
+                            }
+                        }
+                        stack.push(Task::Lit("{ "));
+                    }
+                    Data::Map(entries) => {
+                        let items: Vec<(&Data, &Data)> = entries.iter().collect();
+                        stack.push(Task::Lit(" }"));
+                        for (idx, (k, v)) in items.into_iter().enumerate().rev() {
+                            stack.push(Task::Val(v));
+                            stack.push(Task::Lit(": "));
+                            stack.push(Task::Val(k));
+                            if idx > 0 {
+                                stack.push(Task::Lit(", "));
+                            }
+                        }
+                        stack.push(Task::Lit("{ "));
+                    }
+                    Data::Set(items) => {
+                        let elems: Vec<&Data> = items.iter().collect();
+                        stack.push(Task::Lit(" }"));
+                        for (idx, item) in elems.into_iter().enumerate().rev() {
+                            stack.push(Task::Val(item));
+                            if idx > 0 {
+                                stack.push(Task::Lit(", "));
+                            }
+                        }
+                        stack.push(Task::Lit("#{ "));
+                    }
+                    Data::UserData(u) => push_str(&format!("UserData({})", u.type_name()), out)?,
+                    Data::HostFn(hf) => push_str(&format!("HostFn({})", hf.name()), out)?,
+                },
+            }
+        }
+        Ok(())
+    }
+
+    /// Compares two [`Data`] values iteratively with `Arc::ptr_eq`
+    /// short-circuiting and an optional node-visit budget (returns `Err(())`
+    /// when a hostile unshared or DAG comparison exceeds `max_nodes`).
+    pub fn cmp_bounded(&self, other: &Self, max_nodes: Option<usize>) -> core::result::Result<Ordering, ()> {
+        enum CmpTask<'a> {
+            Data(&'a Data, &'a Data),
+            Str(&'a str, &'a str),
+            Usize(usize, usize),
+        }
+
+        let mut visits = 0usize;
+        let mut stack = vec![CmpTask::Data(self, other)];
+
+        while let Some(task) = stack.pop() {
+            if let Some(limit) = max_nodes {
+                visits += 1;
+                if visits > limit {
+                    return Err(());
+                }
+            }
+            match task {
+                CmpTask::Str(a, b) => {
+                    let ord = a.cmp(b);
+                    if ord != Ordering::Equal {
+                        return Ok(ord);
+                    }
+                }
+                CmpTask::Usize(a, b) => {
+                    let ord = a.cmp(&b);
+                    if ord != Ordering::Equal {
+                        return Ok(ord);
+                    }
+                }
+                CmpTask::Data(lhs, rhs) => {
+                    if core::ptr::eq(lhs, rhs) {
+                        continue;
+                    }
+                    let rank_cmp = lhs.discriminant_rank().cmp(&rhs.discriminant_rank());
+                    if rank_cmp != Ordering::Equal {
+                        return Ok(rank_cmp);
+                    }
+                    let leaf_ord = match (lhs, rhs) {
+                        (Data::Unit, Data::Unit) => Ordering::Equal,
+                        (Data::Boolean(a), Data::Boolean(b)) => a.cmp(b),
+                        (Data::Integer(a), Data::Integer(b)) => a.cmp(b),
+                        (Data::Float(a), Data::Float(b)) => cmp_f64_canonical(*a, *b),
+                        (Data::Rat(a), Data::Rat(b)) => a.cmp(b),
+                        (Data::String(a), Data::String(b)) => {
+                            if a.ptr_eq(b) {
+                                Ordering::Equal
+                            } else {
+                                a.as_str().cmp(b.as_str())
+                            }
+                        }
+                        (Data::Bytes(a), Data::Bytes(b)) => {
+                            if Arc::ptr_eq(a, b) {
+                                Ordering::Equal
+                            } else {
+                                a.as_slice().cmp(b.as_slice())
+                            }
+                        }
+                        (Data::FloatArray(a), Data::FloatArray(b)) => {
+                            if Arc::ptr_eq(a, b) {
+                                Ordering::Equal
+                            } else {
+                                let mut ord = Ordering::Equal;
+                                for (x, y) in a.iter().zip(b.iter()) {
+                                    ord = cmp_f64_canonical(*x, *y);
+                                    if ord != Ordering::Equal {
+                                        break;
+                                    }
+                                }
+                                if ord == Ordering::Equal {
+                                    a.len().cmp(&b.len())
+                                } else {
+                                    ord
+                                }
+                            }
+                        }
+                        (Data::Kind(a), Data::Kind(b)) => {
+                            if a.ptr_eq(b) {
+                                Ordering::Equal
+                            } else {
+                                a.as_str().cmp(b.as_str())
+                            }
+                        }
+                        (Data::Label(a), Data::Label(b)) => {
+                            let name_ord = a.0.cmp(&b.0);
+                            if name_ord != Ordering::Equal {
+                                name_ord
+                            } else {
+                                stack.push(CmpTask::Data(&a.1, &b.1));
+                                Ordering::Equal
+                            }
+                        }
+                        (Data::Tuple(a), Data::Tuple(b)) => {
+                            if !a.ptr_eq(b) {
+                                stack.push(CmpTask::Usize(a.len(), b.len()));
+                                for (x, y) in a.iter().zip(b.iter()).rev() {
+                                    stack.push(CmpTask::Data(x, y));
+                                }
+                            }
+                            Ordering::Equal
+                        }
+                        (Data::List(a), Data::List(b)) => {
+                            if !a.ptr_eq(b) {
+                                stack.push(CmpTask::Usize(a.len(), b.len()));
+                                for (x, y) in a.iter().zip(b.iter()).rev() {
+                                    stack.push(CmpTask::Data(x, y));
+                                }
+                            }
+                            Ordering::Equal
+                        }
+                        (Data::Record(a), Data::Record(b)) => {
+                            if !Arc::ptr_eq(a, b) {
+                                let a_entries: Vec<(&String, &Data)> = a.iter().collect();
+                                let b_entries: Vec<(&String, &Data)> = b.iter().collect();
+                                stack.push(CmpTask::Usize(a_entries.len(), b_entries.len()));
+                                for ((ka, va), (kb, vb)) in
+                                    a_entries.into_iter().zip(b_entries.into_iter()).rev()
+                                {
+                                    stack.push(CmpTask::Data(va, vb));
+                                    stack.push(CmpTask::Str(ka.as_str(), kb.as_str()));
+                                }
+                            }
+                            Ordering::Equal
+                        }
+                        (Data::Map(a), Data::Map(b)) => {
+                            if !a.ptr_eq(b) {
+                                let a_entries: Vec<(&Data, &Data)> = a.iter().collect();
+                                let b_entries: Vec<(&Data, &Data)> = b.iter().collect();
+                                stack.push(CmpTask::Usize(a_entries.len(), b_entries.len()));
+                                for ((ka, va), (kb, vb)) in
+                                    a_entries.into_iter().zip(b_entries.into_iter()).rev()
+                                {
+                                    stack.push(CmpTask::Data(va, vb));
+                                    stack.push(CmpTask::Data(ka, kb));
+                                }
+                            }
+                            Ordering::Equal
+                        }
+                        (Data::Set(a), Data::Set(b)) => {
+                            if !a.ptr_eq(b) {
+                                let a_elems: Vec<&Data> = a.iter().collect();
+                                let b_elems: Vec<&Data> = b.iter().collect();
+                                stack.push(CmpTask::Usize(a_elems.len(), b_elems.len()));
+                                for (xa, xb) in a_elems.into_iter().zip(b_elems.into_iter()).rev() {
+                                    stack.push(CmpTask::Data(xa, xb));
+                                }
+                            }
+                            Ordering::Equal
+                        }
+                        (Data::Effect(a), Data::Effect(b)) => {
+                            a.0 .0.cmp(&b.0 .0).then_with(|| a.1.cmp(&b.1))
+                        }
+                        (Data::Builtin(a), Data::Builtin(b)) => a.cmp(b),
+                        (Data::Lambda(a), Data::Lambda(b)) => {
+                            if Arc::ptr_eq(a, b) {
+                                Ordering::Equal
+                            } else {
+                                a.cmp(b)
+                            }
+                        }
+                        (Data::Closure(a), Data::Closure(b)) => a.cmp(b),
+                        (Data::Continuation(a), Data::Continuation(b))
+                        | (Data::RestartInvoker(a), Data::RestartInvoker(b))
+                        | (Data::Decliner(a), Data::Decliner(b)) => a.cmp(b),
+                        (Data::RestartChecker(a), Data::RestartChecker(b)) => {
+                            if Arc::ptr_eq(a, b) {
+                                Ordering::Equal
+                            } else {
+                                a.as_slice().cmp(b.as_slice())
+                            }
+                        }
+                        (Data::Protocol(a), Data::Protocol(b)) => a.cmp(b),
+                        (Data::ProtocolMethod(a), Data::ProtocolMethod(b)) => {
+                            a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                        }
+                        (Data::UserData(a), Data::UserData(b)) => a.cmp(b),
+                        (Data::HostFn(a), Data::HostFn(b)) => a.cmp(b),
+                        _ => unreachable!("discriminant_rank matched identically"),
+                    };
+                    if leaf_ord != Ordering::Equal {
+                        return Ok(leaf_ord);
+                    }
+                }
+            }
+        }
+        Ok(Ordering::Equal)
+    }
 }
 
-// TODO: manually implement the equality trait
-// NOTE: might have to implement partial equality as well
-// NOTE: equality represents KikkoScript equality, not rust equality
+#[inline]
+fn cmp_f64_canonical(a: f64, b: f64) -> Ordering {
+    if a == 0.0 && b == 0.0 {
+        Ordering::Equal
+    } else {
+        a.total_cmp(&b)
+    }
+}
+
+impl PartialEq for Data {
+    /// Mathematically consistent structural equality agreeing identically with
+    /// [`Ord`] (`a == b` iff `a.cmp(b) == Ordering::Equal`), using iterative
+    /// traversal with `Arc::ptr_eq` short-circuiting.
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
 impl Eq for Data {}
 
 impl Ord for Data {
-    /// Deterministic structural total ordering across all KikkoScript [`Data`]
-    /// values so any immutable value can serve as a [`Data::Map`] key or
-    /// [`Data::Set`] element without hashing DoS or panics.
+    /// Deterministic, iterative, `Arc::ptr_eq`-short-circuiting total ordering
+    /// across all KikkoScript [`Data`] values.
     fn cmp(&self, other: &Self) -> Ordering {
-        let rank_cmp = self.discriminant_rank().cmp(&other.discriminant_rank());
-        if rank_cmp != Ordering::Equal {
-            return rank_cmp;
-        }
-        match (self, other) {
-            (Data::Unit, Data::Unit) => Ordering::Equal,
-            (Data::Boolean(a), Data::Boolean(b)) => a.cmp(b),
-            (Data::Integer(a), Data::Integer(b)) => a.cmp(b),
-            (Data::Float(a), Data::Float(b)) => {
-                if *a == 0.0 && *b == 0.0 {
-                    Ordering::Equal
-                } else {
-                    a.total_cmp(b)
-                }
-            }
-            (Data::Rat(a), Data::Rat(b)) => a.cmp(b),
-            (Data::String(a), Data::String(b)) => a.cmp(b),
-            (Data::Bytes(a), Data::Bytes(b)) => a.as_slice().cmp(b.as_slice()),
-            (Data::FloatArray(a), Data::FloatArray(b)) => {
-                for (x, y) in a.iter().zip(b.iter()) {
-                    let ord = if *x == 0.0 && *y == 0.0 {
-                        Ordering::Equal
-                    } else {
-                        x.total_cmp(y)
-                    };
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                a.len().cmp(&b.len())
-            }
-            (Data::Kind(a), Data::Kind(b)) => a.cmp(b),
-            (Data::Label(a), Data::Label(b)) => a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)),
-            (Data::Tuple(a), Data::Tuple(b)) => a.cmp(b),
-            (Data::List(a), Data::List(b)) => a.as_slice().cmp(b.as_slice()),
-            (Data::Record(a), Data::Record(b)) => a.as_ref().cmp(b.as_ref()),
-            (Data::Map(a), Data::Map(b)) => a.as_ref().cmp(b.as_ref()),
-            (Data::Set(a), Data::Set(b)) => a.as_ref().cmp(b.as_ref()),
-            (Data::Effect(a), Data::Effect(b)) => a.0 .0.cmp(&b.0 .0).then_with(|| a.1.cmp(&b.1)),
-            (Data::Builtin(a), Data::Builtin(b)) => a.cmp(b),
-            (Data::Lambda(a), Data::Lambda(b)) => {
-                (Arc::as_ptr(a) as usize).cmp(&(Arc::as_ptr(b) as usize))
-            }
-            (Data::Closure(a), Data::Closure(b)) => {
-                if a == b {
-                    Ordering::Equal
-                } else {
-                    (Arc::as_ptr(&a.lambda) as usize)
-                        .cmp(&(Arc::as_ptr(&b.lambda) as usize))
-                        .then_with(|| a.captures.len().cmp(&b.captures.len()))
-                }
-            }
-            (Data::Continuation(a), Data::Continuation(b))
-            | (Data::RestartInvoker(a), Data::RestartInvoker(b))
-            | (Data::Decliner(a), Data::Decliner(b)) => a.cmp(b),
-            (Data::RestartChecker(a), Data::RestartChecker(b)) => a.as_slice().cmp(b.as_slice()),
-            (Data::Protocol(a), Data::Protocol(b)) => a.cmp(b),
-            (Data::ProtocolMethod(a), Data::ProtocolMethod(b)) => {
-                a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-            }
-            (Data::UserData(a), Data::UserData(b)) => a.cmp(b),
-            (Data::HostFn(a), Data::HostFn(b)) => a.cmp(b),
-            _ => unreachable!("discriminant_rank matched identically"),
-        }
+        self.cmp_bounded(other, None)
+            .expect("unbounded cmp cannot exceed limit")
     }
 }
 
@@ -1137,137 +2076,103 @@ impl PartialOrd for Data {
 }
 
 impl Display for Data {
-    /// Displays some KikkoScript Data in a pretty manner, as if it were printed
-    /// to console.
+    /// Iteratively formats KikkoScript [`Data`] without native stack recursion.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        match self {
-            Data::Float(n) => write!(f, "{}", n),
-            Data::Integer(n) => write!(f, "{}", n),
-            Data::Rat(r) => write!(f, "{}", r),
-            Data::Boolean(b) => {
-                write!(f, "{}", if *b { "True" } else { "False" })
-            }
-            Data::String(s) => write!(f, "{}", s),
-            Data::Bytes(buf) => {
-                write!(f, "#<bytes {}:", buf.len())?;
-                for b in buf.iter().take(16) {
-                    write!(f, " {:02x}", b)?;
-                }
-                if buf.len() > 16 {
-                    write!(f, " ...")?;
-                }
-                write!(f, ">")
-            }
-            Data::FloatArray(vals) => write!(
-                f,
-                "f64[{}]",
-                vals.iter()
-                    .map(|v| format!("{}", v))
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ),
-            Data::Lambda(_) => write!(f, "Lambda"),
-            Data::Closure(_) => write!(f, "Function"),
-            Data::Builtin(b) => write!(f, "Builtin({})", b.name()),
-            Data::Protocol(p) => write!(f, "Protocol({})", p.0.name),
-            Data::ProtocolMethod(pm) => write!(f, "ProtocolMethod({}.{})", pm.0.name(), pm.1),
-            Data::Effect(eff) => write!(f, "Effect({})", eff.1),
-            Data::Continuation(_) => write!(f, "Continuation"),
-            Data::RestartInvoker(_) => write!(f, "RestartInvoker"),
-            Data::RestartChecker(_) => write!(f, "RestartChecker"),
-            Data::Decliner(_) => write!(f, "Decliner"),
-            Data::Kind(n) => write!(f, "{}", n),
-            Data::Label(lbl) => {
-                if lbl.1 == Data::Unit {
-                    write!(f, "{}", lbl.0)
-                } else {
-                    write!(f, "{} {}", lbl.0, lbl.1)
-                }
-            }
-            Data::Unit => write!(f, "()"),
-            Data::Tuple(t) => write!(
-                f,
-                "({})",
-                t.iter()
-                    .map(|i| format!("{}", i))
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ),
-            Data::List(items) => write!(
-                f,
-                "[{}]",
-                items
-                    .iter()
-                    .map(|i| format!("{}", i))
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ),
-            Data::Record(fields) => write!(
-                f,
-                "{{ {} }}",
-                fields
-                    .iter()
-                    .map(|(k, v)| format!("{}: {}", k, v))
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ),
-            Data::Map(entries) => write!(
-                f,
-                "{{ {} }}",
-                entries
-                    .iter()
-                    .map(|(k, v)| format!("{}: {}", k, v))
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ),
-            Data::Set(items) => write!(
-                f,
-                "#{{ {} }}",
-                items
-                    .iter()
-                    .map(|i| format!("{}", i))
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ),
-            Data::UserData(u) => write!(f, "UserData({})", u.type_name()),
-            Data::HostFn(hf) => write!(f, "HostFn({})", hf.name()),
-        }
+        self.write_iterative(f, None).map_err(|_| core::fmt::Error)
     }
 }
 
 impl Debug for Data {
-    /// Displays some KikkoScript Data following Rust conventions,
-    /// with certain fields omitted.
+    /// Displays KikkoScript Data following Rust conventions (iterative depth cap
+    /// prevents native stack overflow when formatting hostile nested values).
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        match self {
-            Data::Float(n) => write!(f, "Float({:?})", n),
-            Data::Integer(n) => write!(f, "Integer({:?})", n),
-            Data::Rat(r) => write!(f, "Rat({})", r),
-            Data::Boolean(b) => write!(f, "Boolean({:?})", b),
-            Data::String(s) => write!(f, "String({:?})", s),
-            Data::Bytes(b) => write!(f, "Bytes({:?})", b),
-            Data::FloatArray(vals) => write!(f, "FloatArray({:?})", vals),
-            Data::Lambda(_) => write!(f, "Function(...)"),
-            Data::Closure(_c) => write!(f, "Closure(...)"),
-            Data::Builtin(b) => write!(f, "Builtin({:?})", b),
-            Data::Protocol(p) => write!(f, "Protocol({:?})", p),
-            Data::ProtocolMethod(pm) => write!(f, "ProtocolMethod({:?}, {:?})", pm.0, pm.1),
-            Data::Effect(eff) => write!(f, "Effect({}, {:?})", eff.0 .0, eff.1),
-            Data::Continuation(_) => write!(f, "Continuation(...)"),
-            Data::RestartInvoker(_) => write!(f, "RestartInvoker(...)"),
-            Data::RestartChecker(r) => write!(f, "RestartChecker({:?})", r),
-            Data::Decliner(_) => write!(f, "Decliner(...)"),
-            Data::Kind(n) => write!(f, "Kind({:?})", n),
-            Data::Label(lbl) => write!(f, "Label({:?}, {:?})", lbl.0, lbl.1),
-            Data::Unit => write!(f, "Unit"),
-            Data::Tuple(t) => write!(f, "Tuple({:?})", t),
-            Data::List(items) => write!(f, "List({:?})", items),
-            Data::Record(fields) => write!(f, "Record({:?})", fields),
-            Data::Map(entries) => write!(f, "Map({:?})", entries),
-            Data::Set(items) => write!(f, "Set({:?})", items),
-            Data::UserData(u) => write!(f, "{:?}", u),
-            Data::HostFn(hf) => write!(f, "{:?}", hf),
+        fn fmt_depth(val: &Data, f: &mut Formatter<'_>, depth: usize) -> Result {
+            if depth > 64 {
+                return write!(f, "...");
+            }
+            match val {
+                Data::Float(n) => write!(f, "Float({:?})", n),
+                Data::Integer(n) => write!(f, "Integer({:?})", n),
+                Data::Rat(r) => write!(f, "Rat({})", r),
+                Data::Boolean(b) => write!(f, "Boolean({:?})", b),
+                Data::String(s) => write!(f, "String({:?})", s.as_str()),
+                Data::Bytes(b) => write!(f, "Bytes({:?})", b),
+                Data::FloatArray(vals) => write!(f, "FloatArray({:?})", vals),
+                Data::Lambda(_) => write!(f, "Function(...)"),
+                Data::Closure(_c) => write!(f, "Closure(...)"),
+                Data::Builtin(b) => write!(f, "Builtin({:?})", b),
+                Data::Protocol(p) => write!(f, "Protocol({:?})", p),
+                Data::ProtocolMethod(pm) => write!(f, "ProtocolMethod({:?}, {:?})", pm.0, pm.1),
+                Data::Effect(eff) => write!(f, "Effect({}, {:?})", eff.0 .0, eff.1),
+                Data::Continuation(_) => write!(f, "Continuation(...)"),
+                Data::RestartInvoker(_) => write!(f, "RestartInvoker(...)"),
+                Data::RestartChecker(r) => write!(f, "RestartChecker({:?})", r),
+                Data::Decliner(_) => write!(f, "Decliner(...)"),
+                Data::Kind(n) => write!(f, "Kind({:?})", n.as_str()),
+                Data::Label(lbl) => {
+                    write!(f, "Label({:?}, ", lbl.0)?;
+                    fmt_depth(&lbl.1, f, depth + 1)?;
+                    write!(f, ")")
+                }
+                Data::Unit => write!(f, "Unit"),
+                Data::Tuple(t) => {
+                    write!(f, "Tuple([")?;
+                    for (i, item) in t.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        fmt_depth(item, f, depth + 1)?;
+                    }
+                    write!(f, "])")
+                }
+                Data::List(items) => {
+                    write!(f, "List([")?;
+                    for (i, item) in items.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        fmt_depth(item, f, depth + 1)?;
+                    }
+                    write!(f, "])")
+                }
+                Data::Record(fields) => {
+                    write!(f, "Record({{")?;
+                    for (i, (k, v)) in fields.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{:?}: ", k)?;
+                        fmt_depth(v, f, depth + 1)?;
+                    }
+                    write!(f, "}})")
+                }
+                Data::Map(entries) => {
+                    write!(f, "Map({{")?;
+                    for (i, (k, v)) in entries.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        fmt_depth(k, f, depth + 1)?;
+                        write!(f, ": ")?;
+                        fmt_depth(v, f, depth + 1)?;
+                    }
+                    write!(f, "}})")
+                }
+                Data::Set(items) => {
+                    write!(f, "Set({{")?;
+                    for (i, item) in items.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        fmt_depth(item, f, depth + 1)?;
+                    }
+                    write!(f, "}})")
+                }
+                Data::UserData(u) => write!(f, "{:?}", u),
+                Data::HostFn(hf) => write!(f, "{:?}", hf),
+            }
         }
+        fmt_depth(self, f, 0)
     }
 }
 
@@ -1277,7 +2182,7 @@ mod tests {
 
     #[test]
     fn compact_data_and_small_record_promotion() {
-        assert!(std::mem::size_of::<Data>() <= 32);
+        assert!(core::mem::size_of::<Data>() <= 24);
 
         let mut rec = RecordData::from_pairs(vec![
             ("b".into(), Data::Integer(2)),
@@ -1303,5 +2208,35 @@ mod tests {
         let expected_keys: Vec<String> = expected.keys().cloned().collect();
         assert_eq!(keys, expected_keys);
         assert_eq!(rec, RecordData::Large(expected));
+    }
+
+    #[test]
+    fn iterative_drop_eq_ord_and_dag_short_circuit() {
+        // 1. 40-level shared DAG compares in O(1) via Arc::ptr_eq (no 2^40 hang!)
+        let mut dag = Data::Integer(1);
+        for _ in 0..45 {
+            dag = Data::tuple(vec![dag.clone(), dag]);
+        }
+        assert_eq!(dag, dag.clone());
+        assert_eq!(dag.cmp(&dag.clone()), Ordering::Equal);
+        // Bounded formatter halts cleanly well before 2^45 expansion.
+        assert!(dag.format_bounded(1024).is_err());
+
+        // 2. 40,000-deep nested Label + List drops & compares without stack overflow!
+        let mut deep_a = Data::Integer(7);
+        let mut deep_b = Data::Integer(7);
+        for _ in 0..20_000 {
+            deep_a = Data::label("Wrap", Data::list(vec![deep_a]));
+            deep_b = Data::label("Wrap", Data::list(vec![deep_b]));
+        }
+        assert_eq!(deep_a, deep_b);
+        drop(deep_a);
+        drop(deep_b);
+
+        // 3. NaN & Closure Eq/Ord mathematical consistency
+        let nan_a = Data::Float(f64::NAN);
+        let nan_b = Data::Float(f64::NAN);
+        assert_eq!(nan_a, nan_b);
+        assert_eq!(nan_a.cmp(&nan_b), Ordering::Equal);
     }
 }

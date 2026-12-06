@@ -1907,6 +1907,11 @@ impl UnionChecker {
                 SimpleTy::Tuple(vec![SimpleTy::Float, SimpleTy::FloatArray]),
                 SimpleTy::FloatArray,
             ),
+            Builtin::ListReverse => {
+                let a = self.fresh_var();
+                let list = SimpleTy::List(Box::new(a));
+                f(list.clone(), list)
+            }
         }
     }
 }

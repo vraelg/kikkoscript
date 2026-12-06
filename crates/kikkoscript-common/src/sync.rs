@@ -19,7 +19,7 @@ impl<T> Lock<T> {
     }
 
     pub fn lock(&self) -> core::result::Result<core::cell::RefMut<'_, T>, ()> {
-        Ok(self.0.borrow_mut())
+        self.0.try_borrow_mut().map_err(|_| ())
     }
 }
 

@@ -116,10 +116,10 @@ impl_inject! {
 impl_inject! {
     String where
     from => match from {
-        Data::String(s) => Some(s),
+        Data::String(s) => Some(s.into_string()),
         _ => None,
     },
-    into => Data::String(into),
+    into => Data::String(into.into()),
 }
 
 // Lists (`Vec<T>`)
@@ -131,13 +131,7 @@ impl<T: Inject> Inject for Vec<T> {
 
     fn deserialize(data: Data) -> Option<Self> {
         match data {
-            Data::List(items) => {
-                let raw = match Arc::try_unwrap(items) {
-                    Ok(vec) => vec,
-                    Err(shared) => (*shared).clone(),
-                };
-                raw.into_iter().map(T::deserialize).collect()
-            }
+            Data::List(items) => items.into_vec().into_iter().map(T::deserialize).collect(),
             _ => None,
         }
     }
@@ -168,10 +162,7 @@ impl<T: Inject> Inject for BTreeMap<String, T> {
                 Some(out)
             }
             Data::Map(entries) => {
-                let raw = match Arc::try_unwrap(entries) {
-                    Ok(map) => map,
-                    Err(shared) => (*shared).clone(),
-                };
+                let raw = entries.into_btree_map();
                 let mut out = BTreeMap::new();
                 for (k, v) in raw {
                     let key = String::deserialize(k)?;
@@ -195,10 +186,7 @@ impl<T: Inject + Ord> Inject for BTreeSet<T> {
     fn deserialize(data: Data) -> Option<Self> {
         match data {
             Data::Set(items) => {
-                let raw = match Arc::try_unwrap(items) {
-                    Ok(set) => set,
-                    Err(shared) => (*shared).clone(),
-                };
+                let raw = items.into_btree_set();
                 let mut out = BTreeSet::new();
                 for item in raw {
                     out.insert(T::deserialize(item)?);
@@ -222,8 +210,16 @@ impl<T: Inject> Inject for Option<T> {
 
     fn deserialize(data: Data) -> Option<Self> {
         match data {
-            Data::Label(lbl) if lbl.0 == "Some" => T::deserialize(lbl.1).map(Some),
-            Data::Label(lbl) if lbl.0 == "None" && lbl.1 == Data::Unit => Some(None),
+            Data::Label(lbl) => {
+                let (tag, inner) = lbl.into_parts();
+                if tag == "Some" {
+                    T::deserialize(inner).map(Some)
+                } else if tag == "None" && inner == Data::Unit {
+                    Some(None)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -241,8 +237,16 @@ impl<T: Inject, E: Inject> Inject for Result<T, E> {
 
     fn deserialize(data: Data) -> Option<Self> {
         match data {
-            Data::Label(lbl) if lbl.0 == "Ok" => T::deserialize(lbl.1).map(Ok),
-            Data::Label(lbl) if lbl.0 == "Err" => E::deserialize(lbl.1).map(Err),
+            Data::Label(lbl) => {
+                let (tag, inner) = lbl.into_parts();
+                if tag == "Ok" {
+                    T::deserialize(inner).map(Ok)
+                } else if tag == "Err" {
+                    E::deserialize(inner).map(Err)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -299,14 +303,15 @@ impl Inject for FloatArray {
 
 impl<A: Inject, B: Inject> Inject for (A, B) {
     fn serialize((a, b): Self) -> Data {
-        Data::Tuple(vec![A::serialize(a), B::serialize(b)])
+        Data::tuple(vec![A::serialize(a), B::serialize(b)])
     }
 
     fn deserialize(data: Data) -> Option<Self> {
         match data {
-            Data::Tuple(mut items) if items.len() == 2 => {
-                let b = B::deserialize(items.pop()?)?;
-                let a = A::deserialize(items.pop()?)?;
+            Data::Tuple(items) if items.len() == 2 => {
+                let mut v = items.into_vec();
+                let b = B::deserialize(v.pop()?)?;
+                let a = A::deserialize(v.pop()?)?;
                 Some((a, b))
             }
             _ => None,
@@ -316,15 +321,16 @@ impl<A: Inject, B: Inject> Inject for (A, B) {
 
 impl<A: Inject, B: Inject, C: Inject> Inject for (A, B, C) {
     fn serialize((a, b, c): Self) -> Data {
-        Data::Tuple(vec![A::serialize(a), B::serialize(b), C::serialize(c)])
+        Data::tuple(vec![A::serialize(a), B::serialize(b), C::serialize(c)])
     }
 
     fn deserialize(data: Data) -> Option<Self> {
         match data {
-            Data::Tuple(mut items) if items.len() == 3 => {
-                let c = C::deserialize(items.pop()?)?;
-                let b = B::deserialize(items.pop()?)?;
-                let a = A::deserialize(items.pop()?)?;
+            Data::Tuple(items) if items.len() == 3 => {
+                let mut v = items.into_vec();
+                let c = C::deserialize(v.pop()?)?;
+                let b = B::deserialize(v.pop()?)?;
+                let a = A::deserialize(v.pop()?)?;
                 Some((a, b, c))
             }
             _ => None,

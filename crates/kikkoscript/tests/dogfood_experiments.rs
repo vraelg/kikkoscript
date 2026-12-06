@@ -48,7 +48,7 @@ check-pair = p -> match p {
 
     assert_eq!(
         eval_kk(code),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::String("neg".into()),
             Data::String("zero".into()),
             Data::String("even".into()),
@@ -141,7 +141,7 @@ crlf = "a\r\nb"
 
     assert_eq!(
         eval_kk(&code),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::String("Hello, Kikko! Port=8081, nested=hi-Kikko".into()),
             Data::String("literal #{not-interpolated}".into()),
             Data::String("line one\n  indented two\nline three".into()),
@@ -210,7 +210,7 @@ meta-res = eval-expr (map-empty (), prog)
 
     assert_eq!(
         eval_kk(code),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(32), // caller `tmp` untouched by macro's hygienic `tmp`
             Data::Integer(42), // 32 + 10
             Data::Integer(42), // inc 41 via `..$args` splice
@@ -330,7 +330,7 @@ match parsed {
 
     assert_eq!(
         eval_kk(code),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::label("Some", Data::label("TStr", Data::String("kikko-edge".into()))),
             Data::label("Some", Data::label("TInt", Data::Integer(8080))),
             Data::label("Some", Data::label("TBool", Data::Boolean(true))),
@@ -403,7 +403,7 @@ prod = enable-tls base
     );
     assert_eq!(
         eval_kk(nix_cfg),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::String("kikko.local".into()),
             Data::Integer(443),
             Data::Boolean(true),
@@ -459,7 +459,7 @@ doc = JObj (map-from [
     let _sub_jq = typecheck_with_prelude_union(Source::source(jq_code)).expect("Simple-Sub jq-lite");
     assert_eq!(
         eval_kk(jq_code),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::label("Some", Data::label("JStr", Data::String("kikkod".into()))),
             Data::label("Some", Data::label("JInt", Data::Integer(8443))),
             Data::label("None", Data::Unit),
@@ -602,7 +602,7 @@ blk-val = if True { only-one } else { 0 }
     let res = eval_kk(src);
     assert_eq!(
         res,
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::String("kikko.local".into()),
             Data::Integer(8080),
             Data::Integer(99),
@@ -618,7 +618,7 @@ blk-val = if True { only-one } else { 0 }
             Data::String("both".into()),
             Data::String("either".into()),
             Data::String("neither".into()),
-            Data::List(std::sync::Arc::new(vec![Data::String("cleaned".into())])),
+            Data::list(vec![Data::String("cleaned".into())]),
             Data::Integer(99),
         ])
     );

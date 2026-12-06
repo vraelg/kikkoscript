@@ -32,7 +32,8 @@ pub mod ty;
 
 pub use closure::Closure;
 pub use data::{
-    Builtin, Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle, RecordData, UserDataHandle,
+    Builtin, Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle, LabelBox, ListSlice,
+    RecordData, SharedMap, SharedSet, SharedString, SharedTuple, UserDataHandle,
     SMALL_RECORD_LIMIT,
 };
 pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFECT_ID};

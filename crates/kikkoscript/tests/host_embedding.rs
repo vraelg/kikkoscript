@@ -469,7 +469,8 @@ make-and-run ()
         )
         .unwrap();
     let (proto_handle, rendered) = match proto_handle_data {
-        Data::Tuple(mut items) => {
+        Data::Tuple(items) => {
+            let mut items = items.into_vec();
             let s = items.pop().unwrap();
             let p = items.pop().unwrap();
             (p, s)
@@ -716,7 +717,7 @@ a + ":" + b
         if eff.name() == "Async-Lookup" {
             let key = eff.into_data();
             let resolved = format!("resolved({})", key);
-            Some(Ok(ResumeSignal::Value(Data::String(resolved))))
+            Some(Ok(ResumeSignal::Value(Data::string(resolved))))
         } else {
             None
         }

@@ -66,7 +66,7 @@ pub fn handle_io(effect: &mut RaisedEffect, writer: &mut dyn io::Write) -> Optio
     }
 
     if let Some(Show(data)) = effect.matches::<Show>() {
-        return Some(Ok(Data::String(format!("{}", data))));
+        return Some(Ok(Data::string(format!("{}", data))));
     }
 
     if let Some(Choice { cond, then, other }) = effect.matches::<Choice>() {

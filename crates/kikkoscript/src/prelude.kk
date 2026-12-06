@@ -69,13 +69,7 @@ count = coll -> {
 }
 length = count
 
-reverse = coll -> {
-    go = (acc, remaining) -> match remaining {
-        | []                   -> acc
-        | [item, ..tail-items] -> go ([item, ..acc], tail-items)
-    }
-    go ([], coll)
-}
+reverse = coll -> list-reverse coll
 
 reduce = (init, step, coll) -> {
     go = (acc, remaining) -> match remaining {

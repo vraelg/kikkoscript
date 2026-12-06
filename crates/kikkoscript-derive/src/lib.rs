@@ -162,13 +162,13 @@ fn derive_enum(
                     into_arms.push(quote_spanned! { variant.span() =>
                         #type_name::#v_ident(#(#bindings),*) => kikkoscript_common::Data::label(
                             #v_name,
-                            kikkoscript_common::Data::Tuple(kikkoscript_common::alloc_export::vec![#(#ser_elems),*]),
+                            kikkoscript_common::Data::tuple(kikkoscript_common::alloc_export::vec![#(#ser_elems),*]),
                         )
                     });
                     from_arms.push(quote_spanned! { variant.span() =>
                         #v_name => match inner {
                             kikkoscript_common::Data::Tuple(__elems) if __elems.len() == #n => {
-                                let mut __it = __elems.into_iter();
+                                let mut __it = __elems.into_vec().into_iter();
                                 Some(#type_name::#v_ident(#(#deser_elems),*))
                             }
                             _ => None,
@@ -236,7 +236,7 @@ fn derive_enum(
     let from = quote! {
         match param {
             kikkoscript_common::Data::Label(__lbl) => {
-                let (__tag, inner) = *__lbl;
+                let (__tag, inner) = __lbl.into_parts();
                 match __tag.as_str() {
                     #(#from_arms,)*
                     _ => None,
@@ -321,7 +321,7 @@ fn derive_struct_named(
             }
             kikkoscript_common::Data::Tuple(param) => {
                 if param.len() != #num_fields { return None; }
-                let mut __it = param.into_iter();
+                let mut __it = param.into_vec().into_iter();
                 Some(#type_name { #(#from_tuple,)* })
             }
             _ => None,
@@ -368,14 +368,14 @@ fn derive_struct_unnamed(
     let from = quote! {
         if let kikkoscript_common::Data::Tuple(param) = param {
             if param.len() != #num_fields { return None; }
-            let mut __it = param.into_iter();
+            let mut __it = param.into_vec().into_iter();
             Some(#type_name (#(#from,)*))
         } else {
             None
         }
     };
     let into = quote! {
-        kikkoscript_common::Data::Tuple(kikkoscript_common::alloc_export::vec![#(#into,)*])
+        kikkoscript_common::Data::tuple(kikkoscript_common::alloc_export::vec![#(#into,)*])
     };
 
     (from, into)

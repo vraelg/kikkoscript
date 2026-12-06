@@ -809,9 +809,9 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
                     .collect(),
             ),
         ),
-        TokenTree::Iden(s) => Data::label("Iden", Data::String(s.clone())),
-        TokenTree::Label(s) => Data::label("Label", Data::String(s.clone())),
-        TokenTree::Op(s) => Data::label("Op", Data::String(s.clone())),
+        TokenTree::Iden(s) => Data::label("Iden", Data::string(s.clone())),
+        TokenTree::Label(s) => Data::label("Label", Data::string(s.clone())),
+        TokenTree::Op(s) => Data::label("Op", Data::string(s.clone())),
         TokenTree::Lit(lit) => Data::label("Lit", lit_to_data(lit)),
     };
 
@@ -834,17 +834,17 @@ fn decode_raw_tree(
 ) -> Result<RawTree, Syntax> {
     match data {
         Data::Label(lbl) if lbl.0 == "Ok" => {
-            decode_raw_tree(lbl.1, span_table, call_span, is_caller_origin)
+            decode_raw_tree(lbl.into_parts().1, span_table, call_span, is_caller_origin)
         }
         Data::Label(lbl) if lbl.0 == "Err" => {
-            let msg = match lbl.1 {
-                Data::String(s) => s,
+            let msg = match lbl.into_parts().1 {
+                Data::String(s) => s.into_string(),
                 other => format!("{}", other),
             };
             Err(Syntax::error(&msg, call_span))
         }
         Data::Label(lbl) if lbl.0 == "Spanned" => {
-            decode_raw_tree(lbl.1, span_table, call_span, is_caller_origin)
+            decode_raw_tree(lbl.into_parts().1, span_table, call_span, is_caller_origin)
         }
         Data::Record(map) => {
             let item = map.get("item").cloned().ok_or_else(|| {
@@ -862,7 +862,7 @@ fn decode_raw_tree(
             decode_raw_tree(item, span_table, &node_span, caller)
         }
         Data::Label(lbl) => {
-            let (tag, inner) = *lbl;
+            let (tag, inner) = lbl.into_parts();
             match tag.as_str() {
                 "Block" => {
                     let lines_data = match inner {
@@ -921,7 +921,7 @@ fn decode_raw_tree(
                 "Iden" => match inner {
                     Data::String(name) => Ok(RawTree {
                         kind: RawKind::Iden {
-                            name,
+                            name: name.into_string(),
                             is_macro_origin: !is_caller_origin,
                         },
                         span: call_span.clone(),
@@ -933,7 +933,7 @@ fn decode_raw_tree(
                 },
                 "Label" => match inner {
                     Data::String(name) => Ok(RawTree {
-                        kind: RawKind::Label(name),
+                        kind: RawKind::Label(name.into_string()),
                         span: call_span.clone(),
                     }),
                     other => Err(Syntax::error(
@@ -943,7 +943,7 @@ fn decode_raw_tree(
                 },
                 "Op" => match inner {
                     Data::String(op) => Ok(RawTree {
-                        kind: RawKind::Op(op),
+                        kind: RawKind::Op(op.into_string()),
                         span: call_span.clone(),
                     }),
                     other => Err(Syntax::error(
@@ -1001,7 +1001,7 @@ fn lit_to_data(lit: &Lit) -> Data {
         Lit::Integer(n) => Data::Integer(*n),
         Lit::Float(f) => Data::Float(*f),
         Lit::Boolean(b) => Data::Boolean(*b),
-        Lit::String(s) => Data::String(s.clone()),
+        Lit::String(s) => Data::string(s.clone()),
         Lit::Unit => Data::Unit,
     }
 }
@@ -1011,7 +1011,7 @@ fn data_to_lit(data: Data, span: &Span) -> Result<Lit, Syntax> {
         Data::Integer(n) => Ok(Lit::Integer(n)),
         Data::Float(f) => Ok(Lit::Float(f)),
         Data::Boolean(b) => Ok(Lit::Boolean(b)),
-        Data::String(s) => Ok(Lit::String(s)),
+        Data::String(s) => Ok(Lit::String(s.into_string())),
         Data::Unit => Ok(Lit::Unit),
         other => Err(Syntax::error(
             &format!(

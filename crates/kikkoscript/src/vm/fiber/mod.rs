@@ -339,7 +339,7 @@ impl Fiber {
             Opcode::Mul => self.mul().map(|()| Tick::Continue),
             Opcode::Div => self.div(),
             Opcode::Rem => self.rem(),
-            Opcode::Pow => self.pow().map(|()| Tick::Continue),
+            Opcode::Pow => self.pow(),
             Opcode::Equal => self.equal().map(|()| Tick::Continue),
             Opcode::NotEqual => self.not_equal().map(|()| Tick::Continue),
             Opcode::Less => self.less().map(|()| Tick::Continue),

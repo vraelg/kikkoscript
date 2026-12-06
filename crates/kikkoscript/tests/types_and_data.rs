@@ -43,7 +43,7 @@ do-twice { step-count = step-count + 1 }
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(9),
             Data::Integer(11),
             Data::String("Ada".into()),
@@ -114,7 +114,7 @@ odd  = n -> if n == 0 { False } else { even (n - 1) }
     );
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(1),
             Data::String("hi".into()),
             Data::Integer(3),
@@ -393,7 +393,7 @@ handle (
     assert_eq!(checked_ty.to_string(), "(Int, Int)");
     assert_eq!(
         run(checked_closure).unwrap(),
-        Data::Tuple(vec![Data::Integer(20), Data::Integer(15)])
+        Data::tuple(vec![Data::Integer(20), Data::Integer(15)])
     );
 
     let child = Module::from_parts(
@@ -467,10 +467,10 @@ from-block = {
     );
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(42),
             Data::Integer(1),
-            Data::Tuple(vec![Data::String("ok".into()), Data::Integer(1)]),
+            Data::tuple(vec![Data::String("ok".into()), Data::Integer(1)]),
             Data::String("Hi, Ada".into()),
             Data::Integer(0),
             Data::Integer(16),
@@ -527,7 +527,7 @@ fn vaporization_last_use_moves_fbip_and_record_updates() {
     assert_eq!(aliased.lambda.count_opcode(Opcode::Move), 2); // final `xs` and `ys`
     assert_eq!(
         run(aliased).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::list(vec![Data::Integer(1), Data::Integer(2)]),
             Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
         ])
@@ -538,7 +538,7 @@ fn vaporization_last_use_moves_fbip_and_record_updates() {
     assert!(captured.lambda.verify());
     assert_eq!(
         run(captured).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
             Data::list(vec![Data::Integer(1), Data::Integer(2)]),
         ])
@@ -582,7 +582,7 @@ s := s + "script"
     );
     assert_eq!(
         run(rec_closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::record(
                 [
                     ("age".into(), Data::Integer(37)),
@@ -595,7 +595,7 @@ s := s + "script"
             Data::Integer(443),
             Data::Boolean(true),
             Data::list(vec![Data::Integer(0), Data::Integer(1)]),
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::list(vec![Data::Integer(0)]),
                 Data::list(vec![Data::Integer(0), Data::Integer(2)]),
             ]),
@@ -628,7 +628,7 @@ final-rec = bump (5000, { count: 0, tag: "fbip" })
     assert_eq!(scale_ty.to_string(), "(Int, Int, Int, String)");
     assert_eq!(
         run(scale_closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(10000),
             Data::Integer(5000),
             Data::Integer(5000),
@@ -724,14 +724,14 @@ sample-json = J-Obj [
     assert_eq!(inferred.to_string(), "(Int, Int, Int, Int, Int, Int, (Int, Int))");
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(16),
             Data::Integer(32),
             Data::Integer(6),
             Data::Integer(99),
             Data::Integer(0),
             Data::Integer(7),
-            Data::Tuple(vec![Data::Integer(2), Data::Integer(1)]),
+            Data::tuple(vec![Data::Integer(2), Data::Integer(1)]),
         ])
     );
 
@@ -917,14 +917,14 @@ shadowed = (() -> {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(2),
             Data::Boolean(false),
             Data::label("Some", Data::Integer(25)),
             Data::label("None", Data::Unit),
             Data::list(vec![Data::String("b".into()), Data::String("d".into())]),
             Data::list(vec![Data::Integer(25), Data::Integer(4)]),
-            Data::list(vec![Data::Tuple(vec![
+            Data::list(vec![Data::tuple(vec![
                 Data::String("b".into()),
                 Data::Integer(25),
             ])]),
@@ -1016,7 +1016,7 @@ rep = str-repeat ("ab", 3)
     let val = run(closure).expect("string program should evaluate");
     assert_eq!(
         val,
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(5),
             Data::String("Hello, 世界!".into()),
             Data::String("alpha | beta | gamma".into()),
@@ -1145,7 +1145,7 @@ recovered = handle (describe 3.5) {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::String("Int(42)".into()),
             Data::String("Str(kikko)".into()),
             Data::String("True".into()),
@@ -1341,8 +1341,8 @@ sealed-caught = handle {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
-            Data::Tuple(vec![
+        Data::tuple(vec![
+            Data::tuple(vec![
                 Data::Integer(42),
                 Data::Integer(3),
                 Data::Float(7.5),
@@ -1358,7 +1358,7 @@ sealed-caught = handle {
                 Data::Boolean(true),
                 Data::Integer(4),
             ]),
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::Integer(8),
                 Data::Integer(14),
                 Data::Integer(6),
@@ -1366,15 +1366,15 @@ sealed-caught = handle {
                 Data::Integer(8),
                 Data::Integer(-1),
             ]),
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::list(vec![
                     Data::String("host".into()),
                     Data::String("user".into()),
                 ]),
-                Data::Tuple(vec![Data::Boolean(true), Data::Boolean(false)]),
+                Data::tuple(vec![Data::Boolean(true), Data::Boolean(false)]),
                 Data::label("Some", Data::String("admin".into())),
             ]),
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::label("Some", Data::String("db.local".into())),
                 Data::label("Some", Data::String("5432".into())),
                 Data::list(vec![Data::String("db".into())]),
@@ -1382,7 +1382,7 @@ sealed-caught = handle {
                 Data::Boolean(true),
                 Data::list(vec![Data::String("db".into())]),
             ]),
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::String("int:7".into()),
                 Data::String("sealed:Label-Of".into()),
             ]),
@@ -1488,7 +1488,7 @@ z-slice = f64-slice (z, 1, 3)
     let val = run(closure).expect("Rat/Bytes/F64Array runtime");
     assert_eq!(
         val,
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Boolean(true),
             Data::Integer(3),
             Data::Integer(2),
@@ -1527,5 +1527,89 @@ z-slice = f64-slice (z, 1, 3)
     assert!(
         host.eval_str("f64-zeros 10000").is_err(),
         "f64-zeros exceeding sandbox memory budget must fail cleanly"
+    );
+}
+
+#[test]
+fn o1_list_slice_on_linear_traversals_rat_rem_pow_and_dag_format_budget() {
+    // 1. O(1) ListSlice + O(N) reverse/count/map/filter on a 2,000-element list
+    //    fits effortlessly inside a tight 256 KB memory budget (the previous
+    //    O(N^2) `to_vec()` tail copy would have needed ~64 MB!).
+    let linear_src = r#"
+build = (n, acc) -> if n == 0 { acc } else { build (n - 1, [..acc, n]) }
+xs = build (2000, [])
+len = count xs
+rev = reverse xs
+evens = filter (x -> x % 2 == 0, rev)
+mapped = map (x -> x + 1, evens)
+(len, count rev, count mapped, first mapped)
+"#;
+    let mut host = Host::sandbox(2_000_000).with_memory_budget(256 * 1024);
+    let val = host
+        .eval_str(linear_src)
+        .expect("2,000-element O(N) list pipeline should fit in 256 KB budget");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::Integer(2000),
+            Data::Integer(2000),
+            Data::Integer(1000),
+            Data::Integer(3),
+        ])
+    );
+
+    // 2. Exact `Rat` `%` (Euclidean remainder) and `**` (integer exponentiation + Zero-Div)
+    let rat_ops = r#"
+a = rat (7, 4)
+b = rat (1, 2)
+r1 = a % b
+r2 = (rat (-1, 4)) % (rat (1, 2))
+p1 = (rat (2, 3)) ** (rat (3, 1))
+p2 = (rat (2, 3)) ** (rat (-2, 1))
+p0 = (rat (5, 7)) ** (rat (0, 1))
+zdiv = handle { (rat (0, 1)) ** (rat (-1, 1)) } {
+    | Condition (Zero-Div _) -> rat (0, 1)
+}
+(
+    r1 == rat (1, 4),
+    r2 == rat (1, 4),
+    p1 == rat (8, 27),
+    p2 == rat (9, 4),
+    p0 == rat (1, 1),
+    zdiv == rat (0, 1),
+)
+"#;
+    let (closure, _) =
+        compile_with_prelude_checked(Source::source(rat_ops)).expect("Rat % and ** HM check");
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+        ])
+    );
+
+    // 3. Shared DAG `to-string` bomb halts cleanly at the memory budget instead of OOMing!
+    let dag_bomb = r#"
+type Tree = {
+    | Leaf String
+    | Node (Tree, Tree)
+}
+dup = (n, x) -> if n == 0 { x } else { dup (n - 1, Node (x, x)) }
+boom = dup (30, Leaf "abcdef")
+to-string boom
+"#;
+    let mut strict = Host::sandbox(100_000).with_memory_budget(4096);
+    let err = strict
+        .eval_str(dag_bomb)
+        .expect_err("to-string on 2^30 DAG must hit memory budget cleanly");
+    assert!(
+        err.to_string().contains("Memory budget") || err.to_string().contains("Resource"),
+        "expected Resource/Memory budget error, got: {}",
+        err
     );
 }

@@ -136,7 +136,7 @@ impl Fiber {
                     let restarts_vec = effect.restarts().to_vec();
                     let restarts_arc = Arc::new(restarts_vec.clone());
                     let available_restarts =
-                        Data::list(restarts_vec.into_iter().map(Data::String).collect());
+                        Data::list(restarts_vec.into_iter().map(Data::string).collect());
                     let raised_eff = Data::effect(effect.id(), effect.name().to_owned());
                     let payload = effect.into_data();
                     let cont = ContinuationHandle(Arc::new(Lock::new(Some(Box::new(
@@ -147,7 +147,7 @@ impl Fiber {
                             original_effect,
                         },
                     )))));
-                    let dispatch_arg = Data::Tuple(vec![
+                    let dispatch_arg = Data::tuple(vec![
                         raised_eff,
                         payload,
                         Data::Continuation(cont.clone()),
@@ -226,7 +226,7 @@ impl Fiber {
         self.closure = caller_suspend.closure;
         self.ip = caller_suspend.ip;
 
-        let dispatch_arg = Data::Tuple(vec![Data::String(name), arg]);
+        let dispatch_arg = Data::tuple(vec![Data::string(name), arg]);
         if exec_order.is_empty() {
             self.enter_closure(dispatch, dispatch_arg, None)?;
             Ok(Tick::Continue)
@@ -253,7 +253,7 @@ impl Fiber {
             Data::List(items) => items
                 .iter()
                 .map(|d| match d {
-                    Data::String(s) => s.clone(),
+                    Data::String(s) => s.as_str().to_string(),
                     other => unreachable!("Expected String restart name, found {:?}", other),
                 })
                 .collect::<Vec<String>>(),
@@ -447,11 +447,11 @@ impl Fiber {
                                 proto.0.name, method, tag
                             );
                             let mut fields = BTreeMap::new();
-                            fields.insert("protocol".into(), Data::String(proto.0.name.clone()));
-                            fields.insert("method".into(), Data::String(method));
-                            fields.insert("tag".into(), Data::String(tag));
+                            fields.insert("protocol".into(), Data::string(proto.0.name.clone()));
+                            fields.insert("method".into(), Data::string(method));
+                            fields.insert("tag".into(), Data::string(tag));
                             fields.insert("value".into(), arg);
-                            fields.insert("message".into(), Data::String(message));
+                            fields.insert("message".into(), Data::string(message));
                             self.next();
                             return Ok(Tick::Yield(Effect::condition(Data::label(
                                 "Protocol-Not-Implemented",
@@ -462,7 +462,7 @@ impl Fiber {
                 }
                 Data::Label(lbl) if lbl.1 == Data::Unit => {
                     // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
-                    self.stack.push_data(Data::label(lbl.0, arg));
+                    self.stack.push_data(Data::label(lbl.into_parts().0, arg));
                     self.next();
                     return Ok(Tick::Continue);
                 }
@@ -541,11 +541,12 @@ impl Fiber {
                 }
                 Data::RestartInvoker(handle) => {
                     let (restart_name, restart_arg) = match arg {
-                        Data::String(name) => (name, Data::Unit),
-                        Data::Tuple(mut elems) if elems.len() == 2 => {
+                        Data::String(name) => (name.into_string(), Data::Unit),
+                        Data::Tuple(elems) if elems.len() == 2 => {
+                            let mut elems = elems.into_vec();
                             let val = elems.pop().unwrap();
                             let name = match elems.pop().unwrap() {
-                                Data::String(s) => s,
+                                Data::String(s) => s.into_string(),
                                 other => {
                                     return Err(Trace::error(
                                         "Restart",
@@ -733,7 +734,7 @@ impl Fiber {
 
     pub(super) fn protocol(&mut self) -> Result<(), Trace> {
         let name = match self.stack.pop_data() {
-            Data::String(name) => name,
+            Data::String(name) => name.into_string(),
             other => unreachable!("Expected String protocol name, found {:?}", other),
         };
         self.stack
@@ -743,7 +744,7 @@ impl Fiber {
 
     pub(super) fn protocol_method(&mut self) -> Result<(), Trace> {
         let method = match self.stack.pop_data() {
-            Data::String(name) => name,
+            Data::String(name) => name.into_string(),
             other => unreachable!("Expected String protocol method name, found {:?}", other),
         };
         let proto = match self.stack.pop_data() {
@@ -820,8 +821,8 @@ impl Fiber {
                 proto.0.name
             );
             let mut fields = BTreeMap::new();
-            fields.insert("protocol".into(), Data::String(proto.0.name.clone()));
-            fields.insert("message".into(), Data::String(message));
+            fields.insert("protocol".into(), Data::string(proto.0.name.clone()));
+            fields.insert("message".into(), Data::string(message));
             self.next();
             return Ok(Tick::Yield(Effect::condition(Data::label(
                 "Protocol-Sealed",
@@ -829,16 +830,27 @@ impl Fiber {
             ))));
         }
 
-        let mut table = proto.0.lock_impls();
-        for (method_name, impl_fn) in pairs {
-            let cycle_free = Self::weaken_protocol_self_capture(impl_fn, &proto);
-            for tag_data in tags.iter() {
-                if let Data::String(tag) = tag_data {
-                    table.insert((method_name.clone(), tag.clone()), cycle_free.clone());
+        let mut replaced = Vec::new();
+        {
+            let mut table = proto.0.lock_impls();
+            for (method_name, impl_fn) in pairs {
+                let cycle_free = Self::weaken_protocol_self_capture(impl_fn, &proto);
+                let method_str = method_name.into_string();
+                for tag_data in tags.iter() {
+                    if let Data::String(tag) = tag_data {
+                        if let Some(old) = table.insert(
+                            (method_str.clone(), tag.as_str().to_string()),
+                            cycle_free.clone(),
+                        ) {
+                            replaced.push(old);
+                        }
+                    }
                 }
             }
         }
-        drop(table);
+        // Drop overwritten protocol implementations *after* releasing the lock
+        // guard so `no_std` `RefCell` locks can never re-entrantly panic.
+        drop(replaced);
 
         self.stack.push_data(Data::Unit);
         self.done()?;

@@ -172,11 +172,11 @@ ids
     let val = run(compile_with_prelude(src(open_facts)).unwrap()).unwrap();
     assert_eq!(
         val,
-        Data::List(std::sync::Arc::new(vec![
+        Data::list(vec![
             Data::Integer(1),
             Data::Integer(2),
             Data::Integer(3),
-        ]))
+        ])
     );
 }
 
@@ -272,7 +272,7 @@ with-img = count (filter (b -> is-some b.image, bookmarks))
     assert_eq!(hm_val, sub_val);
     assert_eq!(
         hm_val,
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::label("Some", Data::Integer(2)),
             Data::label("Some", Data::Integer(2)),
             Data::Integer(2),
@@ -320,7 +320,7 @@ final-cfg = base |> with-tls |> with-metrics |> with-firewall
     let val = run(compile_with_prelude(src(override_pipeline)).unwrap()).unwrap();
     assert_eq!(
         val,
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::String("api.kikko.internal".into()),
             Data::Integer(8),
             Data::String("eu-west".into()),

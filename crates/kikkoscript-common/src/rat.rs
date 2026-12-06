@@ -22,6 +22,22 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
+#[inline]
+fn signed_from_mag(mag: u128, negative: bool) -> Option<i128> {
+    if mag == 0 {
+        return Some(0);
+    }
+    if negative {
+        if mag == (i128::MAX as u128) + 1 {
+            Some(i128::MIN)
+        } else {
+            Some(-(i128::try_from(mag).ok()?))
+        }
+    } else {
+        i128::try_from(mag).ok()
+    }
+}
+
 /// Exact widening multiplication of two `u128` values into `(high, low)` 256-bit
 /// product so [`Rat::cmp`] never overflows for any representable `i128 / u128`.
 #[inline]
@@ -52,37 +68,22 @@ impl Rat {
         if num == 0 {
             return Ok(Rat { num: 0, den: 1 });
         }
-        let (signed_num, pos_den) = if den < 0 {
-            let n = num
-                .checked_neg()
-                .ok_or("Arithmetic overflow constructing Rat")?;
-            (n, den.unsigned_abs())
-        } else {
-            (num, den as u128)
-        };
-        Self::from_normalized_parts(signed_num, pos_den)
+        let negative = (num < 0) ^ (den < 0);
+        Self::from_signed_mag(num.unsigned_abs(), negative, den.unsigned_abs())
             .ok_or("Arithmetic overflow constructing Rat")
     }
 
-    fn from_normalized_parts(num: i128, den: u128) -> Option<Self> {
+    fn from_signed_mag(num_mag: u128, negative: bool, den: u128) -> Option<Self> {
         if den == 0 {
             return None;
         }
-        if num == 0 {
+        if num_mag == 0 {
             return Some(Rat { num: 0, den: 1 });
         }
-        let g = gcd_u128(num.unsigned_abs(), den);
+        let g = gcd_u128(num_mag, den);
         let red_den = den / g;
-        let red_num_mag = num.unsigned_abs() / g;
-        let red_num = if num < 0 {
-            if red_num_mag == (i128::MAX as u128) + 1 {
-                i128::MIN
-            } else {
-                -(i128::try_from(red_num_mag).ok()?)
-            }
-        } else {
-            i128::try_from(red_num_mag).ok()?
-        };
+        let red_num_mag = num_mag / g;
+        let red_num = signed_from_mag(red_num_mag, negative)?;
         Some(Rat {
             num: red_num,
             den: red_den,
@@ -133,22 +134,59 @@ impl Rat {
         }
     }
 
-    /// Exact addition using `gcd(den_a, den_b)` to minimize intermediate growth.
+    /// Exact addition using unsigned magnitude arithmetic and `gcd(den_a, den_b)`
+    /// so denominators up to `u128::MAX` (including `2^127`) do not overflow
+    /// prematurely.
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
+        if self.num == 0 {
+            return Some(rhs);
+        }
+        if rhs.num == 0 {
+            return Some(self);
+        }
         let g = gcd_u128(self.den, rhs.den);
-        let a_scale = i128::try_from(rhs.den / g).ok()?;
-        let b_scale = i128::try_from(self.den / g).ok()?;
-        let lhs_term = self.num.checked_mul(a_scale)?;
-        let rhs_term = rhs.num.checked_mul(b_scale)?;
-        let sum_num = lhs_term.checked_add(rhs_term)?;
-        let new_den = (self.den / g).checked_mul(rhs.den)?;
-        Self::from_normalized_parts(sum_num, new_den)
+        let a_scale = rhs.den / g;
+        let b_scale = self.den / g;
+        let lhs_mag = self.num.unsigned_abs().checked_mul(a_scale)?;
+        let rhs_mag = rhs.num.unsigned_abs().checked_mul(b_scale)?;
+        let lhs_neg = self.num < 0;
+        let rhs_neg = rhs.num < 0;
+        let (sum_mag, sum_neg) = if lhs_neg == rhs_neg {
+            (lhs_mag.checked_add(rhs_mag)?, lhs_neg)
+        } else if lhs_mag >= rhs_mag {
+            (lhs_mag - rhs_mag, lhs_neg)
+        } else {
+            (rhs_mag - lhs_mag, rhs_neg)
+        };
+        let new_den = b_scale.checked_mul(rhs.den)?;
+        Self::from_signed_mag(sum_mag, sum_neg, new_den)
     }
 
     /// Exact subtraction.
     pub fn checked_sub(self, rhs: Self) -> Option<Self> {
-        let neg_rhs = rhs.checked_neg()?;
-        self.checked_add(neg_rhs)
+        // Negate via sign flip rather than `checked_neg` so `i128::MIN` works too.
+        if rhs.num == 0 {
+            return Some(self);
+        }
+        if self.num == 0 {
+            return rhs.checked_neg();
+        }
+        let g = gcd_u128(self.den, rhs.den);
+        let a_scale = rhs.den / g;
+        let b_scale = self.den / g;
+        let lhs_mag = self.num.unsigned_abs().checked_mul(a_scale)?;
+        let rhs_mag = rhs.num.unsigned_abs().checked_mul(b_scale)?;
+        let lhs_neg = self.num < 0;
+        let rhs_neg = !(rhs.num < 0);
+        let (sum_mag, sum_neg) = if lhs_neg == rhs_neg {
+            (lhs_mag.checked_add(rhs_mag)?, lhs_neg)
+        } else if lhs_mag >= rhs_mag {
+            (lhs_mag - rhs_mag, lhs_neg)
+        } else {
+            (rhs_mag - lhs_mag, rhs_neg)
+        };
+        let new_den = b_scale.checked_mul(rhs.den)?;
+        Self::from_signed_mag(sum_mag, sum_neg, new_den)
     }
 
     /// Exact multiplication with cross-cancellation prior to multiplying.
@@ -166,43 +204,112 @@ impl Rat {
         let num_mag = a_mag.checked_mul(c_mag)?;
         let den = b_red.checked_mul(d_red)?;
         let negative = (self.num < 0) ^ (rhs.num < 0);
-        let num = if negative {
-            if num_mag == (i128::MAX as u128) + 1 {
-                i128::MIN
-            } else {
-                -(i128::try_from(num_mag).ok()?)
-            }
-        } else {
-            i128::try_from(num_mag).ok()?
-        };
+        let num = signed_from_mag(num_mag, negative)?;
         Some(Rat { num, den })
     }
 
     /// Exact division (`Err` on zero divisor, `Ok(None)` on `i128`/`u128` overflow).
+    /// Handles `rhs.den == 2^127` cleanly without premature `i128` conversion.
     pub fn checked_div(self, rhs: Self) -> Result<Option<Self>, &'static str> {
         if rhs.num == 0 {
             return Err("Division by zero in Rat");
         }
-        let inv_den = rhs.num.unsigned_abs();
-        let inv_num = if rhs.num < 0 {
-            let Ok(d) = i128::try_from(rhs.den) else {
-                return Ok(None);
-            };
-            match d.checked_neg() {
-                Some(v) => v,
-                None => return Ok(None),
-            }
+        if self.num == 0 {
+            return Ok(Some(Rat { num: 0, den: 1 }));
+        }
+        let g1 = gcd_u128(self.num.unsigned_abs(), rhs.num.unsigned_abs());
+        let g2 = gcd_u128(rhs.den, self.den);
+        let a_mag = self.num.unsigned_abs() / g1;
+        let c_mag = rhs.den / g2;
+        let b_red = self.den / g2;
+        let d_red = rhs.num.unsigned_abs() / g1;
+
+        let Some(num_mag) = a_mag.checked_mul(c_mag) else {
+            return Ok(None);
+        };
+        let Some(den) = b_red.checked_mul(d_red) else {
+            return Ok(None);
+        };
+        let negative = (self.num < 0) ^ (rhs.num < 0);
+        let Some(num) = signed_from_mag(num_mag, negative) else {
+            return Ok(None);
+        };
+        Ok(Some(Rat { num, den }))
+    }
+
+    /// Exact Euclidean remainder `self - floor(self / |rhs|) * |rhs|`,
+    /// guaranteed to satisfy `0 <= rem < |rhs|`.
+    pub fn checked_rem_euclid(self, rhs: Self) -> Result<Option<Self>, &'static str> {
+        if rhs.num == 0 {
+            return Err("Division by zero in Rat remainder");
+        }
+        let Some(abs_rhs) = rhs.checked_abs() else {
+            return Ok(None);
+        };
+        let Some(quot) = self.checked_div(abs_rhs)? else {
+            return Ok(None);
+        };
+        // Floor of `quot.num / quot.den` (exact integer quotient toward -inf).
+        let q_mag = quot.num.unsigned_abs();
+        let q_floor = if quot.num >= 0 {
+            signed_from_mag(q_mag / quot.den, false)
         } else {
-            match i128::try_from(rhs.den) {
-                Ok(v) => v,
-                Err(_) => return Ok(None),
+            let base = q_mag / quot.den;
+            let extra = u128::from(q_mag % quot.den != 0);
+            base.checked_add(extra)
+                .and_then(|m| signed_from_mag(m, true))
+        };
+        let Some(q_int) = q_floor else {
+            return Ok(None);
+        };
+        let q_rat = Rat { num: q_int, den: 1 };
+        let Some(prod) = q_rat.checked_mul(abs_rhs) else {
+            return Ok(None);
+        };
+        Ok(self.checked_sub(prod))
+    }
+
+    /// Exact integer exponentiation `self ** exp` via binary exponentiation.
+    pub fn checked_pow_i64(self, exp: i64) -> Result<Option<Self>, &'static str> {
+        if exp == 0 {
+            return Ok(Some(Rat::from_int(1)));
+        }
+        let (mut base_num, mut base_den, base_neg) = if exp < 0 {
+            if self.num == 0 {
+                return Err("Division by zero in Rat exponentiation");
             }
+            (self.den, self.num.unsigned_abs(), self.num < 0)
+        } else {
+            (self.num.unsigned_abs(), self.den, self.num < 0)
         };
-        let inv = Rat {
-            num: inv_num,
-            den: inv_den,
-        };
-        Ok(self.checked_mul(inv))
+        let mut power = exp.unsigned_abs();
+        let res_neg = base_neg && (power & 1 == 1);
+        let mut acc_num: u128 = 1;
+        let mut acc_den: u128 = 1;
+        while power > 0 {
+            if power & 1 == 1 {
+                let Some(n) = acc_num.checked_mul(base_num) else {
+                    return Ok(None);
+                };
+                let Some(d) = acc_den.checked_mul(base_den) else {
+                    return Ok(None);
+                };
+                acc_num = n;
+                acc_den = d;
+            }
+            power >>= 1;
+            if power > 0 {
+                let Some(n) = base_num.checked_mul(base_num) else {
+                    return Ok(None);
+                };
+                let Some(d) = base_den.checked_mul(base_den) else {
+                    return Ok(None);
+                };
+                base_num = n;
+                base_den = d;
+            }
+        }
+        Ok(Self::from_signed_mag(acc_num, res_neg, acc_den))
     }
 }
 
@@ -265,6 +372,24 @@ mod tests {
         let big = Rat::new(1_000_000_000_000_000_000, 3).unwrap();
         let inv = Rat::new(3, 1_000_000_000_000_000_000).unwrap();
         assert_eq!(big.checked_mul(inv), Some(Rat::from_int(1)));
+
+        // Denominator == 2^127 (`i128::MIN.unsigned_abs()`) works cleanly in add/div!
+        let half_min = Rat::new(1, i128::MIN).unwrap();
+        assert_eq!(
+            half_min.checked_add(half_min),
+            Some(Rat::new(-1, 1i128 << 126).unwrap())
+        );
+        assert_eq!(half_min.checked_div(half_min), Ok(Some(Rat::from_int(1))));
+
+        // Exact Euclidean remainder and integer exponentiation.
+        let rem = Rat::new(-1, 4)
+            .unwrap()
+            .checked_rem_euclid(Rat::new(1, 2).unwrap());
+        assert_eq!(rem, Ok(Some(Rat::new(1, 4).unwrap())));
+        assert_eq!(
+            Rat::new(2, 3).unwrap().checked_pow_i64(-2),
+            Ok(Some(Rat::new(9, 4).unwrap()))
+        );
 
         // Wide 256-bit comparison never overflows.
         let a = Rat::new(i128::MAX / 2, 3).unwrap();

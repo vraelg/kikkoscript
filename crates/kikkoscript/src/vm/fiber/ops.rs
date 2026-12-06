@@ -7,6 +7,24 @@ use crate::{
 use super::{Fiber, Tick};
 
 impl Fiber {
+    /// Bounded iterative equality check (`Arc::ptr_eq` O(1) short-circuit,
+    /// stack-safe, DAG-bomb resistant).
+    #[inline]
+    fn eq_bounded(&self, lhs: &Data, rhs: &Data) -> Result<bool, Trace> {
+        let limit = self
+            .step_budget
+            .map(|b| b.saturating_mul(16).max(64))
+            .unwrap_or(4_000_000);
+        match Data::cmp_bounded(lhs, rhs, Some(limit)) {
+            Ok(ord) => Ok(ord == core::cmp::Ordering::Equal),
+            Err(()) => Err(Trace::error(
+                "Budget",
+                "Value equality comparison exceeded maximum structural comparison budget",
+                vec![self.current_span()],
+            )),
+        }
+    }
+
     #[inline]
     pub(super) fn label(&mut self) -> Result<(), Trace> {
         let kind = match self.stack.pop_data() {
@@ -27,7 +45,7 @@ impl Fiber {
         }
 
         items.reverse();
-        self.stack.push_data(Data::Tuple(items));
+        self.stack.push_data(Data::tuple(items));
         self.done()
     }
 
@@ -35,7 +53,7 @@ impl Fiber {
         let expected = self.stack.pop_data();
         let data = self.stack.pop_data();
 
-        if data != expected {
+        if !self.eq_bounded(&data, &expected)? {
             return Err(Trace::error(
                 "Pattern Matching",
                 &format!(
@@ -56,7 +74,7 @@ impl Fiber {
         };
 
         let d = match self.stack.pop_data() {
-            Data::Label(lbl) if lbl.0 == kind => lbl.1,
+            Data::Label(lbl) if lbl.0 == kind => lbl.into_parts().1,
             other => {
                 return Err(Trace::error(
                     "Pattern Matching",
@@ -126,8 +144,13 @@ impl Fiber {
                 })?)
             }
             (Data::String(mut l), Data::String(r)) => {
-                self.charge_bytes(l.len().saturating_add(r.len()))?;
-                l.push_str(&r);
+                let needed = if l.strong_count() == 1 {
+                    r.len()
+                } else {
+                    l.len().saturating_add(r.len())
+                };
+                self.charge_bytes(needed)?;
+                l.make_mut().push_str(&r);
                 Data::String(l)
             }
             (Data::Bytes(mut l), Data::Bytes(r)) => {
@@ -143,20 +166,15 @@ impl Fiber {
             }
             (Data::List(mut l), Data::List(r)) => {
                 // Functional-but-in-place CoW: appends in-place when `l` is
-                // uniquely owned (`Arc::strong_count == 1`, enabled by static
-                // `Opcode::Move`) and moves RHS elements without cloning when
-                // `r` is also uniquely owned.
-                let needed_elems = if Arc::strong_count(&l) == 1 {
+                // uniquely owned at offset 0 (enabled by static `Opcode::Move`)
+                // and moves RHS elements without cloning when `r` is also uniquely owned.
+                let needed_elems = if l.offset() == 0 && l.strong_count() == 1 {
                     r.len()
                 } else {
                     l.len().saturating_add(r.len())
                 };
                 self.charge_bytes(needed_elems.saturating_mul(core::mem::size_of::<Data>()))?;
-                let target = Arc::make_mut(&mut l);
-                match Arc::try_unwrap(r) {
-                    Ok(rhs_vec) => target.extend(rhs_vec),
-                    Err(rhs_arc) => target.extend(rhs_arc.iter().cloned()),
-                }
+                l.extend_owned(r);
                 Data::List(l)
             }
             (l, r) => {
@@ -379,6 +397,25 @@ impl Fiber {
                     )
                 })?)
             }
+            (Data::Rat(l), Data::Rat(r)) if r.num() == 0 => {
+                self.next();
+                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                    Data::Rat(l),
+                    Data::Rat(r),
+                    "%",
+                )));
+            }
+            (Data::Rat(l), Data::Rat(r)) => match l.checked_rem_euclid(*r) {
+                Ok(Some(rem)) => Data::rat(rem),
+                Ok(None) => {
+                    return Err(Trace::error(
+                        "Arithmetic",
+                        "Rational overflow in remainder",
+                        vec![self.current_span()],
+                    ))
+                }
+                Err(_) => unreachable!("zero checked above"),
+            },
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
@@ -392,7 +429,7 @@ impl Fiber {
         Ok(Tick::Continue)
     }
 
-    pub(super) fn pow(&mut self) -> Result<(), Trace> {
+    pub(super) fn pow(&mut self) -> Result<Tick, Trace> {
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = match (left, right) {
@@ -413,6 +450,44 @@ impl Fiber {
                     )
                 })?)
             }
+            (Data::Rat(l), Data::Rat(r)) => {
+                if r.den() != 1 {
+                    return Err(Trace::error(
+                        "Arithmetic",
+                        &format!(
+                            "Rational exponent '{}' must be an exact integer (denominator 1)",
+                            r
+                        ),
+                        vec![self.current_span()],
+                    ));
+                }
+                let exp = i64::try_from(r.num()).map_err(|_| {
+                    Trace::error(
+                        "Arithmetic",
+                        &format!("Rational exponent '{}' out of i64 range", r),
+                        vec![self.current_span()],
+                    )
+                })?;
+                if l.num() == 0 && exp < 0 {
+                    self.next();
+                    return Ok(Tick::Yield(Fiber::zero_div_condition(
+                        Data::Rat(l),
+                        Data::Rat(r),
+                        "**",
+                    )));
+                }
+                match l.checked_pow_i64(exp) {
+                    Ok(Some(res)) => Data::rat(res),
+                    Ok(None) => {
+                        return Err(Trace::error(
+                            "Arithmetic",
+                            "Rational overflow in exponentiation",
+                            vec![self.current_span()],
+                        ))
+                    }
+                    Err(_) => unreachable!("zero checked above"),
+                }
+            }
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
@@ -422,19 +497,20 @@ impl Fiber {
             }
         };
         self.stack.push_data(result);
-        self.done()
+        self.done()?;
+        Ok(Tick::Continue)
     }
 
     pub(super) fn equal(&mut self) -> Result<(), Trace> {
         // Perceus borrowed read: compare operands directly on the stack before discarding.
-        let eq = self.stack.peek_at(1) == self.stack.peek_at(0);
+        let eq = self.eq_bounded(self.stack.peek_at(1), self.stack.peek_at(0))?;
         self.stack.discard(1);
         self.stack.replace_top_data(Data::Boolean(eq));
         self.done()
     }
 
     pub(super) fn not_equal(&mut self) -> Result<(), Trace> {
-        let neq = self.stack.peek_at(1) != self.stack.peek_at(0);
+        let neq = !self.eq_bounded(self.stack.peek_at(1), self.stack.peek_at(0))?;
         self.stack.discard(1);
         self.stack.replace_top_data(Data::Boolean(neq));
         self.done()
@@ -520,7 +596,7 @@ impl Fiber {
         let target = self.read_jump_target();
         let expected = self.stack.pop_data();
         let actual = self.stack.pop_data();
-        if actual == expected {
+        if self.eq_bounded(&actual, &expected)? {
             self.ip += 5;
         } else {
             self.ip = target;
@@ -537,7 +613,7 @@ impl Fiber {
         };
         match self.stack.pop_data() {
             Data::Label(lbl) if lbl.0 == kind => {
-                self.stack.push_data(lbl.1);
+                self.stack.push_data(lbl.into_parts().1);
                 self.ip += 5;
             }
             _ => {
@@ -575,13 +651,16 @@ impl Fiber {
 
     pub(super) fn match_fail(&mut self) -> Result<Tick, Trace> {
         let unmatched = self.stack.pop_data();
+        let rendered = unmatched
+            .format_bounded(1024)
+            .unwrap_or_else(|()| "<value truncated>".into());
         let message = format!(
             "Non-exhaustive match: value '{}' did not match any arm",
-            unmatched
+            rendered
         );
         let mut fields = BTreeMap::new();
         fields.insert("value".into(), unmatched);
-        fields.insert("message".into(), Data::String(message));
+        fields.insert("message".into(), Data::string(message));
         self.next();
         Ok(Tick::Yield(Effect::condition(Data::label(
             "Match-Fail",
@@ -634,7 +713,8 @@ impl Fiber {
 
     pub(super) fn un_list_slice(&mut self) -> Result<(), Trace> {
         let start = self.next_number();
-        let len = match self.stack.peek_data() {
+        // O(1) zero-copy slice advance via `ListSlice::slice_from`!
+        let tail = match self.stack.peek_data() {
             Data::List(list) => {
                 if start > list.len() {
                     return Err(Trace::error(
@@ -648,7 +728,7 @@ impl Fiber {
                         vec![self.current_span()],
                     ));
                 }
-                list.len()
+                list.slice_from(start)
             }
             other => {
                 return Err(Trace::error(
@@ -658,12 +738,7 @@ impl Fiber {
                 ))
             }
         };
-        self.charge_bytes((len - start).saturating_mul(core::mem::size_of::<Data>()))?;
-        let tail = match self.stack.peek_data() {
-            Data::List(list) => list[start..].to_vec(),
-            _ => unreachable!(),
-        };
-        self.stack.push_data(Data::list(tail));
+        self.stack.push_data(Data::List(tail));
         self.done()
     }
 
@@ -707,7 +782,7 @@ impl Fiber {
         for _ in 0..count {
             let val = self.stack.pop_data();
             let key = match self.stack.pop_data() {
-                Data::String(s) => s,
+                Data::String(s) => s.into_string(),
                 other => unreachable!("Expected String record key, found {:?}", other),
             };
             pairs.push((key, val));
@@ -740,7 +815,7 @@ impl Fiber {
         for _ in 0..count {
             let val = self.stack.pop_data();
             let key = match self.stack.pop_data() {
-                Data::String(s) => s,
+                Data::String(s) => s.into_string(),
                 other => unreachable!("Expected String record key, found {:?}", other),
             };
             pairs.push((key, val));
@@ -788,7 +863,7 @@ impl Fiber {
             let mut fields = BTreeMap::new();
             fields.insert("field".into(), Data::String(key));
             fields.insert("record".into(), record);
-            fields.insert("message".into(), Data::String(message));
+            fields.insert("message".into(), Data::string(message));
             self.next();
             Ok(Tick::Yield(Effect::condition(Data::label(
                 "Missing-Field",

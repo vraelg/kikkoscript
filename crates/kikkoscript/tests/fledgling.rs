@@ -289,7 +289,7 @@ classify = n -> if n < 0 {
     let val = run(compile(Source::source(src_if)).unwrap()).unwrap();
     assert_eq!(
         val,
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::String("neg".into()),
             Data::String("zero".into()),
             Data::String("pos".into()),
@@ -314,7 +314,7 @@ odd  = n -> if n == 0 { False } else { even (n - 1) }
 "#;
     assert_eq!(
         run(compile(Source::source(src_mutual)).unwrap()).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Boolean(true),
             Data::Boolean(false),
             Data::Boolean(true),
@@ -353,7 +353,7 @@ unwrap_or = (opt, default) -> match opt {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![Data::Integer(42), Data::Integer(99)])
+        Data::tuple(vec![Data::Integer(42), Data::Integer(99)])
     );
 
     // Deep nested backtracking: verifies exact stack cleanup across failed tuple/label arms
@@ -380,7 +380,7 @@ classify = v -> match v {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(105),
             Data::Integer(207),
             Data::Integer(15),
@@ -405,7 +405,7 @@ g2 = make_getter None
 "#;
     assert_eq!(
         run(compile(Source::source(src_scope)).unwrap()).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(14),
             Data::Integer(10),
             Data::Integer(10),
@@ -452,7 +452,7 @@ ys = [4, 5]
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::list((0..=6).map(Data::Integer).collect()),
             Data::list(vec![Data::Integer(7)]),
             Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
@@ -494,7 +494,7 @@ doubled = map (x -> x * 2, [1, 2, 3, 4])
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(20),
             Data::list(vec![
                 Data::Integer(2),
@@ -518,7 +518,7 @@ doubled = map (x -> x * 2, [1, 2, 3, 4])
 "#;
     assert_eq!(
         run(compile(Source::source(src_destr)).unwrap()).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(10),
             Data::Integer(20),
             Data::Integer(1),
@@ -586,20 +586,20 @@ inspect = v -> match v {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(3),
             Data::Integer(12),
             Data::Integer(15),
             Data::Integer(7),
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::Integer(10),
                 Data::list(vec![Data::Integer(20)]),
                 Data::Integer(8),
             ]),
-            Data::Tuple(vec![Data::Integer(7), Data::list(vec![]), Data::Integer(0)]),
-            Data::Tuple(vec![Data::Integer(7), Data::list(vec![]), Data::Integer(1)]),
-            Data::Tuple(vec![Data::Integer(-1), Data::list(vec![]), Data::Integer(-1)]),
-            Data::Tuple(vec![Data::Integer(-1), Data::list(vec![]), Data::Integer(-1)]),
+            Data::tuple(vec![Data::Integer(7), Data::list(vec![]), Data::Integer(0)]),
+            Data::tuple(vec![Data::Integer(7), Data::list(vec![]), Data::Integer(1)]),
+            Data::tuple(vec![Data::Integer(-1), Data::list(vec![]), Data::Integer(-1)]),
+            Data::tuple(vec![Data::Integer(-1), Data::list(vec![]), Data::Integer(-1)]),
         ])
     );
 
@@ -663,7 +663,7 @@ add10 = make_adder 10
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(10),
             Data::Integer(20),
             Data::Integer(21),
@@ -750,7 +750,7 @@ use add5.{add, twice: add_twice}
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(16),
             Data::Integer(10),
             Data::Integer(25),
@@ -839,7 +839,7 @@ use geom.constants.{..}
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(42),
             Data::Integer(48),
             Data::Integer(42),
@@ -974,7 +974,7 @@ name_str = iden_name hello_world
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(2),
             Data::Integer(100),
             Data::Integer(1),
@@ -1062,7 +1062,7 @@ fn recursive_closures_drop_with_zero_leaks() {
 fib = n -> if n <= 1 { n } else { fib (n - 1) + fib (n - 2) }
 (fib 12, fib == fib)
 "#,
-            Data::Tuple(vec![Data::Integer(144), Data::Boolean(true)]),
+            Data::tuple(vec![Data::Integer(144), Data::Boolean(true)]),
         ),
         // 2. Tier 2 (`RecGroup`): top-level mutual recursion + equality comparison
         (
@@ -1071,7 +1071,7 @@ even = n -> if n == 0 { True } else { odd (n - 1) }
 odd  = n -> if n == 0 { False } else { even (n - 1) }
 (even 20, odd 21, even == even, even != odd)
 "#,
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::Boolean(true),
                 Data::Boolean(true),
                 Data::Boolean(true),
@@ -1125,7 +1125,7 @@ make_parity = () -> mod {
 p = make_parity ()
 (p.even 10, p.odd 11)
 "#,
-            Data::Tuple(vec![Data::Boolean(true), Data::Boolean(true)]),
+            Data::tuple(vec![Data::Boolean(true), Data::Boolean(true)]),
         ),
     ];
 
@@ -1291,7 +1291,7 @@ from-wildcard = {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![Data::Integer(17), Data::Integer(12)])
+        Data::tuple(vec![Data::Integer(17), Data::Integer(12)])
     );
 
     // 2. Multi-file `.kk` package:

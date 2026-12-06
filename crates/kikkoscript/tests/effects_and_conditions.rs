@@ -132,7 +132,7 @@ yielded = collect first_step
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(110),
             Data::String("caught: boom".into()),
             Data::Integer(42),
@@ -185,7 +185,7 @@ val = handle {
     .unwrap();
     assert_eq!(
         got,
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(42),
             Data::list(vec![Data::String("inner".into())]),
         ])
@@ -311,7 +311,7 @@ with-direct-abort = handle (parse-all entries) {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::list(vec![
                 Data::label("Ok", Data::Integer(10)),
                 Data::label("Ok", Data::Integer(0)),
@@ -390,7 +390,7 @@ wrapped = handle (
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::list(vec![Data::Integer(7)]),
             Data::Integer(114),
             Data::Integer(1010),
@@ -460,7 +460,7 @@ catch-all = handle (
     dep_fields.insert("api".into(), Data::String("old-fn".into()));
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(42),
             Data::list(vec![Data::label("Deprecated", Data::record(dep_fields))]),
             Data::Integer(18),
@@ -495,7 +495,7 @@ match-rec = handle (match Some 7 { | None -> 0 }) {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(15),
             Data::Integer(0),
             Data::Float(1.5),
@@ -700,7 +700,7 @@ state-result = with-state (10, () -> {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Float(3.14),
             Data::Float(2.7),
             Data::Integer(1),
@@ -712,8 +712,8 @@ state-result = with-state (10, () -> {
             Data::Integer(42),
             Data::Integer(2),
             Data::Integer(999),
-            Data::Tuple(vec![Data::Integer(20), Data::Integer(10)]),
-            Data::Tuple(vec![Data::Integer(30), Data::Integer(25)]),
+            Data::tuple(vec![Data::Integer(20), Data::Integer(10)]),
+            Data::tuple(vec![Data::Integer(30), Data::Integer(25)]),
         ])
     );
 
@@ -835,7 +835,7 @@ state-res = run-state (10, () -> {
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Boolean(false),
             Data::Boolean(true),
             Data::Integer(7),
@@ -851,8 +851,8 @@ state-res = run-state (10, () -> {
             ]),
             Data::label("Some", Data::Integer(4)),
             Data::list(vec![
-                Data::Tuple(vec![Data::Integer(1), Data::Integer(4)]),
-                Data::Tuple(vec![Data::Integer(2), Data::Integer(5)]),
+                Data::tuple(vec![Data::Integer(1), Data::Integer(4)]),
+                Data::tuple(vec![Data::Integer(2), Data::Integer(5)]),
             ]),
             Data::Integer(21),
             Data::Integer(5),
@@ -868,7 +868,7 @@ state-res = run-state (10, () -> {
             Data::Integer(123),
             Data::Integer(2),
             Data::Integer(1),
-            Data::Tuple(vec![Data::Integer(40), Data::Integer(31)]),
+            Data::tuple(vec![Data::Integer(40), Data::Integer(31)]),
         ])
     );
 
@@ -947,7 +947,7 @@ branched = if-not (is-zero 0) { "no" } { "yes" }
     assert!(clj_closure.lambda.verify());
     assert_eq!(
         run(clj_closure).unwrap(),
-        Data::Tuple(vec![
+        Data::tuple(vec![
             Data::Integer(15),
             Data::Integer(7),
             Data::Boolean(true),
@@ -1375,8 +1375,8 @@ deadlock-caught = handle (scope (s -> {
     assert_eq!(String::from_utf8(out).unwrap(), "from-A,from-B,");
     assert_eq!(
         val,
-        Data::Tuple(vec![
-            Data::Tuple(vec![
+        Data::tuple(vec![
+            Data::tuple(vec![
                 Data::Integer(42),
                 Data::String("hello".into()),
                 Data::Integer(7),
@@ -1387,9 +1387,9 @@ deadlock-caught = handle (scope (s -> {
                 Data::String("A2".into()),
                 Data::String("B2".into()),
             ]),
-            Data::Tuple(vec![Data::String("parent-done".into()), Data::Boolean(true)]),
+            Data::tuple(vec![Data::String("parent-done".into()), Data::Boolean(true)]),
             Data::Integer(35),
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::String("db-down".into()),
                 Data::list(vec![
                     Data::String("crasher-defer".into()),
@@ -1397,7 +1397,7 @@ deadlock-caught = handle (scope (s -> {
                     Data::String("sibling-defer-1".into()),
                 ]),
             ]),
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::String("fast".into()),
                 Data::list(vec![
                     Data::String("slow-defer-2".into()),
@@ -1409,7 +1409,7 @@ deadlock-caught = handle (scope (s -> {
                     Data::String("slow-1".into()),
                 ]),
             ]),
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::list(vec![
                     Data::Integer(20),
                     Data::Integer(40),
@@ -1419,7 +1419,7 @@ deadlock-caught = handle (scope (s -> {
                 ]),
                 Data::Boolean(true),
             ]),
-            Data::Tuple(vec![
+            Data::tuple(vec![
                 Data::String("deadlock-detected".into()),
                 Data::list(vec![
                     Data::String("t2-defer".into()),

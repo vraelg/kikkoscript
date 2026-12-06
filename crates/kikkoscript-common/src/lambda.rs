@@ -8,7 +8,7 @@ use core::fmt;
 use crate::{data::Data, number::build_number, opcode::Opcode, span::Span};
 
 /// Represents a variable visible in the current scope.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Captured {
     /// The index on the stack if the variable is local to the current scope.
     Local(usize),
@@ -18,10 +18,8 @@ pub enum Captured {
 
 /// Represents a single interpretable chunk of bytecode,
 /// think a function.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Lambda {
-    // TODO: make this a list of variable names
-    // So structs can be made, and state preserved in the repl.
     /// Number of variables declared in this scope.
     pub decls: usize,
     /// Each byte is an opcode or a number-stream.
@@ -31,14 +29,35 @@ pub struct Lambda {
     /// Number-stream indexed, used to load constants.
     pub constants: Vec<Data>,
     /// List of positions of locals in the scope where this lambda is defined,
-    /// indexes must be gauranteed to be data on the heap.
+    /// indexes must be guaranteed to be data on the heap.
     pub captures: Vec<Captured>,
-    // TODO: delete FFI
-    // / List of FFI functions (i.e. Rust functions)
-    // / that can be called from this function.
-    // pub ffi: Vec<FFIFunction>,
-    // TODO: add effects
-    // pub effects: Vec<usize>,
+}
+
+impl PartialEq for Lambda {
+    fn eq(&self, other: &Self) -> bool {
+        self.decls == other.decls
+            && self.code == other.code
+            && self.captures == other.captures
+            && self.constants == other.constants
+    }
+}
+
+impl Eq for Lambda {}
+
+impl Ord for Lambda {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.decls
+            .cmp(&other.decls)
+            .then_with(|| self.code.cmp(&other.code))
+            .then_with(|| self.captures.cmp(&other.captures))
+            .then_with(|| self.constants.cmp(&other.constants))
+    }
+}
+
+impl PartialOrd for Lambda {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Lambda {

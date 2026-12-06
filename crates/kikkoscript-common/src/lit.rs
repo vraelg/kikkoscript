@@ -26,7 +26,7 @@ impl Lit {
         match self {
             Lit::Float(f) => Data::Float(f),
             Lit::Integer(i) => Data::Integer(i),
-            Lit::String(s) => Data::String(s),
+            Lit::String(s) => Data::String(s.into()),
             Lit::Unit => Data::Unit,
             Lit::Boolean(b) => Data::Boolean(b),
         }

@@ -247,7 +247,7 @@ impl Compiler {
                 Ok(())
             }
             SST::Base(Base::Effect(symbol, name)) => {
-                let index = self.lambda.index_data(Data::String(name));
+                let index = self.lambda.index_data(Data::string(name));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(index));
                 self.lambda.emit(Opcode::Effect);
@@ -275,14 +275,14 @@ impl Compiler {
                 Ok(())
             }
             SST::Base(Base::Protocol(decl)) => {
-                let name_idx = self.lambda.index_data(Data::String(decl.name));
+                let name_idx = self.lambda.index_data(Data::string(decl.name));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(name_idx));
                 self.lambda.emit(Opcode::Protocol);
 
                 for m in decl.methods {
                     self.lambda.emit(Opcode::Copy);
-                    let m_idx = self.lambda.index_data(Data::String(m.name));
+                    let m_idx = self.lambda.index_data(Data::string(m.name));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(m_idx));
                     self.lambda.emit(Opcode::ProtocolMethod);
@@ -301,8 +301,8 @@ impl Compiler {
             }) => {
                 self.walk(&protocol)?;
                 let tags: Vec<Data> = match self.lookup_adt_ctors(&target) {
-                    Some(ctors) => ctors.into_iter().map(Data::String).collect(),
-                    None => vec![Data::String(target)],
+                    Some(ctors) => ctors.into_iter().map(Data::string).collect(),
+                    None => vec![Data::string(target)],
                 };
                 let tags_idx = self.lambda.index_data(Data::list(tags));
                 self.lambda.emit(Opcode::Con);
@@ -310,7 +310,7 @@ impl Compiler {
 
                 let count = methods.len();
                 for (m_name, m_expr) in methods {
-                    let m_idx = self.lambda.index_data(Data::String(m_name));
+                    let m_idx = self.lambda.index_data(Data::string(m_name));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(m_idx));
                     self.walk(&m_expr)?;
@@ -428,7 +428,7 @@ impl Compiler {
     fn record(&mut self, fields: Vec<(String, Spanned<SST>)>) -> Result<(), Syntax> {
         let count = fields.len();
         for (name, value) in fields {
-            let key_index = self.lambda.index_data(Data::String(name));
+            let key_index = self.lambda.index_data(Data::string(name));
             self.lambda.emit(Opcode::Con);
             self.lambda.emit_bytes(&mut split_number(key_index));
             self.walk(&value)?;
@@ -449,7 +449,7 @@ impl Compiler {
     ) -> Result<(), Syntax> {
         let count = fields.len();
         for (name, value) in fields {
-            let key_index = self.lambda.index_data(Data::String(name));
+            let key_index = self.lambda.index_data(Data::string(name));
             self.lambda.emit(Opcode::Con);
             self.lambda.emit_bytes(&mut split_number(key_index));
             self.walk(&value)?;
@@ -463,7 +463,7 @@ impl Compiler {
 
     fn field(&mut self, record: Spanned<SST>, name: String, span: &Span) -> Result<(), Syntax> {
         self.walk(&record)?;
-        let key_index = self.lambda.index_data(Data::String(name));
+        let key_index = self.lambda.index_data(Data::string(name));
         self.lambda.emit(Opcode::Con);
         self.lambda.emit_bytes(&mut split_number(key_index));
         self.lambda.emit_span(span);
@@ -509,7 +509,7 @@ impl Compiler {
 
             let export_count = exports.len();
             for (name, unique) in exports {
-                let key_index = self.lambda.index_data(Data::String(name));
+                let key_index = self.lambda.index_data(Data::string(name));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(key_index));
                 self.symbol(unique);
@@ -720,7 +720,7 @@ impl Compiler {
                 names.push(arm.name.clone());
             }
         }
-        let names_data = Data::list(names.into_iter().map(Data::String).collect());
+        let names_data = Data::list(names.into_iter().map(Data::string).collect());
         let names_idx = self.lambda.index_data(names_data);
         self.lambda.emit(Opcode::Con);
         self.lambda.emit_bytes(&mut split_number(names_idx));
@@ -743,7 +743,7 @@ impl Compiler {
 
             for arm in restart.arms {
                 self.symbol(restart.name_sym);
-                let name_idx = self.lambda.index_data(Data::String(arm.name));
+                let name_idx = self.lambda.index_data(Data::string(arm.name));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(name_idx));
                 self.lambda.emit(Opcode::Equal);
@@ -812,7 +812,7 @@ impl Compiler {
                 self.lambda.emit(Opcode::UnData);
             }
             Pattern::Label(name, pattern) => {
-                let kind_index = self.lambda.index_data(Data::Kind(name));
+                let kind_index = self.lambda.index_data(Data::kind(name));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(kind_index));
                 self.lambda.emit(Opcode::UnLabel);
@@ -854,7 +854,7 @@ impl Compiler {
             }
             Pattern::Record(fields) => {
                 for (name, sub_pattern) in fields {
-                    let key_index = self.lambda.index_data(Data::String(name));
+                    let key_index = self.lambda.index_data(Data::string(name));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(key_index));
                     self.lambda.emit(Opcode::UnRecord);
@@ -890,7 +890,7 @@ impl Compiler {
                 fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnData));
             }
             Pattern::Label(name, inner) => {
-                let kind_index = self.lambda.index_data(Data::Kind(name));
+                let kind_index = self.lambda.index_data(Data::kind(name));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(kind_index));
                 fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnLabel));
@@ -951,7 +951,7 @@ impl Compiler {
             Pattern::Record(fields) => {
                 let mut inner_fails = Vec::new();
                 for (name, sub_pattern) in fields {
-                    let key_index = self.lambda.index_data(Data::String(name));
+                    let key_index = self.lambda.index_data(Data::string(name));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(key_index));
                     inner_fails.push(self.lambda.emit_jump(Opcode::TryRecordField));

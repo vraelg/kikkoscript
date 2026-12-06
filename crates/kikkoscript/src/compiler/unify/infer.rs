@@ -1021,6 +1021,11 @@ impl Unifier {
                 Ty::Tuple(vec![Ty::Float, Ty::FloatArray]),
                 Ty::FloatArray,
             ),
+            Builtin::ListReverse => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let list = Ty::List(Box::new(a));
+                pure_fn(self, list.clone(), list)
+            }
         }
     }
 

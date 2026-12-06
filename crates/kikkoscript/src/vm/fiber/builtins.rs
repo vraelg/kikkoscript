@@ -1,6 +1,6 @@
 use crate::{
     common::{
-        data::{Builtin, Data},
+        data::{Builtin, Data, SharedMap, SharedSet},
         effect::Effect,
         rat::Rat,
     },
@@ -19,8 +19,8 @@ pub(super) enum BuiltinOutcome {
 
 fn simple_condition(tag: &str, op: &str, message: impl Into<String>) -> Effect {
     let mut fields = BTreeMap::new();
-    fields.insert("op".into(), Data::String(op.into()));
-    fields.insert("message".into(), Data::String(message.into()));
+    fields.insert("op".into(), Data::string(op));
+    fields.insert("message".into(), Data::string(message.into()));
     Effect::condition(Data::label(tag, Data::record(fields)))
 }
 
@@ -81,7 +81,7 @@ impl Fiber {
         };
         let expect_str = |d: Data, op: &str| -> Result<String, Trace> {
             match d {
-                Data::String(s) => Ok(s),
+                Data::String(s) => Ok(s.into_string()),
                 other => Err(type_err(&format!(
                     "`{}` expects a String, found '{}'",
                     op, other
@@ -90,7 +90,8 @@ impl Fiber {
         };
         let expect_tuple2 = |d: Data, op: &str| -> Result<(Data, Data), Trace> {
             match d {
-                Data::Tuple(mut elems) if elems.len() == 2 => {
+                Data::Tuple(elems) if elems.len() == 2 => {
+                    let mut elems = elems.into_vec();
                     let b = elems.pop().unwrap();
                     let a = elems.pop().unwrap();
                     Ok((a, b))
@@ -103,7 +104,8 @@ impl Fiber {
         };
         let expect_tuple3 = |d: Data, op: &str| -> Result<(Data, Data, Data), Trace> {
             match d {
-                Data::Tuple(mut elems) if elems.len() == 3 => {
+                Data::Tuple(elems) if elems.len() == 3 => {
+                    let mut elems = elems.into_vec();
                     let c = elems.pop().unwrap();
                     let b = elems.pop().unwrap();
                     let a = elems.pop().unwrap();
@@ -224,12 +226,12 @@ impl Fiber {
                         self.charge_bytes(s.len())?;
                         Ok(BuiltinOutcome::Value(Data::label(
                             "Ok",
-                            Data::String(s.to_string()),
+                            Data::string(s),
                         )))
                     }
                     Err(e) => Ok(BuiltinOutcome::Value(Data::label(
                         "Err",
-                        Data::String(format!("Invalid UTF-8: {}", e)),
+                        Data::string(format!("Invalid UTF-8: {}", e)),
                     ))),
                 }
             }
@@ -329,7 +331,7 @@ impl Fiber {
                     out.push(HEX[(b >> 4) as usize] as char);
                     out.push(HEX[(b & 0x0f) as usize] as char);
                 }
-                Ok(BuiltinOutcome::Value(Data::String(out)))
+                Ok(BuiltinOutcome::Value(Data::string(out)))
             }
             Builtin::BytesFromHex => {
                 let s = expect_str(arg, "bytes-from-hex")?;
@@ -337,7 +339,7 @@ impl Fiber {
                 if raw.len() % 2 != 0 {
                     return Ok(BuiltinOutcome::Value(Data::label(
                         "Err",
-                        Data::String("Hex string must have an even number of characters".into()),
+                        Data::string("Hex string must have an even number of characters"),
                     )));
                 }
                 self.charge_bytes(raw.len() / 2)?;
@@ -357,7 +359,7 @@ impl Fiber {
                         _ => {
                             return Ok(BuiltinOutcome::Value(Data::label(
                                 "Err",
-                                Data::String(format!("Invalid hex character at offset {}", i)),
+                                Data::string(format!("Invalid hex character at offset {}", i)),
                             )));
                         }
                     }
@@ -574,7 +576,7 @@ impl Fiber {
     pub(super) fn call_builtin(&mut self, builtin: Builtin, arg: Data) -> Result<Data, Trace> {
         let span = self.current_span();
         let type_err = |msg: &str| Trace::error("Type", msg, vec![span.clone()]);
-        let expect_map = |d: Data, op: &str| -> Result<Arc<BTreeMap<Data, Data>>, Trace> {
+        let expect_map = |d: Data, op: &str| -> Result<SharedMap, Trace> {
             match d {
                 Data::Map(m) => Ok(m),
                 other => Err(type_err(&format!(
@@ -583,7 +585,7 @@ impl Fiber {
                 ))),
             }
         };
-        let expect_set = |d: Data, op: &str| -> Result<Arc<BTreeSet<Data>>, Trace> {
+        let expect_set = |d: Data, op: &str| -> Result<SharedSet, Trace> {
             match d {
                 Data::Set(s) => Ok(s),
                 other => Err(type_err(&format!(
@@ -594,7 +596,7 @@ impl Fiber {
         };
         let expect_str = |d: Data, op: &str| -> Result<String, Trace> {
             match d {
-                Data::String(s) => Ok(s),
+                Data::String(s) => Ok(s.into_string()),
                 other => Err(type_err(&format!(
                     "`{}` expects a String, found '{}'",
                     op, other
@@ -612,7 +614,8 @@ impl Fiber {
         };
         let expect_tuple2 = |d: Data, op: &str| -> Result<(Data, Data), Trace> {
             match d {
-                Data::Tuple(mut elems) if elems.len() == 2 => {
+                Data::Tuple(elems) if elems.len() == 2 => {
+                    let mut elems = elems.into_vec();
                     let b = elems.pop().unwrap();
                     let a = elems.pop().unwrap();
                     Ok((a, b))
@@ -625,7 +628,8 @@ impl Fiber {
         };
         let expect_tuple3 = |d: Data, op: &str| -> Result<(Data, Data, Data), Trace> {
             match d {
-                Data::Tuple(mut elems) if elems.len() == 3 => {
+                Data::Tuple(elems) if elems.len() == 3 => {
+                    let mut elems = elems.into_vec();
                     let c = elems.pop().unwrap();
                     let b = elems.pop().unwrap();
                     let a = elems.pop().unwrap();
@@ -648,10 +652,7 @@ impl Fiber {
             },
             Builtin::MapFrom => match arg {
                 Data::List(items) => {
-                    let raw = match Arc::try_unwrap(items) {
-                        Ok(v) => v,
-                        Err(shared) => (*shared).clone(),
-                    };
+                    let raw = items.into_vec();
                     let mut out = BTreeMap::new();
                     for item in raw {
                         let (k, v) = expect_tuple2(item, "map-from")?;
@@ -675,14 +676,14 @@ impl Fiber {
             Builtin::MapAssoc => {
                 let (m_data, key, val) = expect_tuple3(arg, "map-assoc")?;
                 let mut m = expect_map(m_data, "map-assoc")?;
-                Arc::make_mut(&mut m).insert(key, val);
+                m.make_mut().insert(key, val);
                 Ok(Data::Map(m))
             }
             Builtin::MapDissoc => {
                 let (m_data, key) = expect_tuple2(arg, "map-dissoc")?;
                 let mut m = expect_map(m_data, "map-dissoc")?;
                 if m.contains_key(&key) {
-                    Arc::make_mut(&mut m).remove(&key);
+                    m.make_mut().remove(&key);
                 }
                 Ok(Data::Map(m))
             }
@@ -691,17 +692,14 @@ impl Fiber {
                 let mut left = expect_map(l_data, "map-merge")?;
                 let right = expect_map(r_data, "map-merge")?;
                 if !right.is_empty() {
-                    let target = Arc::make_mut(&mut left);
-                    match Arc::try_unwrap(right) {
-                        Ok(owned) => {
-                            for (k, v) in owned {
-                                target.insert(k, v);
-                            }
+                    let target = left.make_mut();
+                    if right.strong_count() == 1 {
+                        for (k, v) in right.into_btree_map() {
+                            target.insert(k, v);
                         }
-                        Err(shared) => {
-                            for (k, v) in shared.iter() {
-                                target.insert(k.clone(), v.clone());
-                            }
+                    } else {
+                        for (k, v) in right.iter() {
+                            target.insert(k.clone(), v.clone());
                         }
                     }
                 }
@@ -728,7 +726,7 @@ impl Fiber {
                 let m = expect_map(arg, "map-entries")?;
                 Ok(Data::list(
                     m.iter()
-                        .map(|(k, v)| Data::Tuple(vec![k.clone(), v.clone()]))
+                        .map(|(k, v)| Data::tuple(vec![k.clone(), v.clone()]))
                         .collect(),
                 ))
             }
@@ -741,10 +739,7 @@ impl Fiber {
             },
             Builtin::SetFrom => match arg {
                 Data::List(items) => {
-                    let out: BTreeSet<Data> = match Arc::try_unwrap(items) {
-                        Ok(v) => v.into_iter().collect(),
-                        Err(shared) => shared.iter().cloned().collect(),
-                    };
+                    let out: BTreeSet<Data> = items.into_vec().into_iter().collect();
                     Ok(Data::set(out))
                 }
                 other => Err(type_err(&format!(
@@ -756,7 +751,7 @@ impl Fiber {
                 let (s_data, item) = expect_tuple2(arg, "set-conj")?;
                 let mut s = expect_set(s_data, "set-conj")?;
                 if !s.contains(&item) {
-                    Arc::make_mut(&mut s).insert(item);
+                    s.make_mut().insert(item);
                 }
                 Ok(Data::Set(s))
             }
@@ -764,7 +759,7 @@ impl Fiber {
                 let (s_data, item) = expect_tuple2(arg, "set-disj")?;
                 let mut s = expect_set(s_data, "set-disj")?;
                 if s.contains(&item) {
-                    Arc::make_mut(&mut s).remove(&item);
+                    s.make_mut().remove(&item);
                 }
                 Ok(Data::Set(s))
             }
@@ -782,17 +777,14 @@ impl Fiber {
                 let mut left = expect_set(l_data, "set-union")?;
                 let right = expect_set(r_data, "set-union")?;
                 if !right.is_empty() {
-                    let target = Arc::make_mut(&mut left);
-                    match Arc::try_unwrap(right) {
-                        Ok(owned) => {
-                            for item in owned {
-                                target.insert(item);
-                            }
+                    let target = left.make_mut();
+                    if right.strong_count() == 1 {
+                        for item in right.into_btree_set() {
+                            target.insert(item);
                         }
-                        Err(shared) => {
-                            for item in shared.iter() {
-                                target.insert(item.clone());
-                            }
+                    } else {
+                        for item in right.iter() {
+                            target.insert(item.clone());
                         }
                     }
                 }
@@ -810,7 +802,7 @@ impl Fiber {
                 let mut left = expect_set(l_data, "set-diff")?;
                 let right = expect_set(r_data, "set-diff")?;
                 if !right.is_empty() && !left.is_empty() {
-                    let target = Arc::make_mut(&mut left);
+                    let target = left.make_mut();
                     for item in right.iter() {
                         target.remove(item);
                     }
@@ -839,10 +831,10 @@ impl Fiber {
                         .saturating_add(count.saturating_mul(core::mem::size_of::<Data>())),
                 )?;
                 let parts: Vec<Data> = if delim.is_empty() {
-                    s.chars().map(|c| Data::String(c.to_string())).collect()
+                    s.chars().map(|c| Data::string(c.to_string())).collect()
                 } else {
                     s.split(&delim)
-                        .map(|part| Data::String(part.to_string()))
+                        .map(|part| Data::string(part))
                         .collect()
                 };
                 Ok(Data::list(parts))
@@ -880,11 +872,11 @@ impl Fiber {
                         total_bytes.saturating_add(sep.len().saturating_mul(parts.len() - 1));
                 }
                 self.charge_bytes(total_bytes)?;
-                Ok(Data::String(parts.join(&sep)))
+                Ok(Data::string(parts.join(&sep)))
             }
             Builtin::StrTrim => {
                 let s = expect_str(arg, "str-trim")?;
-                Ok(Data::String(s.trim().to_string()))
+                Ok(Data::string(s.trim()))
             }
             Builtin::StrContains => {
                 let (s_data, sub_data) = expect_tuple2(arg, "str-contains")?;
@@ -919,17 +911,17 @@ impl Fiber {
                     .saturating_sub(matches.saturating_mul(from.len()))
                     .saturating_add(matches.saturating_mul(to.len()));
                 self.charge_bytes(out_bytes)?;
-                Ok(Data::String(s.replace(&from, &to)))
+                Ok(Data::string(s.replace(&from, &to)))
             }
             Builtin::StrUpper => {
                 let s = expect_str(arg, "str-upper")?;
                 self.charge_bytes(s.len())?;
-                Ok(Data::String(s.to_uppercase()))
+                Ok(Data::string(s.to_uppercase()))
             }
             Builtin::StrLower => {
                 let s = expect_str(arg, "str-lower")?;
                 self.charge_bytes(s.len())?;
-                Ok(Data::String(s.to_lowercase()))
+                Ok(Data::string(s.to_lowercase()))
             }
             Builtin::StrChars | Builtin::StrScalars => {
                 let name = if builtin == Builtin::StrChars {
@@ -940,7 +932,7 @@ impl Fiber {
                 let s = expect_str(arg, name)?;
                 let n = s.chars().count();
                 self.charge_bytes(s.len().saturating_add(n.saturating_mul(core::mem::size_of::<Data>())))?;
-                let chars: Vec<Data> = s.chars().map(|c| Data::String(c.to_string())).collect();
+                let chars: Vec<Data> = s.chars().map(|c| Data::string(c.to_string())).collect();
                 Ok(Data::list(chars))
             }
             Builtin::StrBytes => {
@@ -955,7 +947,7 @@ impl Fiber {
                 self.charge_bytes(
                     s.len().saturating_add(clusters.len().saturating_mul(core::mem::size_of::<Data>())),
                 )?;
-                Ok(Data::list(clusters.into_iter().map(Data::String).collect()))
+                Ok(Data::list(clusters.into_iter().map(Data::string).collect()))
             }
             Builtin::StrSlice => {
                 let (s_data, start_data, end_data) = expect_tuple3(arg, "str-slice")?;
@@ -966,19 +958,41 @@ impl Fiber {
                 let lo = start.max(0) as usize;
                 let hi = end.max(0).min(char_len as i64) as usize;
                 if lo >= hi || lo >= char_len {
-                    Ok(Data::String(String::new()))
+                    Ok(Data::string(""))
                 } else {
                     let sliced: String = s.chars().skip(lo).take(hi - lo).collect();
                     self.charge_bytes(sliced.len())?;
-                    Ok(Data::String(sliced))
+                    Ok(Data::string(sliced))
                 }
             }
             Builtin::ToString => match arg {
                 Data::String(s) => Ok(Data::String(s)),
                 other => {
-                    let rendered = format!("{}", other);
-                    self.charge_bytes(rendered.len())?;
-                    Ok(Data::String(rendered))
+                    // Format with a hard byte bound BEFORE allocating unbounded
+                    // output so shared DAG bombs cannot OOM the host.
+                    let max_bytes = self
+                        .memory_budget
+                        .map(|limit| limit.saturating_sub(self.allocated_bytes))
+                        .unwrap_or(16 * 1024 * 1024);
+                    match other.format_bounded(max_bytes) {
+                        Ok(rendered) => {
+                            self.charge_bytes(rendered.len())?;
+                            Ok(Data::string(rendered))
+                        }
+                        Err(_) => {
+                            if let Some(limit) = self.memory_budget {
+                                self.charge_bytes(limit.saturating_add(1))?;
+                            }
+                            Err(Trace::error(
+                                "Resource",
+                                &format!(
+                                    "`to-string` output exceeded maximum formatting limit ({} bytes)",
+                                    max_bytes
+                                ),
+                                vec![span.clone()],
+                            ))
+                        }
+                    }
                 }
             },
             Builtin::Abs => match arg {
@@ -1101,7 +1115,7 @@ impl Fiber {
                 let s = expect_str(arg, "parse-int")?;
                 match s.trim().parse::<i64>() {
                     Ok(n) => Ok(Data::label("Ok", Data::Integer(n))),
-                    Err(e) => Ok(Data::label("Err", Data::String(e.to_string()))),
+                    Err(e) => Ok(Data::label("Err", Data::string(e.to_string()))),
                 }
             }
             Builtin::ParseFloat => {
@@ -1110,9 +1124,9 @@ impl Fiber {
                     Ok(f) if f.is_finite() => Ok(Data::label("Ok", Data::Float(f))),
                     Ok(_) => Ok(Data::label(
                         "Err",
-                        Data::String("non-finite float literal".into()),
+                        Data::string("non-finite float literal"),
                     )),
-                    Err(e) => Ok(Data::label("Err", Data::String(e.to_string()))),
+                    Err(e) => Ok(Data::label("Err", Data::string(e.to_string()))),
                 }
             }
             Builtin::BitAnd => {
@@ -1143,7 +1157,7 @@ impl Fiber {
             Builtin::RecordKeys => match arg {
                 Data::Record(rec) => {
                     self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 16))?;
-                    Ok(Data::list(rec.keys().cloned().map(Data::String).collect()))
+                    Ok(Data::list(rec.keys().cloned().map(Data::string).collect()))
                 }
                 other => Err(type_err(&format!(
                     "`record-keys` expects a Record, found '{}'",
@@ -1166,7 +1180,7 @@ impl Fiber {
                     self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 32))?;
                     let mut out = BTreeMap::new();
                     for (k, v) in rec.iter() {
-                        out.insert(Data::String(k.clone()), v.clone());
+                        out.insert(Data::string(k.clone()), v.clone());
                     }
                     Ok(Data::map(out))
                 }
@@ -1182,6 +1196,19 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`seal-protocol` expects a Protocol handle, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::ListReverse => match arg {
+                Data::List(mut list) => {
+                    if list.offset() > 0 || list.strong_count() > 1 {
+                        self.charge_bytes(list.len().saturating_mul(core::mem::size_of::<Data>()))?;
+                    }
+                    list.reverse_in_place();
+                    Ok(Data::List(list))
+                }
+                other => Err(type_err(&format!(
+                    "`list-reverse` expects a List, found '{}'",
                     other
                 ))),
             },

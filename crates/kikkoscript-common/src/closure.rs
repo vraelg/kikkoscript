@@ -33,11 +33,17 @@ impl RecGroup {
 
     /// Stores `data` into `slot`, stripping any strong reference back to
     /// `self_arc` so `RecGroup` remains strictly acyclical.
+    /// Drops any replaced value *after* releasing the lock guard so custom
+    /// `Drop` hooks cannot re-enter the same `Lock`.
     pub fn store_stripped(self_arc: &Arc<RecGroup>, slot: usize, mut data: Data) {
         if let Data::Closure(ref mut closure) = data {
             closure.rec_groups.retain(|g| !Arc::ptr_eq(g, self_arc));
         }
-        lock_unpoisoned(&self_arc.slots)[slot] = Some(data);
+        let old = {
+            let mut guard = lock_unpoisoned(&self_arc.slots);
+            core::mem::replace(&mut guard[slot], Some(data))
+        };
+        drop(old);
     }
 
     /// Loads `slot`, attaching a strong ownership handle to `self_arc` on any
@@ -76,11 +82,16 @@ impl Upvalue {
         }
     }
 
-    /// Writes `data` into this upvalue.
+    /// Writes `data` into this upvalue, dropping any previous value *after*
+    /// releasing the lock guard.
     pub fn store(&self, data: Data) {
         match self {
             Upvalue::Strong(cell) => {
-                *lock_unpoisoned(cell) = Some(data);
+                let old = {
+                    let mut guard = lock_unpoisoned(cell);
+                    guard.replace(data)
+                };
+                drop(old);
             }
             Upvalue::WeakGroup { group, slot } => {
                 let strong = group
@@ -94,14 +105,34 @@ impl Upvalue {
 
 impl PartialEq for Upvalue {
     fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == core::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Upvalue {}
+
+impl Ord for Upvalue {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        use core::cmp::Ordering;
         match (self, other) {
-            (Upvalue::Strong(a), Upvalue::Strong(b)) => Arc::ptr_eq(a, b),
+            (Upvalue::Strong(a), Upvalue::Strong(b)) => {
+                (Arc::as_ptr(a) as usize).cmp(&(Arc::as_ptr(b) as usize))
+            }
+            (Upvalue::Strong(_), Upvalue::WeakGroup { .. }) => Ordering::Less,
+            (Upvalue::WeakGroup { .. }, Upvalue::Strong(_)) => Ordering::Greater,
             (
                 Upvalue::WeakGroup { group: ga, slot: sa },
                 Upvalue::WeakGroup { group: gb, slot: sb },
-            ) => Weak::ptr_eq(ga, gb) && sa == sb,
-            _ => false,
+            ) => (Weak::as_ptr(ga) as usize)
+                .cmp(&(Weak::as_ptr(gb) as usize))
+                .then_with(|| sa.cmp(sb)),
         }
+    }
+}
+
+impl PartialOrd for Upvalue {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -120,7 +151,27 @@ pub struct Closure {
 
 impl PartialEq for Closure {
     fn eq(&self, other: &Self) -> bool {
-        self.lambda == other.lambda && self.captures == other.captures
+        (Arc::ptr_eq(&self.lambda, &other.lambda) || *self.lambda == *other.lambda)
+            && self.captures == other.captures
+    }
+}
+
+impl Eq for Closure {}
+
+impl Ord for Closure {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        let lam_cmp = if Arc::ptr_eq(&self.lambda, &other.lambda) {
+            core::cmp::Ordering::Equal
+        } else {
+            self.lambda.cmp(&other.lambda)
+        };
+        lam_cmp.then_with(|| self.captures.cmp(&other.captures))
+    }
+}
+
+impl PartialOrd for Closure {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
