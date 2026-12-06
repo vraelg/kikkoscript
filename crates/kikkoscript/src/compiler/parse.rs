@@ -1244,12 +1244,55 @@ impl Parser {
                     continue;
                 }
 
+                // Check for a `match` guard (`| pat if cond -> body`): a top-level
+                // `if` keyword appearing strictly before the first top-level `->`.
+                let arrow_pos = slice
+                    .iter()
+                    .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "->"));
+                let if_pos = arrow_pos.and_then(|arrow| {
+                    slice[..arrow]
+                        .iter()
+                        .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if"))
+                });
+                if let (Some(if_idx), Some(arrow_idx)) = (if_pos, arrow_pos) {
+                    if if_idx == 0 {
+                        return Err(Syntax::error(
+                            "Expected a pattern before `if` guard in `match` arm",
+                            &slice[0].span,
+                        ));
+                    }
+                    if if_idx + 1 >= arrow_idx {
+                        return Err(Syntax::error(
+                            "Expected a boolean guard expression between `if` and `->`",
+                            &slice[if_idx].span,
+                        ));
+                    }
+                    if arrow_idx + 1 >= slice.len() {
+                        return Err(Syntax::error(
+                            "Expected an arm body expression after `->`",
+                            &slice[arrow_idx].span,
+                        ));
+                    }
+                    let pat_ast = self.expr(&slice[..if_idx], &mut 0, Prec::None)?;
+                    let pattern = Pattern::try_from_spanned(pat_ast)
+                        .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                    let guard = self.expr(&slice[if_idx + 1..arrow_idx], &mut 0, Prec::None)?;
+                    let body = self.expr(&slice[arrow_idx + 1..], &mut 0, Prec::None)?;
+                    arms.push(MatchArm {
+                        pattern,
+                        guard: Some(guard),
+                        body,
+                    });
+                    continue;
+                }
+
                 let arm_ast = self.expr(slice, &mut 0, Prec::None)?;
                 let arm_span = arm_ast.span.clone();
                 match arm_ast.item {
                     AST::Lambda(Lambda { arg, body }) => {
                         arms.push(MatchArm {
                             pattern: arg,
+                            guard: None,
                             body: *body,
                         });
                     }
@@ -1261,6 +1304,7 @@ impl Parser {
                             if let AST::Lambda(Lambda { arg, body }) = elem.item {
                                 arms.push(MatchArm {
                                     pattern: arg,
+                                    guard: None,
                                     body: *body,
                                 });
                             }

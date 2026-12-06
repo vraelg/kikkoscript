@@ -1057,7 +1057,17 @@ impl Compiler {
             let mut fail_jumps = Vec::new();
             self.destructure_fallible(arm.pattern, &mut fail_jumps);
 
-            // Pattern succeeded: drop the preserved scrutinee and evaluate the arm body.
+            // Optional boolean guard (`| pat if cond -> body`): if False,
+            // fall through to the next arm with the preserved scrutinee intact.
+            if let Some(guard) = arm.guard {
+                let guard_span = guard.span.clone();
+                self.walk(&guard)?;
+                self.lambda.emit_span(&guard_span);
+                fail_jumps.push(self.lambda.emit_jump(Opcode::JumpIfFalse));
+            }
+
+            // Pattern (and optional guard) succeeded: drop the preserved
+            // scrutinee and evaluate the arm body.
             self.lambda.emit(Opcode::Del);
             self.walk(&arm.body)?;
             end_jumps.push(self.lambda.emit_jump(Opcode::Jump));
@@ -1430,6 +1440,9 @@ fn collect_writes_and_defs<'a>(
                 collect_writes_and_defs(scrutinee, scope, in_this_scope, write_counts, lambda_defs);
                 for arm in arms {
                     count_pattern_writes(&arm.pattern.item, write_counts);
+                    if let Some(guard) = &arm.guard {
+                        collect_writes_and_defs(guard, scope, in_this_scope, write_counts, lambda_defs);
+                    }
                     collect_writes_and_defs(&arm.body, scope, in_this_scope, write_counts, lambda_defs);
                 }
             }
@@ -1556,7 +1569,12 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             }
             Base::Match(scrutinee, arms) => {
                 captures_in_nested_scopes(scrutinee, target)
-                    || arms.iter().any(|a| captures_in_nested_scopes(&a.body, target))
+                    || arms.iter().any(|a| {
+                        a.guard
+                            .as_ref()
+                            .is_some_and(|g| captures_in_nested_scopes(g, target))
+                            || captures_in_nested_scopes(&a.body, target)
+                    })
             }
             Base::Restart { body, arms } => {
                 captures_in_nested_scopes(body, target)

@@ -750,7 +750,10 @@ impl Unifier {
                 Ty::Tuple(vec![Ty::String, Ty::String, Ty::String]),
                 Ty::String,
             ),
-            Builtin::StrChars => pure_fn(self, Ty::String, Ty::List(Box::new(Ty::String))),
+            Builtin::StrChars | Builtin::StrScalars | Builtin::StrGraphemes => {
+                pure_fn(self, Ty::String, Ty::List(Box::new(Ty::String)))
+            }
+            Builtin::StrBytes => pure_fn(self, Ty::String, Ty::List(Box::new(Ty::Int))),
             Builtin::StrSlice => pure_fn(
                 self,
                 Ty::Tuple(vec![Ty::String, Ty::Int, Ty::Int]),
@@ -1101,6 +1104,10 @@ impl Unifier {
                 for (sym, ty) in bound {
                     self.env.insert(sym, Scheme::mono(ty));
                 }
+                if let Some(guard) = &arm.guard {
+                    let g_ty = self.infer(guard, eff)?;
+                    self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                }
                 let body_ty = self.infer(&arm.body, eff)?;
                 self.unify(&result_ty, &body_ty, &arm.body.span)?;
             }
@@ -1112,6 +1119,10 @@ impl Unifier {
             self.bind_pattern(&arm.pattern, &scrut_ty, &mut bound, true)?;
             for (sym, ty) in bound {
                 self.env.insert(sym, Scheme::mono(ty));
+            }
+            if let Some(guard) = &arm.guard {
+                let g_ty = self.infer(guard, eff)?;
+                self.unify(&g_ty, &Ty::Bool, &guard.span)?;
             }
             let body_ty = self.infer(&arm.body, eff)?;
             self.unify(&result_ty, &body_ty, &arm.body.span)?;

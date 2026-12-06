@@ -1,0 +1,535 @@
+//! Phase 8c feature tests (`match` guards, Raku `Q:to/END/` heredocs, `#{expr}`
+//! string interpolation, `str-bytes`/`str-scalars`/`str-graphemes`, `quote { ... }`
+//! quasiquote) AND real-world dogfooding / Stage-2 HM vs. `Simple-Sub` split-test
+//! programs (effect-based TOML parser, mini O'Doyle Rules, Kikko/Nix config
+//! evaluator, JSON/`jq`-lite, metacircular DSL evaluator, and proptest HM soundness).
+
+use kikkoscript::{
+    compile_with_prelude, run, typecheck_with_prelude, typecheck_with_prelude_union, Data, Host,
+    Source,
+};
+use proptest::prelude::*;
+
+fn eval_kk(code: &str) -> Data {
+    let mut host = Host::sandbox(200_000);
+    host.eval_str(code)
+        .unwrap_or_else(|e| panic!("KikkoScript evaluation failed:\n{}\nCode:\n{}", e, code))
+}
+
+#[test]
+fn match_guards_semantics_exhaustiveness_and_typechecking() {
+    let code = r#"
+classify = n -> match n {
+    | x if x < 0 -> "neg"
+    | 0 -> "zero"
+    | x if x % 2 == 0 -> "even"
+    | _ -> "odd"
+}
+
+check-pair = p -> match p {
+    | (a, b) if a == b -> "same"
+    | (a, b) if a > b -> "gt"
+    | _ -> "lt"
+}
+
+(classify (-5), classify 0, classify 8, classify 7, check-pair (3, 3), check-pair (9, 2), check-pair (1, 4))
+"#;
+    // Type-checks under BOTH HM and Simple-Sub!
+    let hm = typecheck_with_prelude(Source::source(code)).expect("HM match guards");
+    assert_eq!(
+        hm.to_string(),
+        "(String, String, String, String, String, String, String)"
+    );
+    let sub = typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub match guards");
+    assert_eq!(
+        sub.to_string(),
+        "(String, String, String, String, String, String, String)"
+    );
+
+    assert_eq!(
+        eval_kk(code),
+        Data::Tuple(vec![
+            Data::String("neg".into()),
+            Data::String("zero".into()),
+            Data::String("even".into()),
+            Data::String("odd".into()),
+            Data::String("same".into()),
+            Data::String("gt".into()),
+            Data::String("lt".into()),
+        ])
+    );
+
+    // Exhaustiveness: guarded wildcard alone MUST NOT count as exhaustive!
+    let non_exhaustive = r#"
+f = n -> match n {
+    | x if x > 0 -> "pos"
+}
+f 1
+"#;
+    let err = typecheck_with_prelude(Source::source(non_exhaustive)).unwrap_err();
+    assert!(
+        err.to_string().contains("Non-exhaustive match"),
+        "expected non-exhaustive error, got: {}",
+        err
+    );
+
+    // Guard type check: non-Bool guard MUST be rejected by BOTH checkers!
+    let bad_guard = r#"
+f = n -> match n {
+    | x if x + 1 -> "bad"
+    | _ -> "ok"
+}
+f 1
+"#;
+    assert!(typecheck_with_prelude(Source::source(bad_guard)).is_err());
+    assert!(typecheck_with_prelude_union(Source::source(bad_guard)).is_err());
+
+    // Redundancy: guarded arm after unguarded catch-all is unreachable!
+    let unreachable_guard = r#"
+f = n -> match n {
+    | _ -> "all"
+    | x if x > 0 -> "dead"
+}
+f 1
+"#;
+    let err = typecheck_with_prelude(Source::source(unreachable_guard)).unwrap_err();
+    assert!(err.to_string().contains("Unreachable match arm"));
+}
+
+#[test]
+fn raku_heredocs_string_interpolation_and_utf8_graphemes() {
+    let code = r#"
+name = "Kikko"
+port = 8080
+greeting = "Hello, #{name}! Port=#{port + 1}, nested=#{if port > 8000 { "hi-#{name}" } else { "lo" }}"
+escaped = "literal \#{not-interpolated}"
+
+heredoc = Q:to/END/
+    line one
+      indented two
+    line three
+    END
+
+# Explicit UTF-8 layers: bytes, scalars, and UAX #29 grapheme clusters!
+family = "👨‍👩‍👧‍👦"
+flags = "🇺🇸🇫🇷"
+accented = "e\u0301"
+crlf = "a\r\nb"
+
+(
+    greeting,
+    escaped,
+    heredoc,
+    count (str-bytes "Hi"),
+    count (str-scalars family),
+    count (str-graphemes family),
+    count (str-graphemes flags),
+    count (str-graphemes crlf),
+)
+"#;
+    // Note: use actual combining acute accent directly in Rust UTF-8 string
+    let code = code.replace(r#""e\u0301""#, "\"e\u{0301}\"");
+    let code = code.replace(
+        "count (str-graphemes crlf),",
+        "count (str-graphemes crlf), count (str-scalars accented), count (str-graphemes accented),",
+    );
+
+    let hm = typecheck_with_prelude(Source::source(&code)).expect("HM heredoc/interp/utf8");
+    assert!(hm.to_string().starts_with("(String, String, String, Int, Int, Int"));
+    let _sub =
+        typecheck_with_prelude_union(Source::source(&code)).expect("Simple-Sub heredoc/interp/utf8");
+
+    assert_eq!(
+        eval_kk(&code),
+        Data::Tuple(vec![
+            Data::String("Hello, Kikko! Port=8081, nested=hi-Kikko".into()),
+            Data::String("literal #{not-interpolated}".into()),
+            Data::String("line one\n  indented two\nline three".into()),
+            Data::Integer(2), // "Hi" = 2 UTF-8 bytes
+            Data::Integer(7), // 👨‍👩‍👧‍👦 = 7 Unicode scalars (4 people + 3 ZWJ)
+            Data::Integer(1), // 👨‍👩‍👧‍👦 = 1 grapheme cluster!
+            Data::Integer(2), // 🇺🇸🇫🇷 = 2 flag grapheme clusters!
+            Data::Integer(3), // "a\r\nb" = 3 grapheme clusters ("a", "\r\n", "b")
+            Data::Integer(2), // "e\u{0301}" = 2 Unicode scalars
+            Data::Integer(1), // "e\u{0301}" = 1 grapheme cluster!
+        ])
+    );
+}
+
+#[test]
+fn quote_quasiquote_splicing_hygiene_and_metacircular_dsl() {
+    let code = r#"
+# 1. Clean `quote { ... }` macro with `$var` unquoting & hygiene:
+#    Macro's `tmp` must NEVER capture caller's `tmp`!
+macro add-via-tmp = [expr] -> quote {
+    tmp = $expr
+    tmp + 10
+}
+
+# 2. `quote { ... }` with `..$list` token splicing:
+macro call-with = [fn-tok, ..args] -> quote {
+    $fn-tok ..$args
+}
+
+# 3. Tiny metacircular arithmetic/let-binding evaluator + DSL inside `.kk`!
+type Expr =
+    | ENum Int
+    | EVar String
+    | EAdd (Expr, Expr)
+    | EMul (Expr, Expr)
+    | ELet (String, Expr, Expr)
+
+eval-expr = (env, e) -> match e {
+    | ENum n -> n
+    | EVar k -> match map-get (env, k) {
+        | Some v -> v
+        | None -> 0
+    }
+    | EAdd (a, b) -> eval-expr (env, a) + eval-expr (env, b)
+    | EMul (a, b) -> eval-expr (env, a) * eval-expr (env, b)
+    | ELet (k, v, body) -> eval-expr (map-assoc (env, k, eval-expr (env, v)), body)
+}
+
+macro let-expr = [name, val, body] -> quote {
+    ELet ($name, $val, $body)
+}
+
+tmp = 32
+hyg-res = add-via-tmp tmp
+spliced = call-with inc 41
+prog = let-expr "x" (ENum 6) (EMul (EVar "x", EAdd (EVar "x", ENum 1)))
+meta-res = eval-expr (map-empty (), prog)
+
+(tmp, hyg-res, spliced, meta-res)
+"#;
+    let hm = typecheck_with_prelude(Source::source(code)).expect("HM quote + metacircular");
+    assert_eq!(hm.to_string(), "(Int, Int, Int, Int)");
+    let sub =
+        typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub quote + metacircular");
+    assert_eq!(sub.to_string(), "(Int, Int, Int, Int)");
+
+    assert_eq!(
+        eval_kk(code),
+        Data::Tuple(vec![
+            Data::Integer(32), // caller `tmp` untouched by macro's hygienic `tmp`
+            Data::Integer(42), // 32 + 10
+            Data::Integer(42), // inc 41 via `..$args` splice
+            Data::Integer(42), // let x = 6 in x * (x + 1) = 42
+        ])
+    );
+}
+
+/// Experiment #3: Pure-`.kk` effect-based TOML parser from scratch!
+/// Parses sections, strings, ints, booleans, flat string arrays, and comments
+/// using `Q:to/TOML/`, algebraic effects (`effect Parse-Error`), and `match` guards.
+#[test]
+fn experiment_03_pure_kk_effect_based_toml_parser_hm_and_simplesub() {
+    let code = r##"
+type TomlVal =
+    | TStr String
+    | TInt Int
+    | TBool Bool
+    | TArr [TomlVal]
+
+strip-quotes = s -> {
+    t = str-trim s
+    n = str-len t
+    if (and (n >= 2) (and (str-starts-with (t, "\"")) (str-ends-with (t, "\"")))) {
+        str-slice (t, 1, n - 1)
+    } else {
+        raise (Parse-Error "Expected quoted string: #{t}")
+    }
+}
+
+parse-val = raw -> {
+    t = str-trim raw
+    match t {
+        | "true" -> TBool True
+        | "false" -> TBool False
+        | s if str-starts-with (s, "\"") -> TStr (strip-quotes s)
+        | s if str-starts-with (s, "[") -> {
+            n = str-len s
+            inner = str-trim (str-slice (s, 1, n - 1))
+            if str-is-empty inner {
+                TArr []
+            } else {
+                parts = str-split (inner, ",")
+                TArr (map (parse-val, parts))
+            }
+        }
+        | s -> match parse-int s {
+            | Ok n -> TInt n
+            | Err _ -> raise (Parse-Error "Invalid TOML value: #{s}")
+        }
+    }
+}
+
+parse-toml = text -> {
+    lines = str-lines text
+    go = (section, acc, remaining) -> match remaining {
+        | [] -> acc
+        | [line, ..rest] -> {
+            t = str-trim line
+            match t {
+                | "" -> go (section, acc, rest)
+                | s if str-starts-with (s, "#") -> go (section, acc, rest)
+                | s if str-starts-with (s, "[") -> {
+                    n = str-len s
+                    sec = str-trim (str-slice (s, 1, n - 1))
+                    go (sec, acc, rest)
+                }
+                | s -> {
+                    parts = str-split (s, "=")
+                    match parts {
+                        | [k, v] -> {
+                            key = if str-is-empty section {
+                                str-trim k
+                            } else {
+                                "#{section}.#{str-trim k}"
+                            }
+                            go (section, map-assoc (acc, key, parse-val v), rest)
+                        }
+                        | _ -> raise (Parse-Error "Malformed TOML line: #{s}")
+                    }
+                }
+            }
+        }
+    }
+    go ("", map-empty (), lines)
+}
+
+sample = Q:to/TOML/
+    # Kikko deployment manifest
+    name = "kikko-edge"
+
+    [server]
+    host = "127.0.0.1"
+    port = 8080
+    tls = true
+    tags = ["nix", "edge", "prod"]
+    TOML
+
+parsed = handle (Ok (parse-toml sample)) {
+    | Parse-Error msg -> Err msg
+}
+
+match parsed {
+    | Ok tbl -> (
+        map-get (tbl, "name"),
+        map-get (tbl, "server.port"),
+        map-get (tbl, "server.tls"),
+        map-get (tbl, "server.tags"),
+    )
+    | Err _ -> (None, None, None, None)
+}
+"##;
+
+    // Verify BOTH HM and Simple-Sub type-check this entire real TOML parser!
+    let _hm = typecheck_with_prelude(Source::source(code)).expect("HM TOML parser");
+    let _sub = typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub TOML parser");
+
+    assert_eq!(
+        eval_kk(code),
+        Data::Tuple(vec![
+            Data::label("Some", Data::label("TStr", Data::String("kikko-edge".into()))),
+            Data::label("Some", Data::label("TInt", Data::Integer(8080))),
+            Data::label("Some", Data::label("TBool", Data::Boolean(true))),
+            Data::label(
+                "Some",
+                Data::label(
+                    "TArr",
+                    Data::list(vec![
+                        Data::label("TStr", Data::String("nix".into())),
+                        Data::label("TStr", Data::String("edge".into())),
+                        Data::label("TStr", Data::String("prod".into())),
+                    ])
+                )
+            ),
+        ])
+    );
+}
+
+/// Experiment #5 & #9 & #14: Mini O'Doyle Rules (HM closed ADT vs. Simple-Sub
+/// open record unions), Kikko/Nix config evaluator, and JSON/`jq`-lite query!
+#[test]
+fn experiments_05_09_14_rules_nix_config_and_jq_lite_split_test() {
+    // --- Experiment #5 (Mini O'Doyle Rules, HM nominal Fact ADT version) -----
+    let rules_hm = r#"
+type Fact =
+    | Player { id: Int, hp: Int }
+    | Damage { target: Int, amount: Int }
+
+fire-rules = facts -> {
+    total-dmg = target-id -> fold (0, ((acc, f) -> match f {
+        | Damage { target: t, amount: amt } if t == target-id -> acc + amt
+        | _ -> acc
+    }), facts)
+
+    keep (f -> match f {
+        | Player { id: pid, hp: php } -> Some { id: pid, remaining-hp: max (0, php - total-dmg pid) }
+        | Damage _ -> None
+    }, facts)
+}
+
+fire-rules [
+    Player { id: 1, hp: 100 },
+    Damage { target: 1, amount: 30 },
+    Damage { target: 1, amount: 25 },
+    Player { id: 2, hp: 50 },
+]
+"#;
+    let hm_ty = typecheck_with_prelude(Source::source(rules_hm)).expect("HM O'Doyle Rules");
+    assert_eq!(hm_ty.to_string(), "[{ id: Int, remaining-hp: Int }]");
+    let _sub_ty =
+        typecheck_with_prelude_union(Source::source(rules_hm)).expect("Simple-Sub O'Doyle Rules");
+    let res = eval_kk(rules_hm);
+    assert!(res.to_string().contains("remaining-hp: 45"));
+    assert!(res.to_string().contains("remaining-hp: 50"));
+
+    // --- Experiment #9 (Kikko / NixOS Config Module Evaluator) ---------------
+    let nix_cfg = r#"
+enable-tls = cfg -> { ..cfg, tls: True, port: if cfg.port == 80 { 443 } else { cfg.port } }
+base = { host: "kikko.local", port: 80, tls: False, workers: 4 }
+prod = enable-tls base
+(prod.host, prod.port, prod.tls, prod.workers)
+"#;
+    let hm_nix = typecheck_with_prelude(Source::source(nix_cfg)).expect("HM Nix config");
+    assert_eq!(hm_nix.to_string(), "(String, Int, Bool, Int)");
+    // Note: Pure Simple-Sub width-subtyping loses `.host` & `.workers` across
+    // polymorphic `enable-tls = cfg -> { ..cfg, ... }`!
+    assert!(
+        typecheck_with_prelude_union(Source::source(nix_cfg)).is_err(),
+        "Pure Simple-Sub loses untouched fields across polymorphic RecordUpdate"
+    );
+    assert_eq!(
+        eval_kk(nix_cfg),
+        Data::Tuple(vec![
+            Data::String("kikko.local".into()),
+            Data::Integer(443),
+            Data::Boolean(true),
+            Data::Integer(4),
+        ])
+    );
+
+    // --- Experiment #14 (JSON / `jq`-lite path query evaluator) --------------
+    let jq_code = r#"
+type Json =
+    | JNull
+    | JBool Bool
+    | JInt Int
+    | JStr String
+    | JArr [Json]
+    | JObj (Map String Json)
+
+jq-step = (node, seg) -> match node {
+    | JObj m -> map-get (m, seg)
+    | JArr xs -> match parse-int seg {
+        | Ok idx -> if (and (idx >= 0) (idx < count xs)) {
+            Some (nth (idx, xs))
+        } else {
+            None
+        }
+        | Err _ -> None
+    }
+    | _ -> None
+}
+
+jq-path = (root, path) -> {
+    segs = filter (s -> not (str-is-empty s), str-split (path, "."))
+    go = (cur, rem) -> match rem {
+        | [] -> Some cur
+        | [s, ..rest] -> match jq-step (cur, s) {
+            | Some next -> go (next, rest)
+            | None -> None
+        }
+    }
+    go (root, segs)
+}
+
+doc = JObj (map-from [
+    ("service", JObj (map-from [
+        ("name", JStr "kikkod"),
+        ("ports", JArr [JInt 8080, JInt 8443]),
+    ])),
+])
+
+(jq-path (doc, ".service.name"), jq-path (doc, ".service.ports.1"), jq-path (doc, ".service.missing"))
+"#;
+    let _hm_jq = typecheck_with_prelude(Source::source(jq_code)).expect("HM jq-lite");
+    let _sub_jq = typecheck_with_prelude_union(Source::source(jq_code)).expect("Simple-Sub jq-lite");
+    assert_eq!(
+        eval_kk(jq_code),
+        Data::Tuple(vec![
+            Data::label("Some", Data::label("JStr", Data::String("kikkod".into()))),
+            Data::label("Some", Data::label("JInt", Data::Integer(8443))),
+            Data::label("None", Data::Unit),
+        ])
+    );
+}
+
+// Property-based HM soundness suite (Pierce / TAPL progress & preservation):
+// Fuzz generated programs combining `mut`, generics, `RecordUpdate`, `match`
+// guards, and `handle`, proving every well-typed program NEVER triggers a
+// runtime `Type` error!
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(40))]
+
+    #[test]
+    fn proptest_hm_soundness_mut_generics_record_update_guards_and_handle(
+        a in -50i64..50i64,
+        b in -50i64..50i64,
+        use_handle in any::<bool>(),
+        flip_guard in any::<bool>(),
+    ) {
+        let guard_op = if flip_guard { ">=" } else { "<" };
+        let body = if use_handle {
+            format!(
+                r#"
+effect Bump
+id = x -> x
+bump-rec = r -> {{ ..r, x: r.x + Bump 1 }}
+mut acc = {a}
+res = handle {{
+    r0 = {{ x: id {a}, tag: id "ok" }}
+    r1 = bump-rec r0
+    acc := acc + r1.x
+    match r1.x {{
+        | n if n {guard_op} {b} -> r1.tag
+        | _ -> "alt"
+    }}
+}} {{
+    | Bump d -> resume (d + {b})
+}}
+(acc, res)
+"#,
+                a = a,
+                b = b,
+                guard_op = guard_op,
+            )
+        } else {
+            format!(
+                r#"
+id = x -> x
+mut v = id {a}
+r = {{ ..{{ x: v, label: "tag" }}, x: v + {b} }}
+v := r.x
+tag = match v {{
+    | n if n {guard_op} 0 -> r.label
+    | _ -> "other"
+}}
+(v, tag)
+"#,
+                a = a,
+                b = b,
+                guard_op = guard_op,
+            )
+        };
+
+        let src = Source::source(&body);
+        if typecheck_with_prelude(src.clone()).is_ok() {
+            let closure = compile_with_prelude(src).expect("typed program must compile");
+            let val = run(closure).expect("well-typed pure/handled program must not fail at runtime");
+            prop_assert!(matches!(val, Data::Tuple(ref xs) if xs.len() == 2));
+        }
+    }
+}

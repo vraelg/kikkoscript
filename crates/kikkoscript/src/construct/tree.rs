@@ -116,6 +116,8 @@ impl<S> Pattern<S> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm<T, S> {
     pub pattern: Spanned<Pattern<S>>,
+    /// Optional boolean guard expression (`| pat if cond -> body`).
+    pub guard: Option<T>,
     pub body: T,
 }
 

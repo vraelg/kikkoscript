@@ -1333,6 +1333,10 @@ impl UnionChecker {
                         pushed_list_arm = true;
                         expected_arms.push(list_ty);
                     }
+                    if let Some(guard) = &arm.guard {
+                        let g_ty = self.infer(guard)?;
+                        self.constrain(&g_ty, &SimpleTy::Bool, &guard.span)?;
+                    }
                     let body_ty = self.infer(&arm.body)?;
                     self.constrain(&body_ty, &res, &arm.body.span)?;
                     continue;
@@ -1346,6 +1350,10 @@ impl UnionChecker {
                 self.constrain(&scrut_ty, &pat_ty, &arm.pattern.span)?;
             }
             expected_arms.push(pat_ty);
+            if let Some(guard) = &arm.guard {
+                let g_ty = self.infer(guard)?;
+                self.constrain(&g_ty, &SimpleTy::Bool, &guard.span)?;
+            }
             let body_ty = self.infer(&arm.body)?;
             self.constrain(&body_ty, &res, &arm.body.span)?;
         }
@@ -1676,7 +1684,10 @@ impl UnionChecker {
                 SimpleTy::Tuple(vec![SimpleTy::String, SimpleTy::String, SimpleTy::String]),
                 SimpleTy::String,
             ),
-            Builtin::StrChars => f(SimpleTy::String, SimpleTy::List(Box::new(SimpleTy::String))),
+            Builtin::StrChars | Builtin::StrScalars | Builtin::StrGraphemes => {
+                f(SimpleTy::String, SimpleTy::List(Box::new(SimpleTy::String)))
+            }
+            Builtin::StrBytes => f(SimpleTy::String, SimpleTy::List(Box::new(SimpleTy::Int))),
             Builtin::StrSlice => f(
                 SimpleTy::Tuple(vec![SimpleTy::String, SimpleTy::Int, SimpleTy::Int]),
                 SimpleTy::String,

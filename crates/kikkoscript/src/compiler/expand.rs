@@ -205,8 +205,9 @@ impl Expander {
             }
             TokenTree::Form(form) => self.expand_form(form, span, depth),
             TokenTree::List(trees) => {
-                let mut out = Vec::with_capacity(trees.len());
-                for tree in trees {
+                let lowered = self.lower_quotes_in_tokens(trees)?;
+                let mut out = Vec::with_capacity(lowered.len());
+                for tree in lowered {
                     out.push(self.walk(tree, depth)?);
                 }
                 Ok(Spanned::new(TokenTree::List(out), span))
@@ -345,9 +346,11 @@ impl Expander {
                 continue;
             }
 
-            // Ordinary statement line: recursively walk nested trees.
-            let mut walked = Vec::with_capacity(tokens.len());
-            for tok in tokens {
+            // Ordinary statement line: lower any compile-time `quote { ... }`
+            // quasiquotes and recursively walk nested trees.
+            let lowered = self.lower_quotes_in_tokens(tokens)?;
+            let mut walked = Vec::with_capacity(lowered.len());
+            for tok in lowered {
                 walked.push(self.walk(tok, depth)?);
             }
             out_lines.push(Spanned::new(walked, line_span));
@@ -552,11 +555,39 @@ impl Expander {
             }
         }
 
-        let mut walked = Vec::with_capacity(form.len());
-        for tok in form {
+        let lowered = self.lower_quotes_in_tokens(form)?;
+        let mut walked = Vec::with_capacity(lowered.len());
+        for tok in lowered {
             walked.push(self.walk(tok, depth)?);
         }
         Ok(Spanned::new(TokenTree::Form(walked), span))
+    }
+
+    /// Lowers compile-time `quote { ... }` / `quote (...)` / `quote [...]`
+    /// quasiquote templates inside `tokens` into explicit `TokenTree`
+    /// constructor expressions supporting `$var`, `$(expr)`, and `..$list`
+    /// splicing while preserving caller vs. macro hygiene.
+    fn lower_quotes_in_tokens(&self, tokens: TokenTrees) -> Result<TokenTrees, Syntax> {
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut i = 0;
+        while i < tokens.len() {
+            if matches!(&tokens[i].item, TokenTree::Iden(s) if s == "quote")
+                && i + 1 < tokens.len()
+                && matches!(
+                    &tokens[i + 1].item,
+                    TokenTree::Block(_) | TokenTree::Form(_) | TokenTree::List(_)
+                )
+            {
+                let q_span = Span::combine(&tokens[i].span, &tokens[i + 1].span);
+                let lowered = lower_quote_root(&tokens[i + 1], &q_span)?;
+                out.push(lowered);
+                i += 2;
+            } else {
+                out.push(tokens[i].clone());
+                i += 1;
+            }
+        }
+        Ok(out)
     }
 
     fn register_macro(
@@ -1122,4 +1153,216 @@ fn apply_hygiene_seq(
     }
 
     out
+}
+
+/// Builds a comma-separated KikkoScript list literal `TokenTree::List` from
+/// element expressions (`[e0, e1, ...]`).
+fn make_quoted_list_literal(items: Vec<Spanned<TokenTree>>, span: &Span) -> Spanned<TokenTree> {
+    let mut inner = Vec::with_capacity(items.len().saturating_mul(2));
+    for (idx, item) in items.into_iter().enumerate() {
+        if idx > 0 {
+            inner.push(Spanned::new(TokenTree::Op(",".to_string()), span.clone()));
+        }
+        inner.push(item);
+    }
+    Spanned::new(TokenTree::List(inner), span.clone())
+}
+
+/// Builds a parenthesized constructor application `(Tag arg)` so it composes
+/// safely inside lists, binary expressions, and function arguments.
+fn make_tag_app(tag: &str, arg: Spanned<TokenTree>, span: &Span) -> Spanned<TokenTree> {
+    Spanned::new(
+        TokenTree::Form(vec![
+            Spanned::new(TokenTree::Label(tag.to_string()), span.clone()),
+            arg,
+        ]),
+        span.clone(),
+    )
+}
+
+/// Lowers the argument of `quote <tree>` into a runtime KikkoScript expression
+/// constructing a `TokenTree` value with `$var` / `$(expr)` unquoting and
+/// `..$list` / `..$(expr)` splicing.
+fn lower_quote_root(arg: &Spanned<TokenTree>, span: &Span) -> Result<Spanned<TokenTree>, Syntax> {
+    match &arg.item {
+        TokenTree::Block(lines) => {
+            let non_empty: Vec<&Spanned<TokenTrees>> =
+                lines.iter().filter(|l| !l.item.is_empty()).collect();
+            if non_empty.is_empty() {
+                return Ok(make_tag_app(
+                    "Block",
+                    make_quoted_list_literal(Vec::new(), span),
+                    span,
+                ));
+            }
+            if non_empty.len() == 1 {
+                let toks = &non_empty[0].item;
+                // Check if the single line is a single token or single `$unquote`.
+                if toks.len() == 1 {
+                    return lower_quote_node(&toks[0]);
+                }
+                if toks.len() == 2 && matches!(&toks[0].item, TokenTree::Op(op) if op == "$") {
+                    return lower_unquote_target(&toks[1]);
+                }
+                let seq_expr = lower_quote_seq(toks, &non_empty[0].span)?;
+                return Ok(make_tag_app("Form", seq_expr, span));
+            }
+            let mut line_exprs = Vec::with_capacity(non_empty.len());
+            for line in non_empty {
+                line_exprs.push(lower_quote_seq(&line.item, &line.span)?);
+            }
+            Ok(make_tag_app(
+                "Block",
+                make_quoted_list_literal(line_exprs, span),
+                span,
+            ))
+        }
+        TokenTree::Form(items) => {
+            let seq_expr = lower_quote_seq(items, &arg.span)?;
+            Ok(make_tag_app("Form", seq_expr, span))
+        }
+        TokenTree::List(items) => {
+            let seq_expr = lower_quote_seq(items, &arg.span)?;
+            Ok(make_tag_app("List", seq_expr, span))
+        }
+        _ => lower_quote_node(arg),
+    }
+}
+
+fn lower_unquote_target(tok: &Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syntax> {
+    match &tok.item {
+        TokenTree::Iden(_) | TokenTree::Form(_) => Ok(tok.clone()),
+        other => Err(Syntax::error(
+            &format!(
+                "Expected identifier or `(expr)` after `$` inside `quote`, found {}",
+                other
+            ),
+            &tok.span,
+        )),
+    }
+}
+
+/// Lowers a sequence of tokens inside a quoted `Form`, `List`, or `Block` line
+/// into an expression evaluating to `[TokenTree]`, joining literal chunks and
+/// `..$list` splice expressions with `+`.
+fn lower_quote_seq(tokens: &[Spanned<TokenTree>], span: &Span) -> Result<Spanned<TokenTree>, Syntax> {
+    let mut chunks: Vec<Spanned<TokenTree>> = Vec::new();
+    let mut cur_items: Vec<Spanned<TokenTree>> = Vec::new();
+    let mut i = 0;
+
+    while i < tokens.len() {
+        // List splice: `..$var` or `..$(expr)`
+        if matches!(&tokens[i].item, TokenTree::Op(op) if op == "..$") {
+            let Some(target) = tokens.get(i + 1) else {
+                return Err(Syntax::error(
+                    "Expected identifier or `(expr)` after `..$` splice inside `quote`",
+                    &tokens[i].span,
+                ));
+            };
+            if !cur_items.is_empty() {
+                chunks.push(make_quoted_list_literal(std::mem::take(&mut cur_items), span));
+            }
+            chunks.push(lower_unquote_target(target)?);
+            i += 2;
+            continue;
+        }
+        if matches!(&tokens[i].item, TokenTree::Op(op) if op == "..")
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| matches!(&t.item, TokenTree::Op(op) if op == "$"))
+        {
+            let Some(target) = tokens.get(i + 2) else {
+                return Err(Syntax::error(
+                    "Expected identifier or `(expr)` after `..$` splice inside `quote`",
+                    &tokens[i].span,
+                ));
+            };
+            if !cur_items.is_empty() {
+                chunks.push(make_quoted_list_literal(std::mem::take(&mut cur_items), span));
+            }
+            chunks.push(lower_unquote_target(target)?);
+            i += 3;
+            continue;
+        }
+
+        // Single-node unquote: `$var` or `$(expr)`
+        if matches!(&tokens[i].item, TokenTree::Op(op) if op == "$") {
+            let Some(target) = tokens.get(i + 1) else {
+                return Err(Syntax::error(
+                    "Expected identifier or `(expr)` after `$` unquote inside `quote`",
+                    &tokens[i].span,
+                ));
+            };
+            cur_items.push(lower_unquote_target(target)?);
+            i += 2;
+            continue;
+        }
+
+        cur_items.push(lower_quote_node(&tokens[i])?);
+        i += 1;
+    }
+
+    if !cur_items.is_empty() || chunks.is_empty() {
+        chunks.push(make_quoted_list_literal(cur_items, span));
+    }
+
+    if chunks.len() == 1 {
+        Ok(chunks.pop().unwrap())
+    } else {
+        let mut concat = Vec::with_capacity(chunks.len() * 2 - 1);
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            if idx > 0 {
+                concat.push(Spanned::new(TokenTree::Op("+".to_string()), span.clone()));
+            }
+            concat.push(chunk);
+        }
+        Ok(Spanned::new(TokenTree::Form(concat), span.clone()))
+    }
+}
+
+fn lower_quote_node(node: &Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syntax> {
+    let sp = &node.span;
+    match &node.item {
+        TokenTree::Iden(s) => Ok(make_tag_app(
+            "Iden",
+            Spanned::new(TokenTree::Lit(Lit::String(s.clone())), sp.clone()),
+            sp,
+        )),
+        TokenTree::Label(s) => Ok(make_tag_app(
+            "Label",
+            Spanned::new(TokenTree::Lit(Lit::String(s.clone())), sp.clone()),
+            sp,
+        )),
+        TokenTree::Op(s) => Ok(make_tag_app(
+            "Op",
+            Spanned::new(TokenTree::Lit(Lit::String(s.clone())), sp.clone()),
+            sp,
+        )),
+        TokenTree::Lit(lit) => Ok(make_tag_app(
+            "Lit",
+            Spanned::new(TokenTree::Lit(lit.clone()), sp.clone()),
+            sp,
+        )),
+        TokenTree::Form(items) => {
+            let seq = lower_quote_seq(items, sp)?;
+            Ok(make_tag_app("Form", seq, sp))
+        }
+        TokenTree::List(items) => {
+            let seq = lower_quote_seq(items, sp)?;
+            Ok(make_tag_app("List", seq, sp))
+        }
+        TokenTree::Block(lines) => {
+            let mut line_exprs = Vec::new();
+            for line in lines {
+                if !line.item.is_empty() {
+                    line_exprs.push(lower_quote_seq(&line.item, &line.span)?);
+                }
+            }
+            Ok(make_tag_app(
+                "Block",
+                make_quoted_list_literal(line_exprs, sp),
+                sp,
+            ))
+        }
+    }
 }

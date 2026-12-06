@@ -376,12 +376,31 @@ impl Fiber {
                 self.charge_bytes(s.len())?;
                 Ok(Data::String(s.to_lowercase()))
             }
-            Builtin::StrChars => {
-                let s = expect_str(arg, "str-chars")?;
+            Builtin::StrChars | Builtin::StrScalars => {
+                let name = if builtin == Builtin::StrChars {
+                    "str-chars"
+                } else {
+                    "str-scalars"
+                };
+                let s = expect_str(arg, name)?;
                 let n = s.chars().count();
                 self.charge_bytes(s.len().saturating_add(n.saturating_mul(std::mem::size_of::<Data>())))?;
                 let chars: Vec<Data> = s.chars().map(|c| Data::String(c.to_string())).collect();
                 Ok(Data::list(chars))
+            }
+            Builtin::StrBytes => {
+                let s = expect_str(arg, "str-bytes")?;
+                self.charge_bytes(s.len().saturating_mul(std::mem::size_of::<Data>()))?;
+                let bytes: Vec<Data> = s.bytes().map(|b| Data::Integer(b as i64)).collect();
+                Ok(Data::list(bytes))
+            }
+            Builtin::StrGraphemes => {
+                let s = expect_str(arg, "str-graphemes")?;
+                let clusters = split_graphemes(&s);
+                self.charge_bytes(
+                    s.len().saturating_add(clusters.len().saturating_mul(std::mem::size_of::<Data>())),
+                )?;
+                Ok(Data::list(clusters.into_iter().map(Data::String).collect()))
             }
             Builtin::StrSlice => {
                 let (s_data, start_data, end_data) = expect_tuple3(arg, "str-slice")?;
@@ -600,5 +619,84 @@ impl Fiber {
             },
         }
     }
+}
 
+/// Zero-dependency UAX #29 extended grapheme cluster splitter handling CRLF,
+/// Unicode combining marks, variation selectors, Fitzpatrick emoji skin-tone
+/// modifiers, emoji tags, Regional Indicator flag pairs (`🇺🇸`), and ZWJ emoji
+/// sequences (`👨‍👩‍👧‍👦`).
+fn split_graphemes(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+
+    let is_regional = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    let is_extend = |c: char| {
+        matches!(
+            c as u32,
+            0x0300..=0x036F      // Combining Diacritical Marks
+            | 0x0483..=0x0489    // Cyrillic combining
+            | 0x0591..=0x05BD    // Hebrew accents/points
+            | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7
+            | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670
+            | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963
+            | 0x1AB0..=0x1AFF    // Combining Diacritical Marks Extended
+            | 0x1DC0..=0x1DFF    // Combining Diacritical Marks Supplement
+            | 0x20D0..=0x20FF    // Combining Diacritical Marks for Symbols (incl. keycap 20E3)
+            | 0xFE00..=0xFE0F    // Variation Selectors
+            | 0xFE20..=0xFE2F    // Combining Half Marks
+            | 0x1F3FB..=0x1F3FF  // Emoji Fitzpatrick skin-tone modifiers
+            | 0xE0020..=0xE007F  // Tag characters (subdivision flags)
+            | 0xE0100..=0xE01EF  // Variation Selectors Supplement
+        )
+    };
+
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        cur.clear();
+        cur.push(c);
+        i += 1;
+
+        // GB3: CR × LF
+        if c == '\r' && i < chars.len() && chars[i] == '\n' {
+            cur.push(chars[i]);
+            i += 1;
+            out.push(cur.clone());
+            continue;
+        }
+
+        // GB12/13: Regional Indicator pairs (flags such as 🇺🇸)
+        if is_regional(c) && i < chars.len() && is_regional(chars[i]) {
+            cur.push(chars[i]);
+            i += 1;
+        }
+
+        // GB9 / GB11: Attach trailing Extend chars and ZWJ + joined base (+ its Extends)
+        while i < chars.len() {
+            let next = chars[i];
+            if is_extend(next) {
+                cur.push(next);
+                i += 1;
+            } else if next == '\u{200D}' {
+                // Zero-Width Joiner binds the following emoji/character into the same cluster.
+                cur.push(next);
+                i += 1;
+                if i < chars.len() && chars[i] != '\r' && chars[i] != '\n' {
+                    cur.push(chars[i]);
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+
+        out.push(cur.clone());
+    }
+
+    out
 }

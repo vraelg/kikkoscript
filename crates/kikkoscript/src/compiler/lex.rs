@@ -25,6 +25,7 @@ macro_rules! RemainingIter {
 pub struct Lexer {
     source: Arc<Source>,
     index: usize,
+    end: usize,
     tokens: Tokens,
 }
 
@@ -32,28 +33,40 @@ impl Lexer {
     // TODO: lexer needs to return all macro declarations
     /// Lexes a source file into a stream of tokens.
     pub fn lex(source: Arc<Source>) -> Result<Spanned<Tokens>, Syntax> {
-        // get a span that spans the entire source file:
-        let span = Span::new(&source, 0, source.contents.len());
+        let len = source.contents.len();
+        let span = Span::new(&source, 0, len);
+        let tokens = Self::lex_range(source, 0, len)?;
+        Ok(Spanned::new(tokens, span))
+    }
 
-        // build a base lexer for this file
+    /// Lexes byte slice `start..end` of `source`, preserving exact original
+    /// source spans (used recursively for `#{expr}` string interpolation).
+    fn lex_range(source: Arc<Source>, start: usize, end: usize) -> Result<Tokens, Syntax> {
         let mut lexer = Lexer {
             source,
-            index: 0,
+            index: start,
+            end,
             tokens: vec![],
         };
 
-        // prime the lexer
         lexer.strip();
 
-        // consume all!
-        while lexer.index < lexer.source.contents.len() {
-            let token = lexer.next_token()?;
-            lexer.tokens.push(token);
+        while lexer.index < lexer.end {
+            // Check for `#{expr}` interpolated string literals before taking a
+            // single token, since interpolation expands into a parenthesized
+            // `("lit" + (to-string (expr)) + ...)` token stream.
+            if lexer.source.contents[lexer.index..lexer.end].starts_with('"')
+                && lexer.string_has_interpolation()
+            {
+                lexer.lex_interpolated_string()?;
+            } else {
+                let token = lexer.next_token()?;
+                lexer.tokens.push(token);
+            }
             lexer.strip();
         }
 
-        // phew, nothing broke. Your tokens, sir!
-        Ok(Spanned::new(lexer.tokens, span))
+        Ok(lexer.tokens)
     }
 
     /// Selects a range of a string of length `len` from the
@@ -63,9 +76,9 @@ impl Lexer {
     }
 
     /// Returns all characters after the current index
-    /// position.
+    /// position up to `self.end`.
     fn remaining(&self) -> Chars<'_> {
-        self.source.contents[self.index..].chars()
+        self.source.contents[self.index..self.end].chars()
     }
 
     // TODO: use own index instead of self.index
@@ -150,6 +163,7 @@ impl Lexer {
                 string.push(match c {
                     '"' => '"',
                     '\\' => '\\',
+                    '#' => '#',
                     'n' => '\n',
                     'r' => '\r',
                     't' => '\t',
@@ -178,6 +192,300 @@ impl Lexer {
         Err(Syntax::error(
             "Unexpected end of source while parsing string literal",
             &Span::point(&self.source, self.index + len),
+        ))
+    }
+
+    /// Lookahead check for whether the string literal starting at `self.index`
+    /// contains an unescaped `#{` interpolation splice.
+    fn string_has_interpolation(&self) -> bool {
+        let slice = &self.source.contents[self.index..self.end];
+        let mut chars = slice.chars().peekable();
+        if chars.next() != Some('"') {
+            return false;
+        }
+        let mut escape = false;
+        while let Some(c) = chars.next() {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                return false;
+            } else if c == '#' && chars.peek() == Some(&'{') {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Lexes an interpolated string literal `"prefix #{expr} suffix"` directly
+    /// into a parenthesized concatenation token stream:
+    /// `("prefix " + (to-string (expr)) + " suffix")`.
+    fn lex_interpolated_string(&mut self) -> Result<(), Syntax> {
+        let start_idx = self.index;
+        let open_span = Span::new(&self.source, start_idx, 1);
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Paren), open_span.clone()));
+
+        let mut pos = start_idx + 1; // skip opening '"'
+        let mut lit_buf = String::new();
+        let mut lit_start = pos;
+        let mut part_count = 0usize;
+        let mut escape = false;
+
+        let push_lit_part = |tokens: &mut Tokens,
+                             source: &Arc<Source>,
+                             buf: &mut String,
+                             lstart: usize,
+                             lend: usize,
+                             parts: &mut usize| {
+            if buf.is_empty() {
+                return;
+            }
+            let sp = Span::new(source, lstart, lend.saturating_sub(lstart));
+            if *parts > 0 {
+                tokens.push(Spanned::new(Token::Op("+".to_string()), sp.clone()));
+            }
+            tokens.push(Spanned::new(
+                Token::Lit(Lit::String(std::mem::take(buf))),
+                sp,
+            ));
+            *parts += 1;
+        };
+
+        while pos < self.end {
+            let ch = self.source.contents[pos..self.end].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+
+            if escape {
+                escape = false;
+                let unescaped = match ch {
+                    '"' => '"',
+                    '\\' => '\\',
+                    '#' => '#',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '0' => '\0',
+                    o => {
+                        return Err(Syntax::error_with_note(
+                            &format!("Unknown escape code `\\{}` in string literal", o),
+                            Note::new_with_hint(
+                                "To include a single backslash `\\`, escape it first: `\\\\`",
+                                &Span::new(&self.source, pos, ch_len),
+                            ),
+                        ))
+                    }
+                };
+                lit_buf.push(unescaped);
+                pos += ch_len;
+                continue;
+            }
+
+            if ch == '\\' {
+                escape = true;
+                pos += 1;
+                continue;
+            }
+
+            if ch == '"' {
+                push_lit_part(
+                    &mut self.tokens,
+                    &self.source,
+                    &mut lit_buf,
+                    lit_start,
+                    pos,
+                    &mut part_count,
+                );
+                if part_count == 0 {
+                    let sp = Span::new(&self.source, start_idx, pos + 1 - start_idx);
+                    self.tokens
+                        .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
+                }
+                let close_span = Span::new(&self.source, pos, 1);
+                self.tokens
+                    .push(Spanned::new(Token::Close(Delim::Paren), close_span));
+                self.index = pos + 1;
+                return Ok(());
+            }
+
+            if ch == '#' && self.source.contents[pos + 1..self.end].starts_with('{') {
+                push_lit_part(
+                    &mut self.tokens,
+                    &self.source,
+                    &mut lit_buf,
+                    lit_start,
+                    pos,
+                    &mut part_count,
+                );
+                let splice_start = pos;
+                let expr_start = pos + 2;
+                let mut cur = expr_start;
+                let mut depth = 1usize;
+                let mut in_str = false;
+                let mut str_esc = false;
+                let mut in_comment = false;
+
+                while cur < self.end && depth > 0 {
+                    let c = self.source.contents[cur..self.end].chars().next().unwrap();
+                    let cl = c.len_utf8();
+                    if in_comment {
+                        if c == '\n' {
+                            in_comment = false;
+                        }
+                    } else if in_str {
+                        if str_esc {
+                            str_esc = false;
+                        } else if c == '\\' {
+                            str_esc = true;
+                        } else if c == '"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match c {
+                            '"' => in_str = true,
+                            '#' => in_comment = true,
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    cur += cl;
+                }
+
+                if depth != 0 {
+                    return Err(Syntax::error(
+                        "Unclosed `#{...}` interpolation inside string literal",
+                        &Span::new(&self.source, splice_start, 2),
+                    ));
+                }
+
+                let expr_end = cur - 1;
+                let expr_span = Span::new(&self.source, expr_start, expr_end - expr_start);
+                if self.source.contents[expr_start..expr_end].trim().is_empty() {
+                    return Err(Syntax::error(
+                        "Empty `#{}` interpolation inside string literal",
+                        &Span::new(&self.source, splice_start, cur - splice_start),
+                    ));
+                }
+
+                let inner_tokens = Self::lex_range(Arc::clone(&self.source), expr_start, expr_end)?;
+                if part_count > 0 {
+                    self.tokens
+                        .push(Spanned::new(Token::Op("+".to_string()), expr_span.clone()));
+                }
+                self.tokens
+                    .push(Spanned::new(Token::Open(Delim::Paren), expr_span.clone()));
+                self.tokens.push(Spanned::new(
+                    Token::Iden("to-string".to_string()),
+                    expr_span.clone(),
+                ));
+                self.tokens
+                    .push(Spanned::new(Token::Open(Delim::Paren), expr_span.clone()));
+                self.tokens.extend(inner_tokens);
+                self.tokens
+                    .push(Spanned::new(Token::Close(Delim::Paren), expr_span.clone()));
+                self.tokens
+                    .push(Spanned::new(Token::Close(Delim::Paren), expr_span));
+                part_count += 1;
+
+                pos = cur;
+                lit_start = pos;
+                continue;
+            }
+
+            lit_buf.push(ch);
+            pos += ch_len;
+        }
+
+        Err(Syntax::error(
+            "Unexpected end of source while parsing interpolated string literal",
+            &Span::point(&self.source, pos),
+        ))
+    }
+
+    /// Lexes a Raku-style indented heredoc (`Q:to/END/\n    ...\n    END`).
+    ///
+    /// Strips the closing delimiter's exact leading whitespace prefix from
+    /// every body line while preserving relative indentation and raw content.
+    fn lex_heredoc(&self) -> Result<(Token, usize), Syntax> {
+        let rest = &self.source.contents[self.index..self.end];
+        let prefix = "Q:to/";
+        debug_assert!(rest.starts_with(prefix));
+
+        let after_prefix = &rest[prefix.len()..];
+        let Some(slash_off) = after_prefix.find('/') else {
+            return Err(Syntax::error(
+                "Expected closing `/` in heredoc header `Q:to/DELIM/`",
+                &Span::new(&self.source, self.index, prefix.len()),
+            ));
+        };
+        let delim = &after_prefix[..slash_off];
+        if delim.is_empty() || delim.contains('\n') || delim.chars().any(char::is_whitespace) {
+            return Err(Syntax::error(
+                "Heredoc delimiter in `Q:to/DELIM/` must be a non-empty single-line word",
+                &Span::new(&self.source, self.index, prefix.len() + slash_off + 1),
+            ));
+        }
+
+        let mut cursor = prefix.len() + slash_off + 1;
+        // Allow optional horizontal spaces/tabs up to the header newline.
+        while cursor < rest.len() {
+            let b = rest.as_bytes()[cursor];
+            if b == b' ' || b == b'\t' || b == b'\r' {
+                cursor += 1;
+            } else if b == b'\n' {
+                cursor += 1;
+                break;
+            } else {
+                return Err(Syntax::error(
+                    "Unexpected characters after `Q:to/DELIM/` before newline",
+                    &Span::point(&self.source, self.index + cursor),
+                ));
+            }
+        }
+
+        let mut raw_lines: Vec<&str> = Vec::new();
+        while cursor <= rest.len() {
+            let line_start = cursor;
+            let (line_end, next_cursor) = match rest[line_start..].find('\n') {
+                Some(off) => (line_start + off, line_start + off + 1),
+                None => (rest.len(), rest.len() + 1),
+            };
+            let raw_line = rest[line_start..line_end].strip_suffix('\r').unwrap_or(&rest[line_start..line_end]);
+            let trimmed_start = raw_line.trim_start_matches([' ', '\t']);
+            if trimmed_start.trim_end_matches([' ', '\t']) == delim {
+                let indent_len = raw_line.len() - trimmed_start.len();
+                let indent = &raw_line[..indent_len];
+                let mut dedented = Vec::with_capacity(raw_lines.len());
+                for body_line in raw_lines {
+                    if let Some(stripped) = body_line.strip_prefix(indent) {
+                        dedented.push(stripped);
+                    } else {
+                        // Strip as much matching leading whitespace as available (e.g. blank lines).
+                        let mut matched = 0;
+                        for (a, b) in body_line.bytes().zip(indent.bytes()) {
+                            if a == b {
+                                matched += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        dedented.push(&body_line[matched..]);
+                    }
+                }
+                return Ok((Token::Lit(Lit::String(dedented.join("\n"))), line_end));
+            }
+            if next_cursor > rest.len() {
+                break;
+            }
+            raw_lines.push(raw_line);
+            cursor = next_cursor;
+        }
+
+        Err(Syntax::error(
+            &format!("Unterminated heredoc: expected closing `{}` line", delim),
+            &Span::new(&self.source, self.index, prefix.len() + slash_off + 1),
         ))
     }
 
@@ -277,7 +585,9 @@ impl Lexer {
     /// trailing `foo-` leave `-` / `->` as operators.
     fn take_ident_len(&self, first: char) -> usize {
         let mut len = first.len_utf8();
-        let mut chars = self.source.contents[self.index + len..].chars().peekable();
+        let mut chars = self.source.contents[self.index + len..self.end]
+            .chars()
+            .peekable();
         while let Some(&ch) = chars.peek() {
             if ch.is_alphanumeric() || ch == '_' {
                 chars.next();
@@ -323,6 +633,11 @@ impl Lexer {
             ')' => (Token::Close(Delim::Paren), 1),
             '}' => (Token::Close(Delim::Curly), 1),
             ']' => (Token::Close(Delim::Square), 1),
+
+            // Raku-style indented heredoc (`Q:to/END/\n...\nEND`)
+            'Q' if self.source.contents[self.index..self.end].starts_with("Q:to/") => {
+                self.lex_heredoc()?
+            }
 
             // Label (supports PascalCase and kebab-case, e.g. `Some`, `Zero-Div`)
             c if c.is_alphabetic() && c.is_uppercase() => {

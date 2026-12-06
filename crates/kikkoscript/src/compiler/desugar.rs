@@ -139,8 +139,13 @@ impl Desugarer {
                 Desugarer::walk(*scrutinee)?,
                 arms.into_iter()
                     .map(|arm| {
+                        let guard = match arm.guard {
+                            Some(g) => Some(Desugarer::walk(g)?),
+                            None => None,
+                        };
                         Ok(MatchArm {
                             pattern: arm.pattern,
+                            guard,
                             body: Desugarer::walk(arm.body)?,
                         })
                     })

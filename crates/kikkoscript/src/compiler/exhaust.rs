@@ -95,7 +95,11 @@ where
             ));
         }
 
-        matrix.push(row);
+        // Guarded arms (`| pat if cond -> ...`) may fail at runtime, so they
+        // never contribute unconditional coverage to the exhaustiveness matrix.
+        if arm.guard.is_none() {
+            matrix.push(row);
+        }
     }
 
     if let Some(mut witnesses) = find_witness(&matrix, &[Pat::Wildcard], &col_tys, resolve_adt_ctors)

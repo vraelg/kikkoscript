@@ -225,6 +225,9 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
             Base::Match(s, arms) => {
                 collect_captured_locals(s, captured);
                 for a in arms {
+                    if let Some(g) = &a.guard {
+                        collect_captured_locals(g, captured);
+                    }
                     collect_captured_locals(&a.body, captured);
                 }
             }
@@ -323,6 +326,9 @@ fn number_symbol_sites(
             Base::Match(s, arms) => {
                 number_symbol_sites(s, site_ids, next_site);
                 for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        number_symbol_sites(g, site_ids, next_site);
+                    }
                     number_symbol_sites(&arm.body, site_ids, next_site);
                 }
             }
@@ -438,7 +444,9 @@ fn analyze_backward(
             }
             Base::Match(scrutinee, arms) => {
                 let mut merged = HashSet::new();
-                for arm in arms {
+                // Walk arms in reverse so a failed `if` guard preserves liveness
+                // of any outer locals read by subsequent arms.
+                for arm in arms.iter().rev() {
                     let mut live_arm = live.clone();
                     analyze_backward(
                         &arm.body,
@@ -448,6 +456,10 @@ fn analyze_backward(
                         &mut live_arm,
                         move_sites,
                     );
+                    if let Some(g) = &arm.guard {
+                        live_arm.extend(merged.iter().copied());
+                        analyze_backward(g, scope, captured, site_ids, &mut live_arm, move_sites);
+                    }
                     kill_pattern_symbols(&arm.pattern.item, &mut live_arm);
                     merged.extend(live_arm);
                 }

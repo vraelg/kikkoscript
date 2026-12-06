@@ -667,10 +667,15 @@ impl Hoister {
         for arm in arms {
             self.local_scope().enter_arm();
             let pattern = self.walk_match_pattern(arm.pattern);
+            let guard = match arm.guard {
+                Some(g) => Some(self.walk(g)),
+                None => None,
+            };
             let body = self.walk(arm.body);
             self.local_scope().exit_arm();
             sst_arms.push(MatchArm {
                 pattern,
+                guard: guard.transpose()?,
                 body: body?,
             });
         }
