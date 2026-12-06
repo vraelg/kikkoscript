@@ -1396,7 +1396,7 @@ impl Unifier {
                             }
                             let decline_eff = EffectRow::Extend {
                                 tag,
-                                tail: Box::new(outer_eff.clone()),
+                                tail: Box::new(self.fresh_effect_row()),
                             };
                             (*ret, decline_eff)
                         }
@@ -1422,7 +1422,7 @@ impl Unifier {
                     }
                     let decline_eff = EffectRow::Extend {
                         tag: EffectTag::condition(),
-                        tail: Box::new(outer_eff.clone()),
+                        tail: Box::new(self.fresh_effect_row()),
                     };
                     (self.fresh_ty_var(VarKind::Any), decline_eff)
                 }
@@ -1436,7 +1436,7 @@ impl Unifier {
                     }
                     let decline_eff = EffectRow::Extend {
                         tag: EffectTag::warning(),
-                        tail: Box::new(outer_eff.clone()),
+                        tail: Box::new(self.fresh_effect_row()),
                     };
                     (Ty::Unit, decline_eff)
                 }
@@ -1449,7 +1449,7 @@ impl Unifier {
                     }
                     let decline_eff = EffectRow::Extend {
                         tag: EffectTag::condition(),
-                        tail: Box::new(outer_eff.clone()),
+                        tail: Box::new(self.fresh_effect_row()),
                     };
                     (self.fresh_ty_var(VarKind::Any), decline_eff)
                 }

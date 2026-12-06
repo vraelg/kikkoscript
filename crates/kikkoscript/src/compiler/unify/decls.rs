@@ -197,7 +197,10 @@ impl Unifier {
     }
 
     pub(super) fn register_type_decl(&mut self, td: &TypeDecl, span: &Span) -> Result<(), Syntax> {
-        if matches!(td.name.as_str(), "Int" | "Float" | "Bool" | "String" | "Map" | "Set") {
+        if matches!(
+            td.name.as_str(),
+            "Int" | "Float" | "Rat" | "Bool" | "String" | "Bytes" | "F64Array" | "Map" | "Set"
+        ) {
             return Err(Syntax::error(
                 &format!("Cannot redefine built-in primitive type `{}`", td.name),
                 span,

@@ -675,6 +675,36 @@ impl UnionChecker {
 
             // Concrete LHS <: Union RHS: succeed if LHS matches at least one union member.
             (l, SimpleTy::Union(options)) => {
+                // Fast paths avoid cloning the entire constraint graph on direct hits.
+                if options.iter().any(|opt| opt == l) {
+                    return Ok(());
+                }
+                if let SimpleTy::Label(tag, _) = l {
+                    let mut matched = None;
+                    let mut count = 0;
+                    for opt in options {
+                        if matches!(opt, SimpleTy::Label(t, _) if t == tag) {
+                            matched = Some(opt);
+                            count += 1;
+                        }
+                    }
+                    if count == 1 {
+                        return self.constrain(l, matched.unwrap(), span);
+                    }
+                }
+                if matches!(l, SimpleTy::List(_)) {
+                    let mut matched = None;
+                    let mut count = 0;
+                    for opt in options {
+                        if matches!(opt, SimpleTy::List(_)) {
+                            matched = Some(opt);
+                            count += 1;
+                        }
+                    }
+                    if count == 1 {
+                        return self.constrain(l, matched.unwrap(), span);
+                    }
+                }
                 let snapshot_vars = self.vars.clone();
                 let snapshot_cache = self.cache.clone();
                 for opt in options {

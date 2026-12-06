@@ -758,6 +758,79 @@ impl<'a> Host<'a> {
         deserialize_as::<R>(data)
     }
 
+    /// True multi-core CPU fan-out (`std` only): invokes a pure KikkoScript
+    /// function (`Data::Closure` or `Data::HostFn`) over `inputs` across
+    /// parallel OS threads using `std::thread::scope` and independent `Send`
+    /// [`Fiber`]s, preserving exact input order and enforcing this host's
+    /// `max_frames`, `step_budget`, and `memory_budget` on every worker.
+    #[cfg(feature = "std")]
+    pub fn par_call<A: Inject + Send, R: Inject + Send>(
+        &self,
+        func: &Data,
+        inputs: Vec<A>,
+    ) -> Result<Vec<R>, HostError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        match func {
+            Data::Closure(_) | Data::HostFn(_) => {}
+            other => {
+                return Err(HostError::TypeMismatch {
+                    expected: "Function (Closure or HostFn)",
+                    actual: other.clone(),
+                });
+            }
+        }
+        let max_frames = self.max_frames;
+        let step_budget = self.step_budget;
+        let memory_budget = self.memory_budget;
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(inputs.len());
+            for item in inputs {
+                let func_clone = func.clone();
+                handles.push(s.spawn(move || -> Result<R, HostError> {
+                    let arg = A::serialize(item);
+                    let raw = match func_clone {
+                        Data::Closure(c) => {
+                            let span = c.lambda.index_span(0);
+                            let mut fiber = Fiber::init_call(*c, arg, span)
+                                .with_max_frames(max_frames);
+                            if let Some(budget) = step_budget {
+                                fiber = fiber.with_step_budget(budget);
+                            }
+                            if let Some(mem) = memory_budget {
+                                fiber = fiber.with_memory_budget(mem);
+                            }
+                            fiber.eval().map_err(HostError::Runtime)?
+                        }
+                        Data::HostFn(hf) => hf.invoke(arg).map_err(|msg| {
+                            HostError::Runtime(Trace::error(
+                                "HostFn",
+                                &msg,
+                                vec![Span::point(&Source::source("<host>"), 0)],
+                            ))
+                        })?,
+                        _ => unreachable!(),
+                    };
+                    deserialize_as::<R>(raw)
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                let res = h.join().map_err(|_| {
+                    HostError::Runtime(Trace::error(
+                        "Parallel",
+                        "Worker thread panicked during Host::par_call",
+                        vec![],
+                    ))
+                })??;
+                out.push(res);
+            }
+            Ok(out)
+        })
+    }
+
     fn dispatch_sync_effect(&mut self, effect: &mut RaisedEffect) -> Option<Result<ResumeSignal, String>> {
         if effect.is_warning() {
             if let Some(handler) = self.warning_handler.as_mut() {

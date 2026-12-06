@@ -1179,3 +1179,262 @@ f ()
     );
 }
 
+#[test]
+fn structured_concurrency_scope_fork_await_cancel_queue_race_deadlock_and_par_call() {
+    use kikkoscript::{compile_with_prelude_checked, typecheck_with_prelude_union, Host};
+
+    let src = r#"
+effect Write
+
+# 1. Heterogeneous typed `fork`/`await` + deterministic round-robin `yield`
+#    + outer host `Write` effect bubbling right through `scope`!
+mut interleave = []
+hetero = scope (s -> {
+    t-int = fork (s, () -> {
+        interleave := [..interleave, "A1"]
+        yield s
+        interleave := [..interleave, "A2"]
+        Write "from-A,"
+        40 + 2
+    })
+    t-str = fork (s, () -> {
+        interleave := [..interleave, "B1"]
+        yield s
+        interleave := [..interleave, "B2"]
+        Write "from-B,"
+        "hello"
+    })
+    t-rec = fork (s, () -> { ok: True, n: 7 })
+    (await (s, t-int), await (s, t-str), (await (s, t-rec)).n)
+})
+
+# 2. Trio nursery lifetime guarantee: child finishes BEFORE `scope` exits even
+#    when the main body returns early without calling `await`!
+mut bg-done = False
+early-ret = scope (s -> {
+    _ = fork (s, () -> {
+        yield s
+        yield s
+        bg-done := True
+        ()
+    })
+    "parent-done"
+})
+
+# 3. Nested `scope` inside a `scope`
+nested-val = scope (outer -> {
+    t = fork (outer, () -> scope (inner -> {
+        a = fork (inner, () -> { yield inner; 10 })
+        b = fork (inner, () -> { yield inner; 20 })
+        await (inner, a) + await (inner, b)
+    }))
+    await (outer, t) + 5
+})
+
+# 4. Structured failure cancellation + LIFO `defer` cleanup on sibling tasks!
+mut cancel-log = []
+fail-caught = handle (scope (s -> {
+    _ = fork (s, () -> {
+        defer (cancel-log := [..cancel-log, "sibling-defer-1"])
+        defer (cancel-log := [..cancel-log, "sibling-defer-2"])
+        yield s
+        yield s
+        cancel-log := [..cancel-log, "sibling-UNREACHABLE"]
+        ()
+    })
+    _ = fork (s, () -> {
+        defer (cancel-log := [..cancel-log, "crasher-defer"])
+        yield s
+        raise (Worker-Crash "db-down")
+    })
+    ()
+})) {
+    | Worker-Crash msg -> msg
+}
+
+# 5. `race` returns faster winner and cancels slower loser (firing loser's `defer`s LIFO!)
+mut race-log = []
+race-winner = race (
+    s -> {
+        defer (race-log := [..race-log, "slow-defer-1"])
+        defer (race-log := [..race-log, "slow-defer-2"])
+        yield s
+        yield s
+        yield s
+        race-log := [..race-log, "slow-UNREACHABLE"]
+        "slow"
+    },
+    s -> {
+        yield s
+        "fast"
+    },
+)
+# Explicit cooperative race with yields using `scope` + `cancel-task`:
+mut coop-race-log = []
+coop-winner = scope (s -> {
+    mut win = None
+    t-slow = fork (s, () -> {
+        defer (coop-race-log := [..coop-race-log, "slow-1"])
+        defer (coop-race-log := [..coop-race-log, "slow-2"])
+        yield s
+        yield s
+        yield s
+        coop-race-log := [..coop-race-log, "slow-UNREACHABLE"]
+        "slow"
+    })
+    t-fast = fork (s, () -> {
+        yield s
+        win := Some "fast-won"
+        cancel-task (s, t-slow)
+        "fast-won"
+    })
+    await (s, t-fast)
+})
+
+# 6. Bounded cooperative backpressure queue (`make-queue (s, 2)`)
+mut max-seen-pending = 0
+mut pending = 0
+queue-items = scope (s -> {
+    q = make-queue (s, 2)
+    _ = fork (s, () -> {
+        send-all = xs -> match xs {
+            | [] -> q.close ()
+            | [x, ..more] -> {
+                pending := pending + 1
+                when (pending > max-seen-pending) {
+                    max-seen-pending := pending
+                }
+                q.send x
+                send-all more
+            }
+        }
+        send-all [10, 20, 30, 40, 50]
+    })
+    consumer = fork (s, () -> {
+        drain = acc -> match q.recv () {
+            | None   -> acc
+            | Some v -> {
+                pending := pending - 1
+                drain [..acc, v * 2]
+            }
+        }
+        drain []
+    })
+    await (s, consumer)
+})
+
+# 7. Deadlock detection: circular `await` fires BOTH tasks' `defer`s and raises `Scope-Deadlock`!
+mut dl-log = []
+deadlock-caught = handle (scope (s -> {
+    mut t2-box = None
+    t1 = fork (s, () -> {
+        defer (dl-log := [..dl-log, "t1-defer"])
+        yield s
+        match t2-box {
+            | Some t2 -> await (s, t2)
+            | None    -> 0
+        }
+    })
+    t2 = fork (s, () -> {
+        defer (dl-log := [..dl-log, "t2-defer"])
+        await (s, t1)
+    })
+    t2-box := Some t2
+    _ = (await (s, t1), await (s, t2))
+    "unreachable"
+})) {
+    | Scope-Deadlock _ -> "deadlock-detected"
+}
+
+(
+    hetero,
+    interleave,
+    (early-ret, bg-done),
+    nested-val,
+    (fail-caught, cancel-log),
+    (race-winner, race-log, coop-winner, coop-race-log),
+    (queue-items, max-seen-pending <= 3),
+    (deadlock-caught, dl-log),
+)
+"#;
+
+    // Must type-check cleanly under BOTH HM + Rémy Open Rows AND Simple-Sub!
+    let (closure, _) = compile_with_prelude_checked(Source::source(src))
+        .expect("structured concurrency program must type-check under HM");
+    typecheck_with_prelude_union(Source::source(src))
+        .expect("structured concurrency program must type-check under Simple-Sub");
+    assert!(closure.lambda.verify());
+
+    let mut out = Vec::new();
+    let val = {
+        let mut host = Host::sandbox(500_000).with_io(&mut out);
+        host.eval_str(src)
+            .expect("structured concurrency program must execute cleanly")
+    };
+
+    assert_eq!(String::from_utf8(out).unwrap(), "from-A,from-B,");
+    assert_eq!(
+        val,
+        Data::Tuple(vec![
+            Data::Tuple(vec![
+                Data::Integer(42),
+                Data::String("hello".into()),
+                Data::Integer(7),
+            ]),
+            Data::list(vec![
+                Data::String("A1".into()),
+                Data::String("B1".into()),
+                Data::String("A2".into()),
+                Data::String("B2".into()),
+            ]),
+            Data::Tuple(vec![Data::String("parent-done".into()), Data::Boolean(true)]),
+            Data::Integer(35),
+            Data::Tuple(vec![
+                Data::String("db-down".into()),
+                Data::list(vec![
+                    Data::String("crasher-defer".into()),
+                    Data::String("sibling-defer-2".into()),
+                    Data::String("sibling-defer-1".into()),
+                ]),
+            ]),
+            Data::Tuple(vec![
+                Data::String("fast".into()),
+                Data::list(vec![
+                    Data::String("slow-defer-2".into()),
+                    Data::String("slow-defer-1".into()),
+                ]),
+                Data::String("fast-won".into()),
+                Data::list(vec![
+                    Data::String("slow-2".into()),
+                    Data::String("slow-1".into()),
+                ]),
+            ]),
+            Data::Tuple(vec![
+                Data::list(vec![
+                    Data::Integer(20),
+                    Data::Integer(40),
+                    Data::Integer(60),
+                    Data::Integer(80),
+                    Data::Integer(100),
+                ]),
+                Data::Boolean(true),
+            ]),
+            Data::Tuple(vec![
+                Data::String("deadlock-detected".into()),
+                Data::list(vec![
+                    Data::String("t2-defer".into()),
+                    Data::String("t1-defer".into()),
+                ]),
+            ]),
+        ])
+    );
+
+    // 8. True multi-core CPU fan-out via `Host::par_call` over `Send` fibers!
+    let mut host = Host::sandbox(200_000);
+    let square_fn = host.eval_str("n -> n * n + 1").unwrap();
+    let results: Vec<i64> = host
+        .par_call(&square_fn, vec![1_i64, 2, 3, 4, 5, 6, 7, 8])
+        .expect("Host::par_call must run in parallel across OS threads");
+    assert_eq!(results, vec![2, 5, 10, 17, 26, 37, 50, 65]);
+}
+
