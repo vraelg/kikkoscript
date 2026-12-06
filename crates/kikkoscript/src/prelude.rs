@@ -16,7 +16,7 @@ use crate::{
     },
     construct::{
         symbol::SharedSymbol,
-        tree::{Base, AST},
+        tree::{Base, Lambda as AstLambda, Pattern, AST},
     },
 };
 
@@ -44,43 +44,119 @@ pub(crate) fn parse_prelude(
     Ok((stmts, macros))
 }
 
+/// Builds the combined AST for `source` with optional standard prelude and
+/// optional top-level host global bindings (`Host::with_fn`, `Host::with_value`,
+/// `Host::with_module`).
+pub(crate) fn build_source_ast_with_options(
+    source: Arc<Source>,
+    use_prelude: bool,
+    global_names: &[String],
+) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+    let mut symbols = HashMap::new();
+    let (mut stmts, inherited_macros) = if use_prelude {
+        parse_prelude(&mut symbols)?
+    } else {
+        (Vec::new(), MacroModule::default())
+    };
+
+    let user_tokens = Lexer::lex(source)?;
+    let user_tree = Reader::read(user_tokens)?;
+    let (user_expanded, _) = Expander::expand_with_env(user_tree, &inherited_macros)?;
+    let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
+    let user_span = user_ast.span.clone();
+
+    let combined = if use_prelude {
+        match user_ast.item {
+            AST::Base(Base::Block(mut user_stmts)) => stmts.append(&mut user_stmts),
+            other => stmts.push(Spanned::new(other, user_ast.span)),
+        }
+        Spanned::new(AST::Base(Base::Block(stmts)), user_span)
+    } else {
+        user_ast
+    };
+
+    Ok((
+        wrap_ast_with_globals(combined, global_names, &mut symbols),
+        symbols,
+    ))
+}
+
+/// Builds the combined AST for a multi-file [`Module`] tree with optional
+/// standard prelude and top-level host global bindings.
+pub(crate) fn build_module_ast_with_options(
+    module: &Module,
+    use_prelude: bool,
+    global_names: &[String],
+) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+    let mut symbols = HashMap::new();
+    let (mut stmts, inherited_macros) = if use_prelude {
+        parse_prelude(&mut symbols)?
+    } else {
+        (Vec::new(), MacroModule::default())
+    };
+
+    let (mod_ast, _) = build_module_block(module, &inherited_macros, &mut symbols)?;
+    let mod_span = mod_ast.span.clone();
+
+    let combined = if use_prelude {
+        match mod_ast.item {
+            AST::Base(Base::Block(mut mod_stmts)) => stmts.append(&mut mod_stmts),
+            other => stmts.push(Spanned::new(other, mod_ast.span)),
+        }
+        Spanned::new(AST::Base(Base::Block(stmts)), mod_span)
+    } else {
+        mod_ast
+    };
+
+    Ok((
+        wrap_ast_with_globals(combined, global_names, &mut symbols),
+        symbols,
+    ))
+}
+
+fn wrap_ast_with_globals(
+    body: Spanned<AST>,
+    global_names: &[String],
+    symbols: &mut HashMap<String, SharedSymbol>,
+) -> Spanned<AST> {
+    if global_names.is_empty() {
+        return body;
+    }
+    let span = body.span.clone();
+    let intern = |syms: &mut HashMap<String, SharedSymbol>, name: &str| {
+        if let Some(&s) = syms.get(name) {
+            s
+        } else {
+            let s = SharedSymbol(syms.len());
+            syms.insert(name.to_owned(), s);
+            s
+        }
+    };
+    let pat = if global_names.len() == 1 {
+        let sym = intern(symbols, &global_names[0]);
+        Spanned::new(Pattern::Symbol(sym), span.clone())
+    } else {
+        let pats = global_names
+            .iter()
+            .map(|name| Spanned::new(Pattern::Symbol(intern(symbols, name)), span.clone()))
+            .collect();
+        Spanned::new(Pattern::Tuple(pats), span.clone())
+    };
+    Spanned::new(AST::Lambda(AstLambda::new(pat, body)), span)
+}
+
 /// Builds the combined AST for `source` prefixed by the standard prelude while
 /// preserving exact user [`Span`](crate::common::Span)s.
 fn build_source_with_prelude_ast(
     source: Arc<Source>,
 ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
-    let mut symbols = HashMap::new();
-    let (mut stmts, prelude_macros) = parse_prelude(&mut symbols)?;
-
-    let user_tokens = Lexer::lex(source)?;
-    let user_tree = Reader::read(user_tokens)?;
-    let (user_expanded, _) = Expander::expand_with_env(user_tree, &prelude_macros)?;
-    let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
-    let user_span = user_ast.span.clone();
-
-    match user_ast.item {
-        AST::Base(Base::Block(mut user_stmts)) => stmts.append(&mut user_stmts),
-        other => stmts.push(Spanned::new(other, user_ast.span)),
-    }
-
-    Ok((Spanned::new(AST::Base(Base::Block(stmts)), user_span), symbols))
+    build_source_ast_with_options(source, true, &[])
 }
 
 fn build_module_with_prelude_ast(
     module: &Module,
 ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
-    let mut symbols = HashMap::new();
-    let (mut stmts, prelude_macros) = parse_prelude(&mut symbols)?;
-
-    let (mod_ast, _) = build_module_block(module, &prelude_macros, &mut symbols)?;
-    let mod_span = mod_ast.span.clone();
-
-    match mod_ast.item {
-        AST::Base(Base::Block(mut mod_stmts)) => stmts.append(&mut mod_stmts),
-        other => stmts.push(Spanned::new(other, mod_ast.span)),
-    }
-
-    Ok((Spanned::new(AST::Base(Base::Block(stmts)), mod_span), symbols))
+    build_module_ast_with_options(module, true, &[])
 }
 
 /// Compiles a single [`Source`] with the standard prelude in scope (both

@@ -480,6 +480,14 @@ impl Fiber {
                     self.next();
                     return Ok(Tick::Continue);
                 }
+                Data::HostFn(hf) => {
+                    let res = hf.invoke(arg).map_err(|msg| {
+                        Trace::error("HostFn", &msg, vec![self.current_span()])
+                    })?;
+                    self.stack.push_data(res);
+                    self.next();
+                    return Ok(Tick::Continue);
+                }
                 Data::Effect(eff) => {
                     // Advance past `Opcode::Call` so resuming continues cleanly
                     // with the handler's return value pushed onto the stack.
@@ -714,7 +722,9 @@ impl Fiber {
             Data::Closure(_)
             | Data::Lambda(_)
             | Data::Builtin(_)
+            | Data::HostFn(_)
             | Data::ProtocolMethod(_) => "Function",
+            Data::UserData(_) => "UserData",
             Data::Effect(_) => "Effect",
             Data::Protocol(_) => "Protocol",
             _ => "Value",

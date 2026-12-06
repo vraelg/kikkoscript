@@ -21,7 +21,9 @@ pub mod span;
 pub mod ty;
 
 pub use closure::Closure;
-pub use data::{Builtin, ContinuationHandle, Data, RecordData, SMALL_RECORD_LIMIT};
+pub use data::{
+    Builtin, ContinuationHandle, Data, HostFnHandle, RecordData, UserDataHandle, SMALL_RECORD_LIMIT,
+};
 pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFECT_ID};
 pub use inject::Inject;
 pub use module::Module;

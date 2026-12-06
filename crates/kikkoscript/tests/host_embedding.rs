@@ -561,3 +561,168 @@ Write (env-tag + ":" + to-string recovered)
     );
 }
 
+#[test]
+fn platinum_host_ffi_native_fns_userdata_derive_inject_call_fn_bytecode_and_async() {
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::atomic::{AtomicI64, Ordering},
+        task::{Context, Poll, Wake, Waker},
+    };
+    use kikkoscript::common as kikkoscript_common;
+
+    // 1. Plain Rust struct AND rich Rust enum with `#[derive(Inject)]`!
+    #[derive(kikkoscript::Inject, Debug, Clone, PartialEq)]
+    struct ServiceConfig {
+        host_name: String,
+        port_num: i64,
+    }
+
+    #[derive(kikkoscript::Inject, Debug, Clone, PartialEq)]
+    enum DeployAction {
+        Noop,
+        Restart(String),
+        Scale(String, i64),
+        Configure { target_env: String, dry_run: bool },
+    }
+
+    // Verify all 4 enum variant shapes + kebab-case struct round-trip via Inject.
+    for action in [
+        DeployAction::Noop,
+        DeployAction::Restart("nginx".into()),
+        DeployAction::Scale("worker".into(), 4),
+        DeployAction::Configure {
+            target_env: "prod".into(),
+            dry_run: true,
+        },
+    ] {
+        let encoded = DeployAction::serialize(action.clone());
+        assert_eq!(DeployAction::deserialize(encoded), Some(action));
+    }
+
+    // 2. Opaque `UserData` (`Arc<AtomicI64>`) + inline `with_fn` + `HostModule`!
+    struct MetricRegistry {
+        hits: AtomicI64,
+    }
+
+    let metrics_mod = HostModule::new("metrics")
+        .with_user_data(
+            "registry",
+            MetricRegistry {
+                hits: AtomicI64::new(10),
+            },
+        )
+        .with_fn("bump", |(reg, delta): (UserDataHandle, i64)| {
+            let r = reg
+                .downcast_ref::<MetricRegistry>()
+                .ok_or_else(|| "expected MetricRegistry UserData".to_string())?;
+            Ok(r.hits.fetch_add(delta, Ordering::SeqCst) + delta)
+        })
+        .with_value("prefix", String::from("kikko"));
+
+    let mut host = Host::sandbox(100_000)
+        .with_fn("slugify", |s: String| {
+            Ok(s.trim().to_lowercase().replace(' ', "-"))
+        })
+        .with_module(metrics_mod);
+
+    // Script uses inline native `slugify`, `metrics.bump`, `metrics.registry`,
+    // `metrics.prefix`, and returns a derived `ServiceConfig` + `DeployAction`
+    // plus reusable exported functions!
+    let plugin_src = r#"
+make-config = name -> {
+    host-name: metrics.prefix + "-" + slugify name,
+    port-num: 8000 + metrics.bump (metrics.registry, 5),
+}
+plan-action = cfg -> Configure { target-env: cfg.host-name, dry-run: False }
+{
+    make-config: make-config,
+    plan-action: plan-action,
+    quick-restart: svc -> Restart (slugify svc),
+}
+"#;
+    // Compile once to shareable `Arc<Lambda>` bytecode and execute via `run_bytecode`.
+    let bytecode = host.compile_bytecode(Source::source(plugin_src)).unwrap();
+    let exports = host.run_bytecode(bytecode).unwrap();
+
+    // Call exported `.kk` functions repeatedly from Rust with zero recompilation!
+    let cfg1: ServiceConfig = host
+        .call_method_as(&exports, "make-config", String::from("Web API"))
+        .unwrap();
+    assert_eq!(
+        cfg1,
+        ServiceConfig {
+            host_name: "kikko-web-api".into(),
+            port_num: 8015,
+        }
+    );
+
+    let cfg2: ServiceConfig = host
+        .call_method_as(&exports, "make-config", String::from("Auth Node"))
+        .unwrap();
+    assert_eq!(
+        cfg2,
+        ServiceConfig {
+            host_name: "kikko-auth-node".into(),
+            port_num: 8020,
+        }
+    );
+
+    let action: DeployAction = host
+        .call_method_as(&exports, "plan-action", cfg1)
+        .unwrap();
+    assert_eq!(
+        action,
+        DeployAction::Configure {
+            target_env: "kikko-web-api".into(),
+            dry_run: false,
+        }
+    );
+
+    let restart: DeployAction = host
+        .call_method_as(&exports, "quick-restart", String::from("Edge Proxy"))
+        .unwrap();
+    assert_eq!(restart, DeployAction::Restart("edge-proxy".into()));
+
+    // Direct `call_fn_as` on a standalone returned closure.
+    let doubler = host.eval_str("x -> x * 2").unwrap();
+    let doubled: i64 = host.call_fn_as(&doubler, 21_i64).unwrap();
+    assert_eq!(doubled, 42);
+
+    // 3. Runtime-agnostic `eval_str_async_as` (pure `std::future::Future`, zero Tokio!)
+    fn block_on_ready<F: Future>(fut: F) -> F::Output {
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: std::sync::Arc<Self>) {}
+        }
+        let waker = Waker::from(std::sync::Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = Box::pin(fut);
+        loop {
+            if let Poll::Ready(out) = Pin::as_mut(&mut fut).poll(&mut cx) {
+                return out;
+            }
+        }
+    }
+
+    let async_script = r#"
+effect Async-Lookup
+a = Async-Lookup "alpha"
+b = Async-Lookup "beta"
+a + ":" + b
+"#;
+    let mut async_host = Host::sandbox(100_000);
+    let async_res: String = block_on_ready(async_host.eval_str_async_as(async_script, |eff| async move {
+        if eff.name() == "Async-Lookup" {
+            let key = eff.into_data();
+            let resolved = format!("resolved({})", key);
+            Some(Ok(ResumeSignal::Value(Data::String(resolved))))
+        } else {
+            None
+        }
+    }))
+    .unwrap();
+    assert_eq!(async_res, "resolved(alpha):resolved(beta)");
+}
+
+

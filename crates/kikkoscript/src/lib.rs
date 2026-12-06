@@ -93,7 +93,9 @@ use std::sync::Arc;
 
 pub use common::{
     closure::Closure,
+    data::{HostFnHandle, RecordData, UserDataHandle},
     effect::{Effect as RaisedEffect, CONDITION_EFFECT_ID, WARNING_EFFECT_ID},
+    lambda::Lambda,
     ty::{EffectRow, EffectTag, FieldRow, InferredType, Scheme, Ty, VarKind},
     Data, EffectType, Inject, Module, Source,
 };
@@ -124,10 +126,10 @@ pub use compiler::{
 };
 pub use format::format_source;
 pub use host::{
-    EffectEvent, EffectTrace, Host, HostError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES,
-    SANDBOX_MEMORY_BUDGET,
+    EffectEvent, EffectTrace, Host, HostError, HostModule, SANDBOX_MAX_FRAMES,
+    SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
 };
-pub use kikkoscript_derive::Effect;
+pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
     compile_with_prelude_checked, prelude_source, typecheck_module_with_prelude,

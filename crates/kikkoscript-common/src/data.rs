@@ -394,6 +394,127 @@ impl PartialOrd for ProtocolHandle {
     }
 }
 
+/// Inner storage for [`UserDataHandle`], boxed behind a thin `Arc` pointer so
+/// [`Data::UserData`] occupies only 8 bytes inside [`Data`].
+pub struct UserDataInner {
+    type_name: &'static str,
+    value: Box<dyn Any + Send + Sync>,
+}
+
+/// Safe, opaque, `Send + Sync` handle to an arbitrary Rust value (`DBPool`,
+/// `Regex`, `HttpClient`, etc.) passed into and returned from KikkoScript
+/// scripts without serialization or `unsafe` code.
+#[derive(Clone)]
+pub struct UserDataHandle(pub Arc<UserDataInner>);
+
+impl UserDataHandle {
+    /// Wraps any `Send + Sync + 'static` Rust value into an opaque handle.
+    pub fn new<T: Any + Send + Sync + 'static>(value: T) -> Self {
+        UserDataHandle(Arc::new(UserDataInner {
+            type_name: std::any::type_name::<T>(),
+            value: Box::new(value),
+        }))
+    }
+
+    /// Returns the Rust `type_name` recorded when this handle was created.
+    pub fn type_name(&self) -> &'static str {
+        self.0.type_name
+    }
+
+    /// Attempts to borrow the underlying Rust value as `&T`.
+    pub fn downcast_ref<T: Any + Send + Sync + 'static>(&self) -> Option<&T> {
+        self.0.value.downcast_ref::<T>()
+    }
+}
+
+impl Debug for UserDataHandle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "UserData({})", self.0.type_name)
+    }
+}
+
+impl PartialEq for UserDataHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for UserDataHandle {}
+
+impl Ord for UserDataHandle {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (Arc::as_ptr(&self.0) as usize).cmp(&(Arc::as_ptr(&other.0) as usize))
+    }
+}
+
+impl PartialOrd for UserDataHandle {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Inner storage for [`HostFnHandle`], boxed behind a thin `Arc` pointer so
+/// [`Data::HostFn`] occupies only 8 bytes inside [`Data`].
+pub struct HostFnInner {
+    name: String,
+    func: Box<dyn Fn(Data) -> std::result::Result<Data, String> + Send + Sync>,
+}
+
+/// First-class native Rust function callable directly inline from KikkoScript
+/// (`Fiber::call`) with zero effect-suspension overhead.
+#[derive(Clone)]
+pub struct HostFnHandle(pub Arc<HostFnInner>);
+
+impl HostFnHandle {
+    /// Wraps a `Send + Sync + 'static` Rust callback into a callable handle.
+    pub fn new<F>(name: impl Into<String>, func: F) -> Self
+    where
+        F: Fn(Data) -> std::result::Result<Data, String> + Send + Sync + 'static,
+    {
+        HostFnHandle(Arc::new(HostFnInner {
+            name: name.into(),
+            func: Box::new(func),
+        }))
+    }
+
+    /// Returns the diagnostic name of this native host function.
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    /// Invokes the underlying native Rust function with `arg`.
+    #[inline]
+    pub fn invoke(&self, arg: Data) -> std::result::Result<Data, String> {
+        (self.0.func)(arg)
+    }
+}
+
+impl Debug for HostFnHandle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "HostFn({:?})", self.0.name)
+    }
+}
+
+impl PartialEq for HostFnHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for HostFnHandle {}
+
+impl Ord for HostFnHandle {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (Arc::as_ptr(&self.0) as usize).cmp(&(Arc::as_ptr(&other.0) as usize))
+    }
+}
+
+impl PartialOrd for HostFnHandle {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Maximum number of fields stored in a cache-friendly flat sorted array inside
 /// [`RecordData::Small`] before automatically promoting to a [`BTreeMap`].
 pub const SMALL_RECORD_LIMIT: usize = 8;
@@ -666,12 +787,36 @@ pub enum Data {
     Map(Arc<BTreeMap<Data, Data>>),
     /// Copy-on-write immutable ordered set `Set a`.
     Set(Arc<BTreeSet<Data>>),
+    /// Opaque, safe `Send + Sync` Rust host object (`DBPool`, `Regex`, etc.).
+    UserData(UserDataHandle),
+    /// First-class inline native Rust callback registered by [`Host::with_fn`].
+    HostFn(HostFnHandle),
     // ArbInt(ArbInt),
 }
 
 const _: () = assert!(std::mem::size_of::<Data>() <= 32);
 
 impl Data {
+    /// Convenience constructor for an opaque Rust [`UserDataHandle`].
+    pub fn user_data<T: Any + Send + Sync + 'static>(value: T) -> Data {
+        Data::UserData(UserDataHandle::new(value))
+    }
+
+    /// Attempts to borrow an opaque [`Data::UserData`] payload as `&T`.
+    pub fn downcast_user_data<T: Any + Send + Sync + 'static>(&self) -> Option<&T> {
+        match self {
+            Data::UserData(handle) => handle.downcast_ref::<T>(),
+            _ => None,
+        }
+    }
+
+    /// Convenience constructor for a first-class native Rust [`Data::HostFn`].
+    pub fn host_fn<F>(name: impl Into<String>, func: F) -> Data
+    where
+        F: Fn(Data) -> std::result::Result<Data, String> + Send + Sync + 'static,
+    {
+        Data::HostFn(HostFnHandle::new(name, func))
+    }
     /// Convenience constructor for a nominal `Data::Label`.
     pub fn label(name: impl Into<String>, value: Data) -> Data {
         Data::Label(Box::new((name.into(), value)))
@@ -737,6 +882,8 @@ impl Data {
             Data::Decliner(_) => 19,
             Data::Protocol(_) => 20,
             Data::ProtocolMethod(_) => 21,
+            Data::UserData(_) => 22,
+            Data::HostFn(_) => 23,
         }
     }
 }
@@ -796,6 +943,8 @@ impl Ord for Data {
             (Data::ProtocolMethod(a), Data::ProtocolMethod(b)) => {
                 a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
             }
+            (Data::UserData(a), Data::UserData(b)) => a.cmp(b),
+            (Data::HostFn(a), Data::HostFn(b)) => a.cmp(b),
             _ => unreachable!("discriminant_rank matched identically"),
         }
     }
@@ -881,6 +1030,8 @@ impl Display for Data {
                     .collect::<Vec<String>>()
                     .join(", ")
             ),
+            Data::UserData(u) => write!(f, "UserData({})", u.type_name()),
+            Data::HostFn(hf) => write!(f, "HostFn({})", hf.name()),
         }
     }
 }
@@ -912,6 +1063,8 @@ impl Debug for Data {
             Data::Record(fields) => write!(f, "Record({:?})", fields),
             Data::Map(entries) => write!(f, "Map({:?})", entries),
             Data::Set(items) => write!(f, "Set({:?})", items),
+            Data::UserData(u) => write!(f, "{:?}", u),
+            Data::HostFn(hf) => write!(f, "{:?}", hf),
         }
     }
 }

@@ -6,22 +6,33 @@
 //!
 //! - **Static type & effect verification on by default** (can be toggled via
 //!   [`Host::with_typecheck`]).
-//! - **Capability-based effects**: Scripts cannot perform IO, read environment
-//!   variables, or touch files unless the host explicitly registers typed
+//! - **Inline native Rust functions & typed module bundles**: Register fast
+//!   native Rust callbacks ([`Host::with_fn`], [`Host::with_raw_fn`]), opaque
+//!   `Send + Sync` handles ([`Host::with_user_data`]), and grouped
+//!   [`HostModule`] namespaces ([`Host::with_module`]) callable with zero
+//!   suspension overhead.
+//! - **Bidirectional Rust ↔ KikkoScript calls**: Compile once via
+//!   [`Host::compile_bytecode`] / [`Host::run_bytecode`] or evaluate exported
+//!   functions/modules and call them repeatedly via [`Host::call_fn`] and
+//!   [`Host::call_method`].
+//! - **O(1) capability-based effects & runtime-agnostic async**: Register typed
 //!   `#[derive(Effect)]` handlers ([`Host::on_effect`], [`Host::with_io`],
-//!   [`Host::with_env_map`], [`Host::with_read_root`]).
+//!   [`Host::with_env_map`], [`Host::with_read_root`]) or drive async effects
+//!   via [`Host::eval_str_async`] / [`Host::run_closure_async`] on any executor
+//!   (Tokio, async-std, smol, or a custom poll loop) with zero runtime deps.
 //! - **First-class Lisp-grade condition & restart hooks**: Register Rust-side
-//!   policies via [`Host::on_condition`] and [`Host::on_warning`] that can
-//!   inspect active restarts and resume with [`ResumeSignal::InvokeRestart`] or
-//!   [`ResumeSignal::Value`].
-//! - **Deterministic resource sandboxing**: [`Host::sandbox`] caps both VM
-//!   instruction steps (`step_budget`) and call-stack depth (`max_frames`).
+//!   policies via [`Host::on_condition`] and [`Host::on_warning`].
+//! - **Deterministic resource sandboxing & record/replay**: [`Host::sandbox`]
+//!   caps steps, call frames, and cumulative heap growth; [`EffectTrace`]
+//!   records and replays effectful runs offline.
 
 use std::{
-    any::type_name,
-    collections::BTreeMap,
+    any::{type_name, Any},
+    collections::{BTreeMap, HashMap},
     error::Error,
-    fmt, fs, io,
+    fmt, fs,
+    future::Future,
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -32,16 +43,17 @@ use crate::{
         data::Data,
         effect::Effect as RaisedEffect,
         inject::Inject,
+        lambda::Lambda,
         module::Module,
         source::Source,
+        span::Span,
         EffectType,
     },
-    compile, compile_checked, compile_module, compile_module_checked, compile_module_with_prelude,
-    compile_module_with_prelude_checked, compile_with_prelude, compile_with_prelude_checked,
-    compiler::syntax::Syntax,
+    compiler::{compile_ast, compile_ast_checked, syntax::Syntax},
     kernel::{self, Random, ReadEnv, ReadFile},
+    prelude::{build_module_ast_with_options, build_source_ast_with_options},
     vm::{
-        fiber::{Fiber, ResumeSignal, DEFAULT_MAX_FRAMES},
+        fiber::{Fiber, ResumeSignal, Step, DEFAULT_MAX_FRAMES},
         trace::Trace,
     },
 };
@@ -91,6 +103,99 @@ pub struct EffectEvent {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EffectTrace {
     pub events: Vec<EffectEvent>,
+}
+
+/// A named bundle of native Rust functions, typed values, and opaque
+/// [`UserDataHandle`](crate::UserDataHandle)s exposed to KikkoScript as a
+/// first-class structural module record (`mod-name.fn-name arg`).
+#[derive(Debug, Clone)]
+pub struct HostModule {
+    name: String,
+    exports: BTreeMap<String, Data>,
+}
+
+impl HostModule {
+    /// Creates an empty host module bound under lexical name `name`.
+    pub fn new(name: impl Into<String>) -> Self {
+        HostModule {
+            name: name.into(),
+            exports: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the lexical module name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Registers a typed native Rust function on this module.
+    pub fn with_fn<A, R, F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        A: Inject,
+        R: Inject,
+        F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        let qualified = format!("{}.{}", self.name, fn_name);
+        let wrapped = wrap_typed_host_fn(qualified, func);
+        self.exports.insert(fn_name, wrapped);
+        self
+    }
+
+    /// Registers a raw `Data -> Result<Data, String>` native Rust function on
+    /// this module (useful for variadic callbacks or inspecting `UserData`).
+    pub fn with_raw_fn<F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        let qualified = format!("{}.{}", self.name, fn_name);
+        self.exports.insert(fn_name, Data::host_fn(qualified, func));
+        self
+    }
+
+    /// Registers a serialized Rust value on this module.
+    pub fn with_value<T: Inject>(mut self, name: impl Into<String>, value: T) -> Self {
+        self.exports.insert(name.into(), T::serialize(value));
+        self
+    }
+
+    /// Registers an opaque `Send + Sync` Rust object on this module.
+    pub fn with_user_data<T: Any + Send + Sync + 'static>(
+        mut self,
+        name: impl Into<String>,
+        value: T,
+    ) -> Self {
+        self.exports.insert(name.into(), Data::user_data(value));
+        self
+    }
+
+    /// Consumes this module into `(name, Data::Record(exports))`.
+    pub fn into_binding(self) -> (String, Data) {
+        (self.name, Data::record(self.exports))
+    }
+}
+
+fn wrap_typed_host_fn<A, R, F>(name: String, func: F) -> Data
+where
+    A: Inject,
+    R: Inject,
+    F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
+{
+    let diag_name = name.clone();
+    Data::host_fn(name, move |raw| {
+        let preview = raw.clone();
+        let arg = A::deserialize(raw).ok_or_else(|| {
+            format!(
+                "Host function `{}` expected Rust `{}` argument, found `{}`",
+                diag_name,
+                type_name::<A>(),
+                preview
+            )
+        })?;
+        let ret = func(arg)?;
+        Ok(R::serialize(ret))
+    })
 }
 
 impl fmt::Display for HostError {
@@ -151,7 +256,13 @@ pub struct Host<'a> {
     max_frames: usize,
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
-    effect_handlers: Vec<EffectHandler<'a>>,
+    /// Native host functions, values, `UserData`, and `HostModule`s bound in
+    /// lexical scope for every compiled script (sorted deterministically).
+    globals: BTreeMap<String, Data>,
+    /// O(1) direct dispatch table for typed `#[derive(Effect)]` handlers.
+    named_effect_handlers: HashMap<&'static str, EffectHandler<'a>>,
+    /// Fallback handlers covering multiple effects (e.g. `with_io`).
+    fallback_effect_handlers: Vec<EffectHandler<'a>>,
     condition_handlers: Vec<ConditionHandler<'a>>,
     warning_handler: Option<WarningHandler<'a>>,
 }
@@ -173,7 +284,9 @@ impl<'a> Host<'a> {
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
             memory_budget: None,
-            effect_handlers: Vec::new(),
+            globals: BTreeMap::new(),
+            named_effect_handlers: HashMap::new(),
+            fallback_effect_handlers: Vec::new(),
             condition_handlers: Vec::new(),
             warning_handler: None,
         }
@@ -221,17 +334,68 @@ impl<'a> Host<'a> {
         self
     }
 
+    /// Registers a typed native Rust function callable directly inline from
+    /// KikkoScript (`name arg`) with zero effect-suspension overhead.
+    pub fn with_fn<A, R, F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        A: Inject,
+        R: Inject,
+        F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        let wrapped = wrap_typed_host_fn(fn_name.clone(), func);
+        self.globals.insert(fn_name, wrapped);
+        self
+    }
+
+    /// Registers a raw `Data -> Result<Data, String>` native Rust callback
+    /// callable inline from KikkoScript.
+    pub fn with_raw_fn<F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        self.globals
+            .insert(fn_name.clone(), Data::host_fn(fn_name, func));
+        self
+    }
+
+    /// Injects a serialized Rust value as a lexical global binding visible to
+    /// scripts compiled by this host.
+    pub fn with_value<T: Inject>(mut self, name: impl Into<String>, value: T) -> Self {
+        self.globals.insert(name.into(), T::serialize(value));
+        self
+    }
+
+    /// Injects an opaque `Send + Sync` Rust object (`DBPool`, `Regex`, etc.)
+    /// as a lexical global binding visible to scripts compiled by this host.
+    pub fn with_user_data<T: Any + Send + Sync + 'static>(
+        mut self,
+        name: impl Into<String>,
+        value: T,
+    ) -> Self {
+        self.globals.insert(name.into(), Data::user_data(value));
+        self
+    }
+
+    /// Registers a grouped [`HostModule`] bundle, exposing its native functions
+    /// and values as `<module-name>.<item-name>` in KikkoScript.
+    pub fn with_module(mut self, module: HostModule) -> Self {
+        let (name, record) = module.into_binding();
+        self.globals.insert(name, record);
+        self
+    }
+
     /// Grants the standard kernel IO effects (`Write`, `Show`, `Choice`),
     /// routing `Write` payloads into `writer`.
     pub fn with_io(mut self, writer: &'a mut dyn io::Write) -> Self {
-        self.effect_handlers.push(Box::new(move |effect| {
+        self.fallback_effect_handlers.push(Box::new(move |effect| {
             // Leave warnings to `warning_handler` so host warning hooks work
             // even when `with_io` is installed.
             if effect.is_warning() {
                 return None;
             }
-            kernel::handle_io(effect, writer)
-                .map(|res| res.map(ResumeSignal::Value))
+            kernel::handle_io(effect, writer).map(|res| res.map(ResumeSignal::Value))
         }));
         self
     }
@@ -338,33 +502,40 @@ impl<'a> Host<'a> {
         })
     }
 
-    /// Registers a typed handler for an algebraic effect `E` derived via
-    /// `#[derive(Effect)]`, automatically serializing the Rust return value `R`
-    /// back into KikkoScript via [`Inject`].
+    /// Registers a typed O(1)-dispatched handler for an algebraic effect `E`
+    /// derived via `#[derive(Effect)]`, automatically serializing the Rust
+    /// return value `R` back into KikkoScript via [`Inject`].
     pub fn on_effect<E, R, F>(mut self, mut handler: F) -> Self
     where
         E: EffectType,
         R: Inject,
         F: FnMut(E) -> Result<R, String> + 'a,
     {
-        self.effect_handlers.push(Box::new(move |effect| {
-            let payload = effect.matches::<E>()?;
-            Some(handler(payload).map(|ret| ResumeSignal::Value(R::serialize(ret))))
-        }));
+        self.named_effect_handlers.insert(
+            E::NAME,
+            Box::new(move |effect| {
+                let payload = effect.matches::<E>()?;
+                Some(handler(payload).map(|ret| ResumeSignal::Value(R::serialize(ret))))
+            }),
+        );
         self
     }
 
-    /// Registers a typed effect handler returning a full [`ResumeSignal`]
-    /// (allowing the handler to invoke active restarts as well as return values).
+    /// Registers a typed O(1)-dispatched effect handler returning a full
+    /// [`ResumeSignal`] (allowing the handler to invoke active restarts as well
+    /// as return values).
     pub fn on_effect_signal<E, F>(mut self, mut handler: F) -> Self
     where
         E: EffectType,
         F: FnMut(E) -> Result<ResumeSignal, String> + 'a,
     {
-        self.effect_handlers.push(Box::new(move |effect| {
-            let payload = effect.matches::<E>()?;
-            Some(handler(payload))
-        }));
+        self.named_effect_handlers.insert(
+            E::NAME,
+            Box::new(move |effect| {
+                let payload = effect.matches::<E>()?;
+                Some(handler(payload))
+            }),
+        );
         self
     }
 
@@ -392,34 +563,96 @@ impl<'a> Host<'a> {
         self
     }
 
-    /// Compiles a single [`Source`] according to this host's prelude and
-    /// type-checking settings.
-    pub fn compile_source(&self, source: Arc<Source>) -> Result<Closure, HostError> {
-        let closure = match (self.use_prelude, self.typecheck) {
-            (true, true) => compile_with_prelude_checked(source)?.0,
-            (true, false) => compile_with_prelude(source)?,
-            (false, true) => compile_checked(source)?.0,
-            (false, false) => compile(source)?,
-        };
-        Ok(closure)
+    fn global_names(&self) -> Vec<String> {
+        self.globals.keys().cloned().collect()
     }
 
-    /// Compiles a multi-file [`Module`] tree according to this host's prelude
-    /// and type-checking settings.
-    pub fn compile_module(&self, module: &Module) -> Result<Closure, HostError> {
-        let closure = match (self.use_prelude, self.typecheck) {
-            (true, true) => compile_module_with_prelude_checked(module)?.0,
-            (true, false) => compile_module_with_prelude(module)?,
-            (false, true) => compile_module_checked(module)?.0,
-            (false, false) => compile_module(module)?,
+    fn globals_arg(&self) -> Option<Data> {
+        match self.globals.len() {
+            0 => None,
+            1 => self.globals.values().next().cloned(),
+            _ => Some(Data::Tuple(self.globals.values().cloned().collect())),
+        }
+    }
+
+    fn build_fiber(&self, closure: Closure, pass_globals: bool) -> Result<Fiber, HostError> {
+        let mut fiber = if pass_globals {
+            if let Some(arg) = self.globals_arg() {
+                // Top-level compiled wrapper evaluates to `Data::Closure(fn)`
+                // taking `globals_arg`; evaluate those 2 constant/closure ops
+                // and invoke the resulting closure with the host globals.
+                let span = closure.lambda.index_span(0);
+                let wrapper_fn = match Fiber::init(closure).eval()? {
+                    Data::Closure(c) => *c,
+                    other => {
+                        return Err(HostError::TypeMismatch {
+                            expected: "Compiled global-wrapper Closure",
+                            actual: other,
+                        })
+                    }
+                };
+                Fiber::init_call(wrapper_fn, arg, span)
+            } else {
+                Fiber::init(closure)
+            }
+        } else {
+            Fiber::init(closure)
         };
-        Ok(closure)
+        fiber = fiber.with_max_frames(self.max_frames);
+        if let Some(budget) = self.step_budget {
+            fiber = fiber.with_step_budget(budget);
+        }
+        if let Some(mem_budget) = self.memory_budget {
+            fiber = fiber.with_memory_budget(mem_budget);
+        }
+        Ok(fiber)
+    }
+
+    /// Compiles a single [`Source`] into immutable, shareable bytecode
+    /// (`Arc<Lambda>`) according to this host's prelude, type-checking, and
+    /// registered global bindings. Cache the returned [`Lambda`] and execute it
+    /// repeatedly via [`Host::run_bytecode`].
+    pub fn compile_bytecode(&self, source: Arc<Source>) -> Result<Arc<Lambda>, HostError> {
+        let names = self.global_names();
+        let (ast, symbols) = build_source_ast_with_options(source, self.use_prelude, &names)?;
+        let lambda = if self.typecheck {
+            compile_ast_checked(ast, symbols)?.0
+        } else {
+            compile_ast(ast, symbols)?
+        };
+        Ok(lambda)
+    }
+
+    /// Compiles a single [`Source`] according to this host's prelude,
+    /// type-checking, and registered global bindings.
+    pub fn compile_source(&self, source: Arc<Source>) -> Result<Closure, HostError> {
+        Ok(Closure::wrap(self.compile_bytecode(source)?))
+    }
+
+    /// Compiles a multi-file [`Module`] tree according to this host's prelude,
+    /// type-checking, and registered global bindings.
+    pub fn compile_module(&self, module: &Module) -> Result<Closure, HostError> {
+        let names = self.global_names();
+        let (ast, symbols) = build_module_ast_with_options(module, self.use_prelude, &names)?;
+        let lambda = if self.typecheck {
+            compile_ast_checked(ast, symbols)?.0
+        } else {
+            compile_ast(ast, symbols)?
+        };
+        Ok(Closure::wrap(lambda))
+    }
+
+    /// Executes pre-compiled immutable bytecode (`Arc<Lambda>`) directly inside
+    /// a fresh sandboxed [`Fiber`], skipping lexing, parsing, and type checking.
+    pub fn run_bytecode(&mut self, lambda: Arc<Lambda>) -> Result<Data, HostError> {
+        self.run_closure(Closure::wrap(lambda))
     }
 
     /// Executes a pre-compiled [`Closure`] inside a fresh [`Fiber`] configured
     /// with this host's guardrails and registered handlers.
     pub fn run_closure(&mut self, closure: Closure) -> Result<Data, HostError> {
-        self.run_closure_inner(closure, None)
+        let fiber = self.build_fiber(closure, true)?;
+        self.run_fiber_inner(fiber, None)
     }
 
     /// Executes a pre-compiled [`Closure`] while recording every yielded
@@ -430,24 +663,126 @@ impl<'a> Host<'a> {
         closure: Closure,
     ) -> Result<(Data, EffectTrace), HostError> {
         let mut trace = EffectTrace::default();
-        let val = self.run_closure_inner(closure, Some(&mut trace))?;
+        let fiber = self.build_fiber(closure, true)?;
+        let val = self.run_fiber_inner(fiber, Some(&mut trace))?;
         Ok((val, trace))
     }
 
-    fn run_closure_inner(
+    /// Invokes a KikkoScript function value (`Data::Closure` or `Data::HostFn`)
+    /// previously returned by a script with `arg`, reusing all host effects,
+    /// condition hooks, and sandbox guardrails without recompiling the script.
+    pub fn call_fn(&mut self, func: &Data, arg: Data) -> Result<Data, HostError> {
+        match func {
+            Data::Closure(c) => {
+                let span = c.lambda.index_span(0);
+                let mut fiber = Fiber::init_call((**c).clone(), arg, span)
+                    .with_max_frames(self.max_frames);
+                if let Some(budget) = self.step_budget {
+                    fiber = fiber.with_step_budget(budget);
+                }
+                if let Some(mem_budget) = self.memory_budget {
+                    fiber = fiber.with_memory_budget(mem_budget);
+                }
+                self.run_fiber_inner(fiber, None)
+            }
+            Data::HostFn(hf) => hf.invoke(arg).map_err(|msg| {
+                HostError::Runtime(Trace::error(
+                    "HostFn",
+                    &msg,
+                    vec![Span::point(&Source::source("<host>"), 0)],
+                ))
+            }),
+            other => Err(HostError::TypeMismatch {
+                expected: "Function (Closure or HostFn)",
+                actual: other.clone(),
+            }),
+        }
+    }
+
+    /// Typed convenience wrapper over [`Host::call_fn`] that serializes `arg`
+    /// and deserializes the return value into `R: Inject`.
+    pub fn call_fn_as<A: Inject, R: Inject>(
         &mut self,
-        closure: Closure,
+        func: &Data,
+        arg: A,
+    ) -> Result<R, HostError> {
+        let data = self.call_fn(func, A::serialize(arg))?;
+        deserialize_as::<R>(data)
+    }
+
+    /// Looks up exported function `method_name` on a KikkoScript module/record
+    /// value and invokes it with `arg`.
+    pub fn call_method(
+        &mut self,
+        exports: &Data,
+        method_name: &str,
+        arg: Data,
+    ) -> Result<Data, HostError> {
+        let func = match exports {
+            Data::Record(rec) => rec.get(method_name).cloned().ok_or_else(|| {
+                HostError::Runtime(Trace::error(
+                    "Field",
+                    &format!("Exported record has no function `{}`", method_name),
+                    vec![],
+                ))
+            })?,
+            other => {
+                return Err(HostError::TypeMismatch {
+                    expected: "Record (module exports)",
+                    actual: other.clone(),
+                })
+            }
+        };
+        self.call_fn(&func, arg)
+    }
+
+    /// Typed convenience wrapper over [`Host::call_method`].
+    pub fn call_method_as<A: Inject, R: Inject>(
+        &mut self,
+        exports: &Data,
+        method_name: &str,
+        arg: A,
+    ) -> Result<R, HostError> {
+        let data = self.call_method(exports, method_name, A::serialize(arg))?;
+        deserialize_as::<R>(data)
+    }
+
+    fn dispatch_sync_effect(&mut self, effect: &mut RaisedEffect) -> Option<Result<ResumeSignal, String>> {
+        if effect.is_warning() {
+            if let Some(handler) = self.warning_handler.as_mut() {
+                Some(handler(effect))
+            } else {
+                Some(Ok(ResumeSignal::Value(Data::Unit)))
+            }
+        } else if effect.is_condition() {
+            for handler in self.condition_handlers.iter_mut() {
+                if let Some(res) = handler(effect) {
+                    return Some(res);
+                }
+            }
+            None
+        } else {
+            if let Some(handler) = self.named_effect_handlers.get_mut(effect.name()) {
+                if let Some(res) = handler(effect) {
+                    return Some(res);
+                }
+            }
+            for handler in self.fallback_effect_handlers.iter_mut() {
+                if let Some(res) = handler(effect) {
+                    return Some(res);
+                }
+            }
+            None
+        }
+    }
+
+    fn run_fiber_inner(
+        &mut self,
+        mut fiber: Fiber,
         mut record: Option<&mut EffectTrace>,
     ) -> Result<Data, HostError> {
-        let mut fiber = Fiber::init(closure).with_max_frames(self.max_frames);
-        if let Some(budget) = self.step_budget {
-            fiber = fiber.with_step_budget(budget);
-        }
-        if let Some(mem_budget) = self.memory_budget {
-            fiber = fiber.with_memory_budget(mem_budget);
-        }
-
-        let effect_handlers = &mut self.effect_handlers;
+        let named_effect_handlers = &mut self.named_effect_handlers;
+        let fallback_effect_handlers = &mut self.fallback_effect_handlers;
         let condition_handlers = &mut self.condition_handlers;
         let warning_handler = &mut self.warning_handler;
 
@@ -478,10 +813,15 @@ impl<'a> Host<'a> {
                 handled
             } else {
                 let mut handled = None;
-                for handler in effect_handlers.iter_mut() {
-                    if let Some(res) = handler(effect) {
-                        handled = Some(res);
-                        break;
+                if let Some(handler) = named_effect_handlers.get_mut(effect.name()) {
+                    handled = handler(effect);
+                }
+                if handled.is_none() {
+                    for handler in fallback_effect_handlers.iter_mut() {
+                        if let Some(res) = handler(effect) {
+                            handled = Some(res);
+                            break;
+                        }
                     }
                 }
                 handled
@@ -504,6 +844,111 @@ impl<'a> Host<'a> {
         Ok(result)
     }
 
+    /// Runtime-agnostic async driver: steps a pre-compiled [`Closure`] using
+    /// synchronous handlers first and delegating any remaining effects to
+    /// `async_handler` (`std::future::Future`, works on Tokio, async-std, smol,
+    /// or any custom executor with zero runtime crate dependencies!).
+    pub async fn run_closure_async<F, Fut>(
+        &mut self,
+        closure: Closure,
+        mut async_handler: F,
+    ) -> Result<Data, HostError>
+    where
+        F: FnMut(RaisedEffect) -> Fut,
+        Fut: Future<Output = Option<Result<ResumeSignal, String>>>,
+    {
+        let mut fiber = self.build_fiber(closure, true)?;
+        let mut step = fiber.resume_signal(None)?;
+        loop {
+            match step {
+                Step::Done(val) => return Ok(val),
+                Step::Effect(mut effect) => {
+                    let outcome = match self.dispatch_sync_effect(&mut effect) {
+                        Some(res) => Some(res),
+                        None => async_handler(effect.clone()).await,
+                    };
+                    match outcome {
+                        Some(Ok(signal)) => {
+                            step = fiber.resume_signal(Some(signal))?;
+                        }
+                        Some(Err(msg)) => {
+                            let kind = if effect.is_condition() {
+                                "Condition"
+                            } else {
+                                "Effect"
+                            };
+                            let span = fiber.closure.lambda.index_span(fiber.ip.saturating_sub(1));
+                            return Err(HostError::Runtime(Trace::error(kind, &msg, vec![span])));
+                        }
+                        None => {
+                            if effect.is_warning() {
+                                step = fiber.resume_signal(Some(ResumeSignal::Value(Data::Unit)))?;
+                            } else {
+                                let kind = if effect.is_condition() {
+                                    "Condition"
+                                } else {
+                                    "Effect"
+                                };
+                                let span =
+                                    fiber.closure.lambda.index_span(fiber.ip.saturating_sub(1));
+                                return Err(HostError::Runtime(Trace::error(
+                                    kind,
+                                    &effect.format_unhandled(),
+                                    vec![span],
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compiles and asynchronously evaluates a [`Source`] on any Rust async
+    /// runtime.
+    pub async fn eval_source_async<F, Fut>(
+        &mut self,
+        source: Arc<Source>,
+        async_handler: F,
+    ) -> Result<Data, HostError>
+    where
+        F: FnMut(RaisedEffect) -> Fut,
+        Fut: Future<Output = Option<Result<ResumeSignal, String>>>,
+    {
+        let closure = self.compile_source(source)?;
+        self.run_closure_async(closure, async_handler).await
+    }
+
+    /// Compiles and asynchronously evaluates an inline KikkoScript snippet.
+    pub async fn eval_str_async<F, Fut>(
+        &mut self,
+        code: &str,
+        async_handler: F,
+    ) -> Result<Data, HostError>
+    where
+        F: FnMut(RaisedEffect) -> Fut,
+        Fut: Future<Output = Option<Result<ResumeSignal, String>>>,
+    {
+        self.eval_source_async(Source::source(code), async_handler)
+            .await
+    }
+
+    /// Compiles and asynchronously evaluates an inline KikkoScript snippet,
+    /// deserializing its result into `T: Inject`.
+    pub async fn eval_str_async_as<T, F, Fut>(
+        &mut self,
+        code: &str,
+        async_handler: F,
+    ) -> Result<T, HostError>
+    where
+        T: Inject,
+        F: FnMut(RaisedEffect) -> Fut,
+        Fut: Future<Output = Option<Result<ResumeSignal, String>>>,
+    {
+        let data = self.eval_str_async(code, async_handler).await?;
+        deserialize_as::<T>(data)
+    }
+
     /// Deterministically replays a pre-compiled [`Closure`] against a recorded
     /// [`EffectTrace`] with zero real host capabilities, returning
     /// [`HostError::ReplayDivergence`] if the script yields a different effect
@@ -513,14 +958,7 @@ impl<'a> Host<'a> {
         closure: Closure,
         trace: &EffectTrace,
     ) -> Result<Data, HostError> {
-        let mut fiber = Fiber::init(closure).with_max_frames(self.max_frames);
-        if let Some(budget) = self.step_budget {
-            fiber = fiber.with_step_budget(budget);
-        }
-        if let Some(mem_budget) = self.memory_budget {
-            fiber = fiber.with_memory_budget(mem_budget);
-        }
-
+        let mut fiber = self.build_fiber(closure, true)?;
         let mut cursor = 0usize;
         let mut divergence: Option<String> = None;
 

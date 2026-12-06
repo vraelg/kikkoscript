@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::data::Data;
+use crate::data::{Data, HostFnHandle, UserDataHandle};
 
 /// Indicates that a Rust data structure can be serialized to KikkoScript data,
 /// and that KikkoScript data can be deserialized into that datastructure.
@@ -41,6 +41,24 @@ impl_inject! {
     Data where
     from => Some(from),
     into => into,
+}
+
+impl_inject! {
+    UserDataHandle where
+    from => match from {
+        Data::UserData(u) => Some(u),
+        _ => None,
+    },
+    into => Data::UserData(into),
+}
+
+impl_inject! {
+    HostFnHandle where
+    from => match from {
+        Data::HostFn(h) => Some(h),
+        _ => None,
+    },
+    into => Data::HostFn(into),
 }
 
 // Unit type
