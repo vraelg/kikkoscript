@@ -1,0 +1,351 @@
+//! Integration tests for Rust Host embedding, capability sandboxing, Inject, #[derive(Effect)], Send fibers, and VM guardrails.
+use std::fs;
+
+use kikkoscript::*;
+
+#[test]
+fn custom_host_effect_derive_and_unhandled_effect_error() {
+    use kikkoscript::common as kikkoscript_common;
+
+    #[derive(Effect, Debug, PartialEq)]
+    struct AddSecret(i64);
+
+    let src = r#"
+effect AddSecret
+AddSecret 40
+"#;
+    let closure = compile(Source::source(src)).expect("should compile");
+
+    // Running purely without a handler produces an unhandled-effect Trace.
+    let err = run(closure.clone()).expect_err("unhandled effect must error");
+    assert!(err.to_string().contains("Unhandled effect `AddSecret`"));
+
+    // Running with a typed Rust host handler resolves cleanly.
+    let value = run_with_handler(closure, |mut eff| {
+        if let Some(AddSecret(n)) = eff.matches::<AddSecret>() {
+            Ok(Data::Integer(n + 2))
+        } else {
+            Err(format!("Unhandled effect `{}`", eff.name()))
+        }
+    })
+    .expect("custom effect should resolve");
+
+    assert_eq!(value, Data::Integer(42));
+}
+
+#[test]
+fn send_fibers_cross_thread_and_std_errors() {
+    fn assert_send<T: Send>() {}
+    fn assert_send_sync_error<T: std::error::Error + Send + Sync + 'static>() {}
+
+    assert_send::<Fiber>();
+    assert_send::<Closure>();
+    assert_send::<Data>();
+    assert_send::<RaisedEffect>();
+    assert_send::<Module>();
+    assert_send_sync_error::<Syntax>();
+    assert_send_sync_error::<Trace>();
+
+    // Suspend a Fiber mid-execution on the main thread, move it across an OS
+    // thread boundary via `std::thread::spawn`, and resume it on the worker thread!
+    let src = r#"
+effect Ask
+a = Ask ()
+b = Ask ()
+a * 10 + b
+"#;
+    let closure = compile(Source::source(src)).unwrap();
+    let mut fiber = Fiber::init(closure);
+
+    // Step 1 on main thread -> suspends at first `Ask ()`
+    match fiber.resume(None).unwrap() {
+        Step::Effect(eff) => assert_eq!(eff.name(), "Ask"),
+        Step::Done(v) => panic!("expected first Ask effect, got {:?}", v),
+    }
+
+    // Move live suspended `Fiber` to OS thread #2, answer first Ask with 4,
+    // suspend at second Ask, and move it back to main thread!
+    let mut fiber = std::thread::spawn(move || {
+        match fiber.resume(Some(Data::Integer(4))).unwrap() {
+            Step::Effect(eff) => assert_eq!(eff.name(), "Ask"),
+            Step::Done(v) => panic!("expected second Ask effect, got {:?}", v),
+        }
+        fiber
+    })
+    .join()
+    .unwrap();
+
+    // Finish on main thread with second Ask = 2 -> 4 * 10 + 2 = 42
+    match fiber.resume(Some(Data::Integer(2))).unwrap() {
+        Step::Done(val) => assert_eq!(val, Data::Integer(42)),
+        Step::Effect(eff) => panic!("unexpected effect {:?}", eff),
+    }
+
+    // Verify `?` ergonomics into `Box<dyn std::error::Error + Send + Sync>`
+    fn host_wrapper(src: &str) -> Result<Data, Box<dyn std::error::Error + Send + Sync>> {
+        let closure = compile(Source::source(src))?;
+        let val = run(closure)?;
+        Ok(val)
+    }
+    assert!(host_wrapper("1 +").is_err());
+    assert!(host_wrapper("1 / 0").is_err());
+    assert_eq!(host_wrapper("20 + 22").unwrap(), Data::Integer(42));
+}
+
+#[test]
+fn fiber_guardrails_max_frames_and_step_budget() {
+    // Non-tail infinite recursion hits `max_frames` cleanly (no OOM / crash)
+    let src_overflow = r#"
+boom = n -> 1 + boom (n + 1)
+boom 0
+"#;
+    let closure = compile(Source::source(src_overflow)).unwrap();
+    let mut fiber = Fiber::init(closure).with_max_frames(64);
+    let err = fiber.eval().expect_err("must hit StackOverflow guardrail");
+    assert!(
+        err.to_string().contains("StackOverflow"),
+        "unexpected error: {}",
+        err
+    );
+
+    // Infinite tail-recursive loop hits `step_budget` cleanly
+    let src_spin = r#"
+spin = n -> spin (n + 1)
+spin 0
+"#;
+    let closure = compile(Source::source(src_spin)).unwrap();
+    let mut fiber = Fiber::init(closure).with_step_budget(500);
+    let err = fiber.eval().expect_err("must hit Budget guardrail");
+    assert!(
+        err.to_string().contains("Budget"),
+        "unexpected error: {}",
+        err
+    );
+
+    // Step budget also bounds execution inside `handle` child fibers!
+    let src_handled_spin = r#"
+effect Never
+spin = n -> spin (n + 1)
+handle (spin 0) {
+    | Never () -> resume ()
+}
+"#;
+    let closure = compile(Source::source(src_handled_spin)).unwrap();
+    let mut fiber = Fiber::init(closure).with_step_budget(500);
+    let err = fiber.eval().expect_err("must hit Budget inside handle");
+    assert!(
+        err.to_string().contains("Budget"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[test]
+fn host_sandbox_typed_effects_kebab_records_and_restarts() {
+    use std::collections::BTreeMap;
+    use kikkoscript::{
+        kernel::{Log, ReadEnv},
+        Host, HostError, ResumeSignal,
+    };
+
+    // 1. Compile-time proof that `HostError` is `Error + Send + Sync`.
+    fn assert_err_send_sync<E: std::error::Error + Send + Sync>() {}
+    assert_err_send_sync::<HostError>();
+
+    // 2. Custom `#[derive(Effect)]` with `#[effect(name = "Title-Kebab")]`
+    //    and kebab-cased open-record serialization/deserialization!
+    #[derive(kikkoscript::Effect, Debug, Clone, PartialEq)]
+    #[effect(name = "Fetch-Pkg")]
+    struct FetchPkg {
+        pkg_name: String,
+        max_retries: i64,
+    }
+
+    #[derive(kikkoscript::Effect, Debug, Clone, PartialEq)]
+    struct PkgInfo {
+        resolved_name: String,
+        attempt_limit: i64,
+    }
+
+    let mut logs: Vec<Log> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut io_out: Vec<u8> = Vec::new();
+
+    let mut env = BTreeMap::new();
+    env.insert("KIKKO_ENV".into(), "nixos-prod".into());
+
+    // Prepare a temporary sandboxed root directory with a readable file and a
+    // sibling file outside the root to verify traversal rejection.
+    let sandbox_base = std::env::temp_dir().join(format!(
+        "kikkoscript-host-sandbox-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&sandbox_base);
+    let jailed_root = sandbox_base.join("jailed");
+    let pkg_dir = sandbox_base.join("pkg");
+    fs::create_dir_all(&jailed_root).unwrap();
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(jailed_root.join("greeting.txt"), "hello-from-jail").unwrap();
+    fs::write(sandbox_base.join("secret.txt"), "top-secret").unwrap();
+
+    fs::write(
+        pkg_dir.join("helpers.kk"),
+        "format-banner = name -> \"[\" + name + \"]\"\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("main.kk"),
+        "use helpers.{format-banner}\nformat-banner \"kikko\"\n",
+    )
+    .unwrap();
+
+    let result: (String, Option<String>, Option<String>, String, bool, bool, i64) = {
+        let mut host = Host::new()
+            .with_io(&mut io_out)
+            .with_env_map(env)
+            .with_read_root(&jailed_root)
+            .on_effect::<Log, (), _>(|entry| {
+                logs.push(entry);
+                Ok(())
+            })
+            .on_effect::<FetchPkg, PkgInfo, _>(|req| {
+                Ok(PkgInfo {
+                    resolved_name: format!("nix://{}", req.pkg_name),
+                    attempt_limit: req.max_retries + 1,
+                })
+            })
+            .on_warning(|eff| {
+                warnings.push(eff.data().unwrap().to_string());
+                Ok(ResumeSignal::Value(Data::Unit))
+            })
+            .on_condition(|eff| {
+                if eff.restarts().iter().any(|r| r == "use-value") {
+                    Some(Ok(ResumeSignal::InvokeRestart(
+                        "use-value".into(),
+                        Data::Integer(777),
+                    )))
+                } else {
+                    None
+                }
+            });
+
+        let script = r#"
+effect Write
+effect Log
+effect Read-Env
+effect Read-File
+effect Fetch-Pkg
+
+Write "booting\n"
+Log { level: "info", message: "starting-kikko" }
+warn (Deprecated-Flag { flag: "old-mode" })
+
+# Open record passed into `Fetch-Pkg` (extra `extra-tag` field tolerated!)
+info = Fetch-Pkg { pkg-name: "kikko-core", max-retries: 2, extra-tag: True }
+
+env-hit = Read-Env "KIKKO_ENV"
+env-miss = Read-Env "SECRET_UNLISTED"
+
+good-file = unwrap-ok ("missing", Read-File "greeting.txt")
+escaped-blocked = is-err (Read-File "../secret.txt")
+abs-blocked = is-err (Read-File "/etc/hostname")
+
+# Unhandled `first []` bubbles out to Rust `.on_condition`, which invokes `use-value 777`!
+recovered = first []
+
+(
+    info.resolved-name,
+    env-hit,
+    env-miss,
+    good-file,
+    escaped-blocked,
+    abs-blocked,
+    recovered + info.attempt-limit,
+)
+"#;
+        // Deserialize a 7-tuple via nested tuples or BTreeMap/Vec; verify typed return!
+        let raw = host.eval_str(script).expect("host script must succeed");
+        match raw {
+            Data::Tuple(items) => {
+                assert_eq!(items.len(), 7);
+                (
+                    String::deserialize(items[0].clone()).unwrap(),
+                    Option::<String>::deserialize(items[1].clone()).unwrap(),
+                    Option::<String>::deserialize(items[2].clone()).unwrap(),
+                    String::deserialize(items[3].clone()).unwrap(),
+                    bool::deserialize(items[4].clone()).unwrap(),
+                    bool::deserialize(items[5].clone()).unwrap(),
+                    i64::deserialize(items[6].clone()).unwrap(),
+                )
+            }
+            other => panic!("expected 7-tuple, got {:?}", other),
+        }
+    };
+
+    assert_eq!(
+        result,
+        (
+            "nix://kikko-core".into(),
+            Some("nixos-prod".into()),
+            None,
+            "hello-from-jail".into(),
+            true,
+            true,
+            780,
+        )
+    );
+    assert_eq!(String::from_utf8(io_out).unwrap(), "booting\n");
+    assert_eq!(
+        logs,
+        vec![Log {
+            level: "info".into(),
+            message: "starting-kikko".into(),
+        }]
+    );
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("Deprecated-Flag"));
+
+    // 3. Direct typed deserialization (`eval_str_as`, `eval_module_dir_as`) and
+    //    `HostError::TypeMismatch`.
+    let mut typed_host = Host::new();
+    let doubled: Vec<i64> = typed_host
+        .eval_str_as("map (n -> n * 2, range (1, 5))")
+        .unwrap();
+    assert_eq!(doubled, vec![2, 4, 6, 8]);
+
+    let banner: String = typed_host.eval_module_dir_as(&pkg_dir).unwrap();
+    assert_eq!(banner, "[kikko]");
+
+    let mismatch = typed_host.eval_str_as::<i64>("\"not-an-int\"").unwrap_err();
+    assert!(matches!(mismatch, HostError::TypeMismatch { .. }));
+
+    // 4. Static type-checking catches bugs BEFORE running bytecode.
+    let type_err = typed_host.eval_str("1 + \"oops\"").unwrap_err();
+    assert!(matches!(type_err, HostError::Syntax(_)));
+
+    // 5. Resource sandboxing halts infinite loops cleanly via step budget,
+    //    and denies unregistered capabilities by default!
+    let mut sandbox = Host::sandbox(500);
+    let budget_err = sandbox
+        .eval_str("spin = n -> spin (n + 1)\nspin 0\n")
+        .unwrap_err();
+    match budget_err {
+        HostError::Runtime(trace) => assert!(
+            trace.to_string().contains("Budget"),
+            "expected Budget trace, got:\n{}",
+            trace
+        ),
+        other => panic!("expected Budget runtime trace, got {:?}", other),
+    }
+
+    let denied_err = sandbox
+        .eval_str("effect Read-Env\nRead-Env \"PATH\"\n")
+        .unwrap_err();
+    assert!(matches!(denied_err, HostError::Runtime(_)));
+
+    // Silence unused import warning by verifying `ReadEnv::NAME == "Read-Env"`.
+    assert_eq!(<ReadEnv as kikkoscript::EffectType>::NAME, "Read-Env");
+
+    let _ = fs::remove_dir_all(&sandbox_base);
+}
+

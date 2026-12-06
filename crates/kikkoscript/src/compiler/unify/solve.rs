@@ -1,0 +1,672 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{
+    common::{
+        span::Span,
+        ty::{EffectRow, EffectTag, FieldRow, RowVarId, Ty, TyVarId, VarKind},
+    },
+    compiler::syntax::Syntax,
+};
+
+use super::{RowVarState, TyVarState, Unifier};
+
+impl Unifier {
+    // -------------------------------------------------------------------------
+    // Unification (Values, Constrained Kinds, Rémy Field Rows, Effect Rows)
+    // -------------------------------------------------------------------------
+
+    pub(super) fn unify(&mut self, t1: &Ty, t2: &Ty, span: &Span) -> Result<(), Syntax> {
+        let a = self.prune_ty(t1);
+        let b = self.prune_ty(t2);
+
+        match (a, b) {
+            (Ty::Unit, Ty::Unit)
+            | (Ty::Int, Ty::Int)
+            | (Ty::Float, Ty::Float)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::String, Ty::String) => Ok(()),
+
+            (Ty::Var(v1), Ty::Var(v2)) if v1 == v2 => Ok(()),
+            (Ty::Var(v), other) => self.bind_ty_var(v, other, span),
+            (other, Ty::Var(v)) => self.bind_ty_var(v, other, span),
+
+            (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+                if xs.len() != ys.len() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Type mismatch: expected {}-element tuple `{}`, found {}-element tuple `{}`",
+                            xs.len(),
+                            self.resolve_ty(&Ty::Tuple(xs)),
+                            ys.len(),
+                            self.resolve_ty(&Ty::Tuple(ys))
+                        ),
+                        span,
+                    ));
+                }
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    self.unify(x, y, span)?;
+                }
+                Ok(())
+            }
+
+            (Ty::List(x), Ty::List(y)) | (Ty::Set(x), Ty::Set(y)) => self.unify(&x, &y, span),
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                self.unify(&k1, &k2, span)?;
+                self.unify(&v1, &v2, span)
+            }
+
+            (
+                Ty::Function {
+                    arg: a1,
+                    ret: r1,
+                    effect: e1,
+                },
+                Ty::Function {
+                    arg: a2,
+                    ret: r2,
+                    effect: e2,
+                },
+            ) => {
+                self.unify(&a1, &a2, span)?;
+                self.unify(&r1, &r2, span)?;
+                self.unify_effect_row(&e1, &e2, span)
+            }
+
+            (Ty::Record(r1), Ty::Record(r2)) => self.unify_field_row(&r1, &r2, false, span),
+            (Ty::Variant(r1), Ty::Variant(r2)) => self.unify_field_row(&r1, &r2, true, span),
+
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.unify(x, y, span)?;
+                }
+                Ok(())
+            }
+
+            (
+                Ty::EffectHandle {
+                    tag: tag1,
+                    arg: a1,
+                    ret: r1,
+                },
+                Ty::EffectHandle {
+                    tag: tag2,
+                    arg: a2,
+                    ret: r2,
+                },
+            ) => {
+                if tag1 != tag2 {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Type mismatch: cannot unify effect `{}` with distinct effect `{}`",
+                            tag1.name, tag2.name
+                        ),
+                        span,
+                    ));
+                }
+                self.unify(&a1, &a2, span)?;
+                self.unify(&r1, &r2, span)
+            }
+
+            // First-class effect handle passed where a function is expected
+            // (e.g. `map (Ask, [1, 2, 3])`): unifies arg/ret and adds `tag` to effect row.
+            (
+                Ty::EffectHandle {
+                    tag,
+                    arg: ea,
+                    ret: er,
+                },
+                Ty::Function {
+                    arg: fa,
+                    ret: fr,
+                    effect: fe,
+                },
+            )
+            | (
+                Ty::Function {
+                    arg: fa,
+                    ret: fr,
+                    effect: fe,
+                },
+                Ty::EffectHandle {
+                    tag,
+                    arg: ea,
+                    ret: er,
+                },
+            ) => {
+                self.unify(&ea, &fa, span)?;
+                self.unify(&er, &fr, span)?;
+                self.add_effect_tag(&fe, tag, span)
+            }
+
+            // First-class bare label constructor passed where a function is
+            // expected (e.g. `map (Some, [1, 2, 3])`): a single unit-payload
+            // open label `[Tag () | r]` acts as `a -> [Tag a | r']`.
+            (
+                Ty::Variant(row),
+                Ty::Function {
+                    arg: fa,
+                    ret: fr,
+                    effect: _,
+                },
+            )
+            | (
+                Ty::Function {
+                    arg: fa,
+                    ret: fr,
+                    effect: _,
+                },
+                Ty::Variant(row),
+            ) if self.is_bare_label_ctor(&row) => {
+                let (fields, _) = self.flatten_field_row(&row);
+                let tag = fields.into_keys().next().unwrap();
+                let open_tail = self.fresh_field_row();
+                let constructed = Ty::Variant(FieldRow::Extend {
+                    label: tag,
+                    ty: fa,
+                    tail: Box::new(open_tail),
+                });
+                self.unify(&constructed, &fr, span)
+            }
+
+            (
+                Ty::ProtocolHandle { id: id1, .. },
+                Ty::ProtocolHandle { id: id2, .. },
+            ) if id1 == id2 => Ok(()),
+
+            (left, right) => Err(Syntax::error(
+                &format!(
+                    "Type mismatch: cannot unify `{}` with `{}`",
+                    self.resolve_ty(&left),
+                    self.resolve_ty(&right)
+                ),
+                span,
+            )),
+        }
+    }
+
+    pub(super) fn is_bare_label_ctor(&self, row: &FieldRow) -> bool {
+        let (fields, tail) = self.flatten_field_row(row);
+        tail.is_some()
+            && fields.len() == 1
+            && matches!(self.prune_ty(fields.values().next().unwrap()), Ty::Unit)
+    }
+
+    pub(super) fn bind_ty_var(&mut self, var: TyVarId, target: Ty, span: &Span) -> Result<(), Syntax> {
+        let (var_level, var_kind) = match self.ty_vars[var.0] {
+            TyVarState::Unbound { level, kind } => (level, kind),
+            TyVarState::Link(_) => unreachable!("prune_ty returned a linked var"),
+        };
+
+        if let Ty::Var(other) = target {
+            if other == var {
+                return Ok(());
+            }
+            let (other_level, other_kind) = match self.ty_vars[other.0] {
+                TyVarState::Unbound { level, kind } => (level, kind),
+                TyVarState::Link(_) => unreachable!(),
+            };
+            let joined_kind = var_kind.join(other_kind);
+            let min_level = var_level.min(other_level);
+            self.ty_vars[other.0] = TyVarState::Unbound {
+                level: min_level,
+                kind: joined_kind,
+            };
+            self.ty_vars[var.0] = TyVarState::Link(Ty::Var(other));
+            return Ok(());
+        }
+
+        // Validate constraint kind (`Addable` / `Numeric`) against concrete type.
+        match var_kind {
+            VarKind::Any => {}
+            VarKind::Numeric => match &target {
+                Ty::Int | Ty::Float => {}
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Type `{}` does not support numeric operations (expected `Int` or `Float`)",
+                            self.resolve_ty(other)
+                        ),
+                        span,
+                    ))
+                }
+            },
+            VarKind::Addable => match &target {
+                Ty::Int | Ty::Float | Ty::String | Ty::List(_) => {}
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Type `{}` does not support `+` (expected `Int`, `Float`, `String`, or `[a]`)",
+                            self.resolve_ty(other)
+                        ),
+                        span,
+                    ))
+                }
+            },
+        }
+
+        self.occurs_and_adjust_ty(var, var_level, &target, span)?;
+        self.ty_vars[var.0] = TyVarState::Link(target);
+        Ok(())
+    }
+
+    pub(super) fn occurs_and_adjust_ty(
+        &mut self,
+        target_var: TyVarId,
+        target_level: usize,
+        ty: &Ty,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        match self.prune_ty(ty) {
+            Ty::Unit | Ty::Int | Ty::Float | Ty::Bool | Ty::String => Ok(()),
+            Ty::Var(id) => {
+                if id == target_var {
+                    return Err(Syntax::error(
+                        "Infinite type detected during unification (occurs check failed)",
+                        span,
+                    ));
+                }
+                if let TyVarState::Unbound { level, .. } = &mut self.ty_vars[id.0] {
+                    if *level > target_level {
+                        *level = target_level;
+                    }
+                }
+                Ok(())
+            }
+            Ty::Tuple(elems) => {
+                for e in &elems {
+                    self.occurs_and_adjust_ty(target_var, target_level, e, span)?;
+                }
+                Ok(())
+            }
+            Ty::List(elem) | Ty::Set(elem) => {
+                self.occurs_and_adjust_ty(target_var, target_level, &elem, span)
+            }
+            Ty::Map(k, v) => {
+                self.occurs_and_adjust_ty(target_var, target_level, &k, span)?;
+                self.occurs_and_adjust_ty(target_var, target_level, &v, span)
+            }
+            Ty::Function { arg, ret, effect } => {
+                self.occurs_and_adjust_ty(target_var, target_level, &arg, span)?;
+                self.occurs_and_adjust_ty(target_var, target_level, &ret, span)?;
+                let (_, tail) = self.flatten_effect_row(&effect);
+                if let Some(rv) = tail {
+                    if let RowVarState::UnboundEffect { level } = &mut self.row_vars[rv.0] {
+                        if *level > target_level {
+                            *level = target_level;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let (fields, tail) = self.flatten_field_row(&row);
+                for v in fields.values() {
+                    self.occurs_and_adjust_ty(target_var, target_level, v, span)?;
+                }
+                if let Some(rv) = tail {
+                    if let RowVarState::UnboundField { level } = &mut self.row_vars[rv.0] {
+                        if *level > target_level {
+                            *level = target_level;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ty::Named(_, args) => {
+                for a in &args {
+                    self.occurs_and_adjust_ty(target_var, target_level, a, span)?;
+                }
+                Ok(())
+            }
+            Ty::EffectHandle { arg, ret, .. } => {
+                self.occurs_and_adjust_ty(target_var, target_level, &arg, span)?;
+                self.occurs_and_adjust_ty(target_var, target_level, &ret, span)
+            }
+            Ty::ProtocolHandle { .. } => Ok(()),
+        }
+    }
+
+    pub(super) fn occurs_row_in_ty(
+        &mut self,
+        target_row: RowVarId,
+        target_level: usize,
+        ty: &Ty,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        match self.prune_ty(ty) {
+            Ty::Unit | Ty::Int | Ty::Float | Ty::Bool | Ty::String => Ok(()),
+            Ty::Var(id) => {
+                if let TyVarState::Unbound { level, .. } = &mut self.ty_vars[id.0] {
+                    if *level > target_level {
+                        *level = target_level;
+                    }
+                }
+                Ok(())
+            }
+            Ty::Tuple(elems) => {
+                for e in &elems {
+                    self.occurs_row_in_ty(target_row, target_level, e, span)?;
+                }
+                Ok(())
+            }
+            Ty::List(elem) | Ty::Set(elem) => {
+                self.occurs_row_in_ty(target_row, target_level, &elem, span)
+            }
+            Ty::Map(k, v) => {
+                self.occurs_row_in_ty(target_row, target_level, &k, span)?;
+                self.occurs_row_in_ty(target_row, target_level, &v, span)
+            }
+            Ty::Function { arg, ret, effect } => {
+                self.occurs_row_in_ty(target_row, target_level, &arg, span)?;
+                self.occurs_row_in_ty(target_row, target_level, &ret, span)?;
+                let (_, tail) = self.flatten_effect_row(&effect);
+                if let Some(rv) = tail {
+                    if rv == target_row {
+                        return Err(Syntax::error(
+                            "Infinite effect row cycle detected during unification",
+                            span,
+                        ));
+                    }
+                    if let RowVarState::UnboundEffect { level } = &mut self.row_vars[rv.0] {
+                        if *level > target_level {
+                            *level = target_level;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let (fields, tail) = self.flatten_field_row(&row);
+                if let Some(rv) = tail {
+                    if rv == target_row {
+                        return Err(Syntax::error(
+                            "Infinite row type cycle detected during unification",
+                            span,
+                        ));
+                    }
+                    if let RowVarState::UnboundField { level } = &mut self.row_vars[rv.0] {
+                        if *level > target_level {
+                            *level = target_level;
+                        }
+                    }
+                }
+                for v in fields.values() {
+                    self.occurs_row_in_ty(target_row, target_level, v, span)?;
+                }
+                Ok(())
+            }
+            Ty::Named(_, args) => {
+                for a in &args {
+                    self.occurs_row_in_ty(target_row, target_level, a, span)?;
+                }
+                Ok(())
+            }
+            Ty::EffectHandle { arg, ret, .. } => {
+                self.occurs_row_in_ty(target_row, target_level, &arg, span)?;
+                self.occurs_row_in_ty(target_row, target_level, &ret, span)
+            }
+            Ty::ProtocolHandle { .. } => Ok(()),
+        }
+    }
+
+    pub(super) fn row_level(&self, rv: RowVarId) -> usize {
+        match self.row_vars[rv.0] {
+            RowVarState::UnboundField { level } | RowVarState::UnboundEffect { level } => level,
+            _ => unreachable!("row_level called on linked row var"),
+        }
+    }
+
+    /// Rémy row unification for both structural records (`is_variant = false`)
+    /// and open nominal variants (`is_variant = true`).
+    pub(super) fn unify_field_row(
+        &mut self,
+        r1: &FieldRow,
+        r2: &FieldRow,
+        is_variant: bool,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let (fields1, tail1) = self.flatten_field_row(r1);
+        let (fields2, tail2) = self.flatten_field_row(r2);
+
+        // 1. Unify all shared labels.
+        for (k, ty1) in &fields1 {
+            if let Some(ty2) = fields2.get(k) {
+                self.unify(ty1, ty2, span)?;
+            }
+        }
+
+        // 2. Compute asymmetric remainders.
+        let mut only1 = BTreeMap::new();
+        for (k, v) in fields1 {
+            if !fields2.contains_key(&k) {
+                only1.insert(k, v);
+            }
+        }
+        let mut only2 = BTreeMap::new();
+        for (k, v) in fields2 {
+            if !only1.contains_key(&k) {
+                // Keep labels that weren't in `fields1`.
+                only2.insert(k, v);
+            }
+        }
+        // Recompute `only2` strictly against original `r1` keys.
+        let (orig_fields1, _) = self.flatten_field_row(r1);
+        only2.retain(|k, _| !orig_fields1.contains_key(k));
+
+        // Refresh tails in case unifying shared field types linked them!
+        let (_, tail1) = match tail1 {
+            Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
+            None => (BTreeMap::new(), None),
+        };
+        let (_, tail2) = match tail2 {
+            Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
+            None => (BTreeMap::new(), None),
+        };
+
+        let missing_err = |missing: &BTreeMap<String, Ty>| -> Syntax {
+            let names: Vec<&str> = missing.keys().map(String::as_str).collect();
+            if is_variant {
+                Syntax::error(
+                    &format!(
+                        "Unhandled variant label(s): {} (add a matching arm or wildcard `_`)",
+                        names.join(", ")
+                    ),
+                    span,
+                )
+            } else {
+                Syntax::error(
+                    &format!("Record is missing required field(s): {}", names.join(", ")),
+                    span,
+                )
+            }
+        };
+
+        match (only1.is_empty(), only2.is_empty()) {
+            (true, true) => match (tail1, tail2) {
+                (None, None) => Ok(()),
+                (Some(v1), Some(v2)) if v1 == v2 => Ok(()),
+                (Some(v1), Some(v2)) => {
+                    let min_lvl = self.row_level(v1).min(self.row_level(v2));
+                    self.row_vars[v2.0] = RowVarState::UnboundField { level: min_lvl };
+                    self.row_vars[v1.0] = RowVarState::LinkField(FieldRow::Var(v2));
+                    Ok(())
+                }
+                (Some(v), None) | (None, Some(v)) => {
+                    self.row_vars[v.0] = RowVarState::LinkField(FieldRow::Empty);
+                    Ok(())
+                }
+            },
+            (false, true) => {
+                let Some(v2) = tail2 else {
+                    return Err(missing_err(&only1));
+                };
+                if tail1 == Some(v2) {
+                    return Err(Syntax::error("Infinite row cycle detected", span));
+                }
+                let lvl2 = self.row_level(v2);
+                for ty in only1.values() {
+                    self.occurs_row_in_ty(v2, lvl2, ty, span)?;
+                }
+                if let Some(v1) = tail1 {
+                    let min_lvl = self.row_level(v1).min(lvl2);
+                    self.row_vars[v1.0] = RowVarState::UnboundField { level: min_lvl };
+                }
+                self.row_vars[v2.0] = RowVarState::LinkField(FieldRow::from_fields(only1, tail1));
+                Ok(())
+            }
+            (true, false) => {
+                let Some(v1) = tail1 else {
+                    return Err(missing_err(&only2));
+                };
+                if tail2 == Some(v1) {
+                    return Err(Syntax::error("Infinite row cycle detected", span));
+                }
+                let lvl1 = self.row_level(v1);
+                for ty in only2.values() {
+                    self.occurs_row_in_ty(v1, lvl1, ty, span)?;
+                }
+                if let Some(v2) = tail2 {
+                    let min_lvl = self.row_level(v2).min(lvl1);
+                    self.row_vars[v2.0] = RowVarState::UnboundField { level: min_lvl };
+                }
+                self.row_vars[v1.0] = RowVarState::LinkField(FieldRow::from_fields(only2, tail2));
+                Ok(())
+            }
+            (false, false) => {
+                let Some(v1) = tail1 else {
+                    return Err(missing_err(&only2));
+                };
+                let Some(v2) = tail2 else {
+                    return Err(missing_err(&only1));
+                };
+                if v1 == v2 {
+                    return Err(Syntax::error("Infinite row cycle detected", span));
+                }
+                let lvl1 = self.row_level(v1);
+                let lvl2 = self.row_level(v2);
+                for ty in only2.values() {
+                    self.occurs_row_in_ty(v1, lvl1, ty, span)?;
+                }
+                for ty in only1.values() {
+                    self.occurs_row_in_ty(v2, lvl2, ty, span)?;
+                }
+                let fresh_id = RowVarId(self.row_vars.len());
+                self.row_vars.push(RowVarState::UnboundField {
+                    level: lvl1.min(lvl2),
+                });
+                self.row_vars[v1.0] =
+                    RowVarState::LinkField(FieldRow::from_fields(only2, Some(fresh_id)));
+                self.row_vars[v2.0] =
+                    RowVarState::LinkField(FieldRow::from_fields(only1, Some(fresh_id)));
+                Ok(())
+            }
+        }
+    }
+
+    /// Extensible set-based effect row unification (Koka / Leijen style).
+    pub(super) fn unify_effect_row(
+        &mut self,
+        r1: &EffectRow,
+        r2: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let (tags1, tail1) = self.flatten_effect_row(r1);
+        let (tags2, tail2) = self.flatten_effect_row(r2);
+
+        let only1: BTreeSet<EffectTag> = tags1.difference(&tags2).cloned().collect();
+        let only2: BTreeSet<EffectTag> = tags2.difference(&tags1).cloned().collect();
+
+        let eff_err = |missing: &BTreeSet<EffectTag>| -> Syntax {
+            let names: Vec<&str> = missing.iter().map(|t| t.name.as_str()).collect();
+            Syntax::error(
+                &format!("Effect mismatch: unhandled effect(s) `<{}>`", names.join(", ")),
+                span,
+            )
+        };
+
+        match (only1.is_empty(), only2.is_empty()) {
+            (true, true) => match (tail1, tail2) {
+                (None, None) => Ok(()),
+                (Some(v1), Some(v2)) if v1 == v2 => Ok(()),
+                (Some(v1), Some(v2)) => {
+                    let min_lvl = self.row_level(v1).min(self.row_level(v2));
+                    self.row_vars[v2.0] = RowVarState::UnboundEffect { level: min_lvl };
+                    self.row_vars[v1.0] = RowVarState::LinkEffect(EffectRow::Var(v2));
+                    Ok(())
+                }
+                (Some(v), None) | (None, Some(v)) => {
+                    self.row_vars[v.0] = RowVarState::LinkEffect(EffectRow::Empty);
+                    Ok(())
+                }
+            },
+            (false, true) => {
+                let Some(v2) = tail2 else {
+                    return Err(eff_err(&only1));
+                };
+                if tail1 == Some(v2) {
+                    return Err(Syntax::error("Infinite effect row cycle detected", span));
+                }
+                if let Some(v1) = tail1 {
+                    let min_lvl = self.row_level(v1).min(self.row_level(v2));
+                    self.row_vars[v1.0] = RowVarState::UnboundEffect { level: min_lvl };
+                }
+                self.row_vars[v2.0] = RowVarState::LinkEffect(EffectRow::from_tags(only1, tail1));
+                Ok(())
+            }
+            (true, false) => {
+                let Some(v1) = tail1 else {
+                    return Err(eff_err(&only2));
+                };
+                if tail2 == Some(v1) {
+                    return Err(Syntax::error("Infinite effect row cycle detected", span));
+                }
+                if let Some(v2) = tail2 {
+                    let min_lvl = self.row_level(v2).min(self.row_level(v1));
+                    self.row_vars[v2.0] = RowVarState::UnboundEffect { level: min_lvl };
+                }
+                self.row_vars[v1.0] = RowVarState::LinkEffect(EffectRow::from_tags(only2, tail2));
+                Ok(())
+            }
+            (false, false) => {
+                let Some(v1) = tail1 else {
+                    return Err(eff_err(&only2));
+                };
+                let Some(v2) = tail2 else {
+                    return Err(eff_err(&only1));
+                };
+                if v1 == v2 {
+                    return Err(Syntax::error("Infinite effect row cycle detected", span));
+                }
+                let fresh_id = RowVarId(self.row_vars.len());
+                let min_lvl = self.row_level(v1).min(self.row_level(v2));
+                self.row_vars
+                    .push(RowVarState::UnboundEffect { level: min_lvl });
+                self.row_vars[v1.0] =
+                    RowVarState::LinkEffect(EffectRow::from_tags(only2, Some(fresh_id)));
+                self.row_vars[v2.0] =
+                    RowVarState::LinkEffect(EffectRow::from_tags(only1, Some(fresh_id)));
+                Ok(())
+            }
+        }
+    }
+
+    /// Constrains `eff_row` to include `tag` (if not already present).
+    pub(super) fn add_effect_tag(
+        &mut self,
+        eff_row: &EffectRow,
+        tag: EffectTag,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let (tags, _) = self.flatten_effect_row(eff_row);
+        if tags.contains(&tag) {
+            return Ok(());
+        }
+        let tail = self.fresh_effect_row();
+        let required = EffectRow::Extend {
+            tag,
+            tail: Box::new(tail),
+        };
+        self.unify_effect_row(eff_row, &required, span)
+    }
+
+}

@@ -1,0 +1,1187 @@
+//! Integration tests for algebraic effects, delimited continuations, Lisp conditions/restarts, defer, prelude, and REPL sessions.
+use std::path::PathBuf;
+
+use kikkoscript::*;
+
+#[test]
+fn algebraic_effects_write_show_and_choice() {
+    let src = r#"
+effect Write
+effect Show
+effect Choice
+
+println = item -> {
+    string = Show item + "\n"
+    Write string
+}
+
+fib = n -> {
+    branch = Choice (n <= 1, () -> n, () -> fib (n - 1) + fib (n - 2))
+    branch ()
+}
+
+result = fib 10
+println result
+result
+"#;
+    let closure = compile(Source::source(src)).expect("should compile");
+    let mut output = Vec::new();
+    let value = run_with_handler(closure, |mut eff| {
+        kernel::handle_io(&mut eff, &mut output)
+            .unwrap_or_else(|| Err(format!("Unhandled effect `{}`", eff.name())))
+    })
+    .expect("should execute effects");
+
+    assert_eq!(value, Data::Integer(55));
+    assert_eq!(String::from_utf8(output).unwrap(), "55\n");
+}
+
+#[test]
+fn in_language_algebraic_effect_handlers_continuations_and_generators() {
+    // 1. Fallible payload patterns, resuming, aborting, stateful logging,
+    //    deep post-processing, scoped nominal `EffectId` isolation, and
+    //    first-class generator coroutines (`Yield` -> `Next (val, () -> resume ())`).
+    let src = r#"
+effect Ask
+effect Fail
+effect Write
+effect Bump
+effect Yield
+
+# Resuming + fallible payload patterns
+res_ask = handle (Ask 0 + Ask 5) {
+    | Ask 0 -> resume 100
+    | Ask n -> resume (n * 2)
+}
+
+# Aborting handler (try/catch style)
+res_abort = handle (Fail "boom" + 999) {
+    | Fail msg -> "caught: " + msg
+}
+
+# Mocking `Write` purely in-language with stateful log accumulation
+mut log = []
+res_log = handle {
+    Write "hello "
+    Write "world"
+    42
+} {
+    | Write msg -> {
+        log := [..log, msg]
+        resume ()
+    }
+}
+
+# Deep post-processing handler: each `Bump ()` resumes with 10 and adds 1 on return
+res_post = handle (Bump () + Bump ()) {
+    | Bump () -> resume 10 + 1
+}
+
+# Scoped nominal `EffectId` isolation across modules AND functor instances
+m1 = mod {
+    effect Read
+    get = () -> Read ()
+}
+m2 = mod {
+    effect Read
+    get = () -> Read ()
+}
+res_scoped = handle {
+    handle (m1.get () + m2.get ()) {
+        | m1.Read () -> resume 10
+    }
+} {
+    | m2.Read () -> resume 32
+}
+
+make_cell = () -> mod {
+    effect Get
+    get = () -> Get ()
+}
+c1 = make_cell ()
+c2 = make_cell ()
+res_gen_id = handle {
+    handle (c1.get () * c2.get ()) {
+        | c1.Get () -> resume 6
+    }
+} {
+    | c2.Get () -> resume 7
+}
+
+# First-class generator coroutine by capturing `resume` in a closure!
+gen = () -> {
+    Yield 10
+    Yield 20
+    Yield 30
+}
+collect = step -> match step {
+    | Done ()          -> []
+    | Next (val, next) -> [val, ..(collect (next ()))]
+}
+first_step = handle {
+    gen ()
+    Done ()
+} {
+    | Yield x -> Next (x, () -> resume ())
+}
+yielded = collect first_step
+
+(res_ask, res_abort, res_log, log, res_post, res_scoped, res_gen_id, yielded)
+"#;
+    let closure = compile(Source::source(src)).expect("handle expressions should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(110),
+            Data::String("caught: boom".into()),
+            Data::Integer(42),
+            Data::list(vec![
+                Data::String("hello ".into()),
+                Data::String("world".into()),
+            ]),
+            Data::Integer(22),
+            Data::Integer(42),
+            Data::Integer(42),
+            Data::list(vec![
+                Data::Integer(10),
+                Data::Integer(20),
+                Data::Integer(30),
+            ]),
+        ])
+    );
+
+    // 2. Nested forwarding through inner `handle` -> outer `handle` -> Rust host `Write`!
+    let src_nested_host = r#"
+effect Write
+effect Log
+effect Ask
+
+mut logs = []
+val = handle {
+    handle {
+        Write "host:"
+        Log "inner"
+        a = Ask ()
+        Write "done"
+        a + 1
+    } {
+        | Ask () -> resume 41
+    }
+} {
+    | Log msg -> {
+        logs := [..logs, msg]
+        resume ()
+    }
+}
+(val, logs)
+"#;
+    let closure = compile(Source::source(src_nested_host)).unwrap();
+    let mut host_out = Vec::new();
+    let got = run_with_handler(closure, |mut eff| {
+        kernel::handle_io(&mut eff, &mut host_out)
+            .unwrap_or_else(|| Err(format!("Unhandled effect `{}`", eff.name())))
+    })
+    .unwrap();
+    assert_eq!(
+        got,
+        Data::Tuple(vec![
+            Data::Integer(42),
+            Data::list(vec![Data::String("inner".into())]),
+        ])
+    );
+    assert_eq!(String::from_utf8(host_out).unwrap(), "host:done");
+
+    // 3. 10,000 tail-resumptive effects run in O(1) stack space via TCO
+    let src_tco_eff = r#"
+effect Tick
+count = n -> if n == 0 { 0 } else {
+    Tick ()
+    count (n - 1)
+}
+mut ticks = 0
+handle count 10000 {
+    | Tick () -> {
+        ticks := ticks + 1
+        resume ()
+    }
+}
+ticks
+"#;
+    let closure = compile(Source::source(src_tco_eff)).unwrap();
+    assert!(closure.lambda.verify());
+    assert_eq!(run(closure).unwrap(), Data::Integer(10000));
+
+    // 4. Invoking a one-shot continuation twice raises a clean runtime Trace
+    let src_double_resume = r#"
+effect Ping
+handle (Ping ()) {
+    | Ping () -> {
+        r = resume
+        r ()
+        r ()
+    }
+}
+"#;
+    let err = run(compile(Source::source(src_double_resume)).unwrap())
+        .expect_err("double-resume must raise Trace");
+    assert!(err.to_string().contains("already been invoked"));
+}
+
+#[test]
+fn conditions_system_restarts_policies_and_introspection() {
+    // Classic Common Lisp three-role log parser:
+    //   - `parse-entry` detects bad entries and offers `use-value` + `skip-entry` restarts
+    //   - `parse-all` wraps the batch and offers an outer `abort-batch` restart
+    //   - High-level callers choose completely different recovery policies without
+    //     touching either low-level function.
+    let src = r#"
+parse-entry = raw -> restart {
+    match raw {
+        | "10" -> Ok 10
+        | "30" -> Ok 30
+        | other -> raise (Malformed-Entry { raw: other })
+    }
+} {
+    | use-value v  -> Ok v
+    | skip-entry _ -> Skipped
+}
+
+parse-all = items -> restart {
+    loop = xs -> match xs {
+        | [] -> []
+        | [head, ..tail] -> [parse-entry head] + loop tail
+    }
+    loop items
+} {
+    | abort-batch reason -> [Aborted reason]
+}
+
+entries = ["10", "bad", "30"]
+
+# Policy 1: substitute a fallback value via parameterized restart
+with-fallback = handle (parse-all entries) {
+    | Malformed-Entry _ -> invoke-restart ("use-value", 0)
+}
+
+# Policy 2: skip malformed entries via zero-arg restart shorthand
+with-skip = handle (parse-all entries) {
+    | Malformed-Entry _ -> invoke-restart "skip-entry"
+}
+
+# Policy 3: abort the entire batch via the outer `parse-all` restart
+with-abort = handle (parse-all entries) {
+    | Malformed-Entry { raw: r } -> invoke-restart ("abort-batch", r)
+}
+
+# Policy 4: dynamically inspect active restarts (innermost first!)
+mut observed-restarts = []
+mut has-skip = False
+mut has-nope = True
+with-introspect = handle (parse-all entries) {
+    | Malformed-Entry _ -> {
+        observed-restarts := available-restarts
+        has-skip := has-restart "skip-entry"
+        has-nope := has-restart "does-not-exist"
+        if has-restart "use-value" {
+            invoke-restart ("use-value", 99)
+        } else {
+            invoke-restart "skip-entry"
+        }
+    }
+}
+
+# Policy 5: handler-case style direct abort (omit resume / invoke-restart)
+with-direct-abort = handle (parse-all entries) {
+    | Malformed-Entry { raw: r } -> Failed r
+}
+
+(
+    with-fallback,
+    with-skip,
+    with-abort,
+    observed-restarts,
+    has-skip,
+    has-nope,
+    with-introspect,
+    with-direct-abort,
+)
+"#;
+    let closure = compile(Source::source(src)).expect("conditions program should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::list(vec![
+                Data::Label("Ok".into(), Box::new(Data::Integer(10))),
+                Data::Label("Ok".into(), Box::new(Data::Integer(0))),
+                Data::Label("Ok".into(), Box::new(Data::Integer(30))),
+            ]),
+            Data::list(vec![
+                Data::Label("Ok".into(), Box::new(Data::Integer(10))),
+                Data::Label("Skipped".into(), Box::new(Data::Unit)),
+                Data::Label("Ok".into(), Box::new(Data::Integer(30))),
+            ]),
+            Data::list(vec![Data::Label(
+                "Aborted".into(),
+                Box::new(Data::String("bad".into())),
+            )]),
+            Data::list(vec![
+                Data::String("use-value".into()),
+                Data::String("skip-entry".into()),
+                Data::String("abort-batch".into()),
+            ]),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::list(vec![
+                Data::Label("Ok".into(), Box::new(Data::Integer(10))),
+                Data::Label("Ok".into(), Box::new(Data::Integer(99))),
+                Data::Label("Ok".into(), Box::new(Data::Integer(30))),
+            ]),
+            Data::Label("Failed".into(), Box::new(Data::String("bad".into()))),
+        ])
+    );
+}
+
+#[test]
+fn conditions_decline_observation_warnings_and_effect_isolation() {
+    // 1. Non-unwinding observation with `decline ()` across an unrelated
+    //    intermediate `effect Ask` handler preserves all live restarts!
+    let src_decline = r#"
+effect Ask
+
+mut audit-log = []
+result = handle (
+    handle (
+        handle (
+            restart {
+                base = Ask ()
+                val = raise (Bad-Input { seen: base })
+                base + val
+            } {
+                | use-value v -> v + 100
+            }
+        ) {
+            | Ask () -> resume 7
+        }
+    ) {
+        | Bad-Input { seen: s } -> {
+            audit-log := audit-log + [s]
+            decline ()
+        }
+    }
+) {
+    | Bad-Input { seen: s } -> invoke-restart ("use-value", s * 2)
+}
+
+# Non-tail `decline ()` also wraps the resumed result cleanly
+wrapped = handle (
+    handle (
+        restart (raise (Step 5)) {
+            | use-value v -> v
+        }
+    ) {
+        | Step _ -> (decline ()) + 1000
+    }
+) {
+    | Step n -> invoke-restart ("use-value", n * 2)
+}
+
+(audit-log, result, wrapped)
+"#;
+    let closure = compile(Source::source(src_decline)).expect("decline program should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::list(vec![Data::Integer(7)]),
+            Data::Integer(114),
+            Data::Integer(1010),
+        ])
+    );
+
+    // 2. Advisory `warn`, `| Warning w -> ...`, strict-warnings promotion,
+    //    and `| Condition c -> ...` catch-all isolated from lexical `effect Ask`.
+    let src_warnings = r#"
+effect Ask
+
+# Unhandled warning auto-resumes with ()
+unhandled-warn = {
+    warn (Deprecated { api: "v1" })
+    42
+}
+
+# `| Warning w -> ...` intercepts warnings while leaving `raise` untouched
+mut seen-warnings = []
+warning-filter = handle (
+    handle {
+        warn (Deprecated { api: "old-fn" })
+        raise (Serious 9)
+    } {
+        | Warning w -> {
+            seen-warnings := seen-warnings + [w]
+            resume ()
+        }
+    }
+) {
+    | Serious n -> resume (n * 2)
+}
+
+# Strict warnings mode: promote `Warning` to a serious `raise` condition
+strict-warnings = handle (
+    handle {
+        warn (Deprecated { api: "strict-api" })
+        999
+    } {
+        | Warning w -> raise w
+    }
+) {
+    | Deprecated { api: name } -> name
+}
+
+# `| Condition c -> ...` catches any condition without swallowing `effect Ask`
+catch-all = handle (
+    handle {
+        a = Ask ()
+        b = raise (Custom-Err a)
+        a + b
+    } {
+        | Condition c -> match c {
+            | Custom-Err n -> resume (n * 10)
+            | _ -> decline ()
+        }
+    }
+) {
+    | Ask () -> resume 3
+}
+
+(unhandled-warn, seen-warnings, warning-filter, strict-warnings, catch-all)
+"#;
+    let closure = compile(Source::source(src_warnings)).expect("warnings program should compile");
+    assert!(closure.lambda.verify());
+    let mut dep_fields = std::collections::BTreeMap::new();
+    dep_fields.insert("api".into(), Data::String("old-fn".into()));
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(42),
+            Data::list(vec![Data::Label(
+                "Deprecated".into(),
+                Box::new(Data::record(dep_fields)),
+            )]),
+            Data::Integer(18),
+            Data::String("strict-api".into()),
+            Data::Integer(33),
+        ])
+    );
+}
+
+#[test]
+fn conditions_builtin_vm_recovery_and_rust_host_restarts() {
+    // 1. Built-in recoverable VM conditions: Zero-Div (/ and %), Missing-Field, Match-Fail
+    let src_builtin = r#"
+div-rec = handle (10 / 0 + 5) {
+    | Zero-Div { dividend: d, op: "/" } -> resume d
+}
+rem-rec = handle (10 % 0) {
+    | Zero-Div { op: "%" } -> resume 0
+}
+fdiv-rec = handle (10.0 / 0.0) {
+    | Zero-Div _ -> resume 1.5
+}
+field-rec = handle ({ host: "localhost" }.port) {
+    | Missing-Field { field: "port" } -> resume 8080
+}
+match-rec = handle (match Some 7 { | None -> 0 }) {
+    | Match-Fail { value: Some n } -> resume (n * 100)
+}
+(div-rec, rem-rec, fdiv-rec, field-rec, match-rec)
+"#;
+    let closure = compile(Source::source(src_builtin)).expect("builtin recovery should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(15),
+            Data::Integer(0),
+            Data::Float(1.5),
+            Data::Integer(8080),
+            Data::Integer(700),
+        ])
+    );
+
+    // 2. Unhandled condition inside `restart` reports descriptive message + available restarts
+    let err_unhandled = run(compile(Source::source(
+        r#"
+restart (10 / 0) {
+    | use-value v -> v
+    | use-zero _  -> 0
+}
+"#,
+    ))
+    .unwrap())
+    .expect_err("unhandled Zero-Div must error");
+    let err_msg = err_unhandled.to_string();
+    assert!(
+        err_msg.contains("Zero-Div")
+            && err_msg.contains("use-value")
+            && err_msg.contains("use-zero"),
+        "expected Zero-Div with available restarts, got:\n{}",
+        err_msg
+    );
+
+    // 3. Rust host interactive restart recovery across an OS thread boundary!
+    let src_host = r#"
+restart {
+    restart {
+        raise (Config-Missing { key: "port" })
+    } {
+        | use-value v -> v
+    }
+} {
+    | use-default _ -> 3000
+}
+"#;
+    let closure = compile(Source::source(src_host)).unwrap();
+    assert!(closure.lambda.verify());
+    let mut fiber = Fiber::init(closure);
+    match fiber.resume(None).unwrap() {
+        Step::Effect(eff) => {
+            assert!(eff.is_condition());
+            assert!(!eff.is_warning());
+            assert_eq!(eff.restarts(), &["use-value".to_string(), "use-default".to_string()]);
+        }
+        Step::Done(v) => panic!("expected condition, got {:?}", v),
+    }
+
+    // Move suspended Fiber with nested PendingResume::Restart frames to another OS thread
+    let recovered = std::thread::spawn(move || {
+        fiber
+            .resume_signal(Some(kikkoscript::ResumeSignal::InvokeRestart(
+                "use-value".into(),
+                Data::Integer(8443),
+            )))
+            .unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(recovered, Step::Done(Data::Integer(8443)));
+
+    // 4. Error guardrails: nonexistent restart & double-consumption after resume
+    let err_missing_restart = run(compile(Source::source(
+        r#"
+handle (raise (Oops 1)) {
+    | Oops _ -> invoke-restart ("nope", 0)
+}
+"#,
+    ))
+    .unwrap())
+    .expect_err("nonexistent restart must return crisp Trace error");
+    assert!(
+        err_missing_restart.to_string().contains("Restart")
+            && err_missing_restart.to_string().contains("nope"),
+        "unexpected error:\n{}",
+        err_missing_restart
+    );
+
+    let err_double_use = run(compile(Source::source(
+        r#"
+handle (raise (Oops 1)) {
+    | Oops _ -> {
+        a = resume 10
+        decline ()
+    }
+}
+"#,
+    ))
+    .unwrap())
+    .expect_err("calling decline after resume must error");
+    assert!(
+        err_double_use.to_string().contains("already been invoked"),
+        "unexpected error:\n{}",
+        err_double_use
+    );
+}
+
+#[test]
+fn immutability_by_default_explicit_mut_and_state_effect() {
+    let src = r#"
+# 1. Plain `=` inside a closure shadows locally and NEVER mutates outer bindings
+pi = 2.7
+try-shadow = () -> () -> {
+    pi = 3.14
+    pi
+}
+inner-pi = try-shadow () ()
+
+# 2. Same-scope shadowing preserves values captured by earlier closures
+x = 1
+read-old = () -> x
+x = x + 10
+read-new = () -> x
+
+# 3. Type-changing shadowing in the same scope
+v = 10
+v = "ten"
+v = n -> n + 1
+v-res = v 41
+
+# 4. Branch-scoped shadowing in `if` and `match` never leaks out
+base = 100
+from-if = if True {
+    base = 200
+    base
+} else {
+    300
+}
+from-match = match Some 5 {
+    | Some base -> {
+        base = base + 10
+        base
+    }
+    | None -> 0
+}
+
+# 5. Shadowed top-level module bindings export their final value cleanly
+shadow-mod = mod {
+    val = 1
+    val = val + 41
+}
+
+# 6. Explicit `mut` + `:=` works across closures, `if` branches, and tuple swaps,
+#    while plain `=` in a nested function still shadows instead of mutating!
+mut count = 0
+inc = () -> { count := count + 1 }
+shadow-not-mutate = () -> {
+    count = 999
+    count
+}
+inc ()
+shadowed-count = shadow-not-mutate ()
+if True { count := count + 1 }
+mut (a, b) = (10, 20)
+(a, b) := (b, a)
+
+# 7. Idiomatic pure zero-`mut` state via algebraic effects!
+effect Get
+effect Put
+
+# Pure state-passing handler (Rich Hickey + Isaac Clayton style, zero `mut`!)
+with-state = (init, thunk) -> {
+    runner = handle {
+        res = thunk ()
+        s -> (res, s)
+    } {
+        | Get () -> s -> (resume s) s
+        | Put s2 -> _ -> (resume ()) s2
+    }
+    runner init
+}
+
+state-result = with-state (10, () -> {
+    first = Get ()
+    Put (first * 2)
+    second = Get ()
+    Put (second + 5)
+    first + second
+})
+
+(
+    inner-pi,
+    pi,
+    read-old (),
+    read-new (),
+    v-res,
+    base,
+    from-if,
+    from-match,
+    shadow-mod.val,
+    count,
+    shadowed-count,
+    (a, b),
+    state-result,
+)
+"#;
+    let closure = compile(Source::source(src)).expect("immutability test program should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Float(3.14),
+            Data::Float(2.7),
+            Data::Integer(1),
+            Data::Integer(11),
+            Data::Integer(42),
+            Data::Integer(100),
+            Data::Integer(200),
+            Data::Integer(15),
+            Data::Integer(42),
+            Data::Integer(2),
+            Data::Integer(999),
+            Data::Tuple(vec![Data::Integer(20), Data::Integer(10)]),
+            Data::Tuple(vec![Data::Integer(30), Data::Integer(25)]),
+        ])
+    );
+
+    // 8. Attempting `:=` on an immutable binding yields a crisp compile-time error
+    let err_immut = compile(Source::source("x = 1\nx := 2"))
+        .expect_err("mutating immutable variable must fail at compile time");
+    let msg_immut = err_immut.to_string();
+    assert!(
+        msg_immut.contains("Cannot mutate immutable variable `x`")
+            && msg_immut.contains("mut x = ..."),
+        "unexpected immutable mutation error:\n{}",
+        msg_immut
+    );
+
+    // 9. Attempting `:=` on an immutable variable from an inner closure also fails
+    let err_closure = compile(Source::source("x = 1\nf = () -> { x := 2 }\nf ()"))
+        .expect_err("mutating outer immutable variable from closure must fail");
+    assert!(
+        err_closure
+            .to_string()
+            .contains("Cannot mutate immutable variable `x`"),
+        "unexpected closure mutation error:\n{}",
+        err_closure
+    );
+
+    // 10. Attempting `:=` on an undeclared variable yields a clear compile-time error
+    let err_undef = compile(Source::source("ghost := 42"))
+        .expect_err("mutating undeclared variable must fail");
+    assert!(
+        err_undef
+            .to_string()
+            .contains("Cannot mutate undeclared variable `ghost`"),
+        "unexpected undeclared mutation error:\n{}",
+        err_undef
+    );
+}
+
+#[test]
+fn standard_prelude_lists_conditions_state_and_macros() {
+    let src = r#"
+# Short-circuiting prelude macros (must NOT trigger 1 / 0)
+sc-and = and False (1 / 0)
+sc-or  = or True (1 / 0)
+w-val  = when True { 7 }
+u-val  = unless False { 8 }
+
+# Combinators & tail-recursive immutable list ops
+nums = range (1, 6)
+evens-doubled = map (x -> x * 2, filter (x -> x % 2 == 0, nums))
+sum = fold (0, (acc, x) -> acc + x, nums)
+right-diff = fold-right (0, (x, acc) -> x - acc, [1, 2, 3])
+flat = flat-map (x -> [x, x * 10], [1, 2])
+found = find (x -> x > 3, nums)
+zipped = zip (take (2, nums), drop (3, nums))
+comp = compose (x -> x + 1, x -> x * 2) 10
+
+# Condition-first partial accessors & restarts
+h-ok = head nums
+t-ok = tail [10, 20, 30]
+a-ok = at (2, [10, 20, 30])
+h-fallback = with-default (99, () -> head [])
+a-fallback = with-default (-1, () -> at (9, [1, 2]))
+u-fallback = with-default ("safe", () -> unwrap None)
+err-caught = match try-condition (() -> unwrap (Err "boom")) {
+    | Err (Unwrap-Err { error: e }) -> e
+    | _ -> "unexpected"
+}
+
+# Warning combinators
+(warn-res, warn-list) = collect-warnings (() -> {
+    warn (Deprecated "old-a")
+    warn (Deprecated "old-b")
+    123
+})
+strict-res = match try-condition (() -> strict-warnings (() -> { warn (Old 1); 0 })) {
+    | Err (Old n) -> n
+    | _ -> -1
+}
+
+# Pure algebraic State combinator (zero `mut`)
+state-res = run-state (10, () -> {
+    a = get-state ()
+    modify-state (s -> s * 3)
+    b = get-state ()
+    put-state (b + 1)
+    a + b
+})
+
+(
+    sc-and,
+    sc-or,
+    w-val,
+    u-val,
+    evens-doubled,
+    sum,
+    right-diff,
+    flat,
+    found,
+    zipped,
+    comp,
+    length nums,
+    any (x -> x == 4, nums),
+    all (x -> x > 0, nums),
+    h-ok,
+    t-ok,
+    a-ok,
+    h-fallback,
+    a-fallback,
+    u-fallback,
+    err-caught,
+    warn-res,
+    length warn-list,
+    strict-res,
+    state-res,
+)
+"#;
+    let closure = kikkoscript::compile_with_prelude(Source::source(src))
+        .expect("prelude program should compile");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Integer(7),
+            Data::Integer(8),
+            Data::list(vec![Data::Integer(4), Data::Integer(8)]),
+            Data::Integer(15),
+            Data::Integer(2),
+            Data::list(vec![
+                Data::Integer(1),
+                Data::Integer(10),
+                Data::Integer(2),
+                Data::Integer(20),
+            ]),
+            Data::Label("Some".into(), Box::new(Data::Integer(4))),
+            Data::list(vec![
+                Data::Tuple(vec![Data::Integer(1), Data::Integer(4)]),
+                Data::Tuple(vec![Data::Integer(2), Data::Integer(5)]),
+            ]),
+            Data::Integer(21),
+            Data::Integer(5),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Integer(1),
+            Data::list(vec![Data::Integer(20), Data::Integer(30)]),
+            Data::Integer(30),
+            Data::Integer(99),
+            Data::Integer(-1),
+            Data::String("safe".into()),
+            Data::String("boom".into()),
+            Data::Integer(123),
+            Data::Integer(2),
+            Data::Integer(1),
+            Data::Tuple(vec![Data::Integer(40), Data::Integer(31)]),
+        ])
+    );
+
+    // User diagnostic line numbers must NOT be shifted by prelude source length!
+    let err = kikkoscript::compile_with_prelude(Source::new(
+        "ok-val = 1\nmissing-ident\n",
+        &PathBuf::from("user.kk"),
+    ))
+    .expect_err("undefined ident must fail");
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("In user.kk:") && err_str.contains("2 | missing-ident"),
+        "expected preserved user line 2, got:\n{}",
+        err_str
+    );
+
+    // Multi-file package with prelude: both child modules and main get prelude!
+    let util = Module::from_parts(
+        Source::new(
+            "sum-evens = xs -> fold (0, (a, b) -> a + b, filter (x -> x % 2 == 0, xs))\n",
+            &PathBuf::from("src/util.kk"),
+        ),
+        vec![],
+    );
+    let main_m = Module::from_parts(
+        Source::new(
+            "use util.{sum-evens}\nwhen True { sum-evens (range (1, 7)) }\n",
+            &PathBuf::from("src/main.kk"),
+        ),
+        vec![util],
+    );
+    let pkg = kikkoscript::compile_module_with_prelude(&main_m).unwrap();
+    assert!(pkg.lambda.verify());
+    assert_eq!(run(pkg).unwrap(), Data::Integer(12));
+
+    // Clojure-to-ML prelude vocabulary (statistically typechecked + Vaporized):
+    let clj_src = r#"
+add-pair = (a, b) -> a + b
+add-ten = partial (add-pair, 10)
+always-seven = constantly 7
+not-even = complement is-even
+
+nums = range (1, 6)
+odds = remove (is-even, nums)
+kept = keep (n -> if is-even n { Some (inc n) } else { None }, nums)
+flattened = concat [[1, 2], [3], [4, 5]]
+spaced = interpose (0, [1, 2, 3])
+branched = if-not (is-zero 0) { "no" } { "yes" }
+
+(
+    add-ten 5,
+    always-seven "ignored",
+    not-even 3,
+    comp (inc, dec) 42,
+    count odds,
+    first odds,
+    rest [10, 20, 30],
+    nth (1, kept),
+    kept,
+    flattened,
+    spaced,
+    every (is-odd, odds),
+    some (is-zero, spaced),
+    sum nums,
+    product nums,
+    mapcat (n -> [n, dec n], [2, 3]),
+    is-some (Some 1),
+    is-none None,
+    is-ok (Ok 1),
+    is-err (Err "x"),
+    branched,
+)
+"#;
+    let (clj_closure, _) =
+        kikkoscript::compile_with_prelude_checked(Source::source(clj_src)).unwrap();
+    assert!(clj_closure.lambda.verify());
+    assert_eq!(
+        run(clj_closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Integer(15),
+            Data::Integer(7),
+            Data::Boolean(true),
+            Data::Integer(42),
+            Data::Integer(3),
+            Data::Integer(1),
+            Data::list(vec![Data::Integer(20), Data::Integer(30)]),
+            Data::Integer(5),
+            Data::list(vec![Data::Integer(3), Data::Integer(5)]),
+            Data::list(vec![
+                Data::Integer(1),
+                Data::Integer(2),
+                Data::Integer(3),
+                Data::Integer(4),
+                Data::Integer(5),
+            ]),
+            Data::list(vec![
+                Data::Integer(1),
+                Data::Integer(0),
+                Data::Integer(2),
+                Data::Integer(0),
+                Data::Integer(3),
+            ]),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Integer(15),
+            Data::Integer(120),
+            Data::list(vec![
+                Data::Integer(2),
+                Data::Integer(1),
+                Data::Integer(3),
+                Data::Integer(2),
+            ]),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::String("yes".into()),
+        ])
+    );
+}
+
+#[test]
+fn incremental_session_persistence_macros_mut_and_wildcard_use() {
+    let mut session = kikkoscript::Session::with_prelude().unwrap();
+
+    // 1. Effectful binding evaluates STRICTLY ONCE (never replayed on later prompts)
+    session.eval_str("effect Ask").unwrap();
+    let mut ask_calls = 0usize;
+    let res = session
+        .eval_source(Source::source("cached = Ask ()"), |eff, _| {
+            assert_eq!(eff.name(), "Ask");
+            ask_calls += 1;
+            Ok(kikkoscript::ResumeSignal::Value(Data::Integer(41)))
+        })
+        .unwrap();
+    assert_eq!(res, Data::Unit);
+    assert_eq!(ask_calls, 1);
+    assert_eq!(session.eval_str("cached + 1").unwrap(), Data::Integer(42));
+    assert_eq!(session.eval_str("cached + 2").unwrap(), Data::Integer(43));
+    assert_eq!(ask_calls, 1, "persisted binding must never replay side effects");
+
+    // 2. Persisted module exports both runtime values AND macros via `use m.{..}`
+    session
+        .eval_str(
+            r#"
+m = mod {
+    macro plus-one = [e] -> Form [e, Op "+", Lit 1]
+    double = x -> x * 2
+}
+"#,
+        )
+        .unwrap();
+    session.eval_str("use m.{..}").unwrap();
+    assert_eq!(
+        session.eval_str("plus-one (double 20)").unwrap(),
+        Data::Integer(41)
+    );
+
+    // 3. Explicit `mut` persists across prompts, and immutable shadowing locks it again
+    session.eval_str("mut counter = 0").unwrap();
+    session.eval_str("counter := counter + 5").unwrap();
+    assert_eq!(session.eval_str("counter").unwrap(), Data::Integer(5));
+    session.eval_str("counter = 100").unwrap();
+    assert!(
+        session.eval_str("counter := 101").is_err(),
+        "shadowing `mut counter` with plain `=` must make it immutable"
+    );
+    assert_eq!(session.eval_str("counter").unwrap(), Data::Integer(100));
+
+    // 4. Redefining a recursive function recurses into the NEW definition
+    session
+        .eval_str("f = n -> if n == 0 { 0 } else { 1 + f (n - 1) }")
+        .unwrap();
+    assert_eq!(session.eval_str("f 3").unwrap(), Data::Integer(3));
+    session
+        .eval_str("f = n -> if n == 0 { 0 } else { 10 + f (n - 1) }")
+        .unwrap();
+    assert_eq!(session.eval_str("f 3").unwrap(), Data::Integer(30));
+
+    // 5. Failed prompt leaves session completely uncorrupted
+    assert!(session.eval_str("1 + \"bad\"").is_err());
+    assert_eq!(session.eval_str("cached + 1").unwrap(), Data::Integer(42));
+}
+
+#[test]
+fn defer_cleanup_on_normal_return_errors_restarts_and_aborted_continuations() {
+    use kikkoscript::{compile_with_prelude_checked, Host};
+
+    // 1. LIFO order on normal function return + tail-position safety (defer runs
+    //    AFTER the returned expression/callee completes, not before!) + root defer
+    //    + effectful `defer` emitting `Write` to the Rust Host!
+    let mut out = Vec::new();
+    let val: (i64, String, i64, String) = {
+        let mut host = Host::new().with_io(&mut out);
+        let src = r#"
+effect Write
+
+# Normal return LIFO order (including tail-call expression inside function!)
+work = () -> {
+    defer (Write "work-1,")
+    defer (Write "work-2,")
+    Write "work-body,"
+    10
+}
+work-res = work ()
+
+# Aborting `handle` arm (never calls `resume`): inner `defer`s MUST still run LIFO!
+aborted = handle {
+    defer (Write "handle-outer,")
+    inner = () -> {
+        defer (Write "handle-inner,")
+        raise (Boom "stop")
+        Write "unreachable,"
+    }
+    inner ()
+} {
+    | Boom msg -> {
+        Write "handler-arm,"
+        msg
+    }
+}
+
+# `invoke-restart` drops the suspended inner fiber: inner `defer` runs BEFORE
+# the restart recovery arm executes!
+restarted = handle {
+    restart {
+        defer (Write "restart-defer,")
+        raise (Need-Fix 1)
+    } {
+        | recover v -> {
+            Write "restart-arm,"
+            v + 40
+        }
+    }
+} {
+    | Need-Fix n -> invoke-restart ("recover", n + 1)
+}
+
+# Resuming continuation normally runs `defer` only once at normal exit!
+resumed = handle {
+    defer (Write "resumed-defer,")
+    v = handle (raise (Ask-Val ())) {
+        | Ask-Val () -> resume "ok"
+    }
+    Write "resumed-after,"
+    v
+} {
+    | Condition _ -> "unexpected"
+}
+
+defer (Write "root-defer")
+(work-res, aborted, restarted, resumed)
+"#;
+        let raw = host.eval_str(src).expect("defer script must succeed");
+        match raw {
+            Data::Tuple(items) => {
+                assert_eq!(items.len(), 4);
+                (
+                    i64::deserialize(items[0].clone()).unwrap(),
+                    String::deserialize(items[1].clone()).unwrap(),
+                    i64::deserialize(items[2].clone()).unwrap(),
+                    String::deserialize(items[3].clone()).unwrap(),
+                )
+            }
+            other => panic!("expected 4-tuple, got {:?}", other),
+        }
+    };
+
+    assert_eq!(val, (10, "stop".into(), 42, "ok".into()));
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "work-body,work-2,work-1,\
+         handler-arm,handle-inner,handle-outer,\
+         restart-defer,restart-arm,\
+         resumed-after,resumed-defer,\
+         root-defer"
+    );
+
+    // 2. Runtime error unwind still runs registered `defer` cleanups LIFO!
+    let mut err_out = Vec::new();
+    let err_res = {
+        let mut host = Host::new().with_io(&mut err_out);
+        host.eval_str(
+            r#"
+effect Write
+f = () -> {
+    defer (Write "err-1,")
+    defer (Write "err-2,")
+    1 / 0
+}
+f ()
+"#,
+        )
+    };
+    assert!(err_res.is_err(), "division by zero must still fail");
+    assert_eq!(String::from_utf8(err_out).unwrap(), "err-2,err-1,");
+
+    // 3. Static effect-row tracking: effects inside `defer` are tracked on the
+    //    enclosing function's effect row!
+    let (_, inferred) = compile_with_prelude_checked(Source::source(
+        "effect Close\nf = () -> { defer (Close ()); 1 }\nf\n",
+    ))
+    .unwrap();
+    assert!(
+        inferred.to_string().contains("Close"),
+        "expected Close effect in inferred type, got: {}",
+        inferred
+    );
+}
+

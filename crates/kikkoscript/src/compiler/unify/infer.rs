@@ -1,0 +1,1287 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use crate::{
+    common::{
+        data::Builtin,
+        lit::Lit,
+        span::{Span, Spanned},
+        ty::{EffectRow, EffectTag, FieldRow, Scheme, Ty, VarKind},
+    },
+    compiler::{exhaust, syntax::Syntax},
+    construct::{
+        symbol::UniqueSymbol,
+        tree::{
+            Base, BinOp, HandleArmMatch, MatchArm, Pattern, ScopedHandle, ScopedLambda,
+            ScopedModule, ScopedRestart, TypeExpr, UnaryOp, SST,
+        },
+    },
+};
+
+use super::{
+    decls::{collect_sst_refs, is_non_expansive, pattern_has_mut},
+    RowVarState, Unifier,
+};
+
+impl Unifier {
+    // -------------------------------------------------------------------------
+    // Expression & Pattern Type Inference
+    // -------------------------------------------------------------------------
+
+    pub(super) fn infer(&mut self, sst: &Spanned<SST>, eff: &EffectRow) -> Result<Ty, Syntax> {
+        let span = &sst.span;
+        match &sst.item {
+            SST::Base(base) => match base {
+                Base::Wildcard => Err(Syntax::error(
+                    "`_` is a wildcard pattern and cannot be used as a value",
+                    span,
+                )),
+
+                Base::Lit(lit) => Ok(match lit {
+                    Lit::Unit => Ty::Unit,
+                    Lit::Integer(_) => Ty::Int,
+                    Lit::Float(_) => Ty::Float,
+                    Lit::Boolean(_) => Ty::Bool,
+                    Lit::String(_) => Ty::String,
+                    Lit::Label(_, _) => self.fresh_ty_var(VarKind::Any),
+                }),
+
+                Base::Symbol(sym) => {
+                    let scheme = self.env.get(sym).cloned().ok_or_else(|| {
+                        let name = self
+                            .symbol_names
+                            .get(sym)
+                            .map(String::as_str)
+                            .unwrap_or("symbol");
+                        Syntax::error(
+                            &format!("Unbound variable `{}` during type inference", name),
+                            span,
+                        )
+                    })?;
+                    Ok(self.instantiate(&scheme))
+                }
+
+                // In hoisted SST, bound labels (such as `effect Write`) have
+                // already been lowered to `Base::Symbol(unique)`, so any
+                // remaining `Base::Label(_, name)` is either a declared ADT
+                // constructor or an unbound open nominal tag.
+                Base::Label(_, name) => {
+                    if let Some((payload_ty, adt_ty, is_nullary)) =
+                        self.instantiate_adt_ctor(name)?
+                    {
+                        if is_nullary {
+                            return Ok(adt_ty);
+                        } else {
+                            let fn_eff = self.fresh_effect_row();
+                            return Ok(Ty::Function {
+                                arg: Box::new(payload_ty),
+                                ret: Box::new(adt_ty),
+                                effect: fn_eff,
+                            });
+                        }
+                    }
+                    let tail = self.fresh_field_row();
+                    Ok(Ty::Variant(FieldRow::Extend {
+                        label: name.clone(),
+                        ty: Box::new(Ty::Unit),
+                        tail: Box::new(tail),
+                    }))
+                }
+
+                Base::Tuple(elems) => {
+                    let mut tys = Vec::with_capacity(elems.len());
+                    for elem in elems {
+                        tys.push(self.infer(elem, eff)?);
+                    }
+                    Ok(Ty::Tuple(tys))
+                }
+
+                Base::List(items) => {
+                    let elem_ty = self.fresh_ty_var(VarKind::Any);
+                    for item in items {
+                        let item_ty = self.infer(item, eff)?;
+                        self.unify(&elem_ty, &item_ty, &item.span)?;
+                    }
+                    Ok(Ty::List(Box::new(elem_ty)))
+                }
+
+                Base::Record(fields) => {
+                    let mut map = BTreeMap::new();
+                    for (name, val) in fields {
+                        let val_ty = self.infer(val, eff)?;
+                        map.insert(name.clone(), val_ty);
+                    }
+                    Ok(Ty::Record(FieldRow::from_fields(map, None)))
+                }
+
+                Base::RecordUpdate(base, fields) => {
+                    let base_ty = self.infer(base, eff)?;
+                    let open_row = self.fresh_field_row();
+                    self.unify(&base_ty, &Ty::Record(open_row), &base.span)?;
+
+                    let mut updated_vals = Vec::with_capacity(fields.len());
+                    for (name, val) in fields {
+                        updated_vals.push((name.clone(), self.infer(val, eff)?));
+                    }
+
+                    let (mut result_fields, tail) = match self.prune_ty(&base_ty) {
+                        Ty::Record(row) => self.flatten_field_row(&row),
+                        _ => (BTreeMap::new(), Some(self.fresh_field_row_var())),
+                    };
+                    // For open record parameters (`{ ..rec, k: v }`), split any
+                    // updated key not yet observed on `base` out of its row tail
+                    // so Rémy row disjointness is preserved and `a -> a` updates
+                    // never form a self-referential row cycle. Closed records
+                    // (`tail == None`) may freely extend with new fields.
+                    let out_tail = if let Some(base_tail) = tail {
+                        let mut extra_on_base = BTreeMap::new();
+                        for (name, _) in &updated_vals {
+                            if !result_fields.contains_key(name) {
+                                extra_on_base
+                                    .insert(name.clone(), self.fresh_ty_var(VarKind::Any));
+                            }
+                        }
+                        if extra_on_base.is_empty() {
+                            Some(base_tail)
+                        } else {
+                            let rest_tail = self.fresh_field_row_var();
+                            let min_lvl = self.row_level(base_tail);
+                            self.row_vars[rest_tail.0] =
+                                RowVarState::UnboundField { level: min_lvl };
+                            self.row_vars[base_tail.0] = RowVarState::LinkField(
+                                FieldRow::from_fields(extra_on_base, Some(rest_tail)),
+                            );
+                            Some(rest_tail)
+                        }
+                    } else {
+                        None
+                    };
+                    for (name, val_ty) in updated_vals {
+                        result_fields.insert(name, val_ty);
+                    }
+                    Ok(Ty::Record(FieldRow::from_fields(result_fields, out_tail)))
+                }
+
+                Base::Field(rec, field) => {
+                    // Preserve polymorphic schemes when projecting directly from
+                    // a statically known module (e.g. `m.id 1`, `m.id "hi"`).
+                    if let Some(scheme) = self.lookup_module_field_scheme(rec, field) {
+                        return Ok(self.instantiate(&scheme));
+                    }
+                    let rec_ty = self.infer(rec, eff)?;
+                    let field_ty = self.fresh_ty_var(VarKind::Any);
+                    let tail = self.fresh_field_row();
+                    let expected = Ty::Record(FieldRow::Extend {
+                        label: field.clone(),
+                        ty: Box::new(field_ty.clone()),
+                        tail: Box::new(tail),
+                    });
+                    self.unify(&rec_ty, &expected, span)?;
+                    Ok(field_ty)
+                }
+
+                Base::Block(stmts) => self.infer_block(stmts, eff),
+
+                Base::Assign(pat, expr) => {
+                    self.infer_assign(pat, expr, eff)?;
+                    Ok(Ty::Unit)
+                }
+
+                Base::DeclareMut(_, _) | Base::MutAssign(_, _) => {
+                    unreachable!("DeclareMut and MutAssign are lowered to Assign during hoisting")
+                }
+
+                Base::Effect(sym, name) => {
+                    let tag = self.fresh_effect_tag(name.clone());
+                    self.effect_tags_by_name.insert(name.clone(), tag.clone());
+                    let arg = self.fresh_ty_var(VarKind::Any);
+                    let ret = self.fresh_ty_var(VarKind::Any);
+                    let eff_ty = Ty::EffectHandle {
+                        tag,
+                        arg: Box::new(arg),
+                        ret: Box::new(ret),
+                    };
+                    self.env.insert(*sym, Scheme::mono(eff_ty));
+                    Ok(Ty::Unit)
+                }
+
+                Base::Builtin(b) => Ok(self.infer_builtin(*b)),
+
+                Base::TypeDecl(td) => {
+                    self.register_type_decl(td, span)?;
+                    self.validate_type_decl(td, span)?;
+                    Ok(Ty::Unit)
+                }
+
+                Base::Protocol(decl) => {
+                    self.infer_protocol(decl)?;
+                    Ok(Ty::Unit)
+                }
+
+                Base::Extend {
+                    target,
+                    target_span,
+                    protocol,
+                    methods,
+                } => {
+                    self.infer_extend(target, target_span, protocol, methods, eff, span)?;
+                    Ok(Ty::Unit)
+                }
+
+                Base::TypeAscribe(expr, ty_expr) => {
+                    let expr_ty = self.infer(expr, eff)?;
+                    let ann_ty = self.resolve_type_expr(ty_expr)?;
+                    self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
+                    Ok(ann_ty)
+                }
+
+                Base::Raise(expr) => {
+                    let _ = self.infer(expr, eff)?;
+                    self.add_effect_tag(eff, EffectTag::condition(), span)?;
+                    Ok(self.fresh_ty_var(VarKind::Any))
+                }
+
+                Base::Warn(expr) => {
+                    let _ = self.infer(expr, eff)?;
+                    self.add_effect_tag(eff, EffectTag::warning(), span)?;
+                    Ok(Ty::Unit)
+                }
+
+                Base::Call(fun, arg) => self.infer_call(fun, arg, eff, span),
+
+                Base::BinOp(op, left, right) => self.infer_binop(*op, left, right, eff, span),
+
+                Base::UnaryOp(UnaryOp::Neg, operand) => {
+                    let op_ty = self.infer(operand, eff)?;
+                    let num = self.fresh_ty_var(VarKind::Numeric);
+                    self.unify(&op_ty, &num, span)?;
+                    Ok(num)
+                }
+
+                Base::If(cond, then_b, else_b) => {
+                    let cond_ty = self.infer(cond, eff)?;
+                    self.unify(&cond_ty, &Ty::Bool, &cond.span)?;
+                    let then_ty = self.infer(then_b, eff)?;
+                    let else_ty = self.infer(else_b, eff)?;
+                    self.unify(&then_ty, &else_ty, span)?;
+                    Ok(then_ty)
+                }
+
+                Base::Match(scrutinee, arms) => self.infer_match(scrutinee, arms, eff, span),
+
+                Base::Module(_)
+                | Base::Use(_)
+                | Base::Handle { .. }
+                | Base::Restart { .. }
+                | Base::Defer(_) => {
+                    unreachable!("Lowered during hoisting before unification")
+                }
+            },
+
+            SST::ScopedLambda(sl) => self.infer_lambda(sl),
+            SST::ScopedModule(sm) => self.infer_module(sm, eff),
+            SST::ScopedHandle(sh) => self.infer_handle(sh, eff, span),
+            SST::ScopedRestart(sr) => self.infer_restart(sr, eff),
+            SST::ScopedDefer(sl) => {
+                let _ = self.infer(&sl.body, eff)?;
+                Ok(Ty::Unit)
+            }
+        }
+    }
+
+    pub(super) fn lookup_module_field_scheme(&self, rec: &Spanned<SST>, field: &str) -> Option<Scheme> {
+        match &rec.item {
+            SST::Base(Base::Symbol(sym)) => {
+                self.module_schemes.get(sym)?.get(field).cloned()
+            }
+            SST::Base(Base::Field(outer, seg)) => {
+                if let SST::Base(Base::Symbol(sym)) = &outer.item {
+                    self.nested_module_schemes
+                        .get(sym)?
+                        .get(seg)?
+                        .get(field)
+                        .cloned()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn infer_block(&mut self, stmts: &[Spanned<SST>], eff: &EffectRow) -> Result<Ty, Syntax> {
+        if stmts.is_empty() {
+            return Ok(Ty::Unit);
+        }
+
+        // Pre-register all `type` declarations in this block so mutually
+        // recursive ADTs and forward type references resolve cleanly.
+        for stmt in stmts {
+            if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
+                self.register_type_decl(td, &stmt.span)?;
+            }
+        }
+        for stmt in stmts {
+            if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
+                self.validate_type_decl(td, &stmt.span)?;
+            }
+        }
+
+        // Pre-bind any forward-referenced top-level symbols in this block (such
+        // as mutually recursive `even`/`odd` functions) at `level + 1` so they
+        // can reference each other and still generalize cleanly together.
+        let mut defined_at: HashMap<UniqueSymbol, usize> = HashMap::new();
+        for (idx, stmt) in stmts.iter().enumerate() {
+            if let SST::Base(Base::Assign(pat, _)) = &stmt.item {
+                if let Pattern::Symbol(sym) = pat.item {
+                    defined_at.entry(sym).or_insert(idx);
+                }
+            }
+        }
+
+        let mut forward_syms: HashSet<UniqueSymbol> = HashSet::new();
+        for (idx, stmt) in stmts.iter().enumerate() {
+            let mut refs = HashSet::new();
+            collect_sst_refs(stmt, &mut refs);
+            for r in refs {
+                if let Some(&def_idx) = defined_at.get(&r) {
+                    if idx < def_idx {
+                        forward_syms.insert(r);
+                    }
+                }
+            }
+        }
+
+        let mut forward_group_active = false;
+        let mut forward_pending_gen: Vec<(UniqueSymbol, Ty)> = Vec::new();
+        let mut remaining_forward_defs = forward_syms.len();
+
+        if !forward_syms.is_empty() {
+            forward_group_active = true;
+            self.level += 1;
+            for &sym in &forward_syms {
+                let placeholder = self.fresh_ty_var(VarKind::Any);
+                self.env.insert(sym, Scheme::mono(placeholder));
+            }
+        }
+
+        let mut last_ty = Ty::Unit;
+        for stmt in stmts {
+            if forward_group_active {
+                if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
+                    if let Pattern::Symbol(sym) = pat.item {
+                        if forward_syms.contains(&sym) {
+                            let existing = self.env[&sym].ty.clone();
+                            let rhs_ty = self.infer(expr, eff)?;
+                            self.unify(&existing, &rhs_ty, &stmt.span)?;
+                            if is_non_expansive(expr) && !self.mutable_symbols.contains(&sym) {
+                                forward_pending_gen.push((sym, existing));
+                            } else {
+                                self.clamp_levels(&existing, self.level - 1);
+                            }
+                            remaining_forward_defs -= 1;
+                            if remaining_forward_defs == 0 {
+                                self.level -= 1;
+                                forward_group_active = false;
+                                for (gsym, gty) in forward_pending_gen.drain(..) {
+                                    let scheme = self.generalize(&gty);
+                                    self.env.insert(gsym, scheme);
+                                }
+                            }
+                            last_ty = Ty::Unit;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            last_ty = self.infer(stmt, eff)?;
+        }
+
+        if forward_group_active {
+            self.level -= 1;
+        }
+
+        Ok(last_ty)
+    }
+
+    pub(super) fn infer_assign(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+    ) -> Result<(), Syntax> {
+        // Special case: `use m.{a, b}` lowered to `Pattern::Record` over a
+        // statically known module preserves each exported symbol's polymorphic
+        // `Scheme`!
+        if let Pattern::Record(ref field_pats) = pat.item {
+            let mod_map = match &expr.item {
+                SST::Base(Base::Symbol(sym)) => self.module_schemes.get(sym).cloned(),
+                SST::Base(Base::Field(outer, seg)) => {
+                    if let SST::Base(Base::Symbol(sym)) = &outer.item {
+                        self.nested_module_schemes
+                            .get(sym)
+                            .and_then(|m| m.get(seg))
+                            .cloned()
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(schemes) = mod_map {
+                let mut all_symbol_pats = true;
+                for (field, sub_pat) in field_pats {
+                    if !matches!(sub_pat.item, Pattern::Symbol(_)) || !schemes.contains_key(field) {
+                        all_symbol_pats = false;
+                        break;
+                    }
+                }
+                if all_symbol_pats {
+                    for (field, sub_pat) in field_pats {
+                        if let Pattern::Symbol(local_sym) = sub_pat.item {
+                            let scheme = schemes[field].clone();
+                            self.env.insert(local_sym, scheme);
+                            // Also propagate nested submodule exports if imported!
+                            if let SST::Base(Base::Symbol(parent_sym)) = &expr.item {
+                                if let Some(sub_mod) = self
+                                    .nested_module_schemes
+                                    .get(parent_sym)
+                                    .and_then(|m| m.get(field))
+                                    .cloned()
+                                {
+                                    self.module_schemes.insert(local_sym, sub_mod);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        // Case 1: Single symbol binding (`x = expr`, `x: T = expr`, `mut x = expr`, or `x := expr`).
+        let single_sym_and_ann: Option<(UniqueSymbol, Option<&Spanned<TypeExpr>>)> = match &pat.item
+        {
+            Pattern::Symbol(sym) => Some((*sym, None)),
+            Pattern::Typed(inner, ty_ann) => match &inner.item {
+                Pattern::Symbol(sym) => Some((*sym, Some(ty_ann))),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((sym, ty_ann)) = single_sym_and_ann {
+            // Re-assignment of an existing `mut` variable (`x := expr`).
+            if let Some(existing) = self.env.get(&sym).cloned() {
+                let rhs_ty = self.infer(expr, eff)?;
+                if let Some(ann) = ty_ann {
+                    let ann_ty = self.resolve_type_expr(ann)?;
+                    self.unify(&rhs_ty, &ann_ty, &ann.span)?;
+                }
+                self.unify(&existing.ty, &rhs_ty, &pat.span)?;
+                return Ok(());
+            }
+
+            let is_mut = self.mutable_symbols.contains(&sym);
+            let non_exp = !is_mut && is_non_expansive(expr);
+
+            // Check for direct self-recursion (`f = pat -> ... f ...`).
+            let mut rhs_refs = HashSet::new();
+            collect_sst_refs(expr, &mut rhs_refs);
+            let is_self_rec = rhs_refs.contains(&sym);
+
+            if non_exp {
+                self.level += 1;
+            }
+            self.ann_var_scopes.push(HashMap::new());
+            let ann_ty = match ty_ann {
+                Some(ann) => Some(self.resolve_type_expr(ann)?),
+                None => None,
+            };
+            let placeholder = if is_self_rec {
+                let v = ann_ty
+                    .clone()
+                    .unwrap_or_else(|| self.fresh_ty_var(VarKind::Any));
+                self.env.insert(sym, Scheme::mono(v.clone()));
+                Some(v)
+            } else {
+                None
+            };
+
+            // Track static module polymorphic export schemes when `m = mod { ... }`.
+            let (rhs_ty, mod_exports, nested_exports) = match &expr.item {
+                SST::ScopedModule(sm) => {
+                    let (ty, exports, nested) = self.infer_module_detailed(sm, eff)?;
+                    (ty, Some(exports), Some(nested))
+                }
+                SST::Base(Base::Symbol(other)) => {
+                    let ty = self.infer(expr, eff)?;
+                    let ex = self.module_schemes.get(other).cloned();
+                    let nx = self.nested_module_schemes.get(other).cloned();
+                    (ty, ex, nx)
+                }
+                _ => (self.infer(expr, eff)?, None, None),
+            };
+            self.ann_var_scopes.pop();
+
+            if let Some(ann) = ann_ty {
+                self.unify(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+            }
+            if let Some(p) = placeholder {
+                self.unify(&p, &rhs_ty, &pat.span)?;
+            }
+
+            if non_exp {
+                self.level -= 1;
+                let scheme = self.generalize(&rhs_ty);
+                self.env.insert(sym, scheme);
+            } else {
+                self.clamp_levels(&rhs_ty, self.level);
+                self.env.insert(sym, Scheme::mono(rhs_ty));
+            }
+
+            if let Some(exports) = mod_exports {
+                self.module_schemes.insert(sym, exports);
+            }
+            if let Some(nested) = nested_exports {
+                if !nested.is_empty() {
+                    self.nested_module_schemes.insert(sym, nested);
+                }
+            }
+            return Ok(());
+        }
+
+        // Case 2: Compound pattern destructuring (`(a, b) = expr`, `[h, ..t] = xs`, etc.).
+        let non_exp = is_non_expansive(expr) && !pattern_has_mut(&pat.item, &self.mutable_symbols);
+        if non_exp {
+            self.level += 1;
+        }
+        let rhs_ty = self.infer(expr, eff)?;
+        let mut bound = Vec::new();
+        self.bind_pattern(pat, &rhs_ty, &mut bound, false)?;
+        if non_exp {
+            self.level -= 1;
+            for (sym, ty) in bound {
+                let scheme = self.generalize(&ty);
+                self.env.insert(sym, scheme);
+            }
+        } else {
+            for (sym, ty) in bound {
+                self.clamp_levels(&ty, self.level);
+                if let Some(existing) = self.env.get(&sym).cloned() {
+                    self.unify(&existing.ty, &ty, &pat.span)?;
+                } else {
+                    self.env.insert(sym, Scheme::mono(ty));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn infer_lambda(&mut self, sl: &ScopedLambda<Spanned<SST>>) -> Result<Ty, Syntax> {
+        self.ann_var_scopes.push(HashMap::new());
+        let arg_ty = self.fresh_ty_var(VarKind::Any);
+        let mut bound = Vec::new();
+        let bind_res = self.bind_pattern(&sl.arg, &arg_ty, &mut bound, false);
+        if let Err(err) = bind_res {
+            self.ann_var_scopes.pop();
+            return Err(err);
+        }
+        for (sym, ty) in bound {
+            self.env.insert(sym, Scheme::mono(ty));
+        }
+
+        let body_eff = self.fresh_effect_row();
+        let ret_ty = self.infer(&sl.body, &body_eff);
+        self.ann_var_scopes.pop();
+        let ret_ty = ret_ty?;
+
+        Ok(Ty::Function {
+            arg: Box::new(arg_ty),
+            ret: Box::new(ret_ty),
+            effect: body_eff,
+        })
+    }
+
+
+    /// Instantiates a fresh pure polymorphic function type for a built-in
+    /// immutable `Map` or `Set` VM primitive.
+    pub(super) fn infer_builtin(&mut self, builtin: Builtin) -> Ty {
+        let pure_fn = |u: &mut Self, arg: Ty, ret: Ty| Ty::Function {
+            arg: Box::new(arg),
+            ret: Box::new(ret),
+            effect: u.fresh_effect_row(),
+        };
+        match builtin {
+            Builtin::MapEmpty => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Unit, Ty::Map(Box::new(k), Box::new(v)))
+            }
+            Builtin::MapFrom => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let arg = Ty::List(Box::new(Ty::Tuple(vec![k.clone(), v.clone()])));
+                pure_fn(self, arg, Ty::Map(Box::new(k), Box::new(v)))
+            }
+            Builtin::MapGet => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let mut fields = BTreeMap::new();
+                fields.insert("Some".to_string(), v.clone());
+                fields.insert("None".to_string(), Ty::Unit);
+                let opt = Ty::Variant(FieldRow::from_fields(fields, None));
+                let arg = Ty::Tuple(vec![Ty::Map(Box::new(k.clone()), Box::new(v)), k]);
+                pure_fn(self, arg, opt)
+            }
+            Builtin::MapAssoc => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v.clone()));
+                pure_fn(self, Ty::Tuple(vec![map_ty.clone(), k, v]), map_ty)
+            }
+            Builtin::MapDissoc => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
+                pure_fn(self, Ty::Tuple(vec![map_ty.clone(), k]), map_ty)
+            }
+            Builtin::MapMerge => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k), Box::new(v));
+                pure_fn(
+                    self,
+                    Ty::Tuple(vec![map_ty.clone(), map_ty.clone()]),
+                    map_ty,
+                )
+            }
+            Builtin::MapHas => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
+                pure_fn(self, Ty::Tuple(vec![map_ty, k]), Ty::Bool)
+            }
+            Builtin::MapCount => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Map(Box::new(k), Box::new(v)), Ty::Int)
+            }
+            Builtin::MapKeys => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(
+                    self,
+                    Ty::Map(Box::new(k.clone()), Box::new(v)),
+                    Ty::List(Box::new(k)),
+                )
+            }
+            Builtin::MapVals => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(
+                    self,
+                    Ty::Map(Box::new(k), Box::new(v.clone())),
+                    Ty::List(Box::new(v)),
+                )
+            }
+            Builtin::MapEntries => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(
+                    self,
+                    Ty::Map(Box::new(k.clone()), Box::new(v.clone())),
+                    Ty::List(Box::new(Ty::Tuple(vec![k, v]))),
+                )
+            }
+            Builtin::SetEmpty => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Unit, Ty::Set(Box::new(a)))
+            }
+            Builtin::SetFrom => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::List(Box::new(a.clone())), Ty::Set(Box::new(a)))
+            }
+            Builtin::SetConj | Builtin::SetDisj => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let set_ty = Ty::Set(Box::new(a.clone()));
+                pure_fn(self, Ty::Tuple(vec![set_ty.clone(), a]), set_ty)
+            }
+            Builtin::SetHas => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let set_ty = Ty::Set(Box::new(a.clone()));
+                pure_fn(self, Ty::Tuple(vec![set_ty, a]), Ty::Bool)
+            }
+            Builtin::SetCount => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Set(Box::new(a)), Ty::Int)
+            }
+            Builtin::SetUnion | Builtin::SetIntersect | Builtin::SetDiff => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let set_ty = Ty::Set(Box::new(a));
+                pure_fn(
+                    self,
+                    Ty::Tuple(vec![set_ty.clone(), set_ty.clone()]),
+                    set_ty,
+                )
+            }
+            Builtin::SetToList => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Set(Box::new(a.clone())), Ty::List(Box::new(a)))
+            }
+            Builtin::StrLen => pure_fn(self, Ty::String, Ty::Int),
+            Builtin::StrSplit => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::String, Ty::String]),
+                Ty::List(Box::new(Ty::String)),
+            ),
+            Builtin::StrJoin => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::String, Ty::List(Box::new(Ty::String))]),
+                Ty::String,
+            ),
+            Builtin::StrTrim | Builtin::StrUpper | Builtin::StrLower => {
+                pure_fn(self, Ty::String, Ty::String)
+            }
+            Builtin::StrContains | Builtin::StrStartsWith | Builtin::StrEndsWith => {
+                pure_fn(self, Ty::Tuple(vec![Ty::String, Ty::String]), Ty::Bool)
+            }
+            Builtin::StrReplace => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::String, Ty::String, Ty::String]),
+                Ty::String,
+            ),
+            Builtin::StrChars => pure_fn(self, Ty::String, Ty::List(Box::new(Ty::String))),
+            Builtin::StrSlice => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::String, Ty::Int, Ty::Int]),
+                Ty::String,
+            ),
+            Builtin::ToString => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, a, Ty::String)
+            }
+        }
+    }
+
+    pub(super) fn infer_module(
+        &mut self,
+        sm: &ScopedModule<Spanned<SST>>,
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        let (ty, _, _) = self.infer_module_detailed(sm, eff)?;
+        Ok(ty)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn infer_module_detailed(
+        &mut self,
+        sm: &ScopedModule<Spanned<SST>>,
+        eff: &EffectRow,
+    ) -> Result<
+        (
+            Ty,
+            HashMap<String, Scheme>,
+            HashMap<String, HashMap<String, Scheme>>,
+        ),
+        Syntax,
+    > {
+        let _ = self.infer(&sm.body, eff)?;
+        let mut record_fields = BTreeMap::new();
+        let mut export_schemes = HashMap::new();
+        let mut nested_schemes = HashMap::new();
+
+        for (name, unique) in &sm.exports {
+            let scheme = self
+                .env
+                .get(unique)
+                .cloned()
+                .unwrap_or_else(|| Scheme::mono(self.fresh_ty_var(VarKind::Any)));
+            let field_ty = self.instantiate(&scheme);
+            record_fields.insert(name.clone(), field_ty);
+            export_schemes.insert(name.clone(), scheme);
+            if let Some(sub) = self.module_schemes.get(unique) {
+                nested_schemes.insert(name.clone(), sub.clone());
+            }
+        }
+
+        Ok((
+            Ty::Record(FieldRow::from_fields(record_fields, None)),
+            export_schemes,
+            nested_schemes,
+        ))
+    }
+
+    pub(super) fn infer_call(
+        &mut self,
+        fun: &Spanned<SST>,
+        arg: &Spanned<SST>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        // Direct nominal label or declared ADT constructor application:
+        // `Leaf 42`, `Branch [Leaf 1]`, `Some 42`, `Not-Found { item-id: 404 }`
+        if let SST::Base(Base::Label(_, tag)) = &fun.item {
+            let arg_ty = self.infer(arg, eff)?;
+            if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag)? {
+                if is_nullary {
+                    self.unify(&arg_ty, &Ty::Unit, &arg.span)?;
+                } else {
+                    self.unify(&arg_ty, &payload_ty, &arg.span)?;
+                }
+                return Ok(adt_ty);
+            }
+            let tail = self.fresh_field_row();
+            return Ok(Ty::Variant(FieldRow::Extend {
+                label: tag.clone(),
+                ty: Box::new(arg_ty),
+                tail: Box::new(tail),
+            }));
+        }
+
+        // Special validation for `invoke-restart` capability inside `handle`:
+        // accepts either `"name"` (`String`) or `("name", val)` (`(String, a)`).
+        if let SST::Base(Base::Symbol(sym)) = &fun.item {
+            if self.invoke_restart_syms.contains(sym) {
+                let arg_ty = self.infer(arg, eff)?;
+                match self.prune_ty(&arg_ty) {
+                    Ty::String => {}
+                    Ty::Tuple(ref elems) if elems.len() == 2 => {
+                        self.unify(&elems[0], &Ty::String, &arg.span)?;
+                    }
+                    Ty::Var(_) => {}
+                    other => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "`invoke-restart` expects a restart name `String` or `(String, value)` tuple, found `{}`",
+                                self.resolve_ty(&other)
+                            ),
+                            &arg.span,
+                        ))
+                    }
+                }
+                let scheme = self.env[sym].clone();
+                let fn_ty = self.instantiate(&scheme);
+                let ret_ty = self.fresh_ty_var(VarKind::Any);
+                let expected = Ty::Function {
+                    arg: Box::new(arg_ty),
+                    ret: Box::new(ret_ty.clone()),
+                    effect: eff.clone(),
+                };
+                self.unify(&fn_ty, &expected, span)?;
+                return Ok(ret_ty);
+            }
+        }
+
+        let fun_ty = self.infer(fun, eff)?;
+        let arg_ty = self.infer(arg, eff)?;
+
+        // Direct algebraic effect invocation: `Ask x`
+        if let Ty::EffectHandle {
+            tag,
+            arg: eff_arg,
+            ret: eff_ret,
+        } = self.prune_ty(&fun_ty)
+        {
+            self.unify(&arg_ty, &eff_arg, &arg.span)?;
+            self.add_effect_tag(eff, tag, span)?;
+            return Ok(*eff_ret);
+        }
+
+        let ret_ty = self.fresh_ty_var(VarKind::Any);
+        let expected_fn = Ty::Function {
+            arg: Box::new(arg_ty),
+            ret: Box::new(ret_ty.clone()),
+            effect: eff.clone(),
+        };
+        self.unify(&fun_ty, &expected_fn, span)?;
+        Ok(ret_ty)
+    }
+
+    pub(super) fn infer_binop(
+        &mut self,
+        op: BinOp,
+        left: &Spanned<SST>,
+        right: &Spanned<SST>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let lt = self.infer(left, eff)?;
+        let rt = self.infer(right, eff)?;
+
+        match op {
+            BinOp::Add => {
+                let addable = self.fresh_ty_var(VarKind::Addable);
+                self.unify(&lt, &addable, &left.span)?;
+                self.unify(&rt, &addable, &right.span)?;
+                Ok(addable)
+            }
+            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow => {
+                let numeric = self.fresh_ty_var(VarKind::Numeric);
+                self.unify(&lt, &numeric, &left.span)?;
+                self.unify(&rt, &numeric, &right.span)?;
+                Ok(numeric)
+            }
+            BinOp::Less | BinOp::LessEqual | BinOp::Greater | BinOp::GreaterEqual => {
+                let numeric = self.fresh_ty_var(VarKind::Numeric);
+                self.unify(&lt, &numeric, &left.span)?;
+                self.unify(&rt, &numeric, &right.span)?;
+                Ok(Ty::Bool)
+            }
+            BinOp::Equal | BinOp::NotEqual => {
+                self.unify(&lt, &rt, span)?;
+                Ok(Ty::Bool)
+            }
+        }
+    }
+
+    pub(super) fn infer_match(
+        &mut self,
+        scrutinee: &Spanned<SST>,
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let scrut_ty = self.infer(scrutinee, eff)?;
+        let result_ty = self.fresh_ty_var(VarKind::Any);
+
+        // Determine whether this `match` dispatches on declared ADT constructors
+        // vs. open nominal labels, and whether a catch-all arm keeps an open
+        // variant row open.
+        let has_declared_adt_arm = arms.iter().any(|a| {
+            matches!(&a.pattern.item, Pattern::Label(tag, _) if self.ctor_to_adt.contains_key(tag))
+        }) || matches!(self.prune_ty(&scrut_ty), Ty::Named(_, _));
+        let has_label_arm = !has_declared_adt_arm
+            && arms
+                .iter()
+                .any(|a| matches!(a.pattern.item, Pattern::Label(_, _)));
+        let has_catch_all = arms
+            .iter()
+            .any(|a| matches!(a.pattern.item, Pattern::Wildcard | Pattern::Symbol(_)));
+
+        if has_label_arm {
+            let mut variant_fields: BTreeMap<String, Ty> = BTreeMap::new();
+            let mut arm_bindings: Vec<Vec<(UniqueSymbol, Ty)>> = Vec::with_capacity(arms.len());
+
+            for arm in arms {
+                let mut bound = Vec::new();
+                match &arm.pattern.item {
+                    Pattern::Label(tag, inner_pat) => {
+                        let payload_ty = variant_fields
+                            .entry(tag.clone())
+                            .or_insert_with(|| self.fresh_ty_var(VarKind::Any))
+                            .clone();
+                        self.bind_pattern(inner_pat, &payload_ty, &mut bound, true)?;
+                    }
+                    Pattern::Wildcard => {}
+                    Pattern::Symbol(sym) => {
+                        bound.push((*sym, scrut_ty.clone()));
+                    }
+                    _ => {
+                        self.bind_pattern(&arm.pattern, &scrut_ty, &mut bound, true)?;
+                    }
+                }
+                arm_bindings.push(bound);
+            }
+
+            let tail = if has_catch_all {
+                Some(self.fresh_field_row_var())
+            } else {
+                None
+            };
+            let expected_variant = Ty::Variant(FieldRow::from_fields(variant_fields, tail));
+            self.unify(&scrut_ty, &expected_variant, span)?;
+
+            let resolved_scrut = self.resolve_ty(&scrut_ty);
+            exhaust::check_match(arms, &resolved_scrut, span, &mut |name, args| {
+                self.resolve_adt_ctors_for_exhaust(name, args)
+            })?;
+
+            for (arm, bound) in arms.iter().zip(arm_bindings.into_iter()) {
+                for (sym, ty) in bound {
+                    self.env.insert(sym, Scheme::mono(ty));
+                }
+                let body_ty = self.infer(&arm.body, eff)?;
+                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+            }
+            return Ok(result_ty);
+        }
+
+        for arm in arms {
+            let mut bound = Vec::new();
+            self.bind_pattern(&arm.pattern, &scrut_ty, &mut bound, true)?;
+            for (sym, ty) in bound {
+                self.env.insert(sym, Scheme::mono(ty));
+            }
+            let body_ty = self.infer(&arm.body, eff)?;
+            self.unify(&result_ty, &body_ty, &arm.body.span)?;
+        }
+
+        let resolved_scrut = self.resolve_ty(&scrut_ty);
+        exhaust::check_match(arms, &resolved_scrut, span, &mut |name, args| {
+            self.resolve_adt_ctors_for_exhaust(name, args)
+        })?;
+
+        Ok(result_ty)
+    }
+
+    pub(super) fn infer_restart(
+        &mut self,
+        sr: &ScopedRestart<Spanned<SST>>,
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        let body_ty = self.infer(&sr.body, eff)?;
+        for arm in &sr.arms {
+            let arg_ty = self.fresh_ty_var(VarKind::Any);
+            let mut bound = Vec::new();
+            self.bind_pattern(&arm.pattern, &arg_ty, &mut bound, true)?;
+            for (sym, ty) in bound {
+                self.env.insert(sym, Scheme::mono(ty));
+            }
+            let arm_ty = self.infer(&arm.body, eff)?;
+            self.unify(&body_ty, &arm_ty, &arm.body.span)?;
+        }
+        Ok(body_ty)
+    }
+
+    pub(super) fn infer_handle(
+        &mut self,
+        sh: &ScopedHandle<Spanned<SST>>,
+        outer_eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let body_eff = self.fresh_effect_row();
+        let body_ty = self.infer(&sh.body, &body_eff)?;
+        let handle_ret = body_ty;
+
+        let mut discharged: BTreeSet<EffectTag> = BTreeSet::new();
+
+        // Bind handler capabilities common across arms.
+        let has_restart_ty = Ty::Function {
+            arg: Box::new(Ty::String),
+            ret: Box::new(Ty::Bool),
+            effect: self.fresh_effect_row(),
+        };
+        let avail_ty = Ty::List(Box::new(Ty::String));
+
+        self.env
+            .insert(sh.caps.has_restart, Scheme::mono(has_restart_ty));
+        self.env
+            .insert(sh.caps.available_restarts, Scheme::mono(avail_ty));
+        self.invoke_restart_syms.insert(sh.caps.invoke_restart);
+
+        for arm in &sh.arms {
+            // `invoke-restart` is polymorphic over its argument (`String` or `(String, v)`)
+            // so a single handler arm may invoke both zero-arg and valued restarts.
+            self.level += 1;
+            let inv_arg = self.fresh_ty_var(VarKind::Any);
+            let inv_fn = Ty::Function {
+                arg: Box::new(inv_arg),
+                ret: Box::new(handle_ret.clone()),
+                effect: outer_eff.clone(),
+            };
+            self.level -= 1;
+            let inv_scheme = self.generalize(&inv_fn);
+            self.env.insert(sh.caps.invoke_restart, inv_scheme);
+
+            let (resume_arg_ty, decline_eff) = match &arm.matcher {
+                HandleArmMatch::Effect(eff_expr) => {
+                    let eff_handle_ty = self.infer(eff_expr, outer_eff)?;
+                    match self.prune_ty(&eff_handle_ty) {
+                        Ty::EffectHandle { tag, arg, ret } => {
+                            discharged.insert(tag.clone());
+                            let mut bound = Vec::new();
+                            self.bind_pattern(&arm.pattern, &arg, &mut bound, true)?;
+                            for (sym, ty) in bound {
+                                self.env.insert(sym, Scheme::mono(ty));
+                            }
+                            let decline_eff = EffectRow::Extend {
+                                tag,
+                                tail: Box::new(outer_eff.clone()),
+                            };
+                            (*ret, decline_eff)
+                        }
+                        other => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected an algebraic effect handle in `handle` arm, found `{}`",
+                                    self.resolve_ty(&other)
+                                ),
+                                &eff_expr.span,
+                            ))
+                        }
+                    }
+                }
+                HandleArmMatch::AnyCondition => {
+                    discharged.insert(EffectTag::condition());
+                    discharged.insert(EffectTag::warning());
+                    let cond_ty = self.fresh_ty_var(VarKind::Any);
+                    let mut bound = Vec::new();
+                    self.bind_pattern(&arm.pattern, &cond_ty, &mut bound, true)?;
+                    for (sym, ty) in bound {
+                        self.env.insert(sym, Scheme::mono(ty));
+                    }
+                    let decline_eff = EffectRow::Extend {
+                        tag: EffectTag::condition(),
+                        tail: Box::new(outer_eff.clone()),
+                    };
+                    (self.fresh_ty_var(VarKind::Any), decline_eff)
+                }
+                HandleArmMatch::AnyWarning => {
+                    discharged.insert(EffectTag::warning());
+                    let warn_ty = self.fresh_ty_var(VarKind::Any);
+                    let mut bound = Vec::new();
+                    self.bind_pattern(&arm.pattern, &warn_ty, &mut bound, true)?;
+                    for (sym, ty) in bound {
+                        self.env.insert(sym, Scheme::mono(ty));
+                    }
+                    let decline_eff = EffectRow::Extend {
+                        tag: EffectTag::warning(),
+                        tail: Box::new(outer_eff.clone()),
+                    };
+                    (Ty::Unit, decline_eff)
+                }
+                HandleArmMatch::ConditionLabel(_tag_name) => {
+                    let payload_ty = self.fresh_ty_var(VarKind::Any);
+                    let mut bound = Vec::new();
+                    self.bind_pattern(&arm.pattern, &payload_ty, &mut bound, true)?;
+                    for (sym, ty) in bound {
+                        self.env.insert(sym, Scheme::mono(ty));
+                    }
+                    let decline_eff = EffectRow::Extend {
+                        tag: EffectTag::condition(),
+                        tail: Box::new(outer_eff.clone()),
+                    };
+                    (self.fresh_ty_var(VarKind::Any), decline_eff)
+                }
+            };
+
+            let resume_ty = Ty::Function {
+                arg: Box::new(resume_arg_ty),
+                ret: Box::new(handle_ret.clone()),
+                effect: outer_eff.clone(),
+            };
+            let decline_ty = Ty::Function {
+                arg: Box::new(Ty::Unit),
+                ret: Box::new(handle_ret.clone()),
+                effect: decline_eff,
+            };
+
+            self.env.insert(sh.caps.resume, Scheme::mono(resume_ty));
+            self.env.insert(sh.caps.decline, Scheme::mono(decline_ty));
+
+            let arm_ty = self.infer(&arm.body, outer_eff)?;
+            self.unify(&handle_ret, &arm_ty, &arm.body.span)?;
+        }
+
+        // Discharge all fully handled effects from `body_eff` and forward any
+        // remaining effects into `outer_eff`:
+        //   body_eff ~ <discharged... | outer_eff>
+        let mut expected_body_eff = outer_eff.clone();
+        for tag in discharged.into_iter().rev() {
+            expected_body_eff = EffectRow::Extend {
+                tag,
+                tail: Box::new(expected_body_eff),
+            };
+        }
+        self.unify_effect_row(&body_eff, &expected_body_eff, span)?;
+
+        Ok(handle_ret)
+    }
+
+    pub(super) fn bind_pattern(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expected: &Ty,
+        out: &mut Vec<(UniqueSymbol, Ty)>,
+        allow_open_label: bool,
+    ) -> Result<(), Syntax> {
+        let span = &pat.span;
+        match &pat.item {
+            Pattern::Wildcard => Ok(()),
+            Pattern::Symbol(sym) => {
+                out.push((*sym, expected.clone()));
+                Ok(())
+            }
+            Pattern::Lit(lit) => {
+                let lit_ty = match lit {
+                    Lit::Unit => Ty::Unit,
+                    Lit::Integer(_) => Ty::Int,
+                    Lit::Float(_) => Ty::Float,
+                    Lit::Boolean(_) => Ty::Bool,
+                    Lit::String(_) => Ty::String,
+                    Lit::Label(_, _) => self.fresh_ty_var(VarKind::Any),
+                };
+                self.unify(expected, &lit_ty, span)
+            }
+            Pattern::Label(tag, inner) => {
+                if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag)? {
+                    self.unify(expected, &adt_ty, span)?;
+                    if is_nullary {
+                        self.bind_pattern(inner, &Ty::Unit, out, allow_open_label)
+                    } else {
+                        self.bind_pattern(inner, &payload_ty, out, allow_open_label)
+                    }
+                } else {
+                    let payload_ty = self.fresh_ty_var(VarKind::Any);
+                    let tail = if allow_open_label {
+                        self.fresh_field_row()
+                    } else {
+                        FieldRow::Empty
+                    };
+                    let variant_ty = Ty::Variant(FieldRow::Extend {
+                        label: tag.clone(),
+                        ty: Box::new(payload_ty.clone()),
+                        tail: Box::new(tail),
+                    });
+                    self.unify(expected, &variant_ty, span)?;
+                    self.bind_pattern(inner, &payload_ty, out, allow_open_label)
+                }
+            }
+            Pattern::Tuple(elems) => {
+                let mut elem_tys = Vec::with_capacity(elems.len());
+                for _ in elems {
+                    elem_tys.push(self.fresh_ty_var(VarKind::Any));
+                }
+                self.unify(expected, &Ty::Tuple(elem_tys.clone()), span)?;
+                for (sub, ty) in elems.iter().zip(elem_tys.iter()) {
+                    self.bind_pattern(sub, ty, out, allow_open_label)?;
+                }
+                Ok(())
+            }
+            Pattern::List { head, rest } => {
+                let elem_ty = self.fresh_ty_var(VarKind::Any);
+                let list_ty = Ty::List(Box::new(elem_ty.clone()));
+                self.unify(expected, &list_ty, span)?;
+                for sub in head {
+                    self.bind_pattern(sub, &elem_ty, out, allow_open_label)?;
+                }
+                if let Some(rest_pat) = rest {
+                    self.bind_pattern(rest_pat, &list_ty, out, allow_open_label)?;
+                }
+                Ok(())
+            }
+            Pattern::Record(fields) => {
+                let mut field_tys = BTreeMap::new();
+                let mut pairs = Vec::with_capacity(fields.len());
+                for (name, sub) in fields {
+                    let fty = self.fresh_ty_var(VarKind::Any);
+                    field_tys.insert(name.clone(), fty.clone());
+                    pairs.push((sub, fty));
+                }
+                let tail = Some(self.fresh_field_row_var());
+                let rec_ty = Ty::Record(FieldRow::from_fields(field_tys, tail));
+                self.unify(expected, &rec_ty, span)?;
+                for (sub, ty) in pairs {
+                    self.bind_pattern(sub, &ty, out, allow_open_label)?;
+                }
+                Ok(())
+            }
+            Pattern::Typed(inner, ty_expr) => {
+                let ann_ty = self.resolve_type_expr(ty_expr)?;
+                self.unify(expected, &ann_ty, &ty_expr.span)?;
+                self.bind_pattern(inner, &ann_ty, out, allow_open_label)
+            }
+            Pattern::Chain(_) => Err(Syntax::error("Chained patterns are not supported", span)),
+        }
+    }
+}

@@ -1,0 +1,777 @@
+use std::{collections::BTreeMap, sync::Arc};
+
+use crate::{
+    common::{
+        data::Data,
+        effect::Effect,
+    },
+    vm::trace::Trace,
+};
+
+use super::{Fiber, Tick};
+
+impl Fiber {
+    #[inline]
+    pub(super) fn label(&mut self) -> Result<(), Trace> {
+        let kind = match self.stack.pop_data() {
+            Data::Kind(name) => name,
+            _ => unreachable!(),
+        };
+        let data = self.stack.pop_data();
+        self.stack.push_data(Data::Label(kind, Box::new(data)));
+        self.done()
+    }
+
+    #[inline]
+    pub(super) fn tuple(&mut self) -> Result<(), Trace> {
+        let index = self.next_number();
+        let mut items = vec![];
+        for _ in 0..index {
+            items.push(self.stack.pop_data())
+        }
+
+        items.reverse();
+        self.stack.push_data(Data::Tuple(items));
+        self.done()
+    }
+
+    pub(super) fn un_data(&mut self) -> Result<(), Trace> {
+        let expected = self.stack.pop_data();
+        let data = self.stack.pop_data();
+
+        if data != expected {
+            return Err(Trace::error(
+                "Pattern Matching",
+                &format!(
+                    "The data '{}' does not match the expected data '{}'",
+                    data, expected
+                ),
+                vec![self.current_span()],
+            ));
+        }
+
+        self.done()
+    }
+
+    pub(super) fn un_label(&mut self) -> Result<(), Trace> {
+        let kind = match self.stack.pop_data() {
+            Data::Kind(name) => name,
+            _ => unreachable!(),
+        };
+
+        let d = match self.stack.pop_data() {
+            Data::Label(n, d) if n == kind => d,
+            other => {
+                return Err(Trace::error(
+                    "Pattern Matching",
+                    &format!("The data '{}' does not match the Label '{}'", other, kind),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+
+        self.stack.push_data(*d);
+        self.done()
+    }
+
+    pub(super) fn un_tuple(&mut self) -> Result<(), Trace> {
+        let index = self.next_number();
+        let t = match self.stack.pop_data() {
+            Data::Tuple(t) => t,
+            other => {
+                return Err(Trace::error(
+                    "Pattern Matching",
+                    &format!("The data '{}' is not a tuple", other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+
+        let length = t.len();
+        if index >= length {
+            return Err(Trace::error(
+                "Indexing",
+                &format!(
+                    "The tuple '{}' is of length {}, so the index {} is out-of-bounds",
+                    Data::Tuple(t),
+                    length,
+                    index
+                ),
+                vec![self.current_span()],
+            ));
+        }
+
+        let data = t[index].clone();
+        self.stack.push_data(Data::Tuple(t));
+        self.stack.push_data(data);
+        self.done()
+    }
+
+
+    pub(super) fn add(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) => Data::Float(l + r),
+            (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_add(r).ok_or_else(
+                || {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in addition",
+                        vec![self.current_span()],
+                    )
+                },
+            )?),
+            (Data::String(mut l), Data::String(r)) => {
+                l.push_str(&r);
+                Data::String(l)
+            }
+            (Data::List(mut l), Data::List(r)) => {
+                // Functional-but-in-place CoW: appends in-place when `l` is
+                // uniquely owned (`Arc::strong_count == 1`, enabled by static
+                // `Opcode::Move`) and moves RHS elements without cloning when
+                // `r` is also uniquely owned.
+                let target = Arc::make_mut(&mut l);
+                match Arc::try_unwrap(r) {
+                    Ok(rhs_vec) => target.extend(rhs_vec),
+                    Err(rhs_arc) => target.extend(rhs_arc.iter().cloned()),
+                }
+                Data::List(l)
+            }
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot add '{}' and '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    pub(super) fn sub(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) => Data::Float(l - r),
+            (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_sub(r).ok_or_else(
+                || {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in subtraction",
+                        vec![self.current_span()],
+                    )
+                },
+            )?),
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot subtract '{}' from '{}'", r, l),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    pub(super) fn neg(&mut self) -> Result<(), Trace> {
+        let value = self.stack.pop_data();
+        let result = match value {
+            Data::Float(n) => Data::Float(-n),
+            Data::Integer(n) => Data::Integer(n.checked_neg().ok_or_else(|| {
+                Trace::error(
+                    "Arithmetic",
+                    "Integer overflow in negation",
+                    vec![self.current_span()],
+                )
+            })?),
+            other => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot negate '{}'", other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    pub(super) fn mul(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) => Data::Float(l * r),
+            (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_mul(r).ok_or_else(
+                || {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in multiplication",
+                        vec![self.current_span()],
+                    )
+                },
+            )?),
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot multiply '{}' and '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    pub(super) fn zero_div_condition(dividend: Data, divisor: Data, op: &str) -> Effect {
+        let mut fields = BTreeMap::new();
+        fields.insert("dividend".into(), dividend);
+        fields.insert("divisor".into(), divisor);
+        fields.insert("op".into(), Data::String(op.into()));
+        fields.insert(
+            "message".into(),
+            Data::String(if op == "%" {
+                "Division by zero in remainder".into()
+            } else {
+                "Division by zero".into()
+            }),
+        );
+        Effect::condition(Data::Label("Zero-Div".into(), Box::new(Data::record(fields))))
+    }
+
+    pub(super) fn div(&mut self) -> Result<Tick, Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) if r == 0.0 => {
+                self.next();
+                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                    Data::Float(l),
+                    Data::Float(r),
+                    "/",
+                )));
+            }
+            (Data::Float(l), Data::Float(r)) => Data::Float(l / r),
+            (Data::Integer(l), Data::Integer(0)) => {
+                self.next();
+                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                    Data::Integer(l),
+                    Data::Integer(0),
+                    "/",
+                )));
+            }
+            (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_div(r).ok_or_else(
+                || {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in division",
+                        vec![self.current_span()],
+                    )
+                },
+            )?),
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot divide '{}' by '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()?;
+        Ok(Tick::Continue)
+    }
+
+    pub(super) fn rem(&mut self) -> Result<Tick, Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) if r == 0.0 => {
+                self.next();
+                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                    Data::Float(l),
+                    Data::Float(r),
+                    "%",
+                )));
+            }
+            (Data::Float(l), Data::Float(r)) => Data::Float(l.rem_euclid(r)),
+            (Data::Integer(l), Data::Integer(0)) => {
+                self.next();
+                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                    Data::Integer(l),
+                    Data::Integer(0),
+                    "%",
+                )));
+            }
+            (Data::Integer(l), Data::Integer(r)) => {
+                Data::Integer(l.checked_rem_euclid(r).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in remainder",
+                        vec![self.current_span()],
+                    )
+                })?)
+            }
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot take remainder of '{}' by '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()?;
+        Ok(Tick::Continue)
+    }
+
+    pub(super) fn pow(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) => Data::Float(l.powf(r)),
+            (Data::Integer(l), Data::Integer(r)) => {
+                let exp = u32::try_from(r).map_err(|_| {
+                    Trace::error(
+                        "Arithmetic",
+                        &format!("Invalid integer exponent '{}'", r),
+                        vec![self.current_span()],
+                    )
+                })?;
+                Data::Integer(l.checked_pow(exp).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in exponentiation",
+                        vec![self.current_span()],
+                    )
+                })?)
+            }
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot raise '{}' to the power of '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    pub(super) fn equal(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        self.stack.push_data(Data::Boolean(left == right));
+        self.done()
+    }
+
+    pub(super) fn not_equal(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        self.stack.push_data(Data::Boolean(left != right));
+        self.done()
+    }
+
+    pub(super) fn compare_numbers(
+        &mut self,
+        cmp_float: fn(f64, f64) -> bool,
+        cmp_int: fn(i64, i64) -> bool,
+    ) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = match (left, right) {
+            (Data::Float(l), Data::Float(r)) => cmp_float(l, r),
+            (Data::Integer(l), Data::Integer(r)) => cmp_int(l, r),
+            (l, r) => {
+                return Err(Trace::error(
+                    "Type",
+                    &format!("Cannot compare '{}' and '{}'", l, r),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(Data::Boolean(result));
+        self.done()
+    }
+
+    pub(super) fn less(&mut self) -> Result<(), Trace> {
+        self.compare_numbers(|l, r| l < r, |l, r| l < r)
+    }
+
+    pub(super) fn greater(&mut self) -> Result<(), Trace> {
+        self.compare_numbers(|l, r| l > r, |l, r| l > r)
+    }
+
+    pub(super) fn less_equal(&mut self) -> Result<(), Trace> {
+        self.compare_numbers(|l, r| l <= r, |l, r| l <= r)
+    }
+
+    pub(super) fn greater_equal(&mut self) -> Result<(), Trace> {
+        self.compare_numbers(|l, r| l >= r, |l, r| l >= r)
+    }
+
+    #[inline]
+    pub(super) fn read_jump_target(&mut self) -> usize {
+        let start = self.ip + 1;
+        let bytes = &self.closure.lambda.code[start..start + 4];
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
+    }
+
+    #[inline]
+    pub(super) fn jump(&mut self) -> Result<(), Trace> {
+        self.ip = self.read_jump_target();
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn jump_if_false(&mut self) -> Result<(), Trace> {
+        let target = self.read_jump_target();
+        match self.stack.pop_data() {
+            Data::Boolean(true) => {
+                self.ip += 5;
+                Ok(())
+            }
+            Data::Boolean(false) => {
+                self.ip = target;
+                Ok(())
+            }
+            other => Err(Trace::error(
+                "Type",
+                &format!(
+                    "Condition in `if` expression must be a Boolean, found '{}'",
+                    other
+                ),
+                vec![self.current_span()],
+            )),
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_un_data(&mut self) -> Result<(), Trace> {
+        let target = self.read_jump_target();
+        let expected = self.stack.pop_data();
+        let actual = self.stack.pop_data();
+        if actual == expected {
+            self.ip += 5;
+        } else {
+            self.ip = target;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn try_un_label(&mut self) -> Result<(), Trace> {
+        let target = self.read_jump_target();
+        let kind = match self.stack.pop_data() {
+            Data::Kind(name) => name,
+            _ => unreachable!("Expected Data::Kind for TryUnLabel"),
+        };
+        match self.stack.pop_data() {
+            Data::Label(name, inner) if name == kind => {
+                self.stack.push_data(*inner);
+                self.ip += 5;
+            }
+            _ => {
+                self.ip = target;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn try_tuple_len(&mut self) -> Result<(), Trace> {
+        let start = self.ip + 1;
+        let expected_len = u32::from_le_bytes([
+            self.closure.lambda.code[start],
+            self.closure.lambda.code[start + 1],
+            self.closure.lambda.code[start + 2],
+            self.closure.lambda.code[start + 3],
+        ]) as usize;
+        let target = u32::from_le_bytes([
+            self.closure.lambda.code[start + 4],
+            self.closure.lambda.code[start + 5],
+            self.closure.lambda.code[start + 6],
+            self.closure.lambda.code[start + 7],
+        ]) as usize;
+
+        match self.stack.pop_data() {
+            Data::Tuple(elems) if elems.len() == expected_len => {
+                self.stack.push_data(Data::Tuple(elems));
+                self.ip += 9;
+            }
+            _ => {
+                self.ip = target;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn match_fail(&mut self) -> Result<Tick, Trace> {
+        let unmatched = self.stack.pop_data();
+        let message = format!(
+            "Non-exhaustive match: value '{}' did not match any arm",
+            unmatched
+        );
+        let mut fields = BTreeMap::new();
+        fields.insert("value".into(), unmatched);
+        fields.insert("message".into(), Data::String(message));
+        self.next();
+        Ok(Tick::Yield(Effect::condition(Data::Label(
+            "Match-Fail".into(),
+            Box::new(Data::record(fields)),
+        ))))
+    }
+
+    #[inline]
+    pub(super) fn list(&mut self) -> Result<(), Trace> {
+        let count = self.next_number();
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(self.stack.pop_data());
+        }
+        items.reverse();
+        self.stack.push_data(Data::list(items));
+        self.done()
+    }
+
+    pub(super) fn un_list(&mut self) -> Result<(), Trace> {
+        let index = self.next_number();
+        let list = match self.stack.pop_data() {
+            Data::List(l) => l,
+            other => {
+                return Err(Trace::error(
+                    "Pattern Matching",
+                    &format!("The data '{}' is not a list", other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        if index >= list.len() {
+            return Err(Trace::error(
+                "Indexing",
+                &format!(
+                    "The list '{}' has length {}, so index {} is out of bounds",
+                    Data::List(list.clone()),
+                    list.len(),
+                    index
+                ),
+                vec![self.current_span()],
+            ));
+        }
+        let elem = list[index].clone();
+        self.stack.push_data(Data::List(list));
+        self.stack.push_data(elem);
+        self.done()
+    }
+
+    pub(super) fn un_list_slice(&mut self) -> Result<(), Trace> {
+        let start = self.next_number();
+        let list = match self.stack.pop_data() {
+            Data::List(l) => l,
+            other => {
+                return Err(Trace::error(
+                    "Pattern Matching",
+                    &format!("The data '{}' is not a list", other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        if start > list.len() {
+            return Err(Trace::error(
+                "Pattern Matching",
+                &format!(
+                    "The list '{}' has length {}, fewer than {} required elements",
+                    Data::List(list.clone()),
+                    list.len(),
+                    start
+                ),
+                vec![self.current_span()],
+            ));
+        }
+        let tail = list[start..].to_vec();
+        self.stack.push_data(Data::List(list));
+        self.stack.push_data(Data::list(tail));
+        self.done()
+    }
+
+    #[inline]
+    pub(super) fn try_list_len(&mut self) -> Result<(), Trace> {
+        let start = self.ip + 1;
+        let expected_len = u32::from_le_bytes([
+            self.closure.lambda.code[start],
+            self.closure.lambda.code[start + 1],
+            self.closure.lambda.code[start + 2],
+            self.closure.lambda.code[start + 3],
+        ]) as usize;
+        let exact = self.closure.lambda.code[start + 4] != 0;
+        let target = u32::from_le_bytes([
+            self.closure.lambda.code[start + 5],
+            self.closure.lambda.code[start + 6],
+            self.closure.lambda.code[start + 7],
+            self.closure.lambda.code[start + 8],
+        ]) as usize;
+
+        match self.stack.pop_data() {
+            Data::List(items)
+                if (exact && items.len() == expected_len)
+                    || (!exact && items.len() >= expected_len) =>
+            {
+                self.stack.push_data(Data::List(items));
+                self.ip += 10;
+            }
+            _ => {
+                self.ip = target;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn record(&mut self) -> Result<(), Trace> {
+        let count = self.next_number();
+        let mut pairs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let val = self.stack.pop_data();
+            let key = match self.stack.pop_data() {
+                Data::String(s) => s,
+                other => unreachable!("Expected String record key, found {:?}", other),
+            };
+            pairs.push((key, val));
+        }
+        pairs.reverse();
+        let mut map = BTreeMap::new();
+        for (k, v) in pairs {
+            map.insert(k, v);
+        }
+        self.stack.push_data(Data::record(map));
+        self.done()
+    }
+
+
+    /// Functional record update (`{ ..base, k1: v1, ... }`).
+    /// Expects stack `[..., k1, v1, ..., kn, vn, base_record]`. Mutates
+    /// `base_record` in-place via `Arc::make_mut` when uniquely owned.
+    pub(super) fn record_update(&mut self) -> Result<(), Trace> {
+        let count = self.next_number();
+        let mut map = match self.stack.pop_data() {
+            Data::Record(map) => map,
+            other => {
+                return Err(Trace::error(
+                    "Record",
+                    &format!(
+                        "Cannot spread non-record '{}' inside `{{ ..base, ... }}`",
+                        other
+                    ),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        let mut pairs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let val = self.stack.pop_data();
+            let key = match self.stack.pop_data() {
+                Data::String(s) => s,
+                other => unreachable!("Expected String record key, found {:?}", other),
+            };
+            pairs.push((key, val));
+        }
+        pairs.reverse();
+        let target = Arc::make_mut(&mut map);
+        for (k, v) in pairs {
+            target.insert(k, v);
+        }
+        self.stack.push_data(Data::Record(map));
+        self.done()
+    }
+
+    pub(super) fn field(&mut self) -> Result<Tick, Trace> {
+        let key = match self.stack.pop_data() {
+            Data::String(s) => s,
+            other => unreachable!("Expected String field name, found {:?}", other),
+        };
+        let record = match self.stack.pop_data() {
+            Data::Record(map) => map,
+            other => {
+                return Err(Trace::error(
+                    "Field",
+                    &format!("Cannot access field `{}` on non-record '{}'", key, other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        match record.get(&key).cloned() {
+            Some(value) => {
+                self.stack.push_data(value);
+                self.done()?;
+                Ok(Tick::Continue)
+            }
+            None => {
+                let message = format!("Record has no field `{}`", key);
+                let mut fields = BTreeMap::new();
+                fields.insert("field".into(), Data::String(key));
+                fields.insert("record".into(), Data::Record(record));
+                fields.insert("message".into(), Data::String(message));
+                self.next();
+                Ok(Tick::Yield(Effect::condition(Data::Label(
+                    "Missing-Field".into(),
+                    Box::new(Data::record(fields)),
+                ))))
+            }
+        }
+    }
+
+    pub(super) fn un_record(&mut self) -> Result<(), Trace> {
+        let key = match self.stack.pop_data() {
+            Data::String(s) => s,
+            other => unreachable!("Expected String field name, found {:?}", other),
+        };
+        let record = match self.stack.pop_data() {
+            Data::Record(map) => map,
+            other => {
+                return Err(Trace::error(
+                    "Pattern Matching",
+                    &format!("The data '{}' is not a record", other),
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        let value = record.get(&key).cloned().ok_or_else(|| {
+            Trace::error(
+                "Pattern Matching",
+                &format!("Record does not contain required field `{}`", key),
+                vec![self.current_span()],
+            )
+        })?;
+        self.stack.push_data(Data::Record(record));
+        self.stack.push_data(value);
+        self.done()
+    }
+
+    #[inline]
+    pub(super) fn try_record_field(&mut self) -> Result<(), Trace> {
+        let target = self.read_jump_target();
+        let key = match self.stack.pop_data() {
+            Data::String(s) => s,
+            other => unreachable!("Expected String field name, found {:?}", other),
+        };
+        match self.stack.pop_data() {
+            Data::Record(map) => {
+                if let Some(val) = map.get(&key).cloned() {
+                    self.stack.push_data(Data::Record(map));
+                    self.stack.push_data(val);
+                    self.ip += 5;
+                } else {
+                    self.stack.push_data(Data::Record(map));
+                    self.ip = target;
+                }
+            }
+            other => {
+                self.stack.push_data(other);
+                self.ip = target;
+            }
+        }
+        Ok(())
+    }
+
+}
