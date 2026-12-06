@@ -104,18 +104,23 @@ pub use compiler::{
     compile_source_checked,
     syntax::Syntax,
     typecheck_module_tree,
+    typecheck_module_tree_union,
     typecheck_source,
+    typecheck_source_union,
     // TODO:
     Compiler,
     Desugarer,
     Expander,
     HoistMeta,
     Hoister,
+    InferredUnionType,
     Lexer,
     MacroModule,
     Parser,
     Reader,
     Unifier,
+    UnionChecker,
+    UnionTy,
 };
 pub use format::format_source;
 pub use host::{
@@ -126,7 +131,8 @@ pub use kikkoscript_derive::Effect;
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
     compile_with_prelude_checked, prelude_source, typecheck_module_with_prelude,
-    typecheck_with_prelude, PRELUDE_SOURCE,
+    typecheck_module_with_prelude_union, typecheck_with_prelude, typecheck_with_prelude_union,
+    PRELUDE_SOURCE,
 };
 pub use session::{Session, SessionError};
 pub use vm::{

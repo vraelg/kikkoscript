@@ -11,8 +11,8 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use crate::{
     common::{closure::Closure, lambda::Lambda, ty::InferredType, Module, Source, Spanned},
     compiler::{
-        build_module_block, compile_ast, compile_ast_checked, typecheck_ast, Expander, Lexer,
-        MacroModule, Parser, Reader, Syntax,
+        build_module_block, compile_ast, compile_ast_checked, typecheck_ast, typecheck_ast_union,
+        Expander, InferredUnionType, Lexer, MacroModule, Parser, Reader, Syntax,
     },
     construct::{
         symbol::SharedSymbol,
@@ -97,6 +97,13 @@ pub fn typecheck_with_prelude(source: Arc<Source>) -> Result<InferredType, Synta
     typecheck_ast(combined, symbols)
 }
 
+/// Statically type-checks `source` with the standard prelude using the
+/// prototype `Simple-Sub` polar union checker.
+pub fn typecheck_with_prelude_union(source: Arc<Source>) -> Result<InferredUnionType, Syntax> {
+    let (combined, symbols) = build_source_with_prelude_ast(source)?;
+    typecheck_ast_union(combined, symbols)
+}
+
 /// Statically type-checks and compiles `source` with the standard prelude.
 pub fn compile_with_prelude_checked(
     source: Arc<Source>,
@@ -118,6 +125,15 @@ pub fn compile_module_tree_with_prelude(module: &Module) -> Result<Arc<Lambda>, 
 pub fn typecheck_module_with_prelude(module: &Module) -> Result<InferredType, Syntax> {
     let (combined, symbols) = build_module_with_prelude_ast(module)?;
     typecheck_ast(combined, symbols)
+}
+
+/// Statically type-checks a multi-file [`Module`] tree with the standard
+/// prelude using the prototype `Simple-Sub` polar union checker.
+pub fn typecheck_module_with_prelude_union(
+    module: &Module,
+) -> Result<InferredUnionType, Syntax> {
+    let (combined, symbols) = build_module_with_prelude_ast(module)?;
+    typecheck_ast_union(combined, symbols)
 }
 
 /// Statically type-checks and compiles a multi-file [`Module`] tree with the

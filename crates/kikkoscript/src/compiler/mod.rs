@@ -24,6 +24,8 @@ pub mod hoist;
 pub use hoist::{HoistMeta, Hoister};
 
 pub mod exhaust;
+pub mod simplesub;
+pub use simplesub::{InferredUnionType, UnionChecker, UnionTy};
 pub mod unify;
 pub use unify::Unifier;
 
@@ -130,6 +132,17 @@ pub fn typecheck_ast(
     Unifier::check(&sst, &meta)
 }
 
+/// Runs desugaring, hoisting, and prototype Polar Algebraic Subtyping
+/// (`Simple-Sub`) inference with set-theoretic `(A | B)` unions on an [`AST`].
+pub fn typecheck_ast_union(
+    ast: Spanned<AST>,
+    symbols: HashMap<String, SharedSymbol>,
+) -> Result<InferredUnionType, Syntax> {
+    let cst = Desugarer::desugar(ast)?;
+    let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
+    UnionChecker::check(&sst, &meta)
+}
+
 /// Runs static type & effect inference before compiling an [`AST`] into
 /// verified bytecode.
 pub fn compile_ast_checked(
@@ -149,6 +162,12 @@ pub fn typecheck_source(source: Arc<Source>) -> Result<InferredType, Syntax> {
     typecheck_ast(ast, symbols)
 }
 
+/// Infers the prototype set-theoretic union type (`Simple-Sub`) of `source`.
+pub fn typecheck_source_union(source: Arc<Source>) -> Result<InferredUnionType, Syntax> {
+    let (ast, symbols) = parse(source)?;
+    typecheck_ast_union(ast, symbols)
+}
+
 /// Type-checks and compiles `source` into bytecode.
 pub fn compile_source_checked(source: Arc<Source>) -> Result<(Arc<Lambda>, InferredType), Syntax> {
     let (ast, symbols) = parse(source)?;
@@ -161,6 +180,14 @@ pub fn typecheck_module_tree(module: &Module) -> Result<InferredType, Syntax> {
     let mut symbols = HashMap::new();
     let (ast, _) = build_module_block(module, &MacroModule::default(), &mut symbols)?;
     typecheck_ast(ast, symbols)
+}
+
+/// Infers the prototype set-theoretic union type (`Simple-Sub`) of a multi-file
+/// [`Module`] tree.
+pub fn typecheck_module_tree_union(module: &Module) -> Result<InferredUnionType, Syntax> {
+    let mut symbols = HashMap::new();
+    let (ast, _) = build_module_block(module, &MacroModule::default(), &mut symbols)?;
+    typecheck_ast_union(ast, symbols)
 }
 
 /// Type-checks and compiles a multi-file [`Module`] tree into bytecode.
