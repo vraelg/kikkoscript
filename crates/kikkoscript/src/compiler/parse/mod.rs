@@ -1,0 +1,703 @@
+mod atoms;
+mod control;
+mod decls;
+
+use crate::{
+    common::{
+        lit::Lit,
+        span::{Span, Spanned},
+    },
+    compat::*,
+    compiler::syntax::Syntax,
+    construct::{
+        symbol::SharedSymbol,
+        token::{ResIden, ResOp, TokenTree},
+        tree::{Base, BinOp, Pattern, Sugar, UnaryOp, AST},
+    },
+};
+
+// TODO: Document how parser advances
+// perhaps move tree idx into struct itself
+
+/// We're using a Pratt parser, so this little enum
+/// defines different precedence levels.
+/// Each successive level is higher, so, for example,
+/// multiplication is higher than addition: `* > +`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Prec {
+    /// No precedence.
+    None = 0,
+    /// `=`
+    Assign,
+    /// `,`
+    Pair,
+    /// `|>`
+    Compose,
+    /// `->`
+    Lambda,
+    /// Boolean logic.
+    Logic,
+    /// `+`, `-`
+    AddSub,
+    /// `*`, `/`, etc.
+    MulDiv,
+    /// `**`
+    Pow,
+    /// `:`
+    Is,
+    /// Implicit function call operator.
+    Call,
+    /// `.`
+    Field,
+    /// Highest precedence.
+    End,
+}
+
+impl Prec {
+    /// Increments precedence level to cause the
+    /// parser to associate infix operators to the left.
+    /// For example, `Prec::AddSub.left()` makes `a + b + c`
+    /// parse as `(a + b) + c`.
+    /// By default, the parser associates right.
+    ///
+    /// Panics if you try to associate left on `Prec::End`,
+    /// as this is the highest precedence.
+    pub fn left(&self) -> Prec {
+        match self {
+            Prec::None => Prec::Assign,
+            Prec::Assign => Prec::Pair,
+            Prec::Pair => Prec::Compose,
+            Prec::Compose => Prec::Lambda,
+            Prec::Lambda => Prec::Logic,
+            Prec::Logic => Prec::AddSub,
+            Prec::AddSub => Prec::MulDiv,
+            Prec::MulDiv => Prec::Pow,
+            Prec::Pow => Prec::Is,
+            Prec::Is => Prec::Call,
+            Prec::Call => Prec::Field,
+            Prec::Field => Prec::End,
+            Prec::End => panic!("Can not associate further left"),
+        }
+    }
+}
+
+const MAX_PARSE_DEPTH: usize = 128;
+
+#[derive(Debug)]
+pub struct Parser {
+    /// Symbols with the same name are interned.
+    /// We don't do this during lexing so that token-based
+    /// macros can work with strings.
+    symbols: HashMap<String, SharedSymbol>,
+    /// Current expression recursion depth (guards against flat unary/right-assoc stack overflow).
+    depth: usize,
+}
+
+impl Parser {
+    fn symbol_name(&self, sym: SharedSymbol) -> Option<&str> {
+        self.symbols
+            .iter()
+            .find_map(|(name, &id)| (id == sym).then_some(name.as_str()))
+    }
+
+    pub(super) fn ast_to_pattern(
+        &self,
+        ast: Spanned<AST>,
+    ) -> Result<Spanned<Pattern<SharedSymbol>>, Syntax> {
+        Pattern::try_from_spanned_with(ast, &|sym| self.symbol_name(sym))
+            .map_err(|(msg, sp)| Syntax::error(&msg, &sp))
+    }
+
+    /// Parses a token tree into a syntax tree.
+    /// Top-level `TokenTree::Block` is always parsed as a module/program block
+    /// rather than a record literal.
+    /// Also returns the symbol interning table.
+    pub fn parse(
+        token_tree: Spanned<TokenTree>,
+    ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+        let mut symbols = HashMap::new();
+        let ast = Parser::parse_with_symbols(token_tree, &mut symbols)?;
+        Ok((ast, symbols))
+    }
+
+    /// Parses a token tree using a shared symbol interning table so multiple
+    /// source files in a [`Module`](crate::common::Module) tree share unified
+    /// [`SharedSymbol`] identities.
+    pub fn parse_with_symbols(
+        token_tree: Spanned<TokenTree>,
+        symbols: &mut HashMap<String, SharedSymbol>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let mut parser = Parser {
+            symbols: core::mem::take(symbols),
+            depth: 0,
+        };
+
+        let result = match &token_tree.item {
+            TokenTree::Block(lines) => parser.parse_block(lines, &token_tree.span),
+            _ => parser.rule_prefix(&token_tree),
+        };
+
+        *symbols = parser.symbols;
+        result
+    }
+
+    pub(super) fn parse_block(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let mut expressions = Vec::with_capacity(lines.len());
+        for line in lines {
+            expressions.push(self.expr(&line.item, &mut 0, Prec::None)?);
+        }
+        Ok(Spanned::new(AST::Base(Base::Block(expressions)), span.clone()))
+    }
+
+    /// Checks whether an explicit `{ ... }` block consists solely of
+    /// `field: value` entries (separated by commas and/or newlines) and parses
+    /// it as a structural [`Base::Record`] if so.
+    pub(super) fn try_parse_record(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        span: &Span,
+    ) -> Result<Option<Spanned<AST>>, Syntax> {
+        if lines.is_empty() {
+            return Ok(None);
+        }
+
+        let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
+        for line in lines {
+            let tokens = &line.item;
+            let mut start = 0;
+            for (idx, tok) in tokens.iter().enumerate() {
+                if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                    if idx > start {
+                        entries.push(&tokens[start..idx]);
+                    }
+                    start = idx + 1;
+                }
+            }
+            if start < tokens.len() {
+                entries.push(&tokens[start..]);
+            }
+        }
+
+        if entries.is_empty() {
+            return Ok(None);
+        }
+
+        let is_explicit_field = |entry: &[Spanned<TokenTree>]| {
+            entry.len() >= 3
+                && matches!(entry[0].item, TokenTree::Iden(_) | TokenTree::Label(_))
+                && matches!(&entry[1].item, TokenTree::Op(op) if op == ":")
+                && !entry[2..]
+                    .iter()
+                    .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "=" || op == ":="))
+        };
+        let is_punned_field = |entry: &[Spanned<TokenTree>]| {
+            entry.len() == 1
+                && matches!(
+                    &entry[0].item,
+                    TokenTree::Iden(s) if s != "_" && ResIden::try_new(s).is_none()
+                )
+        };
+        let is_record_field = |entry: &[Spanned<TokenTree>]| {
+            is_explicit_field(entry) || is_punned_field(entry)
+        };
+
+        // Functional record update: `{ ..base, k1: v1, k2, ... }`
+        if entries.len() >= 2
+            && entries[0].len() >= 2
+            && matches!(&entries[0][0].item, TokenTree::Op(op) if op == "..")
+            && entries[1..].iter().all(|e| is_record_field(e))
+        {
+            let base = self.expr(&entries[0][1..], &mut 0, Prec::None)?;
+            let mut fields = Vec::with_capacity(entries.len() - 1);
+            for entry in &entries[1..] {
+                if entry.len() == 1 {
+                    let key = match &entry[0].item {
+                        TokenTree::Iden(s) => s.clone(),
+                        _ => unreachable!(),
+                    };
+                    let sym = self.intern_symbol(&key);
+                    fields.push((key, Spanned::new(AST::Base(Base::Symbol(sym)), entry[0].span.clone())));
+                } else {
+                    let key = match &entry[0].item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        _ => unreachable!(),
+                    };
+                    let val = self.expr(&entry[2..], &mut 0, Prec::None)?;
+                    fields.push((key, val));
+                }
+            }
+            return Ok(Some(Spanned::new(
+                AST::Base(Base::RecordUpdate(Box::new(base), fields)),
+                span.clone(),
+            )));
+        }
+
+        let is_open_tail = entries.len() >= 2
+            && entries.last().is_some_and(|last| {
+                last.len() == 1 && matches!(&last[0].item, TokenTree::Op(op) if op == "..")
+            });
+        let field_entries = if is_open_tail {
+            &entries[..entries.len() - 1]
+        } else {
+            &entries[..]
+        };
+
+        if !field_entries.iter().all(|e| is_record_field(e)) {
+            return Ok(None);
+        }
+        // Without a trailing `..`, require at least one explicit `k: v` entry here
+        // so expression blocks like `{ x }` stay blocks (all-punned record patterns
+        // `{ target, amount }` are resolved unambiguously in `Pattern::try_from_spanned_with`).
+        if !is_open_tail && !field_entries.iter().any(|e| is_explicit_field(e)) {
+            return Ok(None);
+        }
+
+        let mut fields = Vec::with_capacity(field_entries.len());
+        for entry in field_entries {
+            if entry.len() == 1 {
+                let key = match &entry[0].item {
+                    TokenTree::Iden(s) => s.clone(),
+                    _ => unreachable!(),
+                };
+                let sym = self.intern_symbol(&key);
+                fields.push((key, Spanned::new(AST::Base(Base::Symbol(sym)), entry[0].span.clone())));
+            } else {
+                let key = match &entry[0].item {
+                    TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                    _ => unreachable!(),
+                };
+                let val = self.expr(&entry[2..], &mut 0, Prec::None)?;
+                fields.push((key, val));
+            }
+        }
+
+        let node = if is_open_tail {
+            AST::Sugar(Sugar::OpenRecord(fields))
+        } else {
+            AST::Base(Base::Record(fields))
+        };
+        Ok(Some(Spanned::new(node, span.clone())))
+    }
+
+    fn parse_list(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        if trees.is_empty() {
+            return Ok(Spanned::new(AST::Base(Base::List(vec![])), span.clone()));
+        }
+
+        let mut slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
+        let mut start = 0;
+        for (idx, tok) in trees.iter().enumerate() {
+            if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                if idx > start {
+                    slices.push(&trees[start..idx]);
+                }
+                start = idx + 1;
+            }
+        }
+        if start < trees.len() {
+            slices.push(&trees[start..]);
+        }
+
+        let mut items = Vec::with_capacity(slices.len());
+        for slice in slices {
+            if let Some(first) = slice.first() {
+                if matches!(&first.item, TokenTree::Op(op) if op == "..") {
+                    if slice.len() < 2 {
+                        return Err(Syntax::error(
+                            "Expected a pattern after `..`",
+                            &first.span,
+                        ));
+                    }
+                    let inner = self.expr(&slice[1..], &mut 0, Prec::None)?;
+                    let combined = Span::combine(&first.span, &inner.span);
+                    items.push(Spanned::new(
+                        AST::Sugar(Sugar::Spread(Box::new(inner))),
+                        combined,
+                    ));
+                    continue;
+                }
+            }
+            items.push(self.expr(slice, &mut 0, Prec::None)?);
+        }
+
+        Ok(Spanned::new(AST::Base(Base::List(items)), span.clone()))
+    }
+
+    // TODO: rename to `walk` or something?
+    /// Entry point to parse a token tree into an AST
+    pub(super) fn rule_prefix(&mut self, token_tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
+        let result = match &token_tree.item {
+            TokenTree::Lit(_) => self.literal(token_tree)?,
+            TokenTree::Op(name) => {
+                return Err(Syntax::error(
+                    &format!("Unexpected operator `{}`", name),
+                    &token_tree.span,
+                ));
+            }
+            TokenTree::Label(_) => self.label(token_tree)?,
+            TokenTree::Iden(_) => self.symbol(token_tree)?,
+            TokenTree::Form(trees) => {
+                if trees.is_empty() {
+                    Spanned::new(AST::Base(Base::Lit(Lit::Unit)), token_tree.span.clone())
+                } else {
+                    let inner = self.expr(trees, &mut 0, Prec::None)?;
+                    if matches!(inner.item, AST::Base(Base::Tuple(_))) {
+                        Spanned::new(
+                            AST::Sugar(Sugar::Group(Box::new(inner))),
+                            token_tree.span.clone(),
+                        )
+                    } else {
+                        inner
+                    }
+                }
+            }
+            TokenTree::Block(lines) => {
+                if let Some(record) = self.try_parse_record(lines, &token_tree.span)? {
+                    record
+                } else {
+                    self.parse_block(lines, &token_tree.span)?
+                }
+            }
+            TokenTree::List(trees) => self.parse_list(trees, &token_tree.span)?,
+        };
+        Ok(result)
+    }
+
+    // TODO: replace hacky trees/trees_idx
+    pub(super) fn expr(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        prec: Prec,
+    ) -> Result<Spanned<AST>, Syntax> {
+        if *trees_idx >= trees.len() {
+            let span = trees
+                .last()
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| Span::point(&crate::common::source::Source::source(""), 0));
+            return Err(Syntax::error("Expected an expression", &span));
+        }
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Maximum expression nesting depth ({}) exceeded",
+                    MAX_PARSE_DEPTH
+                ),
+                &trees[*trees_idx].span,
+            ));
+        }
+        self.depth += 1;
+        let res = self.expr_inner(trees, trees_idx, prec);
+        self.depth -= 1;
+        res
+    }
+
+    pub(super) fn expr_inner(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        prec: Prec,
+    ) -> Result<Spanned<AST>, Syntax> {
+
+        let mut left = if let TokenTree::Op(name) = &trees[*trees_idx].item {
+            if let ResOp::Sub = Parser::to_op(name, &trees[*trees_idx].span)? {
+                let op_span = trees[*trees_idx].span.clone();
+                *trees_idx += 1;
+                let operand = self.expr(trees, trees_idx, Prec::Pow)?;
+                let span = Span::combine(&op_span, &operand.span);
+                Spanned::new(AST::Base(Base::unary_op(UnaryOp::Neg, operand)), span)
+            } else {
+                return Err(Syntax::error(
+                    &format!("Unexpected operator `{}`", name),
+                    &trees[*trees_idx].span,
+                ));
+            }
+        } else if let TokenTree::Iden(iden) = &trees[*trees_idx].item {
+            match ResIden::try_new(iden) {
+                Some(ResIden::Type) => self.parse_type_decl(trees, trees_idx)?,
+                Some(ResIden::Protocol) => self.parse_protocol(trees, trees_idx)?,
+                Some(ResIden::Extend) => self.parse_extend(trees, trees_idx)?,
+                Some(ResIden::Effect) => self.parse_effect(trees, trees_idx)?,
+                Some(ResIden::Handle) => self.parse_handle(trees, trees_idx)?,
+                Some(ResIden::Raise) => self.parse_raise(trees, trees_idx, false)?,
+                Some(ResIden::Warn) => self.parse_raise(trees, trees_idx, true)?,
+                Some(ResIden::Restart) => self.parse_restart(trees, trees_idx)?,
+                Some(ResIden::Defer) => self.parse_defer(trees, trees_idx)?,
+                Some(ResIden::Mut) => self.parse_mut(trees, trees_idx)?,
+                Some(ResIden::If) => self.parse_if(trees, trees_idx)?,
+                Some(ResIden::Match) => self.parse_match(trees, trees_idx)?,
+                Some(ResIden::Mod) => self.parse_mod(trees, trees_idx)?,
+                Some(ResIden::Use) => self.parse_use(trees, trees_idx)?,
+                Some(ResIden::Macro) => {
+                    return Err(Syntax::error(
+                        "Unexpected `macro` keyword; declare macros at statement level as `macro name = args -> body`",
+                        &trees[*trees_idx].span,
+                    ))
+                }
+                _ => {
+                    let prefix = self.rule_prefix(&trees[*trees_idx])?;
+                    *trees_idx += 1;
+                    prefix
+                }
+            }
+        } else {
+            let prefix = self.rule_prefix(&trees[*trees_idx])?;
+            *trees_idx += 1;
+            prefix
+        };
+
+        while *trees_idx < trees.len() {
+            if self.prec(&trees[*trees_idx])? < prec {
+                break;
+            }
+            left = self.rule_infix(left, trees, trees_idx)?;
+        }
+
+        Ok(left)
+    }
+
+    /// Looks at the current token and parses an infix
+    /// expression like an operator. Because an operator
+    /// can be used to split an expression across multiple
+    /// lines, this function ignores separator tokens
+    /// around the operator.
+    fn rule_infix(
+        &mut self,
+        left: Spanned<AST>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        use ResOp::*;
+        let tree: &Spanned<TokenTree> = &trees[*trees_idx];
+        match &tree.item {
+            TokenTree::Op(name) => match Parser::to_op(name, &tree.span)? {
+                // Pattern-based
+                Assign => self.assign(left, trees, trees_idx),
+                MutAssign => self.mut_assign(left, trees, trees_idx),
+                Lambda => self.lambda(left, trees, trees_idx),
+
+                // Simple binops
+                Compose => self.binop(left, trees, trees_idx, true, Compose, |l, r| {
+                    AST::Sugar(Sugar::comp(l, r))
+                }),
+                Is => self.binop(left, trees, trees_idx, true, Is, |l, r| {
+                    AST::Sugar(Sugar::is(l, r))
+                }),
+                Field => {
+                    let dot_span = tree.span.clone();
+                    *trees_idx += 1;
+                    if *trees_idx >= trees.len() {
+                        return Err(Syntax::error("Expected a field name after `.`", &dot_span));
+                    }
+                    let field_tok = &trees[*trees_idx];
+                    let field_name = match &field_tok.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!("Expected a field identifier after `.`, found {}", other),
+                                &field_tok.span,
+                            ))
+                        }
+                    };
+                    let span = Span::combine(&left.span, &field_tok.span);
+                    *trees_idx += 1;
+                    Ok(Spanned::new(
+                        AST::Base(Base::field(left, field_name)),
+                        span,
+                    ))
+                }
+
+                // Tuples
+                Pair => {
+                    // no expressions left to build
+                    // handle the trailing comma
+                    if trees.len() == *trees_idx + 1 {
+                        *trees_idx += 1;
+                        return Ok(left);
+                    }
+
+                    self.binop(left, trees, trees_idx, true, Pair, |l, r| {
+                        let mut tuple = match l.item {
+                            AST::Base(Base::Tuple(t)) => t,
+                            _ => vec![l],
+                        };
+                        tuple.push(r);
+                        AST::Base(Base::Tuple(tuple))
+                    })
+                }
+
+                // Builtins
+                Add => self.binop(left, trees, trees_idx, true, Add, |l, r| {
+                    AST::Base(Base::binop(BinOp::Add, l, r))
+                }),
+                Sub => self.binop(left, trees, trees_idx, true, Sub, |l, r| {
+                    AST::Base(Base::binop(BinOp::Sub, l, r))
+                }),
+                Mul => self.binop(left, trees, trees_idx, true, Mul, |l, r| {
+                    AST::Base(Base::binop(BinOp::Mul, l, r))
+                }),
+                Div => self.binop(left, trees, trees_idx, true, Div, |l, r| {
+                    AST::Base(Base::binop(BinOp::Div, l, r))
+                }),
+                Rem => self.binop(left, trees, trees_idx, true, Rem, |l, r| {
+                    AST::Base(Base::binop(BinOp::Rem, l, r))
+                }),
+                Pow => self.binop(left, trees, trees_idx, false, Pow, |l, r| {
+                    AST::Base(Base::binop(BinOp::Pow, l, r))
+                }),
+                Equal => self.binop(left, trees, trees_idx, true, Equal, |l, r| {
+                    AST::Base(Base::binop(BinOp::Equal, l, r))
+                }),
+                NotEqual => self.binop(left, trees, trees_idx, true, NotEqual, |l, r| {
+                    AST::Base(Base::binop(BinOp::NotEqual, l, r))
+                }),
+                Less => self.binop(left, trees, trees_idx, true, Less, |l, r| {
+                    AST::Base(Base::binop(BinOp::Less, l, r))
+                }),
+                Greater => self.binop(left, trees, trees_idx, true, Greater, |l, r| {
+                    AST::Base(Base::binop(BinOp::Greater, l, r))
+                }),
+                LessEqual => self.binop(left, trees, trees_idx, true, LessEqual, |l, r| {
+                    AST::Base(Base::binop(BinOp::LessEqual, l, r))
+                }),
+                GreaterEqual => self.binop(left, trees, trees_idx, true, GreaterEqual, |l, r| {
+                    AST::Base(Base::binop(BinOp::GreaterEqual, l, r))
+                }),
+            },
+
+            _ => self.call(left, trees, trees_idx),
+        }
+    }
+
+    /// Finds the corresponding [`ResOp`] for a string.
+    /// Raises a syntax error if the operator string is
+    /// invalid.
+    pub(super) fn to_op(name: &str, span: &Span) -> Result<ResOp, Syntax> {
+        ResOp::try_new(name)
+            .ok_or_else(|| Syntax::error(&format!("Invalid operator `{}`", name), span))
+    }
+
+    fn op_prec(op: ResOp) -> Prec {
+        match op {
+            ResOp::Assign | ResOp::MutAssign => Prec::Assign,
+            ResOp::Lambda => Prec::Lambda,
+            ResOp::Pair => Prec::Pair,
+            ResOp::Field => Prec::Field,
+            ResOp::Compose => Prec::Compose,
+            ResOp::Is => Prec::Is,
+
+            ResOp::Add | ResOp::Sub => Prec::AddSub,
+            ResOp::Mul | ResOp::Div | ResOp::Rem => Prec::MulDiv,
+
+            ResOp::Equal
+            | ResOp::NotEqual
+            | ResOp::Less
+            | ResOp::Greater
+            | ResOp::LessEqual
+            | ResOp::GreaterEqual => Prec::Logic,
+            ResOp::Pow => Prec::Pow,
+        }
+    }
+
+    /// Returns the precedence of the current non-sep token
+    /// being parsed.
+    fn prec(&mut self, tree: &Spanned<TokenTree>) -> Result<Prec, Syntax> {
+        let result = match &tree.item {
+            // Prefix
+            TokenTree::Label(_)
+            | TokenTree::Iden(_)
+            | TokenTree::Lit(_)
+            | TokenTree::Block(_)
+            | TokenTree::List(_)
+            | TokenTree::Form(_) => Prec::Call,
+
+            // Infix ops
+            TokenTree::Op(name) => Parser::op_prec(Parser::to_op(name, &tree.span)?),
+        };
+
+        Ok(result)
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        common::source::Source,
+        compiler::{lex::Lexer, read::Reader},
+    };
+
+    fn test_source(source: &str) {
+        let tokens = Lexer::lex(Source::source(source)).unwrap();
+        let token_tree = Reader::read(tokens).unwrap();
+        let result = Parser::parse(token_tree);
+        dbg!(&result);
+        if let Err(e) = result {
+            eprintln!("{}", e);
+            panic!();
+        }
+        // let (_ast, _symbols) = result.unwrap();
+    }
+
+    #[test]
+    fn literal() {
+        test_source("2")
+    }
+
+    #[test]
+    fn symbol() {
+        test_source("x")
+    }
+
+    #[test]
+    fn assign() {
+        test_source("x = 2\ny = 4")
+    }
+
+    #[test]
+    fn field() {
+        test_source("x = hello.world")
+    }
+
+    #[test]
+    fn is() {
+        // TODO: enforce labels to begin with a capital letter?
+        test_source("y: asdf")
+    }
+
+    #[test]
+    fn lambda() {
+        test_source("x = a -> f a")
+    }
+
+    #[test]
+    fn body() {
+        test_source("x {}")
+    }
+
+    #[test]
+    fn define_effect() {
+        test_source("effect Write\n")
+    }
+
+    #[test]
+    fn test_trailing_comma() {
+        test_source("((),)")
+    }
+
+    // TODO: once effects are in place
+    // #[test]
+    // fn negation() {
+    //     test_source("- 1")
+    // }
+}

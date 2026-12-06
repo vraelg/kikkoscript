@@ -623,3 +623,74 @@ blk-val = if True { only-one } else { 0 }
         ])
     );
 }
+
+#[test]
+fn macro_hygiene_punning_guards_quote_block_splice_and_inline_commas() {
+    let src = r#"
+# 1. Record pattern punning `{ target }` inside a macro preserves field name `"target"`
+#    while hygienically renaming the local binder so caller's `target` is untouched!
+macro extract-target = [rec-expr] -> quote {
+    { target, .. } = $rec-expr
+    target + 1
+}
+
+# 2. Match arm guard inside a macro (`| x if is-even x -> ...`) must NOT rename `is-even`!
+macro even-or-zero = [val-expr] -> quote {
+    match $val-expr {
+        | x if is-even x -> x
+        | _ -> 0
+    }
+}
+
+# 3. Multi-line `..$lines` splicing inside `quote { ... }` blocks!
+macro with-preamble = [extra] -> {
+    lines = [
+        [Iden "a", Op "=", Lit 10],
+        [Iden "b", Op "=", Lit 30],
+    ]
+    quote {
+        ..$lines
+        a + b + $extra
+    }
+}
+
+# 4. Literal `$$` escaping inside `quote` emits `Op "$"` cleanly.
+dollar-tok = quote { $$ }
+is-dollar-op = match dollar-tok {
+    | Op "$" -> True
+    | _ -> False
+}
+
+target = 500
+pun-res = extract-target { target: 41, other: "ignored" }
+guard-even = even-or-zero 12
+guard-odd = even-or-zero 7
+spliced = with-preamble 2
+
+# 5. Inline macro expansion stops at `,` inside tuples and works on record field values!
+(fn-and, num) = (x -> and x True, 2)
+rec = { a: and True False, b: or False True }
+
+(target, pun-res, guard-even, guard-odd, spliced, is-dollar-op, fn-and True, fn-and False, num, rec.a, rec.b)
+"#;
+
+    typecheck_with_prelude(Source::source(src))
+        .expect("macro hygiene/quote/inline fixes must type-check under HM");
+    let res = eval_kk(src);
+    assert_eq!(
+        res,
+        Data::tuple(vec![
+            Data::Integer(500),
+            Data::Integer(42),
+            Data::Integer(12),
+            Data::Integer(0),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Integer(2),
+            Data::Boolean(false),
+            Data::Boolean(true),
+        ])
+    );
+}

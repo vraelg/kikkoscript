@@ -1,0 +1,251 @@
+use crate::{
+    common::span::{Span, Spanned},
+    compat::*,
+    compiler::syntax::Syntax,
+    construct::{
+        symbol::SharedSymbol,
+        token::{ResIden, ResOp, TokenTree},
+        tree::{Base, Lambda, Pattern, Sugar, AST},
+    },
+};
+
+use super::{Parser, Prec};
+
+impl Parser {
+    /// Constructs the AST for a literal, such as a number
+    /// or string.
+    pub(super) fn literal(&mut self, tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
+        let leaf = if let TokenTree::Lit(lit) = &tree.item {
+            AST::Base(Base::Lit(lit.clone()))
+        } else {
+            return Err(Syntax::error(
+                &format!("Expected a literal, found {}", &tree.item),
+                &tree.span,
+            ));
+        };
+
+        Ok(Spanned::new(leaf, tree.span.clone()))
+    }
+
+    /// Interns a symbol in the parser,
+    /// so that future symbols with the same name can be
+    /// replaced consistently.
+    pub(super) fn intern_symbol(&mut self, name: &str) -> SharedSymbol {
+        if let Some(symbol) = self.symbols.get(name) {
+            *symbol
+        } else {
+            let symbol = SharedSymbol(self.symbols.len());
+            self.symbols.insert(name.to_string(), symbol);
+            symbol
+        }
+    }
+
+    /// Parses a capitalized nominal `Label` (or bound `effect` name).
+    pub(super) fn label(&mut self, tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
+        let (symbol, name) = if let TokenTree::Label(label) = &tree.item {
+            (self.intern_symbol(label), label.clone())
+        } else {
+            return Err(Syntax::error(
+                &format!("Expected a label, found {}", &tree.item),
+                &tree.span,
+            ));
+        };
+        Ok(Spanned::new(
+            AST::Base(Base::Label(symbol, name)),
+            tree.span.clone(),
+        ))
+    }
+
+    /// Constructs an AST for a symbol,
+    /// interning symbols with same names in the parser.
+    /// So, for instance, in the following snippet:
+    /// ```ignore
+    /// x = 0
+    /// x -> x + 1
+    /// ```
+    /// All `x`s would be interned to the same number,
+    /// even though they represent semantically different
+    /// things. Semantic names are resoled in a later
+    /// pass.
+    pub(super) fn symbol(&mut self, tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
+        let symbol = if let TokenTree::Iden(iden) = &tree.item {
+            if iden == "_" {
+                return Ok(Spanned::new(
+                    AST::Base(Base::Wildcard),
+                    tree.span.clone(),
+                ));
+            }
+            if let Some(keyword) = ResIden::try_new(iden) {
+                // TODO: if there is a keyword left in the tree
+                // during desugaring, that is an error
+                return Ok(Spanned::new(
+                    AST::Sugar(Sugar::Keyword(keyword)),
+                    tree.span.clone(),
+                ));
+            }
+
+            self.intern_symbol(iden)
+        } else {
+            return Err(Syntax::error(
+                &format!("Expected an identifier, found {}", &tree.item),
+                &tree.span,
+            ));
+        };
+
+        Ok(Spanned::new(
+            AST::Base(Base::Symbol(symbol)),
+            tree.span.clone(),
+        ))
+    }
+
+    /// Parses a function call.
+    /// Function calls are a bit magical,
+    /// because they're just a series of expressions.
+    /// There's a bit of magic involved -
+    /// we interpret anything that isn't an operator as a
+    /// function call operator. Then pull a fast one and
+    /// not parse it like an operator at all.
+    pub(super) fn call(
+        &mut self,
+        left: Spanned<AST>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let argument = self.expr(trees, trees_idx, Prec::Call.left())?;
+        let combined = Span::combine(&left.span, &argument.span);
+
+        let mut form = match left.item {
+            AST::Sugar(Sugar::Form(f)) => f,
+            _ => vec![left],
+        };
+        form.push(argument);
+        return Ok(Spanned::new(AST::Sugar(Sugar::Form(form)), combined));
+    }
+
+    /// TODO: just specify precedence directly?
+    /// Parses a binary operation.
+    /// Takes the left side of the operation,
+    /// whether or not the operation is left-associative,
+    /// the operator precedence,
+    /// and a function that creates the AST node.
+    pub(super) fn binop<T>(
+        &mut self,
+        left: Spanned<T>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        is_left: bool,
+        op: ResOp,
+        make_ast: impl Fn(Spanned<T>, Spanned<AST>) -> AST,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let prec = Parser::op_prec(op);
+        let prec = if is_left { prec.left() } else { prec };
+        *trees_idx += 1; // move on from operator
+        let right = self.expr(trees, trees_idx, prec)?;
+
+        let combined = Span::combine(&left.span, &right.span);
+        Ok(Spanned::new(make_ast(left, right), combined))
+    }
+
+    /// Parses a lambda definition, associates right.
+    pub(super) fn lambda(
+        &mut self,
+        left: Spanned<AST>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let pattern = self.ast_to_pattern(left)?;
+        self.binop(pattern, trees, trees_idx, false, ResOp::Lambda, |l, r| {
+            AST::Lambda(Lambda::new(l, r))
+        })
+    }
+
+    /// Parses an immutable lexical binding (`pattern = expr`), associates right.
+    pub(super) fn assign(
+        &mut self,
+        left: Spanned<AST>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let pattern = self.ast_to_pattern(left)?;
+        self.binop(pattern, trees, trees_idx, false, ResOp::Assign, |l, r| {
+            AST::Base(Base::assign(l, r))
+        })
+    }
+
+    /// Parses an explicit mutation (`pattern := expr`), associates right.
+    pub(super) fn mut_assign(
+        &mut self,
+        left: Spanned<AST>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let pattern = self.ast_to_pattern(left)?;
+        self.binop(pattern, trees, trees_idx, false, ResOp::MutAssign, |l, r| {
+            AST::Base(Base::mut_assign(l, r))
+        })
+    }
+
+    /// Parses an explicit mutable declaration (`mut <pattern> = <expr>`).
+    pub(super) fn parse_mut(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1; // consume `mut`
+
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a binding pattern after `mut` (e.g. `mut count = 0`)",
+                &kw_span,
+            ));
+        }
+
+        let lhs = self.expr(trees, trees_idx, Prec::Assign.left())?;
+        let pattern = self.ast_to_pattern(lhs)?;
+        if !pattern_binds_symbol(&pattern.item) {
+            return Err(Syntax::error(
+                "`mut` declaration must bind at least one variable",
+                &pattern.span,
+            ));
+        }
+
+        if *trees_idx >= trees.len()
+            || !matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == "=")
+        {
+            let err_span = trees
+                .get(*trees_idx)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| pattern.span.clone());
+            return Err(Syntax::error(
+                "Expected `=` after `mut` binding pattern (e.g. `mut count = 0`)",
+                &err_span,
+            ));
+        }
+        *trees_idx += 1; // consume `=`
+
+        let rhs = self.expr(trees, trees_idx, Prec::Assign)?;
+        let span = Span::combine(&kw_span, &rhs.span);
+        Ok(Spanned::new(
+            AST::Base(Base::declare_mut(pattern, rhs)),
+            span,
+        ))
+    }
+}
+
+fn pattern_binds_symbol<S>(pattern: &Pattern<S>) -> bool {
+    match pattern {
+        Pattern::Symbol(_) => true,
+        Pattern::Label(_, inner) => pattern_binds_symbol(&inner.item),
+        Pattern::Tuple(elems) | Pattern::Chain(elems) => {
+            elems.iter().any(|e| pattern_binds_symbol(&e.item))
+        }
+        Pattern::List { head, rest } => {
+            head.iter().any(|e| pattern_binds_symbol(&e.item))
+                || rest.as_ref().is_some_and(|r| pattern_binds_symbol(&r.item))
+        }
+        Pattern::Record(fields) => fields.iter().any(|(_, p)| pattern_binds_symbol(&p.item)),
+        Pattern::Typed(inner, _) => pattern_binds_symbol(&inner.item),
+        Pattern::Wildcard | Pattern::Lit(_) => false,
+    }
+}

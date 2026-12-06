@@ -29,7 +29,41 @@ pub fn prelude_source() -> Arc<Source> {
 
 /// Expands and parses [`PRELUDE_SOURCE`] into its AST statements and exported
 /// [`MacroModule`], interning symbols into `symbols`.
+///
+/// Under the default `std` feature, the parsed prelude AST, symbol table, and
+/// compiled macro environment are cached once in a [`std::sync::OnceLock`] so
+/// repeated compilations, REPL queries, and host evaluations avoid re-lexing
+/// and re-expanding `prelude.kk`.
 pub(crate) fn parse_prelude(
+    symbols: &mut HashMap<String, SharedSymbol>,
+) -> Result<(Vec<Spanned<AST>>, MacroModule), Syntax> {
+    #[cfg(feature = "std")]
+    if symbols.is_empty() {
+        use std::sync::OnceLock;
+        struct CachedPrelude {
+            stmts: Vec<Spanned<AST>>,
+            macros: MacroModule,
+            symbols: HashMap<String, SharedSymbol>,
+        }
+        static CACHE: OnceLock<CachedPrelude> = OnceLock::new();
+        let cached = CACHE.get_or_init(|| {
+            let mut syms = HashMap::new();
+            let (stmts, macros) = parse_prelude_uncached(&mut syms)
+                .expect("built-in prelude.kk must always lex, expand, and parse cleanly");
+            CachedPrelude {
+                stmts,
+                macros,
+                symbols: syms,
+            }
+        });
+        *symbols = cached.symbols.clone();
+        return Ok((cached.stmts.clone(), cached.macros.clone()));
+    }
+
+    parse_prelude_uncached(symbols)
+}
+
+fn parse_prelude_uncached(
     symbols: &mut HashMap<String, SharedSymbol>,
 ) -> Result<(Vec<Spanned<AST>>, MacroModule), Syntax> {
     let tokens = Lexer::lex(prelude_source())?;

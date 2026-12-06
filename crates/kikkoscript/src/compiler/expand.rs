@@ -604,13 +604,20 @@ impl Expander {
                 }
             }
 
-            // 3. `=`, `:=`, `->`, or `defer` followed immediately by a macro invocation.
-            let is_rhs_trigger = matches!(&lowered[i].item, TokenTree::Op(op) if op == "=" || op == ":=" || op == "->")
+            // 3. `=`, `:=`, `->`, `:`, or `defer` followed immediately by a macro invocation.
+            //    Stop at the next top-level `,` so tuples `(x -> and x True, 2)` and
+            //    record literals `{ a: and x y, b: or p q }` expand each element cleanly.
+            let is_rhs_trigger = matches!(&lowered[i].item, TokenTree::Op(op) if op == "=" || op == ":=" || op == "->" || op == ":")
                 || matches!(&lowered[i].item, TokenTree::Iden(s) if s == "defer");
             if is_rhs_trigger && i + 1 < lowered.len() {
                 if let TokenTree::Iden(name) = &lowered[i + 1].item {
                     if let Some(macro_fn) = self.lookup(name) {
-                        let call_tokens = &lowered[i + 1..];
+                        let end_idx = lowered[i + 1..]
+                            .iter()
+                            .position(|t| matches!(&t.item, TokenTree::Op(op) if op == ","))
+                            .map(|rel| i + 1 + rel)
+                            .unwrap_or(lowered.len());
+                        let call_tokens = &lowered[i + 1..end_idx];
                         let call_span =
                             Spanned::build(call_tokens).unwrap_or_else(|| line_span.clone());
                         let expanded = self.invoke_macro(
@@ -623,7 +630,8 @@ impl Expander {
                         let expanded = self.walk(expanded, depth + 1)?;
                         out.push(lowered[i].clone());
                         out.push(expanded);
-                        break;
+                        i = end_idx;
+                        continue;
                     }
                 }
             }
@@ -813,7 +821,7 @@ impl Expander {
 
         let mut binders = HashSet::new();
         collect_macro_binders(&raw, &mut binders);
-        Ok(apply_hygiene(raw, &binders, expansion_id))
+        Ok(apply_hygiene(raw, &binders, expansion_id, false))
     }
 }
 
@@ -1203,16 +1211,38 @@ fn collect_binders_in_seq(seq: &[RawTree], binders: &mut HashSet<String>) {
     if let Some(eq) = find_op(seq, "=") {
         collect_pattern_binders(&seq[..eq], binders);
         if let Some(arrow) = find_op(&seq[eq + 1..], "->") {
-            collect_pattern_binders(&seq[eq + 1..eq + 1 + arrow], binders);
+            let pat_slice = match_arm_pattern_prefix(&seq[eq + 1..eq + 1 + arrow]);
+            collect_pattern_binders(pat_slice, binders);
         }
     } else if let Some(arrow) = find_op(seq, "->") {
-        collect_pattern_binders(&seq[..arrow], binders);
+        // For match arms `| pat if guard -> body`, stop extracting binders at `if`
+        // so functions/variables referenced inside the guard are never treated as binders.
+        let pat_slice = match_arm_pattern_prefix(&seq[..arrow]);
+        collect_pattern_binders(pat_slice, binders);
+    }
+}
+
+fn match_arm_pattern_prefix(before_arrow: &[RawTree]) -> &[RawTree] {
+    if let Some(if_pos) = before_arrow
+        .iter()
+        .position(|tok| matches!(&tok.kind, RawKind::Iden { name, .. } if name == "if"))
+    {
+        &before_arrow[..if_pos]
+    } else {
+        before_arrow
     }
 }
 
 fn find_op(seq: &[RawTree], target: &str) -> Option<usize> {
     seq.iter()
         .position(|tok| matches!(&tok.kind, RawKind::Op(op) if op == target))
+}
+
+fn is_record_update_lines(lines: &[Spanned<Vec<RawTree>>]) -> bool {
+    lines
+        .first()
+        .and_then(|l| l.item.first())
+        .is_some_and(|t| matches!(&t.kind, RawKind::Op(op) if op == ".."))
 }
 
 fn collect_pattern_binders(pat_tokens: &[RawTree], binders: &mut HashSet<String>) {
@@ -1233,7 +1263,9 @@ fn collect_pattern_binders(pat_tokens: &[RawTree], binders: &mut HashSet<String>
                 collect_pattern_binders(inner, binders);
             }
             RawKind::Block(lines) => {
-                // Record pattern `{ field: binder, ... }`: only value side binds.
+                // Record pattern `{ field: binder, punned, .. }`: explicit keys before `:`
+                // are skipped; punned bare identifiers are recorded as binders and later
+                // expanded to `punned: punned#mN` by `apply_hygiene_record_block`.
                 for line in lines {
                     collect_pattern_binders(&line.item, binders);
                 }
@@ -1249,27 +1281,37 @@ fn apply_hygiene(
     tree: RawTree,
     binders: &HashSet<String>,
     expansion_id: usize,
+    in_pattern: bool,
 ) -> Spanned<TokenTree> {
     let span = tree.span;
     let item = match tree.kind {
         RawKind::Block(lines) => {
-            let new_lines = lines
-                .into_iter()
-                .map(|line| {
-                    let lspan = line.span;
-                    Spanned::new(
-                        apply_hygiene_seq(line.item, binders, expansion_id),
-                        lspan,
-                    )
-                })
-                .collect();
-            TokenTree::Block(new_lines)
+            if in_pattern || is_record_update_lines(&lines) {
+                TokenTree::Block(apply_hygiene_record_block(
+                    lines,
+                    binders,
+                    expansion_id,
+                    in_pattern,
+                ))
+            } else {
+                let new_lines = lines
+                    .into_iter()
+                    .map(|line| {
+                        let lspan = line.span;
+                        Spanned::new(
+                            apply_hygiene_seq(line.item, binders, expansion_id, false),
+                            lspan,
+                        )
+                    })
+                    .collect();
+                TokenTree::Block(new_lines)
+            }
         }
         RawKind::List(items) => {
-            TokenTree::List(apply_hygiene_seq(items, binders, expansion_id))
+            TokenTree::List(apply_hygiene_seq(items, binders, expansion_id, in_pattern))
         }
         RawKind::Form(items) => {
-            TokenTree::Form(apply_hygiene_seq(items, binders, expansion_id))
+            TokenTree::Form(apply_hygiene_seq(items, binders, expansion_id, in_pattern))
         }
         RawKind::Iden {
             name,
@@ -1289,11 +1331,86 @@ fn apply_hygiene(
     Spanned::new(item, span)
 }
 
+/// Hygienically renames a record pattern (`{ target, a: b }`) or record update
+/// (`{ ..base, target }`) block: bare punned macro-origin identifiers `target`
+/// expand into `target: target#mN` so the structural field name `"target"` is
+/// preserved while the local binding / value reference is hygienically renamed!
+fn apply_hygiene_record_block(
+    lines: Vec<Spanned<Vec<RawTree>>>,
+    binders: &HashSet<String>,
+    expansion_id: usize,
+    in_pattern: bool,
+) -> Vec<Spanned<Vec<Spanned<TokenTree>>>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let lspan = line.span;
+            let mut out = Vec::with_capacity(line.item.len());
+            let mut entries: Vec<Vec<RawTree>> = Vec::new();
+            let mut cur: Vec<RawTree> = Vec::new();
+            for tok in line.item {
+                if matches!(&tok.kind, RawKind::Op(op) if op == ",") {
+                    entries.push(core::mem::take(&mut cur));
+                    entries.push(vec![tok]);
+                } else {
+                    cur.push(tok);
+                }
+            }
+            if !cur.is_empty() {
+                entries.push(cur);
+            }
+
+            for entry in entries {
+                if entry.len() == 1 && matches!(&entry[0].kind, RawKind::Op(op) if op == ",") {
+                    out.push(Spanned::new(TokenTree::Op(",".to_string()), entry[0].span.clone()));
+                    continue;
+                }
+                if entry.len() == 1 {
+                    if let RawKind::Iden {
+                        name,
+                        is_macro_origin: true,
+                    } = &entry[0].kind
+                    {
+                        if binders.contains(name) {
+                            let sp = entry[0].span.clone();
+                            out.push(Spanned::new(TokenTree::Iden(name.clone()), sp.clone()));
+                            out.push(Spanned::new(TokenTree::Op(":".to_string()), sp.clone()));
+                            out.push(Spanned::new(
+                                TokenTree::Iden(format!("{}#m{}", name, expansion_id)),
+                                sp,
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                out.extend(apply_hygiene_seq(entry, binders, expansion_id, in_pattern));
+            }
+            Spanned::new(out, lspan)
+        })
+        .collect()
+}
+
 fn apply_hygiene_seq(
     seq: Vec<RawTree>,
     binders: &HashSet<String>,
     expansion_id: usize,
+    in_pattern: bool,
 ) -> Vec<Spanned<TokenTree>> {
+    // Identify pattern prefix ranges within statement / lambda / match-arm sequences
+    // so record patterns `{ target }` inside `pat = expr`, `pat -> body`, and
+    // `| pat if guard -> body` expand punned binders while preserving field names.
+    let eq_pos = if !in_pattern { find_op(&seq, "=") } else { None };
+    let arrow_pos = if !in_pattern {
+        let search_from = eq_pos.map(|p| p + 1).unwrap_or(0);
+        find_op(&seq[search_from..], "->").map(|rel| search_from + rel)
+    } else {
+        None
+    };
+    let arrow_pat_end = arrow_pos.map(|ap| {
+        let start = eq_pos.map(|p| p + 1).unwrap_or(0);
+        start + match_arm_pattern_prefix(&seq[start..ap]).len()
+    });
+
     let mut out = Vec::with_capacity(seq.len());
     let len = seq.len();
     let is_colon_next: Vec<bool> = (0..len)
@@ -1305,6 +1422,12 @@ fn apply_hygiene_seq(
 
     for (idx, item) in seq.into_iter().enumerate() {
         let is_dot = matches!(&item.kind, RawKind::Op(op) if op == ".");
+        let elem_in_pattern = in_pattern
+            || eq_pos.is_some_and(|eq| idx < eq)
+            || arrow_pat_end.is_some_and(|pe| {
+                let start = eq_pos.map(|p| p + 1).unwrap_or(0);
+                idx >= start && idx < pe
+            });
         let renamed = match item.kind {
             RawKind::Iden {
                 name,
@@ -1329,6 +1452,7 @@ fn apply_hygiene_seq(
                 },
                 binders,
                 expansion_id,
+                elem_in_pattern,
             ),
         };
         prev_was_dot = is_dot;
@@ -1363,9 +1487,63 @@ fn make_tag_app(tag: &str, arg: Spanned<TokenTree>, span: &Span) -> Spanned<Toke
     )
 }
 
+/// Detects a standalone `..$var` or `..$(expr)` line inside a quoted block so
+/// it splices a list of lines directly into `Block`.
+fn extract_line_splice(tokens: &[Spanned<TokenTree>]) -> Result<Option<Spanned<TokenTree>>, Syntax> {
+    if tokens.len() == 2 && matches!(&tokens[0].item, TokenTree::Op(op) if op == "..$") {
+        return Ok(Some(lower_unquote_target(&tokens[1])?));
+    }
+    if tokens.len() == 3
+        && matches!(&tokens[0].item, TokenTree::Op(op) if op == "..")
+        && matches!(&tokens[1].item, TokenTree::Op(op) if op == "$")
+    {
+        return Ok(Some(lower_unquote_target(&tokens[2])?));
+    }
+    Ok(None)
+}
+
+/// Lowers block lines inside `quote { ... }` or nested `{ ... }`, supporting
+/// whole-line `..$lines` splicing cleanly via list concatenation (`+`).
+fn lower_quote_block_lines(
+    lines: &[&Spanned<TokenTrees>],
+    span: &Span,
+) -> Result<Spanned<TokenTree>, Syntax> {
+    let mut chunks: Vec<Spanned<TokenTree>> = Vec::new();
+    let mut cur_lines: Vec<Spanned<TokenTree>> = Vec::new();
+
+    for line in lines {
+        if let Some(splice_expr) = extract_line_splice(&line.item)? {
+            if !cur_lines.is_empty() {
+                chunks.push(make_quoted_list_literal(core::mem::take(&mut cur_lines), span));
+            }
+            chunks.push(splice_expr);
+        } else {
+            cur_lines.push(lower_quote_seq(&line.item, &line.span)?);
+        }
+    }
+
+    if !cur_lines.is_empty() || chunks.is_empty() {
+        chunks.push(make_quoted_list_literal(cur_lines, span));
+    }
+
+    if chunks.len() == 1 {
+        Ok(chunks.pop().unwrap())
+    } else {
+        let mut concat = Vec::with_capacity(chunks.len() * 2 - 1);
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            if idx > 0 {
+                concat.push(Spanned::new(TokenTree::Op("+".to_string()), span.clone()));
+            }
+            concat.push(chunk);
+        }
+        Ok(Spanned::new(TokenTree::Form(concat), span.clone()))
+    }
+}
+
 /// Lowers the argument of `quote <tree>` into a runtime KikkoScript expression
-/// constructing a `TokenTree` value with `$var` / `$(expr)` unquoting and
-/// `..$list` / `..$(expr)` splicing.
+/// constructing a `TokenTree` value with `$var` / `$(expr)` unquoting,
+/// `..$list` / `..$(expr)` splicing (both inline tokens and whole block lines),
+/// and `$$` literal `$` escaping.
 fn lower_quote_root(arg: &Spanned<TokenTree>, span: &Span) -> Result<Spanned<TokenTree>, Syntax> {
     match &arg.item {
         TokenTree::Block(lines) => {
@@ -1380,8 +1558,19 @@ fn lower_quote_root(arg: &Spanned<TokenTree>, span: &Span) -> Result<Spanned<Tok
             }
             if non_empty.len() == 1 {
                 let toks = &non_empty[0].item;
+                // Standalone `quote { ..$lines }` splices into a Block.
+                if let Some(splice_expr) = extract_line_splice(toks)? {
+                    return Ok(make_tag_app("Block", splice_expr, span));
+                }
                 // Check if the single line is a single token or single `$unquote`.
                 if toks.len() == 1 {
+                    if matches!(&toks[0].item, TokenTree::Op(op) if op == "$$") {
+                        return Ok(make_tag_app(
+                            "Op",
+                            Spanned::new(TokenTree::Lit(Lit::String("$".to_string())), toks[0].span.clone()),
+                            &toks[0].span,
+                        ));
+                    }
                     return lower_quote_node(&toks[0]);
                 }
                 if toks.len() == 2 && matches!(&toks[0].item, TokenTree::Op(op) if op == "$") {
@@ -1390,15 +1579,8 @@ fn lower_quote_root(arg: &Spanned<TokenTree>, span: &Span) -> Result<Spanned<Tok
                 let seq_expr = lower_quote_seq(toks, &non_empty[0].span)?;
                 return Ok(make_tag_app("Form", seq_expr, span));
             }
-            let mut line_exprs = Vec::with_capacity(non_empty.len());
-            for line in non_empty {
-                line_exprs.push(lower_quote_seq(&line.item, &line.span)?);
-            }
-            Ok(make_tag_app(
-                "Block",
-                make_quoted_list_literal(line_exprs, span),
-                span,
-            ))
+            let block_expr = lower_quote_block_lines(&non_empty, span)?;
+            Ok(make_tag_app("Block", block_expr, span))
         }
         TokenTree::Form(items) => {
             let seq_expr = lower_quote_seq(items, &arg.span)?;
@@ -1465,6 +1647,18 @@ fn lower_quote_seq(tokens: &[Spanned<TokenTree>], span: &Span) -> Result<Spanned
             }
             chunks.push(lower_unquote_target(target)?);
             i += 3;
+            continue;
+        }
+
+        // Literal dollar escape: `$$` emits `Op "$"`
+        if matches!(&tokens[i].item, TokenTree::Op(op) if op == "$$") {
+            let sp = &tokens[i].span;
+            cur_items.push(make_tag_app(
+                "Op",
+                Spanned::new(TokenTree::Lit(Lit::String("$".to_string())), sp.clone()),
+                sp,
+            ));
+            i += 1;
             continue;
         }
 
@@ -1535,17 +1729,10 @@ fn lower_quote_node(node: &Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syn
             Ok(make_tag_app("List", seq, sp))
         }
         TokenTree::Block(lines) => {
-            let mut line_exprs = Vec::new();
-            for line in lines {
-                if !line.item.is_empty() {
-                    line_exprs.push(lower_quote_seq(&line.item, &line.span)?);
-                }
-            }
-            Ok(make_tag_app(
-                "Block",
-                make_quoted_list_literal(line_exprs, sp),
-                sp,
-            ))
+            let non_empty: Vec<&Spanned<TokenTrees>> =
+                lines.iter().filter(|l| !l.item.is_empty()).collect();
+            let block_expr = lower_quote_block_lines(&non_empty, sp)?;
+            Ok(make_tag_app("Block", block_expr, sp))
         }
     }
 }
