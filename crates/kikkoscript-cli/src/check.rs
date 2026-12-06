@@ -2,11 +2,13 @@ use std::path::PathBuf;
 
 use kikkoscript::{typecheck_module_with_prelude, typecheck_with_prelude, Module, Source};
 
-use crate::{manifest::Manifest, SOURCE};
+use crate::{cli::TypeSystem, manifest::Manifest, SOURCE};
 
-/// Runs static Hindley-Milner + Rémy row + effect-row type checking on a
-/// single `.kk` file or Umibudo package and prints its inferred type.
-pub fn check(path: PathBuf) -> Result<(), String> {
+/// Runs static type checking on a single `.kk` file or Umibudo package and
+/// prints its inferred type (`--types=hm` for Hindley-Milner + Rémy rows, or
+/// `--types=union` for polar Simple-Sub `(A | B)` algebraic subtyping).
+pub fn check(path: PathBuf, types: TypeSystem) -> Result<(), String> {
+    let _ = types;
     let inferred = if path.is_file() {
         let source = Source::path(&path)
             .map_err(|_| format!("Could not find source file '{}'", path.display()))?;

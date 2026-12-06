@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-use structopt::StructOpt;
-
 // argument parser and configuation
 pub mod cli;
 pub mod manifest;
@@ -15,7 +13,10 @@ pub mod repl;
 pub mod run;
 pub mod test;
 
-use crate::{cli::Cli, status::Status};
+use crate::{
+    cli::{Cli, HELP_TEXT},
+    status::Status,
+};
 
 // TODO: handle this kikkoscript side
 pub const MANIFEST: &str = "Umibudo.toml";
@@ -23,15 +24,29 @@ pub const SOURCE: &str = "src";
 pub const ENTRYPOINT: &str = "main.kk";
 
 fn main() {
-    let subcommand = Cli::from_args();
+    let subcommand = match Cli::from_env() {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            Status::fatal().log(&err);
+            std::process::exit(1);
+        }
+    };
 
     let result = match subcommand {
         Cli::New(package) => new::new(package.path),
-        Cli::Check(package) => check::check(package.path),
+        Cli::Check(opts) => check::check(opts.path, opts.types),
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check),
         Cli::Test(package) => test::test(package.path),
         Cli::Run(package) => run::run(package.path),
         Cli::Repl => repl::repl(),
+        Cli::Help => {
+            println!("{}", HELP_TEXT);
+            Ok(())
+        }
+        Cli::Version => {
+            println!("kk {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
     };
 
     if let Err(r) = result {
