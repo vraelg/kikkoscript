@@ -179,3 +179,242 @@ ids
         ]))
     );
 }
+
+#[test]
+fn tier0_test_a_recipe_bookmark_tag_cloud_hm_vs_simplesub() {
+    // Test A (Hickey / messy-data sweet spot): Normalize partially well-formed
+    // recipe bookmarks into a tag-cloud frequency map + image count.
+
+    // Version 1: Idiomatic HM + Rémy rows (uses nominal `Tag-Field` ADT for mixed
+    // scalar-vs-list tags + uniform `meta: Map String String` for extra keys).
+    let hm_code = r#"
+type Tag-Field =
+    | One-Tag String
+    | Many-Tags [String]
+
+normalize-tags = tf -> match tf {
+    | One-Tag t    -> [str-lower (str-trim t)]
+    | Many-Tags ts -> map (t -> str-lower (str-trim t), ts)
+}
+
+bookmarks = [
+    { url: "https://a.ex/pasta", title: "Cacio e Pepe", tags: Many-Tags ["Pasta", " quick "], image: Some "pasta.jpg", meta: map-from [("rating", "5")] },
+    { url: "https://b.ex/soup",  title: "Miso Soup",    tags: One-Tag "Quick",                image: None,             meta: map-from [("source", "blog")] },
+    { url: "https://c.ex/ramen", title: "Shoyu Ramen",  tags: Many-Tags ["soup", "pasta"],    image: Some "ramen.png", meta: map-empty () },
+]
+
+bump = (counts, tag) -> {
+    cur = match map-get (counts, tag) {
+        | Some n -> n
+        | None   -> 0
+    }
+    map-assoc (counts, tag, cur + 1)
+}
+
+all-tags = mapcat (b -> normalize-tags b.tags, bookmarks)
+cloud = reduce (map-empty (), bump, all-tags)
+with-img = count (filter (b -> is-some b.image, bookmarks))
+(map-get (cloud, "pasta"), map-get (cloud, "quick"), with-img)
+"#;
+
+    // Version 2: Idiomatic Simple-Sub (open heterogeneous records with different
+    // extra keys per item + heterogeneous `Map String (Int | Bool | String)` meta,
+    // and using an open `protocol` to normalize `String | [String]` tags without
+    // a wrapper ADT!).
+    let sub_code = r#"
+protocol To-Tags = {
+    to-tags: a -> [String]
+}
+extend String with To-Tags {
+    to-tags = s -> [str-lower (str-trim s)]
+}
+extend List with To-Tags {
+    to-tags = xs -> map (t -> str-lower (str-trim t), xs)
+}
+
+bookmarks = [
+    { url: "https://a.ex/pasta", title: "Cacio e Pepe", tags: ["Pasta", " quick "], image: Some "pasta.jpg", rating: 5 },
+    { url: "https://b.ex/soup",  title: "Miso Soup",    tags: "Quick",              image: None,             source: "blog" },
+    { url: "https://c.ex/ramen", title: "Shoyu Ramen",  tags: ["soup", "pasta"],    image: Some "ramen.png", featured: True },
+]
+
+bump = (counts, tag) -> {
+    cur = match map-get (counts, tag) {
+        | Some n -> n
+        | None   -> 0
+    }
+    map-assoc (counts, tag, cur + 1)
+}
+
+all-tags = mapcat (b -> to-tags b.tags, bookmarks)
+cloud = reduce (map-empty (), bump, all-tags)
+with-img = count (filter (b -> is-some b.image, bookmarks))
+(map-get (cloud, "pasta"), map-get (cloud, "quick"), with-img)
+"#;
+
+    let hm_loc = hm_code.lines().filter(|l| !l.trim().is_empty()).count();
+    let sub_loc = sub_code.lines().filter(|l| !l.trim().is_empty()).count();
+
+    let hm_ty = typecheck_with_prelude(src(hm_code)).expect("Test A HM version must check in HM");
+    let sub_ty_on_hm = typecheck_with_prelude_union(src(hm_code))
+        .expect("Test A HM version also checks in Simple-Sub");
+
+    // Note: Simple-Sub version fails HM (mixed record shapes + mixed String/[String] tags)
+    assert!(
+        typecheck_with_prelude(src(sub_code)).is_err(),
+        "HM must reject open heterogeneous bookmark records & untagged String/[String] tags"
+    );
+    let sub_ty = typecheck_with_prelude_union(src(sub_code))
+        .expect("Test A Simple-Sub version must check in Simple-Sub");
+
+    let hm_val = run(compile_with_prelude(src(hm_code)).unwrap()).unwrap();
+    let sub_val = run(compile_with_prelude(src(sub_code)).unwrap()).unwrap();
+    assert_eq!(hm_val, sub_val);
+    assert_eq!(
+        hm_val,
+        Data::Tuple(vec![
+            Data::label("Some", Data::Integer(2)),
+            Data::label("Some", Data::Integer(2)),
+            Data::Integer(2),
+        ])
+    );
+
+    println!(
+        "\n=== TEST A (Recipe Tag Cloud) ===\nHM version: {} LOC -> HM: {} | Simple-Sub: {}\nSimple-Sub version: {} LOC -> Simple-Sub: {}\n",
+        hm_loc, hm_ty, sub_ty_on_hm, sub_loc, sub_ty
+    );
+}
+
+#[test]
+fn tier0_test_b_kikko_nixos_config_pipeline_hm_vs_simplesub() {
+    // Test B1 (Kikko/NixOS polymorphic override pipeline): Each stage overrides
+    // known config fields on an open record while callers carry arbitrary extra
+    // untouched fields (`host`, `workers`, `region`, `env`) across all 3 stages.
+    let override_pipeline = r#"
+with-tls = cfg -> { ..cfg, tls: True, port: 443 }
+with-metrics = cfg -> { ..cfg, metrics-port: 9090, metrics-enabled: True }
+with-firewall = cfg -> { ..cfg, allowed-ports: [cfg.port, cfg.metrics-port] }
+
+base = {
+    host: "api.kikko.internal",
+    port: 80,
+    tls: False,
+    metrics-port: 0,
+    metrics-enabled: False,
+    allowed-ports: [],
+    workers: 8,
+    region: "eu-west",
+}
+
+final-cfg = base |> with-tls |> with-metrics |> with-firewall
+(final-cfg.host, final-cfg.workers, final-cfg.region, final-cfg.port, final-cfg.tls, final-cfg.allowed-ports)
+"#;
+
+    let hm_b1 = typecheck_with_prelude(src(override_pipeline))
+        .expect("HM + Rémy rows must preserve all extra untouched fields through 3-stage override pipeline");
+    assert_eq!(hm_b1.to_string(), "(String, Int, String, Int, Bool, [Int])");
+
+    let sub_b1_err = typecheck_with_prelude_union(src(override_pipeline))
+        .expect_err("Pure Simple-Sub loses untouched fields across polymorphic RecordUpdate");
+
+    let val = run(compile_with_prelude(src(override_pipeline)).unwrap()).unwrap();
+    assert_eq!(
+        val,
+        Data::Tuple(vec![
+            Data::String("api.kikko.internal".into()),
+            Data::Integer(8),
+            Data::String("eu-west".into()),
+            Data::Integer(443),
+            Data::Boolean(true),
+            Data::list(vec![Data::Integer(443), Data::Integer(9090)]),
+        ])
+    );
+
+    // Test B2 (Polymorphic brand-new field EXTENSION): `base` does NOT declare `tls`
+    // upfront; `with-tls` tries to add a brand-new field to an abstract open `cfg`.
+    let extend_pipeline = r#"
+with-tls = cfg -> { ..cfg, tls: True, port: 443 }
+base = { host: "api.kikko.internal", port: 80, workers: 8 }
+final-cfg = base |> with-tls
+(final-cfg.host, final-cfg.tls)
+"#;
+    let hm_b2 = typecheck_with_prelude(src(extend_pipeline));
+    let sub_b2 = typecheck_with_prelude_union(src(extend_pipeline));
+    assert!(
+        hm_b2.is_err(),
+        "Current Rémy row-splitting HM requires updated keys on abstract `cfg` to pre-exist (no lacks constraints yet)"
+    );
+    assert!(
+        sub_b2.is_err(),
+        "Pure Simple-Sub also loses `.host` across polymorphic RecordUpdate"
+    );
+
+    println!(
+        "\n=== TEST B (Kikko/NixOS 3-Stage Config Pipeline) ===\n[B1 Override Pipeline]\n  HM inferred: {}\n  Simple-Sub error:\n{}\n[B2 Polymorphic Extension Pipeline]\n  HM error:\n{}\n  Simple-Sub error:\n{}\n",
+        hm_b1,
+        sub_b1_err,
+        hm_b2.unwrap_err(),
+        sub_b2.unwrap_err(),
+    );
+}
+
+#[test]
+fn tier0_test_c_error_message_ux_audit() {
+    // Test C: Compare exact verbatim error messages emitted by HM vs. Simple-Sub
+    // on 5 realistic beginner typos.
+    let cases: &[(&str, &str)] = &[
+        (
+            "1. Misspelled record field (`cfg.hsot`)",
+            r#"
+cfg = { host: "kikko.local", port: 8080 }
+cfg.hsot
+"#,
+        ),
+        (
+            "2. Wrong branch return type (`\"8080\"` vs `443`)",
+            r#"
+pick-port = prod -> if prod { 443 } else { "8080" }
+pick-port True + 1
+"#,
+        ),
+        (
+            "3. Swapped arguments to `map` (`map ([1, 2, 3], x -> x + 1)`)",
+            r#"
+map ([1, 2, 3], x -> x + 1)
+"#,
+        ),
+        (
+            "4. Mismatched `match` arm return type (`Int` vs `String`)",
+            r#"
+f = opt -> match opt {
+    | Some x -> x + 1
+    | None   -> "missing"
+}
+(f (Some 5)) * 2
+"#,
+        ),
+        (
+            "5. Forgotten `await` on `fork` (`t + 1`)",
+            r#"
+scope (s -> {
+    t = fork (s, () -> 42)
+    t + 1
+})
+"#,
+        ),
+    ];
+
+    println!("\n=== TEST C (Verbatim Error Message UX Audit) ===");
+    for (label, code) in cases {
+        let hm = typecheck_with_prelude(src(code));
+        let sub = typecheck_with_prelude_union(src(code));
+        assert!(hm.is_err(), "HM should reject case: {}", label);
+        assert!(sub.is_err(), "Simple-Sub should reject case: {}", label);
+        println!(
+            "\n--- {} ---\n[HM]\n{}\n[Simple-Sub]\n{}",
+            label,
+            hm.unwrap_err(),
+            sub.unwrap_err()
+        );
+    }
+}
