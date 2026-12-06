@@ -18,8 +18,19 @@ use crate::{
     closure::Closure,
     effect::EffectId,
     lambda::Lambda,
+    rat::Rat,
     sync::{lock_unpoisoned, Lock, LockGuard},
 };
+
+/// Newtype wrapper for passing [`Data::Bytes`] across Rust's [`Inject`](crate::Inject) boundary
+/// without colliding with `Vec<T>` -> [`Data::List`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Bytes(pub Vec<u8>);
+
+/// Newtype wrapper for passing dense contiguous [`Data::FloatArray`] across Rust's
+/// [`Inject`](crate::Inject) boundary without colliding with `Vec<f64>` -> [`Data::List`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloatArray(pub Vec<f64>);
 
 /// Built-in Vaporized pure VM primitives (first-class callable values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -93,6 +104,43 @@ pub enum Builtin {
     RecordHas,
     RecordToMap,
     SealProtocol,
+    // Exact rational arithmetic (`Rat`)
+    RatNew,
+    RatFromInt,
+    RatNum,
+    RatDen,
+    RatToFloat,
+    // Immutable byte buffers (`Bytes`)
+    BytesEmpty,
+    BytesFromList,
+    BytesToList,
+    BytesFromStr,
+    BytesToStr,
+    BytesLen,
+    BytesGet,
+    BytesSet,
+    BytesPush,
+    BytesSlice,
+    BytesXor,
+    BytesToHex,
+    BytesFromHex,
+    BytesReadU32Be,
+    BytesWriteU32Be,
+    BytesReadU64Be,
+    BytesWriteU64Be,
+    // Dense contiguous f64 arrays (`F64Array`)
+    F64Zeros,
+    F64FromList,
+    F64ToList,
+    F64Len,
+    F64Get,
+    F64Set,
+    F64Push,
+    F64Slice,
+    F64Sum,
+    F64Dot,
+    F64Add,
+    F64Scale,
 }
 
 impl Builtin {
@@ -163,6 +211,40 @@ impl Builtin {
             "record-has" => Builtin::RecordHas,
             "record-to-map" => Builtin::RecordToMap,
             "seal-protocol" => Builtin::SealProtocol,
+            "rat" => Builtin::RatNew,
+            "rat-from-int" => Builtin::RatFromInt,
+            "rat-num" => Builtin::RatNum,
+            "rat-den" => Builtin::RatDen,
+            "rat-to-float" => Builtin::RatToFloat,
+            "bytes-empty" => Builtin::BytesEmpty,
+            "bytes-from-list" => Builtin::BytesFromList,
+            "bytes-to-list" => Builtin::BytesToList,
+            "bytes-from-str" => Builtin::BytesFromStr,
+            "bytes-to-str" => Builtin::BytesToStr,
+            "bytes-len" => Builtin::BytesLen,
+            "bytes-get" => Builtin::BytesGet,
+            "bytes-set" => Builtin::BytesSet,
+            "bytes-push" => Builtin::BytesPush,
+            "bytes-slice" => Builtin::BytesSlice,
+            "bytes-xor" => Builtin::BytesXor,
+            "bytes-to-hex" => Builtin::BytesToHex,
+            "bytes-from-hex" => Builtin::BytesFromHex,
+            "bytes-read-u32-be" => Builtin::BytesReadU32Be,
+            "bytes-write-u32-be" => Builtin::BytesWriteU32Be,
+            "bytes-read-u64-be" => Builtin::BytesReadU64Be,
+            "bytes-write-u64-be" => Builtin::BytesWriteU64Be,
+            "f64-zeros" => Builtin::F64Zeros,
+            "f64-from-list" => Builtin::F64FromList,
+            "f64-to-list" => Builtin::F64ToList,
+            "f64-len" => Builtin::F64Len,
+            "f64-get" => Builtin::F64Get,
+            "f64-set" => Builtin::F64Set,
+            "f64-push" => Builtin::F64Push,
+            "f64-slice" => Builtin::F64Slice,
+            "f64-sum" => Builtin::F64Sum,
+            "f64-dot" => Builtin::F64Dot,
+            "f64-add" => Builtin::F64Add,
+            "f64-scale" => Builtin::F64Scale,
             _ => return None,
         })
     }
@@ -234,6 +316,40 @@ impl Builtin {
             Builtin::RecordHas => "record-has",
             Builtin::RecordToMap => "record-to-map",
             Builtin::SealProtocol => "seal-protocol",
+            Builtin::RatNew => "rat",
+            Builtin::RatFromInt => "rat-from-int",
+            Builtin::RatNum => "rat-num",
+            Builtin::RatDen => "rat-den",
+            Builtin::RatToFloat => "rat-to-float",
+            Builtin::BytesEmpty => "bytes-empty",
+            Builtin::BytesFromList => "bytes-from-list",
+            Builtin::BytesToList => "bytes-to-list",
+            Builtin::BytesFromStr => "bytes-from-str",
+            Builtin::BytesToStr => "bytes-to-str",
+            Builtin::BytesLen => "bytes-len",
+            Builtin::BytesGet => "bytes-get",
+            Builtin::BytesSet => "bytes-set",
+            Builtin::BytesPush => "bytes-push",
+            Builtin::BytesSlice => "bytes-slice",
+            Builtin::BytesXor => "bytes-xor",
+            Builtin::BytesToHex => "bytes-to-hex",
+            Builtin::BytesFromHex => "bytes-from-hex",
+            Builtin::BytesReadU32Be => "bytes-read-u32-be",
+            Builtin::BytesWriteU32Be => "bytes-write-u32-be",
+            Builtin::BytesReadU64Be => "bytes-read-u64-be",
+            Builtin::BytesWriteU64Be => "bytes-write-u64-be",
+            Builtin::F64Zeros => "f64-zeros",
+            Builtin::F64FromList => "f64-from-list",
+            Builtin::F64ToList => "f64-to-list",
+            Builtin::F64Len => "f64-len",
+            Builtin::F64Get => "f64-get",
+            Builtin::F64Set => "f64-set",
+            Builtin::F64Push => "f64-push",
+            Builtin::F64Slice => "f64-slice",
+            Builtin::F64Sum => "f64-sum",
+            Builtin::F64Dot => "f64-dot",
+            Builtin::F64Add => "f64-add",
+            Builtin::F64Scale => "f64-scale",
         }
     }
 }
@@ -749,11 +865,17 @@ pub enum Data {
     // TODO: arbitrary precision integers.
     /// Integers, currently 64-bit.
     Integer(i64),
+    /// Exact normalized rational number (`i128 / u128`, boxed to stay <= 32B).
+    Rat(Box<Rat>),
 
     /// A boolean, like true or false.
     Boolean(bool),
     /// A UTF-8 encoded string.
     String(String),
+    /// Copy-on-write immutable byte buffer `Bytes`.
+    Bytes(Arc<Vec<u8>>),
+    /// Copy-on-write dense contiguous `f64` array `F64Array`.
+    FloatArray(Arc<Vec<f64>>),
 
     /// Represents a function, i.e. some bytecode without a context.
     Lambda(Arc<Lambda>),
@@ -883,32 +1005,50 @@ impl Data {
         Data::Set(Arc::new(items))
     }
 
+    /// Convenience constructor for an exact `Data::Rat`.
+    pub fn rat(r: Rat) -> Data {
+        Data::Rat(Box::new(r))
+    }
+
+    /// Convenience constructor for a copy-on-write `Data::Bytes`.
+    pub fn bytes(buf: Vec<u8>) -> Data {
+        Data::Bytes(Arc::new(buf))
+    }
+
+    /// Convenience constructor for a copy-on-write dense `Data::FloatArray`.
+    pub fn float_array(vals: Vec<f64>) -> Data {
+        Data::FloatArray(Arc::new(vals))
+    }
+
     fn discriminant_rank(&self) -> u8 {
         match self {
             Data::Unit => 0,
             Data::Boolean(_) => 1,
             Data::Integer(_) => 2,
             Data::Float(_) => 3,
-            Data::String(_) => 4,
-            Data::Kind(_) => 5,
-            Data::Label(_) => 6,
-            Data::Tuple(_) => 7,
-            Data::List(_) => 8,
-            Data::Record(_) => 9,
-            Data::Map(_) => 10,
-            Data::Set(_) => 11,
-            Data::Effect(_) => 12,
-            Data::Builtin(_) => 13,
-            Data::Lambda(_) => 14,
-            Data::Closure(_) => 15,
-            Data::Continuation(_) => 16,
-            Data::RestartInvoker(_) => 17,
-            Data::RestartChecker(_) => 18,
-            Data::Decliner(_) => 19,
-            Data::Protocol(_) => 20,
-            Data::ProtocolMethod(_) => 21,
-            Data::UserData(_) => 22,
-            Data::HostFn(_) => 23,
+            Data::Rat(_) => 4,
+            Data::String(_) => 5,
+            Data::Bytes(_) => 6,
+            Data::FloatArray(_) => 7,
+            Data::Kind(_) => 8,
+            Data::Label(_) => 9,
+            Data::Tuple(_) => 10,
+            Data::List(_) => 11,
+            Data::Record(_) => 12,
+            Data::Map(_) => 13,
+            Data::Set(_) => 14,
+            Data::Effect(_) => 15,
+            Data::Builtin(_) => 16,
+            Data::Lambda(_) => 17,
+            Data::Closure(_) => 18,
+            Data::Continuation(_) => 19,
+            Data::RestartInvoker(_) => 20,
+            Data::RestartChecker(_) => 21,
+            Data::Decliner(_) => 22,
+            Data::Protocol(_) => 23,
+            Data::ProtocolMethod(_) => 24,
+            Data::UserData(_) => 25,
+            Data::HostFn(_) => 26,
         }
     }
 }
@@ -938,7 +1078,22 @@ impl Ord for Data {
                     a.total_cmp(b)
                 }
             }
+            (Data::Rat(a), Data::Rat(b)) => a.cmp(b),
             (Data::String(a), Data::String(b)) => a.cmp(b),
+            (Data::Bytes(a), Data::Bytes(b)) => a.as_slice().cmp(b.as_slice()),
+            (Data::FloatArray(a), Data::FloatArray(b)) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let ord = if *x == 0.0 && *y == 0.0 {
+                        Ordering::Equal
+                    } else {
+                        x.total_cmp(y)
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
             (Data::Kind(a), Data::Kind(b)) => a.cmp(b),
             (Data::Label(a), Data::Label(b)) => a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)),
             (Data::Tuple(a), Data::Tuple(b)) => a.cmp(b),
@@ -988,10 +1143,29 @@ impl Display for Data {
         match self {
             Data::Float(n) => write!(f, "{}", n),
             Data::Integer(n) => write!(f, "{}", n),
+            Data::Rat(r) => write!(f, "{}", r),
             Data::Boolean(b) => {
                 write!(f, "{}", if *b { "True" } else { "False" })
             }
             Data::String(s) => write!(f, "{}", s),
+            Data::Bytes(buf) => {
+                write!(f, "#<bytes {}:", buf.len())?;
+                for b in buf.iter().take(16) {
+                    write!(f, " {:02x}", b)?;
+                }
+                if buf.len() > 16 {
+                    write!(f, " ...")?;
+                }
+                write!(f, ">")
+            }
+            Data::FloatArray(vals) => write!(
+                f,
+                "f64[{}]",
+                vals.iter()
+                    .map(|v| format!("{}", v))
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            ),
             Data::Lambda(_) => write!(f, "Lambda"),
             Data::Closure(_) => write!(f, "Function"),
             Data::Builtin(b) => write!(f, "Builtin({})", b.name()),
@@ -1068,8 +1242,11 @@ impl Debug for Data {
         match self {
             Data::Float(n) => write!(f, "Float({:?})", n),
             Data::Integer(n) => write!(f, "Integer({:?})", n),
+            Data::Rat(r) => write!(f, "Rat({})", r),
             Data::Boolean(b) => write!(f, "Boolean({:?})", b),
             Data::String(s) => write!(f, "String({:?})", s),
+            Data::Bytes(b) => write!(f, "Bytes({:?})", b),
+            Data::FloatArray(vals) => write!(f, "FloatArray({:?})", vals),
             Data::Lambda(_) => write!(f, "Function(...)"),
             Data::Closure(_c) => write!(f, "Closure(...)"),
             Data::Builtin(b) => write!(f, "Builtin({:?})", b),

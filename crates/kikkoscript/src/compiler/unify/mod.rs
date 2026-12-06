@@ -262,8 +262,11 @@ impl Unifier {
             Ty::Unit => Ty::Unit,
             Ty::Int => Ty::Int,
             Ty::Float => Ty::Float,
+            Ty::Rat => Ty::Rat,
             Ty::Bool => Ty::Bool,
             Ty::String => Ty::String,
+            Ty::Bytes => Ty::Bytes,
+            Ty::FloatArray => Ty::FloatArray,
             Ty::Var(id) => Ty::Var(id),
             Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| self.resolve_ty(e)).collect()),
             Ty::List(elem) => Ty::List(Box::new(self.resolve_ty(&elem))),
@@ -384,7 +387,14 @@ impl Unifier {
         row_out: &mut Vec<RowVarId>,
     ) {
         match self.prune_ty(ty) {
-            Ty::Unit | Ty::Int | Ty::Float | Ty::Bool | Ty::String => {}
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Bytes
+            | Ty::FloatArray => {}
             Ty::Var(id) => {
                 if let TyVarState::Unbound { level, kind } = self.ty_vars[id.0] {
                     if level > min_level_exclusive && !ty_out.iter().any(|(v, _)| *v == id) {
@@ -457,7 +467,14 @@ impl Unifier {
     /// monomorphic `mut` bindings and ML Value Restriction).
     fn clamp_levels(&mut self, ty: &Ty, max_level: usize) {
         match self.prune_ty(ty) {
-            Ty::Unit | Ty::Int | Ty::Float | Ty::Bool | Ty::String => {}
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Bytes
+            | Ty::FloatArray => {}
             Ty::Var(id) => {
                 if let TyVarState::Unbound { level, .. } = &mut self.ty_vars[id.0] {
                     if *level > max_level {
@@ -546,8 +563,11 @@ impl Unifier {
             Ty::Unit => Ty::Unit,
             Ty::Int => Ty::Int,
             Ty::Float => Ty::Float,
+            Ty::Rat => Ty::Rat,
             Ty::Bool => Ty::Bool,
             Ty::String => Ty::String,
+            Ty::Bytes => Ty::Bytes,
+            Ty::FloatArray => Ty::FloatArray,
             Ty::Var(id) => ty_subst.get(&id).cloned().unwrap_or(Ty::Var(id)),
             Ty::Tuple(elems) => Ty::Tuple(
                 elems

@@ -472,12 +472,17 @@ impl Fiber {
                     self.next();
                     return Ok(Tick::Continue);
                 }
-                Data::Builtin(builtin) => {
-                    let res = self.call_builtin(builtin, arg)?;
-                    self.stack.push_data(res);
-                    self.next();
-                    return Ok(Tick::Continue);
-                }
+                Data::Builtin(builtin) => match self.call_builtin_tick(builtin, arg)? {
+                    super::builtins::BuiltinOutcome::Value(res) => {
+                        self.stack.push_data(res);
+                        self.next();
+                        return Ok(Tick::Continue);
+                    }
+                    super::builtins::BuiltinOutcome::Condition(cond) => {
+                        self.next();
+                        return Ok(Tick::Yield(cond));
+                    }
+                },
                 Data::HostFn(hf) => {
                     let res = hf.invoke(arg).map_err(|msg| {
                         Trace::error("HostFn", &msg, vec![self.current_span()])
@@ -709,7 +714,10 @@ impl Fiber {
             Data::Boolean(_) => "Bool",
             Data::Integer(_) => "Int",
             Data::Float(_) => "Float",
+            Data::Rat(_) => "Rat",
             Data::String(_) => "String",
+            Data::Bytes(_) => "Bytes",
+            Data::FloatArray(_) => "F64Array",
             Data::Label(lbl) => lbl.0.as_str(),
             Data::Kind(tag) => tag.as_str(),
             Data::Tuple(_) => "Tuple",

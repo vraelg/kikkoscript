@@ -22,8 +22,11 @@ impl Unifier {
             (Ty::Unit, Ty::Unit)
             | (Ty::Int, Ty::Int)
             | (Ty::Float, Ty::Float)
+            | (Ty::Rat, Ty::Rat)
             | (Ty::Bool, Ty::Bool)
-            | (Ty::String, Ty::String) => Ok(()),
+            | (Ty::String, Ty::String)
+            | (Ty::Bytes, Ty::Bytes)
+            | (Ty::FloatArray, Ty::FloatArray) => Ok(()),
 
             (Ty::Var(v1), Ty::Var(v2)) if v1 == v2 => Ok(()),
             (Ty::Var(v), other) => self.bind_ty_var(v, other, span),
@@ -218,11 +221,11 @@ impl Unifier {
         match var_kind {
             VarKind::Any => {}
             VarKind::Numeric => match &target {
-                Ty::Int | Ty::Float => {}
+                Ty::Int | Ty::Float | Ty::Rat => {}
                 other => {
                     return Err(Syntax::error(
                         &format!(
-                            "Type `{}` does not support numeric operations (expected `Int` or `Float`)",
+                            "Type `{}` does not support numeric operations (expected `Int`, `Float`, or `Rat`)",
                             self.resolve_ty(other)
                         ),
                         span,
@@ -230,11 +233,11 @@ impl Unifier {
                 }
             },
             VarKind::Addable => match &target {
-                Ty::Int | Ty::Float | Ty::String | Ty::List(_) => {}
+                Ty::Int | Ty::Float | Ty::Rat | Ty::String | Ty::Bytes | Ty::List(_) => {}
                 other => {
                     return Err(Syntax::error(
                         &format!(
-                            "Type `{}` does not support `+` (expected `Int`, `Float`, `String`, or `[a]`)",
+                            "Type `{}` does not support `+` (expected `Int`, `Float`, `Rat`, `String`, `Bytes`, or `[a]`)",
                             self.resolve_ty(other)
                         ),
                         span,
@@ -256,7 +259,14 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         match self.prune_ty(ty) {
-            Ty::Unit | Ty::Int | Ty::Float | Ty::Bool | Ty::String => Ok(()),
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Bytes
+            | Ty::FloatArray => Ok(()),
             Ty::Var(id) => {
                 if id == target_var {
                     return Err(Syntax::error(
@@ -333,7 +343,14 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         match self.prune_ty(ty) {
-            Ty::Unit | Ty::Int | Ty::Float | Ty::Bool | Ty::String => Ok(()),
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Bytes
+            | Ty::FloatArray => Ok(()),
             Ty::Var(id) => {
                 if let TyVarState::Unbound { level, .. } = &mut self.ty_vars[id.0] {
                     if *level > target_level {

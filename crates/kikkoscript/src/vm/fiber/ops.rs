@@ -1,5 +1,5 @@
 use crate::{
-    common::{data::Data, effect::Effect},
+    common::{data::Data, effect::Effect, rat::Rat},
     compat::*,
     vm::{math, trace::Trace},
 };
@@ -116,10 +116,30 @@ impl Fiber {
                     )
                 },
             )?),
+            (Data::Rat(l), Data::Rat(r)) => {
+                Data::rat(l.checked_add(*r).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Rational overflow in addition",
+                        vec![self.current_span()],
+                    )
+                })?)
+            }
             (Data::String(mut l), Data::String(r)) => {
                 self.charge_bytes(l.len().saturating_add(r.len()))?;
                 l.push_str(&r);
                 Data::String(l)
+            }
+            (Data::Bytes(mut l), Data::Bytes(r)) => {
+                let needed = if Arc::strong_count(&l) == 1 {
+                    r.len()
+                } else {
+                    l.len().saturating_add(r.len())
+                };
+                self.charge_bytes(needed)?;
+                let target = Arc::make_mut(&mut l);
+                target.extend_from_slice(&r);
+                Data::Bytes(l)
             }
             (Data::List(mut l), Data::List(r)) => {
                 // Functional-but-in-place CoW: appends in-place when `l` is
@@ -165,6 +185,15 @@ impl Fiber {
                     )
                 },
             )?),
+            (Data::Rat(l), Data::Rat(r)) => {
+                Data::rat(l.checked_sub(*r).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Rational overflow in subtraction",
+                        vec![self.current_span()],
+                    )
+                })?)
+            }
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
@@ -185,6 +214,13 @@ impl Fiber {
                 Trace::error(
                     "Arithmetic",
                     "Integer overflow in negation",
+                    vec![self.current_span()],
+                )
+            })?),
+            Data::Rat(r) => Data::rat(r.checked_neg().ok_or_else(|| {
+                Trace::error(
+                    "Arithmetic",
+                    "Rational overflow in negation",
                     vec![self.current_span()],
                 )
             })?),
@@ -214,6 +250,15 @@ impl Fiber {
                     )
                 },
             )?),
+            (Data::Rat(l), Data::Rat(r)) => {
+                Data::rat(l.checked_mul(*r).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Rational overflow in multiplication",
+                        vec![self.current_span()],
+                    )
+                })?)
+            }
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
@@ -272,6 +317,25 @@ impl Fiber {
                     )
                 },
             )?),
+            (Data::Rat(l), Data::Rat(r)) if r.num() == 0 => {
+                self.next();
+                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                    Data::Rat(l),
+                    Data::Rat(r),
+                    "/",
+                )));
+            }
+            (Data::Rat(l), Data::Rat(r)) => match l.checked_div(*r) {
+                Ok(Some(q)) => Data::rat(q),
+                Ok(None) => {
+                    return Err(Trace::error(
+                        "Arithmetic",
+                        "Rational overflow in division",
+                        vec![self.current_span()],
+                    ))
+                }
+                Err(_) => unreachable!("zero checked above"),
+            },
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
@@ -380,10 +444,12 @@ impl Fiber {
         &mut self,
         cmp_float: fn(f64, f64) -> bool,
         cmp_int: fn(i64, i64) -> bool,
+        cmp_rat: fn(Rat, Rat) -> bool,
     ) -> Result<(), Trace> {
         let result = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
             (Data::Float(l), Data::Float(r)) => cmp_float(*l, *r),
             (Data::Integer(l), Data::Integer(r)) => cmp_int(*l, *r),
+            (Data::Rat(l), Data::Rat(r)) => cmp_rat(**l, **r),
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
@@ -398,19 +464,19 @@ impl Fiber {
     }
 
     pub(super) fn less(&mut self) -> Result<(), Trace> {
-        self.compare_numbers(|l, r| l < r, |l, r| l < r)
+        self.compare_numbers(|l, r| l < r, |l, r| l < r, |l, r| l < r)
     }
 
     pub(super) fn greater(&mut self) -> Result<(), Trace> {
-        self.compare_numbers(|l, r| l > r, |l, r| l > r)
+        self.compare_numbers(|l, r| l > r, |l, r| l > r, |l, r| l > r)
     }
 
     pub(super) fn less_equal(&mut self) -> Result<(), Trace> {
-        self.compare_numbers(|l, r| l <= r, |l, r| l <= r)
+        self.compare_numbers(|l, r| l <= r, |l, r| l <= r, |l, r| l <= r)
     }
 
     pub(super) fn greater_equal(&mut self) -> Result<(), Trace> {
-        self.compare_numbers(|l, r| l >= r, |l, r| l >= r)
+        self.compare_numbers(|l, r| l >= r, |l, r| l >= r, |l, r| l >= r)
     }
 
     #[inline]

@@ -1403,3 +1403,129 @@ sealed-caught = handle {
         "seal-protocol on Int must be rejected statically"
     );
 }
+
+#[test]
+fn exact_rat_bytes_and_dense_f64_arrays() {
+    use kikkoscript::{typecheck_with_prelude_union, Bytes, FloatArray, Host, Inject, Rat};
+
+    assert!(std::mem::size_of::<Data>() <= 32);
+
+    let src = r#"
+# 1. Exact rational arithmetic (`Rat`): 1/10 + 2/10 == 3/10 exactly!
+a: Rat = rat (1, 10)
+b: Rat = rat (2, 10)
+sum-exact = a + b == rat (3, 10)
+prod = rat (2, 3) * rat (9, 4)
+quot = rat (3, 4) / rat (3, 8)
+neg-abs = abs (-prod) == prod
+clamped = clamp (rat (5, 2), rat (0, 1), rat (2, 1))
+ord-ok = and (rat (1, 3) < rat (1, 2)) (rat (2, 3) >= rat (4, 6))
+zero-recovered = handle (rat (1, 0)) {
+    | Zero-Div _ -> rat-from-int 0
+}
+
+# 2. Immutable `Bytes` with binary framing, hex, XOR, UTF-8, and Vaporized `+`
+hdr: Bytes = bytes-write-u32-be 0x12345678
+body = bytes-from-str "hi"
+frame = hdr + body
+u32-back = bytes-read-u32-be (frame, 0)
+u64-buf = bytes-write-u64-be 9876543210123
+u64-back = bytes-read-u64-be (u64-buf, 0)
+sliced = bytes-slice (frame, 4, 6)
+text-back = bytes-to-str sliced
+hex-str = bytes-to-hex (bytes-from-list [0xde, 0xad, 0xbe, 0xef])
+hex-rt = match bytes-from-hex hex-str {
+    | Ok bs -> bytes-len bs
+    | Err _ -> -1
+}
+xored = bytes-to-hex (bytes-xor (bytes-from-list [0xff, 0x0f], bytes-from-list [0x0f, 0xf0]))
+mut b-acc = bytes-empty ()
+b-acc := bytes-push (b-acc, 65)
+b-acc := bytes-push (b-acc, 66)
+b-acc := bytes-set (b-acc, 1, 90)
+b-mut-str = bytes-to-str b-acc
+
+# 3. Dense contiguous `F64Array`
+v1: F64Array = f64-from-list [1.0, 2.0, 3.0]
+v2 = f64-scale (2.0, v1)
+v3 = f64-add (v1, v2)
+dot-val = f64-dot (v1, v2)
+sum-val = f64-sum v3
+mut z = f64-zeros 2
+z := f64-set (z, 1, 4.5)
+z := f64-push (z, 5.5)
+z-slice = f64-slice (z, 1, 3)
+
+(
+    sum-exact,
+    rat-num prod,
+    rat-den prod,
+    rat-num quot,
+    neg-abs,
+    rat-num clamped,
+    ord-ok,
+    rat-num zero-recovered,
+    u32-back,
+    u64-back,
+    text-back,
+    hex-str,
+    hex-rt,
+    xored,
+    b-mut-str,
+    dot-val,
+    sum-val,
+    f64-get (z-slice, 0),
+    f64-to-list z-slice,
+)
+"#;
+
+    let (closure, _) =
+        compile_with_prelude_checked(Source::source(src)).expect("Rat/Bytes/F64Array HM check");
+    typecheck_with_prelude_union(Source::source(src))
+        .expect("Rat/Bytes/F64Array Simple-Sub check");
+    assert!(closure.lambda.verify());
+
+    let val = run(closure).expect("Rat/Bytes/F64Array runtime");
+    assert_eq!(
+        val,
+        Data::Tuple(vec![
+            Data::Boolean(true),
+            Data::Integer(3),
+            Data::Integer(2),
+            Data::Integer(2),
+            Data::Boolean(true),
+            Data::Integer(2),
+            Data::Boolean(true),
+            Data::Integer(0),
+            Data::label("Some", Data::Integer(0x12345678)),
+            Data::label("Some", Data::Integer(9876543210123)),
+            Data::label("Ok", Data::String("hi".into())),
+            Data::String("deadbeef".into()),
+            Data::Integer(4),
+            Data::String("f0ff".into()),
+            Data::label("Ok", Data::String("AZ".into())),
+            Data::Float(28.0),
+            Data::Float(18.0),
+            Data::label("Some", Data::Float(4.5)),
+            Data::list(vec![Data::Float(4.5), Data::Float(5.5)]),
+        ])
+    );
+
+    // Rust `Inject` round-trip for Rat, Bytes, and FloatArray + Host boundary.
+    let r = Rat::new(7, 12).unwrap();
+    assert_eq!(Rat::deserialize(Rat::serialize(r)), Some(r));
+    let bs = Bytes(vec![1, 2, 3, 255]);
+    assert_eq!(Bytes::deserialize(Bytes::serialize(bs.clone())), Some(bs));
+    let fa = FloatArray(vec![1.5, -2.25, 3.0]);
+    assert_eq!(
+        FloatArray::deserialize(FloatArray::serialize(fa.clone())),
+        Some(fa)
+    );
+
+    // Sandbox memory budget halts oversized dense F64Array allocations cleanly.
+    let mut host = Host::sandbox(100_000).with_memory_budget(4096);
+    assert!(
+        host.eval_str("f64-zeros 10000").is_err(),
+        "f64-zeros exceeding sandbox memory budget must fail cleanly"
+    );
+}

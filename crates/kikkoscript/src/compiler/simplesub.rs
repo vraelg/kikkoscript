@@ -49,8 +49,11 @@ enum SimpleTy {
     Unit,
     Int,
     Float,
+    Rat,
     Bool,
     String,
+    Bytes,
+    FloatArray,
     Var(VarId),
     Tuple(Vec<SimpleTy>),
     List(Box<SimpleTy>),
@@ -105,8 +108,11 @@ pub enum UnionTy {
     Unit,
     Int,
     Float,
+    Rat,
     Bool,
     String,
+    Bytes,
+    FloatArray,
     Var(String),
     Tuple(Vec<UnionTy>),
     List(Box<UnionTy>),
@@ -154,8 +160,11 @@ fn fmt_union_ty(ty: &UnionTy, parens: bool) -> String {
         UnionTy::Unit => "()".into(),
         UnionTy::Int => "Int".into(),
         UnionTy::Float => "Float".into(),
+        UnionTy::Rat => "Rat".into(),
         UnionTy::Bool => "Bool".into(),
         UnionTy::String => "String".into(),
+        UnionTy::Bytes => "Bytes".into(),
+        UnionTy::FloatArray => "F64Array".into(),
         UnionTy::Var(v) => v.clone(),
         UnionTy::Tuple(elems) => {
             let parts: Vec<String> = elems.iter().map(|e| fmt_union_ty(e, false)).collect();
@@ -316,8 +325,17 @@ impl UnionChecker {
             SimpleTy::Float => {
                 heads.insert("Float");
             }
+            SimpleTy::Rat => {
+                heads.insert("Rat");
+            }
             SimpleTy::String => {
                 heads.insert("String");
+            }
+            SimpleTy::Bytes => {
+                heads.insert("Bytes");
+            }
+            SimpleTy::FloatArray => {
+                heads.insert("F64Array");
             }
             SimpleTy::Bool => {
                 heads.insert("Bool");
@@ -355,7 +373,11 @@ impl UnionChecker {
         self.vars.push(VarState {
             level: self.level,
             lower_bounds: Vec::new(),
-            upper_bounds: vec![SimpleTy::Union(vec![SimpleTy::Int, SimpleTy::Float])],
+            upper_bounds: vec![SimpleTy::Union(vec![
+                SimpleTy::Int,
+                SimpleTy::Float,
+                SimpleTy::Rat,
+            ])],
             homogeneous_span: None,
         });
         SimpleTy::Var(id)
@@ -401,8 +423,11 @@ impl UnionChecker {
             | SimpleTy::Unit
             | SimpleTy::Int
             | SimpleTy::Float
+            | SimpleTy::Rat
             | SimpleTy::Bool
             | SimpleTy::String
+            | SimpleTy::Bytes
+            | SimpleTy::FloatArray
             | SimpleTy::ProtocolHandle(_) => 0,
             SimpleTy::Var(id) => self.vars[id.0].level,
             SimpleTy::Tuple(xs) | SimpleTy::Union(xs) | SimpleTy::Inter(xs) => {
@@ -953,7 +978,7 @@ impl UnionChecker {
                 Base::BinOp(op, left, right) => self.infer_binop(*op, left, right, span),
                 Base::UnaryOp(UnaryOp::Neg, operand) => {
                     let t = self.infer(operand)?;
-                    let num = SimpleTy::Union(vec![SimpleTy::Int, SimpleTy::Float]);
+                    let num = SimpleTy::Union(vec![SimpleTy::Int, SimpleTy::Float, SimpleTy::Rat]);
                     self.constrain(&t, &num, span)?;
                     Ok(t)
                 }
@@ -1242,7 +1267,9 @@ impl UnionChecker {
                 let addable = SimpleTy::Union(vec![
                     SimpleTy::Int,
                     SimpleTy::Float,
+                    SimpleTy::Rat,
                     SimpleTy::String,
+                    SimpleTy::Bytes,
                     SimpleTy::List(Box::new(self.fresh_var())),
                 ]);
                 let res = self.fresh_homogeneous_var(span);
@@ -1258,15 +1285,21 @@ impl UnionChecker {
                     (SimpleTy::Float, _) | (_, SimpleTy::Float) => {
                         self.constrain(&res, &SimpleTy::Float, span)?;
                     }
+                    (SimpleTy::Rat, _) | (_, SimpleTy::Rat) => {
+                        self.constrain(&res, &SimpleTy::Rat, span)?;
+                    }
                     (SimpleTy::String, _) | (_, SimpleTy::String) => {
                         self.constrain(&res, &SimpleTy::String, span)?;
+                    }
+                    (SimpleTy::Bytes, _) | (_, SimpleTy::Bytes) => {
+                        self.constrain(&res, &SimpleTy::Bytes, span)?;
                     }
                     _ => {}
                 }
                 Ok(res)
             }
             BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow => {
-                let num = SimpleTy::Union(vec![SimpleTy::Int, SimpleTy::Float]);
+                let num = SimpleTy::Union(vec![SimpleTy::Int, SimpleTy::Float, SimpleTy::Rat]);
                 let res = self.fresh_homogeneous_var(span);
                 self.constrain(&res, &num, span)?;
                 self.constrain(&lt, &res, &left.span)?;
@@ -1278,12 +1311,15 @@ impl UnionChecker {
                     (SimpleTy::Float, _) | (_, SimpleTy::Float) => {
                         self.constrain(&res, &SimpleTy::Float, span)?;
                     }
+                    (SimpleTy::Rat, _) | (_, SimpleTy::Rat) => {
+                        self.constrain(&res, &SimpleTy::Rat, span)?;
+                    }
                     _ => {}
                 }
                 Ok(res)
             }
             BinOp::Less | BinOp::LessEqual | BinOp::Greater | BinOp::GreaterEqual => {
-                let num = SimpleTy::Union(vec![SimpleTy::Int, SimpleTy::Float]);
+                let num = SimpleTy::Union(vec![SimpleTy::Int, SimpleTy::Float, SimpleTy::Rat]);
                 let joined = self.fresh_homogeneous_var(span);
                 self.constrain(&joined, &num, span)?;
                 self.constrain(&lt, &joined, &left.span)?;
@@ -1531,6 +1567,11 @@ impl UnionChecker {
                 arg: Box::new(self.lower_type_expr(arg)),
                 ret: Box::new(self.lower_type_expr(ret)),
             },
+            TypeExpr::Named(name, args) if name == "Rat" && args.is_empty() => SimpleTy::Rat,
+            TypeExpr::Named(name, args) if name == "Bytes" && args.is_empty() => SimpleTy::Bytes,
+            TypeExpr::Named(name, args) if name == "F64Array" && args.is_empty() => {
+                SimpleTy::FloatArray
+            }
             TypeExpr::Named(name, args) if name == "Map" && args.len() == 2 => SimpleTy::Map(
                 Box::new(self.lower_type_expr(&args[0])),
                 Box::new(self.lower_type_expr(&args[1])),
@@ -1751,6 +1792,94 @@ impl UnionChecker {
                 SimpleTy::Map(Box::new(SimpleTy::String), Box::new(SimpleTy::Top)),
             ),
             Builtin::SealProtocol => f(SimpleTy::Top, SimpleTy::Unit),
+            Builtin::RatNew => f(SimpleTy::Tuple(vec![SimpleTy::Int, SimpleTy::Int]), SimpleTy::Rat),
+            Builtin::RatFromInt => f(SimpleTy::Int, SimpleTy::Rat),
+            Builtin::RatNum | Builtin::RatDen => f(SimpleTy::Rat, SimpleTy::Int),
+            Builtin::RatToFloat => f(SimpleTy::Rat, SimpleTy::Float),
+            Builtin::BytesEmpty => f(SimpleTy::Unit, SimpleTy::Bytes),
+            Builtin::BytesFromList => f(SimpleTy::List(Box::new(SimpleTy::Int)), SimpleTy::Bytes),
+            Builtin::BytesToList => f(SimpleTy::Bytes, SimpleTy::List(Box::new(SimpleTy::Int))),
+            Builtin::BytesFromStr => f(SimpleTy::String, SimpleTy::Bytes),
+            Builtin::BytesToStr => f(
+                SimpleTy::Bytes,
+                SimpleTy::Union(vec![
+                    SimpleTy::Label("Ok".into(), Box::new(SimpleTy::String)),
+                    SimpleTy::Label("Err".into(), Box::new(SimpleTy::String)),
+                ]),
+            ),
+            Builtin::BytesLen => f(SimpleTy::Bytes, SimpleTy::Int),
+            Builtin::BytesGet | Builtin::BytesReadU32Be | Builtin::BytesReadU64Be => f(
+                SimpleTy::Tuple(vec![SimpleTy::Bytes, SimpleTy::Int]),
+                SimpleTy::Union(vec![
+                    SimpleTy::Label("Some".into(), Box::new(SimpleTy::Int)),
+                    SimpleTy::Label("None".into(), Box::new(SimpleTy::Unit)),
+                ]),
+            ),
+            Builtin::BytesSet => f(
+                SimpleTy::Tuple(vec![SimpleTy::Bytes, SimpleTy::Int, SimpleTy::Int]),
+                SimpleTy::Bytes,
+            ),
+            Builtin::BytesPush => f(
+                SimpleTy::Tuple(vec![SimpleTy::Bytes, SimpleTy::Int]),
+                SimpleTy::Bytes,
+            ),
+            Builtin::BytesSlice => f(
+                SimpleTy::Tuple(vec![SimpleTy::Bytes, SimpleTy::Int, SimpleTy::Int]),
+                SimpleTy::Bytes,
+            ),
+            Builtin::BytesXor => f(
+                SimpleTy::Tuple(vec![SimpleTy::Bytes, SimpleTy::Bytes]),
+                SimpleTy::Bytes,
+            ),
+            Builtin::BytesToHex => f(SimpleTy::Bytes, SimpleTy::String),
+            Builtin::BytesFromHex => f(
+                SimpleTy::String,
+                SimpleTy::Union(vec![
+                    SimpleTy::Label("Ok".into(), Box::new(SimpleTy::Bytes)),
+                    SimpleTy::Label("Err".into(), Box::new(SimpleTy::String)),
+                ]),
+            ),
+            Builtin::BytesWriteU32Be | Builtin::BytesWriteU64Be => f(SimpleTy::Int, SimpleTy::Bytes),
+            Builtin::F64Zeros => f(SimpleTy::Int, SimpleTy::FloatArray),
+            Builtin::F64FromList => {
+                f(SimpleTy::List(Box::new(SimpleTy::Float)), SimpleTy::FloatArray)
+            }
+            Builtin::F64ToList => {
+                f(SimpleTy::FloatArray, SimpleTy::List(Box::new(SimpleTy::Float)))
+            }
+            Builtin::F64Len => f(SimpleTy::FloatArray, SimpleTy::Int),
+            Builtin::F64Get => f(
+                SimpleTy::Tuple(vec![SimpleTy::FloatArray, SimpleTy::Int]),
+                SimpleTy::Union(vec![
+                    SimpleTy::Label("Some".into(), Box::new(SimpleTy::Float)),
+                    SimpleTy::Label("None".into(), Box::new(SimpleTy::Unit)),
+                ]),
+            ),
+            Builtin::F64Set => f(
+                SimpleTy::Tuple(vec![SimpleTy::FloatArray, SimpleTy::Int, SimpleTy::Float]),
+                SimpleTy::FloatArray,
+            ),
+            Builtin::F64Push => f(
+                SimpleTy::Tuple(vec![SimpleTy::FloatArray, SimpleTy::Float]),
+                SimpleTy::FloatArray,
+            ),
+            Builtin::F64Slice => f(
+                SimpleTy::Tuple(vec![SimpleTy::FloatArray, SimpleTy::Int, SimpleTy::Int]),
+                SimpleTy::FloatArray,
+            ),
+            Builtin::F64Sum => f(SimpleTy::FloatArray, SimpleTy::Float),
+            Builtin::F64Dot => f(
+                SimpleTy::Tuple(vec![SimpleTy::FloatArray, SimpleTy::FloatArray]),
+                SimpleTy::Float,
+            ),
+            Builtin::F64Add => f(
+                SimpleTy::Tuple(vec![SimpleTy::FloatArray, SimpleTy::FloatArray]),
+                SimpleTy::FloatArray,
+            ),
+            Builtin::F64Scale => f(
+                SimpleTy::Tuple(vec![SimpleTy::Float, SimpleTy::FloatArray]),
+                SimpleTy::FloatArray,
+            ),
         }
     }
 }
@@ -1857,8 +1986,11 @@ impl<'a> Coalescer<'a> {
             SimpleTy::Unit => UnionTy::Unit,
             SimpleTy::Int => UnionTy::Int,
             SimpleTy::Float => UnionTy::Float,
+            SimpleTy::Rat => UnionTy::Rat,
             SimpleTy::Bool => UnionTy::Bool,
             SimpleTy::String => UnionTy::String,
+            SimpleTy::Bytes => UnionTy::Bytes,
+            SimpleTy::FloatArray => UnionTy::FloatArray,
             SimpleTy::ProtocolHandle(n) => UnionTy::ProtocolHandle(n.clone()),
             SimpleTy::EffectHandle { name, .. } => UnionTy::EffectHandle(name.clone()),
             SimpleTy::Tuple(xs) => {

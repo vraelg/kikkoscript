@@ -1,12 +1,571 @@
 use crate::{
-    common::data::{Builtin, Data},
+    common::{
+        data::{Builtin, Data},
+        effect::Effect,
+        rat::Rat,
+    },
     compat::*,
     vm::{math, trace::Trace},
 };
 
 use super::Fiber;
 
+/// Outcome of invoking a built-in VM primitive: either an immediate value or a
+/// recoverable Lisp condition yielded to enclosing `handle` / `restart` frames.
+pub(super) enum BuiltinOutcome {
+    Value(Data),
+    Condition(Effect),
+}
+
+fn simple_condition(tag: &str, op: &str, message: impl Into<String>) -> Effect {
+    let mut fields = BTreeMap::new();
+    fields.insert("op".into(), Data::String(op.into()));
+    fields.insert("message".into(), Data::String(message.into()));
+    Effect::condition(Data::label(tag, Data::record(fields)))
+}
+
 impl Fiber {
+    /// Executes a built-in VM primitive, returning either a value or a
+    /// recoverable condition.
+    pub(super) fn call_builtin_tick(
+        &mut self,
+        builtin: Builtin,
+        arg: Data,
+    ) -> Result<BuiltinOutcome, Trace> {
+        let span = self.current_span();
+        let type_err = |msg: &str| Trace::error("Type", msg, vec![span.clone()]);
+        let expect_int = |d: Data, op: &str| -> Result<i64, Trace> {
+            match d {
+                Data::Integer(n) => Ok(n),
+                other => Err(type_err(&format!(
+                    "`{}` expects an Int, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_float = |d: Data, op: &str| -> Result<f64, Trace> {
+            match d {
+                Data::Float(f) => Ok(f),
+                other => Err(type_err(&format!(
+                    "`{}` expects a Float, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_rat = |d: Data, op: &str| -> Result<Rat, Trace> {
+            match d {
+                Data::Rat(r) => Ok(*r),
+                other => Err(type_err(&format!(
+                    "`{}` expects a Rat, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_bytes = |d: Data, op: &str| -> Result<Arc<Vec<u8>>, Trace> {
+            match d {
+                Data::Bytes(b) => Ok(b),
+                other => Err(type_err(&format!(
+                    "`{}` expects Bytes, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_f64_arr = |d: Data, op: &str| -> Result<Arc<Vec<f64>>, Trace> {
+            match d {
+                Data::FloatArray(v) => Ok(v),
+                other => Err(type_err(&format!(
+                    "`{}` expects an F64Array, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_str = |d: Data, op: &str| -> Result<String, Trace> {
+            match d {
+                Data::String(s) => Ok(s),
+                other => Err(type_err(&format!(
+                    "`{}` expects a String, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_tuple2 = |d: Data, op: &str| -> Result<(Data, Data), Trace> {
+            match d {
+                Data::Tuple(mut elems) if elems.len() == 2 => {
+                    let b = elems.pop().unwrap();
+                    let a = elems.pop().unwrap();
+                    Ok((a, b))
+                }
+                other => Err(type_err(&format!(
+                    "`{}` expects a 2-tuple, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+        let expect_tuple3 = |d: Data, op: &str| -> Result<(Data, Data, Data), Trace> {
+            match d {
+                Data::Tuple(mut elems) if elems.len() == 3 => {
+                    let c = elems.pop().unwrap();
+                    let b = elems.pop().unwrap();
+                    let a = elems.pop().unwrap();
+                    Ok((a, b, c))
+                }
+                other => Err(type_err(&format!(
+                    "`{}` expects a 3-tuple, found '{}'",
+                    op, other
+                ))),
+            }
+        };
+
+        match builtin {
+            Builtin::RatNew => {
+                let (n_data, d_data) = expect_tuple2(arg, "rat")?;
+                let num = expect_int(n_data, "rat")?;
+                let den = expect_int(d_data, "rat")?;
+                if den == 0 {
+                    return Ok(BuiltinOutcome::Condition(Fiber::zero_div_condition(
+                        Data::Integer(num),
+                        Data::Integer(0),
+                        "rat",
+                    )));
+                }
+                match Rat::new(num as i128, den as i128) {
+                    Ok(r) => Ok(BuiltinOutcome::Value(Data::rat(r))),
+                    Err(msg) => Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Arithmetic-Overflow",
+                        "rat",
+                        msg,
+                    ))),
+                }
+            }
+            Builtin::RatFromInt => {
+                let n = expect_int(arg, "rat-from-int")?;
+                Ok(BuiltinOutcome::Value(Data::rat(Rat::from_int(n))))
+            }
+            Builtin::RatNum => {
+                let r = expect_rat(arg, "rat-num")?;
+                match i64::try_from(r.num()) {
+                    Ok(n) => Ok(BuiltinOutcome::Value(Data::Integer(n))),
+                    Err(_) => Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Arithmetic-Overflow",
+                        "rat-num",
+                        format!("Rational numerator {} does not fit in Int (i64)", r.num()),
+                    ))),
+                }
+            }
+            Builtin::RatDen => {
+                let r = expect_rat(arg, "rat-den")?;
+                match i64::try_from(r.den()) {
+                    Ok(d) => Ok(BuiltinOutcome::Value(Data::Integer(d))),
+                    Err(_) => Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Arithmetic-Overflow",
+                        "rat-den",
+                        format!("Rational denominator {} does not fit in Int (i64)", r.den()),
+                    ))),
+                }
+            }
+            Builtin::RatToFloat => {
+                let r = expect_rat(arg, "rat-to-float")?;
+                Ok(BuiltinOutcome::Value(Data::Float(r.to_f64())))
+            }
+
+            Builtin::BytesEmpty => match arg {
+                Data::Unit => Ok(BuiltinOutcome::Value(Data::bytes(Vec::new()))),
+                other => Err(type_err(&format!(
+                    "`bytes-empty` expects `()`, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::BytesFromList => match arg {
+                Data::List(items) => {
+                    self.charge_bytes(items.len())?;
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items.iter() {
+                        match item {
+                            Data::Integer(n) if (0..=255).contains(n) => out.push(*n as u8),
+                            Data::Integer(n) => {
+                                return Ok(BuiltinOutcome::Condition(simple_condition(
+                                    "Invalid-Byte",
+                                    "bytes-from-list",
+                                    format!("Byte value {} is outside 0..=255", n),
+                                )));
+                            }
+                            other => {
+                                return Err(type_err(&format!(
+                                    "`bytes-from-list` expects a list of Int, found '{}'",
+                                    other
+                                )));
+                            }
+                        }
+                    }
+                    Ok(BuiltinOutcome::Value(Data::bytes(out)))
+                }
+                other => Err(type_err(&format!(
+                    "`bytes-from-list` expects a List, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::BytesToList => {
+                let buf = expect_bytes(arg, "bytes-to-list")?;
+                self.charge_bytes(buf.len().saturating_mul(core::mem::size_of::<Data>()))?;
+                Ok(BuiltinOutcome::Value(Data::list(
+                    buf.iter().map(|&b| Data::Integer(b as i64)).collect(),
+                )))
+            }
+            Builtin::BytesFromStr => {
+                let s = expect_str(arg, "bytes-from-str")?;
+                let bytes = s.into_bytes();
+                self.charge_bytes(bytes.len())?;
+                Ok(BuiltinOutcome::Value(Data::bytes(bytes)))
+            }
+            Builtin::BytesToStr => {
+                let buf = expect_bytes(arg, "bytes-to-str")?;
+                match core::str::from_utf8(&buf) {
+                    Ok(s) => {
+                        self.charge_bytes(s.len())?;
+                        Ok(BuiltinOutcome::Value(Data::label(
+                            "Ok",
+                            Data::String(s.to_string()),
+                        )))
+                    }
+                    Err(e) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::String(format!("Invalid UTF-8: {}", e)),
+                    ))),
+                }
+            }
+            Builtin::BytesLen => {
+                let buf = expect_bytes(arg, "bytes-len")?;
+                Ok(BuiltinOutcome::Value(Data::Integer(buf.len() as i64)))
+            }
+            Builtin::BytesGet => {
+                let (b_data, idx_data) = expect_tuple2(arg, "bytes-get")?;
+                let buf = expect_bytes(b_data, "bytes-get")?;
+                let idx = expect_int(idx_data, "bytes-get")?;
+                if idx < 0 || (idx as usize) >= buf.len() {
+                    Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
+                } else {
+                    Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        Data::Integer(buf[idx as usize] as i64),
+                    )))
+                }
+            }
+            Builtin::BytesSet => {
+                let (b_data, idx_data, val_data) = expect_tuple3(arg, "bytes-set")?;
+                let mut buf = expect_bytes(b_data, "bytes-set")?;
+                let idx = expect_int(idx_data, "bytes-set")?;
+                let val = expect_int(val_data, "bytes-set")?;
+                if !(0..=255).contains(&val) {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Invalid-Byte",
+                        "bytes-set",
+                        format!("Byte value {} is outside 0..=255", val),
+                    )));
+                }
+                if idx < 0 || (idx as usize) >= buf.len() {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Index-Out-Of-Bounds",
+                        "bytes-set",
+                        format!("Byte index {} out of bounds for length {}", idx, buf.len()),
+                    )));
+                }
+                if Arc::strong_count(&buf) > 1 {
+                    self.charge_bytes(buf.len())?;
+                }
+                Arc::make_mut(&mut buf)[idx as usize] = val as u8;
+                Ok(BuiltinOutcome::Value(Data::Bytes(buf)))
+            }
+            Builtin::BytesPush => {
+                let (b_data, val_data) = expect_tuple2(arg, "bytes-push")?;
+                let mut buf = expect_bytes(b_data, "bytes-push")?;
+                let val = expect_int(val_data, "bytes-push")?;
+                if !(0..=255).contains(&val) {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Invalid-Byte",
+                        "bytes-push",
+                        format!("Byte value {} is outside 0..=255", val),
+                    )));
+                }
+                let charge = if Arc::strong_count(&buf) == 1 {
+                    1
+                } else {
+                    buf.len().saturating_add(1)
+                };
+                self.charge_bytes(charge)?;
+                Arc::make_mut(&mut buf).push(val as u8);
+                Ok(BuiltinOutcome::Value(Data::Bytes(buf)))
+            }
+            Builtin::BytesSlice => {
+                let (b_data, start_data, end_data) = expect_tuple3(arg, "bytes-slice")?;
+                let buf = expect_bytes(b_data, "bytes-slice")?;
+                let start = expect_int(start_data, "bytes-slice")?.max(0) as usize;
+                let end = expect_int(end_data, "bytes-slice")?.max(0) as usize;
+                let s = start.min(buf.len());
+                let e = end.min(buf.len()).max(s);
+                self.charge_bytes(e - s)?;
+                Ok(BuiltinOutcome::Value(Data::bytes(buf[s..e].to_vec())))
+            }
+            Builtin::BytesXor => {
+                let (a_data, b_data) = expect_tuple2(arg, "bytes-xor")?;
+                let a = expect_bytes(a_data, "bytes-xor")?;
+                let b = expect_bytes(b_data, "bytes-xor")?;
+                if a.len() != b.len() {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Length-Mismatch",
+                        "bytes-xor",
+                        format!("Cannot XOR byte buffers of length {} and {}", a.len(), b.len()),
+                    )));
+                }
+                self.charge_bytes(a.len())?;
+                let out: Vec<u8> = a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect();
+                Ok(BuiltinOutcome::Value(Data::bytes(out)))
+            }
+            Builtin::BytesToHex => {
+                let buf = expect_bytes(arg, "bytes-to-hex")?;
+                self.charge_bytes(buf.len().saturating_mul(2))?;
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut out = String::with_capacity(buf.len().saturating_mul(2));
+                for &b in buf.iter() {
+                    out.push(HEX[(b >> 4) as usize] as char);
+                    out.push(HEX[(b & 0x0f) as usize] as char);
+                }
+                Ok(BuiltinOutcome::Value(Data::String(out)))
+            }
+            Builtin::BytesFromHex => {
+                let s = expect_str(arg, "bytes-from-hex")?;
+                let raw = s.trim().as_bytes();
+                if raw.len() % 2 != 0 {
+                    return Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::String("Hex string must have an even number of characters".into()),
+                    )));
+                }
+                self.charge_bytes(raw.len() / 2)?;
+                let hex_val = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                let mut out = Vec::with_capacity(raw.len() / 2);
+                let mut i = 0;
+                while i < raw.len() {
+                    match (hex_val(raw[i]), hex_val(raw[i + 1])) {
+                        (Some(hi), Some(lo)) => out.push((hi << 4) | lo),
+                        _ => {
+                            return Ok(BuiltinOutcome::Value(Data::label(
+                                "Err",
+                                Data::String(format!("Invalid hex character at offset {}", i)),
+                            )));
+                        }
+                    }
+                    i += 2;
+                }
+                Ok(BuiltinOutcome::Value(Data::label("Ok", Data::bytes(out))))
+            }
+            Builtin::BytesReadU32Be => {
+                let (b_data, off_data) = expect_tuple2(arg, "bytes-read-u32-be")?;
+                let buf = expect_bytes(b_data, "bytes-read-u32-be")?;
+                let off = expect_int(off_data, "bytes-read-u32-be")?;
+                if off < 0 || (off as usize).saturating_add(4) > buf.len() {
+                    Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
+                } else {
+                    let o = off as usize;
+                    let v = u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+                    Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        Data::Integer(v as i64),
+                    )))
+                }
+            }
+            Builtin::BytesWriteU32Be => {
+                let n = expect_int(arg, "bytes-write-u32-be")?;
+                self.charge_bytes(4)?;
+                Ok(BuiltinOutcome::Value(Data::bytes(
+                    (n as u32).to_be_bytes().to_vec(),
+                )))
+            }
+            Builtin::BytesReadU64Be => {
+                let (b_data, off_data) = expect_tuple2(arg, "bytes-read-u64-be")?;
+                let buf = expect_bytes(b_data, "bytes-read-u64-be")?;
+                let off = expect_int(off_data, "bytes-read-u64-be")?;
+                if off < 0 || (off as usize).saturating_add(8) > buf.len() {
+                    Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
+                } else {
+                    let o = off as usize;
+                    let v = i64::from_be_bytes([
+                        buf[o],
+                        buf[o + 1],
+                        buf[o + 2],
+                        buf[o + 3],
+                        buf[o + 4],
+                        buf[o + 5],
+                        buf[o + 6],
+                        buf[o + 7],
+                    ]);
+                    Ok(BuiltinOutcome::Value(Data::label("Some", Data::Integer(v))))
+                }
+            }
+            Builtin::BytesWriteU64Be => {
+                let n = expect_int(arg, "bytes-write-u64-be")?;
+                self.charge_bytes(8)?;
+                Ok(BuiltinOutcome::Value(Data::bytes(n.to_be_bytes().to_vec())))
+            }
+
+            Builtin::F64Zeros => {
+                let len = expect_int(arg, "f64-zeros")?.max(0) as usize;
+                self.charge_bytes(len.saturating_mul(core::mem::size_of::<f64>()))?;
+                Ok(BuiltinOutcome::Value(Data::float_array(vec![0.0; len])))
+            }
+            Builtin::F64FromList => match arg {
+                Data::List(items) => {
+                    self.charge_bytes(items.len().saturating_mul(core::mem::size_of::<f64>()))?;
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items.iter() {
+                        match item {
+                            Data::Float(f) => out.push(*f),
+                            other => {
+                                return Err(type_err(&format!(
+                                    "`f64-from-list` expects a list of Float, found '{}'",
+                                    other
+                                )));
+                            }
+                        }
+                    }
+                    Ok(BuiltinOutcome::Value(Data::float_array(out)))
+                }
+                other => Err(type_err(&format!(
+                    "`f64-from-list` expects a List, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::F64ToList => {
+                let vals = expect_f64_arr(arg, "f64-to-list")?;
+                self.charge_bytes(vals.len().saturating_mul(core::mem::size_of::<Data>()))?;
+                Ok(BuiltinOutcome::Value(Data::list(
+                    vals.iter().map(|&f| Data::Float(f)).collect(),
+                )))
+            }
+            Builtin::F64Len => {
+                let vals = expect_f64_arr(arg, "f64-len")?;
+                Ok(BuiltinOutcome::Value(Data::Integer(vals.len() as i64)))
+            }
+            Builtin::F64Get => {
+                let (v_data, idx_data) = expect_tuple2(arg, "f64-get")?;
+                let vals = expect_f64_arr(v_data, "f64-get")?;
+                let idx = expect_int(idx_data, "f64-get")?;
+                if idx < 0 || (idx as usize) >= vals.len() {
+                    Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
+                } else {
+                    Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        Data::Float(vals[idx as usize]),
+                    )))
+                }
+            }
+            Builtin::F64Set => {
+                let (v_data, idx_data, f_data) = expect_tuple3(arg, "f64-set")?;
+                let mut vals = expect_f64_arr(v_data, "f64-set")?;
+                let idx = expect_int(idx_data, "f64-set")?;
+                let f = expect_float(f_data, "f64-set")?;
+                if idx < 0 || (idx as usize) >= vals.len() {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Index-Out-Of-Bounds",
+                        "f64-set",
+                        format!("F64Array index {} out of bounds for length {}", idx, vals.len()),
+                    )));
+                }
+                if Arc::strong_count(&vals) > 1 {
+                    self.charge_bytes(vals.len().saturating_mul(core::mem::size_of::<f64>()))?;
+                }
+                Arc::make_mut(&mut vals)[idx as usize] = f;
+                Ok(BuiltinOutcome::Value(Data::FloatArray(vals)))
+            }
+            Builtin::F64Push => {
+                let (v_data, f_data) = expect_tuple2(arg, "f64-push")?;
+                let mut vals = expect_f64_arr(v_data, "f64-push")?;
+                let f = expect_float(f_data, "f64-push")?;
+                let charge = if Arc::strong_count(&vals) == 1 {
+                    core::mem::size_of::<f64>()
+                } else {
+                    vals.len()
+                        .saturating_add(1)
+                        .saturating_mul(core::mem::size_of::<f64>())
+                };
+                self.charge_bytes(charge)?;
+                Arc::make_mut(&mut vals).push(f);
+                Ok(BuiltinOutcome::Value(Data::FloatArray(vals)))
+            }
+            Builtin::F64Slice => {
+                let (v_data, start_data, end_data) = expect_tuple3(arg, "f64-slice")?;
+                let vals = expect_f64_arr(v_data, "f64-slice")?;
+                let start = expect_int(start_data, "f64-slice")?.max(0) as usize;
+                let end = expect_int(end_data, "f64-slice")?.max(0) as usize;
+                let s = start.min(vals.len());
+                let e = end.min(vals.len()).max(s);
+                self.charge_bytes((e - s).saturating_mul(core::mem::size_of::<f64>()))?;
+                Ok(BuiltinOutcome::Value(Data::float_array(vals[s..e].to_vec())))
+            }
+            Builtin::F64Sum => {
+                let vals = expect_f64_arr(arg, "f64-sum")?;
+                let sum: f64 = vals.iter().copied().sum();
+                Ok(BuiltinOutcome::Value(Data::Float(sum)))
+            }
+            Builtin::F64Dot => {
+                let (a_data, b_data) = expect_tuple2(arg, "f64-dot")?;
+                let a = expect_f64_arr(a_data, "f64-dot")?;
+                let b = expect_f64_arr(b_data, "f64-dot")?;
+                if a.len() != b.len() {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Length-Mismatch",
+                        "f64-dot",
+                        format!(
+                            "Cannot take dot product of F64Arrays of length {} and {}",
+                            a.len(),
+                            b.len()
+                        ),
+                    )));
+                }
+                let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+                Ok(BuiltinOutcome::Value(Data::Float(dot)))
+            }
+            Builtin::F64Add => {
+                let (a_data, b_data) = expect_tuple2(arg, "f64-add")?;
+                let a = expect_f64_arr(a_data, "f64-add")?;
+                let b = expect_f64_arr(b_data, "f64-add")?;
+                if a.len() != b.len() {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Length-Mismatch",
+                        "f64-add",
+                        format!(
+                            "Cannot add F64Arrays of length {} and {}",
+                            a.len(),
+                            b.len()
+                        ),
+                    )));
+                }
+                self.charge_bytes(a.len().saturating_mul(core::mem::size_of::<f64>()))?;
+                let out: Vec<f64> = a.iter().zip(b.iter()).map(|(x, y)| x + y).collect();
+                Ok(BuiltinOutcome::Value(Data::float_array(out)))
+            }
+            Builtin::F64Scale => {
+                let (s_data, v_data) = expect_tuple2(arg, "f64-scale")?;
+                let factor = expect_float(s_data, "f64-scale")?;
+                let mut vals = expect_f64_arr(v_data, "f64-scale")?;
+                if Arc::strong_count(&vals) > 1 {
+                    self.charge_bytes(vals.len().saturating_mul(core::mem::size_of::<f64>()))?;
+                }
+                for x in Arc::make_mut(&mut vals).iter_mut() {
+                    *x *= factor;
+                }
+                Ok(BuiltinOutcome::Value(Data::FloatArray(vals)))
+            }
+            other => self.call_builtin(other, arg).map(BuiltinOutcome::Value),
+        }
+    }
+
     /// Executes a built-in pure immutable `Map` or `Set` primitive.
     /// Mutating-style transforms (`map-assoc`, `map-dissoc`, `map-merge`,
     /// `set-conj`, `set-disj`, `set-union`, `set-diff`) take ownership of
@@ -431,8 +990,15 @@ impl Fiber {
                     )
                 }),
                 Data::Float(f) => Ok(Data::Float(f.abs())),
+                Data::Rat(r) => r.checked_abs().map(Data::rat).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Rational overflow in `abs`",
+                        vec![span.clone()],
+                    )
+                }),
                 other => Err(type_err(&format!(
-                    "`abs` expects an Int or Float, found '{}'",
+                    "`abs` expects an Int, Float, or Rat, found '{}'",
                     other
                 ))),
             },
@@ -441,8 +1007,9 @@ impl Fiber {
                 match (a, b) {
                     (Data::Integer(x), Data::Integer(y)) => Ok(Data::Integer(x.min(y))),
                     (Data::Float(x), Data::Float(y)) => Ok(Data::Float(x.min(y))),
+                    (Data::Rat(x), Data::Rat(y)) => Ok(Data::rat((*x).min(*y))),
                     (x, y) => Err(type_err(&format!(
-                        "`min` expects matching Int or Float pair, found '{}' and '{}'",
+                        "`min` expects matching Int, Float, or Rat pair, found '{}' and '{}'",
                         x, y
                     ))),
                 }
@@ -452,8 +1019,9 @@ impl Fiber {
                 match (a, b) {
                     (Data::Integer(x), Data::Integer(y)) => Ok(Data::Integer(x.max(y))),
                     (Data::Float(x), Data::Float(y)) => Ok(Data::Float(x.max(y))),
+                    (Data::Rat(x), Data::Rat(y)) => Ok(Data::rat((*x).max(*y))),
                     (x, y) => Err(type_err(&format!(
-                        "`max` expects matching Int or Float pair, found '{}' and '{}'",
+                        "`max` expects matching Int, Float, or Rat pair, found '{}' and '{}'",
                         x, y
                     ))),
                 }
@@ -468,6 +1036,10 @@ impl Fiber {
                     (Data::Float(x), Data::Float(a), Data::Float(b)) => {
                         let (min_b, max_b) = if a <= b { (a, b) } else { (b, a) };
                         Ok(Data::Float(x.clamp(min_b, max_b)))
+                    }
+                    (Data::Rat(x), Data::Rat(a), Data::Rat(b)) => {
+                        let (min_b, max_b) = if *a <= *b { (*a, *b) } else { (*b, *a) };
+                        Ok(Data::rat((*x).clamp(min_b, max_b)))
                     }
                     (x, a, b) => Err(type_err(&format!(
                         "`clamp` expects 3 matching numbers, found '{}', '{}', '{}'",
@@ -613,6 +1185,40 @@ impl Fiber {
                     other
                 ))),
             },
+            Builtin::RatNew
+            | Builtin::RatFromInt
+            | Builtin::RatNum
+            | Builtin::RatDen
+            | Builtin::RatToFloat
+            | Builtin::BytesEmpty
+            | Builtin::BytesFromList
+            | Builtin::BytesToList
+            | Builtin::BytesFromStr
+            | Builtin::BytesToStr
+            | Builtin::BytesLen
+            | Builtin::BytesGet
+            | Builtin::BytesSet
+            | Builtin::BytesPush
+            | Builtin::BytesSlice
+            | Builtin::BytesXor
+            | Builtin::BytesToHex
+            | Builtin::BytesFromHex
+            | Builtin::BytesReadU32Be
+            | Builtin::BytesWriteU32Be
+            | Builtin::BytesReadU64Be
+            | Builtin::BytesWriteU64Be
+            | Builtin::F64Zeros
+            | Builtin::F64FromList
+            | Builtin::F64ToList
+            | Builtin::F64Len
+            | Builtin::F64Get
+            | Builtin::F64Set
+            | Builtin::F64Push
+            | Builtin::F64Slice
+            | Builtin::F64Sum
+            | Builtin::F64Dot
+            | Builtin::F64Add
+            | Builtin::F64Scale => unreachable!("handled in call_builtin_tick"),
         }
     }
 }

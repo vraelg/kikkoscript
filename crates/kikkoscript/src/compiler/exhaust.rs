@@ -263,7 +263,10 @@ where
         }
         Ty::Int
         | Ty::Float
+        | Ty::Rat
         | Ty::String
+        | Ty::Bytes
+        | Ty::FloatArray
         | Ty::Map(_, _)
         | Ty::Set(_)
         | Ty::Var(_)

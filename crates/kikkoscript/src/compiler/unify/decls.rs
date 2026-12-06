@@ -94,6 +94,11 @@ impl Unifier {
                     effect: eff_row,
                 })
             }
+            TypeExpr::Named(name, args) if name == "Rat" && args.is_empty() => Ok(Ty::Rat),
+            TypeExpr::Named(name, args) if name == "Bytes" && args.is_empty() => Ok(Ty::Bytes),
+            TypeExpr::Named(name, args) if name == "F64Array" && args.is_empty() => {
+                Ok(Ty::FloatArray)
+            }
             TypeExpr::Named(name, args) if name == "Map" => {
                 if args.len() != 2 {
                     return Err(Syntax::error(
@@ -311,8 +316,11 @@ impl Unifier {
         match target {
             "Int" => Ok(Ty::Int),
             "Float" => Ok(Ty::Float),
+            "Rat" => Ok(Ty::Rat),
             "Bool" => Ok(Ty::Bool),
             "String" => Ok(Ty::String),
+            "Bytes" => Ok(Ty::Bytes),
+            "F64Array" => Ok(Ty::FloatArray),
             "Unit" => Ok(Ty::Unit),
             "List" => Ok(Ty::List(Box::new(self.fresh_ty_var(VarKind::Any)))),
             "Map" => Ok(Ty::Map(

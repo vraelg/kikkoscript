@@ -833,6 +833,195 @@ impl Unifier {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::Unit)
             }
+            Builtin::RatNew => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![Ty::Int, Ty::Int])),
+                    ret: Box::new(Ty::Rat),
+                    effect: eff,
+                }
+            }
+            Builtin::RatFromInt => pure_fn(self, Ty::Int, Ty::Rat),
+            Builtin::RatNum | Builtin::RatDen => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Rat),
+                    ret: Box::new(Ty::Int),
+                    effect: eff,
+                }
+            }
+            Builtin::RatToFloat => pure_fn(self, Ty::Rat, Ty::Float),
+            Builtin::BytesEmpty => pure_fn(self, Ty::Unit, Ty::Bytes),
+            Builtin::BytesFromList => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::List(Box::new(Ty::Int))),
+                    ret: Box::new(Ty::Bytes),
+                    effect: eff,
+                }
+            }
+            Builtin::BytesToList => pure_fn(self, Ty::Bytes, Ty::List(Box::new(Ty::Int))),
+            Builtin::BytesFromStr => pure_fn(self, Ty::String, Ty::Bytes),
+            Builtin::BytesToStr => {
+                let mut fields = BTreeMap::new();
+                fields.insert("Ok".to_string(), Ty::String);
+                fields.insert("Err".to_string(), Ty::String);
+                let tail = Some(self.fresh_field_row_var());
+                pure_fn(
+                    self,
+                    Ty::Bytes,
+                    Ty::Variant(FieldRow::from_fields(fields, tail)),
+                )
+            }
+            Builtin::BytesLen => pure_fn(self, Ty::Bytes, Ty::Int),
+            Builtin::BytesGet => {
+                let mut fields = BTreeMap::new();
+                fields.insert("Some".to_string(), Ty::Int);
+                fields.insert("None".to_string(), Ty::Unit);
+                let tail = Some(self.fresh_field_row_var());
+                pure_fn(
+                    self,
+                    Ty::Tuple(vec![Ty::Bytes, Ty::Int]),
+                    Ty::Variant(FieldRow::from_fields(fields, tail)),
+                )
+            }
+            Builtin::BytesSet => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![Ty::Bytes, Ty::Int, Ty::Int])),
+                    ret: Box::new(Ty::Bytes),
+                    effect: eff,
+                }
+            }
+            Builtin::BytesPush => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![Ty::Bytes, Ty::Int])),
+                    ret: Box::new(Ty::Bytes),
+                    effect: eff,
+                }
+            }
+            Builtin::BytesSlice => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::Bytes, Ty::Int, Ty::Int]),
+                Ty::Bytes,
+            ),
+            Builtin::BytesXor => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![Ty::Bytes, Ty::Bytes])),
+                    ret: Box::new(Ty::Bytes),
+                    effect: eff,
+                }
+            }
+            Builtin::BytesToHex => pure_fn(self, Ty::Bytes, Ty::String),
+            Builtin::BytesFromHex => {
+                let mut fields = BTreeMap::new();
+                fields.insert("Ok".to_string(), Ty::Bytes);
+                fields.insert("Err".to_string(), Ty::String);
+                let tail = Some(self.fresh_field_row_var());
+                pure_fn(
+                    self,
+                    Ty::String,
+                    Ty::Variant(FieldRow::from_fields(fields, tail)),
+                )
+            }
+            Builtin::BytesReadU32Be | Builtin::BytesReadU64Be => {
+                let mut fields = BTreeMap::new();
+                fields.insert("Some".to_string(), Ty::Int);
+                fields.insert("None".to_string(), Ty::Unit);
+                let tail = Some(self.fresh_field_row_var());
+                pure_fn(
+                    self,
+                    Ty::Tuple(vec![Ty::Bytes, Ty::Int]),
+                    Ty::Variant(FieldRow::from_fields(fields, tail)),
+                )
+            }
+            Builtin::BytesWriteU32Be | Builtin::BytesWriteU64Be => {
+                pure_fn(self, Ty::Int, Ty::Bytes)
+            }
+            Builtin::F64Zeros => pure_fn(self, Ty::Int, Ty::FloatArray),
+            Builtin::F64FromList => pure_fn(self, Ty::List(Box::new(Ty::Float)), Ty::FloatArray),
+            Builtin::F64ToList => pure_fn(self, Ty::FloatArray, Ty::List(Box::new(Ty::Float))),
+            Builtin::F64Len => pure_fn(self, Ty::FloatArray, Ty::Int),
+            Builtin::F64Get => {
+                let mut fields = BTreeMap::new();
+                fields.insert("Some".to_string(), Ty::Float);
+                fields.insert("None".to_string(), Ty::Unit);
+                let tail = Some(self.fresh_field_row_var());
+                pure_fn(
+                    self,
+                    Ty::Tuple(vec![Ty::FloatArray, Ty::Int]),
+                    Ty::Variant(FieldRow::from_fields(fields, tail)),
+                )
+            }
+            Builtin::F64Set => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![Ty::FloatArray, Ty::Int, Ty::Float])),
+                    ret: Box::new(Ty::FloatArray),
+                    effect: eff,
+                }
+            }
+            Builtin::F64Push => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::FloatArray, Ty::Float]),
+                Ty::FloatArray,
+            ),
+            Builtin::F64Slice => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::FloatArray, Ty::Int, Ty::Int]),
+                Ty::FloatArray,
+            ),
+            Builtin::F64Sum => pure_fn(self, Ty::FloatArray, Ty::Float),
+            Builtin::F64Dot => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![Ty::FloatArray, Ty::FloatArray])),
+                    ret: Box::new(Ty::Float),
+                    effect: eff,
+                }
+            }
+            Builtin::F64Add => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![Ty::FloatArray, Ty::FloatArray])),
+                    ret: Box::new(Ty::FloatArray),
+                    effect: eff,
+                }
+            }
+            Builtin::F64Scale => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::Float, Ty::FloatArray]),
+                Ty::FloatArray,
+            ),
         }
     }
 

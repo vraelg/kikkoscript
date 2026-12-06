@@ -97,9 +97,10 @@ use alloc::sync::Arc;
 
 pub use common::{
     closure::Closure,
-    data::{HostFnHandle, RecordData, UserDataHandle},
+    data::{Bytes, FloatArray, HostFnHandle, RecordData, UserDataHandle},
     effect::{Effect as RaisedEffect, CONDITION_EFFECT_ID, WARNING_EFFECT_ID},
     lambda::Lambda,
+    rat::Rat,
     ty::{EffectRow, EffectTag, FieldRow, InferredType, Scheme, Ty, VarKind},
     Data, EffectType, Inject, Module, Source,
 };

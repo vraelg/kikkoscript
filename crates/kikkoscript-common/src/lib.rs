@@ -24,6 +24,7 @@ pub mod lit;
 pub mod module;
 pub mod number;
 pub mod opcode;
+pub mod rat;
 pub mod source;
 pub mod span;
 pub mod sync;
@@ -31,11 +32,13 @@ pub mod ty;
 
 pub use closure::Closure;
 pub use data::{
-    Builtin, ContinuationHandle, Data, HostFnHandle, RecordData, UserDataHandle, SMALL_RECORD_LIMIT,
+    Builtin, Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle, RecordData, UserDataHandle,
+    SMALL_RECORD_LIMIT,
 };
 pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFECT_ID};
 pub use inject::Inject;
 pub use module::Module;
+pub use rat::Rat;
 pub use source::Source;
 pub use span::{Span, Spanned};
 pub use sync::{lock_unpoisoned, Lock, LockGuard};

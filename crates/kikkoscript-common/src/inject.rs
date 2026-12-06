@@ -6,7 +6,10 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::data::{Data, HostFnHandle, UserDataHandle};
+use crate::{
+    data::{Bytes, Data, FloatArray, HostFnHandle, UserDataHandle},
+    rat::Rat,
+};
 
 /// Indicates that a Rust data structure can be serialized to KikkoScript data,
 /// and that KikkoScript data can be deserialized into that datastructure.
@@ -240,6 +243,53 @@ impl<T: Inject, E: Inject> Inject for Result<T, E> {
         match data {
             Data::Label(lbl) if lbl.0 == "Ok" => T::deserialize(lbl.1).map(Ok),
             Data::Label(lbl) if lbl.0 == "Err" => E::deserialize(lbl.1).map(Err),
+            _ => None,
+        }
+    }
+}
+
+// Exact Rational (`Rat`), Immutable Bytes (`Bytes`), and Dense `FloatArray`
+
+impl Inject for Rat {
+    fn serialize(item: Self) -> Data {
+        Data::rat(item)
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::Rat(r) => Some(*r),
+            _ => None,
+        }
+    }
+}
+
+impl Inject for Bytes {
+    fn serialize(item: Self) -> Data {
+        Data::bytes(item.0)
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::Bytes(buf) => Some(Bytes(match Arc::try_unwrap(buf) {
+                Ok(v) => v,
+                Err(shared) => (*shared).clone(),
+            })),
+            _ => None,
+        }
+    }
+}
+
+impl Inject for FloatArray {
+    fn serialize(item: Self) -> Data {
+        Data::float_array(item.0)
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::FloatArray(vals) => Some(FloatArray(match Arc::try_unwrap(vals) {
+                Ok(v) => v,
+                Err(shared) => (*shared).clone(),
+            })),
             _ => None,
         }
     }
