@@ -6,10 +6,9 @@
 //! `collect-warnings`), algebraic `State` helpers (`run-state`), and standard
 //! hygienic macros (`when`, `unless`, `and`, `or`).
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
-
 use crate::{
     common::{closure::Closure, lambda::Lambda, ty::InferredType, Module, Source, Spanned},
+    compat::*,
     compiler::{
         build_module_block, compile_ast, compile_ast_checked, typecheck_ast, typecheck_ast_union,
         Expander, InferredUnionType, Lexer, MacroModule, Parser, Reader, Syntax,
@@ -25,7 +24,7 @@ pub const PRELUDE_SOURCE: &str = include_str!("prelude.kk");
 
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
-    Source::new(PRELUDE_SOURCE, &PathBuf::from("<prelude>"))
+    Source::named(PRELUDE_SOURCE, "<prelude>")
 }
 
 /// Expands and parses [`PRELUDE_SOURCE`] into its AST statements and exported

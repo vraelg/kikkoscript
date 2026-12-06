@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![allow(clippy::needless_return)]
 
 //! # KikkoScript
@@ -76,7 +77,10 @@
 //!
 //! The `VM` is just a simple light stack-based VM.
 
+extern crate alloc;
+
 pub use kikkoscript_common as common;
+pub(crate) mod compat;
 pub mod compiler;
 pub mod construct;
 pub mod format;
@@ -89,7 +93,7 @@ pub mod vm;
 // exported functions:
 // TODO: clean up exports
 
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 pub use common::{
     closure::Closure,
@@ -189,7 +193,7 @@ pub fn run(closure: Closure) -> Result<Data, Trace> {
 /// yielded by the [`Fiber`] to `handler`.
 pub fn run_with_handler<F>(closure: Closure, handler: F) -> Result<Data, Trace>
 where
-    F: FnMut(RaisedEffect) -> Result<Data, String>,
+    F: FnMut(RaisedEffect) -> Result<Data, alloc::string::String>,
 {
     let mut fiber = Fiber::init(closure);
     fiber.eval_with_handler(handler)

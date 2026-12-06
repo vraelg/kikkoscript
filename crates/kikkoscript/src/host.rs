@@ -26,15 +26,16 @@
 //!   caps steps, call frames, and cumulative heap growth; [`EffectTrace`]
 //!   records and replays effectful runs offline.
 
-use std::{
+use core::{
     any::{type_name, Any},
-    collections::{BTreeMap, HashMap},
     error::Error,
-    fmt, fs,
+    fmt,
     future::Future,
-    io,
+};
+#[cfg(feature = "std")]
+use std::{
+    fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use crate::{
@@ -49,14 +50,17 @@ use crate::{
         span::Span,
         EffectType,
     },
+    compat::*,
     compiler::{compile_ast, compile_ast_checked, syntax::Syntax},
-    kernel::{self, Random, ReadEnv, ReadFile},
+    kernel::{Random, ReadEnv},
     prelude::{build_module_ast_with_options, build_source_ast_with_options},
     vm::{
         fiber::{Fiber, ResumeSignal, Step, DEFAULT_MAX_FRAMES},
         trace::Trace,
     },
 };
+#[cfg(feature = "std")]
+use crate::kernel::{self, ReadFile};
 
 /// Default call-stack frame limit used by [`Host::sandbox`].
 pub const SANDBOX_MAX_FRAMES: usize = 256;
@@ -75,6 +79,7 @@ pub enum HostError {
     /// exhaustion, or host handler error).
     Runtime(Trace),
     /// Filesystem error while loading a script or module directory.
+    #[cfg(feature = "std")]
     Io(io::Error),
     /// Script returned a value that did not deserialize into the requested Rust
     /// [`Inject`] type.
@@ -203,6 +208,7 @@ impl fmt::Display for HostError {
         match self {
             HostError::Syntax(err) => write!(f, "{}", err),
             HostError::Runtime(trace) => write!(f, "{}", trace),
+            #[cfg(feature = "std")]
             HostError::Io(err) => write!(f, "Host IO error: {}", err),
             HostError::TypeMismatch { expected, actual } => write!(
                 f,
@@ -219,6 +225,7 @@ impl Error for HostError {
         match self {
             HostError::Syntax(err) => Some(err),
             HostError::Runtime(trace) => Some(trace),
+            #[cfg(feature = "std")]
             HostError::Io(err) => Some(err),
             HostError::TypeMismatch { .. } | HostError::ReplayDivergence(_) => None,
         }
@@ -237,6 +244,7 @@ impl From<Trace> for HostError {
     }
 }
 
+#[cfg(feature = "std")]
 impl From<io::Error> for HostError {
     fn from(err: io::Error) -> Self {
         HostError::Io(err)
@@ -388,6 +396,7 @@ impl<'a> Host<'a> {
 
     /// Grants the standard kernel IO effects (`Write`, `Show`, `Choice`),
     /// routing `Write` payloads into `writer`.
+    #[cfg(feature = "std")]
     pub fn with_io(mut self, writer: &'a mut dyn io::Write) -> Self {
         self.fallback_effect_handlers.push(Box::new(move |effect| {
             // Leave warnings to `warning_handler` so host warning hooks work
@@ -426,12 +435,14 @@ impl<'a> Host<'a> {
     /// Grants sandboxed, read-only `Read-File` access jailed strictly within
     /// `root_dir`, enforcing [`SANDBOX_MAX_READ_BYTES`] and rejecting symlinks
     /// escaping `root_dir`, directories, FIFOs, sockets, and device nodes.
+    #[cfg(feature = "std")]
     pub fn with_read_root(self, root_dir: impl AsRef<Path>) -> Self {
         self.with_read_root_max_bytes(root_dir, SANDBOX_MAX_READ_BYTES)
     }
 
     /// Like [`Host::with_read_root`], with an explicit maximum readable file
     /// size in bytes.
+    #[cfg(feature = "std")]
     pub fn with_read_root_max_bytes(
         self,
         root_dir: impl AsRef<Path>,
@@ -1062,6 +1073,7 @@ impl<'a> Host<'a> {
     }
 
     /// Loads, compiles, and executes a single `.kk` file from disk.
+    #[cfg(feature = "std")]
     pub fn eval_file(&mut self, path: impl AsRef<Path>) -> Result<Data, HostError> {
         let source = Source::path(&path.as_ref().to_path_buf())?;
         self.eval_source(source)
@@ -1069,6 +1081,7 @@ impl<'a> Host<'a> {
 
     /// Loads, compiles, and executes a single `.kk` file, deserializing its
     /// return value into `T: Inject`.
+    #[cfg(feature = "std")]
     pub fn eval_file_as<T: Inject>(&mut self, path: impl AsRef<Path>) -> Result<T, HostError> {
         let data = self.eval_file(path)?;
         deserialize_as::<T>(data)
@@ -1089,6 +1102,7 @@ impl<'a> Host<'a> {
 
     /// Loads a `.kk` module directory (`main.kk` + sibling `.kk` files),
     /// compiles it, and executes it under this host's sandbox.
+    #[cfg(feature = "std")]
     pub fn eval_module_dir(&mut self, dir: impl AsRef<Path>) -> Result<Data, HostError> {
         let module = Module::new_from_dir(dir.as_ref())
             .map_err(|msg| HostError::Io(io::Error::new(io::ErrorKind::InvalidInput, msg)))?;
@@ -1097,6 +1111,7 @@ impl<'a> Host<'a> {
 
     /// Loads, compiles, and executes a `.kk` module directory, deserializing
     /// its return value into `T: Inject`.
+    #[cfg(feature = "std")]
     pub fn eval_module_dir_as<T: Inject>(&mut self, dir: impl AsRef<Path>) -> Result<T, HostError> {
         let data = self.eval_module_dir(dir)?;
         deserialize_as::<T>(data)

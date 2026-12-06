@@ -1,10 +1,9 @@
-use std::collections::HashMap;
-
 use crate::{
     common::{
         lit::Lit,
         span::{Span, Spanned},
     },
+    compat::*,
     compiler::syntax::Syntax,
     construct::{
         symbol::SharedSymbol,
@@ -115,7 +114,7 @@ impl Parser {
         symbols: &mut HashMap<String, SharedSymbol>,
     ) -> Result<Spanned<AST>, Syntax> {
         let mut parser = Parser {
-            symbols: std::mem::take(symbols),
+            symbols: core::mem::take(symbols),
         };
 
         let result = match &token_tree.item {
@@ -581,7 +580,7 @@ impl Parser {
         *trees_idx += 1;
 
         let mut params = Vec::new();
-        let mut seen_params = std::collections::HashSet::new();
+        let mut seen_params = HashSet::new();
         while *trees_idx < trees.len() {
             match &trees[*trees_idx].item {
                 TokenTree::Op(op) if op == "=" => {
@@ -637,7 +636,7 @@ impl Parser {
                 _ => unreachable!(),
             };
             let mut variants = Vec::new();
-            let mut seen_ctors = std::collections::HashSet::new();
+            let mut seen_ctors = HashSet::new();
             for line in lines {
                 self.parse_variant_line(&line.item, &name, &mut seen_ctors, &mut variants)?;
             }
@@ -650,7 +649,7 @@ impl Parser {
             TypeDeclBody::Adt(variants)
         } else if matches!(&rhs[0].item, TokenTree::Op(op) if op == "|") {
             let mut variants = Vec::new();
-            let mut seen_ctors = std::collections::HashSet::new();
+            let mut seen_ctors = HashSet::new();
             self.parse_variant_line(rhs, &name, &mut seen_ctors, &mut variants)?;
             if variants.is_empty() {
                 return Err(Syntax::error(
@@ -741,7 +740,7 @@ impl Parser {
         *trees_idx += 1;
 
         let mut methods = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
 
         for line in lines {
             let tokens = &line.item;
@@ -917,7 +916,7 @@ impl Parser {
         *trees_idx = block_idx + 1;
 
         let mut methods = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
 
         for line in lines {
             let tokens = &line.item;
@@ -1000,7 +999,7 @@ impl Parser {
         &mut self,
         tokens: &[Spanned<TokenTree>],
         type_name: &str,
-        seen_ctors: &mut std::collections::HashSet<String>,
+        seen_ctors: &mut HashSet<String>,
         out: &mut Vec<VariantDef>,
     ) -> Result<(), Syntax> {
         let mut slice_start = 0;

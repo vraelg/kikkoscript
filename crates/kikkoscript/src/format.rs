@@ -5,10 +5,9 @@
 //! deterministic trailing newlines while preserving `#` comments and literal
 //! spellings verbatim.
 
-use std::{path::PathBuf, sync::Arc};
-
 use crate::{
     common::source::Source,
+    compat::*,
     compiler::{lex::Lexer, read::Reader, syntax::Syntax},
     construct::token::{Delim, Token},
 };
@@ -58,7 +57,7 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
         input
     };
 
-    let source = Source::new(src_str, &PathBuf::from("<format>"));
+    let source = Source::named(src_str, "<format>");
     let lexed = Lexer::lex(Arc::clone(&source))?;
     // Ensure all delimiters are balanced before formatting.
     let _ = Reader::read(lexed.clone())?;
@@ -82,7 +81,7 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
     let formatted = format_tokens(src_str, &raw_tokens);
 
     // Sanity-check that the formatted output still lexes and balances cleanly.
-    let out_source = Source::new(&formatted, &PathBuf::from("<formatted>"));
+    let out_source = Source::named(&formatted, "<formatted>");
     let out_lexed = Lexer::lex(out_source)?;
     let _ = Reader::read(out_lexed)?;
 
@@ -570,9 +569,9 @@ total = items
         assert_eq!(once, twice, "formatting prelude.kk must be idempotent");
 
         // Verify the formatted prelude still compiles and typechecks cleanly.
-        let src = Source::new(&once, &PathBuf::from("formatted-prelude.kk"));
+        let src = Source::named(&once, "formatted-prelude.kk");
         compile_source(Arc::clone(&src)).expect("formatted prelude should compile");
-        typecheck_with_prelude(Source::new("1 + 2", &PathBuf::from("probe.kk")))
+        typecheck_with_prelude(Source::named("1 + 2", "probe.kk"))
             .expect("probe typechecks");
     }
 

@@ -19,10 +19,7 @@
 //! - Polar coalescing collapses positive variables into simplified unions
 //!   (`A | B`) and negative variables into intersections (`A & B`).
 
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fmt::{self, Display, Formatter},
-};
+use core::fmt::{self, Display, Formatter};
 
 use crate::{
     common::{
@@ -30,6 +27,7 @@ use crate::{
         lit::Lit,
         span::{Span, Spanned},
     },
+    compat::*,
     compiler::{hoist::HoistMeta, syntax::Syntax},
     construct::{
         symbol::UniqueSymbol,
@@ -44,7 +42,7 @@ use crate::{
 struct VarId(usize);
 
 /// Internal polar subtyping graph node.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum SimpleTy {
     Top,
     Bot,
@@ -1173,7 +1171,7 @@ impl UnionChecker {
     fn infer_lambda(&mut self, sl: &ScopedLambda<Spanned<SST>>) -> Result<SimpleTy, Syntax> {
         let arg_ty = self.fresh_var();
         self.bind_pattern(&sl.arg, &arg_ty)?;
-        let saved_effects = std::mem::take(&mut self.effects);
+        let saved_effects = core::mem::take(&mut self.effects);
         let ret_ty = self.infer(&sl.body)?;
         self.effects = saved_effects;
         Ok(SimpleTy::Function {

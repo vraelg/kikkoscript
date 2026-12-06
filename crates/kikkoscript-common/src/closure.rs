@@ -1,6 +1,14 @@
-use std::sync::{Arc, Mutex, Weak};
+use alloc::{
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
 
-use crate::{data::Data, lambda::Lambda};
+use crate::{
+    data::Data,
+    lambda::Lambda,
+    sync::{lock_unpoisoned, Lock},
+};
 
 /// Shared slot table owning a set of mutually recursive closures (e.g.
 /// `even`/`odd`).
@@ -13,13 +21,13 @@ use crate::{data::Data, lambda::Lambda};
 /// deterministically with zero leaked memory.
 #[derive(Debug)]
 pub struct RecGroup {
-    pub slots: Mutex<Vec<Option<Data>>>,
+    pub slots: Lock<Vec<Option<Data>>>,
 }
 
 impl RecGroup {
     pub fn new(size: usize) -> Arc<RecGroup> {
         Arc::new(RecGroup {
-            slots: Mutex::new(vec![None; size]),
+            slots: Lock::new(vec![None; size]),
         })
     }
 
@@ -29,14 +37,14 @@ impl RecGroup {
         if let Data::Closure(ref mut closure) = data {
             closure.rec_groups.retain(|g| !Arc::ptr_eq(g, self_arc));
         }
-        self_arc.slots.lock().unwrap()[slot] = Some(data);
+        lock_unpoisoned(&self_arc.slots)[slot] = Some(data);
     }
 
     /// Loads `slot`, attaching a strong ownership handle to `self_arc` on any
     /// returned `Data::Closure` so the caller keeps the group alive for as long
     /// as the closure remains reachable.
     pub fn load_with_owner(self_arc: &Arc<RecGroup>, slot: usize) -> Option<Data> {
-        let mut data = self_arc.slots.lock().unwrap()[slot].clone()?;
+        let mut data = lock_unpoisoned(&self_arc.slots)[slot].clone()?;
         if let Data::Closure(ref mut closure) = data {
             closure.retain_rec_group(Arc::clone(self_arc));
         }
@@ -48,7 +56,7 @@ impl RecGroup {
 #[derive(Debug, Clone)]
 pub enum Upvalue {
     /// Standard mutable/immutable capture cell.
-    Strong(Arc<Mutex<Option<Data>>>),
+    Strong(Arc<Lock<Option<Data>>>),
     /// Cycle-free weak back-edge into a mutually recursive [`RecGroup`].
     WeakGroup { group: Weak<RecGroup>, slot: usize },
 }
@@ -58,7 +66,7 @@ impl Upvalue {
     /// binding has not yet been initialized.
     pub fn load(&self) -> Option<Data> {
         match self {
-            Upvalue::Strong(cell) => cell.lock().unwrap().clone(),
+            Upvalue::Strong(cell) => lock_unpoisoned(cell).clone(),
             Upvalue::WeakGroup { group, slot } => {
                 let strong = group
                     .upgrade()
@@ -72,7 +80,7 @@ impl Upvalue {
     pub fn store(&self, data: Data) {
         match self {
             Upvalue::Strong(cell) => {
-                *cell.lock().unwrap() = Some(data);
+                *lock_unpoisoned(cell) = Some(data);
             }
             Upvalue::WeakGroup { group, slot } => {
                 let strong = group

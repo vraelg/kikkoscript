@@ -5,6 +5,12 @@
 > **dependency order**—fixing safety holes and locking foundational semantics
 > before layering higher-level syntax or package tooling.
 >
+> **Standing Architectural Invariants (Enforced by `nix flake check`):**
+> - `#![forbid(unsafe_code)]` across all four workspace crates (`0` `unsafe` blocks).
+> - **Zero external runtime dependencies** on `kikkoscript-common` and `kikkoscript`.
+> - **`#![no_std]` + `alloc` compatibility** on `kikkoscript-common` and `kikkoscript` (`default = ["std"]`, verified via `cargo check --no-default-features` in `flake.nix`). Any change that threatens `no_std` must raise a warning before proceeding.
+> - **Eager / strict evaluation by default** (use delimited effect coroutines via `handle`/`resume` for lazy streams).
+>
 > **Conceptual North Star (Two Orthogonal Axes):**
 > 1. **Immutable Data & Scopes**: `Record`, `ADT`, `Map`/`Set`, `mod` (= lexical export record), `use` (= record destructuring).
 > 2. **Delimited Effect Scopes**: `handle` (= capability/control interceptor), `restart` (= named recovery point), `defer` (= LIFO scope-exit cleanup), and scoped concurrency / protocol dispatch.
@@ -14,7 +20,10 @@
 ## Tier 0 — Architectural Decision Gate (Unblocks Tier 3)
 
 - [ ] **Type-System Philosophy Decision: Hindley-Milner + Rémy Rows vs. Rich Hickey-Inspired Set-Theoretic / Union Typing**
-  - Run the 16-experiment split-test suite to evaluate HM + Rémy rows + Koka effect rows against a statically typed set-theoretic `(A | B)` union system (à la Dotty/Scala 3 & Castagna/Elixir).
+  - [x] **Prototype `Simple-Sub` polar algebraic-subtyping checker (`--types=union`)** (`crates/kikkoscript/src/compiler/simplesub.rs`) and run the Stage-1 & Stage-2 split-test suite (`tests/hm_vs_simplesub.rs`, `tests/dogfood_experiments.rs`) across `prelude.kk`, pure-`.kk` TOML parser, O'Doyle Rules, Kikko/Nix config evaluator, and `jq`-lite.
+  - **Empirical Findings (Ready for Decision):**
+    - *`Simple-Sub` wins on:* heterogeneous branches/lists/maps (`Int | Bool | String` with zero wrapper ADT boilerplate) and open heterogeneous fact lists (`map (f -> f.id, facts)` -> `[Int]`).
+    - *HM + Rémy Open Rows wins on:* **polymorphic record-update field preservation** (`{ ..cfg, tls: True }` preserves untouched `.host : String` statically for Kikko/NixOS configs, whereas pure width-subtyping `Simple-Sub` forgets untouched fields) and **early definition-site typo detection**.
   - Directly governs prelude single-vocabulary consolidation, `Record` vs. `Map` unification, `opaque type` vs. boundary contracts, lexical/immutable `protocol` dispatch, and concurrency typing.
 
 ---
@@ -32,51 +41,54 @@
 - [x] **Deterministic Effect-Trace Record & Replay (`Host`)** — `EffectEvent`, `EffectTrace`, `eval_*_recorded`, `replay_*`, and `HostError::ReplayDivergence` for offline deterministic replay with zero host capabilities.
 - [x] **Rich Hickey HM-Friendly Friction Reducers** — `record-keys`, `record-has`, sound `record-to-map`, `seal-protocol`, and Clojure 1.13-style data-driven `select-map` / `select-all-map` in `prelude.kk`.
 
-### Next Immediate High-Compounding Priorities
-- [ ] **"Platinum" Rust Embedding & FFI Upgrade (`Host` & `kikkoscript-derive`)**
-  - `Host::with_fn`: inline pure native Rust functions (zero `Fiber` suspend/resume overhead for hot loops).
-  - Opaque `UserData` handles (`Arc<dyn Any + Send + Sync>`) + batch/streaming effect helpers (e.g., compiled `Regex` / Ratatui / SQLite handles).
-  - `Host::call_fn`: repeatedly invoke named exported `.kk` functions from Rust.
-  - `#[derive(Inject)]` for plain Rust structs and enums.
-  - O(1) effect handler dispatch map (replacing linear `Vec<EffectHandler>` scan).
-  - Typed `HostModule` bundles (`host.with_module("regex", RegexPlugin)`) auto-registering both runtime functions/effects and static HM signatures.
-  - Precompiled bytecode loading (`Host::run_bytecode`) and runtime-agnostic `Host::eval_async`.
-- [ ] **Strings & Text Foundations (High Priority)**
-  - `#{expr}` string interpolation (with raw-string opt-out).
-  - Raku-style indented heredocs (`Q:to/END/` with arbitrary delimiter text and closing-column indent stripping).
-  - Explicit UTF-8 layers (`str-bytes`, `str-scalars`, `str-graphemes` / grapheme indexing + NFC normalization).
-- [ ] **Macro Ergonomics (`quote` Quasiquote) & `match` Guards**
-  - Compile-time `quote { ... }` quasiquote with `$var` / `..$list` splicing so macros read like KikkoScript instead of raw `Form [Iden "if", ...]`.
-  - Pattern `match` guards (`| n if n > 0 -> ...`).
+### Phase 8b ("Platinum" Rust Embedding & FFI) & Phase 8c (Strings, Macros & Dogfooding) (Completed!)
+- [x] **"Platinum" Rust Embedding & FFI Upgrade (`Host` & `kikkoscript-derive`)**
+  - `Host::with_fn` / `with_raw_fn`: inline pure native Rust functions (`Data::HostFn`, zero `Fiber` suspend/resume overhead).
+  - Opaque `UserDataHandle` (`Data::UserData`, `Arc<dyn Any + Send + Sync>`).
+  - `Host::call_fn` / `call_fn_as` / `call_method` / `call_method_as`: repeatedly invoke named exported `.kk` functions from Rust.
+  - `#[derive(Inject)]` for plain Rust structs (named, tuple, newtype, unit) and enums (`kikkoscript-derive`).
+  - O(1) `HashMap` effect dispatch (`named_effect_handlers`) replacing linear `Vec` scans.
+  - Typed `HostModule` bundles (`host.with_module(...)`) auto-registering runtime functions/effects and values.
+  - Precompiled bytecode reuse (`Host::compile_bytecode` / `Host::run_bytecode`) and runtime-agnostic `Host::eval_str_async` / `eval_str_async_as` (pure `Future`, zero Tokio dependency).
+- [x] **Strings & Text Foundations**
+  - Recursive `#{expr}` string interpolation (with `\#{` escape opt-out and exact spans).
+  - Raku-style indented heredocs (`Q:to/END/` with arbitrary delimiter text and closing-delimiter column indent stripping).
+  - Explicit UTF-8 layers (`str-bytes`, `str-scalars`, `str-graphemes` with zero-dep UAX #29 extended grapheme cluster splitting).
+- [x] **Macro Ergonomics (`quote` Quasiquote) & `match` Guards**
+  - Compile-time `quote { ... }` / `quote (...)` / `quote [...]` quasiquote with `$var`, `$(expr)`, and `..$list` splicing preserving macro hygiene.
+  - Pattern `match` guards (`| pat if cond -> body`) wired through parser, exhaustiveness, HM, `Simple-Sub`, Vaporization, and compiler.
+- [x] **Stage-1 & Stage-2 Real-World Dogfooding & Soundness Suite (`tests/dogfood_experiments.rs`, `tests/hm_vs_simplesub.rs`)**
+  - Metacircular evaluator in `.kk`, pure-`.kk` condition-powered TOML parser (Exp #3), mini O'Doyle Rules (Exp #5), Kikko/Nix config evaluator (Exp #9), JSON/`jq`-lite (Exp #14), and 40-case HM soundness `proptest` fuzz suite.
+
+### Next High-Compounding Priorities
 - [ ] **Exact `Rat` Stdlib Type, Dense `Float64` & Immutable `Bytes` Buffers**
   - Zero-dep exact `Rat` (`i128/u128` with GCD reduction) + `Bytes` binary slicing/I/O + dense contiguous `Float64` arrays for numerical/storage workloads (XitDB, crypto, simulations).
-- [ ] **Babashka-Style Pod / RPC Bridge (`effect Pod-Call`)**
-  - Single generic stdin/stdout JSON/CBOR pod capability for standalone `kk run` scripts, 100% mockable in `kk test` via `handle`.
-- [ ] **Structured Concurrency & Parallelism** *(after Tier 0 HM vs. Hickey decision + explicit cost review)*
-  - First-class `Fiber` / coroutine primitives (`spawn`, `yield`, `join`), Trio-style lexical nurseries with `defer` cancellation, Concurrent ML `select` over bounded typed channels, `popol`-style lightweight non-blocking reactor for `kk run`, and multi-core `par-map` over `Send` fibers.
-- [ ] **16-Experiment Split-Test & Real-World Dogfooding Suite**
-  - Execute the staged real-world `.kk` experiments (TOML parser, O'Doyle Rules, XitDB slice, Ratatui TUI, CLI shell-out config tool, self-contained recipe graph script, pure crypto primitives, etc.) to pressure-test HM vs. set-theoretic unions and surface missing primitives.
+- [ ] **Structured Concurrency & Parallelism** *(after Tier 0 HM vs. Hickey decision + design sign-off)*
+  - Scoped cooperative concurrency via algebraic effect handlers on top of our segmented continuation frames (`handle`/`resume`/`defer`), Trio-style lexical nurseries, immutable values over bounded channels + `select`, host-provided async I/O, and multi-core `par-map` over `Send` fibers.
+- [ ] **Remaining Stage-3 Dogfooding Experiments**
+  - XitDB slice (Exp #1), Ratatui TUI via `Host::with_fn` + `UserDataHandle` (Exp #2), Rust-crate TOML bridge (Exp #4), CLI shell-out config tool (Exp #6), pure-`.kk` crypto primitives (Exp #8).
 
 ---
 
 ## Tier 2 — Compounding Compiler, VM & Tooling Improvements
 
-### Diagnostics, REPL & Editor Tooling
+### VM Performance, Packaging & `no_std` Foundations (Completed!)
+- [x] **Compact 32-byte `Data` & `Slot` + flat `SmallRecord` (`<= 8` fields) + Perceus borrowed stack reads** — shrank `size_of::<Data>()` and `size_of::<Slot>()` from 80 bytes to 32 bytes (compile-time asserted, 0 `unsafe`), eliminating pop/push `Arc` refcount churn on read-only ops.
+- [x] **Single-stack segmented continuation frames for `handle` / `restart` / `defer`** — unified all delimited control onto a flat non-recursive interpreter loop with O(1) tail-resumptive effects (zero per-handle child `Fiber` allocation).
+- [x] **Hand-rolled zero-dep CLI parser (`crates/kikkoscript-cli/src/cli.rs`)** — removed legacy `structopt` + `clap` dependency tree.
+- [x] **`#![no_std]` + `alloc` compatibility invariant (`kikkoscript-common` & `kikkoscript`)** — `default = ["std"]`, pure-`core` fallback math (`vm/math.rs`), single-threaded `RefCell` `Lock` in `no_std` vs. `Mutex` in `std`, enforced in `flake.nix`.
+
+### Remaining Compiler, VM & Tooling Work
+- [ ] **Ergonomic polish surfaced by dogfooding**: record pattern field punning (`{ target, amount }`), inline expression macros without parens (`if and a b`), and polymorphic aborting custom effects (`effect Parse-Error (String) -> Never`).
 - [ ] **Macro expansion stack traces & provenance diagnostics** (show both macro definition span and call-site expansion chain).
 - [ ] **`kk check --json` + lightweight LSP** (hover inferred types, go-to-definition, agent-friendly structured errors).
 - [ ] **Live function redefinition in `kk repl`** (Common Lisp-style interactive patching mid-session).
 - [ ] **Evaluate typed-AST macro introspection** (for ORM/serialization/DSL macros).
-
-### VM Performance & Compilation Hygiene (Defer Heavy Caching Until Core Settles)
 - [ ] **`OnceLock` in-memory `prelude.kk` AST/macro cache** (~15 LOC win; full static bytecode embedding deferred until prelude stabilizes).
-- [ ] **Compact `Data` (~16-byte safe enum) + flat sorted small-records (`<= 8` fields)** + borrowed stack reads (`&Data` instead of `.clone()`).
-- [ ] **Segmented stack frames for `handle` / `restart`** (avoid per-scope child `Fiber` + `Vec<Slot>` heap allocations).
 - [ ] **Type-specialized bytecode (`AddInt`, `LessInt`) & static/inline-cached protocol fast paths (PIC)** *(after Tier 0 type-system decision)*.
 - [ ] **Inter-procedural `Opcode::Move` (`sink`) Vaporization** (extending intra-scope last-use moves across function call boundaries).
 - [ ] **Evaluate persistent HAMT / RRB-vector structural sharing** only if benchmarks on large *multi-version shared* maps/lists justify ~2k LOC complexity over `Arc::make_mut` Vaporization.
-- [ ] **Replace legacy `structopt` in `kikkoscript-cli`** with `lexopt`, `pico-args`, or a 60-line zero-dep `std::env::args()` parser (NOT heavy `clap`).
 - [ ] **Cross-platform CI matrix & versioned bytecode ABI** (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin` + microbenchmarks).
-- [ ] **`no_std + alloc` / WASM feature gating** (`std-fs` Cargo feature so `kikkoscript` compiles cleanly to `wasm32-unknown-unknown`).
 
 ---
 

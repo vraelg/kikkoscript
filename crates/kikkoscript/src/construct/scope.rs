@@ -17,32 +17,31 @@
 //!   `locals`, while future name lookups ignore them so sibling arms resolve
 //!   outer variables instead.
 
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Debug,
-    hash::Hash,
-};
+use core::{fmt::Debug, hash::Hash};
 
-use crate::construct::symbol::{SharedSymbol, UniqueSymbol};
+use crate::{
+    compat::*,
+    construct::symbol::{SharedSymbol, UniqueSymbol},
+};
 
 /// Represents an ordered set of elements with O(1) membership checking.
 /// Keeps indices dense (`0..self.len()`) across insertions and removals.
 #[derive(Clone, PartialEq)]
-pub struct VecSet<T: Eq + Hash + Clone> {
+pub struct VecSet<T: Eq + Ord + Hash + Clone> {
     order: Vec<T>,
     members: HashMap<T, usize>,
 }
 
 impl<T> Debug for VecSet<T>
 where
-    T: Eq + Hash + Clone + Debug,
+    T: Eq + Ord + Hash + Clone + Debug,
 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{:?}", self.items())
     }
 }
 
-impl<T: Eq + Hash + Clone + Debug> VecSet<T> {
+impl<T: Eq + Ord + Hash + Clone + Debug> VecSet<T> {
     pub fn new() -> Self {
         VecSet {
             order: vec![],

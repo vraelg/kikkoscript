@@ -8,10 +8,14 @@
 //!   `[Some a, None () | r]` (Rémy rows).
 //! - Koka-style extensible effect rows `a -> b / <Ask, Condition | e>`.
 
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    fmt::{self, Display, Formatter},
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeMap as HashMap, BTreeSet},
+    format,
+    string::{String, ToString},
+    vec::Vec,
 };
+use core::fmt::{self, Display, Formatter};
 
 /// Unique identifier for a Hindley-Milner type variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

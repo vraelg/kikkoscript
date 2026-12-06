@@ -38,13 +38,9 @@ pub use compile::Compiler;
 pub mod syntax;
 pub use syntax::Syntax;
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::Arc,
-};
-
 use crate::{
     common::{lambda::Lambda, ty::InferredType, Module, Source, Span, Spanned},
+    compat::*,
     construct::{
         scope::Scope,
         symbol::SharedSymbol,
@@ -294,7 +290,7 @@ pub(crate) fn build_module_block(
         let name = child.name().ok_or_else(|| {
             Syntax::error_no_note(&format!(
                 "Could not derive module name from path `{}`",
-                child.source().path.display()
+                child.source().path_display()
             ))
         })?;
         if child_refs.contains_key(&name) {

@@ -1,3 +1,5 @@
+use alloc::{vec, vec::Vec};
+
 /// Splits a number into a vector of bytes.
 /// Each byte in the vector is layed out as follows:
 /// ```plain

@@ -1,4 +1,8 @@
-use std::fmt;
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
+use core::fmt;
 
 use crate::common::span::Span;
 
@@ -39,4 +43,4 @@ impl fmt::Display for Trace {
     }
 }
 
-impl std::error::Error for Trace {}
+impl core::error::Error for Trace {}

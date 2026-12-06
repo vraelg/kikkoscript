@@ -1,8 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    mem,
-    sync::{Arc, Mutex},
-};
+use core::mem;
 
 use crate::{
     common::{
@@ -11,7 +7,9 @@ use crate::{
         effect::{Effect, EffectId},
         number::build_number,
         opcode::Opcode,
+        sync::{lock_unpoisoned, Lock},
     },
+    compat::*,
     vm::{slot::Suspend, trace::Trace},
 };
 
@@ -141,7 +139,7 @@ impl Fiber {
                         Data::list(restarts_vec.into_iter().map(Data::String).collect());
                     let raised_eff = Data::effect(effect.id(), effect.name().to_owned());
                     let payload = effect.into_data();
-                    let cont = ContinuationHandle(Arc::new(Mutex::new(Some(Box::new(
+                    let cont = ContinuationHandle(Arc::new(Lock::new(Some(Box::new(
                         Continuation {
                             segment,
                             dispatch: dispatch.clone(),
@@ -495,7 +493,7 @@ impl Fiber {
                     return Ok(Tick::Yield(Effect::new(eff.0, eff.1, arg)));
                 }
                 Data::Continuation(handle) => {
-                    let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
+                    let boxed = lock_unpoisoned(&handle.0).take().ok_or_else(|| {
                         Trace::error(
                             "Effect",
                             "One-shot continuation `resume` has already been invoked",
@@ -574,7 +572,7 @@ impl Fiber {
                         }
                     };
 
-                    let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
+                    let boxed = lock_unpoisoned(&handle.0).take().ok_or_else(|| {
                         Trace::error(
                             "Effect",
                             "One-shot continuation has already been invoked or declined",
@@ -628,7 +626,7 @@ impl Fiber {
                     return Ok(Tick::Continue);
                 }
                 Data::Decliner(handle) => {
-                    let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
+                    let boxed = lock_unpoisoned(&handle.0).take().ok_or_else(|| {
                         Trace::error(
                             "Effect",
                             "Cannot `decline`: continuation has already been invoked",
@@ -764,7 +762,7 @@ impl Fiber {
                 for upval in &mut c.captures {
                     if let Upvalue::Strong(cell) = upval {
                         let replacement = {
-                            let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+                            let guard = lock_unpoisoned(cell);
                             match guard.as_ref() {
                                 Some(Data::ProtocolMethod(pm)) => match &pm.0 {
                                     ProtocolRef::Strong(p) if p.0.id == proto.0.id => Some(
@@ -776,7 +774,7 @@ impl Fiber {
                             }
                         };
                         if let Some(weak_method) = replacement {
-                            *upval = Upvalue::Strong(Arc::new(Mutex::new(Some(weak_method))));
+                            *upval = Upvalue::Strong(Arc::new(Lock::new(Some(weak_method))));
                         }
                     }
                 }

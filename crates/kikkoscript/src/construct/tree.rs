@@ -19,6 +19,7 @@ use crate::{
         lit::Lit,
         span::{Span, Spanned},
     },
+    compat::*,
     construct::{
         scope::Scope,
         symbol::{SharedSymbol, UniqueSymbol},

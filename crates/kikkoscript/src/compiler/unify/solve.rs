@@ -1,10 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
-
 use crate::{
     common::{
         span::Span,
         ty::{EffectRow, EffectTag, FieldRow, RowVarId, Ty, TyVarId, VarKind},
     },
+    compat::*,
     compiler::syntax::Syntax,
 };
 

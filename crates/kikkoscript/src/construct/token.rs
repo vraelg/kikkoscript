@@ -1,8 +1,11 @@
 #![allow(non_local_definitions)] // proptest-derive 0.3.0 expands impl inside const
 
-use std::fmt::Display;
+use core::fmt::Display;
 
-use crate::common::{lit::Lit, span::Spanned};
+use crate::{
+    common::{lit::Lit, span::Spanned},
+    compat::*,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
@@ -13,7 +16,7 @@ pub enum Delim {
 }
 
 impl Display for Delim {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let name = match self {
             Delim::Paren => "parenthesis",
             Delim::Curly => "curly brackets",
@@ -62,7 +65,7 @@ pub enum TokenTree {
 }
 
 impl Display for TokenTree {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // pretty formatting for tokens
         // just use debug if you're not printing a message or something.
         use TokenTree::*;

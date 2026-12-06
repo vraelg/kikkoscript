@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use crate::{
     common::{
         closure::{Closure, Upvalue},
@@ -9,7 +7,9 @@ use crate::{
         number::{build_number, split_number},
         opcode::Opcode,
         span::Span,
+        sync::lock_unpoisoned,
     },
+    compat::*,
     vm::{slot::Slot, stack::Stack, trace::Trace},
 };
 
@@ -598,7 +598,7 @@ impl Fiber {
             // Only abort if no returned closure (such as `run-state` or a
             // generator coroutine) still holds a live `resume` reference.
             if Arc::strong_count(&handle.0) == 1 {
-                if let Some(boxed) = handle.0.lock().unwrap().take() {
+                if let Some(boxed) = lock_unpoisoned(&handle.0).take() {
                     let cont = *boxed
                         .downcast::<Continuation>()
                         .expect("ContinuationHandle must contain a Continuation");
@@ -870,7 +870,8 @@ impl Fiber {
 
     #[inline]
     fn print(&mut self) -> Result<(), Trace> {
-        println!("{}", self.stack.peek_data());
+        #[cfg(feature = "std")]
+        std::println!("{}", self.stack.peek_data());
         self.done()
     }
 

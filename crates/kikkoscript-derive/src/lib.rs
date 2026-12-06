@@ -162,7 +162,7 @@ fn derive_enum(
                     into_arms.push(quote_spanned! { variant.span() =>
                         #type_name::#v_ident(#(#bindings),*) => kikkoscript_common::Data::label(
                             #v_name,
-                            kikkoscript_common::Data::Tuple(vec![#(#ser_elems),*]),
+                            kikkoscript_common::Data::Tuple(kikkoscript_common::alloc_export::vec![#(#ser_elems),*]),
                         )
                     });
                     from_arms.push(quote_spanned! { variant.span() =>
@@ -187,7 +187,7 @@ fn derive_enum(
                     let kebab = name.to_string().replace('_', "-");
                     quote_spanned! { f.span() =>
                         __fields.insert(
-                            ::std::string::String::from(#kebab),
+                            kikkoscript_common::alloc_export::String::from(#kebab),
                             kikkoscript_common::Inject::serialize(#name),
                         );
                     }
@@ -208,7 +208,7 @@ fn derive_enum(
                 });
                 into_arms.push(quote_spanned! { variant.span() =>
                     #type_name::#v_ident { #(#field_idents),* } => {
-                        let mut __fields = ::std::collections::BTreeMap::new();
+                        let mut __fields = kikkoscript_common::alloc_export::BTreeMap::new();
                         #(#into_inserts)*
                         kikkoscript_common::Data::label(
                             #v_name,
@@ -308,7 +308,7 @@ fn derive_struct_named(
         let kebab_key = name.to_string().replace('_', "-");
         quote_spanned! { f.span() =>
             fields.insert(
-                ::std::string::String::from(#kebab_key),
+                kikkoscript_common::alloc_export::String::from(#kebab_key),
                 kikkoscript_common::Inject::serialize(param.#name),
             );
         }
@@ -329,7 +329,7 @@ fn derive_struct_named(
     };
     let into = quote! {
         {
-            let mut fields = ::std::collections::BTreeMap::new();
+            let mut fields = kikkoscript_common::alloc_export::BTreeMap::new();
             #(#into_record)*
             kikkoscript_common::Data::record(fields)
         }
@@ -375,7 +375,7 @@ fn derive_struct_unnamed(
         }
     };
     let into = quote! {
-        kikkoscript_common::Data::Tuple(vec![#(#into,)*])
+        kikkoscript_common::Data::Tuple(kikkoscript_common::alloc_export::vec![#(#into,)*])
     };
 
     (from, into)

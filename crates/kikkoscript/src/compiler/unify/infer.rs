@@ -1,5 +1,3 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
 use crate::{
     common::{
         data::Builtin,
@@ -7,6 +5,7 @@ use crate::{
         span::{Span, Spanned},
         ty::{EffectRow, EffectTag, FieldRow, Scheme, Ty, VarKind},
     },
+    compat::*,
     compiler::{exhaust, syntax::Syntax},
     construct::{
         symbol::UniqueSymbol,

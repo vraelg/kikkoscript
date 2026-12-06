@@ -1,10 +1,16 @@
 //! Core algebraic effects and reusable host handlers for KikkoScript.
 
+use alloc::string::String;
+#[cfg(feature = "std")]
+use alloc::format;
+#[cfg(feature = "std")]
 use std::io;
 
 use kikkoscript_derive::Effect;
 
-use crate::common::{data::Data, effect::Effect as RaisedEffect};
+use crate::common::data::Data;
+#[cfg(feature = "std")]
+use crate::common::effect::Effect as RaisedEffect;
 
 #[derive(Effect, Debug, Clone, PartialEq)]
 pub struct Write(pub Data);
@@ -49,6 +55,7 @@ pub struct Random(pub ());
 /// Handles the standard kernel effects (`Write`, `Show`, `Choice`), writing
 /// `Write` payloads to `writer`. Returns `None` if `effect` is not one of the
 /// standard kernel effects so a host can chain its own custom handlers.
+#[cfg(feature = "std")]
 pub fn handle_io(effect: &mut RaisedEffect, writer: &mut dyn io::Write) -> Option<Result<Data, String>> {
     if let Some(Write(data)) = effect.matches::<Write>() {
         return Some(

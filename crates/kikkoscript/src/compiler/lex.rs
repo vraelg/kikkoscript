@@ -1,7 +1,6 @@
-use std::{
+use core::{
     f64,
     iter::{once, Iterator, Peekable},
-    sync::Arc,
     str::{Chars, FromStr},
 };
 
@@ -11,6 +10,7 @@ use crate::{
         source::Source,
         span::{Span, Spanned},
     },
+    compat::*,
     compiler::syntax::{Note, Syntax},
     construct::token::{Delim, Token, Tokens},
 };
@@ -247,7 +247,7 @@ impl Lexer {
                 tokens.push(Spanned::new(Token::Op("+".to_string()), sp.clone()));
             }
             tokens.push(Spanned::new(
-                Token::Lit(Lit::String(std::mem::take(buf))),
+                Token::Lit(Lit::String(core::mem::take(buf))),
                 sp,
             ));
             *parts += 1;

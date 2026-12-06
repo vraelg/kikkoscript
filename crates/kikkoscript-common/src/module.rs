@@ -1,4 +1,13 @@
-use std::{fs, path::Path, sync::Arc};
+use alloc::{
+    borrow::ToOwned,
+    string::String,
+    sync::Arc,
+    vec::Vec,
+};
+#[cfg(feature = "std")]
+use alloc::{format, vec};
+#[cfg(feature = "std")]
+use std::{fs, path::Path};
 
 use crate::source::Source;
 
@@ -32,19 +41,42 @@ impl Module {
     /// - A directory entrypoint `<dir>/main.kk` is named `<dir>`.
     /// - A file module `<name>.kk` is named `<name>`.
     pub fn name(&self) -> Option<String> {
-        let stem = self.source.path.file_stem()?.to_str()?;
-        if stem == ENTRY_POINT {
-            self.source
-                .path
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(ToOwned::to_owned)
-        } else {
-            Some(stem.to_owned())
+        #[cfg(feature = "std")]
+        {
+            let stem = self.source.path.file_stem()?.to_str()?;
+            if stem == ENTRY_POINT {
+                self.source
+                    .path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            } else {
+                Some(stem.to_owned())
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let path = self.source.path.as_str();
+            let (parent, file) = match path.rsplit_once(['/', '\\']) {
+                Some((p, f)) => (Some(p), f),
+                None => (None, path),
+            };
+            let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+            if stem.is_empty() {
+                return None;
+            }
+            if stem == ENTRY_POINT {
+                let p = parent?;
+                let dir = p.rsplit(['/', '\\']).find(|s| !s.is_empty())?;
+                Some(dir.to_owned())
+            } else {
+                Some(stem.to_owned())
+            }
         }
     }
 
+    #[cfg(feature = "std")]
     pub fn new_from_dir(entry_path: &Path) -> Result<Module, String> {
         // grab the entries in the directory
         let paths = fs::read_dir(entry_path).map_err(|_| {

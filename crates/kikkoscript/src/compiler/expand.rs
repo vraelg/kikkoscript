@@ -38,10 +38,9 @@
 //! `name` in a defining macro `defconst answer 42`) bind intentionally in the
 //! caller's scope.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-
 use crate::{
     common::{closure::Closure, data::Data, lit::Lit, span::Span, Spanned},
+    compat::*,
     compiler::{compile_token_tree, Syntax},
     construct::token::{ResIden, TokenTree, TokenTrees},
     vm::fiber::Fiber,
@@ -1260,7 +1259,7 @@ fn lower_quote_seq(tokens: &[Spanned<TokenTree>], span: &Span) -> Result<Spanned
                 ));
             };
             if !cur_items.is_empty() {
-                chunks.push(make_quoted_list_literal(std::mem::take(&mut cur_items), span));
+                chunks.push(make_quoted_list_literal(core::mem::take(&mut cur_items), span));
             }
             chunks.push(lower_unquote_target(target)?);
             i += 2;
@@ -1278,7 +1277,7 @@ fn lower_quote_seq(tokens: &[Spanned<TokenTree>], span: &Span) -> Result<Spanned
                 ));
             };
             if !cur_items.is_empty() {
-                chunks.push(make_quoted_list_literal(std::mem::take(&mut cur_items), span));
+                chunks.push(make_quoted_list_literal(core::mem::take(&mut cur_items), span));
             }
             chunks.push(lower_unquote_target(target)?);
             i += 3;

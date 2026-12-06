@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 //! Contains datastructures and utility functions
 //! common to both the `compiler` and `vm`.
@@ -6,6 +7,13 @@
 //! - Core data-strucutres.
 //! - Opcodes and number splicing.
 //! - Source code representation and span annotations.
+
+extern crate alloc;
+
+#[doc(hidden)]
+pub mod alloc_export {
+    pub use alloc::{collections::BTreeMap, string::String, vec};
+}
 
 pub mod closure;
 pub mod data;
@@ -18,6 +26,7 @@ pub mod number;
 pub mod opcode;
 pub mod source;
 pub mod span;
+pub mod sync;
 pub mod ty;
 
 pub use closure::Closure;
@@ -29,4 +38,5 @@ pub use inject::Inject;
 pub use module::Module;
 pub use source::Source;
 pub use span::{Span, Spanned};
+pub use sync::{lock_unpoisoned, Lock, LockGuard};
 pub use ty::{EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind};

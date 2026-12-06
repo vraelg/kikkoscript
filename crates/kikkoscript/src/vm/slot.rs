@@ -1,11 +1,10 @@
-use std::{
-    fmt::{Debug, Formatter, Result},
-    sync::{Arc, Mutex},
-};
+use alloc::{boxed::Box, sync::Arc};
+use core::fmt::{Debug, Formatter, Result};
 
 use crate::common::{
     closure::{Closure, RecGroup, Upvalue},
     data::Data,
+    sync::{lock_unpoisoned, Lock},
 };
 
 /// Represents a suspended closure.
@@ -32,7 +31,7 @@ pub enum Slot {
     /// Refers to a captured variable stored on the heap.
     /// Uses `Option<Data>` so hoisted/forward-referenced locals can be captured
     /// before their assignment executes.
-    Ref(Arc<Mutex<Option<Data>>>),
+    Ref(Arc<Lock<Option<Data>>>),
 
     /// Refers to a slot inside a cycle-free mutually recursive `RecGroup`.
     /// The stack frame owns a strong `Arc<RecGroup>`, while sibling closures
@@ -41,15 +40,13 @@ pub enum Slot {
     RecSlot { group: Arc<RecGroup>, slot: usize },
 }
 
-const _: () = assert!(std::mem::size_of::<Slot>() <= 32);
+const _: () = assert!(core::mem::size_of::<Slot>() <= 32);
 
 impl Slot {
     pub fn data(self) -> Data {
         match self {
             Slot::Data(d) => d,
-            Slot::Ref(r) => r
-                .lock()
-                .unwrap()
+            Slot::Ref(r) => lock_unpoisoned(&r)
                 .clone()
                 .expect("expected initialized data in capture cell"),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(&group, slot)
@@ -63,7 +60,7 @@ impl Slot {
     pub fn try_data(self) -> Option<Data> {
         match self {
             Slot::Data(d) => Some(d),
-            Slot::Ref(r) => r.lock().unwrap().clone(),
+            Slot::Ref(r) => lock_unpoisoned(&r).clone(),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(&group, slot),
             Slot::NotInit => None,
             Slot::Frame | Slot::Suspend(_) => {
@@ -86,12 +83,12 @@ impl Slot {
                 (Slot::Ref(r), upvalue)
             }
             Slot::Data(d) => {
-                let r = Arc::new(Mutex::new(Some(d)));
+                let r = Arc::new(Lock::new(Some(d)));
                 let upvalue = Upvalue::Strong(Arc::clone(&r));
                 (Slot::Ref(r), upvalue)
             }
             Slot::NotInit => {
-                let r = Arc::new(Mutex::new(None));
+                let r = Arc::new(Lock::new(None));
                 let upvalue = Upvalue::Strong(Arc::clone(&r));
                 (Slot::Ref(r), upvalue)
             }

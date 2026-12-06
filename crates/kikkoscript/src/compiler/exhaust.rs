@@ -10,14 +10,13 @@
 //!    compilation fails with a concrete missing counterexample pattern (such
 //!    as `False`, `Branch _`, `[_, .._]`, or `(False, True)`).
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use crate::{
     common::{
         lit::Lit,
         span::Span,
         ty::{FieldRow, Ty},
     },
+    compat::*,
     compiler::syntax::{Note, Syntax},
     construct::{
         symbol::UniqueSymbol,

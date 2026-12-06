@@ -1,16 +1,25 @@
-use std::{
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{
     any::Any,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
     f64,
     fmt::{Debug, Display, Formatter, Result},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
-        Arc, Mutex, MutexGuard, Weak,
-    },
+    sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
 };
 
-use crate::{closure::Closure, effect::EffectId, lambda::Lambda};
+use crate::{
+    closure::Closure,
+    effect::EffectId,
+    lambda::Lambda,
+    sync::{lock_unpoisoned, Lock, LockGuard},
+};
 
 /// Built-in Vaporized pure VM primitives (first-class callable values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -231,8 +240,15 @@ impl Builtin {
 
 /// Opaque, pointer-identity handle to a one-shot delimited continuation
 /// captured by an in-language `handle` block (downcast inside `Fiber`).
+#[cfg(feature = "std")]
 #[derive(Clone)]
-pub struct ContinuationHandle(pub Arc<Mutex<Option<Box<dyn Any + Send>>>>);
+pub struct ContinuationHandle(pub Arc<Lock<Option<Box<dyn Any + Send>>>>);
+
+/// Opaque, pointer-identity handle to a one-shot delimited continuation
+/// captured by an in-language `handle` block (single-threaded in `no_std`).
+#[cfg(not(feature = "std"))]
+#[derive(Clone)]
+pub struct ContinuationHandle(pub Arc<Lock<Option<Box<dyn Any>>>>);
 
 impl Debug for ContinuationHandle {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
@@ -268,13 +284,13 @@ pub struct ProtocolInner {
     pub name: String,
     pub sealed: AtomicBool,
     /// Maps `(method_name, dispatch_tag)` to the implementation `Data::Closure`.
-    pub impls: Mutex<BTreeMap<(String, String), Data>>,
+    pub impls: Lock<BTreeMap<(String, String), Data>>,
 }
 
 impl ProtocolInner {
     /// Poison-safe lock access to the protocol implementation table.
-    pub fn lock_impls(&self) -> MutexGuard<'_, BTreeMap<(String, String), Data>> {
-        self.impls.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn lock_impls(&self) -> LockGuard<'_, BTreeMap<(String, String), Data>> {
+        lock_unpoisoned(&self.impls)
     }
 
     pub fn is_sealed(&self) -> bool {
@@ -297,7 +313,7 @@ impl ProtocolHandle {
             id,
             name,
             sealed: AtomicBool::new(false),
-            impls: Mutex::new(BTreeMap::new()),
+            impls: Lock::new(BTreeMap::new()),
         }))
     }
 }
@@ -420,7 +436,7 @@ impl UserDataHandle {
     /// Wraps any `Send + Sync + 'static` Rust value into an opaque handle.
     pub fn new<T: Any + Send + Sync + 'static>(value: T) -> Self {
         UserDataHandle(Arc::new(UserDataInner {
-            type_name: std::any::type_name::<T>(),
+            type_name: core::any::type_name::<T>(),
             value: Box::new(value),
         }))
     }
@@ -466,7 +482,7 @@ impl PartialOrd for UserDataHandle {
 /// [`Data::HostFn`] occupies only 8 bytes inside [`Data`].
 pub struct HostFnInner {
     name: String,
-    func: Box<dyn Fn(Data) -> std::result::Result<Data, String> + Send + Sync>,
+    func: Box<dyn Fn(Data) -> core::result::Result<Data, String> + Send + Sync>,
 }
 
 /// First-class native Rust function callable directly inline from KikkoScript
@@ -478,7 +494,7 @@ impl HostFnHandle {
     /// Wraps a `Send + Sync + 'static` Rust callback into a callable handle.
     pub fn new<F>(name: impl Into<String>, func: F) -> Self
     where
-        F: Fn(Data) -> std::result::Result<Data, String> + Send + Sync + 'static,
+        F: Fn(Data) -> core::result::Result<Data, String> + Send + Sync + 'static,
     {
         HostFnHandle(Arc::new(HostFnInner {
             name: name.into(),
@@ -493,7 +509,7 @@ impl HostFnHandle {
 
     /// Invokes the underlying native Rust function with `arg`.
     #[inline]
-    pub fn invoke(&self, arg: Data) -> std::result::Result<Data, String> {
+    pub fn invoke(&self, arg: Data) -> core::result::Result<Data, String> {
         (self.0.func)(arg)
     }
 }
@@ -617,14 +633,14 @@ impl RecordData {
         match self {
             RecordData::Small(v) => {
                 match v.binary_search_by(|(k, _)| k.as_str().cmp(key.as_str())) {
-                    Ok(idx) => Some(std::mem::replace(&mut v[idx].1, value)),
+                    Ok(idx) => Some(core::mem::replace(&mut v[idx].1, value)),
                     Err(idx) => {
                         if v.len() < SMALL_RECORD_LIMIT {
                             v.insert(idx, (key, value));
                             None
                         } else {
                             let mut map: BTreeMap<String, Data> =
-                                std::mem::take(v).into_iter().collect();
+                                core::mem::take(v).into_iter().collect();
                             let prev = map.insert(key, value);
                             *self = RecordData::Large(map);
                             prev
@@ -668,8 +684,8 @@ impl RecordData {
 
 /// Deterministic sorted iterator over [`RecordData`] entries.
 pub enum RecordIter<'a> {
-    Small(std::slice::Iter<'a, (String, Data)>),
-    Large(std::collections::btree_map::Iter<'a, String, Data>),
+    Small(core::slice::Iter<'a, (String, Data)>),
+    Large(alloc::collections::btree_map::Iter<'a, String, Data>),
 }
 
 impl<'a> Iterator for RecordIter<'a> {
@@ -803,7 +819,7 @@ pub enum Data {
     // ArbInt(ArbInt),
 }
 
-const _: () = assert!(std::mem::size_of::<Data>() <= 32);
+const _: () = assert!(core::mem::size_of::<Data>() <= 32);
 
 impl Data {
     /// Convenience constructor for an opaque Rust [`UserDataHandle`].
@@ -822,7 +838,7 @@ impl Data {
     /// Convenience constructor for a first-class native Rust [`Data::HostFn`].
     pub fn host_fn<F>(name: impl Into<String>, func: F) -> Data
     where
-        F: Fn(Data) -> std::result::Result<Data, String> + Send + Sync + 'static,
+        F: Fn(Data) -> core::result::Result<Data, String> + Send + Sync + 'static,
     {
         Data::HostFn(HostFnHandle::new(name, func))
     }

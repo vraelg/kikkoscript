@@ -1,5 +1,6 @@
 use crate::{
     common::{Span, Spanned},
+    compat::*,
     compiler::syntax::Syntax,
     construct::{
         symbol::SharedSymbol,
@@ -53,7 +54,7 @@ impl Desugarer {
                         let chunk_span =
                             Spanned::build(&current).unwrap_or_else(|| list_span.clone());
                         chunks.push(Spanned::new(
-                            CST::Base(Base::List(std::mem::take(&mut current))),
+                            CST::Base(Base::List(core::mem::take(&mut current))),
                             chunk_span,
                         ));
                     }

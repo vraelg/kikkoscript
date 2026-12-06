@@ -1,10 +1,9 @@
-use std::collections::{HashMap, HashSet};
-
 use crate::{
     common::{
         data::Builtin,
         span::{Span, Spanned},
     },
+    compat::*,
     compiler::syntax::{Note, Syntax},
     construct::{
         scope::Scope,

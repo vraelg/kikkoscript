@@ -12,14 +12,15 @@
 //! can never resume the same continuation twice, so static backward liveness is
 //! sound even across algebraic effects, conditions, and restarts.
 
-use std::collections::{HashMap, HashSet};
-
-use crate::construct::{
-    scope::Scope,
-    symbol::UniqueSymbol,
-    tree::{Base, HandleArmMatch, Pattern, RestartArm, ScopedHandleArm, SST},
+use crate::{
+    common::span::Spanned,
+    compat::*,
+    construct::{
+        scope::Scope,
+        symbol::UniqueSymbol,
+        tree::{Base, HandleArmMatch, Pattern, RestartArm, ScopedHandleArm, SST},
+    },
 };
-use crate::common::span::Spanned;
 
 /// Output of static last-use analysis for a single lexical scope.
 #[derive(Debug, Clone, Default)]

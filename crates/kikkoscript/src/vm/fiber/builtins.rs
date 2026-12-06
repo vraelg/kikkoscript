@@ -1,11 +1,7 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
-
 use crate::{
     common::data::{Builtin, Data},
-    vm::trace::Trace,
+    compat::*,
+    vm::{math, trace::Trace},
 };
 
 use super::Fiber;
@@ -281,7 +277,7 @@ impl Fiber {
                 };
                 self.charge_bytes(
                     s.len()
-                        .saturating_add(count.saturating_mul(std::mem::size_of::<Data>())),
+                        .saturating_add(count.saturating_mul(core::mem::size_of::<Data>())),
                 )?;
                 let parts: Vec<Data> = if delim.is_empty() {
                     s.chars().map(|c| Data::String(c.to_string())).collect()
@@ -384,13 +380,13 @@ impl Fiber {
                 };
                 let s = expect_str(arg, name)?;
                 let n = s.chars().count();
-                self.charge_bytes(s.len().saturating_add(n.saturating_mul(std::mem::size_of::<Data>())))?;
+                self.charge_bytes(s.len().saturating_add(n.saturating_mul(core::mem::size_of::<Data>())))?;
                 let chars: Vec<Data> = s.chars().map(|c| Data::String(c.to_string())).collect();
                 Ok(Data::list(chars))
             }
             Builtin::StrBytes => {
                 let s = expect_str(arg, "str-bytes")?;
-                self.charge_bytes(s.len().saturating_mul(std::mem::size_of::<Data>()))?;
+                self.charge_bytes(s.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 let bytes: Vec<Data> = s.bytes().map(|b| Data::Integer(b as i64)).collect();
                 Ok(Data::list(bytes))
             }
@@ -398,7 +394,7 @@ impl Fiber {
                 let s = expect_str(arg, "str-graphemes")?;
                 let clusters = split_graphemes(&s);
                 self.charge_bytes(
-                    s.len().saturating_add(clusters.len().saturating_mul(std::mem::size_of::<Data>())),
+                    s.len().saturating_add(clusters.len().saturating_mul(core::mem::size_of::<Data>())),
                 )?;
                 Ok(Data::list(clusters.into_iter().map(Data::String).collect()))
             }
@@ -480,39 +476,39 @@ impl Fiber {
                 }
             }
             Builtin::Floor => match arg {
-                Data::Float(f) => Ok(Data::Integer(f.floor() as i64)),
+                Data::Float(f) => Ok(Data::Integer(math::floor(f) as i64)),
                 other => Err(type_err(&format!("`floor` expects a Float, found '{}'", other))),
             },
             Builtin::Ceil => match arg {
-                Data::Float(f) => Ok(Data::Integer(f.ceil() as i64)),
+                Data::Float(f) => Ok(Data::Integer(math::ceil(f) as i64)),
                 other => Err(type_err(&format!("`ceil` expects a Float, found '{}'", other))),
             },
             Builtin::Round => match arg {
-                Data::Float(f) => Ok(Data::Integer(f.round() as i64)),
+                Data::Float(f) => Ok(Data::Integer(math::round(f) as i64)),
                 other => Err(type_err(&format!("`round` expects a Float, found '{}'", other))),
             },
             Builtin::Sqrt => match arg {
-                Data::Float(f) => Ok(Data::Float(f.sqrt())),
+                Data::Float(f) => Ok(Data::Float(math::sqrt(f))),
                 other => Err(type_err(&format!("`sqrt` expects a Float, found '{}'", other))),
             },
             Builtin::Exp => match arg {
-                Data::Float(f) => Ok(Data::Float(f.exp())),
+                Data::Float(f) => Ok(Data::Float(math::exp(f))),
                 other => Err(type_err(&format!("`exp` expects a Float, found '{}'", other))),
             },
             Builtin::Ln => match arg {
-                Data::Float(f) => Ok(Data::Float(f.ln())),
+                Data::Float(f) => Ok(Data::Float(math::ln(f))),
                 other => Err(type_err(&format!("`ln` expects a Float, found '{}'", other))),
             },
             Builtin::Sin => match arg {
-                Data::Float(f) => Ok(Data::Float(f.sin())),
+                Data::Float(f) => Ok(Data::Float(math::sin(f))),
                 other => Err(type_err(&format!("`sin` expects a Float, found '{}'", other))),
             },
             Builtin::Cos => match arg {
-                Data::Float(f) => Ok(Data::Float(f.cos())),
+                Data::Float(f) => Ok(Data::Float(math::cos(f))),
                 other => Err(type_err(&format!("`cos` expects a Float, found '{}'", other))),
             },
             Builtin::Tan => match arg {
-                Data::Float(f) => Ok(Data::Float(f.tan())),
+                Data::Float(f) => Ok(Data::Float(math::tan(f))),
                 other => Err(type_err(&format!("`tan` expects a Float, found '{}'", other))),
             },
             Builtin::IntToFloat => match arg {
@@ -574,7 +570,7 @@ impl Fiber {
             }
             Builtin::RecordKeys => match arg {
                 Data::Record(rec) => {
-                    self.charge_bytes(rec.len().saturating_mul(std::mem::size_of::<Data>() + 16))?;
+                    self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 16))?;
                     Ok(Data::list(rec.keys().cloned().map(Data::String).collect()))
                 }
                 other => Err(type_err(&format!(
@@ -595,7 +591,7 @@ impl Fiber {
             }
             Builtin::RecordToMap => match arg {
                 Data::Record(rec) => {
-                    self.charge_bytes(rec.len().saturating_mul(std::mem::size_of::<Data>() + 32))?;
+                    self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 32))?;
                     let mut out = BTreeMap::new();
                     for (k, v) in rec.iter() {
                         out.insert(Data::String(k.clone()), v.clone());

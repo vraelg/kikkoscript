@@ -46,6 +46,11 @@
             cargoBuildFlags = [ "-p" "kikkoscript-cli" ];
             cargoTestFlags = [ "--workspace" ];
 
+            postCheck = ''
+              RUSTFLAGS="-D warnings" cargo check --offline -p kikkoscript-common --no-default-features
+              RUSTFLAGS="-D warnings" cargo check --offline -p kikkoscript --no-default-features
+            '';
+
             meta = {
               description = "A small, extensible functional scripting language embedded in Rust";
               homepage = "https://github.com/vraelg/kikkoscript";

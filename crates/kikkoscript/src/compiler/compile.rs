@@ -23,11 +23,7 @@
 //!   MatchFail                              (pops S and raises non-exhaustive match Trace)
 //! ```
 
-use std::{
-    collections::{HashMap, HashSet},
-    mem,
-    sync::Arc,
-};
+use core::mem;
 
 // TODO: hoist and resolve types
 use crate::{
@@ -40,6 +36,7 @@ use crate::{
         span::{Span, Spanned},
         Data,
     },
+    compat::*,
     compiler::{
         syntax::Syntax,
         vaporize::{

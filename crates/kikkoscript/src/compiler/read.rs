@@ -1,5 +1,6 @@
 use crate::{
     common::span::{Span, Spanned},
+    compat::*,
     compiler::syntax::{Note, Syntax},
     construct::token::{Delim, Token, TokenTree, TokenTrees, Tokens},
 };

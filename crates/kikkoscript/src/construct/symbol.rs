@@ -1,4 +1,6 @@
-use std::hash::Hash;
+use core::hash::Hash;
+
+use crate::compat::*;
 
 // TODO: should SharedSymbol be hash of name or something similar?
 
@@ -6,13 +8,13 @@ use std::hash::Hash;
 /// In other words, if two variables have the same name,
 /// even if they exist in different scopes,
 /// They will have the same [`SharedSymbol`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SharedSymbol(pub usize);
 
 /// Represents a unique symbol that corresponds to a single variable.
 /// In other words, if two variables with the same name exist in different
 /// scopes, They will have different [`UniqueSymbol`]s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UniqueSymbol(pub usize);
 
 // TODO: use VecSet in place of Symbol Table

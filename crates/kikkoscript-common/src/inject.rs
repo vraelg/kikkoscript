@@ -1,6 +1,9 @@
-use std::{
+use alloc::{
     collections::{BTreeMap, BTreeSet},
+    string::String,
     sync::Arc,
+    vec,
+    vec::Vec,
 };
 
 use crate::data::{Data, HostFnHandle, UserDataHandle};

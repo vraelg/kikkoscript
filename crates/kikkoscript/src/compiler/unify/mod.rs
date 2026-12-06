@@ -24,13 +24,12 @@
 //!   with generative nominal `EffectTag`s matching runtime `EffectId`s and
 //!   clean effect discharge across `handle` blocks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
 use crate::{
     common::{
         span::Spanned,
         ty::{EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind},
     },
+    compat::*,
     compiler::{hoist::HoistMeta, syntax::Syntax},
     construct::{
         symbol::{SharedSymbol, UniqueSymbol},

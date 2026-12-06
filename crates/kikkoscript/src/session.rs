@@ -8,17 +8,14 @@
 //! supports Lisp-style interactive condition & restart recovery via
 //! [`ResumeSignal`].
 
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    fmt,
-    sync::Arc,
-};
+use core::fmt;
 
 use crate::{
     common::{
         closure::Closure, data::Data, effect::Effect as RaisedEffect, lit::Lit, ty::InferredType,
         Source, Spanned,
     },
+    compat::*,
     compiler::{compile_ast, typecheck_ast, Expander, Lexer, MacroModule, Parser, Reader, Syntax},
     construct::{
         symbol::SharedSymbol,
@@ -47,7 +44,7 @@ impl fmt::Display for SessionError {
     }
 }
 
-impl std::error::Error for SessionError {}
+impl core::error::Error for SessionError {}
 
 impl From<Syntax> for SessionError {
     fn from(s: Syntax) -> Self {

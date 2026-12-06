@@ -1,11 +1,7 @@
-use std::{collections::BTreeMap, sync::Arc};
-
 use crate::{
-    common::{
-        data::Data,
-        effect::Effect,
-    },
-    vm::trace::Trace,
+    common::{data::Data, effect::Effect},
+    compat::*,
+    vm::{math, trace::Trace},
 };
 
 use super::{Fiber, Tick};
@@ -135,7 +131,7 @@ impl Fiber {
                 } else {
                     l.len().saturating_add(r.len())
                 };
-                self.charge_bytes(needed_elems.saturating_mul(std::mem::size_of::<Data>()))?;
+                self.charge_bytes(needed_elems.saturating_mul(core::mem::size_of::<Data>()))?;
                 let target = Arc::make_mut(&mut l);
                 match Arc::try_unwrap(r) {
                     Ok(rhs_vec) => target.extend(rhs_vec),
@@ -301,7 +297,7 @@ impl Fiber {
                     "%",
                 )));
             }
-            (Data::Float(l), Data::Float(r)) => Data::Float(l.rem_euclid(r)),
+            (Data::Float(l), Data::Float(r)) => Data::Float(math::rem_euclid(l, r)),
             (Data::Integer(l), Data::Integer(0)) => {
                 self.next();
                 return Ok(Tick::Yield(Fiber::zero_div_condition(
@@ -336,7 +332,7 @@ impl Fiber {
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = match (left, right) {
-            (Data::Float(l), Data::Float(r)) => Data::Float(l.powf(r)),
+            (Data::Float(l), Data::Float(r)) => Data::Float(math::powf(l, r)),
             (Data::Integer(l), Data::Integer(r)) => {
                 let exp = u32::try_from(r).map_err(|_| {
                     Trace::error(
@@ -596,7 +592,7 @@ impl Fiber {
                 ))
             }
         };
-        self.charge_bytes((len - start).saturating_mul(std::mem::size_of::<Data>()))?;
+        self.charge_bytes((len - start).saturating_mul(core::mem::size_of::<Data>()))?;
         let tail = match self.stack.peek_data() {
             Data::List(list) => list[start..].to_vec(),
             _ => unreachable!(),
@@ -640,7 +636,7 @@ impl Fiber {
 
     pub(super) fn record(&mut self) -> Result<(), Trace> {
         let count = self.next_number();
-        self.charge_bytes(count.saturating_mul(std::mem::size_of::<Data>() + 32))?;
+        self.charge_bytes(count.saturating_mul(core::mem::size_of::<Data>() + 32))?;
         let mut pairs = Vec::with_capacity(count);
         for _ in 0..count {
             let val = self.stack.pop_data();
@@ -689,7 +685,7 @@ impl Fiber {
         } else {
             map.len().saturating_add(count)
         };
-        self.charge_bytes(needed.saturating_mul(std::mem::size_of::<Data>() + 32))?;
+        self.charge_bytes(needed.saturating_mul(core::mem::size_of::<Data>() + 32))?;
         let target = Arc::make_mut(&mut map);
         for (k, v) in pairs {
             target.insert(k, v);

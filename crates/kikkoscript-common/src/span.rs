@@ -1,7 +1,11 @@
-use std::{
+use alloc::{
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
+use core::{
     fmt::{self, Debug, Display, Formatter},
     ops::Add,
-    sync::Arc,
 };
 
 use crate::source::Source;
@@ -111,7 +115,7 @@ impl Span {
     }
 
     pub fn path(&self) -> String {
-        self.source.clone().path.to_string_lossy().to_string()
+        self.source.path_display()
     }
 
     pub fn line(&self, index: usize) -> usize {

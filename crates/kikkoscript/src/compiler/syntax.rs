@@ -1,6 +1,6 @@
-use std::fmt;
+use core::fmt;
 
-use crate::common::span::Span;
+use crate::{common::span::Span, compat::*};
 
 /// Represents a note attached to a Syntax error,
 /// i.e. a location in source code with an optional
@@ -107,7 +107,7 @@ impl fmt::Display for Syntax {
     }
 }
 
-impl std::error::Error for Syntax {}
+impl core::error::Error for Syntax {}
 
 #[cfg(test)]
 mod test {

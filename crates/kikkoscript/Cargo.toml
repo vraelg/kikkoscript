@@ -7,8 +7,12 @@ repository.workspace = true
 authors.workspace = true
 description = "A small, extensible functional scripting language embedded in Rust."
 
+[features]
+default = ["std"]
+std = ["kikkoscript-common/std"]
+
 [dependencies]
-kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common" }
+kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common", default-features = false }
 kikkoscript-derive = { version = "0.1.0", path = "../kikkoscript-derive" }
 
 [dev-dependencies]

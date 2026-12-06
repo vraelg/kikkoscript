@@ -1,8 +1,10 @@
-use std::{mem, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use core::mem;
 
 use crate::{
     common::{
         closure::{RecGroup, Upvalue},
+        sync::lock_unpoisoned,
         Data,
     },
     vm::slot::{Slot, Suspend},
@@ -248,7 +250,7 @@ impl Stack {
         let local_index = self.frame_index() + index + 1;
         match &self.stack[local_index] {
             Slot::Data(d) => Some(d.clone()),
-            Slot::Ref(r) => r.lock().unwrap().clone(),
+            Slot::Ref(r) => lock_unpoisoned(r).clone(),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(group, *slot),
             Slot::NotInit => None,
             Slot::Frame | Slot::Suspend(_) => {
@@ -268,7 +270,7 @@ impl Stack {
                 Slot::Data(d) => Some(d),
                 _ => unreachable!(),
             },
-            Slot::Ref(r) => r.lock().unwrap().clone(),
+            Slot::Ref(r) => lock_unpoisoned(r).clone(),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(group, *slot),
             Slot::NotInit => None,
             Slot::Frame | Slot::Suspend(_) => {
@@ -294,7 +296,7 @@ impl Stack {
         let replacement = match slot {
             Slot::NotInit | Slot::Data(_) => self.pop(),
             Slot::Ref(ref cell) => {
-                *cell.lock().unwrap() = Some(self.pop_data());
+                *lock_unpoisoned(cell) = Some(self.pop_data());
                 slot
             }
             Slot::RecSlot {
