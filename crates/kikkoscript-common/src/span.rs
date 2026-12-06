@@ -79,9 +79,8 @@ impl Span {
         return Span::new(&a.source, offset, length);
     }
 
-    /// Combines a set of `Span`s (think fold-left over
-    /// `Span::combine`). If the vector of spans passed
-    /// in is empty, this method panics.
+    /// Combines a set of `Span`s (fold over [`Span::combine`]), returning
+    /// `None` if `spans` is empty.
     pub fn join(mut spans: Vec<Span>) -> Option<Span> {
         let mut combined = spans.pop()?;
 

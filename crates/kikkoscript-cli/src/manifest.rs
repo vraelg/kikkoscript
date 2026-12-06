@@ -1,6 +1,5 @@
 use std::{fs::File, io::Read, path::Path};
 
-use semver::Version;
 use serde::{Deserialize, Serialize};
 use toml::{self, map::Map};
 
@@ -8,22 +7,24 @@ use crate::MANIFEST;
 
 #[derive(Serialize, Deserialize)]
 pub struct Manifest {
-    package: Package,
-    dependencies: Map<String, toml::Value>,
+    pub package: Package,
+    #[serde(default)]
+    pub dependencies: Map<String, toml::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Package {
     // required keys
-    name: String,         // package name
-    version: String,      // package version, using semver
-    authors: Vec<String>, // package authors
+    pub name: String,         // package name
+    pub version: String,      // package version, using semver
+    #[serde(default)]
+    pub authors: Vec<String>, // package authors
 
     // optional keys
-    readme: Option<String>,        // path to package's readme
-    license: Option<String>,       // Path to package's liscense
-    repository: Option<String>,    // URL to package's repository
-    documentation: Option<String>, // URL to package's documentation
+    pub readme: Option<String>,        // path to package's readme
+    pub license: Option<String>,       // path to package's license
+    pub repository: Option<String>,    // URL to package's repository
+    pub documentation: Option<String>, // URL to package's documentation
 }
 
 impl Manifest {
@@ -31,7 +32,7 @@ impl Manifest {
         Manifest {
             package: Package {
                 name,
-                version: format!("{}", Version::new(0, 0, 0)),
+                version: "0.1.0".to_string(),
                 authors: vec![],
                 readme: None,
                 license: None,
@@ -47,7 +48,7 @@ impl Manifest {
         let mut file = None;
 
         // search up path for manifest
-        while let None = file {
+        while file.is_none() {
             match File::open(path.join(MANIFEST)) {
                 Err(_) => {
                     path = path
@@ -62,16 +63,16 @@ impl Manifest {
 
         file.unwrap()
             .read_to_string(&mut source)
-            .map_err(|_| "The manifest file could not be read")?;
+            .map_err(|e| format!("The manifest file could not be read: {}", e))?;
 
-        return Ok((
-            Manifest::parse(&source).ok_or("Could not parse the manifest file")?,
-            path,
-        ));
+        let manifest = Manifest::parse(&source)?;
+        if manifest.package.name.trim().is_empty() {
+            return Err("Package `name` in manifest cannot be empty".to_string());
+        }
+        Ok((manifest, path))
     }
 
-    pub fn parse(source: &str) -> Option<Manifest> {
-        // TODO: error handling
-        toml::from_str(source).ok()
+    pub fn parse(source: &str) -> Result<Manifest, String> {
+        toml::from_str(source).map_err(|e| format!("Could not parse manifest file: {}", e))
     }
 }

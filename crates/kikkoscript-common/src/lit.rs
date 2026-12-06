@@ -1,6 +1,6 @@
 #![allow(non_local_definitions)] // proptest-derive 0.3.0 expands impl inside const
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::string::String;
 use core::{
     f64,
     fmt::{Debug, Display, Formatter, Result},
@@ -8,36 +8,16 @@ use core::{
 
 use crate::data::Data;
 
-pub enum ArbInt {
-    Small(u128),
-    Large(Vec<u128>),
-}
-
-/// Built-in KikkoScript datatypes.
+/// Built-in KikkoScript literal values.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "proptest", derive(proptest_derive::Arbitrary))]
 pub enum Lit {
-    // TODO: switch to this:
-    // Number Literals
-    // Float {
-    //     point:    usize,
-    //     mantissa: ArbInt,
-    // },
-    // Integer(ArbInt),
     Float(f64),
     Integer(i64),
-
     /// A UTF-8 encoded string.
     String(String),
-
-    /// A Label is similar to a type, and wraps some data.
-    /// in the future labels will have associated namespaces.
-    #[cfg_attr(feature = "proptest", proptest(skip))]
-    Label(usize, Box<Lit>),
-
-    // Compound Datatypes
-    /// The empty Tuple
-    Unit, // an empty typle
+    /// The empty tuple `()`.
+    Unit,
     Boolean(bool),
 }
 
@@ -47,7 +27,6 @@ impl Lit {
             Lit::Float(f) => Data::Float(f),
             Lit::Integer(i) => Data::Integer(i),
             Lit::String(s) => Data::String(s),
-            Lit::Label(_, _) => todo!(),
             Lit::Unit => Data::Unit,
             Lit::Boolean(b) => Data::Boolean(b),
         }
@@ -55,15 +34,12 @@ impl Lit {
 }
 
 impl Display for Lit {
-    /// Displays some KikkoScript Data in a pretty manner, as if it were printed
-    /// to console.
+    /// Displays some KikkoScript Lit in a pretty manner.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
             Lit::Float(n) => write!(f, "{}", n),
             Lit::Integer(n) => write!(f, "{}", n),
             Lit::String(s) => write!(f, "{}", s),
-            // TODO: better representation for Labels
-            Lit::Label(n, v) => write!(f, "#{}({})", n, v),
             Lit::Unit => write!(f, "()"),
             Lit::Boolean(b) => {
                 write!(f, "{}", if *b { "True" } else { "False" })

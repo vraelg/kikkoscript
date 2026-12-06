@@ -846,7 +846,6 @@ impl UnionChecker {
                     Lit::Float(_) => SimpleTy::Float,
                     Lit::Boolean(_) => SimpleTy::Bool,
                     Lit::String(_) => SimpleTy::String,
-                    Lit::Label(_, _) => SimpleTy::Top,
                 }),
                 Base::Symbol(sym) => {
                     let poly = self.env.get(sym).cloned().ok_or_else(|| {
@@ -1453,7 +1452,6 @@ impl UnionChecker {
                 Lit::Float(_) => SimpleTy::Float,
                 Lit::Boolean(_) => SimpleTy::Bool,
                 Lit::String(_) => SimpleTy::String,
-                Lit::Label(_, _) => SimpleTy::Top,
             }),
             Pattern::Label(tag, inner) => {
                 let p = self.pattern_type(inner)?;
@@ -1519,7 +1517,6 @@ impl UnionChecker {
                     Lit::Float(_) => SimpleTy::Float,
                     Lit::Boolean(_) => SimpleTy::Bool,
                     Lit::String(_) => SimpleTy::String,
-                    Lit::Label(_, _) => SimpleTy::Top,
                 };
                 self.constrain(expected, &lt, span)
             }

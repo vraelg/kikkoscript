@@ -263,17 +263,11 @@ impl Fiber {
             Data::Closure(c) => *c,
             other => unreachable!("Expected restart body thunk Closure, found {:?}", other),
         };
-        let span = self.current_span();
-
         self.next();
         let base_frame = self.stack.frame_depth() - 1;
         self.prompts.push(Prompt {
             base_frame,
-            kind: PromptKind::Restart {
-                names,
-                dispatch,
-                span,
-            },
+            kind: PromptKind::Restart { names, dispatch },
         });
         self.enter_closure(body_thunk, Data::Unit, None)?;
         Ok(Tick::Continue)

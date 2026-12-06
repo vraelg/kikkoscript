@@ -35,35 +35,30 @@
 //!
 //! ### Compilation
 //! Compilation steps can raise `Err(Syntax)`,
-//! indicating that an error occured.
-//! `Syntax` is just a `Span` and a message,
+//! indicating that an error occurred.
+//! `Syntax` holds a reason message and source-spanned notes
 //! which can be pretty-printed.
 //!
-//! The first phase of compilation is lexing.
-//! The `Lexer` reads through a source, and produces a stream of
-//! `Spanned<Token>`s. The `Lexer` is super simple - it greedily looks for the
-//! longest next token, Then consumes it and advances by the token's length.
-//! To lex a file, use the `compiler::lex::lex` function.
-//!
-//! The next phase of compilation is parsing.
-//! The parser takes a spanned token stream,
-//! and builts a spanned Abstract Syntax Tree (AST).
-//! The parser used is a modified Pratt parser.
-//! (It's modified to handle the special function-call syntax used.)
-//! To parse a token stream, use the `compiler::parse::parse` function.
-//!
-//! The AST is then traversed and simplified;
-//! this is where macro expansion and so on take place.
-//! The result is a simplified Concrete Syntax Tree (CST).
-//!
-//! After constructing the CST, bytecode is generated.
-//! Bytecode is just a vector of u8s, interlaced with split numbers.
-//! All the opcodes are defined in `common::opcode`,
-//! And implemented in `vm::fiber`.
-//! A bytecode object is a called a `Lambda`.
-//! The bytecode generator works by walking the CST,
-//! Recursively nesting itself when a new scope is encountered.
-//! To generate bytecode for an CST, use the `compiler::gen` function.
+//! The compiler pipeline flows strictly in order:
+//! 1. **Lexing** ([`Lexer::lex`](compiler::lex::Lexer::lex)): converts [`Source`]
+//!    into a flat stream of `Spanned<Token>`s (handling `Q:to/END/` heredocs and
+//!    `#{expr}` string interpolation).
+//! 2. **Reading** ([`Reader::read`](compiler::read::Reader::read)): groups matched
+//!    delimiters into a [`TokenTree`](construct::token::TokenTree).
+//! 3. **Macro Expansion** ([`Expander::expand`](compiler::expand::Expander::expand)):
+//!    executes compile-time hygienic token-tree macros and lowers `quote { ... }`
+//!    quasiquotes before parsing.
+//! 4. **Parsing** ([`Parser::parse`](compiler::parse::Parser::parse)): Pratt parser
+//!    transforming the expanded token tree into an [`AST`](construct::tree::AST).
+//! 5. **Desugaring & Hoisting** ([`Desugarer`](compiler::desugar::Desugarer),
+//!    [`Hoister`](compiler::hoist::Hoister)): resolves lexical scopes, captures,
+//!    module exports, and produces a scoped syntax tree ([`SST`](construct::tree::SST)).
+//! 6. **Static Type Checking & Exhaustiveness** ([`Unifier`](compiler::unify::Unifier)
+//!    or [`UnionChecker`](compiler::simplesub::UnionChecker)): checks types,
+//!    effect rows, protocols, and Maranget pattern exhaustiveness.
+//! 7. **Vaporization & Bytecode Generation** ([`Compiler`](compiler::compile::Compiler)):
+//!    performs backward last-use liveness analysis (`Opcode::Move`) and emits a
+//!    verified [`Lambda`].
 //!
 //! ### Execution
 //! The VM can raise `Err(Trace)` if it encounters

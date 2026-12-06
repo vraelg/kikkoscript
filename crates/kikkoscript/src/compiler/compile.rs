@@ -351,7 +351,7 @@ impl Compiler {
             self.lambda.emit(Opcode::LoadCap);
             self.lambda.emit_bytes(&mut split_number(i));
         } else {
-            todo!()
+            unreachable!("Hoister guarantees every referenced symbol is local or captured")
         }
     }
 
@@ -369,8 +369,7 @@ impl Compiler {
             self.lambda.emit(Opcode::LoadCap);
             i
         } else {
-            // unreachable?
-            todo!()
+            unreachable!("Hoister guarantees every referenced symbol is local or captured")
         };
 
         self.lambda.emit_bytes(&mut split_number(index));
@@ -399,28 +398,6 @@ impl Compiler {
         // remove the last delete instruction
         self.lambda.demit();
         Ok(())
-    }
-
-    /// Generates a print expression
-    /// Note that currently printing is a baked-in language feature,
-    /// but the second the FFI becomes a thing
-    /// it'll no longer be one.
-    #[allow(dead_code)]
-    fn print(&mut self, expression: Spanned<SST>) -> Result<(), Syntax> {
-        self.walk(&expression)?;
-        self.lambda.emit(Opcode::Print);
-        Ok(())
-    }
-
-    /// Generates a Label construction
-    /// that loads the variant, then wraps some data
-    #[allow(dead_code)]
-    fn label(&mut self, _name: UniqueSymbol, _expression: Spanned<SST>) -> Result<(), Syntax> {
-        todo!()
-        // self.walk(&expression)?;
-        // self.lit(Lit::Kind(name.0));
-        // self.lambda.emit(Opcode::Label);
-        // Ok(())
     }
 
     /// Generates a Tuple construction
@@ -803,48 +780,7 @@ impl Compiler {
         Ok(())
     }
 
-    // TODO: remove FFI!
-
-    // // TODO: make a macro to map KikkoScript's data model to Rust's
-    // /// Makes a Rust function callable from KikkoScript,
-    // /// by keeping a reference to that function.
-    // fn ffi(
-    //     &mut self,
-    //     name: String,
-    //     expression: Spanned<SST>,
-    //     span: Span,
-    // ) -> Result<(), Syntax> {
-    //     self.walk(&expression)?;
-
-    //     let function =
-    //         self.ffi.get(&name).map_err(|s| Syntax::error(&s, &span))?;
-
-    //     let index = match self.ffi_names.iter().position(|n| n == &name) {
-    //         Some(p) => p,
-    //         None => {
-    //             // TODO: switch ffi to symbol, just use unique symbol?
-    //             // TODO: keeping track of state
-    //             // in two different places is a code smell imo
-    //             // Reason: don't want to include strings in lambda
-    //             // optimal solutions:
-    //             // have an earlier step that normalizes AST,
-    //             // determines scope of all names/symbols,
-    //             // and replaces all names/symbols with indicies
-    //             // before codgen.
-    //             self.ffi_names.push(name);
-    //             todo!("add FFI function")
-    //             // self.lambda.add_ffi(function)
-    //         },
-    //     };
-
-    //     self.lambda.emit_span(&span);
-    //     self.lambda.emit(Opcode::FFICall);
-    //     self.lambda.emit_bytes(&mut split_number(index));
-    //     Ok(())
-    // }
-
-    /// Resolves the assignment of a variable
-    /// returns true if the variable was declared.
+    /// Resolves the assignment of a variable.
     fn resolve_assign(&mut self, unique_symbol: UniqueSymbol) {
         let index = if let Some(i) = self.scope.local_index(unique_symbol) {
             self.lambda.emit(Opcode::Save);
@@ -853,8 +789,7 @@ impl Compiler {
             self.lambda.emit(Opcode::SaveCap);
             i
         } else {
-            // unreachable?
-            todo!()
+            unreachable!("Hoister guarantees every assigned symbol is local or captured")
         };
 
         self.lambda.emit_bytes(&mut split_number(index));

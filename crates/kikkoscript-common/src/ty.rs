@@ -31,10 +31,10 @@ pub struct RowVarId(pub usize);
 pub enum VarKind {
     /// Unrestricted type variable.
     Any,
-    /// Supports `+`: `Int`, `Float`, `String`, or `[a]`.
+    /// Supports `+`: `Int`, `Float`, `Rat`, `String`, `Bytes`, or `[a]`.
     Addable,
     /// Supports arithmetic & ordering (`-`, `*`, `/`, `%`, `**`, `<`, ...):
-    /// `Int` or `Float`.
+    /// `Int`, `Float`, or `Rat`.
     Numeric,
 }
 
@@ -507,8 +507,10 @@ impl PrettyPrinter {
                     let parts: Vec<String> = args
                         .iter()
                         .map(|a| {
-                            let needs_parens = matches!(a, Ty::Function { .. })
-                                || matches!(a, Ty::Named(_, sub) if !sub.is_empty());
+                            let needs_parens = matches!(
+                                a,
+                                Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_)
+                            ) || matches!(a, Ty::Named(_, sub) if !sub.is_empty());
                             let rendered = self.fmt_ty(a, false);
                             if needs_parens {
                                 format!("({})", rendered)

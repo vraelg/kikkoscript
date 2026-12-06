@@ -57,12 +57,9 @@ pub enum Prec {
 impl Prec {
     /// Increments precedence level to cause the
     /// parser to associate infix operators to the left.
-    /// For example, addition is left-associated:
-    /// ```build
-    /// Prec::Addition.left()
-    /// ```
-    /// `a + b + c` left-associated becomes `(a + b) + c`.
-    /// By default, the parser accociates right.
+    /// For example, `Prec::AddSub.left()` makes `a + b + c`
+    /// parse as `(a + b) + c`.
+    /// By default, the parser associates right.
     ///
     /// Panics if you try to associate left on `Prec::End`,
     /// as this is the highest precedence.

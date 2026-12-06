@@ -78,7 +78,6 @@ impl Lambda {
             Opcode::Con => vec![self.constants.len()],
             Opcode::NotInit => vec![],
             Opcode::Del => vec![],
-            Opcode::FFICall => vec![],
             Opcode::Copy => vec![],
             Opcode::Capture => vec![self.decls],
             Opcode::Save => vec![self.decls],
@@ -89,7 +88,6 @@ impl Lambda {
             Opcode::Call => vec![],
             Opcode::Return => vec![self.decls + 1],
             Opcode::Closure => vec![self.constants.len()],
-            Opcode::Print => vec![],
             Opcode::Handler => vec![],
             Opcode::Effect => vec![],
             Opcode::Label => vec![],
@@ -139,11 +137,9 @@ impl Lambda {
         }
     }
 
-    /// NOTE: WIP, do not use.
-    /// Statically verifies some bytecode safely,
-    /// By ensuring bytecode ops are within bounds,
-    /// As well as the arguments those ops take.
-    /// Returns `false` if the bytecode is invalid.
+    /// Statically verifies bytecode safety by ensuring every opcode, jump
+    /// target, and operand argument is within bounds (recursively across nested
+    /// constant lambdas). Returns `false` if the bytecode is invalid.
     pub fn verify(&self) -> bool {
         // go through each opcode
         // check the number of arguments

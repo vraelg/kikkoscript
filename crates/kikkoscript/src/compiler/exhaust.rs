@@ -148,7 +148,6 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
                 ctor: Ctor::String(s.clone()),
                 args: Vec::new(),
             },
-            Lit::Label(_, _) => Pat::Wildcard,
         },
         Pattern::Label(tag, inner) => Pat::Ctor {
             ctor: Ctor::Label(tag.clone()),

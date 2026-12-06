@@ -8,7 +8,6 @@ authors.workspace = true
 description = "Procedural macros for KikkoScript Rust FFI and algebraic effects."
 
 [dependencies]
-kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common" }
 proc-macro2 = "1.0"
 syn = "1.0"
 quote = "1.0"

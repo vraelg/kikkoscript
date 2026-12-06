@@ -10,12 +10,6 @@ pub enum Kind {
 pub struct Status(pub Kind, pub &'static str);
 
 impl Status {
-    pub fn info() -> Status {
-        Status(Kind::Info, "Info")
-    }
-    pub fn success() -> Status {
-        Status(Kind::Success, "Success")
-    }
     pub fn warn() -> Status {
         Status(Kind::Warn, "Warning")
     }

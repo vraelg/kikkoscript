@@ -922,8 +922,8 @@ pub enum Data {
     // TODO: equivalence between Unit and Tuple(vec![])?
 
     // Compound Datatypes
-    /// The empty Tuple
-    Unit, // an empty typle
+    /// The empty tuple `()`.
+    Unit,
     /// A non-empty Tuple.
     Tuple(Vec<Data>),
     /// A growable copy-on-write list `[a, b, c]`.

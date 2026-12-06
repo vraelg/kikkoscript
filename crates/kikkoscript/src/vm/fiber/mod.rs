@@ -109,8 +109,6 @@ enum PromptKind {
     Restart {
         names: Vec<String>,
         dispatch: Closure,
-        #[allow(dead_code)]
-        span: Span,
     },
     Cleanup {
         /// Remaining `defer` cleanups in pop order (next to run is at `.last()`).
@@ -152,12 +150,7 @@ pub struct Fiber {
     allocated_bytes: usize,
 }
 
-// NOTE: use Opcode::same and Opcode.to_byte() rather than actual bytes
-// Don't worry, the compiler *should* get rid of this overhead and just use
-// bytes
-
-// this impl contains initialization, helper functions, and the core interpreter
-// loop the next impl contains opcode implementations
+// Core interpreter loop, initialization, and helper functions.
 impl Fiber {
     /// Initialize a new Fiber.
     /// To run the Fiber, a lambda must be passed to it through `run`.
@@ -282,14 +275,6 @@ impl Fiber {
         self.closure.lambda.code[self.ip]
     }
 
-    /// Advances IP and returns the current instruction as a byte.
-    #[allow(dead_code)]
-    #[inline]
-    fn next_byte(&mut self) -> u8 {
-        self.next();
-        self.peek_byte()
-    }
-
     /// Returns whether the program has terminated
     #[inline]
     fn is_terminated(&mut self) -> bool {
@@ -324,7 +309,6 @@ impl Fiber {
             Opcode::Con => self.con().map(|()| Tick::Continue),
             Opcode::NotInit => self.not_init().map(|()| Tick::Continue),
             Opcode::Del => self.del().map(|()| Tick::Continue),
-            Opcode::FFICall => self.ffi_call().map(|()| Tick::Continue),
             Opcode::Copy => self.copy_val().map(|()| Tick::Continue),
             Opcode::Capture => self.capture().map(|()| Tick::Continue),
             Opcode::Save => self.save().map(|()| Tick::Continue),
@@ -335,7 +319,6 @@ impl Fiber {
             Opcode::Call => self.call(),
             Opcode::Return => self.return_val(),
             Opcode::Closure => self.closure().map(|()| Tick::Continue),
-            Opcode::Print => self.print().map(|()| Tick::Continue),
             Opcode::Label => self.label().map(|()| Tick::Continue),
             Opcode::Tuple => self.tuple().map(|()| Tick::Continue),
             Opcode::Effect => self.effect().map(|()| Tick::Continue),
@@ -868,14 +851,6 @@ impl Fiber {
         self.done()
     }
 
-    #[inline]
-    fn print(&mut self) -> Result<(), Trace> {
-        #[cfg(feature = "std")]
-        std::println!("{}", self.stack.peek_data());
-        self.done()
-    }
-
-
     fn closure(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
 
@@ -901,14 +876,5 @@ impl Fiber {
 
         self.stack.push_data(Data::Closure(Box::new(closure)));
         self.done()
-    }
-
-
-    fn ffi_call(&mut self) -> Result<(), Trace> {
-        Err(Trace::error(
-            "FFI",
-            "Legacy FFI opcode is deprecated; use algebraic effects instead",
-            vec![self.current_span()],
-        ))
     }
 }

@@ -1003,7 +1003,6 @@ fn lit_to_data(lit: &Lit) -> Data {
         Lit::Boolean(b) => Data::Boolean(*b),
         Lit::String(s) => Data::String(s.clone()),
         Lit::Unit => Data::Unit,
-        Lit::Label(id, inner) => Data::Tuple(vec![Data::Integer(*id as i64), lit_to_data(inner)]),
     }
 }
 

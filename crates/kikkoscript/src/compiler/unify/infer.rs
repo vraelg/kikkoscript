@@ -41,7 +41,6 @@ impl Unifier {
                     Lit::Float(_) => Ty::Float,
                     Lit::Boolean(_) => Ty::Bool,
                     Lit::String(_) => Ty::String,
-                    Lit::Label(_, _) => self.fresh_ty_var(VarKind::Any),
                 }),
 
                 Base::Symbol(sym) => {
@@ -1509,7 +1508,6 @@ impl Unifier {
                     Lit::Float(_) => Ty::Float,
                     Lit::Boolean(_) => Ty::Bool,
                     Lit::String(_) => Ty::String,
-                    Lit::Label(_, _) => self.fresh_ty_var(VarKind::Any),
                 };
                 self.unify(expected, &lit_ty, span)
             }

@@ -10,10 +10,11 @@ project. See [`ATTRIBUTION.md`](./ATTRIBUTION.md) for provenance and full
 upstream credit.
 
 > **Status**: Active (`0.1.0`). KikkoScript is a working, `#![forbid(unsafe_code)]`,
-> zero-runtime-dependency compiler and bytecode VM with static Hindley-Milner +
-> open Rémy row + Koka effect-row type inference, hygienic token-tree macros,
-> Lisp-grade conditions & restarts, static last-use Vaporization, and the `kk`
-> CLI (`run`, `check`, `test`, `repl`).
+> `#![no_std] + alloc`-compatible, zero-runtime-dependency compiler and bytecode VM
+> with static Hindley-Milner + open Rémy row + Koka effect-row type inference,
+> hygienic token-tree macros (`quote`), Lisp-grade conditions & restarts,
+> zero-opcode structured concurrency (`scope`/`fork`/`await`), exact `Rat` / `Bytes` / `F64Array`,
+> static last-use Vaporization, and the `kk` CLI (`new`, `run`, `check`, `test`, `fmt`, `repl`).
 
 ## Core Design Pillars
 
@@ -36,7 +37,7 @@ upstream credit.
 | Element | Convention |
 |---|---|
 | Source file extension | `.kk` |
-| CLI binary | `kk` (`kk run`, `kk check`, `kk test`, `kk repl`) |
+| CLI binary | `kk` (`kk new`, `kk run`, `kk check`, `kk test`, `kk fmt`, `kk repl`) |
 | Package manifest | `Umibudo.toml` |
 | Entrypoint | `src/main.kk` |
 | Naming style | `kebab-case` values/keys/files; `Title-Kebab` labels/types/effects ([Style Guide](./docs/style-guide.md)) |
@@ -46,13 +47,13 @@ upstream credit.
 
 ```text
 crates/
-├── kikkoscript-common/   # Shared IR, runtime Data, Effect/Inject traits, spans
-├── kikkoscript-derive/   # #[derive(Effect)] proc-macro for Rust FFI
-├── kikkoscript/          # Core compiler pipeline, bytecode VM, kernel, std/
-└── kikkoscript-cli/      # `kk` CLI and Umibudo package manager
+├── kikkoscript-common/   # Shared IR, runtime Data, Rat/Bytes/FloatArray, Effect/Inject traits, spans
+├── kikkoscript-derive/   # #[derive(Effect)] and #[derive(Inject)] proc-macros for Rust FFI
+├── kikkoscript/          # Core compiler pipeline, bytecode VM, prelude, Host embedding API
+└── kikkoscript-cli/      # `kk` CLI
 docs/
 ├── adr/                  # Architecture Decision Records
-├── spec/                 # Language specification (fresh, in progress)
+├── epics/                # Living architecture & engineering epics
 └── upstream/             # Primary-source Passerine vision & commit audit
 ```
 
