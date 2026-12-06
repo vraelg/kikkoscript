@@ -1262,3 +1262,144 @@ boot ()
         Data::String("#7".into())
     );
 }
+
+#[test]
+fn math_bitwise_record_map_bridges_data_selectors_and_sealed_protocols() {
+    let src = r#"
+# 1. Core math, conversions & bitwise ops
+a = abs (-42)
+b = min (9, 3)
+c = max (2.5, 7.5)
+d = clamp (150, 0, 100)
+fl = floor 3.9
+cl = ceil 3.1
+rd = round 3.6
+sq = round (sqrt 81.0)
+el = round (ln (exp 4.0))
+tr = round (cos 0.0 + sin 0.0 + tan 0.0)
+conv = float-to-int (int-to-float 19)
+p-ok = unwrap-ok (0, parse-int " 42 ")
+p-err = is-err (parse-int "nope")
+pf-ok = round (unwrap-ok (0.0, parse-float "3.5"))
+bw = (
+    bit-and (12, 10),
+    bit-or (12, 10),
+    bit-xor (12, 10),
+    bit-shl (1, 4),
+    bit-shr (32, 2),
+    bit-not 0,
+)
+
+# 2. Record <-> Map bridges & Clojure 1.13-style data-driven `select-map` / `select-all-map`
+cfg-rec = { host: "localhost", user: "admin" }
+r-keys = record-keys cfg-rec
+r-has = (record-has (cfg-rec, "host"), record-has (cfg-rec, "nope"))
+cfg-map = record-to-map cfg-rec
+
+schema = {
+    required: ["host", "db"],
+    defaults: map-from [("port", "5432"), ("tls", "true")],
+}
+incoming = map-from [("host", "db.local"), ("extra", "ignored")]
+sel = select-map (schema, incoming)
+sel-all = select-all-map (schema, incoming)
+
+# 3. `seal-protocol` prevents post-init monkey-patching (raising recoverable `Protocol-Sealed`)
+protocol Label-Of = {
+    label-of: a -> String
+}
+extend Int with Label-Of {
+    label-of = n -> "int:" + to-string n
+}
+seal-protocol Label-Of
+sealed-caught = handle {
+    extend String with Label-Of {
+        label-of = s -> s
+    }
+    "unexpected"
+} {
+    | Protocol-Sealed { protocol: p } -> "sealed:" + p
+}
+
+(
+    (a, b, c, d, fl, cl, rd, sq, el, tr, conv, p-ok, p-err, pf-ok),
+    bw,
+    (r-keys, r-has, map-get (cfg-map, "user")),
+    (
+        map-get (sel.selected, "host"),
+        map-get (sel.selected, "port"),
+        sel.missing,
+        map-keys sel.excess,
+        map-has (sel-all.selected, "extra"),
+        sel-all.missing,
+    ),
+    (label-of 7, sealed-caught),
+)
+"#;
+    let (closure, _) =
+        compile_with_prelude_checked(Source::source(src)).expect("program should typecheck");
+    assert!(closure.lambda.verify());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::Tuple(vec![
+            Data::Tuple(vec![
+                Data::Integer(42),
+                Data::Integer(3),
+                Data::Float(7.5),
+                Data::Integer(100),
+                Data::Integer(3),
+                Data::Integer(4),
+                Data::Integer(4),
+                Data::Integer(9),
+                Data::Integer(4),
+                Data::Integer(1),
+                Data::Integer(19),
+                Data::Integer(42),
+                Data::Boolean(true),
+                Data::Integer(4),
+            ]),
+            Data::Tuple(vec![
+                Data::Integer(8),
+                Data::Integer(14),
+                Data::Integer(6),
+                Data::Integer(16),
+                Data::Integer(8),
+                Data::Integer(-1),
+            ]),
+            Data::Tuple(vec![
+                Data::list(vec![
+                    Data::String("host".into()),
+                    Data::String("user".into()),
+                ]),
+                Data::Tuple(vec![Data::Boolean(true), Data::Boolean(false)]),
+                Data::Label("Some".into(), Box::new(Data::String("admin".into()))),
+            ]),
+            Data::Tuple(vec![
+                Data::Label("Some".into(), Box::new(Data::String("db.local".into()))),
+                Data::Label("Some".into(), Box::new(Data::String("5432".into()))),
+                Data::list(vec![Data::String("db".into())]),
+                Data::list(vec![Data::String("extra".into())]),
+                Data::Boolean(true),
+                Data::list(vec![Data::String("db".into())]),
+            ]),
+            Data::Tuple(vec![
+                Data::String("int:7".into()),
+                Data::String("sealed:Label-Of".into()),
+            ]),
+        ])
+    );
+
+    // Soundness: `record-to-map` statically rejects heterogeneous records!
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "record-to-map { host: \"localhost\", port: 5432 }"
+        ))
+        .is_err(),
+        "record-to-map on heterogeneous record must be rejected statically"
+    );
+    // Soundness: `seal-protocol` statically rejects non-protocol arguments!
+    assert!(
+        typecheck_with_prelude(Source::source("seal-protocol 42")).is_err(),
+        "seal-protocol on Int must be rejected statically"
+    );
+}

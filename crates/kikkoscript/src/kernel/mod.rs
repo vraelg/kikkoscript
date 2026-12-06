@@ -41,6 +41,11 @@ pub struct ReadEnv(pub String);
 #[effect(name = "Read-File")]
 pub struct ReadFile(pub String);
 
+/// Deterministic seedable PRNG host capability (`effect Random`; invoked as
+/// `Random ()` -> `Int`). Configured via `Host::with_seed`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+pub struct Random(pub ());
+
 /// Handles the standard kernel effects (`Write`, `Show`, `Choice`), writing
 /// `Write` payloads to `writer`. Returns `None` if `effect` is not one of the
 /// standard kernel effects so a host can chain its own custom handlers.

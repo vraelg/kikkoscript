@@ -494,3 +494,70 @@ make-and-run ()
     );
 }
 
+#[test]
+fn deterministic_effect_trace_record_replay_and_seeded_random() {
+    use std::collections::BTreeMap;
+
+    let script = r#"
+effect Read-Env
+effect Random
+effect Write
+
+env-tag = unwrap-option ("dev", Read-Env "APP_ENV")
+r1 = Random ()
+r2 = Random ()
+warn (Audit-Note { step: 1 })
+recovered = restart (raise (Missing-Rate { key: "usd" })) {
+    | use-value v -> v
+}
+Write (env-tag + ":" + to-string recovered)
+(env-tag, r1, r2, recovered)
+"#;
+
+    let mut env = BTreeMap::new();
+    env.insert("APP_ENV".to_string(), "prod".to_string());
+    let mut out = Vec::new();
+
+    // 1. Live recorded run with real capabilities + deterministic seed + restart hook.
+    let (live_val, trace) = {
+        let mut live_host = Host::sandbox(100_000)
+            .with_env_map(env)
+            .with_seed(1337)
+            .with_io(&mut out)
+            .on_condition(|eff| {
+                if eff.restarts().iter().any(|r| r == "use-value") {
+                    Some(Ok(ResumeSignal::InvokeRestart(
+                        "use-value".into(),
+                        Data::Integer(99),
+                    )))
+                } else {
+                    None
+                }
+            });
+        live_host.eval_str_recorded(script).unwrap()
+    };
+
+    assert_eq!(String::from_utf8(out).unwrap(), "prod:99");
+    assert_eq!(trace.events.len(), 6);
+    assert_eq!(trace.events[0].name, "Read-Env");
+    assert_eq!(trace.events[1].name, "Random");
+    assert_eq!(trace.events[2].name, "Random");
+    assert!(trace.events[3].is_warning);
+    assert!(trace.events[4].is_condition);
+    assert_eq!(trace.events[5].name, "Write");
+
+    // 2. Deterministic offline replay on a BARE Host with ZERO capabilities!
+    let bare_host = Host::sandbox(100_000);
+    let replayed = bare_host.replay_str(script, &trace).unwrap();
+    assert_eq!(replayed, live_val);
+
+    // 3. Replaying a diverged script detects mismatch cleanly!
+    let diverged = script.replace("APP_ENV", "OTHER_ENV");
+    let err = bare_host.replay_str(&diverged, &trace).unwrap_err();
+    assert!(
+        matches!(err, HostError::ReplayDivergence(ref m) if m.contains("diverged")),
+        "expected ReplayDivergence, got {:?}",
+        err
+    );
+}
+

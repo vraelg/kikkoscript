@@ -119,7 +119,8 @@ pub use compiler::{
 };
 pub use format::format_source;
 pub use host::{
-    Host, HostError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
+    EffectEvent, EffectTrace, Host, HostError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES,
+    SANDBOX_MEMORY_BUDGET,
 };
 pub use kikkoscript_derive::Effect;
 pub use prelude::{

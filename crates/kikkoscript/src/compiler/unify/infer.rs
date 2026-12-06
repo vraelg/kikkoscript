@@ -760,6 +760,77 @@ impl Unifier {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::String)
             }
+            Builtin::Abs => {
+                let n = self.fresh_ty_var(VarKind::Numeric);
+                pure_fn(self, n.clone(), n)
+            }
+            Builtin::Min | Builtin::Max => {
+                let n = self.fresh_ty_var(VarKind::Numeric);
+                pure_fn(self, Ty::Tuple(vec![n.clone(), n.clone()]), n)
+            }
+            Builtin::Clamp => {
+                let n = self.fresh_ty_var(VarKind::Numeric);
+                pure_fn(self, Ty::Tuple(vec![n.clone(), n.clone(), n.clone()]), n)
+            }
+            Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::FloatToInt => {
+                pure_fn(self, Ty::Float, Ty::Int)
+            }
+            Builtin::Sqrt
+            | Builtin::Exp
+            | Builtin::Ln
+            | Builtin::Sin
+            | Builtin::Cos
+            | Builtin::Tan => pure_fn(self, Ty::Float, Ty::Float),
+            Builtin::IntToFloat => pure_fn(self, Ty::Int, Ty::Float),
+            Builtin::ParseInt => {
+                let mut fields = BTreeMap::new();
+                fields.insert("Ok".to_string(), Ty::Int);
+                fields.insert("Err".to_string(), Ty::String);
+                let tail = Some(self.fresh_field_row_var());
+                pure_fn(
+                    self,
+                    Ty::String,
+                    Ty::Variant(FieldRow::from_fields(fields, tail)),
+                )
+            }
+            Builtin::ParseFloat => {
+                let mut fields = BTreeMap::new();
+                fields.insert("Ok".to_string(), Ty::Float);
+                fields.insert("Err".to_string(), Ty::String);
+                let tail = Some(self.fresh_field_row_var());
+                pure_fn(
+                    self,
+                    Ty::String,
+                    Ty::Variant(FieldRow::from_fields(fields, tail)),
+                )
+            }
+            Builtin::BitAnd
+            | Builtin::BitOr
+            | Builtin::BitXor
+            | Builtin::BitShl
+            | Builtin::BitShr => pure_fn(self, Ty::Tuple(vec![Ty::Int, Ty::Int]), Ty::Int),
+            Builtin::BitNot => pure_fn(self, Ty::Int, Ty::Int),
+            Builtin::RecordKeys => {
+                let row = self.fresh_field_row();
+                pure_fn(self, Ty::Record(row), Ty::List(Box::new(Ty::String)))
+            }
+            Builtin::RecordHas => {
+                let row = self.fresh_field_row();
+                pure_fn(self, Ty::Tuple(vec![Ty::Record(row), Ty::String]), Ty::Bool)
+            }
+            Builtin::RecordToMap => {
+                let row = self.fresh_field_row();
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(
+                    self,
+                    Ty::Record(row),
+                    Ty::Map(Box::new(Ty::String), Box::new(v)),
+                )
+            }
+            Builtin::SealProtocol => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, a, Ty::Unit)
+            }
         }
     }
 
@@ -818,6 +889,36 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
+        // Soundness check for `record-to-map` and `seal-protocol` calls:
+        if let SST::Base(Base::Builtin(Builtin::RecordToMap)) = &fun.item {
+            let arg_ty = self.infer(arg, eff)?;
+            let open_row = self.fresh_field_row();
+            self.unify(&arg_ty, &Ty::Record(open_row), &arg.span)?;
+            let val_ty = self.fresh_ty_var(VarKind::Any);
+            if let Ty::Record(row) = self.prune_ty(&arg_ty) {
+                let (fields, _) = self.flatten_field_row(&row);
+                for field_ty in fields.values() {
+                    self.unify(field_ty, &val_ty, &arg.span)?;
+                }
+            }
+            return Ok(Ty::Map(Box::new(Ty::String), Box::new(val_ty)));
+        }
+        if let SST::Base(Base::Builtin(Builtin::SealProtocol)) = &fun.item {
+            let arg_ty = self.infer(arg, eff)?;
+            match self.prune_ty(&arg_ty) {
+                Ty::ProtocolHandle { .. } | Ty::Var(_) => return Ok(Ty::Unit),
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "`seal-protocol` expects a protocol handle, found `{}`",
+                            self.resolve_ty(&other)
+                        ),
+                        &arg.span,
+                    ))
+                }
+            }
+        }
+
         // Direct nominal label or declared ADT constructor application:
         // `Leaf 42`, `Branch [Leaf 1]`, `Some 42`, `Not-Found { item-id: 404 }`
         if let SST::Base(Base::Label(_, tag)) = &fun.item {

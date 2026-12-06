@@ -398,6 +398,43 @@ map-select-keys = (coll, keys) -> reduce (
 
 set-is-subset = (sub, sup) -> every (item -> set-has (sup, item), set-to-list sub)
 
+# Data-driven boundary map selector (Clojure 1.13 `:select` / `:missing` / `:excess`):
+# `spec` is `{ required: [k], defaults: Map k v }` and `coll` is `Map k v`.
+# Returns `{ selected: Map k v, missing: [k], excess: Map k v }`.
+select-map = (spec, coll) -> {
+    default-keys = map-keys spec.defaults
+    allowed = set-union (set-from spec.required, set-from default-keys)
+    selected = reduce (
+        spec.defaults,
+        (acc, key) -> match map-get (coll, key) {
+            | Some value -> map-assoc (acc, key, value)
+            | None       -> acc
+        },
+        set-to-list allowed,
+    )
+    missing = filter (
+        key -> not (map-has (selected, key)),
+        spec.required,
+    )
+    excess = map-filter (
+        (key, _) -> not (set-has (allowed, key)),
+        coll,
+    )
+    { selected: selected, missing: missing, excess: excess }
+}
+
+# Data-driven open map selector (Clojure 1.13 `:all` / `:missing`):
+# Retains every key in `coll`, fills absent defaults from `spec.defaults`, and
+# lists any missing keys from `spec.required`.
+select-all-map = (spec, coll) -> {
+    merged = map-merge (spec.defaults, coll)
+    missing = filter (
+        key -> not (map-has (merged, key)),
+        spec.required,
+    )
+    { selected: merged, missing: missing }
+}
+
 # --- Pure UTF-8 String Helpers -----------------------------------------------
 
 str-is-empty = text -> str-len text == 0

@@ -407,6 +407,199 @@ impl Fiber {
                     Ok(Data::String(rendered))
                 }
             },
+            Builtin::Abs => match arg {
+                Data::Integer(n) => n.checked_abs().map(Data::Integer).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in `abs`",
+                        vec![span.clone()],
+                    )
+                }),
+                Data::Float(f) => Ok(Data::Float(f.abs())),
+                other => Err(type_err(&format!(
+                    "`abs` expects an Int or Float, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::Min => {
+                let (a, b) = expect_tuple2(arg, "min")?;
+                match (a, b) {
+                    (Data::Integer(x), Data::Integer(y)) => Ok(Data::Integer(x.min(y))),
+                    (Data::Float(x), Data::Float(y)) => Ok(Data::Float(x.min(y))),
+                    (x, y) => Err(type_err(&format!(
+                        "`min` expects matching Int or Float pair, found '{}' and '{}'",
+                        x, y
+                    ))),
+                }
+            }
+            Builtin::Max => {
+                let (a, b) = expect_tuple2(arg, "max")?;
+                match (a, b) {
+                    (Data::Integer(x), Data::Integer(y)) => Ok(Data::Integer(x.max(y))),
+                    (Data::Float(x), Data::Float(y)) => Ok(Data::Float(x.max(y))),
+                    (x, y) => Err(type_err(&format!(
+                        "`max` expects matching Int or Float pair, found '{}' and '{}'",
+                        x, y
+                    ))),
+                }
+            }
+            Builtin::Clamp => {
+                let (v, lo, hi) = expect_tuple3(arg, "clamp")?;
+                match (v, lo, hi) {
+                    (Data::Integer(x), Data::Integer(a), Data::Integer(b)) => {
+                        let (min_b, max_b) = if a <= b { (a, b) } else { (b, a) };
+                        Ok(Data::Integer(x.clamp(min_b, max_b)))
+                    }
+                    (Data::Float(x), Data::Float(a), Data::Float(b)) => {
+                        let (min_b, max_b) = if a <= b { (a, b) } else { (b, a) };
+                        Ok(Data::Float(x.clamp(min_b, max_b)))
+                    }
+                    (x, a, b) => Err(type_err(&format!(
+                        "`clamp` expects 3 matching numbers, found '{}', '{}', '{}'",
+                        x, a, b
+                    ))),
+                }
+            }
+            Builtin::Floor => match arg {
+                Data::Float(f) => Ok(Data::Integer(f.floor() as i64)),
+                other => Err(type_err(&format!("`floor` expects a Float, found '{}'", other))),
+            },
+            Builtin::Ceil => match arg {
+                Data::Float(f) => Ok(Data::Integer(f.ceil() as i64)),
+                other => Err(type_err(&format!("`ceil` expects a Float, found '{}'", other))),
+            },
+            Builtin::Round => match arg {
+                Data::Float(f) => Ok(Data::Integer(f.round() as i64)),
+                other => Err(type_err(&format!("`round` expects a Float, found '{}'", other))),
+            },
+            Builtin::Sqrt => match arg {
+                Data::Float(f) => Ok(Data::Float(f.sqrt())),
+                other => Err(type_err(&format!("`sqrt` expects a Float, found '{}'", other))),
+            },
+            Builtin::Exp => match arg {
+                Data::Float(f) => Ok(Data::Float(f.exp())),
+                other => Err(type_err(&format!("`exp` expects a Float, found '{}'", other))),
+            },
+            Builtin::Ln => match arg {
+                Data::Float(f) => Ok(Data::Float(f.ln())),
+                other => Err(type_err(&format!("`ln` expects a Float, found '{}'", other))),
+            },
+            Builtin::Sin => match arg {
+                Data::Float(f) => Ok(Data::Float(f.sin())),
+                other => Err(type_err(&format!("`sin` expects a Float, found '{}'", other))),
+            },
+            Builtin::Cos => match arg {
+                Data::Float(f) => Ok(Data::Float(f.cos())),
+                other => Err(type_err(&format!("`cos` expects a Float, found '{}'", other))),
+            },
+            Builtin::Tan => match arg {
+                Data::Float(f) => Ok(Data::Float(f.tan())),
+                other => Err(type_err(&format!("`tan` expects a Float, found '{}'", other))),
+            },
+            Builtin::IntToFloat => match arg {
+                Data::Integer(n) => Ok(Data::Float(n as f64)),
+                other => Err(type_err(&format!(
+                    "`int-to-float` expects an Int, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::FloatToInt => match arg {
+                Data::Float(f) => Ok(Data::Integer(f as i64)),
+                other => Err(type_err(&format!(
+                    "`float-to-int` expects a Float, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::ParseInt => {
+                let s = expect_str(arg, "parse-int")?;
+                match s.trim().parse::<i64>() {
+                    Ok(n) => Ok(Data::Label("Ok".into(), Box::new(Data::Integer(n)))),
+                    Err(e) => Ok(Data::Label("Err".into(), Box::new(Data::String(e.to_string())))),
+                }
+            }
+            Builtin::ParseFloat => {
+                let s = expect_str(arg, "parse-float")?;
+                match s.trim().parse::<f64>() {
+                    Ok(f) if f.is_finite() => {
+                        Ok(Data::Label("Ok".into(), Box::new(Data::Float(f))))
+                    }
+                    Ok(_) => Ok(Data::Label(
+                        "Err".into(),
+                        Box::new(Data::String("non-finite float literal".into())),
+                    )),
+                    Err(e) => Ok(Data::Label("Err".into(), Box::new(Data::String(e.to_string())))),
+                }
+            }
+            Builtin::BitAnd => {
+                let (a, b) = expect_tuple2(arg, "bit-and")?;
+                Ok(Data::Integer(expect_int(a, "bit-and")? & expect_int(b, "bit-and")?))
+            }
+            Builtin::BitOr => {
+                let (a, b) = expect_tuple2(arg, "bit-or")?;
+                Ok(Data::Integer(expect_int(a, "bit-or")? | expect_int(b, "bit-or")?))
+            }
+            Builtin::BitXor => {
+                let (a, b) = expect_tuple2(arg, "bit-xor")?;
+                Ok(Data::Integer(expect_int(a, "bit-xor")? ^ expect_int(b, "bit-xor")?))
+            }
+            Builtin::BitNot => Ok(Data::Integer(!expect_int(arg, "bit-not")?)),
+            Builtin::BitShl => {
+                let (a, b) = expect_tuple2(arg, "bit-shl")?;
+                let lhs = expect_int(a, "bit-shl")?;
+                let shift = (expect_int(b, "bit-shl")? as u32) & 63;
+                Ok(Data::Integer(lhs.wrapping_shl(shift)))
+            }
+            Builtin::BitShr => {
+                let (a, b) = expect_tuple2(arg, "bit-shr")?;
+                let lhs = expect_int(a, "bit-shr")?;
+                let shift = (expect_int(b, "bit-shr")? as u32) & 63;
+                Ok(Data::Integer(lhs.wrapping_shr(shift)))
+            }
+            Builtin::RecordKeys => match arg {
+                Data::Record(rec) => {
+                    self.charge_bytes(rec.len().saturating_mul(std::mem::size_of::<Data>() + 16))?;
+                    Ok(Data::list(rec.keys().cloned().map(Data::String).collect()))
+                }
+                other => Err(type_err(&format!(
+                    "`record-keys` expects a Record, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::RecordHas => {
+                let (r_data, k_data) = expect_tuple2(arg, "record-has")?;
+                let key = expect_str(k_data, "record-has")?;
+                match r_data {
+                    Data::Record(rec) => Ok(Data::Boolean(rec.contains_key(&key))),
+                    other => Err(type_err(&format!(
+                        "`record-has` expects a Record, found '{}'",
+                        other
+                    ))),
+                }
+            }
+            Builtin::RecordToMap => match arg {
+                Data::Record(rec) => {
+                    self.charge_bytes(rec.len().saturating_mul(std::mem::size_of::<Data>() + 32))?;
+                    let mut out = BTreeMap::new();
+                    for (k, v) in rec.iter() {
+                        out.insert(Data::String(k.clone()), v.clone());
+                    }
+                    Ok(Data::map(out))
+                }
+                other => Err(type_err(&format!(
+                    "`record-to-map` expects a Record, found '{}'",
+                    other
+                ))),
+            },
+            Builtin::SealProtocol => match arg {
+                Data::Protocol(proto) => {
+                    proto.0.seal();
+                    Ok(Data::Unit)
+                }
+                other => Err(type_err(&format!(
+                    "`seal-protocol` expects a Protocol handle, found '{}'",
+                    other
+                ))),
+            },
         }
     }
 

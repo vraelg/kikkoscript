@@ -39,7 +39,7 @@ use crate::{
     compile, compile_checked, compile_module, compile_module_checked, compile_module_with_prelude,
     compile_module_with_prelude_checked, compile_with_prelude, compile_with_prelude_checked,
     compiler::syntax::Syntax,
-    kernel::{self, ReadEnv, ReadFile},
+    kernel::{self, Random, ReadEnv, ReadFile},
     vm::{
         fiber::{Fiber, ResumeSignal, DEFAULT_MAX_FRAMES},
         trace::Trace,
@@ -70,6 +70,27 @@ pub enum HostError {
         expected: &'static str,
         actual: Data,
     },
+    /// Recorded [`EffectTrace`] replay diverged from the script's actual
+    /// yielded effect sequence.
+    ReplayDivergence(String),
+}
+
+/// A single recorded host interaction captured by [`Host::eval_source_recorded`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectEvent {
+    pub name: String,
+    pub is_condition: bool,
+    pub is_warning: bool,
+    pub payload: Data,
+    pub response: ResumeSignal,
+}
+
+/// Deterministic log of every yielded effect/condition/warning and its host
+/// [`ResumeSignal`], replayable offline via [`Host::replay_source`] with zero
+/// ambient IO or registered capabilities.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EffectTrace {
+    pub events: Vec<EffectEvent>,
 }
 
 impl fmt::Display for HostError {
@@ -83,6 +104,7 @@ impl fmt::Display for HostError {
                 "Host type mismatch: expected Rust `{}` but script evaluated to `{}`",
                 expected, actual
             ),
+            HostError::ReplayDivergence(msg) => write!(f, "Effect replay divergence: {}", msg),
         }
     }
 }
@@ -93,7 +115,7 @@ impl Error for HostError {
             HostError::Syntax(err) => Some(err),
             HostError::Runtime(trace) => Some(trace),
             HostError::Io(err) => Some(err),
-            HostError::TypeMismatch { .. } => None,
+            HostError::TypeMismatch { .. } | HostError::ReplayDivergence(_) => None,
         }
     }
 }
@@ -212,6 +234,20 @@ impl<'a> Host<'a> {
                 .map(|res| res.map(ResumeSignal::Value))
         }));
         self
+    }
+
+    /// Grants a deterministic seedable `Random` host capability (`effect Random`;
+    /// calling `Random ()` yields repeatable non-negative `Int`s via SplitMix64).
+    pub fn with_seed(self, seed: u64) -> Self {
+        let mut state = seed;
+        self.on_effect::<Random, i64, _>(move |Random(())| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            Ok((z & (i64::MAX as u64)) as i64)
+        })
     }
 
     /// Grants sandboxed, read-only `Read-Env` lookups backed strictly by the
@@ -383,6 +419,26 @@ impl<'a> Host<'a> {
     /// Executes a pre-compiled [`Closure`] inside a fresh [`Fiber`] configured
     /// with this host's guardrails and registered handlers.
     pub fn run_closure(&mut self, closure: Closure) -> Result<Data, HostError> {
+        self.run_closure_inner(closure, None)
+    }
+
+    /// Executes a pre-compiled [`Closure`] while recording every yielded
+    /// effect, condition, warning, and host [`ResumeSignal`] into an
+    /// [`EffectTrace`] for deterministic offline replay.
+    pub fn run_closure_recorded(
+        &mut self,
+        closure: Closure,
+    ) -> Result<(Data, EffectTrace), HostError> {
+        let mut trace = EffectTrace::default();
+        let val = self.run_closure_inner(closure, Some(&mut trace))?;
+        Ok((val, trace))
+    }
+
+    fn run_closure_inner(
+        &mut self,
+        closure: Closure,
+        mut record: Option<&mut EffectTrace>,
+    ) -> Result<Data, HostError> {
         let mut fiber = Fiber::init(closure).with_max_frames(self.max_frames);
         if let Some(budget) = self.step_budget {
             fiber = fiber.with_step_budget(budget);
@@ -396,30 +452,150 @@ impl<'a> Host<'a> {
         let warning_handler = &mut self.warning_handler;
 
         let result = fiber.eval_with_signal_handler(|effect| {
-            if effect.is_warning() {
-                if let Some(handler) = warning_handler.as_mut() {
-                    return Some(handler(effect));
-                }
-                return Some(Ok(ResumeSignal::Value(Data::Unit)));
-            }
+            let meta = record.as_ref().map(|_| {
+                (
+                    effect.name().to_string(),
+                    effect.is_condition(),
+                    effect.is_warning(),
+                    effect.data().cloned().unwrap_or(Data::Unit),
+                )
+            });
 
-            if effect.is_condition() {
+            let outcome = if effect.is_warning() {
+                if let Some(handler) = warning_handler.as_mut() {
+                    Some(handler(effect))
+                } else {
+                    Some(Ok(ResumeSignal::Value(Data::Unit)))
+                }
+            } else if effect.is_condition() {
+                let mut handled = None;
                 for handler in condition_handlers.iter_mut() {
                     if let Some(res) = handler(effect) {
-                        return Some(res);
+                        handled = Some(res);
+                        break;
                     }
                 }
-                return None;
+                handled
+            } else {
+                let mut handled = None;
+                for handler in effect_handlers.iter_mut() {
+                    if let Some(res) = handler(effect) {
+                        handled = Some(res);
+                        break;
+                    }
+                }
+                handled
+            };
+
+            if let (Some(trace), Some((name, is_condition, is_warning, payload)), Some(Ok(sig))) =
+                (record.as_deref_mut(), meta, outcome.as_ref())
+            {
+                trace.events.push(EffectEvent {
+                    name,
+                    is_condition,
+                    is_warning,
+                    payload,
+                    response: sig.clone(),
+                });
             }
 
-            for handler in effect_handlers.iter_mut() {
-                if let Some(res) = handler(effect) {
-                    return Some(res);
-                }
-            }
-            None
+            outcome
         })?;
         Ok(result)
+    }
+
+    /// Deterministically replays a pre-compiled [`Closure`] against a recorded
+    /// [`EffectTrace`] with zero real host capabilities, returning
+    /// [`HostError::ReplayDivergence`] if the script yields a different effect
+    /// name, kind, payload, or count than recorded.
+    pub fn replay_closure(
+        &self,
+        closure: Closure,
+        trace: &EffectTrace,
+    ) -> Result<Data, HostError> {
+        let mut fiber = Fiber::init(closure).with_max_frames(self.max_frames);
+        if let Some(budget) = self.step_budget {
+            fiber = fiber.with_step_budget(budget);
+        }
+        if let Some(mem_budget) = self.memory_budget {
+            fiber = fiber.with_memory_budget(mem_budget);
+        }
+
+        let mut cursor = 0usize;
+        let mut divergence: Option<String> = None;
+
+        let res = fiber.eval_with_signal_handler(|effect| {
+            let actual_name = effect.name().to_string();
+            let actual_payload = effect.data().cloned().unwrap_or(Data::Unit);
+            let Some(expected) = trace.events.get(cursor) else {
+                let msg = format!(
+                    "Script yielded unexpected extra effect `{}` ({}) at event #{} (trace ended after {} event(s))",
+                    actual_name, actual_payload, cursor, trace.events.len()
+                );
+                divergence = Some(msg.clone());
+                return Some(Err(msg));
+            };
+            if expected.name != actual_name
+                || expected.is_condition != effect.is_condition()
+                || expected.is_warning != effect.is_warning()
+                || expected.payload != actual_payload
+            {
+                let msg = format!(
+                    "Replay diverged at event #{}: expected `{}` ({}), observed `{}` ({})",
+                    cursor, expected.name, expected.payload, actual_name, actual_payload
+                );
+                divergence = Some(msg.clone());
+                return Some(Err(msg));
+            }
+            cursor += 1;
+            Some(Ok(expected.response.clone()))
+        });
+
+        if let Some(msg) = divergence {
+            return Err(HostError::ReplayDivergence(msg));
+        }
+        let val = res?;
+        if cursor != trace.events.len() {
+            return Err(HostError::ReplayDivergence(format!(
+                "Script completed after {} effect(s), leaving {} unconsumed event(s) in trace",
+                cursor,
+                trace.events.len() - cursor
+            )));
+        }
+        Ok(val)
+    }
+
+    /// Compiles and executes a [`Source`], returning both the resulting [`Data`]
+    /// and its recorded [`EffectTrace`].
+    pub fn eval_source_recorded(
+        &mut self,
+        source: Arc<Source>,
+    ) -> Result<(Data, EffectTrace), HostError> {
+        let closure = self.compile_source(source)?;
+        self.run_closure_recorded(closure)
+    }
+
+    /// Compiles and executes an inline KikkoScript snippet while recording its
+    /// [`EffectTrace`].
+    pub fn eval_str_recorded(&mut self, code: &str) -> Result<(Data, EffectTrace), HostError> {
+        self.eval_source_recorded(Source::source(code))
+    }
+
+    /// Compiles and deterministically replays a [`Source`] against a recorded
+    /// [`EffectTrace`] with zero real host capabilities.
+    pub fn replay_source(
+        &self,
+        source: Arc<Source>,
+        trace: &EffectTrace,
+    ) -> Result<Data, HostError> {
+        let closure = self.compile_source(source)?;
+        self.replay_closure(closure, trace)
+    }
+
+    /// Compiles and deterministically replays an inline KikkoScript snippet
+    /// against a recorded [`EffectTrace`].
+    pub fn replay_str(&self, code: &str, trace: &EffectTrace) -> Result<Data, HostError> {
+        self.replay_source(Source::source(code), trace)
     }
 
     /// Compiles and executes a [`Source`], returning raw KikkoScript [`Data`].
