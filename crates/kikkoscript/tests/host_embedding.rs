@@ -349,3 +349,148 @@ recovered = first []
     let _ = fs::remove_dir_all(&sandbox_base);
 }
 
+#[test]
+fn security_hardening_macro_dos_oom_bomb_read_cap_and_protocol_drop() {
+    // 1. Compile-time infinite tail-recursive macro DoS is halted by macro step budget.
+    let mut sandbox = Host::sandbox(10_000);
+    let macro_err = sandbox
+        .eval_str(
+            r#"
+macro hang = [] -> {
+    spin = x -> spin x
+    spin 0
+}
+hang
+"#,
+        )
+        .unwrap_err();
+    match macro_err {
+        HostError::Syntax(err) => {
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains("Budget") || rendered.contains("step"),
+                "expected macro step-budget error, got:\n{}",
+                rendered
+            );
+        }
+        other => panic!("expected compile-time Syntax error for infinite macro, got {:?}", other),
+    }
+
+    // 2. Exponential 30-step string doubling OOM bomb is halted by memory budget
+    //    well before allocating gigabytes.
+    let mut mem_sandbox = Host::sandbox(50_000).with_memory_budget(64 * 1024);
+    let oom_err = mem_sandbox
+        .eval_str(
+            r#"
+blow = (n, s) -> if n == 0 { s } else { blow (n - 1, s + s) }
+blow (30, "AAAA")
+"#,
+        )
+        .unwrap_err();
+    match oom_err {
+        HostError::Runtime(trace) => assert!(
+            trace.to_string().contains("Memory budget exceeded"),
+            "expected Memory budget exceeded trace, got:\n{}",
+            trace
+        ),
+        other => panic!("expected Runtime memory budget error, got {:?}", other),
+    }
+
+    // 2b. `str-replace` amplification bomb is caught BEFORE allocating giant string.
+    let amp_err = mem_sandbox
+        .eval_str(
+            r#"
+big = str-repeat ("x", 500)
+str-replace (big, "x", big)
+"#,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(amp_err, HostError::Runtime(ref t) if t.to_string().contains("Memory budget exceeded")),
+        "expected Memory budget exceeded on str-replace amplification, got {:?}",
+        amp_err
+    );
+
+    // 3. `Host::with_read_root_max_bytes` rejects oversized files cleanly as `Err`.
+    let tmp = std::env::temp_dir().join(format!(
+        "kikkoscript-read-cap-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("small.txt"), "hello").unwrap();
+    fs::write(tmp.join("huge.txt"), "x".repeat(256)).unwrap();
+
+    let mut read_host = Host::sandbox(50_000).with_read_root_max_bytes(&tmp, 32);
+    let (small_ok, huge_err): (Result<String, String>, Result<String, String>) = read_host
+        .eval_str_as(
+            r#"
+effect Read-File
+(Read-File "small.txt", Read-File "huge.txt")
+"#,
+        )
+        .unwrap();
+    assert_eq!(small_ok, Ok("hello".to_string()));
+    assert!(
+        huge_err
+            .as_ref()
+            .err()
+            .is_some_and(|m| m.contains("exceeds sandbox read limit")),
+        "expected oversized file error, got {:?}",
+        huge_err
+    );
+    let _ = fs::remove_dir_all(&tmp);
+
+    // 4. Local recursively extended `protocol` drops with ZERO `Arc` cycle leak!
+    let proto_handle_data = Host::new()
+        .eval_str(
+            r#"
+type Node =
+    | Tip Int
+    | Fork [Node]
+
+make-and-run = () -> {
+    protocol Show-Node = {
+        show-node: a -> String
+    }
+    extend Node with Show-Node {
+        show-node = n -> match n {
+            | Tip x -> to-string x
+            | Fork kids -> "[" + str-join (",", map (show-node, kids)) + "]"
+        }
+    }
+    (Show-Node, show-node (Fork [Tip 1, Fork [Tip 2, Tip 3]]))
+}
+
+make-and-run ()
+"#,
+        )
+        .unwrap();
+    let (proto_handle, rendered) = match proto_handle_data {
+        Data::Tuple(mut items) => {
+            let s = items.pop().unwrap();
+            let p = items.pop().unwrap();
+            (p, s)
+        }
+        other => panic!("expected 2-tuple, got {:?}", other),
+    };
+    assert_eq!(rendered, Data::String("[1,[2,3]]".into()));
+    let weak_inner = match proto_handle {
+        Data::Protocol(ref h) => std::sync::Arc::downgrade(&h.0),
+        other => panic!("expected Data::Protocol, got {:?}", other),
+    };
+    assert_eq!(
+        weak_inner.strong_count(),
+        1,
+        "only the returned ProtocolHandle should hold a strong reference (recursive impl must hold Weak)"
+    );
+    drop(proto_handle);
+    assert_eq!(
+        weak_inner.strong_count(),
+        0,
+        "local recursive protocol must drop with zero Arc reference cycles!"
+    );
+}
+

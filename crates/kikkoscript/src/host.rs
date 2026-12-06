@@ -48,6 +48,10 @@ use crate::{
 
 /// Default call-stack frame limit used by [`Host::sandbox`].
 pub const SANDBOX_MAX_FRAMES: usize = 256;
+/// Default cumulative heap allocation budget (16 MiB) used by [`Host::sandbox`].
+pub const SANDBOX_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
+/// Default maximum readable file size (4 MiB) enforced by [`Host::with_read_root`].
+pub const SANDBOX_MAX_READ_BYTES: usize = 4 * 1024 * 1024;
 
 /// Unified error type returned by [`Host`] compilation, sandboxing, and
 /// execution methods. Implements `std::error::Error + Send + Sync`.
@@ -124,6 +128,7 @@ pub struct Host<'a> {
     typecheck: bool,
     max_frames: usize,
     step_budget: Option<usize>,
+    memory_budget: Option<usize>,
     effect_handlers: Vec<EffectHandler<'a>>,
     condition_handlers: Vec<ConditionHandler<'a>>,
     warning_handler: Option<WarningHandler<'a>>,
@@ -145,6 +150,7 @@ impl<'a> Host<'a> {
             typecheck: true,
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
+            memory_budget: None,
             effect_handlers: Vec::new(),
             condition_handlers: Vec::new(),
             warning_handler: None,
@@ -152,12 +158,13 @@ impl<'a> Host<'a> {
     }
 
     /// Creates a resource-bounded [`Host`] suitable for running untrusted or
-    /// plugin scripts, capping VM steps to `step_budget` and call frames to
-    /// [`SANDBOX_MAX_FRAMES`].
+    /// plugin scripts, capping VM steps to `step_budget`, call frames to
+    /// [`SANDBOX_MAX_FRAMES`], and heap growth to [`SANDBOX_MEMORY_BUDGET`].
     pub fn sandbox(step_budget: usize) -> Self {
         Host::new()
             .with_max_frames(SANDBOX_MAX_FRAMES)
             .with_step_budget(step_budget)
+            .with_memory_budget(SANDBOX_MEMORY_BUDGET)
     }
 
     /// Enables or disables automatic injection of KikkoScript's standard
@@ -186,6 +193,12 @@ impl<'a> Host<'a> {
         self
     }
 
+    /// Sets a cumulative heap allocation budget (in bytes) per script invocation.
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget = Some(bytes);
+        self
+    }
+
     /// Grants the standard kernel IO effects (`Write`, `Show`, `Choice`),
     /// routing `Write` payloads into `writer`.
     pub fn with_io(mut self, writer: &'a mut dyn io::Write) -> Self {
@@ -211,10 +224,20 @@ impl<'a> Host<'a> {
     }
 
     /// Grants sandboxed, read-only `Read-File` access jailed strictly within
-    /// `root_dir`. Relative paths are resolved under `root_dir` and verified
-    /// via canonicalization so `..` traversal and symlink escapes are rejected
-    /// cleanly as `Err "..."` values in KikkoScript.
+    /// `root_dir`, enforcing [`SANDBOX_MAX_READ_BYTES`] and rejecting symlinks
+    /// escaping `root_dir`, directories, FIFOs, sockets, and device nodes.
     pub fn with_read_root(self, root_dir: impl AsRef<Path>) -> Self {
+        self.with_read_root_max_bytes(root_dir, SANDBOX_MAX_READ_BYTES)
+    }
+
+    /// Like [`Host::with_read_root`], with an explicit maximum readable file
+    /// size in bytes.
+    pub fn with_read_root_max_bytes(
+        self,
+        root_dir: impl AsRef<Path>,
+        max_bytes: usize,
+    ) -> Self {
+        use std::io::Read;
         let root: PathBuf = root_dir.as_ref().to_path_buf();
         self.on_effect::<ReadFile, Result<String, String>, _>(move |ReadFile(rel)| {
             let rel_path = Path::new(&rel);
@@ -239,9 +262,42 @@ impl<'a> Host<'a> {
                     rel
                 )));
             }
-            match fs::read_to_string(&canonical_target) {
+            let file = match fs::File::open(&canonical_target) {
+                Ok(f) => f,
+                Err(err) => return Ok(Err(format!("Unable to open '{}': {}", rel, err))),
+            };
+            let meta = match file.metadata() {
+                Ok(m) => m,
+                Err(err) => return Ok(Err(format!("Unable to inspect '{}': {}", rel, err))),
+            };
+            if !meta.is_file() {
+                return Ok(Err(format!(
+                    "Access denied: '{}' is not a regular file",
+                    rel
+                )));
+            }
+            if meta.len() > max_bytes as u64 {
+                return Ok(Err(format!(
+                    "Access denied: '{}' exceeds sandbox read limit ({} > {} bytes)",
+                    rel,
+                    meta.len(),
+                    max_bytes
+                )));
+            }
+            let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+            let mut limited = file.take((max_bytes as u64).saturating_add(1));
+            if let Err(err) = limited.read_to_end(&mut buf) {
+                return Ok(Err(format!("Unable to read '{}': {}", rel, err)));
+            }
+            if buf.len() > max_bytes {
+                return Ok(Err(format!(
+                    "Access denied: '{}' exceeds sandbox read limit ({} bytes)",
+                    rel, max_bytes
+                )));
+            }
+            match String::from_utf8(buf) {
                 Ok(contents) => Ok(Ok(contents)),
-                Err(err) => Ok(Err(format!("Unable to read '{}': {}", rel, err))),
+                Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", rel, err))),
             }
         })
     }
@@ -330,6 +386,9 @@ impl<'a> Host<'a> {
         let mut fiber = Fiber::init(closure).with_max_frames(self.max_frames);
         if let Some(budget) = self.step_budget {
             fiber = fiber.with_step_budget(budget);
+        }
+        if let Some(mem_budget) = self.memory_budget {
+            fiber = fiber.with_memory_budget(mem_budget);
         }
 
         let effect_handlers = &mut self.effect_handlers;

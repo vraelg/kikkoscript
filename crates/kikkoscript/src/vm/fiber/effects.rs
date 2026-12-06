@@ -6,8 +6,8 @@ use std::{
 
 use crate::{
     common::{
-        closure::Closure,
-        data::{ContinuationHandle, Data, ProtocolHandle},
+        closure::{Closure, Upvalue},
+        data::{ContinuationHandle, Data, ProtocolHandle, ProtocolRef},
         effect::{Effect, EffectId},
         number::build_number,
         opcode::Opcode,
@@ -92,8 +92,11 @@ impl Fiber {
         tail_locals: Option<usize>,
     ) -> Result<Tick, Trace> {
         child.step_budget = self.step_budget;
+        child.memory_budget = self.memory_budget;
+        child.allocated_bytes = self.allocated_bytes;
         let stepped = child.resume_signal(resume_input);
         self.step_budget = child.step_budget;
+        self.allocated_bytes = child.allocated_bytes;
         match stepped? {
             Step::Done(val) => {
                 self.stack.push_data(val);
@@ -192,8 +195,11 @@ impl Fiber {
         tail_locals: Option<usize>,
     ) -> Result<Tick, Trace> {
         child.step_budget = self.step_budget;
+        child.memory_budget = self.memory_budget;
+        child.allocated_bytes = self.allocated_bytes;
         let stepped = child.resume_signal(resume_input);
         self.step_budget = child.step_budget;
+        self.allocated_bytes = child.allocated_bytes;
         match stepped? {
             Step::Done(val) => {
                 self.stack.push_data(val);
@@ -333,20 +339,33 @@ impl Fiber {
         // get the callable and argument
         let mut callee = self.stack.pop_data();
         let arg = self.stack.pop_data();
+        let mut pinned_protocols: Vec<ProtocolHandle> = Vec::new();
 
         let fun = loop {
             match callee {
                 Data::Closure(c) => break *c,
-                Data::ProtocolMethod(proto, method) => {
+                Data::ProtocolMethod(proto_ref, method) => {
+                    let Some(proto) = proto_ref.upgrade() else {
+                        return Err(Trace::error(
+                            "Protocol",
+                            &format!(
+                                "Protocol `{}.{}` is no longer alive (protocol handle was dropped)",
+                                proto_ref.name(),
+                                method
+                            ),
+                            vec![self.current_span()],
+                        ));
+                    };
                     let tag = Self::protocol_dispatch_tag(&arg).to_string();
                     let found = {
-                        let map = proto.0.impls.lock().unwrap();
+                        let map = proto.0.lock_impls();
                         map.get(&(method.clone(), tag.clone()))
                             .or_else(|| map.get(&(method.clone(), "Any".to_string())))
                             .cloned()
                     };
                     match found {
                         Some(impl_fn) => {
+                            pinned_protocols.push(proto);
                             callee = impl_fn;
                             continue;
                         }
@@ -534,6 +553,11 @@ impl Fiber {
         let tail_locals = self.tail_return_locals();
 
         self.enter_closure(fun, arg, tail_locals)?;
+        if !pinned_protocols.is_empty() {
+            if let Some(exit) = self.frame_exits.last_mut() {
+                exit.pinned_protocols.extend(pinned_protocols);
+            }
+        }
         Ok(Tick::Continue)
     }
 
@@ -594,11 +618,45 @@ impl Fiber {
             Data::Protocol(p) => p,
             other => unreachable!("Expected Data::Protocol handle, found {:?}", other),
         };
-        self.stack.push_data(Data::ProtocolMethod(proto, method));
+        self.stack
+            .push_data(Data::ProtocolMethod(ProtocolRef::strong(proto), method));
         self.done()
     }
 
-    pub(super) fn extend_protocol(&mut self) -> Result<(), Trace> {
+    /// Replaces any strong self-capture of `proto` inside a registered protocol
+    /// implementation closure with a [`ProtocolRef::Weak`] reference so local
+    /// recursively extended protocols drop cleanly with zero `Arc` cycles.
+    fn weaken_protocol_self_capture(impl_fn: Data, proto: &ProtocolHandle) -> Data {
+        match impl_fn {
+            Data::Closure(mut c) => {
+                for upval in &mut c.captures {
+                    if let Upvalue::Strong(cell) = upval {
+                        let replacement = {
+                            let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+                            match guard.as_ref() {
+                                Some(Data::ProtocolMethod(ProtocolRef::Strong(p), m))
+                                    if p.0.id == proto.0.id =>
+                                {
+                                    Some(Data::ProtocolMethod(
+                                        ProtocolRef::weak(proto),
+                                        m.clone(),
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(weak_method) = replacement {
+                            *upval = Upvalue::Strong(Arc::new(Mutex::new(Some(weak_method))));
+                        }
+                    }
+                }
+                Data::Closure(c)
+            }
+            other => other,
+        }
+    }
+
+    pub(super) fn extend_protocol(&mut self) -> Result<Tick, Trace> {
         let count = self.next_number();
         let mut pairs = Vec::with_capacity(count);
         for _ in 0..count {
@@ -626,18 +684,35 @@ impl Fiber {
             }
         };
 
-        let mut table = proto.0.impls.lock().unwrap();
+        if proto.0.is_sealed() {
+            let message = format!(
+                "Protocol `{}` is sealed and cannot be extended further",
+                proto.0.name
+            );
+            let mut fields = BTreeMap::new();
+            fields.insert("protocol".into(), Data::String(proto.0.name.clone()));
+            fields.insert("message".into(), Data::String(message));
+            self.next();
+            return Ok(Tick::Yield(Effect::condition(Data::Label(
+                "Protocol-Sealed".into(),
+                Box::new(Data::record(fields)),
+            ))));
+        }
+
+        let mut table = proto.0.lock_impls();
         for (method_name, impl_fn) in pairs {
+            let cycle_free = Self::weaken_protocol_self_capture(impl_fn, &proto);
             for tag_data in tags.iter() {
                 if let Data::String(tag) = tag_data {
-                    table.insert((method_name.clone(), tag.clone()), impl_fn.clone());
+                    table.insert((method_name.clone(), tag.clone()), cycle_free.clone());
                 }
             }
         }
         drop(table);
 
         self.stack.push_data(Data::Unit);
-        self.done()
+        self.done()?;
+        Ok(Tick::Continue)
     }
 
     /// Return a value from a function.

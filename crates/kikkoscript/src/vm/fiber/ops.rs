@@ -123,6 +123,7 @@ impl Fiber {
                 },
             )?),
             (Data::String(mut l), Data::String(r)) => {
+                self.charge_bytes(l.len().saturating_add(r.len()))?;
                 l.push_str(&r);
                 Data::String(l)
             }
@@ -131,6 +132,12 @@ impl Fiber {
                 // uniquely owned (`Arc::strong_count == 1`, enabled by static
                 // `Opcode::Move`) and moves RHS elements without cloning when
                 // `r` is also uniquely owned.
+                let needed_elems = if Arc::strong_count(&l) == 1 {
+                    r.len()
+                } else {
+                    l.len().saturating_add(r.len())
+                };
+                self.charge_bytes(needed_elems.saturating_mul(std::mem::size_of::<Data>()))?;
                 let target = Arc::make_mut(&mut l);
                 match Arc::try_unwrap(r) {
                     Ok(rhs_vec) => target.extend(rhs_vec),
@@ -590,6 +597,9 @@ impl Fiber {
                 vec![self.current_span()],
             ));
         }
+        self.charge_bytes(
+            (list.len() - start).saturating_mul(std::mem::size_of::<Data>()),
+        )?;
         let tail = list[start..].to_vec();
         self.stack.push_data(Data::List(list));
         self.stack.push_data(Data::list(tail));
@@ -630,6 +640,7 @@ impl Fiber {
 
     pub(super) fn record(&mut self) -> Result<(), Trace> {
         let count = self.next_number();
+        self.charge_bytes(count.saturating_mul(std::mem::size_of::<Data>() + 32))?;
         let mut pairs = Vec::with_capacity(count);
         for _ in 0..count {
             let val = self.stack.pop_data();
@@ -677,6 +688,12 @@ impl Fiber {
             pairs.push((key, val));
         }
         pairs.reverse();
+        let needed = if Arc::strong_count(&map) == 1 {
+            count
+        } else {
+            map.len().saturating_add(count)
+        };
+        self.charge_bytes(needed.saturating_mul(std::mem::size_of::<Data>() + 32))?;
         let target = Arc::make_mut(&mut map);
         for (k, v) in pairs {
             target.insert(k, v);

@@ -5,8 +5,8 @@ use std::{
     f64,
     fmt::{Debug, Display, Formatter, Result},
     sync::{
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+        Arc, Mutex, MutexGuard, Weak,
     },
 };
 
@@ -174,8 +174,24 @@ static NEXT_PROTOCOL_ID: AtomicU64 = AtomicU64::new(1);
 pub struct ProtocolInner {
     pub id: u64,
     pub name: String,
+    pub sealed: AtomicBool,
     /// Maps `(method_name, dispatch_tag)` to the implementation `Data::Closure`.
     pub impls: Mutex<BTreeMap<(String, String), Data>>,
+}
+
+impl ProtocolInner {
+    /// Poison-safe lock access to the protocol implementation table.
+    pub fn lock_impls(&self) -> MutexGuard<'_, BTreeMap<(String, String), Data>> {
+        self.impls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.sealed.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn seal(&self) {
+        self.sealed.store(true, AtomicOrdering::Release);
+    }
 }
 
 /// First-class, generative handle to an open protocol (`protocol Name = { ... }`).
@@ -188,8 +204,84 @@ impl ProtocolHandle {
         ProtocolHandle(Arc::new(ProtocolInner {
             id,
             name,
+            sealed: AtomicBool::new(false),
             impls: Mutex::new(BTreeMap::new()),
         }))
+    }
+}
+
+/// Strong or weak reference to a [`ProtocolHandle`] inside [`Data::ProtocolMethod`].
+///
+/// Recursive protocol extensions downgrade self-referencing method captures to
+/// [`ProtocolRef::Weak`] so local protocols drop with zero `Arc` reference cycles.
+#[derive(Clone)]
+pub enum ProtocolRef {
+    Strong(ProtocolHandle),
+    Weak {
+        id: u64,
+        name: String,
+        inner: Weak<ProtocolInner>,
+    },
+}
+
+impl ProtocolRef {
+    pub fn strong(handle: ProtocolHandle) -> Self {
+        ProtocolRef::Strong(handle)
+    }
+
+    pub fn weak(handle: &ProtocolHandle) -> Self {
+        ProtocolRef::Weak {
+            id: handle.0.id,
+            name: handle.0.name.clone(),
+            inner: Arc::downgrade(&handle.0),
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        match self {
+            ProtocolRef::Strong(h) => h.0.id,
+            ProtocolRef::Weak { id, .. } => *id,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            ProtocolRef::Strong(h) => &h.0.name,
+            ProtocolRef::Weak { name, .. } => name,
+        }
+    }
+
+    pub fn upgrade(&self) -> Option<ProtocolHandle> {
+        match self {
+            ProtocolRef::Strong(h) => Some(h.clone()),
+            ProtocolRef::Weak { inner, .. } => inner.upgrade().map(ProtocolHandle),
+        }
+    }
+}
+
+impl Debug for ProtocolRef {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "ProtocolRef({}, {:?})", self.id(), self.name())
+    }
+}
+
+impl PartialEq for ProtocolRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id()
+    }
+}
+
+impl Eq for ProtocolRef {}
+
+impl Ord for ProtocolRef {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.id().cmp(&other.id())
+    }
+}
+
+impl PartialOrd for ProtocolRef {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -249,7 +341,7 @@ pub enum Data {
     Protocol(ProtocolHandle),
 
     /// A first-class callable method bound to a [`ProtocolHandle`].
-    ProtocolMethod(ProtocolHandle, String),
+    ProtocolMethod(ProtocolRef, String),
 
     /// A first-class algebraic effect handle with a generative nominal
     /// [`EffectId`] that yields to an enclosing `handle` block or host
@@ -428,7 +520,7 @@ impl Display for Data {
             Data::Closure(_) => write!(f, "Function"),
             Data::Builtin(b) => write!(f, "Builtin({})", b.name()),
             Data::Protocol(p) => write!(f, "Protocol({})", p.0.name),
-            Data::ProtocolMethod(p, m) => write!(f, "ProtocolMethod({}.{})", p.0.name, m),
+            Data::ProtocolMethod(p, m) => write!(f, "ProtocolMethod({}.{})", p.name(), m),
             Data::Effect(_, name) => write!(f, "Effect({})", name),
             Data::Continuation(_) => write!(f, "Continuation"),
             Data::RestartInvoker(_) => write!(f, "RestartInvoker"),

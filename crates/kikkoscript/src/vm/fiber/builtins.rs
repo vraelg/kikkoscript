@@ -16,8 +16,9 @@ impl Fiber {
     /// `set-conj`, `set-disj`, `set-union`, `set-diff`) take ownership of
     /// moved `Arc` collections and reuse storage in-place via `Arc::make_mut`
     /// whenever uniquely owned.
-    pub(super) fn call_builtin(&self, builtin: Builtin, arg: Data) -> Result<Data, Trace> {
-        let type_err = |msg: &str| Trace::error("Type", msg, vec![self.current_span()]);
+    pub(super) fn call_builtin(&mut self, builtin: Builtin, arg: Data) -> Result<Data, Trace> {
+        let span = self.current_span();
+        let type_err = |msg: &str| Trace::error("Type", msg, vec![span.clone()]);
         let expect_map = |d: Data, op: &str| -> Result<Arc<BTreeMap<Data, Data>>, Trace> {
             match d {
                 Data::Map(m) => Ok(m),
@@ -273,6 +274,15 @@ impl Fiber {
                 let (s_data, delim_data) = expect_tuple2(arg, "str-split")?;
                 let s = expect_str(s_data, "str-split")?;
                 let delim = expect_str(delim_data, "str-split")?;
+                let count = if delim.is_empty() {
+                    s.chars().count()
+                } else {
+                    s.matches(&delim).count() + 1
+                };
+                self.charge_bytes(
+                    s.len()
+                        .saturating_add(count.saturating_mul(std::mem::size_of::<Data>())),
+                )?;
                 let parts: Vec<Data> = if delim.is_empty() {
                     s.chars().map(|c| Data::String(c.to_string())).collect()
                 } else {
@@ -295,9 +305,13 @@ impl Fiber {
                     }
                 };
                 let mut parts = Vec::with_capacity(items.len());
+                let mut total_bytes: usize = 0;
                 for item in items.iter() {
                     match item {
-                        Data::String(s) => parts.push(s.as_str()),
+                        Data::String(s) => {
+                            total_bytes = total_bytes.saturating_add(s.len());
+                            parts.push(s.as_str());
+                        }
                         other => {
                             return Err(type_err(&format!(
                                 "`str-join` expects a List of Strings, found element '{}'",
@@ -306,6 +320,11 @@ impl Fiber {
                         }
                     }
                 }
+                if parts.len() > 1 {
+                    total_bytes =
+                        total_bytes.saturating_add(sep.len().saturating_mul(parts.len() - 1));
+                }
+                self.charge_bytes(total_bytes)?;
                 Ok(Data::String(parts.join(&sep)))
             }
             Builtin::StrTrim => {
@@ -335,18 +354,32 @@ impl Fiber {
                 let s = expect_str(s_data, "str-replace")?;
                 let from = expect_str(from_data, "str-replace")?;
                 let to = expect_str(to_data, "str-replace")?;
+                let matches = if from.is_empty() {
+                    s.chars().count().saturating_add(1)
+                } else {
+                    s.matches(&from).count()
+                };
+                let out_bytes = s
+                    .len()
+                    .saturating_sub(matches.saturating_mul(from.len()))
+                    .saturating_add(matches.saturating_mul(to.len()));
+                self.charge_bytes(out_bytes)?;
                 Ok(Data::String(s.replace(&from, &to)))
             }
             Builtin::StrUpper => {
                 let s = expect_str(arg, "str-upper")?;
+                self.charge_bytes(s.len())?;
                 Ok(Data::String(s.to_uppercase()))
             }
             Builtin::StrLower => {
                 let s = expect_str(arg, "str-lower")?;
+                self.charge_bytes(s.len())?;
                 Ok(Data::String(s.to_lowercase()))
             }
             Builtin::StrChars => {
                 let s = expect_str(arg, "str-chars")?;
+                let n = s.chars().count();
+                self.charge_bytes(s.len().saturating_add(n.saturating_mul(std::mem::size_of::<Data>())))?;
                 let chars: Vec<Data> = s.chars().map(|c| Data::String(c.to_string())).collect();
                 Ok(Data::list(chars))
             }
@@ -362,12 +395,17 @@ impl Fiber {
                     Ok(Data::String(String::new()))
                 } else {
                     let sliced: String = s.chars().skip(lo).take(hi - lo).collect();
+                    self.charge_bytes(sliced.len())?;
                     Ok(Data::String(sliced))
                 }
             }
             Builtin::ToString => match arg {
                 Data::String(s) => Ok(Data::String(s)),
-                other => Ok(Data::String(format!("{}", other))),
+                other => {
+                    let rendered = format!("{}", other);
+                    self.charge_bytes(rendered.len())?;
+                    Ok(Data::String(rendered))
+                }
             },
         }
     }

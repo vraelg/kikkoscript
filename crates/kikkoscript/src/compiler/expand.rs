@@ -49,7 +49,15 @@ use crate::{
 
 /// Upper bound on nested / recursive macro expansions to prevent runaway
 /// compile-time recursion.
+/// Maximum nested macro expansion depth before failing with a compile error.
 const MAX_EXPANSION_DEPTH: usize = 64;
+/// Maximum VM call-frame depth permitted while evaluating a single macro call.
+const MAX_MACRO_FRAMES: usize = 256;
+/// Maximum VM instruction steps permitted per macro invocation (prevents
+/// compile-time infinite-loop DoS in `Host::sandbox`).
+const MAX_MACRO_STEPS: usize = 250_000;
+/// Maximum cumulative heap allocation bytes permitted per macro invocation.
+const MAX_MACRO_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Intermediate expanded token tree carrying provenance (`is_macro_origin`) on
 /// every identifier so hygiene can distinguish caller-supplied identifiers from
@@ -639,14 +647,20 @@ impl Expander {
                 .collect(),
         );
 
-        let result_data = Fiber::call_closure(macro_fn, encoded_args, call_span.clone()).map_err(
-            |trace| {
-                Syntax::error(
-                    &format!("Error while expanding macro `{}`:\n{}", name, trace),
-                    call_span,
-                )
-            },
-        )?;
+        let result_data = Fiber::call_closure_bounded(
+            macro_fn,
+            encoded_args,
+            call_span.clone(),
+            MAX_MACRO_FRAMES,
+            MAX_MACRO_STEPS,
+            MAX_MACRO_MEMORY_BYTES,
+        )
+        .map_err(|trace| {
+            Syntax::error(
+                &format!("Error while expanding macro `{}`:\n{}", name, trace),
+                call_span,
+            )
+        })?;
 
         let raw = decode_raw_tree(result_data, &span_table, call_span, false)?;
         let expansion_id = self.next_expansion_id;

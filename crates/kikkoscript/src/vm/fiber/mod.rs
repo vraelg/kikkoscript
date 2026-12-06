@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{
     common::{
         closure::{Closure, Upvalue},
-        data::{ContinuationHandle, Data},
+        data::{ContinuationHandle, Data, ProtocolHandle},
         effect::Effect,
         lambda::{Captured, Lambda},
         number::{build_number, split_number},
@@ -49,6 +49,9 @@ struct FrameExit {
     /// suspended child continuation so aborting without calling `resume` /
     /// `invoke-restart` / `decline` still runs the child's pending `defer`s.
     owned_cont: Option<ContinuationHandle>,
+    /// Strong handles to protocols currently dispatching in this frame so
+    /// weakened self-recursive captures remain alive until the frame exits.
+    pinned_protocols: Vec<ProtocolHandle>,
 }
 
 #[derive(Debug)]
@@ -126,6 +129,8 @@ pub struct Fiber {
     frame_exits: Vec<FrameExit>,
     max_frames: usize,
     step_budget: Option<usize>,
+    memory_budget: Option<usize>,
+    allocated_bytes: usize,
 }
 
 // NOTE: use Opcode::same and Opcode.to_byte() rather than actual bytes
@@ -147,6 +152,8 @@ impl Fiber {
             frame_exits: vec![FrameExit::default()],
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
+            memory_budget: None,
+            allocated_bytes: 0,
         };
         fiber.stack.declare(fiber.closure.lambda.decls);
         return fiber;
@@ -163,6 +170,35 @@ impl Fiber {
     pub fn with_step_budget(mut self, budget: usize) -> Self {
         self.step_budget = Some(budget);
         self
+    }
+
+    /// Configures an optional cumulative heap allocation budget (in bytes) for
+    /// this [`Fiber`]. Guards against exponential string/list/map OOM bombs
+    /// that can allocate gigabytes within a tiny instruction step budget.
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget = Some(bytes);
+        self
+    }
+
+    /// Charges `bytes` against this fiber's optional memory budget, returning
+    /// a clean `Resource` [`Trace`] if the limit would be exceeded.
+    #[inline]
+    pub(super) fn charge_bytes(&mut self, bytes: usize) -> Result<(), Trace> {
+        if let Some(limit) = self.memory_budget {
+            let next = self.allocated_bytes.saturating_add(bytes);
+            if next > limit {
+                return Err(Trace::error(
+                    "Resource",
+                    &format!(
+                        "Memory budget exceeded ({} bytes requested, limit {} bytes)",
+                        next, limit
+                    ),
+                    vec![self.current_span()],
+                ));
+            }
+            self.allocated_bytes = next;
+        }
+        Ok(())
     }
 
     /// Builds a fresh [`Fiber`] ready to call `callee(arg)` via a 3-instruction
@@ -185,9 +221,27 @@ impl Fiber {
     }
 
     /// Invokes a compiled [`Closure`] with a single argument inside a fresh,
-    /// pure [`Fiber`]. Used by compile-time macro expansion (`Expander`).
+    /// pure [`Fiber`].
     pub fn call_closure(callee: Closure, arg: Data, call_span: Span) -> Result<Data, Trace> {
         Fiber::init_call(callee, arg, call_span).eval()
+    }
+
+    /// Invokes a compiled [`Closure`] inside a resource-bounded pure [`Fiber`].
+    /// Used by compile-time macro expansion (`Expander`) so untrusted macros
+    /// cannot hang or OOM the compiler host.
+    pub fn call_closure_bounded(
+        callee: Closure,
+        arg: Data,
+        call_span: Span,
+        max_frames: usize,
+        step_budget: usize,
+        memory_budget: usize,
+    ) -> Result<Data, Trace> {
+        Fiber::init_call(callee, arg, call_span)
+            .with_max_frames(max_frames)
+            .with_step_budget(step_budget)
+            .with_memory_budget(memory_budget)
+            .eval()
     }
 
     /// Advances to the next instruction.
@@ -307,7 +361,7 @@ impl Fiber {
             Opcode::Defer => self.register_defer().map(|()| Tick::Continue),
             Opcode::Protocol => self.protocol().map(|()| Tick::Continue),
             Opcode::ProtocolMethod => self.protocol_method().map(|()| Tick::Continue),
-            Opcode::ExtendProtocol => self.extend_protocol().map(|()| Tick::Continue),
+            Opcode::ExtendProtocol => self.extend_protocol(),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
         }
     }
@@ -529,8 +583,11 @@ impl Fiber {
             };
 
             child.step_budget = self.step_budget;
+            child.memory_budget = self.memory_budget;
+            child.allocated_bytes = self.allocated_bytes;
             let stepped = child.resume_signal(input);
             self.step_budget = child.step_budget;
+            self.allocated_bytes = child.allocated_bytes;
 
             match stepped? {
                 Step::Done(_) => {}

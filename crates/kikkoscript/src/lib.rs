@@ -118,7 +118,9 @@ pub use compiler::{
     Unifier,
 };
 pub use format::format_source;
-pub use host::{Host, HostError, SANDBOX_MAX_FRAMES};
+pub use host::{
+    Host, HostError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
+};
 pub use kikkoscript_derive::Effect;
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
