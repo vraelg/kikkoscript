@@ -38,9 +38,10 @@ impl TestRunSummary {
 /// Formats a rich failure message for unhandled test conditions (rendering
 /// structured `actual` / `expected` diffs for `Assertion-Failed`).
 fn format_test_condition(effect: &RaisedEffect) -> String {
-    if let Some(Data::Label(tag, inner)) = effect.data() {
+    if let Some(Data::Label(lbl)) = effect.data() {
+        let (tag, inner) = lbl.as_ref();
         if tag == "Assertion-Failed" {
-            if let Data::Record(fields) = inner.as_ref() {
+            if let Data::Record(fields) = inner {
                 let msg = fields
                     .get("message")
                     .map(|d| d.to_string())

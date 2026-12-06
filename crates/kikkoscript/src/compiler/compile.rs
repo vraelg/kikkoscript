@@ -182,9 +182,7 @@ impl Compiler {
             SST::Base(Base::Symbol(unique)) => Ok(self.symbol_from_walk(unique)),
             SST::Base(Base::Block(block)) => self.block(block),
             SST::Base(Base::Label(_, name)) => {
-                let index = self
-                    .lambda
-                    .index_data(Data::Label(name, Box::new(Data::Unit)));
+                let index = self.lambda.index_data(Data::label(name, Data::Unit));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(index));
                 Ok(())
@@ -657,7 +655,7 @@ impl Compiler {
                         self.symbol(handle.raised_eff_sym);
                         let warn_idx = self
                             .lambda
-                            .index_data(Data::Effect(WARNING_EFFECT_ID, "Warning".into()));
+                            .index_data(Data::effect(WARNING_EFFECT_ID, "Warning"));
                         self.lambda.emit(Opcode::Con);
                         self.lambda.emit_bytes(&mut split_number(warn_idx));
                         self.lambda.emit(Opcode::Equal);

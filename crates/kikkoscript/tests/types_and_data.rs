@@ -920,8 +920,8 @@ shadowed = (() -> {
         Data::Tuple(vec![
             Data::Integer(2),
             Data::Boolean(false),
-            Data::Label("Some".into(), Box::new(Data::Integer(25))),
-            Data::Label("None".into(), Box::new(Data::Unit)),
+            Data::label("Some", Data::Integer(25)),
+            Data::label("None", Data::Unit),
             Data::list(vec![Data::String("b".into()), Data::String("d".into())]),
             Data::list(vec![Data::Integer(25), Data::Integer(4)]),
             Data::list(vec![Data::Tuple(vec![
@@ -1372,11 +1372,11 @@ sealed-caught = handle {
                     Data::String("user".into()),
                 ]),
                 Data::Tuple(vec![Data::Boolean(true), Data::Boolean(false)]),
-                Data::Label("Some".into(), Box::new(Data::String("admin".into()))),
+                Data::label("Some", Data::String("admin".into())),
             ]),
             Data::Tuple(vec![
-                Data::Label("Some".into(), Box::new(Data::String("db.local".into()))),
-                Data::Label("Some".into(), Box::new(Data::String("5432".into()))),
+                Data::label("Some", Data::String("db.local".into())),
+                Data::label("Some", Data::String("5432".into())),
                 Data::list(vec![Data::String("db".into())]),
                 Data::list(vec![Data::String("extra".into())]),
                 Data::Boolean(true),

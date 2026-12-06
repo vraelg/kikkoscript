@@ -11,22 +11,23 @@ use crate::{
         effect::{Effect, EffectId},
         number::build_number,
         opcode::Opcode,
-        span::Span,
     },
     vm::{slot::Suspend, trace::Trace},
 };
 
-use super::{CleanupFinish, Continuation, Fiber, FrameExit, PendingResume, ResumeSignal, Step, Tick};
+use super::{
+    CleanupFinish, Continuation, Fiber, FrameExit, Prompt, PromptKind, StackSegment, Tick,
+};
 
 impl Fiber {
     /// Allocates a fresh generative [`EffectId`] for an `effect Name`
-    /// declaration, popping its name string and pushing `Data::Effect(id, name)`.
+    /// declaration, popping its name string and pushing `Data::Effect`.
     pub(super) fn effect(&mut self) -> Result<(), Trace> {
         let name = match self.stack.pop_data() {
             Data::String(name) => name,
             other => unreachable!("Expected String effect name, found {:?}", other),
         };
-        self.stack.push_data(Data::Effect(EffectId::fresh(), name));
+        self.stack.push_data(Data::effect(EffectId::fresh(), name));
         self.done()
     }
 
@@ -45,13 +46,206 @@ impl Fiber {
     /// Checks whether the top-of-stack value is a Condition or Warning effect.
     #[inline]
     pub(super) fn is_condition(&mut self) -> Result<(), Trace> {
-        let val = self.stack.pop_data();
-        let matched = matches!(val, Data::Effect(id, _) if id.is_condition());
-        self.stack.push_data(Data::Boolean(matched));
+        // Perceus borrowed read: check in place and overwrite top slot.
+        let matched = matches!(self.stack.peek_data(), Data::Effect(e) if e.0.is_condition());
+        self.stack.replace_top_data(Data::Boolean(matched));
         self.done()
     }
 
-    /// Installs a `restart <body> { | <name> <pat> -> <recovery> }` scope.
+    /// Resets any `declined` handler flags on live prompts once an outer
+    /// handler or host resumes execution.
+    pub(super) fn rearm_declined_prompts(&mut self) {
+        for prompt in &mut self.prompts {
+            if let PromptKind::Handler { declined, .. } = &mut prompt.kind {
+                *declined = false;
+            }
+        }
+    }
+
+    /// Splices a detached [`StackSegment`] back onto this fiber's live call
+    /// stack, relocating all frame indices and prompt base frames.
+    fn splice_segment(&mut self, mut seg: StackSegment) {
+        let old_closure = mem::replace(&mut self.closure, seg.closure);
+        let old_ip = mem::replace(&mut self.ip, seg.ip);
+        let caller_suspend = Suspend {
+            ip: old_ip,
+            closure: old_closure,
+        };
+        let base_frame_offset = self.stack.frame_depth();
+        self.stack
+            .splice_segment(caller_suspend, seg.frames, seg.slots);
+        self.frame_exits.extend(seg.frame_exits);
+        for p in &mut seg.prompts {
+            p.base_frame += base_frame_offset;
+        }
+        self.prompts.extend(seg.prompts);
+    }
+
+    /// Dispatches a yielded [`Effect`] outward across live [`Prompt`]s starting
+    /// strictly below `start_prompt_idx`.
+    ///
+    /// - Live `Restart` prompts append their offered restart names to conditions.
+    /// - The innermost active (non-declined) `Handler` prompt detaches the stack
+    ///   segment strictly above its `base_frame` into a one-shot [`Continuation`]
+    ///   and enters its dispatch closure on the **same** [`Fiber`] stack.
+    /// - If no active handler catches the effect, yields it to the Rust host
+    ///   while keeping the full stack intact.
+    pub(super) fn dispatch_yield(
+        &mut self,
+        mut effect: Effect,
+        start_prompt_idx: usize,
+    ) -> Result<Tick, Trace> {
+        let mut idx = start_prompt_idx.min(self.prompts.len());
+        while idx > 0 {
+            idx -= 1;
+            match &self.prompts[idx].kind {
+                PromptKind::Restart { names, .. } => {
+                    if effect.is_condition() {
+                        effect.add_restarts(names);
+                    }
+                }
+                PromptKind::Handler { declined: true, .. } | PromptKind::Cleanup { .. } => {}
+                PromptKind::Handler {
+                    declined: false, ..
+                } => {
+                    let mut inner_prompts = self.prompts.split_off(idx + 1);
+                    let handler_prompt = self.prompts.pop().unwrap();
+                    let base_frame = handler_prompt.base_frame;
+                    let (dispatch, span) = match handler_prompt.kind {
+                        PromptKind::Handler { dispatch, span, .. } => (dispatch, span),
+                        _ => unreachable!(),
+                    };
+
+                    let (caller_suspend, seg_frames, seg_slots) =
+                        self.stack.split_segment(base_frame);
+                    let seg_exits = self.frame_exits.split_off(base_frame + 1);
+                    for p in &mut inner_prompts {
+                        p.base_frame -= base_frame + 1;
+                    }
+                    let seg_closure = mem::replace(&mut self.closure, caller_suspend.closure);
+                    let seg_ip = mem::replace(&mut self.ip, caller_suspend.ip);
+
+                    let segment = StackSegment {
+                        closure: seg_closure,
+                        ip: seg_ip,
+                        frames: seg_frames,
+                        slots: seg_slots,
+                        frame_exits: seg_exits,
+                        prompts: inner_prompts,
+                    };
+
+                    let original_effect = effect.clone();
+                    let restarts_vec = effect.restarts().to_vec();
+                    let restarts_arc = Arc::new(restarts_vec.clone());
+                    let available_restarts =
+                        Data::list(restarts_vec.into_iter().map(Data::String).collect());
+                    let raised_eff = Data::effect(effect.id(), effect.name().to_owned());
+                    let payload = effect.into_data();
+                    let cont = ContinuationHandle(Arc::new(Mutex::new(Some(Box::new(
+                        Continuation {
+                            segment,
+                            dispatch: dispatch.clone(),
+                            span,
+                            original_effect,
+                        },
+                    )))));
+                    let dispatch_arg = Data::Tuple(vec![
+                        raised_eff,
+                        payload,
+                        Data::Continuation(cont.clone()),
+                        Data::RestartInvoker(cont.clone()),
+                        Data::RestartChecker(restarts_arc),
+                        available_restarts,
+                        Data::Decliner(cont.clone()),
+                    ]);
+                    self.enter_closure(dispatch, dispatch_arg, None)?;
+                    if let Some(exit) = self.frame_exits.last_mut() {
+                        exit.owned_cont = Some(cont);
+                    }
+                    return Ok(Tick::Continue);
+                }
+            }
+        }
+        Ok(Tick::Yield(effect))
+    }
+
+    /// Unwinds directly to the innermost live `restart` prompt offering `name`,
+    /// running all aborted frames' `defer` cleanups LIFO before entering the
+    /// matching recovery arm.
+    pub(super) fn dispatch_restart(&mut self, name: String, arg: Data) -> Result<Tick, Trace> {
+        self.rearm_declined_prompts();
+        let found_idx = self.prompts.iter().rposition(|p| match &p.kind {
+            PromptKind::Restart { names, .. } => names.iter().any(|n| n == &name),
+            _ => false,
+        });
+        let Some(idx) = found_idx else {
+            let span = self.closure.lambda.index_span(self.ip.saturating_sub(1));
+            return Err(Trace::error(
+                "Restart",
+                &format!("No active restart named `{}` on the live stack", name),
+                vec![span],
+            ));
+        };
+
+        let mut aborted_prompts = self.prompts.split_off(idx + 1);
+        let restart_prompt = self.prompts.pop().unwrap();
+        let base_frame = restart_prompt.base_frame;
+        let dispatch = match restart_prompt.kind {
+            PromptKind::Restart { dispatch, .. } => dispatch,
+            _ => unreachable!(),
+        };
+
+        // Drain all `defer` cleanups strictly above `base_frame` in exact
+        // innermost-first order before truncating the stack back to `base_frame`.
+        let mut exec_order = Vec::new();
+        let mut aborted_exits = self.frame_exits.split_off(base_frame + 1);
+        while let Some(exit) = aborted_exits.pop() {
+            let cur_frame = base_frame + 1 + aborted_exits.len();
+            Self::drain_frame_exit_defers(exit, &mut exec_order);
+            while aborted_prompts
+                .last()
+                .map(|p| p.base_frame >= cur_frame)
+                .unwrap_or(false)
+            {
+                if let Some(prompt) = aborted_prompts.pop() {
+                    if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
+                        while let Some(item) = remaining.pop() {
+                            exec_order.push(item);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(prompt) = aborted_prompts.pop() {
+            if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
+                while let Some(item) = remaining.pop() {
+                    exec_order.push(item);
+                }
+            }
+        }
+
+        let caller_suspend = self.stack.truncate_to_frame(base_frame);
+        self.closure = caller_suspend.closure;
+        self.ip = caller_suspend.ip;
+
+        let dispatch_arg = Data::Tuple(vec![Data::String(name), arg]);
+        if exec_order.is_empty() {
+            self.enter_closure(dispatch, dispatch_arg, None)?;
+            Ok(Tick::Continue)
+        } else {
+            exec_order.reverse();
+            self.start_cleanup_queue(
+                exec_order,
+                CleanupFinish::EnterRestart {
+                    dispatch,
+                    arg: dispatch_arg,
+                },
+            )
+        }
+    }
+
+    /// Installs a `restart <body> { | <name> <pat> -> <recovery> }` delimiter
+    /// directly onto this fiber's call stack (zero child-fiber allocation!).
     pub(super) fn restart(&mut self) -> Result<Tick, Trace> {
         let dispatch = match self.stack.pop_data() {
             Data::Closure(c) => *c,
@@ -74,93 +268,21 @@ impl Fiber {
         let span = self.current_span();
 
         self.next();
-        let tail_locals = self.tail_return_locals();
-
-        let mut child = Fiber::init_call(body_thunk, Data::Unit, span.clone());
-        child.max_frames = self.max_frames;
-        child.step_budget = self.step_budget;
-        self.drive_restart(child, names, dispatch, span, None, tail_locals)
+        let base_frame = self.stack.frame_depth() - 1;
+        self.prompts.push(Prompt {
+            base_frame,
+            kind: PromptKind::Restart {
+                names,
+                dispatch,
+                span,
+            },
+        });
+        self.enter_closure(body_thunk, Data::Unit, None)?;
+        Ok(Tick::Continue)
     }
 
-    pub(super) fn drive_restart(
-        &mut self,
-        mut child: Fiber,
-        names: Vec<String>,
-        dispatch: Closure,
-        span: Span,
-        resume_input: Option<ResumeSignal>,
-        tail_locals: Option<usize>,
-    ) -> Result<Tick, Trace> {
-        child.step_budget = self.step_budget;
-        child.memory_budget = self.memory_budget;
-        child.allocated_bytes = self.allocated_bytes;
-        let stepped = child.resume_signal(resume_input);
-        self.step_budget = child.step_budget;
-        self.allocated_bytes = child.allocated_bytes;
-        match stepped? {
-            Step::Done(val) => {
-                self.stack.push_data(val);
-                Ok(Tick::Continue)
-            }
-            Step::Effect(mut effect) => {
-                if effect.is_condition() {
-                    effect.add_restarts(&names);
-                }
-                self.pending = Some(PendingResume::Restart {
-                    child: Box::new(child),
-                    names,
-                    dispatch,
-                    span,
-                    tail_locals,
-                });
-                Ok(Tick::Yield(effect))
-            }
-        }
-    }
-
-    pub(super) fn resume_restart(
-        &mut self,
-        mut child: Fiber,
-        names: Vec<String>,
-        dispatch: Closure,
-        span: Span,
-        signal: ResumeSignal,
-        tail_locals: Option<usize>,
-    ) -> Result<Tick, Trace> {
-        match signal {
-            ResumeSignal::InvokeRestart(ref name, ref arg)
-                if names.iter().any(|offered| offered == name) =>
-            {
-                // This `restart` scope owns `name`: drain any pending `defer`
-                // cleanups from the suspended inner fiber before dropping it
-                // and entering the matching recovery arm.
-                let mut exec_order = Vec::new();
-                child.drain_all_defers(&mut exec_order);
-                drop(child);
-                let dispatch_arg = Data::Tuple(vec![Data::String(name.clone()), arg.clone()]);
-                if exec_order.is_empty() {
-                    self.enter_closure(dispatch, dispatch_arg, tail_locals)?;
-                    Ok(Tick::Continue)
-                } else {
-                    exec_order.reverse();
-                    self.run_cleanup_queue(
-                        exec_order,
-                        None,
-                        CleanupFinish::EnterRestart {
-                            dispatch,
-                            arg: dispatch_arg,
-                            tail_locals,
-                        },
-                    )
-                }
-            }
-            other => self.drive_restart(child, names, dispatch, span, Some(other), tail_locals),
-        }
-    }
-
-    /// Installs an in-language deep effect/condition handler (`handle <body> { ... }`).
-    /// Pops `dispatch_fn` and `body_thunk` off the stack and starts executing
-    /// `body_thunk ()` inside a child [`Fiber`].
+    /// Installs an in-language deep effect/condition handler (`handle <body> { ... }`)
+    /// directly onto this fiber's call stack (zero child-fiber allocation!).
     pub(super) fn handler(&mut self) -> Result<Tick, Trace> {
         let dispatch = match self.stack.pop_data() {
             Data::Closure(c) => *c,
@@ -173,70 +295,17 @@ impl Fiber {
         let span = self.current_span();
 
         self.next();
-        let tail_locals = self.tail_return_locals();
-
-        let mut child = Fiber::init_call(body_thunk, Data::Unit, span.clone());
-        child.max_frames = self.max_frames;
-        child.step_budget = self.step_budget;
-        self.drive_handled(child, dispatch, span, None, tail_locals)
-    }
-
-    /// Advances a handled child [`Fiber`] until it completes or yields an
-    /// effect/condition. If yielded, wraps the suspended child in a one-shot
-    /// [`ContinuationHandle`] and enters `dispatch` with all 7 handler
-    /// capabilities (`raised_eff`, `payload`, `resume`, `invoke-restart`,
-    /// `has-restart`, `available-restarts`, `decline`).
-    pub(super) fn drive_handled(
-        &mut self,
-        mut child: Fiber,
-        dispatch: Closure,
-        span: Span,
-        resume_input: Option<ResumeSignal>,
-        tail_locals: Option<usize>,
-    ) -> Result<Tick, Trace> {
-        child.step_budget = self.step_budget;
-        child.memory_budget = self.memory_budget;
-        child.allocated_bytes = self.allocated_bytes;
-        let stepped = child.resume_signal(resume_input);
-        self.step_budget = child.step_budget;
-        self.allocated_bytes = child.allocated_bytes;
-        match stepped? {
-            Step::Done(val) => {
-                self.stack.push_data(val);
-                Ok(Tick::Continue)
-            }
-            Step::Effect(effect) => {
-                let original_effect = effect.clone();
-                let restarts_vec = effect.restarts().to_vec();
-                let restarts_arc = Arc::new(restarts_vec.clone());
-                let available_restarts =
-                    Data::list(restarts_vec.into_iter().map(Data::String).collect());
-                let raised_eff = Data::Effect(effect.id(), effect.name().to_owned());
-                let payload = effect.into_data();
-                let cont = ContinuationHandle(Arc::new(Mutex::new(Some(Box::new(
-                    Continuation {
-                        fiber: child,
-                        dispatch: dispatch.clone(),
-                        span,
-                        original_effect,
-                    },
-                )))));
-                let dispatch_arg = Data::Tuple(vec![
-                    raised_eff,
-                    payload,
-                    Data::Continuation(cont.clone()),
-                    Data::RestartInvoker(cont.clone()),
-                    Data::RestartChecker(restarts_arc),
-                    available_restarts,
-                    Data::Decliner(cont.clone()),
-                ]);
-                self.enter_closure(dispatch, dispatch_arg, tail_locals)?;
-                if let Some(exit) = self.frame_exits.last_mut() {
-                    exit.owned_cont = Some(cont);
-                }
-                Ok(Tick::Continue)
-            }
-        }
+        let base_frame = self.stack.frame_depth() - 1;
+        self.prompts.push(Prompt {
+            base_frame,
+            kind: PromptKind::Handler {
+                dispatch,
+                span,
+                declined: false,
+            },
+        });
+        self.enter_closure(body_thunk, Data::Unit, None)?;
+        Ok(Tick::Continue)
     }
 
     /// Checks whether `self.ip` is in tail position — either directly at
@@ -245,13 +314,23 @@ impl Fiber {
     /// `Opcode::Return`. Returns `Some(locals)` to discard when true.
     ///
     /// Automatically disables frame reuse when the current frame has pending
-    /// `defer` cleanups or an unconsumed handler continuation so those cleanups
-    /// run *after* the callee returns.
+    /// `defer` cleanups, an unconsumed handler continuation, or an anchored
+    /// continuation prompt so cleanups and delimiters execute cleanly after the
+    /// callee returns.
     pub(super) fn tail_return_locals(&self) -> Option<usize> {
         if let Some(exit) = self.frame_exits.last() {
             if !exit.defers.is_empty() || exit.owned_cont.is_some() {
                 return None;
             }
+        }
+        let cur_frame = self.stack.frame_depth() - 1;
+        if self
+            .prompts
+            .last()
+            .map(|p| p.base_frame == cur_frame)
+            .unwrap_or(false)
+        {
+            return None;
         }
         let code = &self.closure.lambda.code;
         let mut pc = self.ip;
@@ -344,7 +423,8 @@ impl Fiber {
         let fun = loop {
             match callee {
                 Data::Closure(c) => break *c,
-                Data::ProtocolMethod(proto_ref, method) => {
+                Data::ProtocolMethod(pm) => {
+                    let (proto_ref, method) = *pm;
                     let Some(proto) = proto_ref.upgrade() else {
                         return Err(Trace::error(
                             "Protocol",
@@ -381,169 +461,210 @@ impl Fiber {
                             fields.insert("value".into(), arg);
                             fields.insert("message".into(), Data::String(message));
                             self.next();
-                            return Ok(Tick::Yield(Effect::condition(Data::Label(
-                                "Protocol-Not-Implemented".into(),
-                                Box::new(Data::record(fields)),
+                            return Ok(Tick::Yield(Effect::condition(Data::label(
+                                "Protocol-Not-Implemented",
+                                Data::record(fields),
                             ))));
                         }
                     }
                 }
-                Data::Label(name, inner) if *inner == Data::Unit => {
-                // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
-                self.stack.push_data(Data::Label(name, Box::new(arg)));
-                self.next();
-                return Ok(Tick::Continue);
-            }
-            Data::Builtin(builtin) => {
-                let res = self.call_builtin(builtin, arg)?;
-                self.stack.push_data(res);
-                self.next();
-                return Ok(Tick::Continue);
-            }
-            Data::Effect(id, name) => {
-                // Advance past `Opcode::Call` so resuming continues cleanly
-                // with the handler's return value pushed onto the stack.
-                self.next();
-                return Ok(Tick::Yield(Effect::new(id, name, arg)));
-            }
-            Data::Continuation(handle) => {
-                let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
-                    Trace::error(
-                        "Effect",
-                        "One-shot continuation `resume` has already been invoked",
-                        vec![self.current_span()],
-                    )
-                })?;
-                let cont = *boxed
-                    .downcast::<Continuation>()
-                    .expect("ContinuationHandle must contain a Continuation");
-
-                if let Some(exit) = self.frame_exits.last_mut() {
-                    if exit.owned_cont.as_ref() == Some(&handle) {
-                        exit.owned_cont = None;
-                    }
+                Data::Label(lbl) if lbl.1 == Data::Unit => {
+                    // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
+                    self.stack.push_data(Data::label(lbl.0, arg));
+                    self.next();
+                    return Ok(Tick::Continue);
                 }
-                self.next();
-                let tail_locals = self.tail_return_locals();
-
-                return self.drive_handled(
-                    cont.fiber,
-                    cont.dispatch,
-                    cont.span,
-                    Some(ResumeSignal::Value(arg)),
-                    tail_locals,
-                );
-            }
-            Data::RestartInvoker(handle) => {
-                let (restart_name, restart_arg) = match arg {
-                    Data::String(name) => (name, Data::Unit),
-                    Data::Tuple(mut elems) if elems.len() == 2 => {
-                        let val = elems.pop().unwrap();
-                        let name = match elems.pop().unwrap() {
-                            Data::String(s) => s,
-                            other => {
-                                return Err(Trace::error(
-                                    "Restart",
-                                    &format!(
-                                        "Expected restart name String as first tuple element, found '{}'",
-                                        other
-                                    ),
-                                    vec![self.current_span()],
-                                ))
-                            }
-                        };
-                        (name, val)
-                    }
-                    other => {
-                        return Err(Trace::error(
-                            "Restart",
-                            &format!(
-                                "Expected `invoke-restart (\"name\", value)` or `invoke-restart \"name\"`, found '{}'",
-                                other
-                            ),
+                Data::Builtin(builtin) => {
+                    let res = self.call_builtin(builtin, arg)?;
+                    self.stack.push_data(res);
+                    self.next();
+                    return Ok(Tick::Continue);
+                }
+                Data::Effect(eff) => {
+                    // Advance past `Opcode::Call` so resuming continues cleanly
+                    // with the handler's return value pushed onto the stack.
+                    self.next();
+                    return Ok(Tick::Yield(Effect::new(eff.0, eff.1, arg)));
+                }
+                Data::Continuation(handle) => {
+                    let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
+                        Trace::error(
+                            "Effect",
+                            "One-shot continuation `resume` has already been invoked",
                             vec![self.current_span()],
-                        ))
-                    }
-                };
+                        )
+                    })?;
+                    let mut cont = *boxed
+                        .downcast::<Continuation>()
+                        .expect("ContinuationHandle must contain a Continuation");
 
-                let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
-                    Trace::error(
-                        "Effect",
-                        "One-shot continuation has already been invoked or declined",
-                        vec![self.current_span()],
-                    )
-                })?;
-                let cont = *boxed
-                    .downcast::<Continuation>()
-                    .expect("ContinuationHandle must contain a Continuation");
-
-                if let Some(exit) = self.frame_exits.last_mut() {
-                    if exit.owned_cont.as_ref() == Some(&handle) {
-                        exit.owned_cont = None;
+                    if let Some(exit) = self.frame_exits.last_mut() {
+                        if exit.owned_cont.as_ref() == Some(&handle) {
+                            exit.owned_cont = None;
+                        }
                     }
+                    self.next();
+
+                    // Re-arm any previously declined prompts inside the resumed segment.
+                    for p in &mut cont.segment.prompts {
+                        if let PromptKind::Handler { declined, .. } = &mut p.kind {
+                            *declined = false;
+                        }
+                    }
+                    // Tail-resumptive handler optimization: when `resume` is in
+                    // tail position of the handler arm, pop the handler frame
+                    // before splicing so deep effect loops run in O(1) stack!
+                    if let Some(locals) = self.tail_return_locals() {
+                        self.stack.discard(locals);
+                        let suspend = self.stack.pop_frame();
+                        self.ip = suspend.ip;
+                        self.closure = suspend.closure;
+                        self.frame_exits.pop();
+                    }
+                    let base_frame = self.stack.frame_depth() - 1;
+                    self.prompts.push(Prompt {
+                        base_frame,
+                        kind: PromptKind::Handler {
+                            dispatch: cont.dispatch,
+                            span: cont.span,
+                            declined: false,
+                        },
+                    });
+                    self.splice_segment(cont.segment);
+                    self.stack.push_data(arg);
+                    return Ok(Tick::Continue);
                 }
-                self.next();
-                let tail_locals = self.tail_return_locals();
+                Data::RestartInvoker(handle) => {
+                    let (restart_name, restart_arg) = match arg {
+                        Data::String(name) => (name, Data::Unit),
+                        Data::Tuple(mut elems) if elems.len() == 2 => {
+                            let val = elems.pop().unwrap();
+                            let name = match elems.pop().unwrap() {
+                                Data::String(s) => s,
+                                other => {
+                                    return Err(Trace::error(
+                                        "Restart",
+                                        &format!(
+                                            "Expected restart name String as first tuple element, found '{}'",
+                                            other
+                                        ),
+                                        vec![self.current_span()],
+                                    ))
+                                }
+                            };
+                            (name, val)
+                        }
+                        other => {
+                            return Err(Trace::error(
+                                "Restart",
+                                &format!(
+                                    "Expected `invoke-restart (\"name\", value)` or `invoke-restart \"name\"`, found '{}'",
+                                    other
+                                ),
+                                vec![self.current_span()],
+                            ))
+                        }
+                    };
 
-                return self.drive_handled(
-                    cont.fiber,
-                    cont.dispatch,
-                    cont.span,
-                    Some(ResumeSignal::InvokeRestart(restart_name, restart_arg)),
-                    tail_locals,
-                );
-            }
-            Data::RestartChecker(names) => {
-                let name = match arg {
-                    Data::String(s) => s,
-                    other => {
-                        return Err(Trace::error(
-                            "Restart",
-                            &format!("`has-restart` expects a restart name String, found '{}'", other),
+                    let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
+                        Trace::error(
+                            "Effect",
+                            "One-shot continuation has already been invoked or declined",
                             vec![self.current_span()],
-                        ))
-                    }
-                };
-                self.stack
-                    .push_data(Data::Boolean(names.iter().any(|n| n == &name)));
-                self.next();
-                return Ok(Tick::Continue);
-            }
-            Data::Decliner(handle) => {
-                let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
-                    Trace::error(
-                        "Effect",
-                        "Cannot `decline`: continuation has already been invoked",
-                        vec![self.current_span()],
-                    )
-                })?;
-                let cont = *boxed
-                    .downcast::<Continuation>()
-                    .expect("ContinuationHandle must contain a Continuation");
+                        )
+                    })?;
+                    let cont = *boxed
+                        .downcast::<Continuation>()
+                        .expect("ContinuationHandle must contain a Continuation");
 
-                if let Some(exit) = self.frame_exits.last_mut() {
-                    if exit.owned_cont.as_ref() == Some(&handle) {
-                        exit.owned_cont = None;
+                    if let Some(exit) = self.frame_exits.last_mut() {
+                        if exit.owned_cont.as_ref() == Some(&handle) {
+                            exit.owned_cont = None;
+                        }
                     }
+                    self.next();
+
+                    if let Some(locals) = self.tail_return_locals() {
+                        self.stack.discard(locals);
+                        let suspend = self.stack.pop_frame();
+                        self.ip = suspend.ip;
+                        self.closure = suspend.closure;
+                        self.frame_exits.pop();
+                    }
+                    let base_frame = self.stack.frame_depth() - 1;
+                    self.prompts.push(Prompt {
+                        base_frame,
+                        kind: PromptKind::Handler {
+                            dispatch: cont.dispatch,
+                            span: cont.span,
+                            declined: false,
+                        },
+                    });
+                    self.splice_segment(cont.segment);
+                    return self.dispatch_restart(restart_name, restart_arg);
                 }
-                self.next();
-                let tail_locals = self.tail_return_locals();
+                Data::RestartChecker(names) => {
+                    let name = match arg {
+                        Data::String(s) => s,
+                        other => {
+                            return Err(Trace::error(
+                                "Restart",
+                                &format!("`has-restart` expects a restart name String, found '{}'", other),
+                                vec![self.current_span()],
+                            ))
+                        }
+                    };
+                    self.stack
+                        .push_data(Data::Boolean(names.iter().any(|n| n == &name)));
+                    self.next();
+                    return Ok(Tick::Continue);
+                }
+                Data::Decliner(handle) => {
+                    let boxed = handle.0.lock().unwrap().take().ok_or_else(|| {
+                        Trace::error(
+                            "Effect",
+                            "Cannot `decline`: continuation has already been invoked",
+                            vec![self.current_span()],
+                        )
+                    })?;
+                    let cont = *boxed
+                        .downcast::<Continuation>()
+                        .expect("ContinuationHandle must contain a Continuation");
 
-                self.pending = Some(PendingResume::Forward {
-                    child: Box::new(cont.fiber),
-                    dispatch: cont.dispatch,
-                    span: cont.span,
-                    tail_locals,
-                });
-                return Ok(Tick::Yield(cont.original_effect));
-            }
-            o => {
-                return Err(Trace::error(
-                    "Call",
-                    &format!("The data '{}' is not a function and can not be called", o),
-                    vec![self.current_span()],
-                ))
-            }
+                    if let Some(exit) = self.frame_exits.last_mut() {
+                        if exit.owned_cont.as_ref() == Some(&handle) {
+                            exit.owned_cont = None;
+                        }
+                    }
+                    self.next();
+
+                    if let Some(locals) = self.tail_return_locals() {
+                        self.stack.discard(locals);
+                        let suspend = self.stack.pop_frame();
+                        self.ip = suspend.ip;
+                        self.closure = suspend.closure;
+                        self.frame_exits.pop();
+                    }
+                    let base_frame = self.stack.frame_depth() - 1;
+                    let declined_prompt_idx = self.prompts.len();
+                    self.prompts.push(Prompt {
+                        base_frame,
+                        kind: PromptKind::Handler {
+                            dispatch: cont.dispatch,
+                            span: cont.span,
+                            declined: true,
+                        },
+                    });
+                    self.splice_segment(cont.segment);
+                    return self.dispatch_yield(cont.original_effect, declined_prompt_idx);
+                }
+                o => {
+                    return Err(Trace::error(
+                        "Call",
+                        &format!("The data '{}' is not a function and can not be called", o),
+                        vec![self.current_span()],
+                    ))
+                }
             }
         };
 
@@ -583,7 +704,8 @@ impl Fiber {
             Data::Integer(_) => "Int",
             Data::Float(_) => "Float",
             Data::String(_) => "String",
-            Data::Label(tag, _) | Data::Kind(tag) => tag.as_str(),
+            Data::Label(lbl) => lbl.0.as_str(),
+            Data::Kind(tag) => tag.as_str(),
             Data::Tuple(_) => "Tuple",
             Data::List(_) => "List",
             Data::Record(_) => "Record",
@@ -592,8 +714,8 @@ impl Fiber {
             Data::Closure(_)
             | Data::Lambda(_)
             | Data::Builtin(_)
-            | Data::ProtocolMethod(_, _) => "Function",
-            Data::Effect(_, _) => "Effect",
+            | Data::ProtocolMethod(_) => "Function",
+            Data::Effect(_) => "Effect",
             Data::Protocol(_) => "Protocol",
             _ => "Value",
         }
@@ -619,7 +741,7 @@ impl Fiber {
             other => unreachable!("Expected Data::Protocol handle, found {:?}", other),
         };
         self.stack
-            .push_data(Data::ProtocolMethod(ProtocolRef::strong(proto), method));
+            .push_data(Data::protocol_method(ProtocolRef::strong(proto), method));
         self.done()
     }
 
@@ -634,14 +756,12 @@ impl Fiber {
                         let replacement = {
                             let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
                             match guard.as_ref() {
-                                Some(Data::ProtocolMethod(ProtocolRef::Strong(p), m))
-                                    if p.0.id == proto.0.id =>
-                                {
-                                    Some(Data::ProtocolMethod(
-                                        ProtocolRef::weak(proto),
-                                        m.clone(),
-                                    ))
-                                }
+                                Some(Data::ProtocolMethod(pm)) => match &pm.0 {
+                                    ProtocolRef::Strong(p) if p.0.id == proto.0.id => Some(
+                                        Data::protocol_method(ProtocolRef::weak(proto), pm.1.clone()),
+                                    ),
+                                    _ => None,
+                                },
                                 _ => None,
                             }
                         };
@@ -693,9 +813,9 @@ impl Fiber {
             fields.insert("protocol".into(), Data::String(proto.0.name.clone()));
             fields.insert("message".into(), Data::String(message));
             self.next();
-            return Ok(Tick::Yield(Effect::condition(Data::Label(
-                "Protocol-Sealed".into(),
-                Box::new(Data::record(fields)),
+            return Ok(Tick::Yield(Effect::condition(Data::label(
+                "Protocol-Sealed",
+                Data::record(fields),
             ))));
         }
 
@@ -718,34 +838,78 @@ impl Fiber {
     /// Return a value from a function.
     /// End the execution of the current lambda.
     /// Takes the number of locals on the stack
-    /// Relpaces the last frame with the value on the top of the stack.
+    /// Replaces the last frame with the value on the top of the stack.
     /// Expects the stack to be a `[..., Frame, Local 1, ..., Local N, Data]`
     pub(super) fn return_val(&mut self) -> Result<Tick, Trace> {
         // the value to be returned
         let val = self.stack.pop_data();
 
-        // clear all locals
+        // Discard this frame's local slots immediately so uncaptured handler
+        // capabilities (`resume`/`invoke-restart`/`decline`) drop their strong
+        // `Arc` refs before we check whether `owned_cont` was aborted.
+        // (Captured variables live in heap `Upvalue` cells and stay alive for
+        // any `defer` closures that captured them.)
         let locals = self.next_number();
         self.stack.discard(locals);
 
-        // restore suspended callee
-        let suspend = self.stack.pop_frame(); // remove the frame
+        // Drain any `defer` cleanups (and aborted handler continuations) while
+        // the exiting frame is still on the stack so nested `handle` delimiters
+        // strictly below this frame stay cleanly ordered (`p.base_frame > base_frame`).
+        let mut exec_order = Vec::new();
+        if let Some(exit) = self.frame_exits.last_mut() {
+            let taken = mem::take(exit);
+            Self::drain_frame_exit_defers(taken, &mut exec_order);
+        }
+        if !exec_order.is_empty() {
+            exec_order.reverse();
+            return self.start_cleanup_queue(
+                exec_order,
+                CleanupFinish::FinishReturn { val, locals: 0 },
+            );
+        }
+
+        // Fast path: no cleanups, tear down the frame immediately.
+        let suspend = self.stack.pop_frame();
         self.ip = suspend.ip;
         self.closure = suspend.closure;
+        self.frame_exits.pop();
 
-        // drain any `defer` cleanups (and aborted handler continuations)
-        // belonging to the exiting frame before delivering `val` to the caller.
-        let mut exec_order = Vec::new();
-        if let Some(exit) = self.frame_exits.pop() {
-            Self::drain_frame_exit_defers(exit, &mut exec_order);
-        }
-        if exec_order.is_empty() {
-            self.stack.push_data(val);
-            Ok(Tick::Continue)
-        } else {
-            exec_order.reverse();
-            self.run_cleanup_queue(exec_order, None, CleanupFinish::PushReturn(val))
-        }
+        self.finish_return_to_frame(val)
     }
 
+    /// Completes returning `val` into the now-restored caller frame, popping
+    /// any completed `Handler` / `Restart` prompt or advancing an active
+    /// `Cleanup` prompt anchored at this frame.
+    pub(super) fn finish_return_to_frame(&mut self, val: Data) -> Result<Tick, Trace> {
+        let restored_frame = self.stack.frame_depth() - 1;
+        if self
+            .prompts
+            .last()
+            .map(|p| p.base_frame == restored_frame)
+            .unwrap_or(false)
+        {
+            match self.prompts.last_mut().unwrap().kind {
+                PromptKind::Handler { .. } | PromptKind::Restart { .. } => {
+                    self.prompts.pop();
+                    self.stack.push_data(val);
+                    return Ok(Tick::Continue);
+                }
+                PromptKind::Cleanup {
+                    ref mut remaining, ..
+                } => {
+                    if let Some((next_closure, _span)) = remaining.pop() {
+                        self.enter_closure(next_closure, Data::Unit, None)?;
+                        return Ok(Tick::Continue);
+                    }
+                    let prompt = self.prompts.pop().unwrap();
+                    let PromptKind::Cleanup { finish, .. } = prompt.kind else {
+                        unreachable!()
+                    };
+                    return self.complete_cleanup_finish(finish);
+                }
+            }
+        }
+        self.stack.push_data(val);
+        Ok(Tick::Continue)
+    }
 }

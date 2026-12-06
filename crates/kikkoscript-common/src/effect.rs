@@ -142,8 +142,9 @@ impl Effect {
     pub fn format_unhandled(&self) -> String {
         if self.is_condition() {
             let mut msg = match self.data() {
-                Some(Data::Label(tag, inner)) => {
-                    if let Data::Record(fields) = inner.as_ref() {
+                Some(Data::Label(lbl)) => {
+                    let (tag, inner) = lbl.as_ref();
+                    if let Data::Record(fields) = inner {
                         if let Some(Data::String(m)) = fields.get("message") {
                             format!("{} ({})", m, tag)
                         } else {

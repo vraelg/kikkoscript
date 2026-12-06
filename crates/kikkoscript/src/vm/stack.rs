@@ -70,6 +70,38 @@ impl Stack {
         self.pop().data()
     }
 
+    /// Perceus borrowed read: borrows the topmost `Data` slot in place without
+    /// popping, pushing, or bumping any `Arc` reference counts.
+    #[inline]
+    pub fn peek_data(&self) -> &Data {
+        self.peek_at(0)
+    }
+
+    /// Perceus borrowed read: borrows the `Data` slot `depth_from_top` slots
+    /// below the top of the stack (`0` = top, `1` = second from top).
+    #[inline]
+    pub fn peek_at(&self, depth_from_top: usize) -> &Data {
+        let idx = self
+            .stack
+            .len()
+            .checked_sub(1 + depth_from_top)
+            .expect("VM tried to peek past bottom of stack");
+        match &self.stack[idx] {
+            Slot::Data(d) => d,
+            other => unreachable!("expected inline Data slot at stack peek {}, found {:?}", depth_from_top, other),
+        }
+    }
+
+    /// Replaces the top `Data` slot in place without mutating `Vec` length.
+    #[inline]
+    pub fn replace_top_data(&mut self, data: Data) {
+        let last = self
+            .stack
+            .last_mut()
+            .expect("VM tried to replace top of empty stack");
+        *last = Slot::Data(data);
+    }
+
     /// Pops a stack frame from the `Stack`, restoring the previous frame.
     #[inline]
     pub fn pop_frame(&mut self) -> Suspend {
@@ -82,7 +114,7 @@ impl Stack {
         let old_slot = self.swap(self.frame_index(), Slot::Frame);
 
         if let Slot::Suspend(s) = old_slot {
-            s
+            *s
         } else {
             unreachable!("Expected suspended frame on stack");
         }
@@ -92,9 +124,59 @@ impl Stack {
     #[inline]
     pub fn push_frame(&mut self, suspend: Suspend) {
         let frame_index = self.frame_index();
-        self.stack[frame_index] = Slot::Suspend(suspend);
+        self.stack[frame_index] = Slot::Suspend(Box::new(suspend));
         self.frames.push(self.stack.len());
         self.stack.push(Slot::Frame);
+    }
+
+    /// Detaches all frames strictly above `base_frame_idx` into a 0-based,
+    /// relocatable continuation segment `(caller_suspend, seg_frames, seg_slots)`,
+    /// restoring `Slot::Frame` at `base_frame_idx`.
+    pub fn split_segment(&mut self, base_frame_idx: usize) -> (Suspend, Vec<usize>, Vec<Slot>) {
+        debug_assert!(base_frame_idx + 1 < self.frames.len());
+        let cut_slot = self.frames[base_frame_idx + 1];
+        let seg_slots = self.stack.split_off(cut_slot);
+        let mut seg_frames = self.frames.split_off(base_frame_idx + 1);
+        for f in &mut seg_frames {
+            *f -= cut_slot;
+        }
+        let caller_frame_slot = self.frames[base_frame_idx];
+        let old_slot = self.swap(caller_frame_slot, Slot::Frame);
+        let caller_suspend = match old_slot {
+            Slot::Suspend(s) => *s,
+            other => unreachable!("Expected suspended caller frame at prompt boundary, found {:?}", other),
+        };
+        (caller_suspend, seg_frames, seg_slots)
+    }
+
+    /// Splices a previously detached continuation segment directly onto the top
+    /// of this stack, suspending the current active frame with `caller_suspend`.
+    pub fn splice_segment(
+        &mut self,
+        caller_suspend: Suspend,
+        seg_frames: Vec<usize>,
+        seg_slots: Vec<Slot>,
+    ) {
+        let frame_index = self.frame_index();
+        self.stack[frame_index] = Slot::Suspend(Box::new(caller_suspend));
+        let base_slot = self.stack.len();
+        self.frames.extend(seg_frames.into_iter().map(|f| f + base_slot));
+        self.stack.extend(seg_slots);
+    }
+
+    /// Truncates and discards all frames strictly above `base_frame_idx`,
+    /// restoring `Slot::Frame` at `base_frame_idx` and returning its `Suspend`.
+    pub fn truncate_to_frame(&mut self, base_frame_idx: usize) -> Suspend {
+        debug_assert!(base_frame_idx + 1 < self.frames.len());
+        let cut_slot = self.frames[base_frame_idx + 1];
+        self.stack.truncate(cut_slot);
+        self.frames.truncate(base_frame_idx + 1);
+        let caller_frame_slot = self.frames[base_frame_idx];
+        let old_slot = self.swap(caller_frame_slot, Slot::Frame);
+        match old_slot {
+            Slot::Suspend(s) => *s,
+            other => unreachable!("Expected suspended frame at truncate boundary, found {:?}", other),
+        }
     }
 
     /// Shortcut for pushing `Slot::NotInit` on top of the stack.

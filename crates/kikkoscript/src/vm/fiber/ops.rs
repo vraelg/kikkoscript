@@ -18,7 +18,7 @@ impl Fiber {
             _ => unreachable!(),
         };
         let data = self.stack.pop_data();
-        self.stack.push_data(Data::Label(kind, Box::new(data)));
+        self.stack.push_data(Data::label(kind, data));
         self.done()
     }
 
@@ -60,7 +60,7 @@ impl Fiber {
         };
 
         let d = match self.stack.pop_data() {
-            Data::Label(n, d) if n == kind => d,
+            Data::Label(lbl) if lbl.0 == kind => lbl.1,
             other => {
                 return Err(Trace::error(
                     "Pattern Matching",
@@ -70,14 +70,29 @@ impl Fiber {
             }
         };
 
-        self.stack.push_data(*d);
+        self.stack.push_data(d);
         self.done()
     }
 
     pub(super) fn un_tuple(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
-        let t = match self.stack.pop_data() {
-            Data::Tuple(t) => t,
+        // Perceus borrowed read: inspect tuple directly on stack without pop/push!
+        let data = match self.stack.peek_data() {
+            Data::Tuple(t) => {
+                if index >= t.len() {
+                    return Err(Trace::error(
+                        "Indexing",
+                        &format!(
+                            "The tuple '{}' is of length {}, so the index {} is out-of-bounds",
+                            self.stack.peek_data(),
+                            t.len(),
+                            index
+                        ),
+                        vec![self.current_span()],
+                    ));
+                }
+                t[index].clone()
+            }
             other => {
                 return Err(Trace::error(
                     "Pattern Matching",
@@ -86,23 +101,6 @@ impl Fiber {
                 ))
             }
         };
-
-        let length = t.len();
-        if index >= length {
-            return Err(Trace::error(
-                "Indexing",
-                &format!(
-                    "The tuple '{}' is of length {}, so the index {} is out-of-bounds",
-                    Data::Tuple(t),
-                    length,
-                    index
-                ),
-                vec![self.current_span()],
-            ));
-        }
-
-        let data = t[index].clone();
-        self.stack.push_data(Data::Tuple(t));
         self.stack.push_data(data);
         self.done()
     }
@@ -245,7 +243,7 @@ impl Fiber {
                 "Division by zero".into()
             }),
         );
-        Effect::condition(Data::Label("Zero-Div".into(), Box::new(Data::record(fields))))
+        Effect::condition(Data::label("Zero-Div", Data::record(fields)))
     }
 
     pub(super) fn div(&mut self) -> Result<Tick, Trace> {
@@ -368,16 +366,17 @@ impl Fiber {
     }
 
     pub(super) fn equal(&mut self) -> Result<(), Trace> {
-        let right = self.stack.pop_data();
-        let left = self.stack.pop_data();
-        self.stack.push_data(Data::Boolean(left == right));
+        // Perceus borrowed read: compare operands directly on the stack before discarding.
+        let eq = self.stack.peek_at(1) == self.stack.peek_at(0);
+        self.stack.discard(1);
+        self.stack.replace_top_data(Data::Boolean(eq));
         self.done()
     }
 
     pub(super) fn not_equal(&mut self) -> Result<(), Trace> {
-        let right = self.stack.pop_data();
-        let left = self.stack.pop_data();
-        self.stack.push_data(Data::Boolean(left != right));
+        let neq = self.stack.peek_at(1) != self.stack.peek_at(0);
+        self.stack.discard(1);
+        self.stack.replace_top_data(Data::Boolean(neq));
         self.done()
     }
 
@@ -386,11 +385,9 @@ impl Fiber {
         cmp_float: fn(f64, f64) -> bool,
         cmp_int: fn(i64, i64) -> bool,
     ) -> Result<(), Trace> {
-        let right = self.stack.pop_data();
-        let left = self.stack.pop_data();
-        let result = match (left, right) {
-            (Data::Float(l), Data::Float(r)) => cmp_float(l, r),
-            (Data::Integer(l), Data::Integer(r)) => cmp_int(l, r),
+        let result = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
+            (Data::Float(l), Data::Float(r)) => cmp_float(*l, *r),
+            (Data::Integer(l), Data::Integer(r)) => cmp_int(*l, *r),
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
@@ -399,7 +396,8 @@ impl Fiber {
                 ))
             }
         };
-        self.stack.push_data(Data::Boolean(result));
+        self.stack.discard(1);
+        self.stack.replace_top_data(Data::Boolean(result));
         self.done()
     }
 
@@ -476,8 +474,8 @@ impl Fiber {
             _ => unreachable!("Expected Data::Kind for TryUnLabel"),
         };
         match self.stack.pop_data() {
-            Data::Label(name, inner) if name == kind => {
-                self.stack.push_data(*inner);
+            Data::Label(lbl) if lbl.0 == kind => {
+                self.stack.push_data(lbl.1);
                 self.ip += 5;
             }
             _ => {
@@ -503,14 +501,12 @@ impl Fiber {
             self.closure.lambda.code[start + 7],
         ]) as usize;
 
-        match self.stack.pop_data() {
-            Data::Tuple(elems) if elems.len() == expected_len => {
-                self.stack.push_data(Data::Tuple(elems));
-                self.ip += 9;
-            }
-            _ => {
-                self.ip = target;
-            }
+        // Perceus borrowed read: only pop on mismatch!
+        if matches!(self.stack.peek_data(), Data::Tuple(elems) if elems.len() == expected_len) {
+            self.ip += 9;
+        } else {
+            self.stack.discard(1);
+            self.ip = target;
         }
         Ok(())
     }
@@ -525,9 +521,9 @@ impl Fiber {
         fields.insert("value".into(), unmatched);
         fields.insert("message".into(), Data::String(message));
         self.next();
-        Ok(Tick::Yield(Effect::condition(Data::Label(
-            "Match-Fail".into(),
-            Box::new(Data::record(fields)),
+        Ok(Tick::Yield(Effect::condition(Data::label(
+            "Match-Fail",
+            Data::record(fields),
         ))))
     }
 
@@ -545,8 +541,23 @@ impl Fiber {
 
     pub(super) fn un_list(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
-        let list = match self.stack.pop_data() {
-            Data::List(l) => l,
+        // Perceus borrowed read: inspect list directly on stack!
+        let elem = match self.stack.peek_data() {
+            Data::List(list) => {
+                if index >= list.len() {
+                    return Err(Trace::error(
+                        "Indexing",
+                        &format!(
+                            "The list '{}' has length {}, so index {} is out of bounds",
+                            self.stack.peek_data(),
+                            list.len(),
+                            index
+                        ),
+                        vec![self.current_span()],
+                    ));
+                }
+                list[index].clone()
+            }
             other => {
                 return Err(Trace::error(
                     "Pattern Matching",
@@ -555,28 +566,28 @@ impl Fiber {
                 ))
             }
         };
-        if index >= list.len() {
-            return Err(Trace::error(
-                "Indexing",
-                &format!(
-                    "The list '{}' has length {}, so index {} is out of bounds",
-                    Data::List(list.clone()),
-                    list.len(),
-                    index
-                ),
-                vec![self.current_span()],
-            ));
-        }
-        let elem = list[index].clone();
-        self.stack.push_data(Data::List(list));
         self.stack.push_data(elem);
         self.done()
     }
 
     pub(super) fn un_list_slice(&mut self) -> Result<(), Trace> {
         let start = self.next_number();
-        let list = match self.stack.pop_data() {
-            Data::List(l) => l,
+        let len = match self.stack.peek_data() {
+            Data::List(list) => {
+                if start > list.len() {
+                    return Err(Trace::error(
+                        "Pattern Matching",
+                        &format!(
+                            "The list '{}' has length {}, fewer than {} required elements",
+                            self.stack.peek_data(),
+                            list.len(),
+                            start
+                        ),
+                        vec![self.current_span()],
+                    ));
+                }
+                list.len()
+            }
             other => {
                 return Err(Trace::error(
                     "Pattern Matching",
@@ -585,23 +596,11 @@ impl Fiber {
                 ))
             }
         };
-        if start > list.len() {
-            return Err(Trace::error(
-                "Pattern Matching",
-                &format!(
-                    "The list '{}' has length {}, fewer than {} required elements",
-                    Data::List(list.clone()),
-                    list.len(),
-                    start
-                ),
-                vec![self.current_span()],
-            ));
-        }
-        self.charge_bytes(
-            (list.len() - start).saturating_mul(std::mem::size_of::<Data>()),
-        )?;
-        let tail = list[start..].to_vec();
-        self.stack.push_data(Data::List(list));
+        self.charge_bytes((len - start).saturating_mul(std::mem::size_of::<Data>()))?;
+        let tail = match self.stack.peek_data() {
+            Data::List(list) => list[start..].to_vec(),
+            _ => unreachable!(),
+        };
         self.stack.push_data(Data::list(tail));
         self.done()
     }
@@ -623,17 +622,18 @@ impl Fiber {
             self.closure.lambda.code[start + 8],
         ]) as usize;
 
-        match self.stack.pop_data() {
+        // Perceus borrowed read: check list length in place without bumping Arc refcount!
+        let matched = matches!(
+            self.stack.peek_data(),
             Data::List(items)
                 if (exact && items.len() == expected_len)
-                    || (!exact && items.len() >= expected_len) =>
-            {
-                self.stack.push_data(Data::List(items));
-                self.ip += 10;
-            }
-            _ => {
-                self.ip = target;
-            }
+                    || (!exact && items.len() >= expected_len)
+        );
+        if matched {
+            self.ip += 10;
+        } else {
+            self.stack.discard(1);
+            self.ip = target;
         }
         Ok(())
     }
@@ -651,11 +651,7 @@ impl Fiber {
             pairs.push((key, val));
         }
         pairs.reverse();
-        let mut map = BTreeMap::new();
-        for (k, v) in pairs {
-            map.insert(k, v);
-        }
-        self.stack.push_data(Data::record(map));
+        self.stack.push_data(Data::record_from_pairs(pairs));
         self.done()
     }
 
@@ -703,90 +699,80 @@ impl Fiber {
     }
 
     pub(super) fn field(&mut self) -> Result<Tick, Trace> {
-        let key = match self.stack.pop_data() {
-            Data::String(s) => s,
-            other => unreachable!("Expected String field name, found {:?}", other),
-        };
-        let record = match self.stack.pop_data() {
-            Data::Record(map) => map,
-            other => {
+        // Perceus borrowed read: read field directly off the stack before replacing!
+        let found = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
+            (Data::Record(map), Data::String(key)) => map.get(key).cloned(),
+            (other, Data::String(key)) => {
                 return Err(Trace::error(
                     "Field",
                     &format!("Cannot access field `{}` on non-record '{}'", key, other),
                     vec![self.current_span()],
                 ))
             }
+            (_, other) => unreachable!("Expected String field name, found {:?}", other),
         };
-        match record.get(&key).cloned() {
-            Some(value) => {
-                self.stack.push_data(value);
-                self.done()?;
-                Ok(Tick::Continue)
-            }
-            None => {
-                let message = format!("Record has no field `{}`", key);
-                let mut fields = BTreeMap::new();
-                fields.insert("field".into(), Data::String(key));
-                fields.insert("record".into(), Data::Record(record));
-                fields.insert("message".into(), Data::String(message));
-                self.next();
-                Ok(Tick::Yield(Effect::condition(Data::Label(
-                    "Missing-Field".into(),
-                    Box::new(Data::record(fields)),
-                ))))
-            }
+        if let Some(value) = found {
+            self.stack.discard(1);
+            self.stack.replace_top_data(value);
+            self.done()?;
+            Ok(Tick::Continue)
+        } else {
+            let key = match self.stack.pop_data() {
+                Data::String(s) => s,
+                _ => unreachable!(),
+            };
+            let record = self.stack.pop_data();
+            let message = format!("Record has no field `{}`", key);
+            let mut fields = BTreeMap::new();
+            fields.insert("field".into(), Data::String(key));
+            fields.insert("record".into(), record);
+            fields.insert("message".into(), Data::String(message));
+            self.next();
+            Ok(Tick::Yield(Effect::condition(Data::label(
+                "Missing-Field",
+                Data::record(fields),
+            ))))
         }
     }
 
     pub(super) fn un_record(&mut self) -> Result<(), Trace> {
-        let key = match self.stack.pop_data() {
-            Data::String(s) => s,
-            other => unreachable!("Expected String field name, found {:?}", other),
-        };
-        let record = match self.stack.pop_data() {
-            Data::Record(map) => map,
-            other => {
+        // Perceus borrowed read: inspect record directly on the stack!
+        let value = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
+            (Data::Record(map), Data::String(key)) => map.get(key).cloned().ok_or_else(|| {
+                Trace::error(
+                    "Pattern Matching",
+                    &format!("Record does not contain required field `{}`", key),
+                    vec![self.current_span()],
+                )
+            })?,
+            (other, Data::String(_)) => {
                 return Err(Trace::error(
                     "Pattern Matching",
                     &format!("The data '{}' is not a record", other),
                     vec![self.current_span()],
                 ))
             }
+            (_, other) => unreachable!("Expected String field name, found {:?}", other),
         };
-        let value = record.get(&key).cloned().ok_or_else(|| {
-            Trace::error(
-                "Pattern Matching",
-                &format!("Record does not contain required field `{}`", key),
-                vec![self.current_span()],
-            )
-        })?;
-        self.stack.push_data(Data::Record(record));
-        self.stack.push_data(value);
+        self.stack.replace_top_data(value);
         self.done()
     }
 
     #[inline]
     pub(super) fn try_record_field(&mut self) -> Result<(), Trace> {
         let target = self.read_jump_target();
-        let key = match self.stack.pop_data() {
-            Data::String(s) => s,
-            other => unreachable!("Expected String field name, found {:?}", other),
+        // Perceus borrowed read: leave record untouched in place on stack!
+        let found = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
+            (Data::Record(map), Data::String(key)) => map.get(key).cloned(),
+            (_, Data::String(_)) => None,
+            (_, other) => unreachable!("Expected String field name, found {:?}", other),
         };
-        match self.stack.pop_data() {
-            Data::Record(map) => {
-                if let Some(val) = map.get(&key).cloned() {
-                    self.stack.push_data(Data::Record(map));
-                    self.stack.push_data(val);
-                    self.ip += 5;
-                } else {
-                    self.stack.push_data(Data::Record(map));
-                    self.ip = target;
-                }
-            }
-            other => {
-                self.stack.push_data(other);
-                self.ip = target;
-            }
+        if let Some(val) = found {
+            self.stack.replace_top_data(val);
+            self.ip += 5;
+        } else {
+            self.stack.discard(1);
+            self.ip = target;
         }
         Ok(())
     }

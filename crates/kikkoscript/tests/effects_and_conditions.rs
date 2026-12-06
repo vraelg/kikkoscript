@@ -313,19 +313,16 @@ with-direct-abort = handle (parse-all entries) {
         run(closure).unwrap(),
         Data::Tuple(vec![
             Data::list(vec![
-                Data::Label("Ok".into(), Box::new(Data::Integer(10))),
-                Data::Label("Ok".into(), Box::new(Data::Integer(0))),
-                Data::Label("Ok".into(), Box::new(Data::Integer(30))),
+                Data::label("Ok", Data::Integer(10)),
+                Data::label("Ok", Data::Integer(0)),
+                Data::label("Ok", Data::Integer(30)),
             ]),
             Data::list(vec![
-                Data::Label("Ok".into(), Box::new(Data::Integer(10))),
-                Data::Label("Skipped".into(), Box::new(Data::Unit)),
-                Data::Label("Ok".into(), Box::new(Data::Integer(30))),
+                Data::label("Ok", Data::Integer(10)),
+                Data::label("Skipped", Data::Unit),
+                Data::label("Ok", Data::Integer(30)),
             ]),
-            Data::list(vec![Data::Label(
-                "Aborted".into(),
-                Box::new(Data::String("bad".into())),
-            )]),
+            Data::list(vec![Data::label("Aborted", Data::String("bad".into()))]),
             Data::list(vec![
                 Data::String("use-value".into()),
                 Data::String("skip-entry".into()),
@@ -334,11 +331,11 @@ with-direct-abort = handle (parse-all entries) {
             Data::Boolean(true),
             Data::Boolean(false),
             Data::list(vec![
-                Data::Label("Ok".into(), Box::new(Data::Integer(10))),
-                Data::Label("Ok".into(), Box::new(Data::Integer(99))),
-                Data::Label("Ok".into(), Box::new(Data::Integer(30))),
+                Data::label("Ok", Data::Integer(10)),
+                Data::label("Ok", Data::Integer(99)),
+                Data::label("Ok", Data::Integer(30)),
             ]),
-            Data::Label("Failed".into(), Box::new(Data::String("bad".into()))),
+            Data::label("Failed", Data::String("bad".into())),
         ])
     );
 }
@@ -465,10 +462,7 @@ catch-all = handle (
         run(closure).unwrap(),
         Data::Tuple(vec![
             Data::Integer(42),
-            Data::list(vec![Data::Label(
-                "Deprecated".into(),
-                Box::new(Data::record(dep_fields)),
-            )]),
+            Data::list(vec![Data::label("Deprecated", Data::record(dep_fields))]),
             Data::Integer(18),
             Data::String("strict-api".into()),
             Data::Integer(33),
@@ -855,7 +849,7 @@ state-res = run-state (10, () -> {
                 Data::Integer(2),
                 Data::Integer(20),
             ]),
-            Data::Label("Some".into(), Box::new(Data::Integer(4))),
+            Data::label("Some", Data::Integer(4)),
             Data::list(vec![
                 Data::Tuple(vec![Data::Integer(1), Data::Integer(4)]),
                 Data::Tuple(vec![Data::Integer(2), Data::Integer(5)]),

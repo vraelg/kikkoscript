@@ -20,8 +20,8 @@ pub struct Suspend {
 pub enum Slot {
     /// The topmost frame is stored in the VM.
     Frame,
-    /// All other frames are suspended.
-    Suspend(Suspend),
+    /// All other frames are suspended (boxed so `size_of::<Slot>() <= 32`).
+    Suspend(Box<Suspend>),
 
     /// Inline value (integers, floats, booleans, unit, and O(1) Arc collections).
     Data(Data),
@@ -40,6 +40,8 @@ pub enum Slot {
     /// closure frees the entire cycle cleanly.
     RecSlot { group: Arc<RecGroup>, slot: usize },
 }
+
+const _: () = assert!(std::mem::size_of::<Slot>() <= 32);
 
 impl Slot {
     pub fn data(self) -> Data {

@@ -394,9 +394,207 @@ impl PartialOrd for ProtocolHandle {
     }
 }
 
+/// Maximum number of fields stored in a cache-friendly flat sorted array inside
+/// [`RecordData::Small`] before automatically promoting to a [`BTreeMap`].
+pub const SMALL_RECORD_LIMIT: usize = 8;
+
+/// Copy-on-write storage backing [`Data::Record`].
+///
+/// Small records (`<= 8` fields, the overwhelming majority of KikkoScript
+/// records, config entries, and condition payloads) live in a single flat
+/// sorted `Vec<(String, Data)>` with zero B-tree node allocations; wider
+/// records promote transparently to a [`BTreeMap`] while preserving identical
+/// deterministic ordering and structural equality.
+#[derive(Clone)]
+pub enum RecordData {
+    Small(Vec<(String, Data)>),
+    Large(BTreeMap<String, Data>),
+}
+
+impl RecordData {
+    /// Creates an empty small record.
+    pub fn empty() -> Self {
+        RecordData::Small(Vec::new())
+    }
+
+    /// Builds a [`RecordData`] from a [`BTreeMap`], automatically choosing the
+    /// flat small-record representation when `map.len() <= SMALL_RECORD_LIMIT`.
+    pub fn from_btree_map(map: BTreeMap<String, Data>) -> Self {
+        if map.len() <= SMALL_RECORD_LIMIT {
+            RecordData::Small(map.into_iter().collect())
+        } else {
+            RecordData::Large(map)
+        }
+    }
+
+    /// Builds a [`RecordData`] directly from `(key, value)` pairs without
+    /// allocating an intermediate [`BTreeMap`] when `pairs.len() <= SMALL_RECORD_LIMIT`.
+    pub fn from_pairs(pairs: Vec<(String, Data)>) -> Self {
+        if pairs.len() <= SMALL_RECORD_LIMIT {
+            let mut entries: Vec<(String, Data)> = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                match entries.binary_search_by(|(ek, _)| ek.as_str().cmp(k.as_str())) {
+                    Ok(idx) => entries[idx].1 = v,
+                    Err(idx) => entries.insert(idx, (k, v)),
+                }
+            }
+            RecordData::Small(entries)
+        } else {
+            let mut map = BTreeMap::new();
+            for (k, v) in pairs {
+                map.insert(k, v);
+            }
+            RecordData::from_btree_map(map)
+        }
+    }
+
+    /// Returns the number of fields in this record.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            RecordData::Small(v) => v.len(),
+            RecordData::Large(m) => m.len(),
+        }
+    }
+
+    /// Returns `true` if this record has zero fields.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Looks up a field by key (`O(log n)` binary search on small flat slice).
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&Data> {
+        match self {
+            RecordData::Small(v) => v
+                .binary_search_by(|(k, _)| k.as_str().cmp(key))
+                .ok()
+                .map(|i| &v[i].1),
+            RecordData::Large(m) => m.get(key),
+        }
+    }
+
+    /// Returns whether `key` is present in this record.
+    #[inline]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Inserts or updates a field in place, promoting to [`RecordData::Large`]
+    /// if the record grows past [`SMALL_RECORD_LIMIT`].
+    pub fn insert(&mut self, key: String, value: Data) -> Option<Data> {
+        match self {
+            RecordData::Small(v) => {
+                match v.binary_search_by(|(k, _)| k.as_str().cmp(key.as_str())) {
+                    Ok(idx) => Some(std::mem::replace(&mut v[idx].1, value)),
+                    Err(idx) => {
+                        if v.len() < SMALL_RECORD_LIMIT {
+                            v.insert(idx, (key, value));
+                            None
+                        } else {
+                            let mut map: BTreeMap<String, Data> =
+                                std::mem::take(v).into_iter().collect();
+                            let prev = map.insert(key, value);
+                            *self = RecordData::Large(map);
+                            prev
+                        }
+                    }
+                }
+            }
+            RecordData::Large(m) => m.insert(key, value),
+        }
+    }
+
+    /// Returns a sorted iterator over `(&String, &Data)` field entries.
+    pub fn iter(&self) -> RecordIter<'_> {
+        match self {
+            RecordData::Small(v) => RecordIter::Small(v.iter()),
+            RecordData::Large(m) => RecordIter::Large(m.iter()),
+        }
+    }
+
+    /// Returns a sorted iterator over `&String` field names.
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.iter().map(|(k, _)| k)
+    }
+
+    /// Consumes `self` into a [`BTreeMap<String, Data>`].
+    pub fn into_btree_map(self) -> BTreeMap<String, Data> {
+        match self {
+            RecordData::Small(v) => v.into_iter().collect(),
+            RecordData::Large(m) => m,
+        }
+    }
+
+    /// Clones `self` into a [`BTreeMap<String, Data>`].
+    pub fn to_btree_map(&self) -> BTreeMap<String, Data> {
+        match self {
+            RecordData::Small(v) => v.iter().cloned().collect(),
+            RecordData::Large(m) => m.clone(),
+        }
+    }
+}
+
+/// Deterministic sorted iterator over [`RecordData`] entries.
+pub enum RecordIter<'a> {
+    Small(std::slice::Iter<'a, (String, Data)>),
+    Large(std::collections::btree_map::Iter<'a, String, Data>),
+}
+
+impl<'a> Iterator for RecordIter<'a> {
+    type Item = (&'a String, &'a Data);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            RecordIter::Small(it) => it.next().map(|(k, v)| (k, v)),
+            RecordIter::Large(it) => it.next(),
+        }
+    }
+}
+
+impl PartialEq for RecordData {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for RecordData {}
+
+impl Ord for RecordData {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.iter().cmp(other.iter())
+    }
+}
+
+impl PartialOrd for RecordData {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Debug for RecordData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl From<BTreeMap<String, Data>> for RecordData {
+    fn from(map: BTreeMap<String, Data>) -> Self {
+        RecordData::from_btree_map(map)
+    }
+}
+
 // TODO: separate VM data from parser data
 
 /// Built-in KikkoScript datatypes.
+///
+/// Cold/wide variants (`ProtocolMethod`, `Effect`, `Label`) are boxed so every
+/// `Data` value stays compact (`<= 32` bytes in 100% safe Rust).
 #[derive(Clone, PartialEq)]
 pub enum Data {
     // KikkoScript Data (Atomic)
@@ -424,12 +622,12 @@ pub enum Data {
     Protocol(ProtocolHandle),
 
     /// A first-class callable method bound to a [`ProtocolHandle`].
-    ProtocolMethod(ProtocolRef, String),
+    ProtocolMethod(Box<(ProtocolRef, String)>),
 
     /// A first-class algebraic effect handle with a generative nominal
     /// [`EffectId`] that yields to an enclosing `handle` block or host
     /// scheduler when invoked.
-    Effect(EffectId, String),
+    Effect(Box<(EffectId, String)>),
 
     /// A one-shot delimited continuation bound to `resume` inside a `handle`
     /// arm.
@@ -451,7 +649,7 @@ pub enum Data {
     Kind(String),
     /// A Label is a nominal tag wrapping an inner value (or `Data::Unit` for
     /// zero-argument variants such as `None`).
-    Label(String, Box<Data>),
+    Label(Box<(String, Data)>),
 
     // TODO: equivalence between Unit and Tuple(vec![])?
 
@@ -463,7 +661,7 @@ pub enum Data {
     /// A growable copy-on-write list `[a, b, c]`.
     List(Arc<Vec<Data>>),
     /// A copy-on-write structural record (and module export map) `{ x: 1, y: 2 }`.
-    Record(Arc<BTreeMap<String, Data>>),
+    Record(Arc<RecordData>),
     /// Copy-on-write immutable associative map `Map k v`.
     Map(Arc<BTreeMap<Data, Data>>),
     /// Copy-on-write immutable ordered set `Set a`.
@@ -471,7 +669,24 @@ pub enum Data {
     // ArbInt(ArbInt),
 }
 
+const _: () = assert!(std::mem::size_of::<Data>() <= 32);
+
 impl Data {
+    /// Convenience constructor for a nominal `Data::Label`.
+    pub fn label(name: impl Into<String>, value: Data) -> Data {
+        Data::Label(Box::new((name.into(), value)))
+    }
+
+    /// Convenience constructor for a first-class `Data::Effect`.
+    pub fn effect(id: EffectId, name: impl Into<String>) -> Data {
+        Data::Effect(Box::new((id, name.into())))
+    }
+
+    /// Convenience constructor for a `Data::ProtocolMethod`.
+    pub fn protocol_method(proto: ProtocolRef, method: impl Into<String>) -> Data {
+        Data::ProtocolMethod(Box::new((proto, method.into())))
+    }
+
     /// Convenience constructor for a copy-on-write `Data::List`.
     pub fn list(items: Vec<Data>) -> Data {
         Data::List(Arc::new(items))
@@ -479,7 +694,13 @@ impl Data {
 
     /// Convenience constructor for a copy-on-write `Data::Record`.
     pub fn record(fields: BTreeMap<String, Data>) -> Data {
-        Data::Record(Arc::new(fields))
+        Data::Record(Arc::new(RecordData::from_btree_map(fields)))
+    }
+
+    /// Convenience constructor for a copy-on-write `Data::Record` directly from
+    /// key/value pairs (avoids `BTreeMap` allocation for `<= 8` fields).
+    pub fn record_from_pairs(pairs: Vec<(String, Data)>) -> Data {
+        Data::Record(Arc::new(RecordData::from_pairs(pairs)))
     }
 
     /// Convenience constructor for a copy-on-write `Data::Map`.
@@ -500,13 +721,13 @@ impl Data {
             Data::Float(_) => 3,
             Data::String(_) => 4,
             Data::Kind(_) => 5,
-            Data::Label(_, _) => 6,
+            Data::Label(_) => 6,
             Data::Tuple(_) => 7,
             Data::List(_) => 8,
             Data::Record(_) => 9,
             Data::Map(_) => 10,
             Data::Set(_) => 11,
-            Data::Effect(_, _) => 12,
+            Data::Effect(_) => 12,
             Data::Builtin(_) => 13,
             Data::Lambda(_) => 14,
             Data::Closure(_) => 15,
@@ -515,7 +736,7 @@ impl Data {
             Data::RestartChecker(_) => 18,
             Data::Decliner(_) => 19,
             Data::Protocol(_) => 20,
-            Data::ProtocolMethod(_, _) => 21,
+            Data::ProtocolMethod(_) => 21,
         }
     }
 }
@@ -547,15 +768,13 @@ impl Ord for Data {
             }
             (Data::String(a), Data::String(b)) => a.cmp(b),
             (Data::Kind(a), Data::Kind(b)) => a.cmp(b),
-            (Data::Label(n1, v1), Data::Label(n2, v2)) => n1.cmp(n2).then_with(|| v1.cmp(v2)),
+            (Data::Label(a), Data::Label(b)) => a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)),
             (Data::Tuple(a), Data::Tuple(b)) => a.cmp(b),
             (Data::List(a), Data::List(b)) => a.as_slice().cmp(b.as_slice()),
             (Data::Record(a), Data::Record(b)) => a.as_ref().cmp(b.as_ref()),
             (Data::Map(a), Data::Map(b)) => a.as_ref().cmp(b.as_ref()),
             (Data::Set(a), Data::Set(b)) => a.as_ref().cmp(b.as_ref()),
-            (Data::Effect(id1, n1), Data::Effect(id2, n2)) => {
-                id1.0.cmp(&id2.0).then_with(|| n1.cmp(n2))
-            }
+            (Data::Effect(a), Data::Effect(b)) => a.0 .0.cmp(&b.0 .0).then_with(|| a.1.cmp(&b.1)),
             (Data::Builtin(a), Data::Builtin(b)) => a.cmp(b),
             (Data::Lambda(a), Data::Lambda(b)) => {
                 (Arc::as_ptr(a) as usize).cmp(&(Arc::as_ptr(b) as usize))
@@ -574,8 +793,8 @@ impl Ord for Data {
             | (Data::Decliner(a), Data::Decliner(b)) => a.cmp(b),
             (Data::RestartChecker(a), Data::RestartChecker(b)) => a.as_slice().cmp(b.as_slice()),
             (Data::Protocol(a), Data::Protocol(b)) => a.cmp(b),
-            (Data::ProtocolMethod(p1, m1), Data::ProtocolMethod(p2, m2)) => {
-                p1.cmp(p2).then_with(|| m1.cmp(m2))
+            (Data::ProtocolMethod(a), Data::ProtocolMethod(b)) => {
+                a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
             }
             _ => unreachable!("discriminant_rank matched identically"),
         }
@@ -603,18 +822,18 @@ impl Display for Data {
             Data::Closure(_) => write!(f, "Function"),
             Data::Builtin(b) => write!(f, "Builtin({})", b.name()),
             Data::Protocol(p) => write!(f, "Protocol({})", p.0.name),
-            Data::ProtocolMethod(p, m) => write!(f, "ProtocolMethod({}.{})", p.name(), m),
-            Data::Effect(_, name) => write!(f, "Effect({})", name),
+            Data::ProtocolMethod(pm) => write!(f, "ProtocolMethod({}.{})", pm.0.name(), pm.1),
+            Data::Effect(eff) => write!(f, "Effect({})", eff.1),
             Data::Continuation(_) => write!(f, "Continuation"),
             Data::RestartInvoker(_) => write!(f, "RestartInvoker"),
             Data::RestartChecker(_) => write!(f, "RestartChecker"),
             Data::Decliner(_) => write!(f, "Decliner"),
             Data::Kind(n) => write!(f, "{}", n),
-            Data::Label(n, v) => {
-                if **v == Data::Unit {
-                    write!(f, "{}", n)
+            Data::Label(lbl) => {
+                if lbl.1 == Data::Unit {
+                    write!(f, "{}", lbl.0)
                 } else {
-                    write!(f, "{} {}", n, v)
+                    write!(f, "{} {}", lbl.0, lbl.1)
                 }
             }
             Data::Unit => write!(f, "()"),
@@ -679,14 +898,14 @@ impl Debug for Data {
             Data::Closure(_c) => write!(f, "Closure(...)"),
             Data::Builtin(b) => write!(f, "Builtin({:?})", b),
             Data::Protocol(p) => write!(f, "Protocol({:?})", p),
-            Data::ProtocolMethod(p, m) => write!(f, "ProtocolMethod({:?}, {:?})", p, m),
-            Data::Effect(id, name) => write!(f, "Effect({}, {:?})", id.0, name),
+            Data::ProtocolMethod(pm) => write!(f, "ProtocolMethod({:?}, {:?})", pm.0, pm.1),
+            Data::Effect(eff) => write!(f, "Effect({}, {:?})", eff.0 .0, eff.1),
             Data::Continuation(_) => write!(f, "Continuation(...)"),
             Data::RestartInvoker(_) => write!(f, "RestartInvoker(...)"),
             Data::RestartChecker(r) => write!(f, "RestartChecker({:?})", r),
             Data::Decliner(_) => write!(f, "Decliner(...)"),
             Data::Kind(n) => write!(f, "Kind({:?})", n),
-            Data::Label(n, v) => write!(f, "Label({:?}, {:?})", n, v),
+            Data::Label(lbl) => write!(f, "Label({:?}, {:?})", lbl.0, lbl.1),
             Data::Unit => write!(f, "Unit"),
             Data::Tuple(t) => write!(f, "Tuple({:?})", t),
             Data::List(items) => write!(f, "List({:?})", items),
@@ -694,5 +913,40 @@ impl Debug for Data {
             Data::Map(entries) => write!(f, "Map({:?})", entries),
             Data::Set(items) => write!(f, "Set({:?})", items),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_data_and_small_record_promotion() {
+        assert!(std::mem::size_of::<Data>() <= 32);
+
+        let mut rec = RecordData::from_pairs(vec![
+            ("b".into(), Data::Integer(2)),
+            ("a".into(), Data::Integer(1)),
+        ]);
+        assert!(matches!(rec, RecordData::Small(_)));
+        assert_eq!(rec.get("a"), Some(&Data::Integer(1)));
+        assert_eq!(rec.get("b"), Some(&Data::Integer(2)));
+
+        // Growing past SMALL_RECORD_LIMIT promotes cleanly to Large while
+        // preserving exact structural equality and sorted iteration order.
+        let mut expected = BTreeMap::new();
+        expected.insert("a".into(), Data::Integer(1));
+        expected.insert("b".into(), Data::Integer(2));
+        for i in 0..10 {
+            let k = format!("k{:02}", i);
+            rec.insert(k.clone(), Data::Integer(i));
+            expected.insert(k, Data::Integer(i));
+        }
+        assert!(matches!(rec, RecordData::Large(_)));
+        assert_eq!(rec.len(), 12);
+        let keys: Vec<String> = rec.keys().cloned().collect();
+        let expected_keys: Vec<String> = expected.keys().cloned().collect();
+        assert_eq!(keys, expected_keys);
+        assert_eq!(rec, RecordData::Large(expected));
     }
 }

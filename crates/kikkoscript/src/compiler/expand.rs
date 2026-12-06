@@ -680,9 +680,9 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
     span_table.push(tree.span.clone());
 
     let item = match &tree.item {
-        TokenTree::Block(lines) => Data::Label(
-            "Block".into(),
-            Box::new(Data::list(
+        TokenTree::Block(lines) => Data::label(
+            "Block",
+            Data::list(
                 lines
                     .iter()
                     .map(|line| {
@@ -694,30 +694,30 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
                         )
                     })
                     .collect(),
-            )),
+            ),
         ),
-        TokenTree::List(items) => Data::Label(
-            "List".into(),
-            Box::new(Data::list(
+        TokenTree::List(items) => Data::label(
+            "List",
+            Data::list(
                 items
                     .iter()
                     .map(|tok| encode_spanned_tree(tok, span_table))
                     .collect(),
-            )),
+            ),
         ),
-        TokenTree::Form(items) => Data::Label(
-            "Form".into(),
-            Box::new(Data::list(
+        TokenTree::Form(items) => Data::label(
+            "Form",
+            Data::list(
                 items
                     .iter()
                     .map(|tok| encode_spanned_tree(tok, span_table))
                     .collect(),
-            )),
+            ),
         ),
-        TokenTree::Iden(s) => Data::Label("Iden".into(), Box::new(Data::String(s.clone()))),
-        TokenTree::Label(s) => Data::Label("Label".into(), Box::new(Data::String(s.clone()))),
-        TokenTree::Op(s) => Data::Label("Op".into(), Box::new(Data::String(s.clone()))),
-        TokenTree::Lit(lit) => Data::Label("Lit".into(), Box::new(lit_to_data(lit))),
+        TokenTree::Iden(s) => Data::label("Iden", Data::String(s.clone())),
+        TokenTree::Label(s) => Data::label("Label", Data::String(s.clone())),
+        TokenTree::Op(s) => Data::label("Op", Data::String(s.clone())),
+        TokenTree::Lit(lit) => Data::label("Lit", lit_to_data(lit)),
     };
 
     let mut fields = BTreeMap::new();
@@ -738,18 +738,18 @@ fn decode_raw_tree(
     is_caller_origin: bool,
 ) -> Result<RawTree, Syntax> {
     match data {
-        Data::Label(tag, inner) if tag == "Ok" => {
-            decode_raw_tree(*inner, span_table, call_span, is_caller_origin)
+        Data::Label(lbl) if lbl.0 == "Ok" => {
+            decode_raw_tree(lbl.1, span_table, call_span, is_caller_origin)
         }
-        Data::Label(tag, inner) if tag == "Err" => {
-            let msg = match *inner {
+        Data::Label(lbl) if lbl.0 == "Err" => {
+            let msg = match lbl.1 {
                 Data::String(s) => s,
                 other => format!("{}", other),
             };
             Err(Syntax::error(&msg, call_span))
         }
-        Data::Label(tag, inner) if tag == "Spanned" => {
-            decode_raw_tree(*inner, span_table, call_span, is_caller_origin)
+        Data::Label(lbl) if lbl.0 == "Spanned" => {
+            decode_raw_tree(lbl.1, span_table, call_span, is_caller_origin)
         }
         Data::Record(map) => {
             let item = map.get("item").cloned().ok_or_else(|| {
@@ -766,106 +766,109 @@ fn decode_raw_tree(
             };
             decode_raw_tree(item, span_table, &node_span, caller)
         }
-        Data::Label(tag, inner) => match tag.as_str() {
-            "Block" => {
-                let lines_data = match *inner {
-                    Data::List(items) => items,
-                    other => {
-                        return Err(Syntax::error(
-                            &format!("`Block` expects a List of lines, found '{}'", other),
-                            call_span,
-                        ))
-                    }
-                };
-                let mut lines = Vec::with_capacity(lines_data.len());
-                for line_val in lines_data.iter() {
-                    match line_val {
-                        Data::List(toks) => {
-                            let mut line = Vec::with_capacity(toks.len());
-                            for tok in toks.iter() {
-                                // Each child determines its own caller provenance.
-                                line.push(decode_raw_tree(
-                                    tok.clone(),
-                                    span_table,
-                                    call_span,
-                                    false,
-                                )?);
+        Data::Label(lbl) => {
+            let (tag, inner) = *lbl;
+            match tag.as_str() {
+                "Block" => {
+                    let lines_data = match inner {
+                        Data::List(items) => items,
+                        other => {
+                            return Err(Syntax::error(
+                                &format!("`Block` expects a List of lines, found '{}'", other),
+                                call_span,
+                            ))
+                        }
+                    };
+                    let mut lines = Vec::with_capacity(lines_data.len());
+                    for line_val in lines_data.iter() {
+                        match line_val {
+                            Data::List(toks) => {
+                                let mut line = Vec::with_capacity(toks.len());
+                                for tok in toks.iter() {
+                                    // Each child determines its own caller provenance.
+                                    line.push(decode_raw_tree(
+                                        tok.clone(),
+                                        span_table,
+                                        call_span,
+                                        false,
+                                    )?);
+                                }
+                                let lspan = raw_span_union(&line, call_span);
+                                lines.push(Spanned::new(line, lspan));
                             }
-                            let lspan = raw_span_union(&line, call_span);
-                            lines.push(Spanned::new(line, lspan));
-                        }
-                        single => {
-                            let tok =
-                                decode_raw_tree(single.clone(), span_table, call_span, false)?;
-                            let lspan = tok.span.clone();
-                            lines.push(Spanned::new(vec![tok], lspan));
+                            single => {
+                                let tok =
+                                    decode_raw_tree(single.clone(), span_table, call_span, false)?;
+                                let lspan = tok.span.clone();
+                                lines.push(Spanned::new(vec![tok], lspan));
+                            }
                         }
                     }
+                    Ok(RawTree {
+                        kind: RawKind::Block(lines),
+                        span: call_span.clone(),
+                    })
                 }
-                Ok(RawTree {
-                    kind: RawKind::Block(lines),
-                    span: call_span.clone(),
-                })
-            }
-            "List" => {
-                let items = decode_raw_list(*inner, "List", span_table, call_span)?;
-                Ok(RawTree {
-                    kind: RawKind::List(items),
-                    span: call_span.clone(),
-                })
-            }
-            "Form" => {
-                let items = decode_raw_list(*inner, "Form", span_table, call_span)?;
-                Ok(RawTree {
-                    kind: RawKind::Form(items),
-                    span: call_span.clone(),
-                })
-            }
-            "Iden" => match *inner {
-                Data::String(name) => Ok(RawTree {
-                    kind: RawKind::Iden {
-                        name,
-                        is_macro_origin: !is_caller_origin,
-                    },
-                    span: call_span.clone(),
-                }),
+                "List" => {
+                    let items = decode_raw_list(inner, "List", span_table, call_span)?;
+                    Ok(RawTree {
+                        kind: RawKind::List(items),
+                        span: call_span.clone(),
+                    })
+                }
+                "Form" => {
+                    let items = decode_raw_list(inner, "Form", span_table, call_span)?;
+                    Ok(RawTree {
+                        kind: RawKind::Form(items),
+                        span: call_span.clone(),
+                    })
+                }
+                "Iden" => match inner {
+                    Data::String(name) => Ok(RawTree {
+                        kind: RawKind::Iden {
+                            name,
+                            is_macro_origin: !is_caller_origin,
+                        },
+                        span: call_span.clone(),
+                    }),
+                    other => Err(Syntax::error(
+                        &format!("`Iden` expects a String, found '{}'", other),
+                        call_span,
+                    )),
+                },
+                "Label" => match inner {
+                    Data::String(name) => Ok(RawTree {
+                        kind: RawKind::Label(name),
+                        span: call_span.clone(),
+                    }),
+                    other => Err(Syntax::error(
+                        &format!("`Label` expects a String, found '{}'", other),
+                        call_span,
+                    )),
+                },
+                "Op" => match inner {
+                    Data::String(op) => Ok(RawTree {
+                        kind: RawKind::Op(op),
+                        span: call_span.clone(),
+                    }),
+                    other => Err(Syntax::error(
+                        &format!("`Op` expects a String, found '{}'", other),
+                        call_span,
+                    )),
+                },
+                "Lit" => {
+                    let lit = data_to_lit(inner, call_span)?;
+                    Ok(RawTree {
+                        kind: RawKind::Lit(lit),
+                        span: call_span.clone(),
+                    })
+                }
                 other => Err(Syntax::error(
-                    &format!("`Iden` expects a String, found '{}'", other),
+                    &format!("Unknown TokenTree tag `{}` returned by macro", other),
                     call_span,
                 )),
-            },
-            "Label" => match *inner {
-                Data::String(name) => Ok(RawTree {
-                    kind: RawKind::Label(name),
-                    span: call_span.clone(),
-                }),
-                other => Err(Syntax::error(
-                    &format!("`Label` expects a String, found '{}'", other),
-                    call_span,
-                )),
-            },
-            "Op" => match *inner {
-                Data::String(op) => Ok(RawTree {
-                    kind: RawKind::Op(op),
-                    span: call_span.clone(),
-                }),
-                other => Err(Syntax::error(
-                    &format!("`Op` expects a String, found '{}'", other),
-                    call_span,
-                )),
-            },
-            "Lit" => {
-                let lit = data_to_lit(*inner, call_span)?;
-                Ok(RawTree {
-                    kind: RawKind::Lit(lit),
-                    span: call_span.clone(),
-                })
             }
-            other => Err(Syntax::error(
-                &format!("Unknown TokenTree tag `{}` returned by macro", other),
-                call_span,
-            )),
-        },
+        }
         other => Err(Syntax::error(
             &format!(
                 "Macro must return a TokenTree (Block, List, Form, Iden, Label, Op, Lit, Ok, or Err), found '{}'",

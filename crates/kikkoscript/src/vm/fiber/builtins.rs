@@ -113,8 +113,8 @@ impl Fiber {
                 let (m_data, key) = expect_tuple2(arg, "map-get")?;
                 let m = expect_map(m_data, "map-get")?;
                 match m.get(&key).cloned() {
-                    Some(v) => Ok(Data::Label("Some".into(), Box::new(v))),
-                    None => Ok(Data::Label("None".into(), Box::new(Data::Unit))),
+                    Some(v) => Ok(Data::label("Some", v)),
+                    None => Ok(Data::label("None", Data::Unit)),
                 }
             }
             Builtin::MapAssoc => {
@@ -513,21 +513,19 @@ impl Fiber {
             Builtin::ParseInt => {
                 let s = expect_str(arg, "parse-int")?;
                 match s.trim().parse::<i64>() {
-                    Ok(n) => Ok(Data::Label("Ok".into(), Box::new(Data::Integer(n)))),
-                    Err(e) => Ok(Data::Label("Err".into(), Box::new(Data::String(e.to_string())))),
+                    Ok(n) => Ok(Data::label("Ok", Data::Integer(n))),
+                    Err(e) => Ok(Data::label("Err", Data::String(e.to_string()))),
                 }
             }
             Builtin::ParseFloat => {
                 let s = expect_str(arg, "parse-float")?;
                 match s.trim().parse::<f64>() {
-                    Ok(f) if f.is_finite() => {
-                        Ok(Data::Label("Ok".into(), Box::new(Data::Float(f))))
-                    }
-                    Ok(_) => Ok(Data::Label(
-                        "Err".into(),
-                        Box::new(Data::String("non-finite float literal".into())),
+                    Ok(f) if f.is_finite() => Ok(Data::label("Ok", Data::Float(f))),
+                    Ok(_) => Ok(Data::label(
+                        "Err",
+                        Data::String("non-finite float literal".into()),
                     )),
-                    Err(e) => Ok(Data::Label("Err".into(), Box::new(Data::String(e.to_string())))),
+                    Err(e) => Ok(Data::label("Err", Data::String(e.to_string()))),
                 }
             }
             Builtin::BitAnd => {

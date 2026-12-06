@@ -134,8 +134,8 @@ impl<T: Inject> Inject for BTreeMap<String, T> {
         match data {
             Data::Record(fields) => {
                 let raw = match Arc::try_unwrap(fields) {
-                    Ok(map) => map,
-                    Err(shared) => (*shared).clone(),
+                    Ok(rec) => rec.into_btree_map(),
+                    Err(shared) => shared.to_btree_map(),
                 };
                 let mut out = BTreeMap::new();
                 for (k, v) in raw {
@@ -191,15 +191,15 @@ impl<T: Inject + Ord> Inject for BTreeSet<T> {
 impl<T: Inject> Inject for Option<T> {
     fn serialize(item: Self) -> Data {
         match item {
-            Some(v) => Data::Label("Some".into(), Box::new(T::serialize(v))),
-            None => Data::Label("None".into(), Box::new(Data::Unit)),
+            Some(v) => Data::label("Some", T::serialize(v)),
+            None => Data::label("None", Data::Unit),
         }
     }
 
     fn deserialize(data: Data) -> Option<Self> {
         match data {
-            Data::Label(tag, inner) if tag == "Some" => T::deserialize(*inner).map(Some),
-            Data::Label(tag, inner) if tag == "None" && *inner == Data::Unit => Some(None),
+            Data::Label(lbl) if lbl.0 == "Some" => T::deserialize(lbl.1).map(Some),
+            Data::Label(lbl) if lbl.0 == "None" && lbl.1 == Data::Unit => Some(None),
             _ => None,
         }
     }
@@ -210,15 +210,15 @@ impl<T: Inject> Inject for Option<T> {
 impl<T: Inject, E: Inject> Inject for Result<T, E> {
     fn serialize(item: Self) -> Data {
         match item {
-            Ok(v) => Data::Label("Ok".into(), Box::new(T::serialize(v))),
-            Err(e) => Data::Label("Err".into(), Box::new(E::serialize(e))),
+            Ok(v) => Data::label("Ok", T::serialize(v)),
+            Err(e) => Data::label("Err", E::serialize(e)),
         }
     }
 
     fn deserialize(data: Data) -> Option<Self> {
         match data {
-            Data::Label(tag, inner) if tag == "Ok" => T::deserialize(*inner).map(Ok),
-            Data::Label(tag, inner) if tag == "Err" => E::deserialize(*inner).map(Err),
+            Data::Label(lbl) if lbl.0 == "Ok" => T::deserialize(lbl.1).map(Ok),
+            Data::Label(lbl) if lbl.0 == "Err" => E::deserialize(lbl.1).map(Err),
             _ => None,
         }
     }
