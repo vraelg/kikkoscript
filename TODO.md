@@ -60,13 +60,13 @@
 - [x] **Stage-1 & Stage-2 Real-World Dogfooding & Soundness Suite (`tests/dogfood_experiments.rs`, `tests/hm_vs_simplesub.rs`)**
   - Metacircular evaluator in `.kk`, pure-`.kk` condition-powered TOML parser (Exp #3), mini O'Doyle Rules (Exp #5), Kikko/Nix config evaluator (Exp #9), JSON/`jq`-lite (Exp #14), and 40-case HM soundness `proptest` fuzz suite.
 
+### Exact Numerics, Binary Buffers, Dense Arrays & Structured Concurrency (Completed!)
+- [x] **Exact `Rat` (`i128/u128` normalized via GCD), Immutable `Bytes` & Dense `F64Array`** — `kikkoscript_common::Rat` integrated into arithmetic/comparisons/`abs`/`min`/`max`/`clamp`; copy-on-write Vaporized `Bytes` (UTF-8, hex, XOR, big-endian `u32`/`u64`, `+` concat) and `F64Array` (`f64-sum`, `f64-dot`, `f64-add`, `f64-scale`) all keeping `size_of::<Data>() <= 32`, `memory_budget` checked, `no_std + alloc` clean, and `Inject`-enabled.
+- [x] **Zero-Opcode Library-Level Structured Concurrency (`prelude.kk`) & Multi-Core `Host::par_call`** — lexically scoped Trio-style nurseries (`scope`), polymorphic typed `fork`/`await`, cooperative `yield`, `cancel-task`, `race`, bounded backpressure `make-queue`, LIFO `defer` cleanup on sibling failure/cancellation, and circular `await` deadlock detection (`Scope-Deadlock`) built purely on `handle`/`resume`/`defer` with zero new VM opcodes (passes both HM and `Simple-Sub`), plus `#[cfg(feature = "std")] Host::par_call` via `std::thread::scope`.
+
 ### Next High-Compounding Priorities
-- [ ] **Exact `Rat` Stdlib Type, Dense `Float64` & Immutable `Bytes` Buffers**
-  - Zero-dep exact `Rat` (`i128/u128` with GCD reduction) + `Bytes` binary slicing/I/O + dense contiguous `Float64` arrays for numerical/storage workloads (XitDB, crypto, simulations).
-- [ ] **Structured Concurrency & Parallelism** *(after Tier 0 HM vs. Hickey decision + design sign-off)*
-  - Scoped cooperative concurrency via algebraic effect handlers on top of our segmented continuation frames (`handle`/`resume`/`defer`), Trio-style lexical nurseries, immutable values over bounded channels + `select`, host-provided async I/O, and multi-core `par-map` over `Send` fibers.
 - [ ] **Remaining Stage-3 Dogfooding Experiments**
-  - XitDB slice (Exp #1), Ratatui TUI via `Host::with_fn` + `UserDataHandle` (Exp #2), Rust-crate TOML bridge (Exp #4), CLI shell-out config tool (Exp #6), pure-`.kk` crypto primitives (Exp #8).
+  - XitDB slice (Exp #1, now unblocked by `Bytes`), Ratatui TUI via `Host::with_fn` + `UserDataHandle` (Exp #2), Rust-crate TOML bridge (Exp #4), CLI shell-out config tool (Exp #6), pure-`.kk` crypto primitives (Exp #8, now unblocked by `Bytes` + bitwise ops).
 
 ---
 
@@ -78,8 +78,10 @@
 - [x] **Hand-rolled zero-dep CLI parser (`crates/kikkoscript-cli/src/cli.rs`)** — removed legacy `structopt` + `clap` dependency tree.
 - [x] **`#![no_std]` + `alloc` compatibility invariant (`kikkoscript-common` & `kikkoscript`)** — `default = ["std"]`, pure-`core` fallback math (`vm/math.rs`), single-threaded `RefCell` `Lock` in `no_std` vs. `Mutex` in `std`, enforced in `flake.nix`.
 
+- [x] **Record pattern field punning & unambiguous inline macro expansion** — `{ target, amount }`, `{ target, .. }`, punned record updates `{ ..base, target }`, and inline macros after `if`, `else`, `defer`, `=`, `:=`, `->` (`if and a b { ... }`, `| n if and (n > 0) (n < 10) -> ...`).
+
 ### Remaining Compiler, VM & Tooling Work
-- [ ] **Ergonomic polish surfaced by dogfooding**: record pattern field punning (`{ target, amount }`), inline expression macros without parens (`if and a b`), and polymorphic aborting custom effects (`effect Parse-Error (String) -> Never`).
+- [ ] **Polymorphic aborting custom effects** (`effect Parse-Error (String) -> Never`).
 - [ ] **Macro expansion stack traces & provenance diagnostics** (show both macro definition span and call-site expansion chain).
 - [ ] **`kk check --json` + lightweight LSP** (hover inferred types, go-to-definition, agent-friendly structured errors).
 - [ ] **Live function redefinition in `kk repl`** (Common Lisp-style interactive patching mid-session).
