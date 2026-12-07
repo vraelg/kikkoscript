@@ -34,7 +34,7 @@ check-pair = p -> match p {
 
 (classify (-5), classify 0, classify 8, classify 7, check-pair (3, 3), check-pair (9, 2), check-pair (1, 4))
 "#;
-    // Type-checks under BOTH HM and Simple-Sub!
+    // Type-checks under BOTH HM and Simple-Sub.
     let hm = typecheck_with_prelude(Source::source(code)).expect("HM match guards");
     assert_eq!(
         hm.to_string(),
@@ -59,7 +59,7 @@ check-pair = p -> match p {
         ])
     );
 
-    // Exhaustiveness: guarded wildcard alone MUST NOT count as exhaustive!
+    // Exhaustiveness: guarded wildcard alone MUST NOT count as exhaustive.
     let non_exhaustive = r#"
 f = n -> match n {
     | x if x > 0 -> "pos"
@@ -73,7 +73,7 @@ f 1
         err
     );
 
-    // Guard type check: non-Bool guard MUST be rejected by BOTH checkers!
+    // Guard type check: non-Bool guard MUST be rejected by BOTH checkers.
     let bad_guard = r#"
 f = n -> match n {
     | x if x + 1 -> "bad"
@@ -84,7 +84,7 @@ f 1
     assert!(typecheck_with_prelude(Source::source(bad_guard)).is_err());
     assert!(typecheck_with_prelude_union(Source::source(bad_guard)).is_err());
 
-    // Redundancy: guarded arm after unguarded catch-all is unreachable!
+    // Redundancy: guarded arm after unguarded catch-all is unreachable.
     let unreachable_guard = r#"
 f = n -> match n {
     | _ -> "all"
@@ -110,7 +110,7 @@ heredoc = Q:to/END/
     line three
     END
 
-# Explicit UTF-8 layers: bytes, scalars, and UAX #29 grapheme clusters!
+# Explicit UTF-8 layers: bytes, scalars, and UAX #29 grapheme clusters.
 family = "👨‍👩‍👧‍👦"
 flags = "🇺🇸🇫🇷"
 accented = "e\u0301"
@@ -147,20 +147,74 @@ crlf = "a\r\nb"
             Data::String("line one\n  indented two\nline three".into()),
             Data::Integer(2), // "Hi" = 2 UTF-8 bytes
             Data::Integer(7), // 👨‍👩‍👧‍👦 = 7 Unicode scalars (4 people + 3 ZWJ)
-            Data::Integer(1), // 👨‍👩‍👧‍👦 = 1 grapheme cluster!
-            Data::Integer(2), // 🇺🇸🇫🇷 = 2 flag grapheme clusters!
+            Data::Integer(1), // 👨‍👩‍👧‍👦 = 1 grapheme cluster.
+            Data::Integer(2), // 🇺🇸🇫🇷 = 2 flag grapheme clusters.
             Data::Integer(3), // "a\r\nb" = 3 grapheme clusters ("a", "\r\n", "b")
             Data::Integer(2), // "e\u{0301}" = 2 Unicode scalars
-            Data::Integer(1), // "e\u{0301}" = 1 grapheme cluster!
+            Data::Integer(1), // "e\u{0301}" = 1 grapheme cluster
         ])
     );
+}
+
+#[test]
+fn interpolated_heredocs_lua_long_strings_and_custom_interp_delimiters() {
+    let code = r###"
+host = "kikko.local"
+port = 8080
+
+# 1. Raku-style interpolated heredoc (`QQ:to/DELIM/`) with dedent and unescaped quotes
+tpl = QQ:to/CONF/
+    [server]
+    host = "#{host}"
+      port = #{port + 1}
+    escaped = "\#{literal}"
+    CONF
+
+# 2. Lua-style raw custom-delimiter strings (`Q[[...]]`, `Q[=[...]=]`, `Q[==[...]==]`)
+raw-lua = Q[==[
+line with "quotes" and [=[nested]=] and #{verbatim}
+]==]
+
+# 3. Lua-style interpolated custom-delimiter strings (`QQ[=[...]=]`)
+interp-lua = QQ[=[
+"#{host}": #{= ({ p: port }).p =}
+]=]
+
+# 4. Custom-delimiter interpolation `#{= expr =}` and `#{== expr ==}` inside normal strings
+custom-interp = "a=#{= ({ x: 40 }).x + 2 =}, b=#{== "inner=}" ==}"
+
+(tpl, raw-lua, interp-lua, custom-interp)
+"###;
+
+    let hm = typecheck_with_prelude(Source::source(code)).expect("HM extended string forms");
+    assert_eq!(hm.to_string(), "(String, String, String, String)");
+    let _sub =
+        typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub extended string forms");
+
+    let formatted = kikkoscript::format_source(code).expect("formatter handles QQ:to and Q[==[");
+    assert_eq!(
+        kikkoscript::format_source(&formatted).unwrap(),
+        formatted,
+        "formatting extended string forms must be idempotent"
+    );
+
+    let expected = Data::tuple(vec![
+        Data::string(
+            "[server]\nhost = \"kikko.local\"\n  port = 8081\nescaped = \"#{literal}\"",
+        ),
+        Data::string("line with \"quotes\" and [=[nested]=] and #{verbatim}\n"),
+        Data::string("\"kikko.local\": 8080\n"),
+        Data::string("a=42, b=inner=}"),
+    ]);
+    assert_eq!(eval_kk(code), expected);
+    assert_eq!(eval_kk(&formatted), expected);
 }
 
 #[test]
 fn quote_quasiquote_splicing_hygiene_and_metacircular_dsl() {
     let code = r#"
 # 1. Clean `quote { ... }` macro with `$var` unquoting & hygiene:
-#    Macro's `tmp` must NEVER capture caller's `tmp`!
+#    Macro's `tmp` must NEVER capture caller's `tmp`
 macro add-via-tmp = [expr] -> quote {
     tmp = $expr
     tmp + 10
@@ -171,7 +225,7 @@ macro call-with = [fn-tok, ..args] -> quote {
     $fn-tok ..$args
 }
 
-# 3. Tiny metacircular arithmetic/let-binding evaluator + DSL inside `.kk`!
+# 3. Tiny metacircular arithmetic/let-binding evaluator + DSL inside `.kk`
 type Expr =
     | ENum Int
     | EVar String
@@ -219,7 +273,7 @@ meta-res = eval-expr (map-empty (), prog)
     );
 }
 
-/// Experiment #3: Pure-`.kk` effect-based TOML parser from scratch!
+/// Experiment #3: Pure-`.kk` effect-based TOML parser from scratch.
 /// Parses sections, strings, ints, booleans, flat string arrays, and comments
 /// using `Q:to/TOML/`, algebraic effects (`effect Parse-Error`), and `match` guards.
 #[test]
@@ -324,7 +378,7 @@ match parsed {
 }
 "##;
 
-    // Verify BOTH HM and Simple-Sub type-check this entire real TOML parser!
+    // Verify BOTH HM and Simple-Sub type-check this entire real TOML parser.
     let _hm = typecheck_with_prelude(Source::source(code)).expect("HM TOML parser");
     let _sub = typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub TOML parser");
 
@@ -350,7 +404,7 @@ match parsed {
 }
 
 /// Experiment #5 & #9 & #14: Mini O'Doyle Rules (HM closed ADT vs. Simple-Sub
-/// open record unions), Kikko/Nix config evaluator, and JSON/`jq`-lite query!
+/// open record unions), Kikko/Nix config evaluator, and JSON/`jq`-lite query.
 #[test]
 fn experiments_05_09_14_rules_nix_config_and_jq_lite_split_test() {
     // --- Experiment #5 (Mini O'Doyle Rules, HM nominal Fact ADT version) -----
@@ -467,7 +521,7 @@ doc = JObj (map-from [
 // Property-based HM soundness suite (Pierce / TAPL progress & preservation):
 // Fuzz generated programs combining `mut`, generics, `RecordUpdate`, `match`
 // guards, and `handle`, proving every well-typed program NEVER triggers a
-// runtime `Type` error!
+// runtime `Type` error.
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(40))]
 
@@ -545,7 +599,7 @@ bonus = 5
 built = { host, port: port + 1, bonus }
 updated = { ..built, port, extra: False }
 
-# 3. Record pattern punning in lambdas, match arms, and match guards + inline `if and/or` macros!
+# 3. Record pattern punning in lambdas, match arms, and match guards + inline `if and/or` macros.
 sum-fields = { host, port } -> "#{host}:#{port}"
 classify = rec -> match rec {
     | { target, amount } if and (amount > 0) (target != "") -> "ok:#{target}:#{amount}"
@@ -553,7 +607,7 @@ classify = rec -> match rec {
     | _ -> "skip"
 }
 
-# 4. Inline macros after `if`, `else`, and `defer` without extra parens!
+# 4. Inline macros after `if`, `else`, and `defer` without extra parens.
 mut trace = []
 check-branch = (a, b, c) -> {
     defer when a { trace := [..trace, "cleaned"] }
@@ -568,7 +622,7 @@ check-branch = (a, b, c) -> {
     }
 }
 
-# 5. Single-identifier `{ x }` in expression position STILL behaves as a block!
+# 5. Single-identifier `{ x }` in expression position STILL behaves as a block.
 blk-val = if True { only-one } else { 0 }
 
 (
@@ -625,13 +679,13 @@ blk-val = if True { only-one } else { 0 }
 fn macro_hygiene_punning_guards_quote_block_splice_and_inline_commas() {
     let src = r#"
 # 1. Record pattern punning `{ target }` inside a macro preserves field name `"target"`
-#    while hygienically renaming the local binder so caller's `target` is untouched!
+#    while hygienically renaming the local binder so caller's `target` is untouched.
 macro extract-target = [rec-expr] -> quote {
     { target, .. } = $rec-expr
     target + 1
 }
 
-# 2. Match arm guard inside a macro (`| x if is-even x -> ...`) must NOT rename `is-even`!
+# 2. Match arm guard inside a macro (`| x if is-even x -> ...`) must NOT rename `is-even`
 macro even-or-zero = [val-expr] -> quote {
     match $val-expr {
         | x if is-even x -> x
@@ -639,7 +693,7 @@ macro even-or-zero = [val-expr] -> quote {
     }
 }
 
-# 3. Multi-line `..$lines` splicing inside `quote { ... }` blocks!
+# 3. Multi-line `..$lines` splicing inside `quote { ... }` blocks.
 macro with-preamble = [extra] -> {
     lines = [
         [Iden "a", Op "=", Lit 10],
@@ -664,7 +718,7 @@ guard-even = even-or-zero 12
 guard-odd = even-or-zero 7
 spliced = with-preamble 2
 
-# 5. Inline macro expansion stops at `,` inside tuples and works on record field values!
+# 5. Inline macro expansion stops at `,` inside tuples and works on record field values.
 (fn-and, num) = (x -> and x True, 2)
 rec = { a: and True False, b: or False True }
 

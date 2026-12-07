@@ -123,7 +123,7 @@ impl Unifier {
 
                     // Leijen Scoped Labels: `{ ..base, k: v }` extends or shadows
                     // `base`'s row on the outside without requiring `k` to exist
-                    // on `base`, preserving all untouched fields in `tail`!
+                    // on `base`, preserving all untouched fields in `tail`
                     let (mut result_fields, tail) = match self.prune_ty(&base_ty) {
                         Ty::Record(row) => self.flatten_field_row(&row),
                         _ => (BTreeMap::new(), Some(self.fresh_field_row_var())),
@@ -201,9 +201,13 @@ impl Unifier {
                 }
 
                 Base::TypeAscribe(expr, ty_expr) => {
-                    let expr_ty = self.infer(expr, eff)?;
                     let ann_ty = self.resolve_type_expr(ty_expr)?;
-                    self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
+                    if self.hybrid_unions && self.ty_contains_union(&ann_ty) {
+                        self.check_expr(expr, &ann_ty, eff)?;
+                    } else {
+                        let expr_ty = self.infer(expr, eff)?;
+                        self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
+                    }
                     Ok(ann_ty)
                 }
 
@@ -231,15 +235,12 @@ impl Unifier {
                 }
 
                 Base::If(cond, then_b, else_b) => {
-                    let cond_ty = self.infer(cond, eff)?;
-                    self.unify(&cond_ty, &Ty::Bool, &cond.span)?;
-                    let then_ty = self.infer(then_b, eff)?;
-                    let else_ty = self.infer(else_b, eff)?;
-                    self.unify(&then_ty, &else_ty, span)?;
-                    Ok(then_ty)
+                    self.infer_if_hybrid(cond, then_b, else_b, None, eff, span)
                 }
 
-                Base::Match(scrutinee, arms) => self.infer_match(scrutinee, arms, eff, span),
+                Base::Match(scrutinee, arms) => {
+                    self.infer_match_with_expected(scrutinee, arms, None, eff, span)
+                }
 
                 Base::Module(_)
                 | Base::Use(_)
@@ -392,7 +393,7 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         // Special case: `use m.{a, b}` lowered to `Pattern::Record` over a
         // statically known module preserves each exported symbol's polymorphic
-        // `Scheme`!
+        // `Scheme`
         if let Pattern::Record(ref field_pats) = pat.item {
             let mod_map = match &expr.item {
                 SST::Base(Base::Symbol(sym)) => self.module_schemes.get(sym).cloned(),
@@ -421,7 +422,7 @@ impl Unifier {
                         if let Pattern::Symbol(local_sym) = sub_pat.item {
                             let scheme = schemes[field].clone();
                             self.env.insert(local_sym, scheme);
-                            // Also propagate nested submodule exports if imported!
+                            // Also propagate nested submodule exports if imported.
                             if let SST::Base(Base::Symbol(parent_sym)) = &expr.item {
                                 if let Some(sub_mod) = self
                                     .nested_module_schemes
@@ -452,12 +453,20 @@ impl Unifier {
         if let Some((sym, ty_ann)) = single_sym_and_ann {
             // Re-assignment of an existing `mut` variable (`x := expr`).
             if let Some(existing) = self.env.get(&sym).cloned() {
-                let rhs_ty = self.infer(expr, eff)?;
-                if let Some(ann) = ty_ann {
-                    let ann_ty = self.resolve_type_expr(ann)?;
-                    self.unify(&rhs_ty, &ann_ty, &ann.span)?;
+                if self.hybrid_unions && self.ty_contains_union(&existing.ty) {
+                    self.check_expr(expr, &existing.ty, eff)?;
+                    if let Some(ann) = ty_ann {
+                        let ann_ty = self.resolve_type_expr(ann)?;
+                        self.check_subtype(&existing.ty, &ann_ty, &ann.span)?;
+                    }
+                } else {
+                    let rhs_ty = self.infer(expr, eff)?;
+                    if let Some(ann) = ty_ann {
+                        let ann_ty = self.resolve_type_expr(ann)?;
+                        self.unify(&rhs_ty, &ann_ty, &ann.span)?;
+                    }
+                    self.unify(&existing.ty, &rhs_ty, &pat.span)?;
                 }
-                self.unify(&existing.ty, &rhs_ty, &pat.span)?;
                 return Ok(());
             }
 
@@ -487,24 +496,37 @@ impl Unifier {
                 None
             };
 
+            let bidirectional_union = self.hybrid_unions
+                && ann_ty
+                    .as_ref()
+                    .is_some_and(|t| self.ty_contains_union(t));
+
             // Track static module polymorphic export schemes when `m = mod { ... }`.
-            let (rhs_ty, mod_exports, nested_exports) = match &expr.item {
-                SST::ScopedModule(sm) => {
-                    let (ty, exports, nested) = self.infer_module_detailed(sm, eff)?;
-                    (ty, Some(exports), Some(nested))
+            let (rhs_ty, mod_exports, nested_exports) = if bidirectional_union {
+                let target_ann = ann_ty.clone().unwrap();
+                self.check_expr(expr, &target_ann, eff)?;
+                (target_ann, None, None)
+            } else {
+                match &expr.item {
+                    SST::ScopedModule(sm) => {
+                        let (ty, exports, nested) = self.infer_module_detailed(sm, eff)?;
+                        (ty, Some(exports), Some(nested))
+                    }
+                    SST::Base(Base::Symbol(other)) => {
+                        let ty = self.infer(expr, eff)?;
+                        let ex = self.module_schemes.get(other).cloned();
+                        let nx = self.nested_module_schemes.get(other).cloned();
+                        (ty, ex, nx)
+                    }
+                    _ => (self.infer(expr, eff)?, None, None),
                 }
-                SST::Base(Base::Symbol(other)) => {
-                    let ty = self.infer(expr, eff)?;
-                    let ex = self.module_schemes.get(other).cloned();
-                    let nx = self.nested_module_schemes.get(other).cloned();
-                    (ty, ex, nx)
-                }
-                _ => (self.infer(expr, eff)?, None, None),
             };
             self.ann_var_scopes.pop();
 
-            if let Some(ann) = ann_ty {
-                self.unify(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+            if !bidirectional_union {
+                if let Some(ann) = ann_ty {
+                    self.unify(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+                }
             }
             if let Some(p) = placeholder {
                 self.unify(&p, &rhs_ty, &pat.span)?;
@@ -1185,6 +1207,25 @@ impl Unifier {
         }
 
         let fun_ty = self.infer(fun, eff)?;
+
+        // Hybrid B bidirectional argument checking: if the callee expects a
+        // type containing an explicit union (e.g. `norm : (String | [String]) -> [String]`),
+        // check the argument against the expected union directly.
+        if self.hybrid_unions {
+            if let Ty::Function {
+                arg: fn_arg,
+                ret: fn_ret,
+                effect: fn_eff,
+            } = self.prune_ty(&fun_ty)
+            {
+                if self.ty_contains_union(&fn_arg) {
+                    self.check_expr(arg, &fn_arg, eff)?;
+                    self.unify_effect_row(&fn_eff, eff, span)?;
+                    return Ok(*fn_ret);
+                }
+            }
+        }
+
         let arg_ty = self.infer(arg, eff)?;
 
         // Direct algebraic effect invocation: `Ask x`
@@ -1197,6 +1238,23 @@ impl Unifier {
             self.unify(&arg_ty, &eff_arg, &arg.span)?;
             self.add_effect_tag(eff, tag, span)?;
             return Ok(*eff_ret);
+        }
+
+        // Also allow covariant sub-union argument passing into polymorphic
+        // higher-order calls like `map (norm, ["A", "B"])` in Hybrid B mode.
+        if self.hybrid_unions {
+            if let Ty::Function {
+                arg: fn_arg,
+                ret: fn_ret,
+                effect: fn_eff,
+            } = self.prune_ty(&fun_ty)
+            {
+                if self.ty_contains_union(&arg_ty) || self.ty_contains_union(&fn_arg) {
+                    self.check_subtype(&arg_ty, &fn_arg, &arg.span)?;
+                    self.unify_effect_row(&fn_eff, eff, span)?;
+                    return Ok(*fn_ret);
+                }
+            }
         }
 
         let ret_ty = self.fresh_ty_var(VarKind::Any);
@@ -1246,15 +1304,28 @@ impl Unifier {
         }
     }
 
-    pub(super) fn infer_match(
+    pub(super) fn infer_match_with_expected(
         &mut self,
         scrutinee: &Spanned<SST>,
         arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        expected: Option<&Ty>,
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
         let scrut_ty = self.infer(scrutinee, eff)?;
-        let result_ty = self.fresh_ty_var(VarKind::Any);
+
+        // In Hybrid B mode, flow-sensitively narrow explicit `Ty::Union` scrutinees
+        // across guarded `is-*` match arms and verify union exhaustiveness.
+        if self.hybrid_unions {
+            if let Ty::Union(members) = self.prune_ty(&scrut_ty) {
+                return self.infer_union_match_hybrid(members, arms, expected, eff, span);
+            }
+        }
+
+        let result_ty = match expected {
+            Some(exp) => exp.clone(),
+            None => self.fresh_ty_var(VarKind::Any),
+        };
 
         // Determine whether this `match` dispatches on declared ADT constructors
         // vs. open nominal labels, and whether a catch-all arm keeps an open
@@ -1316,8 +1387,12 @@ impl Unifier {
                     let g_ty = self.infer(guard, eff)?;
                     self.unify(&g_ty, &Ty::Bool, &guard.span)?;
                 }
-                let body_ty = self.infer(&arm.body, eff)?;
-                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                if let Some(exp) = expected {
+                    self.check_expr(&arm.body, exp, eff)?;
+                } else {
+                    let body_ty = self.infer(&arm.body, eff)?;
+                    self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                }
             }
             return Ok(result_ty);
         }
@@ -1332,8 +1407,12 @@ impl Unifier {
                 let g_ty = self.infer(guard, eff)?;
                 self.unify(&g_ty, &Ty::Bool, &guard.span)?;
             }
-            let body_ty = self.infer(&arm.body, eff)?;
-            self.unify(&result_ty, &body_ty, &arm.body.span)?;
+            if let Some(exp) = expected {
+                self.check_expr(&arm.body, exp, eff)?;
+            } else {
+                let body_ty = self.infer(&arm.body, eff)?;
+                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+            }
         }
 
         let resolved_scrut = self.resolve_ty(&scrut_ty);

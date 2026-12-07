@@ -180,10 +180,60 @@ pub(super) struct PolyTy {
     pub(super) body: SimpleTy,
 }
 
+/// Variance polarity of a type parameter on a declared ADT (`type T a = ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Variance {
+    Bivariant,
+    Covariant,
+    Contravariant,
+    Invariant,
+}
+
+impl Variance {
+    pub(super) fn join(self, other: Variance) -> Variance {
+        use Variance::*;
+        match (self, other) {
+            (Bivariant, x) | (x, Bivariant) => x,
+            (Covariant, Covariant) => Covariant,
+            (Contravariant, Contravariant) => Contravariant,
+            _ => Invariant,
+        }
+    }
+
+    pub(super) fn flip(self) -> Variance {
+        use Variance::*;
+        match self {
+            Bivariant => Bivariant,
+            Covariant => Contravariant,
+            Contravariant => Covariant,
+            Invariant => Invariant,
+        }
+    }
+
+    pub(super) fn compose(self, inner: Variance) -> Variance {
+        use Variance::*;
+        match (self, inner) {
+            (Bivariant, _) | (_, Bivariant) => Bivariant,
+            (Invariant, _) | (_, Invariant) => Invariant,
+            (Covariant, x) => x,
+            (Contravariant, x) => x.flip(),
+        }
+    }
+}
+
+/// Configuration knobs for Polar Algebraic Subtyping (`Simple-Sub`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnionCheckConfig {
+    /// Reject top-level and `mod`-exported bindings whose inferred output type
+    /// silently widens into an unannotated untagged union (`A | B`).
+    pub strict_exports: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct AdtDef {
     pub(super) name: String,
     pub(super) params: Vec<SharedSymbol>,
+    pub(super) variances: Vec<Variance>,
     pub(super) constructors: BTreeMap<String, Option<Spanned<TypeExpr>>>,
     pub(super) ctor_order: Vec<String>,
 }
@@ -243,10 +293,17 @@ pub struct UnionChecker {
     pub(super) constrain_steps: usize,
     /// Current snapshot backtracking nesting depth (bounded by [`MAX_BACKTRACK_DEPTH`]).
     pub(super) backtrack_depth: usize,
+    /// When `true`, reject unannotated top-level / `mod`-exported bindings that
+    /// infer an untagged output union (`--strict-exports`).
+    pub(super) strict_exports: bool,
+    /// Tracks whether the checker is currently inside a top-level or `mod` export block.
+    pub(super) in_export_scope: bool,
+    /// Unannotated exported user bindings collected for `--strict-exports` checking.
+    pub(super) unannotated_exports: Vec<(String, UniqueSymbol, Span)>,
 }
 
 impl UnionChecker {
-    fn new(meta: &HoistMeta) -> Self {
+    fn new(meta: &HoistMeta, config: UnionCheckConfig) -> Self {
         UnionChecker {
             vars: Vec::new(),
             level: 0,
@@ -266,6 +323,9 @@ impl UnionChecker {
             extrude_cache: HashMap::new(),
             constrain_steps: 0,
             backtrack_depth: 0,
+            strict_exports: config.strict_exports,
+            in_export_scope: true,
+            unannotated_exports: Vec::new(),
         }
     }
 
@@ -273,7 +333,7 @@ impl UnionChecker {
     /// inferring commutative set-theoretic union (`A | B`) and intersection
     /// (`A & B`) types along with covariant effect sets.
     pub fn check(sst: &Spanned<SST>, meta: &HoistMeta) -> Result<InferredUnionType, Syntax> {
-        Self::check_with_global_tys(sst, meta, &BTreeMap::new())
+        Self::check_with_config(sst, meta, &BTreeMap::new(), UnionCheckConfig::default())
     }
 
     /// Type-checks hoisted [`SST`] with statically typed host globals (from
@@ -284,7 +344,18 @@ impl UnionChecker {
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
     ) -> Result<InferredUnionType, Syntax> {
-        let mut checker = UnionChecker::new(meta);
+        Self::check_with_config(sst, meta, global_tys, UnionCheckConfig::default())
+    }
+
+    /// Type-checks hoisted [`SST`] with statically typed host globals and
+    /// explicit [`UnionCheckConfig`] options (such as `strict_exports`).
+    pub fn check_with_config(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        global_tys: &BTreeMap<String, Ty>,
+        config: UnionCheckConfig,
+    ) -> Result<InferredUnionType, Syntax> {
+        let mut checker = UnionChecker::new(meta, config);
         let root_eff = checker.fresh_var_id();
 
         let outer_lambda = match &sst.item {
@@ -332,6 +403,9 @@ impl UnionChecker {
         let ty = checker.infer(target, root_eff)?;
         checker.level -= 1;
         checker.verify_homogeneous_ops()?;
+        if checker.strict_exports {
+            checker.verify_strict_exports()?;
+        }
 
         let resolved = coalesce::coalesce_root(&checker.vars, &ty);
         let effects = checker.collect_effect_names(root_eff);
@@ -339,6 +413,24 @@ impl UnionChecker {
             ty: resolved,
             effects,
         })
+    }
+
+    fn verify_strict_exports(&self) -> Result<(), Syntax> {
+        for (name, sym, span) in &self.unannotated_exports {
+            if let Some(poly) = self.env.get(sym) {
+                let resolved = coalesce::coalesce_root(&self.vars, &poly.body);
+                if let Some(union_str) = first_positive_untagged_union(&resolved, true) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Strict exports: `{}` infers an unannotated union `{}` in `{}`. Fix the branch mismatch or add an explicit type annotation (e.g. `{}: ... = ...`)",
+                            name, union_str, resolved, name
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn template_ty_to_poly(&mut self, template: &Ty) -> PolyTy {
@@ -429,6 +521,17 @@ impl UnionChecker {
             },
             Ty::ProtocolHandle { id, name } => SimpleTy::ProtocolHandle(*id, name.clone()),
             Ty::Skolem(id, name) => SimpleTy::Skolem(*id, name.clone()),
+            Ty::Union(members) => {
+                let lowered: Vec<SimpleTy> = members
+                    .iter()
+                    .map(|m| self.lower_hm_template_ty(m, ty_map, eff_map))
+                    .collect();
+                match lowered.len() {
+                    0 => SimpleTy::Bot,
+                    1 => lowered.into_iter().next().unwrap(),
+                    _ => SimpleTy::Union(lowered),
+                }
+            }
         }
     }
 
@@ -1068,5 +1171,76 @@ fn collect_wrapper_param_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueS
         }
         Pattern::Typed(inner, _) => collect_wrapper_param_syms(&inner.item, out),
         _ => {}
+    }
+}
+
+/// Walks a coalesced [`UnionTy`] tracking polarity and returns the first
+/// positive-position untagged union containing two or more concrete (non-`Var`)
+/// incompatible types (`Int | String`, `Int | ()`, etc.), ignoring pure nominal
+/// tag sums (`Some Int | None`) and polymorphic single-concrete bounds (`Int | a`)
+/// while still inspecting all nested payloads.
+fn first_positive_untagged_union(ty: &UnionTy, positive: bool) -> Option<String> {
+    match ty {
+        UnionTy::Union(items) => {
+            if positive {
+                let concrete: Vec<&UnionTy> = items
+                    .iter()
+                    .filter(|m| !matches!(m, UnionTy::Var(_)))
+                    .collect();
+                if concrete.len() >= 2
+                    && !concrete.iter().all(|m| matches!(m, UnionTy::Label(_, _)))
+                {
+                    return Some(ty.to_string());
+                }
+            }
+            for item in items {
+                if let Some(found) = first_positive_untagged_union(item, positive) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        UnionTy::Inter(items) => {
+            for item in items {
+                if let Some(found) = first_positive_untagged_union(item, positive) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        UnionTy::Function(arg, ret, _) => {
+            first_positive_untagged_union(arg, !positive)
+                .or_else(|| first_positive_untagged_union(ret, positive))
+        }
+        UnionTy::List(e) | UnionTy::Set(e) => first_positive_untagged_union(e, positive),
+        UnionTy::Map(k, v) => first_positive_untagged_union(k, positive)
+            .or_else(|| first_positive_untagged_union(v, positive)),
+        UnionTy::Tuple(xs) => {
+            for x in xs {
+                if let Some(found) = first_positive_untagged_union(x, positive) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        UnionTy::Record(fields) => {
+            for v in fields.values() {
+                if let Some(found) = first_positive_untagged_union(v, positive) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        UnionTy::Named(_, args) => {
+            for a in args {
+                if let Some(found) = first_positive_untagged_union(a, positive) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        UnionTy::Label(_, payload) => first_positive_untagged_union(payload, positive),
+        UnionTy::Rec(_, body) => first_positive_untagged_union(body, positive),
+        _ => None,
     }
 }

@@ -69,13 +69,16 @@ impl Lexer {
         lexer.strip();
 
         while lexer.index < lexer.end {
-            // Check for `#{expr}` interpolated string literals before taking a
-            // single token, since interpolation expands into a parenthesized
+            // Check for interpolated string/heredoc forms before taking a single
+            // token, since interpolation expands into a parenthesized
             // `("lit" + (to-string (expr)) + ...)` token stream.
-            if lexer.source.contents[lexer.index..lexer.end].starts_with('"')
-                && lexer.string_has_interpolation()
-            {
+            let rest = &lexer.source.contents[lexer.index..lexer.end];
+            if rest.starts_with('"') && lexer.string_has_interpolation() {
                 lexer.lex_interpolated_string()?;
+            } else if rest.starts_with("QQ:to/") {
+                lexer.lex_interpolated_heredoc()?;
+            } else if let Some((true, eq_count, open_len)) = match_lua_long_open(rest) {
+                lexer.lex_interpolated_lua_long(eq_count, open_len)?;
             } else {
                 let token = lexer.next_token()?;
                 lexer.tokens.push(token);
@@ -107,7 +110,7 @@ impl Lexer {
 
             // strip whitespace...
             while let Some(c) = remaining.peek() {
-                // ...but don't strip newlines!
+                // ...but don't strip newlines.
                 if !c.is_whitespace() || *c == '\n' {
                     break;
                 }
@@ -167,13 +170,17 @@ impl Lexer {
     /// offset `pos`, returning `(decoded_char, next_byte_pos)`.
     /// Supports `\"`, `\\`, `\#`, `\n`, `\r`, `\t`, `\0`, `\xHH`, and `\u{H...}`.
     fn decode_escape(&self, pos: usize) -> Result<(char, usize), Syntax> {
-        if pos >= self.end {
+        self.decode_escape_within(pos, self.end)
+    }
+
+    fn decode_escape_within(&self, pos: usize, limit: usize) -> Result<(char, usize), Syntax> {
+        if pos >= limit {
             return Err(Syntax::error(
                 "Unexpected end of source after `\\` in string literal",
                 &Span::point(&self.source, pos),
             ));
         }
-        let ch = self.source.contents[pos..self.end].chars().next().unwrap();
+        let ch = self.source.contents[pos..limit].chars().next().unwrap();
         let ch_len = ch.len_utf8();
         match ch {
             '"' => Ok(('"', pos + 1)),
@@ -186,10 +193,14 @@ impl Lexer {
             'x' => {
                 let hex_start = pos + 1;
                 let hex_end = hex_start.saturating_add(2);
-                if hex_end > self.end || !self.source.contents.is_char_boundary(hex_end) {
+                if hex_end > limit || !self.source.contents.is_char_boundary(hex_end) {
                     return Err(Syntax::error(
                         "Expected 2 hexadecimal digits after `\\x` escape",
-                        &Span::new(&self.source, pos.saturating_sub(1), self.end - pos.saturating_sub(1)),
+                        &Span::new(
+                            &self.source,
+                            pos.saturating_sub(1),
+                            limit - pos.saturating_sub(1),
+                        ),
                     ));
                 }
                 let hex = &self.source.contents[hex_start..hex_end];
@@ -203,16 +214,14 @@ impl Lexer {
             }
             'u' => {
                 let brace_pos = pos + 1;
-                if brace_pos >= self.end
-                    || !self.source.contents[brace_pos..self.end].starts_with('{')
-                {
+                if brace_pos >= limit || !self.source.contents[brace_pos..limit].starts_with('{') {
                     return Err(Syntax::error(
                         "Expected `{...}` after `\\u` Unicode escape (e.g. `\\u{1F600}`)",
                         &Span::new(&self.source, pos.saturating_sub(1), 2),
                     ));
                 }
                 let hex_start = brace_pos + 1;
-                let rest = &self.source.contents[hex_start..self.end];
+                let rest = &self.source.contents[hex_start..limit];
                 let Some(close_rel) = rest.find('}') else {
                     return Err(Syntax::error(
                         "Unclosed `\\u{...}` Unicode escape in string literal",
@@ -296,39 +305,190 @@ impl Lexer {
         false
     }
 
-    /// Lexes an interpolated string literal `"prefix #{expr} suffix"` directly
-    /// into a parenthesized concatenation token stream:
+    /// Parses a `#{expr}` or custom-delimiter `#{= expr =}` / `#{== expr ==}`
+    /// interpolation splice starting at `splice_start` within `limit`, emitting
+    /// `+ (to-string (<inner_tokens>))` and returning the byte offset immediately
+    /// after the closing delimiter.
+    fn lex_interpolation_splice(
+        &mut self,
+        splice_start: usize,
+        limit: usize,
+        part_count: &mut usize,
+    ) -> Result<usize, Syntax> {
+        let mut eq_count = 0usize;
+        let mut scan = splice_start + 2;
+        while scan < limit && self.source.contents.as_bytes()[scan] == b'=' {
+            eq_count += 1;
+            scan += 1;
+        }
+        let expr_start = scan;
+        let (expr_end, after_close) = if eq_count == 0 {
+            let mut cur = expr_start;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            let mut str_esc = false;
+            let mut in_comment = false;
+
+            while cur < limit && depth > 0 {
+                let c = self.source.contents[cur..limit].chars().next().unwrap();
+                let cl = c.len_utf8();
+                if in_comment {
+                    if c == '\n' {
+                        in_comment = false;
+                    }
+                } else if in_str {
+                    if str_esc {
+                        str_esc = false;
+                    } else if c == '\\' {
+                        str_esc = true;
+                    } else if c == '"' {
+                        in_str = false;
+                    }
+                } else if let Some((_, long_eq, open_len)) =
+                    match_lua_long_open(&self.source.contents[cur..limit])
+                {
+                    // Skip over nested `Q[=...=[...]=...=]` / `QQ[=...=[...]=...=]` strings.
+                    if let Some((_, close_end)) =
+                        find_lua_long_close(&self.source.contents, cur + open_len, limit, long_eq)
+                    {
+                        cur = close_end;
+                        continue;
+                    }
+                } else {
+                    match c {
+                        '"' => in_str = true,
+                        '#' => in_comment = true,
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                cur += cl;
+            }
+
+            if depth != 0 {
+                return Err(Syntax::error(
+                    "Unclosed `#{...}` interpolation inside string literal",
+                    &Span::new(&self.source, splice_start, 2),
+                ));
+            }
+            (cur - 1, cur)
+        } else {
+            // Custom delimiter `#{=...= expr =...=}`: closes only on matching `=`*N followed by `}`.
+            let mut cur = expr_start;
+            let mut in_str = false;
+            let mut str_esc = false;
+            let mut in_comment = false;
+            let mut found: Option<(usize, usize)> = None;
+
+            while cur < limit {
+                if in_comment {
+                    let c = self.source.contents[cur..limit].chars().next().unwrap();
+                    cur += c.len_utf8();
+                    if c == '\n' {
+                        in_comment = false;
+                    }
+                    continue;
+                }
+                if in_str {
+                    let c = self.source.contents[cur..limit].chars().next().unwrap();
+                    cur += c.len_utf8();
+                    if str_esc {
+                        str_esc = false;
+                    } else if c == '\\' {
+                        str_esc = true;
+                    } else if c == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                if let Some((_, long_eq, open_len)) =
+                    match_lua_long_open(&self.source.contents[cur..limit])
+                {
+                    if let Some((_, close_end)) =
+                        find_lua_long_close(&self.source.contents, cur + open_len, limit, long_eq)
+                    {
+                        cur = close_end;
+                        continue;
+                    }
+                }
+                if cur + eq_count < limit
+                    && self.source.contents.as_bytes()[cur..cur + eq_count]
+                        .iter()
+                        .all(|&b| b == b'=')
+                    && self.source.contents.as_bytes()[cur + eq_count] == b'}'
+                {
+                    found = Some((cur, cur + eq_count + 1));
+                    break;
+                }
+                let c = self.source.contents[cur..limit].chars().next().unwrap();
+                match c {
+                    '"' => in_str = true,
+                    '#' => in_comment = true,
+                    _ => {}
+                }
+                cur += c.len_utf8();
+            }
+
+            let Some(pair) = found else {
+                let eqs: String = core::iter::repeat('=').take(eq_count).collect();
+                return Err(Syntax::error(
+                    &format!(
+                        "Unclosed `#{{{} ... {}}}` interpolation inside string literal",
+                        eqs, eqs
+                    ),
+                    &Span::new(&self.source, splice_start, 2 + eq_count),
+                ));
+            };
+            pair
+        };
+
+        let expr_span = Span::new(&self.source, expr_start, expr_end - expr_start);
+        if self.source.contents[expr_start..expr_end].trim().is_empty() {
+            return Err(Syntax::error(
+                "Empty `#{}` interpolation inside string literal",
+                &Span::new(&self.source, splice_start, after_close - splice_start),
+            ));
+        }
+
+        let inner_tokens =
+            Self::lex_range(Arc::clone(&self.source), expr_start, expr_end, self.depth + 1)?;
+        if *part_count > 0 {
+            self.tokens
+                .push(Spanned::new(Token::Op("+".to_string()), expr_span.clone()));
+        }
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Paren), expr_span.clone()));
+        self.tokens.push(Spanned::new(
+            Token::Iden("to-string".to_string()),
+            expr_span.clone(),
+        ));
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Paren), expr_span.clone()));
+        self.tokens.extend(inner_tokens);
+        self.tokens
+            .push(Spanned::new(Token::Close(Delim::Paren), expr_span.clone()));
+        self.tokens
+            .push(Spanned::new(Token::Close(Delim::Paren), expr_span));
+        *part_count += 1;
+
+        Ok(after_close)
+    }
+
+    /// Lexes an interpolated string literal `"prefix #{expr} suffix"` (or
+    /// custom-delimiter `"prefix #{= expr =} suffix"`) directly into a
+    /// parenthesized concatenation token stream:
     /// `("prefix " + (to-string (expr)) + " suffix")`.
     fn lex_interpolated_string(&mut self) -> Result<(), Syntax> {
         let start_idx = self.index;
         let open_span = Span::new(&self.source, start_idx, 1);
         self.tokens
-            .push(Spanned::new(Token::Open(Delim::Paren), open_span.clone()));
+            .push(Spanned::new(Token::Open(Delim::Paren), open_span));
 
         let mut pos = start_idx + 1; // skip opening '"'
         let mut lit_buf = String::new();
         let mut lit_start = pos;
         let mut part_count = 0usize;
-
-        let push_lit_part = |tokens: &mut Tokens,
-                             source: &Arc<Source>,
-                             buf: &mut String,
-                             lstart: usize,
-                             lend: usize,
-                             parts: &mut usize| {
-            if buf.is_empty() {
-                return;
-            }
-            let sp = Span::new(source, lstart, lend.saturating_sub(lstart));
-            if *parts > 0 {
-                tokens.push(Spanned::new(Token::Op("+".to_string()), sp.clone()));
-            }
-            tokens.push(Spanned::new(
-                Token::Lit(Lit::String(core::mem::take(buf))),
-                sp,
-            ));
-            *parts += 1;
-        };
 
         while pos < self.end {
             let ch = self.source.contents[pos..self.end].chars().next().unwrap();
@@ -342,7 +502,7 @@ impl Lexer {
             }
 
             if ch == '"' {
-                push_lit_part(
+                Self::push_lit_part(
                     &mut self.tokens,
                     &self.source,
                     &mut lit_buf,
@@ -363,7 +523,7 @@ impl Lexer {
             }
 
             if ch == '#' && self.source.contents[pos + 1..self.end].starts_with('{') {
-                push_lit_part(
+                Self::push_lit_part(
                     &mut self.tokens,
                     &self.source,
                     &mut lit_buf,
@@ -371,79 +531,7 @@ impl Lexer {
                     pos,
                     &mut part_count,
                 );
-                let splice_start = pos;
-                let expr_start = pos + 2;
-                let mut cur = expr_start;
-                let mut depth = 1usize;
-                let mut in_str = false;
-                let mut str_esc = false;
-                let mut in_comment = false;
-
-                while cur < self.end && depth > 0 {
-                    let c = self.source.contents[cur..self.end].chars().next().unwrap();
-                    let cl = c.len_utf8();
-                    if in_comment {
-                        if c == '\n' {
-                            in_comment = false;
-                        }
-                    } else if in_str {
-                        if str_esc {
-                            str_esc = false;
-                        } else if c == '\\' {
-                            str_esc = true;
-                        } else if c == '"' {
-                            in_str = false;
-                        }
-                    } else {
-                        match c {
-                            '"' => in_str = true,
-                            '#' => in_comment = true,
-                            '{' => depth += 1,
-                            '}' => depth -= 1,
-                            _ => {}
-                        }
-                    }
-                    cur += cl;
-                }
-
-                if depth != 0 {
-                    return Err(Syntax::error(
-                        "Unclosed `#{...}` interpolation inside string literal",
-                        &Span::new(&self.source, splice_start, 2),
-                    ));
-                }
-
-                let expr_end = cur - 1;
-                let expr_span = Span::new(&self.source, expr_start, expr_end - expr_start);
-                if self.source.contents[expr_start..expr_end].trim().is_empty() {
-                    return Err(Syntax::error(
-                        "Empty `#{}` interpolation inside string literal",
-                        &Span::new(&self.source, splice_start, cur - splice_start),
-                    ));
-                }
-
-                let inner_tokens =
-                    Self::lex_range(Arc::clone(&self.source), expr_start, expr_end, self.depth + 1)?;
-                if part_count > 0 {
-                    self.tokens
-                        .push(Spanned::new(Token::Op("+".to_string()), expr_span.clone()));
-                }
-                self.tokens
-                    .push(Spanned::new(Token::Open(Delim::Paren), expr_span.clone()));
-                self.tokens.push(Spanned::new(
-                    Token::Iden("to-string".to_string()),
-                    expr_span.clone(),
-                ));
-                self.tokens
-                    .push(Spanned::new(Token::Open(Delim::Paren), expr_span.clone()));
-                self.tokens.extend(inner_tokens);
-                self.tokens
-                    .push(Spanned::new(Token::Close(Delim::Paren), expr_span.clone()));
-                self.tokens
-                    .push(Spanned::new(Token::Close(Delim::Paren), expr_span));
-                part_count += 1;
-
-                pos = cur;
+                pos = self.lex_interpolation_splice(pos, self.end, &mut part_count)?;
                 lit_start = pos;
                 continue;
             }
@@ -458,32 +546,58 @@ impl Lexer {
         ))
     }
 
-    /// Lexes a Raku-style indented heredoc (`Q:to/END/\n    ...\n    END`).
-    ///
-    /// Strips the closing delimiter's exact leading whitespace prefix from
-    /// every body line while preserving relative indentation and raw content.
-    fn lex_heredoc(&self) -> Result<(Token, usize), Syntax> {
+    fn push_lit_part(
+        tokens: &mut Tokens,
+        source: &Arc<Source>,
+        buf: &mut String,
+        lstart: usize,
+        lend: usize,
+        parts: &mut usize,
+    ) {
+        if buf.is_empty() {
+            return;
+        }
+        let sp = Span::new(source, lstart, lend.saturating_sub(lstart));
+        if *parts > 0 {
+            tokens.push(Spanned::new(Token::Op("+".to_string()), sp.clone()));
+        }
+        tokens.push(Spanned::new(
+            Token::Lit(Lit::String(core::mem::take(buf))),
+            sp,
+        ));
+        *parts += 1;
+    }
+
+    /// Parses the shared header and closing line of a Raku-style indented heredoc
+    /// (`Q:to/DELIM/` or `QQ:to/DELIM/`), returning:
+    /// `(header_len, body_abs_start, body_abs_end, close_end_rel, indent_slice)`.
+    fn scan_heredoc_bounds(
+        &self,
+        prefix: &str,
+    ) -> Result<(usize, usize, usize, usize, String), Syntax> {
         let rest = &self.source.contents[self.index..self.end];
-        let prefix = "Q:to/";
         debug_assert!(rest.starts_with(prefix));
 
         let after_prefix = &rest[prefix.len()..];
         let Some(slash_off) = after_prefix.find('/') else {
             return Err(Syntax::error(
-                "Expected closing `/` in heredoc header `Q:to/DELIM/`",
+                &format!("Expected closing `/` in heredoc header `{}DELIM/`", prefix),
                 &Span::new(&self.source, self.index, prefix.len()),
             ));
         };
         let delim = &after_prefix[..slash_off];
         if delim.is_empty() || delim.contains('\n') || delim.chars().any(char::is_whitespace) {
             return Err(Syntax::error(
-                "Heredoc delimiter in `Q:to/DELIM/` must be a non-empty single-line word",
+                &format!(
+                    "Heredoc delimiter in `{}DELIM/` must be a non-empty single-line word",
+                    prefix
+                ),
                 &Span::new(&self.source, self.index, prefix.len() + slash_off + 1),
             ));
         }
 
-        let mut cursor = prefix.len() + slash_off + 1;
-        // Allow optional horizontal spaces/tabs up to the header newline.
+        let header_len = prefix.len() + slash_off + 1;
+        let mut cursor = header_len;
         while cursor < rest.len() {
             let b = rest.as_bytes()[cursor];
             if b == b' ' || b == b'\t' || b == b'\r' {
@@ -493,54 +607,306 @@ impl Lexer {
                 break;
             } else {
                 return Err(Syntax::error(
-                    "Unexpected characters after `Q:to/DELIM/` before newline",
+                    &format!("Unexpected characters after `{}DELIM/` before newline", prefix),
                     &Span::point(&self.source, self.index + cursor),
                 ));
             }
         }
 
-        let mut raw_lines: Vec<&str> = Vec::new();
+        let body_start = cursor;
         while cursor <= rest.len() {
             let line_start = cursor;
             let (line_end, next_cursor) = match rest[line_start..].find('\n') {
                 Some(off) => (line_start + off, line_start + off + 1),
                 None => (rest.len(), rest.len() + 1),
             };
-            let raw_line = rest[line_start..line_end].strip_suffix('\r').unwrap_or(&rest[line_start..line_end]);
+            let raw_line = rest[line_start..line_end]
+                .strip_suffix('\r')
+                .unwrap_or(&rest[line_start..line_end]);
             let trimmed_start = raw_line.trim_start_matches([' ', '\t']);
             if trimmed_start.trim_end_matches([' ', '\t']) == delim {
                 let indent_len = raw_line.len() - trimmed_start.len();
-                let indent = &raw_line[..indent_len];
-                let mut dedented = Vec::with_capacity(raw_lines.len());
-                for body_line in raw_lines {
-                    if let Some(stripped) = body_line.strip_prefix(indent) {
-                        dedented.push(stripped);
-                    } else {
-                        // Strip as much matching leading whitespace as available (e.g. blank lines).
-                        let mut matched = 0;
-                        for (a, b) in body_line.bytes().zip(indent.bytes()) {
-                            if a == b {
-                                matched += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        dedented.push(&body_line[matched..]);
-                    }
-                }
-                return Ok((Token::Lit(Lit::String(dedented.join("\n"))), line_end));
+                let indent = raw_line[..indent_len].to_string();
+                return Ok((
+                    header_len,
+                    self.index + body_start,
+                    self.index + line_start,
+                    line_end,
+                    indent,
+                ));
             }
             if next_cursor > rest.len() {
                 break;
             }
-            raw_lines.push(raw_line);
             cursor = next_cursor;
         }
 
         Err(Syntax::error(
             &format!("Unterminated heredoc: expected closing `{}` line", delim),
-            &Span::new(&self.source, self.index, prefix.len() + slash_off + 1),
+            &Span::new(&self.source, self.index, header_len),
         ))
+    }
+
+    /// Lexes a Raku-style raw indented heredoc (`Q:to/END/\n    ...\n    END`).
+    ///
+    /// Strips the closing delimiter's exact leading whitespace prefix from
+    /// every body line while preserving relative indentation and raw content.
+    fn lex_heredoc(&self) -> Result<(Token, usize), Syntax> {
+        let (_, body_start, body_end, close_end_rel, indent) =
+            self.scan_heredoc_bounds("Q:to/")?;
+        let body = &self.source.contents[body_start..body_end];
+        let mut raw_lines: Vec<&str> = Vec::new();
+        let mut pos = 0;
+        while pos < body.len() {
+            let (line_end, next_pos) = match body[pos..].find('\n') {
+                Some(off) => (pos + off, pos + off + 1),
+                None => (body.len(), body.len()),
+            };
+            let raw_line = body[pos..line_end]
+                .strip_suffix('\r')
+                .unwrap_or(&body[pos..line_end]);
+            raw_lines.push(raw_line);
+            pos = next_pos;
+        }
+        let mut dedented = Vec::with_capacity(raw_lines.len());
+        for body_line in raw_lines {
+            dedented.push(strip_heredoc_indent(body_line, &indent));
+        }
+        Ok((Token::Lit(Lit::String(dedented.join("\n"))), close_end_rel))
+    }
+
+    /// Lexes a Raku-style interpolated indented heredoc (`QQ:to/END/\n    ...\n    END`).
+    ///
+    /// Strips the closing delimiter's leading indentation, evaluates escapes and
+    /// recursive `#{expr}` / `#{= expr =}` interpolations, and preserves exact
+    /// source spans for diagnostics and formatting.
+    fn lex_interpolated_heredoc(&mut self) -> Result<(), Syntax> {
+        let start_idx = self.index;
+        let (header_len, body_start, body_end, close_end_rel, indent) =
+            self.scan_heredoc_bounds("QQ:to/")?;
+        let close_abs = start_idx + close_end_rel;
+
+        // Strip trailing newline immediately preceding the closing delimiter line.
+        let mut content_end = body_end;
+        if content_end > body_start && self.source.contents.as_bytes()[content_end - 1] == b'\n' {
+            content_end -= 1;
+            if content_end > body_start
+                && self.source.contents.as_bytes()[content_end - 1] == b'\r'
+            {
+                content_end -= 1;
+            }
+        }
+
+        let open_span = Span::new(&self.source, start_idx, header_len);
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Paren), open_span));
+
+        let mut pos = body_start;
+        let mut at_line_start = true;
+        let mut lit_buf = String::new();
+        let mut lit_start = pos;
+        let mut part_count = 0usize;
+
+        while pos < content_end {
+            if at_line_start {
+                at_line_start = false;
+                let rest_line = &self.source.contents[pos..content_end];
+                let mut matched = 0usize;
+                for (a, b) in rest_line.bytes().zip(indent.bytes()) {
+                    if a == b {
+                        matched += 1;
+                    } else {
+                        break;
+                    }
+                }
+                pos += matched;
+                if pos >= content_end {
+                    break;
+                }
+            }
+
+            let ch = self.source.contents[pos..content_end]
+                .chars()
+                .next()
+                .unwrap();
+            let ch_len = ch.len_utf8();
+
+            if ch == '\r'
+                && pos + 1 < content_end
+                && self.source.contents.as_bytes()[pos + 1] == b'\n'
+            {
+                lit_buf.push('\n');
+                pos += 2;
+                at_line_start = true;
+                continue;
+            }
+            if ch == '\n' {
+                lit_buf.push('\n');
+                pos += 1;
+                at_line_start = true;
+                continue;
+            }
+
+            if ch == '\\' {
+                let (unescaped, next_pos) = self.decode_escape_within(pos + 1, content_end)?;
+                lit_buf.push(unescaped);
+                pos = next_pos;
+                continue;
+            }
+
+            if ch == '#' && self.source.contents[pos + 1..content_end].starts_with('{') {
+                Self::push_lit_part(
+                    &mut self.tokens,
+                    &self.source,
+                    &mut lit_buf,
+                    lit_start,
+                    pos,
+                    &mut part_count,
+                );
+                pos = self.lex_interpolation_splice(pos, content_end, &mut part_count)?;
+                lit_start = pos;
+                continue;
+            }
+
+            lit_buf.push(ch);
+            pos += ch_len;
+        }
+
+        Self::push_lit_part(
+            &mut self.tokens,
+            &self.source,
+            &mut lit_buf,
+            lit_start,
+            content_end,
+            &mut part_count,
+        );
+        if part_count == 0 {
+            let sp = Span::new(&self.source, start_idx, close_abs - start_idx);
+            self.tokens
+                .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
+        }
+
+        let close_span = Span::new(&self.source, close_abs.saturating_sub(1), 1);
+        self.tokens
+            .push(Spanned::new(Token::Close(Delim::Paren), close_span));
+        self.index = close_abs;
+        Ok(())
+    }
+
+    /// Lexes a Lua-style raw custom-delimiter string (`Q[[...]]`, `Q[=[...]=]`,
+    /// `Q[==[...]==]`). Skips a single immediate leading newline after the
+    /// opening delimiter and treats all content verbatim without escapes.
+    fn lex_raw_lua_long(&self, eq_count: usize, open_len: usize) -> Result<(Token, usize), Syntax> {
+        let mut body_start = self.index + open_len;
+        let Some((body_end, close_end)) =
+            find_lua_long_close(&self.source.contents, body_start, self.end, eq_count)
+        else {
+            let eqs: String = core::iter::repeat('=').take(eq_count).collect();
+            return Err(Syntax::error(
+                &format!("Unterminated raw string: expected closing `]{}]`", eqs),
+                &Span::new(&self.source, self.index, open_len),
+            ));
+        };
+        if body_start < body_end {
+            if self.source.contents[body_start..body_end].starts_with("\r\n") {
+                body_start += 2;
+            } else if self.source.contents.as_bytes()[body_start] == b'\n' {
+                body_start += 1;
+            }
+        }
+        let content = self.source.contents[body_start..body_end].replace("\r\n", "\n");
+        Ok((Token::Lit(Lit::String(content)), close_end - self.index))
+    }
+
+    /// Lexes a Lua-style interpolated custom-delimiter string (`QQ[[...]]`,
+    /// `QQ[=[...]=]`, `QQ[==[...]==]`), supporting escapes and `#{expr}` /
+    /// `#{= expr =}` interpolation while requiring zero quote escaping.
+    fn lex_interpolated_lua_long(&mut self, eq_count: usize, open_len: usize) -> Result<(), Syntax> {
+        let start_idx = self.index;
+        let mut body_start = start_idx + open_len;
+        let Some((body_end, close_end)) =
+            find_lua_long_close(&self.source.contents, body_start, self.end, eq_count)
+        else {
+            let eqs: String = core::iter::repeat('=').take(eq_count).collect();
+            return Err(Syntax::error(
+                &format!(
+                    "Unterminated interpolated string: expected closing `]{}]`",
+                    eqs
+                ),
+                &Span::new(&self.source, start_idx, open_len),
+            ));
+        };
+        if body_start < body_end {
+            if self.source.contents[body_start..body_end].starts_with("\r\n") {
+                body_start += 2;
+            } else if self.source.contents.as_bytes()[body_start] == b'\n' {
+                body_start += 1;
+            }
+        }
+
+        let open_span = Span::new(&self.source, start_idx, open_len);
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Paren), open_span));
+
+        let mut pos = body_start;
+        let mut lit_buf = String::new();
+        let mut lit_start = pos;
+        let mut part_count = 0usize;
+
+        while pos < body_end {
+            let ch = self.source.contents[pos..body_end].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+
+            if ch == '\r'
+                && pos + 1 < body_end
+                && self.source.contents.as_bytes()[pos + 1] == b'\n'
+            {
+                lit_buf.push('\n');
+                pos += 2;
+                continue;
+            }
+            if ch == '\\' {
+                let (unescaped, next_pos) = self.decode_escape_within(pos + 1, body_end)?;
+                lit_buf.push(unescaped);
+                pos = next_pos;
+                continue;
+            }
+            if ch == '#' && self.source.contents[pos + 1..body_end].starts_with('{') {
+                Self::push_lit_part(
+                    &mut self.tokens,
+                    &self.source,
+                    &mut lit_buf,
+                    lit_start,
+                    pos,
+                    &mut part_count,
+                );
+                pos = self.lex_interpolation_splice(pos, body_end, &mut part_count)?;
+                lit_start = pos;
+                continue;
+            }
+            lit_buf.push(ch);
+            pos += ch_len;
+        }
+
+        Self::push_lit_part(
+            &mut self.tokens,
+            &self.source,
+            &mut lit_buf,
+            lit_start,
+            body_end,
+            &mut part_count,
+        );
+        if part_count == 0 {
+            let sp = Span::new(&self.source, start_idx, close_end - start_idx);
+            self.tokens
+                .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
+        }
+
+        let close_span = Span::new(&self.source, close_end - (eq_count + 2), eq_count + 2);
+        self.tokens
+            .push(Spanned::new(Token::Close(Delim::Paren), close_span));
+        self.index = close_end;
+        Ok(())
     }
 
     /// Must start with two-byte prefix `0?`, where `?`
@@ -708,9 +1074,18 @@ impl Lexer {
             '}' => (Token::Close(Delim::Curly), 1),
             ']' => (Token::Close(Delim::Square), 1),
 
-            // Raku-style indented heredoc (`Q:to/END/\n...\nEND`)
+            // Raku-style raw indented heredoc (`Q:to/END/\n...\nEND`)
             'Q' if self.source.contents[self.index..self.end].starts_with("Q:to/") => {
                 self.lex_heredoc()?
+            }
+
+            // Lua-style raw custom-delimiter string (`Q[[...]]`, `Q[=[...]=]`, `Q[==[...]==]`)
+            'Q' if match_lua_long_open(&self.source.contents[self.index..self.end])
+                .is_some_and(|(interp, _, _)| !interp) =>
+            {
+                let (_, eq_count, open_len) =
+                    match_lua_long_open(&self.source.contents[self.index..self.end]).unwrap();
+                self.lex_raw_lua_long(eq_count, open_len)?
             }
 
             // Label (supports PascalCase and kebab-case, e.g. `Some`, `Zero-Div`)
@@ -782,6 +1157,73 @@ impl Lexer {
 
         self.index += len;
         Ok(spanned)
+    }
+}
+
+/// Checks if `s` opens a Lua-style raw (`Q[=...=[`) or interpolated
+/// (`QQ[=...=[`) long string, returning `(is_interpolated, eq_count, open_len)`.
+pub(crate) fn match_lua_long_open(s: &str) -> Option<(bool, usize, usize)> {
+    let (interpolated, prefix_len) = if s.starts_with("QQ[") {
+        (true, 2usize)
+    } else if s.starts_with("Q[") {
+        (false, 1usize)
+    } else {
+        return None;
+    };
+    let bytes = s.as_bytes();
+    let mut i = prefix_len + 1; // right after first `[`
+    let mut eq_count = 0usize;
+    while i < bytes.len() && bytes[i] == b'=' {
+        eq_count += 1;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'[' {
+        Some((interpolated, eq_count, i + 1))
+    } else {
+        None
+    }
+}
+
+/// Scans `contents[start..limit]` for the Lua-style closing delimiter
+/// `]` followed by `eq_count` `=` bytes followed by `]`, returning
+/// `(body_end, close_end)`.
+fn find_lua_long_close(
+    contents: &str,
+    start: usize,
+    limit: usize,
+    eq_count: usize,
+) -> Option<(usize, usize)> {
+    let bytes = contents.as_bytes();
+    let close_len = eq_count + 2;
+    if limit.saturating_sub(start) < close_len {
+        return None;
+    }
+    let mut i = start;
+    while i + close_len <= limit {
+        if bytes[i] == b']'
+            && bytes[i + close_len - 1] == b']'
+            && bytes[i + 1..i + 1 + eq_count].iter().all(|&b| b == b'=')
+        {
+            return Some((i, i + close_len));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_heredoc_indent<'a>(body_line: &'a str, indent: &str) -> &'a str {
+    if let Some(stripped) = body_line.strip_prefix(indent) {
+        stripped
+    } else {
+        let mut matched = 0;
+        for (a, b) in body_line.bytes().zip(indent.bytes()) {
+            if a == b {
+                matched += 1;
+            } else {
+                break;
+            }
+        }
+        &body_line[matched..]
     }
 }
 

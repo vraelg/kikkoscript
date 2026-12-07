@@ -8,8 +8,9 @@
 //!    implementing Rich Hickey–aligned set-theoretic `(A | B)` unions.
 
 use kikkoscript::{
-    compile_with_prelude, run, typecheck_source, typecheck_source_union, typecheck_with_prelude,
-    typecheck_with_prelude_union, Data, Source, UnionTy,
+    compile_with_prelude, run, typecheck_source, typecheck_source_hybrid, typecheck_source_union,
+    typecheck_source_union_strict, typecheck_with_prelude, typecheck_with_prelude_hybrid,
+    typecheck_with_prelude_union, typecheck_with_prelude_union_strict, Data, Source, UnionTy,
 };
 
 fn src(code: &str) -> std::sync::Arc<Source> {
@@ -28,7 +29,7 @@ pick True
         "HM should reject Int vs String branches without a wrapper ADT"
     );
 
-    // Simple-Sub accepts and infers the exact commutative union `Int | String`!
+    // Simple-Sub accepts and infers the exact commutative union `Int | String`
     let union_ty = typecheck_source_union(src(code)).expect("Simple-Sub should infer Int | String");
     assert_eq!(union_ty.ty, UnionTy::Union(vec![UnionTy::Int, UnionTy::String]));
     assert_eq!(union_ty.to_string(), "Int | String");
@@ -72,7 +73,7 @@ fn split_sound_rejection_of_real_bugs() {
     // 2. Missing required record field
     assert!(typecheck_source_union(src(r#"({ a: 1 }).missing"#)).is_err());
 
-    // 3. Using an un-narrowed `Int | String` union where only `Int | Float` is valid!
+    // 3. Using an un-narrowed `Int | String` union where only `Int | Float` is valid.
     let leaked_union = r#"
 pick = flag -> if flag { 42 } else { "oops" }
 (pick False) + 1
@@ -96,12 +97,12 @@ updated = bump-port { host: "web-01", port: 8080 }
 updated.host
 "#;
 
-    // HM + Leijen Scoped Labels preserves `host : String` cleanly!
+    // HM + Leijen Scoped Labels preserves `host : String` cleanly.
     let hm_res = typecheck_source(src(code)).expect("HM + Scoped Labels must preserve .host");
     assert_eq!(hm_res.to_string(), "String");
 
     // Simple-Sub + polar `RecordOverlay` ALSO preserves `host : String` cleanly
-    // without HM row variables!
+    // without HM row variables.
     let sub_res = typecheck_source_union(src(code))
         .expect("Simple-Sub with polar RecordOverlay must preserve .host");
     assert_eq!(sub_res.to_string(), "String");
@@ -159,7 +160,7 @@ ids
     // HM rejects heterogeneous record shapes in one list without a wrapper ADT.
     assert!(typecheck_with_prelude(src(open_facts)).is_err());
 
-    // Simple-Sub accepts heterogeneous records AND proves every element has `.id : Int`!
+    // Simple-Sub accepts heterogeneous records AND proves every element has `.id : Int`
     let sub = typecheck_with_prelude_union(src(open_facts))
         .expect("Simple-Sub should infer [Int] from heterogeneous records sharing .id");
     assert_eq!(sub.to_string(), "[Int]");
@@ -215,7 +216,7 @@ with-img = count (filter (b -> is-some b.image, bookmarks))
     // Version 2: Idiomatic Simple-Sub with flow-sensitive occurrence typing
     // (`if is-string tf { ... } else { ... }`) + open heterogeneous records
     // carrying arbitrary per-item extra fields (`rating`, `source`, `featured`).
-    // Zero wrapper ADTs, zero protocols, 100% statically sound!
+    // Zero wrapper ADTs, zero protocols, 100% statically sound.
     let sub_code = r#"
 normalize-tags = tf -> if is-string tf {
     [str-lower (str-trim tf)]
@@ -324,7 +325,7 @@ final-cfg = base |> with-tls |> with-metrics |> with-firewall
 
     // Test B2 (3-stage polymorphic brand-new field EXTENSION): `base` does NOT
     // declare `tls`, `metrics-port`, `metrics-enabled`, or `allowed-ports`
-    // upfront — each stage adds brand-new fields to an abstract open `cfg`!
+    // upfront — each stage adds brand-new fields to an abstract open `cfg`
     let extend_pipeline = r#"
 with-tls = cfg -> { ..cfg, tls: True, port: 443 }
 with-metrics = cfg -> { ..cfg, metrics-port: 9090, metrics-enabled: True }
@@ -342,7 +343,7 @@ final-cfg = base |> with-tls |> with-metrics |> with-firewall
         .expect("Simple-Sub with polar RecordOverlay must handle 3-stage polymorphic record extension");
     assert_eq!(sub_b2.to_string(), "(String, Int, String, Int, Bool, [Int])");
 
-    // Both checkers still catch a typo `final-cfg.hsot` after all 3 stages!
+    // Both checkers still catch a typo `final-cfg.hsot` after all 3 stages.
     let extend_typo = format!("{}\nfinal-cfg.hsot\n", extend_pipeline);
     assert!(typecheck_with_prelude(src(&extend_typo)).is_err());
     assert!(typecheck_with_prelude_union(src(&extend_typo)).is_err());
@@ -423,7 +424,7 @@ fn simplesub_full_feature_parity_soundness_suite() {
     use std::collections::BTreeMap;
 
     // 1. `TypeDecl`: nominal ADT payload checking, transparent type alias,
-    //    cyclic alias rejection, and shared `TypeExpr::Var` scope!
+    //    cyclic alias rejection, and shared `TypeExpr::Var` scope.
     let adt_ok = typecheck_with_prelude_union(src(
         r#"
 type Tree a = {
@@ -451,7 +452,7 @@ t = Branch [Leaf 1, Leaf "mixed"]
         "Simple-Sub must reject cyclic type aliases"
     );
 
-    // 2. `Protocol` & `Extend` with rigid skolems (parity with HM!)
+    // 2. `Protocol` & `Extend` with rigid skolems (parity with HM)
     for (desc, bad_ext) in [
         (
             "unknown protocol method",
@@ -496,7 +497,7 @@ extend Record with Size { size-of = r -> count (record-keys r) }
     ))
     .expect("valid polymorphic extend Any/List/Record must check in Simple-Sub");
 
-    // 3. Maranget exhaustiveness & redundancy in Simple-Sub!
+    // 3. Maranget exhaustiveness & redundancy in Simple-Sub.
     assert!(
         typecheck_with_prelude_union(src(
             "type Color = | Red | Blue\nmatch Red { | Red -> 1 }"
@@ -516,7 +517,7 @@ extend Record with Size { size-of = r -> count (record-keys r) }
         "Simple-Sub must reject unreachable redundant match arm"
     );
 
-    // 4. Effect rows & irrefutable `handle` discharge in Simple-Sub!
+    // 4. Effect rows & irrefutable `handle` discharge in Simple-Sub.
     let partial = typecheck_with_prelude_union(src(
         r#"
 effect Ask
@@ -598,7 +599,7 @@ norm [1, 2]
         "occurrence-typed `if is-string` MUST reject `[Int]` flowing into `map(str-lower, ...)`"
     );
 
-    // 6. Exact union `record-to-map` + polymorphic `mod { ... }` exports!
+    // 6. Exact union `record-to-map` + polymorphic `mod { ... }` exports.
     let rtm = typecheck_with_prelude_union(src(
         r#"
 m = mod {
@@ -611,7 +612,7 @@ use m.{id}
     .expect("polymorphic module exports + exact union record-to-map must check");
     assert_eq!(rtm.to_string(), "(Int, String, Map String (Int | String))");
 
-    // 7. Static Host FFI typing via `UnionChecker::check_with_global_tys`!
+    // 7. Static Host FFI typing via `UnionChecker::check_with_global_tys`
     let mut globals = BTreeMap::new();
     globals.insert(
         "slugify".to_string(),
@@ -636,4 +637,269 @@ use m.{id}
         check_with_slug("slugify 123").is_err(),
         "Simple-Sub check_with_global_tys must statically reject `slugify 123`"
     );
+}
+
+#[test]
+fn simplesub_adt_variance_soundness_and_strict_exports_lint() {
+    // 1. ADT variance inference in Simple-Sub:
+    //    `Sink a` is contravariant, `Box a` is covariant, `Cell a` is invariant.
+    let sink_contra_ok = r#"
+type Sink a = | Sink (a -> ())
+feed-int = (s: Sink Int) -> match s { | Sink f -> f 42 }
+any-sink: Sink (Int | String) = Sink (x -> { _ = to-string x; () })
+feed-int any-sink
+"#;
+    typecheck_with_prelude_union(src(sink_contra_ok))
+        .expect("Sink (Int | String) <: Sink Int must succeed (contravariant)");
+
+    let sink_unsound_cov = r#"
+type Sink a = | Sink (a -> ())
+feed-mixed = (s: Sink (Int | String)) -> match s { | Sink f -> { f 1; f "boom" } }
+int-sink: Sink Int = Sink (n -> { _ = n + 1; () })
+feed-mixed int-sink
+"#;
+    assert!(
+        typecheck_with_prelude_union(src(sink_unsound_cov)).is_err(),
+        "Sink Int must NOT be a subtype of Sink (Int | String) (contravariant soundness)"
+    );
+
+    let cell_invariant = r#"
+type Cell a = | Cell (a -> a)
+use-mixed = (c: Cell (Int | String)) -> match c { | Cell f -> f "oops" }
+int-cell: Cell Int = Cell (n -> n + 1)
+use-mixed int-cell
+"#;
+    assert!(
+        typecheck_with_prelude_union(src(cell_invariant)).is_err(),
+        "Cell Int must NOT be a subtype of Cell (Int | String) (invariant soundness)"
+    );
+
+    // 2. `--strict-exports` catches silent unannotated widening at top-level and in `mod`,
+    //    while accepting explicitly annotated unions and clean polymorphic/tagged sums.
+    let silent_widening = r#"
+default-port = custom -> if custom { 443 } else { "8080" }
+default-port True
+"#;
+    assert!(
+        typecheck_with_prelude_union(src(silent_widening)).is_ok(),
+        "unrestricted Simple-Sub allows unannotated Int | String widening"
+    );
+    let strict_err = typecheck_with_prelude_union_strict(src(silent_widening))
+        .expect_err("strict-exports must reject unannotated widening on default-port");
+    assert!(
+        strict_err.to_string().contains("Strict exports")
+            && strict_err.to_string().contains("default-port"),
+        "unexpected strict-exports error:\n{}",
+        strict_err
+    );
+
+    let mod_widening = r#"
+cfg-mod = mod {
+    bad-port = flag -> if flag { 443 } else { "8080" }
+}
+cfg-mod.bad-port True
+"#;
+    assert!(
+        typecheck_with_prelude_union_strict(src(mod_widening)).is_err(),
+        "strict-exports must reject unannotated widening exported from `mod`"
+    );
+
+    // Explicitly annotated union export passes `--strict-exports`.
+    let annotated_union = r#"
+default-port: (Bool -> Int | String) = custom -> if custom { 443 } else { "8080" }
+safe-opt = flag -> if flag { Some 443 } else { None }
+bump-port = cfg -> { ..cfg, port: cfg.port + 1 }
+(default-port True, safe-opt False, (bump-port { host: "kikko", port: 80 }).host)
+"#;
+    typecheck_with_prelude_union_strict(src(annotated_union))
+        .expect("explicitly annotated unions, tagged sums, and row-polymorphic records pass strict-exports");
+}
+
+#[test]
+fn four_way_split_test_hm_vs_hybrid_a_vs_strict_a_vs_hybrid_b() {
+    // Scenario 1: Accidental unannotated branch mismatch (`443` vs `"8080"`).
+    //   - HM:              REJECTED
+    //   - Hybrid A:        silently accepted (`Bool -> Int | String`)
+    //   - Hybrid A Strict: REJECTED (`--strict-exports`)
+    //   - Hybrid B:        REJECTED (strict HM default)
+    let accidental_bug = r#"
+default-port = custom -> if custom { 443 } else { "8080" }
+default-port
+"#;
+    assert!(typecheck_source(src(accidental_bug)).is_err());
+    assert!(typecheck_source_union(src(accidental_bug)).is_ok());
+    assert!(typecheck_source_union_strict(src(accidental_bug)).is_err());
+    assert!(typecheck_source_hybrid(src(accidental_bug)).is_err());
+
+    // Scenario 2: Intentional explicitly-annotated union (`Bool -> Int | String`).
+    //   - HM:              REJECTED (no untagged unions)
+    //   - Hybrid A:        ACCEPTED
+    //   - Hybrid A Strict: ACCEPTED
+    //   - Hybrid B:        ACCEPTED
+    let intentional_union = r#"
+pick: (Bool -> Int | String) = flag -> if flag { 42 } else { "fallback" }
+to-len = (x: Int | String) -> if is-int x {
+    x + 1
+} else {
+    str-len x
+}
+(to-len (pick True), to-len (pick False))
+"#;
+    assert!(typecheck_with_prelude(src(intentional_union)).is_err());
+    typecheck_with_prelude_union(src(intentional_union)).expect("Hybrid A intentional union");
+    typecheck_with_prelude_union_strict(src(intentional_union))
+        .expect("Hybrid A Strict intentional union");
+    let hb_ty =
+        typecheck_with_prelude_hybrid(src(intentional_union)).expect("Hybrid B intentional union");
+    assert_eq!(hb_ty.to_string(), "(Int, Int)");
+    assert_eq!(
+        run(compile_with_prelude(src(intentional_union)).unwrap()).unwrap(),
+        Data::tuple(vec![Data::Integer(43), Data::Integer(8)])
+    );
+
+    // Scenario 3: Hybrid B occurrence-typed `match` guards + exhaustiveness + soundness.
+    let hybrid_b_match = r#"
+type Tag-Input = String | [String]
+
+normalize-tags = (raw: Tag-Input) -> match raw {
+    | s if is-string s -> [str-lower (str-trim s)]
+    | ts if is-list ts -> map (t -> str-lower (str-trim t), ts)
+}
+
+(
+    normalize-tags "  Rust ",
+    normalize-tags [" Nix ", "Kikko"],
+)
+"#;
+    let hb_match_ty =
+        typecheck_with_prelude_hybrid(src(hybrid_b_match)).expect("Hybrid B match narrowing");
+    assert_eq!(hb_match_ty.to_string(), "([String], [String])");
+    typecheck_with_prelude_union_strict(src(hybrid_b_match))
+        .expect("Hybrid A Strict accepts the exact same annotated match narrowing");
+    assert_eq!(
+        run(compile_with_prelude(src(hybrid_b_match)).unwrap()).unwrap(),
+        Data::tuple(vec![
+            Data::list(vec![Data::string("rust")]),
+            Data::list(vec![Data::string("nix"), Data::string("kikko")]),
+        ])
+    );
+
+    // Hybrid B rejects invalid argument outside annotated union (`Int` </: `String | [String]`).
+    let bad_arg = r#"
+type Tag-Input = String | [String]
+normalize-tags = (raw: Tag-Input) -> match raw {
+    | s if is-string s -> [str-lower s]
+    | ts if is-list ts -> map (str-lower, ts)
+}
+normalize-tags 42
+"#;
+    assert!(typecheck_with_prelude_hybrid(src(bad_arg)).is_err());
+
+    // Hybrid B rejects non-exhaustive match on `Int | String | Bool` missing `Bool`.
+    let non_exhaustive_union = r#"
+fmt-val = (x: Int | String | Bool) -> match x {
+    | n if is-int n -> to-string (n + 1)
+    | s if is-string s -> str-upper s
+}
+fmt-val 1
+"#;
+    let ne_err = typecheck_with_prelude_hybrid(src(non_exhaustive_union))
+        .expect_err("Hybrid B must reject non-exhaustive union match");
+    assert!(
+        ne_err.to_string().contains("Non-exhaustive match on union")
+            && ne_err.to_string().contains("Bool"),
+        "unexpected non-exhaustive union error:\n{}",
+        ne_err
+    );
+
+    // Hybrid B rejects un-narrowed arithmetic on `Int | String`.
+    let unnarrowed_add = r#"
+pick: (Bool -> Int | String) = flag -> if flag { 42 } else { "oops" }
+(pick False) + 1
+"#;
+    assert!(
+        typecheck_with_prelude_hybrid(src(unnarrowed_add)).is_err(),
+        "Hybrid B must reject arithmetic on un-narrowed Int | String"
+    );
+
+    // Scenario 4: O'Doyle Rules heterogeneous facts & Kikko/NixOS record pipeline in Hybrid B
+    //   - Zero wrapper ADTs needed for `Fact-Val = Int | String | Bool`
+    //   - Polymorphic record extension preserves untouched `.host` / `.workers` via Leijen Scoped Labels
+    //   - Explicit heterogeneous `record-to-map` succeeds when annotated, rejected when unannotated
+    let hybrid_b_flagship = r#"
+type Fact-Val = Int | String | Bool
+
+facts: Map String Fact-Val = map-from [
+    ("hp", 100),
+    ("name", "hero"),
+    ("alive", True),
+]
+
+describe-fact = (v: Fact-Val) -> if is-int v {
+    "int:#{v + 1}"
+} else if is-string v {
+    "str:#{str-upper v}"
+} else {
+    if v { "bool:yes" } else { "bool:no" }
+}
+
+with-tls = cfg -> { ..cfg, tls: True, port: 443 }
+with-metrics = cfg -> { ..cfg, metrics: "/metrics" }
+with-firewall = cfg -> { ..cfg, firewall: if cfg.tls { [cfg.port] } else { [80] } }
+final-cfg = { host: "kikko.local", port: 80, workers: 4 } |> with-tls |> with-metrics |> with-firewall
+
+cfg-map: Map String Fact-Val = record-to-map { host: "kikko.local", port: 443, tls: True }
+
+hp-str = match map-get (facts, "hp") {
+    | Some v -> describe-fact v
+    | None -> "missing"
+}
+name-str = match map-get (facts, "name") {
+    | Some v -> describe-fact v
+    | None -> "missing"
+}
+
+(hp-str, name-str, final-cfg.host, final-cfg.workers, final-cfg.firewall, map-has (cfg-map, "port"))
+"#;
+    let flagship_ty =
+        typecheck_with_prelude_hybrid(src(hybrid_b_flagship)).expect("Hybrid B flagship pipeline");
+    assert_eq!(
+        flagship_ty.to_string(),
+        "(String, String, String, Int, [Int], Bool)"
+    );
+    typecheck_with_prelude_union_strict(src(hybrid_b_flagship))
+        .expect("Hybrid A Strict also accepts the annotated flagship pipeline");
+    assert_eq!(
+        run(compile_with_prelude(src(hybrid_b_flagship)).unwrap()).unwrap(),
+        Data::tuple(vec![
+            Data::string("int:101"),
+            Data::string("str:HERO"),
+            Data::string("kikko.local"),
+            Data::Integer(4),
+            Data::list(vec![Data::Integer(443)]),
+            Data::Boolean(true),
+        ])
+    );
+
+    // Unannotated heterogeneous `record-to-map` is still rejected by Hybrid B (no silent widening).
+    assert!(
+        typecheck_with_prelude_hybrid(src(r#"record-to-map { host: "kikko", port: 443 }"#))
+            .is_err(),
+        "unannotated heterogeneous record-to-map must still fail in Hybrid B"
+    );
+
+    // Scenario 5: Internal (non-exported) accidental widening caught by HM and Hybrid B,
+    //   missed by Hybrid A AND even by Hybrid A `--strict-exports` when hidden inside a function.
+    let internal_widening = r#"
+with-firewall = cfg -> { ..cfg, firewall: if cfg.tls { [cfg.port] } else { [80] } }
+render-summary = () -> {
+    bad = with-firewall { tls: True, port: "oops" }
+    to-string bad.firewall
+}
+render-summary ()
+"#;
+    assert!(typecheck_with_prelude(src(internal_widening)).is_err());
+    assert!(typecheck_with_prelude_hybrid(src(internal_widening)).is_err());
+    assert!(typecheck_with_prelude_union(src(internal_widening)).is_ok());
+    assert!(typecheck_with_prelude_union_strict(src(internal_widening)).is_ok());
 }

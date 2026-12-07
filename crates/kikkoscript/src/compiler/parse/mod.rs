@@ -46,6 +46,8 @@ pub enum Prec {
     Pow,
     /// `:`
     Is,
+    /// `|` union operator inside type annotations (`Int | String`)
+    Union,
     /// Implicit function call operator.
     Call,
     /// `.`
@@ -74,7 +76,8 @@ impl Prec {
             Prec::AddSub => Prec::MulDiv,
             Prec::MulDiv => Prec::Pow,
             Prec::Pow => Prec::Is,
-            Prec::Is => Prec::Call,
+            Prec::Is => Prec::Union,
+            Prec::Union => Prec::Call,
             Prec::Call => Prec::Field,
             Prec::Field => Prec::End,
             Prec::End => panic!("Can not associate further left"),
@@ -496,6 +499,15 @@ impl Parser {
         use ResOp::*;
         let tree: &Spanned<TokenTree> = &trees[*trees_idx];
         match &tree.item {
+            TokenTree::Op(name) if self.in_type_expr && name == "|" => {
+                *trees_idx += 1;
+                let right = self.expr(trees, trees_idx, Prec::Union.left())?;
+                let combined = Span::combine(&left.span, &right.span);
+                Ok(Spanned::new(
+                    AST::Sugar(Sugar::TypeUnion(Box::new(left), Box::new(right))),
+                    combined,
+                ))
+            }
             TokenTree::Op(name) => match Parser::to_op(name, &tree.span)? {
                 // Pattern-based
                 Assign => self.assign(left, trees, trees_idx),
@@ -644,6 +656,7 @@ impl Parser {
             | TokenTree::Form(_) => Prec::Call,
 
             // Infix ops
+            TokenTree::Op(name) if self.in_type_expr && name == "|" => Prec::Union,
             TokenTree::Op(name) => Parser::op_prec(Parser::to_op(name, &tree.span)?),
         };
 

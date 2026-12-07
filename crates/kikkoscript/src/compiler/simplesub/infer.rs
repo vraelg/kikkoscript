@@ -94,7 +94,7 @@ impl UnionChecker {
                 // Row-preserving polar record overlay `{ ..base, k1: v1, ... }`:
                 // serves updated/added keys from `written` and forwards all
                 // untouched keys directly to `base` — handling BOTH polymorphic
-                // overrides AND brand-new field extension without HM row vars!
+                // overrides AND brand-new field extension without HM row vars.
                 Base::RecordUpdate(base, fields) => {
                     let base_ty = self.infer(base, eff)?;
                     let mut written = BTreeMap::new();
@@ -169,6 +169,7 @@ impl UnionChecker {
                 Base::TypeDecl(td) => {
                     self.register_type_decl(td, span)?;
                     self.validate_type_decl(td)?;
+                    self.recompute_adt_variances();
                     Ok(SimpleTy::Unit)
                 }
                 Base::Protocol(decl) => {
@@ -221,7 +222,7 @@ impl UnionChecker {
                     Ok(t)
                 }
                 // True set-theoretic union on branches + flow-sensitive
-                // occurrence typing for `if is-* x { ... } else { ... }`!
+                // occurrence typing for `if is-* x { ... } else { ... }`
                 Base::If(cond, then_b, else_b) => self.infer_if(cond, then_b, else_b, eff),
                 Base::Match(scrutinee, arms) => self.infer_match(scrutinee, arms, eff, span),
                 Base::Restart { body, arms } => {
@@ -335,15 +336,20 @@ impl UnionChecker {
 
         // Pre-register all `type` declarations in this block so mutually
         // recursive ADTs and forward type references resolve cleanly.
+        let mut saw_type_decl = false;
         for stmt in stmts {
             if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
                 self.register_type_decl(td, &stmt.span)?;
+                saw_type_decl = true;
             }
         }
         for stmt in stmts {
             if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
                 self.validate_type_decl(td)?;
             }
+        }
+        if saw_type_decl {
+            self.recompute_adt_variances();
         }
 
         // Pre-bind forward-referenced top-level function definitions so
@@ -403,6 +409,17 @@ impl UnionChecker {
                                 self.ann_var_scopes.pop();
                                 let ann_ty = ann_ty?;
                                 self.constrain(&rhs, &ann_ty, &ann.span)?;
+                            } else if self.strict_exports
+                                && self.in_export_scope
+                                && !expr_has_explicit_return_annot(expr)
+                                && pat.span.source_name() != "<prelude>"
+                            {
+                                let name = self
+                                    .symbol_names
+                                    .get(&sym)
+                                    .cloned()
+                                    .unwrap_or_else(|| "<export>".to_string());
+                                self.unannotated_exports.push((name, sym, pat.span.clone()));
                             }
                             self.constrain(&rhs, &existing, &pat.span)?;
                             if is_non_expansive(expr) {
@@ -452,7 +469,7 @@ impl UnionChecker {
         expr: &Spanned<SST>,
         eff: VarId,
     ) -> Result<(), Syntax> {
-        // Preserve polymorphic schemes when importing via `use m.{a, b}`!
+        // Preserve polymorphic schemes when importing via `use m.{a, b}`
         if let Pattern::Record(ref field_pats) = pat.item {
             let mod_map = match &expr.item {
                 SST::Base(Base::Symbol(sym)) => self.module_schemes.get(sym).cloned(),
@@ -506,7 +523,7 @@ impl UnionChecker {
             let is_mut = self.mutable_symbols.contains(&sym);
             let existing = self.env.get(&sym).cloned();
 
-            // Value Restriction on `mut`: mutable cells NEVER generalize!
+            // Value Restriction on `mut`: mutable cells NEVER generalize.
             if is_mut {
                 let rhs = self.infer(expr, eff)?;
                 if let Some(ann) = ty_ann {
@@ -605,6 +622,20 @@ impl UnionChecker {
                     body: rhs,
                 },
             );
+            if self.strict_exports
+                && self.in_export_scope
+                && ty_ann.is_none()
+                && !expr_has_explicit_return_annot(expr)
+                && mod_exports.is_none()
+                && pat.span.source_name() != "<prelude>"
+            {
+                let name = self
+                    .symbol_names
+                    .get(&sym)
+                    .cloned()
+                    .unwrap_or_else(|| "<export>".to_string());
+                self.unannotated_exports.push((name, sym, pat.span.clone()));
+            }
             if let Some(exports) = mod_exports {
                 self.module_schemes.insert(sym, exports);
             }
@@ -637,8 +668,11 @@ impl UnionChecker {
             self.ann_var_scopes.pop();
             return Err(e);
         }
+        let prev_export = self.in_export_scope;
+        self.in_export_scope = false;
         let body_eff = self.fresh_var_id();
         let ret_res = self.infer(&sl.body, body_eff);
+        self.in_export_scope = prev_export;
         self.ann_var_scopes.pop();
         let ret_ty = ret_res?;
         Ok(SimpleTy::Function {
@@ -669,7 +703,11 @@ impl UnionChecker {
         ),
         Syntax,
     > {
-        let _ = self.infer(&sm.body, eff)?;
+        let prev_export = self.in_export_scope;
+        self.in_export_scope = true;
+        let body_res = self.infer(&sm.body, eff);
+        self.in_export_scope = prev_export;
+        let _ = body_res?;
         let mut fields = BTreeMap::new();
         let mut export_schemes = HashMap::new();
         let mut nested = HashMap::new();
@@ -718,7 +756,7 @@ impl UnionChecker {
         span: &Span,
     ) -> Result<SimpleTy, Syntax> {
         // Direct `record-to-map`: produces exact union `Map String (T1 | T2 | ...)`
-        // for concrete records and `Map String Any` for abstract records!
+        // for concrete records and `Map String Any` for abstract records.
         if let SST::Base(Base::Builtin(Builtin::RecordToMap)) = &fun.item {
             let arg_ty = self.infer(arg, eff)?;
             self.constrain(&arg_ty, &SimpleTy::Record(BTreeMap::new()), &arg.span)?;
@@ -912,7 +950,7 @@ impl UnionChecker {
 
         // Mode 1: Declared ADT match — share ONE parameterized `Named(adt, params)`
         // across all arms so type parameters flow into every branch without
-        // union backtracking, and check Maranget exhaustiveness!
+        // union backtracking, and check Maranget exhaustiveness.
         let adt_name_opt: Option<String> = arms
             .iter()
             .find_map(|a| match &a.pattern.item {
@@ -950,7 +988,7 @@ impl UnionChecker {
             }
         }
 
-        // Mode 2: Flow-sensitive occurrence-typing match (`| s if is-string s -> ...`)!
+        // Mode 2: Flow-sensitive occurrence-typing match (`| s if is-string s -> ...`).
         let has_type_guard = arms.iter().any(|arm| {
             if let (Some(sym), Some(guard)) = (single_pattern_sym(&arm.pattern.item), &arm.guard) {
                 matches!(extract_type_guard(guard), Some((gsym, _)) if gsym == sym)
@@ -1017,11 +1055,11 @@ impl UnionChecker {
             }
 
             // If there is no unguarded wildcard/symbol fallback, verify that no
-            // uncovered concrete union member flows into `rem_var`!
+            // uncovered concrete union member flows into `rem_var`
             if !has_unconditional_fallback {
                 // Constrain `rem_var <: Bot` so any concrete uncovered union
-                // member (even one passed later at a polymorphic call site!) is
-                // rejected statically!
+                // member (even one passed later at a polymorphic call site) is
+                // rejected statically.
                 self.constrain(&SimpleTy::Var(rem_var), &SimpleTy::Bot, span)
                     .map_err(|_| {
                         let uncovered = self.render_ty(&SimpleTy::Var(rem_var), true);
@@ -1086,7 +1124,7 @@ impl UnionChecker {
                 self.constrain(&scrut_ty, &pat_ty, &arm.pattern.span)?;
             }
             // Only unguarded arms expand the accepted scrutinee domain when
-            // checking missing-arm exhaustiveness on open unions/labels!
+            // checking missing-arm exhaustiveness on open unions/labels.
             if arm.guard.is_none() || !has_unguarded_catch_all {
                 expected_arms.push(pat_ty);
             }
@@ -1107,7 +1145,7 @@ impl UnionChecker {
             self.constrain(&scrut_ty, &union_pats, span)?;
         }
 
-        // Run Maranget exhaustiveness & redundancy checking!
+        // Run Maranget exhaustiveness & redundancy checking.
         let scrut_union = self.render_ty(&scrut_ty, true);
         let exhaust_ty = self.infer_exhaust_ty_from_scrut_and_arms(&scrut_union, arms);
         exhaust::check_match(arms, &exhaust_ty, span, &mut |name, args| {
@@ -1331,13 +1369,13 @@ impl UnionChecker {
         }
 
         // Propagate every effect from `body_eff` NOT unconditionally discharged
-        // into `outer_eff`!
+        // into `outer_eff`
         self.add_effect_filter(body_eff, discharged, outer_eff, span)?;
         Ok(res)
     }
 
     // -------------------------------------------------------------------------
-    // Type Declarations, Protocols & Extensions (Full Parity with HM!)
+    // Type Declarations, Protocols & Extensions (Full Parity with HM)
     // -------------------------------------------------------------------------
 
     fn register_type_decl(&mut self, td: &TypeDecl, span: &Span) -> Result<(), Syntax> {
@@ -1364,6 +1402,7 @@ impl UnionChecker {
                     TypeDef::Adt(AdtDef {
                         name: td.name.clone(),
                         params: td.params.clone(),
+                        variances: vec![super::Variance::Bivariant; td.params.len()],
                         constructors,
                         ctor_order,
                     }),
@@ -1723,7 +1762,7 @@ impl UnionChecker {
 
             // Bind the first parameter type variable (e.g. `a` in `a -> String`
             // or `a -> a`) directly to `target_ty` so both parameter and return
-            // positions enforce the exact target type!
+            // positions enforce the exact target type.
             let mut scope = HashMap::new();
             if let TypeExpr::Function { arg, .. } = &sig_te.item {
                 if let TypeExpr::Var(sym) = &arg.item {
@@ -2057,6 +2096,63 @@ impl UnionChecker {
                     )),
                 },
             },
+            TypeExpr::Union(members) => {
+                let mut lowered = Vec::with_capacity(members.len());
+                for m in members {
+                    lowered.push(self.lower_type_expr(m)?);
+                }
+                match lowered.len() {
+                    0 => Ok(SimpleTy::Bot),
+                    1 => Ok(lowered.pop().unwrap()),
+                    _ => Ok(SimpleTy::Union(lowered)),
+                }
+            }
+        }
+    }
+
+    /// Computes fixed-point parameter variance (`Bivariant`, `Covariant`,
+    /// `Contravariant`, `Invariant`) for every declared ADT so contravariant
+    /// ADTs such as `type Sink a = | Sink (a -> ())` are checked soundly.
+    fn recompute_adt_variances(&mut self) {
+        let adt_names: Vec<String> = self
+            .type_defs
+            .iter()
+            .filter_map(|(k, v)| matches!(v, TypeDef::Adt(_)).then_some(k.clone()))
+            .collect();
+        if adt_names.is_empty() {
+            return;
+        }
+        let max_iters = adt_names.len() * 4 + 4;
+        for _ in 0..max_iters {
+            let mut changed = false;
+            let snapshot = self.type_defs.clone();
+            for name in &adt_names {
+                let Some(TypeDef::Adt(adt)) = snapshot.get(name) else {
+                    continue;
+                };
+                let mut next = vec![super::Variance::Bivariant; adt.params.len()];
+                for payload_opt in adt.constructors.values() {
+                    if let Some(te) = payload_opt {
+                        collect_type_expr_variance(
+                            &te.item,
+                            &adt.params,
+                            super::Variance::Covariant,
+                            &snapshot,
+                            &mut next,
+                            0,
+                        );
+                    }
+                }
+                if let Some(TypeDef::Adt(live)) = self.type_defs.get_mut(name) {
+                    if live.variances != next {
+                        live.variances = next;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -2649,5 +2745,116 @@ fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymbol>) {
                 collect_sst_refs(&a.body, refs);
             }
         }
+    }
+}
+
+/// Returns `true` when `expr` carries an explicit top-level or lambda-return
+/// type ascription (`expr: T` or `x -> (body: T)`).
+fn expr_has_explicit_return_annot(expr: &Spanned<SST>) -> bool {
+    match &expr.item {
+        SST::Base(Base::TypeAscribe(_, _)) => true,
+        SST::ScopedLambda(sl) => expr_has_explicit_return_annot(&sl.body),
+        SST::Base(Base::Block(stmts)) => stmts
+            .last()
+            .is_some_and(|s| expr_has_explicit_return_annot(s)),
+        _ => false,
+    }
+}
+
+/// Accumulates parameter polarity across a `TypeExpr` for ADT variance inference.
+fn collect_type_expr_variance(
+    te: &TypeExpr,
+    params: &[SharedSymbol],
+    pol: super::Variance,
+    type_defs: &HashMap<String, TypeDef>,
+    out: &mut [super::Variance],
+    depth: usize,
+) {
+    if depth > super::MAX_ALIAS_DEPTH {
+        return;
+    }
+    match te {
+        TypeExpr::Unit
+        | TypeExpr::Int
+        | TypeExpr::Float
+        | TypeExpr::Bool
+        | TypeExpr::String
+        | TypeExpr::Wildcard => {}
+        TypeExpr::Var(sym) => {
+            if let Some(idx) = params.iter().position(|p| p == sym) {
+                out[idx] = out[idx].join(pol);
+            }
+        }
+        TypeExpr::Tuple(xs) | TypeExpr::Union(xs) => {
+            for x in xs {
+                collect_type_expr_variance(&x.item, params, pol, type_defs, out, depth + 1);
+            }
+        }
+        TypeExpr::List(e) => {
+            collect_type_expr_variance(&e.item, params, pol, type_defs, out, depth + 1);
+        }
+        TypeExpr::Record { fields, .. } => {
+            for (_, v) in fields {
+                collect_type_expr_variance(&v.item, params, pol, type_defs, out, depth + 1);
+            }
+        }
+        TypeExpr::Function { arg, ret, .. } => {
+            collect_type_expr_variance(&arg.item, params, pol.flip(), type_defs, out, depth + 1);
+            collect_type_expr_variance(&ret.item, params, pol, type_defs, out, depth + 1);
+        }
+        TypeExpr::Named(name, args) => match type_defs.get(name) {
+            Some(TypeDef::Adt(target)) => {
+                for (i, a) in args.iter().enumerate() {
+                    let arg_v = target
+                        .variances
+                        .get(i)
+                        .copied()
+                        .unwrap_or(super::Variance::Covariant);
+                    collect_type_expr_variance(
+                        &a.item,
+                        params,
+                        pol.compose(arg_v),
+                        type_defs,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+            Some(TypeDef::Alias {
+                params: alias_params,
+                target,
+            }) => {
+                // Compute variance of each alias parameter inside `target`, then compose.
+                let mut alias_v = vec![super::Variance::Bivariant; alias_params.len()];
+                collect_type_expr_variance(
+                    &target.item,
+                    alias_params,
+                    super::Variance::Covariant,
+                    type_defs,
+                    &mut alias_v,
+                    depth + 1,
+                );
+                for (i, a) in args.iter().enumerate() {
+                    let av = alias_v
+                        .get(i)
+                        .copied()
+                        .unwrap_or(super::Variance::Covariant);
+                    collect_type_expr_variance(
+                        &a.item,
+                        params,
+                        pol.compose(av),
+                        type_defs,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+            None => {
+                // Built-in immutable containers (`Map`, `Set`) are covariant in all arguments.
+                for a in args {
+                    collect_type_expr_variance(&a.item, params, pol, type_defs, out, depth + 1);
+                }
+            }
+        },
     }
 }

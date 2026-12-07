@@ -10,8 +10,9 @@ use crate::{
     common::{closure::Closure, lambda::Lambda, ty::InferredType, Module, Source, Spanned},
     compat::*,
     compiler::{
-        build_module_block, compile_ast, compile_ast_checked, typecheck_ast, typecheck_ast_union,
-        Expander, InferredUnionType, Lexer, MacroModule, Parser, Reader, Syntax,
+        build_module_block, compile_ast, compile_ast_checked, typecheck_ast, typecheck_ast_hybrid,
+        typecheck_ast_union, typecheck_ast_union_with_config, Expander, InferredUnionType, Lexer,
+        MacroModule, Parser, Reader, Syntax, UnionCheckConfig,
     },
     construct::{
         symbol::SharedSymbol,
@@ -206,11 +207,33 @@ pub fn typecheck_with_prelude(source: Arc<Source>) -> Result<InferredType, Synta
     typecheck_ast(combined, symbols)
 }
 
+/// Statically type-checks `source` with the standard prelude using Dotty-style
+/// Hybrid B (strict HM inference + explicit opt-in unions + occurrence typing).
+pub fn typecheck_with_prelude_hybrid(source: Arc<Source>) -> Result<InferredType, Syntax> {
+    let (combined, symbols) = build_source_with_prelude_ast(source)?;
+    typecheck_ast_hybrid(combined, symbols)
+}
+
 /// Statically type-checks `source` with the standard prelude using the
-/// prototype `Simple-Sub` polar union checker.
+/// `Simple-Sub` polar union checker.
 pub fn typecheck_with_prelude_union(source: Arc<Source>) -> Result<InferredUnionType, Syntax> {
     let (combined, symbols) = build_source_with_prelude_ast(source)?;
     typecheck_ast_union(combined, symbols)
+}
+
+/// Statically type-checks `source` with the standard prelude using `Simple-Sub`
+/// with `--strict-exports` enabled.
+pub fn typecheck_with_prelude_union_strict(
+    source: Arc<Source>,
+) -> Result<InferredUnionType, Syntax> {
+    let (combined, symbols) = build_source_with_prelude_ast(source)?;
+    typecheck_ast_union_with_config(
+        combined,
+        symbols,
+        UnionCheckConfig {
+            strict_exports: true,
+        },
+    )
 }
 
 /// Statically type-checks and compiles `source` with the standard prelude.
@@ -237,12 +260,34 @@ pub fn typecheck_module_with_prelude(module: &Module) -> Result<InferredType, Sy
 }
 
 /// Statically type-checks a multi-file [`Module`] tree with the standard
-/// prelude using the prototype `Simple-Sub` polar union checker.
+/// prelude using Dotty-style Hybrid B.
+pub fn typecheck_module_with_prelude_hybrid(module: &Module) -> Result<InferredType, Syntax> {
+    let (combined, symbols) = build_module_with_prelude_ast(module)?;
+    typecheck_ast_hybrid(combined, symbols)
+}
+
+/// Statically type-checks a multi-file [`Module`] tree with the standard
+/// prelude using the `Simple-Sub` polar union checker.
 pub fn typecheck_module_with_prelude_union(
     module: &Module,
 ) -> Result<InferredUnionType, Syntax> {
     let (combined, symbols) = build_module_with_prelude_ast(module)?;
     typecheck_ast_union(combined, symbols)
+}
+
+/// Statically type-checks a multi-file [`Module`] tree with the standard
+/// prelude using `Simple-Sub` with `--strict-exports` enabled.
+pub fn typecheck_module_with_prelude_union_strict(
+    module: &Module,
+) -> Result<InferredUnionType, Syntax> {
+    let (combined, symbols) = build_module_with_prelude_ast(module)?;
+    typecheck_ast_union_with_config(
+        combined,
+        symbols,
+        UnionCheckConfig {
+            strict_exports: true,
+        },
+    )
 }
 
 /// Statically type-checks and compiles a multi-file [`Module`] tree with the

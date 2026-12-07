@@ -10,7 +10,7 @@ immutable data and open protocols, hygienic token-tree macros, single-stack
 algebraic effects, Common Lisp conditions & restarts, and library-level
 Trio-style structured concurrency.
 
-> **This entire tutorial is live-tested!** Every ```` ```kk ```` block below is
+> **This entire tutorial is live-tested.** Every ```` ```kk ```` block below is
 > statically type-checked and executed directly by KikkoScript's built-in
 > zero-dependency doctest runner:
 >
@@ -20,8 +20,9 @@ Trio-style structured concurrency.
 >
 > You can also put fenced ```` ```kk ```` blocks inside `##` doc-comments in any
 > `.kk` source file and run `kk test path/to/file.kk` (or `kk test` in a package).
-> Supported fence tags: `kk`, `kk,union` (`Simple-Sub`), `kk,no_run`,
-> `kk,compile_fail`, `kk,should_fail`, and `kk,ignore`.
+> Supported fence tags: `kk` (HM), `kk,union` (`Simple-Sub`), `kk,hybrid`
+> (Dotty-style Hybrid B), `kk,no_run`, `kk,compile_fail`, `kk,should_fail`,
+> and `kk,ignore`.
 
 ---
 
@@ -34,7 +35,7 @@ explicitly with `mut` and `:=`.
 
 ```kk
 # Single-line comments start with `#`.
-## Doc-comments start with `##` and can embed runnable ```kk``` doctests!
+## Doc-comments start with `##` and can embed runnable ```kk``` doctests.
 
 # Immutable bindings (no `let` keyword needed)
 answer = 42
@@ -88,7 +89,7 @@ assert-eq (tiny, 0.015)
 assert-eq (round (sqrt 81.0), 9)
 assert-eq (clamp (150, 0, 100), 100)
 
-# Exact rationals (`Rat`): 1/10 + 2/10 == 3/10 with ZERO rounding error!
+# Exact rationals (`Rat`): 1/10 + 2/10 == 3/10 with zero rounding error.
 a: Rat = rat (1, 10)
 b: Rat = rat (2, 10)
 assert-eq (a + b, rat (3, 10))
@@ -96,7 +97,7 @@ assert-eq ((rat (2, 3)) ** (rat (-2, 1)), rat (9, 4))
 assert-eq ((rat (7, 4)) % (rat (1, 2)), rat (1, 4))
 
 # Booleans and short-circuiting prelude macros (`and`, `or`, `when`, `unless`, `if-not`)
-# Note: `1 / 0` is NEVER evaluated in the short-circuited branches below!
+# Note: `1 / 0` is never evaluated in the short-circuited branches below.
 # (Wrap prefix macro calls in parens when nesting inside tuples/arguments.)
 assert-eq ((and False (1 / 0 == 0)), False)
 assert-eq ((or True (1 / 0 == 0)), True)
@@ -111,37 +112,60 @@ assert-eq (hits, 2)
 
 ---
 
-## 3. Strings, Recursive `#{expr}` Interpolation, Heredocs, and UTF-8 Layers
+## 3. Strings, Interpolation, Raku Heredocs, Lua Long Strings & UTF-8 Layers
 
 Strings are UTF-8 by construction and support:
-- **Recursive `#{expr}` interpolation** (any expression — including nested interpolated strings — is evaluated and formatted via `to-string`),
-- **Raku-style indented `Q:to/DELIM/` heredocs** (arbitrary closing delimiter word; strips the closing delimiter's leading indentation; raw content so quotes and `#{...}` need no escaping),
+- **Recursive `#{expr}` and custom-delimiter `#{= expr =}` / `#{== expr ==}` interpolation** (any expression — including nested interpolated strings or records containing `}` — is evaluated and formatted via `to-string`),
+- **Raku-style indented heredocs**: raw `Q:to/DELIM/` and interpolated `QQ:to/DELIM/` (arbitrary closing delimiter word; strips the closing delimiter's exact leading indentation; requires zero quote escaping),
+- **Lua-style arbitrary-delimiter long strings**: raw `Q[=...=[...]=...=]` and interpolated `QQ[=...=[...]=...=]` (match any number `N >= 0` of `=` signs; skips a single immediate leading newline),
 - **Explicit UTF-8 access layers**: raw bytes (`str-bytes`), Unicode scalar values (`str-scalars`), and full `no_std` UAX #29 grapheme clusters (`str-graphemes`).
 
 ```kk
 name = "Kikko"
 port = 8080
 
-# Recursive `#{expr}` interpolation (even nested inside `if` branches!)
-banner = "Hello, #{name}! Port=#{port + 1}, tag=#{if port > 8000 { "hi-#{name}" } else { "lo" }}"
-assert-eq (banner, "Hello, Kikko! Port=8081, tag=hi-Kikko")
+# Recursive `#{expr}` and custom-delimiter `#{= expr =}` / `#{== expr ==}` interpolation
+banner = "Hello, #{name}. Port=#{port + 1}, tag=#{if port > 8000 { "hi-#{name}" } else { "lo" }}"
+assert-eq (banner, "Hello, Kikko. Port=8081, tag=hi-Kikko")
+
+custom-delim = "rec=#{= ({ x: 40 }).x + 2 =}, raw=#{== "a=}b" ==}"
+assert-eq (custom-delim, "rec=42, raw=a=}b")
 
 # Escape interpolation with `\#{...}`, plus `\xHH` and `\u{...}` escapes
 literal = "raw \#{not-interpolated}"
 assert-eq (literal, "raw #" + "{not-interpolated}")
 assert-eq ("\x41\u{1F600}", "A😀")
 
-# Raku-style indented raw heredoc (`Q:to/DELIM/` — use any delimiter word!)
+# Raku-style indented raw heredoc (`Q:to/DELIM/` — use any delimiter word)
 config-toml = Q:to/TOML/
     [server]
     host = "127.0.0.1"
-      # Relative indentation beyond `TOML` is preserved!
+      # Relative indentation beyond `TOML` is preserved.
     port = 8080
     template = "#{kept-verbatim}"
     TOML
 
-expected-toml = "[server]\nhost = \"127.0.0.1\"\n  # Relative indentation beyond `TOML` is preserved!\nport = 8080\ntemplate = \"\#{kept-verbatim}\""
+expected-toml = "[server]\nhost = \"127.0.0.1\"\n  # Relative indentation beyond `TOML` is preserved.\nport = 8080\ntemplate = \"\#{kept-verbatim}\""
 assert-eq (config-toml, expected-toml)
+
+# Raku-style indented interpolated heredoc (`QQ:to/DELIM/` — dedented, quotes unescaped)
+rendered-conf = QQ:to/CONF/
+    [server]
+    host = "#{name}"
+      port = #{port + 1}
+    CONF
+assert-eq (rendered-conf, "[server]\nhost = \"Kikko\"\n  port = 8081")
+
+# Lua-style raw (`Q[==[...]==]`) and interpolated (`QQ[=[...]=]`) long strings
+lua-raw = Q[==[
+quotes "work" and [=[nested]=] stays raw, #{verbatim}
+]==]
+assert-eq (lua-raw, "quotes \"work\" and [=[nested]=] stays raw, \#{verbatim}\n")
+
+lua-interp = QQ[=[
+"#{name}": #{= ({ p: port }).p =}
+]=]
+assert-eq (lua-interp, "\"Kikko\": 8080\n")
 
 # Explicit UTF-8 layers: bytes vs. Unicode scalars vs. UAX #29 graphemes
 family = "👨‍👩‍👧‍👦"
@@ -150,7 +174,7 @@ accented = "e\u{0301}"
 
 assert-eq (count (str-bytes "Hi"), 2)
 assert-eq (count (str-scalars family), 7)    # 4 emoji + 3 ZWJ joiners
-assert-eq (count (str-graphemes family), 1)  # 1 visual grapheme cluster!
+assert-eq (count (str-graphemes family), 1)  # 1 visual grapheme cluster
 assert-eq (count (str-graphemes flags), 2)   # 2 regional-indicator flags
 assert-eq (count (str-scalars accented), 2)
 assert-eq (count (str-graphemes accented), 1)
@@ -186,7 +210,7 @@ assert-eq (interpose (0, [1, 2, 3]), [1, 0, 2, 0, 3])
 # Persistent ordered Maps and Sets
 m = map-from [("host", "localhost"), ("port", "8080")]
 m2 = map-assoc (m, "tls", "true")
-assert-eq (map-get (m, "tls"), None)            # original `m` is untouched!
+assert-eq (map-get (m, "tls"), None)            # original `m` is untouched
 assert-eq (map-get (m2, "tls"), Some "true")
 
 s1 = set-from [1, 2, 3]
@@ -225,7 +249,7 @@ assert-eq (f64-sum (f64-add (v1, v2)), 18.0)
 
 Records are open structural maps with zero boilerplate declarations. You can
 both override existing fields and attach brand-new fields (`{ ..cfg, k: v }`)
-polymorphically — preserving all untouched fields through pipelines!
+polymorphically, preserving all untouched fields through pipelines.
 
 ```kk
 # Record literals, field punning (`{ host, port }`), and dot access
@@ -241,7 +265,7 @@ with-firewall = cfg -> { ..cfg, firewall: if cfg.tls { [cfg.port] } else { [80] 
 
 final-cfg = base |> with-tls |> with-metrics |> with-firewall
 
-# Untouched fields (`host`, `workers`) survive all three polymorphic stages!
+# Untouched fields (`host`, `workers`) survive all three polymorphic stages.
 assert-eq (final-cfg.host, "kikko.local")
 assert-eq (final-cfg.workers, 4)
 assert-eq (final-cfg.port, 443)
@@ -350,7 +374,7 @@ assert-eq (describe-opt (Some 7), "positive:7")
 assert-eq (describe-opt None, "empty")
 ```
 
-Missing an ADT constructor (or relying on a guarded catch-all alone!) is a
+Missing an ADT constructor (or relying on a guarded catch-all alone) is a
 compile-time exhaustiveness error:
 
 ```kk,compile_fail
@@ -421,7 +445,7 @@ assert-eq (describe 42, "Int(42)")
 assert-eq (describe "kikko", "Str(kikko)")
 assert-eq (describe (Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]), "Branch[Leaf(1), Branch[Leaf(2), Leaf(3)]]")
 
-# Missing protocol implementations raise a recoverable `Protocol-Not-Implemented` condition!
+# Missing protocol implementations raise a recoverable `Protocol-Not-Implemented` condition.
 recovered = handle (describe 3.5) {
     | Protocol-Not-Implemented { protocol: p, method: m, tag: t } ->
         resume "#{p}.#{m}:#{t}"
@@ -465,7 +489,7 @@ Macros run as pure compile-time KikkoScript functions over token trees
 capture caller variables.
 
 ```kk
-# Hygienic macro: `tmp` inside `quote` NEVER collides with the caller's `tmp`!
+# Hygienic macro: `tmp` inside `quote` never collides with the caller's `tmp`.
 macro add-ten-via-tmp = [expr] -> quote {
     tmp = $expr
     tmp + 10
@@ -490,12 +514,12 @@ KikkoScript implements **delimited algebraic effects** over single-stack
 segmented continuation frames (`vm/fiber/`):
 
 1. `effect Name` creates a **generative** nominal effect token (two modules
-   defining `effect Read` get completely isolated IDs!).
+   defining `effect Read` get completely isolated IDs).
 2. Performing `Name payload` suspends execution up to the nearest enclosing
    `handle` matching `Name`.
 3. Inside the handler arm, `resume value` continues the suspended computation
-   at the exact point where `Name` was invoked — returning `value` as the
-   result of the effect call! Omitting `resume` aborts cleanly (running any
+   at the exact point where `Name` was invoked, returning `value` as the
+   result of the effect call. Omitting `resume` aborts cleanly (running any
    inner `defer`s LIFO).
 
 ```kk
@@ -515,7 +539,7 @@ url = handle (build-url ()) {
 }
 assert-eq (url, "https://api.kikko.dev:443")
 
-# 2. Generative isolation: `m1.Read` and `m2.Read` NEVER collide!
+# 2. Generative isolation: `m1.Read` and `m2.Read` never collide.
 m1 = mod {
     effect Read
     get = () -> Read ()
@@ -534,8 +558,8 @@ sum-both = handle {
 }
 assert-eq (sum-both, 42)
 
-# 3. Pure zero-`mut` stateful computation via prelude's `run-state`!
-#    (Implemented in 8 lines of pure KikkoScript using `handle` + `resume`!)
+# 3. Pure zero-`mut` stateful computation via prelude's `run-state`
+#    (implemented in 8 lines of pure KikkoScript using `handle` + `resume`).
 (total, final-state) = run-state (10, () -> {
     a = get-state ()
     modify-state (s -> s * 3)
@@ -546,7 +570,7 @@ assert-eq (sum-both, 42)
 assert-eq (total, 40)
 assert-eq (final-state, 31)
 
-# 4. Build your own lazy generator/collector in 6 lines with `effect Yield`!
+# 4. Build your own lazy generator/collector in 6 lines with `effect Yield`.
 effect Yield
 
 emit-range = (lo, hi) -> when (lo < hi) {
@@ -582,7 +606,7 @@ effects:
   to recover in place without unwinding the entire workflow, `resume val` to
   continue, `decline ()` to delegate to an outer handler, or return a fallback value.
 - `defer expr` guarantees **LIFO cleanup** on normal return, aborting `handle`
-  arms, `invoke-restart`, and runtime errors!
+  arms, `invoke-restart`, and runtime errors.
 
 ```kk
 # Low-level parser offers two recovery restarts: `use-value` and `skip`
@@ -594,7 +618,7 @@ parse-port = raw -> restart (match parse-int raw {
     | skip _             -> -1
 }
 
-# Caller 1: recover bad entries with a default port (keeps processing the whole list!)
+# Caller 1: recover bad entries with a default port while keeping the list intact
 ports-defaulted = handle (map (parse-port, ["80", "oops", "443"])) {
     | Invalid-Port _ -> if has-restart "use-value" {
         invoke-restart ("use-value", 8080)
@@ -625,7 +649,7 @@ assert-eq (is-err (try-condition (() -> unwrap None)), True)
 assert-eq (val, 123)
 assert-eq (count warnings, 2)
 
-# LIFO `defer` cleanups run on normal return, aborted handlers, AND restarts!
+# LIFO `defer` cleanups run on normal return, aborted handlers, and restarts.
 mut log = []
 
 work = () -> {
@@ -637,7 +661,7 @@ work = () -> {
 assert-eq (work (), "done")
 assert-eq (log, ["query", "close-tx", "close-db"])
 
-# Aborting a handler arm still unwinds inner `defer`s in LIFO order!
+# Aborting a handler arm still unwinds inner `defer`s in LIFO order.
 mut abort-log = []
 caught = handle {
     defer (abort-log := [..abort-log, "outer-defer"])
@@ -662,7 +686,7 @@ assert-eq (abort-log, ["inner-defer", "outer-defer"])
 KikkoScript's Trio-style structured concurrency (`scope`, `fork`, `await`,
 `yield`, `cancel-task`, `race`, bounded `make-queue`) lives **100% in pure
 KikkoScript** inside `prelude.kk`, powered by segmented continuations, real
-parked waiter signals (zero busy-polling!), and LIFO `defer` cleanup:
+parked waiter signals (zero busy-polling), and LIFO `defer` cleanup:
 
 - **Nursery lifetime guarantee**: no forked task can ever outlive its `scope`.
 - **Heterogeneous typed tasks**: sibling tasks inside the same `scope` can return completely different types.
@@ -690,7 +714,7 @@ mut steps = []
 assert-eq ((n, msg), (42, "ready"))
 assert-eq (steps, ["A1", "B1", "A2", "B2"])
 
-# 2. Nursery lifetime guarantee: child finishes BEFORE `scope` exits even without `await`!
+# 2. Nursery lifetime guarantee: child finishes before `scope` exits even without `await`.
 mut bg-finished = False
 scope-val = scope (s -> {
     _ = fork (s, () -> {
@@ -703,7 +727,7 @@ scope-val = scope (s -> {
 assert-eq (scope-val, "parent-returned")
 assert-eq (bg-finished, True)
 
-# 3. `race`: faster branch wins; slower branch is cancelled & runs its `defer`s LIFO!
+# 3. `race`: faster branch wins; slower branch is cancelled and runs its `defer`s LIFO.
 mut loser-log = []
 winner = race (
     s -> {
@@ -743,7 +767,7 @@ received = scope (s -> {
 })
 assert-eq (received, [10, 20, 30])
 
-# 5. Real deadlock detection (zero busy-polling!)
+# 5. Real deadlock detection (zero busy-polling)
 deadlocked = handle (scope (s -> {
     q = make-queue (s, 1)
     _ = q.recv ()
@@ -761,15 +785,16 @@ assert-eq (deadlocked, True)
 
 ---
 
-## 13. Dual Type Checkers: HM vs. Polar `Simple-Sub` (`--types=union`)
+## 13. Three Static Type-Checker Modes: HM, Hybrid A (`--types=union`), and Hybrid B (`--types=hybrid`)
 
-KikkoScript ships **two** full static type checkers over the exact same IR:
+KikkoScript ships **three** static type-checker configurations over the exact same IR:
 
-- `kk check --types=hm` (default): **Hindley-Milner + Leijen Scoped Labels + Koka Effect Rows**. Guarantees principal types and rejects accidental branch mismatches immediately at definition time.
-- `kk check --types=union`: **Polar Algebraic Subtyping (`Simple-Sub`) + polar `RecordOverlay` + occurrence typing**. Supports true commutative, idempotent set-theoretic unions (`A | B`), heterogeneous lists/maps, heterogeneous `record-to-map`, and flow-sensitive type narrowing (`is-int`, `is-string`, `is-list`, `is-record`, ...).
+- `kk check --types=hm` (default): **Hindley-Milner + Leijen Scoped Labels + Koka Effect Rows**. Guarantees principal types and rejects accidental branch mismatches immediately.
+- `kk check --types=union [--strict-exports]` (**Hybrid A**): **Polar Algebraic Subtyping (`Simple-Sub`) + polar `RecordOverlay` + occurrence typing**. Infers commutative, idempotent set-theoretic unions (`A | B`), heterogeneous lists/maps, and flow-sensitive type narrowing (`is-int`, `is-string`, `is-list`, ...). Pass `--strict-exports` to require explicit annotations on exported unions.
+- `kk check --types=hybrid` (**Hybrid B — Dotty-style**): **Strict HM inference by default** (so accidental unannotated mismatches fail immediately) **plus explicit opt-in `(A | B)` union annotations**, bidirectional container checking, and exhaustive `if` / `match` occurrence typing.
 
 ```kk,union
-# Set-theoretic unions (`Int | String`), heterogeneous collections, and occurrence typing!
+# Hybrid A (`--types=union`): inferred unions, heterogeneous collections, and occurrence typing
 pick = flag -> if flag { 42 } else { "fallback" }
 
 mixed-list = [1, "two", True]
@@ -790,9 +815,22 @@ assert-eq (count mixed-list, 3)
 assert-eq (map-has (mixed-map, "port"), True)
 ```
 
-Even in `--types=union`, using an un-narrowed `Int | String` where only numbers
-are allowed is **soundly rejected** at compile time (with dual-span provenance
-showing where `String` originated!):
+```kk,hybrid
+# Hybrid B (`--types=hybrid`): Dotty-style explicit opt-in unions + exhaustive match narrowing
+type Tag-Input = String | [String]
+
+normalize-tags = (raw: Tag-Input) -> match raw {
+    | s if is-string s -> [str-lower (str-trim s)]
+    | ts if is-list ts -> map (t -> str-lower (str-trim t), ts)
+}
+
+assert-eq (normalize-tags "  Kikko ", ["kikko"])
+assert-eq (normalize-tags [" Nix ", "Rust"], ["nix", "rust"])
+```
+
+Even in `--types=union` and `--types=hybrid`, using an un-narrowed `Int | String`
+where only numbers are allowed is **soundly rejected** at compile time (with
+dual-span provenance showing where `String` originated):
 
 ```kk,union,compile_fail
 pick = flag -> if flag { 42 } else { "oops" }
@@ -808,14 +846,14 @@ pick = flag -> if flag { 42 } else { "oops" }
 Every `with_fn` and `HostModule` entry registers its exact KikkoScript type via
 `Inject::ty()`, so calling a Rust host function with the wrong argument type or
 accessing a nonexistent module field fails at **compile time** (`HostError::Syntax`),
-before the VM ever runs!
+before the VM ever runs.
 
 ```rust
 use kikkoscript::{Host, HostModule, Inject};
 
 #[derive(Debug, PartialEq, Inject)]
 struct UserRecord {
-    user_name: String, // automatically kebab-cased to `user-name` in KikkoScript!
+    user_name: String, // automatically kebab-cased to `user-name` in KikkoScript
     login_count: i64,  // automatically kebab-cased to `login-count`
 }
 
@@ -857,14 +895,14 @@ Fetch-Pkg { pkg-name: "kikko-core", max-retries: 2 }
 "#;
 let (url, trace) = host.eval_str_recorded(script)?;
 
-// Replay deterministically offline without invoking live handlers!
+// Replay deterministically offline without invoking live handlers.
 let replayed = Host::sandbox(100_000).replay_str(script, &trace)?;
 assert_eq!(url, replayed);
 
-// 2. Runtime-agnostic async effects (works with Tokio, smol, futures, or bare poll!)
+// 2. Runtime-agnostic async effects (works with Tokio, smol, futures, or bare poll)
 let closure = host.compile_source(Source::source("effect Fetch\nFetch \"https://example.com\""))?;
 let _res = host.run_closure_async(closure, |_eff| async move {
-    // Handle `eff` asynchronously; returning `Err` or `None` drains inner `defer`s LIFO!
+    // Handle `eff` asynchronously; returning `Err` or `None` drains inner `defer`s LIFO.
     Some(Ok(ResumeSignal::Value(Data::string("200 OK"))))
 }).await;
 
@@ -879,7 +917,7 @@ let outputs: Vec<String> = host.par_call(&upper, vec!["a".into(), "b".into(), "c
 |---|---|
 | `kk new <dir>` | Scaffold a new Umibudo package (`Umibudo.toml` + `src/main.kk`) |
 | `kk run [PATH]` | Compile and run a `.kk` file or package |
-| `kk check [--types=hm\|union] [--json] [PATH]` | Statically type-check (human or AI-friendly JSON diagnostics) |
+| `kk check [--types=hm\|union\|hybrid] [--strict-exports] [--json] [PATH]` | Statically type-check (human or AI-friendly JSON diagnostics) |
 | `kk test [PATH]` | Run `.kk` tests, `##` doc-comment doctests, or Markdown `.md` doctests |
 | `kk fmt [--check] [PATH]` | Canonical source formatter |
 | `kk repl` | Interactive `Session` REPL with `:type` and live condition/restart debugger |

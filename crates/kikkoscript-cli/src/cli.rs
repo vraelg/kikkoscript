@@ -17,12 +17,16 @@ pub struct Package {
 pub enum TypeSystem {
     Hm,
     Union,
+    Hybrid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckOpts {
     pub path: PathBuf,
     pub types: TypeSystem,
+    /// Reject unannotated top-level / `mod`-exported bindings that infer an
+    /// untagged union in `--types=union` mode.
+    pub strict_exports: bool,
     /// Emit machine-readable JSON diagnostics to stdout instead of human text
     pub json: bool,
 }
@@ -62,7 +66,8 @@ USAGE:
 
 SUBCOMMANDS:
     new [PATH]                               Creates a new KikkoScript package
-    check [--types=hm|union] [--json] [PATH] Statically type-checks a `.kk` file or package
+    check [--types=hm|union|hybrid] [--strict-exports] [--json] [PATH]
+                                             Statically type-checks a `.kk` file or package
     fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
     test [PATH]                              Runs tests & doctests (`.kk`, `##` docs, `.md`, or package)
     run [PATH]                               Runs the specified `.kk` file or package
@@ -142,6 +147,7 @@ fn parse_package(cmd: &str, args: &[String]) -> Result<Option<Package>, String> 
 
 fn parse_check(args: &[String]) -> Result<Cli, String> {
     let mut types = TypeSystem::Hm;
+    let mut strict_exports = false;
     let mut json = false;
     let mut path: Option<String> = None;
     let mut i = 0;
@@ -150,11 +156,12 @@ fn parse_check(args: &[String]) -> Result<Cli, String> {
         match arg {
             "-h" | "--help" => return Ok(Cli::Help),
             "--json" => json = true,
+            "--strict-exports" => strict_exports = true,
             "--types" => {
                 i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "Expected `hm` or `union` after `--types`".to_string())?;
+                let val = args.get(i).ok_or_else(|| {
+                    "Expected `hm`, `union`, or `hybrid` after `--types`".to_string()
+                })?;
                 types = parse_type_system(val)?;
             }
             s if s.starts_with("--types=") => {
@@ -175,6 +182,7 @@ fn parse_check(args: &[String]) -> Result<Cli, String> {
     Ok(Cli::Check(CheckOpts {
         path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
         types,
+        strict_exports,
         json,
     }))
 }
@@ -183,8 +191,9 @@ fn parse_type_system(val: &str) -> Result<TypeSystem, String> {
     match val {
         "hm" => Ok(TypeSystem::Hm),
         "union" | "simplesub" | "simple-sub" => Ok(TypeSystem::Union),
+        "hybrid" | "dotty" => Ok(TypeSystem::Hybrid),
         other => Err(format!(
-            "Invalid `--types` value `{}` (expected `hm` or `union`)",
+            "Invalid `--types` value `{}` (expected `hm`, `union`, or `hybrid`)",
             other
         )),
     }
@@ -235,11 +244,22 @@ mod tests {
             })
         );
         assert_eq!(
-            Cli::parse_args(&s(&["check", "--types=union", "--json", "app.kk"])).unwrap(),
+            Cli::parse_args(&s(&["check", "--types=union", "--strict-exports", "--json", "app.kk"]))
+                .unwrap(),
             Cli::Check(CheckOpts {
                 path: PathBuf::from("app.kk"),
                 types: TypeSystem::Union,
+                strict_exports: true,
                 json: true,
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["check", "--types", "hybrid", "app.kk"])).unwrap(),
+            Cli::Check(CheckOpts {
+                path: PathBuf::from("app.kk"),
+                types: TypeSystem::Hybrid,
+                strict_exports: false,
+                json: false,
             })
         );
         assert_eq!(
@@ -247,6 +267,7 @@ mod tests {
             Cli::Check(CheckOpts {
                 path: PathBuf::from("app.kk"),
                 types: TypeSystem::Hm,
+                strict_exports: false,
                 json: false,
             })
         );

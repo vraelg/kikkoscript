@@ -109,7 +109,9 @@ pub use compiler::{
     typecheck_module_tree,
     typecheck_module_tree_union,
     typecheck_source,
+    typecheck_source_hybrid,
     typecheck_source_union,
+    typecheck_source_union_strict,
     // TODO:
     Compiler,
     Desugarer,
@@ -122,6 +124,7 @@ pub use compiler::{
     Parser,
     Reader,
     Unifier,
+    UnionCheckConfig,
     UnionChecker,
     UnionTy,
 };
@@ -134,8 +137,10 @@ pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
     compile_with_prelude_checked, prelude_source, typecheck_module_with_prelude,
-    typecheck_module_with_prelude_union, typecheck_with_prelude, typecheck_with_prelude_union,
-    PRELUDE_SOURCE,
+    typecheck_module_with_prelude_hybrid, typecheck_module_with_prelude_union,
+    typecheck_module_with_prelude_union_strict, typecheck_with_prelude,
+    typecheck_with_prelude_hybrid, typecheck_with_prelude_union,
+    typecheck_with_prelude_union_strict, PRELUDE_SOURCE,
 };
 pub use session::{Session, SessionError};
 pub use vm::{

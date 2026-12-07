@@ -25,7 +25,7 @@ pub use hoist::{HoistMeta, Hoister};
 
 pub mod exhaust;
 pub mod simplesub;
-pub use simplesub::{InferredUnionType, UnionChecker, UnionTy};
+pub use simplesub::{InferredUnionType, UnionCheckConfig, UnionChecker, UnionTy};
 pub mod unify;
 pub use unify::Unifier;
 
@@ -128,15 +128,36 @@ pub fn typecheck_ast(
     Unifier::check(&sst, &meta)
 }
 
-/// Runs desugaring, hoisting, and prototype Polar Algebraic Subtyping
-/// (`Simple-Sub`) inference with set-theoretic `(A | B)` unions on an [`AST`].
+/// Runs desugaring, hoisting, and Dotty-style Hybrid B checking (strict HM
+/// inference by default + explicit opt-in `(A | B)` unions + occurrence typing).
+pub fn typecheck_ast_hybrid(
+    ast: Spanned<AST>,
+    symbols: HashMap<String, SharedSymbol>,
+) -> Result<InferredType, Syntax> {
+    let cst = Desugarer::desugar(ast)?;
+    let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
+    Unifier::check_hybrid(&sst, &meta)
+}
+
+/// Runs desugaring, hoisting, and Polar Algebraic Subtyping (`Simple-Sub`)
+/// inference with set-theoretic `(A | B)` unions on an [`AST`].
 pub fn typecheck_ast_union(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
 ) -> Result<InferredUnionType, Syntax> {
+    typecheck_ast_union_with_config(ast, symbols, UnionCheckConfig::default())
+}
+
+/// Runs Polar Algebraic Subtyping (`Simple-Sub`) inference with explicit
+/// [`UnionCheckConfig`] options (such as `strict_exports`).
+pub fn typecheck_ast_union_with_config(
+    ast: Spanned<AST>,
+    symbols: HashMap<String, SharedSymbol>,
+    config: UnionCheckConfig,
+) -> Result<InferredUnionType, Syntax> {
     let cst = Desugarer::desugar(ast)?;
     let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-    UnionChecker::check(&sst, &meta)
+    UnionChecker::check_with_config(&sst, &meta, &BTreeMap::new(), config)
 }
 
 /// Runs static type & effect inference before compiling an [`AST`] into
@@ -168,10 +189,29 @@ pub fn typecheck_source(source: Arc<Source>) -> Result<InferredType, Syntax> {
     typecheck_ast(ast, symbols)
 }
 
-/// Infers the prototype set-theoretic union type (`Simple-Sub`) of `source`.
+/// Infers and verifies `source` using Dotty-style Hybrid B (`--types=hybrid`).
+pub fn typecheck_source_hybrid(source: Arc<Source>) -> Result<InferredType, Syntax> {
+    let (ast, symbols) = parse(source)?;
+    typecheck_ast_hybrid(ast, symbols)
+}
+
+/// Infers the set-theoretic union type (`Simple-Sub`) of `source`.
 pub fn typecheck_source_union(source: Arc<Source>) -> Result<InferredUnionType, Syntax> {
     let (ast, symbols) = parse(source)?;
     typecheck_ast_union(ast, symbols)
+}
+
+/// Infers the set-theoretic union type (`Simple-Sub`) of `source` with
+/// `--strict-exports` enabled.
+pub fn typecheck_source_union_strict(source: Arc<Source>) -> Result<InferredUnionType, Syntax> {
+    let (ast, symbols) = parse(source)?;
+    typecheck_ast_union_with_config(
+        ast,
+        symbols,
+        UnionCheckConfig {
+            strict_exports: true,
+        },
+    )
 }
 
 /// Type-checks and compiles `source` into bytecode.
@@ -259,7 +299,7 @@ fn intern_shared(symbols: &mut HashMap<String, SharedSymbol>, name: &str) -> Sha
 
 /// Collects top-level `use <root>...` references directly from a `TokenTree`
 /// so sibling modules can be topologically sorted *before* macro expansion
-/// (allowing a module to expand macros imported from a sibling `.kk` file!).
+/// (allowing a module to expand macros imported from a sibling `.kk` file).
 fn collect_top_level_uses_from_tree(tree: &Spanned<TokenTree>) -> Vec<(String, Span)> {
     let mut uses = Vec::new();
     if let TokenTree::Block(lines) = &tree.item {

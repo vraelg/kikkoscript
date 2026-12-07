@@ -74,10 +74,12 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
         let end = t.span.end();
         let start = end.saturating_sub(t.span.len());
         let text = &src_str[start..end];
-        // Interpolated strings (`"hi #{name}"`) lex into a synthetic parenthesized
-        // concatenation stream whose opening `(` and closing `)` span the `"` quotes.
-        // Collapse the synthetic tokens back into a single verbatim string token.
-        if matches!(t.item, Token::Open(Delim::Paren)) && text == "\"" {
+        // Interpolated strings (`"hi #{name}"`), interpolated heredocs
+        // (`QQ:to/END/...`), and Lua-style interpolated strings (`QQ[=[...]=]`)
+        // lex into a synthetic parenthesized concatenation stream whose opening
+        // `(` span covers the opening delimiter (`"` / `QQ:to/.../` / `QQ[=...=[`)
+        // rather than a literal `(`. Collapse them back into a single verbatim token.
+        if matches!(t.item, Token::Open(Delim::Paren)) && text != "(" {
             let open_start = start;
             let mut depth = 1usize;
             let mut j = i + 1;
@@ -671,7 +673,7 @@ doc = Q:to/END/
         assert!(once.contains(r#""hello #{name}, nested #{"ok #{1 + 2}"}!""#));
         assert!(once.contains("Q:to/END/"));
 
-        // Verify formatted output evaluates identically to the original source!
+        // Verify formatted output evaluates identically to the original source.
         let orig_val = crate::run(crate::compile_with_prelude(Source::source(src)).unwrap()).unwrap();
         let fmt_val = crate::run(crate::compile_with_prelude(Source::source(&once)).unwrap()).unwrap();
         assert_eq!(orig_val, fmt_val);

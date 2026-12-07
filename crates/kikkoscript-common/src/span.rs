@@ -60,6 +60,11 @@ impl Span {
         self.source == other.source
     }
 
+    /// Returns the display path/name of this span's originating [`Source`].
+    pub fn source_name(&self) -> String {
+        self.source.path_display()
+    }
+
     /// Creates a new `Span` which spans the space of the
     /// previous two. ```plain
     /// hello this is cool

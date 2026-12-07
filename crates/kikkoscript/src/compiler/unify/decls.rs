@@ -193,6 +193,19 @@ impl Unifier {
                     }
                 }
             }
+            TypeExpr::Union(members) => {
+                if !self.hybrid_unions {
+                    return Err(Syntax::error(
+                        "Explicit union type annotations (`A | B`) require `--types=hybrid` or `--types=union`",
+                        &te.span,
+                    ));
+                }
+                let mut resolved = Vec::with_capacity(members.len());
+                for m in members {
+                    resolved.push(self.resolve_type_expr(m)?);
+                }
+                Ok(Ty::union(resolved))
+            }
         }
     }
 

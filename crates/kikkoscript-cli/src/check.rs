@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
 use kikkoscript::{
-    compiler::syntax::Syntax, typecheck_module_with_prelude, typecheck_module_with_prelude_union,
-    typecheck_with_prelude, typecheck_with_prelude_union, Module, Source,
+    compiler::syntax::Syntax, typecheck_module_with_prelude, typecheck_module_with_prelude_hybrid,
+    typecheck_module_with_prelude_union, typecheck_module_with_prelude_union_strict,
+    typecheck_with_prelude, typecheck_with_prelude_hybrid, typecheck_with_prelude_union,
+    typecheck_with_prelude_union_strict, Module, Source,
 };
 
 use crate::{cli::TypeSystem, manifest::Manifest, SOURCE};
@@ -12,14 +14,20 @@ enum CheckFailure {
     Io(String),
 }
 
-fn checker_name(types: TypeSystem) -> &'static str {
-    match types {
-        TypeSystem::Hm => "hm",
-        TypeSystem::Union => "union",
+fn checker_name(types: TypeSystem, strict_exports: bool) -> &'static str {
+    match (types, strict_exports) {
+        (TypeSystem::Hm, _) => "hm",
+        (TypeSystem::Union, false) => "union",
+        (TypeSystem::Union, true) => "union-strict",
+        (TypeSystem::Hybrid, _) => "hybrid",
     }
 }
 
-fn run_check(path: &PathBuf, types: TypeSystem) -> Result<String, CheckFailure> {
+fn run_check(
+    path: &PathBuf,
+    types: TypeSystem,
+    strict_exports: bool,
+) -> Result<String, CheckFailure> {
     match types {
         TypeSystem::Hm => {
             let inferred = if path.is_file() {
@@ -35,17 +43,40 @@ fn run_check(path: &PathBuf, types: TypeSystem) -> Result<String, CheckFailure> 
             };
             Ok(inferred.to_string())
         }
+        TypeSystem::Hybrid => {
+            let inferred = if path.is_file() {
+                let source = Source::path(path).map_err(|_| {
+                    CheckFailure::Io(format!("Could not find source file '{}'", path.display()))
+                })?;
+                typecheck_with_prelude_hybrid(source).map_err(CheckFailure::Syntax)?
+            } else {
+                let (_manifest, root) = Manifest::package(path).map_err(CheckFailure::Io)?;
+                let module =
+                    Module::new_from_dir(&root.join(SOURCE)).map_err(CheckFailure::Io)?;
+                typecheck_module_with_prelude_hybrid(&module).map_err(CheckFailure::Syntax)?
+            };
+            Ok(inferred.to_string())
+        }
         TypeSystem::Union => {
             let inferred = if path.is_file() {
                 let source = Source::path(path).map_err(|_| {
                     CheckFailure::Io(format!("Could not find source file '{}'", path.display()))
                 })?;
-                typecheck_with_prelude_union(source).map_err(CheckFailure::Syntax)?
+                if strict_exports {
+                    typecheck_with_prelude_union_strict(source).map_err(CheckFailure::Syntax)?
+                } else {
+                    typecheck_with_prelude_union(source).map_err(CheckFailure::Syntax)?
+                }
             } else {
                 let (_manifest, root) = Manifest::package(path).map_err(CheckFailure::Io)?;
                 let module =
                     Module::new_from_dir(&root.join(SOURCE)).map_err(CheckFailure::Io)?;
-                typecheck_module_with_prelude_union(&module).map_err(CheckFailure::Syntax)?
+                if strict_exports {
+                    typecheck_module_with_prelude_union_strict(&module)
+                        .map_err(CheckFailure::Syntax)?
+                } else {
+                    typecheck_module_with_prelude_union(&module).map_err(CheckFailure::Syntax)?
+                }
             };
             Ok(inferred.to_string())
         }
@@ -122,13 +153,17 @@ fn format_json_err(checker: &str, failure: &CheckFailure) -> String {
 }
 
 /// Runs static type checking on a single `.kk` file or Umibudo package and
-/// prints its inferred type (`--types=hm` for Hindley-Milner + Rémy rows, or
-/// `--types=union` for polar Simple-Sub `(A | B)` algebraic subtyping).
+/// prints its inferred type (`--types=hm`, `--types=union`, or `--types=hybrid`).
 /// When `json` is `true`, prints structured JSON diagnostics to stdout and
 /// returns `Err(String::new())` on failure so `main` exits non-zero silently.
-pub fn check(path: PathBuf, types: TypeSystem, json: bool) -> Result<(), String> {
-    let checker = checker_name(types);
-    match run_check(&path, types) {
+pub fn check(
+    path: PathBuf,
+    types: TypeSystem,
+    strict_exports: bool,
+    json: bool,
+) -> Result<(), String> {
+    let checker = checker_name(types, strict_exports);
+    match run_check(&path, types, strict_exports) {
         Ok(rendered) => {
             if json {
                 println!("{}", format_json_ok(checker, &rendered));

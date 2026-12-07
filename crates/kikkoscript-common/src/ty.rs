@@ -221,6 +221,39 @@ pub enum Ty {
     /// protocol extensions such as `extend Any`, `extend List`, or `extend Tree`
     /// so method bodies cannot unsoundly assume concrete element/target types).
     Skolem(u64, String),
+    /// Explicit Dotty-style set-theoretic union type (`A | B`), enabled in
+    /// Hybrid B (`--types=hybrid`) mode when explicitly annotated.
+    Union(Vec<Ty>),
+}
+
+impl Ty {
+    /// Constructs a canonical flattened, deduplicated union type.
+    /// Collapses single-member unions back to the member itself.
+    pub fn union(members: Vec<Ty>) -> Ty {
+        let mut flat = Vec::new();
+        fn push_flat(t: Ty, out: &mut Vec<Ty>) {
+            match t {
+                Ty::Union(items) => {
+                    for item in items {
+                        push_flat(item, out);
+                    }
+                }
+                other => {
+                    if !out.contains(&other) {
+                        out.push(other);
+                    }
+                }
+            }
+        }
+        for m in members {
+            push_flat(m, &mut flat);
+        }
+        if flat.len() == 1 {
+            flat.pop().unwrap()
+        } else {
+            Ty::Union(flat)
+        }
+    }
 }
 
 /// Polymorphic type scheme (`forall a b r e. ty`).
@@ -419,7 +452,7 @@ impl PrettyPrinter {
                 let fmt_arg = |printer: &mut Self, t: &Ty| {
                     let needs_parens = matches!(
                         t,
-                        Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_)
+                        Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_) | Ty::Union(_)
                     ) || matches!(t, Ty::Named(_, sub) if !sub.is_empty());
                     let s = printer.fmt_ty(t, false);
                     if needs_parens {
@@ -435,7 +468,7 @@ impl PrettyPrinter {
             Ty::Set(elem) => {
                 let needs_parens = matches!(
                     elem.as_ref(),
-                    Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_)
+                    Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_) | Ty::Union(_)
                 ) || matches!(elem.as_ref(), Ty::Named(_, sub) if !sub.is_empty());
                 let es = self.fmt_ty(elem, false);
                 if needs_parens {
@@ -517,7 +550,7 @@ impl PrettyPrinter {
                         .map(|a| {
                             let needs_parens = matches!(
                                 a,
-                                Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_)
+                                Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_) | Ty::Union(_)
                             ) || matches!(a, Ty::Named(_, sub) if !sub.is_empty());
                             let rendered = self.fmt_ty(a, false);
                             if needs_parens {
@@ -540,6 +573,18 @@ impl PrettyPrinter {
             }
             Ty::ProtocolHandle { name, .. } => format!("Protocol {}", name),
             Ty::Skolem(_, name) => name.clone(),
+            Ty::Union(members) => {
+                let parts: Vec<String> = members
+                    .iter()
+                    .map(|m| self.fmt_ty(m, true))
+                    .collect();
+                let rendered = parts.join(" | ");
+                if parens_for_fn {
+                    format!("({})", rendered)
+                } else {
+                    rendered
+                }
+            }
         }
     }
 
@@ -628,5 +673,10 @@ fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
             count_eff_vars_in_ty(ret, counts);
         }
         Ty::ProtocolHandle { .. } | Ty::Skolem(_, _) => {}
+        Ty::Union(members) => {
+            for m in members {
+                count_eff_vars_in_ty(m, counts);
+            }
+        }
     }
 }

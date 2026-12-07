@@ -34,7 +34,7 @@ fn main() {
 
     let result = match subcommand {
         Cli::New(package) => new::new(package.path),
-        Cli::Check(opts) => check::check(opts.path, opts.types, opts.json),
+        Cli::Check(opts) => check::check(opts.path, opts.types, opts.strict_exports, opts.json),
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check),
         Cli::Test(package) => test::test(package.path),
         Cli::Run(package) => run::run(package.path),

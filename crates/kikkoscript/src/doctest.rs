@@ -9,6 +9,7 @@
 //! Supported Rustdoc-style fence attributes (comma- or space-separated):
 //! - ```` ```kk ```` — type-check (HM) and execute in a fresh prelude fiber.
 //! - ```` ```kk,union ```` — type-check with Polar Algebraic Subtyping (`Simple-Sub`) and execute.
+//! - ```` ```kk,hybrid ```` — type-check with Dotty-style Hybrid B and execute.
 //! - ```` ```kk,no_run ```` — statically type-check only (skip runtime execution).
 //! - ```` ```kk,compile_fail ```` — expect static compilation / type-checking to fail.
 //! - ```` ```kk,should_fail ```` — expect either compilation or runtime execution to fail.
@@ -24,7 +25,10 @@ use core::fmt::Write as _;
 use crate::{
     common::{data::Data, effect::Effect as RaisedEffect, Source},
     kernel::{Choice, Show, Write},
-    prelude::{compile_with_prelude, typecheck_with_prelude, typecheck_with_prelude_union},
+    prelude::{
+        compile_with_prelude, typecheck_with_prelude, typecheck_with_prelude_hybrid,
+        typecheck_with_prelude_union,
+    },
     vm::fiber::{Fiber, ResumeSignal, Step},
 };
 
@@ -46,6 +50,8 @@ pub struct DocTestMode {
     pub should_fail: bool,
     /// Use Polar Algebraic Subtyping (`Simple-Sub`) instead of HM (`union` / `simplesub`).
     pub union_types: bool,
+    /// Use Dotty-style Hybrid B (`hybrid`) instead of pure HM.
+    pub hybrid_types: bool,
 }
 
 /// A single extracted KikkoScript documentation test snippet.
@@ -122,6 +128,7 @@ fn parse_fence_info(info: &str) -> Option<DocTestMode> {
                 mode.should_fail = true;
             }
             "union" | "simplesub" | "simple-sub" => mode.union_types = true,
+            "hybrid" => mode.hybrid_types = true,
             _ => {}
         }
     }
@@ -231,9 +238,15 @@ pub fn extract_markdown_doctests(markdown: &str) -> Vec<DocTest> {
     extract_from_numbered_lines(&numbered)
 }
 
-/// Detects a Raku-style `Q:to/DELIM/` heredoc opening outside comments so
-/// Markdown headings inside string heredocs are never mistaken for `##` docs.
-fn detect_heredoc_delimiter(line: &str) -> Option<String> {
+/// Detects a Raku-style `Q:to/DELIM/` / `QQ:to/DELIM/` heredoc or Lua-style
+/// `Q[=...=[` / `QQ[=...=[` multi-line string opening outside comments so
+/// Markdown headings inside string literals are never mistaken for `##` docs.
+enum MultiLineClose {
+    HeredocLine(String),
+    LuaLong(String),
+}
+
+fn detect_multiline_string_open(line: &str) -> Option<MultiLineClose> {
     let trimmed = line.trim_start();
     if trimmed.starts_with('#') {
         return None;
@@ -263,13 +276,28 @@ fn detect_heredoc_delimiter(line: &str) -> Option<String> {
         if b == b'#' {
             break;
         }
-        if line[i..].starts_with("Q:to/") {
-            let rest = &line[i + 5..];
-            if let Some(end_slash) = rest.find('/') {
-                let delim = &rest[..end_slash];
-                if !delim.is_empty() && delim.chars().all(|c| !c.is_whitespace()) {
-                    return Some(delim.to_string());
+        for prefix in ["QQ:to/", "Q:to/"] {
+            if line[i..].starts_with(prefix) {
+                let rest = &line[i + prefix.len()..];
+                if let Some(end_slash) = rest.find('/') {
+                    let delim = &rest[..end_slash];
+                    if !delim.is_empty() && delim.chars().all(|c| !c.is_whitespace()) {
+                        return Some(MultiLineClose::HeredocLine(delim.to_string()));
+                    }
                 }
+            }
+        }
+        if let Some((_, eq_count, open_len)) = crate::compiler::lex::match_lua_long_open(&line[i..])
+        {
+            let mut close = String::with_capacity(eq_count + 2);
+            close.push(']');
+            for _ in 0..eq_count {
+                close.push('=');
+            }
+            close.push(']');
+            // Only enter multi-line skip mode if it does not close on the same line.
+            if !line[i + open_len..].contains(&close) {
+                return Some(MultiLineClose::LuaLong(close));
             }
         }
         i += 1;
@@ -282,13 +310,17 @@ fn detect_heredoc_delimiter(line: &str) -> Option<String> {
 pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
     let mut out = Vec::new();
     let mut block: Vec<(usize, &str)> = Vec::new();
-    let mut heredoc_end: Option<String> = None;
+    let mut multiline_end: Option<MultiLineClose> = None;
 
     for (idx, line) in source.lines().enumerate() {
         let line_no = idx + 1;
-        if let Some(delim) = &heredoc_end {
-            if line.trim() == delim.as_str() {
-                heredoc_end = None;
+        if let Some(closer) = &multiline_end {
+            let closed = match closer {
+                MultiLineClose::HeredocLine(delim) => line.trim() == delim.as_str(),
+                MultiLineClose::LuaLong(delim) => line.contains(delim.as_str()),
+            };
+            if closed {
+                multiline_end = None;
             }
             continue;
         }
@@ -303,8 +335,8 @@ pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
                 out.extend(extract_from_numbered_lines(&block));
                 block.clear();
             }
-            if let Some(delim) = detect_heredoc_delimiter(line) {
-                heredoc_end = Some(delim);
+            if let Some(closer) = detect_multiline_string_open(line) {
+                multiline_end = Some(closer);
             }
         }
     }
@@ -358,9 +390,15 @@ fn handle_doctest_effect(effect: &mut RaisedEffect, out: &mut String) -> Option<
     None
 }
 
-fn check_and_compile(source: alloc::sync::Arc<Source>, union_types: bool) -> Result<crate::Closure, String> {
-    if union_types {
+fn check_and_compile(
+    source: alloc::sync::Arc<Source>,
+    mode: DocTestMode,
+) -> Result<crate::Closure, String> {
+    if mode.union_types {
         typecheck_with_prelude_union(alloc::sync::Arc::clone(&source))
+            .map_err(|e| e.to_string())?;
+    } else if mode.hybrid_types {
+        typecheck_with_prelude_hybrid(alloc::sync::Arc::clone(&source))
             .map_err(|e| e.to_string())?;
     } else {
         typecheck_with_prelude(alloc::sync::Arc::clone(&source)).map_err(|e| e.to_string())?;
@@ -409,7 +447,7 @@ pub fn run_doctest(label: &str, test: &DocTest, preamble: Option<&str>) -> DocTe
     };
     let source = Source::named(&combined, &format!("{}:line {}", label, test.line));
 
-    let compiled = check_and_compile(source, test.mode.union_types);
+    let compiled = check_and_compile(source, test.mode);
 
     if test.mode.compile_fail {
         let outcome = match compiled {
@@ -499,7 +537,7 @@ pub fn run_kk_doctests(label: &str, source: &str) -> Vec<DocTestResult> {
     tests
         .iter()
         .map(|dt| {
-            if !dt.mode.ignore && !dt.mode.union_types {
+            if !dt.mode.ignore && !dt.mode.union_types && !dt.mode.hybrid_types {
                 if let Some(parent_err) = &hm_parent_err {
                     return DocTestResult {
                         name: format!("{} (doctest line {})", label, dt.line),

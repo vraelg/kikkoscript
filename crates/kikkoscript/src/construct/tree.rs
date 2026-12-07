@@ -55,6 +55,8 @@ pub enum TypeExpr {
     /// Named (built-in or user-declared) type constructor application,
     /// e.g. `Json`, `Tree Int`, `Either Int String`.
     Named(String, Vec<Spanned<TypeExpr>>),
+    /// Explicit set-theoretic union type annotation (`Int | String`, `String | [String]`).
+    Union(Vec<Spanned<TypeExpr>>),
 }
 
 /// A single constructor arm inside `type Name a ... = | Ctor Payload`.
@@ -329,6 +331,7 @@ pub enum Sugar<T> {
     Spread(Box<T>),        // `..rest` inside list patterns
     OpenRecord(Vec<(String, T)>), // `{ x: Int, .. }` open structural record type
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
+    TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
     Is(Box<T>, Box<T>),    // expr, type
     Comp(Box<T>, Box<T>),  // arg, function
     Field(Box<T>, Box<T>), // struct, field
@@ -654,6 +657,27 @@ impl TypeExpr {
                         }
                     }
                 }
+            }
+            AST::Sugar(Sugar::TypeUnion(lhs, rhs)) => {
+                let mut members = Vec::new();
+                fn collect_union(
+                    node: Spanned<AST>,
+                    out: &mut Vec<Spanned<TypeExpr>>,
+                ) -> Result<(), (String, Span)> {
+                    match node.item {
+                        AST::Sugar(Sugar::TypeUnion(l, r)) => {
+                            collect_union(*l, out)?;
+                            collect_union(*r, out)
+                        }
+                        _ => {
+                            out.push(TypeExpr::try_from_ast(node)?);
+                            Ok(())
+                        }
+                    }
+                }
+                collect_union(*lhs, &mut members)?;
+                collect_union(*rhs, &mut members)?;
+                TypeExpr::Union(members)
             }
             AST::Base(Base::BinOp(BinOp::Div, lhs, eff_ast)) => {
                 let lhs_ty = TypeExpr::try_from_ast(*lhs)?;

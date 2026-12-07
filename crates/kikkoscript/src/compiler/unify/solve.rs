@@ -184,6 +184,16 @@ impl Unifier {
 
             (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2 => Ok(()),
 
+            (Ty::Union(u1), Ty::Union(u2)) if self.hybrid_unions => {
+                for m in &u1 {
+                    self.check_subtype(m, &Ty::Union(u2.clone()), span)?;
+                }
+                for m in &u2 {
+                    self.check_subtype(m, &Ty::Union(u1.clone()), span)?;
+                }
+                Ok(())
+            }
+
             (left, right) => Err(Syntax::error(
                 &format!(
                     "Type mismatch: cannot unify `{}` with `{}`",
@@ -348,6 +358,12 @@ impl Unifier {
                 self.occurs_and_adjust_ty(target_var, target_level, &ret, span)
             }
             Ty::ProtocolHandle { .. } | Ty::Skolem(_, _) => Ok(()),
+            Ty::Union(members) => {
+                for m in &members {
+                    self.occurs_and_adjust_ty(target_var, target_level, m, span)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -445,6 +461,12 @@ impl Unifier {
             Ty::EffectHandle { arg, ret, .. } => {
                 self.occurs_row_in_ty(target_row, target_level, &arg, span)?;
                 self.occurs_row_in_ty(target_row, target_level, &ret, span)
+            }
+            Ty::Union(members) => {
+                for m in &members {
+                    self.occurs_row_in_ty(target_row, target_level, m, span)?;
+                }
+                Ok(())
             }
         }
     }
@@ -559,7 +581,7 @@ impl Unifier {
             }
         }
 
-        // Refresh tails in case unifying shared field types linked them!
+        // Refresh tails in case unifying shared field types linked them.
         let (extra1, tail1) = match tail1 {
             Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
             None => (BTreeMap::new(), None),

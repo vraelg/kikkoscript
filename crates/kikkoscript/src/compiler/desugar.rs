@@ -261,6 +261,10 @@ impl Desugarer {
                 "Invalid lambda parameter pattern before `->` (function arrows like `(Int -> Int) -> Int` or `Map String Int -> Int` are only valid in type annotations)",
                 &lhs.span,
             )),
+            Sugar::TypeUnion(lhs, _) => Err(Syntax::error(
+                "Union type operator `|` is only valid inside type annotations (e.g. `Int | String`)",
+                &lhs.span,
+            )),
             Sugar::Comp(arg, fun) => Ok(CST::Base(Base::call(
                 self.walk(*fun)?,
                 self.walk(*arg)?,

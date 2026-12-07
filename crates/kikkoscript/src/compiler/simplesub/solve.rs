@@ -60,7 +60,7 @@ impl UnionChecker {
                 Ok(())
             }
 
-            // Variable on LHS (check row-preserving `RecordOverlay` first!).
+            // Variable on LHS (check row-preserving `RecordOverlay` first).
             (SimpleTy::Var(v), r) => {
                 if let Some(overlay) = self.vars[v.0].record_overlay.clone() {
                     match r {
@@ -133,7 +133,7 @@ impl UnionChecker {
             }
 
             // Variable on RHS: record lower bound, provenance span, propagate to
-            // upper bounds and any occurrence-typing / effect-discharge filters!
+            // upper bounds and any occurrence-typing / effect-discharge filters.
             (l, SimpleTy::Var(v)) => {
                 let v_lvl = self.vars[v.0].level;
                 if self.max_level(l) <= v_lvl {
@@ -157,7 +157,7 @@ impl UnionChecker {
                         self.constrain_with_origin(l, ub, span, concrete_origin.as_ref())?;
                     }
 
-                    // Fire any registered occurrence-typing / effect filters on `v`!
+                    // Fire any registered occurrence-typing / effect filters on `v`
                     self.propagate_filters(*v, l, span, concrete_origin.as_ref())?;
                     Ok(())
                 } else {
@@ -408,8 +408,28 @@ impl UnionChecker {
             (SimpleTy::Named(n1, a1), SimpleTy::Named(n2, a2))
                 if n1 == n2 && a1.len() == a2.len() =>
             {
-                for (x, y) in a1.iter().zip(a2.iter()) {
-                    self.constrain_with_origin(x, y, span, origin)?;
+                let variances = match self.type_defs.get(n1) {
+                    Some(super::TypeDef::Adt(adt)) => Some(adt.variances.clone()),
+                    _ => None,
+                };
+                for (idx, (x, y)) in a1.iter().zip(a2.iter()).enumerate() {
+                    let v = variances
+                        .as_ref()
+                        .and_then(|vs| vs.get(idx).copied())
+                        .unwrap_or(super::Variance::Covariant);
+                    match v {
+                        super::Variance::Bivariant => {}
+                        super::Variance::Covariant => {
+                            self.constrain_with_origin(x, y, span, origin)?;
+                        }
+                        super::Variance::Contravariant => {
+                            self.constrain_with_origin(y, x, span, origin)?;
+                        }
+                        super::Variance::Invariant => {
+                            self.constrain_with_origin(x, y, span, origin)?;
+                            self.constrain_with_origin(y, x, span, origin)?;
+                        }
+                    }
                 }
                 Ok(())
             }

@@ -293,7 +293,8 @@ where
         | Ty::Function { .. }
         | Ty::EffectHandle { .. }
         | Ty::ProtocolHandle { .. }
-        | Ty::Skolem(_, _) => None,
+        | Ty::Skolem(_, _)
+        | Ty::Union(_) => None,
     }
 }
 

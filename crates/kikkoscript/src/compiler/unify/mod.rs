@@ -38,6 +38,7 @@ use crate::{
 };
 
 mod decls;
+mod hybrid;
 mod infer;
 mod solve;
 
@@ -144,10 +145,13 @@ pub struct Unifier {
     next_protocol_id: u64,
     /// Declared open protocols keyed by static protocol ID.
     protocols: HashMap<u64, ProtocolDef>,
+    /// When `true`, enables Dotty-style Hybrid B opt-in union annotations (`A | B`),
+    /// bidirectional checking against unions, and flow-sensitive `is-*` occurrence typing.
+    hybrid_unions: bool,
 }
 
 impl Unifier {
-    fn new(meta: &HoistMeta) -> Self {
+    fn new(meta: &HoistMeta, hybrid_unions: bool) -> Self {
         Unifier {
             ty_vars: Vec::new(),
             row_vars: Vec::new(),
@@ -168,13 +172,21 @@ impl Unifier {
             alias_depth: 0,
             next_protocol_id: 1,
             protocols: HashMap::new(),
+            hybrid_unions,
         }
     }
 
     /// Infers and verifies the static type and residual effect row of a hoisted
-    /// [`SST`] program.
+    /// [`SST`] program using pure Hindley-Milner + Leijen Scoped Labels + Koka Effect Rows.
     pub fn check(sst: &Spanned<SST>, meta: &HoistMeta) -> Result<InferredType, Syntax> {
-        Self::check_with_global_tys(sst, meta, &BTreeMap::new())
+        Self::check_with_mode(sst, meta, &BTreeMap::new(), false)
+    }
+
+    /// Infers and verifies a hoisted [`SST`] program using Dotty-style Hybrid B
+    /// (strict HM inference by default + explicit opt-in `A | B` unions +
+    /// flow-sensitive occurrence typing).
+    pub fn check_hybrid(sst: &Spanned<SST>, meta: &HoistMeta) -> Result<InferredType, Syntax> {
+        Self::check_with_mode(sst, meta, &BTreeMap::new(), true)
     }
 
     /// Infers and verifies the static type and residual effect row of a hoisted
@@ -185,7 +197,26 @@ impl Unifier {
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
     ) -> Result<InferredType, Syntax> {
-        let mut unifier = Unifier::new(meta);
+        Self::check_with_mode(sst, meta, global_tys, false)
+    }
+
+    /// Infers and verifies a hoisted [`SST`] program with statically typed host
+    /// globals in Dotty-style Hybrid B mode.
+    pub fn check_hybrid_with_global_tys(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        global_tys: &BTreeMap<String, Ty>,
+    ) -> Result<InferredType, Syntax> {
+        Self::check_with_mode(sst, meta, global_tys, true)
+    }
+
+    fn check_with_mode(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        global_tys: &BTreeMap<String, Ty>,
+        hybrid_unions: bool,
+    ) -> Result<InferredType, Syntax> {
+        let mut unifier = Unifier::new(meta, hybrid_unions);
 
         let root_eff = unifier.fresh_effect_row();
         let target = if !global_tys.is_empty() {
@@ -197,7 +228,7 @@ impl Unifier {
                         if let Some(template_ty) = global_tys.get(name) {
                             // If this global is a HostModule record, register
                             // per-field polymorphic schemes so raw/polymorphic
-                            // host methods can be instantiated at multiple types!
+                            // host methods can be instantiated at multiple types.
                             if let Ty::Record(row) = template_ty {
                                 let (fields, tail) = row.flatten();
                                 if tail.is_none() {
@@ -311,6 +342,12 @@ impl Unifier {
                 arg: Box::new(self.refresh_template_ty(arg, ty_map, field_row_map, eff_row_map)),
                 ret: Box::new(self.refresh_template_ty(ret, ty_map, field_row_map, eff_row_map)),
             },
+            Ty::Union(members) => Ty::union(
+                members
+                    .iter()
+                    .map(|m| self.refresh_template_ty(m, ty_map, field_row_map, eff_row_map))
+                    .collect(),
+            ),
         }
     }
 
@@ -371,7 +408,7 @@ impl Unifier {
         sst: &Spanned<SST>,
         meta: &HoistMeta,
     ) -> Result<(InferredType, HashMap<String, Scheme>), Syntax> {
-        let mut unifier = Unifier::new(meta);
+        let mut unifier = Unifier::new(meta, false);
 
         let root_eff = unifier.fresh_effect_row();
         unifier.level += 1;
@@ -548,6 +585,12 @@ impl Unifier {
             },
             Ty::ProtocolHandle { id, name } => Ty::ProtocolHandle { id, name },
             Ty::Skolem(id, name) => Ty::Skolem(id, name),
+            Ty::Union(members) => Ty::union(
+                members
+                    .iter()
+                    .map(|m| self.resolve_ty_bounded(m, budget))
+                    .collect(),
+            ),
         }
     }
 
@@ -732,6 +775,11 @@ impl Unifier {
                 self.collect_unbound_vars(&ret, min_level_exclusive, ty_out, row_out, budget);
             }
             Ty::ProtocolHandle { .. } | Ty::Skolem(_, _) => {}
+            Ty::Union(members) => {
+                for m in &members {
+                    self.collect_unbound_vars(m, min_level_exclusive, ty_out, row_out, budget);
+                }
+            }
         }
     }
 
@@ -883,6 +931,11 @@ impl Unifier {
                 self.clamp_levels(&arg, max_level);
                 self.clamp_levels(&ret, max_level);
             }
+            Ty::Union(members) => {
+                for m in &members {
+                    self.clamp_levels(m, max_level);
+                }
+            }
         }
     }
 
@@ -995,6 +1048,13 @@ impl Unifier {
             },
             Ty::ProtocolHandle { id, name } => Ty::ProtocolHandle { id, name },
             Ty::Skolem(id, name) => Ty::Skolem(id, name),
+            Ty::Union(members) => {
+                let mut out = Vec::with_capacity(members.len());
+                for m in &members {
+                    out.push(self.apply_subst(m, ty_subst, row_subst, budget)?);
+                }
+                Ty::union(out)
+            }
         })
     }
 
