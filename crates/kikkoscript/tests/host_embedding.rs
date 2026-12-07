@@ -47,7 +47,7 @@ fn send_fibers_cross_thread_and_std_errors() {
     assert_send_sync_error::<Trace>();
 
     // Suspend a Fiber mid-execution on the main thread, move it across an OS
-    // thread boundary via `std::thread::spawn`, and resume it on the worker thread!
+    // thread boundary via `std::thread::spawn`, and resume it on the worker thread.
     let src = r#"
 effect Ask
 a = Ask ()
@@ -64,7 +64,7 @@ a * 10 + b
     }
 
     // Move live suspended `Fiber` to OS thread #2, answer first Ask with 4,
-    // suspend at second Ask, and move it back to main thread!
+    // suspend at second Ask, and move it back to main thread.
     let mut fiber = std::thread::spawn(move || {
         match fiber.resume(Some(Data::Integer(4))).unwrap() {
             Step::Effect(eff) => assert_eq!(eff.name(), "Ask"),
@@ -122,7 +122,7 @@ spin 0
         err
     );
 
-    // Step budget also bounds execution inside `handle` child fibers!
+    // Step budget also bounds execution inside `handle` child fibers.
     let src_handled_spin = r#"
 effect Never
 spin = n -> spin (n + 1)
@@ -153,7 +153,7 @@ fn host_sandbox_typed_effects_kebab_records_and_restarts() {
     assert_err_send_sync::<HostError>();
 
     // 2. Custom `#[derive(Effect)]` with `#[effect(name = "Title-Kebab")]`
-    //    and kebab-cased open-record serialization/deserialization!
+    //    and kebab-cased open-record serialization/deserialization.
     #[derive(kikkoscript::Effect, Debug, Clone, PartialEq)]
     #[effect(name = "Fetch-Pkg")]
     struct FetchPkg {
@@ -240,7 +240,7 @@ Write "booting\n"
 Log { level: "info", message: "starting-kikko" }
 warn (Deprecated-Flag { flag: "old-mode" })
 
-# Open record passed into `Fetch-Pkg` (extra `extra-tag` field tolerated!)
+# Open record passed into `Fetch-Pkg` (extra `extra-tag` field tolerated)
 info = Fetch-Pkg { pkg-name: "kikko-core", max-retries: 2, extra-tag: True }
 
 env-hit = Read-Env "KIKKO_ENV"
@@ -250,7 +250,7 @@ good-file = unwrap-ok ("missing", Read-File "greeting.txt")
 escaped-blocked = is-err (Read-File "../secret.txt")
 abs-blocked = is-err (Read-File "/etc/hostname")
 
-# Unhandled `first []` bubbles out to Rust `.on_condition`, which invokes `use-value 777`!
+# Unhandled `first []` bubbles out to Rust `.on_condition`, which invokes `use-value 777`
 recovered = first []
 
 (
@@ -263,7 +263,7 @@ recovered = first []
     recovered + info.attempt-limit,
 )
 "#;
-        // Deserialize a 7-tuple via nested tuples or BTreeMap/Vec; verify typed return!
+        // Deserialize a 7-tuple via nested tuples or BTreeMap/Vec; verify typed return.
         let raw = host.eval_str(script).expect("host script must succeed");
         match raw {
             Data::Tuple(items) => {
@@ -324,7 +324,7 @@ recovered = first []
     assert!(matches!(type_err, HostError::Syntax(_)));
 
     // 5. Resource sandboxing halts infinite loops cleanly via step budget,
-    //    and denies unregistered capabilities by default!
+    //    and denies unregistered capabilities by default.
     let mut sandbox = Host::sandbox(500);
     let budget_err = sandbox
         .eval_str("spin = n -> spin (n + 1)\nspin 0\n")
@@ -443,7 +443,7 @@ effect Read-File
     );
     let _ = fs::remove_dir_all(&tmp);
 
-    // 4. Local recursively extended `protocol` drops with ZERO `Arc` cycle leak!
+    // 4. Local recursively extended `protocol` drops with ZERO `Arc` cycle leak.
     let proto_handle_data = Host::new()
         .eval_str(
             r#"
@@ -547,12 +547,12 @@ Write (env-tag + ":" + to-string recovered)
     assert!(trace.events[4].is_condition);
     assert_eq!(trace.events[5].name, "Write");
 
-    // 2. Deterministic offline replay on a BARE Host with ZERO capabilities!
+    // 2. Deterministic offline replay on a BARE Host with ZERO capabilities.
     let bare_host = Host::sandbox(100_000);
     let replayed = bare_host.replay_str(script, &trace).unwrap();
     assert_eq!(replayed, live_val);
 
-    // 3. Replaying a diverged script detects mismatch cleanly!
+    // 3. Replaying a diverged script detects mismatch cleanly.
     let diverged = script.replace("APP_ENV", "OTHER_ENV");
     let err = bare_host.replay_str(&diverged, &trace).unwrap_err();
     assert!(
@@ -572,7 +572,7 @@ fn platinum_host_ffi_native_fns_userdata_derive_inject_call_fn_bytecode_and_asyn
     };
     use kikkoscript::common as kikkoscript_common;
 
-    // 1. Plain Rust struct AND rich Rust enum with `#[derive(Inject)]`!
+    // 1. Plain Rust struct AND rich Rust enum with `#[derive(Inject)]`
     #[derive(kikkoscript::Inject, Debug, Clone, PartialEq)]
     struct ServiceConfig {
         host_name: String,
@@ -601,7 +601,7 @@ fn platinum_host_ffi_native_fns_userdata_derive_inject_call_fn_bytecode_and_asyn
         assert_eq!(DeployAction::deserialize(encoded), Some(action));
     }
 
-    // 2. Opaque `UserData` (`Arc<AtomicI64>`) + inline `with_fn` + `HostModule`!
+    // 2. Opaque `UserData` (`Arc<AtomicI64>`) + inline `with_fn` + `HostModule`
     struct MetricRegistry {
         hits: AtomicI64,
     }
@@ -629,7 +629,7 @@ fn platinum_host_ffi_native_fns_userdata_derive_inject_call_fn_bytecode_and_asyn
 
     // Script uses inline native `slugify`, `metrics.bump`, `metrics.registry`,
     // `metrics.prefix`, and returns a derived `ServiceConfig` + `DeployAction`
-    // plus reusable exported functions!
+    // plus reusable exported functions.
     let plugin_src = r#"
 make-config = name -> {
     host-name: metrics.prefix + "-" + slugify name,
@@ -646,7 +646,7 @@ plan-action = cfg -> Configure { target-env: cfg.host-name, dry-run: False }
     let bytecode = host.compile_bytecode(Source::source(plugin_src)).unwrap();
     let exports = host.run_bytecode(bytecode).unwrap();
 
-    // Call exported `.kk` functions repeatedly from Rust with zero recompilation!
+    // Call exported `.kk` functions repeatedly from Rust with zero recompilation.
     let cfg1: ServiceConfig = host
         .call_method_as(&exports, "make-config", String::from("Web API"))
         .unwrap();
@@ -690,7 +690,7 @@ plan-action = cfg -> Configure { target-env: cfg.host-name, dry-run: False }
     let doubled: i64 = host.call_fn_as(&doubler, 21_i64).unwrap();
     assert_eq!(doubled, 42);
 
-    // 3. Runtime-agnostic `eval_str_async_as` (pure `std::future::Future`, zero Tokio!)
+    // 3. Runtime-agnostic `eval_str_async_as` (pure `std::future::Future`, zero Tokio)
     fn block_on_ready<F: Future>(fut: F) -> F::Output {
         struct NoopWake;
         impl Wake for NoopWake {
@@ -941,7 +941,7 @@ fn static_host_ffi_typing_bytecode_fingerprint_async_defers_bounded_par_call_and
 
     // 1. Static Host FFI typing rejects mismatched arg types & unknown module
     //    fields at COMPILE TIME (`HostError::Syntax`), while `with_raw_fn` stays
-    //    polymorphic!
+    //    polymorphic.
     let metrics = HostModule::new("metrics")
         .with_fn("inc", |(name, n): (String, i64)| Ok((name, n + 1)))
         .with_value("version", 3_i64);
@@ -979,7 +979,7 @@ fn static_host_ffi_typing_bytecode_fingerprint_async_defers_bounded_par_call_and
         bad_field
     );
 
-    // 2. `HostBytecode` rejects running on a host with mismatched globals!
+    // 2. `HostBytecode` rejects running on a host with mismatched globals.
     let bc = host.compile_bytecode(Source::source("slugify \"A\"")).unwrap();
     let mut other_host = Host::new().with_value("unrelated", 1_i64);
     let mismatch = other_host.run_bytecode(bc).unwrap_err();
@@ -990,7 +990,7 @@ fn static_host_ffi_typing_bytecode_fingerprint_async_defers_bounded_par_call_and
     );
 
     // 3. `Host::run_closure_async` drains `defer` cleanups when async handler
-    //    returns Err OR when an unhandled effect escapes!
+    //    returns Err OR when an unhandled effect escapes.
     fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
         struct NoopWake;
         impl std::task::Wake for NoopWake {
@@ -1032,7 +1032,7 @@ f ()
         "run_closure_async must drain `defer` cleanups LIFO on async handler error"
     );
 
-    // Also verify unhandled async effect (`None`) drains `defer`s LIFO!
+    // Also verify unhandled async effect (`None`) drains `defer`s LIFO.
     cleaned.lock().unwrap().clear();
     let closure2 = async_host.compile_source(Source::source(async_src)).unwrap();
     let unhandled_err =
@@ -1057,7 +1057,7 @@ f ()
     assert_eq!(outputs[119], "ITEM-119");
 
     // 5. `#[derive(Inject)]` supports generic structs/enums, zero-field tuples,
-    //    `#[inject(name = "...")]`, `Title-Kebab` auto-matching, and exact `Ty`!
+    //    `#[inject(name = "...")]`, `Title-Kebab` auto-matching, and exact `Ty`
     #[derive(Debug, PartialEq, Inject)]
     struct Boxed<T> {
         inner_val: T,

@@ -440,7 +440,7 @@ impl Compiler {
 
     /// Compiles `{ ..base, k1: v1, ... }`. Evaluates field values first and
     /// `base` last so `{ ..user, age: user.age + 1 }` reads `user.age` safely
-    /// and then moves `user` via `Opcode::Move` for zero-copy in-place update!
+    /// and then moves `user` via `Opcode::Move` for zero-copy in-place update.
     fn record_update(
         &mut self,
         base: Spanned<SST>,
@@ -653,7 +653,7 @@ impl Compiler {
                 let mut pat_fails = Vec::new();
                 self.destructure_fallible(payload_pattern, &mut pat_fails);
 
-                // Matched! Evaluate arm body and tail-return directly.
+                // Matched. Evaluate arm body and tail-return directly.
                 self.walk(&arm.body)?;
                 self.lambda.emit(Opcode::Return);
                 self.lambda.emit_bytes(&mut split_number(locals_count));

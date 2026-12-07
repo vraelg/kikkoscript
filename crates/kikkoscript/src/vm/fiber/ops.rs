@@ -92,7 +92,7 @@ impl Fiber {
 
     pub(super) fn un_tuple(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
-        // Perceus borrowed read: inspect tuple directly on stack without pop/push!
+        // Perceus borrowed read: inspect tuple directly on stack without pop/push.
         let data = match self.stack.peek_data() {
             Data::Tuple(t) => {
                 if index >= t.len() {
@@ -641,7 +641,7 @@ impl Fiber {
             self.closure.lambda.code[start + 7],
         ]) as usize;
 
-        // Perceus borrowed read: only pop on mismatch!
+        // Perceus borrowed read: only pop on mismatch.
         if matches!(self.stack.peek_data(), Data::Tuple(elems) if elems.len() == expected_len) {
             self.ip += 9;
         } else {
@@ -685,7 +685,7 @@ impl Fiber {
 
     pub(super) fn un_list(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
-        // Perceus borrowed read: inspect list directly on stack!
+        // Perceus borrowed read: inspect list directly on stack.
         let elem = match self.stack.peek_data() {
             Data::List(list) => {
                 if index >= list.len() {
@@ -716,7 +716,7 @@ impl Fiber {
 
     pub(super) fn un_list_slice(&mut self) -> Result<(), Trace> {
         let start = self.next_number();
-        // O(1) zero-copy slice advance via `ListSlice::slice_from`!
+        // O(1) zero-copy slice advance via `ListSlice::slice_from`
         let tail = match self.stack.peek_data() {
             Data::List(list) => {
                 if start > list.len() {
@@ -762,7 +762,7 @@ impl Fiber {
             self.closure.lambda.code[start + 8],
         ]) as usize;
 
-        // Perceus borrowed read: check list length in place without bumping Arc refcount!
+        // Perceus borrowed read: check list length in place without bumping Arc refcount.
         let matched = matches!(
             self.stack.peek_data(),
             Data::List(items)
@@ -839,7 +839,7 @@ impl Fiber {
     }
 
     pub(super) fn field(&mut self) -> Result<Tick, Trace> {
-        // Perceus borrowed read: read field directly off the stack before replacing!
+        // Perceus borrowed read: read field directly off the stack before replacing.
         let found = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
             (Data::Record(map), Data::String(key)) => map.get(key).cloned(),
             (other, Data::String(key)) => {
@@ -876,7 +876,7 @@ impl Fiber {
     }
 
     pub(super) fn un_record(&mut self) -> Result<(), Trace> {
-        // Perceus borrowed read: inspect record directly on the stack!
+        // Perceus borrowed read: inspect record directly on the stack.
         let value = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
             (Data::Record(map), Data::String(key)) => map.get(key).cloned().ok_or_else(|| {
                 Trace::error(
@@ -901,7 +901,7 @@ impl Fiber {
     #[inline]
     pub(super) fn try_record_field(&mut self) -> Result<(), Trace> {
         let target = self.read_jump_target();
-        // Perceus borrowed read: leave record untouched in place on stack!
+        // Perceus borrowed read: leave record untouched in place on stack.
         let found = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
             (Data::Record(map), Data::String(key)) => map.get(key).cloned(),
             (_, Data::String(_)) => None,

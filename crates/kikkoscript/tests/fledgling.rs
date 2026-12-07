@@ -879,7 +879,7 @@ use geom.constants.{..}
 
 #[test]
 fn hygienic_token_tree_macros_expand_and_preserve_hygiene() {
-    // 1. Isaac's `std/mod.kk` `do_twice`, hygienic `swap` (including `swap tmp y`!),
+    // 1. Isaac's `std/mod.kk` `do_twice`, hygienic `swap` (including `swap tmp y`),
     //    nested macro `rot` calling `swap` (from upstream `macro_in_macro.kk`),
     //    defining macro `defconst`, short-circuit `or_else`, variadic recursive `sum_all`,
     //    token inspection (`tok.item`), and RHS invocations after `=` and `->`.
@@ -930,7 +930,7 @@ x = 1
 y = 2
 swap x y
 
-# Hygiene test B: caller literally passes `tmp` INTO `swap tmp y`!
+# Hygiene test B: caller literally passes `tmp` INTO `swap tmp y`
 t_before = tmp
 swap tmp y
 # Now `tmp == 1` (old y was 1 after first swap) and `y == 100` (old tmp)
@@ -1056,7 +1056,7 @@ fn recursive_closures_drop_with_zero_leaks() {
     }
 
     let cases: &[(&str, Data)] = &[
-        // 1. Tier 1 (`Opcode::LoadSelf`): direct self-recursion + equality check (no stack overflow!)
+        // 1. Tier 1 (`Opcode::LoadSelf`): direct self-recursion + equality check (no stack overflow)
         (
             r#"
 fib = n -> if n <= 1 { n } else { fib (n - 1) + fib (n - 2) }
@@ -1153,7 +1153,7 @@ p = make_parity ()
         }
     }
 
-    // 7. Also verify returning a live recursive closure keeps it alive until dropped!
+    // 7. Also verify returning a live recursive closure keeps it alive until dropped.
     let src_live = r#"
 make_even = () -> {
     even = n -> if n == 0 { True } else { odd (n - 1) }
@@ -1166,7 +1166,7 @@ make_even ()
     let mut weaks = Vec::new();
     collect_weak_lambdas(&closure.lambda, &mut weaks);
     let returned_closure = run(closure).unwrap();
-    // Root lambda has dropped, while returned `even` keeps the RecGroup alive!
+    // Root lambda has dropped, while returned `even` keeps the RecGroup alive.
     assert!(
         weaks.iter().any(|w| w.strong_count() > 0),
         "returned closure must keep its lambdas alive"
@@ -1228,7 +1228,7 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
                     src
                 );
             }
-            // Static HM + row + effect unifier must also never panic on any input!
+            // Static HM + row + effect unifier must also never panic on any input.
             let _ = kikkoscript::typecheck(source);
             Ok(())
         })
@@ -1295,7 +1295,7 @@ from-wildcard = {
     );
 
     // 2. Multi-file `.kk` package:
-    //    - `src/ctrl.kk` defines pure macros (macro-only module!)
+    //    - `src/ctrl.kk` defines pure macros (macro-only module)
     //    - `src/logic.kk` imports macros from sibling `ctrl.kk` AND exports runtime + macro
     //    - `src/main.kk` imports from both `ctrl` (wildcard) and `logic` (mixed macro+value)
     let ctrl_mod = Module::from_parts(

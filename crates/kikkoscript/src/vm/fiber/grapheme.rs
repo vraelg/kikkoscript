@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn uax29_rules_gb3_through_gb13() {
-        // GB3 + GB4 + GB5: CRLF stays together; combining mark NEVER glues to LF!
+        // GB3 + GB4 + GB5: CRLF stays together; combining mark NEVER glues to LF.
         assert_eq!(split_graphemes("\r\n\u{0301}a"), vec!["\r\n", "\u{0301}", "a"]);
         assert_eq!(split_graphemes("a\n\u{0301}"), vec!["a", "\n", "\u{0301}"]);
 
@@ -788,7 +788,7 @@ mod tests {
         // GB9c: Devanagari conjunct (ka + virama + ssa) is 1 grapheme cluster
         assert_eq!(split_graphemes("\u{0915}\u{094D}\u{0937}"), vec!["\u{0915}\u{094D}\u{0937}"]);
 
-        // GB11: ZWJ joins Extended_Pictographic emoji, NEVER ASCII letters!
+        // GB11: ZWJ joins Extended_Pictographic emoji, NEVER ASCII letters.
         assert_eq!(split_graphemes("a\u{200D}b"), vec!["a\u{200D}", "b"]);
         assert_eq!(split_graphemes("👨‍👩‍👧‍👦"), vec!["👨‍👩‍👧‍👦"]);
         assert_eq!(split_graphemes("👩🏽‍💻"), vec!["👩🏽‍💻"]);

@@ -1334,7 +1334,7 @@ fn apply_hygiene(
 /// Hygienically renames a record pattern (`{ target, a: b }`) or record update
 /// (`{ ..base, target }`) block: bare punned macro-origin identifiers `target`
 /// expand into `target: target#mN` so the structural field name `"target"` is
-/// preserved while the local binding / value reference is hygienically renamed!
+/// preserved while the local binding / value reference is hygienically renamed.
 fn apply_hygiene_record_block(
     lines: Vec<Spanned<Vec<RawTree>>>,
     binders: &HashSet<String>,

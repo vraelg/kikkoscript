@@ -370,7 +370,7 @@ mod tests {
         // `Write "once\n"` must not have been replayed during `fib 10`.
         assert_eq!(String::from_utf8(out).unwrap(), "once\n");
 
-        // Prelude functions and macros are pre-loaded!
+        // Prelude functions and macros are pre-loaded.
         let mut out2 = Vec::new();
         assert_eq!(
             session
@@ -411,7 +411,7 @@ mod tests {
         let recovered = session
             .eval_interactive("head [] + 2", &mut out, |eff, snap| {
                 assert_eq!(eff.restarts(), &["use-value".to_string()]);
-                // Simulate the user typing `0 fallback` at the `restart>` prompt!
+                // Simulate the user typing `0 fallback` at the `restart>` prompt.
                 parse_restart_choice("0 fallback", eff.restarts(), snap).unwrap()
             })
             .unwrap();

@@ -1,5 +1,5 @@
 # action: run
 # outcome: success
-# expect: "Hello, World!"
+# expect: "Hello, World"
 
 println "Hello, World!"

@@ -1111,7 +1111,7 @@ impl<'a> Host<'a> {
     /// Runtime-agnostic async driver: steps a pre-compiled [`Closure`] using
     /// synchronous handlers first and delegating any remaining effects to
     /// `async_handler` (`std::future::Future`, works on Tokio, async-std, smol,
-    /// or any custom executor with zero runtime crate dependencies!).
+    /// or any custom executor with zero runtime crate dependencies).
     pub async fn run_closure_async<F, Fut>(
         &mut self,
         closure: Closure,

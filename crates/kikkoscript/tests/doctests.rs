@@ -1,5 +1,8 @@
-//! Executes all live KikkoScript doctests in repository documentation so
-//! tutorials and examples never drift from the compiler or VM.
+//! Executes all live KikkoScript doctests in repository documentation and
+//! enforces the repository-wide no-exclamation-mark invariant across docs and
+//! code comments.
+
+use std::{fs, path::Path};
 
 use kikkoscript::doctest::{run_markdown_doctests, DocTestOutcome};
 
@@ -8,8 +11,8 @@ fn learn_kikkoscript_in_y_minutes_doctests_all_pass() {
     let md = include_str!("../../../docs/learn-kikkoscript-in-y-minutes.md");
     let results = run_markdown_doctests("docs/learn-kikkoscript-in-y-minutes.md", md);
     assert!(
-        results.len() >= 15,
-        "expected full Learn KikkoScript in Y Minutes tutorial to contain >= 15 doctests, found {}",
+        results.len() >= 18,
+        "expected full Learn KikkoScript in Y Minutes tutorial to contain >= 18 doctests, found {}",
         results.len()
     );
 
@@ -26,5 +29,151 @@ fn learn_kikkoscript_in_y_minutes_doctests_all_pass() {
         failures.len(),
         results.len(),
         failures.join("\n\n---\n\n")
+    );
+}
+
+/// Returns `true` if `text` contains a natural-language exclamation mark
+/// outside inline backtick code spans and code syntax tokens (`!=`, `#![`,
+/// Rust macro calls `name!(`, and prefix boolean negation `!ident` / `!(...`).
+fn has_prose_exclamation(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut in_backtick = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'`' {
+            in_backtick = !in_backtick;
+            i += 1;
+            continue;
+        }
+        if !in_backtick && b == b'!' {
+            let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+            let next = bytes.get(i + 1).copied();
+            let is_attr = prev == Some(b'#') && next == Some(b'[');
+            let is_ne = next == Some(b'=');
+            let is_macro = prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && matches!(next, Some(b'(' | b'[' | b'{'));
+            let is_neg = !prev.is_some_and(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, b'_' | b')' | b'"' | b'\'' | b'`')
+            }) && next.is_some_and(|c| c.is_ascii_alphabetic() || c == b'_' || c == b'(');
+            if !is_attr && !is_ne && !is_macro && !is_neg {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn check_markdown_no_exclamations(label: &str, text: &str, violations: &mut Vec<String>) {
+    let mut in_fence = false;
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        let target = if in_fence {
+            let ls = line.trim_start();
+            if ls.starts_with("# ") || ls.starts_with("## ") || ls.starts_with("//") {
+                Some(ls)
+            } else {
+                None
+            }
+        } else {
+            Some(line)
+        };
+        if let Some(prose) = target {
+            if has_prose_exclamation(prose) {
+                violations.push(format!("{}:{}: {}", label, idx + 1, line.trim()));
+            }
+        }
+    }
+}
+
+fn check_source_dir_comments(dir: &Path, violations: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            check_source_dir_comments(&path, violations);
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str());
+        if !matches!(ext, Some("rs" | "kk")) {
+            continue;
+        }
+        let Ok(contents) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (idx, line) in contents.lines().enumerate() {
+            let comment: Option<&str> = if ext == Some("kk") {
+                let ls = line.trim_start();
+                ls.starts_with('#').then(|| ls.trim_start_matches('#'))
+            } else {
+                let ls = line.trim_start();
+                if ls.starts_with("# ") || ls.starts_with("## ") {
+                    Some(ls.trim_start_matches('#'))
+                } else {
+                    let bytes = line.as_bytes();
+                    let mut in_str = false;
+                    let mut esc = false;
+                    let mut found = None;
+                    let mut i = 0;
+                    while i + 1 < bytes.len() {
+                        let b = bytes[i];
+                        if in_str {
+                            if esc {
+                                esc = false;
+                            } else if b == b'\\' {
+                                esc = true;
+                            } else if b == b'"' {
+                                in_str = false;
+                            }
+                        } else if b == b'"' {
+                            in_str = true;
+                        } else if b == b'/' && bytes[i + 1] == b'/' {
+                            let rest = &line[i..];
+                            found = Some(
+                                rest.strip_prefix("//!")
+                                    .or_else(|| rest.strip_prefix("///"))
+                                    .unwrap_or(&rest[2..]),
+                            );
+                            break;
+                        }
+                        i += 1;
+                    }
+                    found
+                }
+            };
+            if let Some(c) = comment {
+                if has_prose_exclamation(c) {
+                    violations.push(format!("{}:{}: {}", path.display(), idx + 1, line.trim()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
+    let mut violations = Vec::new();
+
+    let tour = include_str!("../../../docs/learn-kikkoscript-in-y-minutes.md");
+    check_markdown_no_exclamations("docs/learn-kikkoscript-in-y-minutes.md", tour, &mut violations);
+
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    check_source_dir_comments(&workspace_root.join("crates"), &mut violations);
+
+    assert!(
+        violations.is_empty(),
+        "No-exclamation-mark invariant violated in {} location(s):\n{}",
+        violations.len(),
+        violations.join("\n")
     );
 }

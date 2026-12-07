@@ -127,7 +127,7 @@ odd  = n -> if n == 0 { False } else { even (n - 1) }
         ])
     );
 
-    // Constrained operator schemes pretty-print cleanly!
+    // Constrained operator schemes pretty-print cleanly.
     assert_eq!(
         typecheck(Source::source("(a, b) -> a + b")).unwrap().to_string(),
         "Add a => (a, a) -> a"
@@ -244,7 +244,7 @@ bucket
         err_mut_poly
     );
 
-    // Same-scope immutable shadowing across types is 100% sound!
+    // Same-scope immutable shadowing across types is 100% sound.
     assert_eq!(
         typecheck(Source::source("v = 1\nv = \"str\"\nv = n -> n + 1\nv 41"))
             .unwrap()
@@ -261,7 +261,7 @@ fn effect_row_inference_discharge_conditions_and_full_prelude() {
     };
 
     // 1. Generative nominal effect isolation: handling `m1.Read` discharges
-    //    ONLY `m1.Read`, leaving `m2.Read` in the residual effect row!
+    //    ONLY `m1.Read`, leaving `m2.Read` in the residual effect row.
     let src_partial_discharge = r#"
 m1 = mod {
     effect Read
@@ -279,7 +279,7 @@ handle (m1.get () + m2.get ()) {
     assert_eq!(partial.effects.len(), 1);
     assert_eq!(partial.effects.iter().next().unwrap().name, "Read");
 
-    // Handling BOTH discharges everything -> pure `Int`!
+    // Handling BOTH discharges everything -> pure `Int`
     let src_full_discharge = r#"
 m1 = mod {
     effect Read
@@ -327,7 +327,7 @@ map (Ask, [1, 2, 3])
     .is_err());
 
     // `invoke-restart` accepts both zero-arg String and `(String, val)` in the
-    // SAME handler arm, while rejecting invalid argument types like `Int`!
+    // SAME handler arm, while rejecting invalid argument types like `Int`
     let ok_restarts = typecheck(Source::source(
         r#"
 handle (
@@ -352,7 +352,7 @@ handle (
     ))
     .is_err());
 
-    // 4. ENTIRE `prelude.kk` standard library passes static HM + row + effect checking!
+    // 4. ENTIRE `prelude.kk` standard library passes static HM + row + effect checking.
     let prelude_ty =
         typecheck(prelude_source()).expect("entire pure-KikkoScript prelude.kk must type-check!");
     assert!(prelude_ty.effects.is_empty());
@@ -425,7 +425,7 @@ counter := counter + 1
 # Parameter + return annotations with polymorphic type variables (`a`, `b`)
 swap-pair = (x: a, y: b) -> (y, x): (b, a)
 
-# Open structural record annotation `{ name: String, .. }` accepts extra fields!
+# Open structural record annotation `{ name: String, .. }` accepts extra fields.
 greet = (user: { name: String, .. }) -> "Hi, " + user.name
 
 # Exact closed record annotation `{ x: Int, y: Int }`
@@ -439,7 +439,7 @@ safe-run = (f: (() -> Int / Condition)) -> with-default (0, f)
 inc = x: Int -> x + 1
 fact: (Int -> Int) = n -> if n <= 1 { 1 } else { n * fact (n - 1) }
 
-# Block containing a single annotated binding must NOT be misparsed as a record!
+# Block containing a single annotated binding must NOT be misparsed as a record.
 from-block = {
     inner: Int = 7
     inc inner
@@ -484,7 +484,7 @@ from-block = {
     assert!(typecheck(Source::source("x: String = 42")).is_err());
     assert!(typecheck(Source::source("(1 + 2): Bool")).is_err());
     assert!(typecheck(Source::source("f = (x: Int) -> x: String")).is_err());
-    // Closed record annotation rejects extra fields, while open `{ x: Int, .. }` accepts them!
+    // Closed record annotation rejects extra fields, while open `{ x: Int, .. }` accepts them.
     assert!(typecheck(Source::source(
         "r: { x: Int } = { x: 1, extra: 2 }\nr"
     ))
@@ -520,7 +520,7 @@ fn vaporization_last_use_moves_fbip_and_record_updates() {
     );
 
     // 2. Aliasing safety proof: live `xs` uses `Load` first, `Move` at final read;
-    //    immutable value semantics are 100% preserved!
+    //    immutable value semantics are 100% preserved.
     let aliased = compile(Source::source("xs = [1, 2]\nys = xs + [3]\n(xs, ys)")).unwrap();
     assert!(aliased.lambda.verify());
     assert_eq!(aliased.lambda.count_opcode(Opcode::Load), 1); // first `xs`
@@ -546,7 +546,7 @@ fn vaporization_last_use_moves_fbip_and_record_updates() {
 
     // 4. Functional record update `{ ..user, age: user.age + 1 }`:
     //    reads `user.age` via `Load`, then moves `user` via `Move` into `RecordUpdate`,
-    //    AND extends open record types cleanly in `Unifier`!
+    //    AND extends open record types cleanly in `Unifier`
     let rec_src = r#"
 user = { name: "Ada", age: 36 }
 older = { ..user, age: user.age + 1 }
@@ -563,7 +563,7 @@ keep = (flag, xs) -> {
     (xs, next)
 }
 
-# `mut` kill-set Vaporization: each `:=` kills previous `s`, moving `s` in-place!
+# `mut` kill-set Vaporization: each `:=` kills previous `s`, moving `s` in-place.
 mut s = "kikko"
 s := s + "-"
 s := s + "script"
@@ -608,7 +608,7 @@ s := s + "script"
 
     // 5. Large-scale O(N) FbiP scale test:
     //    10,000-element Vaporized list pipeline (`range` -> `map` -> `filter`) +
-    //    5,000-step Functional-but-in-Place record update loop!
+    //    5,000-step Functional-but-in-Place record update loop.
     let scale_src = r#"
 xs = range (0, 10000)
 evens = filter (n -> n % 2 == 0, xs)
@@ -642,7 +642,7 @@ fn named_recursive_types_and_match_exhaustiveness() {
     use kikkoscript::{compile_with_prelude_checked, typecheck, typecheck_with_prelude};
 
     // 1. Parametric recursive ADT (`Tree a`), first-class constructor `Leaf`,
-    //    multi-line `Json` ADT, mutually recursive ADTs, and transparent aliases!
+    //    multi-line `Json` ADT, mutually recursive ADTs, and transparent aliases.
     let src = r#"
 type Tree a =
     | Leaf a
@@ -855,7 +855,7 @@ m5 = map-update (m4, "b", 0, n -> n + 5)
 m6 = map-select-keys (m5, ["b", "d", "missing"])
 m7 = map-filter (entry -> { (_, v) = entry; v >= 10 }, m5)
 
-# Compound structural keys (tuples & records) with universal structural equality!
+# Compound structural keys (tuples & records) with universal structural equality.
 coord-a = map-assoc (map-empty (), (1, "north"), 100)
 coord-b = map-from [((1, "north"), 100)]
 same-coord-map = coord-a == coord-b
@@ -958,7 +958,7 @@ shadowed = (() -> {
     ))
     .is_err());
 
-    // Direct Rust Host + Inject round-trip for BTreeMap and BTreeSet!
+    // Direct Rust Host + Inject round-trip for BTreeMap and BTreeSet.
     let mut host = Host::new();
     let rust_map: BTreeMap<String, i64> = host
         .eval_str_as("map-from [(\"port\", 8080), (\"workers\", 4)]")
@@ -1076,7 +1076,7 @@ rep = str-repeat ("ab", 3)
 #[test]
 fn open_protocols_adt_dispatch_lifecycle_and_conditions() {
     // 1. Primitives, recursive ADTs, higher-order `map`, cross-module extend,
-    //    `Any` fallback, and recoverable `Protocol-Not-Implemented` condition!
+    //    `Any` fallback, and recoverable `Protocol-Not-Implemented` condition.
     let src = r#"
 type Tree a =
     | Leaf a
@@ -1160,7 +1160,7 @@ recovered = handle (describe 3.5) {
         ])
     );
 
-    // 2. Mini Integrant-style `Lifecycle` protocol paired with `defer` and `Write`!
+    // 2. Mini Integrant-style `Lifecycle` protocol paired with `defer` and `Write`
     let mut out = Vec::new();
     let port = {
         let mut host = Host::new().with_io(&mut out);
@@ -1249,7 +1249,7 @@ boot ()
         "non-exhaustive ADT match inside protocol extend must be rejected"
     );
 
-    // 4. Incremental `Session` persistence across separate prompts!
+    // 4. Incremental `Session` persistence across separate prompts.
     let mut session = Session::with_prelude().unwrap();
     session
         .eval_str("protocol Render = { render: a -> String }")
@@ -1389,7 +1389,7 @@ sealed-caught = handle {
         ])
     );
 
-    // Soundness: `record-to-map` statically rejects heterogeneous records!
+    // Soundness: `record-to-map` statically rejects heterogeneous records.
     assert!(
         typecheck_with_prelude(Source::source(
             "record-to-map { host: \"localhost\", port: 5432 }"
@@ -1397,7 +1397,7 @@ sealed-caught = handle {
         .is_err(),
         "record-to-map on heterogeneous record must be rejected statically"
     );
-    // Soundness: `seal-protocol` statically rejects non-protocol arguments!
+    // Soundness: `seal-protocol` statically rejects non-protocol arguments.
     assert!(
         typecheck_with_prelude(Source::source("seal-protocol 42")).is_err(),
         "seal-protocol on Int must be rejected statically"
@@ -1411,7 +1411,7 @@ fn exact_rat_bytes_and_dense_f64_arrays() {
     assert!(std::mem::size_of::<Data>() <= 32);
 
     let src = r#"
-# 1. Exact rational arithmetic (`Rat`): 1/10 + 2/10 == 3/10 exactly!
+# 1. Exact rational arithmetic (`Rat`): 1/10 + 2/10 == 3/10 exactly.
 a: Rat = rat (1, 10)
 b: Rat = rat (2, 10)
 sum-exact = a + b == rat (3, 10)
@@ -1534,7 +1534,7 @@ z-slice = f64-slice (z, 1, 3)
 fn o1_list_slice_on_linear_traversals_rat_rem_pow_and_dag_format_budget() {
     // 1. O(1) ListSlice + O(N) reverse/count/map/filter on a 2,000-element list
     //    fits effortlessly inside a tight 256 KB memory budget (the previous
-    //    O(N^2) `to_vec()` tail copy would have needed ~64 MB!).
+    //    O(N^2) `to_vec()` tail copy would have needed ~64 MB).
     let linear_src = r#"
 build = (n, acc) -> if n == 0 { acc } else { build (n - 1, [..acc, n]) }
 xs = build (2000, [])
@@ -1593,7 +1593,7 @@ zdiv = handle { (rat (0, 1)) ** (rat (-1, 1)) } {
         ])
     );
 
-    // 3. Shared DAG `to-string` bomb halts cleanly at the memory budget instead of OOMing!
+    // 3. Shared DAG `to-string` bomb halts cleanly at the memory budget instead of OOMing.
     let dag_bomb = r#"
 type Tree = {
     | Leaf String
@@ -1619,7 +1619,7 @@ fn hm_scoped_labels_soundness_annotations_and_dos_caps() {
     use kikkoscript::{compile_with_prelude_checked, typecheck_with_prelude};
 
     // 1. Leijen Scoped Labels: multi-stage polymorphic record EXTENSION + field
-    //    type shadowing + conditional branch soundness!
+    //    type shadowing + conditional branch soundness.
     let scoped_src = r#"
 with-tls = cfg -> { ..cfg, tls: True, port: 443 }
 with-metrics = cfg -> { ..cfg, metrics: "/metrics" }
@@ -1660,7 +1660,7 @@ tagged = maybe-tag (True, { tag: "init", id: 1 })
         ])
     );
 
-    // Calling `maybe-tag` without `tag` must STILL be rejected statically!
+    // Calling `maybe-tag` without `tag` must STILL be rejected statically.
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
@@ -1672,7 +1672,7 @@ maybe-tag (False, { id: 1 })
         "conditional record extension must require field on non-extending branch"
     );
 
-    // 2. Hole 1 — Rigid skolems reject unsound `extend Any/List/Record/ADT`!
+    // 2. Hole 1 — Rigid skolems reject unsound `extend Any/List/Record/ADT`
     for (desc, bad_ext) in [
         (
             "extend Any assuming Int annotation",
@@ -1702,7 +1702,7 @@ maybe-tag (False, { id: 1 })
         );
     }
 
-    // Valid polymorphic extensions over Any/List/Record still pass!
+    // Valid polymorphic extensions over Any/List/Record still pass.
     typecheck_with_prelude(Source::source(
         r#"
 protocol Size = { size-of: a -> Int }
@@ -1714,7 +1714,7 @@ extend Record with Size { size-of = r -> count (record-keys r) }
     ))
     .expect("valid polymorphic extend Any/List/Record must succeed");
 
-    // 3. Hole 2 — `record-to-map` first-class & higher-order homogeneity soundness!
+    // 3. Hole 2 — `record-to-map` first-class & higher-order homogeneity soundness.
     assert!(
         typecheck_with_prelude(Source::source(
             "f = r -> record-to-map r\nf { a: 1, b: \"hi\" }"
@@ -1735,7 +1735,7 @@ extend Record with Size { size-of = r -> count (record-keys r) }
     .expect("polymorphic wrapper around record-to-map must accept distinct homogeneous records");
     assert_eq!(poly_rtm.to_string(), "(Map String Int, Map String String)");
 
-    // 4. Hole 3 — guarded wildcard does NOT count as open-variant catch-all!
+    // 4. Hole 3 — guarded wildcard does NOT count as open-variant catch-all.
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
@@ -1750,7 +1750,7 @@ f None
         "guarded wildcard must not act as catch-all for missing variant arm"
     );
 
-    // 5. Hole 4 — partial-pattern `handle` arm MUST NOT discharge its effect!
+    // 5. Hole 4 — partial-pattern `handle` arm MUST NOT discharge its effect.
     let partial_eff = typecheck_with_prelude(Source::source(
         r#"
 effect Ask
@@ -1782,7 +1782,7 @@ f
         full_eff
     );
 
-    // 6. Higher-order, multi-arg, and open-record type annotations!
+    // 6. Higher-order, multi-arg, and open-record type annotations.
     let ann_src = r#"
 apply-fn = (f: ((Int -> Int) -> Int)) -> f (x -> x + 1)
 lookup-len = (f: (Map String Int -> Int)) -> f (map-from [("a", 1)])
@@ -1815,7 +1815,7 @@ is-od: (Int -> Bool) = n -> if n == 0 { False } else { is-ev (n - 1) }
         ])
     );
 
-    // 8. Missing-field diagnostic includes the actual record type for easy typo spotting!
+    // 8. Missing-field diagnostic includes the actual record type for easy typo spotting.
     let typo_err = typecheck_with_prelude(Source::source(
         "cfg = { host: \"kikko.local\", port: 8080 }\ncfg.hsot",
     ))
@@ -1827,7 +1827,7 @@ is-od: (Int -> Bool) = n -> if n == 0 { False } else { is-ev (n - 1) }
         typo_err
     );
 
-    // 9. Compile-time HM unification DoS cap stops exponential pair-doubling cleanly!
+    // 9. Compile-time HM unification DoS cap stops exponential pair-doubling cleanly.
     let hm_bomb = r#"
 p = x -> (x, x)
 f1 = x -> p (p x)

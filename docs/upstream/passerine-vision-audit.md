@@ -13,7 +13,7 @@ preserved in this repository up through tag `passerine-base` (`2336b6e`).
 |---|---|---|
 | `v0.9.3` (`30757a5`) | 2021–2022 | Last working pre-refactor release (old lexer/parser, form-based macros `rule.rs`, legacy `core/ffi.rs`, working VM). |
 | `f28a669` (PR #52 `big-refactor`) | 2022-07-23 | Year-long architectural refactor merged onto `master` intentionally unfinished before Isaac’s two-year break. |
-| `40489aa` (`README.md`) | 2022-07-23 | Isaac’s candid postmortem explaining why `master` was broken and warning future maintainers: *"Don't let refactors turn into rewrites!"* |
+| `40489aa` (`README.md`) | 2022-07-23 | Isaac’s candid postmortem explaining why `master` was broken and warning future maintainers: *"Don't let refactors turn into rewrites"* |
 | `2336b6e` (`passerine-base`) | 2024-09-11 | Final upstream commit by Isaac Clayton trimming temporary break banners and postmortem text from `README.md`. |
 
 - **Authorship**: Over 514 of ~535 upstream commits are by Isaac Clayton. Zero

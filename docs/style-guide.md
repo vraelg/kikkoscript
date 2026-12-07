@@ -65,3 +65,11 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 - **Prefer conditions + restarts for recoverable failures**: Library functions that can fail recoverably (like `first`, `rest`, `nth`, `unwrap`) should wrap their `raise` in a `restart` offering a clear recovery protocol (`use-value`, `skip-entry`, `continue`), letting callers choose policy via `handle` or `with-default`.
 - **Prefer readable domain names over cryptic abbreviations**: Use `items`, `coll`, `acc`, `rest-items`, `fallback`, and `pred` over opaque one-letter names except in short generic combinators (`x -> x`, `(f, g) -> ...`).
 - **Keep type annotations optional and intentional**: Let Hindley-Milner + open row inference handle local code; add inline annotations (`(user: { name: String, .. }) -> String`) at public boundaries, module interfaces, or where you want tighter documentation.
+
+---
+
+## 5. Prose, Documentation, and Code Comments: Zero Exclamation Marks
+
+- **Never use exclamation marks in prose, documentation, or code comments.** This is a repository-wide invariant enforced by automated tests.
+- Following the Men With Pens principle on writing clarity, clear statements carry their own weight without artificial punctuation emphasis. Use periods, colons, or concrete wording instead.
+- This rule applies strictly to natural-language prose and comments; language syntax tokens inside code (such as `!=`, `#![forbid(unsafe_code)]`, Rust macro invocations like `assert!(...)`, or quoted Clojure names like `` `swap!` ``) remain untouched.

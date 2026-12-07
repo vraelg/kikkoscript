@@ -262,7 +262,7 @@ impl Fiber {
     }
 
     /// Installs a `restart <body> { | <name> <pat> -> <recovery> }` delimiter
-    /// directly onto this fiber's call stack (zero child-fiber allocation!).
+    /// directly onto this fiber's call stack (zero child-fiber allocation).
     pub(super) fn restart(&mut self) -> Result<Tick, Trace> {
         let dispatch = match self.stack.pop_data() {
             Data::Closure(c) => *c,
@@ -293,7 +293,7 @@ impl Fiber {
     }
 
     /// Installs an in-language deep effect/condition handler (`handle <body> { ... }`)
-    /// directly onto this fiber's call stack (zero child-fiber allocation!).
+    /// directly onto this fiber's call stack (zero child-fiber allocation).
     pub(super) fn handler(&mut self) -> Result<Tick, Trace> {
         let dispatch = match self.stack.pop_data() {
             Data::Closure(c) => *c,
@@ -561,7 +561,7 @@ impl Fiber {
                     }
                     // Tail-resumptive handler optimization: when `resume` is in
                     // tail position of the handler arm, pop the handler frame
-                    // before splicing so deep effect loops run in O(1) stack!
+                    // before splicing so deep effect loops run in O(1) stack.
                     if let Some(locals) = self.tail_return_locals() {
                         self.stack.discard(locals);
                         let suspend = self.stack.pop_frame();

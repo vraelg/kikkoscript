@@ -20,7 +20,7 @@ actually think?**
 
 1. **Disciplined, incremental execution (`e1c5d47`)**: In July 2022
    (`40489aa:README.md`), Isaac wrote his clearest postmortem lesson:
-   *"Don't let refactors turn into rewrites!"* Keeping `cargo test` green at
+   *"Don't let refactors turn into rewrites"* Keeping `cargo test` green at
    every commit—and actually finishing the broken `big-refactor` pipeline so
    snippets execute—honors that lesson directly.
 2. **Closing real safety holes (`07fcb7f`)**: Removing the unsound
@@ -91,7 +91,7 @@ actually think?**
   hosts and work-stealing fiber schedulers eventually need fibers to move across
   threads safely (`Arc<Lambda>` + isolated per-fiber data).
 
-#### 4. "You haven’t built the data structures needed for the macro system that `big-refactor` was created for!"
+#### 4. "You haven’t built the data structures needed for the macro system that `big-refactor` was created for"
 - Git commit `3433dc6` (`2021-06-14`) reveals the literal reason `big-refactor`
   started: *"started big refactor so we can have the other macros."*
 - Inspect `crates/kikkoscript/std/mod.kk` (authored by Isaac himself):
@@ -110,7 +110,7 @@ macro quote = token_tree -> {
 
 - That reveals the **true architectural dependency order**—we cannot finish
   `compiler/expand.rs` until KikkoScript can represent and pattern-match over
-  Labels, Lists, and Records!
+  Labels, Lists, and Records.
 
 #### 5. "Your REPL works by re-running history—fine for bootstrap, not for real programs"
 - `crates/kikkoscript-cli/src/repl.rs` currently replays accumulated definition
@@ -166,15 +166,15 @@ the parser:
    enclosing lexical scope (for instance, declared by `effect Write` or
    assigned as a local binding):
    - If **bound in scope**, it resolves to `Base::Symbol(unique)`—so `Write "hi"`
-     invokes the declared effect!
-   - If **unbound**, it remains `Base::Label(name)`—a structural nominal tag!
+     invokes the declared effect.
+   - If **unbound**, it remains `Base::Label(name)`—a structural nominal tag.
 3. **Runtime representation (`Data::Label`)**:
    - A bare label `None` evaluates to `Data::Label("None", Box::new(Data::Unit))`.
    - Calling a unit-payload label `Some` with an argument `7` (`Call(Some, 7)`)
      constructs `Data::Label("Some", Box::new(Data::Integer(7)))`.
    - This makes constructors **first-class functions** (`apply = f -> f 7; apply Some`
      yields `Some 7`) *and* lets zero-argument variants like `None` act directly
-     as values without needing `None ()`!
+     as values without needing `None ()`
 
 #### Literate Pattern Matching & Stack Discipline (`match`)
 KikkoScript supports both brace-block arms and ML-style leading `|` arms,

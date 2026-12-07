@@ -294,7 +294,7 @@ fn number_symbol_sites(
                     number_symbol_sites(v, site_ids, next_site);
                 }
             }
-            // Must match `Compiler::record_update`: fields first, then base!
+            // Must match `Compiler::record_update`: fields first, then base.
             Base::RecordUpdate(base, fs) => {
                 for (_, v) in fs {
                     number_symbol_sites(v, site_ids, next_site);
@@ -310,7 +310,7 @@ fn number_symbol_sites(
             | Base::Assign(_, r) => {
                 number_symbol_sites(r, site_ids, next_site);
             }
-            // Must match `Compiler::call`: `arg` first, then `fun`!
+            // Must match `Compiler::call`: `arg` first, then `fun`
             Base::Call(fun, arg) => {
                 number_symbol_sites(arg, site_ids, next_site);
                 number_symbol_sites(fun, site_ids, next_site);
@@ -403,7 +403,7 @@ fn analyze_backward(
                 }
             }
             // Reverse of `Compiler::record_update` (`fields` then `base`):
-            // walk `base` first in backward pass, then `fields` in reverse!
+            // walk `base` first in backward pass, then `fields` in reverse.
             Base::RecordUpdate(base, fs) => {
                 analyze_backward(base, scope, captured, site_ids, live, move_sites);
                 for (_, v) in fs.iter().rev() {
@@ -424,7 +424,7 @@ fn analyze_backward(
                 kill_pattern_symbols(&pat.item, live);
                 analyze_backward(expr, scope, captured, site_ids, live, move_sites);
             }
-            // Reverse of `Compiler::call` (`arg` then `fun`): walk `fun`, then `arg`!
+            // Reverse of `Compiler::call` (`arg` then `fun`): walk `fun`, then `arg`
             Base::Call(fun, arg) => {
                 analyze_backward(fun, scope, captured, site_ids, live, move_sites);
                 analyze_backward(arg, scope, captured, site_ids, live, move_sites);

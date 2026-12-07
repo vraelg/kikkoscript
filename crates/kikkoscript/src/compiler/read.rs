@@ -112,7 +112,7 @@ impl Reader {
                 // body, or we're missing a closing `}`. The missing closing `}`
                 // is handled by `exit_group`, so we just need to break with a
                 // realistic span.
-                // TODO: get a realistic span!
+                // TODO: get a realistic span.
                 None => break self.tokens.span.clone(),
             };
 

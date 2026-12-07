@@ -2243,7 +2243,7 @@ mod tests {
 
     #[test]
     fn iterative_drop_eq_ord_and_dag_short_circuit() {
-        // 1. 40-level shared DAG compares in O(1) via Arc::ptr_eq (no 2^40 hang!)
+        // 1. 40-level shared DAG compares in O(1) via Arc::ptr_eq (no 2^40 hang)
         let mut dag = Data::Integer(1);
         for _ in 0..45 {
             dag = Data::tuple(vec![dag.clone(), dag]);
@@ -2253,7 +2253,7 @@ mod tests {
         // Bounded formatter halts cleanly well before 2^45 expansion.
         assert!(dag.format_bounded(1024).is_err());
 
-        // 2. 40,000-deep nested Label + List drops & compares without stack overflow!
+        // 2. 40,000-deep nested Label + List drops & compares without stack overflow.
         let mut deep_a = Data::Integer(7);
         let mut deep_b = Data::Integer(7);
         for _ in 0..20_000 {

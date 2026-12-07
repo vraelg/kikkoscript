@@ -373,7 +373,7 @@ mod tests {
         let inv = Rat::new(3, 1_000_000_000_000_000_000).unwrap();
         assert_eq!(big.checked_mul(inv), Some(Rat::from_int(1)));
 
-        // Denominator == 2^127 (`i128::MIN.unsigned_abs()`) works cleanly in add/div!
+        // Denominator == 2^127 (`i128::MIN.unsigned_abs()`) works cleanly in add/div.
         let half_min = Rat::new(1, i128::MIN).unwrap();
         assert_eq!(
             half_min.checked_add(half_min),

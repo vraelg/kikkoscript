@@ -108,7 +108,7 @@ res_gen_id = handle {
     | c2.Get () -> resume 7
 }
 
-# First-class generator coroutine by capturing `resume` in a closure!
+# First-class generator coroutine by capturing `resume` in a closure.
 gen = () -> {
     Yield 10
     Yield 20
@@ -151,7 +151,7 @@ yielded = collect first_step
         ])
     );
 
-    // 2. Nested forwarding through inner `handle` -> outer `handle` -> Rust host `Write`!
+    // 2. Nested forwarding through inner `handle` -> outer `handle` -> Rust host `Write`
     let src_nested_host = r#"
 effect Write
 effect Log
@@ -274,7 +274,7 @@ with-abort = handle (parse-all entries) {
     | Malformed-Entry { raw: r } -> invoke-restart ("abort-batch", r)
 }
 
-# Policy 4: dynamically inspect active restarts (innermost first!)
+# Policy 4: dynamically inspect active restarts (innermost first)
 mut observed-restarts = []
 mut has-skip = False
 mut has-nope = True
@@ -343,7 +343,7 @@ with-direct-abort = handle (parse-all entries) {
 #[test]
 fn conditions_decline_observation_warnings_and_effect_isolation() {
     // 1. Non-unwinding observation with `decline ()` across an unrelated
-    //    intermediate `effect Ask` handler preserves all live restarts!
+    //    intermediate `effect Ask` handler preserves all live restarts.
     let src_decline = r#"
 effect Ask
 
@@ -524,7 +524,7 @@ restart (10 / 0) {
         err_msg
     );
 
-    // 3. Rust host interactive restart recovery across an OS thread boundary!
+    // 3. Rust host interactive restart recovery across an OS thread boundary.
     let src_host = r#"
 restart {
     restart {
@@ -643,7 +643,7 @@ shadow-mod = mod {
 }
 
 # 6. Explicit `mut` + `:=` works across closures, `if` branches, and tuple swaps,
-#    while plain `=` in a nested function still shadows instead of mutating!
+#    while plain `=` in a nested function still shadows instead of mutating.
 mut count = 0
 inc = () -> { count := count + 1 }
 shadow-not-mutate = () -> {
@@ -656,11 +656,11 @@ if True { count := count + 1 }
 mut (a, b) = (10, 20)
 (a, b) := (b, a)
 
-# 7. Idiomatic pure zero-`mut` state via algebraic effects!
+# 7. Idiomatic pure zero-`mut` state via algebraic effects.
 effect Get
 effect Put
 
-# Pure state-passing handler (Rich Hickey + Isaac Clayton style, zero `mut`!)
+# Pure state-passing handler (Rich Hickey + Isaac Clayton style, zero `mut`)
 with-state = (init, thunk) -> {
     runner = handle {
         res = thunk ()
@@ -872,7 +872,7 @@ state-res = run-state (10, () -> {
         ])
     );
 
-    // User diagnostic line numbers must NOT be shifted by prelude source length!
+    // User diagnostic line numbers must NOT be shifted by prelude source length.
     let err = kikkoscript::compile_with_prelude(Source::new(
         "ok-val = 1\nmissing-ident\n",
         &PathBuf::from("user.kk"),
@@ -885,7 +885,7 @@ state-res = run-state (10, () -> {
         err_str
     );
 
-    // Multi-file package with prelude: both child modules and main get prelude!
+    // Multi-file package with prelude: both child modules and main get prelude.
     let util = Module::from_parts(
         Source::new(
             "sum-evens = xs -> fold (0, (a, b) -> a + b, filter (x -> x % 2 == 0, xs))\n",
@@ -1058,15 +1058,15 @@ fn defer_cleanup_on_normal_return_errors_restarts_and_aborted_continuations() {
     use kikkoscript::{compile_with_prelude_checked, Host};
 
     // 1. LIFO order on normal function return + tail-position safety (defer runs
-    //    AFTER the returned expression/callee completes, not before!) + root defer
-    //    + effectful `defer` emitting `Write` to the Rust Host!
+    //    AFTER the returned expression/callee completes, not before) + root defer
+    //    + effectful `defer` emitting `Write` to the Rust Host.
     let mut out = Vec::new();
     let val: (i64, String, i64, String) = {
         let mut host = Host::new().with_io(&mut out);
         let src = r#"
 effect Write
 
-# Normal return LIFO order (including tail-call expression inside function!)
+# Normal return LIFO order (including tail-call expression inside function)
 work = () -> {
     defer (Write "work-1,")
     defer (Write "work-2,")
@@ -1075,7 +1075,7 @@ work = () -> {
 }
 work-res = work ()
 
-# Aborting `handle` arm (never calls `resume`): inner `defer`s MUST still run LIFO!
+# Aborting `handle` arm (never calls `resume`): inner `defer`s MUST still run LIFO.
 aborted = handle {
     defer (Write "handle-outer,")
     inner = () -> {
@@ -1092,7 +1092,7 @@ aborted = handle {
 }
 
 # `invoke-restart` drops the suspended inner fiber: inner `defer` runs BEFORE
-# the restart recovery arm executes!
+# the restart recovery arm executes.
 restarted = handle {
     restart {
         defer (Write "restart-defer,")
@@ -1107,7 +1107,7 @@ restarted = handle {
     | Need-Fix n -> invoke-restart ("recover", n + 1)
 }
 
-# Resuming continuation normally runs `defer` only once at normal exit!
+# Resuming continuation normally runs `defer` only once at normal exit.
 resumed = handle {
     defer (Write "resumed-defer,")
     v = handle (raise (Ask-Val ())) {
@@ -1147,7 +1147,7 @@ defer (Write "root-defer")
          root-defer"
     );
 
-    // 2. Runtime error unwind still runs registered `defer` cleanups LIFO!
+    // 2. Runtime error unwind still runs registered `defer` cleanups LIFO.
     let mut err_out = Vec::new();
     let err_res = {
         let mut host = Host::new().with_io(&mut err_out);
@@ -1167,7 +1167,7 @@ f ()
     assert_eq!(String::from_utf8(err_out).unwrap(), "err-2,err-1,");
 
     // 3. Static effect-row tracking: effects inside `defer` are tracked on the
-    //    enclosing function's effect row!
+    //    enclosing function's effect row.
     let (_, inferred) = compile_with_prelude_checked(Source::source(
         "effect Close\nf = () -> { defer (Close ()); 1 }\nf\n",
     ))
@@ -1187,7 +1187,7 @@ fn structured_concurrency_scope_fork_await_cancel_queue_race_deadlock_and_par_ca
 effect Write
 
 # 1. Heterogeneous typed `fork`/`await` + deterministic round-robin `yield`
-#    + outer host `Write` effect bubbling right through `scope`!
+#    + outer host `Write` effect bubbling right through `scope`
 mut interleave = []
 hetero = scope (s -> {
     t-int = fork (s, () -> {
@@ -1209,7 +1209,7 @@ hetero = scope (s -> {
 })
 
 # 2. Trio nursery lifetime guarantee: child finishes BEFORE `scope` exits even
-#    when the main body returns early without calling `await`!
+#    when the main body returns early without calling `await`
 mut bg-done = False
 early-ret = scope (s -> {
     _ = fork (s, () -> {
@@ -1231,7 +1231,7 @@ nested-val = scope (outer -> {
     await (outer, t) + 5
 })
 
-# 4. Structured failure cancellation + LIFO `defer` cleanup on sibling tasks!
+# 4. Structured failure cancellation + LIFO `defer` cleanup on sibling tasks.
 mut cancel-log = []
 fail-caught = handle (scope (s -> {
     _ = fork (s, () -> {
@@ -1252,7 +1252,7 @@ fail-caught = handle (scope (s -> {
     | Worker-Crash msg -> msg
 }
 
-# 5. `race` returns faster winner and cancels slower loser (firing loser's `defer`s LIFO!)
+# 5. `race` returns faster winner and cancels slower loser (firing loser's `defer`s LIFO)
 mut race-log = []
 race-winner = race (
     s -> {
@@ -1323,7 +1323,7 @@ queue-items = scope (s -> {
     await (s, consumer)
 })
 
-# 7. Deadlock detection: circular `await` fires BOTH tasks' `defer`s and raises `Scope-Deadlock`!
+# 7. Deadlock detection: circular `await` fires BOTH tasks' `defer`s and raises `Scope-Deadlock`
 mut dl-log = []
 deadlock-caught = handle (scope (s -> {
     mut t2-box = None
@@ -1358,7 +1358,7 @@ deadlock-caught = handle (scope (s -> {
 )
 "#;
 
-    // Must type-check cleanly under BOTH HM + Rémy Open Rows AND Simple-Sub!
+    // Must type-check cleanly under BOTH HM + Rémy Open Rows AND Simple-Sub.
     let (closure, _) = compile_with_prelude_checked(Source::source(src))
         .expect("structured concurrency program must type-check under HM");
     typecheck_with_prelude_union(Source::source(src))
@@ -1429,7 +1429,7 @@ deadlock-caught = handle (scope (s -> {
         ])
     );
 
-    // 8. True multi-core CPU fan-out via `Host::par_call` over `Send` fibers!
+    // 8. True multi-core CPU fan-out via `Host::par_call` over `Send` fibers.
     let mut host = Host::sandbox(200_000);
     let square_fn = host.eval_str("n -> n * n + 1").unwrap();
     let results: Vec<i64> = host
@@ -1442,9 +1442,9 @@ deadlock-caught = handle (scope (s -> {
 fn trio_concurrency_edge_cases_and_session_defer_and_type_history() {
     use kikkoscript::{Host, ResumeSignal, Session};
 
-    // 1. Cancel-before-start -> `await` raises `Task-Cancelled ()` (no hang!),
+    // 1. Cancel-before-start -> `await` raises `Task-Cancelled ()` (no hang),
     //    self-cancellation aborts immediately & fires `defer`,
-    //    blocked empty `make-queue` triggers `Scope-Deadlock` cleanly (no busy-poll!),
+    //    blocked empty `make-queue` triggers `Scope-Deadlock` cleanly (no busy-poll),
     //    dual-cancelled `race` raises `Task-Cancelled ()`,
     //    and `fork` inside `defer` during cancel does not hang `await`.
     let src = r#"
@@ -1481,7 +1481,7 @@ self-cancel = handle (scope (s -> {
     | Task-Cancelled () -> "self-cancelled"
 }
 
-# (c) Blocked empty `make-queue` with zero producers parks & detects `Scope-Deadlock`!
+# (c) Blocked empty `make-queue` with zero producers parks & detects `Scope-Deadlock`
 queue-deadlock = handle (scope (s -> {
     q = make-queue (s, 2)
     t = fork (s, () -> q.recv ())
@@ -1552,7 +1552,7 @@ defer-fork = handle (scope (s -> {
     );
 
     // 2. `Session::eval_source` drains `defer` cleanups when `on_effect` errors,
-    //    AND `Session::type_of` resolves REPL-defined `type` ADTs!
+    //    AND `Session::type_of` resolves REPL-defined `type` ADTs.
     let mut session = Session::with_prelude().unwrap();
     session.eval_str("effect Fail\neffect Log").unwrap();
     let mut log_events: Vec<String> = Vec::new();
