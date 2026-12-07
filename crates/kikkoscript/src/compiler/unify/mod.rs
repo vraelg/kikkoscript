@@ -83,7 +83,7 @@ struct ProtocolDef {
 }
 
 #[derive(Debug, Clone)]
-enum TyVarState {
+pub(super) enum TyVarState {
     Unbound { level: usize, kind: VarKind },
     Link(Ty),
 }
@@ -93,9 +93,26 @@ enum TyVarState {
 pub(super) const MAX_UNIFY_STEPS: usize = 200_000;
 /// Hard node-count cap when resolving, generalizing, or instantiating a type.
 const MAX_RESOLVE_NODES: usize = 20_000;
+/// Maximum nested speculative backtracking depth when checking against explicit
+/// Hybrid B unions (`A | B`), eliminating exponential `O(2^N)` compile-time DoS.
+pub(super) const MAX_HYBRID_BACKTRACK_DEPTH: usize = 12;
+/// Maximum recursion depth for `Unifier::check_subtype`.
+pub(super) const MAX_HYBRID_SUBTYPE_DEPTH: usize = 128;
+/// Maximum recursion depth for `Unifier::check_expr`.
+pub(super) const MAX_HYBRID_CHECK_DEPTH: usize = 128;
+
+/// Saved WAM-style undo-trail watermark for `O(mutations)` rollback during
+/// speculative Hybrid B union subtyping.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TrailMark {
+    ty_trail_len: usize,
+    row_trail_len: usize,
+    ty_vars_len: usize,
+    row_vars_len: usize,
+}
 
 #[derive(Debug, Clone)]
-enum RowVarState {
+pub(super) enum RowVarState {
     UnboundField {
         level: usize,
         /// Optional homogeneity constraint (set by `record-to-map`): every
@@ -111,9 +128,18 @@ enum RowVarState {
 }
 
 /// Hindley-Milner + Rémy row + effect-row type checker and inference engine.
+#[derive(Clone)]
 pub struct Unifier {
     ty_vars: Vec<TyVarState>,
     row_vars: Vec<RowVarState>,
+    /// WAM-style undo trail recording prior `ty_vars` states while `trail_depth > 0`.
+    ty_trail: Vec<(usize, TyVarState)>,
+    /// WAM-style undo trail recording prior `row_vars` states while `trail_depth > 0`.
+    row_trail: Vec<(usize, RowVarState)>,
+    trail_depth: usize,
+    hybrid_backtrack_depth: usize,
+    hybrid_subtype_depth: usize,
+    hybrid_check_depth: usize,
     level: usize,
     next_effect_id: u64,
     next_skolem_id: u64,
@@ -159,6 +185,12 @@ impl Unifier {
         Unifier {
             ty_vars: Vec::new(),
             row_vars: Vec::new(),
+            ty_trail: Vec::new(),
+            row_trail: Vec::new(),
+            trail_depth: 0,
+            hybrid_backtrack_depth: 0,
+            hybrid_subtype_depth: 0,
+            hybrid_check_depth: 0,
             level: 0,
             next_effect_id: 100,
             next_skolem_id: 1,
@@ -241,6 +273,57 @@ impl Unifier {
         unifier.level -= 1;
         unifier.default_fractional_vars_above(0);
         unifier.collect_decimal_float_spans()
+    }
+
+    /// Builds a reusable post-prelude [`Unifier`] baseline so repeated
+    /// type-checks (such as `kk test` / doctests) only check the user snippet
+    /// instead of re-checking all of `prelude.kk` on every invocation.
+    #[cfg(feature = "std")]
+    pub(crate) fn prelude_baseline(
+        prelude_sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        hybrid_unions: bool,
+    ) -> Result<(Unifier, EffectRow), Syntax> {
+        let mut unifier = Unifier::new(meta, hybrid_unions);
+        let root_eff = unifier.fresh_effect_row();
+        unifier.level += 1;
+        let _ = unifier.infer(prelude_sst, &root_eff)?;
+        unifier.level -= 1;
+        unifier.default_fractional_vars_above(0);
+        // Reset per-run counters and decimal tracking so each user suffix
+        // starts with a full step budget and clean span set.
+        unifier.unify_steps = 0;
+        unifier.decimal_lit_vars.clear();
+        Ok((unifier, root_eff))
+    }
+
+    /// Incrementally type-checks a user `SST` suffix against a cloned
+    /// post-prelude [`Unifier`] baseline, returning both the inferred type and
+    /// any `Lit::Decimal` span keys resolved to `Ty::Float`.
+    #[cfg(feature = "std")]
+    pub(crate) fn check_suffix(
+        &mut self,
+        user_sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        root_eff: &EffectRow,
+    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
+        for &m in &meta.mutable_symbols {
+            self.mutable_symbols.insert(m);
+        }
+        for (&sym, name) in &meta.symbol_names {
+            self.symbol_names.entry(sym).or_insert_with(|| name.clone());
+        }
+        self.level += 1;
+        let ty = self.infer(user_sst, root_eff)?;
+        self.level -= 1;
+
+        let scheme = self.generalize_checked(&ty, &user_sst.span)?;
+        self.default_fractional_vars_above(0);
+        let float_spans = self.collect_decimal_float_spans();
+        let resolved_eff = self.resolve_effect_row(root_eff);
+        let (effects, _) = resolved_eff.flatten();
+
+        Ok((InferredType { scheme, effects }, float_spans))
     }
 
     fn check_with_mode(
@@ -853,6 +936,109 @@ impl Unifier {
         }
     }
 
+    /// Records the previous state onto the WAM undo trail when backtracking is
+    /// active (`trail_depth > 0`) and updates `ty_vars[id.0]` in `O(1)`.
+    #[inline]
+    pub(super) fn set_ty_var(&mut self, id: TyVarId, new_state: TyVarState) {
+        if self.trail_depth > 0 {
+            let old = core::mem::replace(&mut self.ty_vars[id.0], new_state);
+            self.ty_trail.push((id.0, old));
+        } else {
+            self.ty_vars[id.0] = new_state;
+        }
+    }
+
+    /// Records the previous state onto the WAM undo trail when backtracking is
+    /// active (`trail_depth > 0`) and updates `row_vars[id.0]` in `O(1)`.
+    #[inline]
+    pub(super) fn set_row_var(&mut self, id: RowVarId, new_state: RowVarState) {
+        if self.trail_depth > 0 {
+            let old = core::mem::replace(&mut self.row_vars[id.0], new_state);
+            self.row_trail.push((id.0, old));
+        } else {
+            self.row_vars[id.0] = new_state;
+        }
+    }
+
+    /// Lowers an unbound type variable's level to at most `max_level` while
+    /// recording the mutation onto the WAM undo trail if active.
+    #[inline]
+    pub(super) fn lower_ty_var_level(&mut self, id: TyVarId, max_level: usize) {
+        if let TyVarState::Unbound { level, kind } = self.ty_vars[id.0] {
+            if level > max_level {
+                self.set_ty_var(
+                    id,
+                    TyVarState::Unbound {
+                        level: max_level,
+                        kind,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Lowers an unbound row variable's level to at most `max_level` while
+    /// recording the mutation onto the WAM undo trail if active.
+    #[inline]
+    pub(super) fn lower_row_var_level(&mut self, id: RowVarId, max_level: usize) {
+        match &self.row_vars[id.0] {
+            RowVarState::UnboundEffect { level } if *level > max_level => {
+                self.set_row_var(id, RowVarState::UnboundEffect { level: max_level });
+            }
+            RowVarState::UnboundField { level, homogeneous } if *level > max_level => {
+                let hom = homogeneous.clone();
+                self.set_row_var(
+                    id,
+                    RowVarState::UnboundField {
+                        level: max_level,
+                        homogeneous: hom,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn begin_trail(&mut self) -> TrailMark {
+        self.trail_depth += 1;
+        TrailMark {
+            ty_trail_len: self.ty_trail.len(),
+            row_trail_len: self.row_trail.len(),
+            ty_vars_len: self.ty_vars.len(),
+            row_vars_len: self.row_vars.len(),
+        }
+    }
+
+    pub(super) fn commit_trail(&mut self, _mark: TrailMark) {
+        self.trail_depth -= 1;
+        if self.trail_depth == 0 {
+            self.ty_trail.clear();
+            self.row_trail.clear();
+        }
+    }
+
+    pub(super) fn rollback_trail(&mut self, mark: TrailMark) {
+        while self.ty_trail.len() > mark.ty_trail_len {
+            let (idx, prev) = self.ty_trail.pop().unwrap();
+            if idx < mark.ty_vars_len {
+                self.ty_vars[idx] = prev;
+            }
+        }
+        while self.row_trail.len() > mark.row_trail_len {
+            let (idx, prev) = self.row_trail.pop().unwrap();
+            if idx < mark.row_vars_len {
+                self.row_vars[idx] = prev;
+            }
+        }
+        self.ty_vars.truncate(mark.ty_vars_len);
+        self.row_vars.truncate(mark.row_vars_len);
+        self.trail_depth -= 1;
+        if self.trail_depth == 0 {
+            self.ty_trail.clear();
+            self.row_trail.clear();
+        }
+    }
+
     /// Defaults any unbound `VarKind::Fractional` variable strictly above
     /// `min_level_exclusive` to exact `Ty::Rat` so polymorphic decimal literals
     /// (`0.1`, `19.99`) resolve deterministically to exact `Rat` unless
@@ -866,7 +1052,7 @@ impl Unifier {
             } = self.ty_vars[idx]
             {
                 if level > min_level_exclusive {
-                    self.ty_vars[idx] = TyVarState::Link(Ty::Rat);
+                    self.set_ty_var(TyVarId(idx), TyVarState::Link(Ty::Rat));
                 }
             }
         }
@@ -952,11 +1138,7 @@ impl Unifier {
             | Ty::ProtocolHandle { .. }
             | Ty::Skolem(_, _) => {}
             Ty::Var(id) => {
-                if let TyVarState::Unbound { level, .. } = &mut self.ty_vars[id.0] {
-                    if *level > max_level {
-                        *level = max_level;
-                    }
-                }
+                self.lower_ty_var_level(id, max_level);
             }
             Ty::Tuple(elems) => {
                 for e in &elems {
@@ -973,11 +1155,7 @@ impl Unifier {
                 self.clamp_levels(&ret, max_level);
                 let (_, tail) = self.flatten_effect_row(&effect);
                 if let Some(rv) = tail {
-                    if let RowVarState::UnboundEffect { level } = &mut self.row_vars[rv.0] {
-                        if *level > max_level {
-                            *level = max_level;
-                        }
-                    }
+                    self.lower_row_var_level(rv, max_level);
                 }
             }
             Ty::Record(row) | Ty::Variant(row) => {
@@ -986,13 +1164,9 @@ impl Unifier {
                     self.clamp_levels(v, max_level);
                 }
                 if let Some(rv) = tail {
-                    let hom_ty = match &mut self.row_vars[rv.0] {
-                        RowVarState::UnboundField { level, homogeneous } => {
-                            if *level > max_level {
-                                *level = max_level;
-                            }
-                            homogeneous.clone()
-                        }
+                    self.lower_row_var_level(rv, max_level);
+                    let hom_ty = match &self.row_vars[rv.0] {
+                        RowVarState::UnboundField { homogeneous, .. } => homogeneous.clone(),
                         _ => None,
                     };
                     if let Some(elem_ty) = hom_ty {
@@ -1052,9 +1226,14 @@ impl Unifier {
                             span,
                         )
                     })?;
-                if let RowVarState::UnboundField { homogeneous, .. } = &mut self.row_vars[fresh_rv.0]
-                {
-                    *homogeneous = Some(inst_elem);
+                if let RowVarState::UnboundField { level, .. } = self.row_vars[fresh_rv.0] {
+                    self.set_row_var(
+                        fresh_rv,
+                        RowVarState::UnboundField {
+                            level,
+                            homogeneous: Some(inst_elem),
+                        },
+                    );
                 }
             }
         }

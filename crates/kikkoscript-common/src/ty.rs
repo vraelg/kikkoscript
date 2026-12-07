@@ -232,7 +232,8 @@ pub enum Ty {
 }
 
 impl Ty {
-    /// Constructs a canonical flattened, deduplicated union type.
+    /// Constructs a canonical flattened, deduplicated, deterministically sorted
+    /// union type so `Int | String` and `String | Int` are structurally equal.
     /// Collapses single-member unions back to the member itself.
     pub fn union(members: Vec<Ty>) -> Ty {
         let mut flat = Vec::new();
@@ -253,11 +254,141 @@ impl Ty {
         for m in members {
             push_flat(m, &mut flat);
         }
+        flat.sort_by(ty_canonical_cmp);
+        flat.dedup();
         if flat.len() == 1 {
             flat.pop().unwrap()
         } else {
             Ty::Union(flat)
         }
+    }
+}
+
+fn ty_discriminant(ty: &Ty) -> u8 {
+    match ty {
+        Ty::Unit => 0,
+        Ty::Bool => 1,
+        Ty::Int => 2,
+        Ty::Float => 3,
+        Ty::Rat => 4,
+        Ty::String => 5,
+        Ty::Bytes => 6,
+        Ty::FloatArray => 7,
+        Ty::Regex => 8,
+        Ty::Tuple(_) => 9,
+        Ty::List(_) => 10,
+        Ty::Set(_) => 11,
+        Ty::Map(_, _) => 12,
+        Ty::Record(_) => 13,
+        Ty::Variant(_) => 14,
+        Ty::Named(_, _) => 15,
+        Ty::Function { .. } => 16,
+        Ty::EffectHandle { .. } => 17,
+        Ty::ProtocolHandle { .. } => 18,
+        Ty::Skolem(_, _) => 19,
+        Ty::Var(_) => 20,
+        Ty::Union(_) => 21,
+    }
+}
+
+fn field_row_cmp(a: &FieldRow, b: &FieldRow) -> core::cmp::Ordering {
+    let (fa, ta) = a.flatten();
+    let (fb, tb) = b.flatten();
+    for ((ka, va), (kb, vb)) in fa.iter().zip(fb.iter()) {
+        let ord = ka.cmp(kb).then_with(|| ty_canonical_cmp(va, vb));
+        if ord != core::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    fa.len().cmp(&fb.len()).then_with(|| ta.cmp(&tb))
+}
+
+fn effect_row_cmp(a: &EffectRow, b: &EffectRow) -> core::cmp::Ordering {
+    let (ea, ta) = a.flatten();
+    let (eb, tb) = b.flatten();
+    ea.cmp(&eb).then_with(|| ta.cmp(&tb))
+}
+
+/// Deterministic structural total ordering over [`Ty`] values used to keep
+/// [`Ty::Union`] member sets canonical (`A | B == B | A`).
+pub fn ty_canonical_cmp(a: &Ty, b: &Ty) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    let da = ty_discriminant(a);
+    let db = ty_discriminant(b);
+    if da != db {
+        return da.cmp(&db);
+    }
+    match (a, b) {
+        (Ty::Unit, Ty::Unit)
+        | (Ty::Bool, Ty::Bool)
+        | (Ty::Int, Ty::Int)
+        | (Ty::Float, Ty::Float)
+        | (Ty::Rat, Ty::Rat)
+        | (Ty::String, Ty::String)
+        | (Ty::Bytes, Ty::Bytes)
+        | (Ty::FloatArray, Ty::FloatArray)
+        | (Ty::Regex, Ty::Regex) => Ordering::Equal,
+        (Ty::Var(x), Ty::Var(y)) => x.cmp(y),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) | (Ty::Union(xs), Ty::Union(ys)) => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                let ord = ty_canonical_cmp(x, y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            xs.len().cmp(&ys.len())
+        }
+        (Ty::List(x), Ty::List(y)) | (Ty::Set(x), Ty::Set(y)) => ty_canonical_cmp(x, y),
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+            ty_canonical_cmp(k1, k2).then_with(|| ty_canonical_cmp(v1, v2))
+        }
+        (Ty::Record(r1), Ty::Record(r2)) | (Ty::Variant(r1), Ty::Variant(r2)) => {
+            field_row_cmp(r1, r2)
+        }
+        (Ty::Named(n1, a1), Ty::Named(n2, a2)) => n1.cmp(n2).then_with(|| {
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                let ord = ty_canonical_cmp(x, y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a1.len().cmp(&a2.len())
+        }),
+        (
+            Ty::Function {
+                arg: a1,
+                ret: r1,
+                effect: e1,
+            },
+            Ty::Function {
+                arg: a2,
+                ret: r2,
+                effect: e2,
+            },
+        ) => ty_canonical_cmp(a1, a2)
+            .then_with(|| ty_canonical_cmp(r1, r2))
+            .then_with(|| effect_row_cmp(e1, e2)),
+        (
+            Ty::EffectHandle {
+                tag: t1,
+                arg: a1,
+                ret: r1,
+            },
+            Ty::EffectHandle {
+                tag: t2,
+                arg: a2,
+                ret: r2,
+            },
+        ) => t1
+            .cmp(t2)
+            .then_with(|| ty_canonical_cmp(a1, a2))
+            .then_with(|| ty_canonical_cmp(r1, r2)),
+        (
+            Ty::ProtocolHandle { id: i1, name: n1 },
+            Ty::ProtocolHandle { id: i2, name: n2 },
+        ) => i1.cmp(i2).then_with(|| n1.cmp(n2)),
+        (Ty::Skolem(i1, n1), Ty::Skolem(i2, n2)) => i1.cmp(i2).then_with(|| n1.cmp(n2)),
+        _ => Ordering::Equal,
     }
 }
 

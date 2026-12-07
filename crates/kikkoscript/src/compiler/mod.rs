@@ -161,6 +161,17 @@ pub fn compile_ast(
     compile_cst(cst, symbols)
 }
 
+#[inline(always)]
+pub(crate) fn compile_ast_with_float_spans(
+    ast: Spanned<AST>,
+    symbols: HashMap<String, SharedSymbol>,
+    float_spans: Arc<HashSet<(usize, usize, usize)>>,
+) -> Result<Arc<Lambda>, Syntax> {
+    let cst = Desugarer::desugar(ast)?;
+    let (sst, scope) = Hoister::hoist(cst, symbols)?;
+    Compiler::compile_with_float_spans(sst, scope, float_spans)
+}
+
 /// Runs desugaring, hoisting, and static Hindley-Milner + Rémy row + effect-row
 /// type inference on an [`AST`], returning its inferred type and residual
 /// effects without generating bytecode.

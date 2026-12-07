@@ -229,11 +229,14 @@ impl Unifier {
             };
             let joined_kind = var_kind.join(other_kind);
             let min_level = var_level.min(other_level);
-            self.ty_vars[other.0] = TyVarState::Unbound {
-                level: min_level,
-                kind: joined_kind,
-            };
-            self.ty_vars[var.0] = TyVarState::Link(Ty::Var(other));
+            self.set_ty_var(
+                other,
+                TyVarState::Unbound {
+                    level: min_level,
+                    kind: joined_kind,
+                },
+            );
+            self.set_ty_var(var, TyVarState::Link(Ty::Var(other)));
             return Ok(());
         }
 
@@ -279,7 +282,7 @@ impl Unifier {
         }
 
         self.occurs_and_adjust_ty(var, var_level, &target, span)?;
-        self.ty_vars[var.0] = TyVarState::Link(target);
+        self.set_ty_var(var, TyVarState::Link(target));
         Ok(())
     }
 
@@ -307,11 +310,7 @@ impl Unifier {
                         span,
                     ));
                 }
-                if let TyVarState::Unbound { level, .. } = &mut self.ty_vars[id.0] {
-                    if *level > target_level {
-                        *level = target_level;
-                    }
-                }
+                self.lower_ty_var_level(id, target_level);
                 Ok(())
             }
             Ty::Tuple(elems) => {
@@ -332,11 +331,7 @@ impl Unifier {
                 self.occurs_and_adjust_ty(target_var, target_level, &ret, span)?;
                 let (_, tail) = self.flatten_effect_row(&effect);
                 if let Some(rv) = tail {
-                    if let RowVarState::UnboundEffect { level } = &mut self.row_vars[rv.0] {
-                        if *level > target_level {
-                            *level = target_level;
-                        }
-                    }
+                    self.lower_row_var_level(rv, target_level);
                 }
                 Ok(())
             }
@@ -346,15 +341,8 @@ impl Unifier {
                     self.occurs_and_adjust_ty(target_var, target_level, v, span)?;
                 }
                 if let Some(rv) = tail {
-                    let hom_ty = match &mut self.row_vars[rv.0] {
-                        RowVarState::UnboundField { level, homogeneous } => {
-                            if *level > target_level {
-                                *level = target_level;
-                            }
-                            homogeneous.clone()
-                        }
-                        _ => None,
-                    };
+                    self.lower_row_var_level(rv, target_level);
+                    let hom_ty = self.field_row_homogeneous(rv);
                     if let Some(elem_ty) = hom_ty {
                         self.occurs_and_adjust_ty(target_var, target_level, &elem_ty, span)?;
                     }
@@ -401,11 +389,7 @@ impl Unifier {
             | Ty::ProtocolHandle { .. }
             | Ty::Skolem(_, _) => Ok(()),
             Ty::Var(id) => {
-                if let TyVarState::Unbound { level, .. } = &mut self.ty_vars[id.0] {
-                    if *level > target_level {
-                        *level = target_level;
-                    }
-                }
+                self.lower_ty_var_level(id, target_level);
                 Ok(())
             }
             Ty::Tuple(elems) => {
@@ -432,11 +416,7 @@ impl Unifier {
                             span,
                         ));
                     }
-                    if let RowVarState::UnboundEffect { level } = &mut self.row_vars[rv.0] {
-                        if *level > target_level {
-                            *level = target_level;
-                        }
-                    }
+                    self.lower_row_var_level(rv, target_level);
                 }
                 Ok(())
             }
@@ -449,15 +429,8 @@ impl Unifier {
                             span,
                         ));
                     }
-                    let hom_ty = match &mut self.row_vars[rv.0] {
-                        RowVarState::UnboundField { level, homogeneous } => {
-                            if *level > target_level {
-                                *level = target_level;
-                            }
-                            homogeneous.clone()
-                        }
-                        _ => None,
-                    };
+                    self.lower_row_var_level(rv, target_level);
+                    let hom_ty = self.field_row_homogeneous(rv);
                     if let Some(elem_ty) = hom_ty {
                         self.occurs_row_in_ty(target_row, target_level, &elem_ty, span)?;
                     }
@@ -501,29 +474,49 @@ impl Unifier {
         }
     }
 
-    fn field_row_homogeneous(&self, rv: RowVarId) -> Option<Ty> {
+    pub(super) fn field_row_homogeneous(&self, rv: RowVarId) -> Option<Ty> {
         match &self.row_vars[rv.0] {
             RowVarState::UnboundField { homogeneous, .. } => homogeneous.clone(),
             _ => None,
         }
     }
 
-    fn attach_homogeneous(
+    pub(super) fn attach_homogeneous(
         &mut self,
         rv: RowVarId,
         elem_ty: Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        match &mut self.row_vars[rv.0] {
-            RowVarState::UnboundField { homogeneous, .. } => {
-                if let Some(existing) = homogeneous.clone() {
-                    self.unify(&existing, &elem_ty, span)?;
+        let state = self.row_vars[rv.0].clone();
+        match state {
+            RowVarState::UnboundField { level, homogeneous } => {
+                if let Some(existing) = homogeneous {
+                    if self.hybrid_unions && self.ty_contains_union(&elem_ty) {
+                        self.check_subtype(&existing, &elem_ty, span)?;
+                    } else if self.hybrid_unions && self.ty_contains_union(&existing) {
+                        self.check_subtype(&elem_ty, &existing, span)?;
+                        self.set_row_var(
+                            rv,
+                            RowVarState::UnboundField {
+                                level,
+                                homogeneous: Some(elem_ty),
+                            },
+                        );
+                    } else {
+                        self.unify(&existing, &elem_ty, span)?;
+                    }
                 } else {
-                    *homogeneous = Some(elem_ty);
+                    self.set_row_var(
+                        rv,
+                        RowVarState::UnboundField {
+                            level,
+                            homogeneous: Some(elem_ty),
+                        },
+                    );
                 }
                 Ok(())
             }
-            RowVarState::SkolemField { name, .. } => Err(Syntax::error(
+            RowVarState::SkolemField { name } => Err(Syntax::error(
                 &format!(
                     "Cannot assume abstract `{}` has homogeneous field types",
                     name
@@ -531,10 +524,13 @@ impl Unifier {
                 span,
             )),
             RowVarState::LinkField(next) => {
-                let next = next.clone();
                 let (fields, tail) = self.flatten_field_row(&next);
                 for ty in fields.values() {
-                    self.unify(ty, &elem_ty, span)?;
+                    if self.hybrid_unions && self.ty_contains_union(&elem_ty) {
+                        self.check_subtype(ty, &elem_ty, span)?;
+                    } else {
+                        self.unify(ty, &elem_ty, span)?;
+                    }
                 }
                 if let Some(tail_rv) = tail {
                     self.attach_homogeneous(tail_rv, elem_ty, span)?;
@@ -554,7 +550,11 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         if let Some(elem_ty) = self.field_row_homogeneous(rv) {
             for ty in fields.values() {
-                self.unify(ty, &elem_ty, span)?;
+                if self.hybrid_unions && self.ty_contains_union(&elem_ty) {
+                    self.check_subtype(ty, &elem_ty, span)?;
+                } else {
+                    self.unify(ty, &elem_ty, span)?;
+                }
             }
             if let Some(tail_rv) = next_tail {
                 self.attach_homogeneous(tail_rv, elem_ty, span)?;
@@ -659,14 +659,14 @@ impl Unifier {
                             if let Some(hom2) = self.field_row_homogeneous(v2) {
                                 self.attach_homogeneous(v1, hom2, span)?;
                             }
-                            self.row_vars[v2.0] = RowVarState::LinkField(FieldRow::Var(v1));
+                            self.set_row_var(v2, RowVarState::LinkField(FieldRow::Var(v1)));
                             Ok(())
                         }
                         (None, Some(_)) => {
                             if let Some(hom1) = self.field_row_homogeneous(v1) {
                                 self.attach_homogeneous(v2, hom1, span)?;
                             }
-                            self.row_vars[v1.0] = RowVarState::LinkField(FieldRow::Var(v2));
+                            self.set_row_var(v1, RowVarState::LinkField(FieldRow::Var(v2)));
                             Ok(())
                         }
                         (None, None) => {
@@ -681,11 +681,14 @@ impl Unifier {
                                 (Some(a), None) | (None, Some(a)) => Some(a),
                                 (None, None) => None,
                             };
-                            self.row_vars[v2.0] = RowVarState::UnboundField {
-                                level: min_lvl,
-                                homogeneous: merged_hom,
-                            };
-                            self.row_vars[v1.0] = RowVarState::LinkField(FieldRow::Var(v2));
+                            self.set_row_var(
+                                v2,
+                                RowVarState::UnboundField {
+                                    level: min_lvl,
+                                    homogeneous: merged_hom,
+                                },
+                            );
+                            self.set_row_var(v1, RowVarState::LinkField(FieldRow::Var(v2)));
                             Ok(())
                         }
                     }
@@ -697,7 +700,7 @@ impl Unifier {
                             span,
                         ));
                     }
-                    self.row_vars[v.0] = RowVarState::LinkField(FieldRow::Empty);
+                    self.set_row_var(v, RowVarState::LinkField(FieldRow::Empty));
                     Ok(())
                 }
             },
@@ -728,19 +731,17 @@ impl Unifier {
                         homogeneous: None,
                     });
                     self.enforce_homogeneous_on_fields(v2, &only1, Some(fresh_id), span)?;
-                    self.row_vars[v2.0] =
-                        RowVarState::LinkField(FieldRow::from_fields(only1, Some(fresh_id)));
+                    self.set_row_var(
+                        v2,
+                        RowVarState::LinkField(FieldRow::from_fields(only1, Some(fresh_id))),
+                    );
                     return Ok(());
                 }
                 if let Some(v1) = tail1 {
-                    if let RowVarState::UnboundField { level, .. } = &mut self.row_vars[v1.0] {
-                        if *level > lvl2 {
-                            *level = lvl2;
-                        }
-                    }
+                    self.lower_row_var_level(v1, lvl2);
                 }
                 self.enforce_homogeneous_on_fields(v2, &only1, tail1, span)?;
-                self.row_vars[v2.0] = RowVarState::LinkField(FieldRow::from_fields(only1, tail1));
+                self.set_row_var(v2, RowVarState::LinkField(FieldRow::from_fields(only1, tail1)));
                 Ok(())
             }
             (true, false) => {
@@ -770,19 +771,17 @@ impl Unifier {
                         homogeneous: None,
                     });
                     self.enforce_homogeneous_on_fields(v1, &only2, Some(fresh_id), span)?;
-                    self.row_vars[v1.0] =
-                        RowVarState::LinkField(FieldRow::from_fields(only2, Some(fresh_id)));
+                    self.set_row_var(
+                        v1,
+                        RowVarState::LinkField(FieldRow::from_fields(only2, Some(fresh_id))),
+                    );
                     return Ok(());
                 }
                 if let Some(v2) = tail2 {
-                    if let RowVarState::UnboundField { level, .. } = &mut self.row_vars[v2.0] {
-                        if *level > lvl1 {
-                            *level = lvl1;
-                        }
-                    }
+                    self.lower_row_var_level(v2, lvl1);
                 }
                 self.enforce_homogeneous_on_fields(v1, &only2, tail2, span)?;
-                self.row_vars[v1.0] = RowVarState::LinkField(FieldRow::from_fields(only2, tail2));
+                self.set_row_var(v1, RowVarState::LinkField(FieldRow::from_fields(only2, tail2)));
                 Ok(())
             }
             (false, false) => {
@@ -834,8 +833,10 @@ impl Unifier {
                         homogeneous: None,
                     });
                     self.enforce_homogeneous_on_fields(v1, &combined, Some(fresh_id), span)?;
-                    self.row_vars[v1.0] =
-                        RowVarState::LinkField(FieldRow::from_fields(combined, Some(fresh_id)));
+                    self.set_row_var(
+                        v1,
+                        RowVarState::LinkField(FieldRow::from_fields(combined, Some(fresh_id))),
+                    );
                     return Ok(());
                 }
                 let fresh_id = RowVarId(self.row_vars.len());
@@ -845,10 +846,14 @@ impl Unifier {
                 });
                 self.enforce_homogeneous_on_fields(v1, &only2, Some(fresh_id), span)?;
                 self.enforce_homogeneous_on_fields(v2, &only1, Some(fresh_id), span)?;
-                self.row_vars[v1.0] =
-                    RowVarState::LinkField(FieldRow::from_fields(only2, Some(fresh_id)));
-                self.row_vars[v2.0] =
-                    RowVarState::LinkField(FieldRow::from_fields(only1, Some(fresh_id)));
+                self.set_row_var(
+                    v1,
+                    RowVarState::LinkField(FieldRow::from_fields(only2, Some(fresh_id))),
+                );
+                self.set_row_var(
+                    v2,
+                    RowVarState::LinkField(FieldRow::from_fields(only1, Some(fresh_id))),
+                );
                 Ok(())
             }
         }
@@ -881,12 +886,12 @@ impl Unifier {
                 (Some(v1), Some(v2)) if v1 == v2 => Ok(()),
                 (Some(v1), Some(v2)) => {
                     let min_lvl = self.row_level(v1).min(self.row_level(v2));
-                    self.row_vars[v2.0] = RowVarState::UnboundEffect { level: min_lvl };
-                    self.row_vars[v1.0] = RowVarState::LinkEffect(EffectRow::Var(v2));
+                    self.set_row_var(v2, RowVarState::UnboundEffect { level: min_lvl });
+                    self.set_row_var(v1, RowVarState::LinkEffect(EffectRow::Var(v2)));
                     Ok(())
                 }
                 (Some(v), None) | (None, Some(v)) => {
-                    self.row_vars[v.0] = RowVarState::LinkEffect(EffectRow::Empty);
+                    self.set_row_var(v, RowVarState::LinkEffect(EffectRow::Empty));
                     Ok(())
                 }
             },
@@ -899,9 +904,9 @@ impl Unifier {
                 }
                 if let Some(v1) = tail1 {
                     let min_lvl = self.row_level(v1).min(self.row_level(v2));
-                    self.row_vars[v1.0] = RowVarState::UnboundEffect { level: min_lvl };
+                    self.set_row_var(v1, RowVarState::UnboundEffect { level: min_lvl });
                 }
-                self.row_vars[v2.0] = RowVarState::LinkEffect(EffectRow::from_tags(only1, tail1));
+                self.set_row_var(v2, RowVarState::LinkEffect(EffectRow::from_tags(only1, tail1)));
                 Ok(())
             }
             (true, false) => {
@@ -913,9 +918,9 @@ impl Unifier {
                 }
                 if let Some(v2) = tail2 {
                     let min_lvl = self.row_level(v2).min(self.row_level(v1));
-                    self.row_vars[v2.0] = RowVarState::UnboundEffect { level: min_lvl };
+                    self.set_row_var(v2, RowVarState::UnboundEffect { level: min_lvl });
                 }
-                self.row_vars[v1.0] = RowVarState::LinkEffect(EffectRow::from_tags(only2, tail2));
+                self.set_row_var(v1, RowVarState::LinkEffect(EffectRow::from_tags(only2, tail2)));
                 Ok(())
             }
             (false, false) => {
@@ -932,10 +937,14 @@ impl Unifier {
                 let min_lvl = self.row_level(v1).min(self.row_level(v2));
                 self.row_vars
                     .push(RowVarState::UnboundEffect { level: min_lvl });
-                self.row_vars[v1.0] =
-                    RowVarState::LinkEffect(EffectRow::from_tags(only2, Some(fresh_id)));
-                self.row_vars[v2.0] =
-                    RowVarState::LinkEffect(EffectRow::from_tags(only1, Some(fresh_id)));
+                self.set_row_var(
+                    v1,
+                    RowVarState::LinkEffect(EffectRow::from_tags(only2, Some(fresh_id))),
+                );
+                self.set_row_var(
+                    v2,
+                    RowVarState::LinkEffect(EffectRow::from_tags(only1, Some(fresh_id))),
+                );
                 Ok(())
             }
         }

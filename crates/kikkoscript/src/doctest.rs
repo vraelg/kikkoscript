@@ -24,12 +24,13 @@ use core::fmt::Write as _;
 
 use crate::{
     common::{data::Data, effect::Effect as RaisedEffect, Source},
+    compat::HashSet,
     kernel::{Choice, Show, Write},
     prelude::{
-        compile_with_prelude, typecheck_with_prelude, typecheck_with_prelude_hybrid,
-        typecheck_with_prelude_union,
+        typecheck_with_prelude, typecheck_with_prelude_and_floats, typecheck_with_prelude_union,
     },
-    vm::fiber::{Fiber, ResumeSignal, Step},
+    session::Session,
+    vm::fiber::ResumeSignal,
 };
 
 /// Default VM step budget per doctest to prevent runaway loops in docs.
@@ -390,42 +391,40 @@ fn handle_doctest_effect(effect: &mut RaisedEffect, out: &mut String) -> Option<
     None
 }
 
-fn check_and_compile(
+fn check_doctest(
     source: alloc::sync::Arc<Source>,
     mode: DocTestMode,
-) -> Result<crate::Closure, String> {
+) -> Result<Option<HashSet<(usize, usize, usize)>>, String> {
     if mode.union_types {
-        typecheck_with_prelude_union(alloc::sync::Arc::clone(&source))
-            .map_err(|e| e.to_string())?;
-    } else if mode.hybrid_types {
-        typecheck_with_prelude_hybrid(alloc::sync::Arc::clone(&source))
-            .map_err(|e| e.to_string())?;
+        typecheck_with_prelude_union(source).map_err(|e| e.to_string())?;
+        Ok(None)
     } else {
-        typecheck_with_prelude(alloc::sync::Arc::clone(&source)).map_err(|e| e.to_string())?;
+        let (_, float_spans) =
+            typecheck_with_prelude_and_floats(source, mode.hybrid_types).map_err(|e| e.to_string())?;
+        Ok(Some(float_spans))
     }
-    compile_with_prelude(source).map_err(|e| e.to_string())
 }
 
-fn execute_doctest_closure(closure: crate::Closure) -> Result<Data, String> {
-    let mut fiber = Fiber::init(closure)
-        .with_step_budget(DOCTEST_STEP_BUDGET)
-        .with_max_frames(DOCTEST_MAX_FRAMES);
+fn execute_doctest_source(
+    source: alloc::sync::Arc<Source>,
+    float_spans: Option<HashSet<(usize, usize, usize)>>,
+) -> Result<Data, String> {
+    let mut session = Session::with_prelude().map_err(|e| e.to_string())?;
     let mut captured = String::new();
-    let mut input: Option<ResumeSignal> = None;
-
-    loop {
-        match fiber.resume_signal(input) {
-            Ok(Step::Done(val)) => return Ok(val),
-            Ok(Step::Effect(mut eff)) => {
+    session
+        .eval_source_with_limits_and_floats(
+            source,
+            DOCTEST_STEP_BUDGET,
+            DOCTEST_MAX_FRAMES,
+            float_spans.map(alloc::sync::Arc::new),
+            |mut eff, _| {
                 if let Some(val) = handle_doctest_effect(&mut eff, &mut captured) {
-                    input = Some(ResumeSignal::Value(val));
-                    continue;
+                    return Ok(ResumeSignal::Value(val));
                 }
-                return Err(format_condition_failure(&eff));
-            }
-            Err(trace) => return Err(trace.to_string()),
-        }
-    }
+                Err(format_condition_failure(&eff))
+            },
+        )
+        .map_err(|e| e.to_string())
 }
 
 /// Runs a single [`DocTest`], optionally preceded by `preamble` (for `##`
@@ -447,10 +446,10 @@ pub fn run_doctest(label: &str, test: &DocTest, preamble: Option<&str>) -> DocTe
     };
     let source = Source::named(&combined, &format!("{}:line {}", label, test.line));
 
-    let compiled = check_and_compile(source, test.mode);
+    let checked = check_doctest(alloc::sync::Arc::clone(&source), test.mode);
 
     if test.mode.compile_fail {
-        let outcome = match compiled {
+        let outcome = match checked {
             Err(_) => DocTestOutcome::Passed,
             Ok(_) => DocTestOutcome::Failed(
                 "doctest marked `compile_fail` unexpectedly compiled and type-checked".to_string(),
@@ -463,8 +462,8 @@ pub fn run_doctest(label: &str, test: &DocTest, preamble: Option<&str>) -> DocTe
         };
     }
 
-    let closure = match compiled {
-        Ok(c) => c,
+    let float_spans = match checked {
+        Ok(fs) => fs,
         Err(err) => {
             let outcome = if test.mode.should_fail {
                 DocTestOutcome::Passed
@@ -495,7 +494,7 @@ pub fn run_doctest(label: &str, test: &DocTest, preamble: Option<&str>) -> DocTe
         };
     }
 
-    let outcome = match execute_doctest_closure(closure) {
+    let outcome = match execute_doctest_source(source, float_spans) {
         Ok(_) if test.mode.should_fail => DocTestOutcome::Failed(
             "doctest marked `should_fail` unexpectedly succeeded without error".to_string(),
         ),
@@ -653,5 +652,24 @@ doc-str = Q:to/MD/
         assert_eq!(results.len(), 2);
         assert!(results[0].is_passed(), "{:?}", results[0]);
         assert!(results[1].is_passed(), "{:?}", results[1]);
+    }
+
+    #[test]
+    fn runs_sixty_doctests_rapidly_via_cached_prelude_snapshots() {
+        let mut md = String::new();
+        for i in 0..60 {
+            let _ = writeln!(
+                md,
+                "```kk,hybrid\nv: Int | String = if {} {{ {} }} else {{ \"s\" }}\nassert-eq (if is-int v {{ v + 1 }} else {{ 0 }}, {})\n```\n",
+                if i % 2 == 0 { "True" } else { "False" },
+                i,
+                if i % 2 == 0 { i + 1 } else { 0 }
+            );
+        }
+        let results = run_markdown_doctests("scale.md", &md);
+        assert_eq!(results.len(), 60);
+        for res in &results {
+            assert!(res.is_passed(), "snippet failed: {:?}", res);
+        }
     }
 }

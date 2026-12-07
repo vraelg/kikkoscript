@@ -16,7 +16,10 @@ use crate::{
         Source, Spanned,
     },
     compat::*,
-    compiler::{compile_ast, typecheck_ast, Expander, Lexer, MacroModule, Parser, Reader, Syntax},
+    compiler::{
+        compile_ast, compile_ast_with_float_spans, typecheck_ast, Expander, Lexer, MacroModule,
+        Parser, Reader, Syntax,
+    },
     construct::{
         symbol::SharedSymbol,
         tree::{Base, Lambda, Pattern, UseItems, AST},
@@ -78,16 +81,62 @@ impl Session {
 
     /// Creates a [`Session`] with KikkoScript's built-in standard prelude
     /// compiled and evaluated once into the persistent environment.
+    ///
+    /// Under `feature = "std"`, clones an immutable `OnceLock`-cached post-prelude
+    /// snapshot in microseconds instead of re-compiling and re-running `prelude.kk`.
     pub fn with_prelude() -> Result<Self, SessionError> {
-        let mut session = Session::new();
-        session.eval_source(prelude_source(), |eff, _| {
-            if eff.is_warning() {
-                Ok(ResumeSignal::Value(Data::Unit))
-            } else {
-                Err(eff.format_unhandled())
-            }
-        })?;
-        Ok(session)
+        #[cfg(feature = "std")]
+        {
+            use std::sync::OnceLock;
+            static PRELUDE_SESSION: OnceLock<Box<Session>> = OnceLock::new();
+            let cached = PRELUDE_SESSION.get_or_init(|| {
+                let mut session = Session::new();
+                session
+                    .eval_source(prelude_source(), |eff, _| {
+                        if eff.is_warning() {
+                            Ok(ResumeSignal::Value(Data::Unit))
+                        } else {
+                            Err(eff.format_unhandled())
+                        }
+                    })
+                    .expect("built-in prelude.kk must evaluate cleanly into Session");
+                Box::new(session)
+            });
+            return Ok((**cached).clone());
+        }
+
+        #[cfg(not(feature = "std"))]
+        {
+            let mut session = Session::new();
+            session.eval_source(prelude_source(), |eff, _| {
+                if eff.is_warning() {
+                    Ok(ResumeSignal::Value(Data::Unit))
+                } else {
+                    Err(eff.format_unhandled())
+                }
+            })?;
+            Ok(session)
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn cached_std_concurrency_session() -> &'static Session {
+        use std::sync::OnceLock;
+        static STD_CONC_SESSION: OnceLock<Box<Session>> = OnceLock::new();
+        STD_CONC_SESSION.get_or_init(|| {
+            let mut session = Session::with_prelude()
+                .expect("built-in prelude.kk must evaluate cleanly into Session");
+            session
+                .eval_source(std_concurrency_source(), |eff, _| {
+                    if eff.is_warning() {
+                        Ok(ResumeSignal::Value(Data::Unit))
+                    } else {
+                        Err(eff.format_unhandled())
+                    }
+                })
+                .expect("built-in std_concurrency.kk must evaluate cleanly into Session");
+            Box::new(session)
+        })
     }
 
     /// Clears all persisted values, mutable bindings, and macros.
@@ -191,25 +240,71 @@ impl Session {
     where
         F: FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     {
-        self.eval_source_inner(source, &mut on_effect)
+        self.eval_source_entry(source, None, None, &mut on_effect)
     }
 
-    fn eval_source_inner(
+    pub(crate) fn eval_source_with_limits_and_floats<F>(
         &mut self,
         source: Arc<Source>,
+        step_budget: usize,
+        max_frames: usize,
+        float_spans: Option<Arc<HashSet<(usize, usize, usize)>>>,
+        mut on_effect: F,
+    ) -> Result<Data, SessionError>
+    where
+        F: FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
+    {
+        self.eval_source_entry(source, Some((step_budget, max_frames)), float_spans, &mut on_effect)
+    }
+
+    fn eval_source_entry(
+        &mut self,
+        source: Arc<Source>,
+        limits: Option<(usize, usize)>,
+        float_spans: Option<Arc<HashSet<(usize, usize, usize)>>>,
         on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     ) -> Result<Data, SessionError> {
         let tokens = Lexer::lex(Arc::clone(&source))?;
         if tokens_reference_std_concurrency(&tokens) && !self.values.contains_key("std") {
-            let mut default_handler = |eff: RaisedEffect, _: &Session| {
-                if eff.is_warning() {
-                    Ok(ResumeSignal::Value(Data::Unit))
-                } else {
-                    Err(eff.format_unhandled())
+            #[cfg(feature = "std")]
+            {
+                let conc = Self::cached_std_concurrency_session();
+                if let Some(std_val) = conc.values.get("std") {
+                    self.values.insert("std".to_string(), std_val.clone());
+                    self.type_history.push(std_concurrency_source());
                 }
-            };
-            self.eval_source_inner(std_concurrency_source(), &mut default_handler)?;
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                let mut default_handler = |eff: RaisedEffect, _: &Session| {
+                    if eff.is_warning() {
+                        Ok(ResumeSignal::Value(Data::Unit))
+                    } else {
+                        Err(eff.format_unhandled())
+                    }
+                };
+                let conc_tokens = Lexer::lex(std_concurrency_source())?;
+                self.eval_tokens_inner(
+                    std_concurrency_source(),
+                    conc_tokens,
+                    None,
+                    None,
+                    &mut default_handler,
+                )?;
+            }
         }
+        self.eval_tokens_inner(source, tokens, limits, float_spans, on_effect)
+    }
+
+    #[inline(never)]
+    fn eval_tokens_inner(
+        &mut self,
+        source: Arc<Source>,
+        tokens: Spanned<crate::construct::token::Tokens>,
+        limits: Option<(usize, usize)>,
+        float_spans: Option<Arc<HashSet<(usize, usize, usize)>>>,
+        on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
+    ) -> Result<Data, SessionError> {
         let tree = Reader::read(tokens)?;
         let (expanded, new_macros) = Expander::expand_with_env(tree, &self.macros)?;
 
@@ -387,7 +482,10 @@ impl Session {
             user_span.clone(),
         );
 
-        let outer_lambda = compile_ast(wrapper_lambda, symbols)?;
+        let outer_lambda = match float_spans {
+            Some(spans) => compile_ast_with_float_spans(wrapper_lambda, symbols, spans)?,
+            None => compile_ast(wrapper_lambda, symbols)?,
+        };
         let wrapper_closure = match Fiber::init(Closure::wrap(outer_lambda)).eval()? {
             Data::Closure(c) => *c,
             other => unreachable!("Expected compiled REPL wrapper Closure, found {:?}", other),
@@ -399,6 +497,11 @@ impl Session {
             Data::record(self.values.clone()),
             user_span.clone(),
         );
+        if let Some((step_budget, max_frames)) = limits {
+            fiber = fiber
+                .with_step_budget(step_budget)
+                .with_max_frames(max_frames);
+        }
         let mut step = fiber.resume_signal(None)?;
         let final_val = loop {
             match step {

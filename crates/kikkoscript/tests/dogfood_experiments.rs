@@ -979,3 +979,356 @@ left-rec-caught = handle {
         redos_err
     );
 }
+
+#[test]
+fn hybrid_b_hardening_soundness_bidirectional_castagna_and_dos_caps() {
+    let eval_hybrid = |code: &str| -> Data {
+        let closure = kikkoscript::compile_with_prelude(Source::source(code))
+            .expect("Hybrid B snippet must compile");
+        kikkoscript::run(closure).expect("Hybrid B snippet must evaluate cleanly")
+    };
+
+    // 1. Canonical Ty::Union sorting (`String | Int` == `Int | String`)
+    let t1 = kikkoscript::typecheck_with_prelude_hybrid(Source::source(
+        "f = (x: String | Int) -> x\nf",
+    ))
+    .expect("canonical union must check");
+    let t2 = kikkoscript::typecheck_with_prelude_hybrid(Source::source(
+        "f = (x: Int | String) -> x\nf",
+    ))
+    .expect("canonical union must check");
+    assert_eq!(t1.to_string(), t2.to_string());
+    assert_eq!(t1.to_string(), "(Int | String) -> Int | String");
+
+    // 2. P0 Soundness #1: reject occurrence narrowing on `mut` union bindings
+    let mut_narrow_exploit = r#"
+mut x: Int | String = 42
+clobber = () -> { x := "boom"; () }
+if is-int x {
+    clobber ()
+    x + 1
+} else {
+    0
+}
+"#;
+    assert!(
+        kikkoscript::typecheck_with_prelude_hybrid(Source::source(mut_narrow_exploit)).is_err(),
+        "Hybrid B must reject narrowed arithmetic on a mutable union binding"
+    );
+
+    // Immutable snapshot `v = x` narrows soundly even when `x` is mutable
+    let mut_snapshot_safe = r#"
+mut x: Int | String = 42
+clobber = () -> { x := "boom"; () }
+v = x
+if is-int v {
+    clobber ()
+    v + 1
+} else {
+    0
+}
+"#;
+    kikkoscript::typecheck_with_prelude_hybrid(Source::source(mut_snapshot_safe))
+        .expect("immutable snapshot of mutable union must narrow safely");
+    assert_eq!(eval_hybrid(mut_snapshot_safe), Data::Integer(43));
+
+    // Non-narrowing `if is-int mut_x` still works cleanly
+    let mut_check_only = r#"
+mut x: Int | String = 42
+if is-int x { "int" } else { "str" }
+"#;
+    kikkoscript::typecheck_with_prelude_hybrid(Source::source(mut_check_only))
+        .expect("testing is-int on mut union without narrowed use must succeed");
+
+    // 3. P0 Soundness #2: open-row `record-to-map` tail homogeneity check
+    let open_row_exploit = r#"
+f = r -> {
+    m: Map String (Int | String) = record-to-map r
+    m
+}
+f { a: 1, bad: True }
+"#;
+    assert!(
+        kikkoscript::typecheck_with_prelude_hybrid(Source::source(open_row_exploit)).is_err(),
+        "Hybrid B must reject Bool flowing through open-row record-to-map into Map String (Int | String)"
+    );
+
+    let open_row_valid = r#"
+f = r -> {
+    m: Map String (Int | String) = record-to-map r
+    m
+}
+m = f { a: 1, b: "ok" }
+map-count m
+"#;
+    kikkoscript::typecheck_with_prelude_hybrid(Source::source(open_row_valid))
+        .expect("polymorphic open-row record-to-map with valid union fields must pass");
+    assert_eq!(eval_hybrid(open_row_valid), Data::Integer(2));
+
+    // 4. P0 DoS guard: deeply nested right-union backtracking halts cleanly at depth cap
+    let mut dos_code = String::from("type U0 = Int | String\n");
+    let mut deep_val = "True".to_string();
+    for i in 1..=14 {
+        dos_code.push_str(&format!("type U{} = [U{}] | Float\n", i, i - 1));
+        deep_val = format!("[{}]", deep_val);
+    }
+    dos_code.push_str(&format!("x: U14 = {}\nx\n", deep_val));
+    let dos_err = kikkoscript::typecheck_with_prelude_hybrid(Source::source(&dos_code))
+        .expect_err("deep union backtracking must fail cleanly within depth cap");
+    assert!(
+        dos_err.to_string().contains("backtracking depth"),
+        "expected backtracking depth guard error, got: {}",
+        dos_err
+    );
+
+    // 5. P1 Bidirectional propagation: handle, restart, record update, list +,
+    //    compound Pattern::Typed, generic polymorphic calls, and ADT constructors
+    let bidir_code = r#"
+effect Ask
+
+handled: Int | String = handle {
+    if Ask () { 42 } else { "from-body" }
+} {
+    | Ask _ -> "from-handler"
+}
+
+restarted: Int | String = restart {
+    42
+} {
+    | use-str s -> "recovered"
+}
+
+base = { host: "localhost", port: 80 }
+updated: { host: String, port: Int | String } = { ..base, port: "8080" }
+
+joined: [Int | String] = [1] + ["two"]
+
+(p1, p2): (Int | String, Int | String) = (if True { 1 } else { "a" }, if False { 2 } else { "b" })
+(q1: Int | String, q2: Int) = (if False { 1 } else { "q" }, 9)
+
+wrap = x -> [x]
+wrapped: [Int | String] = wrap (if True { 7 } else { "seven" })
+
+m1: Map String (Int | String) = map-from [("a", 1), ("b", "two")]
+m2: Map String (Int | String) = map-assoc (m1, "c", 3)
+s1: Set (Int | String) = set-from [1, "two"]
+
+type Boxed a = | Boxed a
+b1: Boxed (Int | String) = Boxed (if True { 10 } else { "ten" })
+
+(
+    handled,
+    restarted,
+    updated.port,
+    count joined,
+    p1,
+    p2,
+    q1,
+    q2,
+    count wrapped,
+    map-count m2,
+    set-count s1,
+    match b1 { | Boxed v -> if is-int v { v } else { 0 } },
+)
+"#;
+    kikkoscript::typecheck_with_prelude_hybrid(Source::source(bidir_code))
+        .expect("bidirectional propagation across handle, restart, record update, +, Pattern::Typed, and polymorphic calls must pass");
+    assert_eq!(
+        eval_hybrid(bidir_code),
+        Data::tuple(vec![
+            Data::string("from-handler"),
+            Data::Integer(42),
+            Data::string("8080"),
+            Data::Integer(2),
+            Data::Integer(1),
+            Data::string("b"),
+            Data::string("q"),
+            Data::Integer(9),
+            Data::Integer(1),
+            Data::Integer(3),
+            Data::Integer(2),
+            Data::Integer(10),
+        ])
+    );
+
+    // 6. P1 Occurrence typing: `not`, `and`, dead-branch diagnostic, Castagna
+    //    structural subtraction, and `is-bytes`/`is-f64-array`/`is-regex`
+    let occurrence_code = r#"
+not-narrow = (x: Int | String) -> if not (is-string x) {
+    x + 1
+} else {
+    str-len x
+}
+
+and-narrow = (x: Int | String) -> if and (is-string x) (str-len x > 2) {
+    str-len x
+} else {
+    0
+}
+
+castagna-bool = (x: Bool | Int | String) -> match x {
+    | True  -> 1
+    | False -> 0
+    | n if is-int n -> n
+    | s if is-string s -> str-len s
+}
+
+castagna-list = (x: [Int] | String) -> match x {
+    | [] -> 0
+    | [h, .._] -> h
+    | s if is-string s -> str-len s
+}
+
+castagna-rec-tup = (x: { host: String, port: Int } | (Int, Int) | String) -> match x {
+    | { host, port } -> str-len host + port
+    | (a, b) -> a + b
+    | s if is-string s -> str-len s
+}
+
+narrow-bytes = (x: Bytes | String) -> if is-bytes x { bytes-len x } else { str-len x }
+narrow-f64 = (x: F64Array | [Float]) -> if is-f64-array x { f64-len x } else { count x }
+narrow-rx = (x: Regex | String) -> if is-regex x {
+    match regex-match (x, "123") { | Some m -> str-len m.text | None -> 0 }
+} else {
+    str-len x
+}
+
+(
+    not-narrow 10,
+    not-narrow "abc",
+    and-narrow "hello",
+    and-narrow 99,
+    castagna-bool True,
+    castagna-list [42, 7],
+    castagna-rec-tup { host: "kk", port: 80 },
+    castagna-rec-tup (3, 4),
+    narrow-bytes (bytes-from-str "hi"),
+    narrow-f64 (f64-from-list [1.0, 2.0, 3.0]),
+    narrow-rx (Qr{ <digit>+ }),
+)
+"#;
+    kikkoscript::typecheck_with_prelude_hybrid(Source::source(occurrence_code))
+        .expect("occurrence typing with not, and, Castagna structural subtraction, and bytes/f64/regex predicates must pass");
+    assert_eq!(
+        eval_hybrid(occurrence_code),
+        Data::tuple(vec![
+            Data::Integer(11),
+            Data::Integer(3),
+            Data::Integer(5),
+            Data::Integer(0),
+            Data::Integer(1),
+            Data::Integer(42),
+            Data::Integer(82),
+            Data::Integer(7),
+            Data::Integer(2),
+            Data::Integer(3),
+            Data::Integer(3),
+        ])
+    );
+
+    // Dead-branch diagnostic on impossible `is-bool` over `Int | String`
+    let impossible_guard = r#"
+f = (x: Int | String) -> if is-bool x { 1 } else { 2 }
+f 1
+"#;
+    let dead_err = kikkoscript::typecheck_with_prelude_hybrid(Source::source(impossible_guard))
+        .expect_err("impossible type guard on union must be rejected");
+    assert!(
+        dead_err.to_string().contains("Impossible type guard"),
+        "expected Impossible type guard diagnostic, got: {}",
+        dead_err
+    );
+
+    // `and` else-branch MUST NOT unsoundly narrow `x`
+    let bad_and_else = r#"
+f = (x: Int | String) -> if and (is-string x) (str-len x > 0) {
+    str-len x
+} else {
+    x + 1
+}
+f ""
+"#;
+    assert!(
+        kikkoscript::typecheck_with_prelude_hybrid(Source::source(bad_and_else)).is_err(),
+        "else branch of conjunctive guard must NOT narrow x to Int"
+    );
+
+    // 7. Formatter idempotence on Hybrid B union annotations
+    let union_fmt_src = r#"type Fact-Val = Int | String | Bool
+
+normalize = (x: Int | String | Bool) -> match x {
+    | True -> "true"
+    | False -> "false"
+    | n if is-int n -> to-string n
+    | s if is-string s -> s
+}
+
+cfg: Map String (Int | String) = map-from [("port", 443), ("host", "kikko")]
+"#;
+    let formatted = kikkoscript::format_source(union_fmt_src)
+        .expect("formatter must handle Hybrid B union annotations cleanly");
+    assert_eq!(
+        kikkoscript::format_source(&formatted).unwrap(),
+        formatted,
+        "formatting Hybrid B union annotations must be idempotent"
+    );
+}
+
+#[test]
+fn proptest_hybrid_b_soundness_fuzzer() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
+    let arb_lit = prop_oneof![
+        any::<i16>().prop_map(|n| n.to_string()),
+        Just("True".to_string()),
+        Just("False".to_string()),
+        Just("\"abc\"".to_string()),
+        Just("()".to_string()),
+    ];
+
+    let arb_prog = (
+        any::<bool>(),
+        arb_lit.clone(),
+        arb_lit.clone(),
+        prop_oneof![
+            Just("Int | String"),
+            Just("Int | Bool"),
+            Just("String | Bool"),
+            Just("Int | String | Bool"),
+        ],
+        prop_oneof![
+            Just("is-int"),
+            Just("is-string"),
+            Just("is-bool"),
+        ],
+        any::<bool>(),
+    )
+        .prop_map(|(flag, a, b, union_ty, pred, use_not)| {
+            let cond = if flag { "True" } else { "False" };
+            let guard = if use_not {
+                format!("not ({} v)", pred)
+            } else {
+                format!("{} v", pred)
+            };
+            format!(
+                "v: {} = if {} {{ {} }} else {{ {} }}\nif {} {{ to-string v }} else {{ to-string v }}\n",
+                union_ty, cond, a, b, guard
+            )
+        });
+
+    let mut runner = TestRunner::new(Config::with_cases(48));
+    runner
+        .run(&arb_prog, |src| {
+            let checked = kikkoscript::typecheck_with_prelude_hybrid(Source::source(&src));
+            if checked.is_ok() {
+                let closure = kikkoscript::compile_with_prelude(Source::source(&src))
+                    .expect("Hybrid B well-typed program must compile");
+                let val = kikkoscript::run(closure)
+                    .expect("Hybrid B well-typed program must evaluate without runtime type crash");
+                prop_assert!(matches!(val, Data::String(_)));
+            }
+            Ok(())
+        })
+        .expect("Hybrid B proptest soundness fuzzer must never find a runtime type error");
+}

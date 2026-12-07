@@ -7,12 +7,17 @@
 //! hygienic macros (`when`, `unless`, `and`, `or`).
 
 use crate::{
-    common::{closure::Closure, lambda::Lambda, ty::InferredType, Module, Source, Spanned},
+    common::{
+        closure::Closure,
+        lambda::Lambda,
+        ty::{EffectRow, InferredType},
+        Module, Source, Spanned,
+    },
     compat::*,
     compiler::{
         build_module_block, compile_ast, compile_ast_checked, typecheck_ast, typecheck_ast_hybrid,
-        typecheck_ast_union, typecheck_ast_union_with_config, Expander, InferredUnionType, Lexer,
-        MacroModule, Parser, Reader, Syntax, UnionCheckConfig,
+        typecheck_ast_union, typecheck_ast_union_with_config, Desugarer, Expander, Hoister,
+        InferredUnionType, Lexer, MacroModule, Parser, Reader, Syntax, Unifier, UnionCheckConfig,
     },
     construct::{
         symbol::SharedSymbol,
@@ -296,17 +301,121 @@ pub fn compile_source_with_prelude(source: Arc<Source>) -> Result<Arc<Lambda>, S
     compile_ast(combined, symbols)
 }
 
+#[cfg(feature = "std")]
+struct PreludeTypeBaseline {
+    hoister: Hoister,
+    unifier: Unifier,
+    root_eff: EffectRow,
+    symbols: HashMap<String, SharedSymbol>,
+    macros: MacroModule,
+}
+
+#[cfg(feature = "std")]
+#[inline(never)]
+fn build_prelude_type_baseline(
+    with_std_concurrency: bool,
+    hybrid_unions: bool,
+) -> Box<PreludeTypeBaseline> {
+    let mut symbols = HashMap::new();
+    let (stmts, macros) = if with_std_concurrency {
+        parse_prelude_with_std_concurrency(&mut symbols)
+            .expect("built-in prelude + std.concurrency must parse cleanly")
+    } else {
+        parse_prelude(&mut symbols).expect("built-in prelude must parse cleanly")
+    };
+    let span = stmts
+        .last()
+        .map(|s| s.span.clone())
+        .unwrap_or_else(|| crate::common::Span::point(&prelude_source(), 0));
+    let prelude_ast = Spanned::new(AST::Base(Base::Block(stmts)), span);
+    let prelude_cst = Desugarer::desugar(prelude_ast)
+        .expect("built-in prelude must desugar cleanly");
+    let (hoister, prelude_sst, meta) = Hoister::hoist_prefix(prelude_cst, symbols.clone())
+        .expect("built-in prelude must hoist cleanly");
+    let (unifier, root_eff) = Unifier::prelude_baseline(&prelude_sst, &meta, hybrid_unions)
+        .expect("built-in prelude must type-check cleanly");
+    Box::new(PreludeTypeBaseline {
+        hoister,
+        unifier,
+        root_eff,
+        symbols,
+        macros,
+    })
+}
+
+#[cfg(feature = "std")]
+fn cached_prelude_type_baseline(
+    with_std_concurrency: bool,
+    hybrid_unions: bool,
+) -> &'static PreludeTypeBaseline {
+    use std::sync::OnceLock;
+    match (with_std_concurrency, hybrid_unions) {
+        (false, false) => {
+            static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
+            CACHE.get_or_init(|| build_prelude_type_baseline(false, false))
+        }
+        (false, true) => {
+            static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
+            CACHE.get_or_init(|| build_prelude_type_baseline(false, true))
+        }
+        (true, false) => {
+            static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
+            CACHE.get_or_init(|| build_prelude_type_baseline(true, false))
+        }
+        (true, true) => {
+            static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
+            CACHE.get_or_init(|| build_prelude_type_baseline(true, true))
+        }
+    }
+}
+
+/// Statically type-checks `source` against the standard prelude, returning both
+/// the inferred type and any `Lit::Decimal` span keys resolved to `Ty::Float`.
+///
+/// Under `feature = "std"`, clones a cached post-prelude [`Hoister`] and
+/// [`Unifier`] snapshot so checking hundreds of snippets avoids re-checking
+/// `prelude.kk` on every call.
+pub(crate) fn typecheck_with_prelude_and_floats(
+    source: Arc<Source>,
+    hybrid_unions: bool,
+) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
+    #[cfg(feature = "std")]
+    {
+        let user_tokens = Lexer::lex(source)?;
+        let needs_concurrency = tokens_reference_std_concurrency(&user_tokens);
+        let base = cached_prelude_type_baseline(needs_concurrency, hybrid_unions);
+
+        let user_tree = Reader::read(user_tokens)?;
+        let (user_expanded, _) = Expander::expand_with_env(user_tree, &base.macros)?;
+        let mut symbols = base.symbols.clone();
+        let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
+        let user_cst = Desugarer::desugar(user_ast)?;
+
+        let mut hoister = base.hoister.clone();
+        let (user_sst, user_meta) = hoister.hoist_suffix(user_cst, symbols)?;
+
+        let mut unifier = base.unifier.clone();
+        return unifier.check_suffix(&user_sst, &user_meta, &base.root_eff);
+    }
+
+    #[cfg(not(feature = "std"))]
+    {
+        let (combined, symbols) = build_source_with_prelude_ast(source)?;
+        let cst = Desugarer::desugar(combined)?;
+        let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
+        Unifier::check_with_global_tys_and_resolutions(&sst, &meta, &BTreeMap::new(), hybrid_unions)
+    }
+}
+
 /// Statically type-checks `source` with the standard prelude in scope.
 pub fn typecheck_with_prelude(source: Arc<Source>) -> Result<InferredType, Syntax> {
-    let (combined, symbols) = build_source_with_prelude_ast(source)?;
-    typecheck_ast(combined, symbols)
+    Ok(typecheck_with_prelude_and_floats(source, false)?.0)
 }
 
 /// Statically type-checks `source` with the standard prelude using Dotty-style
 /// Hybrid B (strict HM inference + explicit opt-in unions + occurrence typing).
 pub fn typecheck_with_prelude_hybrid(source: Arc<Source>) -> Result<InferredType, Syntax> {
-    let (combined, symbols) = build_source_with_prelude_ast(source)?;
-    typecheck_ast_hybrid(combined, symbols)
+    Ok(typecheck_with_prelude_and_floats(source, true)?.0)
 }
 
 /// Statically type-checks `source` with the standard prelude using the

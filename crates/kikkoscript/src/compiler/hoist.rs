@@ -61,6 +61,7 @@ pub struct HoistMeta {
 /// 1. Local and nonlocal variables in each scope.
 /// 2. All variables declared.
 /// 3. Variables that have been used but not declared.
+#[derive(Clone)]
 pub struct Hoister {
     /// The unique local symbols in the current scope.
     scopes: Vec<Scope>,
@@ -162,6 +163,83 @@ impl Hoister {
         }
     }
 
+    /// Hoists a prefix block (such as `prelude.kk`) into a reusable root
+    /// [`Hoister`] snapshot without popping the root scope, enabling fast
+    /// incremental hoisting of user suffixes via [`Hoister::hoist_suffix`].
+    #[cfg(feature = "std")]
+    pub(crate) fn hoist_prefix(
+        tree: Spanned<CST>,
+        symbols: HashMap<String, SharedSymbol>,
+    ) -> Result<(Hoister, Spanned<SST>, HoistMeta), Syntax> {
+        let mut hoister = Hoister::new(symbols);
+        let sst = hoister.walk(tree)?;
+        hoister.check_unresolved()?;
+        let meta = hoister.snapshot_meta();
+        Ok((hoister, sst, meta))
+    }
+
+    /// Hoists a user `CST` suffix directly inside this cloned post-prelude
+    /// [`Hoister`], merging any newly interned user symbols and returning the
+    /// user `SST` and updated [`HoistMeta`].
+    #[cfg(feature = "std")]
+    pub(crate) fn hoist_suffix(
+        &mut self,
+        tree: Spanned<CST>,
+        symbols: HashMap<String, SharedSymbol>,
+    ) -> Result<(Spanned<SST>, HoistMeta), Syntax> {
+        for (name, shared) in symbols {
+            self.shared_names.entry(shared).or_insert(name);
+        }
+        let sst = self.walk(tree)?;
+        self.check_unresolved()?;
+        let meta = self.snapshot_meta();
+        Ok((sst, meta))
+    }
+
+    #[cfg(feature = "std")]
+    fn check_unresolved(&self) -> Result<(), Syntax> {
+        if self.unresolved_hoists.is_empty() {
+            return Ok(());
+        }
+        let num_unresolved = self.unresolved_hoists.len();
+        let mut error = Syntax::error_no_note(&format!(
+            "{} variable{} referenced before assignment",
+            num_unresolved,
+            if num_unresolved == 1 { "" } else { "s" }
+        ));
+        for (symbol, spanned) in self.unresolved_hoists.iter() {
+            let note = match self.shared_names.get(symbol) {
+                Some(name) if name.contains('-') => {
+                    let spaced = name.replace('-', " - ");
+                    Note::new_with_hint(
+                        &format!(
+                            "Identifiers support kebab-case (`{}`); put spaces around `-` for subtraction (`{}`)",
+                            name, spaced
+                        ),
+                        &spanned.span,
+                    )
+                }
+                _ => Note::new(spanned.span.clone()),
+            };
+            error = error.add_note(note);
+        }
+        Err(error)
+    }
+
+    #[cfg(feature = "std")]
+    fn snapshot_meta(&self) -> HoistMeta {
+        let mut symbol_names = HashMap::new();
+        for (unique, shared) in self.symbol_table.iter() {
+            if let Some(name) = self.shared_names.get(shared) {
+                symbol_names.insert(unique, name.clone());
+            }
+        }
+        HoistMeta {
+            mutable_symbols: self.mutable_symbols.clone(),
+            symbol_names,
+        }
+    }
+
     /// Enters a new scope, called when entering a new
     /// function.
     fn enter_scope(&mut self) {
@@ -234,28 +312,9 @@ impl Hoister {
                 }
             }
             CST::Base(Base::Tuple(tuple)) => self.tuple(tuple)?,
-            CST::Base(Base::List(items)) => {
-                let mut sst_items = Vec::with_capacity(items.len());
-                for item in items {
-                    sst_items.push(self.walk(item)?);
-                }
-                SST::Base(Base::List(sst_items))
-            }
-            CST::Base(Base::Record(fields)) => {
-                let mut sst_fields = Vec::with_capacity(fields.len());
-                for (name, val) in fields {
-                    sst_fields.push((name, self.walk(val)?));
-                }
-                SST::Base(Base::Record(sst_fields))
-            }
-            CST::Base(Base::RecordUpdate(base, fields)) => {
-                let sst_base = self.walk(*base)?;
-                let mut sst_fields = Vec::with_capacity(fields.len());
-                for (name, val) in fields {
-                    sst_fields.push((name, self.walk(val)?));
-                }
-                SST::Base(Base::RecordUpdate(Box::new(sst_base), sst_fields))
-            }
+            CST::Base(Base::List(items)) => self.hoist_list(items)?,
+            CST::Base(Base::Record(fields)) => self.hoist_record(fields)?,
+            CST::Base(Base::RecordUpdate(base, fields)) => self.hoist_record_update(*base, fields)?,
             CST::Base(Base::Field(rec, name)) => SST::Base(Base::field(self.walk(*rec)?, name)),
             CST::Base(Base::Assign(pattern, expression)) => {
                 self.assign(pattern, *expression, false)?
@@ -268,21 +327,12 @@ impl Hoister {
             }
             CST::Lambda(Lambda { arg, body }) => self.lambda(arg, *body)?,
             CST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg)?,
-            CST::Base(Base::BinOp(op, left, right)) => {
-                SST::Base(Base::binop(op, self.walk(*left)?, self.walk(*right)?))
-            }
+            CST::Base(Base::BinOp(op, left, right)) => self.hoist_binop(op, *left, *right)?,
             CST::Base(Base::UnaryOp(op, expr)) => {
                 SST::Base(Base::unary_op(op, self.walk(*expr)?))
             }
             CST::Base(Base::If(cond, then_branch, else_branch)) => {
-                let sst_cond = self.walk(*cond)?;
-                self.local_scope().enter_arm();
-                let sst_then = self.walk(*then_branch);
-                self.local_scope().exit_arm();
-                self.local_scope().enter_arm();
-                let sst_else = self.walk(*else_branch);
-                self.local_scope().exit_arm();
-                SST::Base(Base::if_expr(sst_cond, sst_then?, sst_else?))
+                self.hoist_if(*cond, *then_branch, *else_branch)?
             }
             CST::Base(Base::Match(scrutinee, arms)) => self.match_expr(*scrutinee, arms)?,
             CST::Base(Base::Module(body)) => self.module(*body)?,
@@ -293,57 +343,19 @@ impl Hoister {
             }
             CST::Base(Base::Builtin(b)) => SST::Base(Base::Builtin(b)),
             CST::Base(Base::TypeDecl(td)) => SST::Base(Base::TypeDecl(td)),
-            CST::Base(Base::Protocol(decl)) => {
-                let proto_unique = self.resolve_bind(decl.sym.item, false, false);
-                let mut methods = Vec::with_capacity(decl.methods.len());
-                for m in decl.methods {
-                    let m_unique = self.resolve_bind(m.sym.item, false, false);
-                    methods.push(ProtocolMethodSig {
-                        name: m.name,
-                        sym: Spanned::new(m_unique, m.sym.span),
-                        ty: m.ty,
-                    });
-                }
-                SST::Base(Base::Protocol(ProtocolDecl {
-                    name: decl.name,
-                    sym: Spanned::new(proto_unique, decl.sym.span),
-                    methods,
-                }))
-            }
+            CST::Base(Base::Protocol(decl)) => self.hoist_protocol(decl),
             CST::Base(Base::Extend {
                 target,
                 target_span,
                 protocol,
                 methods,
-            }) => {
-                let sst_proto = self.walk(*protocol)?;
-                let mut sst_methods = Vec::with_capacity(methods.len());
-                for (m_name, m_expr) in methods {
-                    sst_methods.push((m_name, self.walk(m_expr)?));
-                }
-                SST::Base(Base::Extend {
-                    target,
-                    target_span,
-                    protocol: Box::new(sst_proto),
-                    methods: sst_methods,
-                })
-            }
+            }) => self.hoist_extend(target, target_span, *protocol, methods)?,
             CST::Base(Base::TypeAscribe(expr, ty)) => {
                 SST::Base(Base::TypeAscribe(Box::new(self.walk(*expr)?), ty))
             }
             CST::Base(Base::Raise(expr)) => SST::Base(Base::Raise(Box::new(self.walk(*expr)?))),
             CST::Base(Base::Warn(expr)) => SST::Base(Base::Warn(Box::new(self.walk(*expr)?))),
-            CST::Base(Base::Defer(expr)) => {
-                let body_span = expr.span.clone();
-                self.enter_scope();
-                let sst_body = self.walk(*expr)?;
-                let scope = self.exit_scope().unwrap();
-                SST::ScopedDefer(ScopedLambda::new(
-                    Spanned::new(Pattern::Wildcard, body_span),
-                    sst_body,
-                    scope,
-                ))
-            }
+            CST::Base(Base::Defer(expr)) => self.hoist_defer(*expr)?,
             CST::Base(Base::Restart { body, arms }) => self.restart_expr(*body, arms)?,
             CST::Base(Base::Handle { body, arms, caps }) => {
                 self.handle_expr(*body, arms, caps)?
@@ -351,6 +363,118 @@ impl Hoister {
         };
 
         return Ok(Spanned::new(sst, tree.span));
+    }
+
+    #[inline(never)]
+    fn hoist_list(&mut self, items: Vec<Spanned<CST>>) -> Result<SST, Syntax> {
+        let mut sst_items = Vec::with_capacity(items.len());
+        for item in items {
+            sst_items.push(self.walk(item)?);
+        }
+        Ok(SST::Base(Base::List(sst_items)))
+    }
+
+    #[inline(never)]
+    fn hoist_record(&mut self, fields: Vec<(String, Spanned<CST>)>) -> Result<SST, Syntax> {
+        let mut sst_fields = Vec::with_capacity(fields.len());
+        for (name, val) in fields {
+            sst_fields.push((name, self.walk(val)?));
+        }
+        Ok(SST::Base(Base::Record(sst_fields)))
+    }
+
+    #[inline(never)]
+    fn hoist_record_update(
+        &mut self,
+        base: Spanned<CST>,
+        fields: Vec<(String, Spanned<CST>)>,
+    ) -> Result<SST, Syntax> {
+        let sst_base = self.walk(base)?;
+        let mut sst_fields = Vec::with_capacity(fields.len());
+        for (name, val) in fields {
+            sst_fields.push((name, self.walk(val)?));
+        }
+        Ok(SST::Base(Base::RecordUpdate(Box::new(sst_base), sst_fields)))
+    }
+
+    #[inline(never)]
+    fn hoist_binop(
+        &mut self,
+        op: crate::construct::tree::BinOp,
+        left: Spanned<CST>,
+        right: Spanned<CST>,
+    ) -> Result<SST, Syntax> {
+        Ok(SST::Base(Base::binop(op, self.walk(left)?, self.walk(right)?)))
+    }
+
+    #[inline(never)]
+    fn hoist_if(
+        &mut self,
+        cond: Spanned<CST>,
+        then_branch: Spanned<CST>,
+        else_branch: Spanned<CST>,
+    ) -> Result<SST, Syntax> {
+        let sst_cond = self.walk(cond)?;
+        self.local_scope().enter_arm();
+        let sst_then = self.walk(then_branch);
+        self.local_scope().exit_arm();
+        self.local_scope().enter_arm();
+        let sst_else = self.walk(else_branch);
+        self.local_scope().exit_arm();
+        Ok(SST::Base(Base::if_expr(sst_cond, sst_then?, sst_else?)))
+    }
+
+    #[inline(never)]
+    fn hoist_protocol(&mut self, decl: ProtocolDecl<SharedSymbol>) -> SST {
+        let proto_unique = self.resolve_bind(decl.sym.item, false, false);
+        let mut methods = Vec::with_capacity(decl.methods.len());
+        for m in decl.methods {
+            let m_unique = self.resolve_bind(m.sym.item, false, false);
+            methods.push(ProtocolMethodSig {
+                name: m.name,
+                sym: Spanned::new(m_unique, m.sym.span),
+                ty: m.ty,
+            });
+        }
+        SST::Base(Base::Protocol(ProtocolDecl {
+            name: decl.name,
+            sym: Spanned::new(proto_unique, decl.sym.span),
+            methods,
+        }))
+    }
+
+    #[inline(never)]
+    fn hoist_extend(
+        &mut self,
+        target: String,
+        target_span: Span,
+        protocol: Spanned<CST>,
+        methods: Vec<(String, Spanned<CST>)>,
+    ) -> Result<SST, Syntax> {
+        let sst_proto = self.walk(protocol)?;
+        let mut sst_methods = Vec::with_capacity(methods.len());
+        for (m_name, m_expr) in methods {
+            sst_methods.push((m_name, self.walk(m_expr)?));
+        }
+        Ok(SST::Base(Base::Extend {
+            target,
+            target_span,
+            protocol: Box::new(sst_proto),
+            methods: sst_methods,
+        }))
+    }
+
+    #[inline(never)]
+    fn hoist_defer(&mut self, expr: Spanned<CST>) -> Result<SST, Syntax> {
+        let body_span = expr.span.clone();
+        self.enter_scope();
+        let sst_body = self.walk(expr)?;
+        let scope = self.exit_scope().unwrap();
+        Ok(SST::ScopedDefer(ScopedLambda::new(
+            Spanned::new(Pattern::Wildcard, body_span),
+            sst_body,
+            scope,
+        )))
     }
 
     /// Walks a binding pattern, allocating fresh local `UniqueSymbol`s in the

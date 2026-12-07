@@ -6,27 +6,31 @@
 //! (`if flag { 443 } else { "8080" }`) remain immediate compile errors. Unions
 //! are introduced only through explicit type annotations (`Int | String`,
 //! `String | [String]`, `Map String (Int | String)`), verified bidirectionally,
-//! and safely narrowed via `is-*` type predicates in `if` and `match` guards.
+//! and safely narrowed via `is-*` type predicates (including `not` and `and`
+//! guards) and Castagna-style structural pattern subtraction in `if` and `match`.
 
 use crate::{
     common::{
         data::Builtin,
         lit::Lit,
         span::{Span, Spanned},
-        ty::{EffectRow, Scheme, Ty},
+        ty::{EffectRow, FieldRow, Scheme, Ty, VarKind},
     },
     compat::*,
     compiler::syntax::Syntax,
     construct::{
         symbol::UniqueSymbol,
-        tree::{Base, MatchArm, Pattern, ScopedLambda, SST},
+        tree::{Base, BinOp, MatchArm, Pattern, ScopedLambda, SST},
     },
 };
 
-use super::Unifier;
+use super::{
+    TypeDef, Unifier, MAX_HYBRID_BACKTRACK_DEPTH, MAX_HYBRID_CHECK_DEPTH,
+    MAX_HYBRID_SUBTYPE_DEPTH, MAX_UNIFY_STEPS,
+};
 
 /// Runtime type-test predicates recognized for flow-sensitive occurrence typing
-/// inside `if is-* x { ... } else { ... }` and `match` guards.
+/// inside `if` conditions and `match` guards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TypePred {
     Unit,
@@ -63,27 +67,139 @@ impl TypePred {
             _ => None,
         }
     }
-}
 
-/// Extracts `(symbol, pred)` from a condition like `is-string x`.
-pub(super) fn extract_type_guard(cond: &Spanned<SST>) -> Option<(UniqueSymbol, TypePred)> {
-    match &cond.item {
-        SST::Base(Base::Call(fun, arg)) => {
-            let pred = match &fun.item {
-                SST::Base(Base::Builtin(b)) => TypePred::from_builtin(*b)?,
-                _ => return None,
-            };
-            if let SST::Base(Base::Symbol(sym)) = &arg.item {
-                Some((*sym, pred))
-            } else {
-                None
-            }
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            TypePred::Unit => "Unit",
+            TypePred::Int => "Int",
+            TypePred::Float => "Float",
+            TypePred::Rat => "Rat",
+            TypePred::Bool => "Bool",
+            TypePred::String => "String",
+            TypePred::List => "List",
+            TypePred::Record => "Record",
+            TypePred::Map => "Map",
+            TypePred::Set => "Set",
+            TypePred::Bytes => "Bytes",
+            TypePred::FloatArray => "F64Array",
+            TypePred::Regex => "Regex",
         }
-        _ => None,
     }
 }
 
+/// Extracted flow-sensitive guard fact from an `if` condition or `match` guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AtomicGuard {
+    pub(super) sym: UniqueSymbol,
+    pub(super) pred: TypePred,
+    /// `false` for `is-* x`; `true` for `not (is-* x)`.
+    pub(super) negated: bool,
+}
+
+/// Describes what narrowing is sound in the `then` and `else` branches.
+#[derive(Debug, Clone)]
+pub(super) struct GuardNarrowing {
+    /// Atomic guards guaranteed true when the condition succeeds (`then` branch).
+    pub(super) then_guards: Vec<(AtomicGuard, Span)>,
+    /// Optional exact guard whose negation is guaranteed true when the condition
+    /// fails (`else` branch). Only populated for a single non-conjunctive guard
+    /// (`is-* x` or `not (is-* x)`), never for `and a b`.
+    pub(super) else_guard: Option<(AtomicGuard, Span)>,
+}
+
 impl Unifier {
+    /// Extracts a single `is-* x` or `not (is-* x)` atomic guard.
+    fn extract_atomic_guard(&self, cond: &Spanned<SST>) -> Option<(AtomicGuard, Span)> {
+        match &cond.item {
+            SST::Base(Base::Call(fun, arg)) => match &fun.item {
+                SST::Base(Base::Builtin(b)) => {
+                    let pred = TypePred::from_builtin(*b)?;
+                    if let SST::Base(Base::Symbol(sym)) = &arg.item {
+                        Some((
+                            AtomicGuard {
+                                sym: *sym,
+                                pred,
+                                negated: false,
+                            },
+                            cond.span.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                SST::Base(Base::Symbol(fn_sym))
+                    if self
+                        .symbol_names
+                        .get(fn_sym)
+                        .is_some_and(|n| n == "not") =>
+                {
+                    let (mut inner, span) = self.extract_atomic_guard(arg)?;
+                    inner.negated = !inner.negated;
+                    Some((inner, span))
+                }
+                _ => None,
+            },
+            // Support inlined negation `if inner { False } else { True }`.
+            SST::Base(Base::If(inner, then_b, else_b))
+                if is_bool_lit(&then_b.item, false) && is_bool_lit(&else_b.item, true) =>
+            {
+                let (mut g, span) = self.extract_atomic_guard(inner)?;
+                g.negated = !g.negated;
+                Some((g, span))
+            }
+            SST::Base(Base::Block(stmts)) if stmts.len() == 1 => {
+                self.extract_atomic_guard(&stmts[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// Extracts flow-sensitive narrowing facts from `is-* x`, `not (is-* x)`,
+    /// and conjunctive `and (is-* x) cond2` (which expands to
+    /// `if c1 { c2 } else { False }`).
+    fn extract_guard_narrowing(&self, cond: &Spanned<SST>) -> Option<GuardNarrowing> {
+        if let Some((g, span)) = self.extract_atomic_guard(cond) {
+            let flipped = AtomicGuard {
+                sym: g.sym,
+                pred: g.pred,
+                negated: !g.negated,
+            };
+            return Some(GuardNarrowing {
+                then_guards: vec![(g, span.clone())],
+                else_guard: Some((flipped, span)),
+            });
+        }
+
+        // Conjunctive `and c1 c2` expands to `if c1 { c2 } else { False }`.
+        let mut then_guards = Vec::new();
+        self.collect_conjunctive_guards(cond, &mut then_guards);
+        if then_guards.is_empty() {
+            None
+        } else {
+            Some(GuardNarrowing {
+                then_guards,
+                else_guard: None,
+            })
+        }
+    }
+
+    fn collect_conjunctive_guards(&self, cond: &Spanned<SST>, out: &mut Vec<(AtomicGuard, Span)>) {
+        if let Some(atom) = self.extract_atomic_guard(cond) {
+            out.push(atom);
+            return;
+        }
+        match &cond.item {
+            SST::Base(Base::If(c1, c2, else_b)) if is_bool_lit(&else_b.item, false) => {
+                self.collect_conjunctive_guards(c1, out);
+                self.collect_conjunctive_guards(c2, out);
+            }
+            SST::Base(Base::Block(stmts)) if stmts.len() == 1 => {
+                self.collect_conjunctive_guards(&stmts[0], out);
+            }
+            _ => {}
+        }
+    }
+
     /// Returns `true` if `ty` (after pruning links) contains any `Ty::Union`.
     pub(super) fn ty_contains_union(&self, ty: &Ty) -> bool {
         match self.prune_ty(ty) {
@@ -138,9 +254,34 @@ impl Unifier {
         (matched, rest)
     }
 
-    /// Checks `actual <: expected` in Hybrid B mode, using transactional
-    /// unification snapshots when checking against explicit `Ty::Union` members.
+    /// Checks `actual <: expected` in Hybrid B mode with bounded WAM-trail
+    /// backtracking, unification step metering, and recursion depth caps.
     pub(super) fn check_subtype(
+        &mut self,
+        actual: &Ty,
+        expected: &Ty,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        self.unify_steps += 1;
+        if self.unify_steps > MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking union subtype",
+                span,
+            ));
+        }
+        if self.hybrid_subtype_depth >= MAX_HYBRID_SUBTYPE_DEPTH {
+            return Err(Syntax::error(
+                "Union subtyping exceeded maximum recursion depth",
+                span,
+            ));
+        }
+        self.hybrid_subtype_depth += 1;
+        let res = self.check_subtype_inner(actual, expected, span);
+        self.hybrid_subtype_depth -= 1;
+        res
+    }
+
+    fn check_subtype_inner(
         &mut self,
         actual: &Ty,
         expected: &Ty,
@@ -157,7 +298,7 @@ impl Unifier {
 
         match (a, b) {
             // Passing a union into a polymorphic type variable (`is-int x`, `to-string x`, `id x`):
-            // bind directly (bind_ty_var still rejects `Addable` / `Numeric` vars soundly).
+            // bind directly (`bind_ty_var` still rejects `Addable`/`Numeric`/`Fractional` vars).
             (Ty::Union(lhs_members), Ty::Var(v)) => {
                 self.unify(&Ty::Union(lhs_members), &Ty::Var(v), span)
             }
@@ -169,27 +310,53 @@ impl Unifier {
                 Ok(())
             }
             // Right union: `lhs` must satisfy at least one member of `rhs_members`.
+            // Uses WAM-style undo trail (`O(mutations)` rollback) and a hard depth cap.
             (lhs, Ty::Union(rhs_members)) => {
                 if let Ty::Var(_) = lhs {
                     return self.unify(&lhs, &Ty::Union(rhs_members), span);
                 }
-                let snap_ty = self.ty_vars.clone();
-                let snap_row = self.row_vars.clone();
-                for candidate in &rhs_members {
-                    if self.check_subtype(&lhs, candidate, span).is_ok() {
-                        return Ok(());
-                    }
-                    self.ty_vars = snap_ty.clone();
-                    self.row_vars = snap_row.clone();
+                if self.hybrid_backtrack_depth >= MAX_HYBRID_BACKTRACK_DEPTH {
+                    return Err(Syntax::error(
+                        "Union subtyping exceeded maximum backtracking depth",
+                        span,
+                    ));
                 }
-                Err(Syntax::error(
-                    &format!(
-                        "Type mismatch: `{}` is not a member of union `{}`",
-                        self.resolve_ty(&lhs),
-                        self.resolve_ty(&Ty::Union(rhs_members))
-                    ),
-                    span,
-                ))
+                self.hybrid_backtrack_depth += 1;
+                let mut matched = false;
+                let mut budget_err: Option<Syntax> = None;
+                for candidate in &rhs_members {
+                    let mark = self.begin_trail();
+                    match self.check_subtype(&lhs, candidate, span) {
+                        Ok(()) => {
+                            self.commit_trail(mark);
+                            matched = true;
+                            break;
+                        }
+                        Err(err) => {
+                            self.rollback_trail(mark);
+                            if err.reason.contains("exceeded") {
+                                budget_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.hybrid_backtrack_depth -= 1;
+                if let Some(err) = budget_err {
+                    return Err(err);
+                }
+                if matched {
+                    Ok(())
+                } else {
+                    Err(Syntax::error(
+                        &format!(
+                            "Type mismatch: `{}` is not a member of union `{}`",
+                            self.resolve_ty(&lhs),
+                            self.resolve_ty(&Ty::Union(rhs_members))
+                        ),
+                        span,
+                    ))
+                }
             }
             (Ty::List(x), Ty::List(y)) | (Ty::Set(x), Ty::Set(y)) => {
                 self.check_subtype(&x, &y, span)
@@ -257,6 +424,15 @@ impl Unifier {
                             ));
                         }
                     }
+                    if let Some(t1_rv) = t1 {
+                        self.unify_field_row(&FieldRow::Var(t1_rv), &FieldRow::Empty, false, span)?;
+                    }
+                }
+                Ok(())
+            }
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.check_subtype(x, y, span)?;
                 }
                 Ok(())
             }
@@ -268,6 +444,31 @@ impl Unifier {
     /// explicit Hybrid B union (`Int | String`, `[Int | String]`,
     /// `Map String (Int | String)`, `Bool -> Int | String`, etc.).
     pub(super) fn check_expr(
+        &mut self,
+        expr: &Spanned<SST>,
+        expected: &Ty,
+        eff: &EffectRow,
+    ) -> Result<(), Syntax> {
+        self.unify_steps += 1;
+        if self.unify_steps > MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded complexity limit during bidirectional union checking",
+                &expr.span,
+            ));
+        }
+        if self.hybrid_check_depth >= MAX_HYBRID_CHECK_DEPTH {
+            return Err(Syntax::error(
+                "Bidirectional union checking exceeded maximum expression depth",
+                &expr.span,
+            ));
+        }
+        self.hybrid_check_depth += 1;
+        let res = self.check_expr_inner(expr, expected, eff);
+        self.hybrid_check_depth -= 1;
+        res
+    }
+
+    fn check_expr_inner(
         &mut self,
         expr: &Spanned<SST>,
         expected: &Ty,
@@ -302,6 +503,14 @@ impl Unifier {
                     eff,
                     &expr.span,
                 )?;
+                Ok(())
+            }
+            (SST::ScopedHandle(sh), _) => {
+                let _ = self.infer_handle_with_expected(sh, Some(&exp), eff, &expr.span)?;
+                Ok(())
+            }
+            (SST::ScopedRestart(sr), _) => {
+                let _ = self.infer_restart_with_expected(sr, Some(&exp), eff)?;
                 Ok(())
             }
             (
@@ -342,6 +551,11 @@ impl Unifier {
                 }
                 Ok(())
             }
+            // List concatenation `[1] + ["two"] : [Int | String]`
+            (SST::Base(Base::BinOp(BinOp::Add, left, right)), Ty::List(_)) => {
+                self.check_expr(left, &exp, eff)?;
+                self.check_expr(right, &exp, eff)
+            }
             (SST::Base(Base::Tuple(items)), Ty::Tuple(exp_elems))
                 if items.len() == exp_elems.len() =>
             {
@@ -378,54 +592,268 @@ impl Unifier {
                 }
                 Ok(())
             }
-            (SST::Base(Base::Call(fun, arg)), Ty::Map(k_exp, v_exp)) => match &fun.item {
-                SST::Base(Base::Builtin(Builtin::MapFrom)) => {
-                    let entries_exp = Ty::List(Box::new(Ty::Tuple(vec![
-                        (**k_exp).clone(),
-                        (**v_exp).clone(),
-                    ])));
-                    self.check_expr(arg, &entries_exp, eff)
+            // Record update `{ ..base, port: "8080" } : { host: String, port: Int | String }`
+            (SST::Base(Base::RecordUpdate(base, fields)), Ty::Record(row)) => {
+                let (exp_fields, exp_tail) = self.flatten_field_row(row);
+                let mut overridden = HashSet::new();
+                for (k, v) in fields {
+                    overridden.insert(k.as_str());
+                    if let Some(exp_v) = exp_fields.get(k) {
+                        self.check_expr(v, exp_v, eff)?;
+                    } else if exp_tail.is_some() {
+                        let _ = self.infer(v, eff)?;
+                    } else {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unexpected record update field `{}` (expected `{}`)",
+                                k,
+                                self.resolve_ty(&exp)
+                            ),
+                            &v.span,
+                        ));
+                    }
                 }
-                SST::Base(Base::Builtin(Builtin::MapAssoc)) => {
-                    let tuple_exp = Ty::Tuple(vec![
-                        exp.clone(),
-                        (**k_exp).clone(),
-                        (**v_exp).clone(),
-                    ]);
-                    self.check_expr(arg, &tuple_exp, eff)
-                }
-                SST::Base(Base::Builtin(Builtin::RecordToMap)) => {
-                    self.check_subtype(&Ty::String, k_exp, &expr.span)?;
-                    let rec_ty = self.infer(arg, eff)?;
-                    let open_row = self.fresh_field_row();
-                    self.unify(&rec_ty, &Ty::Record(open_row), &arg.span)?;
-                    if let Ty::Record(row) = self.prune_ty(&rec_ty) {
-                        let (fields, _) = self.flatten_field_row(&row);
-                        for (_, field_ty) in fields {
-                            self.check_subtype(&field_ty, v_exp, &arg.span)?;
+                let base_ty = self.infer(base, eff)?;
+                let open_row = self.fresh_field_row();
+                self.unify(&base_ty, &Ty::Record(open_row), &base.span)?;
+                if let Ty::Record(base_row) = self.prune_ty(&base_ty) {
+                    let (base_fields, base_tail) = self.flatten_field_row(&base_row);
+                    let mut missing_from_base = BTreeMap::new();
+                    for (req_k, exp_v) in &exp_fields {
+                        if overridden.contains(req_k.as_str()) {
+                            continue;
+                        }
+                        if let Some(base_v) = base_fields.get(req_k) {
+                            self.check_subtype(base_v, exp_v, &base.span)?;
+                        } else if base_tail.is_some() {
+                            missing_from_base.insert(req_k.clone(), exp_v.clone());
+                        } else {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Record update is missing required field `{}`",
+                                    req_k
+                                ),
+                                &expr.span,
+                            ));
                         }
                     }
-                    Ok(())
+                    if !missing_from_base.is_empty() {
+                        if let Some(bt) = base_tail {
+                            let next_tail = if exp_tail.is_some() {
+                                Some(self.fresh_field_row_var())
+                            } else {
+                                None
+                            };
+                            self.unify_field_row(
+                                &FieldRow::Var(bt),
+                                &FieldRow::from_fields(missing_from_base, next_tail),
+                                false,
+                                &base.span,
+                            )?;
+                        }
+                    } else if exp_tail.is_none() {
+                        if let Some(bt) = base_tail {
+                            self.unify_field_row(
+                                &FieldRow::Var(bt),
+                                &FieldRow::Empty,
+                                false,
+                                &base.span,
+                            )?;
+                        }
+                    }
+                    if exp_tail.is_none() {
+                        for k in base_fields.keys() {
+                            if !exp_fields.contains_key(k) {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Record `{}` has unexpected extra field `{}` (expected `{}`)",
+                                        self.resolve_ty(&base_ty),
+                                        k,
+                                        self.resolve_ty(&exp)
+                                    ),
+                                    &base.span,
+                                ));
+                            }
+                        }
+                    }
                 }
-                _ => {
+                Ok(())
+            }
+            // Label / ADT constructor checking (e.g. `Some (if flag { 1 } else { "x" }) : Option (Int | String)`).
+            (SST::Base(Base::Call(fun, arg)), Ty::Variant(row))
+                if matches!(&fun.item, SST::Base(Base::Label(_, _))) =>
+            {
+                let SST::Base(Base::Label(_, tag)) = &fun.item else {
+                    unreachable!()
+                };
+                let (fields, tail) = self.flatten_field_row(row);
+                if let Some(payload_exp) = fields.get(tag) {
+                    self.check_expr(arg, payload_exp, eff)
+                } else if tail.is_some() {
+                    let actual = self.infer(expr, eff)?;
+                    self.check_subtype(&actual, &exp, &expr.span)
+                } else {
+                    Err(Syntax::error(
+                        &format!(
+                            "Variant label `{}` is not permitted by `{}`",
+                            tag,
+                            self.resolve_ty(&exp)
+                        ),
+                        &expr.span,
+                    ))
+                }
+            }
+            (SST::Base(Base::Call(fun, arg)), Ty::Named(adt_name, args))
+                if matches!(&fun.item, SST::Base(Base::Label(_, _))) =>
+            {
+                let SST::Base(Base::Label(_, tag)) = &fun.item else {
+                    unreachable!()
+                };
+                if let Some(payload_exp) = self.adt_ctor_payload_ty(adt_name, args, tag)? {
+                    self.check_expr(arg, &payload_exp, eff)
+                } else {
                     let actual = self.infer(expr, eff)?;
                     self.check_subtype(&actual, &exp, &expr.span)
                 }
-            },
-            (SST::Base(Base::Call(fun, arg)), Ty::Set(elem_exp)) => match &fun.item {
-                SST::Base(Base::Builtin(Builtin::SetFrom)) => {
-                    let list_exp = Ty::List(elem_exp.clone());
-                    self.check_expr(arg, &list_exp, eff)
+            }
+            // Structural `record-to-map` lifts heterogeneous closed records OR
+            // homogeneously constrained open rows into `Map String (T1 | T2 | ...)`.
+            (SST::Base(Base::Call(fun, arg)), Ty::Map(k_exp, v_exp))
+                if matches!(&fun.item, SST::Base(Base::Builtin(Builtin::RecordToMap))) =>
+            {
+                self.check_subtype(&Ty::String, k_exp, &expr.span)?;
+                let rec_ty = self.infer(arg, eff)?;
+                match self.prune_ty(&rec_ty) {
+                    Ty::Record(row) => {
+                        let (fields, tail) = self.flatten_field_row(&row);
+                        for field_ty in fields.values() {
+                            self.check_subtype(field_ty, v_exp, &arg.span)?;
+                        }
+                        if let Some(tail_rv) = tail {
+                            // Soundness: every field unified into an open row tail
+                            // must satisfy `field_ty <: v_exp` (and skolem rows are rejected).
+                            self.attach_homogeneous(tail_rv, (**v_exp).clone(), &arg.span)?;
+                        }
+                        Ok(())
+                    }
+                    Ty::Var(_) => {
+                        let hom_rv = self.fresh_homogeneous_field_row_var((**v_exp).clone());
+                        self.unify(&rec_ty, &Ty::Record(FieldRow::Var(hom_rv)), &arg.span)
+                    }
+                    _ => {
+                        let open_row = self.fresh_field_row();
+                        self.unify(&rec_ty, &Ty::Record(open_row), &arg.span)
+                    }
                 }
-                _ => {
-                    let actual = self.infer(expr, eff)?;
-                    self.check_subtype(&actual, &exp, &expr.span)
+            }
+            // Generic bidirectional polymorphic call checking: propagates expected
+            // union types backwards through `map-from`, `map-assoc`, `set-from`,
+            // `id`, and user-defined polymorphic constructors uniformly.
+            (SST::Base(Base::Call(fun, arg)), _)
+                if !matches!(
+                    &fun.item,
+                    SST::Base(Base::Builtin(Builtin::RecordToMap | Builtin::SealProtocol))
+                        | SST::Base(Base::Label(_, _))
+                ) && !matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.invoke_restart_syms.contains(s)) =>
+            {
+                let fun_ty = self.infer(fun, eff)?;
+                match self.prune_ty(&fun_ty) {
+                    Ty::Function {
+                        arg: p_arg,
+                        ret: p_ret,
+                        effect: p_eff,
+                    } => {
+                        self.unify_effect_row(&p_eff, eff, &expr.span)?;
+                        let mark = self.begin_trail();
+                        let mut first_err: Option<Syntax> = None;
+                        if self.unify(&p_ret, &exp, &expr.span).is_ok() {
+                            let p_arg_pruned = self.prune_ty(&p_arg);
+                            match self.check_expr(arg, &p_arg_pruned, eff) {
+                                Ok(()) => {
+                                    self.commit_trail(mark);
+                                    return Ok(());
+                                }
+                                Err(err) => {
+                                    if self.ty_contains_union(&p_arg_pruned) {
+                                        first_err = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        self.rollback_trail(mark);
+
+                        let p_arg_pruned = self.prune_ty(&p_arg);
+                        let fallback = self
+                            .check_expr(arg, &p_arg_pruned, eff)
+                            .and_then(|()| self.check_subtype(&p_ret, &exp, &expr.span));
+                        match (fallback, first_err) {
+                            (Ok(()), _) => Ok(()),
+                            (Err(_), Some(err)) => Err(err),
+                            (Err(err), None) => Err(err),
+                        }
+                    }
+                    _ => {
+                        let actual = self.infer_call(fun, arg, eff, &expr.span)?;
+                        self.check_subtype(&actual, &exp, &expr.span)
+                    }
                 }
-            },
+            }
             (SST::Base(Base::TypeAscribe(inner, ty_expr)), _) => {
                 let ann_ty = self.resolve_type_expr(ty_expr)?;
                 self.check_expr(inner, &ann_ty, eff)?;
                 self.check_subtype(&ann_ty, &exp, &ty_expr.span)
+            }
+            // When checking a compound expression directly against a top-level
+            // `Ty::Union(members)`, try members transactionally if standard
+            // inference fails (e.g. `Some (if flag { 1 } else { "x" }) : Option (Int | String) | Bool`).
+            (
+                SST::Base(
+                    Base::List(_)
+                    | Base::Tuple(_)
+                    | Base::Record(_)
+                    | Base::RecordUpdate(_, _)
+                    | Base::Call(_, _)
+                    | Base::BinOp(BinOp::Add, _, _),
+                )
+                | SST::ScopedLambda(_),
+                Ty::Union(members),
+            ) => {
+                if self.hybrid_backtrack_depth >= MAX_HYBRID_BACKTRACK_DEPTH {
+                    return Err(Syntax::error(
+                        "Union checking exceeded maximum backtracking depth",
+                        &expr.span,
+                    ));
+                }
+                self.hybrid_backtrack_depth += 1;
+                let mut matched = false;
+                let mut budget_err: Option<Syntax> = None;
+                for candidate in members {
+                    let mark = self.begin_trail();
+                    match self.check_expr(expr, candidate, eff) {
+                        Ok(()) => {
+                            self.commit_trail(mark);
+                            matched = true;
+                            break;
+                        }
+                        Err(err) => {
+                            self.rollback_trail(mark);
+                            if err.reason.contains("exceeded") {
+                                budget_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.hybrid_backtrack_depth -= 1;
+                if let Some(err) = budget_err {
+                    return Err(err);
+                }
+                if matched {
+                    Ok(())
+                } else {
+                    let actual = self.infer(expr, eff)?;
+                    self.check_subtype(&actual, &exp, &expr.span)
+                }
             }
             _ => {
                 let actual = self.infer(expr, eff)?;
@@ -434,8 +862,87 @@ impl Unifier {
         }
     }
 
+    /// Instantiates the payload type of constructor `ctor` on ADT `adt_name`
+    /// applied to concrete `args` (if `adt_name` is a known ADT owning `ctor`).
+    fn adt_ctor_payload_ty(
+        &mut self,
+        adt_name: &str,
+        args: &[Ty],
+        ctor: &str,
+    ) -> Result<Option<Ty>, Syntax> {
+        let def = match self.type_defs.get(adt_name).cloned() {
+            Some(TypeDef::Adt(adt)) => adt,
+            _ => return Ok(None),
+        };
+        let Some(payload_opt) = def.constructors.get(ctor) else {
+            return Ok(None);
+        };
+        if def.params.len() != args.len() {
+            return Ok(None);
+        }
+        let Some(payload_expr) = payload_opt else {
+            return Ok(Some(Ty::Unit));
+        };
+        let mut scope = HashMap::new();
+        for (p, a) in def.params.iter().zip(args.iter()) {
+            scope.insert(*p, a.clone());
+        }
+        self.ann_var_scopes.push(scope);
+        let res = self.resolve_type_expr(payload_expr);
+        self.ann_var_scopes.pop();
+        res.map(Some)
+    }
+
+    /// Applies an atomic guard `(sym, pred, negated)` to `self.env`, validating
+    /// against dead/impossible union predicates and skipping mutable symbols
+    /// soundly. Returns `Some((sym, saved_scheme))` if `self.env` was narrowed.
+    fn apply_atomic_guard(
+        &mut self,
+        guard: AtomicGuard,
+        guard_span: &Span,
+    ) -> Result<Option<(UniqueSymbol, Scheme)>, Syntax> {
+        let Some(orig_scheme) = self.env.get(&guard.sym).cloned() else {
+            return Ok(None);
+        };
+        let Ty::Union(members) = self.prune_ty(&orig_scheme.ty) else {
+            return Ok(None);
+        };
+        let (matched, rest) = self.partition_union_by_pred(&members, guard.pred);
+        if matched.is_empty() {
+            let var_name = self
+                .symbol_names
+                .get(&guard.sym)
+                .cloned()
+                .unwrap_or_else(|| "value".to_string());
+            return Err(Syntax::error(
+                &format!(
+                    "Impossible type guard: `{}` has union type `{}`, which contains no `{}` member",
+                    var_name,
+                    self.resolve_ty(&Ty::Union(members)),
+                    guard.pred.label()
+                ),
+                guard_span,
+            ));
+        }
+
+        // Soundness: never narrow `mut` bindings because an intervening closure
+        // or assignment inside the branch can swap the value to another union arm.
+        if self.mutable_symbols.contains(&guard.sym) {
+            return Ok(None);
+        }
+
+        let target_members = if guard.negated { rest } else { matched };
+        if target_members.is_empty() {
+            return Ok(None);
+        }
+        self.env
+            .insert(guard.sym, Scheme::mono(Ty::union(target_members)));
+        Ok(Some((guard.sym, orig_scheme)))
+    }
+
     /// Hybrid B `if` inference with flow-sensitive occurrence typing on
-    /// `if is-* x { ... } else { ... }` and optional bidirectional target type.
+    /// `is-* x`, `not (is-* x)`, and `and (is-* x) cond2`, plus optional
+    /// bidirectional expected type propagation.
     pub(super) fn infer_if_hybrid(
         &mut self,
         cond: &Spanned<SST>,
@@ -448,40 +955,49 @@ impl Unifier {
         let cond_ty = self.infer(cond, eff)?;
         self.unify(&cond_ty, &Ty::Bool, &cond.span)?;
 
-        // Flow-sensitive narrowing when `cond` is `is-* x` and `x` has a `Ty::Union`.
         if self.hybrid_unions {
-            if let Some((sym, pred)) = extract_type_guard(cond) {
-                if let Some(orig_scheme) = self.env.get(&sym).cloned() {
-                    if let Ty::Union(members) = self.prune_ty(&orig_scheme.ty) {
-                        let (matched, rest) = self.partition_union_by_pred(&members, pred);
-                        if !matched.is_empty() {
-                            self.env.insert(sym, Scheme::mono(Ty::union(matched)));
+            if let Some(narrowing) = self.extract_guard_narrowing(cond) {
+                let mut saved_then: Vec<(UniqueSymbol, Scheme)> = Vec::new();
+                for (g, g_span) in &narrowing.then_guards {
+                    match self.apply_atomic_guard(*g, g_span) {
+                        Ok(Some(prev)) => saved_then.push(prev),
+                        Ok(None) => {}
+                        Err(err) => {
+                            for (sym, old) in saved_then.into_iter().rev() {
+                                self.env.insert(sym, old);
+                            }
+                            return Err(err);
                         }
-                        let then_res = match expected {
-                            Some(exp) => self.check_expr(then_b, exp, eff).map(|()| exp.clone()),
-                            None => self.infer(then_b, eff),
-                        };
-
-                        if !rest.is_empty() {
-                            self.env.insert(sym, Scheme::mono(Ty::union(rest)));
-                        } else {
-                            self.env.insert(sym, orig_scheme.clone());
-                        }
-                        let else_res = match expected {
-                            Some(exp) => self.check_expr(else_b, exp, eff).map(|()| exp.clone()),
-                            None => self.infer(else_b, eff),
-                        };
-
-                        self.env.insert(sym, orig_scheme);
-
-                        let then_ty = then_res?;
-                        let else_ty = else_res?;
-                        if expected.is_none() {
-                            self.unify(&then_ty, &else_ty, span)?;
-                        }
-                        return Ok(then_ty);
                     }
                 }
+                let then_res = match expected {
+                    Some(exp) => self.check_expr(then_b, exp, eff).map(|()| exp.clone()),
+                    None => self.infer(then_b, eff),
+                };
+                for (sym, old) in saved_then.into_iter().rev() {
+                    self.env.insert(sym, old);
+                }
+
+                let mut saved_else: Option<(UniqueSymbol, Scheme)> = None;
+                if let Some((eg, eg_span)) = narrowing.else_guard {
+                    if let Ok(Some(prev)) = self.apply_atomic_guard(eg, &eg_span) {
+                        saved_else = Some(prev);
+                    }
+                }
+                let else_res = match expected {
+                    Some(exp) => self.check_expr(else_b, exp, eff).map(|()| exp.clone()),
+                    None => self.infer(else_b, eff),
+                };
+                if let Some((sym, old)) = saved_else {
+                    self.env.insert(sym, old);
+                }
+
+                let then_ty = then_res?;
+                let else_ty = else_res?;
+                if expected.is_none() {
+                    self.unify(&then_ty, &else_ty, span)?;
+                }
+                return Ok(then_ty);
             }
         }
 
@@ -498,7 +1014,8 @@ impl Unifier {
     }
 
     /// Flow-sensitive occurrence-typed `match` over a `Ty::Union` scrutinee in
-    /// Hybrid B mode, verifying both arm narrowing and union exhaustiveness.
+    /// Hybrid B mode, verifying arm narrowing, Castagna structural subtraction,
+    /// and union exhaustiveness.
     pub(super) fn infer_union_match_hybrid(
         &mut self,
         scrut_members: Vec<Ty>,
@@ -510,8 +1027,16 @@ impl Unifier {
         let mut remaining = scrut_members;
         let result_ty = match expected {
             Some(exp) => exp.clone(),
-            None => self.fresh_ty_var(crate::common::ty::VarKind::Any),
+            None => self.fresh_ty_var(VarKind::Any),
         };
+
+        // Track partial multi-arm structural coverage (Castagna subtraction).
+        let mut seen_bool_true = false;
+        let mut seen_bool_false = false;
+        let mut seen_empty_list = false;
+        let mut seen_cons_list = false;
+        let mut seen_adt_ctors: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut seen_variant_tags: HashSet<String> = HashSet::new();
 
         for arm in arms {
             if remaining.is_empty() {
@@ -521,25 +1046,60 @@ impl Unifier {
                 ));
             }
 
-            // Case 1: Type-predicate guarded binder `| s if is-string s -> ...`
+            // Case 1: Type-predicate guarded binder
+            //   `| s if is-string s -> ...`
+            //   `| x if not (is-string x) -> ...`
+            //   `| s if and (is-string s) (str-len s > 0) -> ...`
             if let (Pattern::Symbol(sym), Some(guard)) = (&arm.pattern.item, &arm.guard) {
-                if let Some((guard_sym, pred)) = extract_type_guard(guard) {
-                    if guard_sym == *sym {
-                        let (matched, rest) = self.partition_union_by_pred(&remaining, pred);
-                        if matched.is_empty() {
+                if let Some(narrowing) = self.extract_guard_narrowing(guard) {
+                    let matching_guards: Vec<(AtomicGuard, Span)> = narrowing
+                        .then_guards
+                        .iter()
+                        .filter(|(g, _)| g.sym == *sym)
+                        .cloned()
+                        .collect();
+                    if !matching_guards.is_empty() {
+                        let is_pure_type_guard = narrowing.else_guard.is_some();
+                        let mut cur_matched = remaining.clone();
+                        for (g, g_span) in &matching_guards {
+                            let (m, r) = self.partition_union_by_pred(&cur_matched, g.pred);
+                            if m.is_empty() {
+                                return Err(Syntax::error(
+                                    "Unreachable match arm: no remaining union member matches this type guard",
+                                    g_span,
+                                ));
+                            }
+                            cur_matched = if g.negated { r } else { m };
+                        }
+                        if cur_matched.is_empty() {
                             return Err(Syntax::error(
-                                "Unreachable match arm: no remaining union member matches this type guard",
+                                "Unreachable match arm: no remaining union member satisfies this type guard",
                                 &guard.span,
                             ));
                         }
-                        let narrowed = Ty::union(matched);
-                        let prev = self.env.insert(*sym, Scheme::mono(narrowed));
+                        let rest_after: Vec<Ty> = remaining
+                            .iter()
+                            .filter(|m| !cur_matched.contains(m))
+                            .cloned()
+                            .collect();
+
+                        // Typecheck the guard with `sym` bound to `remaining` so
+                        // `and (is-string s) (str-len s > 0)` narrows naturally inside
+                        // `infer_if_hybrid`, then bind `sym` to `cur_matched` for the body.
+                        let orig_for_guard = Ty::union(remaining.clone());
+                        let prev = self.env.insert(*sym, Scheme::mono(orig_for_guard));
                         let g_res = self
                             .infer(guard, eff)
                             .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &guard.span));
-                        let body_res = g_res.and_then(|()| match expected {
-                            Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
-                            None => self.infer(&arm.body, eff),
+                        let body_res = g_res.and_then(|()| {
+                            self.env
+                                .insert(*sym, Scheme::mono(Ty::union(cur_matched.clone())));
+                            match expected {
+                                Some(exp) => {
+                                    self.check_expr(&arm.body, exp, eff).map(|()| exp.clone())
+                                }
+                                None => self.infer(&arm.body, eff),
+                            }
                         });
                         match prev {
                             Some(old) => {
@@ -553,7 +1113,12 @@ impl Unifier {
                         if expected.is_none() {
                             self.unify(&result_ty, &body_ty, &arm.body.span)?;
                         }
-                        remaining = rest;
+                        // Only subtract covered members when the guard is purely a
+                        // type predicate (no extra runtime boolean condition that
+                        // could fail at runtime).
+                        if is_pure_type_guard {
+                            remaining = rest_after;
+                        }
                         continue;
                     }
                 }
@@ -602,10 +1167,9 @@ impl Unifier {
                 }
             }
 
-            // Case 3: Concrete literal / structural pattern matching a member of `remaining`.
-            let pat_pred = pattern_type_pred(&arm.pattern.item);
-            let target_ty = if let Some(pred) = pat_pred {
-                let (matched, _) = self.partition_union_by_pred(&remaining, pred);
+            // Case 3: Concrete literal or structural pattern matching member(s) of `remaining`.
+            let matched_members = self.filter_union_for_pattern(&remaining, &arm.pattern.item);
+            let target_ty = if let Some(matched) = matched_members {
                 if matched.is_empty() {
                     return Err(Syntax::error(
                         "Pattern does not match any remaining member of union type",
@@ -650,6 +1214,20 @@ impl Unifier {
             if expected.is_none() {
                 self.unify(&result_ty, &body_ty, &arm.body.span)?;
             }
+
+            // Castagna structural subtraction for unguarded irrefutable / exhaustive arms.
+            if arm.guard.is_none() {
+                self.subtract_covered_union_members(
+                    &arm.pattern.item,
+                    &mut remaining,
+                    &mut seen_bool_true,
+                    &mut seen_bool_false,
+                    &mut seen_empty_list,
+                    &mut seen_cons_list,
+                    &mut seen_adt_ctors,
+                    &mut seen_variant_tags,
+                );
+            }
         }
 
         if !remaining.is_empty() {
@@ -667,6 +1245,180 @@ impl Unifier {
         }
 
         Ok(result_ty)
+    }
+
+    /// Filters `remaining` union members to those structurally compatible with
+    /// `pat`, returning `None` only for wildcard/symbol/unclassified patterns.
+    fn filter_union_for_pattern(
+        &self,
+        remaining: &[Ty],
+        pat: &Pattern<UniqueSymbol>,
+    ) -> Option<Vec<Ty>> {
+        if let Some(pred) = pattern_type_pred(pat) {
+            let (matched, _) = self.partition_union_by_pred(remaining, pred);
+            return Some(matched);
+        }
+        match pat {
+            Pattern::Tuple(elems) => {
+                let matched = remaining
+                    .iter()
+                    .filter(|m| matches!(self.prune_ty(m), Ty::Tuple(ts) if ts.len() == elems.len()))
+                    .cloned()
+                    .collect();
+                Some(matched)
+            }
+            Pattern::Label(tag, _) => {
+                let matched = remaining
+                    .iter()
+                    .filter(|m| match self.prune_ty(m) {
+                        Ty::Named(adt_name, _) => matches!(
+                            self.type_defs.get(&adt_name),
+                            Some(TypeDef::Adt(adt)) if adt.constructors.contains_key(tag)
+                        ),
+                        Ty::Variant(row) => {
+                            let (fields, tail) = self.flatten_field_row(&row);
+                            fields.contains_key(tag) || tail.is_some()
+                        }
+                        _ => false,
+                    })
+                    .cloned()
+                    .collect();
+                Some(matched)
+            }
+            Pattern::Typed(inner, _) => self.filter_union_for_pattern(remaining, &inner.item),
+            _ => None,
+        }
+    }
+
+    /// Subtracts union members irrefutably covered by an unguarded structural
+    /// pattern (or cumulatively covered by `True`/`False`, `[]`/`[h, ..t]`, or
+    /// all constructors of a declared ADT / closed variant).
+    #[allow(clippy::too_many_arguments)]
+    fn subtract_covered_union_members(
+        &self,
+        pat: &Pattern<UniqueSymbol>,
+        remaining: &mut Vec<Ty>,
+        seen_bool_true: &mut bool,
+        seen_bool_false: &mut bool,
+        seen_empty_list: &mut bool,
+        seen_cons_list: &mut bool,
+        seen_adt_ctors: &mut HashMap<String, HashSet<String>>,
+        seen_variant_tags: &mut HashSet<String>,
+    ) {
+        match pat {
+            Pattern::Lit(Lit::Unit) => {
+                remaining.retain(|m| !matches!(self.prune_ty(m), Ty::Unit));
+            }
+            Pattern::Lit(Lit::Boolean(true)) => {
+                *seen_bool_true = true;
+                if *seen_bool_true && *seen_bool_false {
+                    remaining.retain(|m| !matches!(self.prune_ty(m), Ty::Bool));
+                }
+            }
+            Pattern::Lit(Lit::Boolean(false)) => {
+                *seen_bool_false = true;
+                if *seen_bool_true && *seen_bool_false {
+                    remaining.retain(|m| !matches!(self.prune_ty(m), Ty::Bool));
+                }
+            }
+            Pattern::List { head, rest } => {
+                if head.is_empty() && rest.is_none() {
+                    *seen_empty_list = true;
+                } else if head.is_empty()
+                    && rest.as_ref().is_some_and(|r| is_irrefutable_pat(&r.item))
+                {
+                    remaining.retain(|m| !matches!(self.prune_ty(m), Ty::List(_)));
+                } else if head.len() == 1
+                    && is_irrefutable_pat(&head[0].item)
+                    && rest.as_ref().is_some_and(|r| is_irrefutable_pat(&r.item))
+                {
+                    *seen_cons_list = true;
+                }
+                if *seen_empty_list && *seen_cons_list {
+                    remaining.retain(|m| !matches!(self.prune_ty(m), Ty::List(_)));
+                }
+            }
+            Pattern::Tuple(elems) if elems.iter().all(|e| is_irrefutable_pat(&e.item)) => {
+                let arity = elems.len();
+                remaining.retain(|m| !matches!(self.prune_ty(m), Ty::Tuple(ts) if ts.len() == arity));
+            }
+            Pattern::Record(pat_fields)
+                if pat_fields.iter().all(|(_, p)| is_irrefutable_pat(&p.item)) =>
+            {
+                remaining.retain(|m| match self.prune_ty(m) {
+                    Ty::Record(row) => {
+                        let (rec_fields, _) = self.flatten_field_row(&row);
+                        !pat_fields.iter().all(|(k, _)| rec_fields.contains_key(k))
+                    }
+                    _ => true,
+                });
+            }
+            Pattern::Label(tag, inner) if is_irrefutable_pat(&inner.item) => {
+                seen_variant_tags.insert(tag.clone());
+                for m in remaining.iter() {
+                    if let Ty::Named(adt_name, _) = self.prune_ty(m) {
+                        if let Some(TypeDef::Adt(adt)) = self.type_defs.get(&adt_name) {
+                            if adt.constructors.contains_key(tag) {
+                                seen_adt_ctors
+                                    .entry(adt_name)
+                                    .or_default()
+                                    .insert(tag.clone());
+                            }
+                        }
+                    }
+                }
+                remaining.retain(|m| match self.prune_ty(m) {
+                    Ty::Named(adt_name, _) => {
+                        if let Some(TypeDef::Adt(adt)) = self.type_defs.get(&adt_name) {
+                            if let Some(seen) = seen_adt_ctors.get(&adt_name) {
+                                return !adt.constructors.keys().all(|c| seen.contains(c));
+                            }
+                        }
+                        true
+                    }
+                    Ty::Variant(row) => {
+                        let (fields, tail) = self.flatten_field_row(&row);
+                        if tail.is_none() && !fields.is_empty() {
+                            !fields.keys().all(|k| seen_variant_tags.contains(k))
+                        } else {
+                            true
+                        }
+                    }
+                    _ => true,
+                });
+            }
+            Pattern::Typed(inner, _) => {
+                self.subtract_covered_union_members(
+                    &inner.item,
+                    remaining,
+                    seen_bool_true,
+                    seen_bool_false,
+                    seen_empty_list,
+                    seen_cons_list,
+                    seen_adt_ctors,
+                    seen_variant_tags,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_bool_lit(sst: &SST, expected: bool) -> bool {
+    match sst {
+        SST::Base(Base::Lit(Lit::Boolean(b))) => *b == expected,
+        SST::Base(Base::Block(stmts)) if stmts.len() == 1 => is_bool_lit(&stmts[0].item, expected),
+        _ => false,
+    }
+}
+
+fn is_irrefutable_pat(pat: &Pattern<UniqueSymbol>) -> bool {
+    match pat {
+        Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(Lit::Unit) => true,
+        Pattern::Tuple(xs) => xs.iter().all(|x| is_irrefutable_pat(&x.item)),
+        Pattern::Record(fs) => fs.iter().all(|(_, p)| is_irrefutable_pat(&p.item)),
+        Pattern::Typed(inner, _) => is_irrefutable_pat(&inner.item),
+        _ => false,
     }
 }
 

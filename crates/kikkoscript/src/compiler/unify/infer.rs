@@ -561,14 +561,39 @@ impl Unifier {
             return Ok(());
         }
 
-        // Case 2: Compound pattern destructuring (`(a, b) = expr`, `[h, ..t] = xs`, etc.).
+        // Case 2: Compound pattern destructuring (`(a, b) = expr`, `(a, b): T = expr`,
+        // `(a: Int | String, b) = expr`, `[h, ..t] = xs`, etc.).
         let non_exp = is_non_expansive(expr) && !pattern_has_mut(&pat.item, &self.mutable_symbols);
         if non_exp {
             self.level += 1;
         }
-        let rhs_ty = self.infer(expr, eff)?;
-        let mut bound = Vec::new();
-        self.bind_pattern(pat, &rhs_ty, &mut bound, false)?;
+        self.ann_var_scopes.push(HashMap::new());
+        let bind_outcome: Result<Vec<(UniqueSymbol, Ty)>, Syntax> = (|| {
+            let union_hint = if self.hybrid_unions {
+                self.pattern_union_hint(pat)?
+            } else {
+                None
+            };
+            let rhs_ty = if let Some(hint_ty) = union_hint {
+                self.check_expr(expr, &hint_ty, eff)?;
+                hint_ty
+            } else {
+                self.infer(expr, eff)?
+            };
+            let mut bound = Vec::new();
+            self.bind_pattern(pat, &rhs_ty, &mut bound, false)?;
+            Ok(bound)
+        })();
+        self.ann_var_scopes.pop();
+        let bound = match bind_outcome {
+            Ok(b) => b,
+            Err(err) => {
+                if non_exp {
+                    self.level -= 1;
+                }
+                return Err(err);
+            }
+        };
         if non_exp {
             self.level -= 1;
             for (sym, ty) in bound {
@@ -579,7 +604,11 @@ impl Unifier {
             for (sym, ty) in bound {
                 self.clamp_levels(&ty, self.level);
                 if let Some(existing) = self.env.get(&sym).cloned() {
-                    self.unify(&existing.ty, &ty, &pat.span)?;
+                    if self.hybrid_unions && self.ty_contains_union(&existing.ty) {
+                        self.check_subtype(&ty, &existing.ty, &pat.span)?;
+                    } else {
+                        self.unify(&existing.ty, &ty, &pat.span)?;
+                    }
                 } else {
                     self.env.insert(sym, Scheme::mono(ty));
                 }
@@ -1328,15 +1357,19 @@ impl Unifier {
         // Direct nominal label or declared ADT constructor application:
         // `Leaf 42`, `Branch [Leaf 1]`, `Some 42`, `Not-Found { item-id: 404 }`
         if let SST::Base(Base::Label(_, tag)) = &fun.item {
-            let arg_ty = self.infer(arg, eff)?;
             if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag)? {
                 if is_nullary {
+                    let arg_ty = self.infer(arg, eff)?;
                     self.unify(&arg_ty, &Ty::Unit, &arg.span)?;
+                } else if self.hybrid_unions && self.ty_contains_union(&payload_ty) {
+                    self.check_expr(arg, &payload_ty, eff)?;
                 } else {
+                    let arg_ty = self.infer(arg, eff)?;
                     self.unify(&arg_ty, &payload_ty, &arg.span)?;
                 }
                 return Ok(adt_ty);
             }
+            let arg_ty = self.infer(arg, eff)?;
             let tail = self.fresh_field_row();
             return Ok(Ty::Variant(FieldRow::Extend {
                 label: tag.clone(),
@@ -1601,16 +1634,48 @@ impl Unifier {
         sr: &ScopedRestart<Spanned<SST>>,
         eff: &EffectRow,
     ) -> Result<Ty, Syntax> {
-        let body_ty = self.infer(&sr.body, eff)?;
+        self.infer_restart_with_expected(sr, None, eff)
+    }
+
+    pub(super) fn infer_restart_with_expected(
+        &mut self,
+        sr: &ScopedRestart<Spanned<SST>>,
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        let body_ty = match expected {
+            Some(exp) => {
+                self.check_expr(&sr.body, exp, eff)?;
+                exp.clone()
+            }
+            None => self.infer(&sr.body, eff)?,
+        };
         for arm in &sr.arms {
             let arg_ty = self.fresh_ty_var(VarKind::Any);
             let mut bound = Vec::new();
             self.bind_pattern(&arm.pattern, &arg_ty, &mut bound, true)?;
+            let mut saved = Vec::with_capacity(bound.len());
             for (sym, ty) in bound {
-                self.env.insert(sym, Scheme::mono(ty));
+                saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
             }
-            let arm_ty = self.infer(&arm.body, eff)?;
-            self.unify(&body_ty, &arm_ty, &arm.body.span)?;
+            let arm_res = match expected {
+                Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
+                None => self.infer(&arm.body, eff),
+            };
+            for (sym, prev) in saved {
+                match prev {
+                    Some(old) => {
+                        self.env.insert(sym, old);
+                    }
+                    None => {
+                        self.env.remove(&sym);
+                    }
+                }
+            }
+            let arm_ty = arm_res?;
+            if expected.is_none() {
+                self.unify(&body_ty, &arm_ty, &arm.body.span)?;
+            }
         }
         Ok(body_ty)
     }
@@ -1621,9 +1686,24 @@ impl Unifier {
         outer_eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
+        self.infer_handle_with_expected(sh, None, outer_eff, span)
+    }
+
+    pub(super) fn infer_handle_with_expected(
+        &mut self,
+        sh: &ScopedHandle<Spanned<SST>>,
+        expected: Option<&Ty>,
+        outer_eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
         let body_eff = self.fresh_effect_row();
-        let body_ty = self.infer(&sh.body, &body_eff)?;
-        let handle_ret = body_ty;
+        let handle_ret = match expected {
+            Some(exp) => {
+                self.check_expr(&sh.body, exp, &body_eff)?;
+                exp.clone()
+            }
+            None => self.infer(&sh.body, &body_eff)?,
+        };
 
         let mut discharged: BTreeSet<EffectTag> = BTreeSet::new();
 
@@ -1748,8 +1828,15 @@ impl Unifier {
             self.env.insert(sh.caps.resume, Scheme::mono(resume_ty));
             self.env.insert(sh.caps.decline, Scheme::mono(decline_ty));
 
-            let arm_ty = self.infer(&arm.body, outer_eff)?;
-            self.unify(&handle_ret, &arm_ty, &arm.body.span)?;
+            match expected {
+                Some(exp) => {
+                    self.check_expr(&arm.body, exp, outer_eff)?;
+                }
+                None => {
+                    let arm_ty = self.infer(&arm.body, outer_eff)?;
+                    self.unify(&handle_ret, &arm_ty, &arm.body.span)?;
+                }
+            }
         }
 
         // Discharge all fully handled effects from `body_eff` and forward any
@@ -1865,9 +1952,75 @@ impl Unifier {
             }
             Pattern::Typed(inner, ty_expr) => {
                 let ann_ty = self.resolve_type_expr(ty_expr)?;
-                self.unify(expected, &ann_ty, &ty_expr.span)?;
+                if self.hybrid_unions
+                    && (self.ty_contains_union(expected) || self.ty_contains_union(&ann_ty))
+                {
+                    self.check_subtype(expected, &ann_ty, &ty_expr.span)?;
+                } else {
+                    self.unify(expected, &ann_ty, &ty_expr.span)?;
+                }
                 self.bind_pattern(inner, &ann_ty, out, allow_open_label)
             }
+        }
+    }
+
+    /// Extracts an expected type from a compound destructuring pattern if it
+    /// carries an explicit Hybrid B union annotation (`(a, b): (Int | String, Bool)`
+    /// or `(a: Int | String, b)` or `{ port: p: Int | String }`).
+    fn pattern_union_hint(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+    ) -> Result<Option<Ty>, Syntax> {
+        match &pat.item {
+            Pattern::Typed(_, ty_expr) => {
+                let ann_ty = self.resolve_type_expr(ty_expr)?;
+                if self.ty_contains_union(&ann_ty) {
+                    Ok(Some(ann_ty))
+                } else {
+                    Ok(None)
+                }
+            }
+            Pattern::Tuple(elems) => {
+                let mut any_union = false;
+                let mut hints = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    let h = self.pattern_union_hint(elem)?;
+                    if h.is_some() {
+                        any_union = true;
+                    }
+                    hints.push(h);
+                }
+                if !any_union {
+                    return Ok(None);
+                }
+                let tys = hints
+                    .into_iter()
+                    .map(|h| h.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
+                    .collect();
+                Ok(Some(Ty::Tuple(tys)))
+            }
+            Pattern::Record(fields) => {
+                let mut any_union = false;
+                let mut field_hints = Vec::with_capacity(fields.len());
+                for (name, sub) in fields {
+                    let h = self.pattern_union_hint(sub)?;
+                    if h.is_some() {
+                        any_union = true;
+                    }
+                    field_hints.push((name.clone(), h));
+                }
+                if !any_union {
+                    return Ok(None);
+                }
+                let mut field_tys = BTreeMap::new();
+                for (name, h) in field_hints {
+                    let ty = h.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any));
+                    field_tys.insert(name, ty);
+                }
+                let tail = Some(self.fresh_field_row_var());
+                Ok(Some(Ty::Record(FieldRow::from_fields(field_tys, tail))))
+            }
+            _ => Ok(None),
         }
     }
 }
