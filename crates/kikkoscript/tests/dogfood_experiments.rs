@@ -395,12 +395,9 @@ prod = enable-tls base
 "#;
     let hm_nix = typecheck_with_prelude(Source::source(nix_cfg)).expect("HM Nix config");
     assert_eq!(hm_nix.to_string(), "(String, Int, Bool, Int)");
-    // Note: Pure Simple-Sub width-subtyping loses `.host` & `.workers` across
-    // polymorphic `enable-tls = cfg -> { ..cfg, ... }`!
-    assert!(
-        typecheck_with_prelude_union(Source::source(nix_cfg)).is_err(),
-        "Pure Simple-Sub loses untouched fields across polymorphic RecordUpdate"
-    );
+    let sub_nix = typecheck_with_prelude_union(Source::source(nix_cfg))
+        .expect("Simple-Sub with polar RecordOverlay preserves untouched fields");
+    assert_eq!(sub_nix.to_string(), "(String, Int, Bool, Int)");
     assert_eq!(
         eval_kk(nix_cfg),
         Data::tuple(vec![

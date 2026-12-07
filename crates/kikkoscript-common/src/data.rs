@@ -145,6 +145,17 @@ pub enum Builtin {
     F64Scale,
     // O(N) Vaporized list reversal
     ListReverse,
+    // Runtime type predicates (enabling flow-sensitive occurrence typing)
+    IsUnit,
+    IsInt,
+    IsFloat,
+    IsRat,
+    IsBool,
+    IsString,
+    IsList,
+    IsRecord,
+    IsMap,
+    IsSet,
 }
 
 impl Builtin {
@@ -250,6 +261,16 @@ impl Builtin {
             "f64-add" => Builtin::F64Add,
             "f64-scale" => Builtin::F64Scale,
             "list-reverse" => Builtin::ListReverse,
+            "is-unit" => Builtin::IsUnit,
+            "is-int" => Builtin::IsInt,
+            "is-float" => Builtin::IsFloat,
+            "is-rat" => Builtin::IsRat,
+            "is-bool" => Builtin::IsBool,
+            "is-string" => Builtin::IsString,
+            "is-list" => Builtin::IsList,
+            "is-record" => Builtin::IsRecord,
+            "is-map" => Builtin::IsMap,
+            "is-set" => Builtin::IsSet,
             _ => return None,
         })
     }
@@ -356,6 +377,16 @@ impl Builtin {
             Builtin::F64Add => "f64-add",
             Builtin::F64Scale => "f64-scale",
             Builtin::ListReverse => "list-reverse",
+            Builtin::IsUnit => "is-unit",
+            Builtin::IsInt => "is-int",
+            Builtin::IsFloat => "is-float",
+            Builtin::IsRat => "is-rat",
+            Builtin::IsBool => "is-bool",
+            Builtin::IsString => "is-string",
+            Builtin::IsList => "is-list",
+            Builtin::IsRecord => "is-record",
+            Builtin::IsMap => "is-map",
+            Builtin::IsSet => "is-set",
         }
     }
 }

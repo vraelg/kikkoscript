@@ -1308,6 +1308,16 @@ impl Fiber {
                     other
                 ))),
             },
+            Builtin::IsUnit => Ok(Data::Boolean(matches!(arg, Data::Unit))),
+            Builtin::IsInt => Ok(Data::Boolean(matches!(arg, Data::Integer(_)))),
+            Builtin::IsFloat => Ok(Data::Boolean(matches!(arg, Data::Float(_)))),
+            Builtin::IsRat => Ok(Data::Boolean(matches!(arg, Data::Rat(_)))),
+            Builtin::IsBool => Ok(Data::Boolean(matches!(arg, Data::Boolean(_)))),
+            Builtin::IsString => Ok(Data::Boolean(matches!(arg, Data::String(_)))),
+            Builtin::IsList => Ok(Data::Boolean(matches!(arg, Data::List(_)))),
+            Builtin::IsRecord => Ok(Data::Boolean(matches!(arg, Data::Record(_)))),
+            Builtin::IsMap => Ok(Data::Boolean(matches!(arg, Data::Map(_)))),
+            Builtin::IsSet => Ok(Data::Boolean(matches!(arg, Data::Set(_)))),
             Builtin::Floor
             | Builtin::Ceil
             | Builtin::Round

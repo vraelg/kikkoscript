@@ -1035,6 +1035,19 @@ impl Unifier {
                 let list = Ty::List(Box::new(a));
                 pure_fn(self, list.clone(), list)
             }
+            Builtin::IsUnit
+            | Builtin::IsInt
+            | Builtin::IsFloat
+            | Builtin::IsRat
+            | Builtin::IsBool
+            | Builtin::IsString
+            | Builtin::IsList
+            | Builtin::IsRecord
+            | Builtin::IsMap
+            | Builtin::IsSet => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, a, Ty::Bool)
+            }
         }
     }
 

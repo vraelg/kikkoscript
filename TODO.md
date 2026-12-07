@@ -19,11 +19,14 @@
 
 ## Tier 0 — Architectural Decision Gate (Unblocks Tier 3)
 
-- [ ] **Type-System Philosophy Decision: Hindley-Milner + Rémy Rows vs. Rich Hickey-Inspired Set-Theoretic / Union Typing**
-  - [x] **Prototype `Simple-Sub` polar algebraic-subtyping checker (`--types=union`)** (`crates/kikkoscript/src/compiler/simplesub.rs`) and run the Stage-1 & Stage-2 split-test suite (`tests/hm_vs_simplesub.rs`, `tests/dogfood_experiments.rs`) across `prelude.kk`, pure-`.kk` TOML parser, O'Doyle Rules, Kikko/Nix config evaluator, and `jq`-lite.
-  - **Empirical Findings (Ready for Decision):**
-    - *`Simple-Sub` wins on:* heterogeneous branches/lists/maps (`Int | Bool | String` with zero wrapper ADT boilerplate) and open heterogeneous fact lists (`map (f -> f.id, facts)` -> `[Int]`).
-    - *HM + Rémy Open Rows wins on:* **polymorphic record-update field preservation** (`{ ..cfg, tls: True }` preserves untouched `.host : String` statically for Kikko/NixOS configs, whereas pure width-subtyping `Simple-Sub` forgets untouched fields) and **early definition-site typo detection**.
+- [ ] **Type-System Philosophy Decision: Hindley-Milner + Leijen Scoped Labels vs. Polar Algebraic Subtyping (`Simple-Sub`) + Row-Preserving Overlays**
+  - [x] **Brought BOTH checkers to full feature parity (`compiler/unify/` & `compiler/simplesub/`)** and ran unbiased head-to-head split-tests (`tests/hm_vs_simplesub.rs`, `tests/dogfood_experiments.rs`):
+    - **HM (`--types=hm`)**: Upgraded with **Leijen Scoped Labels** (polymorphic `{ ..cfg, new: val }` extension passes BOTH Test B1 & B2 with zero annotations), rigid protocol `Skolem`s, first-class homogeneous `record-to-map`, guard/handle soundness fixes, higher-order/multi-arg/open-record annotations, and HM/exhaustiveness DoS caps.
+    - **`Simple-Sub` (`--types=union`)**: Modularized into `compiler/simplesub/{mod,solve,infer,coalesce}.rs` at full feature parity (`TypeDecl` ADTs/aliases, `Protocol`/`Extend` rigid skolems, Maranget exhaustiveness, covariant effect rows + irrefutable `handle` discharge, `mut` Value Restriction, static Host FFI typing), **polar `RecordOverlay`** (passes BOTH Test B1 & B2 with zero annotations!), **flow-sensitive occurrence typing** (`is-string`, `is-list`, ... in `if`/`match` guards), persistent `extrude_cache` + step/memo DoS caps, and human-readable **union provenance diagnostics** (eliminating raw `Never -> Any` leaks!).
+  - **Empirical Findings (Truly Fair Comparison, Ready for Final Choice):**
+    - *`Simple-Sub` wins on:* wrapper-free `(A | B)` unions, heterogeneous collections (`[Int | String]`, `Map String (Int | String)`), open heterogeneous fact lists, and flow-sensitive occurrence typing (`if is-string tf` — Test A is shorter & wrapper-free).
+    - *HM + Leijen Scoped Labels wins on:* simpler mental model & smaller solver surface, immediate definition-site error reporting on accidental branch mismatches (`if prod { 443 } else { "8080" }` fails at line 2 rather than at call site + provenance note), and principal types without union widening.
+    - *Tie:* Both now pass 3-stage Kikko/NixOS record override (Test B1) AND brand-new field extension (Test B2) with zero annotations, and both enforce ADTs, protocols, exhaustiveness, effects, and static Host FFI!
   - Directly governs prelude single-vocabulary consolidation, `Record` vs. `Map` unification, `opaque type` vs. boundary contracts, lexical/immutable `protocol` dispatch, and concurrency typing.
 
 ---
@@ -73,20 +76,21 @@
 ## Tier 2 — Compounding Compiler, VM & Tooling Improvements
 
 ### VM Performance, Packaging & `no_std` Foundations (Completed!)
-- [x] **Compact 32-byte `Data` & `Slot` + flat `SmallRecord` (`<= 8` fields) + Perceus borrowed stack reads** — shrank `size_of::<Data>()` and `size_of::<Slot>()` from 80 bytes to 32 bytes (compile-time asserted, 0 `unsafe`), eliminating pop/push `Arc` refcount churn on read-only ops.
+- [x] **Compact 24-byte `Data` & 32-byte `Slot` + O(1) `ListSlice` + iterative stack-safe `Drop`/`Eq`/`Ord`/`Display` + Perceus borrowed stack reads** — shrank `size_of::<Data>()` to 24 bytes (`SharedString`, `SharedTuple`, `ListSlice`, `SharedMap`, `SharedSet`), turning `UnListSlice` and prelude list ops from O(N²) to O(N) with DAG-bomb bounded `to-string` and sound `Closure` `Eq`/`Ord`.
+- [x] **Full Audit Security, Panic & Ergonomics Hardening** — iterative `Fiber` unwind + untrusted `defer` skip on budget exhaustion, complete `memory_budget` accounting, post-open `with_read_root` symlink TOCTOU check, cyclic directory symlink check, real UAX #29 extended grapheme cluster splitting (`vm/fiber/grapheme.rs`), `\xHH`/`\u{...}` escapes & scientific floats, formatter interpolation/heredoc fixes, macro punning/guard/quote-splice hygiene, `OnceLock` prelude AST cache, split `parse/` & `simplesub/`, Trio concurrency edge-case & real waiter-signal fixes (`make-queue`/`race`), bounded `Host::par_call` worker pool, static Host FFI typing + `HostBytecode` global fingerprint, `#[derive(Inject)]` generics & `Title-Kebab` support, async/`Session` `defer` unwinding, and `kk check --json`.
 - [x] **Single-stack segmented continuation frames for `handle` / `restart` / `defer`** — unified all delimited control onto a flat non-recursive interpreter loop with O(1) tail-resumptive effects (zero per-handle child `Fiber` allocation).
 - [x] **Hand-rolled zero-dep CLI parser (`crates/kikkoscript-cli/src/cli.rs`)** — removed legacy `structopt` + `clap` dependency tree.
-- [x] **`#![no_std]` + `alloc` compatibility invariant (`kikkoscript-common` & `kikkoscript`)** — `default = ["std"]`, pure-`core` fallback math (`vm/math.rs`), single-threaded `RefCell` `Lock` in `no_std` vs. `Mutex` in `std`, enforced in `flake.nix`.
+- [x] **`#![no_std]` + `alloc` compatibility invariant (`kikkoscript-common` & `kikkoscript`)** — `default = ["std"]`, pure-`core` fallback math (`vm/math.rs`), single-threaded `RefCell` `Lock` (`try_borrow_mut`) in `no_std` vs. `Mutex` in `std`, enforced in `flake.nix`.
 
 - [x] **Record pattern field punning & unambiguous inline macro expansion** — `{ target, amount }`, `{ target, .. }`, punned record updates `{ ..base, target }`, and inline macros after `if`, `else`, `defer`, `=`, `:=`, `->` (`if and a b { ... }`, `| n if and (n > 0) (n < 10) -> ...`).
 
 ### Remaining Compiler, VM & Tooling Work
+- [ ] **Unsigned `u64` / arbitrary-precision `BigInt` numeric tower extension** *(deferred until binary storage / XitDB offsets > $2^{63}$ or crypto workloads require unsigned 64-bit / big integers)*.
 - [ ] **Polymorphic aborting custom effects** (`effect Parse-Error (String) -> Never`).
 - [ ] **Macro expansion stack traces & provenance diagnostics** (show both macro definition span and call-site expansion chain).
-- [ ] **`kk check --json` + lightweight LSP** (hover inferred types, go-to-definition, agent-friendly structured errors).
+- [ ] **Lightweight LSP** (building on shipped `kk check --json`: hover inferred types, go-to-definition, live diagnostics).
 - [ ] **Live function redefinition in `kk repl`** (Common Lisp-style interactive patching mid-session).
 - [ ] **Evaluate typed-AST macro introspection** (for ORM/serialization/DSL macros).
-- [ ] **`OnceLock` in-memory `prelude.kk` AST/macro cache** (~15 LOC win; full static bytecode embedding deferred until prelude stabilizes).
 - [ ] **Type-specialized bytecode (`AddInt`, `LessInt`) & static/inline-cached protocol fast paths (PIC)** *(after Tier 0 type-system decision)*.
 - [ ] **Inter-procedural `Opcode::Move` (`sink`) Vaporization** (extending intra-scope last-use moves across function call boundaries).
 - [ ] **Evaluate persistent HAMT / RRB-vector structural sharing** only if benchmarks on large *multi-version shared* maps/lists justify ~2k LOC complexity over `Arc::make_mut` Vaporization.

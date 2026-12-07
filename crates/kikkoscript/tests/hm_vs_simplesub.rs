@@ -96,20 +96,15 @@ updated = bump-port { host: "web-01", port: 8080 }
 updated.host
 "#;
 
-    // HM + Rémy open row polymorphism preserves `host : String` cleanly!
-    let hm_res = typecheck_source(src(code)).expect("HM + Rémy rows should preserve .host");
+    // HM + Leijen Scoped Labels preserves `host : String` cleanly!
+    let hm_res = typecheck_source(src(code)).expect("HM + Scoped Labels must preserve .host");
     assert_eq!(hm_res.to_string(), "String");
 
-    // Plain Simple-Sub (width subtyping WITHOUT row variables) forgets untouched
-    // fields across a polymorphic `{ ..cfg, port: ... }` update!
-    // This empirically demonstrates why pure width-subtyping alone loses
-    // functional-record-update ergonomics unless combined with row polymorphism.
-    let sub_res = typecheck_source_union(src(code));
-    assert!(
-        sub_res.is_err(),
-        "Pure width-subtyping Simple-Sub loses abstract untouched fields across RecordUpdate; got {:?}",
-        sub_res
-    );
+    // Simple-Sub + polar `RecordOverlay` ALSO preserves `host : String` cleanly
+    // without HM row variables!
+    let sub_res = typecheck_source_union(src(code))
+        .expect("Simple-Sub with polar RecordOverlay must preserve .host");
+    assert_eq!(sub_res.to_string(), "String");
 }
 
 #[test]
@@ -217,19 +212,15 @@ with-img = count (filter (b -> is-some b.image, bookmarks))
 (map-get (cloud, "pasta"), map-get (cloud, "quick"), with-img)
 "#;
 
-    // Version 2: Idiomatic Simple-Sub (open heterogeneous records with different
-    // extra keys per item + heterogeneous `Map String (Int | Bool | String)` meta,
-    // and using an open `protocol` to normalize `String | [String]` tags without
-    // a wrapper ADT!).
+    // Version 2: Idiomatic Simple-Sub with flow-sensitive occurrence typing
+    // (`if is-string tf { ... } else { ... }`) + open heterogeneous records
+    // carrying arbitrary per-item extra fields (`rating`, `source`, `featured`).
+    // Zero wrapper ADTs, zero protocols, 100% statically sound!
     let sub_code = r#"
-protocol To-Tags = {
-    to-tags: a -> [String]
-}
-extend String with To-Tags {
-    to-tags = s -> [str-lower (str-trim s)]
-}
-extend List with To-Tags {
-    to-tags = xs -> map (t -> str-lower (str-trim t), xs)
+normalize-tags = tf -> if is-string tf {
+    [str-lower (str-trim tf)]
+} else {
+    map (t -> str-lower (str-trim t), tf)
 }
 
 bookmarks = [
@@ -246,7 +237,7 @@ bump = (counts, tag) -> {
     map-assoc (counts, tag, cur + 1)
 }
 
-all-tags = mapcat (b -> to-tags b.tags, bookmarks)
+all-tags = mapcat (b -> normalize-tags b.tags, bookmarks)
 cloud = reduce (map-empty (), bump, all-tags)
 with-img = count (filter (b -> is-some b.image, bookmarks))
 (map-get (cloud, "pasta"), map-get (cloud, "quick"), with-img)
@@ -311,11 +302,12 @@ final-cfg = base |> with-tls |> with-metrics |> with-firewall
 "#;
 
     let hm_b1 = typecheck_with_prelude(src(override_pipeline))
-        .expect("HM + Rémy rows must preserve all extra untouched fields through 3-stage override pipeline");
+        .expect("HM + Scoped Labels must preserve all extra untouched fields through 3-stage override pipeline");
     assert_eq!(hm_b1.to_string(), "(String, Int, String, Int, Bool, [Int])");
 
-    let sub_b1_err = typecheck_with_prelude_union(src(override_pipeline))
-        .expect_err("Pure Simple-Sub loses untouched fields across polymorphic RecordUpdate");
+    let sub_b1 = typecheck_with_prelude_union(src(override_pipeline))
+        .expect("Simple-Sub + polar RecordOverlay must preserve all extra untouched fields through 3-stage override pipeline");
+    assert_eq!(sub_b1.to_string(), "(String, Int, String, Int, Bool, [Int])");
 
     let val = run(compile_with_prelude(src(override_pipeline)).unwrap()).unwrap();
     assert_eq!(
@@ -330,29 +322,34 @@ final-cfg = base |> with-tls |> with-metrics |> with-firewall
         ])
     );
 
-    // Test B2 (Polymorphic brand-new field EXTENSION): `base` does NOT declare `tls`
-    // upfront; `with-tls` adds a brand-new field to an abstract open `cfg`.
+    // Test B2 (3-stage polymorphic brand-new field EXTENSION): `base` does NOT
+    // declare `tls`, `metrics-port`, `metrics-enabled`, or `allowed-ports`
+    // upfront — each stage adds brand-new fields to an abstract open `cfg`!
     let extend_pipeline = r#"
 with-tls = cfg -> { ..cfg, tls: True, port: 443 }
-base = { host: "api.kikko.internal", port: 80, workers: 8 }
-final-cfg = base |> with-tls
-(final-cfg.host, final-cfg.tls)
+with-metrics = cfg -> { ..cfg, metrics-port: 9090, metrics-enabled: True }
+with-firewall = cfg -> { ..cfg, allowed-ports: [cfg.port, cfg.metrics-port] }
+
+base = { host: "api.kikko.internal", port: 80, workers: 8, region: "eu-west" }
+final-cfg = base |> with-tls |> with-metrics |> with-firewall
+(final-cfg.host, final-cfg.workers, final-cfg.region, final-cfg.port, final-cfg.tls, final-cfg.allowed-ports)
 "#;
     let hm_b2 = typecheck_with_prelude(src(extend_pipeline))
-        .expect("HM with Leijen Scoped Labels must handle polymorphic record extension");
-    assert_eq!(hm_b2.to_string(), "(String, Bool)");
-    let sub_b2 = typecheck_with_prelude_union(src(extend_pipeline));
-    assert!(
-        sub_b2.is_err(),
-        "Pure Simple-Sub still loses `.host` across polymorphic RecordUpdate until Commit 7"
-    );
+        .expect("HM with Leijen Scoped Labels must handle 3-stage polymorphic record extension");
+    assert_eq!(hm_b2.to_string(), "(String, Int, String, Int, Bool, [Int])");
+
+    let sub_b2 = typecheck_with_prelude_union(src(extend_pipeline))
+        .expect("Simple-Sub with polar RecordOverlay must handle 3-stage polymorphic record extension");
+    assert_eq!(sub_b2.to_string(), "(String, Int, String, Int, Bool, [Int])");
+
+    // Both checkers still catch a typo `final-cfg.hsot` after all 3 stages!
+    let extend_typo = format!("{}\nfinal-cfg.hsot\n", extend_pipeline);
+    assert!(typecheck_with_prelude(src(&extend_typo)).is_err());
+    assert!(typecheck_with_prelude_union(src(&extend_typo)).is_err());
 
     println!(
-        "\n=== TEST B (Kikko/NixOS 3-Stage Config Pipeline) ===\n[B1 Override Pipeline]\n  HM inferred: {}\n  Simple-Sub error:\n{}\n[B2 Polymorphic Extension Pipeline]\n  HM inferred: {}\n  Simple-Sub error:\n{}\n",
-        hm_b1,
-        sub_b1_err,
-        hm_b2,
-        sub_b2.unwrap_err(),
+        "\n=== TEST B (Kikko/NixOS 3-Stage Config Pipeline) ===\n[B1 Override Pipeline]\n  HM inferred:         {}\n  Simple-Sub inferred: {}\n[B2 3-Stage Polymorphic Extension Pipeline]\n  HM inferred:         {}\n  Simple-Sub inferred: {}\n",
+        hm_b1, sub_b1, hm_b2, sub_b2,
     );
 }
 
@@ -415,4 +412,228 @@ scope (s -> {
             sub.unwrap_err()
         );
     }
+}
+
+#[test]
+fn simplesub_full_feature_parity_soundness_suite() {
+    use kikkoscript::{
+        common::ty::{EffectRow, RowVarId, Ty},
+        compiler::{Desugarer, Expander, Hoister, Lexer, Parser, Reader, UnionChecker},
+    };
+    use std::collections::BTreeMap;
+
+    // 1. `TypeDecl`: nominal ADT payload checking, transparent type alias,
+    //    cyclic alias rejection, and shared `TypeExpr::Var` scope!
+    let adt_ok = typecheck_with_prelude_union(src(
+        r#"
+type Tree a = {
+    | Leaf a
+    | Branch [Tree a]
+}
+type Pair a = (a, a)
+p: Pair Int = (1, 2)
+t = Branch [Leaf 1, Leaf "mixed"]
+(p, t)
+"#,
+    ))
+    .expect("covariant parametric ADT + alias must check in Simple-Sub");
+    assert_eq!(adt_ok.to_string(), "((Int, Int), Tree (Int | String))");
+
+    assert!(
+        typecheck_with_prelude_union(src(
+            "type Person = | Person { name: String }\nPerson 42"
+        ))
+        .is_err(),
+        "Simple-Sub must reject wrong ADT constructor payload"
+    );
+    assert!(
+        typecheck_with_prelude_union(src("type Loop = Loop\nx: Loop = 1")).is_err(),
+        "Simple-Sub must reject cyclic type aliases"
+    );
+
+    // 2. `Protocol` & `Extend` with rigid skolems (parity with HM!)
+    for (desc, bad_ext) in [
+        (
+            "unknown protocol method",
+            "protocol P = { f: a -> String }\nextend Int with P { g = _ -> \"no\" }",
+        ),
+        (
+            "missing protocol method",
+            "protocol P = { f: a -> String, g: a -> Int }\nextend Int with P { f = _ -> \"ok\" }",
+        ),
+        (
+            "extend Any assuming Int",
+            "protocol P = { f: a -> Int }\nextend Any with P { f = (x: Int) -> x + 1 }",
+        ),
+        (
+            "extend List assuming String elements",
+            "protocol P = { f: a -> [String] }\nextend List with P { f = xs -> map (str-trim, xs) }",
+        ),
+        (
+            "extend Record assuming `.foo` field",
+            "protocol P = { f: a -> Int }\nextend Record with P { f = r -> r.foo }",
+        ),
+        (
+            "extend ADT assuming Int payload",
+            "type Box a = | Box a\nprotocol P = { f: a -> Int }\nextend Box with P { f = b -> match b { | Box v -> v + 1 } }",
+        ),
+    ] {
+        assert!(
+            typecheck_with_prelude_union(src(bad_ext)).is_err(),
+            "Simple-Sub must reject unsound protocol extend ({})",
+            desc
+        );
+    }
+
+    typecheck_with_prelude_union(src(
+        r#"
+protocol Size = { size-of: a -> Int }
+extend Any with Size { size-of = _ -> 0 }
+extend List with Size { size-of = xs -> count xs }
+extend Record with Size { size-of = r -> count (record-keys r) }
+(size-of 1, size-of [1, "a"], size-of { a: 1, b: True })
+"#,
+    ))
+    .expect("valid polymorphic extend Any/List/Record must check in Simple-Sub");
+
+    // 3. Maranget exhaustiveness & redundancy in Simple-Sub!
+    assert!(
+        typecheck_with_prelude_union(src(
+            "type Color = | Red | Blue\nmatch Red { | Red -> 1 }"
+        ))
+        .is_err(),
+        "Simple-Sub must reject non-exhaustive ADT match"
+    );
+    assert!(
+        typecheck_with_prelude_union(src("f = b -> match b { | True -> 1 }\nf True")).is_err(),
+        "Simple-Sub must reject non-exhaustive Bool match"
+    );
+    assert!(
+        typecheck_with_prelude_union(src(
+            "match True { | _ -> 1 | True -> 2 }"
+        ))
+        .is_err(),
+        "Simple-Sub must reject unreachable redundant match arm"
+    );
+
+    // 4. Effect rows & irrefutable `handle` discharge in Simple-Sub!
+    let partial = typecheck_with_prelude_union(src(
+        r#"
+effect Ask
+f = () -> handle (Ask 1) {
+    | Ask 0 -> resume 42
+}
+f
+"#,
+    ))
+    .expect("partial handle arm checks cleanly");
+    assert!(
+        partial.to_string().contains("Ask"),
+        "partial pattern `| Ask 0` must NOT discharge `Ask`, got: {}",
+        partial
+    );
+    let full = typecheck_with_prelude_union(src(
+        r#"
+effect Ask
+f = () -> handle (Ask 1) {
+    | Ask _ -> resume 42
+}
+f
+"#,
+    ))
+    .expect("irrefutable handle arm checks cleanly");
+    assert!(
+        !full.to_string().contains("Ask"),
+        "irrefutable `| Ask _` must discharge `Ask`, got: {}",
+        full
+    );
+    let defer_eff = typecheck_with_prelude_union(src(
+        "effect Close\nf = () -> { defer (Close ()); 1 }\nf",
+    ))
+    .unwrap();
+    assert!(
+        defer_eff.to_string().contains("Close"),
+        "defer effects must appear on enclosing function, got: {}",
+        defer_eff
+    );
+
+    // 5. Flow-sensitive occurrence typing (`if is-*` AND `match` guards)
+    let match_narrow = typecheck_with_prelude_union(src(
+        r#"
+norm = x -> match x {
+    | s if is-string s -> [str-lower s]
+    | ts if is-list ts -> map (str-lower, ts)
+}
+(norm "HI", norm ["A", "B"], norm (if True { "X" } else { ["Y"] }))
+"#,
+    ))
+    .expect("flow-sensitive match guard narrowing must check exhaustively");
+    assert_eq!(match_narrow.to_string(), "([String], [String], [String])");
+
+    assert!(
+        typecheck_with_prelude_union(src(
+            r#"
+norm = x -> match x {
+    | s if is-string s -> [str-lower s]
+    | ts if is-list ts -> map (str-lower, ts)
+}
+norm 42
+"#
+        ))
+        .is_err(),
+        "occurrence-typed match MUST reject uncovered union member `Int`"
+    );
+    assert!(
+        typecheck_with_prelude_union(src(
+            r#"
+norm = tf -> if is-string tf {
+    [str-lower tf]
+} else {
+    map (str-lower, tf)
+}
+norm [1, 2]
+"#
+        ))
+        .is_err(),
+        "occurrence-typed `if is-string` MUST reject `[Int]` flowing into `map(str-lower, ...)`"
+    );
+
+    // 6. Exact union `record-to-map` + polymorphic `mod { ... }` exports!
+    let rtm = typecheck_with_prelude_union(src(
+        r#"
+m = mod {
+    id = x -> x
+}
+use m.{id}
+(id 1, id "hi", record-to-map { a: 1, b: "two" })
+"#,
+    ))
+    .expect("polymorphic module exports + exact union record-to-map must check");
+    assert_eq!(rtm.to_string(), "(Int, String, Map String (Int | String))");
+
+    // 7. Static Host FFI typing via `UnionChecker::check_with_global_tys`!
+    let mut globals = BTreeMap::new();
+    globals.insert(
+        "slugify".to_string(),
+        Ty::Function {
+            arg: Box::new(Ty::String),
+            ret: Box::new(Ty::String),
+            effect: EffectRow::Var(RowVarId(0)),
+        },
+    );
+    let check_with_slug = |code: &str| {
+        let wrapped = format!("slugify -> {{ {} }}", code);
+        let tokens = Lexer::lex(src(&wrapped)).unwrap();
+        let tree = Reader::read(tokens).unwrap();
+        let expanded = Expander::expand(tree).unwrap();
+        let (ast, syms) = Parser::parse(expanded).unwrap();
+        let cst = Desugarer::desugar(ast).unwrap();
+        let (sst, _, meta) = Hoister::hoist_with_meta(cst, syms).unwrap();
+        UnionChecker::check_with_global_tys(&sst, &meta, &globals)
+    };
+    assert_eq!(check_with_slug("slugify \"HI\"").unwrap().to_string(), "String");
+    assert!(
+        check_with_slug("slugify 123").is_err(),
+        "Simple-Sub check_with_global_tys must statically reject `slugify 123`"
+    );
 }
