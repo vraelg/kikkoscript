@@ -126,7 +126,7 @@ pub use compiler::{
 };
 pub use format::format_source;
 pub use host::{
-    EffectEvent, EffectTrace, Host, HostError, HostModule, SANDBOX_MAX_FRAMES,
+    EffectEvent, EffectTrace, Host, HostBytecode, HostError, HostModule, SANDBOX_MAX_FRAMES,
     SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
 };
 pub use kikkoscript_derive::{Effect, Inject};

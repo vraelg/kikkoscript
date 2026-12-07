@@ -281,9 +281,15 @@ impl Fiber {
     /// Builds a fresh [`Fiber`] ready to call `callee(arg)` via a 3-instruction
     /// trampoline (`Con arg`, `Con callee`, `Call`).
     pub fn init_call(callee: Closure, arg: Data, call_span: Span) -> Fiber {
+        Self::init_call_value(Data::Closure(Box::new(callee)), arg, call_span)
+    }
+
+    /// Builds a fresh [`Fiber`] ready to call any first-class callable [`Data`]
+    /// (`Closure`, `HostFn`, `Builtin`, `ProtocolMethod`) with `arg`.
+    pub fn init_call_value(callee: Data, arg: Data, call_span: Span) -> Fiber {
         let mut trampoline = Lambda::empty();
         let callee_idx = trampoline.constants.len();
-        trampoline.constants.push(Data::Closure(Box::new(callee)));
+        trampoline.constants.push(callee);
         let arg_idx = trampoline.constants.len();
         trampoline.constants.push(arg);
 

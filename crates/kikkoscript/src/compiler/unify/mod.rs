@@ -43,6 +43,21 @@ mod solve;
 
 use decls::collect_bound_schemes;
 
+use crate::construct::tree::Pattern;
+
+fn collect_wrapper_param_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>) {
+    match pat {
+        Pattern::Symbol(sym) => out.push(*sym),
+        Pattern::Tuple(elems) => {
+            for e in elems {
+                collect_wrapper_param_syms(&e.item, out);
+            }
+        }
+        Pattern::Typed(inner, _) => collect_wrapper_param_syms(&inner.item, out),
+        _ => {}
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AdtDef {
     name: String,
@@ -141,11 +156,56 @@ impl Unifier {
     /// Infers and verifies the static type and residual effect row of a hoisted
     /// [`SST`] program.
     pub fn check(sst: &Spanned<SST>, meta: &HoistMeta) -> Result<InferredType, Syntax> {
+        Self::check_with_global_tys(sst, meta, &BTreeMap::new())
+    }
+
+    /// Infers and verifies the static type and residual effect row of a hoisted
+    /// [`SST`] program with statically typed host globals (from `Host::with_fn`,
+    /// `Host::with_value`, `Host::with_user_data`, and `HostModule`).
+    pub fn check_with_global_tys(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        global_tys: &BTreeMap<String, Ty>,
+    ) -> Result<InferredType, Syntax> {
         let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
+        let target = if !global_tys.is_empty() {
+            if let SST::ScopedLambda(outer) = &sst.item {
+                let mut param_syms = Vec::new();
+                collect_wrapper_param_syms(&outer.arg.item, &mut param_syms);
+                for sym in param_syms {
+                    if let Some(name) = meta.symbol_names.get(&sym) {
+                        if let Some(template_ty) = global_tys.get(name) {
+                            // If this global is a HostModule record, register
+                            // per-field polymorphic schemes so raw/polymorphic
+                            // host methods can be instantiated at multiple types!
+                            if let Ty::Record(row) = template_ty {
+                                let (fields, tail) = row.flatten();
+                                if tail.is_none() {
+                                    let mut field_schemes = HashMap::new();
+                                    for (fname, fty) in &fields {
+                                        let sch = unifier.template_ty_to_scheme(fty);
+                                        field_schemes.insert(fname.clone(), sch);
+                                    }
+                                    unifier.module_schemes.insert(sym, field_schemes);
+                                }
+                            }
+                            let scheme = unifier.template_ty_to_scheme(template_ty);
+                            unifier.env.insert(sym, scheme);
+                        }
+                    }
+                }
+                outer.body.as_ref()
+            } else {
+                sst
+            }
+        } else {
+            sst
+        };
+
         unifier.level += 1;
-        let ty = unifier.infer(sst, &root_eff)?;
+        let ty = unifier.infer(target, &root_eff)?;
         unifier.level -= 1;
 
         let scheme = unifier.generalize(&ty);
@@ -153,6 +213,137 @@ impl Unifier {
         let (effects, _) = resolved_eff.flatten();
 
         Ok(InferredType { scheme, effects })
+    }
+
+    /// Converts a template [`Ty`] produced by [`Inject::ty`](crate::common::Inject::ty)
+    /// into a quantified [`Scheme`], refreshing every template type/row variable
+    /// into fresh solver variables at `level + 1` and generalizing them.
+    fn template_ty_to_scheme(&mut self, template: &Ty) -> Scheme {
+        self.level += 1;
+        let mut ty_map: HashMap<TyVarId, Ty> = HashMap::new();
+        let mut field_row_map: HashMap<RowVarId, RowVarId> = HashMap::new();
+        let mut eff_row_map: HashMap<RowVarId, RowVarId> = HashMap::new();
+        let instantiated = self.refresh_template_ty(
+            template,
+            &mut ty_map,
+            &mut field_row_map,
+            &mut eff_row_map,
+        );
+        self.level -= 1;
+        self.generalize(&instantiated)
+    }
+
+    fn refresh_template_ty(
+        &mut self,
+        ty: &Ty,
+        ty_map: &mut HashMap<TyVarId, Ty>,
+        field_row_map: &mut HashMap<RowVarId, RowVarId>,
+        eff_row_map: &mut HashMap<RowVarId, RowVarId>,
+    ) -> Ty {
+        match ty {
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::ProtocolHandle { .. } => ty.clone(),
+            Ty::Var(id) => ty_map
+                .entry(*id)
+                .or_insert_with(|| self.fresh_ty_var(VarKind::Any))
+                .clone(),
+            Ty::Tuple(elems) => Ty::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.refresh_template_ty(e, ty_map, field_row_map, eff_row_map))
+                    .collect(),
+            ),
+            Ty::List(elem) => Ty::List(Box::new(
+                self.refresh_template_ty(elem, ty_map, field_row_map, eff_row_map),
+            )),
+            Ty::Map(k, v) => Ty::Map(
+                Box::new(self.refresh_template_ty(k, ty_map, field_row_map, eff_row_map)),
+                Box::new(self.refresh_template_ty(v, ty_map, field_row_map, eff_row_map)),
+            ),
+            Ty::Set(elem) => Ty::Set(Box::new(
+                self.refresh_template_ty(elem, ty_map, field_row_map, eff_row_map),
+            )),
+            Ty::Function { arg, ret, effect } => Ty::Function {
+                arg: Box::new(self.refresh_template_ty(arg, ty_map, field_row_map, eff_row_map)),
+                ret: Box::new(self.refresh_template_ty(ret, ty_map, field_row_map, eff_row_map)),
+                effect: self.refresh_template_effect_row(effect, eff_row_map),
+            },
+            Ty::Record(row) => Ty::Record(
+                self.refresh_template_field_row(row, ty_map, field_row_map, eff_row_map),
+            ),
+            Ty::Variant(row) => Ty::Variant(
+                self.refresh_template_field_row(row, ty_map, field_row_map, eff_row_map),
+            ),
+            Ty::Named(name, args) => Ty::Named(
+                name.clone(),
+                args.iter()
+                    .map(|a| self.refresh_template_ty(a, ty_map, field_row_map, eff_row_map))
+                    .collect(),
+            ),
+            Ty::EffectHandle { tag, arg, ret } => Ty::EffectHandle {
+                tag: tag.clone(),
+                arg: Box::new(self.refresh_template_ty(arg, ty_map, field_row_map, eff_row_map)),
+                ret: Box::new(self.refresh_template_ty(ret, ty_map, field_row_map, eff_row_map)),
+            },
+        }
+    }
+
+    fn refresh_template_field_row(
+        &mut self,
+        row: &FieldRow,
+        ty_map: &mut HashMap<TyVarId, Ty>,
+        field_row_map: &mut HashMap<RowVarId, RowVarId>,
+        eff_row_map: &mut HashMap<RowVarId, RowVarId>,
+    ) -> FieldRow {
+        match row {
+            FieldRow::Empty => FieldRow::Empty,
+            FieldRow::Var(id) => {
+                let fresh = *field_row_map
+                    .entry(*id)
+                    .or_insert_with(|| self.fresh_field_row_var());
+                FieldRow::Var(fresh)
+            }
+            FieldRow::Extend { label, ty, tail } => FieldRow::Extend {
+                label: label.clone(),
+                ty: Box::new(self.refresh_template_ty(ty, ty_map, field_row_map, eff_row_map)),
+                tail: Box::new(self.refresh_template_field_row(
+                    tail,
+                    ty_map,
+                    field_row_map,
+                    eff_row_map,
+                )),
+            },
+        }
+    }
+
+    fn refresh_template_effect_row(
+        &mut self,
+        row: &EffectRow,
+        eff_row_map: &mut HashMap<RowVarId, RowVarId>,
+    ) -> EffectRow {
+        match row {
+            EffectRow::Empty => EffectRow::Empty,
+            EffectRow::Var(id) => {
+                let fresh = *eff_row_map
+                    .entry(*id)
+                    .or_insert_with(|| match self.fresh_effect_row() {
+                        EffectRow::Var(v) => v,
+                        _ => unreachable!(),
+                    });
+                EffectRow::Var(fresh)
+            }
+            EffectRow::Extend { tag, tail } => EffectRow::Extend {
+                tag: tag.clone(),
+                tail: Box::new(self.refresh_template_effect_row(tail, eff_row_map)),
+            },
+        }
     }
 
     /// Infers the type of every top-level binding in a block along with the

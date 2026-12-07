@@ -23,6 +23,8 @@ pub enum TypeSystem {
 pub struct CheckOpts {
     pub path: PathBuf,
     pub types: TypeSystem,
+    /// Emit machine-readable JSON diagnostics to stdout instead of human text
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,12 +61,12 @@ USAGE:
     kk <SUBCOMMAND> [OPTIONS] [PATH]
 
 SUBCOMMANDS:
-    new [PATH]                       Creates a new KikkoScript package
-    check [--types=hm|union] [PATH]  Statically type-checks a `.kk` file or package
-    fmt [--check] [PATH]             Formats `.kk` source files in canonical style
-    test [PATH]                      Runs KikkoScript tests in a `.kk` file or package
-    run [PATH]                       Runs the specified `.kk` file or package
-    repl                             Starts an interactive REPL with condition debugging
+    new [PATH]                               Creates a new KikkoScript package
+    check [--types=hm|union] [--json] [PATH] Statically type-checks a `.kk` file or package
+    fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
+    test [PATH]                              Runs KikkoScript tests in a `.kk` file or package
+    run [PATH]                               Runs the specified `.kk` file or package
+    repl                                     Starts an interactive REPL with condition debugging
 
 FLAGS:
     -h, --help                       Prints help information
@@ -140,12 +142,14 @@ fn parse_package(cmd: &str, args: &[String]) -> Result<Option<Package>, String> 
 
 fn parse_check(args: &[String]) -> Result<Cli, String> {
     let mut types = TypeSystem::Hm;
+    let mut json = false;
     let mut path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
             "-h" | "--help" => return Ok(Cli::Help),
+            "--json" => json = true,
             "--types" => {
                 i += 1;
                 let val = args
@@ -171,6 +175,7 @@ fn parse_check(args: &[String]) -> Result<Cli, String> {
     Ok(Cli::Check(CheckOpts {
         path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
         types,
+        json,
     }))
 }
 
@@ -230,10 +235,11 @@ mod tests {
             })
         );
         assert_eq!(
-            Cli::parse_args(&s(&["check", "--types=union", "app.kk"])).unwrap(),
+            Cli::parse_args(&s(&["check", "--types=union", "--json", "app.kk"])).unwrap(),
             Cli::Check(CheckOpts {
                 path: PathBuf::from("app.kk"),
                 types: TypeSystem::Union,
+                json: true,
             })
         );
         assert_eq!(
@@ -241,6 +247,7 @@ mod tests {
             Cli::Check(CheckOpts {
                 path: PathBuf::from("app.kk"),
                 types: TypeSystem::Hm,
+                json: false,
             })
         );
         assert_eq!(Cli::parse_args(&s(&["new", "--help"])).unwrap(), Cli::Help);

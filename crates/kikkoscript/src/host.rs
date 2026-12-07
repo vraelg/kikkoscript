@@ -48,10 +48,11 @@ use crate::{
         module::Module,
         source::Source,
         span::Span,
+        ty::{EffectRow, FieldRow, RowVarId, Ty, TyVarId},
         EffectType,
     },
     compat::*,
-    compiler::{compile_ast, compile_ast_checked, syntax::Syntax},
+    compiler::{compile_ast, compile_ast_checked_with_globals, syntax::Syntax},
     kernel::{Random, ReadEnv},
     prelude::{build_module_ast_with_options, build_source_ast_with_options},
     vm::{
@@ -90,6 +91,33 @@ pub enum HostError {
     /// Recorded [`EffectTrace`] replay diverged from the script's actual
     /// yielded effect sequence.
     ReplayDivergence(String),
+    /// Pre-compiled [`HostBytecode`] was executed on a [`Host`] whose registered
+    /// lexical globals do not match the globals it was compiled against.
+    GlobalMismatch {
+        expected: Vec<String>,
+        actual: Vec<String>,
+    },
+}
+
+/// Pre-compiled immutable bytecode paired with the exact sorted host global
+/// binding fingerprint it was compiled against, preventing accidental global
+/// index mismatches across hosts.
+#[derive(Debug, Clone)]
+pub struct HostBytecode {
+    lambda: Arc<Lambda>,
+    expected_globals: Vec<String>,
+}
+
+impl HostBytecode {
+    /// Returns the underlying immutable bytecode [`Lambda`].
+    pub fn lambda(&self) -> &Arc<Lambda> {
+        &self.lambda
+    }
+
+    /// Returns the sorted global binding names expected by this bytecode.
+    pub fn expected_globals(&self) -> &[String] {
+        &self.expected_globals
+    }
 }
 
 /// A single recorded host interaction captured by [`Host::eval_source_recorded`].
@@ -117,6 +145,7 @@ pub struct EffectTrace {
 pub struct HostModule {
     name: String,
     exports: BTreeMap<String, Data>,
+    export_tys: BTreeMap<String, Ty>,
 }
 
 impl HostModule {
@@ -125,6 +154,7 @@ impl HostModule {
         HostModule {
             name: name.into(),
             exports: BTreeMap::new(),
+            export_tys: BTreeMap::new(),
         }
     }
 
@@ -143,7 +173,15 @@ impl HostModule {
         let fn_name = name.into();
         let qualified = format!("{}.{}", self.name, fn_name);
         let wrapped = wrap_typed_host_fn(qualified, func);
-        self.exports.insert(fn_name, wrapped);
+        self.exports.insert(fn_name.clone(), wrapped);
+        self.export_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(A::ty()),
+                ret: Box::new(R::ty()),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
         self
     }
 
@@ -155,13 +193,23 @@ impl HostModule {
     {
         let fn_name = name.into();
         let qualified = format!("{}.{}", self.name, fn_name);
-        self.exports.insert(fn_name, Data::host_fn(qualified, func));
+        self.exports.insert(fn_name.clone(), Data::host_fn(qualified, func));
+        self.export_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(Ty::Var(TyVarId(0))),
+                ret: Box::new(Ty::Var(TyVarId(1))),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
         self
     }
 
     /// Registers a serialized Rust value on this module.
     pub fn with_value<T: Inject>(mut self, name: impl Into<String>, value: T) -> Self {
-        self.exports.insert(name.into(), T::serialize(value));
+        let key = name.into();
+        self.exports.insert(key.clone(), T::serialize(value));
+        self.export_tys.insert(key, T::ty());
         self
     }
 
@@ -171,13 +219,21 @@ impl HostModule {
         name: impl Into<String>,
         value: T,
     ) -> Self {
-        self.exports.insert(name.into(), Data::user_data(value));
+        let key = name.into();
+        self.exports.insert(key.clone(), Data::user_data(value));
+        self.export_tys
+            .insert(key, Ty::Named(String::from("UserData"), Vec::new()));
         self
     }
 
     /// Consumes this module into `(name, Data::Record(exports))`.
     pub fn into_binding(self) -> (String, Data) {
         (self.name, Data::record(self.exports))
+    }
+
+    fn into_binding_with_ty(self) -> (String, Data, Ty) {
+        let ty = Ty::Record(FieldRow::from_fields(self.export_tys, None));
+        (self.name, Data::record(self.exports), ty)
     }
 }
 
@@ -216,6 +272,11 @@ impl fmt::Display for HostError {
                 expected, actual
             ),
             HostError::ReplayDivergence(msg) => write!(f, "Effect replay divergence: {}", msg),
+            HostError::GlobalMismatch { expected, actual } => write!(
+                f,
+                "Host bytecode global mismatch: compiled with globals {:?} but host provides {:?}",
+                expected, actual
+            ),
         }
     }
 }
@@ -227,7 +288,9 @@ impl Error for HostError {
             HostError::Runtime(trace) => Some(trace),
             #[cfg(feature = "std")]
             HostError::Io(err) => Some(err),
-            HostError::TypeMismatch { .. } | HostError::ReplayDivergence(_) => None,
+            HostError::TypeMismatch { .. }
+            | HostError::ReplayDivergence(_)
+            | HostError::GlobalMismatch { .. } => None,
         }
     }
 }
@@ -267,6 +330,9 @@ pub struct Host<'a> {
     /// Native host functions, values, `UserData`, and `HostModule`s bound in
     /// lexical scope for every compiled script (sorted deterministically).
     globals: BTreeMap<String, Data>,
+    /// Static KikkoScript types for every registered global binding, enforced
+    /// at compile time when `self.typecheck` is enabled.
+    global_tys: BTreeMap<String, Ty>,
     /// O(1) direct dispatch table for typed `#[derive(Effect)]` handlers.
     named_effect_handlers: HashMap<&'static str, EffectHandler<'a>>,
     /// Fallback handlers covering multiple effects (e.g. `with_io`).
@@ -293,6 +359,7 @@ impl<'a> Host<'a> {
             step_budget: None,
             memory_budget: None,
             globals: BTreeMap::new(),
+            global_tys: BTreeMap::new(),
             named_effect_handlers: HashMap::new(),
             fallback_effect_handlers: Vec::new(),
             condition_handlers: Vec::new(),
@@ -352,7 +419,15 @@ impl<'a> Host<'a> {
     {
         let fn_name = name.into();
         let wrapped = wrap_typed_host_fn(fn_name.clone(), func);
-        self.globals.insert(fn_name, wrapped);
+        self.globals.insert(fn_name.clone(), wrapped);
+        self.global_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(A::ty()),
+                ret: Box::new(R::ty()),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
         self
     }
 
@@ -364,14 +439,24 @@ impl<'a> Host<'a> {
     {
         let fn_name = name.into();
         self.globals
-            .insert(fn_name.clone(), Data::host_fn(fn_name, func));
+            .insert(fn_name.clone(), Data::host_fn(fn_name.clone(), func));
+        self.global_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(Ty::Var(TyVarId(0))),
+                ret: Box::new(Ty::Var(TyVarId(1))),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
         self
     }
 
     /// Injects a serialized Rust value as a lexical global binding visible to
     /// scripts compiled by this host.
     pub fn with_value<T: Inject>(mut self, name: impl Into<String>, value: T) -> Self {
-        self.globals.insert(name.into(), T::serialize(value));
+        let key = name.into();
+        self.globals.insert(key.clone(), T::serialize(value));
+        self.global_tys.insert(key, T::ty());
         self
     }
 
@@ -382,15 +467,19 @@ impl<'a> Host<'a> {
         name: impl Into<String>,
         value: T,
     ) -> Self {
-        self.globals.insert(name.into(), Data::user_data(value));
+        let key = name.into();
+        self.globals.insert(key.clone(), Data::user_data(value));
+        self.global_tys
+            .insert(key, Ty::Named(String::from("UserData"), Vec::new()));
         self
     }
 
     /// Registers a grouped [`HostModule`] bundle, exposing its native functions
     /// and values as `<module-name>.<item-name>` in KikkoScript.
     pub fn with_module(mut self, module: HostModule) -> Self {
-        let (name, record) = module.into_binding();
-        self.globals.insert(name, record);
+        let (name, record, ty) = module.into_binding_with_ty();
+        self.globals.insert(name.clone(), record);
+        self.global_tys.insert(name, ty);
         self
     }
 
@@ -648,25 +737,28 @@ impl<'a> Host<'a> {
         Ok(fiber)
     }
 
-    /// Compiles a single [`Source`] into immutable, shareable bytecode
-    /// (`Arc<Lambda>`) according to this host's prelude, type-checking, and
-    /// registered global bindings. Cache the returned [`Lambda`] and execute it
+    /// Compiles a single [`Source`] into immutable, shareable [`HostBytecode`]
+    /// according to this host's prelude, type-checking, and registered global
+    /// bindings (carrying the global-names fingerprint). Cache and execute it
     /// repeatedly via [`Host::run_bytecode`].
-    pub fn compile_bytecode(&self, source: Arc<Source>) -> Result<Arc<Lambda>, HostError> {
+    pub fn compile_bytecode(&self, source: Arc<Source>) -> Result<HostBytecode, HostError> {
         let names = self.global_names();
         let (ast, symbols) = build_source_ast_with_options(source, self.use_prelude, &names)?;
         let lambda = if self.typecheck {
-            compile_ast_checked(ast, symbols)?.0
+            compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?.0
         } else {
             compile_ast(ast, symbols)?
         };
-        Ok(lambda)
+        Ok(HostBytecode {
+            lambda,
+            expected_globals: names,
+        })
     }
 
     /// Compiles a single [`Source`] according to this host's prelude,
     /// type-checking, and registered global bindings.
     pub fn compile_source(&self, source: Arc<Source>) -> Result<Closure, HostError> {
-        Ok(Closure::wrap(self.compile_bytecode(source)?))
+        Ok(Closure::wrap(self.compile_bytecode(source)?.lambda))
     }
 
     /// Compiles a multi-file [`Module`] tree according to this host's prelude,
@@ -675,17 +767,25 @@ impl<'a> Host<'a> {
         let names = self.global_names();
         let (ast, symbols) = build_module_ast_with_options(module, self.use_prelude, &names)?;
         let lambda = if self.typecheck {
-            compile_ast_checked(ast, symbols)?.0
+            compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?.0
         } else {
             compile_ast(ast, symbols)?
         };
         Ok(Closure::wrap(lambda))
     }
 
-    /// Executes pre-compiled immutable bytecode (`Arc<Lambda>`) directly inside
-    /// a fresh sandboxed [`Fiber`], skipping lexing, parsing, and type checking.
-    pub fn run_bytecode(&mut self, lambda: Arc<Lambda>) -> Result<Data, HostError> {
-        self.run_closure(Closure::wrap(lambda))
+    /// Executes pre-compiled immutable [`HostBytecode`] directly inside a fresh
+    /// sandboxed [`Fiber`], verifying the host's registered global bindings
+    /// match the globals the bytecode was compiled against.
+    pub fn run_bytecode(&mut self, bytecode: HostBytecode) -> Result<Data, HostError> {
+        let actual = self.global_names();
+        if bytecode.expected_globals != actual {
+            return Err(HostError::GlobalMismatch {
+                expected: bytecode.expected_globals,
+                actual,
+            });
+        }
+        self.run_closure(Closure::wrap(bytecode.lambda))
     }
 
     /// Executes a pre-compiled [`Closure`] inside a fresh [`Fiber`] configured
@@ -708,14 +808,27 @@ impl<'a> Host<'a> {
         Ok((val, trace))
     }
 
-    /// Invokes a KikkoScript function value (`Data::Closure` or `Data::HostFn`)
-    /// previously returned by a script with `arg`, reusing all host effects,
-    /// condition hooks, and sandbox guardrails without recompiling the script.
+    /// Invokes a KikkoScript function value (`Closure`, `HostFn`, `Builtin`, or
+    /// `ProtocolMethod`) previously returned by a script with `arg`, reusing
+    /// all host effects, condition hooks, and sandbox guardrails without
+    /// recompiling the script.
     pub fn call_fn(&mut self, func: &Data, arg: Data) -> Result<Data, HostError> {
         match func {
             Data::Closure(c) => {
                 let span = c.lambda.index_span(0);
                 let mut fiber = Fiber::init_call((**c).clone(), arg, span)
+                    .with_max_frames(self.max_frames);
+                if let Some(budget) = self.step_budget {
+                    fiber = fiber.with_step_budget(budget);
+                }
+                if let Some(mem_budget) = self.memory_budget {
+                    fiber = fiber.with_memory_budget(mem_budget);
+                }
+                self.run_fiber_inner(fiber, None)
+            }
+            Data::Builtin(_) | Data::ProtocolMethod(_) => {
+                let span = Span::point(&Source::source("<host>"), 0);
+                let mut fiber = Fiber::init_call_value(func.clone(), arg, span)
                     .with_max_frames(self.max_frames);
                 if let Some(budget) = self.step_budget {
                     fiber = fiber.with_step_budget(budget);
@@ -733,7 +846,7 @@ impl<'a> Host<'a> {
                 ))
             }),
             other => Err(HostError::TypeMismatch {
-                expected: "Function (Closure or HostFn)",
+                expected: "Function (Closure, HostFn, Builtin, or ProtocolMethod)",
                 actual: other.clone(),
             }),
         }
@@ -788,10 +901,12 @@ impl<'a> Host<'a> {
     }
 
     /// True multi-core CPU fan-out (`std` only): invokes a pure KikkoScript
-    /// function (`Data::Closure` or `Data::HostFn`) over `inputs` across
-    /// parallel OS threads using `std::thread::scope` and independent `Send`
-    /// [`Fiber`]s, preserving exact input order and enforcing this host's
-    /// `max_frames`, `step_budget`, and `memory_budget` on every worker.
+    /// callable (`Closure`, `HostFn`, `Builtin`, or `ProtocolMethod`) over
+    /// `inputs` using a bounded worker pool capped at
+    /// `std::thread::available_parallelism()` inside `std::thread::scope` and
+    /// independent `Send` [`Fiber`]s, preserving exact input order and
+    /// enforcing this host's `max_frames`, `step_budget`, and `memory_budget`
+    /// on every item.
     #[cfg(feature = "std")]
     pub fn par_call<A: Inject + Send, R: Inject + Send>(
         &self,
@@ -802,10 +917,13 @@ impl<'a> Host<'a> {
             return Ok(Vec::new());
         }
         match func {
-            Data::Closure(_) | Data::HostFn(_) => {}
+            Data::Closure(_)
+            | Data::HostFn(_)
+            | Data::Builtin(_)
+            | Data::ProtocolMethod(_) => {}
             other => {
                 return Err(HostError::TypeMismatch {
-                    expected: "Function (Closure or HostFn)",
+                    expected: "Function (Closure, HostFn, Builtin, or ProtocolMethod)",
                     actual: other.clone(),
                 });
             }
@@ -814,47 +932,80 @@ impl<'a> Host<'a> {
         let step_budget = self.step_budget;
         let memory_budget = self.memory_budget;
 
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(inputs.len())
+            .max(1);
+
+        let chunk_size = inputs.len().div_ceil(workers);
+        let mut chunks: Vec<Vec<A>> = Vec::with_capacity(workers);
+        let mut iter = inputs.into_iter();
+        while chunks.len() < workers {
+            let chunk: Vec<A> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+
         std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(inputs.len());
-            for item in inputs {
+            let mut handles = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
                 let func_clone = func.clone();
-                handles.push(s.spawn(move || -> Result<R, HostError> {
-                    let arg = A::serialize(item);
-                    let raw = match func_clone {
-                        Data::Closure(c) => {
-                            let span = c.lambda.index_span(0);
-                            let mut fiber = Fiber::init_call(*c, arg, span)
-                                .with_max_frames(max_frames);
-                            if let Some(budget) = step_budget {
-                                fiber = fiber.with_step_budget(budget);
+                handles.push(s.spawn(move || -> Result<Vec<R>, HostError> {
+                    let mut local_out = Vec::with_capacity(chunk.len());
+                    for item in chunk {
+                        let arg = A::serialize(item);
+                        let raw = match &func_clone {
+                            Data::Closure(c) => {
+                                let span = c.lambda.index_span(0);
+                                let mut fiber = Fiber::init_call((**c).clone(), arg, span)
+                                    .with_max_frames(max_frames);
+                                if let Some(budget) = step_budget {
+                                    fiber = fiber.with_step_budget(budget);
+                                }
+                                if let Some(mem) = memory_budget {
+                                    fiber = fiber.with_memory_budget(mem);
+                                }
+                                fiber.eval().map_err(HostError::Runtime)?
                             }
-                            if let Some(mem) = memory_budget {
-                                fiber = fiber.with_memory_budget(mem);
+                            Data::Builtin(_) | Data::ProtocolMethod(_) => {
+                                let span = Span::point(&Source::source("<host>"), 0);
+                                let mut fiber = Fiber::init_call_value(func_clone.clone(), arg, span)
+                                    .with_max_frames(max_frames);
+                                if let Some(budget) = step_budget {
+                                    fiber = fiber.with_step_budget(budget);
+                                }
+                                if let Some(mem) = memory_budget {
+                                    fiber = fiber.with_memory_budget(mem);
+                                }
+                                fiber.eval().map_err(HostError::Runtime)?
                             }
-                            fiber.eval().map_err(HostError::Runtime)?
-                        }
-                        Data::HostFn(hf) => hf.invoke(arg).map_err(|msg| {
-                            HostError::Runtime(Trace::error(
-                                "HostFn",
-                                &msg,
-                                vec![Span::point(&Source::source("<host>"), 0)],
-                            ))
-                        })?,
-                        _ => unreachable!(),
-                    };
-                    deserialize_as::<R>(raw)
+                            Data::HostFn(hf) => hf.invoke(arg).map_err(|msg| {
+                                HostError::Runtime(Trace::error(
+                                    "HostFn",
+                                    &msg,
+                                    vec![Span::point(&Source::source("<host>"), 0)],
+                                ))
+                            })?,
+                            _ => unreachable!(),
+                        };
+                        local_out.push(deserialize_as::<R>(raw)?);
+                    }
+                    Ok(local_out)
                 }));
             }
-            let mut out = Vec::with_capacity(handles.len());
+            let mut out = Vec::new();
             for h in handles {
-                let res = h.join().map_err(|_| {
+                let part = h.join().map_err(|_| {
                     HostError::Runtime(Trace::error(
                         "Parallel",
                         "Worker thread panicked during Host::par_call",
                         vec![],
                     ))
                 })??;
-                out.push(res);
+                out.extend(part);
             }
             Ok(out)
         })
@@ -991,7 +1142,8 @@ impl<'a> Host<'a> {
                                 "Effect"
                             };
                             let span = fiber.closure.lambda.index_span(fiber.ip.saturating_sub(1));
-                            return Err(HostError::Runtime(Trace::error(kind, &msg, vec![span])));
+                            let trace = Trace::error(kind, &msg, vec![span]);
+                            step = fiber.abort_with_defers(trace)?;
                         }
                         None => {
                             if effect.is_warning() {
@@ -1004,11 +1156,9 @@ impl<'a> Host<'a> {
                                 };
                                 let span =
                                     fiber.closure.lambda.index_span(fiber.ip.saturating_sub(1));
-                                return Err(HostError::Runtime(Trace::error(
-                                    kind,
-                                    &effect.format_unhandled(),
-                                    vec![span],
-                                )));
+                                let trace =
+                                    Trace::error(kind, &effect.format_unhandled(), vec![span]);
+                                step = fiber.abort_with_defers(trace)?;
                             }
                         }
                     }

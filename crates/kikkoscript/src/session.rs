@@ -218,6 +218,7 @@ impl Session {
         // top-level recursive function redefinitions (`f = pat -> ...`).
         let mut newly_bound: BTreeMap<String, bool> = BTreeMap::new();
         let mut top_level_lambda_defs: HashSet<String> = HashSet::new();
+        let mut introduced_decls = false;
 
         for stmt in &stmts {
             match &stmt.item {
@@ -240,6 +241,9 @@ impl Session {
                     for m in &decl.methods {
                         newly_bound.insert(m.name.clone(), false);
                     }
+                }
+                AST::Base(Base::TypeDecl(_) | Base::Extend { .. }) => {
+                    introduced_decls = true;
                 }
                 AST::Base(Base::Use(spec)) => {
                     if let UseItems::Named(entries) = &spec.items {
@@ -367,19 +371,20 @@ impl Session {
             Data::record(self.values.clone()),
             user_span.clone(),
         );
-        let mut input: Option<ResumeSignal> = None;
+        let mut step = fiber.resume_signal(None)?;
         let final_val = loop {
-            match fiber.resume_signal(input)? {
+            match step {
                 Step::Done(val) => break val,
                 Step::Effect(eff) => {
                     let response = match on_effect(eff, self) {
                         Ok(sig) => sig,
                         Err(msg) => {
-                            let trace = Trace::error("Condition", &msg, vec![user_span]);
-                            return Err(SessionError::Trace(trace));
+                            let trace = Trace::error("Condition", &msg, vec![user_span.clone()]);
+                            step = fiber.abort_with_defers(trace)?;
+                            continue;
                         }
                     };
-                    input = Some(response);
+                    step = fiber.resume_signal(Some(response))?;
                 }
             }
         };
@@ -398,7 +403,8 @@ impl Session {
             other => unreachable!("Expected REPL (result, exports) Tuple, found {:?}", other),
         };
 
-        let introduced_bindings = !newly_bound.is_empty() || !new_macros.is_empty();
+        let introduced_bindings =
+            !newly_bound.is_empty() || !new_macros.is_empty() || introduced_decls;
         for (k, v) in updated_map.iter() {
             self.values.insert(k.clone(), v.clone());
         }

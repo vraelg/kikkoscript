@@ -34,7 +34,7 @@ fn main() {
 
     let result = match subcommand {
         Cli::New(package) => new::new(package.path),
-        Cli::Check(opts) => check::check(opts.path, opts.types),
+        Cli::Check(opts) => check::check(opts.path, opts.types, opts.json),
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check),
         Cli::Test(package) => test::test(package.path),
         Cli::Run(package) => run::run(package.path),
@@ -50,7 +50,9 @@ fn main() {
     };
 
     if let Err(r) = result {
-        Status::fatal().log(&r);
+        if !r.is_empty() {
+            Status::fatal().log(&r);
+        }
         std::process::exit(1);
     }
 }

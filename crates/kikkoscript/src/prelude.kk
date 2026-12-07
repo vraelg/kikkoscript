@@ -518,7 +518,9 @@ type Coop-Step t e =
     | Coop-Step-Yield (Coop-Sig -> Coop-Step t e)
     | Coop-Step-Fork (t, Int -> Coop-Step t e)
     | Coop-Step-Wait (Int, Coop-Sig -> Coop-Step t e)
-    | Coop-Step-Cancel (Int, () -> Coop-Step t e)
+    | Coop-Step-Cancel (Int, Coop-Sig -> Coop-Step t e)
+    | Coop-Step-Park (Int, Coop-Sig -> Coop-Step t e)
+    | Coop-Step-Wake (Int, Bool, () -> Coop-Step t e)
 
 # Yields control to sibling tasks inside `s` (also a cancellation checkpoint
 # that unwinds nested `defer` cleanups in LIFO order when cancelled).
@@ -555,7 +557,12 @@ await = (s, task) -> {
         | Task-Cancelled-State () -> raise (Task-Cancelled ())
         | Task-Pending ()         -> {
             s.wait task.id
-            go ()
+            # If the task finished/cancelled before its body ever started, its
+            # slot is still `Task-Pending ()` after `s.wait` unblocks.
+            match task.read () {
+                | Task-Pending () -> raise (Task-Cancelled ())
+                | _               -> go ()
+            }
         }
         | _ -> raise (Scope-Error {
             message: "Unexpected internal task state in `await`",
@@ -564,33 +571,42 @@ await = (s, task) -> {
     go ()
 }
 
-# Cooperatively cancels a running or waiting task inside `s`, firing its
-# `defer` cleanups in LIFO order.
+# Cooperatively cancels a running, queued, or waiting task inside `s`, firing
+# its `defer` cleanups in LIFO order. Calling `cancel-task` on the currently
+# executing task immediately aborts it via `Task-Cancelled ()`.
 cancel-task = (s, task) -> s.cancel task.id
 
 # Lexically scoped structured concurrency nursery (Trio ethos).
 # - No child task can outlive `scope`.
 # - If any task raises an unhandled condition, all remaining siblings are
 #   cancelled (running their `defer` cleanups LIFO) before re-raising the error.
-# - Mutual `await` cycles raise `Scope-Deadlock` after running all `defer`s.
+# - Mutual `await` or empty-queue cycles raise `Scope-Deadlock` after running all `defer`s.
 scope = body -> {
     effect Coop-Yield
     effect Coop-Fork
     effect Coop-Wait
     effect Coop-Cancel
+    effect Coop-Park
+    effect Coop-Wake
 
     run-task = thunk -> handle {
-        thunk ()
-        Coop-Step-Done
+        handle {
+            thunk ()
+            Coop-Step-Done
+        } {
+            | Task-Cancelled () -> Coop-Step-Aborted
+            | Condition err     -> Coop-Step-Fail err
+        }
     } {
-        | Coop-Yield ()     -> Coop-Step-Yield (sig -> resume sig)
-        | Coop-Fork child   -> Coop-Step-Fork (child, tid -> resume tid)
-        | Coop-Wait tid     -> Coop-Step-Wait (tid, sig -> resume sig)
-        | Coop-Cancel tid   -> Coop-Step-Cancel (tid, () -> resume ())
-        | Task-Cancelled () -> Coop-Step-Aborted
-        | Condition err     -> Coop-Step-Fail err
+        | Coop-Yield ()        -> Coop-Step-Yield (sig -> resume sig)
+        | Coop-Fork child      -> Coop-Step-Fork (child, tid -> resume tid)
+        | Coop-Wait tid        -> Coop-Step-Wait (tid, sig -> resume sig)
+        | Coop-Cancel tid      -> Coop-Step-Cancel (tid, sig -> resume sig)
+        | Coop-Park key        -> Coop-Step-Park (key, sig -> resume sig)
+        | Coop-Wake (key, all) -> Coop-Step-Wake (key, all, () -> resume ())
     }
 
+    mut next-sig = -2
     s = {
         spawn: child -> Coop-Fork child,
         yield: () -> match Coop-Yield () {
@@ -601,7 +617,21 @@ scope = body -> {
             | Coop-Continue -> ()
             | Coop-Abort    -> raise (Task-Cancelled ())
         },
-        cancel: tid -> Coop-Cancel tid,
+        cancel: tid -> match Coop-Cancel tid {
+            | Coop-Continue -> ()
+            | Coop-Abort    -> raise (Task-Cancelled ())
+        },
+        new-signal: () -> {
+            sig-id = next-sig
+            next-sig := next-sig - 1
+            sig-id
+        },
+        park: key -> match Coop-Park key {
+            | Coop-Continue -> ()
+            | Coop-Abort    -> raise (Task-Cancelled ())
+        },
+        wake: key -> Coop-Wake (key, False),
+        wake-all: key -> Coop-Wake (key, True),
     }
 
     mut root-result = None
@@ -617,8 +647,11 @@ scope = body -> {
         | Coop-Abort    -> Coop-Step-Aborted
     })]
     mut waiters = map-empty ()
-    mut done-ids = set-empty ()
+    # `-1` represents a task forked during cancellation teardown so awaiting it
+    # unblocks immediately into `Task-Cancelled ()`.
+    mut done-ids = set-conj (set-empty (), -1)
     mut first-err = None
+    mut root-cancelled = False
 
     wake-waiters = tid -> {
         done-ids := set-conj (done-ids, tid)
@@ -632,14 +665,47 @@ scope = body -> {
         }
     }
 
-    drain-cancel = step -> match step {
-        | Coop-Step-Done          -> ()
-        | Coop-Step-Aborted       -> ()
-        | Coop-Step-Fail _        -> ()
-        | Coop-Step-Yield k       -> drain-cancel (k Coop-Abort)
-        | Coop-Step-Wait (_, k)   -> drain-cancel (k Coop-Abort)
-        | Coop-Step-Fork (_, k)   -> drain-cancel (k (-1))
-        | Coop-Step-Cancel (_, k) -> drain-cancel (k ())
+    wake-signal = (key, wake-all-flag) -> match map-get (waiters, key) {
+        | None -> ()
+        | Some ws -> if wake-all-flag {
+            waiters := map-dissoc (waiters, key)
+            ready := ready + ws
+            ()
+        } else {
+            match ws {
+                | [] -> {
+                    waiters := map-dissoc (waiters, key)
+                    ()
+                }
+                | [first-w, ..rest-w] -> {
+                    if is-empty rest-w {
+                        waiters := map-dissoc (waiters, key)
+                    } else {
+                        waiters := map-assoc (waiters, key, rest-w)
+                    }
+                    ready := [..ready, first-w]
+                    ()
+                }
+            }
+        }
+    }
+
+    drain-cancel-loop = step -> match step {
+        | Coop-Step-Done               -> ()
+        | Coop-Step-Aborted            -> ()
+        | Coop-Step-Fail _             -> ()
+        | Coop-Step-Yield k            -> drain-cancel-loop (k Coop-Abort)
+        | Coop-Step-Wait (_, k)        -> drain-cancel-loop (k Coop-Abort)
+        | Coop-Step-Park (_, k)        -> drain-cancel-loop (k Coop-Abort)
+        | Coop-Step-Fork (_, k)        -> drain-cancel-loop (k (-1))
+        | Coop-Step-Cancel (_, k)      -> drain-cancel-loop (k Coop-Abort)
+        | Coop-Step-Wake (key, all, k) -> {
+            wake-signal (key, all)
+            drain-cancel-loop (k ())
+        }
+    }
+    drain-cancel = step -> handle (drain-cancel-loop step) {
+        | Task-Cancelled () -> ()
     }
 
     cancel-by-id = target-id -> if set-has (done-ids, target-id) {
@@ -687,12 +753,6 @@ scope = body -> {
                 drain-list more
             }
         }
-        pending-ready = ready
-        ready := []
-        drain-list pending-ready
-
-        pending-waiter-groups = map-vals waiters
-        waiters := map-empty ()
         drain-groups = groups -> match groups {
             | [] -> ()
             | [grp, ..more] -> {
@@ -700,12 +760,32 @@ scope = body -> {
                 drain-groups more
             }
         }
-        drain-groups pending-waiter-groups
+        # Loop until both `ready` and `waiters` are empty so any task woken
+        # or enqueued during cancellation teardown is also cancelled.
+        drain-until-empty = () -> if and (is-empty ready) (map-count waiters == 0) {
+            ()
+        } else {
+            pending-ready = ready
+            ready := []
+            drain-list pending-ready
+
+            pending-waiter-groups = map-vals waiters
+            waiters := map-empty ()
+            drain-groups pending-waiter-groups
+            drain-until-empty ()
+        }
+        drain-until-empty ()
     }
 
     handle-step = (cur-id, step) -> match step {
         | Coop-Step-Done    -> wake-waiters cur-id
-        | Coop-Step-Aborted -> wake-waiters cur-id
+        | Coop-Step-Aborted -> if cur-id == 0 {
+            root-cancelled := True
+            wake-waiters cur-id
+            cancel-all ()
+        } else {
+            wake-waiters cur-id
+        }
         | Coop-Step-Fail err -> {
             done-ids := set-conj (done-ids, cur-id)
             match first-err {
@@ -737,8 +817,23 @@ scope = body -> {
             waiters := map-assoc (waiters, target-id, [..existing, (cur-id, k)])
             ()
         }
-        | Coop-Step-Cancel (target-id, k-unit) -> {
+        | Coop-Step-Cancel (target-id, k-sig) -> if target-id == cur-id {
+            drain-cancel (k-sig Coop-Abort)
+            wake-waiters cur-id
+        } else {
             cancel-by-id target-id
+            handle-step (cur-id, k-sig Coop-Continue)
+        }
+        | Coop-Step-Park (key, k) -> {
+            existing = match map-get (waiters, key) {
+                | Some ws -> ws
+                | None    -> []
+            }
+            waiters := map-assoc (waiters, key, [..existing, (cur-id, k)])
+            ()
+        }
+        | Coop-Step-Wake (key, wake-all-flag, k-unit) -> {
+            wake-signal (key, wake-all-flag)
             handle-step (cur-id, k-unit ())
         }
     }
@@ -747,7 +842,7 @@ scope = body -> {
         | [] -> if map-count waiters > 0 {
             cancel-all ()
             raise (Scope-Deadlock {
-                message: "All remaining tasks in `scope` are mutually blocked on `await`",
+                message: "All remaining tasks in `scope` are mutually blocked on `await` or queues",
             })
         } else {
             ()
@@ -765,53 +860,73 @@ scope = body -> {
         | Some err -> raise err
         | None     -> match root-result {
             | Some val -> val
-            | None     -> raise (Scope-Aborted {
-                message: "Structured `scope` exited without producing a value",
-            })
+            | None     -> if root-cancelled {
+                raise (Task-Cancelled ())
+            } else {
+                raise (Scope-Aborted {
+                    message: "Structured `scope` exited without producing a value",
+                })
+            }
         }
     }
 }
 
 # Runs two scoped tasks concurrently in an isolated `scope`, returning the first
 # value produced and cleanly cancelling the slower task (firing its `defer`s LIFO).
+# Parks on a real waiter signal (zero busy-polling) and raises `Task-Cancelled ()`
+# if both branches cancel without producing a value.
 race = (fn-a, fn-b) -> scope (s -> {
+    done-sig = s.new-signal ()
     mut winner = None
-    t-a = fork (s, () -> {
-        val = fn-a s
-        match winner {
-            | None   -> { winner := Some val }
-            | Some _ -> ()
+    mut cancelled-count = 0
+    run-branch = branch-fn -> {
+        handle {
+            val = branch-fn s
+            match winner {
+                | None -> {
+                    winner := Some val
+                    s.wake-all done-sig
+                }
+                | Some _ -> ()
+            }
+            ()
+        } {
+            | Task-Cancelled () -> {
+                cancelled-count := cancelled-count + 1
+                when (cancelled-count >= 2) {
+                    s.wake-all done-sig
+                }
+                decline ()
+            }
         }
-        ()
-    })
-    t-b = fork (s, () -> {
-        val = fn-b s
-        match winner {
-            | None   -> { winner := Some val }
-            | Some _ -> ()
-        }
-        ()
-    })
+    }
+    t-a = fork (s, () -> run-branch fn-a)
+    t-b = fork (s, () -> run-branch fn-b)
     wait-winner = () -> match winner {
         | Some val -> {
             cancel-task (s, t-a)
             cancel-task (s, t-b)
             val
         }
-        | None -> {
-            yield s
+        | None -> if cancelled-count >= 2 {
+            raise (Task-Cancelled ())
+        } else {
+            s.park done-sig
             wait-winner ()
         }
     }
     wait-winner ()
 })
 
-# Bounded cooperative backpressure queue scoped to nursery `s`.
-# - `send item` yields cooperatively while full; raises `Queue-Closed` if closed.
-# - `recv ()` yields while empty; returns `Some item` or `None` once drained & closed.
-# - `close ()` marks the queue closed so waiting receivers finish cleanly.
+# Bounded cooperative backpressure queue scoped to nursery `s`, using real
+# parked waiter lists (zero busy-polling, automatic `Scope-Deadlock` detection).
+# - `send item` parks while full; raises `Queue-Closed` if closed.
+# - `recv ()` parks while empty; returns `Some item` or `None` once drained & closed.
+# - `close ()` marks the queue closed and wakes all waiting senders and receivers.
 make-queue = (s, capacity) -> {
     cap = max (1, capacity)
+    not-full = s.new-signal ()
+    not-empty = s.new-signal ()
     mut buf = []
     mut closed = False
     {
@@ -822,9 +937,10 @@ make-queue = (s, capacity) -> {
                 })
             } else if count buf < cap {
                 buf := [..buf, item]
+                s.wake not-empty
                 ()
             } else {
-                yield s
+                s.park not-full
                 go ()
             }
             go ()
@@ -833,12 +949,13 @@ make-queue = (s, capacity) -> {
             go = () -> match buf {
                 | [item, ..rest-items] -> {
                     buf := rest-items
+                    s.wake not-full
                     Some item
                 }
                 | [] -> if closed {
                     None
                 } else {
-                    yield s
+                    s.park not-empty
                     go ()
                 }
             }
@@ -846,6 +963,8 @@ make-queue = (s, capacity) -> {
         },
         close: () -> {
             closed := True
+            s.wake-all not-empty
+            s.wake-all not-full
             ()
         },
     }

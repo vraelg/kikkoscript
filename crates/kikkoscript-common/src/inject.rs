@@ -1,4 +1,5 @@
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     string::String,
     sync::Arc,
@@ -9,6 +10,7 @@ use alloc::{
 use crate::{
     data::{Bytes, Data, FloatArray, HostFnHandle, UserDataHandle},
     rat::Rat,
+    ty::{EffectRow, FieldRow, RowVarId, Ty, TyVarId},
 };
 
 /// Indicates that a Rust data structure can be serialized to KikkoScript data,
@@ -24,18 +26,28 @@ where
     /// A potentially fallible conversion (due to malformed `Data`) that creates
     /// `Self` by deserializing some `Data`.
     fn deserialize(data: Data) -> Option<Self>;
+    /// Static KikkoScript [`Ty`] corresponding to this Rust type.
+    ///
+    /// Type variables (`Ty::Var(_)`) and row variables (`RowVarId(_)`) inside
+    /// the returned `Ty` are treated as fresh polymorphic placeholders when
+    /// registered as host globals via `Host::with_fn` / `Host::with_value` /
+    /// `HostModule`.
+    fn ty() -> Ty {
+        Ty::Var(TyVarId(0))
+    }
 }
 
 macro_rules! impl_inject {
-    ($type:ty where $data:ident => $from:expr, $item:ident => $into:expr,) => {
-        // With the above two implemented,
-        // we can implement inject automatically.
+    ($type:ty where $data:ident => $from:expr, $item:ident => $into:expr, ty => $ty:expr,) => {
         impl Inject for $type {
             fn serialize($item: Self) -> Data {
                 $into
             }
             fn deserialize($data: Data) -> Option<Self> {
                 $from
+            }
+            fn ty() -> Ty {
+                $ty
             }
         }
     };
@@ -47,6 +59,7 @@ impl_inject! {
     Data where
     from => Some(from),
     into => into,
+    ty => Ty::Var(TyVarId(0)),
 }
 
 impl_inject! {
@@ -56,6 +69,7 @@ impl_inject! {
         _ => None,
     },
     into => Data::UserData(into),
+    ty => Ty::Named(String::from("UserData"), Vec::new()),
 }
 
 impl_inject! {
@@ -65,6 +79,11 @@ impl_inject! {
         _ => None,
     },
     into => Data::HostFn(into),
+    ty => Ty::Function {
+        arg: Box::new(Ty::Var(TyVarId(0))),
+        ret: Box::new(Ty::Var(TyVarId(1))),
+        effect: EffectRow::Var(RowVarId(0)),
+    },
 }
 
 // Unit type
@@ -76,6 +95,7 @@ impl_inject! {
         _ => None,
     },
     _into => Data::Unit,
+    ty => Ty::Unit,
 }
 
 // Floats
@@ -87,6 +107,7 @@ impl_inject! {
         _ => None,
     },
     into => Data::Float(into),
+    ty => Ty::Float,
 }
 
 // Integers
@@ -98,6 +119,7 @@ impl_inject! {
         _ => None,
     },
     into => Data::Integer(into),
+    ty => Ty::Int,
 }
 
 // Booleans
@@ -109,6 +131,7 @@ impl_inject! {
         _ => None,
     },
     into => Data::Boolean(into),
+    ty => Ty::Bool,
 }
 
 // Strings
@@ -120,6 +143,7 @@ impl_inject! {
         _ => None,
     },
     into => Data::String(into.into()),
+    ty => Ty::String,
 }
 
 // Lists (`Vec<T>`)
@@ -134,6 +158,10 @@ impl<T: Inject> Inject for Vec<T> {
             Data::List(items) => items.into_vec().into_iter().map(T::deserialize).collect(),
             _ => None,
         }
+    }
+
+    fn ty() -> Ty {
+        Ty::List(Box::new(T::ty()))
     }
 }
 
@@ -196,6 +224,10 @@ impl<T: Inject + Ord> Inject for BTreeSet<T> {
             _ => None,
         }
     }
+
+    fn ty() -> Ty {
+        Ty::Set(Box::new(T::ty()))
+    }
 }
 
 // Option (`Some v` / `None`)
@@ -222,6 +254,13 @@ impl<T: Inject> Inject for Option<T> {
             }
             _ => None,
         }
+    }
+
+    fn ty() -> Ty {
+        let mut fields = BTreeMap::new();
+        fields.insert(String::from("Some"), T::ty());
+        fields.insert(String::from("None"), Ty::Unit);
+        Ty::Variant(FieldRow::from_fields(fields, Some(RowVarId(0))))
     }
 }
 
@@ -250,6 +289,13 @@ impl<T: Inject, E: Inject> Inject for Result<T, E> {
             _ => None,
         }
     }
+
+    fn ty() -> Ty {
+        let mut fields = BTreeMap::new();
+        fields.insert(String::from("Ok"), T::ty());
+        fields.insert(String::from("Err"), E::ty());
+        Ty::Variant(FieldRow::from_fields(fields, Some(RowVarId(0))))
+    }
 }
 
 // Exact Rational (`Rat`), Immutable Bytes (`Bytes`), and Dense `FloatArray`
@@ -264,6 +310,10 @@ impl Inject for Rat {
             Data::Rat(r) => Some(*r),
             _ => None,
         }
+    }
+
+    fn ty() -> Ty {
+        Ty::Rat
     }
 }
 
@@ -281,6 +331,10 @@ impl Inject for Bytes {
             _ => None,
         }
     }
+
+    fn ty() -> Ty {
+        Ty::Bytes
+    }
 }
 
 impl Inject for FloatArray {
@@ -297,9 +351,13 @@ impl Inject for FloatArray {
             _ => None,
         }
     }
+
+    fn ty() -> Ty {
+        Ty::FloatArray
+    }
 }
 
-// Tuples `(A, B)` and `(A, B, C)`
+// Tuples `(A, B)`, `(A, B, C)`, and `(A, B, C, D)`
 
 impl<A: Inject, B: Inject> Inject for (A, B) {
     fn serialize((a, b): Self) -> Data {
@@ -316,6 +374,10 @@ impl<A: Inject, B: Inject> Inject for (A, B) {
             }
             _ => None,
         }
+    }
+
+    fn ty() -> Ty {
+        Ty::Tuple(vec![A::ty(), B::ty()])
     }
 }
 
@@ -335,6 +397,39 @@ impl<A: Inject, B: Inject, C: Inject> Inject for (A, B, C) {
             }
             _ => None,
         }
+    }
+
+    fn ty() -> Ty {
+        Ty::Tuple(vec![A::ty(), B::ty(), C::ty()])
+    }
+}
+
+impl<A: Inject, B: Inject, C: Inject, D: Inject> Inject for (A, B, C, D) {
+    fn serialize((a, b, c, d): Self) -> Data {
+        Data::tuple(vec![
+            A::serialize(a),
+            B::serialize(b),
+            C::serialize(c),
+            D::serialize(d),
+        ])
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::Tuple(items) if items.len() == 4 => {
+                let mut v = items.into_vec();
+                let d = D::deserialize(v.pop()?)?;
+                let c = C::deserialize(v.pop()?)?;
+                let b = B::deserialize(v.pop()?)?;
+                let a = A::deserialize(v.pop()?)?;
+                Some((a, b, c, d))
+            }
+            _ => None,
+        }
+    }
+
+    fn ty() -> Ty {
+        Ty::Tuple(vec![A::ty(), B::ty(), C::ty(), D::ty()])
     }
 }
 

@@ -1438,3 +1438,161 @@ deadlock-caught = handle (scope (s -> {
     assert_eq!(results, vec![2, 5, 10, 17, 26, 37, 50, 65]);
 }
 
+#[test]
+fn trio_concurrency_edge_cases_and_session_defer_and_type_history() {
+    use kikkoscript::{Host, ResumeSignal, Session};
+
+    // 1. Cancel-before-start -> `await` raises `Task-Cancelled ()` (no hang!),
+    //    self-cancellation aborts immediately & fires `defer`,
+    //    blocked empty `make-queue` triggers `Scope-Deadlock` cleanly (no busy-poll!),
+    //    dual-cancelled `race` raises `Task-Cancelled ()`,
+    //    and `fork` inside `defer` during cancel does not hang `await`.
+    let src = r#"
+# (a) Cancel task BEFORE its first tick, then `await` it
+mut never-started = True
+cancel-before-start = handle (scope (s -> {
+    t = fork (s, () -> {
+        never-started := False
+        "not-cancelled"
+    })
+    cancel-task (s, t)
+    await (s, t)
+})) {
+    | Task-Cancelled () -> "cancelled-before-start"
+}
+
+# (b) Self-cancellation (`cancel-task (s, self)`) aborts immediately and fires `defer`
+mut self-log = []
+self-cancel = handle (scope (s -> {
+    mut self-box = None
+    t = fork (s, () -> {
+        defer (self-log := [..self-log, "self-defer"])
+        yield s
+        match self-box {
+            | Some me -> cancel-task (s, me)
+            | None    -> ()
+        }
+        self-log := [..self-log, "UNREACHABLE"]
+        "not-cancelled"
+    })
+    self-box := Some t
+    await (s, t)
+})) {
+    | Task-Cancelled () -> "self-cancelled"
+}
+
+# (c) Blocked empty `make-queue` with zero producers parks & detects `Scope-Deadlock`!
+queue-deadlock = handle (scope (s -> {
+    q = make-queue (s, 2)
+    t = fork (s, () -> q.recv ())
+    await (s, t)
+    "unreachable"
+})) {
+    | Scope-Deadlock _ -> "queue-deadlock"
+}
+
+# (d) Dual-cancelled `race` raises `Task-Cancelled ()` cleanly
+dual-cancel-race = handle (race (
+    s -> { raise (Task-Cancelled ()); "a" },
+    s -> { raise (Task-Cancelled ()); "b" },
+)) {
+    | Task-Cancelled () -> "both-cancelled"
+}
+
+# (e) `fork` inside `defer` during sibling crash cancellation cleans up cleanly
+mut cleanup-ran = False
+defer-fork = handle (scope (s -> {
+    _ = fork (s, () -> {
+        defer {
+            cleanup-ran := True
+            _ = fork (s, () -> 1)
+            ()
+        }
+        yield s
+        yield s
+        ()
+    })
+    _ = fork (s, () -> {
+        yield s
+        raise (Boom "err")
+    })
+    "ok"
+})) {
+    | Boom m -> m
+}
+
+(
+    cancel-before-start,
+    never-started,
+    self-cancel,
+    self-log,
+    queue-deadlock,
+    dual-cancel-race,
+    defer-fork,
+    cleanup-ran,
+)
+"#;
+
+    let mut host = Host::sandbox(200_000);
+    let val = host
+        .eval_str(src)
+        .expect("all 5 Trio concurrency edge cases must pass cleanly");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::string("cancelled-before-start"),
+            Data::Boolean(true),
+            Data::string("self-cancelled"),
+            Data::list(vec![Data::string("self-defer")]),
+            Data::string("queue-deadlock"),
+            Data::string("both-cancelled"),
+            Data::string("err"),
+            Data::Boolean(true),
+        ])
+    );
+
+    // 2. `Session::eval_source` drains `defer` cleanups when `on_effect` errors,
+    //    AND `Session::type_of` resolves REPL-defined `type` ADTs!
+    let mut session = Session::with_prelude().unwrap();
+    session.eval_str("effect Fail\neffect Log").unwrap();
+    let mut log_events: Vec<String> = Vec::new();
+    let err = session
+        .eval_source(
+            Source::source(
+                r#"
+work = () -> {
+    defer (Log "cleaned-up")
+    Fail "boom"
+}
+work ()
+"#,
+            ),
+            |eff, _| {
+                if eff.name() == "Log" {
+                    if let Data::String(s) = eff.data().cloned().unwrap_or(Data::Unit) {
+                        log_events.push(s.as_str().to_string());
+                    }
+                    Ok(ResumeSignal::Value(Data::Unit))
+                } else {
+                    Err("host failed".to_string())
+                }
+            },
+        )
+        .expect_err("failing effect handler must return Err");
+    assert!(err.to_string().contains("host failed"));
+    assert_eq!(
+        log_events,
+        vec!["cleaned-up".to_string()],
+        "Session::eval_source must drain `defer` cleanups when effect handler fails"
+    );
+
+    session
+        .eval_str("type Color = { | Red | Rgb (Int, Int, Int) }")
+        .unwrap();
+    let ty = session
+        .type_of("Rgb (255, 0, 128)")
+        .expect(":type must know about REPL-defined `type` ADTs");
+    assert_eq!(ty.to_string(), "Color");
+}
+
+

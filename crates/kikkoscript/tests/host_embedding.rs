@@ -935,4 +935,171 @@ ws = str-words "  foo\tbar\nbaz\r\nqux\u{00A0}end  "
     }
 }
 
+#[test]
+fn static_host_ffi_typing_bytecode_fingerprint_async_defers_bounded_par_call_and_derive_generics() {
+    use kikkoscript::{common::ty::Ty, Host, HostError, HostModule, Inject, Source};
+
+    // 1. Static Host FFI typing rejects mismatched arg types & unknown module
+    //    fields at COMPILE TIME (`HostError::Syntax`), while `with_raw_fn` stays
+    //    polymorphic!
+    let metrics = HostModule::new("metrics")
+        .with_fn("inc", |(name, n): (String, i64)| Ok((name, n + 1)))
+        .with_value("version", 3_i64);
+    let mut host = Host::new()
+        .with_fn("slugify", |s: String| Ok(s.to_lowercase()))
+        .with_raw_fn("id-raw", |d| Ok(d))
+        .with_module(metrics);
+
+    assert_eq!(
+        host.eval_str_as::<String>("slugify \"HELLO\"").unwrap(),
+        "hello"
+    );
+    assert_eq!(
+        host.eval_str_as::<(String, i64)>("metrics.inc (\"hits\", metrics.version)")
+            .unwrap(),
+        ("hits".to_string(), 4)
+    );
+    assert_eq!(
+        host.eval_str_as::<(i64, String)>("(id-raw 7, id-raw \"ok\")")
+            .unwrap(),
+        (7, "ok".to_string())
+    );
+
+    let bad_arg = host.eval_str("slugify 123").unwrap_err();
+    assert!(
+        matches!(bad_arg, HostError::Syntax(_)),
+        "expected compile-time type error for `slugify 123`, got: {:?}",
+        bad_arg
+    );
+
+    let bad_field = host.eval_str("metrics.nonexistent 1").unwrap_err();
+    assert!(
+        matches!(bad_field, HostError::Syntax(_)),
+        "expected compile-time missing-field error for `metrics.nonexistent`, got: {:?}",
+        bad_field
+    );
+
+    // 2. `HostBytecode` rejects running on a host with mismatched globals!
+    let bc = host.compile_bytecode(Source::source("slugify \"A\"")).unwrap();
+    let mut other_host = Host::new().with_value("unrelated", 1_i64);
+    let mismatch = other_host.run_bytecode(bc).unwrap_err();
+    assert!(
+        matches!(mismatch, HostError::GlobalMismatch { .. }),
+        "expected HostError::GlobalMismatch, got: {:?}",
+        mismatch
+    );
+
+    // 3. `Host::run_closure_async` drains `defer` cleanups when async handler
+    //    returns Err OR when an unhandled effect escapes!
+    fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
+        struct NoopWake;
+        impl std::task::Wake for NoopWake {
+            fn wake(self: std::sync::Arc<Self>) {}
+        }
+        let waker = std::task::Waker::from(std::sync::Arc::new(NoopWake));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("test future unexpectedly returned Pending"),
+        }
+    }
+
+    let cleaned = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let cleaned_cb = std::sync::Arc::clone(&cleaned);
+    let mut async_host = Host::new().with_fn("mark", move |msg: String| {
+        cleaned_cb.lock().unwrap().push(msg);
+        Ok(())
+    });
+    let async_src = r#"
+effect Fetch
+f = () -> {
+    defer (mark "async-defer-1")
+    defer (mark "async-defer-2")
+    Fetch "https://example.invalid"
+}
+f ()
+"#;
+    let closure = async_host.compile_source(Source::source(async_src)).unwrap();
+    let async_err = block_on_ready(async_host.run_closure_async(closure, |_eff| async {
+        Some(Err("network timeout".to_string()))
+    }))
+    .unwrap_err();
+    assert!(async_err.to_string().contains("network timeout"));
+    assert_eq!(
+        *cleaned.lock().unwrap(),
+        vec!["async-defer-2".to_string(), "async-defer-1".to_string()],
+        "run_closure_async must drain `defer` cleanups LIFO on async handler error"
+    );
+
+    // Also verify unhandled async effect (`None`) drains `defer`s LIFO!
+    cleaned.lock().unwrap().clear();
+    let closure2 = async_host.compile_source(Source::source(async_src)).unwrap();
+    let unhandled_err =
+        block_on_ready(async_host.run_closure_async(closure2, |_eff| async { None })).unwrap_err();
+    assert!(unhandled_err.to_string().contains("Fetch"));
+    assert_eq!(
+        *cleaned.lock().unwrap(),
+        vec!["async-defer-2".to_string(), "async-defer-1".to_string()],
+        "run_closure_async must drain `defer` cleanups LIFO on unhandled effect"
+    );
+
+    // 4. Bounded `Host::par_call` accepts Builtins directly (`str-upper`) and
+    //    handles large workloads cleanly using a bounded worker pool.
+    let mut par_host = Host::sandbox(200_000);
+    let upper_builtin = par_host.eval_str("str-upper").unwrap();
+    let inputs: Vec<String> = (0..120).map(|i| format!("item-{}", i)).collect();
+    let outputs: Vec<String> = par_host
+        .par_call(&upper_builtin, inputs)
+        .expect("par_call must accept Builtin callables cleanly");
+    assert_eq!(outputs.len(), 120);
+    assert_eq!(outputs[0], "ITEM-0");
+    assert_eq!(outputs[119], "ITEM-119");
+
+    // 5. `#[derive(Inject)]` supports generic structs/enums, zero-field tuples,
+    //    `#[inject(name = "...")]`, `Title-Kebab` auto-matching, and exact `Ty`!
+    #[derive(Debug, PartialEq, Inject)]
+    struct Boxed<T> {
+        inner_val: T,
+    }
+
+    #[derive(Debug, PartialEq, Inject)]
+    struct EmptyTuple();
+
+    #[derive(Debug, PartialEq, Inject)]
+    enum ApiOutcome<T> {
+        AllGood(T),
+        #[inject(name = "Not-Found")]
+        Missing,
+    }
+
+    let b = Boxed { inner_val: 42_i64 };
+    assert_eq!(Boxed::<i64>::deserialize(Boxed::serialize(b)).unwrap(), Boxed { inner_val: 42 });
+    assert!(matches!(Boxed::<i64>::ty(), Ty::Record(_)));
+
+    assert_eq!(EmptyTuple::serialize(EmptyTuple()), Data::Unit);
+    assert_eq!(EmptyTuple::deserialize(Data::Unit), Some(EmptyTuple()));
+    assert_eq!(EmptyTuple::ty(), Ty::Unit);
+
+    // Custom `#[inject(name = "Not-Found")]` round-trips cleanly:
+    assert_eq!(
+        ApiOutcome::<i64>::serialize(ApiOutcome::Missing),
+        Data::label("Not-Found", Data::Unit)
+    );
+    assert_eq!(
+        ApiOutcome::<i64>::deserialize(Data::label("Not-Found", Data::Unit)),
+        Some(ApiOutcome::Missing)
+    );
+    // Automatic `Title-Kebab` AND `PascalCase` both deserialize for `AllGood`:
+    assert_eq!(
+        ApiOutcome::<i64>::deserialize(Data::label("All-Good", Data::Integer(7))),
+        Some(ApiOutcome::AllGood(7))
+    );
+    assert_eq!(
+        ApiOutcome::<i64>::deserialize(Data::label("AllGood", Data::Integer(7))),
+        Some(ApiOutcome::AllGood(7))
+    );
+}
+
+
 

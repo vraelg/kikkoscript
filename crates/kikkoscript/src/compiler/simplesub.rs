@@ -233,6 +233,14 @@ fn fmt_union_ty(ty: &UnionTy, parens: bool) -> String {
     }
 }
 
+/// Hard step budget for `UnionChecker::constrain` to prevent adversarial or
+/// cyclic type graphs from hanging or exhausting memory.
+const MAX_CONSTRAIN_STEPS: usize = 250_000;
+/// Maximum nested backtracking depth for union/intersection snapshot search.
+const MAX_BACKTRACK_DEPTH: usize = 12;
+/// Hard step budget for `Coalescer::coalesce` to guarantee bounded output size.
+const MAX_COALESCE_STEPS: usize = 100_000;
+
 /// Polar Algebraic Subtyping (`Simple-Sub`) prototype type checker.
 pub struct UnionChecker {
     vars: Vec<VarState>,
@@ -242,8 +250,16 @@ pub struct UnionChecker {
     symbol_names: HashMap<UniqueSymbol, String>,
     /// Memoized `(lhs, rhs)` subtyping constraints preventing cycles.
     cache: HashSet<(SimpleTy, SimpleTy)>,
+    /// Persistent cache of extruded proxy variables `(orig_var, polar, max_lvl) -> proxy_var`,
+    /// preventing exponential `VarId` duplication when outer bindings interact
+    /// repeatedly with inner-level expressions.
+    extrude_cache: HashMap<(VarId, bool, usize), VarId>,
     /// Observed unhandled effect/condition names at top-level.
     effects: BTreeSet<String>,
+    /// Constraint-solving step counter (bounded by [`MAX_CONSTRAIN_STEPS`]).
+    constrain_steps: usize,
+    /// Current snapshot backtracking nesting depth (bounded by [`MAX_BACKTRACK_DEPTH`]).
+    backtrack_depth: usize,
 }
 
 impl UnionChecker {
@@ -255,7 +271,10 @@ impl UnionChecker {
             mutable_symbols: meta.mutable_symbols.clone(),
             symbol_names: meta.symbol_names.clone(),
             cache: HashSet::new(),
+            extrude_cache: HashMap::new(),
             effects: BTreeSet::new(),
+            constrain_steps: 0,
+            backtrack_depth: 0,
         }
     }
 
@@ -444,14 +463,9 @@ impl UnionChecker {
 
     /// Copies a `SimpleTy` so no variable inside it has level > `max_lvl`,
     /// preserving polar sound generalization across let-bindings (Parreaux's
-    /// `extrude`).
-    fn extrude(
-        &mut self,
-        ty: &SimpleTy,
-        polar: bool,
-        max_lvl: usize,
-        cache: &mut HashMap<(VarId, bool), VarId>,
-    ) -> SimpleTy {
+    /// `extrude`), reusing persistent extruded proxy variables so repeated
+    /// interactions stay linear instead of minting exponential duplicate vars.
+    fn extrude(&mut self, ty: &SimpleTy, polar: bool, max_lvl: usize) -> SimpleTy {
         if self.max_level(ty) <= max_lvl {
             return ty.clone();
         }
@@ -460,66 +474,79 @@ impl UnionChecker {
                 if self.vars[id.0].level <= max_lvl {
                     return SimpleTy::Var(*id);
                 }
-                if let Some(&mapped) = cache.get(&(*id, polar)) {
+                if let Some(&mapped) = self.extrude_cache.get(&(*id, polar, max_lvl)) {
                     return SimpleTy::Var(mapped);
                 }
                 let nv = self.fresh_var_at(max_lvl);
-                cache.insert((*id, polar), nv);
+                self.vars[nv.0].homogeneous_span = self.vars[id.0].homogeneous_span.clone();
+                self.extrude_cache.insert((*id, polar, max_lvl), nv);
                 if polar {
-                    self.vars[id.0].upper_bounds.push(SimpleTy::Var(nv));
+                    if !self.vars[id.0].upper_bounds.contains(&SimpleTy::Var(nv)) {
+                        self.vars[id.0].upper_bounds.push(SimpleTy::Var(nv));
+                    }
                     let lbs = self.vars[id.0].lower_bounds.clone();
                     let ext_lbs: Vec<SimpleTy> = lbs
                         .iter()
-                        .map(|lb| self.extrude(lb, true, max_lvl, cache))
+                        .map(|lb| self.extrude(lb, true, max_lvl))
                         .collect();
-                    self.vars[nv.0].lower_bounds.extend(ext_lbs);
+                    for b in ext_lbs {
+                        if !self.vars[nv.0].lower_bounds.contains(&b) {
+                            self.vars[nv.0].lower_bounds.push(b);
+                        }
+                    }
                 } else {
-                    self.vars[id.0].lower_bounds.push(SimpleTy::Var(nv));
+                    if !self.vars[id.0].lower_bounds.contains(&SimpleTy::Var(nv)) {
+                        self.vars[id.0].lower_bounds.push(SimpleTy::Var(nv));
+                    }
                     let ubs = self.vars[id.0].upper_bounds.clone();
                     let ext_ubs: Vec<SimpleTy> = ubs
                         .iter()
-                        .map(|ub| self.extrude(ub, false, max_lvl, cache))
+                        .map(|ub| self.extrude(ub, false, max_lvl))
                         .collect();
-                    self.vars[nv.0].upper_bounds.extend(ext_ubs);
+                    for b in ext_ubs {
+                        if !self.vars[nv.0].upper_bounds.contains(&b) {
+                            self.vars[nv.0].upper_bounds.push(b);
+                        }
+                    }
                 }
                 SimpleTy::Var(nv)
             }
             SimpleTy::Tuple(xs) => SimpleTy::Tuple(
                 xs.iter()
-                    .map(|x| self.extrude(x, polar, max_lvl, cache))
+                    .map(|x| self.extrude(x, polar, max_lvl))
                     .collect(),
             ),
-            SimpleTy::List(e) => SimpleTy::List(Box::new(self.extrude(e, polar, max_lvl, cache))),
-            SimpleTy::Set(e) => SimpleTy::Set(Box::new(self.extrude(e, polar, max_lvl, cache))),
+            SimpleTy::List(e) => SimpleTy::List(Box::new(self.extrude(e, polar, max_lvl))),
+            SimpleTy::Set(e) => SimpleTy::Set(Box::new(self.extrude(e, polar, max_lvl))),
             SimpleTy::Map(k, v) => SimpleTy::Map(
-                Box::new(self.extrude(k, polar, max_lvl, cache)),
-                Box::new(self.extrude(v, polar, max_lvl, cache)),
+                Box::new(self.extrude(k, polar, max_lvl)),
+                Box::new(self.extrude(v, polar, max_lvl)),
             ),
             SimpleTy::Record(fs) => SimpleTy::Record(
                 fs.iter()
-                    .map(|(k, v)| (k.clone(), self.extrude(v, polar, max_lvl, cache)))
+                    .map(|(k, v)| (k.clone(), self.extrude(v, polar, max_lvl)))
                     .collect(),
             ),
             SimpleTy::Label(n, p) => {
-                SimpleTy::Label(n.clone(), Box::new(self.extrude(p, polar, max_lvl, cache)))
+                SimpleTy::Label(n.clone(), Box::new(self.extrude(p, polar, max_lvl)))
             }
             SimpleTy::Function { arg, ret } => SimpleTy::Function {
-                arg: Box::new(self.extrude(arg, !polar, max_lvl, cache)),
-                ret: Box::new(self.extrude(ret, polar, max_lvl, cache)),
+                arg: Box::new(self.extrude(arg, !polar, max_lvl)),
+                ret: Box::new(self.extrude(ret, polar, max_lvl)),
             },
             SimpleTy::EffectHandle { name, arg, ret } => SimpleTy::EffectHandle {
                 name: name.clone(),
-                arg: Box::new(self.extrude(arg, !polar, max_lvl, cache)),
-                ret: Box::new(self.extrude(ret, polar, max_lvl, cache)),
+                arg: Box::new(self.extrude(arg, !polar, max_lvl)),
+                ret: Box::new(self.extrude(ret, polar, max_lvl)),
             },
             SimpleTy::Union(xs) => SimpleTy::Union(
                 xs.iter()
-                    .map(|x| self.extrude(x, polar, max_lvl, cache))
+                    .map(|x| self.extrude(x, polar, max_lvl))
                     .collect(),
             ),
             SimpleTy::Inter(xs) => SimpleTy::Inter(
                 xs.iter()
-                    .map(|x| self.extrude(x, polar, max_lvl, cache))
+                    .map(|x| self.extrude(x, polar, max_lvl))
                     .collect(),
             ),
             other => other.clone(),
@@ -611,6 +638,13 @@ impl UnionChecker {
 
     /// Core algebraic subtyping solver: enforces `lhs <: rhs`.
     fn constrain(&mut self, lhs: &SimpleTy, rhs: &SimpleTy, span: &Span) -> Result<(), Syntax> {
+        self.constrain_steps += 1;
+        if self.constrain_steps > MAX_CONSTRAIN_STEPS {
+            return Err(Syntax::error(
+                "Type-checking exceeded subtyping constraint step limit (type graph too complex)",
+                span,
+            ));
+        }
         if lhs == rhs || matches!(lhs, SimpleTy::Bot) || matches!(rhs, SimpleTy::Top) {
             return Ok(());
         }
@@ -648,8 +682,7 @@ impl UnionChecker {
                     }
                     Ok(())
                 } else {
-                    let mut ext_cache = HashMap::new();
-                    let extruded = self.extrude(r, false, v_lvl, &mut ext_cache);
+                    let extruded = self.extrude(r, false, v_lvl);
                     self.constrain(lhs, &extruded, span)
                 }
             }
@@ -667,8 +700,7 @@ impl UnionChecker {
                     }
                     Ok(())
                 } else {
-                    let mut ext_cache = HashMap::new();
-                    let extruded = self.extrude(l, true, v_lvl, &mut ext_cache);
+                    let extruded = self.extrude(l, true, v_lvl);
                     self.constrain(&extruded, rhs, span)
                 }
             }
@@ -705,29 +737,65 @@ impl UnionChecker {
                         return self.constrain(l, matched.unwrap(), span);
                     }
                 }
+                if self.backtrack_depth >= MAX_BACKTRACK_DEPTH {
+                    return Err(Syntax::error(
+                        "Type-checking exceeded union backtracking depth limit",
+                        span,
+                    ));
+                }
+                self.backtrack_depth += 1;
                 let snapshot_vars = self.vars.clone();
                 let snapshot_cache = self.cache.clone();
+                let snapshot_extrude = self.extrude_cache.clone();
                 for opt in options {
                     if self.constrain(l, opt, span).is_ok() {
+                        self.backtrack_depth -= 1;
                         return Ok(());
                     }
                     self.vars = snapshot_vars.clone();
                     self.cache = snapshot_cache.clone();
+                    self.extrude_cache = snapshot_extrude.clone();
+                    if self.constrain_steps > MAX_CONSTRAIN_STEPS {
+                        self.backtrack_depth -= 1;
+                        return Err(Syntax::error(
+                            "Type-checking exceeded subtyping constraint step limit (type graph too complex)",
+                            span,
+                        ));
+                    }
                 }
+                self.backtrack_depth -= 1;
                 Err(self.sub_err(l, rhs, span))
             }
 
             // Intersection LHS <: Concrete RHS: succeed if any component satisfies RHS.
             (SimpleTy::Inter(parts), r) => {
+                if self.backtrack_depth >= MAX_BACKTRACK_DEPTH {
+                    return Err(Syntax::error(
+                        "Type-checking exceeded intersection backtracking depth limit",
+                        span,
+                    ));
+                }
+                self.backtrack_depth += 1;
                 let snapshot_vars = self.vars.clone();
                 let snapshot_cache = self.cache.clone();
+                let snapshot_extrude = self.extrude_cache.clone();
                 for part in parts {
                     if self.constrain(part, r, span).is_ok() {
+                        self.backtrack_depth -= 1;
                         return Ok(());
                     }
                     self.vars = snapshot_vars.clone();
                     self.cache = snapshot_cache.clone();
+                    self.extrude_cache = snapshot_extrude.clone();
+                    if self.constrain_steps > MAX_CONSTRAIN_STEPS {
+                        self.backtrack_depth -= 1;
+                        return Err(Syntax::error(
+                            "Type-checking exceeded subtyping constraint step limit (type graph too complex)",
+                            span,
+                        ));
+                    }
                 }
+                self.backtrack_depth -= 1;
                 Err(self.sub_err(lhs, r, span))
             }
 
@@ -1924,8 +1992,10 @@ struct Coalescer<'a> {
     next_name: usize,
     in_progress: HashSet<(VarId, bool)>,
     recursive: HashMap<(VarId, bool), String>,
+    memo: HashMap<(VarId, bool), UnionTy>,
     pos_vars: HashSet<VarId>,
     neg_vars: HashSet<VarId>,
+    steps: usize,
 }
 
 impl<'a> Coalescer<'a> {
@@ -1936,8 +2006,10 @@ impl<'a> Coalescer<'a> {
             next_name: 0,
             in_progress: HashSet::new(),
             recursive: HashMap::new(),
+            memo: HashMap::new(),
             pos_vars: HashSet::new(),
             neg_vars: HashSet::new(),
+            steps: 0,
         };
         let mut seen = HashSet::new();
         c.collect_polarities(root, true, &mut seen);
@@ -2012,6 +2084,10 @@ impl<'a> Coalescer<'a> {
     }
 
     fn coalesce(&mut self, ty: &SimpleTy, polar: bool) -> UnionTy {
+        self.steps += 1;
+        if self.steps > MAX_COALESCE_STEPS {
+            return if polar { UnionTy::Top } else { UnionTy::Bot };
+        }
         match ty {
             SimpleTy::Top => UnionTy::Top,
             SimpleTy::Bot => UnionTy::Bot,
@@ -2060,6 +2136,9 @@ impl<'a> Coalescer<'a> {
                     };
                     return UnionTy::Var(name);
                 }
+                if let Some(cached) = self.memo.get(&key) {
+                    return cached.clone();
+                }
 
                 self.in_progress.insert(key);
                 let bounds = if polar {
@@ -2098,11 +2177,18 @@ impl<'a> Coalescer<'a> {
                     simplify_inter(coalesced_bounds.into_iter())
                 };
 
-                if let Some(rec_name) = self.recursive.remove(&key) {
+                let out = if let Some(rec_name) = self.recursive.remove(&key) {
                     UnionTy::Rec(rec_name, Box::new(res))
                 } else {
                     res
+                };
+                // Only cache closed sub-results (when no outer in-progress cycle
+                // var was referenced inside `out`) — safe whenever `in_progress` is empty
+                // or no recursive outer binders exist.
+                if self.in_progress.is_empty() {
+                    self.memo.insert(key, out.clone());
                 }
+                out
             }
         }
     }

@@ -145,9 +145,19 @@ pub fn compile_ast_checked(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
 ) -> Result<(Arc<Lambda>, InferredType), Syntax> {
+    compile_ast_checked_with_globals(ast, symbols, &BTreeMap::new())
+}
+
+/// Runs static type & effect inference with statically typed host globals
+/// before compiling an [`AST`] into verified bytecode.
+pub fn compile_ast_checked_with_globals(
+    ast: Spanned<AST>,
+    symbols: HashMap<String, SharedSymbol>,
+    global_tys: &BTreeMap<String, crate::common::ty::Ty>,
+) -> Result<(Arc<Lambda>, InferredType), Syntax> {
     let cst = Desugarer::desugar(ast)?;
     let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-    let inferred = Unifier::check(&sst, &meta)?;
+    let inferred = Unifier::check_with_global_tys(&sst, &meta, global_tys)?;
     let lambda = compile_sst(sst, scope)?;
     Ok((lambda, inferred))
 }
