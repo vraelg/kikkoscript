@@ -3,11 +3,26 @@
 A small, concise, extensible functional programming language deeply integrated
 into Rust—embeddable in-process like Lua and runnable standalone via `kk`.
 
-KikkoScript is an independent continuation of
-[Passerine](https://github.com/vrtbl/passerine), guided primarily by original
-creator Isaac Clayton’s design vision and secondarily by the needs of the Kikko
-project. See [`ATTRIBUTION.md`](./ATTRIBUTION.md) for provenance and full
-upstream credit.
+## Authorship, Bikeshed Notice & `.kk` Extension
+
+- **100% AI-written; pen-name credit**: KikkoScript is a personal bikeshed
+  written entirely by **Google Gemini in Antigravity**. All AI-generated code,
+  docs, and Git commit messages are credited under the house pen name
+  **Gavriel Aela** `<aela@tuta.com>`. The legal person **Andrew Weidenbaum**
+  `<atweiden@ioiojo.com>` does not write the code or commit messages and
+  literally just types `git push` and hits `ENTER`.
+- **Ideation credit**: What Andrew *does* do is ideation—recognizing the idea,
+  bringing it to AI, and applying iterative steering and critique across many
+  rounds (taking for granted that AI output needs massaging) until the pieces
+  come to fruition.
+- **Open fork**: Anyone can build a project just like KikkoScript by starting
+  from the same [Passerine](https://github.com/vrtbl/passerine) base commit
+  (`2336b6e744bd787b89aac15eb15cef5a3d306675`, tagged `passerine-base`). See
+  [`ATTRIBUTION.md`](./ATTRIBUTION.md) for full upstream credit to original
+  Passerine creator Isaac Clayton and the Passerine community.
+- **Why `.kk`?**: The `.kk` file extension was chosen knowing full well that it
+  conflicts with [Koka](https://koka-lang.github.io/), simply because Andrew is
+  a command-line aficionado who prefers `kk run hello.kk` over any alternative.
 
 > **Status**: Active (`0.1.0`). KikkoScript is a working, `#![forbid(unsafe_code)]`,
 > `#![no_std] + alloc`-compatible, zero-runtime-dependency compiler and bytecode VM
