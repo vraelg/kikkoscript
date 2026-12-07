@@ -3,129 +3,79 @@ use std::io::{self, BufRead, Write};
 use kikkoscript::{kernel, Data, RaisedEffect, ResumeSignal, Session, Source};
 
 fn is_balanced(input: &str) -> bool {
-    // Track nested string / interpolation contexts on a small state stack so
-    // `"hello #{"world"}"` and `Q:to/END/\n...\nEND` heredocs are balanced accurately.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Code { brace_depth: usize },
-        String,
-    }
+    use kikkoscript::compiler::lex::{find_interpolation_close, scan_raku_quote_span};
 
+    // Track nested string / interpolation contexts on a small state stack so
+    // `"hello #{"world"}"`, `#{= expr =}`, `Q:to/END/`, `QQ:to/END/`, `Q{...}`,
+    // `Q{={...}=}`, `QQ{...}`, `Qx{...}`, and `QQx{...}` are all balanced
+    // identically to the lexer.
     let bytes = input.as_bytes();
-    let mut stack: Vec<Mode> = vec![Mode::Code { brace_depth: 0 }];
+    let mut in_str = false;
     let mut overall_depth: isize = 0;
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let mode = *stack.last().unwrap();
-        match mode {
-            Mode::String => {
-                let b = bytes[i];
-                if b == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                    continue;
-                }
-                if b == b'"' {
-                    stack.pop();
-                    i += 1;
-                    continue;
-                }
-                if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    stack.push(Mode::Code { brace_depth: 1 });
-                    i += 2;
-                    continue;
-                }
-                i += 1;
+        if in_str {
+            let b = bytes[i];
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
             }
-            Mode::Code { brace_depth } => {
-                // Check for Raku-style indented heredoc `Q:to/DELIM/\n...\nDELIM`.
-                if input[i..].starts_with("Q:to/") {
-                    let after = &input[i + 5..];
-                    if let Some(slash_off) = after.find('/') {
-                        let delim = &after[..slash_off];
-                        if !delim.is_empty()
-                            && !delim.contains('\n')
-                            && !delim.chars().any(char::is_whitespace)
-                        {
-                            let header_end = i + 5 + slash_off + 1;
-                            if let Some(nl_off) = input[header_end..].find('\n') {
-                                let mut cursor = header_end + nl_off + 1;
-                                let mut closed = false;
-                                while cursor <= bytes.len() {
-                                    let (line_end, next_cursor) =
-                                        match input[cursor..].find('\n') {
-                                            Some(off) => (cursor + off, cursor + off + 1),
-                                            None => (bytes.len(), bytes.len() + 1),
-                                        };
-                                    let line = input[cursor..line_end].trim();
-                                    if line == delim {
-                                        i = next_cursor.min(bytes.len());
-                                        closed = true;
-                                        break;
-                                    }
-                                    if next_cursor > bytes.len() {
-                                        break;
-                                    }
-                                    cursor = next_cursor;
-                                }
-                                if !closed {
-                                    return false;
-                                }
-                                continue;
-                            } else {
-                                return false;
-                            }
-                        }
-                    }
-                }
-
-                let b = bytes[i];
-                if b == b'#' {
-                    // Skip line comment up to '\n'.
-                    if let Some(nl_off) = input[i..].find('\n') {
-                        i += nl_off + 1;
-                    } else {
-                        break;
-                    }
-                    continue;
-                }
-                if b == b'"' {
-                    stack.push(Mode::String);
-                    i += 1;
-                    continue;
-                }
-                if stack.len() > 1 {
-                    // Inside a `#{...}` interpolation expression.
-                    match b {
-                        b'{' => {
-                            *stack.last_mut().unwrap() = Mode::Code {
-                                brace_depth: brace_depth + 1,
-                            };
-                        }
-                        b'}' => {
-                            if brace_depth <= 1 {
-                                stack.pop();
-                            } else {
-                                *stack.last_mut().unwrap() = Mode::Code {
-                                    brace_depth: brace_depth - 1,
-                                };
-                            }
-                        }
-                        _ => {}
-                    }
-                } else {
-                    match b {
-                        b'(' | b'{' | b'[' => overall_depth += 1,
-                        b')' | b'}' | b']' => overall_depth -= 1,
-                        _ => {}
-                    }
-                }
+            if b == b'"' {
+                in_str = false;
                 i += 1;
+                continue;
+            }
+            if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                match find_interpolation_close(input, i, bytes.len()) {
+                    Ok((_, _, after_close)) => {
+                        i = after_close;
+                        continue;
+                    }
+                    Err(_) => return false,
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Delegate all Raku quotes (`Q{...}`, `Q{={...}=}`, `QQ{...}`, `Qx{...}`,
+        // `QQx{...}`, `Q(...)`, `Q<...>`) and heredocs (`Q:to/`, `QQ:to/`) to the
+        // exact lexer scanner.
+        if let Some(end_opt) = scan_raku_quote_span(input, i) {
+            match end_opt {
+                Some(end_off) => {
+                    i = end_off;
+                    continue;
+                }
+                None => return false,
             }
         }
+
+        let b = bytes[i];
+        if b == b'#' {
+            // Skip line comment up to '\n'.
+            if let Some(nl_off) = input[i..].find('\n') {
+                i += nl_off + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' | b'{' | b'[' => overall_depth += 1,
+            b')' | b'}' | b']' => overall_depth -= 1,
+            _ => {}
+        }
+        i += 1;
     }
 
-    stack.len() == 1 && overall_depth <= 0
+    !in_str && overall_depth <= 0
 }
 
 /// Interactive REPL wrapper backed by an incremental [`Session`] (with the
@@ -342,9 +292,20 @@ mod tests {
         assert!(is_balanced("\"hello #{\"world\"}\""));
         assert!(!is_balanced("\"hello #{\"world\""));
         assert!(!is_balanced("\"hello #{1 + (2\""));
-        // Raku-style indented heredocs
+        // Raku-style indented heredocs (`Q:to/` and `QQ:to/`), balanced quotes,
+        // custom `Q{={...}=}` delimiters, `Qx{...}`, and `#{= expr =}`
         assert!(!is_balanced("doc = Q:to/END/\n    line 1\n"));
         assert!(is_balanced("doc = Q:to/END/\n    line 1\n    END\n"));
+        assert!(!is_balanced("doc = QQ:to/END/\n    val = #{1 + 2}\n"));
+        assert!(is_balanced("doc = QQ:to/END/\n    val = #{1 + 2}\n    END\n"));
+        assert!(!is_balanced("s = Q{={ line 1\n"));
+        assert!(is_balanced("s = Q{={ line 1\n}=}"));
+        assert!(!is_balanced("s = QQ{ hi #{name} { open "));
+        assert!(is_balanced("s = QQ{ hi #{name} { nested } }"));
+        assert!(!is_balanced("cmd = Qx{ echo hi"));
+        assert!(is_balanced("cmd = Qx{ echo hi }"));
+        assert!(!is_balanced("\"x=#{= { a: 1 }\""));
+        assert!(is_balanced("\"x=#{= ({ a: 1 }).a =}\""));
     }
 
     #[test]

@@ -99,6 +99,52 @@ impl Rat {
         }
     }
 
+    /// Parses a decimal string such as `"0.1"`, `"19.99"`, `"-3.25"`, or `"42"`
+    /// into an exact reduced [`Rat`] with zero floating-point rounding error.
+    pub fn from_decimal_str(raw: &str) -> Result<Self, &'static str> {
+        let s = raw.trim();
+        let (negative, digits) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest)
+        } else if let Some(rest) = s.strip_prefix('+') {
+            (false, rest)
+        } else {
+            (false, s)
+        };
+        let (int_part, frac_part) = match digits.split_once('.') {
+            Some((a, b)) => (a, b),
+            None => (digits, ""),
+        };
+        if int_part.is_empty() && frac_part.is_empty() {
+            return Err("Empty decimal literal");
+        }
+        let mut num_mag: u128 = 0;
+        let mut den: u128 = 1;
+        for b in int_part.bytes() {
+            if !b.is_ascii_digit() {
+                return Err("Invalid digit in decimal literal");
+            }
+            num_mag = num_mag
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((b - b'0') as u128))
+                .ok_or("Decimal literal exceeds 128-bit Rat precision")?;
+        }
+        let frac_trimmed = frac_part.trim_end_matches('0');
+        for b in frac_trimmed.bytes() {
+            if !b.is_ascii_digit() {
+                return Err("Invalid digit in fractional part of decimal literal");
+            }
+            num_mag = num_mag
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((b - b'0') as u128))
+                .ok_or("Decimal literal exceeds 128-bit Rat precision")?;
+            den = den
+                .checked_mul(10)
+                .ok_or("Decimal denominator exceeds 128-bit Rat precision")?;
+        }
+        Self::from_signed_mag(num_mag, negative, den)
+            .ok_or("Arithmetic overflow constructing Rat from decimal literal")
+    }
+
     /// Numerator in lowest terms (carries the sign).
     #[inline]
     pub const fn num(self) -> i128 {
@@ -347,6 +393,19 @@ impl Display for Rat {
         } else {
             write!(f, "{}/{}", self.num, self.den)
         }
+    }
+}
+
+#[cfg(feature = "proptest")]
+impl proptest::arbitrary::Arbitrary for Rat {
+    type Parameters = ();
+    type Strategy = proptest::strategy::BoxedStrategy<Self>;
+
+    fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
+        use proptest::prelude::*;
+        (-10_000i64..=10_000i64, 1i64..=10_000i64)
+            .prop_map(|(n, d)| Rat::new(n as i128, d as i128).unwrap())
+            .boxed()
     }
 }
 

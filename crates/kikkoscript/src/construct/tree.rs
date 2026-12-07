@@ -412,6 +412,19 @@ impl Pattern<SharedSymbol> {
                     Pattern::Lit(Lit::Integer(neg))
                 }
                 AST::Base(Base::Lit(Lit::Float(f))) => Pattern::Lit(Lit::Float(-f)),
+                AST::Base(Base::Lit(Lit::Rat(r))) => {
+                    let neg = r
+                        .checked_neg()
+                        .ok_or_else(|| ("Rational literal overflow in pattern".into(), span.clone()))?;
+                    Pattern::Lit(Lit::rat(neg))
+                }
+                AST::Base(Base::Lit(Lit::Decimal(pair))) => {
+                    let (r, f) = *pair;
+                    let neg = r
+                        .checked_neg()
+                        .ok_or_else(|| ("Decimal literal overflow in pattern".into(), span.clone()))?;
+                    Pattern::Lit(Lit::decimal(neg, -f))
+                }
                 _ => {
                     return Err((
                         "Only numeric literals can be negated inside a pattern".into(),

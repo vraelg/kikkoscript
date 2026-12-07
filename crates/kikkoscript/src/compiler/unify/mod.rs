@@ -148,6 +148,10 @@ pub struct Unifier {
     /// When `true`, enables Dotty-style Hybrid B opt-in union annotations (`A | B`),
     /// bidirectional checking against unions, and flow-sensitive `is-*` occurrence typing.
     hybrid_unions: bool,
+    /// Tracks `(span_key, ty_var)` for bare `Lit::Decimal` literals so
+    /// unconstrained fractionals default cleanly to `Rat` while float-constrained
+    /// decimals lower to `Data::Float`.
+    decimal_lit_vars: Vec<((usize, usize, usize), TyVarId)>,
 }
 
 impl Unifier {
@@ -173,6 +177,7 @@ impl Unifier {
             next_protocol_id: 1,
             protocols: HashMap::new(),
             hybrid_unions,
+            decimal_lit_vars: Vec::new(),
         }
     }
 
@@ -197,7 +202,7 @@ impl Unifier {
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
     ) -> Result<InferredType, Syntax> {
-        Self::check_with_mode(sst, meta, global_tys, false)
+        Ok(Self::check_with_mode_and_resolutions(sst, meta, global_tys, false)?.0)
     }
 
     /// Infers and verifies a hoisted [`SST`] program with statically typed host
@@ -207,7 +212,35 @@ impl Unifier {
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
     ) -> Result<InferredType, Syntax> {
-        Self::check_with_mode(sst, meta, global_tys, true)
+        Ok(Self::check_with_mode_and_resolutions(sst, meta, global_tys, true)?.0)
+    }
+
+    /// Like [`Unifier::check_with_global_tys`], also returning the set of
+    /// `Lit::Decimal` byte offsets (`span.start`) that resolved to `Ty::Float`
+    /// so bytecode lowering emits `Data::Float` for float-constrained decimals
+    /// and exact `Data::Rat` for all others.
+    pub(crate) fn check_with_global_tys_and_resolutions(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        global_tys: &BTreeMap<String, Ty>,
+        hybrid_unions: bool,
+    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
+        Self::check_with_mode_and_resolutions(sst, meta, global_tys, hybrid_unions)
+    }
+
+    /// Best-effort decimal literal float-resolution pass used by unchecked
+    /// compilation paths (`compile_ast`) when an SST contains `Lit::Decimal`.
+    pub(crate) fn resolve_decimal_float_spans(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+    ) -> HashSet<(usize, usize, usize)> {
+        let mut unifier = Unifier::new(meta, true);
+        let root_eff = unifier.fresh_effect_row();
+        unifier.level += 1;
+        let _ = unifier.infer(sst, &root_eff);
+        unifier.level -= 1;
+        unifier.default_fractional_vars_above(0);
+        unifier.collect_decimal_float_spans()
     }
 
     fn check_with_mode(
@@ -216,6 +249,15 @@ impl Unifier {
         global_tys: &BTreeMap<String, Ty>,
         hybrid_unions: bool,
     ) -> Result<InferredType, Syntax> {
+        Ok(Self::check_with_mode_and_resolutions(sst, meta, global_tys, hybrid_unions)?.0)
+    }
+
+    fn check_with_mode_and_resolutions(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        global_tys: &BTreeMap<String, Ty>,
+        hybrid_unions: bool,
+    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
         let mut unifier = Unifier::new(meta, hybrid_unions);
 
         let root_eff = unifier.fresh_effect_row();
@@ -258,10 +300,12 @@ impl Unifier {
         unifier.level -= 1;
 
         let scheme = unifier.generalize_checked(&ty, &target.span)?;
+        unifier.default_fractional_vars_above(0);
+        let float_spans = unifier.collect_decimal_float_spans();
         let resolved_eff = unifier.resolve_effect_row(&root_eff);
         let (effects, _) = resolved_eff.flatten();
 
-        Ok(InferredType { scheme, effects })
+        Ok((InferredType { scheme, effects }, float_spans))
     }
 
     /// Converts a template [`Ty`] produced by [`Inject::ty`](crate::common::Inject::ty)
@@ -806,11 +850,41 @@ impl Unifier {
         }
     }
 
+    /// Defaults any unbound `VarKind::Fractional` variable strictly above
+    /// `min_level_exclusive` to exact `Ty::Rat` so polymorphic decimal literals
+    /// (`0.1`, `19.99`) resolve deterministically to exact `Rat` unless
+    /// constrained to `Float` by their enclosing context.
+    fn default_fractional_vars_above(&mut self, min_level_exclusive: usize) {
+        let len = self.ty_vars.len();
+        for idx in 0..len {
+            if let TyVarState::Unbound {
+                level,
+                kind: VarKind::Fractional,
+            } = self.ty_vars[idx]
+            {
+                if level > min_level_exclusive {
+                    self.ty_vars[idx] = TyVarState::Link(Ty::Rat);
+                }
+            }
+        }
+    }
+
+    fn collect_decimal_float_spans(&self) -> HashSet<(usize, usize, usize)> {
+        let mut out = HashSet::new();
+        for &(span_key, var) in &self.decimal_lit_vars {
+            if matches!(self.prune_ty(&Ty::Var(var)), Ty::Float) {
+                out.insert(span_key);
+            }
+        }
+        out
+    }
+
     fn generalize_checked(
-        &self,
+        &mut self,
         ty: &Ty,
         span: &crate::common::span::Span,
     ) -> Result<Scheme, Syntax> {
+        self.default_fractional_vars_above(self.level);
         let mut collect_budget = MAX_RESOLVE_NODES;
         let mut ty_vars = Vec::new();
         let mut row_vars = Vec::new();

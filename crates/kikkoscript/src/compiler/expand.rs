@@ -1128,6 +1128,8 @@ fn lit_to_data(lit: &Lit) -> Data {
     match lit {
         Lit::Integer(n) => Data::Integer(*n),
         Lit::Float(f) => Data::Float(*f),
+        Lit::Rat(r) => Data::rat(**r),
+        Lit::Decimal(pair) => Data::rat(pair.0),
         Lit::Boolean(b) => Data::Boolean(*b),
         Lit::String(s) => Data::string(s.clone()),
         Lit::Unit => Data::Unit,
@@ -1138,12 +1140,13 @@ fn data_to_lit(data: Data, span: &Span) -> Result<Lit, Syntax> {
     match data {
         Data::Integer(n) => Ok(Lit::Integer(n)),
         Data::Float(f) => Ok(Lit::Float(f)),
+        Data::Rat(r) => Ok(Lit::Rat(r)),
         Data::Boolean(b) => Ok(Lit::Boolean(b)),
         Data::String(s) => Ok(Lit::String(s.into_string())),
         Data::Unit => Ok(Lit::Unit),
         other => Err(Syntax::error(
             &format!(
-                "`Lit` expects Integer, Float, Boolean, String, or (), found '{}'",
+                "`Lit` expects Integer, Float, Rat, Boolean, String, or (), found '{}'",
                 other
             ),
             span,

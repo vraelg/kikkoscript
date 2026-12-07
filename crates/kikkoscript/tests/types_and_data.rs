@@ -110,7 +110,7 @@ odd  = n -> if n == 0 { False } else { even (n - 1) }
     assert!(inferred.effects.is_empty(), "program should be pure");
     assert_eq!(
         inferred.to_string(),
-        "(Int, String, Int, String, [Int], Int, Float, Int, Bool)"
+        "(Int, String, Int, String, [Int], Int, Rat, Int, Bool)"
     );
     assert_eq!(
         run(closure).unwrap(),
@@ -121,7 +121,7 @@ odd  = n -> if n == 0 { False } else { even (n - 1) }
             Data::String("ab".into()),
             Data::list(vec![Data::Integer(1), Data::Integer(2)]),
             Data::Integer(25),
-            Data::Float(6.25),
+            Data::rat(Rat::new(25, 4).unwrap()),
             Data::Integer(8),
             Data::Boolean(true),
         ])
@@ -1156,7 +1156,7 @@ recovered = handle (describe 3.5) {
             ]),
             Data::String("int".into()),
             Data::String("other".into()),
-            Data::String("Describe.describe:Float".into()),
+            Data::String("Describe.describe:Rat".into()),
         ])
     );
 
@@ -1345,7 +1345,7 @@ sealed-caught = handle {
             Data::tuple(vec![
                 Data::Integer(42),
                 Data::Integer(3),
-                Data::Float(7.5),
+                Data::rat(Rat::new(15, 2).unwrap()),
                 Data::Integer(100),
                 Data::Integer(3),
                 Data::Integer(4),
@@ -1411,16 +1411,16 @@ fn exact_rat_bytes_and_dense_f64_arrays() {
     assert!(std::mem::size_of::<Data>() <= 32);
 
     let src = r#"
-# 1. Exact rational arithmetic (`Rat`): 1/10 + 2/10 == 3/10 exactly.
-a: Rat = rat (1, 10)
-b: Rat = rat (2, 10)
-sum-exact = a + b == rat (3, 10)
-prod = rat (2, 3) * rat (9, 4)
-quot = rat (3, 4) / rat (3, 8)
+# 1. Exact rational arithmetic (`Rat`): Raku-style decimals (`0.1`) and Clojure-style ratios (`1/10`).
+a: Rat = 0.1
+b: Rat = 2/10
+sum-exact = and (a + b == 0.3) (0.1 == 1/10)
+prod = 2/3 * 9/4
+quot = 3/4 / 3/8
 neg-abs = abs (-prod) == prod
-clamped = clamp (rat (5, 2), rat (0, 1), rat (2, 1))
-ord-ok = and (rat (1, 3) < rat (1, 2)) (rat (2, 3) >= rat (4, 6))
-zero-recovered = handle (rat (1, 0)) {
+clamped = clamp (5/2, 0/1, 2/1)
+ord-ok = and (1/3 < 1/2) (2/3 >= 4/6)
+zero-recovered = handle (1/1 / 0/1) {
     | Zero-Div _ -> rat-from-int 0
 }
 
@@ -1481,8 +1481,8 @@ z-slice = f64-slice (z, 1, 3)
 
     let (closure, _) =
         compile_with_prelude_checked(Source::source(src)).expect("Rat/Bytes/F64Array HM check");
-    typecheck_with_prelude_union(Source::source(src))
-        .expect("Rat/Bytes/F64Array Simple-Sub check");
+    typecheck_with_prelude_hybrid(Source::source(src))
+        .expect("Rat/Bytes/F64Array Hybrid B check");
     assert!(closure.lambda.verify());
 
     let val = run(closure).expect("Rat/Bytes/F64Array runtime");
@@ -1560,23 +1560,23 @@ mapped = map (x -> x + 1, evens)
 
     // 2. Exact `Rat` `%` (Euclidean remainder) and `**` (integer exponentiation + Zero-Div)
     let rat_ops = r#"
-a = rat (7, 4)
-b = rat (1, 2)
+a = 7/4
+b = 0.5
 r1 = a % b
-r2 = (rat (-1, 4)) % (rat (1, 2))
-p1 = (rat (2, 3)) ** (rat (3, 1))
-p2 = (rat (2, 3)) ** (rat (-2, 1))
-p0 = (rat (5, 7)) ** (rat (0, 1))
-zdiv = handle { (rat (0, 1)) ** (rat (-1, 1)) } {
-    | Condition (Zero-Div _) -> rat (0, 1)
+r2 = (-1/4) % 1/2
+p1 = 2/3 ** 3/1
+p2 = 2/3 ** (-2/1)
+p0 = 5/7 ** 0/1
+zdiv = handle { 0/1 ** (-1/1) } {
+    | Condition (Zero-Div _) -> 0/1
 }
 (
-    r1 == rat (1, 4),
-    r2 == rat (1, 4),
-    p1 == rat (8, 27),
-    p2 == rat (9, 4),
-    p0 == rat (1, 1),
-    zdiv == rat (0, 1),
+    r1 == 0.25,
+    r2 == 1/4,
+    p1 == 8/27,
+    p2 == 9/4,
+    p0 == 1/1,
+    zdiv == 0/1,
 )
 "#;
     let (closure, _) =

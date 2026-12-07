@@ -666,6 +666,8 @@ fn pattern_type_pred(pat: &Pattern<UniqueSymbol>) -> Option<TypePred> {
         Pattern::Lit(Lit::Unit) => Some(TypePred::Unit),
         Pattern::Lit(Lit::Integer(_)) => Some(TypePred::Int),
         Pattern::Lit(Lit::Float(_)) => Some(TypePred::Float),
+        Pattern::Lit(Lit::Rat(_)) => Some(TypePred::Rat),
+        Pattern::Lit(Lit::Decimal(_)) => None,
         Pattern::Lit(Lit::Boolean(_)) => Some(TypePred::Bool),
         Pattern::Lit(Lit::String(_)) => Some(TypePred::String),
         Pattern::List { .. } => Some(TypePred::List),

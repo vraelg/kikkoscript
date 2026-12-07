@@ -75,10 +75,10 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
         let start = end.saturating_sub(t.span.len());
         let text = &src_str[start..end];
         // Interpolated strings (`"hi #{name}"`), interpolated heredocs
-        // (`QQ:to/END/...`), and Lua-style interpolated strings (`QQ[=[...]=]`)
-        // lex into a synthetic parenthesized concatenation stream whose opening
-        // `(` span covers the opening delimiter (`"` / `QQ:to/.../` / `QQ[=...=[`)
-        // rather than a literal `(`. Collapse them back into a single verbatim token.
+        // (`QQ:to/END/...`), Raku interpolated quotes (`QQ{...}`, `QQ{={...}=}`),
+        // and shell quotes (`Qx{...}`, `QQx{...}`) lex into a synthetic
+        // parenthesized stream whose opening `(` span covers the opening
+        // delimiter rather than a literal `(`. Collapse them back verbatim.
         if matches!(t.item, Token::Open(Delim::Paren)) && text != "(" {
             let open_start = start;
             let mut depth = 1usize;
@@ -356,7 +356,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             _ => {}
         }
 
-        if tok.text.starts_with("Q:to/") {
+        if tok.text.starts_with("Q:to/") || tok.text.starts_with("QQ:to/") {
             emit_heredoc(&mut out, tok.text, current_line_indent);
         } else {
             out.push_str(tok.text);

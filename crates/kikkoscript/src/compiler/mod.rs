@@ -39,7 +39,7 @@ pub mod syntax;
 pub use syntax::Syntax;
 
 use crate::{
-    common::{lambda::Lambda, ty::InferredType, Module, Source, Span, Spanned},
+    common::{lambda::Lambda, lit::Lit, ty::InferredType, Module, Source, Span, Spanned},
     compat::*,
     construct::{
         scope::Scope,
@@ -97,14 +97,59 @@ pub fn compile_sst(sst: Spanned<SST>, scope: Scope) -> Result<Arc<Lambda>, Synta
     Compiler::compile(sst, scope)
 }
 
+fn pat_contains_decimal<S>(pat: &Pattern<S>) -> bool {
+    match pat {
+        Pattern::Lit(Lit::Decimal(_)) => true,
+        Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => false,
+        Pattern::Label(_, inner) | Pattern::Typed(inner, _) => pat_contains_decimal(&inner.item),
+        Pattern::Tuple(xs) => xs.iter().any(|x| pat_contains_decimal(&x.item)),
+        Pattern::List { head, rest } => {
+            head.iter().any(|x| pat_contains_decimal(&x.item))
+                || rest.as_ref().is_some_and(|r| pat_contains_decimal(&r.item))
+        }
+        Pattern::Record(fs) => fs.iter().any(|(_, p)| pat_contains_decimal(&p.item)),
+    }
+}
+
+fn sst_contains_decimal(sst: &SST) -> bool {
+    match sst {
+        SST::Base(base) => match base {
+            Base::Lit(Lit::Decimal(_)) => true,
+            Base::Lit(_) | Base::Wildcard | Base::Symbol(_) | Base::Builtin(_) | Base::Effect(_, _) | Base::TypeDecl(_) | Base::Protocol(_) => false,
+            Base::Label(_, _) | Base::Use(_) => false,
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => xs.iter().any(|x| sst_contains_decimal(&x.item)),
+            Base::Record(fs) => fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
+            Base::RecordUpdate(b, fs) => sst_contains_decimal(&b.item) || fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
+            Base::Field(r, _) | Base::UnaryOp(_, r) | Base::Module(r) | Base::Raise(r) | Base::Warn(r) | Base::Defer(r) | Base::TypeAscribe(r, _) => sst_contains_decimal(&r.item),
+            Base::Assign(p, rhs) | Base::DeclareMut(p, rhs) | Base::MutAssign(p, rhs) => pat_contains_decimal(&p.item) || sst_contains_decimal(&rhs.item),
+            Base::BinOp(_, l, r) | Base::Call(l, r) => sst_contains_decimal(&l.item) || sst_contains_decimal(&r.item),
+            Base::If(c, t, e) => sst_contains_decimal(&c.item) || sst_contains_decimal(&t.item) || sst_contains_decimal(&e.item),
+            Base::Match(s, arms) => sst_contains_decimal(&s.item) || arms.iter().any(|a| pat_contains_decimal(&a.pattern.item) || a.guard.as_ref().is_some_and(|g| sst_contains_decimal(&g.item)) || sst_contains_decimal(&a.body.item)),
+            Base::Handle { body, arms, .. } => sst_contains_decimal(&body.item) || arms.iter().any(|a| sst_contains_decimal(&a.effect.item) || sst_contains_decimal(&a.body.item)),
+            Base::Restart { body, arms } => sst_contains_decimal(&body.item) || arms.iter().any(|a| sst_contains_decimal(&a.body.item)),
+            Base::Extend { methods, .. } => methods.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
+        },
+        SST::ScopedLambda(l) => pat_contains_decimal(&l.arg.item) || sst_contains_decimal(&l.body.item),
+        SST::ScopedModule(m) => sst_contains_decimal(&m.body.item),
+        SST::ScopedHandle(h) => sst_contains_decimal(&h.body.item) || h.arms.iter().any(|a| sst_contains_decimal(&a.body.item)),
+        SST::ScopedRestart(r) => sst_contains_decimal(&r.body.item) || r.arms.iter().any(|a| sst_contains_decimal(&a.body.item)),
+        SST::ScopedDefer(d) => sst_contains_decimal(&d.body.item),
+    }
+}
+
 // TODO: convert symbols to type alias somewhere
 #[inline(always)]
 pub fn compile_cst(
     cst: Spanned<CST>,
     symbols: HashMap<String, SharedSymbol>,
 ) -> Result<Arc<Lambda>, Syntax> {
-    let (sst, scope) = Hoister::hoist(cst, symbols)?;
-    compile_sst(sst, scope)
+    let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
+    if sst_contains_decimal(&sst.item) {
+        let float_spans = Unifier::resolve_decimal_float_spans(&sst, &meta);
+        Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))
+    } else {
+        compile_sst(sst, scope)
+    }
 }
 
 #[inline(always)]
@@ -178,8 +223,9 @@ pub fn compile_ast_checked_with_globals(
 ) -> Result<(Arc<Lambda>, InferredType), Syntax> {
     let cst = Desugarer::desugar(ast)?;
     let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-    let inferred = Unifier::check_with_global_tys(&sst, &meta, global_tys)?;
-    let lambda = compile_sst(sst, scope)?;
+    let (inferred, float_spans) =
+        Unifier::check_with_global_tys_and_resolutions(&sst, &meta, global_tys, false)?;
+    let lambda = Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))?;
     Ok((lambda, inferred))
 }
 

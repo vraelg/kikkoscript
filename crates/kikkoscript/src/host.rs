@@ -61,7 +61,7 @@ use crate::{
     },
 };
 #[cfg(feature = "std")]
-use crate::kernel::{self, ReadFile, TcpClose, TcpOpen, TcpTryRead, TcpWrite};
+use crate::kernel::{self, Exec, ExecShell, ReadFile, TcpClose, TcpOpen, TcpTryRead, TcpWrite};
 
 /// Default call-stack frame limit used by [`Host::sandbox`].
 pub const SANDBOX_MAX_FRAMES: usize = 256;
@@ -750,6 +750,94 @@ impl<'a> Host<'a> {
             let mut guard = socks_close.lock().unwrap();
             guard.1.remove(&handle);
             Ok(())
+        })
+    }
+
+    /// Grants subprocess shell (`Exec-Shell`, backing `Qx{...}` / `QQx{...}`)
+    /// and structured argv (`Exec`) execution capabilities on `std` hosts.
+    /// Never enabled by default on `Host::new()` or `Host::sandbox()`.
+    #[cfg(feature = "std")]
+    pub fn with_shell(self) -> Self {
+        use std::process::Command;
+
+        self.on_effect::<ExecShell, String, _>(|ExecShell(cmd)| {
+            match Command::new("/bin/sh").arg("-c").arg(&cmd).output() {
+                Ok(out) if out.status.success() => {
+                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+                }
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(-1);
+                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                    Err(format!(
+                        "Exec-Shell `{}` exited with status {}: {}",
+                        cmd,
+                        code,
+                        stderr.trim()
+                    ))
+                }
+                Err(err) => Err(format!("Exec-Shell `{}` failed to spawn: {}", cmd, err)),
+            }
+        })
+        .on_effect::<Exec, String, _>(|Exec(argv)| {
+            let Some((prog, args)) = argv.split_first() else {
+                return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
+            };
+            match Command::new(prog).args(args).output() {
+                Ok(out) if out.status.success() => {
+                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+                }
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(-1);
+                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                    Err(format!(
+                        "Exec `{}` exited with status {}: {}",
+                        prog,
+                        code,
+                        stderr.trim()
+                    ))
+                }
+                Err(err) => Err(format!("Exec `{}` failed to spawn: {}", prog, err)),
+            }
+        })
+    }
+
+    /// Grants structured argv subprocess execution (`Exec [prog, ...]`) strictly
+    /// restricted to executable names in `allowed_programs` (zero `/bin/sh`).
+    #[cfg(feature = "std")]
+    pub fn with_exec_allowlist<I, S>(self, allowed_programs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        use std::process::Command;
+
+        let allow: BTreeSet<String> = allowed_programs.into_iter().map(Into::into).collect();
+        self.on_effect::<Exec, String, _>(move |Exec(argv)| {
+            let Some((prog, args)) = argv.split_first() else {
+                return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
+            };
+            if !allow.contains(prog) {
+                return Err(format!(
+                    "Exec access denied: program '{}' is not in allowlist",
+                    prog
+                ));
+            }
+            match Command::new(prog).args(args).output() {
+                Ok(out) if out.status.success() => {
+                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+                }
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(-1);
+                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                    Err(format!(
+                        "Exec `{}` exited with status {}: {}",
+                        prog,
+                        code,
+                        stderr.trim()
+                    ))
+                }
+                Err(err) => Err(format!("Exec `{}` failed to spawn: {}", prog, err)),
+            }
         })
     }
 

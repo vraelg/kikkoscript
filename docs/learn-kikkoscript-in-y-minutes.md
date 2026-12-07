@@ -89,12 +89,14 @@ assert-eq (tiny, 0.015)
 assert-eq (round (sqrt 81.0), 9)
 assert-eq (clamp (150, 0, 100), 100)
 
-# Exact rationals (`Rat`): 1/10 + 2/10 == 3/10 with zero rounding error.
-a: Rat = rat (1, 10)
-b: Rat = rat (2, 10)
-assert-eq (a + b, rat (3, 10))
-assert-eq ((rat (2, 3)) ** (rat (-2, 1)), rat (9, 4))
-assert-eq ((rat (7, 4)) % (rat (1, 2)), rat (1, 4))
+# Exact rationals (`Rat`): Raku-style decimals (`0.1`) default to exact `Rat`
+# while unifying seamlessly with `Float` inside float APIs (`sqrt 81.0`).
+# Clojure-style ratio literals (`1/10`, `2/3`) handle non-terminating fractions.
+assert-eq (0.1 + 0.2, 0.3)
+assert-eq (1/10 + 2/10, 3/10)
+assert-eq (0.1, 1/10)
+assert-eq (2/3 ** (-2/1), 9/4)
+assert-eq (7/4 % 1/2, 1/4)
 
 # Booleans and short-circuiting prelude macros (`and`, `or`, `when`, `unless`, `if-not`)
 # Note: `1 / 0` is never evaluated in the short-circuited branches below.
@@ -112,12 +114,13 @@ assert-eq (hits, 2)
 
 ---
 
-## 3. Strings, Interpolation, Raku Heredocs, Lua Long Strings & UTF-8 Layers
+## 3. Strings, Interpolation, Raku Quoting, Shell Effects & UTF-8 Layers
 
 Strings are UTF-8 by construction and support:
 - **Recursive `#{expr}` and custom-delimiter `#{= expr =}` / `#{== expr ==}` interpolation** (any expression — including nested interpolated strings or records containing `}` — is evaluated and formatted via `to-string`),
 - **Raku-style indented heredocs**: raw `Q:to/DELIM/` and interpolated `QQ:to/DELIM/` (arbitrary closing delimiter word; strips the closing delimiter's exact leading indentation; requires zero quote escaping),
-- **Lua-style arbitrary-delimiter long strings**: raw `Q[=...=[...]=...=]` and interpolated `QQ[=...=[...]=...=]` (match any number `N >= 0` of `=` signs; skips a single immediate leading newline),
+- **Raku-style balanced & custom-delimiter quoting**: raw `Q{...}`, `Q(...)`, `Q<...>`, and arbitrary-delimiter `Q{={...}=}` / `Q{=={...}==}` (plus interpolated `QQ{...}`, `QQ(...)`, `QQ<...>`, `QQ{={...}=}` congruent with `#{= expr =}`),
+- **Capability-gated shell quoting**: raw `Qx{...}` and injection-safe interpolated `QQx{...}` (desugars to the algebraic effect `Exec-Shell`, staying sealed in `Host::sandbox`, trivially mockable via `handle`, and auto-quoting every `#{...}` splice against shell injection),
 - **Explicit UTF-8 access layers**: raw bytes (`str-bytes`), Unicode scalar values (`str-scalars`), and full `no_std` UAX #29 grapheme clusters (`str-graphemes`).
 
 ```kk
@@ -156,16 +159,32 @@ rendered-conf = QQ:to/CONF/
     CONF
 assert-eq (rendered-conf, "[server]\nhost = \"Kikko\"\n  port = 8081")
 
-# Lua-style raw (`Q[==[...]==]`) and interpolated (`QQ[=[...]=]`) long strings
-lua-raw = Q[==[
-quotes "work" and [=[nested]=] stays raw, #{verbatim}
-]==]
-assert-eq (lua-raw, "quotes \"work\" and [=[nested]=] stays raw, \#{verbatim}\n")
+# Raku balanced delimiters (`Q{...}`, `Q(...)`, `Q<...>`) and custom `Q{={...}=}`
+balanced-raw = Q{ json { "host": "kikko" } and #{verbatim} }
+assert-eq (balanced-raw, " json { \"host\": \"kikko\" } and \#{verbatim} ")
+assert-eq (Q(nested (parens)), "nested (parens)")
+assert-eq (Q<tag <inner>>, "tag <inner>")
 
-lua-interp = QQ[=[
+custom-raw = Q{=={
+quotes "work" and {={nested}=} stays raw, #{verbatim}
+}==}
+assert-eq (custom-raw, "quotes \"work\" and {={nested}=} stays raw, \#{verbatim}\n")
+
+custom-interp = QQ{={
 "#{name}": #{= ({ p: port }).p =}
-]=]
-assert-eq (lua-interp, "\"Kikko\": 8080\n")
+}=}
+assert-eq (custom-interp, "\"Kikko\": 8080\n")
+
+# Capability-gated `Qx{...}` / `QQx{...}` shell effects (mockable cleanly via `handle`)
+user-arg = "a'b; rm -rf /"
+mocked-out = handle {
+    a = Qx{ git rev-parse --short HEAD }
+    b = QQx{ echo #{user-arg} }
+    (a, b)
+} {
+    | Exec-Shell cmd -> resume ("ran:" + cmd)
+}
+assert-eq (mocked-out, ("ran: git rev-parse --short HEAD ", "ran: echo 'a'\\''b; rm -rf /' "))
 
 # Explicit UTF-8 layers: bytes vs. Unicode scalars vs. UAX #29 graphemes
 family = "👨‍👩‍👧‍👦"
@@ -446,11 +465,18 @@ assert-eq (describe "kikko", "Str(kikko)")
 assert-eq (describe (Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]), "Branch[Leaf(1), Branch[Leaf(2), Leaf(3)]]")
 
 # Missing protocol implementations raise a recoverable `Protocol-Not-Implemented` condition.
-recovered = handle (describe 3.5) {
+# Bare decimal `3.5` defaults to exact `Rat`; scientific `3.5e0` is `Float`.
+recovered-rat = handle (describe 3.5) {
     | Protocol-Not-Implemented { protocol: p, method: m, tag: t } ->
         resume "#{p}.#{m}:#{t}"
 }
-assert-eq (recovered, "Describe.describe:Float")
+assert-eq (recovered-rat, "Describe.describe:Rat")
+
+recovered-float = handle (describe 3.5e0) {
+    | Protocol-Not-Implemented { protocol: p, method: m, tag: t } ->
+        resume "#{p}.#{m}:#{t}"
+}
+assert-eq (recovered-float, "Describe.describe:Float")
 
 # Seal a protocol after initialization to forbid runtime monkey-patching
 protocol Tag-Of = {

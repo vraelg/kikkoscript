@@ -77,11 +77,22 @@ pub struct Compiler {
     sym_visit_count: usize,
     /// Declared ADT constructor lists in this lexical scope (for `extend Adt with Proto`).
     adt_ctors: HashMap<String, Vec<String>>,
+    /// Span keys `(source_ptr, offset, len)` of `Lit::Decimal` literals that
+    /// type-inference constrained to `Ty::Float` (all others lower to exact `Rat`).
+    decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
 }
 
 impl Compiler {
     pub fn compile(tree: Spanned<SST>, scope: Scope) -> Result<Arc<Lambda>, Syntax> {
-        let mut compiler = Compiler::base(scope);
+        Self::compile_with_float_spans(tree, scope, Arc::new(HashSet::new()))
+    }
+
+    pub fn compile_with_float_spans(
+        tree: Spanned<SST>,
+        scope: Scope,
+        decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
+    ) -> Result<Arc<Lambda>, Syntax> {
+        let mut compiler = Compiler::base_with_floats(scope, decimal_float_spans);
         compiler.setup_scope_recursion(&tree);
         compiler.move_plan = analyze_scope_moves(&tree, &compiler.scope, &[]);
         compiler.walk(&tree)?;
@@ -90,7 +101,10 @@ impl Compiler {
     }
 
     /// Construct a new `Compiler`.
-    fn base(scope: Scope) -> Compiler {
+    fn base_with_floats(
+        scope: Scope,
+        decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
+    ) -> Compiler {
         let mut lambda = Lambda::empty();
         lambda.decls = scope.locals.len();
         Compiler {
@@ -102,6 +116,7 @@ impl Compiler {
             move_plan: MovePlan::default(),
             sym_visit_count: 0,
             adt_ctors: HashMap::new(),
+            decimal_float_spans,
         }
     }
 
@@ -141,7 +156,7 @@ impl Compiler {
     /// and moving the FFI into the current compiler.
     fn enter_scope(&mut self, scope: Scope) {
         // let ffi = mem::replace(&mut self.ffi, FFI::new());
-        let nested = Compiler::base(scope);
+        let nested = Compiler::base_with_floats(scope, Arc::clone(&self.decimal_float_spans));
         let enclosing = mem::replace(self, nested);
         self.enclosing = Some(Box::new(enclosing));
     }
@@ -175,7 +190,7 @@ impl Compiler {
         // push left, push right, push center
         return match sst.item.clone() {
             SST::Base(Base::Wildcard) => unreachable!("wildcards are rejected during hoisting"),
-            SST::Base(Base::Lit(lit)) => Ok(self.lit(lit)),
+            SST::Base(Base::Lit(lit)) => Ok(self.lit_spanned(lit, &sst.span)),
             SST::Base(Base::Symbol(unique)) => Ok(self.symbol_from_walk(unique)),
             SST::Base(Base::Block(block)) => self.block(block),
             SST::Base(Base::Label(_, name)) => {
@@ -375,10 +390,29 @@ impl Compiler {
         self.lambda.emit_bytes(&mut split_number(index));
     }
 
-    /// Takes a `Data` leaf and and produces some code to load the constant
+    /// Takes a `Data` leaf and produces bytecode to load the constant.
     fn lit(&mut self, lit: Lit) {
         self.lambda.emit(Opcode::Con);
         let mut split = split_number(self.lambda.index_data(lit.to_data()));
+        self.lambda.emit_bytes(&mut split);
+    }
+
+    /// Lowers a spanned literal, honoring Option B `VarKind::Fractional`
+    /// resolution for `Lit::Decimal` (`Data::Float` when float-constrained,
+    /// exact `Data::Rat` otherwise).
+    fn lit_spanned(&mut self, lit: Lit, span: &Span) {
+        let data = match lit {
+            Lit::Decimal(pair) => {
+                if self.decimal_float_spans.contains(&span.key()) {
+                    Data::Float(pair.1)
+                } else {
+                    Data::rat(pair.0)
+                }
+            }
+            other => other.to_data(),
+        };
+        self.lambda.emit(Opcode::Con);
+        let mut split = split_number(self.lambda.index_data(data));
         self.lambda.emit_bytes(&mut split);
     }
 
@@ -808,7 +842,7 @@ impl Compiler {
                 self.resolve_assign(unique_symbol);
             }
             Pattern::Lit(expected) => {
-                self.lit(expected);
+                self.lit_spanned(expected, &pattern.span);
                 self.lambda.emit(Opcode::UnData);
             }
             Pattern::Label(name, pattern) => {
@@ -885,7 +919,7 @@ impl Compiler {
                 self.resolve_assign(unique_symbol);
             }
             Pattern::Lit(expected) => {
-                self.lit(expected);
+                self.lit_spanned(expected, &pattern.span);
                 fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnData));
             }
             Pattern::Label(name, inner) => {

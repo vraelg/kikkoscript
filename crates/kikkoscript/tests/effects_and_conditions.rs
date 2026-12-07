@@ -498,7 +498,7 @@ match-rec = handle (match Some 7 { | None -> 0 }) {
         Data::tuple(vec![
             Data::Integer(15),
             Data::Integer(0),
-            Data::Float(1.5),
+            Data::rat(Rat::new(3, 2).unwrap()),
             Data::Integer(8080),
             Data::Integer(700),
         ])
@@ -701,8 +701,8 @@ state-result = with-state (10, () -> {
     assert_eq!(
         run(closure).unwrap(),
         Data::tuple(vec![
-            Data::Float(3.14),
-            Data::Float(2.7),
+            Data::rat(Rat::new(157, 50).unwrap()),
+            Data::rat(Rat::new(27, 10).unwrap()),
             Data::Integer(1),
             Data::Integer(11),
             Data::Integer(42),

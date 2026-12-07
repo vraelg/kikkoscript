@@ -84,6 +84,69 @@ pub struct TcpTryRead {
 #[effect(name = "Tcp-Close")]
 pub struct TcpClose(pub i64);
 
+/// Capability-gated shell command effect (`effect Exec-Shell`), targeted by
+/// Raku-inspired `Qx{...}` and `QQx{...}` syntax sugar.
+/// Core KikkoScript stays `#![no_std]` and zero-ambient-capability; hosts
+/// explicitly opt in via `Host::with_shell()` or mock via `handle`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Exec-Shell")]
+pub struct ExecShell(pub String);
+
+/// Capability-gated structured argv subprocess effect (`effect Exec`; takes
+/// `[program, arg1, arg2, ...]`, bypassing `/bin/sh` completely).
+#[derive(Effect, Debug, Clone, PartialEq)]
+pub struct Exec(pub alloc::vec::Vec<String>);
+
+/// Handles `Exec-Shell` (via `/bin/sh -c`) and `Exec` (direct argv, zero shell)
+/// when a `std` host or CLI script explicitly grants subprocess capability.
+#[cfg(feature = "std")]
+pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
+    use std::process::Command;
+
+    if let Some(ExecShell(cmd)) = effect.matches::<ExecShell>() {
+        return Some(match Command::new("/bin/sh").arg("-c").arg(&cmd).output() {
+            Ok(out) if out.status.success() => {
+                Ok(Data::string(String::from_utf8_lossy(&out.stdout).into_owned()))
+            }
+            Ok(out) => {
+                let code = out.status.code().unwrap_or(-1);
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                Err(format!(
+                    "Exec-Shell `{}` exited with status {}: {}",
+                    cmd,
+                    code,
+                    stderr.trim()
+                ))
+            }
+            Err(err) => Err(format!("Exec-Shell `{}` failed to spawn: {}", cmd, err)),
+        });
+    }
+
+    if let Some(Exec(argv)) = effect.matches::<Exec>() {
+        let Some((prog, args)) = argv.split_first() else {
+            return Some(Err("Exec expects a non-empty argv list `[program, ...]`".to_string()));
+        };
+        return Some(match Command::new(prog).args(args).output() {
+            Ok(out) if out.status.success() => {
+                Ok(Data::string(String::from_utf8_lossy(&out.stdout).into_owned()))
+            }
+            Ok(out) => {
+                let code = out.status.code().unwrap_or(-1);
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                Err(format!(
+                    "Exec `{}` exited with status {}: {}",
+                    prog,
+                    code,
+                    stderr.trim()
+                ))
+            }
+            Err(err) => Err(format!("Exec `{}` failed to spawn: {}", prog, err)),
+        });
+    }
+
+    None
+}
+
 /// Handles the standard kernel effects (`Write`, `Show`, `Choice`), writing
 /// `Write` payloads to `writer`. Returns `None` if `effect` is not one of the
 /// standard kernel effects so a host can chain its own custom handlers.

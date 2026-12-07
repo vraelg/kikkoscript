@@ -22,6 +22,8 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     let result = run_with_handler(closure, |mut effect| {
         if let Some(res) = kernel::handle_io(&mut effect, &mut stdout) {
             res
+        } else if let Some(res) = kernel::handle_shell(&mut effect) {
+            res
         } else {
             Err(effect.format_unhandled())
         }

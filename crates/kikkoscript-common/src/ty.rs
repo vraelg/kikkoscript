@@ -26,7 +26,7 @@ pub struct TyVarId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowVarId(pub usize);
 
-/// Constraint kind lattice on a type variable (`Any < Addable < Numeric`).
+/// Constraint kind lattice on a type variable (`Any < Addable < Numeric < Fractional`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VarKind {
     /// Unrestricted type variable.
@@ -36,12 +36,16 @@ pub enum VarKind {
     /// Supports arithmetic & ordering (`-`, `*`, `/`, `%`, `**`, `<`, ...):
     /// `Int`, `Float`, or `Rat`.
     Numeric,
+    /// Polymorphic decimal literal (`0.1`, `81.0`): `Float` or `Rat`
+    /// (defaults to exact `Rat` when unconstrained).
+    Fractional,
 }
 
 impl VarKind {
     /// Returns the tighter (join) of two constraint kinds.
     pub fn join(self, other: VarKind) -> VarKind {
         match (self, other) {
+            (VarKind::Fractional, _) | (_, VarKind::Fractional) => VarKind::Fractional,
             (VarKind::Numeric, _) | (_, VarKind::Numeric) => VarKind::Numeric,
             (VarKind::Addable, _) | (_, VarKind::Addable) => VarKind::Addable,
             (VarKind::Any, VarKind::Any) => VarKind::Any,
@@ -366,7 +370,7 @@ impl PrettyPrinter {
         self.ty_order.iter().any(|id| {
             matches!(
                 self.ty_kinds.get(id),
-                Some(VarKind::Addable | VarKind::Numeric)
+                Some(VarKind::Addable | VarKind::Numeric | VarKind::Fractional)
             )
         })
     }
@@ -377,6 +381,7 @@ impl PrettyPrinter {
             if let Some(kind) = self.ty_kinds.get(id) {
                 let name = &self.ty_names[id];
                 match kind {
+                    VarKind::Fractional => parts.push(format!("Frac {}", name)),
                     VarKind::Numeric => parts.push(format!("Num {}", name)),
                     VarKind::Addable => parts.push(format!("Add {}", name)),
                     VarKind::Any => {}

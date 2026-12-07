@@ -39,6 +39,8 @@ enum Ctor {
     Int(i64),
     /// Bit-encoded `f64` for exact `Eq`/`Ord` without NaN pitfalls.
     Float(u64),
+    /// Exact normalized rational `(num, den)` for `Rat` / `Decimal` patterns.
+    Rat(i128, u128),
     String(String),
     Tuple(usize),
     ListNil,
@@ -57,6 +59,7 @@ impl Ctor {
             | Ctor::Bool(_)
             | Ctor::Int(_)
             | Ctor::Float(_)
+            | Ctor::Rat(_, _)
             | Ctor::String(_)
             | Ctor::ListNil => 0,
             Ctor::Tuple(n) => *n,
@@ -163,6 +166,14 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
             },
             Lit::Float(f) => Pat::Ctor {
                 ctor: Ctor::Float(f.to_bits()),
+                args: Vec::new(),
+            },
+            Lit::Rat(r) => Pat::Ctor {
+                ctor: Ctor::Rat(r.num(), r.den()),
+                args: Vec::new(),
+            },
+            Lit::Decimal(pair) => Pat::Ctor {
+                ctor: Ctor::Rat(pair.0.num(), pair.0.den()),
                 args: Vec::new(),
             },
             Lit::String(s) => Pat::Ctor {
@@ -582,6 +593,13 @@ where
             Ctor::Bool(false) => "False".to_string(),
             Ctor::Int(n) => n.to_string(),
             Ctor::Float(bits) => format!("{:?}", f64::from_bits(*bits)),
+            Ctor::Rat(n, d) => {
+                if *d == 1 {
+                    format!("{}", n)
+                } else {
+                    format!("{}/{}", n, d)
+                }
+            }
             Ctor::String(s) => format!("{:?}", s),
             Ctor::Tuple(_) => {
                 let elem_tys = match ty {

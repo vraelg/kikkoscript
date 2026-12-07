@@ -238,106 +238,106 @@ pub fn extract_markdown_doctests(markdown: &str) -> Vec<DocTest> {
     extract_from_numbered_lines(&numbered)
 }
 
-/// Detects a Raku-style `Q:to/DELIM/` / `QQ:to/DELIM/` heredoc or Lua-style
-/// `Q[=...=[` / `QQ[=...=[` multi-line string opening outside comments so
-/// Markdown headings inside string literals are never mistaken for `##` docs.
-enum MultiLineClose {
-    HeredocLine(String),
-    LuaLong(String),
-}
-
-fn detect_multiline_string_open(line: &str) -> Option<MultiLineClose> {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with('#') {
-        return None;
-    }
-    let bytes = line.as_bytes();
-    let mut in_str = false;
-    let mut escaped = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if b == b'#' {
-            break;
-        }
-        for prefix in ["QQ:to/", "Q:to/"] {
-            if line[i..].starts_with(prefix) {
-                let rest = &line[i + prefix.len()..];
-                if let Some(end_slash) = rest.find('/') {
-                    let delim = &rest[..end_slash];
-                    if !delim.is_empty() && delim.chars().all(|c| !c.is_whitespace()) {
-                        return Some(MultiLineClose::HeredocLine(delim.to_string()));
-                    }
-                }
-            }
-        }
-        if let Some((_, eq_count, open_len)) = crate::compiler::lex::match_lua_long_open(&line[i..])
-        {
-            let mut close = String::with_capacity(eq_count + 2);
-            close.push(']');
-            for _ in 0..eq_count {
-                close.push('=');
-            }
-            close.push(']');
-            // Only enter multi-line skip mode if it does not close on the same line.
-            if !line[i + open_len..].contains(&close) {
-                return Some(MultiLineClose::LuaLong(close));
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Extracts all fenced ```` ```kk ```` documentation tests from contiguous
-/// `##` doc-comment blocks inside a `.kk` source file.
+/// `##` doc-comment blocks inside a `.kk` source file, skipping any `##` lines
+/// appearing inside multi-line strings, Raku quotes (`Q{...}`, `Q{={...}=}`,
+/// `QQ{...}`, `Qx{...}`, `QQx{...}`, `Q(...)`, `Q<...>`), or heredocs
+/// (`Q:to/DELIM/`, `QQ:to/DELIM/`) via the shared lexer quote scanner.
 pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
+    use crate::compiler::lex::scan_raku_quote_span;
+
     let mut out = Vec::new();
     let mut block: Vec<(usize, &str)> = Vec::new();
-    let mut multiline_end: Option<MultiLineClose> = None;
+    let bytes = source.as_bytes();
+    let mut line_no = 1usize;
+    let mut pos = 0usize;
 
-    for (idx, line) in source.lines().enumerate() {
-        let line_no = idx + 1;
-        if let Some(closer) = &multiline_end {
-            let closed = match closer {
-                MultiLineClose::HeredocLine(delim) => line.trim() == delim.as_str(),
-                MultiLineClose::LuaLong(delim) => line.contains(delim.as_str()),
-            };
-            if closed {
-                multiline_end = None;
-            }
-            continue;
-        }
+    while pos < bytes.len() {
+        let line_start = pos;
+        let (line_end, next_pos) = match source[line_start..].find('\n') {
+            Some(off) => (line_start + off, line_start + off + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        let raw_line = source[line_start..line_end]
+            .strip_suffix('\r')
+            .unwrap_or(&source[line_start..line_end]);
+        let trimmed = raw_line.trim_start_matches([' ', '\t']);
 
-        let trimmed = line.trim_start_matches([' ', '\t']);
         if trimmed.starts_with("##") && !trimmed.starts_with("###") {
             let after = &trimmed[2..];
             let stripped = after.strip_prefix(' ').unwrap_or(after);
             block.push((line_no, stripped));
+            pos = next_pos;
+            line_no += 1;
+            continue;
+        }
+
+        if !block.is_empty() {
+            out.extend(extract_from_numbered_lines(&block));
+            block.clear();
+        }
+
+        // Scan the code line for comments, normal strings, and multi-line Raku
+        // quotes/heredocs using the exact lexer scanner so embedded `##` inside
+        // multi-line literals can never masquerade as doc comments.
+        let mut i = line_start;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut jumped_to: Option<usize> = None;
+        while i < line_end {
+            let b = bytes[i];
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
+            if b == b'#' {
+                break;
+            }
+            if let Some(end_opt) = scan_raku_quote_span(source, i) {
+                match end_opt {
+                    Some(end_off) if end_off > line_end => {
+                        jumped_to = Some(end_off);
+                        break;
+                    }
+                    Some(end_off) => {
+                        i = end_off;
+                        continue;
+                    }
+                    None => {
+                        // Unclosed quote runs to end of file.
+                        jumped_to = Some(bytes.len());
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        if let Some(end_off) = jumped_to {
+            let advance_end = match source[end_off..].find('\n') {
+                Some(off) => end_off + off + 1,
+                None => bytes.len(),
+            };
+            line_no += bytes[line_start..advance_end]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            pos = advance_end;
         } else {
-            if !block.is_empty() {
-                out.extend(extract_from_numbered_lines(&block));
-                block.clear();
-            }
-            if let Some(closer) = detect_multiline_string_open(line) {
-                multiline_end = Some(closer);
-            }
+            pos = next_pos;
+            line_no += 1;
         }
     }
 

@@ -236,9 +236,21 @@ impl Unifier {
             return Ok(());
         }
 
-        // Validate constraint kind (`Addable` / `Numeric`) against concrete type.
+        // Validate constraint kind (`Addable` / `Numeric` / `Fractional`) against concrete type.
         match var_kind {
             VarKind::Any => {}
+            VarKind::Fractional => match &target {
+                Ty::Float | Ty::Rat => {}
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Type mismatch: decimal literal expects `Rat` or `Float`, found `{}`",
+                            self.resolve_ty(other)
+                        ),
+                        span,
+                    ))
+                }
+            },
             VarKind::Numeric => match &target {
                 Ty::Int | Ty::Float | Ty::Rat => {}
                 other => {

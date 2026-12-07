@@ -500,3 +500,16 @@ assert-raises = (thunk, message) -> {
     }
     assert (caught, message)
 }
+
+# --- Capability-Gated Subprocess Shell & Exec Effects ------------------------
+# Core KikkoScript is `#![no_std]` with zero ambient OS access. `Qx{...}` and
+# `QQx{...}` desugar into `Exec-Shell`, which remains sealed in `Host::sandbox`
+# unless explicitly granted via `Host::with_shell()` or mocked with `handle`.
+
+effect Exec-Shell
+effect Exec
+
+# POSIX-safe single-quoting helper used automatically by `QQx{...}` splices so
+# interpolated values cannot inject shell metacharacters.
+__shell-quote = raw -> "'" + str-replace (raw, "'", "'\\''") + "'"
+

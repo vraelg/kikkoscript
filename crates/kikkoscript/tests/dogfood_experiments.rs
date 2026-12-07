@@ -157,57 +157,119 @@ crlf = "a\r\nb"
 }
 
 #[test]
-fn interpolated_heredocs_lua_long_strings_and_custom_interp_delimiters() {
+fn interpolated_heredocs_raku_quotes_shell_effects_and_custom_interp_delimiters() {
     let code = r###"
 host = "kikko.local"
 port = 8080
 
-# 1. Raku-style interpolated heredoc (`QQ:to/DELIM/`) with dedent and unescaped quotes
-tpl = QQ:to/CONF/
+# 1. Raku-style interpolated heredoc (`QQ:to/DELIM/`) with dedent, unescaped
+#    quotes, and a multi-line `#{ ... }` splice containing a `conf` line that
+#    must NOT terminate the heredoc early.
+tpl = QQ:to/conf/
     [server]
     host = "#{host}"
-      port = #{port + 1}
+      port = #{ {
+        conf = port + 1
+        conf
+      } }
     escaped = "\#{literal}"
-    CONF
+    conf
 
-# 2. Lua-style raw custom-delimiter strings (`Q[[...]]`, `Q[=[...]=]`, `Q[==[...]==]`)
-raw-lua = Q[==[
-line with "quotes" and [=[nested]=] and #{verbatim}
-]==]
+# 2. Congruent Raku balanced quotes (`Q{...}`, `Q(...)`, `Q<...>`) and custom `Q{={...}=}`
+raw-bal = Q{ json { "k": "v" } and #{verbatim} }
+raw-par = Q(nested (parens))
+raw-ang = Q<tag <inner>>
+raw-custom = Q{=={
+line with "quotes" and {={nested}=} and #{verbatim}
+}==}
 
-# 3. Lua-style interpolated custom-delimiter strings (`QQ[=[...]=]`)
-interp-lua = QQ[=[
+# 3. Interpolated Raku quotes (`QQ{...}`, `QQ{={...}=}`)
+interp-bal = QQ{ hi #{host} { raw } }
+interp-custom = QQ{={
 "#{host}": #{= ({ p: port }).p =}
-]=]
+}=}
 
 # 4. Custom-delimiter interpolation `#{= expr =}` and `#{== expr ==}` inside normal strings
 custom-interp = "a=#{= ({ x: 40 }).x + 2 =}, b=#{== "inner=}" ==}"
 
-(tpl, raw-lua, interp-lua, custom-interp)
+# 5. Capability-gated `Qx{...}` and injection-safe `QQx{...}` mocked via `handle`
+evil = "foo'; rm -rf / #"
+shell-mock = handle {
+    r1 = Qx{ git status --short }
+    r2 = QQx{ echo #{evil} }
+    (r1, r2)
+} {
+    | Exec-Shell cmd -> resume ("cmd:" + cmd)
+}
+
+(tpl, raw-bal, raw-par, raw-ang, raw-custom, interp-bal, interp-custom, custom-interp, shell-mock)
 "###;
 
-    let hm = typecheck_with_prelude(Source::source(code)).expect("HM extended string forms");
-    assert_eq!(hm.to_string(), "(String, String, String, String)");
+    let hm = typecheck_with_prelude(Source::source(code)).expect("HM Raku quoting & Qx forms");
+    assert_eq!(
+        hm.to_string(),
+        "(String, String, String, String, String, String, String, String, (String, String))"
+    );
     let _sub =
-        typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub extended string forms");
+        typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub Raku quoting forms");
 
-    let formatted = kikkoscript::format_source(code).expect("formatter handles QQ:to and Q[==[");
+    let formatted = kikkoscript::format_source(code).expect("formatter handles QQ:to, Q{=={, Qx{");
     assert_eq!(
         kikkoscript::format_source(&formatted).unwrap(),
         formatted,
-        "formatting extended string forms must be idempotent"
+        "formatting Raku quoting and Qx forms must be idempotent"
     );
 
     let expected = Data::tuple(vec![
         Data::string(
             "[server]\nhost = \"kikko.local\"\n  port = 8081\nescaped = \"#{literal}\"",
         ),
-        Data::string("line with \"quotes\" and [=[nested]=] and #{verbatim}\n"),
+        Data::string(" json { \"k\": \"v\" } and #{verbatim} "),
+        Data::string("nested (parens)"),
+        Data::string("tag <inner>"),
+        Data::string("line with \"quotes\" and {={nested}=} and #{verbatim}\n"),
+        Data::string(" hi kikko.local { raw } "),
         Data::string("\"kikko.local\": 8080\n"),
         Data::string("a=42, b=inner=}"),
+        Data::tuple(vec![
+            Data::string("cmd: git status --short "),
+            Data::string("cmd: echo 'foo'\\''; rm -rf / #' "),
+        ]),
     ]);
     assert_eq!(eval_kk(code), expected);
     assert_eq!(eval_kk(&formatted), expected);
+
+    // 6. Verify `Host::sandbox` denies `Qx{}` by default, while `Host::with_shell()`
+    //    executes safely (including injection-proof `QQx{}`) and `Host::with_exec_allowlist`
+    //    gates structured `Exec` calls.
+    let mut sandbox = kikkoscript::Host::sandbox(100_000);
+    assert!(
+        sandbox.eval_str("Qx{ echo denied }").is_err(),
+        "Host::sandbox must deny Qx{{}} without explicit shell capability"
+    );
+
+    let mut shell_host = kikkoscript::Host::new().with_shell();
+    let payload_out: String = shell_host
+        .eval_str_as(
+            r#"
+bad = "safe; echo INJECTED"
+str-trim (QQx{ printf '%s' #{bad} })
+"#,
+        )
+        .expect("Host::with_shell executes injection-safe QQx");
+    assert_eq!(payload_out, "safe; echo INJECTED");
+
+    let mut exec_host = kikkoscript::Host::new().with_exec_allowlist(["printf"]);
+    let ok_exec: String = exec_host
+        .eval_str_as(r#"Exec ["printf", "%s", "argv-ok"]"#)
+        .expect("allowlisted Exec program succeeds");
+    assert_eq!(ok_exec, "argv-ok");
+    assert!(
+        exec_host
+            .eval_str(r#"Exec ["sh", "-c", "echo nope"]"#)
+            .is_err(),
+        "non-allowlisted Exec program must be denied"
+    );
 }
 
 #[test]

@@ -235,7 +235,10 @@ fn uninitialized_hoisted_capture_returns_trace_not_panic() {
 fn arithmetic_negation_concat_and_comparisons() {
     let cases: &[(&str, Data)] = &[
         ("1 + 3 - 2", Data::Integer(2)),
-        ("3.0 % 2.0", Data::Float(1.0)),
+        ("3.0 % 2.0", Data::rat(kikkoscript::Rat::from_int(1))),
+        ("3e0 % 2e0", Data::Float(1.0)),
+        ("0.1 + 0.2 == 0.3", Data::Boolean(true)),
+        ("1/10 + 2/10 == 0.3", Data::Boolean(true)),
         ("(-3) % 5", Data::Integer(2)),
         ("x = -4\n(-x)", Data::Integer(4)),
         ("-2 ** 2", Data::Integer(-4)),

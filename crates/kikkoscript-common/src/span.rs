@@ -55,6 +55,12 @@ impl Span {
         self.length
     }
 
+    /// Returns a collision-free identity tuple `(source_ptr, offset, length)`
+    /// distinguishing spans across separate sources (e.g. `<prelude>` vs user code).
+    pub fn key(&self) -> (usize, usize, usize) {
+        (Arc::as_ptr(&self.source) as usize, self.offset, self.length)
+    }
+
     /// Returns `true` if both spans originate from the same [`Source`].
     pub fn same_source(&self, other: &Span) -> bool {
         self.source == other.source
