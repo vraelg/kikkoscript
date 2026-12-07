@@ -110,6 +110,7 @@ pub(super) enum SimpleTy {
     String,
     Bytes,
     FloatArray,
+    Regex,
     Var(VarId),
     Tuple(Vec<SimpleTy>),
     List(Box<SimpleTy>),
@@ -461,6 +462,7 @@ impl UnionChecker {
             Ty::String => SimpleTy::String,
             Ty::Bytes => SimpleTy::Bytes,
             Ty::FloatArray => SimpleTy::FloatArray,
+            Ty::Regex => SimpleTy::Regex,
             Ty::Var(id) => ty_map
                 .entry(*id)
                 .or_insert_with(|| self.fresh_var())
@@ -685,6 +687,7 @@ impl UnionChecker {
             | SimpleTy::String
             | SimpleTy::Bytes
             | SimpleTy::FloatArray
+            | SimpleTy::Regex
             | SimpleTy::ProtocolHandle(_, _)
             | SimpleTy::EffectTag(_)
             | SimpleTy::Skolem(_, _)
@@ -1029,6 +1032,9 @@ impl UnionChecker {
             SimpleTy::FloatArray => {
                 heads.insert("F64Array");
             }
+            SimpleTy::Regex => {
+                heads.insert("Regex");
+            }
             SimpleTy::Bool => {
                 heads.insert("Bool");
             }
@@ -1115,6 +1121,7 @@ impl UnionChecker {
             UnionTy::String => Ty::String,
             UnionTy::Bytes => Ty::Bytes,
             UnionTy::FloatArray => Ty::FloatArray,
+            UnionTy::Regex => Ty::Regex,
             UnionTy::Tuple(xs) => {
                 Ty::Tuple(xs.iter().map(|x| self.union_ty_to_exhaust_ty(x)).collect())
             }

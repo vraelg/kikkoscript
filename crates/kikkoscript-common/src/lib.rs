@@ -25,6 +25,7 @@ pub mod module;
 pub mod number;
 pub mod opcode;
 pub mod rat;
+pub mod regex;
 pub mod source;
 pub mod span;
 pub mod sync;
@@ -40,6 +41,7 @@ pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFE
 pub use inject::Inject;
 pub use module::Module;
 pub use rat::Rat;
+pub use regex::{ParseNode, RegexFlags, RegexMatch, RegexProgram, RegexRuntimeError, TraceEvent};
 pub use source::Source;
 pub use span::{Span, Spanned};
 pub use sync::{lock_unpoisoned, Lock, LockGuard};

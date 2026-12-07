@@ -235,6 +235,9 @@ impl Fiber {
                 Data::FloatArray(v) => {
                     bytes = bytes.saturating_add(v.len().saturating_mul(core::mem::size_of::<f64>()))
                 }
+                Data::Regex(rx) => {
+                    bytes = bytes.saturating_add(rx.source.len() + core::mem::size_of::<Data>())
+                }
                 Data::Rat(_) => bytes = bytes.saturating_add(core::mem::size_of::<crate::common::rat::Rat>()),
                 Data::Label(lbl) => {
                     bytes = bytes.saturating_add(lbl.0.len() + core::mem::size_of::<Data>());

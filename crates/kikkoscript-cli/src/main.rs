@@ -7,6 +7,7 @@ pub mod status;
 
 // command implementations
 pub mod check;
+pub mod debug_grammar;
 pub mod fmt;
 pub mod new;
 pub mod repl;
@@ -39,6 +40,9 @@ fn main() {
         Cli::Test(package) => test::test(package.path),
         Cli::Run(package) => run::run(package.path),
         Cli::Repl => repl::repl(),
+        Cli::DebugGrammar(opts) => {
+            debug_grammar::debug_grammar(opts.path, opts.grammar_expr, opts.start_rule, opts.input)
+        }
         Cli::Help => {
             println!("{}", HELP_TEXT);
             Ok(())

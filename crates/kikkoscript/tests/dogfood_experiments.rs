@@ -823,3 +823,159 @@ rec = { a: and True False, b: or False True }
         ])
     );
 }
+
+#[test]
+fn raku_style_regexes_composable_record_grammars_actions_trace_and_redos_guard() {
+    let code = r###"
+# 1. Raku regexes (`Qr{...}`, `:i`, `:r`, `:s`, custom `Qr{={...}=}`, `%%` separators)
+kv-rx: Regex = Qr:s{
+    # Comments and insignificant whitespace work just like Raku
+    $<key>=<ident> '=' $<nums>=[ [ <digit>+ ]+ %% ',' ]
+}
+hit = match regex-match (kv-rx, "ports = 80, 443, 8080,") {
+    | Some m -> (map-get (m.captures, "key"), map-get (m.captures, "nums"))
+    | None   -> (None, None)
+}
+ci-ok = match regex-match (Qr:i{ 'hello' }, "HeLLo world") {
+    | Some m -> m.text
+    | None   -> ""
+}
+custom-rx = Qr{={ 'a' '{' 'b' '}' }=}
+custom-ok = match regex-match (custom-rx, "x a{b} y") {
+    | Some m -> m.text
+    | None   -> ""
+}
+all-nums = map (m -> m.text, regex-find-all (Qr:r{ <digit>+ }, "a12 b345 c6"))
+replaced = regex-replace (Qr:r{ <digit>+ }, "p=80 q=443", "X")
+is-rx-ok = and (is-regex kv-rx) (not (is-regex "not-a-regex"))
+
+# 2. Composable record grammars + Leijen spread inheritance + pure `Actions`
+base-grammar = {
+    pair: Qr:s{ $<k>=<ident> '=' $<v>=<-[\n]>+ },
+    top: Qr:s{ ^ <pair>+ $ },
+}
+# Inherit & extend via standard Leijen record spread `{ ..base-grammar, ... }`
+ini-grammar = {
+    ..base-grammar,
+    header: Qr:s{ '[' $<name>=<ident> ']' },
+    section: Qr:s{ <header> <pair>+ },
+    top: Qr:s{ ^ <section>+ $ },
+}
+
+type Ini-Ast =
+    | A-Pair (String, String)
+    | A-Section (String, [Ini-Ast])
+    | A-Doc [Ini-Ast]
+    | A-Text String
+
+ini-actions = {
+    pair: ctx -> {
+        k = match map-get (ctx.captures, "k") { | Some s -> s | None -> "" }
+        v = match map-get (ctx.captures, "v") { | Some s -> str-trim s | None -> "" }
+        A-Pair (k, v)
+    },
+    header: ctx -> match map-get (ctx.captures, "name") {
+        | Some s -> A-Text s
+        | None   -> A-Text ""
+    },
+    section: ctx -> {
+        sec-name = match map-get (ctx.made, "header") {
+            | Some [A-Text s, .._] -> s
+            | _ -> ""
+        }
+        pairs = match map-get (ctx.made, "pair") {
+            | Some ps -> ps
+            | None    -> []
+        }
+        A-Section (sec-name, pairs)
+    },
+    top: ctx -> match map-get (ctx.made, "section") {
+        | Some secs -> A-Doc secs
+        | None      -> A-Doc []
+    },
+}
+
+ini-input = Q:to/INI/
+    [server]
+    host = kikko.local
+    port = 8080
+    [db]
+    pool = 16
+    INI
+
+parsed-ast = grammar-parse-with (ini-grammar, "top", ini-input, ini-actions, ctx -> A-Text ctx.text)
+sec-summary = match parsed-ast {
+    | Some (A-Doc [A-Section (s1, p1), A-Section (s2, p2)]) -> (s1, count p1, s2, count p2)
+    | _ -> ("err", 0, "err", 0)
+}
+
+# 3. `grammar-trace` records step-by-step rule events for `@jnthn`-style debugging
+(traced-match, trace-events) = grammar-trace (ini-grammar, "top", ini-input)
+traced-ok = match traced-match { | Some _ -> True | None -> False }
+trace-len-ok = count trace-events >= 10
+
+# 4. Static left-recursion check catches zero-consumption cycles as a condition
+bad-grammar = {
+    expr: Qr{ <expr> '+' <digit> },
+}
+left-rec-caught = handle {
+    _ = grammar-parse (bad-grammar, "expr", "1+2")
+    False
+} {
+    | Condition (Grammar-Left-Recursion _) -> True
+}
+
+(hit, ci-ok, custom-ok, all-nums, replaced, is-rx-ok, sec-summary, traced-ok, trace-len-ok, left-rec-caught)
+"###;
+
+    let ty = kikkoscript::typecheck_with_prelude_hybrid(Source::source(code))
+        .expect("Raku regexes, record grammars, Actions, and trace must type-check");
+    assert!(ty.to_string().starts_with("("));
+
+    let formatted = kikkoscript::format_source(code).expect("formatter handles Qr{} and Qr{={}=}");
+    assert_eq!(
+        kikkoscript::format_source(&formatted).unwrap(),
+        formatted,
+        "formatting Qr{{}} regexes must be idempotent"
+    );
+
+    let res = eval_kk(code);
+    assert_eq!(
+        res,
+        Data::tuple(vec![
+            Data::tuple(vec![
+                Data::label("Some", Data::string("ports")),
+                Data::label("Some", Data::string("80, 443, 8080,")),
+            ]),
+            Data::string("HeLLo"),
+            Data::string("a{b}"),
+            Data::list(vec![
+                Data::string("12"),
+                Data::string("345"),
+                Data::string("6"),
+            ]),
+            Data::string("p=X q=X"),
+            Data::Boolean(true),
+            Data::tuple(vec![
+                Data::string("server"),
+                Data::Integer(2),
+                Data::string("db"),
+                Data::Integer(1),
+            ]),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+        ])
+    );
+
+    // 5. ReDoS protection: pathological backtracking halts cleanly at Fiber step_budget
+    let mut sandbox = kikkoscript::Host::sandbox(5_000);
+    let redos_err = sandbox
+        .eval_str(r#"regex-match (Qr{ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' }, "aaaaaaaaaaaaaaaaaaaaaaaaaac")"#)
+        .expect_err("pathological backtracking must halt cleanly inside Host::sandbox");
+    assert!(
+        redos_err.to_string().contains("StepBudget"),
+        "expected StepBudget error on ReDoS input, got: {}",
+        redos_err
+    );
+}

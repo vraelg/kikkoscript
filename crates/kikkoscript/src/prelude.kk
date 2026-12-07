@@ -513,3 +513,59 @@ effect Exec
 # interpolated values cannot inject shell metacharacters.
 __shell-quote = raw -> "'" + str-replace (raw, "'", "'\\''") + "'"
 
+# --- Composable Record Grammars & Pure `Actions` Reduction -------------------
+# Structured parse tree node returned by `grammar-parse-tree`.
+type Parse-Node =
+    | Parse-Node {
+        rule: String,
+        text: String,
+        start: Int,
+        end: Int,
+        captures: Map String String,
+        children: [Parse-Node],
+    }
+
+# Pure KikkoScript corollary to Raku `Actions`: runs a record of pure
+# rule-reduction functions bottom-up over the matched `Parse-Node` tree.
+# Each action receives `{ rule, text, start, end, captures, made }` where
+# `made: Map String [a]` collects already-reduced child values by rule name.
+grammar-parse-with = (grammar, start-rule, input, actions, fallback) -> {
+    action-map = record-to-map actions
+    reduce-node = node -> match node {
+        | Parse-Node info -> {
+            mut made = map-empty ()
+            walk-kids = kids -> match kids {
+                | [] -> ()
+                | [kid, ..rest-kids] -> {
+                    kid-rule = match kid { | Parse-Node kr -> kr.rule }
+                    kid-val = reduce-node kid
+                    prev = match map-get (made, kid-rule) {
+                        | Some vs -> vs
+                        | None    -> []
+                    }
+                    made := map-assoc (made, kid-rule, [..prev, kid-val])
+                    walk-kids rest-kids
+                }
+            }
+            walk-kids info.children
+            ctx = {
+                rule: info.rule,
+                text: info.text,
+                start: info.start,
+                end: info.end,
+                captures: info.captures,
+                made: made,
+            }
+            match map-get (action-map, info.rule) {
+                | Some act -> act ctx
+                | None     -> fallback ctx
+            }
+        }
+    }
+    match grammar-parse-tree (grammar, start-rule, input) {
+        | Some root -> Some (reduce-node root)
+        | None      -> None
+    }
+}
+
+

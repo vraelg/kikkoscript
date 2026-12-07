@@ -8,6 +8,7 @@ use crate::{
     common::{
         lit::Lit,
         rat::Rat,
+        regex::{RegexFlags, RegexProgram},
         source::Source,
         span::{Span, Spanned},
     },
@@ -95,6 +96,12 @@ impl Lexer {
                     }
                     QuoteKind::ShellInterp => {
                         lexer.lex_raku_interpolated_quote(open, true)?;
+                    }
+                    QuoteKind::Regex => {
+                        let (tok, len) = lexer.lex_raku_regex(open)?;
+                        let sp = Span::new(&lexer.source, lexer.index, len);
+                        lexer.tokens.push(Spanned::new(tok, sp));
+                        lexer.index += len;
                     }
                 }
             } else {
@@ -834,6 +841,52 @@ impl Lexer {
         Ok((Token::Lit(Lit::String(content)), close_end - self.index))
     }
 
+    /// Lexes and pre-compiles a Raku-style regular expression (`Qr{...}`,
+    /// `Qr:i:r:s{...}`, `Qr(...)`, `Qr<...>`, `Qr{={...}=}`) into an immutable
+    /// `Lit::Regex` constant, reporting syntax errors at compile time.
+    fn lex_raku_regex(&self, open: QuoteOpen) -> Result<(Token, usize), Syntax> {
+        let mut body_start = self.index + open.open_len;
+        let Some((body_end, close_end)) =
+            find_raku_quote_close(&self.source.contents, body_start, self.end, open)
+        else {
+            return Err(Syntax::error(
+                &format!(
+                    "Unterminated regex quote: expected closing `{}`",
+                    open.closing_display()
+                ),
+                &Span::new(&self.source, self.index, open.open_len),
+            ));
+        };
+        let adverbs_start = self.index + 2; // right after "Qr"
+        let delim_open_len = match open.delim {
+            QuoteDelim::Balanced { .. } => 1,
+            QuoteDelim::CustomBrace { eq_count } => eq_count + 2,
+        };
+        let adverbs_end = self.index + open.open_len - delim_open_len;
+        let adverbs_str = &self.source.contents[adverbs_start..adverbs_end];
+        let flags = RegexFlags::parse_adverbs(adverbs_str).map_err(|msg| {
+            Syntax::error(
+                &msg,
+                &Span::new(&self.source, self.index, open.open_len),
+            )
+        })?;
+        if matches!(open.delim, QuoteDelim::CustomBrace { .. }) && body_start < body_end {
+            if self.source.contents[body_start..body_end].starts_with("\r\n") {
+                body_start += 2;
+            } else if self.source.contents.as_bytes()[body_start] == b'\n' {
+                body_start += 1;
+            }
+        }
+        let pattern = self.source.contents[body_start..body_end].replace("\r\n", "\n");
+        let compiled = RegexProgram::compile(&pattern, flags).map_err(|msg| {
+            Syntax::error(
+                &format!("Invalid regex pattern: {}", msg),
+                &Span::new(&self.source, self.index, close_end - self.index),
+            )
+        })?;
+        Ok((Token::Lit(Lit::Regex(Arc::new(compiled))), close_end - self.index))
+    }
+
     /// Lexes a raw capability-gated shell quote (`Qx{...}`, `Qx(...)`, `Qx<...>`,
     /// `Qx{={...}=}`) desugaring cleanly into `(Exec-Shell "<raw>")`.
     fn lex_raku_shell_raw(&mut self, open: QuoteOpen) -> Result<(), Syntax> {
@@ -1285,13 +1338,14 @@ impl Lexer {
     }
 }
 
-/// Quoting mode for Raku-inspired `Q` / `QQ` / `Qx` / `QQx` forms.
+/// Quoting mode for Raku-inspired `Q` / `QQ` / `Qx` / `QQx` / `Qr` forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteKind {
     Raw,
     Interpolated,
     ShellRaw,
     ShellInterp,
+    Regex,
 }
 
 impl QuoteKind {
@@ -1337,14 +1391,17 @@ impl QuoteOpen {
 }
 
 /// Checks whether `s` begins a Raku-style quoting form (`Q{...}`, `Q(...)`,
-/// `Q<...>`, `Q{={...}=}`, `QQ{...}`, `Qx{...}`, `QQx{...}`, etc.).
+/// `Q<...>`, `Q{={...}=}`, `QQ{...}`, `Qx{...}`, `QQx{...}`, `Qr{...}`,
+/// `Qr:i:r:s{...}`, etc.).
 pub fn match_raku_quote_open(s: &str) -> Option<QuoteOpen> {
-    let (kind, prefix_len) = if s.starts_with("QQx") {
+    let (kind, mut prefix_len) = if s.starts_with("QQx") {
         (QuoteKind::ShellInterp, 3usize)
     } else if s.starts_with("QQ") {
         (QuoteKind::Interpolated, 2usize)
     } else if s.starts_with("Qx") {
         (QuoteKind::ShellRaw, 2usize)
+    } else if s.starts_with("Qr") {
+        (QuoteKind::Regex, 2usize)
     } else if s.starts_with('Q') {
         (QuoteKind::Raw, 1usize)
     } else {
@@ -1352,6 +1409,20 @@ pub fn match_raku_quote_open(s: &str) -> Option<QuoteOpen> {
     };
 
     let bytes = s.as_bytes();
+    // Allow optional Raku adverbs (`:i`, `:r`, `:s`, `:i:s`) on `Qr`.
+    if kind == QuoteKind::Regex {
+        while prefix_len < bytes.len() && bytes[prefix_len] == b':' {
+            let mut j = prefix_len + 1;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j == prefix_len + 1 {
+                return None;
+            }
+            prefix_len = j;
+        }
+    }
+
     if prefix_len >= bytes.len() {
         return None;
     }

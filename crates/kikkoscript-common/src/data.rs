@@ -21,6 +21,7 @@ use crate::{
     effect::EffectId,
     lambda::Lambda,
     rat::Rat,
+    regex::RegexProgram,
     sync::{lock_unpoisoned, Lock, LockGuard},
 };
 
@@ -157,6 +158,13 @@ pub enum Builtin {
     U64Rotl,
     U64Rotr,
     U64ToString,
+    // Raku-style regex & composable grammar builtins
+    RegexMatch,
+    RegexFindAll,
+    RegexReplace,
+    GrammarParse,
+    GrammarParseTree,
+    GrammarTrace,
     // Runtime type predicates (enabling flow-sensitive occurrence typing)
     IsUnit,
     IsInt,
@@ -170,6 +178,7 @@ pub enum Builtin {
     IsSet,
     IsBytes,
     IsFloatArray,
+    IsRegex,
 }
 
 impl Builtin {
@@ -285,6 +294,12 @@ impl Builtin {
             "u64-rotl" => Builtin::U64Rotl,
             "u64-rotr" => Builtin::U64Rotr,
             "u64-to-string" => Builtin::U64ToString,
+            "regex-match" => Builtin::RegexMatch,
+            "regex-find-all" => Builtin::RegexFindAll,
+            "regex-replace" => Builtin::RegexReplace,
+            "grammar-parse" => Builtin::GrammarParse,
+            "grammar-parse-tree" => Builtin::GrammarParseTree,
+            "grammar-trace" => Builtin::GrammarTrace,
             "is-unit" => Builtin::IsUnit,
             "is-int" => Builtin::IsInt,
             "is-float" => Builtin::IsFloat,
@@ -297,6 +312,7 @@ impl Builtin {
             "is-set" => Builtin::IsSet,
             "is-bytes" => Builtin::IsBytes,
             "is-f64-array" => Builtin::IsFloatArray,
+            "is-regex" => Builtin::IsRegex,
             _ => return None,
         })
     }
@@ -413,6 +429,12 @@ impl Builtin {
             Builtin::U64Rotl => "u64-rotl",
             Builtin::U64Rotr => "u64-rotr",
             Builtin::U64ToString => "u64-to-string",
+            Builtin::RegexMatch => "regex-match",
+            Builtin::RegexFindAll => "regex-find-all",
+            Builtin::RegexReplace => "regex-replace",
+            Builtin::GrammarParse => "grammar-parse",
+            Builtin::GrammarParseTree => "grammar-parse-tree",
+            Builtin::GrammarTrace => "grammar-trace",
             Builtin::IsUnit => "is-unit",
             Builtin::IsInt => "is-int",
             Builtin::IsFloat => "is-float",
@@ -425,6 +447,7 @@ impl Builtin {
             Builtin::IsSet => "is-set",
             Builtin::IsBytes => "is-bytes",
             Builtin::IsFloatArray => "is-f64-array",
+            Builtin::IsRegex => "is-regex",
         }
     }
 }
@@ -1575,6 +1598,8 @@ pub enum Data {
     Bytes(Arc<Vec<u8>>),
     /// Copy-on-write dense contiguous `f64` array `F64Array`.
     FloatArray(Arc<Vec<f64>>),
+    /// Pre-compiled Raku-style regular expression (`Qr{...}`).
+    Regex(Arc<RegexProgram>),
 
     /// Represents a function, i.e. some bytecode without a context.
     Lambda(Arc<Lambda>),
@@ -1744,6 +1769,7 @@ impl Data {
             Data::String(_) => 5,
             Data::Bytes(_) => 6,
             Data::FloatArray(_) => 7,
+            Data::Regex(_) => 27,
             Data::Kind(_) => 8,
             Data::Label(_) => 9,
             Data::Tuple(_) => 10,
@@ -1829,6 +1855,7 @@ impl Data {
                         }
                         push_str("]", out)?;
                     }
+                    Data::Regex(rx) => push_str(&format!("{}", rx), out)?,
                     Data::Lambda(_) => push_str("Lambda", out)?,
                     Data::Closure(_) => push_str("Function", out)?,
                     Data::Builtin(b) => push_str(&format!("Builtin({})", b.name()), out)?,
@@ -1994,6 +2021,15 @@ impl Data {
                                 } else {
                                     ord
                                 }
+                            }
+                        }
+                        (Data::Regex(a), Data::Regex(b)) => {
+                            if Arc::ptr_eq(a, b) {
+                                Ordering::Equal
+                            } else {
+                                a.source
+                                    .cmp(&b.source)
+                                    .then_with(|| a.flags.format_adverbs().cmp(&b.flags.format_adverbs()))
                             }
                         }
                         (Data::Kind(a), Data::Kind(b)) => {
@@ -2167,6 +2203,7 @@ impl Debug for Data {
                 Data::String(s) => write!(f, "String({:?})", s.as_str()),
                 Data::Bytes(b) => write!(f, "Bytes({:?})", b),
                 Data::FloatArray(vals) => write!(f, "FloatArray({:?})", vals),
+                Data::Regex(rx) => write!(f, "Regex({})", rx),
                 Data::Lambda(_) => write!(f, "Function(...)"),
                 Data::Closure(_c) => write!(f, "Closure(...)"),
                 Data::Builtin(b) => write!(f, "Builtin({:?})", b),

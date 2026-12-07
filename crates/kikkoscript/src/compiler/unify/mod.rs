@@ -342,6 +342,7 @@ impl Unifier {
             | Ty::String
             | Ty::Bytes
             | Ty::FloatArray
+            | Ty::Regex
             | Ty::ProtocolHandle { .. }
             | Ty::Skolem(_, _) => ty.clone(),
             Ty::Var(id) => ty_map
@@ -596,6 +597,7 @@ impl Unifier {
             Ty::String => Ty::String,
             Ty::Bytes => Ty::Bytes,
             Ty::FloatArray => Ty::FloatArray,
+            Ty::Regex => Ty::Regex,
             Ty::Var(id) => Ty::Var(id),
             Ty::Tuple(elems) => Ty::Tuple(
                 elems
@@ -755,7 +757,8 @@ impl Unifier {
             | Ty::Bool
             | Ty::String
             | Ty::Bytes
-            | Ty::FloatArray => {}
+            | Ty::FloatArray
+            | Ty::Regex => {}
             Ty::Var(id) => {
                 if let TyVarState::Unbound { level, kind } = self.ty_vars[id.0] {
                     if level > min_level_exclusive && !ty_out.iter().any(|(v, _)| *v == id) {
@@ -945,6 +948,7 @@ impl Unifier {
             | Ty::String
             | Ty::Bytes
             | Ty::FloatArray
+            | Ty::Regex
             | Ty::ProtocolHandle { .. }
             | Ty::Skolem(_, _) => {}
             Ty::Var(id) => {
@@ -1083,6 +1087,7 @@ impl Unifier {
             Ty::String => Ty::String,
             Ty::Bytes => Ty::Bytes,
             Ty::FloatArray => Ty::FloatArray,
+            Ty::Regex => Ty::Regex,
             Ty::Var(id) => ty_subst.get(&id).cloned().unwrap_or(Ty::Var(id)),
             Ty::Tuple(elems) => {
                 let mut out = Vec::with_capacity(elems.len());

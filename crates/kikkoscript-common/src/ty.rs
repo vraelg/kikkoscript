@@ -191,6 +191,7 @@ pub enum Ty {
     String,
     Bytes,
     FloatArray,
+    Regex,
     Var(TyVarId),
     Tuple(Vec<Ty>),
     List(Box<Ty>),
@@ -447,6 +448,7 @@ impl PrettyPrinter {
             Ty::String => "String".to_string(),
             Ty::Bytes => "Bytes".to_string(),
             Ty::FloatArray => "F64Array".to_string(),
+            Ty::Regex => "Regex".to_string(),
             Ty::Var(id) => self.name_ty_var(*id),
             Ty::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|t| self.fmt_ty(t, false)).collect();
@@ -643,6 +645,7 @@ fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
         | Ty::String
         | Ty::Bytes
         | Ty::FloatArray
+        | Ty::Regex
         | Ty::Var(_) => {}
         Ty::Tuple(elems) => {
             for e in elems {

@@ -176,6 +176,7 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
                 ctor: Ctor::Rat(pair.0.num(), pair.0.den()),
                 args: Vec::new(),
             },
+            Lit::Regex(_) => Pat::Wildcard,
             Lit::String(s) => Pat::Ctor {
                 ctor: Ctor::String(s.clone()),
                 args: Vec::new(),
@@ -297,6 +298,7 @@ where
         | Ty::String
         | Ty::Bytes
         | Ty::FloatArray
+        | Ty::Regex
         | Ty::Map(_, _)
         | Ty::Set(_)
         | Ty::Var(_)

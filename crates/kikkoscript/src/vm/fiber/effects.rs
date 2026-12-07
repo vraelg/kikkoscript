@@ -765,6 +765,7 @@ impl Fiber {
             Data::String(_) => "String",
             Data::Bytes(_) => "Bytes",
             Data::FloatArray(_) => "F64Array",
+            Data::Regex(_) => "Regex",
             Data::Label(lbl) => lbl.0.as_str(),
             Data::Kind(tag) => tag.as_str(),
             Data::Tuple(_) => "Tuple",

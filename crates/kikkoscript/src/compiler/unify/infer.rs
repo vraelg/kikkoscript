@@ -40,6 +40,7 @@ impl Unifier {
                     Lit::Integer(_) => Ty::Int,
                     Lit::Float(_) => Ty::Float,
                     Lit::Rat(_) => Ty::Rat,
+                    Lit::Regex(_) => Ty::Regex,
                     Lit::Decimal(_) => {
                         let ty = self.fresh_ty_var(VarKind::Fractional);
                         if let Ty::Var(id) = ty {
@@ -1075,6 +1076,157 @@ impl Unifier {
                 pure_fn(self, Ty::Tuple(vec![Ty::Int, Ty::Int]), Ty::Bool)
             }
             Builtin::U64ToString => pure_fn(self, Ty::Int, Ty::String),
+            Builtin::RegexMatch => {
+                let mut m_fields = BTreeMap::new();
+                m_fields.insert("text".to_string(), Ty::String);
+                m_fields.insert("start".to_string(), Ty::Int);
+                m_fields.insert("end".to_string(), Ty::Int);
+                m_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
+                m_fields.insert("pos".to_string(), Ty::List(Box::new(Ty::String)));
+                let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
+                let mut opt_fields = BTreeMap::new();
+                opt_fields.insert("Some".to_string(), match_rec);
+                opt_fields.insert("None".to_string(), Ty::Unit);
+                let opt_tail = Some(self.fresh_field_row_var());
+                pure_fn(
+                    self,
+                    Ty::Tuple(vec![Ty::Regex, Ty::String]),
+                    Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail)),
+                )
+            }
+            Builtin::RegexFindAll => {
+                let mut m_fields = BTreeMap::new();
+                m_fields.insert("text".to_string(), Ty::String);
+                m_fields.insert("start".to_string(), Ty::Int);
+                m_fields.insert("end".to_string(), Ty::Int);
+                m_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
+                m_fields.insert("pos".to_string(), Ty::List(Box::new(Ty::String)));
+                let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
+                pure_fn(
+                    self,
+                    Ty::Tuple(vec![Ty::Regex, Ty::String]),
+                    Ty::List(Box::new(match_rec)),
+                )
+            }
+            Builtin::RegexReplace => pure_fn(
+                self,
+                Ty::Tuple(vec![Ty::Regex, Ty::String, Ty::String]),
+                Ty::String,
+            ),
+            Builtin::GrammarParse => {
+                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let mut s_fields = BTreeMap::new();
+                s_fields.insert("rule".to_string(), Ty::String);
+                s_fields.insert("text".to_string(), Ty::String);
+                s_fields.insert("start".to_string(), Ty::Int);
+                s_fields.insert("end".to_string(), Ty::Int);
+                s_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
+                s_fields.insert(
+                    "subrules".to_string(),
+                    Ty::Map(
+                        Box::new(Ty::String),
+                        Box::new(Ty::List(Box::new(Ty::String))),
+                    ),
+                );
+                let summary_rec = Ty::Record(FieldRow::from_fields(s_fields, None));
+                let mut opt_fields = BTreeMap::new();
+                opt_fields.insert("Some".to_string(), summary_rec);
+                opt_fields.insert("None".to_string(), Ty::Unit);
+                let opt_tail = Some(self.fresh_field_row_var());
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![
+                        Ty::Record(FieldRow::Var(g_row)),
+                        Ty::String,
+                        Ty::String,
+                    ])),
+                    ret: Box::new(Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail))),
+                    effect: eff,
+                }
+            }
+            Builtin::GrammarParseTree => {
+                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let mut opt_fields = BTreeMap::new();
+                opt_fields.insert(
+                    "Some".to_string(),
+                    Ty::Named("Parse-Node".to_string(), Vec::new()),
+                );
+                opt_fields.insert("None".to_string(), Ty::Unit);
+                let opt_tail = Some(self.fresh_field_row_var());
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![
+                        Ty::Record(FieldRow::Var(g_row)),
+                        Ty::String,
+                        Ty::String,
+                    ])),
+                    ret: Box::new(Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail))),
+                    effect: eff,
+                }
+            }
+            Builtin::GrammarTrace => {
+                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let mut s_fields = BTreeMap::new();
+                s_fields.insert("rule".to_string(), Ty::String);
+                s_fields.insert("text".to_string(), Ty::String);
+                s_fields.insert("start".to_string(), Ty::Int);
+                s_fields.insert("end".to_string(), Ty::Int);
+                s_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
+                s_fields.insert(
+                    "subrules".to_string(),
+                    Ty::Map(
+                        Box::new(Ty::String),
+                        Box::new(Ty::List(Box::new(Ty::String))),
+                    ),
+                );
+                let summary_rec = Ty::Record(FieldRow::from_fields(s_fields, None));
+                let mut opt_fields = BTreeMap::new();
+                opt_fields.insert("Some".to_string(), summary_rec);
+                opt_fields.insert("None".to_string(), Ty::Unit);
+                let opt_tail = Some(self.fresh_field_row_var());
+                let mut ev_fields = BTreeMap::new();
+                ev_fields.insert("kind".to_string(), Ty::String);
+                ev_fields.insert("rule".to_string(), Ty::String);
+                ev_fields.insert("depth".to_string(), Ty::Int);
+                ev_fields.insert("offset".to_string(), Ty::Int);
+                ev_fields.insert("end".to_string(), Ty::Int);
+                ev_fields.insert("detail".to_string(), Ty::String);
+                let ev_rec = Ty::Record(FieldRow::from_fields(ev_fields, None));
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![
+                        Ty::Record(FieldRow::Var(g_row)),
+                        Ty::String,
+                        Ty::String,
+                    ])),
+                    ret: Box::new(Ty::Tuple(vec![
+                        Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail)),
+                        Ty::List(Box::new(ev_rec)),
+                    ])),
+                    effect: eff,
+                }
+            }
             Builtin::IsUnit
             | Builtin::IsInt
             | Builtin::IsFloat
@@ -1086,7 +1238,8 @@ impl Unifier {
             | Builtin::IsMap
             | Builtin::IsSet
             | Builtin::IsBytes
-            | Builtin::IsFloatArray => {
+            | Builtin::IsFloatArray
+            | Builtin::IsRegex => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::Bool)
             }
@@ -1634,6 +1787,7 @@ impl Unifier {
                     Lit::Integer(_) => Ty::Int,
                     Lit::Float(_) => Ty::Float,
                     Lit::Rat(_) => Ty::Rat,
+                    Lit::Regex(_) => Ty::Regex,
                     Lit::Decimal(_) => {
                         let ty = self.fresh_ty_var(VarKind::Fractional);
                         if let Ty::Var(id) = ty {

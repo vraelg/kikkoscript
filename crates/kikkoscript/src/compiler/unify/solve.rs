@@ -33,7 +33,8 @@ impl Unifier {
             | (Ty::Bool, Ty::Bool)
             | (Ty::String, Ty::String)
             | (Ty::Bytes, Ty::Bytes)
-            | (Ty::FloatArray, Ty::FloatArray) => Ok(()),
+            | (Ty::FloatArray, Ty::FloatArray)
+            | (Ty::Regex, Ty::Regex) => Ok(()),
 
             (Ty::Var(v1), Ty::Var(v2)) if v1 == v2 => Ok(()),
             (Ty::Var(v), other) => self.bind_ty_var(v, other, span),
@@ -297,7 +298,8 @@ impl Unifier {
             | Ty::Bool
             | Ty::String
             | Ty::Bytes
-            | Ty::FloatArray => Ok(()),
+            | Ty::FloatArray
+            | Ty::Regex => Ok(()),
             Ty::Var(id) => {
                 if id == target_var {
                     return Err(Syntax::error(
@@ -395,6 +397,7 @@ impl Unifier {
             | Ty::String
             | Ty::Bytes
             | Ty::FloatArray
+            | Ty::Regex
             | Ty::ProtocolHandle { .. }
             | Ty::Skolem(_, _) => Ok(()),
             Ty::Var(id) => {

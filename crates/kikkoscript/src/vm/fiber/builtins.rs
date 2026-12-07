@@ -3,6 +3,7 @@ use crate::{
         data::{Builtin, Data, SharedMap, SharedSet},
         effect::Effect,
         rat::Rat,
+        regex::{parse_grammar, ParseNode, RegexMatch, RegexProgram, RegexRuntimeError, TraceEvent},
     },
     compat::*,
     vm::{math, trace::Trace},
@@ -22,6 +23,127 @@ fn simple_condition(tag: &str, op: &str, message: impl Into<String>) -> Effect {
     fields.insert("op".into(), Data::string(op));
     fields.insert("message".into(), Data::string(message.into()));
     Effect::condition(Data::label(tag, Data::record(fields)))
+}
+
+fn regex_match_to_data(m: RegexMatch) -> Data {
+    let mut caps = BTreeMap::new();
+    for (k, v) in m.captures {
+        caps.insert(Data::string(k), Data::string(v));
+    }
+    let pos_list: Vec<Data> = m.pos.into_iter().map(Data::string).collect();
+    let mut fields = BTreeMap::new();
+    fields.insert("text".into(), Data::string(m.text));
+    fields.insert("start".into(), Data::Integer(m.start as i64));
+    fields.insert("end".into(), Data::Integer(m.end as i64));
+    fields.insert("captures".into(), Data::map(caps));
+    fields.insert("pos".into(), Data::list(pos_list));
+    Data::record(fields)
+}
+
+fn parse_node_to_summary_data(node: &ParseNode) -> Data {
+    let mut caps = BTreeMap::new();
+    for (k, v) in &node.captures {
+        caps.insert(Data::string(k.clone()), Data::string(v.clone()));
+    }
+    let mut grouped: BTreeMap<String, Vec<Data>> = BTreeMap::new();
+    for child in &node.children {
+        grouped
+            .entry(child.rule.clone())
+            .or_default()
+            .push(Data::string(child.text.clone()));
+    }
+    let mut subrules = BTreeMap::new();
+    for (k, vals) in grouped {
+        subrules.insert(Data::string(k), Data::list(vals));
+    }
+    let mut fields = BTreeMap::new();
+    fields.insert("rule".into(), Data::string(node.rule.clone()));
+    fields.insert("text".into(), Data::string(node.text.clone()));
+    fields.insert("start".into(), Data::Integer(node.start as i64));
+    fields.insert("end".into(), Data::Integer(node.end as i64));
+    fields.insert("captures".into(), Data::map(caps));
+    fields.insert("subrules".into(), Data::map(subrules));
+    Data::record(fields)
+}
+
+fn parse_node_to_adt_data(node: ParseNode) -> Data {
+    let mut caps = BTreeMap::new();
+    for (k, v) in node.captures {
+        caps.insert(Data::string(k), Data::string(v));
+    }
+    let children: Vec<Data> = node.children.into_iter().map(parse_node_to_adt_data).collect();
+    let mut fields = BTreeMap::new();
+    fields.insert("rule".into(), Data::string(node.rule));
+    fields.insert("text".into(), Data::string(node.text));
+    fields.insert("start".into(), Data::Integer(node.start as i64));
+    fields.insert("end".into(), Data::Integer(node.end as i64));
+    fields.insert("captures".into(), Data::map(caps));
+    fields.insert("children".into(), Data::list(children));
+    Data::label("Parse-Node", Data::record(fields))
+}
+
+fn trace_event_to_data(ev: TraceEvent) -> Data {
+    let mut fields = BTreeMap::new();
+    fields.insert("kind".into(), Data::string(ev.kind));
+    fields.insert("rule".into(), Data::string(ev.rule));
+    fields.insert("depth".into(), Data::Integer(ev.depth as i64));
+    fields.insert("offset".into(), Data::Integer(ev.offset as i64));
+    fields.insert("end".into(), Data::Integer(ev.end as i64));
+    fields.insert("detail".into(), Data::string(ev.detail));
+    Data::record(fields)
+}
+
+fn extract_grammar_map(
+    val: Data,
+    op: &str,
+    type_err: &dyn Fn(&str) -> Trace,
+) -> Result<BTreeMap<String, Arc<RegexProgram>>, Trace> {
+    let Data::Record(rec) = val else {
+        return Err(type_err(&format!(
+            "`{}` expects a grammar Record of Regex rules, found '{}'",
+            op, val
+        )));
+    };
+    let mut map = BTreeMap::new();
+    for (k, v) in rec.iter() {
+        match v {
+            Data::Regex(rx) => {
+                map.insert(k.clone(), Arc::clone(rx));
+            }
+            other => {
+                return Err(type_err(&format!(
+                    "`{}` grammar rule `{}` must be a Regex, found '{}'",
+                    op, k, other
+                )));
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn regex_err_to_outcome(err: RegexRuntimeError, op: &str, span: &crate::common::span::Span) -> Result<BuiltinOutcome, Trace> {
+    match err {
+        RegexRuntimeError::StepBudgetExceeded => Err(Trace::error(
+            "StepBudget",
+            &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
+            vec![span.clone()],
+        )),
+        RegexRuntimeError::MaxDepthExceeded => Ok(BuiltinOutcome::Condition(simple_condition(
+            "Grammar-Error",
+            op,
+            "Grammar rule call depth limit exceeded",
+        ))),
+        RegexRuntimeError::MissingRule(r) => Ok(BuiltinOutcome::Condition(simple_condition(
+            "Grammar-Error",
+            op,
+            format!("Grammar has no rule named `{}`", r),
+        ))),
+        RegexRuntimeError::LeftRecursion(cycle) => Ok(BuiltinOutcome::Condition(simple_condition(
+            "Grammar-Left-Recursion",
+            op,
+            format!("Left-recursive grammar cycle detected: {}", cycle.join(" -> ")),
+        ))),
+    }
 }
 
 impl Fiber {
@@ -175,6 +297,138 @@ impl Fiber {
                     )));
                 }
                 Ok(BuiltinOutcome::Value(Data::Integer((a % b) as i64)))
+            }
+            Builtin::RegexMatch => {
+                let (rx_data, txt_data) = expect_tuple2(arg, "regex-match")?;
+                let Data::Regex(rx) = rx_data else {
+                    return Err(type_err(&format!(
+                        "`regex-match` expects a Regex, found '{}'",
+                        rx_data
+                    )));
+                };
+                let text = expect_str(txt_data, "regex-match")?;
+                let mut budget = self.step_budget.unwrap_or(5_000_000);
+                let res = rx.find_first(&text, &mut budget);
+                if let Some(ref mut sb) = self.step_budget {
+                    *sb = budget;
+                }
+                match res {
+                    Ok(Some(m)) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        regex_match_to_data(m),
+                    ))),
+                    Ok(None) => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
+                    Err(e) => regex_err_to_outcome(e, "regex-match", &span),
+                }
+            }
+            Builtin::RegexFindAll => {
+                let (rx_data, txt_data) = expect_tuple2(arg, "regex-find-all")?;
+                let Data::Regex(rx) = rx_data else {
+                    return Err(type_err(&format!(
+                        "`regex-find-all` expects a Regex, found '{}'",
+                        rx_data
+                    )));
+                };
+                let text = expect_str(txt_data, "regex-find-all")?;
+                let mut budget = self.step_budget.unwrap_or(5_000_000);
+                let res = rx.find_all(&text, &mut budget);
+                if let Some(ref mut sb) = self.step_budget {
+                    *sb = budget;
+                }
+                match res {
+                    Ok(ms) => {
+                        let items: Vec<Data> = ms.into_iter().map(regex_match_to_data).collect();
+                        Ok(BuiltinOutcome::Value(Data::list(items)))
+                    }
+                    Err(e) => regex_err_to_outcome(e, "regex-find-all", &span),
+                }
+            }
+            Builtin::RegexReplace => {
+                let (rx_data, txt_data, rep_data) = expect_tuple3(arg, "regex-replace")?;
+                let Data::Regex(rx) = rx_data else {
+                    return Err(type_err(&format!(
+                        "`regex-replace` expects a Regex, found '{}'",
+                        rx_data
+                    )));
+                };
+                let text = expect_str(txt_data, "regex-replace")?;
+                let rep = expect_str(rep_data, "regex-replace")?;
+                let mut budget = self.step_budget.unwrap_or(5_000_000);
+                let res = rx.replace_all(&text, &rep, &mut budget);
+                if let Some(ref mut sb) = self.step_budget {
+                    *sb = budget;
+                }
+                match res {
+                    Ok(out) => {
+                        self.charge_bytes(out.len())?;
+                        Ok(BuiltinOutcome::Value(Data::string(out)))
+                    }
+                    Err(e) => regex_err_to_outcome(e, "regex-replace", &span),
+                }
+            }
+            Builtin::GrammarParse => {
+                let (g_data, start_data, txt_data) = expect_tuple3(arg, "grammar-parse")?;
+                let grammar = extract_grammar_map(g_data, "grammar-parse", &type_err)?;
+                let start_rule = expect_str(start_data, "grammar-parse")?;
+                let text = expect_str(txt_data, "grammar-parse")?;
+                let mut budget = self.step_budget.unwrap_or(5_000_000);
+                let res = parse_grammar(&grammar, &start_rule, &text, &mut budget, false);
+                if let Some(ref mut sb) = self.step_budget {
+                    *sb = budget;
+                }
+                match res {
+                    Ok((Some(node), _)) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        parse_node_to_summary_data(&node),
+                    ))),
+                    Ok((None, _)) => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
+                    Err(e) => regex_err_to_outcome(e, "grammar-parse", &span),
+                }
+            }
+            Builtin::GrammarParseTree => {
+                let (g_data, start_data, txt_data) = expect_tuple3(arg, "grammar-parse-tree")?;
+                let grammar = extract_grammar_map(g_data, "grammar-parse-tree", &type_err)?;
+                let start_rule = expect_str(start_data, "grammar-parse-tree")?;
+                let text = expect_str(txt_data, "grammar-parse-tree")?;
+                let mut budget = self.step_budget.unwrap_or(5_000_000);
+                let res = parse_grammar(&grammar, &start_rule, &text, &mut budget, false);
+                if let Some(ref mut sb) = self.step_budget {
+                    *sb = budget;
+                }
+                match res {
+                    Ok((Some(node), _)) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        parse_node_to_adt_data(node),
+                    ))),
+                    Ok((None, _)) => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
+                    Err(e) => regex_err_to_outcome(e, "grammar-parse-tree", &span),
+                }
+            }
+            Builtin::GrammarTrace => {
+                let (g_data, start_data, txt_data) = expect_tuple3(arg, "grammar-trace")?;
+                let grammar = extract_grammar_map(g_data, "grammar-trace", &type_err)?;
+                let start_rule = expect_str(start_data, "grammar-trace")?;
+                let text = expect_str(txt_data, "grammar-trace")?;
+                let mut budget = self.step_budget.unwrap_or(5_000_000);
+                let res = parse_grammar(&grammar, &start_rule, &text, &mut budget, true);
+                if let Some(ref mut sb) = self.step_budget {
+                    *sb = budget;
+                }
+                match res {
+                    Ok((opt_node, events)) => {
+                        let node_val = match opt_node {
+                            Some(n) => Data::label("Some", parse_node_to_summary_data(&n)),
+                            None => Data::label("None", Data::Unit),
+                        };
+                        let ev_list: Vec<Data> =
+                            events.into_iter().map(trace_event_to_data).collect();
+                        Ok(BuiltinOutcome::Value(Data::tuple(vec![
+                            node_val,
+                            Data::list(ev_list),
+                        ])))
+                    }
+                    Err(e) => regex_err_to_outcome(e, "grammar-trace", &span),
+                }
             }
 
             Builtin::BytesEmpty => match arg {
@@ -1379,6 +1633,7 @@ impl Fiber {
             Builtin::IsSet => Ok(Data::Boolean(matches!(arg, Data::Set(_)))),
             Builtin::IsBytes => Ok(Data::Boolean(matches!(arg, Data::Bytes(_)))),
             Builtin::IsFloatArray => Ok(Data::Boolean(matches!(arg, Data::FloatArray(_)))),
+            Builtin::IsRegex => Ok(Data::Boolean(matches!(arg, Data::Regex(_)))),
             Builtin::Floor
             | Builtin::Ceil
             | Builtin::Round
@@ -1389,6 +1644,12 @@ impl Fiber {
             | Builtin::RatToFloat
             | Builtin::U64Div
             | Builtin::U64Rem
+            | Builtin::RegexMatch
+            | Builtin::RegexFindAll
+            | Builtin::RegexReplace
+            | Builtin::GrammarParse
+            | Builtin::GrammarParseTree
+            | Builtin::GrammarTrace
             | Builtin::BytesEmpty
             | Builtin::BytesFromList
             | Builtin::BytesToList

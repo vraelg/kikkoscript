@@ -36,6 +36,7 @@ impl UnionChecker {
                     Lit::Integer(_) => SimpleTy::Int,
                     Lit::Float(_) => SimpleTy::Float,
                     Lit::Rat(_) | Lit::Decimal(_) => SimpleTy::Rat,
+                    Lit::Regex(_) => SimpleTy::Regex,
                     Lit::Boolean(_) => SimpleTy::Bool,
                     Lit::String(_) => SimpleTy::String,
                 }),
@@ -847,7 +848,7 @@ impl UnionChecker {
                 }
                 let lbs = self.vars[id.0].lower_bounds.clone();
                 if lbs.is_empty() {
-                    return Ok(SimpleTy::Top);
+                    return Ok(self.fresh_var());
                 }
                 let val_var = self.fresh_var();
                 for lb in &lbs {
@@ -1669,6 +1670,7 @@ impl UnionChecker {
             "String" => Ok(SimpleTy::String),
             "Bytes" => Ok(SimpleTy::Bytes),
             "F64Array" => Ok(SimpleTy::FloatArray),
+            "Regex" => Ok(SimpleTy::Regex),
             "Unit" => Ok(SimpleTy::Unit),
             "List" => Ok(SimpleTy::List(Box::new(self.fresh_skolem("a")))),
             "Map" => Ok(SimpleTy::Map(
@@ -1811,6 +1813,7 @@ impl UnionChecker {
                 Lit::Integer(_) => SimpleTy::Int,
                 Lit::Float(_) => SimpleTy::Float,
                 Lit::Rat(_) | Lit::Decimal(_) => SimpleTy::Rat,
+                Lit::Regex(_) => SimpleTy::Regex,
                 Lit::Boolean(_) => SimpleTy::Bool,
                 Lit::String(_) => SimpleTy::String,
             }),
@@ -1894,6 +1897,7 @@ impl UnionChecker {
                     Lit::Integer(_) => SimpleTy::Int,
                     Lit::Float(_) => SimpleTy::Float,
                     Lit::Rat(_) | Lit::Decimal(_) => SimpleTy::Rat,
+                    Lit::Regex(_) => SimpleTy::Regex,
                     Lit::Boolean(_) => SimpleTy::Bool,
                     Lit::String(_) => SimpleTy::String,
                 };
@@ -2016,6 +2020,7 @@ impl UnionChecker {
                 "Rat" if args.is_empty() => Ok(SimpleTy::Rat),
                 "Bytes" if args.is_empty() => Ok(SimpleTy::Bytes),
                 "F64Array" if args.is_empty() => Ok(SimpleTy::FloatArray),
+                "Regex" if args.is_empty() => Ok(SimpleTy::Regex),
                 "Map" => {
                     if args.len() != 2 {
                         return Err(Syntax::error(
@@ -2528,6 +2533,22 @@ impl UnionChecker {
                 pure_fn(self, SimpleTy::Tuple(vec![SimpleTy::Int, SimpleTy::Int]), SimpleTy::Bool)
             }
             Builtin::U64ToString => pure_fn(self, SimpleTy::Int, SimpleTy::String),
+            Builtin::RegexMatch
+            | Builtin::RegexFindAll
+            | Builtin::RegexReplace
+            | Builtin::GrammarParse
+            | Builtin::GrammarTrace => cond_fn(self, SimpleTy::Top, SimpleTy::Top),
+            Builtin::GrammarParseTree => cond_fn(
+                self,
+                SimpleTy::Top,
+                SimpleTy::Union(vec![
+                    SimpleTy::Label(
+                        "Some".into(),
+                        Box::new(SimpleTy::Named("Parse-Node".into(), vec![])),
+                    ),
+                    SimpleTy::Label("None".into(), Box::new(SimpleTy::Unit)),
+                ]),
+            ),
             Builtin::IsUnit
             | Builtin::IsInt
             | Builtin::IsFloat
@@ -2539,7 +2560,8 @@ impl UnionChecker {
             | Builtin::IsMap
             | Builtin::IsSet
             | Builtin::IsBytes
-            | Builtin::IsFloatArray => pure_fn(self, SimpleTy::Top, SimpleTy::Bool),
+            | Builtin::IsFloatArray
+            | Builtin::IsRegex => pure_fn(self, SimpleTy::Top, SimpleTy::Bool),
         }
     }
 }

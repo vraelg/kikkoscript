@@ -17,6 +17,7 @@ pub enum UnionTy {
     String,
     Bytes,
     FloatArray,
+    Regex,
     Var(String),
     Tuple(Vec<UnionTy>),
     List(Box<UnionTy>),
@@ -70,6 +71,7 @@ fn fmt_union_ty(ty: &UnionTy, parens: bool) -> String {
         UnionTy::String => "String".into(),
         UnionTy::Bytes => "Bytes".into(),
         UnionTy::FloatArray => "F64Array".into(),
+        UnionTy::Regex => "Regex".into(),
         UnionTy::Var(v) => v.clone(),
         UnionTy::Tuple(elems) => {
             let parts: Vec<String> = elems.iter().map(|e| fmt_union_ty(e, false)).collect();
@@ -320,6 +322,7 @@ impl<'a> Coalescer<'a> {
             SimpleTy::String => UnionTy::String,
             SimpleTy::Bytes => UnionTy::Bytes,
             SimpleTy::FloatArray => UnionTy::FloatArray,
+            SimpleTy::Regex => UnionTy::Regex,
             SimpleTy::ProtocolHandle(_, n) => UnionTy::ProtocolHandle(n.clone()),
             SimpleTy::EffectHandle { name, .. } => UnionTy::EffectHandle(name.clone()),
             SimpleTy::EffectTag(n) => UnionTy::Var(n.clone()),

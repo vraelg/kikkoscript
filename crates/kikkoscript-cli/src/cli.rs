@@ -39,6 +39,14 @@ pub struct FmtOpts {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugGrammarOpts {
+    pub path: PathBuf,
+    pub grammar_expr: String,
+    pub start_rule: String,
+    pub input: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cli {
     /// Creates a new KikkoScript package
     New(Package),
@@ -52,6 +60,8 @@ pub enum Cli {
     Run(Package),
     /// Starts an interactive KikkoScript REPL with condition debugging
     Repl,
+    /// Steps interactively through a Raku-style record grammar against input text
+    DebugGrammar(DebugGrammarOpts),
     /// Prints CLI help text
     Help,
     /// Prints CLI version string
@@ -72,6 +82,7 @@ SUBCOMMANDS:
     test [PATH]                              Runs tests & doctests (`.kk`, `##` docs, `.md`, or package)
     run [PATH]                               Runs the specified `.kk` file or package
     repl                                     Starts an interactive REPL with condition debugging
+    debug-grammar FILE GRAMMAR RULE INPUT    Steps through a record grammar in a color TUI
 
 FLAGS:
     -h, --help                       Prints help information
@@ -116,6 +127,23 @@ impl Cli {
             }
             "check" => parse_check(rest),
             "fmt" => parse_fmt(rest),
+            "debug-grammar" => {
+                if rest.iter().any(|a| a == "-h" || a == "--help") {
+                    return Ok(Cli::Help);
+                }
+                if rest.len() != 4 {
+                    return Err(
+                        "Usage: `kk debug-grammar <file.kk> <grammar-expr> <start-rule> <input>`"
+                            .to_string(),
+                    );
+                }
+                Ok(Cli::DebugGrammar(DebugGrammarOpts {
+                    path: PathBuf::from(&rest[0]),
+                    grammar_expr: rest[1].clone(),
+                    start_rule: rest[2].clone(),
+                    input: rest[3].clone(),
+                }))
+            }
             other => Err(format!(
                 "Unknown subcommand `{}` (run `kk --help` for usage)",
                 other

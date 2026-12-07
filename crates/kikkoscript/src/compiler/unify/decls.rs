@@ -99,6 +99,7 @@ impl Unifier {
             TypeExpr::Named(name, args) if name == "F64Array" && args.is_empty() => {
                 Ok(Ty::FloatArray)
             }
+            TypeExpr::Named(name, args) if name == "Regex" && args.is_empty() => Ok(Ty::Regex),
             TypeExpr::Named(name, args) if name == "Map" => {
                 if args.len() != 2 {
                     return Err(Syntax::error(
@@ -337,6 +338,7 @@ impl Unifier {
             "String" => Ok(Ty::String),
             "Bytes" => Ok(Ty::Bytes),
             "F64Array" => Ok(Ty::FloatArray),
+            "Regex" => Ok(Ty::Regex),
             "Unit" => Ok(Ty::Unit),
             "List" => Ok(Ty::List(Box::new(self.fresh_skolem("a")))),
             "Map" => Ok(Ty::Map(

@@ -1,12 +1,12 @@
 #![allow(non_local_definitions)] // proptest-derive 0.3.0 expands impl inside const
 
-use alloc::{boxed::Box, string::String};
+use alloc::{boxed::Box, string::String, sync::Arc};
 use core::{
     f64,
     fmt::{Debug, Display, Formatter, Result},
 };
 
-use crate::{data::Data, rat::Rat};
+use crate::{data::Data, rat::Rat, regex::RegexProgram};
 
 /// Built-in KikkoScript literal values.
 ///
@@ -24,6 +24,8 @@ pub enum Lit {
     /// over `Fractional` (`Float | Rat`): unifies directly with `Float` when
     /// expected and defaults to exact [`Rat`] otherwise.
     Decimal(Box<(Rat, f64)>),
+    /// Pre-compiled Raku-style regular expression (`Qr{...}`, `Qr:s{...}`, `Qr{={...}=}`).
+    Regex(Arc<RegexProgram>),
     Integer(i64),
     /// A UTF-8 encoded string.
     String(String),
@@ -48,6 +50,7 @@ impl Lit {
             Lit::Float(f) => Data::Float(f),
             Lit::Rat(r) => Data::Rat(r),
             Lit::Decimal(pair) => Data::rat(pair.0),
+            Lit::Regex(rx) => Data::Regex(rx),
             Lit::Integer(i) => Data::Integer(i),
             Lit::String(s) => Data::String(s.into()),
             Lit::Unit => Data::Unit,
@@ -63,6 +66,7 @@ impl Display for Lit {
             Lit::Float(n) => write!(f, "{}", n),
             Lit::Rat(r) => write!(f, "{}", r),
             Lit::Decimal(pair) => write!(f, "{}", pair.1),
+            Lit::Regex(rx) => write!(f, "{}", rx),
             Lit::Integer(n) => write!(f, "{}", n),
             Lit::String(s) => write!(f, "{}", s),
             Lit::Unit => write!(f, "()"),

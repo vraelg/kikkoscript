@@ -39,6 +39,9 @@ pub(super) enum TypePred {
     Record,
     Map,
     Set,
+    Bytes,
+    FloatArray,
+    Regex,
 }
 
 impl TypePred {
@@ -54,6 +57,9 @@ impl TypePred {
             Builtin::IsRecord => Some(TypePred::Record),
             Builtin::IsMap => Some(TypePred::Map),
             Builtin::IsSet => Some(TypePred::Set),
+            Builtin::IsBytes => Some(TypePred::Bytes),
+            Builtin::IsFloatArray => Some(TypePred::FloatArray),
+            Builtin::IsRegex => Some(TypePred::Regex),
             _ => None,
         }
     }
@@ -112,6 +118,9 @@ impl Unifier {
             (Ty::Record(_), TypePred::Record) => true,
             (Ty::Map(_, _), TypePred::Map) => true,
             (Ty::Set(_), TypePred::Set) => true,
+            (Ty::Bytes, TypePred::Bytes) => true,
+            (Ty::FloatArray, TypePred::FloatArray) => true,
+            (Ty::Regex, TypePred::Regex) => true,
             _ => false,
         }
     }
@@ -667,6 +676,7 @@ fn pattern_type_pred(pat: &Pattern<UniqueSymbol>) -> Option<TypePred> {
         Pattern::Lit(Lit::Integer(_)) => Some(TypePred::Int),
         Pattern::Lit(Lit::Float(_)) => Some(TypePred::Float),
         Pattern::Lit(Lit::Rat(_)) => Some(TypePred::Rat),
+        Pattern::Lit(Lit::Regex(_)) => Some(TypePred::Regex),
         Pattern::Lit(Lit::Decimal(_)) => None,
         Pattern::Lit(Lit::Boolean(_)) => Some(TypePred::Bool),
         Pattern::Lit(Lit::String(_)) => Some(TypePred::String),

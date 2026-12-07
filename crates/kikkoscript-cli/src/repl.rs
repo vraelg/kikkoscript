@@ -304,6 +304,10 @@ mod tests {
         assert!(is_balanced("s = QQ{ hi #{name} { nested } }"));
         assert!(!is_balanced("cmd = Qx{ echo hi"));
         assert!(is_balanced("cmd = Qx{ echo hi }"));
+        assert!(!is_balanced("rx = Qr:s{ <alpha>+ {"));
+        assert!(is_balanced("rx = Qr:s{ <alpha>+ { nested } }"));
+        assert!(!is_balanced("rx = Qr{={ a } b"));
+        assert!(is_balanced("rx = Qr{={ a } b }=}"));
         assert!(!is_balanced("\"x=#{= { a: 1 }\""));
         assert!(is_balanced("\"x=#{= ({ a: 1 }).a =}\""));
     }
