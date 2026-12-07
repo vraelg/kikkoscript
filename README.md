@@ -98,6 +98,8 @@ cargo test
 
 ## Documentation
 
+- [`docs/learn-kikkoscript-in-y-minutes.md`](./docs/learn-kikkoscript-in-y-minutes.md)
+  — Full-sized, live-doctested **Learn KikkoScript in Y Minutes** language tour (run `kk test docs/learn-kikkoscript-in-y-minutes.md`).
 - [`docs/style-guide.md`](./docs/style-guide.md)
   — Canonical `kebab-case` & `Title-Kebab` naming guidelines (Clojure semantics translated to ML).
 - [`docs/epics/0001-completing-passerines-core.md`](./docs/epics/0001-completing-passerines-core.md)

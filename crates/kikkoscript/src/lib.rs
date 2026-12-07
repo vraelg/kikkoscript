@@ -78,6 +78,7 @@ pub use kikkoscript_common as common;
 pub(crate) mod compat;
 pub mod compiler;
 pub mod construct;
+pub mod doctest;
 pub mod format;
 pub mod host;
 pub mod kernel;

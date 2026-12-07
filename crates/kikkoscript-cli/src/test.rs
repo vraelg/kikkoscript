@@ -6,20 +6,25 @@ use std::{
 };
 
 use kikkoscript::{
-    kernel, typecheck_with_prelude, Data, Fiber, RaisedEffect, ResumeSignal, Session, Source, Step,
+    doctest::{
+        format_condition_failure, run_kk_doctests, run_markdown_doctests, DocTestOutcome,
+        DocTestResult,
+    },
+    kernel, typecheck_with_prelude, Data, Fiber, ResumeSignal, Session, Source, Step,
 };
 
 use crate::{manifest::Manifest, SOURCE};
 
-/// Outcome of a single discovered test case.
+/// Outcome of a single discovered test or doctest case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestCaseResult {
     pub name: String,
     pub passed: bool,
+    pub ignored: bool,
     pub detail: Option<String>,
 }
 
-/// Summary produced by running one or more KikkoScript test files.
+/// Summary produced by running one or more KikkoScript test / doctest files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestRunSummary {
     pub cases: Vec<TestCaseResult>,
@@ -27,35 +32,51 @@ pub struct TestRunSummary {
 
 impl TestRunSummary {
     pub fn passed(&self) -> usize {
-        self.cases.iter().filter(|c| c.passed).count()
+        self.cases.iter().filter(|c| c.passed && !c.ignored).count()
     }
 
     pub fn failed(&self) -> usize {
-        self.cases.iter().filter(|c| !c.passed).count()
+        self.cases
+            .iter()
+            .filter(|c| !c.passed && !c.ignored)
+            .count()
+    }
+
+    pub fn ignored(&self) -> usize {
+        self.cases.iter().filter(|c| c.ignored).count()
     }
 }
 
-/// Formats a rich failure message for unhandled test conditions (rendering
-/// structured `actual` / `expected` diffs for `Assertion-Failed`).
-fn format_test_condition(effect: &RaisedEffect) -> String {
-    if let Some(Data::Label(lbl)) = effect.data() {
-        let (tag, inner) = lbl.as_ref();
-        if tag == "Assertion-Failed" {
-            if let Data::Record(fields) = inner {
-                let msg = fields
-                    .get("message")
-                    .map(|d| d.to_string())
-                    .unwrap_or_else(|| "Assertion failed".to_string());
-                if let (Some(actual), Some(expected)) =
-                    (fields.get("actual"), fields.get("expected"))
-                {
-                    return format!("{}\n    actual:   {}\n    expected: {}", msg, actual, expected);
-                }
-                return msg;
-            }
-        }
+fn doctest_to_case(dt: DocTestResult) -> TestCaseResult {
+    match dt.outcome {
+        DocTestOutcome::Passed => TestCaseResult {
+            name: dt.name,
+            passed: true,
+            ignored: false,
+            detail: None,
+        },
+        DocTestOutcome::Ignored => TestCaseResult {
+            name: dt.name,
+            passed: true,
+            ignored: true,
+            detail: None,
+        },
+        DocTestOutcome::Failed(detail) => TestCaseResult {
+            name: dt.name,
+            passed: false,
+            ignored: false,
+            detail: Some(detail),
+        },
     }
-    effect.format_unhandled()
+}
+
+/// Runs all fenced ```` ```kk ```` / ```` ```kikkoscript ```` doctests in a
+/// Markdown document.
+pub fn run_markdown_file(label: &str, markdown: &str) -> Vec<TestCaseResult> {
+    run_markdown_doctests(label, markdown)
+        .into_iter()
+        .map(doctest_to_case)
+        .collect()
 }
 
 /// Runs a single KikkoScript test [`Source`]:
@@ -64,11 +85,13 @@ fn format_test_condition(effect: &RaisedEffect) -> String {
 /// 3. If top-level `test-*` / `test_*` functions were defined, executes each
 ///    test function independently; otherwise treats the file itself as a single
 ///    test case.
+/// 4. Also executes any `##` doc-comment ```` ```kk ```` doctests in the file.
 pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> {
     if let Err(syntax) = typecheck_with_prelude(Arc::clone(&source)) {
         return vec![TestCaseResult {
             name: label.to_string(),
             passed: false,
+            ignored: false,
             detail: Some(syntax.to_string()),
         }];
     }
@@ -79,6 +102,7 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
             return vec![TestCaseResult {
                 name: label.to_string(),
                 passed: false,
+                ignored: false,
                 detail: Some(err.to_string()),
             }]
         }
@@ -90,13 +114,14 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
         if let Some(res) = kernel::handle_io(&mut eff, &mut captured_out) {
             return res.map(ResumeSignal::Value);
         }
-        Err(format_test_condition(&eff))
+        Err(format_condition_failure(&eff))
     });
 
     if let Err(err) = eval_res {
         return vec![TestCaseResult {
             name: label.to_string(),
             passed: false,
+            ignored: false,
             detail: Some(err.to_string()),
         }];
     }
@@ -114,60 +139,73 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
         }
     }
 
+    let mut results = Vec::new();
     if test_fns.is_empty() {
-        return vec![TestCaseResult {
+        results.push(TestCaseResult {
             name: label.to_string(),
             passed: true,
+            ignored: false,
             detail: None,
-        }];
+        });
+    } else {
+        let span = kikkoscript::common::Span::point(&source, 0);
+
+        for (fn_name, closure) in test_fns {
+            let case_name = format!("{}::{}", label, fn_name);
+            let mut fiber = Fiber::init_call(closure, Data::Unit, span.clone());
+            let mut out = Vec::new();
+            let mut input: Option<ResumeSignal> = None;
+
+            let outcome = loop {
+                match fiber.resume_signal(input) {
+                    Ok(Step::Done(_)) => break Ok(()),
+                    Ok(Step::Effect(mut eff)) => {
+                        if let Some(res) = kernel::handle_io(&mut eff, &mut out) {
+                            match res {
+                                Ok(val) => {
+                                    input = Some(ResumeSignal::Value(val));
+                                    continue;
+                                }
+                                Err(msg) => break Err(msg),
+                            }
+                        }
+                        break Err(format_condition_failure(&eff));
+                    }
+                    Err(trace) => break Err(trace.to_string()),
+                }
+            };
+
+            match outcome {
+                Ok(()) => results.push(TestCaseResult {
+                    name: case_name,
+                    passed: true,
+                    ignored: false,
+                    detail: None,
+                }),
+                Err(detail) => results.push(TestCaseResult {
+                    name: case_name,
+                    passed: false,
+                    ignored: false,
+                    detail: Some(detail),
+                }),
+            }
+        }
     }
 
-    let mut results = Vec::with_capacity(test_fns.len());
-    let span = kikkoscript::common::Span::point(&source, 0);
-
-    for (fn_name, closure) in test_fns {
-        let case_name = format!("{}::{}", label, fn_name);
-        let mut fiber = Fiber::init_call(closure, Data::Unit, span.clone());
-        let mut out = Vec::new();
-        let mut input: Option<ResumeSignal> = None;
-
-        let outcome = loop {
-            match fiber.resume_signal(input) {
-                Ok(Step::Done(_)) => break Ok(()),
-                Ok(Step::Effect(mut eff)) => {
-                    if let Some(res) = kernel::handle_io(&mut eff, &mut out) {
-                        match res {
-                            Ok(val) => {
-                                input = Some(ResumeSignal::Value(val));
-                                continue;
-                            }
-                            Err(msg) => break Err(msg),
-                        }
-                    }
-                    break Err(format_test_condition(&eff));
-                }
-                Err(trace) => break Err(trace.to_string()),
-            }
-        };
-
-        match outcome {
-            Ok(()) => results.push(TestCaseResult {
-                name: case_name,
-                passed: true,
-                detail: None,
-            }),
-            Err(detail) => results.push(TestCaseResult {
-                name: case_name,
-                passed: false,
-                detail: Some(detail),
-            }),
-        }
+    // Also run any `##` doc-comment doctests declared in this `.kk` file.
+    for dt in run_kk_doctests(label, &source.contents) {
+        results.push(doctest_to_case(dt));
     }
 
     results
 }
 
-fn collect_kk_files(dir: &Path, suffix_filter: Option<&[&str]>, out: &mut Vec<PathBuf>) {
+fn collect_files_with_ext(
+    dir: &Path,
+    ext: &str,
+    suffix_filter: Option<&[&str]>,
+    out: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -176,8 +214,8 @@ fn collect_kk_files(dir: &Path, suffix_filter: Option<&[&str]>, out: &mut Vec<Pa
 
     for path in paths {
         if path.is_dir() {
-            collect_kk_files(&path, suffix_filter, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("kk") {
+            collect_files_with_ext(&path, ext, suffix_filter, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
             let matches_filter = match suffix_filter {
                 None => true,
                 Some(suffixes) => path
@@ -192,36 +230,72 @@ fn collect_kk_files(dir: &Path, suffix_filter: Option<&[&str]>, out: &mut Vec<Pa
     }
 }
 
-/// Discovers and runs KikkoScript test files for `path` (either a single `.kk`
-/// file or a package directory containing `tests/*.kk` and/or `src/*-test.kk`).
+fn is_markdown_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("md" | "markdown")
+    )
+}
+
+/// Discovers and runs KikkoScript tests & doctests for `path`:
+/// - A single `.md` / `.markdown` file -> runs all fenced ```` ```kk ```` doctests.
+/// - A single `.kk` file -> runs `test-*` functions / file assertions + `##` doctests.
+/// - A package directory -> runs `tests/**/*.kk`, `src/**/*-test.kk`, and `##`
+///   doctests across all `src/**/*.kk` modules.
+/// - A documentation directory (no `Umibudo.toml` / `.kk` tests) -> runs `.md` doctests.
 pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, String> {
-    let mut files = Vec::new();
+    let mut test_kk_files = Vec::new();
+    let mut doc_kk_files = Vec::new();
+    let mut md_files = Vec::new();
     let display_base: PathBuf;
 
     if path.is_file() {
         display_base = path.parent().unwrap_or(Path::new("")).to_path_buf();
-        files.push(path.to_path_buf());
+        if is_markdown_path(path) {
+            md_files.push(path.to_path_buf());
+        } else {
+            test_kk_files.push(path.to_path_buf());
+        }
     } else {
+        let is_pkg = Manifest::package(path).is_ok();
         let root = match Manifest::package(path) {
             Ok((_, r)) => r.to_path_buf(),
             Err(_) => path.to_path_buf(),
         };
         display_base = root.clone();
-        collect_kk_files(&root.join("tests"), None, &mut files);
-        collect_kk_files(
+        collect_files_with_ext(&root.join("tests"), "kk", None, &mut test_kk_files);
+        collect_files_with_ext(
             &root.join(SOURCE),
+            "kk",
             Some(&["-test.kk", "_test.kk"]),
-            &mut files,
+            &mut test_kk_files,
         );
+
+        // Collect `##` doc-tests from all non-test `src/**/*.kk` source files.
+        let mut all_src_kk = Vec::new();
+        collect_files_with_ext(&root.join(SOURCE), "kk", None, &mut all_src_kk);
+        for src_file in all_src_kk {
+            if !test_kk_files.contains(&src_file) {
+                doc_kk_files.push(src_file);
+            }
+        }
+
+        // If invoked on a standalone docs directory (not a package with `.kk` tests),
+        // also discover Markdown files containing fenced `kk` doctests.
+        if !is_pkg && test_kk_files.is_empty() && doc_kk_files.is_empty() {
+            collect_files_with_ext(&root, "md", None, &mut md_files);
+            collect_files_with_ext(&root, "markdown", None, &mut md_files);
+        }
     }
 
-    if files.is_empty() {
+    if test_kk_files.is_empty() && doc_kk_files.is_empty() && md_files.is_empty() {
         let _ = writeln!(out, "No KikkoScript test files found in '{}'", path.display());
         return Ok(TestRunSummary { cases: Vec::new() });
     }
 
     let mut all_cases = Vec::new();
-    for file in files {
+
+    for file in test_kk_files {
         let source = Source::path(&file)
             .map_err(|_| format!("Could not read test file '{}'", file.display()))?;
         let label = file
@@ -232,6 +306,35 @@ pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, Str
         all_cases.extend(run_test_source(&label, source));
     }
 
+    for file in doc_kk_files {
+        let contents = fs::read_to_string(&file)
+            .map_err(|_| format!("Could not read source file '{}'", file.display()))?;
+        let label = file
+            .strip_prefix(&display_base)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        for dt in run_kk_doctests(&label, &contents) {
+            all_cases.push(doctest_to_case(dt));
+        }
+    }
+
+    for file in md_files {
+        let markdown = fs::read_to_string(&file)
+            .map_err(|_| format!("Could not read Markdown file '{}'", file.display()))?;
+        let label = file
+            .strip_prefix(&display_base)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        all_cases.extend(run_markdown_file(&label, &markdown));
+    }
+
+    if all_cases.is_empty() {
+        let _ = writeln!(out, "No KikkoScript tests or doctests found in '{}'", path.display());
+        return Ok(TestRunSummary { cases: Vec::new() });
+    }
+
     let _ = writeln!(
         out,
         "running {} test{}",
@@ -239,7 +342,9 @@ pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, Str
         if all_cases.len() == 1 { "" } else { "s" }
     );
     for case in &all_cases {
-        if case.passed {
+        if case.ignored {
+            let _ = writeln!(out, "test {} ... ignored", case.name);
+        } else if case.passed {
             let _ = writeln!(out, "test {} ... ok", case.name);
         } else {
             let _ = writeln!(out, "test {} ... FAILED", case.name);
@@ -259,10 +364,11 @@ pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, Str
     };
     let _ = writeln!(
         out,
-        "\ntest result: {}. {} passed; {} failed",
+        "\ntest result: {}. {} passed; {} failed; {} ignored",
         status,
         summary.passed(),
-        summary.failed()
+        summary.failed(),
+        summary.ignored(),
     );
 
     Ok(summary)
@@ -307,6 +413,7 @@ test-failing = () -> {
         let summary = TestRunSummary { cases: results };
         assert_eq!(summary.passed(), 2);
         assert_eq!(summary.failed(), 1);
+        assert_eq!(summary.ignored(), 0);
 
         let failing = summary
             .cases
@@ -334,5 +441,59 @@ test-failing = () -> {
         assert_eq!(bad_res.len(), 1);
         assert!(!bad_res[0].passed);
         assert!(bad_res[0].detail.as_deref().unwrap().contains("Type mismatch"));
+    }
+
+    #[test]
+    fn markdown_and_kk_doc_comment_doctests_run_end_to_end() {
+        let md = r#"
+# Example Doc
+
+```kk
+assert-eq (inc 41, 42)
+```
+
+```kk,union
+val = if True { 10 } else { "ten" }
+assert (is-int val, "should be int")
+```
+
+```kk,compile_fail
+1 + "nope"
+```
+
+```kk,should_fail
+assert-eq (1, 2)
+```
+
+```kk,ignore
+this is skipped intentionally
+```
+"#;
+        let md_cases = run_markdown_file("example.md", md);
+        let summary = TestRunSummary { cases: md_cases };
+        assert_eq!(summary.passed(), 4);
+        assert_eq!(summary.failed(), 0);
+        assert_eq!(summary.ignored(), 1);
+
+        let kk_with_docs = Source::source(
+            r#"
+## Adds 10 to `n`.
+##
+## ```kk
+## assert-eq (add-ten 32, 42)
+## ```
+add-ten = n -> n + 10
+
+test-add-ten = () -> assert-eq (add-ten 0, 10)
+"#,
+        );
+        let kk_cases = run_test_source("lib.kk", kk_with_docs);
+        let kk_summary = TestRunSummary { cases: kk_cases };
+        assert_eq!(kk_summary.passed(), 2);
+        assert_eq!(kk_summary.failed(), 0);
+        assert!(kk_summary
+            .cases
+            .iter()
+            .any(|c| c.name.contains("doctest line 4")));
     }
 }

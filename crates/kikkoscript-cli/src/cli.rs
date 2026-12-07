@@ -42,7 +42,7 @@ pub enum Cli {
     Check(CheckOpts),
     /// Formats `.kk` source files in canonical KikkoScript style
     Fmt(FmtOpts),
-    /// Runs KikkoScript tests in a `.kk` file or package
+    /// Runs KikkoScript tests & doctests in a `.kk` file, `.md` doc, or package
     Test(Package),
     /// Runs the specified `.kk` file or package
     Run(Package),
@@ -64,7 +64,7 @@ SUBCOMMANDS:
     new [PATH]                               Creates a new KikkoScript package
     check [--types=hm|union] [--json] [PATH] Statically type-checks a `.kk` file or package
     fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
-    test [PATH]                              Runs KikkoScript tests in a `.kk` file or package
+    test [PATH]                              Runs tests & doctests (`.kk`, `##` docs, `.md`, or package)
     run [PATH]                               Runs the specified `.kk` file or package
     repl                                     Starts an interactive REPL with condition debugging
 

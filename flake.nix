@@ -31,6 +31,7 @@
               ./Cargo.toml
               ./Cargo.lock
               ./crates
+              ./docs/learn-kikkoscript-in-y-minutes.md
             ];
           };
 

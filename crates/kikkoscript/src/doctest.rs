@@ -1,0 +1,619 @@
+//! Built-in zero-dependency documentation testing (`doctest`) for KikkoScript.
+//!
+//! Extracts and executes fenced ```` ```kk ```` / ```` ```kikkoscript ````
+//! code blocks from:
+//! - Standalone Markdown files (e.g., `kk test docs/learn-kikkoscript-in-y-minutes.md`), and
+//! - `##` doc-comment blocks inside `.kk` source files (running each doc-test
+//!   against the definitions declared in that `.kk` file).
+//!
+//! Supported Rustdoc-style fence attributes (comma- or space-separated):
+//! - ```` ```kk ```` — type-check (HM) and execute in a fresh prelude fiber.
+//! - ```` ```kk,union ```` — type-check with Polar Algebraic Subtyping (`Simple-Sub`) and execute.
+//! - ```` ```kk,no_run ```` — statically type-check only (skip runtime execution).
+//! - ```` ```kk,compile_fail ```` — expect static compilation / type-checking to fail.
+//! - ```` ```kk,should_fail ```` — expect either compilation or runtime execution to fail.
+//! - ```` ```kk,ignore ```` — skip this snippet cleanly (reported as `ignored`).
+
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+use core::fmt::Write as _;
+
+use crate::{
+    common::{data::Data, effect::Effect as RaisedEffect, Source},
+    kernel::{Choice, Show, Write},
+    prelude::{compile_with_prelude, typecheck_with_prelude, typecheck_with_prelude_union},
+    vm::fiber::{Fiber, ResumeSignal, Step},
+};
+
+/// Default VM step budget per doctest to prevent runaway loops in docs.
+pub const DOCTEST_STEP_BUDGET: usize = 5_000_000;
+/// Default VM call-frame limit per doctest.
+pub const DOCTEST_MAX_FRAMES: usize = 1024;
+
+/// Execution & checking attributes parsed from a Markdown fence info string.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DocTestMode {
+    /// Skip checking and execution (`ignore`).
+    pub ignore: bool,
+    /// Statically check only; do not execute (`no_run` / `no-run`).
+    pub no_run: bool,
+    /// Expect static type-checking / compilation to fail (`compile_fail` / `compile-fail`).
+    pub compile_fail: bool,
+    /// Expect either compilation or runtime execution to fail (`should_fail` / `should-fail`).
+    pub should_fail: bool,
+    /// Use Polar Algebraic Subtyping (`Simple-Sub`) instead of HM (`union` / `simplesub`).
+    pub union_types: bool,
+}
+
+/// A single extracted KikkoScript documentation test snippet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocTest {
+    /// 1-based line number of the opening code fence in the originating file.
+    pub line: usize,
+    /// Extracted KikkoScript source code inside the fenced block.
+    pub code: String,
+    /// Parsed fence execution/typecheck modifiers.
+    pub mode: DocTestMode,
+}
+
+/// Execution status of a single documentation test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocTestOutcome {
+    Passed,
+    Ignored,
+    Failed(String),
+}
+
+/// Result of running a single extracted documentation test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocTestResult {
+    /// Human-readable case label (e.g., `docs/tour.md (doctest line 42)`).
+    pub name: String,
+    /// 1-based line number of the opening fence.
+    pub line: usize,
+    /// Pass / Ignore / Fail outcome.
+    pub outcome: DocTestOutcome,
+}
+
+impl DocTestResult {
+    pub fn is_passed(&self) -> bool {
+        matches!(self.outcome, DocTestOutcome::Passed)
+    }
+
+    pub fn is_ignored(&self) -> bool {
+        matches!(self.outcome, DocTestOutcome::Ignored)
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self.outcome, DocTestOutcome::Failed(_))
+    }
+
+    pub fn failure_detail(&self) -> Option<&str> {
+        match &self.outcome {
+            DocTestOutcome::Failed(detail) => Some(detail.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Parses a Markdown fenced code block info string (e.g. `kk,union,no_run`).
+/// Returns `None` if the block is not a KikkoScript (`kk` / `kikkoscript`) fence.
+fn parse_fence_info(info: &str) -> Option<DocTestMode> {
+    let mut parts = info
+        .trim()
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|tok| !tok.is_empty());
+
+    let lang = parts.next()?;
+    if !lang.eq_ignore_ascii_case("kk") && !lang.eq_ignore_ascii_case("kikkoscript") {
+        return None;
+    }
+
+    let mut mode = DocTestMode::default();
+    for attr in parts {
+        match attr.to_ascii_lowercase().as_str() {
+            "ignore" => mode.ignore = true,
+            "no_run" | "no-run" => mode.no_run = true,
+            "compile_fail" | "compile-fail" => mode.compile_fail = true,
+            "should_fail" | "should-fail" | "should_panic" | "should-panic" => {
+                mode.should_fail = true;
+            }
+            "union" | "simplesub" | "simple-sub" => mode.union_types = true,
+            _ => {}
+        }
+    }
+    Some(mode)
+}
+
+/// Inspects a trimmed line to see if it starts a CommonMark code fence (` ``` ` or `~~~`).
+/// Returns `(fence_char, fence_len, info_string)`.
+fn parse_opening_fence(trimmed: &str) -> Option<(char, usize, &str)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let fence_len = trimmed.chars().take_while(|&c| c == first).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = &trimmed[fence_len..];
+    // Per CommonMark, backtick fence info strings cannot contain backticks.
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, fence_len, info))
+}
+
+/// Returns `true` if `trimmed` is a valid closing fence for `(fence_char, fence_len)`.
+fn is_closing_fence(trimmed: &str, fence_char: char, min_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+    count >= min_len && trimmed[count..].trim().is_empty()
+}
+
+/// Strips up to `max_strip` leading whitespace characters (preserving relative indentation).
+fn strip_leading_indent(line: &str, max_strip: usize) -> &str {
+    let mut removed = 0;
+    let mut byte_idx = 0;
+    for (idx, ch) in line.char_indices() {
+        if removed >= max_strip || (ch != ' ' && ch != '\t') {
+            break;
+        }
+        removed += 1;
+        byte_idx = idx + ch.len_utf8();
+    }
+    &line[byte_idx..]
+}
+
+/// Shared CommonMark fenced-block extractor over `(1_based_line_no, text)` pairs.
+fn extract_from_numbered_lines(lines: &[(usize, &str)]) -> Vec<DocTest> {
+    struct ActiveFence {
+        fence_char: char,
+        fence_len: usize,
+        indent: usize,
+        start_line: usize,
+        mode: Option<DocTestMode>,
+        body: Vec<String>,
+    }
+
+    let mut out = Vec::new();
+    let mut active: Option<ActiveFence> = None;
+
+    for &(line_no, raw_line) in lines {
+        let trimmed = raw_line.trim_start_matches([' ', '\t']);
+        if let Some(mut fence) = active.take() {
+            if is_closing_fence(trimmed, fence.fence_char, fence.fence_len) {
+                if let Some(mode) = fence.mode {
+                    let mut code = fence.body.join("\n");
+                    if !code.is_empty() {
+                        code.push('\n');
+                    }
+                    out.push(DocTest {
+                        line: fence.start_line,
+                        code,
+                        mode,
+                    });
+                }
+            } else {
+                if fence.mode.is_some() {
+                    fence
+                        .body
+                        .push(strip_leading_indent(raw_line, fence.indent).to_string());
+                }
+                active = Some(fence);
+            }
+        } else if let Some((fence_char, fence_len, info)) = parse_opening_fence(trimmed) {
+            let indent = raw_line.len() - trimmed.len();
+            active = Some(ActiveFence {
+                fence_char,
+                fence_len,
+                indent,
+                start_line: line_no,
+                mode: parse_fence_info(info),
+                body: Vec::new(),
+            });
+        }
+    }
+
+    out
+}
+
+/// Extracts all KikkoScript (`kk` / `kikkoscript`) fenced code blocks from a
+/// Markdown document.
+pub fn extract_markdown_doctests(markdown: &str) -> Vec<DocTest> {
+    let numbered: Vec<(usize, &str)> = markdown
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| (idx + 1, line))
+        .collect();
+    extract_from_numbered_lines(&numbered)
+}
+
+/// Detects a Raku-style `Q:to/DELIM/` heredoc opening outside comments so
+/// Markdown headings inside string heredocs are never mistaken for `##` docs.
+fn detect_heredoc_delimiter(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if line[i..].starts_with("Q:to/") {
+            let rest = &line[i + 5..];
+            if let Some(end_slash) = rest.find('/') {
+                let delim = &rest[..end_slash];
+                if !delim.is_empty() && delim.chars().all(|c| !c.is_whitespace()) {
+                    return Some(delim.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts all fenced ```` ```kk ```` documentation tests from contiguous
+/// `##` doc-comment blocks inside a `.kk` source file.
+pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
+    let mut out = Vec::new();
+    let mut block: Vec<(usize, &str)> = Vec::new();
+    let mut heredoc_end: Option<String> = None;
+
+    for (idx, line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        if let Some(delim) = &heredoc_end {
+            if line.trim() == delim.as_str() {
+                heredoc_end = None;
+            }
+            continue;
+        }
+
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.starts_with("##") && !trimmed.starts_with("###") {
+            let after = &trimmed[2..];
+            let stripped = after.strip_prefix(' ').unwrap_or(after);
+            block.push((line_no, stripped));
+        } else {
+            if !block.is_empty() {
+                out.extend(extract_from_numbered_lines(&block));
+                block.clear();
+            }
+            if let Some(delim) = detect_heredoc_delimiter(line) {
+                heredoc_end = Some(delim);
+            }
+        }
+    }
+
+    if !block.is_empty() {
+        out.extend(extract_from_numbered_lines(&block));
+    }
+
+    out
+}
+
+/// Formats a rich failure message for unhandled conditions (rendering
+/// structured `actual` / `expected` diffs for `Assertion-Failed`).
+pub fn format_condition_failure(effect: &RaisedEffect) -> String {
+    if let Some(Data::Label(lbl)) = effect.data() {
+        let (tag, inner) = lbl.as_ref();
+        if tag == "Assertion-Failed" {
+            if let Data::Record(fields) = inner {
+                let msg = fields
+                    .get("message")
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "Assertion failed".to_string());
+                if let (Some(actual), Some(expected)) =
+                    (fields.get("actual"), fields.get("expected"))
+                {
+                    return format!("{}\n    actual:   {}\n    expected: {}", msg, actual, expected);
+                }
+                return msg;
+            }
+        }
+    }
+    effect.format_unhandled()
+}
+
+/// Handles standard pure/buffered effects (`Write`, `Show`, `Choice`, advisory
+/// `Warning`) in a `no_std + alloc` compatible way for doctest execution.
+fn handle_doctest_effect(effect: &mut RaisedEffect, out: &mut String) -> Option<Data> {
+    if let Some(Write(data)) = effect.matches::<Write>() {
+        let _ = write!(out, "{}", data);
+        return Some(Data::Unit);
+    }
+    if let Some(Show(data)) = effect.matches::<Show>() {
+        return Some(Data::string(format!("{}", data)));
+    }
+    if let Some(Choice { cond, then, other }) = effect.matches::<Choice>() {
+        return Some(if cond { then } else { other });
+    }
+    if effect.is_warning() {
+        return Some(Data::Unit);
+    }
+    None
+}
+
+fn check_and_compile(source: alloc::sync::Arc<Source>, union_types: bool) -> Result<crate::Closure, String> {
+    if union_types {
+        typecheck_with_prelude_union(alloc::sync::Arc::clone(&source))
+            .map_err(|e| e.to_string())?;
+    } else {
+        typecheck_with_prelude(alloc::sync::Arc::clone(&source)).map_err(|e| e.to_string())?;
+    }
+    compile_with_prelude(source).map_err(|e| e.to_string())
+}
+
+fn execute_doctest_closure(closure: crate::Closure) -> Result<Data, String> {
+    let mut fiber = Fiber::init(closure)
+        .with_step_budget(DOCTEST_STEP_BUDGET)
+        .with_max_frames(DOCTEST_MAX_FRAMES);
+    let mut captured = String::new();
+    let mut input: Option<ResumeSignal> = None;
+
+    loop {
+        match fiber.resume_signal(input) {
+            Ok(Step::Done(val)) => return Ok(val),
+            Ok(Step::Effect(mut eff)) => {
+                if let Some(val) = handle_doctest_effect(&mut eff, &mut captured) {
+                    input = Some(ResumeSignal::Value(val));
+                    continue;
+                }
+                return Err(format_condition_failure(&eff));
+            }
+            Err(trace) => return Err(trace.to_string()),
+        }
+    }
+}
+
+/// Runs a single [`DocTest`], optionally preceded by `preamble` (for `##`
+/// doc-comments embedded inside a `.kk` source file so examples can reference
+/// items defined in that file).
+pub fn run_doctest(label: &str, test: &DocTest, preamble: Option<&str>) -> DocTestResult {
+    let case_name = format!("{} (doctest line {})", label, test.line);
+    if test.mode.ignore {
+        return DocTestResult {
+            name: case_name,
+            line: test.line,
+            outcome: DocTestOutcome::Ignored,
+        };
+    }
+
+    let combined = match preamble {
+        Some(pre) if !pre.trim().is_empty() => format!("{}\n{}", pre, test.code),
+        _ => test.code.clone(),
+    };
+    let source = Source::named(&combined, &format!("{}:line {}", label, test.line));
+
+    let compiled = check_and_compile(source, test.mode.union_types);
+
+    if test.mode.compile_fail {
+        let outcome = match compiled {
+            Err(_) => DocTestOutcome::Passed,
+            Ok(_) => DocTestOutcome::Failed(
+                "doctest marked `compile_fail` unexpectedly compiled and type-checked".to_string(),
+            ),
+        };
+        return DocTestResult {
+            name: case_name,
+            line: test.line,
+            outcome,
+        };
+    }
+
+    let closure = match compiled {
+        Ok(c) => c,
+        Err(err) => {
+            let outcome = if test.mode.should_fail {
+                DocTestOutcome::Passed
+            } else {
+                DocTestOutcome::Failed(err)
+            };
+            return DocTestResult {
+                name: case_name,
+                line: test.line,
+                outcome,
+            };
+        }
+    };
+
+    if test.mode.no_run {
+        let outcome = if test.mode.should_fail {
+            DocTestOutcome::Failed(
+                "doctest marked `no_run,should_fail` unexpectedly compiled without error"
+                    .to_string(),
+            )
+        } else {
+            DocTestOutcome::Passed
+        };
+        return DocTestResult {
+            name: case_name,
+            line: test.line,
+            outcome,
+        };
+    }
+
+    let outcome = match execute_doctest_closure(closure) {
+        Ok(_) if test.mode.should_fail => DocTestOutcome::Failed(
+            "doctest marked `should_fail` unexpectedly succeeded without error".to_string(),
+        ),
+        Ok(_) => DocTestOutcome::Passed,
+        Err(_) if test.mode.should_fail => DocTestOutcome::Passed,
+        Err(err) => DocTestOutcome::Failed(err),
+    };
+
+    DocTestResult {
+        name: case_name,
+        line: test.line,
+        outcome,
+    }
+}
+
+/// Extracts and runs every KikkoScript doctest in a Markdown document.
+pub fn run_markdown_doctests(label: &str, markdown: &str) -> Vec<DocTestResult> {
+    extract_markdown_doctests(markdown)
+        .iter()
+        .map(|dt| run_doctest(label, dt, None))
+        .collect()
+}
+
+/// Extracts and runs every `##` doc-comment doctest inside a `.kk` source file,
+/// evaluating each snippet with that file's definitions in scope.
+pub fn run_kk_doctests(label: &str, source: &str) -> Vec<DocTestResult> {
+    let tests = extract_kk_doc_comment_tests(source);
+    if tests.is_empty() {
+        return Vec::new();
+    }
+
+    // Verify the enclosing `.kk` file itself compiles before running `compile_fail`
+    // or `should_fail` doctests against it, preventing false passes.
+    let parent_src = Source::named(source, label);
+    let hm_parent_err = typecheck_with_prelude(alloc::sync::Arc::clone(&parent_src))
+        .err()
+        .map(|e| e.to_string());
+
+    tests
+        .iter()
+        .map(|dt| {
+            if !dt.mode.ignore && !dt.mode.union_types {
+                if let Some(parent_err) = &hm_parent_err {
+                    return DocTestResult {
+                        name: format!("{} (doctest line {})", label, dt.line),
+                        line: dt.line,
+                        outcome: DocTestOutcome::Failed(format!(
+                            "enclosing file `{}` failed to compile:\n{}",
+                            label, parent_err
+                        )),
+                    };
+                }
+            }
+            run_doctest(label, dt, Some(source))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_markdown_fences_and_attributes_respecting_nesting() {
+        let md = r#"
+# Tour
+
+```kk
+assert-eq (1 + 1, 2)
+```
+
+```rust
+let ignored_rust = 1;
+```
+
+````markdown
+```kk
+this is inside an outer markdown fence and MUST NOT be extracted
+```
+````
+
+```kk,union
+x = if True { 1 } else { "two" }
+```
+
+```kk,no_run
+effect Host-Db
+Host-Db "ping"
+```
+
+```kk,compile_fail
+1 + "bad"
+```
+
+```kk,should_fail
+assert-eq (1, 2)
+```
+
+```kk,ignore
+broken syntax (((
+```
+"#;
+
+        let extracted = extract_markdown_doctests(md);
+        assert_eq!(extracted.len(), 6);
+        assert_eq!(extracted[0].line, 4);
+        assert_eq!(extracted[0].mode, DocTestMode::default());
+        assert!(extracted[1].mode.union_types);
+        assert!(extracted[2].mode.no_run);
+        assert!(extracted[3].mode.compile_fail);
+        assert!(extracted[4].mode.should_fail);
+        assert!(extracted[5].mode.ignore);
+
+        let results = run_markdown_doctests("tour.md", md);
+        assert_eq!(results.len(), 6);
+        assert!(results[0].is_passed(), "{:?}", results[0]);
+        assert!(results[1].is_passed(), "{:?}", results[1]);
+        assert!(results[2].is_passed(), "{:?}", results[2]);
+        assert!(results[3].is_passed(), "{:?}", results[3]);
+        assert!(results[4].is_passed(), "{:?}", results[4]);
+        assert!(results[5].is_ignored(), "{:?}", results[5]);
+    }
+
+    #[test]
+    fn extracts_and_runs_kk_doc_comment_tests_against_file_definitions() {
+        let kk = r#"
+## Doubles an integer.
+##
+## ```kk
+## assert-eq (double 21, 42)
+## ```
+##
+## Passing a String is rejected statically:
+##
+## ```kk,compile_fail
+## double "nope"
+## ```
+double = n: Int -> n * 2
+
+# Regular comment with a heredoc containing Markdown `##` must NOT be mistaken for a doctest:
+doc-str = Q:to/MD/
+    ## Not a doc-comment
+    ```kk
+    1 + "ignored-inside-heredoc"
+    ```
+    MD
+"#;
+
+        let extracted = extract_kk_doc_comment_tests(kk);
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].line, 4);
+        assert_eq!(extracted[1].line, 10);
+
+        let results = run_kk_doctests("math.kk", kk);
+        assert_eq!(results.len(), 2);
+        assert!(results[0].is_passed(), "{:?}", results[0]);
+        assert!(results[1].is_passed(), "{:?}", results[1]);
+    }
+}
