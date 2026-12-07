@@ -328,6 +328,7 @@ pub enum Sugar<T> {
     Keyword(ResIden),
     Spread(Box<T>),        // `..rest` inside list patterns
     OpenRecord(Vec<(String, T)>), // `{ x: Int, .. }` open structural record type
+    Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
     Is(Box<T>, Box<T>),    // expr, type
     Comp(Box<T>, Box<T>),  // arg, function
     Field(Box<T>, Box<T>), // struct, field
@@ -612,6 +613,28 @@ impl TypeExpr {
             AST::Lambda(Lambda { arg, body }) => {
                 let arg_ty = TypeExpr::try_from_pattern(arg)?;
                 // Support both `(() -> Int / Condition)` and `((() -> Int) / Condition)`.
+                match body.item {
+                    AST::Base(Base::BinOp(BinOp::Div, ret_ast, eff_ast)) => {
+                        let ret_ty = TypeExpr::try_from_ast(*ret_ast)?;
+                        let effs = parse_effect_list(*eff_ast)?;
+                        TypeExpr::Function {
+                            arg: Box::new(arg_ty),
+                            ret: Box::new(ret_ty),
+                            effects: Some(effs),
+                        }
+                    }
+                    other => {
+                        let ret_ty = TypeExpr::try_from_ast(Spanned::new(other, body.span))?;
+                        TypeExpr::Function {
+                            arg: Box::new(arg_ty),
+                            ret: Box::new(ret_ty),
+                            effects: None,
+                        }
+                    }
+                }
+            }
+            AST::Sugar(Sugar::Arrow(lhs, body)) => {
+                let arg_ty = TypeExpr::try_from_ast(*lhs)?;
                 match body.item {
                     AST::Base(Base::BinOp(BinOp::Div, ret_ast, eff_ast)) => {
                         let ret_ty = TypeExpr::try_from_ast(*ret_ast)?;

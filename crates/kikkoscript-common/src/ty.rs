@@ -217,6 +217,10 @@ pub enum Ty {
         id: u64,
         name: String,
     },
+    /// Rigid skolem type constant (used when checking universally quantified
+    /// protocol extensions such as `extend Any`, `extend List`, or `extend Tree`
+    /// so method bodies cannot unsoundly assume concrete element/target types).
+    Skolem(u64, String),
 }
 
 /// Polymorphic type scheme (`forall a b r e. ty`).
@@ -224,6 +228,9 @@ pub enum Ty {
 pub struct Scheme {
     pub ty_vars: Vec<(TyVarId, VarKind)>,
     pub row_vars: Vec<RowVarId>,
+    /// Qualified homogeneity predicates `(row_var, elem_ty)` asserting that
+    /// every field in `row_var` must unify with `elem_ty` (e.g. `record-to-map`).
+    pub homogeneous_rows: Vec<(RowVarId, Ty)>,
     pub ty: Ty,
 }
 
@@ -232,6 +239,7 @@ impl Scheme {
         Scheme {
             ty_vars: Vec::new(),
             row_vars: Vec::new(),
+            homogeneous_rows: Vec::new(),
             ty,
         }
     }
@@ -531,6 +539,7 @@ impl PrettyPrinter {
                 )
             }
             Ty::ProtocolHandle { name, .. } => format!("Protocol {}", name),
+            Ty::Skolem(_, name) => name.clone(),
         }
     }
 
@@ -618,6 +627,6 @@ fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
             count_eff_vars_in_ty(arg, counts);
             count_eff_vars_in_ty(ret, counts);
         }
-        Ty::ProtocolHandle { .. } => {}
+        Ty::ProtocolHandle { .. } | Ty::Skolem(_, _) => {}
     }
 }

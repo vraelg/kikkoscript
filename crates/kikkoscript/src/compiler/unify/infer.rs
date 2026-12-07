@@ -18,7 +18,7 @@ use crate::{
 
 use super::{
     decls::{collect_sst_refs, is_non_expansive, pattern_has_mut},
-    RowVarState, Unifier,
+    Unifier,
 };
 
 impl Unifier {
@@ -55,7 +55,7 @@ impl Unifier {
                             span,
                         )
                     })?;
-                    Ok(self.instantiate(&scheme))
+                    self.instantiate(&scheme, span)
                 }
 
                 // In hoisted SST, bound labels (such as `effect Write`) have
@@ -121,49 +121,24 @@ impl Unifier {
                         updated_vals.push((name.clone(), self.infer(val, eff)?));
                     }
 
+                    // Leijen Scoped Labels: `{ ..base, k: v }` extends or shadows
+                    // `base`'s row on the outside without requiring `k` to exist
+                    // on `base`, preserving all untouched fields in `tail`!
                     let (mut result_fields, tail) = match self.prune_ty(&base_ty) {
                         Ty::Record(row) => self.flatten_field_row(&row),
                         _ => (BTreeMap::new(), Some(self.fresh_field_row_var())),
                     };
-                    // For open record parameters (`{ ..rec, k: v }`), split any
-                    // updated key not yet observed on `base` out of its row tail
-                    // so Rémy row disjointness is preserved and `a -> a` updates
-                    // never form a self-referential row cycle. Closed records
-                    // (`tail == None`) may freely extend with new fields.
-                    let out_tail = if let Some(base_tail) = tail {
-                        let mut extra_on_base = BTreeMap::new();
-                        for (name, _) in &updated_vals {
-                            if !result_fields.contains_key(name) {
-                                extra_on_base
-                                    .insert(name.clone(), self.fresh_ty_var(VarKind::Any));
-                            }
-                        }
-                        if extra_on_base.is_empty() {
-                            Some(base_tail)
-                        } else {
-                            let rest_tail = self.fresh_field_row_var();
-                            let min_lvl = self.row_level(base_tail);
-                            self.row_vars[rest_tail.0] =
-                                RowVarState::UnboundField { level: min_lvl };
-                            self.row_vars[base_tail.0] = RowVarState::LinkField(
-                                FieldRow::from_fields(extra_on_base, Some(rest_tail)),
-                            );
-                            Some(rest_tail)
-                        }
-                    } else {
-                        None
-                    };
                     for (name, val_ty) in updated_vals {
                         result_fields.insert(name, val_ty);
                     }
-                    Ok(Ty::Record(FieldRow::from_fields(result_fields, out_tail)))
+                    Ok(Ty::Record(FieldRow::from_fields(result_fields, tail)))
                 }
 
                 Base::Field(rec, field) => {
                     // Preserve polymorphic schemes when projecting directly from
                     // a statically known module (e.g. `m.id 1`, `m.id "hi"`).
                     if let Some(scheme) = self.lookup_module_field_scheme(rec, field) {
-                        return Ok(self.instantiate(&scheme));
+                        return self.instantiate(&scheme, span);
                     }
                     let rec_ty = self.infer(rec, eff)?;
                     let field_ty = self.fresh_ty_var(VarKind::Any);
@@ -330,7 +305,7 @@ impl Unifier {
         let mut defined_at: HashMap<UniqueSymbol, usize> = HashMap::new();
         for (idx, stmt) in stmts.iter().enumerate() {
             if let SST::Base(Base::Assign(pat, _)) = &stmt.item {
-                if let Pattern::Symbol(sym) = pat.item {
+                if let Some(sym) = single_pattern_sym(&pat.item) {
                     defined_at.entry(sym).or_insert(idx);
                 }
             }
@@ -366,10 +341,17 @@ impl Unifier {
         for stmt in stmts {
             if forward_group_active {
                 if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
-                    if let Pattern::Symbol(sym) = pat.item {
+                    if let Some(sym) = single_pattern_sym(&pat.item) {
                         if forward_syms.contains(&sym) {
                             let existing = self.env[&sym].ty.clone();
                             let rhs_ty = self.infer(expr, eff)?;
+                            if let Pattern::Typed(_, ann) = &pat.item {
+                                self.ann_var_scopes.push(HashMap::new());
+                                let ann_ty = self.resolve_type_expr(ann);
+                                self.ann_var_scopes.pop();
+                                let ann_ty = ann_ty?;
+                                self.unify(&rhs_ty, &ann_ty, &ann.span)?;
+                            }
                             self.unify(&existing, &rhs_ty, &stmt.span)?;
                             if is_non_expansive(expr) && !self.mutable_symbols.contains(&sym) {
                                 forward_pending_gen.push((sym, existing));
@@ -381,7 +363,7 @@ impl Unifier {
                                 self.level -= 1;
                                 forward_group_active = false;
                                 for (gsym, gty) in forward_pending_gen.drain(..) {
-                                    let scheme = self.generalize(&gty);
+                                    let scheme = self.generalize_checked(&gty, &stmt.span)?;
                                     self.env.insert(gsym, scheme);
                                 }
                             }
@@ -530,7 +512,7 @@ impl Unifier {
 
             if non_exp {
                 self.level -= 1;
-                let scheme = self.generalize(&rhs_ty);
+                let scheme = self.generalize_checked(&rhs_ty, &pat.span)?;
                 self.env.insert(sym, scheme);
             } else {
                 self.clamp_levels(&rhs_ty, self.level);
@@ -559,7 +541,7 @@ impl Unifier {
         if non_exp {
             self.level -= 1;
             for (sym, ty) in bound {
-                let scheme = self.generalize(&ty);
+                let scheme = self.generalize_checked(&ty, &pat.span)?;
                 self.env.insert(sym, scheme);
             }
         } else {
@@ -828,11 +810,11 @@ impl Unifier {
                 pure_fn(self, Ty::Tuple(vec![Ty::Record(row), Ty::String]), Ty::Bool)
             }
             Builtin::RecordToMap => {
-                let row = self.fresh_field_row();
                 let v = self.fresh_ty_var(VarKind::Any);
+                let row_var = self.fresh_homogeneous_field_row_var(v.clone());
                 pure_fn(
                     self,
-                    Ty::Record(row),
+                    Ty::Record(FieldRow::Var(row_var)),
                     Ty::Map(Box::new(Ty::String), Box::new(v)),
                 )
             }
@@ -1089,7 +1071,7 @@ impl Unifier {
                 .get(unique)
                 .cloned()
                 .unwrap_or_else(|| Scheme::mono(self.fresh_ty_var(VarKind::Any)));
-            let field_ty = self.instantiate(&scheme);
+            let field_ty = self.instantiate(&scheme, &sm.body.span)?;
             record_fields.insert(name.clone(), field_ty);
             export_schemes.insert(name.clone(), scheme);
             if let Some(sub) = self.module_schemes.get(unique) {
@@ -1114,15 +1096,9 @@ impl Unifier {
         // Soundness check for `record-to-map` and `seal-protocol` calls:
         if let SST::Base(Base::Builtin(Builtin::RecordToMap)) = &fun.item {
             let arg_ty = self.infer(arg, eff)?;
-            let open_row = self.fresh_field_row();
-            self.unify(&arg_ty, &Ty::Record(open_row), &arg.span)?;
             let val_ty = self.fresh_ty_var(VarKind::Any);
-            if let Ty::Record(row) = self.prune_ty(&arg_ty) {
-                let (fields, _) = self.flatten_field_row(&row);
-                for field_ty in fields.values() {
-                    self.unify(field_ty, &val_ty, &arg.span)?;
-                }
-            }
+            let hom_row = FieldRow::Var(self.fresh_homogeneous_field_row_var(val_ty.clone()));
+            self.unify(&arg_ty, &Ty::Record(hom_row), &arg.span)?;
             return Ok(Ty::Map(Box::new(Ty::String), Box::new(val_ty)));
         }
         if let SST::Base(Base::Builtin(Builtin::SealProtocol)) = &fun.item {
@@ -1183,7 +1159,7 @@ impl Unifier {
                     }
                 }
                 let scheme = self.env[sym].clone();
-                let fn_ty = self.instantiate(&scheme);
+                let fn_ty = self.instantiate(&scheme, span)?;
                 let ret_ty = self.fresh_ty_var(VarKind::Any);
                 let expected = Ty::Function {
                     arg: Box::new(arg_ty),
@@ -1279,7 +1255,7 @@ impl Unifier {
                 .any(|a| matches!(a.pattern.item, Pattern::Label(_, _)));
         let has_catch_all = arms
             .iter()
-            .any(|a| matches!(a.pattern.item, Pattern::Wildcard | Pattern::Symbol(_)));
+            .any(|a| a.guard.is_none() && is_unconditional_wildcard(&a.pattern.item));
 
         if has_label_arm {
             let mut variant_fields: BTreeMap<String, Ty> = BTreeMap::new();
@@ -1411,15 +1387,18 @@ impl Unifier {
                 effect: outer_eff.clone(),
             };
             self.level -= 1;
-            let inv_scheme = self.generalize(&inv_fn);
+            let inv_scheme = self.generalize_checked(&inv_fn, span)?;
             self.env.insert(sh.caps.invoke_restart, inv_scheme);
 
+            let arm_irrefutable = is_irrefutable_handle_pattern(&arm.pattern.item);
             let (resume_arg_ty, decline_eff) = match &arm.matcher {
                 HandleArmMatch::Effect(eff_expr) => {
                     let eff_handle_ty = self.infer(eff_expr, outer_eff)?;
                     match self.prune_ty(&eff_handle_ty) {
                         Ty::EffectHandle { tag, arg, ret } => {
-                            discharged.insert(tag.clone());
+                            if arm_irrefutable {
+                                discharged.insert(tag.clone());
+                            }
                             let mut bound = Vec::new();
                             self.bind_pattern(&arm.pattern, &arg, &mut bound, true)?;
                             for (sym, ty) in bound {
@@ -1443,8 +1422,10 @@ impl Unifier {
                     }
                 }
                 HandleArmMatch::AnyCondition => {
-                    discharged.insert(EffectTag::condition());
-                    discharged.insert(EffectTag::warning());
+                    if arm_irrefutable {
+                        discharged.insert(EffectTag::condition());
+                        discharged.insert(EffectTag::warning());
+                    }
                     let cond_ty = self.fresh_ty_var(VarKind::Any);
                     let mut bound = Vec::new();
                     self.bind_pattern(&arm.pattern, &cond_ty, &mut bound, true)?;
@@ -1458,7 +1439,9 @@ impl Unifier {
                     (self.fresh_ty_var(VarKind::Any), decline_eff)
                 }
                 HandleArmMatch::AnyWarning => {
-                    discharged.insert(EffectTag::warning());
+                    if arm_irrefutable {
+                        discharged.insert(EffectTag::warning());
+                    }
                     let warn_ty = self.fresh_ty_var(VarKind::Any);
                     let mut bound = Vec::new();
                     self.bind_pattern(&arm.pattern, &warn_ty, &mut bound, true)?;
@@ -1613,5 +1596,36 @@ impl Unifier {
             }
             Pattern::Chain(_) => Err(Syntax::error("Chained patterns are not supported", span)),
         }
+    }
+}
+
+fn single_pattern_sym(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
+    match pat {
+        Pattern::Symbol(sym) => Some(*sym),
+        Pattern::Typed(inner, _) => single_pattern_sym(&inner.item),
+        _ => None,
+    }
+}
+
+fn is_unconditional_wildcard(pat: &Pattern<UniqueSymbol>) -> bool {
+    match pat {
+        Pattern::Wildcard | Pattern::Symbol(_) => true,
+        Pattern::Typed(inner, _) => is_unconditional_wildcard(&inner.item),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff a `handle` arm pattern matches every payload of its
+/// well-typed effect unconditionally, allowing the effect to be statically
+/// discharged from the body's effect row.
+fn is_irrefutable_handle_pattern(pat: &Pattern<UniqueSymbol>) -> bool {
+    match pat {
+        Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(Lit::Unit) => true,
+        Pattern::Typed(inner, _) => is_irrefutable_handle_pattern(&inner.item),
+        Pattern::Tuple(elems) => elems.iter().all(|e| is_irrefutable_handle_pattern(&e.item)),
+        Pattern::Record(fields) => fields
+            .iter()
+            .all(|(_, p)| is_irrefutable_handle_pattern(&p.item)),
+        Pattern::Lit(_) | Pattern::Label(_, _) | Pattern::List { .. } | Pattern::Chain(_) => false,
     }
 }

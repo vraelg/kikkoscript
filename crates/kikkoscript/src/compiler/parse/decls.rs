@@ -126,7 +126,7 @@ impl Parser {
             TypeDeclBody::Adt(variants)
         } else {
             let mut rhs_idx = 0;
-            let rhs_ast = self.expr(rhs, &mut rhs_idx, Prec::None)?;
+            let rhs_ast = self.expr_in_type_mode(rhs, &mut rhs_idx, Prec::None)?;
             if rhs_idx < rhs.len() {
                 return Err(Syntax::error(
                     "Unexpected trailing tokens in `type` alias definition",
@@ -260,7 +260,7 @@ impl Parser {
                 }
                 let ty_tokens = &entry[2..];
                 let mut ty_idx = 0;
-                let ty_ast = self.expr(ty_tokens, &mut ty_idx, Prec::None)?;
+                let ty_ast = self.expr_in_type_mode(ty_tokens, &mut ty_idx, Prec::None)?;
                 if ty_idx < ty_tokens.len() {
                     return Err(Syntax::error(
                         &format!(
@@ -512,7 +512,8 @@ impl Parser {
                 None
             } else {
                 let mut payload_idx = 0;
-                let payload_ast = self.expr(&slice[1..], &mut payload_idx, Prec::None)?;
+                let payload_ast =
+                    self.expr_in_type_mode(&slice[1..], &mut payload_idx, Prec::None)?;
                 if payload_idx < slice.len() - 1 {
                     return Err(Syntax::error(
                         "Unexpected trailing tokens in variant constructor payload type",

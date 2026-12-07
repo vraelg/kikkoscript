@@ -331,29 +331,27 @@ final-cfg = base |> with-tls |> with-metrics |> with-firewall
     );
 
     // Test B2 (Polymorphic brand-new field EXTENSION): `base` does NOT declare `tls`
-    // upfront; `with-tls` tries to add a brand-new field to an abstract open `cfg`.
+    // upfront; `with-tls` adds a brand-new field to an abstract open `cfg`.
     let extend_pipeline = r#"
 with-tls = cfg -> { ..cfg, tls: True, port: 443 }
 base = { host: "api.kikko.internal", port: 80, workers: 8 }
 final-cfg = base |> with-tls
 (final-cfg.host, final-cfg.tls)
 "#;
-    let hm_b2 = typecheck_with_prelude(src(extend_pipeline));
+    let hm_b2 = typecheck_with_prelude(src(extend_pipeline))
+        .expect("HM with Leijen Scoped Labels must handle polymorphic record extension");
+    assert_eq!(hm_b2.to_string(), "(String, Bool)");
     let sub_b2 = typecheck_with_prelude_union(src(extend_pipeline));
     assert!(
-        hm_b2.is_err(),
-        "Current Rémy row-splitting HM requires updated keys on abstract `cfg` to pre-exist (no lacks constraints yet)"
-    );
-    assert!(
         sub_b2.is_err(),
-        "Pure Simple-Sub also loses `.host` across polymorphic RecordUpdate"
+        "Pure Simple-Sub still loses `.host` across polymorphic RecordUpdate until Commit 7"
     );
 
     println!(
-        "\n=== TEST B (Kikko/NixOS 3-Stage Config Pipeline) ===\n[B1 Override Pipeline]\n  HM inferred: {}\n  Simple-Sub error:\n{}\n[B2 Polymorphic Extension Pipeline]\n  HM error:\n{}\n  Simple-Sub error:\n{}\n",
+        "\n=== TEST B (Kikko/NixOS 3-Stage Config Pipeline) ===\n[B1 Override Pipeline]\n  HM inferred: {}\n  Simple-Sub error:\n{}\n[B2 Polymorphic Extension Pipeline]\n  HM inferred: {}\n  Simple-Sub error:\n{}\n",
         hm_b1,
         sub_b1_err,
-        hm_b2.unwrap_err(),
+        hm_b2,
         sub_b2.unwrap_err(),
     );
 }

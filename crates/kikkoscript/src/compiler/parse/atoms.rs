@@ -146,13 +146,20 @@ impl Parser {
         Ok(Spanned::new(make_ast(left, right), combined))
     }
 
-    /// Parses a lambda definition, associates right.
+    /// Parses a lambda definition (`pat -> body`) or a type-level function arrow
+    /// (`(Int -> Int) -> Int`, `Map String Int -> Int`, `{ x: Int, .. } -> Int`),
+    /// associating right.
     pub(super) fn lambda(
         &mut self,
         left: Spanned<AST>,
         trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
+        if self.in_type_expr {
+            return self.binop(left, trees, trees_idx, false, ResOp::Lambda, |l, r| {
+                AST::Sugar(Sugar::Arrow(Box::new(l), Box::new(r)))
+            });
+        }
         let pattern = self.ast_to_pattern(left)?;
         self.binop(pattern, trees, trees_idx, false, ResOp::Lambda, |l, r| {
             AST::Lambda(Lambda::new(l, r))

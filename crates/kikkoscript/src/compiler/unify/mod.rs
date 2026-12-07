@@ -87,9 +87,23 @@ enum TyVarState {
     Link(Ty),
 }
 
+/// Hard step budget for `Unifier::unify` to stop adversarial exponential HM
+/// type blowup (`f x = (x, x)` chains) cleanly before OOM.
+pub(super) const MAX_UNIFY_STEPS: usize = 200_000;
+/// Hard node-count cap when resolving, generalizing, or instantiating a type.
+const MAX_RESOLVE_NODES: usize = 20_000;
+
 #[derive(Debug, Clone)]
 enum RowVarState {
-    UnboundField { level: usize },
+    UnboundField {
+        level: usize,
+        /// Optional homogeneity constraint (set by `record-to-map`): every
+        /// field unified into this row must unify with this element type.
+        homogeneous: Option<Ty>,
+    },
+    /// Rigid skolem field row (used for `extend Record with Proto` so method
+    /// bodies cannot assume arbitrary fields exist on every `Record`).
+    SkolemField { name: String },
     LinkField(FieldRow),
     UnboundEffect { level: usize },
     LinkEffect(EffectRow),
@@ -101,6 +115,8 @@ pub struct Unifier {
     row_vars: Vec<RowVarState>,
     level: usize,
     next_effect_id: u64,
+    next_skolem_id: u64,
+    unify_steps: usize,
     /// Lexical type environment mapping hoisted `UniqueSymbol`s to polymorphic schemes.
     env: HashMap<UniqueSymbol, Scheme>,
     /// Polymorphic export schemes for statically known `mod { ... }` bindings.
@@ -137,6 +153,8 @@ impl Unifier {
             row_vars: Vec::new(),
             level: 0,
             next_effect_id: 100,
+            next_skolem_id: 1,
+            unify_steps: 0,
             env: HashMap::new(),
             module_schemes: HashMap::new(),
             nested_module_schemes: HashMap::new(),
@@ -208,7 +226,7 @@ impl Unifier {
         let ty = unifier.infer(target, &root_eff)?;
         unifier.level -= 1;
 
-        let scheme = unifier.generalize(&ty);
+        let scheme = unifier.generalize_checked(&ty, &target.span)?;
         let resolved_eff = unifier.resolve_effect_row(&root_eff);
         let (effects, _) = resolved_eff.flatten();
 
@@ -230,7 +248,7 @@ impl Unifier {
             &mut eff_row_map,
         );
         self.level -= 1;
-        self.generalize(&instantiated)
+        self.generalize_unbounded(&instantiated)
     }
 
     fn refresh_template_ty(
@@ -249,7 +267,8 @@ impl Unifier {
             | Ty::String
             | Ty::Bytes
             | Ty::FloatArray
-            | Ty::ProtocolHandle { .. } => ty.clone(),
+            | Ty::ProtocolHandle { .. }
+            | Ty::Skolem(_, _) => ty.clone(),
             Ty::Var(id) => ty_map
                 .entry(*id)
                 .or_insert_with(|| self.fresh_ty_var(VarKind::Any))
@@ -355,7 +374,9 @@ impl Unifier {
         let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
+        unifier.level += 1;
         let ty = unifier.infer(sst, &root_eff)?;
+        unifier.level -= 1;
 
         let mut named = HashMap::new();
         if let SST::Base(Base::Block(stmts)) = &sst.item {
@@ -384,7 +405,7 @@ impl Unifier {
             }
         }
 
-        let scheme = unifier.generalize(&ty);
+        let scheme = unifier.generalize_checked(&ty, &sst.span)?;
         let resolved_eff = unifier.resolve_effect_row(&root_eff);
         let (effects, _) = resolved_eff.flatten();
 
@@ -406,16 +427,43 @@ impl Unifier {
 
     fn fresh_field_row(&mut self) -> FieldRow {
         let id = RowVarId(self.row_vars.len());
-        self.row_vars
-            .push(RowVarState::UnboundField { level: self.level });
+        self.row_vars.push(RowVarState::UnboundField {
+            level: self.level,
+            homogeneous: None,
+        });
         FieldRow::Var(id)
     }
 
     fn fresh_field_row_var(&mut self) -> RowVarId {
         let id = RowVarId(self.row_vars.len());
-        self.row_vars
-            .push(RowVarState::UnboundField { level: self.level });
+        self.row_vars.push(RowVarState::UnboundField {
+            level: self.level,
+            homogeneous: None,
+        });
         id
+    }
+
+    fn fresh_homogeneous_field_row_var(&mut self, elem_ty: Ty) -> RowVarId {
+        let id = RowVarId(self.row_vars.len());
+        self.row_vars.push(RowVarState::UnboundField {
+            level: self.level,
+            homogeneous: Some(elem_ty),
+        });
+        id
+    }
+
+    fn fresh_skolem(&mut self, name: &str) -> Ty {
+        let id = self.next_skolem_id;
+        self.next_skolem_id += 1;
+        Ty::Skolem(id, name.to_string())
+    }
+
+    fn fresh_skolem_field_row(&mut self, name: &str) -> FieldRow {
+        let rv = RowVarId(self.row_vars.len());
+        self.row_vars.push(RowVarState::SkolemField {
+            name: name.to_string(),
+        });
+        FieldRow::Var(rv)
     }
 
     fn fresh_effect_row(&mut self) -> EffectRow {
@@ -449,6 +497,15 @@ impl Unifier {
     }
 
     fn resolve_ty(&self, ty: &Ty) -> Ty {
+        let mut budget = MAX_RESOLVE_NODES;
+        self.resolve_ty_bounded(ty, &mut budget)
+    }
+
+    fn resolve_ty_bounded(&self, ty: &Ty, budget: &mut usize) -> Ty {
+        if *budget == 0 {
+            return Ty::Named("...".to_string(), Vec::new());
+        }
+        *budget -= 1;
         match self.prune_ty(ty) {
             Ty::Unit => Ty::Unit,
             Ty::Int => Ty::Int,
@@ -459,34 +516,46 @@ impl Unifier {
             Ty::Bytes => Ty::Bytes,
             Ty::FloatArray => Ty::FloatArray,
             Ty::Var(id) => Ty::Var(id),
-            Ty::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| self.resolve_ty(e)).collect()),
-            Ty::List(elem) => Ty::List(Box::new(self.resolve_ty(&elem))),
-            Ty::Map(k, v) => Ty::Map(Box::new(self.resolve_ty(&k)), Box::new(self.resolve_ty(&v))),
-            Ty::Set(elem) => Ty::Set(Box::new(self.resolve_ty(&elem))),
+            Ty::Tuple(elems) => Ty::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.resolve_ty_bounded(e, budget))
+                    .collect(),
+            ),
+            Ty::List(elem) => Ty::List(Box::new(self.resolve_ty_bounded(&elem, budget))),
+            Ty::Map(k, v) => Ty::Map(
+                Box::new(self.resolve_ty_bounded(&k, budget)),
+                Box::new(self.resolve_ty_bounded(&v, budget)),
+            ),
+            Ty::Set(elem) => Ty::Set(Box::new(self.resolve_ty_bounded(&elem, budget))),
             Ty::Function { arg, ret, effect } => Ty::Function {
-                arg: Box::new(self.resolve_ty(&arg)),
-                ret: Box::new(self.resolve_ty(&ret)),
+                arg: Box::new(self.resolve_ty_bounded(&arg, budget)),
+                ret: Box::new(self.resolve_ty_bounded(&ret, budget)),
                 effect: self.resolve_effect_row(&effect),
             },
-            Ty::Record(row) => Ty::Record(self.resolve_field_row(&row)),
-            Ty::Variant(row) => Ty::Variant(self.resolve_field_row(&row)),
-            Ty::Named(name, args) => {
-                Ty::Named(name, args.iter().map(|a| self.resolve_ty(a)).collect())
-            }
+            Ty::Record(row) => Ty::Record(self.resolve_field_row_bounded(&row, budget)),
+            Ty::Variant(row) => Ty::Variant(self.resolve_field_row_bounded(&row, budget)),
+            Ty::Named(name, args) => Ty::Named(
+                name,
+                args.iter()
+                    .map(|a| self.resolve_ty_bounded(a, budget))
+                    .collect(),
+            ),
             Ty::EffectHandle { tag, arg, ret } => Ty::EffectHandle {
                 tag,
-                arg: Box::new(self.resolve_ty(&arg)),
-                ret: Box::new(self.resolve_ty(&ret)),
+                arg: Box::new(self.resolve_ty_bounded(&arg, budget)),
+                ret: Box::new(self.resolve_ty_bounded(&ret, budget)),
             },
             Ty::ProtocolHandle { id, name } => Ty::ProtocolHandle { id, name },
+            Ty::Skolem(id, name) => Ty::Skolem(id, name),
         }
     }
 
-    fn resolve_field_row(&self, row: &FieldRow) -> FieldRow {
+    fn resolve_field_row_bounded(&self, row: &FieldRow, budget: &mut usize) -> FieldRow {
         let (fields, tail) = self.flatten_field_row(row);
         let resolved_fields = fields
             .into_iter()
-            .map(|(k, v)| (k, self.resolve_ty(&v)))
+            .map(|(k, v)| (k, self.resolve_ty_bounded(&v, budget)))
             .collect();
         FieldRow::from_fields(resolved_fields, tail)
     }
@@ -515,15 +584,22 @@ impl Unifier {
         // always displays `Num a => ...` / `Add a => ...` accurately.
         let mut free_ty = Vec::new();
         let mut free_row = Vec::new();
-        self.collect_unbound_vars(&ty, 0, &mut free_ty, &mut free_row);
+        let mut budget = MAX_RESOLVE_NODES;
+        self.collect_unbound_vars(&ty, 0, &mut free_ty, &mut free_row, &mut budget);
         for (id, kind) in free_ty {
             if seen_ty.insert(id) {
                 ty_vars.push((id, kind));
             }
         }
+        let homogeneous_rows = scheme
+            .homogeneous_rows
+            .iter()
+            .map(|(rv, ety)| (*rv, self.resolve_ty(ety)))
+            .collect();
         Scheme {
             ty_vars,
             row_vars: scheme.row_vars.clone(),
+            homogeneous_rows,
             ty,
         }
     }
@@ -536,7 +612,9 @@ impl Unifier {
                 FieldRow::Empty => return (fields, None),
                 FieldRow::Var(id) => match &self.row_vars[id.0] {
                     RowVarState::LinkField(next) => cur = next.clone(),
-                    RowVarState::UnboundField { .. } => return (fields, Some(id)),
+                    RowVarState::UnboundField { .. } | RowVarState::SkolemField { .. } => {
+                        return (fields, Some(id))
+                    }
                     _ => unreachable!("FieldRow variable linked to non-field row"),
                 },
                 FieldRow::Extend { label, ty, tail } => {
@@ -576,7 +654,12 @@ impl Unifier {
         min_level_exclusive: usize,
         ty_out: &mut Vec<(TyVarId, VarKind)>,
         row_out: &mut Vec<RowVarId>,
+        budget: &mut usize,
     ) {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
         match self.prune_ty(ty) {
             Ty::Unit
             | Ty::Int
@@ -595,19 +678,19 @@ impl Unifier {
             }
             Ty::Tuple(elems) => {
                 for e in &elems {
-                    self.collect_unbound_vars(e, min_level_exclusive, ty_out, row_out);
+                    self.collect_unbound_vars(e, min_level_exclusive, ty_out, row_out, budget);
                 }
             }
             Ty::List(elem) | Ty::Set(elem) => {
-                self.collect_unbound_vars(&elem, min_level_exclusive, ty_out, row_out);
+                self.collect_unbound_vars(&elem, min_level_exclusive, ty_out, row_out, budget);
             }
             Ty::Map(k, v) => {
-                self.collect_unbound_vars(&k, min_level_exclusive, ty_out, row_out);
-                self.collect_unbound_vars(&v, min_level_exclusive, ty_out, row_out);
+                self.collect_unbound_vars(&k, min_level_exclusive, ty_out, row_out, budget);
+                self.collect_unbound_vars(&v, min_level_exclusive, ty_out, row_out, budget);
             }
             Ty::Function { arg, ret, effect } => {
-                self.collect_unbound_vars(&arg, min_level_exclusive, ty_out, row_out);
-                self.collect_unbound_vars(&ret, min_level_exclusive, ty_out, row_out);
+                self.collect_unbound_vars(&arg, min_level_exclusive, ty_out, row_out, budget);
+                self.collect_unbound_vars(&ret, min_level_exclusive, ty_out, row_out, budget);
                 let (_, tail) = self.flatten_effect_row(&effect);
                 if let Some(rv) = tail {
                     if let RowVarState::UnboundEffect { level } = self.row_vars[rv.0] {
@@ -620,38 +703,112 @@ impl Unifier {
             Ty::Record(row) | Ty::Variant(row) => {
                 let (fields, tail) = self.flatten_field_row(&row);
                 for v in fields.values() {
-                    self.collect_unbound_vars(v, min_level_exclusive, ty_out, row_out);
+                    self.collect_unbound_vars(v, min_level_exclusive, ty_out, row_out, budget);
                 }
                 if let Some(rv) = tail {
-                    if let RowVarState::UnboundField { level } = self.row_vars[rv.0] {
-                        if level > min_level_exclusive && !row_out.contains(&rv) {
+                    if let RowVarState::UnboundField { level, homogeneous } = &self.row_vars[rv.0] {
+                        if *level > min_level_exclusive && !row_out.contains(&rv) {
                             row_out.push(rv);
+                        }
+                        if let Some(elem_ty) = homogeneous {
+                            self.collect_unbound_vars(
+                                elem_ty,
+                                min_level_exclusive,
+                                ty_out,
+                                row_out,
+                                budget,
+                            );
                         }
                     }
                 }
             }
             Ty::Named(_, args) => {
                 for a in &args {
-                    self.collect_unbound_vars(a, min_level_exclusive, ty_out, row_out);
+                    self.collect_unbound_vars(a, min_level_exclusive, ty_out, row_out, budget);
                 }
             }
             Ty::EffectHandle { arg, ret, .. } => {
-                self.collect_unbound_vars(&arg, min_level_exclusive, ty_out, row_out);
-                self.collect_unbound_vars(&ret, min_level_exclusive, ty_out, row_out);
+                self.collect_unbound_vars(&arg, min_level_exclusive, ty_out, row_out, budget);
+                self.collect_unbound_vars(&ret, min_level_exclusive, ty_out, row_out, budget);
             }
-            Ty::ProtocolHandle { .. } => {}
+            Ty::ProtocolHandle { .. } | Ty::Skolem(_, _) => {}
         }
     }
 
-    fn generalize(&self, ty: &Ty) -> Scheme {
+    fn generalize_unbounded(&self, ty: &Ty) -> Scheme {
         let mut ty_vars = Vec::new();
         let mut row_vars = Vec::new();
-        self.collect_unbound_vars(ty, self.level, &mut ty_vars, &mut row_vars);
+        let mut budget = MAX_RESOLVE_NODES;
+        self.collect_unbound_vars(ty, self.level, &mut ty_vars, &mut row_vars, &mut budget);
+        let mut homogeneous_rows = Vec::new();
+        for &rv in &row_vars {
+            if let RowVarState::UnboundField {
+                homogeneous: Some(elem_ty),
+                ..
+            } = &self.row_vars[rv.0]
+            {
+                homogeneous_rows.push((rv, self.resolve_ty(elem_ty)));
+            }
+        }
         Scheme {
             ty_vars,
             row_vars,
+            homogeneous_rows,
             ty: self.resolve_ty(ty),
         }
+    }
+
+    fn generalize_checked(
+        &self,
+        ty: &Ty,
+        span: &crate::common::span::Span,
+    ) -> Result<Scheme, Syntax> {
+        let mut collect_budget = MAX_RESOLVE_NODES;
+        let mut ty_vars = Vec::new();
+        let mut row_vars = Vec::new();
+        self.collect_unbound_vars(
+            ty,
+            self.level,
+            &mut ty_vars,
+            &mut row_vars,
+            &mut collect_budget,
+        );
+        if collect_budget == 0 {
+            return Err(Syntax::error(
+                "Type inference exceeded complexity limit (inferred type too large)",
+                span,
+            ));
+        }
+        let mut resolve_budget = MAX_RESOLVE_NODES;
+        let resolved_ty = self.resolve_ty_bounded(ty, &mut resolve_budget);
+        if resolve_budget == 0 {
+            return Err(Syntax::error(
+                "Type inference exceeded complexity limit (inferred type too large)",
+                span,
+            ));
+        }
+        let mut homogeneous_rows = Vec::new();
+        for &rv in &row_vars {
+            if let RowVarState::UnboundField {
+                homogeneous: Some(elem_ty),
+                ..
+            } = &self.row_vars[rv.0]
+            {
+                homogeneous_rows.push((rv, self.resolve_ty_bounded(elem_ty, &mut resolve_budget)));
+                if resolve_budget == 0 {
+                    return Err(Syntax::error(
+                        "Type inference exceeded complexity limit (inferred type too large)",
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(Scheme {
+            ty_vars,
+            row_vars,
+            homogeneous_rows,
+            ty: resolved_ty,
+        })
     }
 
     /// Lowers every unbound variable in `ty` to at most `max_level` (used for
@@ -665,7 +822,9 @@ impl Unifier {
             | Ty::Bool
             | Ty::String
             | Ty::Bytes
-            | Ty::FloatArray => {}
+            | Ty::FloatArray
+            | Ty::ProtocolHandle { .. }
+            | Ty::Skolem(_, _) => {}
             Ty::Var(id) => {
                 if let TyVarState::Unbound { level, .. } = &mut self.ty_vars[id.0] {
                     if *level > max_level {
@@ -701,10 +860,17 @@ impl Unifier {
                     self.clamp_levels(v, max_level);
                 }
                 if let Some(rv) = tail {
-                    if let RowVarState::UnboundField { level } = &mut self.row_vars[rv.0] {
-                        if *level > max_level {
-                            *level = max_level;
+                    let hom_ty = match &mut self.row_vars[rv.0] {
+                        RowVarState::UnboundField { level, homogeneous } => {
+                            if *level > max_level {
+                                *level = max_level;
+                            }
+                            homogeneous.clone()
                         }
+                        _ => None,
+                    };
+                    if let Some(elem_ty) = hom_ty {
+                        self.clamp_levels(&elem_ty, max_level);
                     }
                 }
             }
@@ -717,13 +883,16 @@ impl Unifier {
                 self.clamp_levels(&arg, max_level);
                 self.clamp_levels(&ret, max_level);
             }
-            Ty::ProtocolHandle { .. } => {}
         }
     }
 
-    fn instantiate(&mut self, scheme: &Scheme) -> Ty {
+    fn instantiate(
+        &mut self,
+        scheme: &Scheme,
+        span: &crate::common::span::Span,
+    ) -> Result<Ty, Syntax> {
         if scheme.ty_vars.is_empty() && scheme.row_vars.is_empty() {
-            return scheme.ty.clone();
+            return Ok(scheme.ty.clone());
         }
         let mut ty_subst: HashMap<TyVarId, Ty> = HashMap::new();
         for &(id, kind) in &scheme.ty_vars {
@@ -732,16 +901,39 @@ impl Unifier {
         let mut row_subst: HashMap<RowVarId, RowVarId> = HashMap::new();
         for &rv in &scheme.row_vars {
             let fresh = match self.row_vars[rv.0] {
-                RowVarState::UnboundField { .. } | RowVarState::LinkField(_) => {
-                    self.fresh_field_row_var()
-                }
+                RowVarState::UnboundField { .. }
+                | RowVarState::LinkField(_)
+                | RowVarState::SkolemField { .. } => self.fresh_field_row_var(),
                 RowVarState::UnboundEffect { .. } | RowVarState::LinkEffect(_) => {
                     self.fresh_effect_row_var()
                 }
             };
             row_subst.insert(rv, fresh);
         }
-        self.apply_subst(&scheme.ty, &ty_subst, &row_subst)
+        let mut budget = MAX_RESOLVE_NODES;
+        for (rv, elem_ty) in &scheme.homogeneous_rows {
+            if let Some(&fresh_rv) = row_subst.get(rv) {
+                let inst_elem = self
+                    .apply_subst(elem_ty, &ty_subst, &row_subst, &mut budget)
+                    .map_err(|()| {
+                        Syntax::error(
+                            "Type inference exceeded complexity limit (instantiated type too large)",
+                            span,
+                        )
+                    })?;
+                if let RowVarState::UnboundField { homogeneous, .. } = &mut self.row_vars[fresh_rv.0]
+                {
+                    *homogeneous = Some(inst_elem);
+                }
+            }
+        }
+        self.apply_subst(&scheme.ty, &ty_subst, &row_subst, &mut budget)
+            .map_err(|()| {
+                Syntax::error(
+                    "Type inference exceeded complexity limit (instantiated type too large)",
+                    span,
+                )
+            })
     }
 
     fn apply_subst(
@@ -749,8 +941,13 @@ impl Unifier {
         ty: &Ty,
         ty_subst: &HashMap<TyVarId, Ty>,
         row_subst: &HashMap<RowVarId, RowVarId>,
-    ) -> Ty {
-        match self.prune_ty(ty) {
+        budget: &mut usize,
+    ) -> Result<Ty, ()> {
+        if *budget == 0 {
+            return Err(());
+        }
+        *budget -= 1;
+        Ok(match self.prune_ty(ty) {
             Ty::Unit => Ty::Unit,
             Ty::Int => Ty::Int,
             Ty::Float => Ty::Float,
@@ -760,38 +957,45 @@ impl Unifier {
             Ty::Bytes => Ty::Bytes,
             Ty::FloatArray => Ty::FloatArray,
             Ty::Var(id) => ty_subst.get(&id).cloned().unwrap_or(Ty::Var(id)),
-            Ty::Tuple(elems) => Ty::Tuple(
-                elems
-                    .iter()
-                    .map(|e| self.apply_subst(e, ty_subst, row_subst))
-                    .collect(),
-            ),
-            Ty::List(elem) => Ty::List(Box::new(self.apply_subst(&elem, ty_subst, row_subst))),
+            Ty::Tuple(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in &elems {
+                    out.push(self.apply_subst(e, ty_subst, row_subst, budget)?);
+                }
+                Ty::Tuple(out)
+            }
+            Ty::List(elem) => {
+                Ty::List(Box::new(self.apply_subst(&elem, ty_subst, row_subst, budget)?))
+            }
             Ty::Map(k, v) => Ty::Map(
-                Box::new(self.apply_subst(&k, ty_subst, row_subst)),
-                Box::new(self.apply_subst(&v, ty_subst, row_subst)),
+                Box::new(self.apply_subst(&k, ty_subst, row_subst, budget)?),
+                Box::new(self.apply_subst(&v, ty_subst, row_subst, budget)?),
             ),
-            Ty::Set(elem) => Ty::Set(Box::new(self.apply_subst(&elem, ty_subst, row_subst))),
+            Ty::Set(elem) => {
+                Ty::Set(Box::new(self.apply_subst(&elem, ty_subst, row_subst, budget)?))
+            }
             Ty::Function { arg, ret, effect } => Ty::Function {
-                arg: Box::new(self.apply_subst(&arg, ty_subst, row_subst)),
-                ret: Box::new(self.apply_subst(&ret, ty_subst, row_subst)),
+                arg: Box::new(self.apply_subst(&arg, ty_subst, row_subst, budget)?),
+                ret: Box::new(self.apply_subst(&ret, ty_subst, row_subst, budget)?),
                 effect: self.apply_subst_effect_row(&effect, row_subst),
             },
-            Ty::Record(row) => Ty::Record(self.apply_subst_field_row(&row, ty_subst, row_subst)),
-            Ty::Variant(row) => Ty::Variant(self.apply_subst_field_row(&row, ty_subst, row_subst)),
-            Ty::Named(name, args) => Ty::Named(
-                name,
-                args.iter()
-                    .map(|a| self.apply_subst(a, ty_subst, row_subst))
-                    .collect(),
-            ),
+            Ty::Record(row) => Ty::Record(self.apply_subst_field_row(&row, ty_subst, row_subst, budget)?),
+            Ty::Variant(row) => Ty::Variant(self.apply_subst_field_row(&row, ty_subst, row_subst, budget)?),
+            Ty::Named(name, args) => {
+                let mut out = Vec::with_capacity(args.len());
+                for a in &args {
+                    out.push(self.apply_subst(a, ty_subst, row_subst, budget)?);
+                }
+                Ty::Named(name, out)
+            }
             Ty::EffectHandle { tag, arg, ret } => Ty::EffectHandle {
                 tag,
-                arg: Box::new(self.apply_subst(&arg, ty_subst, row_subst)),
-                ret: Box::new(self.apply_subst(&ret, ty_subst, row_subst)),
+                arg: Box::new(self.apply_subst(&arg, ty_subst, row_subst, budget)?),
+                ret: Box::new(self.apply_subst(&ret, ty_subst, row_subst, budget)?),
             },
             Ty::ProtocolHandle { id, name } => Ty::ProtocolHandle { id, name },
-        }
+            Ty::Skolem(id, name) => Ty::Skolem(id, name),
+        })
     }
 
     fn apply_subst_field_row(
@@ -799,14 +1003,15 @@ impl Unifier {
         row: &FieldRow,
         ty_subst: &HashMap<TyVarId, Ty>,
         row_subst: &HashMap<RowVarId, RowVarId>,
-    ) -> FieldRow {
+        budget: &mut usize,
+    ) -> Result<FieldRow, ()> {
         let (fields, tail) = self.flatten_field_row(row);
-        let mapped_fields = fields
-            .into_iter()
-            .map(|(k, v)| (k, self.apply_subst(&v, ty_subst, row_subst)))
-            .collect();
+        let mut mapped_fields = BTreeMap::new();
+        for (k, v) in fields {
+            mapped_fields.insert(k, self.apply_subst(&v, ty_subst, row_subst, budget)?);
+        }
         let mapped_tail = tail.map(|rv| row_subst.get(&rv).copied().unwrap_or(rv));
-        FieldRow::from_fields(mapped_fields, mapped_tail)
+        Ok(FieldRow::from_fields(mapped_fields, mapped_tail))
     }
 
     fn apply_subst_effect_row(

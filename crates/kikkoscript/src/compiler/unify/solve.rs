@@ -7,7 +7,7 @@ use crate::{
     compiler::syntax::Syntax,
 };
 
-use super::{RowVarState, TyVarState, Unifier};
+use super::{RowVarState, TyVarState, Unifier, MAX_UNIFY_STEPS};
 
 impl Unifier {
     // -------------------------------------------------------------------------
@@ -15,6 +15,13 @@ impl Unifier {
     // -------------------------------------------------------------------------
 
     pub(super) fn unify(&mut self, t1: &Ty, t2: &Ty, span: &Span) -> Result<(), Syntax> {
+        self.unify_steps += 1;
+        if self.unify_steps > MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+                span,
+            ));
+        }
         let a = self.prune_ty(t1);
         let b = self.prune_ty(t2);
 
@@ -175,6 +182,8 @@ impl Unifier {
                 Ty::ProtocolHandle { id: id2, .. },
             ) if id1 == id2 => Ok(()),
 
+            (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2 => Ok(()),
+
             (left, right) => Err(Syntax::error(
                 &format!(
                     "Type mismatch: cannot unify `{}` with `{}`",
@@ -313,10 +322,17 @@ impl Unifier {
                     self.occurs_and_adjust_ty(target_var, target_level, v, span)?;
                 }
                 if let Some(rv) = tail {
-                    if let RowVarState::UnboundField { level } = &mut self.row_vars[rv.0] {
-                        if *level > target_level {
-                            *level = target_level;
+                    let hom_ty = match &mut self.row_vars[rv.0] {
+                        RowVarState::UnboundField { level, homogeneous } => {
+                            if *level > target_level {
+                                *level = target_level;
+                            }
+                            homogeneous.clone()
                         }
+                        _ => None,
+                    };
+                    if let Some(elem_ty) = hom_ty {
+                        self.occurs_and_adjust_ty(target_var, target_level, &elem_ty, span)?;
                     }
                 }
                 Ok(())
@@ -331,7 +347,7 @@ impl Unifier {
                 self.occurs_and_adjust_ty(target_var, target_level, &arg, span)?;
                 self.occurs_and_adjust_ty(target_var, target_level, &ret, span)
             }
-            Ty::ProtocolHandle { .. } => Ok(()),
+            Ty::ProtocolHandle { .. } | Ty::Skolem(_, _) => Ok(()),
         }
     }
 
@@ -350,7 +366,9 @@ impl Unifier {
             | Ty::Bool
             | Ty::String
             | Ty::Bytes
-            | Ty::FloatArray => Ok(()),
+            | Ty::FloatArray
+            | Ty::ProtocolHandle { .. }
+            | Ty::Skolem(_, _) => Ok(()),
             Ty::Var(id) => {
                 if let TyVarState::Unbound { level, .. } = &mut self.ty_vars[id.0] {
                     if *level > target_level {
@@ -400,10 +418,17 @@ impl Unifier {
                             span,
                         ));
                     }
-                    if let RowVarState::UnboundField { level } = &mut self.row_vars[rv.0] {
-                        if *level > target_level {
-                            *level = target_level;
+                    let hom_ty = match &mut self.row_vars[rv.0] {
+                        RowVarState::UnboundField { level, homogeneous } => {
+                            if *level > target_level {
+                                *level = target_level;
+                            }
+                            homogeneous.clone()
                         }
+                        _ => None,
+                    };
+                    if let Some(elem_ty) = hom_ty {
+                        self.occurs_row_in_ty(target_row, target_level, &elem_ty, span)?;
                     }
                 }
                 for v in fields.values() {
@@ -421,19 +446,88 @@ impl Unifier {
                 self.occurs_row_in_ty(target_row, target_level, &arg, span)?;
                 self.occurs_row_in_ty(target_row, target_level, &ret, span)
             }
-            Ty::ProtocolHandle { .. } => Ok(()),
         }
     }
 
     pub(super) fn row_level(&self, rv: RowVarId) -> usize {
         match self.row_vars[rv.0] {
-            RowVarState::UnboundField { level } | RowVarState::UnboundEffect { level } => level,
+            RowVarState::UnboundField { level, .. } | RowVarState::UnboundEffect { level } => level,
+            RowVarState::SkolemField { .. } => 0,
             _ => unreachable!("row_level called on linked row var"),
         }
     }
 
-    /// Rémy row unification for both structural records (`is_variant = false`)
-    /// and open nominal variants (`is_variant = true`).
+    fn is_skolem_field(&self, rv: RowVarId) -> Option<&str> {
+        match &self.row_vars[rv.0] {
+            RowVarState::SkolemField { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    fn field_row_homogeneous(&self, rv: RowVarId) -> Option<Ty> {
+        match &self.row_vars[rv.0] {
+            RowVarState::UnboundField { homogeneous, .. } => homogeneous.clone(),
+            _ => None,
+        }
+    }
+
+    fn attach_homogeneous(
+        &mut self,
+        rv: RowVarId,
+        elem_ty: Ty,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        match &mut self.row_vars[rv.0] {
+            RowVarState::UnboundField { homogeneous, .. } => {
+                if let Some(existing) = homogeneous.clone() {
+                    self.unify(&existing, &elem_ty, span)?;
+                } else {
+                    *homogeneous = Some(elem_ty);
+                }
+                Ok(())
+            }
+            RowVarState::SkolemField { name, .. } => Err(Syntax::error(
+                &format!(
+                    "Cannot assume abstract `{}` has homogeneous field types",
+                    name
+                ),
+                span,
+            )),
+            RowVarState::LinkField(next) => {
+                let next = next.clone();
+                let (fields, tail) = self.flatten_field_row(&next);
+                for ty in fields.values() {
+                    self.unify(ty, &elem_ty, span)?;
+                }
+                if let Some(tail_rv) = tail {
+                    self.attach_homogeneous(tail_rv, elem_ty, span)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn enforce_homogeneous_on_fields(
+        &mut self,
+        rv: RowVarId,
+        fields: &BTreeMap<String, Ty>,
+        next_tail: Option<RowVarId>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if let Some(elem_ty) = self.field_row_homogeneous(rv) {
+            for ty in fields.values() {
+                self.unify(ty, &elem_ty, span)?;
+            }
+            if let Some(tail_rv) = next_tail {
+                self.attach_homogeneous(tail_rv, elem_ty, span)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rémy + Leijen Scoped-Labels row unification for both structural records
+    /// (`is_variant = false`) and open nominal variants (`is_variant = true`).
     pub(super) fn unify_field_row(
         &mut self,
         r1: &FieldRow,
@@ -451,112 +545,237 @@ impl Unifier {
             }
         }
 
-        // 2. Compute asymmetric remainders.
+        // 2. Compute asymmetric remainders cleanly in a single pass.
         let mut only1 = BTreeMap::new();
-        for (k, v) in fields1 {
-            if !fields2.contains_key(&k) {
-                only1.insert(k, v);
+        for (k, v) in &fields1 {
+            if !fields2.contains_key(k) {
+                only1.insert(k.clone(), v.clone());
             }
         }
         let mut only2 = BTreeMap::new();
-        for (k, v) in fields2 {
-            if !only1.contains_key(&k) {
-                // Keep labels that weren't in `fields1`.
-                only2.insert(k, v);
+        for (k, v) in &fields2 {
+            if !fields1.contains_key(k) {
+                only2.insert(k.clone(), v.clone());
             }
         }
-        // Recompute `only2` strictly against original `r1` keys.
-        let (orig_fields1, _) = self.flatten_field_row(r1);
-        only2.retain(|k, _| !orig_fields1.contains_key(k));
 
         // Refresh tails in case unifying shared field types linked them!
-        let (_, tail1) = match tail1 {
+        let (extra1, tail1) = match tail1 {
             Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
             None => (BTreeMap::new(), None),
         };
-        let (_, tail2) = match tail2 {
-            Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
-            None => (BTreeMap::new(), None),
-        };
-
-        let missing_err = |missing: &BTreeMap<String, Ty>| -> Syntax {
-            let names: Vec<&str> = missing.keys().map(String::as_str).collect();
-            if is_variant {
-                Syntax::error(
-                    &format!(
-                        "Unhandled variant label(s): {} (add a matching arm or wildcard `_`)",
-                        names.join(", ")
-                    ),
-                    span,
-                )
-            } else {
-                Syntax::error(
-                    &format!("Record is missing required field(s): {}", names.join(", ")),
-                    span,
-                )
+        for (k, v) in extra1 {
+            if !fields1.contains_key(&k) && !fields2.contains_key(&k) {
+                only1.entry(k).or_insert(v);
             }
+        }
+        let (extra2, tail2) = match tail2 {
+            Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
+            None => (BTreeMap::new(), None),
         };
+        for (k, v) in extra2 {
+            if !fields2.contains_key(&k) && !fields1.contains_key(&k) {
+                only2.entry(k).or_insert(v);
+            }
+        }
+
+        let missing_err =
+            |u: &Self, missing: &BTreeMap<String, Ty>, actual: &FieldRow| -> Syntax {
+                let names: Vec<&str> = missing.keys().map(String::as_str).collect();
+                if is_variant {
+                    Syntax::error(
+                        &format!(
+                            "Unhandled variant label(s): {} (add a matching arm or wildcard `_`)",
+                            names.join(", ")
+                        ),
+                        span,
+                    )
+                } else {
+                    let rendered = u.resolve_ty(&Ty::Record(actual.clone()));
+                    Syntax::error(
+                        &format!(
+                            "Record `{}` is missing required field(s): {}",
+                            rendered,
+                            names.join(", ")
+                        ),
+                        span,
+                    )
+                }
+            };
 
         match (only1.is_empty(), only2.is_empty()) {
             (true, true) => match (tail1, tail2) {
                 (None, None) => Ok(()),
                 (Some(v1), Some(v2)) if v1 == v2 => Ok(()),
                 (Some(v1), Some(v2)) => {
-                    let min_lvl = self.row_level(v1).min(self.row_level(v2));
-                    self.row_vars[v2.0] = RowVarState::UnboundField { level: min_lvl };
-                    self.row_vars[v1.0] = RowVarState::LinkField(FieldRow::Var(v2));
-                    Ok(())
+                    match (self.is_skolem_field(v1), self.is_skolem_field(v2)) {
+                        (Some(n1), Some(n2)) => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot unify distinct abstract record rows `{}` and `{}`",
+                                    n1, n2
+                                ),
+                                span,
+                            ));
+                        }
+                        (Some(_), None) => {
+                            if let Some(hom2) = self.field_row_homogeneous(v2) {
+                                self.attach_homogeneous(v1, hom2, span)?;
+                            }
+                            self.row_vars[v2.0] = RowVarState::LinkField(FieldRow::Var(v1));
+                            Ok(())
+                        }
+                        (None, Some(_)) => {
+                            if let Some(hom1) = self.field_row_homogeneous(v1) {
+                                self.attach_homogeneous(v2, hom1, span)?;
+                            }
+                            self.row_vars[v1.0] = RowVarState::LinkField(FieldRow::Var(v2));
+                            Ok(())
+                        }
+                        (None, None) => {
+                            let min_lvl = self.row_level(v1).min(self.row_level(v2));
+                            let hom1 = self.field_row_homogeneous(v1);
+                            let hom2 = self.field_row_homogeneous(v2);
+                            let merged_hom = match (hom1, hom2) {
+                                (Some(a), Some(b)) => {
+                                    self.unify(&a, &b, span)?;
+                                    Some(a)
+                                }
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            };
+                            self.row_vars[v2.0] = RowVarState::UnboundField {
+                                level: min_lvl,
+                                homogeneous: merged_hom,
+                            };
+                            self.row_vars[v1.0] = RowVarState::LinkField(FieldRow::Var(v2));
+                            Ok(())
+                        }
+                    }
                 }
                 (Some(v), None) | (None, Some(v)) => {
+                    if let Some(name) = self.is_skolem_field(v) {
+                        return Err(Syntax::error(
+                            &format!("Cannot constrain abstract `{}` to a closed record", name),
+                            span,
+                        ));
+                    }
                     self.row_vars[v.0] = RowVarState::LinkField(FieldRow::Empty);
                     Ok(())
                 }
             },
             (false, true) => {
                 let Some(v2) = tail2 else {
-                    return Err(missing_err(&only1));
+                    return Err(missing_err(self, &only1, r2));
                 };
-                if tail1 == Some(v2) {
-                    return Err(Syntax::error("Infinite row cycle detected", span));
+                if let Some(name) = self.is_skolem_field(v2) {
+                    let names: Vec<&str> = only1.keys().map(String::as_str).collect();
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot assume field(s) `{}` exist on abstract `{}`",
+                            names.join(", "),
+                            name
+                        ),
+                        span,
+                    ));
                 }
                 let lvl2 = self.row_level(v2);
                 for ty in only1.values() {
                     self.occurs_row_in_ty(v2, lvl2, ty, span)?;
                 }
-                if let Some(v1) = tail1 {
-                    let min_lvl = self.row_level(v1).min(lvl2);
-                    self.row_vars[v1.0] = RowVarState::UnboundField { level: min_lvl };
+                if tail1 == Some(v2) {
+                    // Leijen Scoped Labels: `{ k: T | r } ~ { | r }` splits `r` into `{ k: T | r' }`.
+                    let fresh_id = RowVarId(self.row_vars.len());
+                    self.row_vars.push(RowVarState::UnboundField {
+                        level: lvl2,
+                        homogeneous: None,
+                    });
+                    self.enforce_homogeneous_on_fields(v2, &only1, Some(fresh_id), span)?;
+                    self.row_vars[v2.0] =
+                        RowVarState::LinkField(FieldRow::from_fields(only1, Some(fresh_id)));
+                    return Ok(());
                 }
+                if let Some(v1) = tail1 {
+                    if let RowVarState::UnboundField { level, .. } = &mut self.row_vars[v1.0] {
+                        if *level > lvl2 {
+                            *level = lvl2;
+                        }
+                    }
+                }
+                self.enforce_homogeneous_on_fields(v2, &only1, tail1, span)?;
                 self.row_vars[v2.0] = RowVarState::LinkField(FieldRow::from_fields(only1, tail1));
                 Ok(())
             }
             (true, false) => {
                 let Some(v1) = tail1 else {
-                    return Err(missing_err(&only2));
+                    return Err(missing_err(self, &only2, r1));
                 };
-                if tail2 == Some(v1) {
-                    return Err(Syntax::error("Infinite row cycle detected", span));
+                if let Some(name) = self.is_skolem_field(v1) {
+                    let names: Vec<&str> = only2.keys().map(String::as_str).collect();
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot assume field(s) `{}` exist on abstract `{}`",
+                            names.join(", "),
+                            name
+                        ),
+                        span,
+                    ));
                 }
                 let lvl1 = self.row_level(v1);
                 for ty in only2.values() {
                     self.occurs_row_in_ty(v1, lvl1, ty, span)?;
                 }
-                if let Some(v2) = tail2 {
-                    let min_lvl = self.row_level(v2).min(lvl1);
-                    self.row_vars[v2.0] = RowVarState::UnboundField { level: min_lvl };
+                if tail2 == Some(v1) {
+                    // Leijen Scoped Labels: `{ | r } ~ { k: T | r }` splits `r` into `{ k: T | r' }`.
+                    let fresh_id = RowVarId(self.row_vars.len());
+                    self.row_vars.push(RowVarState::UnboundField {
+                        level: lvl1,
+                        homogeneous: None,
+                    });
+                    self.enforce_homogeneous_on_fields(v1, &only2, Some(fresh_id), span)?;
+                    self.row_vars[v1.0] =
+                        RowVarState::LinkField(FieldRow::from_fields(only2, Some(fresh_id)));
+                    return Ok(());
                 }
+                if let Some(v2) = tail2 {
+                    if let RowVarState::UnboundField { level, .. } = &mut self.row_vars[v2.0] {
+                        if *level > lvl1 {
+                            *level = lvl1;
+                        }
+                    }
+                }
+                self.enforce_homogeneous_on_fields(v1, &only2, tail2, span)?;
                 self.row_vars[v1.0] = RowVarState::LinkField(FieldRow::from_fields(only2, tail2));
                 Ok(())
             }
             (false, false) => {
                 let Some(v1) = tail1 else {
-                    return Err(missing_err(&only2));
+                    return Err(missing_err(self, &only2, r1));
                 };
                 let Some(v2) = tail2 else {
-                    return Err(missing_err(&only1));
+                    return Err(missing_err(self, &only1, r2));
                 };
-                if v1 == v2 {
-                    return Err(Syntax::error("Infinite row cycle detected", span));
+                if let Some(name) = self.is_skolem_field(v1) {
+                    let names: Vec<&str> = only2.keys().map(String::as_str).collect();
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot assume field(s) `{}` exist on abstract `{}`",
+                            names.join(", "),
+                            name
+                        ),
+                        span,
+                    ));
+                }
+                if let Some(name) = self.is_skolem_field(v2) {
+                    let names: Vec<&str> = only1.keys().map(String::as_str).collect();
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot assume field(s) `{}` exist on abstract `{}`",
+                            names.join(", "),
+                            name
+                        ),
+                        span,
+                    ));
                 }
                 let lvl1 = self.row_level(v1);
                 let lvl2 = self.row_level(v2);
@@ -566,10 +785,29 @@ impl Unifier {
                 for ty in only1.values() {
                     self.occurs_row_in_ty(v2, lvl2, ty, span)?;
                 }
+                if v1 == v2 {
+                    // Leijen Scoped Labels: `{ a: T1 | r } ~ { b: T2 | r }` splits `r` into `{ a: T1, b: T2 | r' }`.
+                    let mut combined = only1;
+                    for (k, v) in only2 {
+                        combined.insert(k, v);
+                    }
+                    let fresh_id = RowVarId(self.row_vars.len());
+                    self.row_vars.push(RowVarState::UnboundField {
+                        level: lvl1,
+                        homogeneous: None,
+                    });
+                    self.enforce_homogeneous_on_fields(v1, &combined, Some(fresh_id), span)?;
+                    self.row_vars[v1.0] =
+                        RowVarState::LinkField(FieldRow::from_fields(combined, Some(fresh_id)));
+                    return Ok(());
+                }
                 let fresh_id = RowVarId(self.row_vars.len());
                 self.row_vars.push(RowVarState::UnboundField {
                     level: lvl1.min(lvl2),
+                    homogeneous: None,
                 });
+                self.enforce_homogeneous_on_fields(v1, &only2, Some(fresh_id), span)?;
+                self.enforce_homogeneous_on_fields(v2, &only1, Some(fresh_id), span)?;
                 self.row_vars[v1.0] =
                     RowVarState::LinkField(FieldRow::from_fields(only2, Some(fresh_id)));
                 self.row_vars[v2.0] =

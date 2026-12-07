@@ -1027,13 +1027,17 @@ impl Compiler {
         pattern: Spanned<Pattern<UniqueSymbol>>,
         expression: Spanned<SST>,
     ) -> Result<(), Syntax> {
-        if let Pattern::Symbol(target_sym) = pattern.item {
+        if let Some(target_sym) = unwrap_typed_symbol(&pattern.item) {
             if self.load_self_candidates.contains(&target_sym) {
+                let mut unwrapped = expression;
+                while let SST::Base(Base::TypeAscribe(inner, _)) = unwrapped.item {
+                    unwrapped = *inner;
+                }
                 if let SST::ScopedLambda(ScopedLambda {
                     arg,
                     body,
                     mut scope,
-                }) = expression.item
+                }) = unwrapped.item
                 {
                     // Tier 1 cycle elimination: drop self from captures and
                     // emit `Opcode::LoadSelf` inside the lambda body.
@@ -1043,6 +1047,10 @@ impl Compiler {
                     self.lit(Lit::Unit);
                     return Ok(());
                 }
+                self.walk(&unwrapped)?;
+                self.destructure(pattern, false);
+                self.lit(Lit::Unit);
+                return Ok(());
             }
         }
 
@@ -1398,9 +1406,13 @@ fn collect_writes_and_defs<'a>(
             | Base::MutAssign(pattern, expr) => {
                 count_pattern_writes(&pattern.item, write_counts);
                 if in_this_scope {
-                    if let Pattern::Symbol(sym) = pattern.item {
+                    if let Some(sym) = unwrap_typed_symbol(&pattern.item) {
                         if scope.is_local(sym) {
-                            if let SST::ScopedLambda(sl) = &expr.item {
+                            let mut inner_expr = expr.as_ref();
+                            while let SST::Base(Base::TypeAscribe(inner, _)) = &inner_expr.item {
+                                inner_expr = inner.as_ref();
+                            }
+                            if let SST::ScopedLambda(sl) = &inner_expr.item {
                                 lambda_defs.push((sym, sl));
                             }
                         }
@@ -1436,6 +1448,14 @@ fn collect_writes_and_defs<'a>(
         SST::ScopedDefer(sd) => {
             collect_writes_and_defs(&sd.body, scope, false, write_counts, lambda_defs);
         }
+    }
+}
+
+fn unwrap_typed_symbol(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
+    match pat {
+        Pattern::Symbol(sym) => Some(*sym),
+        Pattern::Typed(inner, _) => unwrap_typed_symbol(&inner.item),
+        _ => None,
     }
 }
 

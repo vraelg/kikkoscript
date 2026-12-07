@@ -1613,3 +1613,235 @@ to-string boom
         err
     );
 }
+
+#[test]
+fn hm_scoped_labels_soundness_annotations_and_dos_caps() {
+    use kikkoscript::{compile_with_prelude_checked, typecheck_with_prelude};
+
+    // 1. Leijen Scoped Labels: multi-stage polymorphic record EXTENSION + field
+    //    type shadowing + conditional branch soundness!
+    let scoped_src = r#"
+with-tls = cfg -> { ..cfg, tls: True, port: 443 }
+with-metrics = cfg -> { ..cfg, metrics: "/metrics" }
+with-firewall = cfg -> { ..cfg, firewall: if cfg.tls { [cfg.port] } else { [80] } }
+
+base = { host: "kikko.local", port: 80, workers: 4 }
+final-cfg = base |> with-tls |> with-metrics |> with-firewall
+
+# Shadowing an existing field with a DIFFERENT type preserves untouched fields
+retype-port = r -> { ..r, port: to-string r.port }
+str-cfg = retype-port base
+
+# Conditional branch `if flag { { ..r, x: "hi" } } else { r }` requires `r.x: String`
+maybe-tag = (flag, r) -> if flag { { ..r, tag: "yes" } } else { r }
+tagged = maybe-tag (True, { tag: "init", id: 1 })
+
+(final-cfg.host, final-cfg.port, final-cfg.tls, final-cfg.metrics, final-cfg.workers, final-cfg.firewall, str-cfg.port, str-cfg.host, tagged.tag, tagged.id)
+"#;
+    let (closure, inferred) =
+        compile_with_prelude_checked(Source::source(scoped_src)).expect("scoped labels must check");
+    assert_eq!(
+        inferred.to_string(),
+        "(String, Int, Bool, String, Int, [Int], String, String, String, Int)"
+    );
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            Data::string("kikko.local"),
+            Data::Integer(443),
+            Data::Boolean(true),
+            Data::string("/metrics"),
+            Data::Integer(4),
+            Data::list(vec![Data::Integer(443)]),
+            Data::string("80"),
+            Data::string("kikko.local"),
+            Data::string("yes"),
+            Data::Integer(1),
+        ])
+    );
+
+    // Calling `maybe-tag` without `tag` must STILL be rejected statically!
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+maybe-tag = (flag, r) -> if flag { { ..r, tag: "yes" } } else { r }
+maybe-tag (False, { id: 1 })
+"#
+        ))
+        .is_err(),
+        "conditional record extension must require field on non-extending branch"
+    );
+
+    // 2. Hole 1 — Rigid skolems reject unsound `extend Any/List/Record/ADT`!
+    for (desc, bad_ext) in [
+        (
+            "extend Any assuming Int annotation",
+            "protocol P = { f: a -> Int }\nextend Any with P { f = (x: Int) -> x + 1 }",
+        ),
+        (
+            "extend Any assuming Addable",
+            "protocol P = { f: a -> a }\nextend Any with P { f = x -> x + 1 }",
+        ),
+        (
+            "extend List assuming Int elements",
+            "protocol P = { f: a -> Int }\nextend List with P { f = xs -> head xs + 1 }",
+        ),
+        (
+            "extend Record assuming arbitrary field `.foo`",
+            "protocol P = { f: a -> Int }\nextend Record with P { f = r -> r.foo }",
+        ),
+        (
+            "extend parametric ADT assuming Int payload",
+            "type Box a = | Box a\nprotocol P = { f: a -> Int }\nextend Box with P { f = b -> match b { | Box v -> v + 1 } }",
+        ),
+    ] {
+        assert!(
+            typecheck_with_prelude(Source::source(bad_ext)).is_err(),
+            "unsound protocol extend must be rejected ({})",
+            desc
+        );
+    }
+
+    // Valid polymorphic extensions over Any/List/Record still pass!
+    typecheck_with_prelude(Source::source(
+        r#"
+protocol Size = { size-of: a -> Int }
+extend Any with Size { size-of = _ -> 0 }
+extend List with Size { size-of = xs -> count xs }
+extend Record with Size { size-of = r -> count (record-keys r) }
+(size-of 1, size-of [1, 2], size-of { a: 1, b: "x" })
+"#,
+    ))
+    .expect("valid polymorphic extend Any/List/Record must succeed");
+
+    // 3. Hole 2 — `record-to-map` first-class & higher-order homogeneity soundness!
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "f = r -> record-to-map r\nf { a: 1, b: \"hi\" }"
+        ))
+        .is_err(),
+        "first-class wrapper around record-to-map must reject heterogeneous record"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "map (record-to-map, [{ a: 1, b: \"hi\" }])"
+        ))
+        .is_err(),
+        "higher-order map(record-to-map, ...) must reject heterogeneous record"
+    );
+    let poly_rtm = typecheck_with_prelude(Source::source(
+        "f = r -> record-to-map r\n(f { a: 1, b: 2 }, f { x: \"a\", y: \"b\" })",
+    ))
+    .expect("polymorphic wrapper around record-to-map must accept distinct homogeneous records");
+    assert_eq!(poly_rtm.to_string(), "(Map String Int, Map String String)");
+
+    // 4. Hole 3 — guarded wildcard does NOT count as open-variant catch-all!
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+f = v -> match v {
+    | Some n -> n
+    | _ if False -> 0
+}
+f None
+"#
+        ))
+        .is_err(),
+        "guarded wildcard must not act as catch-all for missing variant arm"
+    );
+
+    // 5. Hole 4 — partial-pattern `handle` arm MUST NOT discharge its effect!
+    let partial_eff = typecheck_with_prelude(Source::source(
+        r#"
+effect Ask
+f = () -> handle (Ask 1) {
+    | Ask 0 -> resume 42
+}
+f
+"#,
+    ))
+    .expect("partial handle arm checks cleanly");
+    assert!(
+        partial_eff.to_string().contains("Ask"),
+        "partial pattern `| Ask 0` must NOT discharge `Ask` from effect row, got: {}",
+        partial_eff
+    );
+    let full_eff = typecheck_with_prelude(Source::source(
+        r#"
+effect Ask
+f = () -> handle (Ask 1) {
+    | Ask _ -> resume 42
+}
+f
+"#,
+    ))
+    .expect("irrefutable handle arm checks cleanly");
+    assert!(
+        !full_eff.to_string().contains("Ask"),
+        "irrefutable `| Ask _` must discharge `Ask`, got: {}",
+        full_eff
+    );
+
+    // 6. Higher-order, multi-arg, and open-record type annotations!
+    let ann_src = r#"
+apply-fn = (f: ((Int -> Int) -> Int)) -> f (x -> x + 1)
+lookup-len = (f: (Map String Int -> Int)) -> f (map-from [("a", 1)])
+read-x = (f: ({ x: Int, .. } -> Int)) -> f { x: 10, extra: "ok" }
+(apply-fn (g -> g 41), lookup-len map-count, read-x (r -> r.x))
+"#;
+    let (ann_closure, ann_ty) = compile_with_prelude_checked(Source::source(ann_src))
+        .expect("higher-order / Map / open-record annotations must check");
+    assert_eq!(ann_ty.to_string(), "(Int, Int, Int)");
+    assert_eq!(
+        run(ann_closure).unwrap(),
+        Data::tuple(vec![Data::Integer(42), Data::Integer(1), Data::Integer(10)])
+    );
+
+    // 7. Typed self-recursion & mutual recursion (unwrapping `Pattern::Typed` & `TypeAscribe`)
+    let rec_src = r#"
+fact: (Int -> Int) = n -> if n <= 1 { 1 } else { n * fact (n - 1) }
+is-ev: (Int -> Bool) = n -> if n == 0 { True } else { is-od (n - 1) }
+is-od: (Int -> Bool) = n -> if n == 0 { False } else { is-ev (n - 1) }
+(fact 5, is-ev 6, is-od 5)
+"#;
+    let (rec_closure, _) = compile_with_prelude_checked(Source::source(rec_src))
+        .expect("typed self/mutual recursion must check and compile with LoadSelf");
+    assert_eq!(
+        run(rec_closure).unwrap(),
+        Data::tuple(vec![
+            Data::Integer(120),
+            Data::Boolean(true),
+            Data::Boolean(true),
+        ])
+    );
+
+    // 8. Missing-field diagnostic includes the actual record type for easy typo spotting!
+    let typo_err = typecheck_with_prelude(Source::source(
+        "cfg = { host: \"kikko.local\", port: 8080 }\ncfg.hsot",
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        typo_err.contains("host: String") && typo_err.contains("hsot"),
+        "missing-field error should display the actual record fields, got:\n{}",
+        typo_err
+    );
+
+    // 9. Compile-time HM unification DoS cap stops exponential pair-doubling cleanly!
+    let hm_bomb = r#"
+p = x -> (x, x)
+f1 = x -> p (p x)
+f2 = x -> f1 (f1 x)
+f3 = x -> f2 (f2 x)
+f4 = x -> f3 (f3 x)
+f5 = x -> f4 (f4 x)
+f5 1
+"#;
+    let bomb_err = typecheck_with_prelude(Source::source(hm_bomb))
+        .expect_err("exponential HM pair-doubling bomb must hit step budget instead of OOMing");
+    assert!(
+        bomb_err.to_string().contains("complexity limit"),
+        "expected complexity limit error, got: {}",
+        bomb_err
+    );
+}

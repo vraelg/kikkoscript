@@ -257,6 +257,10 @@ impl Desugarer {
                 "Open record row `..` is only valid in type annotations (e.g. `{ x: Int, .. }`)",
                 span,
             )),
+            Sugar::Arrow(lhs, _) => Err(Syntax::error(
+                "Invalid lambda parameter pattern before `->` (function arrows like `(Int -> Int) -> Int` or `Map String Int -> Int` are only valid in type annotations)",
+                &lhs.span,
+            )),
             Sugar::Comp(arg, fun) => Ok(CST::Base(Base::call(
                 self.walk(*fun)?,
                 self.walk(*arg)?,

@@ -92,6 +92,9 @@ pub struct Parser {
     symbols: HashMap<String, SharedSymbol>,
     /// Current expression recursion depth (guards against flat unary/right-assoc stack overflow).
     depth: usize,
+    /// When `true`, `->` parses into `Sugar::Arrow` preserving full type ASTs
+    /// (e.g. `Map String Int -> Int`, `(Int -> Int) -> Int`, `{ x: Int, .. } -> Int`).
+    in_type_expr: bool,
 }
 
 impl Parser {
@@ -99,6 +102,19 @@ impl Parser {
         self.symbols
             .iter()
             .find_map(|(name, &id)| (id == sym).then_some(name.as_str()))
+    }
+
+    pub(super) fn expr_in_type_mode(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        prec: Prec,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let prev = self.in_type_expr;
+        self.in_type_expr = true;
+        let res = self.expr(trees, trees_idx, prec);
+        self.in_type_expr = prev;
+        res
     }
 
     pub(super) fn ast_to_pattern(
@@ -131,6 +147,7 @@ impl Parser {
         let mut parser = Parser {
             symbols: core::mem::take(symbols),
             depth: 0,
+            in_type_expr: false,
         };
 
         let result = match &token_tree.item {
@@ -489,9 +506,15 @@ impl Parser {
                 Compose => self.binop(left, trees, trees_idx, true, Compose, |l, r| {
                     AST::Sugar(Sugar::comp(l, r))
                 }),
-                Is => self.binop(left, trees, trees_idx, true, Is, |l, r| {
-                    AST::Sugar(Sugar::is(l, r))
-                }),
+                Is => {
+                    let prev = self.in_type_expr;
+                    self.in_type_expr = true;
+                    let res = self.binop(left, trees, trees_idx, true, Is, |l, r| {
+                        AST::Sugar(Sugar::is(l, r))
+                    });
+                    self.in_type_expr = prev;
+                    res
+                }
                 Field => {
                     let dot_span = tree.span.clone();
                     *trees_idx += 1;

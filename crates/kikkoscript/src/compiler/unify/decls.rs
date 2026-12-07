@@ -293,7 +293,7 @@ impl Unifier {
                 ));
             }
             self.level -= 1;
-            let scheme = self.generalize(&resolved);
+            let scheme = self.generalize_checked(&resolved, &m.ty.span)?;
             self.env.insert(m.sym.item, scheme);
             method_defs.push((m.name.clone(), m.ty.clone()));
         }
@@ -325,20 +325,23 @@ impl Unifier {
             "Bytes" => Ok(Ty::Bytes),
             "F64Array" => Ok(Ty::FloatArray),
             "Unit" => Ok(Ty::Unit),
-            "List" => Ok(Ty::List(Box::new(self.fresh_ty_var(VarKind::Any)))),
+            "List" => Ok(Ty::List(Box::new(self.fresh_skolem("a")))),
             "Map" => Ok(Ty::Map(
-                Box::new(self.fresh_ty_var(VarKind::Any)),
-                Box::new(self.fresh_ty_var(VarKind::Any)),
+                Box::new(self.fresh_skolem("k")),
+                Box::new(self.fresh_skolem("v")),
             )),
-            "Set" => Ok(Ty::Set(Box::new(self.fresh_ty_var(VarKind::Any)))),
-            "Record" => Ok(Ty::Record(self.fresh_field_row())),
-            "Tuple" | "Function" | "Any" => Ok(self.fresh_ty_var(VarKind::Any)),
+            "Set" => Ok(Ty::Set(Box::new(self.fresh_skolem("a")))),
+            "Record" => Ok(Ty::Record(self.fresh_skolem_field_row("Record"))),
+            "Tuple" => Ok(self.fresh_skolem("Tuple")),
+            "Function" => Ok(self.fresh_skolem("Function")),
+            "Any" => Ok(self.fresh_skolem("Any")),
             other => {
                 if let Some(TypeDef::Adt(adt)) = self.type_defs.get(other).cloned() {
                     let params = adt
                         .params
                         .iter()
-                        .map(|_| self.fresh_ty_var(VarKind::Any))
+                        .enumerate()
+                        .map(|(i, _)| self.fresh_skolem(&format!("t{}", i)))
                         .collect();
                     return Ok(Ty::Named(adt.name, params));
                 }
@@ -655,6 +658,9 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
             Base::Match(s, arms) => {
                 collect_sst_refs(s, refs);
                 for a in arms {
+                    if let Some(g) = &a.guard {
+                        collect_sst_refs(g, refs);
+                    }
                     collect_sst_refs(&a.body, refs);
                 }
             }

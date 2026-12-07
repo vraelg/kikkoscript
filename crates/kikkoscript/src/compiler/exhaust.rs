@@ -67,6 +67,10 @@ impl Ctor {
     }
 }
 
+/// Hard step cap on Maranget pattern-matrix specialization so adversarial
+/// wide-tuple matches cannot cause exponential compile-time DoS.
+const MAX_EXHAUST_STEPS: usize = 50_000;
+
 /// Runs compile-time redundancy and exhaustiveness checks on a typed `match`.
 pub(crate) fn check_match<T, F>(
     arms: &[MatchArm<T, UniqueSymbol>],
@@ -79,12 +83,21 @@ where
 {
     let mut matrix: Vec<Vec<Pat>> = Vec::with_capacity(arms.len());
     let col_tys = vec![scrut_ty.clone()];
+    let mut steps = 0usize;
 
     for arm in arms {
         let pat = lower_pattern(&arm.pattern.item);
         let row = vec![pat.clone()];
 
-        if !is_useful(&matrix, &row, &col_tys, resolve_adt_ctors) {
+        let useful = is_useful(&matrix, &row, &col_tys, resolve_adt_ctors, &mut steps).map_err(
+            |()| {
+                Syntax::error(
+                    "Match exhaustiveness/redundancy check exceeded complexity limit",
+                    match_span,
+                )
+            },
+        )?;
+        if !useful {
             return Err(Syntax::error_with_note(
                 "Unreachable match arm: earlier arms already cover this pattern",
                 Note::new_with_hint(
@@ -101,8 +114,16 @@ where
         }
     }
 
-    if let Some(mut witnesses) = find_witness(&matrix, &[Pat::Wildcard], &col_tys, resolve_adt_ctors)
-    {
+    let witness_opt =
+        find_witness(&matrix, &[Pat::Wildcard], &col_tys, resolve_adt_ctors, &mut steps).map_err(
+            |()| {
+                Syntax::error(
+                    "Match exhaustiveness/redundancy check exceeded complexity limit",
+                    match_span,
+                )
+            },
+        )?;
+    if let Some(mut witnesses) = witness_opt {
         let witness = witnesses.pop().unwrap_or(Pat::Wildcard);
         let rendered = format_witness(&witness, scrut_ty, resolve_adt_ctors);
         let hint = if rendered == "_" {
@@ -271,7 +292,8 @@ where
         | Ty::Var(_)
         | Ty::Function { .. }
         | Ty::EffectHandle { .. }
-        | Ty::ProtocolHandle { .. } => None,
+        | Ty::ProtocolHandle { .. }
+        | Ty::Skolem(_, _) => None,
     }
 }
 
@@ -381,11 +403,12 @@ fn is_useful<F>(
     vec: &[Pat],
     col_tys: &[Ty],
     resolve_adt_ctors: &mut F,
-) -> bool
+    steps: &mut usize,
+) -> Result<bool, ()>
 where
     F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
 {
-    find_witness(matrix, vec, col_tys, resolve_adt_ctors).is_some()
+    Ok(find_witness(matrix, vec, col_tys, resolve_adt_ctors, steps)?.is_some())
 }
 
 /// Maranget's witness-constructing `U_rec(P, q)`: returns `Some(witness_row)`
@@ -396,19 +419,24 @@ fn find_witness<F>(
     vec: &[Pat],
     col_tys: &[Ty],
     resolve_adt_ctors: &mut F,
-) -> Option<Vec<Pat>>
+    steps: &mut usize,
+) -> Result<Option<Vec<Pat>>, ()>
 where
     F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
 {
+    *steps += 1;
+    if *steps > MAX_EXHAUST_STEPS {
+        return Err(());
+    }
     if vec.is_empty() {
-        return if matrix.is_empty() {
+        return Ok(if matrix.is_empty() {
             Some(Vec::new())
         } else {
             None
-        };
+        });
     }
     if matrix.is_empty() {
-        return Some(vec.to_vec());
+        return Ok(Some(vec.to_vec()));
     }
 
     let head_ty = &col_tys[0];
@@ -419,13 +447,20 @@ where
     if let Ty::Record(_) = head_ty {
         let mut col_pats: Vec<&Pat> = matrix.iter().filter_map(|r| r.first()).collect();
         col_pats.push(&vec[0]);
-        let complete = complete_ctors(head_ty, &col_pats, resolve_adt_ctors)?;
+        let Some(complete) = complete_ctors(head_ty, &col_pats, resolve_adt_ctors) else {
+            return Ok(None);
+        };
         let (rec_ctor, field_tys) = complete.into_iter().next().unwrap();
         let spec_mat = specialize_matrix(matrix, &rec_ctor);
-        let spec_vec = specialize_row(vec, &rec_ctor)?;
+        let Some(spec_vec) = specialize_row(vec, &rec_ctor) else {
+            return Ok(None);
+        };
         let mut next_tys = field_tys;
         next_tys.extend_from_slice(tail_tys);
-        let mut wit = find_witness(&spec_mat, &spec_vec, &next_tys, resolve_adt_ctors)?;
+        let Some(mut wit) = find_witness(&spec_mat, &spec_vec, &next_tys, resolve_adt_ctors, steps)?
+        else {
+            return Ok(None);
+        };
         let arity = rec_ctor.arity();
         let rest = wit.split_off(arity);
         let mut res = vec![Pat::Ctor {
@@ -433,7 +468,7 @@ where
             args: wit,
         }];
         res.extend(rest);
-        return Some(res);
+        return Ok(Some(res));
     }
 
     match &vec[0] {
@@ -443,7 +478,11 @@ where
             spec_vec.extend_from_slice(&vec[1..]);
             let mut next_tys = ctor_arg_types(ctor, head_ty, resolve_adt_ctors);
             next_tys.extend_from_slice(tail_tys);
-            let mut wit = find_witness(&spec_mat, &spec_vec, &next_tys, resolve_adt_ctors)?;
+            let Some(mut wit) =
+                find_witness(&spec_mat, &spec_vec, &next_tys, resolve_adt_ctors, steps)?
+            else {
+                return Ok(None);
+            };
             let arity = ctor.arity();
             let rest = wit.split_off(arity);
             let mut res = vec![Pat::Ctor {
@@ -451,7 +490,7 @@ where
                 args: wit,
             }];
             res.extend(rest);
-            Some(res)
+            Ok(Some(res))
         }
         Pat::Wildcard => {
             let col_pats: Vec<&Pat> = matrix.iter().filter_map(|r| r.first()).collect();
@@ -477,21 +516,25 @@ where
                         let mut next_tys = arg_tys;
                         next_tys.extend_from_slice(tail_tys);
                         if let Some(mut wit) =
-                            find_witness(&spec_mat, &spec_vec, &next_tys, resolve_adt_ctors)
+                            find_witness(&spec_mat, &spec_vec, &next_tys, resolve_adt_ctors, steps)?
                         {
                             let arity = ctor.arity();
                             let rest = wit.split_off(arity);
                             let mut res = vec![Pat::Ctor { ctor, args: wit }];
                             res.extend(rest);
-                            return Some(res);
+                            return Ok(Some(res));
                         }
                     }
-                    None
+                    Ok(None)
                 } else {
                     // At least one constructor is missing from column 0: check
                     // the default matrix `D(P)` for remaining columns.
                     let def_mat = default_matrix(matrix);
-                    let rest = find_witness(&def_mat, &vec[1..], tail_tys, resolve_adt_ctors)?;
+                    let Some(rest) =
+                        find_witness(&def_mat, &vec[1..], tail_tys, resolve_adt_ctors, steps)?
+                    else {
+                        return Ok(None);
+                    };
                     let head_witness = if seen_ctors.is_empty() {
                         Pat::Wildcard
                     } else {
@@ -507,16 +550,20 @@ where
                     };
                     let mut res = vec![head_witness];
                     res.extend(rest);
-                    Some(res)
+                    Ok(Some(res))
                 }
             } else {
                 // Infinite or open type (`Int`, `String`, open `Variant`, `Var`):
                 // only a default wildcard row can cover all constructors.
                 let def_mat = default_matrix(matrix);
-                let rest = find_witness(&def_mat, &vec[1..], tail_tys, resolve_adt_ctors)?;
+                let Some(rest) =
+                    find_witness(&def_mat, &vec[1..], tail_tys, resolve_adt_ctors, steps)?
+                else {
+                    return Ok(None);
+                };
                 let mut res = vec![Pat::Wildcard];
                 res.extend(rest);
-                Some(res)
+                Ok(Some(res))
             }
         }
     }
