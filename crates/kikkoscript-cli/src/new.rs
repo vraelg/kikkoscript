@@ -27,11 +27,8 @@ pub fn new(package: PathBuf) -> Result<(), String> {
     } else {
         // write the manifest
         let manifest = Manifest::new(name.clone());
-        fs::write(
-            package.join(MANIFEST),
-            toml::to_string_pretty(&manifest).map_err(|_| "Could not generate manifest file")?,
-        )
-        .map_err(|_| "Could not write manifest file")?;
+        fs::write(package.join(MANIFEST), manifest.to_toml_string())
+            .map_err(|_| "Could not write manifest file")?;
     }
 
     if package.join(SOURCE).is_dir() {
@@ -52,7 +49,7 @@ pub fn new(package: PathBuf) -> Result<(), String> {
     } else {
         fs::write(
             package.join(SOURCE).join(ENTRYPOINT),
-            "effect Write\n\nWrite \"Hello, KikkoScript!\\n\"\n",
+            "effect Write\n\nWrite \"Hello, KikkoScript.\\n\"\n",
         )
         .map_err(|_| "Could not create source entrypoint")?;
     }

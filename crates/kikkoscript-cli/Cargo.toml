@@ -8,8 +8,6 @@ authors.workspace = true
 description = "The KikkoScript CLI (`kk`) and Umibudo package manager."
 
 [dependencies]
-serde     = { version = "1.0", features = ["derive"] }
-toml      = "0.5"
 colored   = "2"
 
 kikkoscript = { version = "0.1.0", path = "../kikkoscript" }

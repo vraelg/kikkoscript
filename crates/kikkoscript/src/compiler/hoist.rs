@@ -393,7 +393,6 @@ impl Hoister {
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_pattern(*inner, is_mut, always_fresh)), ty)
             }
-            Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
         };
 
         Spanned::new(item, pattern.span)
@@ -467,7 +466,6 @@ impl Hoister {
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_mut_pattern(*inner)?), ty)
             }
-            Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
         };
 
         Ok(Spanned::new(item, span))
@@ -511,7 +509,6 @@ impl Hoister {
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_match_pattern(*inner)), ty)
             }
-            Pattern::Chain(_) => todo!("Chained Patterns not yet implemented"),
         };
 
         Spanned::new(item, pattern.span)

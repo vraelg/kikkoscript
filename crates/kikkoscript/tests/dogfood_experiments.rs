@@ -705,12 +705,28 @@ macro with-preamble = [extra] -> {
     }
 }
 
-# 4. Literal `$$` escaping inside `quote` emits `Op "$"` cleanly.
-dollar-tok = quote { $$ }
-is-dollar-op = match dollar-tok {
-    | Op "$" -> True
+# 4. Literal `$$` escaping inside `quote` emits `Op "$"` cleanly, and
+#    `quote { ... }` yields `Block` uniformly for both 1-line and multi-line blocks.
+dollar-form = quote ($$)
+is-dollar-op = match dollar-form {
+    | Form [Op "$"] -> True
     | _ -> False
 }
+dollar-block-ok = match (quote { $$ }) {
+    | Block [[Op "$"]] -> True
+    | _ -> False
+}
+assert-eq (dollar-block-ok, True)
+one-line-is-block = match (quote { a = 1 }) {
+    | Block [[Iden "a", Op "=", Lit 1]] -> True
+    | _ -> False
+}
+two-line-is-block = match (quote { a = 1; b = 2 }) {
+    | Block [[Iden "a", Op "=", Lit 1], [Iden "b", Op "=", Lit 2]] -> True
+    | _ -> False
+}
+assert-eq (one-line-is-block, True)
+assert-eq (two-line-is-block, True)
 
 target = 500
 pun-res = extract-target { target: 41, other: "ignored" }

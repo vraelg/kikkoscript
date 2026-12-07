@@ -1057,6 +1057,27 @@ impl Unifier {
                 let list = Ty::List(Box::new(a));
                 pure_fn(self, list.clone(), list)
             }
+            Builtin::U64Add
+            | Builtin::U64Sub
+            | Builtin::U64Mul
+            | Builtin::U64Shr
+            | Builtin::U64Rotl
+            | Builtin::U64Rotr => pure_fn(self, Ty::Tuple(vec![Ty::Int, Ty::Int]), Ty::Int),
+            Builtin::U64Div | Builtin::U64Rem => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![Ty::Int, Ty::Int])),
+                    ret: Box::new(Ty::Int),
+                    effect: eff,
+                }
+            }
+            Builtin::U64Lt | Builtin::U64Le => {
+                pure_fn(self, Ty::Tuple(vec![Ty::Int, Ty::Int]), Ty::Bool)
+            }
+            Builtin::U64ToString => pure_fn(self, Ty::Int, Ty::String),
             Builtin::IsUnit
             | Builtin::IsInt
             | Builtin::IsFloat
@@ -1066,7 +1087,9 @@ impl Unifier {
             | Builtin::IsList
             | Builtin::IsRecord
             | Builtin::IsMap
-            | Builtin::IsSet => {
+            | Builtin::IsSet
+            | Builtin::IsBytes
+            | Builtin::IsFloatArray => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::Bool)
             }
@@ -1686,7 +1709,6 @@ impl Unifier {
                 self.unify(expected, &ann_ty, &ty_expr.span)?;
                 self.bind_pattern(inner, &ann_ty, out, allow_open_label)
             }
-            Pattern::Chain(_) => Err(Syntax::error("Chained patterns are not supported", span)),
         }
     }
 }
@@ -1718,6 +1740,6 @@ fn is_irrefutable_handle_pattern(pat: &Pattern<UniqueSymbol>) -> bool {
         Pattern::Record(fields) => fields
             .iter()
             .all(|(_, p)| is_irrefutable_handle_pattern(&p.item)),
-        Pattern::Lit(_) | Pattern::Label(_, _) | Pattern::List { .. } | Pattern::Chain(_) => false,
+        Pattern::Lit(_) | Pattern::Label(_, _) | Pattern::List { .. } => false,
     }
 }

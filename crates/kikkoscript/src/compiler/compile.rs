@@ -863,7 +863,6 @@ impl Compiler {
                 self.lambda.emit(Opcode::Del);
             }
             Pattern::Typed(inner, _) => self.destructure(*inner, redeclare),
-            Pattern::Chain(_) => todo!("handle pattern chains"),
         }
     }
 
@@ -970,7 +969,6 @@ impl Compiler {
                 }
             }
             Pattern::Typed(inner, _) => self.destructure_fallible(*inner, fail_jumps),
-            Pattern::Chain(_) => todo!("handle pattern chains"),
         }
     }
 
@@ -1286,7 +1284,7 @@ fn count_pattern_writes(pattern: &Pattern<UniqueSymbol>, counts: &mut HashMap<Un
             *counts.entry(*sym).or_insert(0) += 1;
         }
         Pattern::Label(_, inner) => count_pattern_writes(&inner.item, counts),
-        Pattern::Tuple(elems) | Pattern::Chain(elems) => {
+        Pattern::Tuple(elems) => {
             for elem in elems {
                 count_pattern_writes(&elem.item, counts);
             }

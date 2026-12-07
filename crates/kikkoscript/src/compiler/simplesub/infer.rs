@@ -1855,7 +1855,6 @@ impl UnionChecker {
                 self.bind_pattern(inner, &t)?;
                 Ok(t)
             }
-            Pattern::Chain(_) => Ok(SimpleTy::Top),
         }
     }
 
@@ -1953,7 +1952,6 @@ impl UnionChecker {
                 self.constrain(expected, &ann, &ty_expr.span)?;
                 self.bind_pattern_at_level(inner, &ann, bind_level)
             }
-            Pattern::Chain(_) => Ok(()),
         }
     }
 
@@ -2517,6 +2515,21 @@ impl UnionChecker {
                 let list = SimpleTy::List(Box::new(a));
                 pure_fn(self, list.clone(), list)
             }
+            Builtin::U64Add
+            | Builtin::U64Sub
+            | Builtin::U64Mul
+            | Builtin::U64Shr
+            | Builtin::U64Rotl
+            | Builtin::U64Rotr => {
+                pure_fn(self, SimpleTy::Tuple(vec![SimpleTy::Int, SimpleTy::Int]), SimpleTy::Int)
+            }
+            Builtin::U64Div | Builtin::U64Rem => {
+                cond_fn(self, SimpleTy::Tuple(vec![SimpleTy::Int, SimpleTy::Int]), SimpleTy::Int)
+            }
+            Builtin::U64Lt | Builtin::U64Le => {
+                pure_fn(self, SimpleTy::Tuple(vec![SimpleTy::Int, SimpleTy::Int]), SimpleTy::Bool)
+            }
+            Builtin::U64ToString => pure_fn(self, SimpleTy::Int, SimpleTy::String),
             Builtin::IsUnit
             | Builtin::IsInt
             | Builtin::IsFloat
@@ -2526,7 +2539,9 @@ impl UnionChecker {
             | Builtin::IsList
             | Builtin::IsRecord
             | Builtin::IsMap
-            | Builtin::IsSet => pure_fn(self, SimpleTy::Top, SimpleTy::Bool),
+            | Builtin::IsSet
+            | Builtin::IsBytes
+            | Builtin::IsFloatArray => pure_fn(self, SimpleTy::Top, SimpleTy::Bool),
         }
     }
 }
@@ -2606,7 +2621,7 @@ fn is_irrefutable_handle_pattern(pat: &Pattern<UniqueSymbol>) -> bool {
         Pattern::Record(fields) => fields
             .iter()
             .all(|(_, p)| is_irrefutable_handle_pattern(&p.item)),
-        Pattern::Lit(_) | Pattern::Label(_, _) | Pattern::List { .. } | Pattern::Chain(_) => false,
+        Pattern::Lit(_) | Pattern::Label(_, _) | Pattern::List { .. } => false,
     }
 }
 
@@ -2634,7 +2649,7 @@ fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, mutable: &HashSet<UniqueSymbol>)
         Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
             pattern_has_mut(&inner.item, mutable)
         }
-        Pattern::Tuple(xs) | Pattern::Chain(xs) => {
+        Pattern::Tuple(xs) => {
             xs.iter().any(|x| pattern_has_mut(&x.item, mutable))
         }
         Pattern::List { head, rest } => {

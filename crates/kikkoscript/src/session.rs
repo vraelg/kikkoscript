@@ -483,7 +483,7 @@ fn collect_pattern_names(
             }
         }
         Pattern::Label(_, inner) => collect_pattern_names(&inner.item, sym_to_name, is_mut, out),
-        Pattern::Tuple(elems) | Pattern::Chain(elems) => {
+        Pattern::Tuple(elems) => {
             for elem in elems {
                 collect_pattern_names(&elem.item, sym_to_name, is_mut, out);
             }

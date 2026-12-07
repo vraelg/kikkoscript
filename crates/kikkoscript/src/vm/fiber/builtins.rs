@@ -171,6 +171,32 @@ impl Fiber {
                 let r = expect_rat(arg, "rat-to-float")?;
                 Ok(BuiltinOutcome::Value(Data::Float(r.to_f64())))
             }
+            Builtin::U64Div => {
+                let (a_data, b_data) = expect_tuple2(arg, "u64-div")?;
+                let a = expect_int(a_data, "u64-div")? as u64;
+                let b = expect_int(b_data, "u64-div")? as u64;
+                if b == 0 {
+                    return Ok(BuiltinOutcome::Condition(Fiber::zero_div_condition(
+                        Data::Integer(a as i64),
+                        Data::Integer(0),
+                        "u64-div",
+                    )));
+                }
+                Ok(BuiltinOutcome::Value(Data::Integer((a / b) as i64)))
+            }
+            Builtin::U64Rem => {
+                let (a_data, b_data) = expect_tuple2(arg, "u64-rem")?;
+                let a = expect_int(a_data, "u64-rem")? as u64;
+                let b = expect_int(b_data, "u64-rem")? as u64;
+                if b == 0 {
+                    return Ok(BuiltinOutcome::Condition(Fiber::zero_div_condition(
+                        Data::Integer(a as i64),
+                        Data::Integer(0),
+                        "u64-rem",
+                    )));
+                }
+                Ok(BuiltinOutcome::Value(Data::Integer((a % b) as i64)))
+            }
 
             Builtin::BytesEmpty => match arg {
                 Data::Unit => Ok(BuiltinOutcome::Value(Data::bytes(Vec::new()))),
@@ -1308,6 +1334,60 @@ impl Fiber {
                     other
                 ))),
             },
+            Builtin::U64Add => {
+                let (a, b) = expect_tuple2(arg, "u64-add")?;
+                let x = expect_int(a, "u64-add")? as u64;
+                let y = expect_int(b, "u64-add")? as u64;
+                Ok(Data::Integer(x.wrapping_add(y) as i64))
+            }
+            Builtin::U64Sub => {
+                let (a, b) = expect_tuple2(arg, "u64-sub")?;
+                let x = expect_int(a, "u64-sub")? as u64;
+                let y = expect_int(b, "u64-sub")? as u64;
+                Ok(Data::Integer(x.wrapping_sub(y) as i64))
+            }
+            Builtin::U64Mul => {
+                let (a, b) = expect_tuple2(arg, "u64-mul")?;
+                let x = expect_int(a, "u64-mul")? as u64;
+                let y = expect_int(b, "u64-mul")? as u64;
+                Ok(Data::Integer(x.wrapping_mul(y) as i64))
+            }
+            Builtin::U64Lt => {
+                let (a, b) = expect_tuple2(arg, "u64-lt")?;
+                let x = expect_int(a, "u64-lt")? as u64;
+                let y = expect_int(b, "u64-lt")? as u64;
+                Ok(Data::Boolean(x < y))
+            }
+            Builtin::U64Le => {
+                let (a, b) = expect_tuple2(arg, "u64-le")?;
+                let x = expect_int(a, "u64-le")? as u64;
+                let y = expect_int(b, "u64-le")? as u64;
+                Ok(Data::Boolean(x <= y))
+            }
+            Builtin::U64Shr => {
+                let (a, b) = expect_tuple2(arg, "u64-shr")?;
+                let x = expect_int(a, "u64-shr")? as u64;
+                let s = (expect_int(b, "u64-shr")? as u32) & 63;
+                Ok(Data::Integer(x.wrapping_shr(s) as i64))
+            }
+            Builtin::U64Rotl => {
+                let (a, b) = expect_tuple2(arg, "u64-rotl")?;
+                let x = expect_int(a, "u64-rotl")? as u64;
+                let s = (expect_int(b, "u64-rotl")? as u32) & 63;
+                Ok(Data::Integer(x.rotate_left(s) as i64))
+            }
+            Builtin::U64Rotr => {
+                let (a, b) = expect_tuple2(arg, "u64-rotr")?;
+                let x = expect_int(a, "u64-rotr")? as u64;
+                let s = (expect_int(b, "u64-rotr")? as u32) & 63;
+                Ok(Data::Integer(x.rotate_right(s) as i64))
+            }
+            Builtin::U64ToString => {
+                let x = expect_int(arg, "u64-to-string")? as u64;
+                let s = format!("{}", x);
+                self.charge_bytes(s.len())?;
+                Ok(Data::string(s))
+            }
             Builtin::IsUnit => Ok(Data::Boolean(matches!(arg, Data::Unit))),
             Builtin::IsInt => Ok(Data::Boolean(matches!(arg, Data::Integer(_)))),
             Builtin::IsFloat => Ok(Data::Boolean(matches!(arg, Data::Float(_)))),
@@ -1318,6 +1398,8 @@ impl Fiber {
             Builtin::IsRecord => Ok(Data::Boolean(matches!(arg, Data::Record(_)))),
             Builtin::IsMap => Ok(Data::Boolean(matches!(arg, Data::Map(_)))),
             Builtin::IsSet => Ok(Data::Boolean(matches!(arg, Data::Set(_)))),
+            Builtin::IsBytes => Ok(Data::Boolean(matches!(arg, Data::Bytes(_)))),
+            Builtin::IsFloatArray => Ok(Data::Boolean(matches!(arg, Data::FloatArray(_)))),
             Builtin::Floor
             | Builtin::Ceil
             | Builtin::Round
@@ -1327,6 +1409,8 @@ impl Fiber {
             | Builtin::RatNum
             | Builtin::RatDen
             | Builtin::RatToFloat
+            | Builtin::U64Div
+            | Builtin::U64Rem
             | Builtin::BytesEmpty
             | Builtin::BytesFromList
             | Builtin::BytesToList

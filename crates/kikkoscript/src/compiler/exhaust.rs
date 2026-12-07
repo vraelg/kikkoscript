@@ -206,7 +206,6 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
                 args,
             }
         }
-        Pattern::Chain(_) => Pat::Wildcard,
     }
 }
 

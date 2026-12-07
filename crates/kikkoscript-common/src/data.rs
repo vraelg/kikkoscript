@@ -145,6 +145,18 @@ pub enum Builtin {
     F64Scale,
     // O(N) Vaporized list reversal
     ListReverse,
+    // Wrapping unsigned 64-bit (`u64`) arithmetic & bit rotation over `Int` bit patterns
+    U64Add,
+    U64Sub,
+    U64Mul,
+    U64Div,
+    U64Rem,
+    U64Lt,
+    U64Le,
+    U64Shr,
+    U64Rotl,
+    U64Rotr,
+    U64ToString,
     // Runtime type predicates (enabling flow-sensitive occurrence typing)
     IsUnit,
     IsInt,
@@ -156,6 +168,8 @@ pub enum Builtin {
     IsRecord,
     IsMap,
     IsSet,
+    IsBytes,
+    IsFloatArray,
 }
 
 impl Builtin {
@@ -261,6 +275,17 @@ impl Builtin {
             "f64-add" => Builtin::F64Add,
             "f64-scale" => Builtin::F64Scale,
             "list-reverse" => Builtin::ListReverse,
+            "u64-add" => Builtin::U64Add,
+            "u64-sub" => Builtin::U64Sub,
+            "u64-mul" => Builtin::U64Mul,
+            "u64-div" => Builtin::U64Div,
+            "u64-rem" => Builtin::U64Rem,
+            "u64-lt" => Builtin::U64Lt,
+            "u64-le" => Builtin::U64Le,
+            "u64-shr" => Builtin::U64Shr,
+            "u64-rotl" => Builtin::U64Rotl,
+            "u64-rotr" => Builtin::U64Rotr,
+            "u64-to-string" => Builtin::U64ToString,
             "is-unit" => Builtin::IsUnit,
             "is-int" => Builtin::IsInt,
             "is-float" => Builtin::IsFloat,
@@ -271,6 +296,8 @@ impl Builtin {
             "is-record" => Builtin::IsRecord,
             "is-map" => Builtin::IsMap,
             "is-set" => Builtin::IsSet,
+            "is-bytes" => Builtin::IsBytes,
+            "is-f64-array" => Builtin::IsFloatArray,
             _ => return None,
         })
     }
@@ -377,6 +404,17 @@ impl Builtin {
             Builtin::F64Add => "f64-add",
             Builtin::F64Scale => "f64-scale",
             Builtin::ListReverse => "list-reverse",
+            Builtin::U64Add => "u64-add",
+            Builtin::U64Sub => "u64-sub",
+            Builtin::U64Mul => "u64-mul",
+            Builtin::U64Div => "u64-div",
+            Builtin::U64Rem => "u64-rem",
+            Builtin::U64Lt => "u64-lt",
+            Builtin::U64Le => "u64-le",
+            Builtin::U64Shr => "u64-shr",
+            Builtin::U64Rotl => "u64-rotl",
+            Builtin::U64Rotr => "u64-rotr",
+            Builtin::U64ToString => "u64-to-string",
             Builtin::IsUnit => "is-unit",
             Builtin::IsInt => "is-int",
             Builtin::IsFloat => "is-float",
@@ -387,6 +425,8 @@ impl Builtin {
             Builtin::IsRecord => "is-record",
             Builtin::IsMap => "is-map",
             Builtin::IsSet => "is-set",
+            Builtin::IsBytes => "is-bytes",
+            Builtin::IsFloatArray => "is-f64-array",
         }
     }
 }

@@ -564,7 +564,7 @@ pub(super) fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<Unique
     match pat {
         Pattern::Symbol(s) => muts.contains(s),
         Pattern::Label(_, inner) => pattern_has_mut(&inner.item, muts),
-        Pattern::Tuple(xs) | Pattern::Chain(xs) => xs.iter().any(|x| pattern_has_mut(&x.item, muts)),
+        Pattern::Tuple(xs) => xs.iter().any(|x| pattern_has_mut(&x.item, muts)),
         Pattern::List { head, rest } => {
             head.iter().any(|x| pattern_has_mut(&x.item, muts))
                 || rest.as_ref().is_some_and(|r| pattern_has_mut(&r.item, muts))
@@ -588,7 +588,7 @@ pub(super) fn collect_bound_schemes(
             }
         }
         Pattern::Label(_, inner) => collect_bound_schemes(inner, unifier, out),
-        Pattern::Tuple(xs) | Pattern::Chain(xs) => {
+        Pattern::Tuple(xs) => {
             for x in xs {
                 collect_bound_schemes(x, unifier, out);
             }

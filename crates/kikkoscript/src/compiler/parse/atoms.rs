@@ -244,7 +244,7 @@ fn pattern_binds_symbol<S>(pattern: &Pattern<S>) -> bool {
     match pattern {
         Pattern::Symbol(_) => true,
         Pattern::Label(_, inner) => pattern_binds_symbol(&inner.item),
-        Pattern::Tuple(elems) | Pattern::Chain(elems) => {
+        Pattern::Tuple(elems) => {
             elems.iter().any(|e| pattern_binds_symbol(&e.item))
         }
         Pattern::List { head, rest } => {

@@ -1544,6 +1544,12 @@ fn lower_quote_block_lines(
 /// constructing a `TokenTree` value with `$var` / `$(expr)` unquoting,
 /// `..$list` / `..$(expr)` splicing (both inline tokens and whole block lines),
 /// and `$$` literal `$` escaping.
+///
+/// Delimiters map uniformly 1-to-1 to their `TokenTree` constructors:
+/// - `quote { ... }` always yields `Block [[...], ...]` (regardless of line count),
+/// - `quote ( ... )` always yields `Form [...]`,
+/// - `quote [ ... ]` always yields `List [...]`,
+/// - `quote atom` (such as `quote $$` or `quote foo`) yields that single token.
 fn lower_quote_root(arg: &Spanned<TokenTree>, span: &Span) -> Result<Spanned<TokenTree>, Syntax> {
     match &arg.item {
         TokenTree::Block(lines) => {
@@ -1555,29 +1561,6 @@ fn lower_quote_root(arg: &Spanned<TokenTree>, span: &Span) -> Result<Spanned<Tok
                     make_quoted_list_literal(Vec::new(), span),
                     span,
                 ));
-            }
-            if non_empty.len() == 1 {
-                let toks = &non_empty[0].item;
-                // Standalone `quote { ..$lines }` splices into a Block.
-                if let Some(splice_expr) = extract_line_splice(toks)? {
-                    return Ok(make_tag_app("Block", splice_expr, span));
-                }
-                // Check if the single line is a single token or single `$unquote`.
-                if toks.len() == 1 {
-                    if matches!(&toks[0].item, TokenTree::Op(op) if op == "$$") {
-                        return Ok(make_tag_app(
-                            "Op",
-                            Spanned::new(TokenTree::Lit(Lit::String("$".to_string())), toks[0].span.clone()),
-                            &toks[0].span,
-                        ));
-                    }
-                    return lower_quote_node(&toks[0]);
-                }
-                if toks.len() == 2 && matches!(&toks[0].item, TokenTree::Op(op) if op == "$") {
-                    return lower_unquote_target(&toks[1]);
-                }
-                let seq_expr = lower_quote_seq(toks, &non_empty[0].span)?;
-                return Ok(make_tag_app("Form", seq_expr, span));
             }
             let block_expr = lower_quote_block_lines(&non_empty, span)?;
             Ok(make_tag_app("Block", block_expr, span))
@@ -1710,11 +1693,18 @@ fn lower_quote_node(node: &Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syn
             Spanned::new(TokenTree::Lit(Lit::String(s.clone())), sp.clone()),
             sp,
         )),
-        TokenTree::Op(s) => Ok(make_tag_app(
-            "Op",
-            Spanned::new(TokenTree::Lit(Lit::String(s.clone())), sp.clone()),
-            sp,
-        )),
+        TokenTree::Op(s) => {
+            let rendered = if s == "$$" {
+                "$".to_string()
+            } else {
+                s.clone()
+            };
+            Ok(make_tag_app(
+                "Op",
+                Spanned::new(TokenTree::Lit(Lit::String(rendered)), sp.clone()),
+                sp,
+            ))
+        }
         TokenTree::Lit(lit) => Ok(make_tag_app(
             "Lit",
             Spanned::new(TokenTree::Lit(lit.clone()), sp.clone()),

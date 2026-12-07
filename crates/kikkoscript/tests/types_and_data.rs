@@ -1845,3 +1845,46 @@ f5 1
         bomb_err
     );
 }
+
+#[test]
+fn u64_wrapping_arithmetic_and_binary_type_predicates() {
+    let src = r#"
+# Wrapping u64 arithmetic over 64-bit bit patterns (e.g. XitDB hashes & offsets)
+max-u64 = -1
+wrapped = u64-add (max-u64, 1)
+underflowed = u64-sub (0, 1)
+fnv-prime = 1099511628211
+h = u64-mul (u64-add (max-u64, 42), fnv-prime)
+half-max = u64-div (max-u64, 2)
+rem-max = u64-rem (max-u64, 10)
+div-zero = handle (u64-div (10, 0)) {
+    | Condition (Zero-Div _) -> 0
+}
+unsigned-ord = and (u64-lt (1, max-u64)) (u64-le (half-max, max-u64))
+logical-shr = u64-shr (max-u64, 60)
+rot = u64-rotr (u64-rotl (0x12345678, 13), 13)
+max-str = u64-to-string max-u64
+b-ok = and (is-bytes (bytes-empty ())) (not (is-bytes "hi"))
+f-ok = and (is-f64-array (f64-zeros 2)) (not (is-f64-array [1.0]))
+(wrapped, underflowed, h == h, half-max, rem-max, div-zero, unsigned-ord, logical-shr, rot, max-str, b-ok, f-ok)
+"#;
+    let (closure, _) = compile_with_prelude_checked(Source::source(src))
+        .expect("u64-* and is-bytes/is-f64-array must type-check");
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            Data::Integer(0),
+            Data::Integer(-1),
+            Data::Boolean(true),
+            Data::Integer(i64::MAX),
+            Data::Integer(5),
+            Data::Integer(0),
+            Data::Boolean(true),
+            Data::Integer(0xF),
+            Data::Integer(0x1234_5678),
+            Data::string("18446744073709551615"),
+            Data::Boolean(true),
+            Data::Boolean(true),
+        ])
+    );
+}

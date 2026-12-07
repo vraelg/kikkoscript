@@ -107,7 +107,6 @@ pub enum Pattern<S> {
     Record(Vec<(String, Spanned<Self>)>),
     /// Optional inline type annotation on a pattern (`x: Int`, `(a: Int, b: Int)`).
     Typed(Box<Spanned<Self>>, Spanned<TypeExpr>),
-    Chain(Vec<Spanned<Self>>),
 }
 
 impl<S> Pattern<S> {
