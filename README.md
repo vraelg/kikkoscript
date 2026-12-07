@@ -3,26 +3,41 @@
 A small, concise, extensible functional programming language deeply integrated
 into Rust—embeddable in-process like Lua and runnable standalone via `kk`.
 
-## Authorship, Bikeshed Notice & `.kk` Extension
+## Disclaimer & Authorship (Read This First)
 
-- **100% AI-written; pen-name credit**: KikkoScript is a personal bikeshed
-  written entirely by **Google Gemini in Antigravity**. All AI-generated code,
-  docs, and Git commit messages are credited under the house pen name
-  **Gavriel Aela** `<aela@tuta.com>`. The legal person **Andrew Weidenbaum**
-  `<atweiden@ioiojo.com>` does not write the code or commit messages and
-  literally just types `git push` and hits `ENTER`.
-- **Ideation credit**: What Andrew *does* do is ideation—recognizing the idea,
-  bringing it to AI, and applying iterative steering and critique across many
-  rounds (taking for granted that AI output needs massaging) until the pieces
-  come to fruition.
-- **Open fork**: Anyone can build a project just like KikkoScript by starting
+KikkoScript is a bikeshed. Take it no more seriously than the average Vim
+plugin hosted on GitHub — or even less seriously than that. Treat it as having
+no more import than a kitchen recipe.
+
+It exists alongside Kikko, a NixOS flake written entirely by Gemini inside
+Google's Antigravity whose stated purpose is to build a contained, VM-isolated
+environment for writing AI-generated software inside… Google's Antigravity —
+that is, AI containment software written, ironically and seemingly inherently
+to the detriment of that containment, by that very same AI. KikkoScript was
+likewise written entirely by Gemini inside Google's Antigravity.
+
+Its real audience is humans who want to rip through it like a junkyard —
+scavenging parts, zero-`unsafe` bytecode VM idioms, segmented delimited
+continuations, Hindley-Milner + Leijen Scoped Labels or polar `Simple-Sub`
+type-checker experiments, `no_std` exact rationals or UAX #29 grapheme tables,
+and Rust `Host` FFI patterns, and discarding whatever doesn't survive scrutiny.
+
+- **AI-Generated Works — Gavriel Aela (`<aela@tuta.com>`)**: A house pen name
+  credited for all AI-generated code, documentation, and even the Git commit
+  messages. None of those artifacts are hand-written by a human.
+- **Ideation — Andrew Weidenbaum (`<atweiden@ioiojo.com>`)**: The legal person
+  responsible solely for acknowledging the existence of the idea — bringing the
+  idea to a coding agent, staying with it across many rounds of massaging and
+  revision until willing to publish the result, and then typing `git push` and
+  pressing Enter.
+- **Open Fork**: Anyone can make a project similar to KikkoScript by starting
   from the same [Passerine](https://github.com/vrtbl/passerine) base commit
   (`2336b6e744bd787b89aac15eb15cef5a3d306675`, tagged `passerine-base`). See
-  [`ATTRIBUTION.md`](./ATTRIBUTION.md) for full upstream credit to original
-  Passerine creator Isaac Clayton and the Passerine community.
+  [`ATTRIBUTION.md`](./ATTRIBUTION.md) for provenance and full upstream credit
+  to original Passerine creator Isaac Clayton and the Passerine community.
 - **Why `.kk`?**: The `.kk` file extension was chosen knowing full well that it
   conflicts with [Koka](https://koka-lang.github.io/), simply because Andrew is
-  a command-line aficionado who prefers `kk run hello.kk` over any alternative.
+  a command-line aficionado who prefers `kk run hello.kk` to any other form.
 
 > **Status**: Active (`0.1.0`). KikkoScript is a working, `#![forbid(unsafe_code)]`,
 > `#![no_std] + alloc`-compatible, zero-runtime-dependency compiler and bytecode VM
