@@ -392,6 +392,7 @@ f = opt -> match opt {
         (
             "5. Forgotten `await` on `fork` (`t + 1`)",
             r#"
+use std.concurrency.{..}
 scope (s -> {
     t = fork (s, () -> 42)
     t + 1

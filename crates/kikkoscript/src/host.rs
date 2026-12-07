@@ -61,7 +61,7 @@ use crate::{
     },
 };
 #[cfg(feature = "std")]
-use crate::kernel::{self, ReadFile};
+use crate::kernel::{self, ReadFile, TcpClose, TcpOpen, TcpTryRead, TcpWrite};
 
 /// Default call-stack frame limit used by [`Host::sandbox`].
 pub const SANDBOX_MAX_FRAMES: usize = 256;
@@ -628,6 +628,128 @@ impl<'a> Host<'a> {
                 Ok(contents) => Ok(Ok(contents)),
                 Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", rel, err))),
             }
+        })
+    }
+
+    /// Grants capability-gated non-blocking TCP socket effects (`Tcp-Open`,
+    /// `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close`) restricted strictly to hosts
+    /// in `allowed_hosts` (e.g. `["127.0.0.1", "localhost"]`).
+    ///
+    /// Sockets are opened with `set_nonblocking(true)` so `Tcp-Try-Read`
+    /// returns `Tcp-Would-Block ()` immediately without blocking the fiber,
+    /// enabling cooperative multiplexing inside `std.concurrency.scope` with
+    /// zero `unsafe` code and zero external dependencies.
+    #[cfg(feature = "std")]
+    pub fn with_tcp_allowlist<I, S>(self, allowed_hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        use std::{
+            io::{Read, Write},
+            net::{TcpStream, ToSocketAddrs},
+            sync::Mutex,
+            time::Duration,
+        };
+
+        const MAX_SOCKETS: usize = 64;
+        const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+        const MAX_READ_CHUNK: usize = 65_536;
+
+        let allow: Arc<BTreeSet<String>> = Arc::new(
+            allowed_hosts
+                .into_iter()
+                .map(|h| h.into().to_ascii_lowercase())
+                .collect(),
+        );
+        let sockets: Arc<Mutex<(i64, BTreeMap<i64, TcpStream>)>> =
+            Arc::new(Mutex::new((1, BTreeMap::new())));
+
+        let allow_open = Arc::clone(&allow);
+        let socks_open = Arc::clone(&sockets);
+        let socks_write = Arc::clone(&sockets);
+        let socks_read = Arc::clone(&sockets);
+        let socks_close = Arc::clone(&sockets);
+
+        self.on_effect::<TcpOpen, Result<i64, String>, _>(move |TcpOpen { host, port }| {
+            let norm = host.trim().to_ascii_lowercase();
+            if !allow_open.contains(&norm) {
+                return Ok(Err(format!(
+                    "TCP access denied: host '{}' is not in allowlist",
+                    host
+                )));
+            }
+            if !(1..=65535).contains(&port) {
+                return Ok(Err(format!("Invalid TCP port {}", port)));
+            }
+            let mut guard = socks_open.lock().unwrap();
+            if guard.1.len() >= MAX_SOCKETS {
+                return Ok(Err(format!(
+                    "TCP socket limit ({}) exceeded",
+                    MAX_SOCKETS
+                )));
+            }
+            let addr = match (norm.as_str(), port as u16)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
+            {
+                Some(a) => a,
+                None => return Ok(Err(format!("Could not resolve '{}:{}'", host, port))),
+            };
+            let stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                Ok(s) => s,
+                Err(err) => return Ok(Err(format!("TCP connect failed: {}", err))),
+            };
+            if let Err(err) = stream.set_nonblocking(true) {
+                return Ok(Err(format!("Failed to set non-blocking mode: {}", err)));
+            }
+            let id = guard.0;
+            guard.0 += 1;
+            guard.1.insert(id, stream);
+            Ok(Ok(id))
+        })
+        .on_effect::<TcpWrite, Result<i64, String>, _>(move |TcpWrite { handle, data }| {
+            let mut guard = socks_write.lock().unwrap();
+            let Some(stream) = guard.1.get_mut(&handle) else {
+                return Ok(Err(format!("Invalid TCP handle {}", handle)));
+            };
+            match stream.write(data.as_bytes()) {
+                Ok(n) => Ok(Ok(n as i64)),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(Ok(0)),
+                Err(err) => Ok(Err(format!("TCP write error: {}", err))),
+            }
+        })
+        .on_effect::<TcpTryRead, Data, _>(move |TcpTryRead { handle, max_bytes }| {
+            let mut guard = socks_read.lock().unwrap();
+            let Some(stream) = guard.1.get_mut(&handle) else {
+                return Ok(Data::label(
+                    "Tcp-Err",
+                    Data::string(format!("Invalid TCP handle {}", handle)),
+                ));
+            };
+            let cap = (max_bytes.clamp(1, MAX_READ_CHUNK as i64)) as usize;
+            let mut buf = vec![0u8; cap];
+            match stream.read(&mut buf) {
+                Ok(0) => Ok(Data::label("Tcp-Eof", Data::Unit)),
+                Ok(n) => {
+                    buf.truncate(n);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    Ok(Data::label("Tcp-Data", Data::string(text)))
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    Ok(Data::label("Tcp-Would-Block", Data::Unit))
+                }
+                Err(err) => Ok(Data::label(
+                    "Tcp-Err",
+                    Data::string(format!("TCP read error: {}", err)),
+                )),
+            }
+        })
+        .on_effect::<TcpClose, (), _>(move |TcpClose(handle)| {
+            let mut guard = socks_close.lock().unwrap();
+            guard.1.remove(&handle);
+            Ok(())
         })
     }
 

@@ -16,6 +16,7 @@ use crate::{
     },
     construct::{
         symbol::SharedSymbol,
+        token::{Token, Tokens},
         tree::{Base, Lambda as AstLambda, Pattern, AST},
     },
 };
@@ -23,9 +24,96 @@ use crate::{
 /// Source code of KikkoScript's built-in pure-KikkoScript standard prelude.
 pub const PRELUDE_SOURCE: &str = include_str!("prelude.kk");
 
+/// Source code of KikkoScript's built-in structured concurrency module
+/// (`std.concurrency`), lazily loaded when a script references `std.concurrency`.
+pub const STD_CONCURRENCY_SOURCE: &str = include_str!("std_concurrency.kk");
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
     Source::named(PRELUDE_SOURCE, "<prelude>")
+}
+
+/// Returns a [`Source`] pointing to `<std.concurrency>` containing
+/// [`STD_CONCURRENCY_SOURCE`].
+pub fn std_concurrency_source() -> Arc<Source> {
+    Source::named(STD_CONCURRENCY_SOURCE, "<std.concurrency>")
+}
+
+/// Returns `true` if `tokens` references `std.concurrency` (e.g.
+/// `use std.concurrency.{..}` or `std.concurrency.scope`).
+pub(crate) fn tokens_reference_std_concurrency(tokens: &Spanned<Tokens>) -> bool {
+    let toks = &tokens.item;
+    for win in toks.windows(3) {
+        if matches!(&win[0].item, Token::Iden(a) if a == "std")
+            && matches!(&win[1].item, Token::Op(op) if op == ".")
+            && matches!(&win[2].item, Token::Iden(b) if b == "concurrency")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn module_references_std_concurrency(module: &Module) -> bool {
+    if module.source().contents.contains("std.concurrency") {
+        return true;
+    }
+    module
+        .children()
+        .iter()
+        .any(module_references_std_concurrency)
+}
+
+/// Parses and caches `prelude.kk` together with `std_concurrency.kk` so
+/// scripts referencing `std.concurrency` pay zero repeated parse/expand cost.
+pub(crate) fn parse_prelude_with_std_concurrency(
+    symbols: &mut HashMap<String, SharedSymbol>,
+) -> Result<(Vec<Spanned<AST>>, MacroModule), Syntax> {
+    #[cfg(feature = "std")]
+    if symbols.is_empty() {
+        use std::sync::OnceLock;
+        struct CachedPreludeWithStd {
+            stmts: Vec<Spanned<AST>>,
+            macros: MacroModule,
+            symbols: HashMap<String, SharedSymbol>,
+        }
+        static CACHE: OnceLock<CachedPreludeWithStd> = OnceLock::new();
+        let cached = CACHE.get_or_init(|| {
+            let mut syms = HashMap::new();
+            let (mut stmts, macros) = parse_prelude(&mut syms)
+                .expect("built-in prelude.kk must always lex, expand, and parse cleanly");
+            let conc_tokens = Lexer::lex(std_concurrency_source())
+                .expect("built-in std_concurrency.kk must lex cleanly");
+            let conc_tree = Reader::read(conc_tokens)
+                .expect("built-in std_concurrency.kk must read cleanly");
+            let (conc_expanded, _) = Expander::expand_with_env(conc_tree, &macros)
+                .expect("built-in std_concurrency.kk must expand cleanly");
+            let conc_parsed = Parser::parse_with_symbols(conc_expanded, &mut syms)
+                .expect("built-in std_concurrency.kk must parse cleanly");
+            match conc_parsed.item {
+                AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
+                other => stmts.push(Spanned::new(other, conc_parsed.span)),
+            }
+            CachedPreludeWithStd {
+                stmts,
+                macros,
+                symbols: syms,
+            }
+        });
+        *symbols = cached.symbols.clone();
+        return Ok((cached.stmts.clone(), cached.macros.clone()));
+    }
+
+    let (mut stmts, macros) = parse_prelude(symbols)?;
+    let conc_tokens = Lexer::lex(std_concurrency_source())?;
+    let conc_tree = Reader::read(conc_tokens)?;
+    let (conc_expanded, _) = Expander::expand_with_env(conc_tree, &macros)?;
+    let conc_parsed = Parser::parse_with_symbols(conc_expanded, symbols)?;
+    match conc_parsed.item {
+        AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
+        other => stmts.push(Spanned::new(other, conc_parsed.span)),
+    }
+    Ok((stmts, macros))
 }
 
 /// Expands and parses [`PRELUDE_SOURCE`] into its AST statements and exported
@@ -86,14 +174,18 @@ pub(crate) fn build_source_ast_with_options(
     use_prelude: bool,
     global_names: &[String],
 ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+    let user_tokens = Lexer::lex(source)?;
+    let needs_concurrency = use_prelude && tokens_reference_std_concurrency(&user_tokens);
+
     let mut symbols = HashMap::new();
-    let (mut stmts, inherited_macros) = if use_prelude {
+    let (mut stmts, inherited_macros) = if needs_concurrency {
+        parse_prelude_with_std_concurrency(&mut symbols)?
+    } else if use_prelude {
         parse_prelude(&mut symbols)?
     } else {
         (Vec::new(), MacroModule::default())
     };
 
-    let user_tokens = Lexer::lex(source)?;
     let user_tree = Reader::read(user_tokens)?;
     let (user_expanded, _) = Expander::expand_with_env(user_tree, &inherited_macros)?;
     let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
@@ -122,8 +214,11 @@ pub(crate) fn build_module_ast_with_options(
     use_prelude: bool,
     global_names: &[String],
 ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+    let needs_concurrency = use_prelude && module_references_std_concurrency(module);
     let mut symbols = HashMap::new();
-    let (mut stmts, inherited_macros) = if use_prelude {
+    let (mut stmts, inherited_macros) = if needs_concurrency {
+        parse_prelude_with_std_concurrency(&mut symbols)?
+    } else if use_prelude {
         parse_prelude(&mut symbols)?
     } else {
         (Vec::new(), MacroModule::default())

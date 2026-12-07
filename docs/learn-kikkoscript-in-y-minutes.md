@@ -685,8 +685,10 @@ assert-eq (abort-log, ["inner-defer", "outer-defer"])
 
 KikkoScript's Trio-style structured concurrency (`scope`, `fork`, `await`,
 `yield`, `cancel-task`, `race`, bounded `make-queue`) lives **100% in pure
-KikkoScript** inside `prelude.kk`, powered by segmented continuations, real
-parked waiter signals (zero busy-polling), and LIFO `defer` cleanup:
+KikkoScript** inside `std.concurrency` (imported lazily on demand via
+`use std.concurrency.{..}` so non-concurrent scripts stay lean), powered by
+segmented continuations, real parked waiter signals (zero busy-polling), and
+LIFO `defer` cleanup:
 
 - **Nursery lifetime guarantee**: no forked task can ever outlive its `scope`.
 - **Heterogeneous typed tasks**: sibling tasks inside the same `scope` can return completely different types.
@@ -694,6 +696,8 @@ parked waiter signals (zero busy-polling), and LIFO `defer` cleanup:
 - **Real deadlock detection**: mutual `await` or empty-queue cycles raise `Scope-Deadlock` cleanly after tearing down `defer`s.
 
 ```kk
+use std.concurrency.{..}
+
 # 1. Heterogeneous typed `fork` / `await` + deterministic `yield` interleaving
 mut steps = []
 (n, msg) = scope (s -> {

@@ -52,6 +52,38 @@ pub struct ReadFile(pub String);
 #[derive(Effect, Debug, Clone, PartialEq)]
 pub struct Random(pub ());
 
+/// Capability-gated non-blocking TCP connect effect (`effect Tcp-Open`).
+/// Configured via `Host::with_tcp_allowlist`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Tcp-Open")]
+pub struct TcpOpen {
+    pub host: String,
+    pub port: i64,
+}
+
+/// Capability-gated non-blocking TCP write effect (`effect Tcp-Write`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Tcp-Write")]
+pub struct TcpWrite {
+    pub handle: i64,
+    pub data: String,
+}
+
+/// Capability-gated non-blocking TCP read effect (`effect Tcp-Try-Read`).
+/// Returns `Tcp-Would-Block ()`, `Tcp-Data String`, `Tcp-Eof ()`, or `Tcp-Err String`
+/// so cooperative tasks inside `std.concurrency.scope` can `yield s` on `WouldBlock`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Tcp-Try-Read")]
+pub struct TcpTryRead {
+    pub handle: i64,
+    pub max_bytes: i64,
+}
+
+/// Capability-gated TCP socket close effect (`effect Tcp-Close`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Tcp-Close")]
+pub struct TcpClose(pub i64);
+
 /// Handles the standard kernel effects (`Write`, `Show`, `Choice`), writing
 /// `Write` payloads to `writer`. Returns `None` if `effect` is not one of the
 /// standard kernel effects so a host can chain its own custom handlers.

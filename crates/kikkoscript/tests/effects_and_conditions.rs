@@ -1184,6 +1184,7 @@ fn structured_concurrency_scope_fork_await_cancel_queue_race_deadlock_and_par_ca
     use kikkoscript::{compile_with_prelude_checked, typecheck_with_prelude_union, Host};
 
     let src = r#"
+use std.concurrency.{..}
 effect Write
 
 # 1. Heterogeneous typed `fork`/`await` + deterministic round-robin `yield`
@@ -1448,6 +1449,8 @@ fn trio_concurrency_edge_cases_and_session_defer_and_type_history() {
     //    dual-cancelled `race` raises `Task-Cancelled ()`,
     //    and `fork` inside `defer` during cancel does not hang `await`.
     let src = r#"
+use std.concurrency.{..}
+
 # (a) Cancel task BEFORE its first tick, then `await` it
 mut never-started = True
 cancel-before-start = handle (scope (s -> {
@@ -1594,5 +1597,99 @@ work ()
         .expect(":type must know about REPL-defined `type` ADTs");
     assert_eq!(ty.to_string(), "Color");
 }
+
+#[test]
+fn experiment_10_nonblocking_tcp_health_checker_with_std_concurrency() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    // Spawn two real local ephemeral TCP listeners replying with distinct health payloads.
+    let listener_a = TcpListener::bind("127.0.0.1:0").expect("bind listener A");
+    let port_a = listener_a.local_addr().unwrap().port() as i64;
+    let listener_b = TcpListener::bind("127.0.0.1:0").expect("bind listener B");
+    let port_b = listener_b.local_addr().unwrap().port() as i64;
+
+    let server_a = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener_a.accept() {
+            let mut req = [0u8; 64];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"OK:api-v1");
+            let _ = stream.flush();
+        }
+    });
+    let server_b = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener_b.accept() {
+            let mut req = [0u8; 64];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"OK:db-primary");
+            let _ = stream.flush();
+        }
+    });
+
+    let src = format!(
+        r#"
+use std.concurrency.{{ scope, fork, await, yield }}
+
+effect Tcp-Open
+effect Tcp-Write
+effect Tcp-Try-Read
+effect Tcp-Close
+
+probe = (s, host, port) -> match (Tcp-Open {{ host: host, port: port }}) {{
+    | Err reason -> Err reason
+    | Ok fd -> {{
+        defer (Tcp-Close fd)
+        _ = Tcp-Write {{ handle: fd, data: "PING\n" }}
+        mut acc = ""
+        read-loop = () -> match (Tcp-Try-Read {{ handle: fd, max-bytes: 256 }}) {{
+            | Tcp-Would-Block () -> {{
+                yield s
+                read-loop ()
+            }}
+            | Tcp-Data chunk -> {{
+                acc := acc + chunk
+                read-loop ()
+            }}
+            | Tcp-Eof () -> Ok acc
+            | Tcp-Err msg -> Err msg
+        }}
+        read-loop ()
+    }}
+}}
+
+scope (s -> {{
+    t-a = fork (s, () -> probe (s, "127.0.0.1", {port_a}))
+    t-b = fork (s, () -> probe (s, "127.0.0.1", {port_b}))
+    t-denied = fork (s, () -> probe (s, "example.com", 80))
+    (await (s, t-a), await (s, t-b), await (s, t-denied))
+}})
+"#
+    );
+
+    let mut host = Host::sandbox(2_000_000).with_tcp_allowlist(["127.0.0.1"]);
+    let (res_a, res_b, res_denied): (
+        Result<String, String>,
+        Result<String, String>,
+        Result<String, String>,
+    ) = host
+        .eval_str_as(&src)
+        .expect("concurrent non-blocking TCP probes should succeed");
+
+    server_a.join().unwrap();
+    server_b.join().unwrap();
+
+    assert_eq!(res_a, Ok("OK:api-v1".to_string()));
+    assert_eq!(res_b, Ok("OK:db-primary".to_string()));
+    assert!(
+        res_denied
+            .unwrap_err()
+            .contains("not in allowlist"),
+        "disallowed host must be rejected by TCP allowlist"
+    );
+}
+
 
 

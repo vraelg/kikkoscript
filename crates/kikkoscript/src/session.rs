@@ -21,7 +21,7 @@ use crate::{
         symbol::SharedSymbol,
         tree::{Base, Lambda, Pattern, UseItems, AST},
     },
-    prelude::prelude_source,
+    prelude::{prelude_source, std_concurrency_source, tokens_reference_std_concurrency},
     vm::{
         fiber::{Fiber, ResumeSignal, Step},
         trace::Trace,
@@ -157,6 +157,16 @@ impl Session {
 
         let expr_src = Source::source(expr);
         let expr_toks = Lexer::lex(expr_src)?;
+        if tokens_reference_std_concurrency(&expr_toks) && !self.values.contains_key("std") {
+            let std_toks = Lexer::lex(std_concurrency_source())?;
+            let std_tree = Reader::read(std_toks)?;
+            let (std_expanded, _) = Expander::expand_with_env(std_tree, &macro_env)?;
+            let std_parsed = Parser::parse_with_symbols(std_expanded, &mut symbols)?;
+            match std_parsed.item {
+                AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
+                other => stmts.push(Spanned::new(other, std_parsed.span)),
+            }
+        }
         let expr_tree = Reader::read(expr_toks)?;
         let (expr_expanded, _) = Expander::expand_with_env(expr_tree, &macro_env)?;
         let expr_ast = Parser::parse_with_symbols(expr_expanded, &mut symbols)?;
@@ -181,7 +191,25 @@ impl Session {
     where
         F: FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     {
+        self.eval_source_inner(source, &mut on_effect)
+    }
+
+    fn eval_source_inner(
+        &mut self,
+        source: Arc<Source>,
+        on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
+    ) -> Result<Data, SessionError> {
         let tokens = Lexer::lex(Arc::clone(&source))?;
+        if tokens_reference_std_concurrency(&tokens) && !self.values.contains_key("std") {
+            let mut default_handler = |eff: RaisedEffect, _: &Session| {
+                if eff.is_warning() {
+                    Ok(ResumeSignal::Value(Data::Unit))
+                } else {
+                    Err(eff.format_unhandled())
+                }
+            };
+            self.eval_source_inner(std_concurrency_source(), &mut default_handler)?;
+        }
         let tree = Reader::read(tokens)?;
         let (expanded, new_macros) = Expander::expand_with_env(tree, &self.macros)?;
 
