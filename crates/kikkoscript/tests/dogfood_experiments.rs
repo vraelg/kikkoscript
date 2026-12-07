@@ -5,7 +5,7 @@
 //! evaluator, JSON/`jq`-lite, metacircular DSL evaluator, and proptest HM soundness).
 
 use kikkoscript::{
-    compile_with_prelude, run, typecheck_with_prelude, typecheck_with_prelude_union, Data, Host,
+    compile_with_prelude, run, typecheck_with_prelude, typecheck_with_prelude_hm, Data, Host,
     Source,
 };
 use proptest::prelude::*;
@@ -35,14 +35,14 @@ check-pair = p -> match p {
 (classify (-5), classify 0, classify 8, classify 7, check-pair (3, 3), check-pair (9, 2), check-pair (1, 4))
 "#;
     // Type-checks under BOTH HM and Simple-Sub.
-    let hm = typecheck_with_prelude(Source::source(code)).expect("HM match guards");
+    let hm = typecheck_with_prelude(Source::source(code)).expect("Hybrid B match guards");
     assert_eq!(
         hm.to_string(),
         "(String, String, String, String, String, String, String)"
     );
-    let sub = typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub match guards");
+    let strict_hm = typecheck_with_prelude_hm(Source::source(code)).expect("strict HM match guards");
     assert_eq!(
-        sub.to_string(),
+        strict_hm.to_string(),
         "(String, String, String, String, String, String, String)"
     );
 
@@ -82,7 +82,7 @@ f = n -> match n {
 f 1
 "#;
     assert!(typecheck_with_prelude(Source::source(bad_guard)).is_err());
-    assert!(typecheck_with_prelude_union(Source::source(bad_guard)).is_err());
+    assert!(typecheck_with_prelude_hm(Source::source(bad_guard)).is_err());
 
     // Redundancy: guarded arm after unguarded catch-all is unreachable.
     let unreachable_guard = r#"
@@ -134,10 +134,10 @@ crlf = "a\r\nb"
         "count (str-graphemes crlf), count (str-scalars accented), count (str-graphemes accented),",
     );
 
-    let hm = typecheck_with_prelude(Source::source(&code)).expect("HM heredoc/interp/utf8");
+    let hm = typecheck_with_prelude(Source::source(&code)).expect("Hybrid B heredoc/interp/utf8");
     assert!(hm.to_string().starts_with("(String, String, String, Int, Int, Int"));
-    let _sub =
-        typecheck_with_prelude_union(Source::source(&code)).expect("Simple-Sub heredoc/interp/utf8");
+    let _strict =
+        typecheck_with_prelude_hm(Source::source(&code)).expect("strict HM heredoc/interp/utf8");
 
     assert_eq!(
         eval_kk(&code),
@@ -210,8 +210,8 @@ shell-mock = handle {
         hm.to_string(),
         "(String, String, String, String, String, String, String, String, (String, String))"
     );
-    let _sub =
-        typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub Raku quoting forms");
+    let _strict =
+        typecheck_with_prelude_hm(Source::source(code)).expect("strict HM Raku quoting forms");
 
     let formatted = kikkoscript::format_source(code).expect("formatter handles QQ:to, Q{=={, Qx{");
     assert_eq!(
@@ -318,11 +318,11 @@ meta-res = eval-expr (map-empty (), prog)
 
 (tmp, hyg-res, spliced, meta-res)
 "#;
-    let hm = typecheck_with_prelude(Source::source(code)).expect("HM quote + metacircular");
+    let hm = typecheck_with_prelude(Source::source(code)).expect("Hybrid B quote + metacircular");
     assert_eq!(hm.to_string(), "(Int, Int, Int, Int)");
-    let sub =
-        typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub quote + metacircular");
-    assert_eq!(sub.to_string(), "(Int, Int, Int, Int)");
+    let strict_hm =
+        typecheck_with_prelude_hm(Source::source(code)).expect("strict HM quote + metacircular");
+    assert_eq!(strict_hm.to_string(), "(Int, Int, Int, Int)");
 
     assert_eq!(
         eval_kk(code),
@@ -440,9 +440,9 @@ match parsed {
 }
 "##;
 
-    // Verify BOTH HM and Simple-Sub type-check this entire real TOML parser.
-    let _hm = typecheck_with_prelude(Source::source(code)).expect("HM TOML parser");
-    let _sub = typecheck_with_prelude_union(Source::source(code)).expect("Simple-Sub TOML parser");
+    // Verify BOTH default Hybrid B and strict HM type-check this entire real TOML parser.
+    let _hybrid = typecheck_with_prelude(Source::source(code)).expect("Hybrid B TOML parser");
+    let _hm = typecheck_with_prelude_hm(Source::source(code)).expect("strict HM TOML parser");
 
     assert_eq!(
         eval_kk(code),
@@ -494,10 +494,10 @@ fire-rules [
     Player { id: 2, hp: 50 },
 ]
 "#;
-    let hm_ty = typecheck_with_prelude(Source::source(rules_hm)).expect("HM O'Doyle Rules");
+    let hm_ty = typecheck_with_prelude(Source::source(rules_hm)).expect("Hybrid B O'Doyle Rules");
     assert_eq!(hm_ty.to_string(), "[{ id: Int, remaining-hp: Int }]");
-    let _sub_ty =
-        typecheck_with_prelude_union(Source::source(rules_hm)).expect("Simple-Sub O'Doyle Rules");
+    let _strict_ty =
+        typecheck_with_prelude_hm(Source::source(rules_hm)).expect("strict HM O'Doyle Rules");
     let res = eval_kk(rules_hm);
     assert!(res.to_string().contains("remaining-hp: 45"));
     assert!(res.to_string().contains("remaining-hp: 50"));
@@ -509,11 +509,11 @@ base = { host: "kikko.local", port: 80, tls: False, workers: 4 }
 prod = enable-tls base
 (prod.host, prod.port, prod.tls, prod.workers)
 "#;
-    let hm_nix = typecheck_with_prelude(Source::source(nix_cfg)).expect("HM Nix config");
+    let hm_nix = typecheck_with_prelude(Source::source(nix_cfg)).expect("Hybrid B Nix config");
     assert_eq!(hm_nix.to_string(), "(String, Int, Bool, Int)");
-    let sub_nix = typecheck_with_prelude_union(Source::source(nix_cfg))
-        .expect("Simple-Sub with polar RecordOverlay preserves untouched fields");
-    assert_eq!(sub_nix.to_string(), "(String, Int, Bool, Int)");
+    let strict_nix = typecheck_with_prelude_hm(Source::source(nix_cfg))
+        .expect("strict HM preserves untouched fields across Leijen record spread");
+    assert_eq!(strict_nix.to_string(), "(String, Int, Bool, Int)");
     assert_eq!(
         eval_kk(nix_cfg),
         Data::tuple(vec![
@@ -568,8 +568,8 @@ doc = JObj (map-from [
 
 (jq-path (doc, ".service.name"), jq-path (doc, ".service.ports.1"), jq-path (doc, ".service.missing"))
 "#;
-    let _hm_jq = typecheck_with_prelude(Source::source(jq_code)).expect("HM jq-lite");
-    let _sub_jq = typecheck_with_prelude_union(Source::source(jq_code)).expect("Simple-Sub jq-lite");
+    let _hybrid_jq = typecheck_with_prelude(Source::source(jq_code)).expect("Hybrid B jq-lite");
+    let _hm_jq = typecheck_with_prelude_hm(Source::source(jq_code)).expect("strict HM jq-lite");
     assert_eq!(
         eval_kk(jq_code),
         Data::tuple(vec![
@@ -709,9 +709,9 @@ blk-val = if True { only-one } else { 0 }
 "##;
 
     typecheck_with_prelude(Source::source(src))
-        .expect("record pattern punning & inline macros must type-check under HM");
-    typecheck_with_prelude_union(Source::source(src))
-        .expect("record pattern punning & inline macros must type-check under Simple-Sub");
+        .expect("record pattern punning & inline macros must type-check under Hybrid B");
+    typecheck_with_prelude_hm(Source::source(src))
+        .expect("record pattern punning & inline macros must type-check under strict HM");
     let res = eval_kk(src);
     assert_eq!(
         res,
@@ -982,11 +982,8 @@ left-rec-caught = handle {
 
 #[test]
 fn hybrid_b_hardening_soundness_bidirectional_castagna_and_dos_caps() {
-    let eval_hybrid = |code: &str| -> Data {
-        let closure = kikkoscript::compile_with_prelude(Source::source(code))
-            .expect("Hybrid B snippet must compile");
-        kikkoscript::run(closure).expect("Hybrid B snippet must evaluate cleanly")
-    };
+    // Hybrid B is now the default inside Host::new() (`eval_kk`) as well.
+    let eval_hybrid = |code: &str| -> Data { eval_kk(code) };
 
     // 1. Canonical Ty::Union sorting (`String | Int` == `Int | String`)
     let t1 = kikkoscript::typecheck_with_prelude_hybrid(Source::source(

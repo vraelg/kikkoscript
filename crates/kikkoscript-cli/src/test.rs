@@ -452,8 +452,8 @@ test-failing = () -> {
 assert-eq (inc 41, 42)
 ```
 
-```kk,union
-val = if True { 10 } else { "ten" }
+```kk
+val: Int | String = if True { 10 } else { "ten" }
 assert (is-int val, "should be int")
 ```
 

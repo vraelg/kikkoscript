@@ -7,9 +7,8 @@
 //!   against the definitions declared in that `.kk` file).
 //!
 //! Supported Rustdoc-style fence attributes (comma- or space-separated):
-//! - ```` ```kk ```` — type-check (HM) and execute in a fresh prelude fiber.
-//! - ```` ```kk,union ```` — type-check with Polar Algebraic Subtyping (`Simple-Sub`) and execute.
-//! - ```` ```kk,hybrid ```` — type-check with Dotty-style Hybrid B and execute.
+//! - ```` ```kk ```` — type-check (Hybrid B default) and execute in a fresh prelude session.
+//! - ```` ```kk,hm ```` — type-check in strict pure HM mode (`--types=hm`) and execute.
 //! - ```` ```kk,no_run ```` — statically type-check only (skip runtime execution).
 //! - ```` ```kk,compile_fail ```` — expect static compilation / type-checking to fail.
 //! - ```` ```kk,should_fail ```` — expect either compilation or runtime execution to fail.
@@ -26,9 +25,7 @@ use crate::{
     common::{data::Data, effect::Effect as RaisedEffect, Source},
     compat::HashSet,
     kernel::{Choice, Show, Write},
-    prelude::{
-        typecheck_with_prelude, typecheck_with_prelude_and_floats, typecheck_with_prelude_union,
-    },
+    prelude::{typecheck_with_prelude, typecheck_with_prelude_and_floats},
     session::Session,
     vm::fiber::ResumeSignal,
 };
@@ -49,10 +46,8 @@ pub struct DocTestMode {
     pub compile_fail: bool,
     /// Expect either compilation or runtime execution to fail (`should_fail` / `should-fail`).
     pub should_fail: bool,
-    /// Use Polar Algebraic Subtyping (`Simple-Sub`) instead of HM (`union` / `simplesub`).
-    pub union_types: bool,
-    /// Use Dotty-style Hybrid B (`hybrid`) instead of pure HM.
-    pub hybrid_types: bool,
+    /// Use strict pure HM mode (`hm`) instead of default Hybrid B.
+    pub strict_hm: bool,
 }
 
 /// A single extracted KikkoScript documentation test snippet.
@@ -128,8 +123,8 @@ fn parse_fence_info(info: &str) -> Option<DocTestMode> {
             "should_fail" | "should-fail" | "should_panic" | "should-panic" => {
                 mode.should_fail = true;
             }
-            "union" | "simplesub" | "simple-sub" => mode.union_types = true,
-            "hybrid" => mode.hybrid_types = true,
+            "hm" | "strict_hm" | "strict-hm" => mode.strict_hm = true,
+            "hybrid" => mode.strict_hm = false,
             _ => {}
         }
     }
@@ -395,14 +390,9 @@ fn check_doctest(
     source: alloc::sync::Arc<Source>,
     mode: DocTestMode,
 ) -> Result<Option<HashSet<(usize, usize, usize)>>, String> {
-    if mode.union_types {
-        typecheck_with_prelude_union(source).map_err(|e| e.to_string())?;
-        Ok(None)
-    } else {
-        let (_, float_spans) =
-            typecheck_with_prelude_and_floats(source, mode.hybrid_types).map_err(|e| e.to_string())?;
-        Ok(Some(float_spans))
-    }
+    let (_, float_spans) = typecheck_with_prelude_and_floats(source, !mode.strict_hm)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(float_spans))
 }
 
 fn execute_doctest_source(
@@ -536,7 +526,7 @@ pub fn run_kk_doctests(label: &str, source: &str) -> Vec<DocTestResult> {
     tests
         .iter()
         .map(|dt| {
-            if !dt.mode.ignore && !dt.mode.union_types && !dt.mode.hybrid_types {
+            if !dt.mode.ignore && !dt.mode.strict_hm {
                 if let Some(parent_err) = &hm_parent_err {
                     return DocTestResult {
                         name: format!("{} (doctest line {})", label, dt.line),
@@ -576,8 +566,8 @@ this is inside an outer markdown fence and MUST NOT be extracted
 ```
 ````
 
-```kk,union
-x = if True { 1 } else { "two" }
+```kk,hm
+x = 1 + 2
 ```
 
 ```kk,no_run
@@ -602,7 +592,7 @@ broken syntax (((
         assert_eq!(extracted.len(), 6);
         assert_eq!(extracted[0].line, 4);
         assert_eq!(extracted[0].mode, DocTestMode::default());
-        assert!(extracted[1].mode.union_types);
+        assert!(extracted[1].mode.strict_hm);
         assert!(extracted[2].mode.no_run);
         assert!(extracted[3].mode.compile_fail);
         assert!(extracted[4].mode.should_fail);

@@ -197,7 +197,7 @@ impl Unifier {
             TypeExpr::Union(members) => {
                 if !self.hybrid_unions {
                     return Err(Syntax::error(
-                        "Explicit union type annotations (`A | B`) require `--types=hybrid` or `--types=union`",
+                        "Explicit union type annotations (`A | B`) are disabled in strict `--types=hm` mode",
                         &te.span,
                     ));
                 }

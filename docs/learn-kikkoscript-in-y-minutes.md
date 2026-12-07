@@ -20,9 +20,8 @@ Trio-style structured concurrency.
 >
 > You can also put fenced ```` ```kk ```` blocks inside `##` doc-comments in any
 > `.kk` source file and run `kk test path/to/file.kk` (or `kk test` in a package).
-> Supported fence tags: `kk` (HM), `kk,union` (`Simple-Sub`), `kk,hybrid`
-> (Dotty-style Hybrid B), `kk,no_run`, `kk,compile_fail`, `kk,should_fail`,
-> and `kk,ignore`.
+> Supported fence tags: `kk` (default Dotty-style Hybrid B), `kk,hm` (strict
+> pure HM), `kk,no_run`, `kk,compile_fail`, `kk,should_fail`, and `kk,ignore`.
 
 ---
 
@@ -75,12 +74,14 @@ KikkoScript ships three numeric types: 64-bit signed `Int`, IEEE-754 `Float`,
 and exact reduced rational numbers (`Rat`) with zero floating-point drift.
 
 ```kk
-# Integers (decimal and hexadecimal) & bitwise ops
+# Integers (decimal and hexadecimal), bitwise ops & wrapping unsigned 64-bit math
 dec-val = 42
 hex-val = 0xff
 assert-eq (dec-val + hex-val, 297)
 assert-eq (bit-and (12, 10), 8)
 assert-eq (bit-shl (1, 4), 16)
+assert-eq (u64-add (u64-sub (0, 1), 1), 0)
+assert-eq (u64-rotl (1, 4), 16)
 
 # Floats (including scientific notation) & standard math
 pi-approx = 3.14159
@@ -301,8 +302,9 @@ assert-eq (record-has (env-rec, "host"), True)
 assert-eq (map-get (record-to-map env-rec, "user"), Some "admin")
 ```
 
-In HM mode (`--types=hm`), calling `record-to-map` on a heterogeneous record is
-caught statically (in `--types=union`, it infers `Map String (Int | String)`):
+Calling `record-to-map` on a heterogeneous record without an explicit union
+annotation is caught statically (annotate `Map String (Int | String)` to opt
+into a heterogeneous union map; see Section 14):
 
 ```kk,compile_fail
 record-to-map { host: "localhost", port: 5432 }
@@ -811,65 +813,191 @@ assert-eq (deadlocked, True)
 > **Multi-core CPU fan-out from Rust**: `scope` gives deterministic single-fiber
 > cooperative concurrency inside KikkoScript. For true multi-core parallel CPU
 > fan-out over pure KikkoScript closures, the Rust host provides bounded
-> `Host::par_call(&callable, inputs)` (see Section 14).
+> `Host::par_call(&callable, inputs)` (see Section 15).
 
 ---
 
-## 13. Three Static Type-Checker Modes: HM, Hybrid A (`--types=union`), and Hybrid B (`--types=hybrid`)
+## 13. Raku-Style Regexes (`Qr{}`), Composable Record Grammars & Pure `Actions`
 
-KikkoScript ships **three** static type-checker configurations over the exact same IR:
+KikkoScript includes a zero-dependency, `#![no_std]` Raku-inspired regular
+expression and grammar engine (`Qr{...}`):
 
-- `kk check --types=hm` (default): **Hindley-Milner + Leijen Scoped Labels + Koka Effect Rows**. Guarantees principal types and rejects accidental branch mismatches immediately.
-- `kk check --types=union [--strict-exports]` (**Hybrid A**): **Polar Algebraic Subtyping (`Simple-Sub`) + polar `RecordOverlay` + occurrence typing**. Infers commutative, idempotent set-theoretic unions (`A | B`), heterogeneous lists/maps, and flow-sensitive type narrowing (`is-int`, `is-string`, `is-list`, ...). Pass `--strict-exports` to require explicit annotations on exported unions.
-- `kk check --types=hybrid` (**Hybrid B — Dotty-style**): **Strict HM inference by default** (so accidental unannotated mismatches fail immediately) **plus explicit opt-in `(A | B)` union annotations**, bidirectional container checking, and exhaustive `if` / `match` occurrence typing.
+- **Compile-time validated regex literals**: `Qr{...}`, `Qr(...)`, `Qr<...>`,
+  and arbitrary-delimiter `Qr{={...}=}` with Raku adverbs `:i`
+  (case-insensitive), `:r` (ratchet / non-backtracking), and `:s` (sigspace
+  rule semantics, where whitespace and `#` comments are insignificant and
+  token gaps match `<ws>` automatically).
+- **Readable Raku primitives**: quoted literals (`'...'`), named character
+  classes (`<digit>`, `<alpha>`, `<ident>`, `<[a..z _]>`, `<-[\n]>`),
+  list separators (`%` and `%%`), named captures (`$<key>=...`), ordered
+  alternation (`||`), and LTM-lite longest-match alternation (`|`).
+- **Composable record grammars**: grammars are plain KikkoScript records of
+  `Regex` values — inherit and extend them via Leijen record spread
+  `{ ..base-grammar, ... }`, with static left-recursion detection and Fiber
+  `step_budget` ReDoS metering.
+- **Pure `Actions` (`grammar-parse-with`) and `@jnthn`-style debugging**:
+  reduce `Parse-Node` trees bottom-up with a plain record of pure functions,
+  capture step-by-step trace events with `grammar-trace`, and step through
+  matches interactively in the terminal with `kk debug-grammar`.
 
-```kk,union
-# Hybrid A (`--types=union`): inferred unions, heterogeneous collections, and occurrence typing
-pick = flag -> if flag { 42 } else { "fallback" }
+```kk
+# 1. Raku regexes with `:s` sigspace, comments, `$<name>=...` captures, and `%%` separators
+kv-rx: Regex = Qr:s{
+    # Comments and insignificant whitespace keep patterns readable
+    $<key>=<ident> '=' $<nums>=[ [ <digit>+ ]+ %% ',' ]
+}
+matched-kv = match regex-match (kv-rx, "ports = 80, 443, 8080,") {
+    | Some m -> (map-get (m.captures, "key"), map-get (m.captures, "nums"))
+    | None   -> (None, None)
+}
+assert-eq (matched-kv, (Some "ports", Some "80, 443, 8080,"))
+assert-eq (regex-replace (Qr:r{ <digit>+ }, "p=80 q=443", "X"), "p=X q=X")
+assert-eq (is-regex kv-rx, True)
 
-mixed-list = [1, "two", True]
-mixed-map = record-to-map { host: "kikko.local", port: 8080 }
+# 2. Composable record grammars inherited via `{ ..base-grammar, ... }`
+base-grammar = {
+    pair: Qr:s{ $<k>=<ident> '=' $<v>=<-[\n]>+ },
+    top: Qr:s{ ^ <pair>+ $ },
+}
+ini-grammar = {
+    ..base-grammar,
+    header: Qr:s{ '[' $<name>=<ident> ']' },
+    section: Qr:s{ <header> <pair>+ },
+    top: Qr:s{ ^ <section>+ $ },
+}
 
-# Narrow an `Int | String` union safely with `is-int` / `is-string`
-to-len = x -> if is-int x {
-    x + 1
-} else if is-string x {
+type Ini-Node =
+    | Ini-Pair (String, String)
+    | Ini-Section (String, [Ini-Node])
+    | Ini-Doc [Ini-Node]
+    | Ini-Text String
+
+ini-actions = {
+    pair: ctx -> {
+        k = match map-get (ctx.captures, "k") { | Some s -> s | None -> "" }
+        v = match map-get (ctx.captures, "v") { | Some s -> str-trim s | None -> "" }
+        Ini-Pair (k, v)
+    },
+    header: ctx -> match map-get (ctx.captures, "name") {
+        | Some s -> Ini-Text s
+        | None   -> Ini-Text ""
+    },
+    section: ctx -> {
+        sec-name = match map-get (ctx.made, "header") {
+            | Some [Ini-Text s, .._] -> s
+            | _ -> ""
+        }
+        pairs = match map-get (ctx.made, "pair") {
+            | Some ps -> ps
+            | None    -> []
+        }
+        Ini-Section (sec-name, pairs)
+    },
+    top: ctx -> match map-get (ctx.made, "section") {
+        | Some secs -> Ini-Doc secs
+        | None      -> Ini-Doc []
+    },
+}
+
+ini-doc = Q:to/INI/
+    [server]
+    host = kikko.local
+    port = 8080
+    INI
+
+reduced = grammar-parse-with (ini-grammar, "top", ini-doc, ini-actions, ctx -> Ini-Text ctx.text)
+summary = match reduced {
+    | Some (Ini-Doc [Ini-Section (sec, pairs)]) -> (sec, count pairs)
+    | _ -> ("err", 0)
+}
+assert-eq (summary, ("server", 2))
+
+# 3. `grammar-trace` powers `kk debug-grammar` step-through tracing
+(traced, events) = grammar-trace (ini-grammar, "top", ini-doc)
+assert-eq (match traced { | Some _ -> True | None -> False }, True)
+assert-eq (count events >= 6, True)
+```
+
+---
+
+## 14. Dotty-Style Hybrid B Type System (Default) & Strict HM (`--types=hm`)
+
+KikkoScript's default type checker is **Dotty-style Hybrid B** (pass
+`--types=hm` to `kk check` if you ever want strict pure Hindley-Milner without
+union annotations):
+
+- **Zero-annotation strict HM by default**: accidental unannotated branch
+  mismatches (`if flag { 443 } else { "8080" }`) fail immediately at the
+  definition site with principal types and clear errors.
+- **Explicit opt-in set-theoretic unions (`A | B`)**: annotate data boundaries
+  (`Int | String`, `Map String (Int | String)`, `type Fact-Val = Int | String | Bool`)
+  and the checker propagates unions bidirectionally across `if`, `match`,
+  `handle`, `restart`, record spreads, lists, maps, sets, and polymorphic calls.
+- **Flow-sensitive occurrence typing & Castagna structural subtraction**:
+  narrow unions safely using `is-*` predicates (`is-int`, `is-string`,
+  `is-bytes`, `is-f64-array`, `is-regex`, ...), `not (is-* x)`, conjunctive
+  `and (is-* x) (...)`, and unguarded structural patterns (`True`/`False`,
+  `[]`/`[h, ..t]`, `{ host, port }`, `(a, b)`), with static exhaustiveness and
+  impossible-guard diagnostics.
+
+```kk
+# Explicit opt-in unions work out of the box (default Hybrid B)
+type Fact-Val = Bool | Int | String
+
+normalize = (v: Fact-Val) -> match v {
+    | True  -> "true"
+    | False -> "false"
+    | n if is-int n -> to-string n
+    | s if is-string s -> s
+}
+
+# Bidirectional checking lifts heterogeneous records and maps cleanly into unions
+cfg-map: Map String Fact-Val = record-to-map { host: "kikko.local", port: 443, tls: True }
+assert-eq (match map-get (cfg-map, "port") { | Some v -> normalize v | None -> "" }, "443")
+assert-eq (match map-get (cfg-map, "tls") { | Some v -> normalize v | None -> "" }, "true")
+
+# Flow-sensitive `not` and `and` occurrence narrowing
+non-empty-len = (x: Int | String) -> if and (is-string x) (str-len x > 0) {
     str-len x
+} else if not (is-string x) {
+    x + 1
 } else {
     0
 }
+assert-eq (non-empty-len "kikko", 5)
+assert-eq (non-empty-len 41, 42)
+assert-eq (non-empty-len "", 0)
 
-assert-eq (to-len (pick True), 43)
-assert-eq (to-len (pick False), 8)
-assert-eq (count mixed-list, 3)
-assert-eq (map-has (mixed-map, "port"), True)
-```
-
-```kk,hybrid
-# Hybrid B (`--types=hybrid`): Dotty-style explicit opt-in unions + exhaustive match narrowing
+# Castagna structural subtraction in `match` requires zero dummy wildcards
 type Tag-Input = String | [String]
 
 normalize-tags = (raw: Tag-Input) -> match raw {
+    | [] -> []
+    | [..ts] -> map (t -> str-lower (str-trim t), ts)
     | s if is-string s -> [str-lower (str-trim s)]
-    | ts if is-list ts -> map (t -> str-lower (str-trim t), ts)
 }
-
 assert-eq (normalize-tags "  Kikko ", ["kikko"])
 assert-eq (normalize-tags [" Nix ", "Rust"], ["nix", "rust"])
 ```
 
-Even in `--types=union` and `--types=hybrid`, using an un-narrowed `Int | String`
-where only numbers are allowed is **soundly rejected** at compile time (with
-dual-span provenance showing where `String` originated):
+Accidental unannotated branch mismatches and un-narrowed union operations are
+**soundly rejected** at compile time:
 
-```kk,union,compile_fail
-pick = flag -> if flag { 42 } else { "oops" }
+```kk,compile_fail
+# Unannotated accidental mismatch fails immediately at the definition site
+default-port = custom -> if custom { 443 } else { "8080" }
+default-port
+```
+
+```kk,compile_fail
+# Arithmetic on an un-narrowed `Int | String` is rejected statically
+pick: (Bool -> Int | String) = flag -> if flag { 42 } else { "oops" }
 (pick False) + 1
 ```
 
 ---
 
-## 14. Embedding KikkoScript in Rust (`Host` API) & CLI Cheat Sheet
+## 15. Embedding KikkoScript in Rust (`Host` API) & CLI Cheat Sheet
 
 ### Inline Rust Functions, `HostModule`, Static FFI Typing & `#[derive(Inject)]`
 
@@ -947,7 +1075,8 @@ let outputs: Vec<String> = host.par_call(&upper, vec!["a".into(), "b".into(), "c
 |---|---|
 | `kk new <dir>` | Scaffold a new Umibudo package (`Umibudo.toml` + `src/main.kk`) |
 | `kk run [PATH]` | Compile and run a `.kk` file or package |
-| `kk check [--types=hm\|union\|hybrid] [--strict-exports] [--json] [PATH]` | Statically type-check (human or AI-friendly JSON diagnostics) |
+| `kk check [--types=hybrid\|hm] [--json] [PATH]` | Statically type-check (Hybrid B default, or strict `--types=hm`; human or JSON diagnostics) |
 | `kk test [PATH]` | Run `.kk` tests, `##` doc-comment doctests, or Markdown `.md` doctests |
 | `kk fmt [--check] [PATH]` | Canonical source formatter |
 | `kk repl` | Interactive `Session` REPL with `:type` and live condition/restart debugger |
+| `kk debug-grammar FILE GRAMMAR RULE INPUT` | Step interactively through a Raku-style record grammar in a dual-color TUI |

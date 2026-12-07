@@ -53,9 +53,10 @@
 //! 5. **Desugaring & Hoisting** ([`Desugarer`](compiler::desugar::Desugarer),
 //!    [`Hoister`](compiler::hoist::Hoister)): resolves lexical scopes, captures,
 //!    module exports, and produces a scoped syntax tree ([`SST`](construct::tree::SST)).
-//! 6. **Static Type Checking & Exhaustiveness** ([`Unifier`](compiler::unify::Unifier)
-//!    or [`UnionChecker`](compiler::simplesub::UnionChecker)): checks types,
-//!    effect rows, protocols, and Maranget pattern exhaustiveness.
+//! 6. **Static Type Checking & Exhaustiveness** ([`Unifier`](compiler::unify::Unifier)):
+//!    checks Dotty-style Hybrid B types (strict Hindley-Milner + Rémy rows +
+//!    explicit opt-in `A | B` unions + flow-sensitive occurrence typing),
+//!    Koka effect rows, protocols, and Maranget pattern exhaustiveness.
 //! 7. **Vaporization & Bytecode Generation** ([`Compiler`](compiler::compile::Compiler)):
 //!    performs backward last-use liveness analysis (`Opcode::Move`) and emits a
 //!    verified [`Lambda`].
@@ -107,26 +108,21 @@ pub use compiler::{
     compile_source_checked,
     syntax::Syntax,
     typecheck_module_tree,
-    typecheck_module_tree_union,
+    typecheck_module_tree_hm,
     typecheck_source,
+    typecheck_source_hm,
     typecheck_source_hybrid,
-    typecheck_source_union,
-    typecheck_source_union_strict,
     // TODO:
     Compiler,
     Desugarer,
     Expander,
     HoistMeta,
     Hoister,
-    InferredUnionType,
     Lexer,
     MacroModule,
     Parser,
     Reader,
     Unifier,
-    UnionCheckConfig,
-    UnionChecker,
-    UnionTy,
 };
 pub use format::format_source;
 pub use host::{
@@ -137,10 +133,9 @@ pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
     compile_with_prelude_checked, prelude_source, typecheck_module_with_prelude,
-    typecheck_module_with_prelude_hybrid, typecheck_module_with_prelude_union,
-    typecheck_module_with_prelude_union_strict, typecheck_with_prelude,
-    typecheck_with_prelude_hybrid, typecheck_with_prelude_union,
-    typecheck_with_prelude_union_strict, PRELUDE_SOURCE,
+    typecheck_module_with_prelude_hm, typecheck_module_with_prelude_hybrid,
+    typecheck_with_prelude, typecheck_with_prelude_hm, typecheck_with_prelude_hybrid,
+    PRELUDE_SOURCE,
 };
 pub use session::{Session, SessionError};
 pub use vm::{

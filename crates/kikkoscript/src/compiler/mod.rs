@@ -24,8 +24,6 @@ pub mod hoist;
 pub use hoist::{HoistMeta, Hoister};
 
 pub mod exhaust;
-pub mod simplesub;
-pub use simplesub::{InferredUnionType, UnionCheckConfig, UnionChecker, UnionTy};
 pub mod unify;
 pub use unify::Unifier;
 
@@ -172,21 +170,10 @@ pub(crate) fn compile_ast_with_float_spans(
     Compiler::compile_with_float_spans(sst, scope, float_spans)
 }
 
-/// Runs desugaring, hoisting, and static Hindley-Milner + Rémy row + effect-row
-/// type inference on an [`AST`], returning its inferred type and residual
-/// effects without generating bytecode.
+/// Runs desugaring, hoisting, and static Dotty-style Hybrid B checking
+/// (strict Hindley-Milner + Rémy rows + Koka effect rows + explicit opt-in
+/// `(A | B)` unions + flow-sensitive occurrence typing) on an [`AST`].
 pub fn typecheck_ast(
-    ast: Spanned<AST>,
-    symbols: HashMap<String, SharedSymbol>,
-) -> Result<InferredType, Syntax> {
-    let cst = Desugarer::desugar(ast)?;
-    let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-    Unifier::check(&sst, &meta)
-}
-
-/// Runs desugaring, hoisting, and Dotty-style Hybrid B checking (strict HM
-/// inference by default + explicit opt-in `(A | B)` unions + occurrence typing).
-pub fn typecheck_ast_hybrid(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
 ) -> Result<InferredType, Syntax> {
@@ -195,25 +182,23 @@ pub fn typecheck_ast_hybrid(
     Unifier::check_hybrid(&sst, &meta)
 }
 
-/// Runs desugaring, hoisting, and Polar Algebraic Subtyping (`Simple-Sub`)
-/// inference with set-theoretic `(A | B)` unions on an [`AST`].
-pub fn typecheck_ast_union(
+/// Alias for [`typecheck_ast`] (Dotty-style Hybrid B is KikkoScript's default).
+pub fn typecheck_ast_hybrid(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
-) -> Result<InferredUnionType, Syntax> {
-    typecheck_ast_union_with_config(ast, symbols, UnionCheckConfig::default())
+) -> Result<InferredType, Syntax> {
+    typecheck_ast(ast, symbols)
 }
 
-/// Runs Polar Algebraic Subtyping (`Simple-Sub`) inference with explicit
-/// [`UnionCheckConfig`] options (such as `strict_exports`).
-pub fn typecheck_ast_union_with_config(
+/// Runs strict pure Hindley-Milner checking (`--types=hm`, rejecting explicit
+/// `A | B` union annotations) on an [`AST`].
+pub fn typecheck_ast_hm(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
-    config: UnionCheckConfig,
-) -> Result<InferredUnionType, Syntax> {
+) -> Result<InferredType, Syntax> {
     let cst = Desugarer::desugar(ast)?;
     let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-    UnionChecker::check_with_config(&sst, &meta, &BTreeMap::new(), config)
+    Unifier::check(&sst, &meta)
 }
 
 /// Runs static type & effect inference before compiling an [`AST`] into
@@ -225,8 +210,8 @@ pub fn compile_ast_checked(
     compile_ast_checked_with_globals(ast, symbols, &BTreeMap::new())
 }
 
-/// Runs static type & effect inference with statically typed host globals
-/// before compiling an [`AST`] into verified bytecode.
+/// Runs static type & effect inference (Hybrid B by default) with statically
+/// typed host globals before compiling an [`AST`] into verified bytecode.
 pub fn compile_ast_checked_with_globals(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
@@ -235,40 +220,27 @@ pub fn compile_ast_checked_with_globals(
     let cst = Desugarer::desugar(ast)?;
     let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
     let (inferred, float_spans) =
-        Unifier::check_with_global_tys_and_resolutions(&sst, &meta, global_tys, false)?;
+        Unifier::check_with_global_tys_and_resolutions(&sst, &meta, global_tys, true)?;
     let lambda = Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))?;
     Ok((lambda, inferred))
 }
 
-/// Infers and verifies the static type and residual effects of `source`.
+/// Infers and verifies the static type and residual effects of `source` using
+/// KikkoScript's default Dotty-style Hybrid B type system.
 pub fn typecheck_source(source: Arc<Source>) -> Result<InferredType, Syntax> {
     let (ast, symbols) = parse(source)?;
     typecheck_ast(ast, symbols)
 }
 
-/// Infers and verifies `source` using Dotty-style Hybrid B (`--types=hybrid`).
+/// Alias for [`typecheck_source`] (Hybrid B default).
 pub fn typecheck_source_hybrid(source: Arc<Source>) -> Result<InferredType, Syntax> {
-    let (ast, symbols) = parse(source)?;
-    typecheck_ast_hybrid(ast, symbols)
+    typecheck_source(source)
 }
 
-/// Infers the set-theoretic union type (`Simple-Sub`) of `source`.
-pub fn typecheck_source_union(source: Arc<Source>) -> Result<InferredUnionType, Syntax> {
+/// Infers and verifies `source` in strict pure HM mode (`--types=hm`).
+pub fn typecheck_source_hm(source: Arc<Source>) -> Result<InferredType, Syntax> {
     let (ast, symbols) = parse(source)?;
-    typecheck_ast_union(ast, symbols)
-}
-
-/// Infers the set-theoretic union type (`Simple-Sub`) of `source` with
-/// `--strict-exports` enabled.
-pub fn typecheck_source_union_strict(source: Arc<Source>) -> Result<InferredUnionType, Syntax> {
-    let (ast, symbols) = parse(source)?;
-    typecheck_ast_union_with_config(
-        ast,
-        symbols,
-        UnionCheckConfig {
-            strict_exports: true,
-        },
-    )
+    typecheck_ast_hm(ast, symbols)
 }
 
 /// Type-checks and compiles `source` into bytecode.
@@ -278,19 +250,18 @@ pub fn compile_source_checked(source: Arc<Source>) -> Result<(Arc<Lambda>, Infer
 }
 
 /// Infers and verifies the static type and residual effects of a multi-file
-/// [`Module`] tree.
+/// [`Module`] tree using Hybrid B (default).
 pub fn typecheck_module_tree(module: &Module) -> Result<InferredType, Syntax> {
     let mut symbols = HashMap::new();
     let (ast, _) = build_module_block(module, &MacroModule::default(), &mut symbols)?;
     typecheck_ast(ast, symbols)
 }
 
-/// Infers the prototype set-theoretic union type (`Simple-Sub`) of a multi-file
-/// [`Module`] tree.
-pub fn typecheck_module_tree_union(module: &Module) -> Result<InferredUnionType, Syntax> {
+/// Infers and verifies a multi-file [`Module`] tree in strict pure HM mode.
+pub fn typecheck_module_tree_hm(module: &Module) -> Result<InferredType, Syntax> {
     let mut symbols = HashMap::new();
     let (ast, _) = build_module_block(module, &MacroModule::default(), &mut symbols)?;
-    typecheck_ast_union(ast, symbols)
+    typecheck_ast_hm(ast, symbols)
 }
 
 /// Type-checks and compiles a multi-file [`Module`] tree into bytecode.

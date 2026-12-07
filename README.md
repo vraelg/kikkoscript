@@ -18,9 +18,10 @@ likewise written entirely by Gemini inside Google's Antigravity.
 
 Its real audience is humans who want to rip through it like a junkyard —
 scavenging parts, zero-`unsafe` bytecode VM idioms, segmented delimited
-continuations, Hindley-Milner + Leijen Scoped Labels or polar `Simple-Sub`
-type-checker experiments, `no_std` exact rationals or UAX #29 grapheme tables,
-and Rust `Host` FFI patterns, and discarding whatever doesn't survive scrutiny.
+continuations, Hindley-Milner + Leijen Scoped Labels + Dotty-style Hybrid B
+opt-in unions, zero-dep `no_std` Raku regexes and composable record grammars,
+`no_std` exact rationals or UAX #29 grapheme tables, and Rust `Host` FFI
+patterns, and discarding whatever doesn't survive scrutiny.
 
 - **AI-Generated Works — Gavriel Aela (`<aela@tuta.com>`)**: A house pen name
   credited for all AI-generated code, documentation, and even the Git commit

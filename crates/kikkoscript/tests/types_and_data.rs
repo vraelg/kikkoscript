@@ -1406,7 +1406,7 @@ sealed-caught = handle {
 
 #[test]
 fn exact_rat_bytes_and_dense_f64_arrays() {
-    use kikkoscript::{typecheck_with_prelude_union, Bytes, FloatArray, Host, Inject, Rat};
+    use kikkoscript::{Bytes, FloatArray, Host, Inject, Rat};
 
     assert!(std::mem::size_of::<Data>() <= 32);
 
