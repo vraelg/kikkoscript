@@ -1807,7 +1807,6 @@ impl Unifier {
                 HandleArmMatch::AnyCondition => {
                     if is_unconditional_wildcard(&arm.pattern.item) {
                         discharged.insert(EffectTag::condition());
-                        discharged.insert(EffectTag::warning());
                     }
                     let cond_ty = self.fresh_ty_var(VarKind::Any);
                     let mut bound = Vec::new();
@@ -1855,7 +1854,7 @@ impl Unifier {
             let resume_ty = Ty::Function {
                 arg: Box::new(resume_arg_ty),
                 ret: Box::new(handle_ret.clone()),
-                effect: outer_eff.clone(),
+                effect: self.fresh_effect_row(),
             };
             let decline_ty = Ty::Function {
                 arg: Box::new(Ty::Unit),

@@ -4,7 +4,7 @@ use crate::{
     common::{
         closure::{Closure, Upvalue},
         data::{ContinuationHandle, Data, ProtocolHandle, ProtocolRef},
-        effect::{Effect, EffectId},
+        effect::{Effect, EffectId, CONDITION_EFFECT_ID},
         number::build_number,
         opcode::Opcode,
         sync::{lock_unpoisoned, Lock},
@@ -41,11 +41,12 @@ impl Fiber {
         Ok(Tick::Yield(eff))
     }
 
-    /// Checks whether the top-of-stack value is a Condition or Warning effect.
+    /// Checks whether the top-of-stack value is a serious `Condition` effect
+    /// (exclusively `CONDITION_EFFECT_ID`, never advisory `WARNING_EFFECT_ID`).
     #[inline]
     pub(super) fn is_condition(&mut self) -> Result<(), Trace> {
         // Perceus borrowed read: check in place and overwrite top slot.
-        let matched = matches!(self.stack.peek_data(), Data::Effect(e) if e.0.is_condition());
+        let matched = matches!(self.stack.peek_data(), Data::Effect(e) if e.0 == CONDITION_EFFECT_ID);
         self.stack.replace_top_data(Data::Boolean(matched));
         self.done()
     }
@@ -212,8 +213,15 @@ impl Fiber {
             _ => unreachable!(),
         };
 
+        // Truncate stack frames strictly above `base_frame` BEFORE draining
+        // `frame_exits` so dead handler locals drop their `ContinuationHandle`
+        // clones and inner suspended-continuation `defer`s run reliably.
+        let caller_suspend = self.stack.truncate_to_frame(base_frame);
+        self.closure = caller_suspend.closure;
+        self.ip = caller_suspend.ip;
+
         // Drain all `defer` cleanups strictly above `base_frame` in exact
-        // innermost-first order before truncating the stack back to `base_frame`.
+        // innermost-first order.
         let mut exec_order = Vec::new();
         let mut aborted_exits = self.frame_exits.split_off(base_frame + 1);
         while let Some(exit) = aborted_exits.pop() {
@@ -240,10 +248,6 @@ impl Fiber {
                 }
             }
         }
-
-        let caller_suspend = self.stack.truncate_to_frame(base_frame);
-        self.closure = caller_suspend.closure;
-        self.ip = caller_suspend.ip;
 
         let dispatch_arg = Data::tuple(vec![Data::string(name), arg]);
         if exec_order.is_empty() {
@@ -328,6 +332,25 @@ impl Fiber {
     /// `defer` cleanups, an unconsumed handler continuation, or an anchored
     /// continuation prompt so cleanups and delimiters execute cleanly after the
     /// callee returns.
+    /// Like [`Self::tail_return_locals`], additionally verifying that the caller
+    /// frame (`cur_frame - 1`) does not already own a prompt so popping
+    /// `cur_frame` before reinstalling a resumed prompt never places two prompts
+    /// on the same `base_frame`.
+    fn tail_resumptive_locals(&self) -> Option<usize> {
+        let cur_frame = self.stack.frame_depth() - 1;
+        if cur_frame == 0 {
+            return None;
+        }
+        if self
+            .prompts
+            .last()
+            .is_some_and(|p| p.base_frame + 1 >= cur_frame)
+        {
+            return None;
+        }
+        self.tail_return_locals()
+    }
+
     pub(super) fn tail_return_locals(&self) -> Option<usize> {
         if let Some(exit) = self.frame_exits.last() {
             if !exit.defers.is_empty() || exit.owned_cont.is_some() {
@@ -562,7 +585,7 @@ impl Fiber {
                     // Tail-resumptive handler optimization: when `resume` is in
                     // tail position of the handler arm, pop the handler frame
                     // before splicing so deep effect loops run in O(1) stack.
-                    if let Some(locals) = self.tail_return_locals() {
+                    if let Some(locals) = self.tail_resumptive_locals() {
                         self.stack.discard(locals);
                         let suspend = self.stack.pop_frame();
                         self.ip = suspend.ip;
@@ -633,7 +656,7 @@ impl Fiber {
                     }
                     self.next();
 
-                    if let Some(locals) = self.tail_return_locals() {
+                    if let Some(locals) = self.tail_resumptive_locals() {
                         self.stack.discard(locals);
                         let suspend = self.stack.pop_frame();
                         self.ip = suspend.ip;
@@ -687,7 +710,7 @@ impl Fiber {
                     }
                     self.next();
 
-                    if let Some(locals) = self.tail_return_locals() {
+                    if let Some(locals) = self.tail_resumptive_locals() {
                         self.stack.discard(locals);
                         let suspend = self.stack.pop_frame();
                         self.ip = suspend.ip;
@@ -964,7 +987,7 @@ impl Fiber {
     /// `Cleanup` prompt anchored at this frame.
     pub(super) fn finish_return_to_frame(&mut self, val: Data) -> Result<Tick, Trace> {
         let restored_frame = self.stack.frame_depth() - 1;
-        if self
+        while self
             .prompts
             .last()
             .map(|p| p.base_frame == restored_frame)
@@ -973,8 +996,6 @@ impl Fiber {
             match self.prompts.last_mut().unwrap().kind {
                 PromptKind::Handler { .. } | PromptKind::Restart { .. } => {
                     self.prompts.pop();
-                    self.stack.push_data(val);
-                    return Ok(Tick::Continue);
                 }
                 PromptKind::Cleanup {
                     ref mut remaining, ..

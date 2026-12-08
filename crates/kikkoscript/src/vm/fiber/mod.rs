@@ -455,7 +455,7 @@ impl Fiber {
     fn unwind_trace(&mut self, mut trace: Trace) -> Trace {
         while self.stack.unwind_frame() {
             self.unwind();
-            self.ip -= 1;
+            self.ip = self.ip.saturating_sub(1);
             trace.add_context(self.current_span());
         }
         trace
@@ -606,9 +606,12 @@ impl Fiber {
     /// no cleanups remain (or when step/memory budgets are exhausted).
     fn prepare_error_with_defers(&mut self, trace: Trace) -> Result<Option<Step>, Trace> {
         let skip_defers = self.is_budget_exhausted(&trace);
+        // Unwind live stack frames BEFORE draining `frame_exits` so dead
+        // handler locals release their `ContinuationHandle` clones and
+        // suspended-continuation `defer` cleanups run reliably.
+        let unwound = self.unwind_trace(trace);
         let mut exec_order = Vec::new();
         self.drain_all_defers(&mut exec_order);
-        let unwound = self.unwind_trace(trace);
         // After unwinding to root frame, keep `frame_exits` aligned with `stack.frames` (len 1).
         self.frame_exits.clear();
         self.frame_exits.push(FrameExit::default());

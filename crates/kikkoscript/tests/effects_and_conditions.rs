@@ -1689,5 +1689,116 @@ scope (s -> {{
     );
 }
 
+#[test]
+fn rounds_1_and_2_tail_resumptive_prompt_defer_and_warning_isolation() {
+    use kikkoscript::{compile_with_prelude_checked, Host};
+
+    // 1. Round 1 (Finding #1): tail-resumptive `resume` wrapped directly inside
+    //    another `handle` must NOT collide prompts on `cur_frame - 1` or orphan prompts.
+    let nested_tail_resume = r#"
+effect Inner
+effect Outer
+
+res = handle {
+    a = Inner ()
+    b = Outer ()
+    a + b
+} {
+    | Inner () -> handle (resume 40) {
+        | Outer () -> resume 2
+    }
+}
+res
+"#;
+    let mut host = Host::new();
+    assert_eq!(host.eval_str(nested_tail_resume).unwrap(), Data::Integer(42));
+
+    // 2. Round 1 (Finding #2): runtime error inside a handler arm MUST still run
+    //    `defer` cleanups registered inside the suspended continuation segment.
+    let mut log = Vec::new();
+    let err = {
+        let mut io_host = Host::new().with_io(&mut log);
+        io_host.eval_str(
+            r#"
+effect Write
+effect Ask
+
+handle {
+    defer (Write "inner-defer,")
+    Ask ()
+} {
+    | Ask () -> {
+        Write "handler-boom,"
+        1 / 0
+    }
+}
+"#,
+        )
+    };
+    assert!(err.is_err());
+    assert_eq!(
+        String::from_utf8(log).unwrap(),
+        "handler-boom,inner-defer,"
+    );
+
+    // 3. Round 2 (Finding #4): advisory `warn` MUST NOT match `| Condition _ ->`,
+    //    so `try-condition`, `with-default`, and `std.concurrency.scope` let
+    //    warnings pass through cleanly without aborting tasks or returning Err.
+    let warn_isolation = r#"
+use std.concurrency.{..}
+
+r1 = try-condition (() -> {
+    warn (Deprecated "old-flag")
+    42
+})
+r2 = with-default (0, () -> {
+    warn (Deprecated "still-ok")
+    7
+})
+r3 = scope (s -> {
+    t = fork (s, () -> {
+        warn (Deprecated "in-task")
+        10
+    })
+    await (s, t) + 1
+})
+(r1, r2, r3)
+"#;
+    let (_, inferred_pure) = compile_with_prelude_checked(Source::source(
+        r#"
+r1 = try-condition (() -> {
+    warn (Deprecated "old-flag")
+    42
+})
+r2 = with-default (0, () -> {
+    warn (Deprecated "still-ok")
+    7
+})
+(r1, r2)
+"#,
+    ))
+    .expect("try-condition and with-default with warn must type-check");
+    assert!(
+        inferred_pure.effects.iter().any(|e| e.name == "Warning"),
+        "unhandled advisory warnings must remain in residual effect row, got: {:?}",
+        inferred_pure.effects
+    );
+    assert!(
+        !inferred_pure.effects.iter().any(|e| e.name == "Condition"),
+        "try-condition / with-default handle Condition without leaking it, got: {:?}",
+        inferred_pure.effects
+    );
+    let mut host = Host::new();
+    assert_eq!(
+        host.eval_str(warn_isolation).unwrap(),
+        Data::tuple(vec![
+            Data::label("Ok", Data::Integer(42)),
+            Data::Integer(7),
+            Data::Integer(11),
+        ])
+    );
+}
+
+
 
 
