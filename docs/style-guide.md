@@ -73,3 +73,10 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 - **Never use exclamation marks in prose, documentation, or code comments.** This is a repository-wide invariant enforced by automated tests.
 - Following the Men With Pens principle on writing clarity, clear statements carry their own weight without artificial punctuation emphasis. Use periods, colons, or concrete wording instead.
 - This rule applies strictly to natural-language prose and comments; language syntax tokens inside code (such as `!=`, `#![forbid(unsafe_code)]`, Rust macro invocations like `assert!(...)`, or quoted Clojure names like `` `swap!` ``) remain untouched.
+
+---
+
+## 6. Core Grammar Integrity Invariant
+
+- **Warn proactively against grammar proposals that clash with KikkoScript's infix Pratt parser or lexer.** Any proposed surface syntax must fit cleanly into the existing lexer, delimiter reader, macro expander, and Pratt parser without introducing whitespace-sensitive type/value bifurcations (such as Clojure-style `1/10` clashing with infix `/` division), context-dependent keyword ambiguities, or delimiter collisions.
+- Before adding syntax, verify whether an orthogonal library constructor (like `rat (num, den)`), a record/map idiom, or a hygienic `macro` solves the problem without mutating core grammar rules.

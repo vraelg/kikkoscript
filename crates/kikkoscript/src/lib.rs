@@ -108,9 +108,7 @@ pub use compiler::{
     compile_source_checked,
     syntax::Syntax,
     typecheck_module_tree,
-    typecheck_module_tree_hm,
     typecheck_source,
-    typecheck_source_hm,
     typecheck_source_hybrid,
     // TODO:
     Compiler,
@@ -133,8 +131,7 @@ pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
     compile_with_prelude_checked, prelude_source, typecheck_module_with_prelude,
-    typecheck_module_with_prelude_hm, typecheck_module_with_prelude_hybrid,
-    typecheck_with_prelude, typecheck_with_prelude_hm, typecheck_with_prelude_hybrid,
+    typecheck_module_with_prelude_hybrid, typecheck_with_prelude, typecheck_with_prelude_hybrid,
     PRELUDE_SOURCE,
 };
 pub use session::{Session, SessionError};

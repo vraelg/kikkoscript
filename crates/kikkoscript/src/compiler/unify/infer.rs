@@ -211,7 +211,7 @@ impl Unifier {
 
                 Base::TypeAscribe(expr, ty_expr) => {
                     let ann_ty = self.resolve_type_expr(ty_expr)?;
-                    if self.hybrid_unions && self.ty_contains_union(&ann_ty) {
+                    if self.ty_contains_union(&ann_ty) {
                         self.check_expr(expr, &ann_ty, eff)?;
                     } else {
                         let expr_ty = self.infer(expr, eff)?;
@@ -462,7 +462,7 @@ impl Unifier {
         if let Some((sym, ty_ann)) = single_sym_and_ann {
             // Re-assignment of an existing `mut` variable (`x := expr`).
             if let Some(existing) = self.env.get(&sym).cloned() {
-                if self.hybrid_unions && self.ty_contains_union(&existing.ty) {
+                if self.ty_contains_union(&existing.ty) {
                     self.check_expr(expr, &existing.ty, eff)?;
                     if let Some(ann) = ty_ann {
                         let ann_ty = self.resolve_type_expr(ann)?;
@@ -505,10 +505,9 @@ impl Unifier {
                 None
             };
 
-            let bidirectional_union = self.hybrid_unions
-                && ann_ty
-                    .as_ref()
-                    .is_some_and(|t| self.ty_contains_union(t));
+            let bidirectional_union = ann_ty
+                .as_ref()
+                .is_some_and(|t| self.ty_contains_union(t));
 
             // Track static module polymorphic export schemes when `m = mod { ... }`.
             let (rhs_ty, mod_exports, nested_exports) = if bidirectional_union {
@@ -569,11 +568,7 @@ impl Unifier {
         }
         self.ann_var_scopes.push(HashMap::new());
         let bind_outcome: Result<Vec<(UniqueSymbol, Ty)>, Syntax> = (|| {
-            let union_hint = if self.hybrid_unions {
-                self.pattern_union_hint(pat)?
-            } else {
-                None
-            };
+            let union_hint = self.pattern_union_hint(pat)?;
             let rhs_ty = if let Some(hint_ty) = union_hint {
                 self.check_expr(expr, &hint_ty, eff)?;
                 hint_ty
@@ -604,7 +599,7 @@ impl Unifier {
             for (sym, ty) in bound {
                 self.clamp_levels(&ty, self.level);
                 if let Some(existing) = self.env.get(&sym).cloned() {
-                    if self.hybrid_unions && self.ty_contains_union(&existing.ty) {
+                    if self.ty_contains_union(&existing.ty) {
                         self.check_subtype(&ty, &existing.ty, &pat.span)?;
                     } else {
                         self.unify(&existing.ty, &ty, &pat.span)?;
@@ -1372,7 +1367,7 @@ impl Unifier {
                 if is_nullary {
                     let arg_ty = self.infer(arg, eff)?;
                     self.unify(&arg_ty, &Ty::Unit, &arg.span)?;
-                } else if self.hybrid_unions && self.ty_contains_union(&payload_ty) {
+                } else if self.ty_contains_union(&payload_ty) {
                     self.check_expr(arg, &payload_ty, eff)?;
                 } else {
                     let arg_ty = self.infer(arg, eff)?;
@@ -1425,21 +1420,19 @@ impl Unifier {
 
         let fun_ty = self.infer(fun, eff)?;
 
-        // Hybrid B bidirectional argument checking: if the callee expects a
-        // type containing an explicit union (e.g. `norm : (String | [String]) -> [String]`),
+        // Bidirectional argument checking: if the callee expects a type
+        // containing an explicit union (e.g. `norm : (String | [String]) -> [String]`),
         // check the argument against the expected union directly.
-        if self.hybrid_unions {
-            if let Ty::Function {
-                arg: fn_arg,
-                ret: fn_ret,
-                effect: fn_eff,
-            } = self.prune_ty(&fun_ty)
-            {
-                if self.ty_contains_union(&fn_arg) {
-                    self.check_expr(arg, &fn_arg, eff)?;
-                    self.unify_effect_row(&fn_eff, eff, span)?;
-                    return Ok(*fn_ret);
-                }
+        if let Ty::Function {
+            arg: fn_arg,
+            ret: fn_ret,
+            effect: fn_eff,
+        } = self.prune_ty(&fun_ty)
+        {
+            if self.ty_contains_union(&fn_arg) {
+                self.check_expr(arg, &fn_arg, eff)?;
+                self.unify_effect_row(&fn_eff, eff, span)?;
+                return Ok(*fn_ret);
             }
         }
 
@@ -1457,20 +1450,18 @@ impl Unifier {
             return Ok(*eff_ret);
         }
 
-        // Also allow covariant sub-union argument passing into polymorphic
-        // higher-order calls like `map (norm, ["A", "B"])` in Hybrid B mode.
-        if self.hybrid_unions {
-            if let Ty::Function {
-                arg: fn_arg,
-                ret: fn_ret,
-                effect: fn_eff,
-            } = self.prune_ty(&fun_ty)
-            {
-                if self.ty_contains_union(&arg_ty) || self.ty_contains_union(&fn_arg) {
-                    self.check_subtype(&arg_ty, &fn_arg, &arg.span)?;
-                    self.unify_effect_row(&fn_eff, eff, span)?;
-                    return Ok(*fn_ret);
-                }
+        // Allow covariant sub-union argument passing into higher-order calls
+        // like `map (norm, ["A", "B"])`.
+        if let Ty::Function {
+            arg: fn_arg,
+            ret: fn_ret,
+            effect: fn_eff,
+        } = self.prune_ty(&fun_ty)
+        {
+            if self.ty_contains_union(&arg_ty) || self.ty_contains_union(&fn_arg) {
+                self.check_subtype(&arg_ty, &fn_arg, &arg.span)?;
+                self.unify_effect_row(&fn_eff, eff, span)?;
+                return Ok(*fn_ret);
             }
         }
 
@@ -1531,12 +1522,10 @@ impl Unifier {
     ) -> Result<Ty, Syntax> {
         let scrut_ty = self.infer(scrutinee, eff)?;
 
-        // In Hybrid B mode, flow-sensitively narrow explicit `Ty::Union` scrutinees
-        // across guarded `is-*` match arms and verify union exhaustiveness.
-        if self.hybrid_unions {
-            if let Ty::Union(members) = self.prune_ty(&scrut_ty) {
-                return self.infer_union_match_hybrid(members, arms, expected, eff, span);
-            }
+        // Flow-sensitively narrow explicit `Ty::Union` scrutinees across
+        // guarded `is-*` match arms and verify Castagna union exhaustiveness.
+        if let Ty::Union(members) = self.prune_ty(&scrut_ty) {
+            return self.infer_union_match_hybrid(members, arms, expected, eff, span);
         }
 
         let result_ty = match expected {
@@ -1963,9 +1952,7 @@ impl Unifier {
             }
             Pattern::Typed(inner, ty_expr) => {
                 let ann_ty = self.resolve_type_expr(ty_expr)?;
-                if self.hybrid_unions
-                    && (self.ty_contains_union(expected) || self.ty_contains_union(&ann_ty))
-                {
+                if self.ty_contains_union(expected) || self.ty_contains_union(&ann_ty) {
                     self.check_subtype(expected, &ann_ty, &ty_expr.span)?;
                 } else {
                     self.unify(expected, &ann_ty, &ty_expr.span)?;

@@ -17,8 +17,8 @@ use crate::{
     },
     compat::*,
     compiler::{
-        build_module_block, compile_ast, compile_ast_checked, typecheck_ast, typecheck_ast_hm,
-        Desugarer, Expander, Hoister, Lexer, MacroModule, Parser, Reader, Syntax, Unifier,
+        build_module_block, compile_ast, compile_ast_checked, typecheck_ast, Desugarer, Expander,
+        Hoister, Lexer, MacroModule, Parser, Reader, Syntax, Unifier,
     },
     construct::{
         symbol::SharedSymbol,
@@ -313,10 +313,7 @@ struct PreludeTypeBaseline {
 
 #[cfg(feature = "std")]
 #[inline(never)]
-fn build_prelude_type_baseline(
-    with_std_concurrency: bool,
-    hybrid_unions: bool,
-) -> Box<PreludeTypeBaseline> {
+fn build_prelude_type_baseline(with_std_concurrency: bool) -> Box<PreludeTypeBaseline> {
     let mut symbols = HashMap::new();
     let (stmts, macros) = if with_std_concurrency {
         parse_prelude_with_std_concurrency(&mut symbols)
@@ -333,7 +330,7 @@ fn build_prelude_type_baseline(
         .expect("built-in prelude must desugar cleanly");
     let (hoister, prelude_sst, meta) = Hoister::hoist_prefix(prelude_cst, symbols.clone())
         .expect("built-in prelude must hoist cleanly");
-    let (unifier, root_eff) = Unifier::prelude_baseline(&prelude_sst, &meta, hybrid_unions)
+    let (unifier, root_eff) = Unifier::prelude_baseline(&prelude_sst, &meta)
         .expect("built-in prelude must type-check cleanly");
     Box::new(PreludeTypeBaseline {
         hoister,
@@ -345,28 +342,14 @@ fn build_prelude_type_baseline(
 }
 
 #[cfg(feature = "std")]
-fn cached_prelude_type_baseline(
-    with_std_concurrency: bool,
-    hybrid_unions: bool,
-) -> &'static PreludeTypeBaseline {
+fn cached_prelude_type_baseline(with_std_concurrency: bool) -> &'static PreludeTypeBaseline {
     use std::sync::OnceLock;
-    match (with_std_concurrency, hybrid_unions) {
-        (false, false) => {
-            static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
-            CACHE.get_or_init(|| build_prelude_type_baseline(false, false))
-        }
-        (false, true) => {
-            static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
-            CACHE.get_or_init(|| build_prelude_type_baseline(false, true))
-        }
-        (true, false) => {
-            static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
-            CACHE.get_or_init(|| build_prelude_type_baseline(true, false))
-        }
-        (true, true) => {
-            static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
-            CACHE.get_or_init(|| build_prelude_type_baseline(true, true))
-        }
+    if with_std_concurrency {
+        static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
+        CACHE.get_or_init(|| build_prelude_type_baseline(true))
+    } else {
+        static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
+        CACHE.get_or_init(|| build_prelude_type_baseline(false))
     }
 }
 
@@ -378,13 +361,12 @@ fn cached_prelude_type_baseline(
 /// `prelude.kk` on every call.
 pub(crate) fn typecheck_with_prelude_and_floats(
     source: Arc<Source>,
-    hybrid_unions: bool,
 ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
     #[cfg(feature = "std")]
     {
         let user_tokens = Lexer::lex(source)?;
         let needs_concurrency = tokens_reference_std_concurrency(&user_tokens);
-        let base = cached_prelude_type_baseline(needs_concurrency, hybrid_unions);
+        let base = cached_prelude_type_baseline(needs_concurrency);
 
         let user_tree = Reader::read(user_tokens)?;
         let (user_expanded, _) = Expander::expand_with_env(user_tree, &base.macros)?;
@@ -404,25 +386,18 @@ pub(crate) fn typecheck_with_prelude_and_floats(
         let (combined, symbols) = build_source_with_prelude_ast(source)?;
         let cst = Desugarer::desugar(combined)?;
         let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-        Unifier::check_with_global_tys_and_resolutions(&sst, &meta, &BTreeMap::new(), hybrid_unions)
+        Unifier::check_with_global_tys_and_resolutions(&sst, &meta, &BTreeMap::new())
     }
 }
 
-/// Statically type-checks `source` with the standard prelude in scope using
-/// KikkoScript's default Dotty-style Hybrid B type system.
+/// Statically type-checks `source` with the standard prelude in scope.
 pub fn typecheck_with_prelude(source: Arc<Source>) -> Result<InferredType, Syntax> {
-    Ok(typecheck_with_prelude_and_floats(source, true)?.0)
+    Ok(typecheck_with_prelude_and_floats(source)?.0)
 }
 
-/// Alias for [`typecheck_with_prelude`] (Hybrid B is the default type system).
+/// Alias for [`typecheck_with_prelude`].
 pub fn typecheck_with_prelude_hybrid(source: Arc<Source>) -> Result<InferredType, Syntax> {
     typecheck_with_prelude(source)
-}
-
-/// Statically type-checks `source` with the standard prelude in strict pure HM
-/// mode (`--types=hm`, disabling explicit `A | B` union annotations).
-pub fn typecheck_with_prelude_hm(source: Arc<Source>) -> Result<InferredType, Syntax> {
-    Ok(typecheck_with_prelude_and_floats(source, false)?.0)
 }
 
 /// Statically type-checks and compiles `source` with the standard prelude.
@@ -441,23 +416,15 @@ pub fn compile_module_tree_with_prelude(module: &Module) -> Result<Arc<Lambda>, 
     compile_ast(combined, symbols)
 }
 
-/// Statically type-checks a multi-file [`Module`] tree with the standard
-/// prelude using KikkoScript's default Hybrid B type system.
+/// Statically type-checks a multi-file [`Module`] tree with the standard prelude.
 pub fn typecheck_module_with_prelude(module: &Module) -> Result<InferredType, Syntax> {
     let (combined, symbols) = build_module_with_prelude_ast(module)?;
     typecheck_ast(combined, symbols)
 }
 
-/// Alias for [`typecheck_module_with_prelude`] (Hybrid B default).
+/// Alias for [`typecheck_module_with_prelude`].
 pub fn typecheck_module_with_prelude_hybrid(module: &Module) -> Result<InferredType, Syntax> {
     typecheck_module_with_prelude(module)
-}
-
-/// Statically type-checks a multi-file [`Module`] tree with the standard
-/// prelude in strict pure HM mode (`--types=hm`).
-pub fn typecheck_module_with_prelude_hm(module: &Module) -> Result<InferredType, Syntax> {
-    let (combined, symbols) = build_module_with_prelude_ast(module)?;
-    typecheck_ast_hm(combined, symbols)
 }
 
 /// Statically type-checks and compiles a multi-file [`Module`] tree with the

@@ -287,9 +287,7 @@ impl Unifier {
         expected: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if !self.hybrid_unions
-            || (!self.ty_contains_union(actual) && !self.ty_contains_union(expected))
-        {
+        if !self.ty_contains_union(actual) && !self.ty_contains_union(expected) {
             return self.unify(actual, expected, span);
         }
 
@@ -475,7 +473,7 @@ impl Unifier {
         eff: &EffectRow,
     ) -> Result<(), Syntax> {
         let exp = self.prune_ty(expected);
-        if !self.hybrid_unions || !self.ty_contains_union(&exp) {
+        if !self.ty_contains_union(&exp) {
             let actual = self.infer(expr, eff)?;
             return self.unify(&actual, &exp, &expr.span);
         }
@@ -955,50 +953,48 @@ impl Unifier {
         let cond_ty = self.infer(cond, eff)?;
         self.unify(&cond_ty, &Ty::Bool, &cond.span)?;
 
-        if self.hybrid_unions {
-            if let Some(narrowing) = self.extract_guard_narrowing(cond) {
-                let mut saved_then: Vec<(UniqueSymbol, Scheme)> = Vec::new();
-                for (g, g_span) in &narrowing.then_guards {
-                    match self.apply_atomic_guard(*g, g_span) {
-                        Ok(Some(prev)) => saved_then.push(prev),
-                        Ok(None) => {}
-                        Err(err) => {
-                            for (sym, old) in saved_then.into_iter().rev() {
-                                self.env.insert(sym, old);
-                            }
-                            return Err(err);
+        if let Some(narrowing) = self.extract_guard_narrowing(cond) {
+            let mut saved_then: Vec<(UniqueSymbol, Scheme)> = Vec::new();
+            for (g, g_span) in &narrowing.then_guards {
+                match self.apply_atomic_guard(*g, g_span) {
+                    Ok(Some(prev)) => saved_then.push(prev),
+                    Ok(None) => {}
+                    Err(err) => {
+                        for (sym, old) in saved_then.into_iter().rev() {
+                            self.env.insert(sym, old);
                         }
+                        return Err(err);
                     }
                 }
-                let then_res = match expected {
-                    Some(exp) => self.check_expr(then_b, exp, eff).map(|()| exp.clone()),
-                    None => self.infer(then_b, eff),
-                };
-                for (sym, old) in saved_then.into_iter().rev() {
-                    self.env.insert(sym, old);
-                }
-
-                let mut saved_else: Option<(UniqueSymbol, Scheme)> = None;
-                if let Some((eg, eg_span)) = narrowing.else_guard {
-                    if let Ok(Some(prev)) = self.apply_atomic_guard(eg, &eg_span) {
-                        saved_else = Some(prev);
-                    }
-                }
-                let else_res = match expected {
-                    Some(exp) => self.check_expr(else_b, exp, eff).map(|()| exp.clone()),
-                    None => self.infer(else_b, eff),
-                };
-                if let Some((sym, old)) = saved_else {
-                    self.env.insert(sym, old);
-                }
-
-                let then_ty = then_res?;
-                let else_ty = else_res?;
-                if expected.is_none() {
-                    self.unify(&then_ty, &else_ty, span)?;
-                }
-                return Ok(then_ty);
             }
+            let then_res = match expected {
+                Some(exp) => self.check_expr(then_b, exp, eff).map(|()| exp.clone()),
+                None => self.infer(then_b, eff),
+            };
+            for (sym, old) in saved_then.into_iter().rev() {
+                self.env.insert(sym, old);
+            }
+
+            let mut saved_else: Option<(UniqueSymbol, Scheme)> = None;
+            if let Some((eg, eg_span)) = narrowing.else_guard {
+                if let Ok(Some(prev)) = self.apply_atomic_guard(eg, &eg_span) {
+                    saved_else = Some(prev);
+                }
+            }
+            let else_res = match expected {
+                Some(exp) => self.check_expr(else_b, exp, eff).map(|()| exp.clone()),
+                None => self.infer(else_b, eff),
+            };
+            if let Some((sym, old)) = saved_else {
+                self.env.insert(sym, old);
+            }
+
+            let then_ty = then_res?;
+            let else_ty = else_res?;
+            if expected.is_none() {
+                self.unify(&then_ty, &else_ty, span)?;
+            }
+            return Ok(then_ty);
         }
 
         if let Some(exp) = expected {
@@ -1030,13 +1026,12 @@ impl Unifier {
             None => self.fresh_ty_var(VarKind::Any),
         };
 
-        // Track partial multi-arm structural coverage (Castagna subtraction).
+        // Track per-member partial multi-arm structural coverage (Castagna subtraction).
         let mut seen_bool_true = false;
         let mut seen_bool_false = false;
-        let mut seen_empty_list = false;
-        let mut seen_cons_list = false;
+        let mut seen_list_coverage: HashMap<String, (bool, bool)> = HashMap::new();
         let mut seen_adt_ctors: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut seen_variant_tags: HashSet<String> = HashSet::new();
+        let mut seen_variant_tags: HashMap<String, HashSet<String>> = HashMap::new();
 
         for arm in arms {
             if remaining.is_empty() {
@@ -1176,7 +1171,7 @@ impl Unifier {
                         &arm.pattern.span,
                     ));
                 }
-                Ty::union(matched)
+                self.synthesize_pattern_target_ty(&matched, &arm.pattern.item)
             } else {
                 Ty::union(remaining.clone())
             };
@@ -1222,11 +1217,10 @@ impl Unifier {
                     &mut remaining,
                     &mut seen_bool_true,
                     &mut seen_bool_false,
-                    &mut seen_empty_list,
-                    &mut seen_cons_list,
+                    &mut seen_list_coverage,
                     &mut seen_adt_ctors,
                     &mut seen_variant_tags,
-                );
+                )?;
             }
         }
 
@@ -1254,11 +1248,28 @@ impl Unifier {
         remaining: &[Ty],
         pat: &Pattern<UniqueSymbol>,
     ) -> Option<Vec<Ty>> {
-        if let Some(pred) = pattern_type_pred(pat) {
-            let (matched, _) = self.partition_union_by_pred(remaining, pred);
-            return Some(matched);
-        }
         match pat {
+            Pattern::Record(pat_fields) => {
+                // An empty `{}` pattern emits no `TryRecordField` check at runtime,
+                // so never treat it as discriminating record members of a union.
+                if pat_fields.is_empty() {
+                    return Some(Vec::new());
+                }
+                let matched = remaining
+                    .iter()
+                    .filter(|m| match self.prune_ty(m) {
+                        Ty::Record(row) => {
+                            let (rec_fields, tail) = self.flatten_field_row(&row);
+                            pat_fields
+                                .iter()
+                                .all(|(k, _)| rec_fields.contains_key(k) || tail.is_some())
+                        }
+                        _ => false,
+                    })
+                    .cloned()
+                    .collect();
+                Some(matched)
+            }
             Pattern::Tuple(elems) => {
                 let matched = remaining
                     .iter()
@@ -1286,25 +1297,138 @@ impl Unifier {
                 Some(matched)
             }
             Pattern::Typed(inner, _) => self.filter_union_for_pattern(remaining, &inner.item),
-            _ => None,
+            other => pattern_type_pred(other).map(|pred| {
+                let (matched, _) = self.partition_union_by_pred(remaining, pred);
+                matched
+            }),
+        }
+    }
+
+    /// Synthesizes a structural target type when multiple union members match a
+    /// structural pattern (e.g., `(Int, Int) | (Int, String)` matched by `(a, b)`
+    /// yields `(Int, Int | String)`; `{ a: Int } | { a: String }` matched by `{ a }`
+    /// yields `{ a: Int | String | r }`; `[Int] | [String]` matched by `[h, ..t]`
+    /// yields `[Int | String]`).
+    fn synthesize_pattern_target_ty(
+        &mut self,
+        matched: &[Ty],
+        pat: &Pattern<UniqueSymbol>,
+    ) -> Ty {
+        if matched.len() == 1 {
+            return matched[0].clone();
+        }
+        match pat {
+            Pattern::Record(pat_fields) => {
+                let mut combined_fields = BTreeMap::new();
+                for (k, _) in pat_fields {
+                    let mut vals = Vec::new();
+                    for m in matched {
+                        if let Ty::Record(row) = self.prune_ty(m) {
+                            let (rec_fields, _) = self.flatten_field_row(&row);
+                            if let Some(ft) = rec_fields.get(k) {
+                                vals.push(ft.clone());
+                            } else {
+                                vals.push(self.fresh_ty_var(VarKind::Any));
+                            }
+                        }
+                    }
+                    if !vals.is_empty() {
+                        combined_fields.insert(k.clone(), Ty::union(vals));
+                    }
+                }
+                let tail = Some(self.fresh_field_row_var());
+                Ty::Record(FieldRow::from_fields(combined_fields, tail))
+            }
+            Pattern::Tuple(elems) => {
+                let mut slots = Vec::with_capacity(elems.len());
+                for i in 0..elems.len() {
+                    let mut col = Vec::new();
+                    for m in matched {
+                        if let Ty::Tuple(ts) = self.prune_ty(m) {
+                            if let Some(t) = ts.get(i) {
+                                col.push(t.clone());
+                            }
+                        }
+                    }
+                    slots.push(if col.is_empty() {
+                        self.fresh_ty_var(VarKind::Any)
+                    } else {
+                        Ty::union(col)
+                    });
+                }
+                Ty::Tuple(slots)
+            }
+            Pattern::List { .. } => {
+                let mut elem_tys = Vec::new();
+                for m in matched {
+                    if let Ty::List(e) = self.prune_ty(m) {
+                        elem_tys.push(*e);
+                    }
+                }
+                if !elem_tys.is_empty() {
+                    Ty::List(Box::new(Ty::union(elem_tys)))
+                } else {
+                    Ty::union(matched.to_vec())
+                }
+            }
+            Pattern::Typed(inner, _) => self.synthesize_pattern_target_ty(matched, &inner.item),
+            _ => Ty::union(matched.to_vec()),
+        }
+    }
+
+    /// Sound, type-aware irrefutability check: returns `true` only when `pat` is
+    /// guaranteed to match EVERY runtime value of type `ty`.
+    ///
+    /// Crucially, `Pattern::Lit(Lit::Unit)` is irrefutable ONLY against `Ty::Unit`,
+    /// never against a union like `Int | ()`.
+    fn is_irrefutable_for_ty(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> bool {
+        let pruned = self.prune_ty(ty);
+        match pat {
+            Pattern::Wildcard | Pattern::Symbol(_) => true,
+            Pattern::Lit(Lit::Unit) => matches!(pruned, Ty::Unit),
+            Pattern::Tuple(elems) => match pruned {
+                Ty::Tuple(ts) if ts.len() == elems.len() => elems
+                    .iter()
+                    .zip(ts.iter())
+                    .all(|(e, t)| self.is_irrefutable_for_ty(&e.item, t)),
+                _ => false,
+            },
+            Pattern::Record(pat_fields) => {
+                if pat_fields.is_empty() {
+                    return false;
+                }
+                match pruned {
+                    Ty::Record(row) => {
+                        let (rec_fields, _) = self.flatten_field_row(&row);
+                        pat_fields.iter().all(|(k, p)| {
+                            rec_fields
+                                .get(k)
+                                .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
+                        })
+                    }
+                    _ => false,
+                }
+            }
+            Pattern::Typed(inner, _) => self.is_irrefutable_for_ty(&inner.item, &pruned),
+            _ => false,
         }
     }
 
     /// Subtracts union members irrefutably covered by an unguarded structural
-    /// pattern (or cumulatively covered by `True`/`False`, `[]`/`[h, ..t]`, or
-    /// all constructors of a declared ADT / closed variant).
+    /// pattern (or cumulatively covered by `True`/`False`, per-member
+    /// `[]`/`[h, ..t]`, or all constructors of a declared ADT / closed variant
+    /// with irrefutable payload patterns for each constructor's exact type).
     #[allow(clippy::too_many_arguments)]
     fn subtract_covered_union_members(
-        &self,
+        &mut self,
         pat: &Pattern<UniqueSymbol>,
         remaining: &mut Vec<Ty>,
         seen_bool_true: &mut bool,
         seen_bool_false: &mut bool,
-        seen_empty_list: &mut bool,
-        seen_cons_list: &mut bool,
+        seen_list_coverage: &mut HashMap<String, (bool, bool)>,
         seen_adt_ctors: &mut HashMap<String, HashSet<String>>,
-        seen_variant_tags: &mut HashSet<String>,
-    ) {
+        seen_variant_tags: &mut HashMap<String, HashSet<String>>,
+    ) -> Result<(), Syntax> {
         match pat {
             Pattern::Lit(Lit::Unit) => {
                 remaining.retain(|m| !matches!(self.prune_ty(m), Ty::Unit));
@@ -1322,70 +1446,101 @@ impl Unifier {
                 }
             }
             Pattern::List { head, rest } => {
-                if head.is_empty() && rest.is_none() {
-                    *seen_empty_list = true;
-                } else if head.is_empty()
-                    && rest.as_ref().is_some_and(|r| is_irrefutable_pat(&r.item))
-                {
-                    remaining.retain(|m| !matches!(self.prune_ty(m), Ty::List(_)));
-                } else if head.len() == 1
-                    && is_irrefutable_pat(&head[0].item)
-                    && rest.as_ref().is_some_and(|r| is_irrefutable_pat(&r.item))
-                {
-                    *seen_cons_list = true;
-                }
-                if *seen_empty_list && *seen_cons_list {
-                    remaining.retain(|m| !matches!(self.prune_ty(m), Ty::List(_)));
-                }
-            }
-            Pattern::Tuple(elems) if elems.iter().all(|e| is_irrefutable_pat(&e.item)) => {
-                let arity = elems.len();
-                remaining.retain(|m| !matches!(self.prune_ty(m), Ty::Tuple(ts) if ts.len() == arity));
-            }
-            Pattern::Record(pat_fields)
-                if pat_fields.iter().all(|(_, p)| is_irrefutable_pat(&p.item)) =>
-            {
-                remaining.retain(|m| match self.prune_ty(m) {
-                    Ty::Record(row) => {
-                        let (rec_fields, _) = self.flatten_field_row(&row);
-                        !pat_fields.iter().all(|(k, _)| rec_fields.contains_key(k))
+                let mut keep = Vec::with_capacity(remaining.len());
+                for m in remaining.drain(..) {
+                    let pruned = self.prune_ty(&m);
+                    if let Ty::List(elem_ty) = &pruned {
+                        let key = self.resolve_ty(&pruned).to_string();
+                        if head.is_empty() && rest.is_none() {
+                            let entry = seen_list_coverage.entry(key).or_insert((false, false));
+                            entry.0 = true;
+                            if !(entry.0 && entry.1) {
+                                keep.push(m);
+                            }
+                            continue;
+                        }
+                        if head.is_empty()
+                            && rest
+                                .as_ref()
+                                .is_some_and(|r| self.is_irrefutable_for_ty(&r.item, &pruned))
+                        {
+                            continue;
+                        }
+                        if head.len() == 1
+                            && self.is_irrefutable_for_ty(&head[0].item, elem_ty)
+                            && rest
+                                .as_ref()
+                                .is_some_and(|r| self.is_irrefutable_for_ty(&r.item, &pruned))
+                        {
+                            let entry = seen_list_coverage.entry(key).or_insert((false, false));
+                            entry.1 = true;
+                            if !(entry.0 && entry.1) {
+                                keep.push(m);
+                            }
+                            continue;
+                        }
                     }
-                    _ => true,
-                });
+                    keep.push(m);
+                }
+                *remaining = keep;
             }
-            Pattern::Label(tag, inner) if is_irrefutable_pat(&inner.item) => {
-                seen_variant_tags.insert(tag.clone());
-                for m in remaining.iter() {
-                    if let Ty::Named(adt_name, _) = self.prune_ty(m) {
-                        if let Some(TypeDef::Adt(adt)) = self.type_defs.get(&adt_name) {
-                            if adt.constructors.contains_key(tag) {
-                                seen_adt_ctors
-                                    .entry(adt_name)
-                                    .or_default()
-                                    .insert(tag.clone());
+            Pattern::Tuple(_) | Pattern::Record(_) => {
+                remaining.retain(|m| !self.is_irrefutable_for_ty(pat, m));
+            }
+            Pattern::Label(tag, inner) => {
+                let mut keep = Vec::with_capacity(remaining.len());
+                for m in remaining.drain(..) {
+                    let pruned = self.prune_ty(&m);
+                    match &pruned {
+                        Ty::Named(adt_name, args) => {
+                            let key = self.resolve_ty(&pruned).to_string();
+                            let maybe_payload = self.adt_ctor_payload_ty(adt_name, args, tag)?;
+                            if let Some(payload_ty) = maybe_payload {
+                                if self.is_irrefutable_for_ty(&inner.item, &payload_ty) {
+                                    seen_adt_ctors
+                                        .entry(key.clone())
+                                        .or_default()
+                                        .insert(tag.clone());
+                                }
+                            }
+                            let fully_covered =
+                                if let Some(TypeDef::Adt(adt)) = self.type_defs.get(adt_name) {
+                                    seen_adt_ctors.get(&key).is_some_and(|seen| {
+                                        adt.constructors.keys().all(|c| seen.contains(c))
+                                    })
+                                } else {
+                                    false
+                                };
+                            if !fully_covered {
+                                keep.push(m);
                             }
                         }
-                    }
-                }
-                remaining.retain(|m| match self.prune_ty(m) {
-                    Ty::Named(adt_name, _) => {
-                        if let Some(TypeDef::Adt(adt)) = self.type_defs.get(&adt_name) {
-                            if let Some(seen) = seen_adt_ctors.get(&adt_name) {
-                                return !adt.constructors.keys().all(|c| seen.contains(c));
+                        Ty::Variant(row) => {
+                            let (fields, tail) = self.flatten_field_row(row);
+                            if tail.is_none() && !fields.is_empty() {
+                                let key = self.resolve_ty(&pruned).to_string();
+                                if let Some(field_ty) = fields.get(tag) {
+                                    if self.is_irrefutable_for_ty(&inner.item, field_ty) {
+                                        seen_variant_tags
+                                            .entry(key.clone())
+                                            .or_default()
+                                            .insert(tag.clone());
+                                    }
+                                }
+                                let fully_covered = seen_variant_tags
+                                    .get(&key)
+                                    .is_some_and(|seen| fields.keys().all(|k| seen.contains(k)));
+                                if !fully_covered {
+                                    keep.push(m);
+                                }
+                            } else {
+                                keep.push(m);
                             }
                         }
-                        true
+                        _ => keep.push(m),
                     }
-                    Ty::Variant(row) => {
-                        let (fields, tail) = self.flatten_field_row(&row);
-                        if tail.is_none() && !fields.is_empty() {
-                            !fields.keys().all(|k| seen_variant_tags.contains(k))
-                        } else {
-                            true
-                        }
-                    }
-                    _ => true,
-                });
+                }
+                *remaining = keep;
             }
             Pattern::Typed(inner, _) => {
                 self.subtract_covered_union_members(
@@ -1393,14 +1548,14 @@ impl Unifier {
                     remaining,
                     seen_bool_true,
                     seen_bool_false,
-                    seen_empty_list,
-                    seen_cons_list,
+                    seen_list_coverage,
                     seen_adt_ctors,
                     seen_variant_tags,
-                );
+                )?;
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -1408,16 +1563,6 @@ fn is_bool_lit(sst: &SST, expected: bool) -> bool {
     match sst {
         SST::Base(Base::Lit(Lit::Boolean(b))) => *b == expected,
         SST::Base(Base::Block(stmts)) if stmts.len() == 1 => is_bool_lit(&stmts[0].item, expected),
-        _ => false,
-    }
-}
-
-fn is_irrefutable_pat(pat: &Pattern<UniqueSymbol>) -> bool {
-    match pat {
-        Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(Lit::Unit) => true,
-        Pattern::Tuple(xs) => xs.iter().all(|x| is_irrefutable_pat(&x.item)),
-        Pattern::Record(fs) => fs.iter().all(|(_, p)| is_irrefutable_pat(&p.item)),
-        Pattern::Typed(inner, _) => is_irrefutable_pat(&inner.item),
         _ => false,
     }
 }

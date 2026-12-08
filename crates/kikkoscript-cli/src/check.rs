@@ -1,55 +1,29 @@
 use std::path::PathBuf;
 
 use kikkoscript::{
-    compiler::syntax::Syntax, typecheck_module_with_prelude, typecheck_module_with_prelude_hm,
-    typecheck_with_prelude, typecheck_with_prelude_hm, Module, Source,
+    compiler::syntax::Syntax, typecheck_module_with_prelude, typecheck_with_prelude, Module,
+    Source,
 };
 
-use crate::{cli::TypeSystem, manifest::Manifest, SOURCE};
+use crate::{manifest::Manifest, SOURCE};
 
 enum CheckFailure {
     Syntax(Syntax),
     Io(String),
 }
 
-fn checker_name(types: TypeSystem) -> &'static str {
-    match types {
-        TypeSystem::Hybrid => "hybrid",
-        TypeSystem::Hm => "hm",
-    }
-}
-
-fn run_check(path: &PathBuf, types: TypeSystem) -> Result<String, CheckFailure> {
-    match types {
-        TypeSystem::Hybrid => {
-            let inferred = if path.is_file() {
-                let source = Source::path(path).map_err(|_| {
-                    CheckFailure::Io(format!("Could not find source file '{}'", path.display()))
-                })?;
-                typecheck_with_prelude(source).map_err(CheckFailure::Syntax)?
-            } else {
-                let (_manifest, root) = Manifest::package(path).map_err(CheckFailure::Io)?;
-                let module =
-                    Module::new_from_dir(&root.join(SOURCE)).map_err(CheckFailure::Io)?;
-                typecheck_module_with_prelude(&module).map_err(CheckFailure::Syntax)?
-            };
-            Ok(inferred.to_string())
-        }
-        TypeSystem::Hm => {
-            let inferred = if path.is_file() {
-                let source = Source::path(path).map_err(|_| {
-                    CheckFailure::Io(format!("Could not find source file '{}'", path.display()))
-                })?;
-                typecheck_with_prelude_hm(source).map_err(CheckFailure::Syntax)?
-            } else {
-                let (_manifest, root) = Manifest::package(path).map_err(CheckFailure::Io)?;
-                let module =
-                    Module::new_from_dir(&root.join(SOURCE)).map_err(CheckFailure::Io)?;
-                typecheck_module_with_prelude_hm(&module).map_err(CheckFailure::Syntax)?
-            };
-            Ok(inferred.to_string())
-        }
-    }
+fn run_check(path: &PathBuf) -> Result<String, CheckFailure> {
+    let inferred = if path.is_file() {
+        let source = Source::path(path).map_err(|_| {
+            CheckFailure::Io(format!("Could not find source file '{}'", path.display()))
+        })?;
+        typecheck_with_prelude(source).map_err(CheckFailure::Syntax)?
+    } else {
+        let (_manifest, root) = Manifest::package(path).map_err(CheckFailure::Io)?;
+        let module = Module::new_from_dir(&root.join(SOURCE)).map_err(CheckFailure::Io)?;
+        typecheck_module_with_prelude(&module).map_err(CheckFailure::Syntax)?
+    };
+    Ok(inferred.to_string())
 }
 
 fn json_escape(s: &str) -> String {
@@ -122,12 +96,12 @@ fn format_json_err(checker: &str, failure: &CheckFailure) -> String {
 }
 
 /// Runs static type checking on a single `.kk` file or Umibudo package and
-/// prints its inferred type (`--types=hybrid` by default, or `--types=hm`).
+/// prints its inferred type.
 /// When `json` is `true`, prints structured JSON diagnostics to stdout and
 /// returns `Err(String::new())` on failure so `main` exits non-zero silently.
-pub fn check(path: PathBuf, types: TypeSystem, json: bool) -> Result<(), String> {
-    let checker = checker_name(types);
-    match run_check(&path, types) {
+pub fn check(path: PathBuf, json: bool) -> Result<(), String> {
+    let checker = "hybrid";
+    match run_check(&path) {
         Ok(rendered) => {
             if json {
                 println!("{}", format_json_ok(checker, &rendered));

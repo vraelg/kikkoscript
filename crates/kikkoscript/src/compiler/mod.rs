@@ -170,35 +170,24 @@ pub(crate) fn compile_ast_with_float_spans(
     Compiler::compile_with_float_spans(sst, scope, float_spans)
 }
 
-/// Runs desugaring, hoisting, and static Dotty-style Hybrid B checking
-/// (strict Hindley-Milner + Rémy rows + Koka effect rows + explicit opt-in
-/// `(A | B)` unions + flow-sensitive occurrence typing) on an [`AST`].
+/// Runs desugaring, hoisting, and KikkoScript's canonical Hybrid B type
+/// checker (strict Hindley-Milner + Leijen Scoped Labels + Koka Effect Rows +
+/// explicit opt-in `(A | B)` unions + flow-sensitive occurrence typing).
 pub fn typecheck_ast(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
 ) -> Result<InferredType, Syntax> {
     let cst = Desugarer::desugar(ast)?;
     let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-    Unifier::check_hybrid(&sst, &meta)
+    Unifier::check(&sst, &meta)
 }
 
-/// Alias for [`typecheck_ast`] (Dotty-style Hybrid B is KikkoScript's default).
+/// Alias for [`typecheck_ast`].
 pub fn typecheck_ast_hybrid(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
 ) -> Result<InferredType, Syntax> {
     typecheck_ast(ast, symbols)
-}
-
-/// Runs strict pure Hindley-Milner checking (`--types=hm`, rejecting explicit
-/// `A | B` union annotations) on an [`AST`].
-pub fn typecheck_ast_hm(
-    ast: Spanned<AST>,
-    symbols: HashMap<String, SharedSymbol>,
-) -> Result<InferredType, Syntax> {
-    let cst = Desugarer::desugar(ast)?;
-    let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-    Unifier::check(&sst, &meta)
 }
 
 /// Runs static type & effect inference before compiling an [`AST`] into
@@ -210,8 +199,8 @@ pub fn compile_ast_checked(
     compile_ast_checked_with_globals(ast, symbols, &BTreeMap::new())
 }
 
-/// Runs static type & effect inference (Hybrid B by default) with statically
-/// typed host globals before compiling an [`AST`] into verified bytecode.
+/// Runs static type & effect inference with statically typed host globals
+/// before compiling an [`AST`] into verified bytecode.
 pub fn compile_ast_checked_with_globals(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
@@ -220,27 +209,20 @@ pub fn compile_ast_checked_with_globals(
     let cst = Desugarer::desugar(ast)?;
     let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
     let (inferred, float_spans) =
-        Unifier::check_with_global_tys_and_resolutions(&sst, &meta, global_tys, true)?;
+        Unifier::check_with_global_tys_and_resolutions(&sst, &meta, global_tys)?;
     let lambda = Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))?;
     Ok((lambda, inferred))
 }
 
-/// Infers and verifies the static type and residual effects of `source` using
-/// KikkoScript's default Dotty-style Hybrid B type system.
+/// Infers and verifies the static type and residual effects of `source`.
 pub fn typecheck_source(source: Arc<Source>) -> Result<InferredType, Syntax> {
     let (ast, symbols) = parse(source)?;
     typecheck_ast(ast, symbols)
 }
 
-/// Alias for [`typecheck_source`] (Hybrid B default).
+/// Alias for [`typecheck_source`].
 pub fn typecheck_source_hybrid(source: Arc<Source>) -> Result<InferredType, Syntax> {
     typecheck_source(source)
-}
-
-/// Infers and verifies `source` in strict pure HM mode (`--types=hm`).
-pub fn typecheck_source_hm(source: Arc<Source>) -> Result<InferredType, Syntax> {
-    let (ast, symbols) = parse(source)?;
-    typecheck_ast_hm(ast, symbols)
 }
 
 /// Type-checks and compiles `source` into bytecode.
@@ -250,18 +232,11 @@ pub fn compile_source_checked(source: Arc<Source>) -> Result<(Arc<Lambda>, Infer
 }
 
 /// Infers and verifies the static type and residual effects of a multi-file
-/// [`Module`] tree using Hybrid B (default).
+/// [`Module`] tree.
 pub fn typecheck_module_tree(module: &Module) -> Result<InferredType, Syntax> {
     let mut symbols = HashMap::new();
     let (ast, _) = build_module_block(module, &MacroModule::default(), &mut symbols)?;
     typecheck_ast(ast, symbols)
-}
-
-/// Infers and verifies a multi-file [`Module`] tree in strict pure HM mode.
-pub fn typecheck_module_tree_hm(module: &Module) -> Result<InferredType, Syntax> {
-    let mut symbols = HashMap::new();
-    let (ast, _) = build_module_block(module, &MacroModule::default(), &mut symbols)?;
-    typecheck_ast_hm(ast, symbols)
 }
 
 /// Type-checks and compiles a multi-file [`Module`] tree into bytecode.

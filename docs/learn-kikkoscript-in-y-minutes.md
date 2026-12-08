@@ -20,8 +20,8 @@ Trio-style structured concurrency.
 >
 > You can also put fenced ```` ```kk ```` blocks inside `##` doc-comments in any
 > `.kk` source file and run `kk test path/to/file.kk` (or `kk test` in a package).
-> Supported fence tags: `kk` (default Dotty-style Hybrid B), `kk,hm` (strict
-> pure HM), `kk,no_run`, `kk,compile_fail`, `kk,should_fail`, and `kk,ignore`.
+> Supported fence tags: `kk` (type-checked and run), `kk,no_run`,
+> `kk,compile_fail`, `kk,should_fail`, and `kk,ignore`.
 
 ---
 
@@ -920,17 +920,17 @@ assert-eq (count events >= 6, True)
 
 ---
 
-## 14. Dotty-Style Hybrid B Type System (Default) & Strict HM (`--types=hm`)
+## 14. KikkoScript's Type System: HM + Opt-In Set-Theoretic Unions (`Hybrid B`)
 
-KikkoScript's default type checker is **Dotty-style Hybrid B** (pass
-`--types=hm` to `kk check` if you ever want strict pure Hindley-Milner without
-union annotations):
+KikkoScript uses a single canonical static type checker — **Dotty-style Hybrid B**
+(see [`docs/bidirectional-types.md`](./bidirectional-types.md) for the complete
+1-page bidirectional specification):
 
 - **Zero-annotation strict HM by default**: accidental unannotated branch
   mismatches (`if flag { 443 } else { "8080" }`) fail immediately at the
   definition site with principal types and clear errors.
 - **Explicit opt-in set-theoretic unions (`A | B`)**: annotate data boundaries
-  (`Int | String`, `Map String (Int | String)`, `type Fact-Val = Int | String | Bool`)
+  (`Int | String`, `Map String (Int | String)`, `type Fact-Val = Bool | Int | String`)
   and the checker propagates unions bidirectionally across `if`, `match`,
   `handle`, `restart`, record spreads, lists, maps, sets, and polymorphic calls.
 - **Flow-sensitive occurrence typing & Castagna structural subtraction**:
@@ -1075,7 +1075,7 @@ let outputs: Vec<String> = host.par_call(&upper, vec!["a".into(), "b".into(), "c
 |---|---|
 | `kk new <dir>` | Scaffold a new Umibudo package (`Umibudo.toml` + `src/main.kk`) |
 | `kk run [PATH]` | Compile and run a `.kk` file or package |
-| `kk check [--types=hybrid\|hm] [--json] [PATH]` | Statically type-check (Hybrid B default, or strict `--types=hm`; human or JSON diagnostics) |
+| `kk check [--json] [PATH]` | Statically type-check a `.kk` file or package (human or JSON diagnostics) |
 | `kk test [PATH]` | Run `.kk` tests, `##` doc-comment doctests, or Markdown `.md` doctests |
 | `kk fmt [--check] [PATH]` | Canonical source formatter |
 | `kk repl` | Interactive `Session` REPL with `:type` and live condition/restart debugger |

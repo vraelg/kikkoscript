@@ -185,7 +185,7 @@ impl Unifier {
 
             (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2 => Ok(()),
 
-            (Ty::Union(u1), Ty::Union(u2)) if self.hybrid_unions => {
+            (Ty::Union(u1), Ty::Union(u2)) => {
                 for m in &u1 {
                     self.check_subtype(m, &Ty::Union(u2.clone()), span)?;
                 }
@@ -491,9 +491,9 @@ impl Unifier {
         match state {
             RowVarState::UnboundField { level, homogeneous } => {
                 if let Some(existing) = homogeneous {
-                    if self.hybrid_unions && self.ty_contains_union(&elem_ty) {
+                    if self.ty_contains_union(&elem_ty) {
                         self.check_subtype(&existing, &elem_ty, span)?;
-                    } else if self.hybrid_unions && self.ty_contains_union(&existing) {
+                    } else if self.ty_contains_union(&existing) {
                         self.check_subtype(&elem_ty, &existing, span)?;
                         self.set_row_var(
                             rv,
@@ -526,7 +526,7 @@ impl Unifier {
             RowVarState::LinkField(next) => {
                 let (fields, tail) = self.flatten_field_row(&next);
                 for ty in fields.values() {
-                    if self.hybrid_unions && self.ty_contains_union(&elem_ty) {
+                    if self.ty_contains_union(&elem_ty) {
                         self.check_subtype(ty, &elem_ty, span)?;
                     } else {
                         self.unify(ty, &elem_ty, span)?;
@@ -550,7 +550,7 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         if let Some(elem_ty) = self.field_row_homogeneous(rv) {
             for ty in fields.values() {
-                if self.hybrid_unions && self.ty_contains_union(&elem_ty) {
+                if self.ty_contains_union(&elem_ty) {
                     self.check_subtype(ty, &elem_ty, span)?;
                 } else {
                     self.unify(ty, &elem_ty, span)?;

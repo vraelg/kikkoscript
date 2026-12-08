@@ -32,6 +32,7 @@
               ./Cargo.lock
               ./crates
               ./docs/learn-kikkoscript-in-y-minutes.md
+              ./docs/bidirectional-types.md
             ];
           };
 

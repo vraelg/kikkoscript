@@ -171,9 +171,6 @@ pub struct Unifier {
     next_protocol_id: u64,
     /// Declared open protocols keyed by static protocol ID.
     protocols: HashMap<u64, ProtocolDef>,
-    /// When `true`, enables Dotty-style Hybrid B opt-in union annotations (`A | B`),
-    /// bidirectional checking against unions, and flow-sensitive `is-*` occurrence typing.
-    hybrid_unions: bool,
     /// Tracks `(span_key, ty_var)` for bare `Lit::Decimal` literals so
     /// unconstrained fractionals default cleanly to `Rat` while float-constrained
     /// decimals lower to `Data::Float`.
@@ -181,7 +178,7 @@ pub struct Unifier {
 }
 
 impl Unifier {
-    fn new(meta: &HoistMeta, hybrid_unions: bool) -> Self {
+    fn new(meta: &HoistMeta) -> Self {
         Unifier {
             ty_vars: Vec::new(),
             row_vars: Vec::new(),
@@ -208,22 +205,21 @@ impl Unifier {
             alias_depth: 0,
             next_protocol_id: 1,
             protocols: HashMap::new(),
-            hybrid_unions,
             decimal_lit_vars: Vec::new(),
         }
     }
 
     /// Infers and verifies the static type and residual effect row of a hoisted
-    /// [`SST`] program using pure Hindley-Milner + Leijen Scoped Labels + Koka Effect Rows.
+    /// [`SST`] program using KikkoScript's canonical Hybrid B type system
+    /// (strict Hindley-Milner + Leijen Scoped Labels + Koka Effect Rows +
+    /// explicit opt-in `A | B` unions + flow-sensitive occurrence typing).
     pub fn check(sst: &Spanned<SST>, meta: &HoistMeta) -> Result<InferredType, Syntax> {
-        Self::check_with_mode(sst, meta, &BTreeMap::new(), false)
+        Ok(Self::check_with_global_tys_and_resolutions(sst, meta, &BTreeMap::new())?.0)
     }
 
-    /// Infers and verifies a hoisted [`SST`] program using Dotty-style Hybrid B
-    /// (strict HM inference by default + explicit opt-in `A | B` unions +
-    /// flow-sensitive occurrence typing).
+    /// Alias for [`Unifier::check`].
     pub fn check_hybrid(sst: &Spanned<SST>, meta: &HoistMeta) -> Result<InferredType, Syntax> {
-        Self::check_with_mode(sst, meta, &BTreeMap::new(), true)
+        Self::check(sst, meta)
     }
 
     /// Infers and verifies the static type and residual effect row of a hoisted
@@ -234,114 +230,19 @@ impl Unifier {
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
     ) -> Result<InferredType, Syntax> {
-        Ok(Self::check_with_mode_and_resolutions(sst, meta, global_tys, false)?.0)
-    }
-
-    /// Infers and verifies a hoisted [`SST`] program with statically typed host
-    /// globals in Dotty-style Hybrid B mode.
-    pub fn check_hybrid_with_global_tys(
-        sst: &Spanned<SST>,
-        meta: &HoistMeta,
-        global_tys: &BTreeMap<String, Ty>,
-    ) -> Result<InferredType, Syntax> {
-        Ok(Self::check_with_mode_and_resolutions(sst, meta, global_tys, true)?.0)
+        Ok(Self::check_with_global_tys_and_resolutions(sst, meta, global_tys)?.0)
     }
 
     /// Like [`Unifier::check_with_global_tys`], also returning the set of
-    /// `Lit::Decimal` byte offsets (`span.start`) that resolved to `Ty::Float`
-    /// so bytecode lowering emits `Data::Float` for float-constrained decimals
-    /// and exact `Data::Rat` for all others.
+    /// `Lit::Decimal` span keys that resolved to `Ty::Float` so bytecode lowering
+    /// emits `Data::Float` for float-constrained decimals and exact `Data::Rat`
+    /// for all others.
     pub(crate) fn check_with_global_tys_and_resolutions(
         sst: &Spanned<SST>,
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
-        hybrid_unions: bool,
     ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
-        Self::check_with_mode_and_resolutions(sst, meta, global_tys, hybrid_unions)
-    }
-
-    /// Best-effort decimal literal float-resolution pass used by unchecked
-    /// compilation paths (`compile_ast`) when an SST contains `Lit::Decimal`.
-    pub(crate) fn resolve_decimal_float_spans(
-        sst: &Spanned<SST>,
-        meta: &HoistMeta,
-    ) -> HashSet<(usize, usize, usize)> {
-        let mut unifier = Unifier::new(meta, true);
-        let root_eff = unifier.fresh_effect_row();
-        unifier.level += 1;
-        let _ = unifier.infer(sst, &root_eff);
-        unifier.level -= 1;
-        unifier.default_fractional_vars_above(0);
-        unifier.collect_decimal_float_spans()
-    }
-
-    /// Builds a reusable post-prelude [`Unifier`] baseline so repeated
-    /// type-checks (such as `kk test` / doctests) only check the user snippet
-    /// instead of re-checking all of `prelude.kk` on every invocation.
-    #[cfg(feature = "std")]
-    pub(crate) fn prelude_baseline(
-        prelude_sst: &Spanned<SST>,
-        meta: &HoistMeta,
-        hybrid_unions: bool,
-    ) -> Result<(Unifier, EffectRow), Syntax> {
-        let mut unifier = Unifier::new(meta, hybrid_unions);
-        let root_eff = unifier.fresh_effect_row();
-        unifier.level += 1;
-        let _ = unifier.infer(prelude_sst, &root_eff)?;
-        unifier.level -= 1;
-        unifier.default_fractional_vars_above(0);
-        // Reset per-run counters and decimal tracking so each user suffix
-        // starts with a full step budget and clean span set.
-        unifier.unify_steps = 0;
-        unifier.decimal_lit_vars.clear();
-        Ok((unifier, root_eff))
-    }
-
-    /// Incrementally type-checks a user `SST` suffix against a cloned
-    /// post-prelude [`Unifier`] baseline, returning both the inferred type and
-    /// any `Lit::Decimal` span keys resolved to `Ty::Float`.
-    #[cfg(feature = "std")]
-    pub(crate) fn check_suffix(
-        &mut self,
-        user_sst: &Spanned<SST>,
-        meta: &HoistMeta,
-        root_eff: &EffectRow,
-    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
-        for &m in &meta.mutable_symbols {
-            self.mutable_symbols.insert(m);
-        }
-        for (&sym, name) in &meta.symbol_names {
-            self.symbol_names.entry(sym).or_insert_with(|| name.clone());
-        }
-        self.level += 1;
-        let ty = self.infer(user_sst, root_eff)?;
-        self.level -= 1;
-
-        let scheme = self.generalize_checked(&ty, &user_sst.span)?;
-        self.default_fractional_vars_above(0);
-        let float_spans = self.collect_decimal_float_spans();
-        let resolved_eff = self.resolve_effect_row(root_eff);
-        let (effects, _) = resolved_eff.flatten();
-
-        Ok((InferredType { scheme, effects }, float_spans))
-    }
-
-    fn check_with_mode(
-        sst: &Spanned<SST>,
-        meta: &HoistMeta,
-        global_tys: &BTreeMap<String, Ty>,
-        hybrid_unions: bool,
-    ) -> Result<InferredType, Syntax> {
-        Ok(Self::check_with_mode_and_resolutions(sst, meta, global_tys, hybrid_unions)?.0)
-    }
-
-    fn check_with_mode_and_resolutions(
-        sst: &Spanned<SST>,
-        meta: &HoistMeta,
-        global_tys: &BTreeMap<String, Ty>,
-        hybrid_unions: bool,
-    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
-        let mut unifier = Unifier::new(meta, hybrid_unions);
+        let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
         let target = if !global_tys.is_empty() {
@@ -386,6 +287,71 @@ impl Unifier {
         unifier.default_fractional_vars_above(0);
         let float_spans = unifier.collect_decimal_float_spans();
         let resolved_eff = unifier.resolve_effect_row(&root_eff);
+        let (effects, _) = resolved_eff.flatten();
+
+        Ok((InferredType { scheme, effects }, float_spans))
+    }
+
+    /// Best-effort decimal literal float-resolution pass used by unchecked
+    /// compilation paths (`compile_ast`) when an SST contains `Lit::Decimal`.
+    pub(crate) fn resolve_decimal_float_spans(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+    ) -> HashSet<(usize, usize, usize)> {
+        let mut unifier = Unifier::new(meta);
+        let root_eff = unifier.fresh_effect_row();
+        unifier.level += 1;
+        let _ = unifier.infer(sst, &root_eff);
+        unifier.level -= 1;
+        unifier.default_fractional_vars_above(0);
+        unifier.collect_decimal_float_spans()
+    }
+
+    /// Builds a reusable post-prelude [`Unifier`] baseline so repeated
+    /// type-checks (such as `kk test` / doctests) only check the user snippet
+    /// instead of re-checking all of `prelude.kk` on every invocation.
+    #[cfg(feature = "std")]
+    pub(crate) fn prelude_baseline(
+        prelude_sst: &Spanned<SST>,
+        meta: &HoistMeta,
+    ) -> Result<(Unifier, EffectRow), Syntax> {
+        let mut unifier = Unifier::new(meta);
+        let root_eff = unifier.fresh_effect_row();
+        unifier.level += 1;
+        let _ = unifier.infer(prelude_sst, &root_eff)?;
+        unifier.level -= 1;
+        unifier.default_fractional_vars_above(0);
+        // Reset per-run counters and decimal tracking so each user suffix
+        // starts with a full step budget and clean span set.
+        unifier.unify_steps = 0;
+        unifier.decimal_lit_vars.clear();
+        Ok((unifier, root_eff))
+    }
+
+    /// Incrementally type-checks a user `SST` suffix against a cloned
+    /// post-prelude [`Unifier`] baseline, returning both the inferred type and
+    /// any `Lit::Decimal` span keys resolved to `Ty::Float`.
+    #[cfg(feature = "std")]
+    pub(crate) fn check_suffix(
+        &mut self,
+        user_sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        root_eff: &EffectRow,
+    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
+        for &m in &meta.mutable_symbols {
+            self.mutable_symbols.insert(m);
+        }
+        for (&sym, name) in &meta.symbol_names {
+            self.symbol_names.entry(sym).or_insert_with(|| name.clone());
+        }
+        self.level += 1;
+        let ty = self.infer(user_sst, root_eff)?;
+        self.level -= 1;
+
+        let scheme = self.generalize_checked(&ty, &user_sst.span)?;
+        self.default_fractional_vars_above(0);
+        let float_spans = self.collect_decimal_float_spans();
+        let resolved_eff = self.resolve_effect_row(root_eff);
         let (effects, _) = resolved_eff.flatten();
 
         Ok((InferredType { scheme, effects }, float_spans))
@@ -536,7 +502,7 @@ impl Unifier {
         sst: &Spanned<SST>,
         meta: &HoistMeta,
     ) -> Result<(InferredType, HashMap<String, Scheme>), Syntax> {
-        let mut unifier = Unifier::new(meta, false);
+        let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
         unifier.level += 1;

@@ -30,6 +30,20 @@ fn learn_kikkoscript_in_y_minutes_doctests_all_pass() {
         results.len(),
         failures.join("\n\n---\n\n")
     );
+
+    let spec_md = include_str!("../../../docs/bidirectional-types.md");
+    let spec_results = run_markdown_doctests("docs/bidirectional-types.md", spec_md);
+    assert!(
+        !spec_results.is_empty(),
+        "docs/bidirectional-types.md must include at least one live doctest"
+    );
+    for res in &spec_results {
+        assert!(
+            res.is_passed(),
+            "docs/bidirectional-types.md doctest failed: {:?}",
+            res
+        );
+    }
 }
 
 /// Returns `true` if `text` contains a natural-language exclamation mark

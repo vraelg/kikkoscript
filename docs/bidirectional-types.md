@@ -1,0 +1,121 @@
+# KikkoScript Bidirectional Type System Reference (1-Page Spec)
+
+KikkoScript's single static type checker (**Dotty-style Hybrid B**, implemented in
+`crates/kikkoscript/src/compiler/unify/`) combines:
+
+1. **Strict Hindley-Milner synthesis** (`Gamma |- e => T / E`) for all
+   unannotated expressions, preserving principal types, Leijen Scoped Labels
+   (`{ field: T | r }`), and Koka-style extensible effect rows (`<Eff | e>`).
+2. **Bidirectional checking** (`Gamma |- e <= T / E`) activated only when an
+   explicit type annotation introduces a canonical set-theoretic union `A | B`.
+3. **Flow-sensitive occurrence typing and type-aware Castagna subtraction** for
+   eliminating unions safely via `if` and `match`.
+
+---
+
+## 1. Canonical Set-Theoretic Unions
+
+Unions are flattened, deduplicated, and canonically sorted (`A | B == B | A`,
+`A | A == A`, `(A | B) | C == A | B | C`).
+
+- **Strict value-type boundary**: Unions appear only in value types. Effect rows
+  remain strictly row-polymorphic (`<Ask, Condition | e>`) and never mix with
+  set-theoretic subtyping.
+- **Zero implicit widening**: Without an explicit union annotation, branch
+  mismatches (`if flag { 443 } else { "8080" }`) always fail in synthesis mode
+  at the definition site.
+
+## 2. Subtyping Rules (`T1 <: T2`)
+
+When neither side contains a `Ty::Union`, `T1 <: T2` reduces directly to HM
+unification `T1 ~ T2`. Otherwise:
+
+| Rule | Condition |
+|---|---|
+| `U-Left` | `(A1 \| ... \| An) <: B` iff for every `i`, `Ai <: B` |
+| `U-Right` | `A <: (B1 \| ... \| Bn)` iff there exists `j` with `A <: Bj` (WAM undo-trail rollback, capped at backtracking depth `12`) |
+| `Fn` | `(A1 -> R1 / E1) <: (A2 -> R2 / E2)` iff `A2 <: A1` (contravariant), `R1 <: R2` (covariant), and `E1 ~ E2` |
+| `Containers` | `[A] <: [B]`, `Set A <: Set B`, `Map K1 V1 <: Map K2 V2`, `(A1, ..., An) <: (B1, ..., Bn)`, and `Adt A1... <: Adt B1...` are checked covariantly |
+| `Record` | `{ f: Ai \| r1 } <: { f: Bi \| r2 }` checks shared fields covariantly (`Ai <: Bi`), forbids extra fields when `r2` is closed, and requires all fields of `r2` |
+
+## 3. Bidirectional Checking Judgments (`Gamma |- e <= T / E`)
+
+Checking mode propagates an expected type `T` containing a union inward across
+these exact expression forms (every other form synthesizes `Gamma |- e => S / E`
+and checks `S <: T`):
+
+| Form | Checking Rule (`<= T`) |
+|---|---|
+| `x: T = e`, `(a, b): T = e`, `e: T` | Enters checking mode `e <= T` |
+| `{ s1; ...; sn }` | Synthesizes `s1 .. s(n-1)`, checks `sn <= T` |
+| `if c { t } else { f }` | Synthesizes `c => Bool`, applies occurrence narrowing, checks `t <= T` and `f <= T` |
+| `match s { arms }` | Synthesizes `s`; checks every arm body `<= T` |
+| `handle b { arms }` / `restart b { arms }` | Checks `b <= T` and every arm body `<= T` (with `resume`/`decline`/`invoke-restart` returning `T`) |
+| `p -> b <= A -> R / Ef` | Binds `p : A`, checks `b <= R / Ef` |
+| `[e1, ...] <= [A]` | Checks each `ei <= A` |
+| `l + r <= [A]` | Checks `l <= [A]` and `r <= [A]` |
+| `(e1, ..., en) <= (A1, ..., An)` | Checks each `ei <= Ai` |
+| `{ k: v, ... } <= { k: A, ... \| r }` | Checks each `v <= A`, rejects missing/extra fields on closed target rows |
+| `{ ..base, k: v } <= { k: A, ... \| r }` | Checks each updated `v <= A` and verifies untouched fields of `base` satisfy `<:` |
+| `Ctor e <= Adt A...` / `Tag e <= [Tag A \| r]` | Instantiates constructor payload type `P`, checks `e <= P` |
+| `record-to-map r <= Map String V` | Checks every known field of `r` satisfies `Fi <: V` and attaches homogeneous `V` constraint to any open row tail |
+| `f e <= T` (generic call) | Synthesizes `f => A -> R / Ef`; speculatively unifies `R ~ T` under WAM trail to propagate unions into `A` and checks `e <= A`, rolling back to `e <= A` + `R <: T` otherwise |
+
+## 4. Occurrence Typing and Type-Aware Castagna Subtraction
+
+- **Immutable-only narrowing**: Guards narrow `x` only when `x` is immutable.
+  Mutable bindings (`mut x: Int | String`) are never narrowed in place; bind an
+  immutable snapshot (`v = x`) before testing `is-* v`.
+- **Recognized `if` / `match` guards**:
+  - `is-* x` (`is-unit`, `is-int`, `is-float`, `is-rat`, `is-bool`, `is-string`,
+    `is-list`, `is-record`, `is-map`, `is-set`, `is-bytes`, `is-f64-array`,
+    `is-regex`) narrows `x` to matched members in `then` and remaining members
+    in `else`. Testing an impossible predicate (e.g., `is-bool x` on
+    `Int | String`) is a static error.
+  - `not (is-* x)` swaps the narrowed `then` and `else` sets.
+  - `and (is-* x) c2` narrows `x` inside both `c2` and `then`, while keeping
+    `else` unnarrowed (sound because `c2` may evaluate to `False`).
+- **Castagna structural subtraction in `match`**:
+  - Unguarded arms subtract a union member `M` only when the pattern is provably
+    irrefutable for `M` (checked type-aware via `is_irrefutable_for_ty`, so
+    `Pattern::Lit(())` covers `Unit` but never `Int | ()`), or when finite
+    constructors cumulatively exhaust `M` (`True` + `False` for `Bool`, `[]` +
+    `[h, ..t]` for `[A]` with irrefutable `h`, or every constructor of an ADT /
+    closed variant with irrefutable payloads).
+  - Multi-member structural patterns (`{ a }` over `{ a: Int } | { a: String }`,
+    `(a, b)` over `(Int, Int) | (Int, String)`, `[h, ..t]` over `[Int] | [String]`)
+    synthesize component-wise union bindings cleanly.
+
+```kk
+# Live-verified check of key bidirectional & Castagna rules
+type Val = Bool | Int | String
+
+# Bidirectional checking across handle, list +, and record-to-map
+effect Flag
+chosen: Val = handle {
+    if Flag () { 42 } else { "from-body" }
+} {
+    | Flag () -> "from-handler"
+}
+items: [Val] = [1] + ["two"] + [True]
+cfg: Map String Val = record-to-map { port: 443, host: "kikko", tls: True }
+
+# Occurrence narrowing with `and` / `not` and multi-member structural match
+describe-val = (v: Val) -> match v {
+    | True  -> "true"
+    | False -> "false"
+    | s if and (is-string s) (str-len s > 0) -> s
+    | n if is-int n -> to-string n
+    | _ -> "empty"
+}
+
+pair-sum = (p: (Int, Int) | (Int, String)) -> match p {
+    | (a, b) -> if is-int b { a + b } else { a + str-len b }
+}
+
+assert-eq (describe-val chosen, "from-handler")
+assert-eq (count items, 3)
+assert-eq (map-count cfg, 3)
+assert-eq (pair-sum (10, 32), 42)
+assert-eq (pair-sum (10, "hi"), 12)
+```

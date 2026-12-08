@@ -7,8 +7,7 @@
 //!   against the definitions declared in that `.kk` file).
 //!
 //! Supported Rustdoc-style fence attributes (comma- or space-separated):
-//! - ```` ```kk ```` — type-check (Hybrid B default) and execute in a fresh prelude session.
-//! - ```` ```kk,hm ```` — type-check in strict pure HM mode (`--types=hm`) and execute.
+//! - ```` ```kk ```` — type-check and execute in a fresh prelude session.
 //! - ```` ```kk,no_run ```` — statically type-check only (skip runtime execution).
 //! - ```` ```kk,compile_fail ```` — expect static compilation / type-checking to fail.
 //! - ```` ```kk,should_fail ```` — expect either compilation or runtime execution to fail.
@@ -46,8 +45,6 @@ pub struct DocTestMode {
     pub compile_fail: bool,
     /// Expect either compilation or runtime execution to fail (`should_fail` / `should-fail`).
     pub should_fail: bool,
-    /// Use strict pure HM mode (`hm`) instead of default Hybrid B.
-    pub strict_hm: bool,
 }
 
 /// A single extracted KikkoScript documentation test snippet.
@@ -123,8 +120,6 @@ fn parse_fence_info(info: &str) -> Option<DocTestMode> {
             "should_fail" | "should-fail" | "should_panic" | "should-panic" => {
                 mode.should_fail = true;
             }
-            "hm" | "strict_hm" | "strict-hm" => mode.strict_hm = true,
-            "hybrid" => mode.strict_hm = false,
             _ => {}
         }
     }
@@ -388,10 +383,9 @@ fn handle_doctest_effect(effect: &mut RaisedEffect, out: &mut String) -> Option<
 
 fn check_doctest(
     source: alloc::sync::Arc<Source>,
-    mode: DocTestMode,
 ) -> Result<Option<HashSet<(usize, usize, usize)>>, String> {
-    let (_, float_spans) = typecheck_with_prelude_and_floats(source, !mode.strict_hm)
-        .map_err(|e| e.to_string())?;
+    let (_, float_spans) =
+        typecheck_with_prelude_and_floats(source).map_err(|e| e.to_string())?;
     Ok(Some(float_spans))
 }
 
@@ -436,7 +430,7 @@ pub fn run_doctest(label: &str, test: &DocTest, preamble: Option<&str>) -> DocTe
     };
     let source = Source::named(&combined, &format!("{}:line {}", label, test.line));
 
-    let checked = check_doctest(alloc::sync::Arc::clone(&source), test.mode);
+    let checked = check_doctest(alloc::sync::Arc::clone(&source));
 
     if test.mode.compile_fail {
         let outcome = match checked {
@@ -526,7 +520,7 @@ pub fn run_kk_doctests(label: &str, source: &str) -> Vec<DocTestResult> {
     tests
         .iter()
         .map(|dt| {
-            if !dt.mode.ignore && !dt.mode.strict_hm {
+            if !dt.mode.ignore {
                 if let Some(parent_err) = &hm_parent_err {
                     return DocTestResult {
                         name: format!("{} (doctest line {})", label, dt.line),
@@ -566,8 +560,9 @@ this is inside an outer markdown fence and MUST NOT be extracted
 ```
 ````
 
-```kk,hm
-x = 1 + 2
+```kk
+v: Int | String = if True { 1 } else { "two" }
+assert (is-int v, "expected int")
 ```
 
 ```kk,no_run
@@ -592,7 +587,7 @@ broken syntax (((
         assert_eq!(extracted.len(), 6);
         assert_eq!(extracted[0].line, 4);
         assert_eq!(extracted[0].mode, DocTestMode::default());
-        assert!(extracted[1].mode.strict_hm);
+        assert_eq!(extracted[1].mode, DocTestMode::default());
         assert!(extracted[2].mode.no_run);
         assert!(extracted[3].mode.compile_fail);
         assert!(extracted[4].mode.should_fail);

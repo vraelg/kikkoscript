@@ -1181,7 +1181,7 @@ f ()
 
 #[test]
 fn structured_concurrency_scope_fork_await_cancel_queue_race_deadlock_and_par_call() {
-    use kikkoscript::{compile_with_prelude_checked, typecheck_with_prelude_hm, Host};
+    use kikkoscript::{compile_with_prelude_checked, Host};
 
     let src = r#"
 use std.concurrency.{..}
@@ -1359,11 +1359,9 @@ deadlock-caught = handle (scope (s -> {
 )
 "#;
 
-    // Must type-check cleanly under BOTH default Hybrid B and strict HM.
+    // Must type-check cleanly under KikkoScript's canonical Hybrid B checker.
     let (closure, _) = compile_with_prelude_checked(Source::source(src))
-        .expect("structured concurrency program must type-check under Hybrid B");
-    typecheck_with_prelude_hm(Source::source(src))
-        .expect("structured concurrency program must type-check under strict HM");
+        .expect("structured concurrency program must type-check");
     assert!(closure.lambda.verify());
 
     let mut out = Vec::new();

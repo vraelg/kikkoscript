@@ -1,17 +1,9 @@
-//! End-to-end verification of KikkoScript's default Dotty-style Hybrid B type
-//! system vs. optional strict pure Hindley-Milner (`--types=hm`).
-//!
-//! Hybrid B preserves zero-annotation HM inference by default (catching
-//! accidental branch mismatches immediately at the definition site) while
-//! permitting explicit opt-in set-theoretic unions (`Int | String`,
-//! `Map String (Int | String)`), bidirectional checking, and flow-sensitive
-//! occurrence typing (`if is-* x`, `not`, `and`, and Castagna structural
-//! `match` subtraction).
+//! End-to-end verification of KikkoScript's canonical Dotty-style Hybrid B type
+//! system (strict HM + Leijen Scoped Labels + Koka Effect Rows + explicit
+//! opt-in `A | B` unions + flow-sensitive occurrence typing + Castagna
+//! structural subtraction).
 
-use kikkoscript::{
-    typecheck_source, typecheck_source_hm, typecheck_with_prelude, typecheck_with_prelude_hm, Data,
-    Host, Session, Source,
-};
+use kikkoscript::{typecheck_source, typecheck_with_prelude, Data, Host, Session, Source};
 
 fn src(code: &str) -> std::sync::Arc<Source> {
     Source::source(code)
@@ -33,7 +25,7 @@ default-port
 }
 
 #[test]
-fn hybrid_b_explicit_unions_host_session_and_strict_hm_opt_in() {
+fn hybrid_b_explicit_unions_host_and_session_integration() {
     let union_prog = r#"
 type Fact-Val = Int | String | Bool
 
@@ -60,16 +52,14 @@ tls-str = match map-get (facts, "tls") {
 (host-str, port-str, tls-str)
 "#;
 
-    // 1. Default Hybrid B typechecker accepts it cleanly
     let ty = typecheck_with_prelude(src(union_prog))
-        .expect("default Hybrid B must accept explicit Fact-Val union");
+        .expect("canonical Hybrid B must accept explicit Fact-Val union");
     assert_eq!(ty.to_string(), "(String, String, String)");
 
-    // 2. Host::new() runs Hybrid B by default and executes cleanly
     let mut host = Host::new();
     let val = host
         .eval_str(union_prog)
-        .expect("Host::new() must type-check and run Hybrid B programs by default");
+        .expect("Host::new() must type-check and run Hybrid B programs");
     assert_eq!(
         val,
         Data::tuple(vec![
@@ -79,29 +69,18 @@ tls-str = match map-get (facts, "tls") {
         ])
     );
 
-    // 3. Session::type_of uses Hybrid B by default (REPL `:type`)
     let mut session = Session::with_prelude().expect("prelude session");
     session
         .eval_str("pick: (Bool -> Int | String) = f -> if f { 42 } else { \"ok\" }")
         .expect("session eval");
     let inferred = session
         .type_of("pick")
-        .expect("Session::type_of must infer Hybrid B union types by default");
+        .expect("Session::type_of must infer Hybrid B union types");
     assert_eq!(inferred.to_string(), "Bool -> Int | String");
-
-    // 4. Strict `--types=hm` explicitly rejects `A | B` union annotations
-    let hm_err = typecheck_with_prelude_hm(src(union_prog))
-        .expect_err("strict --types=hm must reject explicit union annotations");
-    assert!(
-        hm_err.to_string().contains("--types=hm"),
-        "expected strict --types=hm hint, got: {}",
-        hm_err
-    );
 }
 
 #[test]
 fn hybrid_b_soundness_rejects_unnarrowed_operations_and_incomplete_matches() {
-    // Unnarrowed arithmetic on Int | String must fail
     let bad_arith = r#"
 pick: (Bool -> Int | String) = flag -> if flag { 42 } else { "oops" }
 pick True + 1
@@ -111,7 +90,6 @@ pick True + 1
         "Hybrid B must reject arithmetic on un-narrowed Int | String"
     );
 
-    // Non-exhaustive match on Int | String | Bool missing Bool must fail
     let non_exhaustive = r#"
 fmt-val = (x: Int | String | Bool) -> match x {
     | n if is-int n    -> to-string n
@@ -127,15 +105,100 @@ fmt-val 1
         err
     );
 
-    // Pure HM expressions work identically under both default Hybrid B and strict HM
     let pure_hm = "id = x -> x\n(id 1, id \"ok\")";
     assert_eq!(
         typecheck_source(src(pure_hm)).unwrap().to_string(),
         "(Int, String)"
     );
+}
+
+#[test]
+fn castagna_subtraction_soundness_on_refutable_unit_nested_unions_and_multi_structural_arms() {
+    // 1. Soundness: `Pattern::Lit(Unit)` inside a tuple is REFUTABLE when the
+    //    slot type is `Int | ()`, so `((), b)` must NOT subtract `(Int | (), Int)`.
+    let bad_unit_tuple = r#"
+f = (x: (Int | (), Int) | String) -> match x {
+    | ((), b) -> b
+    | s if is-string s -> str-len s
+}
+f (42, 7)
+"#;
+    assert!(
+        typecheck_with_prelude(src(bad_unit_tuple)).is_err(),
+        "refutable unit subpattern inside tuple must not falsely cover (Int | (), Int)"
+    );
+
+    // 2. Soundness: `[(), .._]` is REFUTABLE on `[Int | ()]`, so `[]` + `[(), .._]`
+    //    must NOT falsely mark `[Int | ()]` exhaustive.
+    let bad_unit_list = r#"
+f = (x: [Int | ()] | String) -> match x {
+    | [] -> 0
+    | [(), .._] -> 1
+    | s if is-string s -> str-len s
+}
+f [42]
+"#;
+    assert!(
+        typecheck_with_prelude(src(bad_unit_list)).is_err(),
+        "refutable unit list head must not falsely cover [Int | ()]"
+    );
+
+    // 3. Soundness: `Some ()` is REFUTABLE on `Option (Int | ())`, so `Some ()` + `None`
+    //    must NOT falsely cover `Option (Int | ())`.
+    let bad_unit_adt = r#"
+type Maybe a = | Just a | Nothing
+f = (x: Maybe (Int | ()) | String) -> match x {
+    | Just () -> 1
+    | Nothing -> 0
+    | s if is-string s -> str-len s
+}
+f (Just 42)
+"#;
+    assert!(
+        typecheck_with_prelude(src(bad_unit_adt)).is_err(),
+        "refutable unit ADT payload must not falsely cover Maybe (Int | ())"
+    );
+
+    // 4. Expressiveness & soundness: disjoint structural records `{ a: Int } | { b: String }`
+    //    and multi-member structural tuples `(Int, Int) | (Int, String)` match cleanly.
+    let multi_struct = r#"
+handle-rec = (x: { a: Int } | { b: String }) -> match x {
+    | { a } -> a + 1
+    | { b } -> str-len b
+}
+
+handle-tup = (x: (Int, Int) | (Int, String)) -> match x {
+    | (a, b) -> if is-int b { a + b } else { a + str-len b }
+}
+
+handle-list = (x: [Int] | [String]) -> match x {
+    | [] -> 0
+    | [h, .._] -> if is-int h { h } else { str-len h }
+}
+
+(
+    handle-rec { a: 41 },
+    handle-rec { b: "kikko" },
+    handle-tup (10, 32),
+    handle-tup (10, "hi"),
+    handle-list [7, 8],
+    handle-list ["abc"],
+)
+"#;
+    let ty = typecheck_with_prelude(src(multi_struct))
+        .expect("multi-member record, tuple, and list union matches must type-check");
+    assert_eq!(ty.to_string(), "(Int, Int, Int, Int, Int, Int)");
+    let mut host = Host::new();
     assert_eq!(
-        typecheck_source_hm(src(pure_hm)).unwrap().to_string(),
-        "(Int, String)"
+        host.eval_str(multi_struct).unwrap(),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Integer(5),
+            Data::Integer(42),
+            Data::Integer(12),
+            Data::Integer(7),
+            Data::Integer(3),
+        ])
     );
 }
 

@@ -13,16 +13,9 @@ pub struct Package {
     pub path: PathBuf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TypeSystem {
-    Hybrid,
-    Hm,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckOpts {
     pub path: PathBuf,
-    pub types: TypeSystem,
     /// Emit machine-readable JSON diagnostics to stdout instead of human text
     pub json: bool,
 }
@@ -72,8 +65,7 @@ USAGE:
 
 SUBCOMMANDS:
     new [PATH]                               Creates a new KikkoScript package
-    check [--types=hybrid|hm] [--json] [PATH]
-                                             Statically type-checks a `.kk` file or package
+    check [--json] [PATH]                    Statically type-checks a `.kk` file or package
     fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
     test [PATH]                              Runs tests & doctests (`.kk`, `##` docs, `.md`, or package)
     run [PATH]                               Runs the specified `.kk` file or package
@@ -170,25 +162,12 @@ fn parse_package(cmd: &str, args: &[String]) -> Result<Option<Package>, String> 
 }
 
 fn parse_check(args: &[String]) -> Result<Cli, String> {
-    let mut types = TypeSystem::Hybrid;
     let mut json = false;
     let mut path: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
+    for arg in args {
+        match arg.as_str() {
             "-h" | "--help" => return Ok(Cli::Help),
             "--json" => json = true,
-            "--types" => {
-                i += 1;
-                let val = args.get(i).ok_or_else(|| {
-                    "Expected `hybrid` or `hm` after `--types`".to_string()
-                })?;
-                types = parse_type_system(val)?;
-            }
-            s if s.starts_with("--types=") => {
-                types = parse_type_system(&s["--types=".len()..])?;
-            }
             s if s.starts_with('-') => {
                 return Err(format!("Unknown flag `{}` for `kk check`", s));
             }
@@ -199,24 +178,11 @@ fn parse_check(args: &[String]) -> Result<Cli, String> {
                 path = Some(p.to_string());
             }
         }
-        i += 1;
     }
     Ok(Cli::Check(CheckOpts {
         path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
-        types,
         json,
     }))
-}
-
-fn parse_type_system(val: &str) -> Result<TypeSystem, String> {
-    match val {
-        "hybrid" | "dotty" => Ok(TypeSystem::Hybrid),
-        "hm" => Ok(TypeSystem::Hm),
-        other => Err(format!(
-            "Invalid `--types` value `{}` (expected `hybrid` or `hm`)",
-            other
-        )),
-    }
 }
 
 fn parse_fmt(args: &[String]) -> Result<Cli, String> {
@@ -267,23 +233,13 @@ mod tests {
             Cli::parse_args(&s(&["check", "--json", "app.kk"])).unwrap(),
             Cli::Check(CheckOpts {
                 path: PathBuf::from("app.kk"),
-                types: TypeSystem::Hybrid,
                 json: true,
             })
         );
         assert_eq!(
-            Cli::parse_args(&s(&["check", "--types", "hybrid", "app.kk"])).unwrap(),
+            Cli::parse_args(&s(&["check", "app.kk"])).unwrap(),
             Cli::Check(CheckOpts {
                 path: PathBuf::from("app.kk"),
-                types: TypeSystem::Hybrid,
-                json: false,
-            })
-        );
-        assert_eq!(
-            Cli::parse_args(&s(&["check", "--types", "hm", "app.kk"])).unwrap(),
-            Cli::Check(CheckOpts {
-                path: PathBuf::from("app.kk"),
-                types: TypeSystem::Hm,
                 json: false,
             })
         );
@@ -291,6 +247,6 @@ mod tests {
         assert_eq!(Cli::parse_args(&s(&["run", "--help"])).unwrap(), Cli::Help);
         assert_eq!(Cli::parse_args(&s(&["test", "-h"])).unwrap(), Cli::Help);
         assert!(Cli::parse_args(&s(&["bogus"])).is_err());
-        assert!(Cli::parse_args(&s(&["check", "--types=nope"])).is_err());
+        assert!(Cli::parse_args(&s(&["check", "--unknown"])).is_err());
     }
 }
