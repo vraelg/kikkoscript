@@ -8,7 +8,8 @@ use crate::{
     construct::{
         symbol::UniqueSymbol,
         tree::{
-            Base, HandleArmMatch, Pattern, ProtocolDecl, TypeDecl, TypeDeclBody, TypeExpr, SST,
+            Base, HandleArmMatch, Pattern, ProtocolDecl, TypeDecl, TypeDeclBody, TypeEffectTail,
+            TypeExpr, SST,
         },
     },
 };
@@ -64,9 +65,9 @@ impl Unifier {
                 let ret_ty = self.resolve_type_expr(ret)?;
                 let eff_row = match effects {
                     None => self.fresh_effect_row(),
-                    Some(names) => {
+                    Some(eff_spec) => {
                         let mut tags = BTreeSet::new();
-                        for name in names {
+                        for name in &eff_spec.tags {
                             let tag = match name.as_str() {
                                 "Condition" => EffectTag::condition(),
                                 "Warning" => EffectTag::warning(),
@@ -84,7 +85,25 @@ impl Unifier {
                             };
                             tags.insert(tag);
                         }
-                        let tail = Some(self.fresh_effect_row_var());
+                        let tail = match eff_spec.tail {
+                            TypeEffectTail::Closed => None,
+                            TypeEffectTail::OpenAnon => Some(self.fresh_effect_row_var()),
+                            TypeEffectTail::OpenVar(sym) => {
+                                if let Some(existing) = self
+                                    .ann_eff_scopes
+                                    .last()
+                                    .and_then(|scope| scope.get(&sym).copied())
+                                {
+                                    Some(existing)
+                                } else {
+                                    let fresh = self.fresh_effect_row_var();
+                                    if let Some(scope) = self.ann_eff_scopes.last_mut() {
+                                        scope.insert(sym, fresh);
+                                    }
+                                    Some(fresh)
+                                }
+                            }
+                        };
                         EffectRow::from_tags(tags, tail)
                     }
                 };
@@ -186,9 +205,9 @@ impl Unifier {
                             scope.insert(*param, ty);
                         }
                         self.alias_depth += 1;
-                        self.ann_var_scopes.push(scope);
+                        self.push_ann_scope(scope);
                         let res = self.resolve_type_expr(&target);
-                        self.ann_var_scopes.pop();
+                        self.pop_ann_scope();
                         self.alias_depth -= 1;
                         res
                     }
@@ -251,7 +270,7 @@ impl Unifier {
         for &p in &td.params {
             scope.insert(p, self.fresh_ty_var(VarKind::Any));
         }
-        self.ann_var_scopes.push(scope);
+        self.push_ann_scope(scope);
         let res = match &td.body {
             TypeDeclBody::Adt(variants) => {
                 let mut out = Ok(());
@@ -267,7 +286,7 @@ impl Unifier {
             }
             TypeDeclBody::Alias(target) => self.resolve_type_expr(target).map(|_| ()),
         };
-        self.ann_var_scopes.pop();
+        self.pop_ann_scope();
         res
     }
 
@@ -278,9 +297,9 @@ impl Unifier {
         let mut method_defs = Vec::with_capacity(decl.methods.len());
         for m in &decl.methods {
             self.level += 1;
-            self.ann_var_scopes.push(HashMap::new());
+            self.push_ann_scope(HashMap::new());
             let resolved = self.resolve_type_expr(&m.ty);
-            self.ann_var_scopes.pop();
+            self.pop_ann_scope();
             let resolved = match resolved {
                 Ok(ty) => ty,
                 Err(err) => {
@@ -424,9 +443,9 @@ impl Unifier {
             let target_ty = self.resolve_extend_target_ty(target)?;
             let sig_te = sig_map[m_name.as_str()];
 
-            self.ann_var_scopes.push(HashMap::new());
+            self.push_ann_scope(HashMap::new());
             let sig_ty = self.resolve_type_expr(sig_te);
-            self.ann_var_scopes.pop();
+            self.pop_ann_scope();
             let sig_ty = sig_ty?;
 
             let (sig_arg, sig_ret, sig_eff) = match self.prune_ty(&sig_ty) {
@@ -468,12 +487,12 @@ impl Unifier {
         }
         let payload_opt = adt.constructors.get(tag).cloned().flatten();
         let is_nullary = payload_opt.is_none();
-        self.ann_var_scopes.push(scope);
+        self.push_ann_scope(scope);
         let payload_ty = match payload_opt {
             Some(te) => self.resolve_type_expr(&te),
             None => Ok(Ty::Unit),
         };
-        self.ann_var_scopes.pop();
+        self.pop_ann_scope();
         let payload_ty = payload_ty?;
         Ok(Some((
             payload_ty,
@@ -500,7 +519,7 @@ impl Unifier {
         for (&p, ty) in adt.params.iter().zip(type_args.iter()) {
             scope.insert(p, ty.clone());
         }
-        self.ann_var_scopes.push(scope);
+        self.push_ann_scope(scope);
         let mut out = Vec::with_capacity(adt.ctor_order.len());
         for ctor_name in &adt.ctor_order {
             let payload_opt = adt.constructors.get(ctor_name).cloned().flatten();
@@ -509,7 +528,7 @@ impl Unifier {
                 Some(te) => match self.resolve_type_expr(&te) {
                     Ok(t) => self.resolve_ty(&t),
                     Err(_) => {
-                        self.ann_var_scopes.pop();
+                        self.pop_ann_scope();
                         return None;
                     }
                 },
@@ -517,7 +536,7 @@ impl Unifier {
             };
             out.push((ctor_name.clone(), payload_ty, is_nullary));
         }
-        self.ann_var_scopes.pop();
+        self.pop_ann_scope();
         Some(out)
     }
 

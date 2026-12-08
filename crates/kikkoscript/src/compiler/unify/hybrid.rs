@@ -270,6 +270,126 @@ impl Unifier {
         }
     }
 
+    /// Returns `true` if `ty` contains any function with a closed (exact) effect row
+    /// (`/ {}`, `/ <>`, `/ <Ask>`), which requires covariant effect-row checking.
+    pub(super) fn ty_has_closed_effect(&self, ty: &Ty) -> bool {
+        match self.prune_ty(ty) {
+            Ty::Union(ms) => ms.iter().any(|m| self.ty_has_closed_effect(m)),
+            Ty::Tuple(xs) => xs.iter().any(|x| self.ty_has_closed_effect(x)),
+            Ty::List(e) | Ty::Set(e) => self.ty_has_closed_effect(&e),
+            Ty::Map(k, v) => self.ty_has_closed_effect(&k) || self.ty_has_closed_effect(&v),
+            Ty::Function { arg, ret, effect } => {
+                let (_, tail) = self.flatten_effect_row(&effect);
+                tail.is_none()
+                    || self.ty_has_closed_effect(&arg)
+                    || self.ty_has_closed_effect(&ret)
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let (fields, _) = self.flatten_field_row(&row);
+                fields.values().any(|v| self.ty_has_closed_effect(v))
+            }
+            Ty::Named(_, args) => args.iter().any(|a| self.ty_has_closed_effect(a)),
+            Ty::EffectHandle { arg, ret, .. } => {
+                self.ty_has_closed_effect(&arg) || self.ty_has_closed_effect(&ret)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if checking/subtyping against `ty` should use bidirectional
+    /// Hybrid B rules (either explicit unions or closed exact effect rows).
+    pub(super) fn ty_needs_bidirectional(&self, ty: &Ty) -> bool {
+        self.ty_contains_union(ty) || self.ty_has_closed_effect(ty)
+    }
+
+    /// Covariant effect-row subtyping `e1 <: e2`: every effect `e1` may perform
+    /// must be permitted by `e2`, without mutating closed source rows (`{} <: <Ask>`
+    /// and `<Eff-A> <: <Eff-A, Eff-B>` hold with zero mutation).
+    ///
+    /// When `self.strict_effect_match` is set (Pass 1 of union candidate search),
+    /// rejects any match that would pollute an open `e1` row with extra effects
+    /// from `e2`.
+    pub(super) fn check_effect_subtype(
+        &mut self,
+        e1: &EffectRow,
+        e2: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let (tags1, tail1) = self.flatten_effect_row(e1);
+        let (tags2, tail2) = self.flatten_effect_row(e2);
+        let only1: BTreeSet<crate::common::ty::EffectTag> =
+            tags1.difference(&tags2).cloned().collect();
+        let only2: BTreeSet<crate::common::ty::EffectTag> =
+            tags2.difference(&tags1).cloned().collect();
+
+        let eff_err = |missing: &BTreeSet<crate::common::ty::EffectTag>| -> Syntax {
+            let names: Vec<&str> = missing.iter().map(|t| t.name.as_str()).collect();
+            Syntax::error(
+                &format!(
+                    "Effect mismatch: unhandled effect(s) `<{}>`",
+                    names.join(", ")
+                ),
+                span,
+            )
+        };
+
+        if self.strict_effect_match {
+            if !only1.is_empty() {
+                return Err(eff_err(&only1));
+            }
+            if tail1.is_some() && !only2.is_empty() {
+                return Err(eff_err(&only2));
+            }
+            return match (tail1, tail2) {
+                (None, _) => Ok(()),
+                (Some(v1), None) => {
+                    self.set_row_var(
+                        v1,
+                        super::RowVarState::LinkEffect(EffectRow::Empty),
+                    );
+                    Ok(())
+                }
+                (Some(_), Some(_)) => self.unify_effect_row(e1, e2, span),
+            };
+        }
+
+        match (tail1, tail2) {
+            (None, None) => {
+                if only1.is_empty() {
+                    Ok(())
+                } else {
+                    Err(eff_err(&only1))
+                }
+            }
+            (None, Some(v2)) => {
+                if only1.is_empty() {
+                    Ok(())
+                } else {
+                    let v2_lvl = self.row_level(v2);
+                    let fresh_id = crate::common::ty::RowVarId(self.row_vars.len());
+                    self.row_vars
+                        .push(super::RowVarState::UnboundEffect { level: v2_lvl });
+                    self.set_row_var(
+                        v2,
+                        super::RowVarState::LinkEffect(EffectRow::from_tags(only1, Some(fresh_id))),
+                    );
+                    Ok(())
+                }
+            }
+            (Some(v1), None) => {
+                if !only1.is_empty() {
+                    return Err(eff_err(&only1));
+                }
+                self.set_row_var(
+                    v1,
+                    super::RowVarState::LinkEffect(EffectRow::from_tags(only2, None)),
+                );
+                Ok(())
+            }
+            (Some(_), Some(_)) => self.unify_effect_row(e1, e2, span),
+        }
+    }
+
     fn ty_matches_pred(&self, ty: &Ty, pred: TypePred) -> bool {
         match (self.prune_ty(ty), pred) {
             (Ty::Unit, TypePred::Unit) => true,
@@ -335,7 +455,10 @@ impl Unifier {
         expected: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if !self.ty_contains_union(actual) && !self.ty_contains_union(expected) {
+        if !self.strict_effect_match
+            && !self.ty_needs_bidirectional(actual)
+            && !self.ty_needs_bidirectional(expected)
+        {
             return self.unify(actual, expected, span);
         }
 
@@ -356,7 +479,11 @@ impl Unifier {
                 Ok(())
             }
             // Right union: `lhs` must satisfy at least one member of `rhs_members`.
-            // Uses WAM-style undo trail (`O(mutations)` rollback) and a hard depth cap.
+            // Uses two-pass transactional WAM-trail backtracking:
+            //   Pass 1 (`strict_effect_match = true`): prefers non-polluting exact
+            //     effect matches so an open-row callback `<Eff-B | e>` matches
+            //     `Cb-B` instead of greedily mutating to absorb `Cb-A`.
+            //   Pass 2 (`strict_effect_match = false`): general covariant fallback.
             (lhs, Ty::Union(rhs_members)) => {
                 if let Ty::Var(_) = lhs {
                     return self.unify(&lhs, &Ty::Union(rhs_members), span);
@@ -368,25 +495,32 @@ impl Unifier {
                     ));
                 }
                 self.hybrid_backtrack_depth += 1;
+                let prev_strict = self.strict_effect_match;
                 let mut matched = false;
                 let mut budget_err: Option<Syntax> = None;
-                for candidate in &rhs_members {
-                    let mark = self.begin_trail();
-                    match self.check_subtype(&lhs, candidate, span) {
-                        Ok(()) => {
-                            self.commit_trail(mark);
-                            matched = true;
-                            break;
-                        }
-                        Err(err) => {
-                            self.rollback_trail(mark);
-                            if err.reason.contains("exceeded") {
-                                budget_err = Some(err);
-                                break;
+
+                let passes: &[bool] = if prev_strict { &[true] } else { &[true, false] };
+                'passes: for &strict_pass in passes {
+                    self.strict_effect_match = strict_pass;
+                    for candidate in &rhs_members {
+                        let mark = self.begin_trail();
+                        match self.check_subtype(&lhs, candidate, span) {
+                            Ok(()) => {
+                                self.commit_trail(mark);
+                                matched = true;
+                                break 'passes;
+                            }
+                            Err(err) => {
+                                self.rollback_trail(mark);
+                                if err.reason.contains("exceeded") {
+                                    budget_err = Some(err);
+                                    break 'passes;
+                                }
                             }
                         }
                     }
                 }
+                self.strict_effect_match = prev_strict;
                 self.hybrid_backtrack_depth -= 1;
                 if let Some(err) = budget_err {
                     return Err(err);
@@ -429,10 +563,10 @@ impl Unifier {
                     effect: e2,
                 },
             ) => {
-                // Contravariant argument, covariant return, unified effects.
+                // Contravariant argument, covariant return, covariant effects.
                 self.check_subtype(&a2, &a1, span)?;
                 self.check_subtype(&r1, &r2, span)?;
-                self.unify_effect_row(&e1, &e2, span)
+                self.check_effect_subtype(&e1, &e2, span)
             }
             (Ty::Record(r1), Ty::Record(r2)) => {
                 let (f1, t1) = self.flatten_field_row(&r1);
@@ -743,9 +877,9 @@ impl Unifier {
         eff: &EffectRow,
     ) -> Result<(), Syntax> {
         let exp = self.prune_ty(expected);
-        if !self.ty_contains_union(&exp) {
+        if !self.ty_needs_bidirectional(&exp) {
             let actual = self.infer(expr, eff)?;
-            return self.unify(&actual, &exp, &expr.span);
+            return self.check_subtype(&actual, &exp, &expr.span);
         }
 
         match (&expr.item, &exp) {
@@ -789,10 +923,10 @@ impl Unifier {
                     effect: exp_eff,
                 },
             ) => {
-                self.ann_var_scopes.push(HashMap::new());
+                self.push_ann_scope(HashMap::new());
                 let mut bound = Vec::new();
                 if let Err(err) = self.bind_pattern(arg, exp_arg, &mut bound, false) {
-                    self.ann_var_scopes.pop();
+                    self.pop_ann_scope();
                     return Err(err);
                 }
                 let mut saved = Vec::with_capacity(bound.len());
@@ -810,7 +944,7 @@ impl Unifier {
                         }
                     }
                 }
-                self.ann_var_scopes.pop();
+                self.pop_ann_scope();
                 res
             }
             (SST::Base(Base::List(items)), Ty::List(elem_exp)) => {
@@ -1031,7 +1165,7 @@ impl Unifier {
                         ret: p_ret,
                         effect: p_eff,
                     } => {
-                        self.unify_effect_row(&p_eff, eff, &expr.span)?;
+                        self.check_effect_subtype(&p_eff, eff, &expr.span)?;
                         let mark = self.begin_trail();
                         let mut first_err: Option<Syntax> = None;
                         if self.unify(&p_ret, &exp, &expr.span).is_ok() {
@@ -1155,9 +1289,9 @@ impl Unifier {
         for (p, a) in def.params.iter().zip(args.iter()) {
             scope.insert(*p, a.clone());
         }
-        self.ann_var_scopes.push(scope);
+        self.push_ann_scope(scope);
         let res = self.resolve_type_expr(payload_expr);
-        self.ann_var_scopes.pop();
+        self.pop_ann_scope();
         res.map(Some)
     }
 

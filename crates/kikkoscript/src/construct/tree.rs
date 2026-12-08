@@ -27,8 +27,27 @@ use crate::{
     },
 };
 
+/// Tail of a surface effect-row annotation (`/ {}`, `/ <>`, `/ <Ask>`,
+/// `/ <Ask | e>`, `/ <Ask | ..>`, or `/ e`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeEffectTail {
+    /// Exact closed effect row (`/ {}`, `/ <>`, `/ <Ask>`, `/ <Ask, Write>`).
+    Closed,
+    /// Open polymorphic effect row with a named row variable (`/ <Ask | e>`, `/ e`).
+    OpenVar(SharedSymbol),
+    /// Open polymorphic effect row with an anonymous fresh tail (`/ <Ask | ..>`, `/ <..>`).
+    OpenAnon,
+}
+
+/// Surface effect-row annotation on a function type (`A -> B / <Ask | e>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeEffectRow {
+    pub tags: Vec<String>,
+    pub tail: TypeEffectTail,
+}
+
 /// Surface type annotation syntax (`Int`, `[a]`, `{ x: Int, .. }`,
-/// `Int -> String`, `(() -> Int) / Condition`).
+/// `Int -> String`, `() -> Int / {}`, `() -> Int / <Ask | e>`).
 ///
 /// Erased completely at bytecode generation (`Compiler`) for zero runtime cost
 /// and verified statically by [`Unifier`](crate::compiler::Unifier).
@@ -50,7 +69,7 @@ pub enum TypeExpr {
     Function {
         arg: Box<Spanned<TypeExpr>>,
         ret: Box<Spanned<TypeExpr>>,
-        effects: Option<Vec<String>>,
+        effects: Option<TypeEffectRow>,
     },
     /// Named (built-in or user-declared) type constructor application,
     /// e.g. `Json`, `Tree Int`, `Either Int String`.
@@ -331,6 +350,7 @@ pub enum Sugar<T> {
     OpenRecord(Vec<(String, T)>), // `{ x: Int, .. }` open structural record type
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
     TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
+    EffectRow(TypeEffectRow),  // `/ {}`, `/ <>`, `/ <Ask>`, `/ <Ask | e>` in type position
     Is(Box<T>, Box<T>),    // expr, type
     Comp(Box<T>, Box<T>),  // arg, function
     Field(Box<T>, Box<T>), // struct, field
@@ -775,10 +795,26 @@ impl TypeExpr {
     }
 }
 
-fn parse_effect_list(ast: Spanned<AST>) -> Result<Vec<String>, (String, Span)> {
+fn parse_effect_list(ast: Spanned<AST>) -> Result<TypeEffectRow, (String, Span)> {
     match ast.item {
         AST::Sugar(Sugar::Group(inner)) => parse_effect_list(*inner),
-        AST::Base(Base::Label(_, name)) => Ok(vec![name]),
+        AST::Sugar(Sugar::EffectRow(row)) => Ok(row),
+        AST::Base(Base::Block(stmts)) if stmts.is_empty() => Ok(TypeEffectRow {
+            tags: Vec::new(),
+            tail: TypeEffectTail::Closed,
+        }),
+        AST::Base(Base::Record(fields)) if fields.is_empty() => Ok(TypeEffectRow {
+            tags: Vec::new(),
+            tail: TypeEffectTail::Closed,
+        }),
+        AST::Base(Base::Label(_, name)) => Ok(TypeEffectRow {
+            tags: vec![name],
+            tail: TypeEffectTail::Closed,
+        }),
+        AST::Base(Base::Symbol(sym)) => Ok(TypeEffectRow {
+            tags: Vec::new(),
+            tail: TypeEffectTail::OpenVar(sym),
+        }),
         AST::Base(Base::Tuple(elems)) => {
             let mut out = Vec::with_capacity(elems.len());
             for elem in elems {
@@ -792,10 +828,13 @@ fn parse_effect_list(ast: Spanned<AST>) -> Result<Vec<String>, (String, Span)> {
                     }
                 }
             }
-            Ok(out)
+            Ok(TypeEffectRow {
+                tags: out,
+                tail: TypeEffectTail::Closed,
+            })
         }
         _ => Err((
-            "Expected a capitalized effect name (e.g. `Condition`, `Ask`, or `(Ask, Write)`)"
+            "Expected an effect row (e.g. `{}`, `<>`, `<Ask>`, `<Ask, Write | e>`, `Condition`, or `e`)"
                 .into(),
             ast.span,
         )),

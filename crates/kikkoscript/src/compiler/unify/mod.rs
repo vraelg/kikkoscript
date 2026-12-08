@@ -109,6 +109,8 @@ pub(super) struct TrailMark {
     row_trail_len: usize,
     ty_vars_len: usize,
     row_vars_len: usize,
+    decimal_lit_vars_len: usize,
+    level: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +161,11 @@ pub struct Unifier {
     symbol_names: HashMap<UniqueSymbol, String>,
     /// Scoped type-variable bindings for inline annotations (e.g. `(x: a) -> x: a`).
     ann_var_scopes: Vec<HashMap<SharedSymbol, Ty>>,
+    /// Scoped effect-row variable bindings for inline annotations (e.g. `(a -> b / e, [a]) -> [b] / e`).
+    ann_eff_scopes: Vec<HashMap<SharedSymbol, RowVarId>>,
+    /// When `true` (Pass 1 of union member matching), covariant effect subtyping
+    /// rejects candidates that would mutate an open effect row to absorb extra tags.
+    strict_effect_match: bool,
     /// Active effect tags in scope keyed by effect name (for `/ Eff` annotations).
     effect_tags_by_name: HashMap<String, EffectTag>,
     /// Named algebraic data types and transparent type aliases declared via `type`.
@@ -199,6 +206,8 @@ impl Unifier {
             mutable_symbols: meta.mutable_symbols.clone(),
             symbol_names: meta.symbol_names.clone(),
             ann_var_scopes: vec![HashMap::new()],
+            ann_eff_scopes: vec![HashMap::new()],
+            strict_effect_match: false,
             effect_tags_by_name: HashMap::new(),
             type_defs: HashMap::new(),
             ctor_to_adt: HashMap::new(),
@@ -962,6 +971,16 @@ impl Unifier {
         }
     }
 
+    pub(super) fn push_ann_scope(&mut self, scope: HashMap<SharedSymbol, Ty>) {
+        self.ann_var_scopes.push(scope);
+        self.ann_eff_scopes.push(HashMap::new());
+    }
+
+    pub(super) fn pop_ann_scope(&mut self) {
+        self.ann_var_scopes.pop();
+        self.ann_eff_scopes.pop();
+    }
+
     pub(super) fn begin_trail(&mut self) -> TrailMark {
         self.trail_depth += 1;
         TrailMark {
@@ -969,6 +988,8 @@ impl Unifier {
             row_trail_len: self.row_trail.len(),
             ty_vars_len: self.ty_vars.len(),
             row_vars_len: self.row_vars.len(),
+            decimal_lit_vars_len: self.decimal_lit_vars.len(),
+            level: self.level,
         }
     }
 
@@ -995,6 +1016,8 @@ impl Unifier {
         }
         self.ty_vars.truncate(mark.ty_vars_len);
         self.row_vars.truncate(mark.row_vars_len);
+        self.decimal_lit_vars.truncate(mark.decimal_lit_vars_len);
+        self.level = mark.level;
         self.trail_depth -= 1;
         if self.trail_depth == 0 {
             self.ty_trail.clear();

@@ -12,7 +12,7 @@ use crate::{
     construct::{
         symbol::SharedSymbol,
         token::{ResIden, ResOp, TokenTree},
-        tree::{Base, BinOp, Pattern, Sugar, UnaryOp, AST},
+        tree::{Base, BinOp, Pattern, Sugar, TypeEffectRow, TypeEffectTail, UnaryOp, AST},
     },
 };
 
@@ -177,6 +177,45 @@ impl Parser {
     /// Checks whether an explicit `{ ... }` block consists solely of
     /// `field: value` entries (separated by commas and/or newlines) and parses
     /// it as a structural [`Base::Record`] if so.
+    /// Splits `tokens` on top-level `,` separators, ignoring commas inside
+    /// `/ <Eff1, Eff2 | e>` effect rows when `in_type_expr` is `true`.
+    pub(super) fn split_top_level_commas<'a>(
+        tokens: &'a [Spanned<TokenTree>],
+        in_type_expr: bool,
+    ) -> Vec<&'a [Spanned<TokenTree>]> {
+        let mut entries = Vec::new();
+        let mut start = 0;
+        let mut in_eff_angle = false;
+        for (idx, tok) in tokens.iter().enumerate() {
+            if in_type_expr {
+                if !in_eff_angle
+                    && matches!(&tok.item, TokenTree::Op(op) if op == "<")
+                    && idx > 0
+                    && matches!(&tokens[idx - 1].item, TokenTree::Op(op) if op == "/")
+                {
+                    in_eff_angle = true;
+                    continue;
+                }
+                if in_eff_angle {
+                    if matches!(&tok.item, TokenTree::Op(op) if op == ">") {
+                        in_eff_angle = false;
+                    }
+                    continue;
+                }
+            }
+            if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                if idx > start {
+                    entries.push(&tokens[start..idx]);
+                }
+                start = idx + 1;
+            }
+        }
+        if start < tokens.len() {
+            entries.push(&tokens[start..]);
+        }
+        entries
+    }
+
     pub(super) fn try_parse_record(
         &mut self,
         lines: &[Spanned<Vec<Spanned<TokenTree>>>],
@@ -188,19 +227,7 @@ impl Parser {
 
         let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
         for line in lines {
-            let tokens = &line.item;
-            let mut start = 0;
-            for (idx, tok) in tokens.iter().enumerate() {
-                if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
-                    if idx > start {
-                        entries.push(&tokens[start..idx]);
-                    }
-                    start = idx + 1;
-                }
-            }
-            if start < tokens.len() {
-                entries.push(&tokens[start..]);
-            }
+            entries.extend(Self::split_top_level_commas(&line.item, self.in_type_expr));
         }
 
         if entries.is_empty() {
@@ -313,19 +340,19 @@ impl Parser {
             return Ok(Spanned::new(AST::Base(Base::List(vec![])), span.clone()));
         }
 
-        let mut slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
-        let mut start = 0;
-        for (idx, tok) in trees.iter().enumerate() {
-            if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
-                if idx > start {
-                    slices.push(&trees[start..idx]);
-                }
-                start = idx + 1;
+        if self.in_type_expr && !trees.is_empty() {
+            let mut idx = 0;
+            let elem = self.expr(trees, &mut idx, Prec::None)?;
+            if idx < trees.len() {
+                return Err(Syntax::error(
+                    "List type annotation must contain a single element type (e.g. `[Int]`)",
+                    &trees[idx].span,
+                ));
             }
+            return Ok(Spanned::new(AST::Base(Base::List(vec![elem])), span.clone()));
         }
-        if start < trees.len() {
-            slices.push(&trees[start..]);
-        }
+
+        let slices = Self::split_top_level_commas(trees, self.in_type_expr);
 
         let mut items = Vec::with_capacity(slices.len());
         for slice in slices {
@@ -580,6 +607,7 @@ impl Parser {
                 Mul => self.binop(left, trees, trees_idx, true, Mul, |l, r| {
                     AST::Base(Base::binop(BinOp::Mul, l, r))
                 }),
+                Div if self.in_type_expr => self.parse_type_effect_row(left, trees, trees_idx),
                 Div => self.binop(left, trees, trees_idx, true, Div, |l, r| {
                     AST::Base(Base::binop(BinOp::Div, l, r))
                 }),
@@ -611,6 +639,228 @@ impl Parser {
 
             _ => self.call(left, trees, trees_idx),
         }
+    }
+
+    /// Parses a surface effect-row annotation following `/` inside type position:
+    /// - `/ {}` or `/ <>` (closed pure effect row)
+    /// - `/ <Ask>`, `/ <Ask, Write>` (exact closed effect row)
+    /// - `/ <Ask | e>`, `/ <Ask, Write | e>`, `/ <e>`, `/ e` (open named row var)
+    /// - `/ <Ask | ..>`, `/ <..>` (open anonymous row)
+    /// - `/ Condition`, `/ (Ask, Write)` (exact closed shorthand)
+    fn parse_type_effect_row(
+        &mut self,
+        left: Spanned<AST>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let div_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected an effect row after `/` (e.g. `{}`, `<Ask>`, `<Ask | e>`, or `e`)",
+                &div_span,
+            ));
+        }
+
+        let start_span = trees[*trees_idx].span.clone();
+        let (row, end_span) = match &trees[*trees_idx].item {
+            TokenTree::Block(lines) if lines.is_empty() => {
+                let sp = trees[*trees_idx].span.clone();
+                *trees_idx += 1;
+                (
+                    TypeEffectRow {
+                        tags: Vec::new(),
+                        tail: TypeEffectTail::Closed,
+                    },
+                    sp,
+                )
+            }
+            TokenTree::Op(op) if op == "<>" => {
+                let sp = trees[*trees_idx].span.clone();
+                *trees_idx += 1;
+                (
+                    TypeEffectRow {
+                        tags: Vec::new(),
+                        tail: TypeEffectTail::Closed,
+                    },
+                    sp,
+                )
+            }
+            TokenTree::Op(op) if op == "<" => {
+                *trees_idx += 1;
+                let mut tags = Vec::new();
+                let mut tail = TypeEffectTail::Closed;
+                let mut closed = false;
+                let mut close_span = start_span.clone();
+
+                while *trees_idx < trees.len() {
+                    match &trees[*trees_idx].item {
+                        TokenTree::Op(op) if op == ">" => {
+                            close_span = trees[*trees_idx].span.clone();
+                            *trees_idx += 1;
+                            closed = true;
+                            break;
+                        }
+                        TokenTree::Op(op) if op == ".." => {
+                            if !tags.is_empty() {
+                                return Err(Syntax::error(
+                                    "Use `|` before `..` in an open effect row (e.g. `<Ask | ..>`)",
+                                    &trees[*trees_idx].span,
+                                ));
+                            }
+                            tail = TypeEffectTail::OpenAnon;
+                            *trees_idx += 1;
+                            if *trees_idx < trees.len()
+                                && matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == ">")
+                            {
+                                close_span = trees[*trees_idx].span.clone();
+                                *trees_idx += 1;
+                                closed = true;
+                                break;
+                            }
+                            return Err(Syntax::error(
+                                "Expected `>` after `..` in effect row",
+                                &trees[trees_idx.saturating_sub(1)].span,
+                            ));
+                        }
+                        TokenTree::Op(op) if op == "|" => {
+                            *trees_idx += 1;
+                            if *trees_idx >= trees.len() {
+                                return Err(Syntax::error(
+                                    "Expected a row variable (e.g. `e`) or `..` after `|` in effect row",
+                                    &trees[*trees_idx - 1].span,
+                                ));
+                            }
+                            match &trees[*trees_idx].item {
+                                TokenTree::Iden(var) => {
+                                    let sym = self.intern_symbol(var);
+                                    tail = TypeEffectTail::OpenVar(sym);
+                                    *trees_idx += 1;
+                                }
+                                TokenTree::Op(op) if op == ".." => {
+                                    tail = TypeEffectTail::OpenAnon;
+                                    *trees_idx += 1;
+                                }
+                                other => {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Expected a lowercase effect row variable or `..` after `|`, found {}",
+                                            other
+                                        ),
+                                        &trees[*trees_idx].span,
+                                    ))
+                                }
+                            }
+                            if *trees_idx < trees.len()
+                                && matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == ">")
+                            {
+                                close_span = trees[*trees_idx].span.clone();
+                                *trees_idx += 1;
+                                closed = true;
+                                break;
+                            }
+                            return Err(Syntax::error(
+                                "Expected `>` to close effect row after tail variable",
+                                &trees[trees_idx.saturating_sub(1)].span,
+                            ));
+                        }
+                        TokenTree::Iden(var) if tags.is_empty() => {
+                            let sym = self.intern_symbol(var);
+                            tail = TypeEffectTail::OpenVar(sym);
+                            *trees_idx += 1;
+                            if *trees_idx < trees.len()
+                                && matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == ">")
+                            {
+                                close_span = trees[*trees_idx].span.clone();
+                                *trees_idx += 1;
+                                closed = true;
+                                break;
+                            }
+                            return Err(Syntax::error(
+                                "Expected `>` after row variable in effect row (or capitalize effect names like `<Ask>`)",
+                                &trees[trees_idx.saturating_sub(1)].span,
+                            ));
+                        }
+                        TokenTree::Label(name) => {
+                            tags.push(name.clone());
+                            *trees_idx += 1;
+                            if *trees_idx < trees.len()
+                                && matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == ",")
+                            {
+                                *trees_idx += 1;
+                            }
+                        }
+                        other => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected a capitalized effect name, `|`, or `>` inside `<...>` effect row, found {}",
+                                    other
+                                ),
+                                &trees[*trees_idx].span,
+                            ))
+                        }
+                    }
+                }
+
+                if !closed {
+                    return Err(Syntax::error(
+                        "Unclosed `<...>` effect row annotation (missing `>`)",
+                        &start_span,
+                    ));
+                }
+                (TypeEffectRow { tags, tail }, close_span)
+            }
+            TokenTree::Label(name) => {
+                let sp = trees[*trees_idx].span.clone();
+                let name = name.clone();
+                *trees_idx += 1;
+                (
+                    TypeEffectRow {
+                        tags: vec![name],
+                        tail: TypeEffectTail::Closed,
+                    },
+                    sp,
+                )
+            }
+            TokenTree::Iden(var) => {
+                let sp = trees[*trees_idx].span.clone();
+                let sym = self.intern_symbol(var);
+                *trees_idx += 1;
+                (
+                    TypeEffectRow {
+                        tags: Vec::new(),
+                        tail: TypeEffectTail::OpenVar(sym),
+                    },
+                    sp,
+                )
+            }
+            TokenTree::Form(_) => {
+                let right = self.expr(trees, trees_idx, Prec::MulDiv.left())?;
+                let sp = right.span.clone();
+                let combined = Span::combine(&left.span, &sp);
+                return Ok(Spanned::new(
+                    AST::Base(Base::binop(BinOp::Div, left, right)),
+                    combined,
+                ));
+            }
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected an effect row (`{{}}`, `<>`, `<Ask>`, `<Ask | e>`, `Condition`, or `e`) after `/`, found {}",
+                        other
+                    ),
+                    &trees[*trees_idx].span,
+                ))
+            }
+        };
+
+        let eff_span = Span::combine(&start_span, &end_span);
+        let combined = Span::combine(&left.span, &eff_span);
+        let eff_ast = Spanned::new(AST::Sugar(Sugar::EffectRow(row)), eff_span);
+        Ok(Spanned::new(
+            AST::Base(Base::binop(BinOp::Div, left, eff_ast)),
+            combined,
+        ))
     }
 
     /// Finds the corresponding [`ResOp`] for a string.

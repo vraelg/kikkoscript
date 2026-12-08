@@ -729,7 +729,7 @@ impl PrettyPrinter {
     fn fmt_eff_row(&mut self, row: &EffectRow) -> Option<String> {
         let (tags, tail) = row.flatten();
         match (tags.is_empty(), tail) {
-            (true, None) => None,
+            (true, None) => Some("{}".to_string()),
             (true, Some(v)) => {
                 // Elide unconstrained single-occurrence effect variables on pure
                 // functions (Koka convention: `Int -> Int` instead of `Int -> Int / e`).

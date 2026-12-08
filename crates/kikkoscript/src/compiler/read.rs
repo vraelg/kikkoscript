@@ -104,6 +104,7 @@ impl Reader {
         let mut line: TokenTrees = vec![];
         let mut after_sep = false;
         let mut after_op = false;
+        let mut in_eff_angle = false;
 
         let entire_span = loop {
             let token = match self.next_token() {
@@ -137,6 +138,7 @@ impl Reader {
                     }
                     after_sep = false;
                     after_op = false;
+                    in_eff_angle = false;
                     continue;
                 }
 
@@ -152,11 +154,26 @@ impl Reader {
                         let line_span = Spanned::build(&line).unwrap();
                         lines.push(Spanned::new(line, line_span));
                         line = vec![];
+                        in_eff_angle = false;
                     }
+                    let prev_is_div = line
+                        .last()
+                        .is_some_and(|t| matches!(&t.item, TokenTree::Op(p) if p == "/"));
+                    let closes_eff_row = if prev_is_div && op == "<>" {
+                        true
+                    } else if prev_is_div && op == "<" {
+                        in_eff_angle = true;
+                        false
+                    } else if in_eff_angle && op == ">" {
+                        in_eff_angle = false;
+                        true
+                    } else {
+                        false
+                    };
                     let spanned = Spanned::new(TokenTree::Op(op), span);
                     line.push(spanned);
                     after_sep = false;
-                    after_op = true;
+                    after_op = !closes_eff_row;
                     continue;
                 }
 

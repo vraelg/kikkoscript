@@ -422,12 +422,134 @@ handle {
 
 #[test]
 fn effect_row_polymorphism_challenge_scenarios() {
-    // Contrived Challenge 1 (Effect pollution via row unification):
-    // Placing `f-a` (only raises `Eff-A`) and `f-b` (only raises `Eff-B`) into
-    // a single homogeneous list forces BOTH callbacks to unify to
-    // `() -> Int / <Eff-A, Eff-B | e>`. Calling ONLY `f-a` under a handler that
-    // discharges `Eff-A` STILL reports a phantom residual effect `Eff-B`.
-    let list_pollution = r#"
+    // 1. Closed-pure (`/ {}` and `/ <>`), exact (`/ <Ask>`), and open (`/ <Ask | e>`)
+    //    effect rows plus covariant effect-row subtyping.
+    let closed_pure_ok = r#"
+effect Ask
+effect Write
+
+pure-inc: (Int -> Int / {}) = x -> x + 1
+pure-alt: (Int -> Int / <>) = x -> x + 2
+run-pure = (f: (() -> Int / {})) -> f ()
+
+# Calling pure `/ {}` functions inside effectful blocks succeeds covariantly:
+with-ask = () -> {
+    a = Ask ()
+    pure-inc a + pure-alt 0 + run-pure (() -> 10)
+}
+handle (with-ask ()) {
+    | Ask () -> resume 29
+}
+"#;
+    let inferred_pure = typecheck_with_prelude(src(closed_pure_ok))
+        .expect("closed-pure `/ {}` and `/ <>` annotations must typecheck");
+    assert!(inferred_pure.effects.is_empty());
+    let mut host = Host::new();
+    assert_eq!(host.eval_str(closed_pure_ok).unwrap(), Data::Integer(42));
+
+    // Rejects effectful body annotated `/ {}`:
+    let impure_body_rejected = r#"
+effect Ask
+bad: (Int -> Int / {}) = x -> { Ask (); x }
+bad 1
+"#;
+    assert!(
+        typecheck_with_prelude(src(impure_body_rejected)).is_err(),
+        "effectful body annotated `/ {{}}` must be rejected statically"
+    );
+
+    // Rejects passing effectful callback where `/ {}` is required:
+    let impure_arg_rejected = r#"
+effect Ask
+run-pure = (f: (() -> Int / {})) -> f ()
+run-pure (() -> Ask ())
+"#;
+    assert!(
+        typecheck_with_prelude(src(impure_arg_rejected)).is_err(),
+        "effectful callback passed to `/ {{}}` parameter must be rejected statically"
+    );
+
+    // Exact `/ <Ask>` accepts pure `() -> 42` AND `() -> Ask ()`, rejects `() -> { Ask (); Write "x" }`:
+    let exact_vs_open = r#"
+effect Ask
+effect Write
+
+only-ask = (f: (() -> Int / <Ask>)) -> handle (f ()) {
+    | Ask () -> resume 10
+}
+open-ask = (f: (() -> Int / <Ask | e>)) -> handle (f ()) {
+    | Ask () -> resume 20
+}
+
+pure-cb: (() -> Int / {}) = () -> 1
+a = only-ask pure-cb
+b = only-ask (() -> Ask ())
+c = handle (open-ask (() -> { Write "hi"; Ask () })) {
+    | Write _ -> resume ()
+}
+a + b + c
+"#;
+    let inferred_exact = typecheck_with_prelude(src(exact_vs_open))
+        .expect("exact `/ <Ask>` and open `/ <Ask | e>` must compose cleanly");
+    assert!(inferred_exact.effects.is_empty());
+    assert_eq!(host.eval_str(exact_vs_open).unwrap(), Data::Integer(31));
+
+    let exact_rejects_extra = r#"
+effect Ask
+effect Write
+only-ask = (f: (() -> Int / <Ask>)) -> handle (f ()) {
+    | Ask () -> resume 10
+}
+only-ask (() -> { Write "extra"; Ask () })
+"#;
+    assert!(
+        typecheck_with_prelude(src(exact_rejects_extra)).is_err(),
+        "exact `/ <Ask>` must reject a callback that also performs `Write`"
+    );
+
+    // Shared named row variable `(((Int -> Int / e), Int) -> Int / e)`:
+    let named_row_var = r#"
+effect Ask
+apply-eff: (((Int -> Int / e), Int) -> Int / e) = (f, x) -> f x
+handle (apply-eff (n -> n + Ask (), 20)) {
+    | Ask () -> resume 22
+}
+"#;
+    let inferred_named = typecheck_with_prelude(src(named_row_var))
+        .expect("named effect row variable `/ e` must typecheck");
+    assert!(inferred_named.effects.is_empty());
+    assert_eq!(host.eval_str(named_row_var).unwrap(), Data::Integer(42));
+
+    // 2. Challenge 1 addressed: monomorphic callbacks with exact closed rows
+    //    do NOT get polluted when placed into a wider `[() -> Int / <Eff-A, Eff-B>]`
+    //    list (covariant effect subtyping leaves `a`'s own row `<Eff-A>` intact).
+    let no_monomorphic_pollution = r#"
+effect Eff-A
+effect Eff-B
+
+use-pair = (a: (() -> Int / <Eff-A>), b: (() -> Int / <Eff-B>)) -> {
+    _callbacks: [() -> Int / <Eff-A, Eff-B>] = [a, b]
+    a ()
+}
+
+handle {
+    use-pair (() -> Eff-A (), () -> Eff-B ())
+} {
+    | Eff-A () -> resume 42
+}
+"#;
+    let inferred_isolated = typecheck_with_prelude(src(no_monomorphic_pollution))
+        .expect("covariant list placement must not pollute `a` with `Eff-B`");
+    assert!(
+        inferred_isolated.effects.is_empty(),
+        "calling `a ()` after placing `[a, b]` into a wider list must have zero phantom Eff-B, got: {:?}",
+        inferred_isolated.effects
+    );
+    assert_eq!(host.eval_str(no_monomorphic_pollution).unwrap(), Data::Integer(42));
+
+    // Meanwhile, indexing back out of a homogeneous list of mixed-effect closures
+    // still soundly carries both effects (fundamental law of homogeneous containers).
+    let list_element_union = r#"
 effect Eff-A
 effect Eff-B
 
@@ -444,30 +566,24 @@ handle {
     | Eff-A () -> resume 42
 }
 "#;
-    let inferred = typecheck_with_prelude(src(list_pollution))
+    let inferred = typecheck_with_prelude(src(list_element_union))
         .expect("list of heterogeneous effectful closures checks with unified row");
     assert!(
         inferred.effects.iter().any(|e| e.name == "Eff-B"),
-        "Koka row unification pollutes `first-cb` with phantom `Eff-B`: {:?}",
+        "drawing an element back out of a homogeneous mixed-effect list must soundly carry Eff-B: {:?}",
         inferred.effects
     );
-    // Yet at runtime `first-cb` NEVER actually raises `Eff-B` and returns 42 cleanly.
-    let mut host = Host::new();
-    assert_eq!(host.eval_str(list_pollution).unwrap(), Data::Integer(42));
+    assert_eq!(host.eval_str(list_element_union).unwrap(), Data::Integer(42));
 
-    // Contrived Challenge 2 (Open-row union backtracking conflation):
-    // Every `/ Eff` annotation currently attaches an open row tail `| e`, and
-    // `Ty::union` canonically sorts members (`Cb-A` before `Cb-B`). Passing a
-    // callback `(cb: Cb-B)` that ONLY performs `Eff-B` into `u: Cb-A | Cb-B`
-    // hits `Cb-A` first during union backtracking; because both rows are open,
-    // `unify_effect_row(<Eff-B | e1>, <Eff-A | e2>)` SUCCEEDS and silently
-    // pollutes `cb` with phantom `Eff-A`.
-    let union_effect_conflation = r#"
+    // 3. Challenge 2 FIXED (BOTH closed exact AND open polymorphic union backtracking):
+    //    Checking `cb: Cb-B` against `u: Cb-A | Cb-B` rolls back branch 1 cleanly
+    //    and matches `Cb-B` with ZERO phantom `Eff-A` pollution.
+    let closed_union_no_conflation = r#"
 effect Eff-A
 effect Eff-B
 
-type Cb-A = () -> Int / Eff-A
-type Cb-B = () -> Int / Eff-B
+type Cb-A = () -> Int / <Eff-A>
+type Cb-B = () -> Int / <Eff-B>
 
 use-cb = (cb: Cb-B) -> {
     u: Cb-A | Cb-B = cb
@@ -480,11 +596,39 @@ handle {
     | Eff-B () -> resume 7
 }
 "#;
-    let inferred_u = typecheck_with_prelude(src(union_effect_conflation))
-        .expect("open-row union check currently unifies against the first sorted branch");
+    let inferred_closed_u = typecheck_with_prelude(src(closed_union_no_conflation))
+        .expect("exact closed effect union must check cleanly");
     assert!(
-        inferred_u.effects.iter().any(|e| e.name == "Eff-A"),
-        "open-row unification in union backtracking leaked `Eff-A` into `cb`: {:?}",
-        inferred_u.effects
+        inferred_closed_u.effects.is_empty(),
+        "exact closed effect union must NOT leak Eff-A into cb, got: {:?}",
+        inferred_closed_u.effects
     );
+    assert_eq!(host.eval_str(closed_union_no_conflation).unwrap(), Data::Integer(7));
+
+    let open_union_no_conflation = r#"
+effect Eff-A
+effect Eff-B
+
+type Open-A = () -> Int / <Eff-A | e>
+type Open-B = () -> Int / <Eff-B | e>
+
+use-open = (cb: Open-B) -> {
+    u: Open-A | Open-B = cb
+    cb ()
+}
+
+handle {
+    use-open (() -> Eff-B ())
+} {
+    | Eff-B () -> resume 9
+}
+"#;
+    let inferred_open_u = typecheck_with_prelude(src(open_union_no_conflation))
+        .expect("open-row union with two-pass transactional backtracking must check cleanly");
+    assert!(
+        inferred_open_u.effects.is_empty(),
+        "two-pass transactional backtracking must match Open-B without leaking Eff-A into cb, got: {:?}",
+        inferred_open_u.effects
+    );
+    assert_eq!(host.eval_str(open_union_no_conflation).unwrap(), Data::Integer(9));
 }

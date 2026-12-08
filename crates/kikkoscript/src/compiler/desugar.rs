@@ -265,6 +265,10 @@ impl Desugarer {
                 "Union type operator `|` is only valid inside type annotations (e.g. `Int | String`)",
                 &lhs.span,
             )),
+            Sugar::EffectRow(_) => Err(Syntax::error(
+                "Effect row syntax (`/ {}`, `/ <Ask>`, `/ <Ask | e>`) is only valid inside type annotations",
+                span,
+            )),
             Sugar::Comp(arg, fun) => Ok(CST::Base(Base::call(
                 self.walk(*fun)?,
                 self.walk(*arg)?,

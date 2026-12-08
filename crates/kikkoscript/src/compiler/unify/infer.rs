@@ -216,11 +216,11 @@ impl Unifier {
 
                 Base::TypeAscribe(expr, ty_expr) => {
                     let ann_ty = self.resolve_type_expr(ty_expr)?;
-                    if self.ty_contains_union(&ann_ty) {
+                    if self.ty_needs_bidirectional(&ann_ty) {
                         self.check_expr(expr, &ann_ty, eff)?;
                     } else {
                         let expr_ty = self.infer(expr, eff)?;
-                        if self.ty_contains_union(&expr_ty) {
+                        if self.ty_needs_bidirectional(&expr_ty) {
                             self.check_subtype(&expr_ty, &ann_ty, &ty_expr.span)?;
                         } else {
                             self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
@@ -384,16 +384,16 @@ impl Unifier {
                         if forward_syms.remove(&sym) {
                             let existing = self.env[&sym].ty.clone();
                             let rhs_ty = if let Pattern::Typed(_, ann) = &pat.item {
-                                self.ann_var_scopes.push(HashMap::new());
+                                self.push_ann_scope(HashMap::new());
                                 let ann_ty = self.resolve_type_expr(ann);
-                                self.ann_var_scopes.pop();
+                                self.pop_ann_scope();
                                 let ann_ty = ann_ty?;
-                                if self.ty_contains_union(&ann_ty) {
+                                if self.ty_needs_bidirectional(&ann_ty) {
                                     self.check_expr(expr, &ann_ty, eff)?;
                                     ann_ty
                                 } else {
                                     let inferred = self.infer(expr, eff)?;
-                                    if self.ty_contains_union(&inferred) {
+                                    if self.ty_needs_bidirectional(&inferred) {
                                         self.check_subtype(&inferred, &ann_ty, &ann.span)?;
                                         ann_ty
                                     } else {
@@ -532,7 +532,7 @@ impl Unifier {
             if non_exp {
                 self.level += 1;
             }
-            self.ann_var_scopes.push(HashMap::new());
+            self.push_ann_scope(HashMap::new());
             let ann_ty = match ty_ann {
                 Some(ann) => Some(self.resolve_type_expr(ann)?),
                 None => None,
@@ -549,7 +549,7 @@ impl Unifier {
 
             let bidirectional_union = ann_ty
                 .as_ref()
-                .is_some_and(|t| self.ty_contains_union(t));
+                .is_some_and(|t| self.ty_needs_bidirectional(t));
 
             // Track static module polymorphic export schemes when `m = mod { ... }`.
             let (rhs_ty, mod_exports, nested_exports) = if bidirectional_union {
@@ -571,11 +571,11 @@ impl Unifier {
                     _ => (self.infer(expr, eff)?, None, None),
                 }
             };
-            self.ann_var_scopes.pop();
+            self.pop_ann_scope();
 
             let final_ty = if !bidirectional_union {
                 if let Some(ann) = ann_ty {
-                    if self.ty_contains_union(&rhs_ty) {
+                    if self.ty_needs_bidirectional(&rhs_ty) {
                         self.check_subtype(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
                         ann
                     } else {
@@ -618,7 +618,7 @@ impl Unifier {
         if non_exp {
             self.level += 1;
         }
-        self.ann_var_scopes.push(HashMap::new());
+        self.push_ann_scope(HashMap::new());
         let bind_outcome: Result<Vec<(UniqueSymbol, Ty)>, Syntax> = (|| {
             let union_hint = self.pattern_union_hint(pat)?;
             let rhs_ty = if let Some(hint_ty) = union_hint {
@@ -631,7 +631,7 @@ impl Unifier {
             self.bind_pattern(pat, &rhs_ty, &mut bound, false)?;
             Ok(bound)
         })();
-        self.ann_var_scopes.pop();
+        self.pop_ann_scope();
         let bound = match bind_outcome {
             Ok(b) => b,
             Err(err) => {
@@ -651,7 +651,7 @@ impl Unifier {
             for (sym, ty) in bound {
                 self.clamp_levels(&ty, self.level);
                 if let Some(existing) = self.env.get(&sym).cloned() {
-                    if self.ty_contains_union(&existing.ty) || self.ty_contains_union(&ty) {
+                    if self.ty_needs_bidirectional(&existing.ty) || self.ty_needs_bidirectional(&ty) {
                         self.check_subtype(&ty, &existing.ty, &pat.span)?;
                     } else {
                         self.unify(&existing.ty, &ty, &pat.span)?;
@@ -665,12 +665,12 @@ impl Unifier {
     }
 
     pub(super) fn infer_lambda(&mut self, sl: &ScopedLambda<Spanned<SST>>) -> Result<Ty, Syntax> {
-        self.ann_var_scopes.push(HashMap::new());
+        self.push_ann_scope(HashMap::new());
         let arg_ty = self.fresh_ty_var(VarKind::Any);
         let mut bound = Vec::new();
         let bind_res = self.bind_pattern(&sl.arg, &arg_ty, &mut bound, false);
         if let Err(err) = bind_res {
-            self.ann_var_scopes.pop();
+            self.pop_ann_scope();
             return Err(err);
         }
         for (sym, ty) in bound {
@@ -679,7 +679,7 @@ impl Unifier {
 
         let body_eff = self.fresh_effect_row();
         let ret_ty = self.infer(&sl.body, &body_eff);
-        self.ann_var_scopes.pop();
+        self.pop_ann_scope();
         let ret_ty = ret_ty?;
 
         Ok(Ty::Function {
@@ -1483,9 +1483,9 @@ impl Unifier {
             effect: fn_eff,
         } = self.prune_ty(&fun_ty)
         {
-            if self.ty_contains_union(&fn_arg) {
+            if self.ty_needs_bidirectional(&fn_arg) {
                 self.check_expr(arg, &fn_arg, eff)?;
-                self.unify_effect_row(&fn_eff, eff, span)?;
+                self.check_effect_subtype(&fn_eff, eff, span)?;
                 return Ok(*fn_ret);
             }
         }
@@ -1504,19 +1504,21 @@ impl Unifier {
             return Ok(*eff_ret);
         }
 
-        // Allow covariant sub-union argument passing into higher-order calls
-        // like `map (norm, ["A", "B"])`.
+        // Known function call: apply covariant effect-row checking so pure `/ {}`
+        // and exact `/ <Eff>` functions compose cleanly inside wider effect rows.
         if let Ty::Function {
             arg: fn_arg,
             ret: fn_ret,
             effect: fn_eff,
         } = self.prune_ty(&fun_ty)
         {
-            if self.ty_contains_union(&arg_ty) || self.ty_contains_union(&fn_arg) {
+            if self.ty_needs_bidirectional(&arg_ty) || self.ty_needs_bidirectional(&fn_arg) {
                 self.check_subtype(&arg_ty, &fn_arg, &arg.span)?;
-                self.unify_effect_row(&fn_eff, eff, span)?;
-                return Ok(*fn_ret);
+            } else {
+                self.unify(&arg_ty, &fn_arg, &arg.span)?;
             }
+            self.check_effect_subtype(&fn_eff, eff, span)?;
+            return Ok(*fn_ret);
         }
 
         let ret_ty = self.fresh_ty_var(VarKind::Any);
@@ -2031,7 +2033,7 @@ impl Unifier {
             }
             Pattern::Typed(inner, ty_expr) => {
                 let ann_ty = self.resolve_type_expr(ty_expr)?;
-                if self.ty_contains_union(expected) || self.ty_contains_union(&ann_ty) {
+                if self.ty_needs_bidirectional(expected) || self.ty_needs_bidirectional(&ann_ty) {
                     self.check_subtype(expected, &ann_ty, &ty_expr.span)?;
                 } else {
                     self.unify(expected, &ann_ty, &ty_expr.span)?;
@@ -2042,8 +2044,7 @@ impl Unifier {
     }
 
     /// Extracts an expected type from a compound destructuring pattern if it
-    /// carries an explicit Hybrid B union annotation (`(a, b): (Int | String, Bool)`
-    /// or `(a: Int | String, b)` or `{ port: p: Int | String }`).
+    /// carries an explicit Hybrid B union or closed-effect annotation.
     fn pattern_union_hint(
         &mut self,
         pat: &Spanned<Pattern<UniqueSymbol>>,
@@ -2051,7 +2052,7 @@ impl Unifier {
         match &pat.item {
             Pattern::Typed(_, ty_expr) => {
                 let ann_ty = self.resolve_type_expr(ty_expr)?;
-                if self.ty_contains_union(&ann_ty) {
+                if self.ty_needs_bidirectional(&ann_ty) {
                     Ok(Some(ann_ty))
                 } else {
                     Ok(None)
