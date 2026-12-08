@@ -1799,6 +1799,118 @@ r2 = with-default (0, () -> {
     );
 }
 
+#[test]
+fn round_15_concurrency_race_suppression_root_self_cancel_and_two_slice_queues() {
+    use kikkoscript::Host;
+
+    // 1. `race` post-win loser suppression: when the fast branch wins, the slower
+    //    branch is cancelled immediately (running its `defer` LIFO) and cannot
+    //    poison the race result with a late condition.
+    let mut race_log = Vec::new();
+    let race_val = {
+        let mut host = Host::new().with_io(&mut race_log);
+        host.eval_str(
+            r#"
+effect Write
+use std.concurrency.{..}
+
+winner = race (
+    s -> {
+        yield s
+        "fast-wins"
+    },
+    s -> {
+        defer (Write "loser-defer,")
+        yield s
+        raise (Late-Failure "should-never-poison-winner")
+    },
+)
+winner
+"#,
+        )
+        .expect("won race must not be poisoned by losing sibling")
+    };
+    assert_eq!(race_val, Data::string("fast-wins"));
+    assert_eq!(String::from_utf8(race_log).unwrap(), "loser-defer,");
+
+    // 2. Root self-cancel (`s.cancel 0`): cancels all forked child tasks, fires
+    //    both root and child `defer`s LIFO, and raises `Task-Cancelled ()`
+    //    rather than `Scope-Aborted`.
+    let mut cancel_log = Vec::new();
+    let cancel_outcome = {
+        let mut host = Host::new().with_io(&mut cancel_log);
+        host.eval_str(
+            r#"
+effect Write
+use std.concurrency.{..}
+
+match try-condition (() -> scope (s -> {
+    defer (Write "root-defer,")
+    _ = fork (s, () -> {
+        defer (Write "child-defer,")
+        yield s
+        Write "child-unreachable,"
+    })
+    yield s
+    s.cancel 0
+    "never"
+})) {
+    | Err (Task-Cancelled ()) -> "cancelled-cleanly"
+    | Err other               -> "unexpected-err"
+    | Ok _                    -> "unexpected-ok"
+}
+"#,
+        )
+        .expect("root self-cancel should be caught as Task-Cancelled")
+    };
+    assert_eq!(cancel_outcome, Data::string("cancelled-cleanly"));
+    assert_eq!(
+        String::from_utf8(cancel_log).unwrap(),
+        "root-defer,child-defer,"
+    );
+
+    // 3. Two-slice Perceus FIFO `ready` and `make-queue`: verify exact FIFO
+    //    ordering across 150 items and tight memory budget without O(N^2) copies.
+    let queue_src = r#"
+use std.concurrency.{..}
+
+scope (s -> {
+    q = make-queue (s, 16)
+    producer = fork (s, () -> {
+        send-n = i -> if i < 150 {
+            q.send i
+            send-n (i + 1)
+        } else {
+            q.close ()
+        }
+        send-n 0
+    })
+    consumer = fork (s, () -> {
+        recv-all = (expected, acc) -> match q.recv () {
+            | None -> (expected, acc)
+            | Some v -> if v == expected {
+                recv-all (expected + 1, acc + v)
+            } else {
+                raise (Out-Of-Order (expected, v))
+            }
+        }
+        recv-all (0, 0)
+    })
+    await (s, producer)
+    await (s, consumer)
+})
+"#;
+    let mut sandbox = Host::sandbox(2_000_000).with_memory_budget(512 * 1024);
+    let res = sandbox
+        .eval_str(queue_src)
+        .expect("two-slice FIFO queue should pass cleanly within tight memory budget");
+    // sum(0..150) = 149 * 150 / 2 = 11175
+    assert_eq!(
+        res,
+        Data::tuple(vec![Data::Integer(150), Data::Integer(11175)])
+    );
+}
+
 
 
 

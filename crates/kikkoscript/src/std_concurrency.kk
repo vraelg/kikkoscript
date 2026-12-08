@@ -145,10 +145,14 @@ std = mod {
             }
 
             mut next-id = 1
-            mut ready = [(0, sig -> match sig {
+            # Two-slice Perceus FIFO queue: `ready-front` advances in O(1) zero-copy via
+            # `ListSlice::slice_from`, while `ready-back` appends in-place in O(1)
+            # amortized via unique-owner `Opcode::Move` at offset 0.
+            mut ready-front = [(0, sig -> match sig {
                 | Coop-Continue -> run-task root-thunk
                 | Coop-Abort    -> Coop-Step-Aborted
             })]
+            mut ready-back = []
             mut waiters = map-empty ()
             # `-1` represents a task forked during cancellation teardown so awaiting it
             # unblocks immediately into `Task-Cancelled ()`.
@@ -156,13 +160,43 @@ std = mod {
             mut first-err = None
             mut root-cancelled = False
 
+            push-ready = item -> {
+                b = ready-back
+                ready-back := []
+                ready-back := [..b, item]
+                ()
+            }
+
+            push-ready-all = items -> {
+                b = ready-back
+                ready-back := []
+                ready-back := b + items
+                ()
+            }
+
+            pop-ready = () -> match ready-front {
+                | [item, ..rest] -> {
+                    ready-front := rest
+                    Some item
+                }
+                | [] -> match ready-back {
+                    | [] -> None
+                    | [item, ..rest] -> {
+                        ready-back := []
+                        ready-front := rest
+                        Some item
+                    }
+                }
+            }
+
+            ready-is-empty = () -> and (is-empty ready-front) (is-empty ready-back)
+
             wake-waiters = tid -> {
                 done-ids := set-conj (done-ids, tid)
                 match map-get (waiters, tid) {
                     | Some ws -> {
                         waiters := map-dissoc (waiters, tid)
-                        ready := ready + ws
-                        ()
+                        push-ready-all ws
                     }
                     | None -> ()
                 }
@@ -172,8 +206,7 @@ std = mod {
                 | None -> ()
                 | Some ws -> if wake-all-flag {
                     waiters := map-dissoc (waiters, key)
-                    ready := ready + ws
-                    ()
+                    push-ready-all ws
                 } else {
                     match ws {
                         | [] -> {
@@ -186,8 +219,7 @@ std = mod {
                             } else {
                                 waiters := map-assoc (waiters, key, rest-w)
                             }
-                            ready := [..ready, first-w]
-                            ()
+                            push-ready first-w
                         }
                     }
                 }
@@ -214,9 +246,13 @@ std = mod {
             cancel-by-id = target-id -> if set-has (done-ids, target-id) {
                 ()
             } else {
-                kept-ready = filter ((tid, _) -> tid != target-id, ready)
-                hit-ready = filter ((tid, _) -> tid == target-id, ready)
-                ready := kept-ready
+                kept-front = filter ((tid, _) -> tid != target-id, ready-front)
+                hit-front = filter ((tid, _) -> tid == target-id, ready-front)
+                kept-back = filter ((tid, _) -> tid != target-id, ready-back)
+                hit-back = filter ((tid, _) -> tid == target-id, ready-back)
+                ready-front := kept-front
+                ready-back := kept-back
+                hit-ready = hit-front + hit-back
 
                 mut hit-wait = []
                 mut new-waiters = map-empty ()
@@ -265,12 +301,15 @@ std = mod {
                 }
                 # Loop until both `ready` and `waiters` are empty so any task woken
                 # or enqueued during cancellation teardown is also cancelled.
-                drain-until-empty = () -> if and (is-empty ready) (map-count waiters == 0) {
+                drain-until-empty = () -> if and (ready-is-empty ()) (map-count waiters == 0) {
                     ()
                 } else {
-                    pending-ready = ready
-                    ready := []
-                    drain-list pending-ready
+                    pending-front = ready-front
+                    pending-back = ready-back
+                    ready-front := []
+                    ready-back := []
+                    drain-list pending-front
+                    drain-list pending-back
 
                     pending-waiter-groups = map-vals waiters
                     waiters := map-empty ()
@@ -297,17 +336,14 @@ std = mod {
                     }
                     cancel-all ()
                 }
-                | Coop-Step-Yield k -> {
-                    ready := [..ready, (cur-id, k)]
-                    ()
-                }
+                | Coop-Step-Yield k -> push-ready (cur-id, k)
                 | Coop-Step-Fork (child-thunk, k-id) -> {
                     child-id = next-id
                     next-id := next-id + 1
-                    ready := [..ready, (child-id, sig -> match sig {
+                    push-ready (child-id, sig -> match sig {
                         | Coop-Continue -> run-task child-thunk
                         | Coop-Abort    -> Coop-Step-Aborted
-                    })]
+                    })
                     handle-step (cur-id, k-id child-id)
                 }
                 | Coop-Step-Wait (target-id, k) -> if set-has (done-ids, target-id) {
@@ -321,8 +357,20 @@ std = mod {
                     ()
                 }
                 | Coop-Step-Cancel (target-id, k-sig) -> if target-id == cur-id {
+                    when (cur-id == 0) {
+                        root-cancelled := True
+                    }
                     drain-cancel (k-sig Coop-Abort)
                     wake-waiters cur-id
+                    when (cur-id == 0) {
+                        cancel-all ()
+                    }
+                } else if target-id == 0 {
+                    root-cancelled := True
+                    cancel-by-id 0
+                    drain-cancel (k-sig Coop-Abort)
+                    wake-waiters cur-id
+                    cancel-all ()
                 } else {
                     cancel-by-id target-id
                     handle-step (cur-id, k-sig Coop-Continue)
@@ -341,8 +389,8 @@ std = mod {
                 }
             }
 
-            sched-loop = () -> match ready {
-                | [] -> if map-count waiters > 0 {
+            sched-loop = () -> match pop-ready () {
+                | None -> if map-count waiters > 0 {
                     cancel-all ()
                     raise (Scope-Deadlock {
                         message: "All remaining tasks in `scope` are mutually blocked on `await` or queues",
@@ -350,8 +398,7 @@ std = mod {
                 } else {
                     ()
                 }
-                | [(cur-id, k), ..rest-ready] -> {
-                    ready := rest-ready
+                | Some (cur-id, k) -> {
                     handle-step (cur-id, k Coop-Continue)
                     sched-loop ()
                 }
@@ -376,19 +423,27 @@ std = mod {
 
         # Runs two scoped tasks concurrently in an isolated `scope`, returning the first
         # value produced and cleanly cancelling the slower task (firing its `defer`s LIFO).
-        # Parks on a real waiter signal (zero busy-polling) and raises `Task-Cancelled ()`
-        # if both branches cancel without producing a value.
+        # Parks on a real waiter signal (zero busy-polling), immediately cancels the
+        # losing branch on first completion so late loser failures cannot poison a won
+        # race, and raises `Task-Cancelled ()` if both branches cancel without producing
+        # a value.
         race = (fn-a, fn-b) -> scope (s -> {
             done-sig = s.new-signal ()
             mut winner = None
             mut cancelled-count = 0
-            run-branch = branch-fn -> {
+            mut peer-a = -1
+            mut peer-b = -1
+            run-branch = (branch-fn, get-peer) -> {
                 handle {
                     val = branch-fn s
                     match winner {
                         | None -> {
                             winner := Some val
                             s.wake-all done-sig
+                            peer-id = get-peer ()
+                            when (peer-id >= 0) {
+                                s.cancel peer-id
+                            }
                         }
                         | Some _ -> ()
                     }
@@ -401,10 +456,16 @@ std = mod {
                         }
                         decline ()
                     }
+                    | Condition _ -> match winner {
+                        | Some _ -> ()
+                        | None   -> decline ()
+                    }
                 }
             }
-            t-a = fork (s, () -> run-branch fn-a)
-            t-b = fork (s, () -> run-branch fn-b)
+            t-a = fork (s, () -> run-branch (fn-a, () -> peer-b))
+            t-b = fork (s, () -> run-branch (fn-b, () -> peer-a))
+            peer-a := t-a.id
+            peer-b := t-b.id
             wait-winner = () -> match winner {
                 | Some val -> {
                     cancel-task (s, t-a)
@@ -422,7 +483,8 @@ std = mod {
         })
 
         # Bounded cooperative backpressure queue scoped to nursery `s`, using real
-        # parked waiter lists (zero busy-polling, automatic `Scope-Deadlock` detection).
+        # parked waiter lists (zero busy-polling, automatic `Scope-Deadlock` detection)
+        # and a two-slice Perceus FIFO buffer for O(1) amortized `send` and `recv`.
         # - `send item` parks while full; raises `Queue-Closed` if closed.
         # - `recv ()` parks while empty; returns `Some item` or `None` once drained & closed.
         # - `close ()` marks the queue closed and wakes all waiting senders and receivers.
@@ -430,7 +492,9 @@ std = mod {
             cap = max (1, capacity)
             not-full = s.new-signal ()
             not-empty = s.new-signal ()
-            mut buf = []
+            mut front = []
+            mut back = []
+            mut len = 0
             mut closed = False
             {
                 send: item -> {
@@ -438,8 +502,11 @@ std = mod {
                         raise (Queue-Closed {
                             message: "Cannot send to a closed queue",
                         })
-                    } else if count buf < cap {
-                        buf := [..buf, item]
+                    } else if len < cap {
+                        b = back
+                        back := []
+                        back := [..b, item]
+                        len := len + 1
                         s.wake not-empty
                         ()
                     } else {
@@ -449,17 +516,27 @@ std = mod {
                     go ()
                 },
                 recv: () -> {
-                    go = () -> match buf {
+                    go = () -> match front {
                         | [item, ..rest-items] -> {
-                            buf := rest-items
+                            front := rest-items
+                            len := len - 1
                             s.wake not-full
                             Some item
                         }
-                        | [] -> if closed {
-                            None
-                        } else {
-                            s.park not-empty
-                            go ()
+                        | [] -> match back {
+                            | [item, ..rest-items] -> {
+                                back := []
+                                front := rest-items
+                                len := len - 1
+                                s.wake not-full
+                                Some item
+                            }
+                            | [] -> if closed {
+                                None
+                            } else {
+                                s.park not-empty
+                                go ()
+                            }
                         }
                     }
                     go ()
