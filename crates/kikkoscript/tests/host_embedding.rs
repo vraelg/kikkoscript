@@ -1159,6 +1159,77 @@ map (x, [1, 2])
     );
 }
 
+#[test]
+fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels() {
+    use kikkoscript::{Data, Host, ResumeSignal, Session};
+
+    // 1. Round 11 (#21): ADT declared in prompt 1 persists its constructor table
+    //    into prompt 2 so `extend Boxed with Show` dispatches on `Boxed-Val`.
+    let mut sess = Session::with_prelude().unwrap();
+    sess.eval_str("type Boxed = | Boxed-Val Int | Boxed-Empty")
+        .unwrap();
+    sess.eval_str(
+        "protocol Describe = { desc: a -> String }\nextend Boxed with Describe { desc = b -> match b { | Boxed-Val n -> to-string n | Boxed-Empty -> \"empty\" } }",
+    )
+    .unwrap();
+    let res = sess
+        .eval_str("(desc (Boxed-Val 42), desc Boxed-Empty)")
+        .unwrap();
+    assert_eq!(
+        res,
+        Data::tuple(vec![Data::string("42"), Data::string("empty")])
+    );
+
+    // 2. Round 11 (#21): typed recursive redefinition in Session works cleanly.
+    sess.eval_str("fact = n -> n").unwrap();
+    sess.eval_str("fact: (Int -> Int) = n -> if n <= 1 { 1 } else { n * fact (n - 1) }")
+        .unwrap();
+    assert_eq!(sess.eval_str("fact 5").unwrap(), Data::Integer(120));
+
+    // 3. Round 12 (#24): `Host::call_fn` and `Host::par_call` invoke bare `Data::Label`.
+    let mut host = Host::new();
+    let some_ctor = Data::label("Some", Data::Unit);
+    assert_eq!(
+        host.call_fn(&some_ctor, Data::Integer(9)).unwrap(),
+        Data::label("Some", Data::Integer(9))
+    );
+    let wrapped: Vec<Option<i64>> = host.par_call(&some_ctor, vec![1_i64, 2, 3]).unwrap();
+    assert_eq!(wrapped, vec![Some(1), Some(2), Some(3)]);
+
+    // 4. Round 12 (#22): `run_closure_async` delivers advisory `warn` to `async_handler`.
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut async_host = Host::new();
+    let saw_warning = std::sync::Arc::new(AtomicBool::new(false));
+    let saw_clone = std::sync::Arc::clone(&saw_warning);
+    let fut = async_host.eval_str_async("warn (Note \"async-seen\")\n42", move |eff| {
+        let is_w = eff.is_warning();
+        let flag = std::sync::Arc::clone(&saw_clone);
+        async move {
+            if is_w {
+                flag.store(true, Ordering::SeqCst);
+                Some(Ok(ResumeSignal::Value(Data::Unit)))
+            } else {
+                None
+            }
+        }
+    });
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut pinned = std::pin::pin!(fut);
+    match pinned.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(Ok(val)) => {
+            assert_eq!(val, Data::Integer(42));
+        }
+        other => panic!("expected immediate Ready(Ok(42)), got {:?}", other),
+    }
+    assert!(
+        saw_warning.load(Ordering::SeqCst),
+        "async_handler must receive advisory Warning effects when no sync warning_handler is set"
+    );
+}
+
+
 
 
 

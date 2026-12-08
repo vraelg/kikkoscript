@@ -97,6 +97,86 @@ pub struct ExecShell(pub String);
 #[derive(Effect, Debug, Clone, PartialEq)]
 pub struct Exec(pub alloc::vec::Vec<String>);
 
+/// Maximum stdout/stderr bytes buffered from a subprocess before aborting
+/// cleanly to prevent host OOM on runaway commands.
+#[cfg(feature = "std")]
+pub const MAX_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Runs `cmd` with piped stdout/stderr capped at `max_bytes` each so runaway
+/// subprocesses cannot exhaust host memory.
+#[cfg(feature = "std")]
+pub(crate) fn run_command_bounded(
+    cmd: &mut std::process::Command,
+    label: &str,
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("{} failed to spawn: {}", label, err))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let limit = max_bytes as u64;
+
+    let read_capped = |pipe: Option<std::process::ChildStdout>,
+                       err_pipe: Option<std::process::ChildStderr>|
+     -> Result<(Vec<u8>, Vec<u8>, bool), String> {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let mut truncated = false;
+        if let Some(p) = pipe {
+            let mut take = p.take(limit.saturating_add(1));
+            take.read_to_end(&mut out_buf)
+                .map_err(|e| format!("{} stdout read error: {}", label, e))?;
+            if out_buf.len() as u64 > limit {
+                truncated = true;
+            }
+        }
+        if let Some(p) = err_pipe {
+            let mut take = p.take(limit.saturating_add(1));
+            take.read_to_end(&mut err_buf)
+                .map_err(|e| format!("{} stderr read error: {}", label, e))?;
+            if err_buf.len() as u64 > limit {
+                truncated = true;
+            }
+        }
+        Ok((out_buf, err_buf, truncated))
+    };
+
+    let (out_buf, err_buf, truncated) = read_capped(stdout_pipe, stderr_pipe)?;
+    if truncated {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "{} output exceeded maximum limit of {} bytes",
+            label, max_bytes
+        ));
+    }
+
+    let status = child
+        .wait()
+        .map_err(|err| format!("{} wait error: {}", label, err))?;
+    if status.success() {
+        Ok(String::from_utf8_lossy(&out_buf).into_owned())
+    } else {
+        let code = status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&err_buf).into_owned();
+        Err(format!(
+            "{} exited with status {}: {}",
+            label,
+            code,
+            stderr.trim()
+        ))
+    }
+}
+
 /// Handles `Exec-Shell` (via `/bin/sh -c`) and `Exec` (direct argv, zero shell)
 /// when a `std` host or CLI script explicitly grants subprocess capability.
 #[cfg(feature = "std")]
@@ -104,44 +184,24 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
     use std::process::Command;
 
     if let Some(ExecShell(cmd)) = effect.matches::<ExecShell>() {
-        return Some(match Command::new("/bin/sh").arg("-c").arg(&cmd).output() {
-            Ok(out) if out.status.success() => {
-                Ok(Data::string(String::from_utf8_lossy(&out.stdout).into_owned()))
-            }
-            Ok(out) => {
-                let code = out.status.code().unwrap_or(-1);
-                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-                Err(format!(
-                    "Exec-Shell `{}` exited with status {}: {}",
-                    cmd,
-                    code,
-                    stderr.trim()
-                ))
-            }
-            Err(err) => Err(format!("Exec-Shell `{}` failed to spawn: {}", cmd, err)),
-        });
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(&cmd);
+        return Some(
+            run_command_bounded(&mut c, &format!("Exec-Shell `{}`", cmd), MAX_EXEC_OUTPUT_BYTES)
+                .map(Data::string),
+        );
     }
 
     if let Some(Exec(argv)) = effect.matches::<Exec>() {
         let Some((prog, args)) = argv.split_first() else {
             return Some(Err("Exec expects a non-empty argv list `[program, ...]`".to_string()));
         };
-        return Some(match Command::new(prog).args(args).output() {
-            Ok(out) if out.status.success() => {
-                Ok(Data::string(String::from_utf8_lossy(&out.stdout).into_owned()))
-            }
-            Ok(out) => {
-                let code = out.status.code().unwrap_or(-1);
-                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-                Err(format!(
-                    "Exec `{}` exited with status {}: {}",
-                    prog,
-                    code,
-                    stderr.trim()
-                ))
-            }
-            Err(err) => Err(format!("Exec `{}` failed to spawn: {}", prog, err)),
-        });
+        let mut c = Command::new(prog);
+        c.args(args);
+        return Some(
+            run_command_bounded(&mut c, &format!("Exec `{}`", prog), MAX_EXEC_OUTPUT_BYTES)
+                .map(Data::string),
+        );
     }
 
     None

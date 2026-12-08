@@ -68,6 +68,9 @@ pub struct Session {
     values: BTreeMap<String, Data>,
     mutable_names: HashSet<String>,
     macros: MacroModule,
+    /// Committed `type` ADT/alias declarations re-injected into subsequent
+    /// prompt wrappers so `extend My-Adt with Proto` resolves all constructors.
+    type_decls: Vec<Spanned<AST>>,
     /// Committed declaration sources kept purely for zero-execution static
     /// `:type` inference across prompts.
     type_history: Vec<Arc<Source>>,
@@ -338,15 +341,21 @@ impl Session {
             symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
 
         // Collect newly bound top-level variables (`name -> is_mut`) and detect
-        // top-level recursive function redefinitions (`f = pat -> ...`).
+        // top-level recursive function redefinitions (`f = pat -> ...` or
+        // `f: T = pat -> ...`).
         let mut newly_bound: BTreeMap<String, bool> = BTreeMap::new();
         let mut top_level_lambda_defs: HashSet<String> = HashSet::new();
+        let mut new_type_decls: Vec<Spanned<AST>> = Vec::new();
         let mut introduced_decls = false;
 
         for stmt in &stmts {
             match &stmt.item {
                 AST::Base(Base::Assign(pat, rhs)) => {
-                    if let (Pattern::Symbol(sym), AST::Lambda(_)) = (&pat.item, &rhs.item) {
+                    let mut unwrapped = &pat.item;
+                    while let Pattern::Typed(inner, _) = unwrapped {
+                        unwrapped = &inner.item;
+                    }
+                    if let (Pattern::Symbol(sym), AST::Lambda(_)) = (unwrapped, &rhs.item) {
                         if let Some(name) = sym_to_name.get(sym) {
                             top_level_lambda_defs.insert(name.clone());
                         }
@@ -365,7 +374,11 @@ impl Session {
                         newly_bound.insert(m.name.clone(), false);
                     }
                 }
-                AST::Base(Base::TypeDecl(_) | Base::Extend { .. }) => {
+                AST::Base(Base::TypeDecl(_)) => {
+                    introduced_decls = true;
+                    new_type_decls.push(stmt.clone());
+                }
+                AST::Base(Base::Extend { .. }) => {
                     introduced_decls = true;
                 }
                 AST::Base(Base::Use(spec)) => {
@@ -391,6 +404,9 @@ impl Session {
         let res_sym = intern_sym(&mut symbols, "__repl_result");
 
         let mut wrapper_stmts: Vec<Spanned<AST>> = Vec::new();
+        // Re-register committed ADT/alias declarations so `extend My-Adt with Proto`
+        // in later prompts knows every constructor tag without re-evaluating values.
+        wrapper_stmts.extend(self.type_decls.iter().cloned());
         for name in self.values.keys() {
             // Skip pre-loading a name being redefined as a top-level function
             // so recursive self-calls bind to the new definition.
@@ -507,10 +523,15 @@ impl Session {
             match step {
                 Step::Done(val) => break val,
                 Step::Effect(eff) => {
+                    let eff_kind = if eff.is_condition() {
+                        "Condition"
+                    } else {
+                        "Effect"
+                    };
                     let response = match on_effect(eff, self) {
                         Ok(sig) => sig,
                         Err(msg) => {
-                            let trace = Trace::error("Condition", &msg, vec![user_span.clone()]);
+                            let trace = Trace::error(eff_kind, &msg, vec![user_span.clone()]);
                             step = fiber.abort_with_defers(trace)?;
                             continue;
                         }
@@ -534,6 +555,9 @@ impl Session {
             other => unreachable!("Expected REPL (result, exports) Tuple, found {:?}", other),
         };
 
+        if !new_type_decls.is_empty() {
+            self.type_decls.extend(new_type_decls);
+        }
         let introduced_bindings =
             !newly_bound.is_empty() || !new_macros.is_empty() || introduced_decls;
         for (k, v) in updated_map.iter() {

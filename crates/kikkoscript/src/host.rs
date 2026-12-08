@@ -251,7 +251,7 @@ where
                 "Host function `{}` expected Rust `{}` argument, found `{}`",
                 diag_name,
                 type_name::<A>(),
-                preview
+                preview.format_preview(256)
             )
         })?;
         let ret = func(arg)?;
@@ -682,13 +682,17 @@ impl<'a> Host<'a> {
             if !(1..=65535).contains(&port) {
                 return Ok(Err(format!("Invalid TCP port {}", port)));
             }
-            let mut guard = socks_open.lock().unwrap();
-            if guard.1.len() >= MAX_SOCKETS {
-                return Ok(Err(format!(
-                    "TCP socket limit ({}) exceeded",
-                    MAX_SOCKETS
-                )));
+            {
+                let guard = socks_open.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.1.len() >= MAX_SOCKETS {
+                    return Ok(Err(format!(
+                        "TCP socket limit ({}) exceeded",
+                        MAX_SOCKETS
+                    )));
+                }
             }
+            // Perform blocking DNS resolution and TCP connect WITHOUT holding
+            // the shared socket-table mutex.
             let addr = match (norm.as_str(), port as u16)
                 .to_socket_addrs()
                 .ok()
@@ -704,13 +708,20 @@ impl<'a> Host<'a> {
             if let Err(err) = stream.set_nonblocking(true) {
                 return Ok(Err(format!("Failed to set non-blocking mode: {}", err)));
             }
+            let mut guard = socks_open.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.1.len() >= MAX_SOCKETS {
+                return Ok(Err(format!(
+                    "TCP socket limit ({}) exceeded",
+                    MAX_SOCKETS
+                )));
+            }
             let id = guard.0;
             guard.0 += 1;
             guard.1.insert(id, stream);
             Ok(Ok(id))
         })
         .on_effect::<TcpWrite, Result<i64, String>, _>(move |TcpWrite { handle, data }| {
-            let mut guard = socks_write.lock().unwrap();
+            let mut guard = socks_write.lock().unwrap_or_else(|e| e.into_inner());
             let Some(stream) = guard.1.get_mut(&handle) else {
                 return Ok(Err(format!("Invalid TCP handle {}", handle)));
             };
@@ -721,7 +732,7 @@ impl<'a> Host<'a> {
             }
         })
         .on_effect::<TcpTryRead, Data, _>(move |TcpTryRead { handle, max_bytes }| {
-            let mut guard = socks_read.lock().unwrap();
+            let mut guard = socks_read.lock().unwrap_or_else(|e| e.into_inner());
             let Some(stream) = guard.1.get_mut(&handle) else {
                 return Ok(Data::label(
                     "Tcp-Err",
@@ -747,7 +758,7 @@ impl<'a> Host<'a> {
             }
         })
         .on_effect::<TcpClose, (), _>(move |TcpClose(handle)| {
-            let mut guard = socks_close.lock().unwrap();
+            let mut guard = socks_close.lock().unwrap_or_else(|e| e.into_inner());
             guard.1.remove(&handle);
             Ok(())
         })
@@ -761,43 +772,25 @@ impl<'a> Host<'a> {
         use std::process::Command;
 
         self.on_effect::<ExecShell, String, _>(|ExecShell(cmd)| {
-            match Command::new("/bin/sh").arg("-c").arg(&cmd).output() {
-                Ok(out) if out.status.success() => {
-                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-                }
-                Ok(out) => {
-                    let code = out.status.code().unwrap_or(-1);
-                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-                    Err(format!(
-                        "Exec-Shell `{}` exited with status {}: {}",
-                        cmd,
-                        code,
-                        stderr.trim()
-                    ))
-                }
-                Err(err) => Err(format!("Exec-Shell `{}` failed to spawn: {}", cmd, err)),
-            }
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c").arg(&cmd);
+            crate::kernel::run_command_bounded(
+                &mut c,
+                &format!("Exec-Shell `{}`", cmd),
+                SANDBOX_MAX_READ_BYTES,
+            )
         })
         .on_effect::<Exec, String, _>(|Exec(argv)| {
             let Some((prog, args)) = argv.split_first() else {
                 return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
             };
-            match Command::new(prog).args(args).output() {
-                Ok(out) if out.status.success() => {
-                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-                }
-                Ok(out) => {
-                    let code = out.status.code().unwrap_or(-1);
-                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-                    Err(format!(
-                        "Exec `{}` exited with status {}: {}",
-                        prog,
-                        code,
-                        stderr.trim()
-                    ))
-                }
-                Err(err) => Err(format!("Exec `{}` failed to spawn: {}", prog, err)),
-            }
+            let mut c = Command::new(prog);
+            c.args(args);
+            crate::kernel::run_command_bounded(
+                &mut c,
+                &format!("Exec `{}`", prog),
+                SANDBOX_MAX_READ_BYTES,
+            )
         })
     }
 
@@ -822,22 +815,13 @@ impl<'a> Host<'a> {
                     prog
                 ));
             }
-            match Command::new(prog).args(args).output() {
-                Ok(out) if out.status.success() => {
-                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-                }
-                Ok(out) => {
-                    let code = out.status.code().unwrap_or(-1);
-                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-                    Err(format!(
-                        "Exec `{}` exited with status {}: {}",
-                        prog,
-                        code,
-                        stderr.trim()
-                    ))
-                }
-                Err(err) => Err(format!("Exec `{}` failed to spawn: {}", prog, err)),
-            }
+            let mut c = Command::new(prog);
+            c.args(args);
+            crate::kernel::run_command_bounded(
+                &mut c,
+                &format!("Exec `{}`", prog),
+                SANDBOX_MAX_READ_BYTES,
+            )
         })
     }
 
@@ -1055,8 +1039,9 @@ impl<'a> Host<'a> {
                     vec![Span::point(&Source::source("<host>"), 0)],
                 ))
             }),
+            Data::Label(lbl) if matches!(lbl.1, Data::Unit) => Ok(Data::label(lbl.0.clone(), arg)),
             other => Err(HostError::TypeMismatch {
-                expected: "Function (Closure, HostFn, Builtin, or ProtocolMethod)",
+                expected: "Function (Closure, HostFn, Builtin, ProtocolMethod, or bare Label)",
                 actual: other.clone(),
             }),
         }
@@ -1131,9 +1116,10 @@ impl<'a> Host<'a> {
             | Data::HostFn(_)
             | Data::Builtin(_)
             | Data::ProtocolMethod(_) => {}
+            Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {}
             other => {
                 return Err(HostError::TypeMismatch {
-                    expected: "Function (Closure, HostFn, Builtin, or ProtocolMethod)",
+                    expected: "Function (Closure, HostFn, Builtin, ProtocolMethod, or bare Label)",
                     actual: other.clone(),
                 });
             }
@@ -1199,6 +1185,9 @@ impl<'a> Host<'a> {
                                     vec![Span::point(&Source::source("<host>"), 0)],
                                 ))
                             })?,
+                            Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
+                                Data::label(lbl.0.clone(), arg)
+                            }
                             _ => unreachable!(),
                         };
                         local_out.push(deserialize_as::<R>(raw)?);
@@ -1221,12 +1210,18 @@ impl<'a> Host<'a> {
         })
     }
 
-    fn dispatch_sync_effect(&mut self, effect: &mut RaisedEffect) -> Option<Result<ResumeSignal, String>> {
+    fn dispatch_sync_effect(
+        &mut self,
+        effect: &mut RaisedEffect,
+        auto_resume_warnings: bool,
+    ) -> Option<Result<ResumeSignal, String>> {
         if effect.is_warning() {
             if let Some(handler) = self.warning_handler.as_mut() {
                 Some(handler(effect))
-            } else {
+            } else if auto_resume_warnings {
                 Some(Ok(ResumeSignal::Value(Data::Unit)))
+            } else {
+                None
             }
         } else if effect.is_condition() {
             for handler in self.condition_handlers.iter_mut() {
@@ -1337,7 +1332,7 @@ impl<'a> Host<'a> {
             match step {
                 Step::Done(val) => return Ok(val),
                 Step::Effect(mut effect) => {
-                    let outcome = match self.dispatch_sync_effect(&mut effect) {
+                    let outcome = match self.dispatch_sync_effect(&mut effect, false) {
                         Some(res) => Some(res),
                         None => async_handler(effect.clone()).await,
                     };
@@ -1441,9 +1436,12 @@ impl<'a> Host<'a> {
             let Some(expected) = trace.events.get(cursor) else {
                 let msg = format!(
                     "Script yielded unexpected extra effect `{}` ({}) at event #{} (trace ended after {} event(s))",
-                    actual_name, actual_payload, cursor, trace.events.len()
+                    actual_name,
+                    actual_payload.format_preview(256),
+                    cursor,
+                    trace.events.len()
                 );
-                divergence = Some(msg.clone());
+                divergence.get_or_insert_with(|| msg.clone());
                 return Some(Err(msg));
             };
             if expected.name != actual_name
@@ -1453,9 +1451,13 @@ impl<'a> Host<'a> {
             {
                 let msg = format!(
                     "Replay diverged at event #{}: expected `{}` ({}), observed `{}` ({})",
-                    cursor, expected.name, expected.payload, actual_name, actual_payload
+                    cursor,
+                    expected.name,
+                    expected.payload.format_preview(256),
+                    actual_name,
+                    actual_payload.format_preview(256)
                 );
-                divergence = Some(msg.clone());
+                divergence.get_or_insert_with(|| msg.clone());
                 return Some(Err(msg));
             }
             cursor += 1;
