@@ -62,6 +62,27 @@ pub fn build_number(bytes: &[u8]) -> (usize, usize) /* (index, eaten) */ {
     (i, e)
 }
 
+/// Strictly decodes a 7-bit varint, returning `None` if `bytes` is empty,
+/// lacks a high-bit terminator byte, or overflows `usize`.
+pub fn build_number_safe(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut i: usize = 0;
+    let mut e = 0usize;
+    let chunk: u8 = 0b1000_0000;
+
+    for &byte in bytes {
+        e += 1;
+        i = i.checked_mul(chunk as usize)?;
+        if byte >= chunk {
+            i = i.checked_add((byte - chunk) as usize)?;
+            return Some((i, e));
+        } else {
+            i = i.checked_add(byte as usize)?;
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

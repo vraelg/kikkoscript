@@ -5,7 +5,7 @@ use alloc::{
 };
 use core::fmt;
 
-use crate::{data::Data, number::build_number, opcode::Opcode, span::Span};
+use crate::{data::Data, number::build_number_safe, opcode::Opcode, span::Span};
 
 /// Represents a variable visible in the current scope.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -74,14 +74,15 @@ impl Lambda {
     }
 
     /// Constructs a number of bytecode arguments,
-    /// ensuring each is within a specific bound.
-    /// If any bounds are violated, we return `None`.
+    /// ensuring each is a complete terminated varint within a specific bound.
+    /// If any bounds are violated or bytes are truncated, we return `None`.
     pub fn args_safe(&self, index: usize, within: &[usize]) -> Option<(Vec<usize>, usize)> {
         let mut offset = 0;
-        let mut numbers = vec![];
+        let mut numbers = Vec::with_capacity(within.len());
 
         for bound in within.iter() {
-            let (arg, consumed) = build_number(&self.code[index + offset..]);
+            let slice = self.code.get(index + offset..)?;
+            let (arg, consumed) = build_number_safe(slice)?;
             if arg >= *bound {
                 return None;
             }
@@ -89,7 +90,7 @@ impl Lambda {
             offset += consumed;
         }
 
-        return Some((numbers, offset));
+        Some((numbers, offset))
     }
 
     pub fn bounds(&self, opcode: Opcode) -> Vec<usize> {
@@ -157,15 +158,18 @@ impl Lambda {
     }
 
     /// Statically verifies bytecode safety by ensuring every opcode, jump
-    /// target, and operand argument is within bounds (recursively across nested
+    /// target (landing on a real instruction boundary), closure constant type,
+    /// and operand argument is within bounds (recursively across nested
     /// constant lambdas). Returns `false` if the bytecode is invalid.
     pub fn verify(&self) -> bool {
-        // go through each opcode
-        // check the number of arguments
-        // check that the arguments are valid
+        use alloc::collections::BTreeSet;
+
         let mut index = 0;
+        let mut valid_offsets: BTreeSet<usize> = BTreeSet::new();
+        let mut jump_targets: Vec<usize> = Vec::new();
 
         while index < self.code.len() {
+            valid_offsets.insert(index);
             // safely decode an opcode
             let opcode = match Opcode::from_byte_safe(self.code[index]) {
                 Some(o) => o,
@@ -195,6 +199,7 @@ impl Lambda {
                 if target > self.code.len() {
                     return false;
                 }
+                jump_targets.push(target);
                 index += 4;
                 continue;
             }
@@ -211,6 +216,7 @@ impl Lambda {
                 if target > self.code.len() {
                     return false;
                 }
+                jump_targets.push(target);
                 index += 8;
                 continue;
             }
@@ -227,31 +233,49 @@ impl Lambda {
                 if target > self.code.len() {
                     return false;
                 }
+                jump_targets.push(target);
                 index += 9;
                 continue;
             }
             if opcode == Opcode::InitRecGroup {
-                let (count_args, consumed) = match self.args_safe(index, &[usize::MAX]) {
-                    Some(v) => v,
-                    None => return false,
+                let Some((count_args, consumed)) = self.args_safe(index, &[usize::MAX]) else {
+                    return false;
                 };
                 index += consumed;
                 let count = count_args[0];
-                let slot_bounds = vec![self.decls; count];
-                match self.args_safe(index, &slot_bounds) {
-                    Some((_slots, c)) => index += c,
-                    None => return false,
+                // Each slot requires at least 1 byte; validate in-place with zero OOM allocation.
+                if count > self.code.len().saturating_sub(index) {
+                    return false;
+                }
+                for _ in 0..count {
+                    let Some((_slot, c)) = self.args_safe(index, &[self.decls]) else {
+                        return false;
+                    };
+                    index += c;
                 }
                 continue;
             }
             let bounds = self.bounds(opcode);
             let args_result = self.args_safe(index, &bounds);
 
-            index += match args_result {
-                Some((_args, consumed)) => consumed,
+            let (args, consumed) = match args_result {
+                Some(v) => v,
                 None => {
                     return false;
                 }
+            };
+            if opcode == Opcode::Closure
+                && !matches!(self.constants.get(args[0]), Some(Data::Lambda(_)))
+            {
+                return false;
+            }
+            index += consumed;
+        }
+
+        valid_offsets.insert(self.code.len());
+        for target in jump_targets {
+            if !valid_offsets.contains(&target) {
+                return false;
             }
         }
 
@@ -263,7 +287,7 @@ impl Lambda {
             }
         }
 
-        return true;
+        true
     }
 
     /// Recursively counts occurrences of `target` opcode across this `Lambda`
@@ -301,10 +325,24 @@ impl Lambda {
             if opcode == Opcode::InitRecGroup {
                 if let Some((count_args, consumed)) = self.args_safe(index, &[usize::MAX]) {
                     index += consumed;
-                    let slot_bounds = vec![self.decls; count_args[0]];
-                    if let Some((_, c)) = self.args_safe(index, &slot_bounds) {
-                        index += c;
+                    let count = count_args[0];
+                    if count > self.code.len().saturating_sub(index) {
+                        break;
                     }
+                    let mut ok = true;
+                    for _ in 0..count {
+                        if let Some((_, c)) = self.args_safe(index, &[self.decls]) {
+                            index += c;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                } else {
+                    break;
                 }
                 continue;
             }
@@ -534,15 +572,28 @@ impl fmt::Display for Lambda {
                 };
                 index += consumed;
                 let count = count_args[0];
-                let slot_bounds = vec![self.decls; count];
-                let (slots, consumed) = match self.args_safe(index, &slot_bounds) {
-                    Some(v) => v,
-                    None => {
-                        writeln!(f, "\nInvalid InitRecGroup slots at index {}", index)?;
-                        break;
+                if count > self.code.len().saturating_sub(index) {
+                    writeln!(f, "\nInvalid InitRecGroup count {} at index {}", count, index)?;
+                    break;
+                }
+                let mut slots = Vec::with_capacity(count);
+                let mut ok = true;
+                for _ in 0..count {
+                    match self.args_safe(index, &[self.decls]) {
+                        Some((s, c)) => {
+                            slots.push(s[0]);
+                            index += c;
+                        }
+                        None => {
+                            writeln!(f, "\nInvalid InitRecGroup slots at index {}", index)?;
+                            ok = false;
+                            break;
+                        }
                     }
-                };
-                index += consumed;
+                }
+                if !ok {
+                    break;
+                }
                 writeln!(
                     f,
                     "{}\t[{}]",
@@ -578,5 +629,43 @@ impl fmt::Display for Lambda {
         }
 
         return fmt::Result::Ok(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::number::split_number;
+
+    #[test]
+    fn verify_rejects_crafted_init_rec_group_truncated_varints_bad_closure_and_mid_instr_jumps() {
+        // 1. Crafted InitRecGroup claiming huge count must fail cleanly (no OOM panic).
+        let mut l = Lambda::empty();
+        l.decls = 1;
+        l.emit(Opcode::InitRecGroup);
+        l.code.extend(split_number(10_000_000));
+        assert!(!l.verify(), "huge InitRecGroup count must fail verification");
+
+        // 2. Truncated / unterminated varint at EOF must fail verification.
+        let mut l2 = Lambda::empty();
+        l2.constants.push(Data::Integer(1));
+        l2.emit(Opcode::Con);
+        // No varint operand bytes at all:
+        assert!(!l2.verify(), "missing varint at EOF must fail");
+        l2.code.push(0x01); // continue bit clear -> unterminated varint
+        assert!(!l2.verify(), "unterminated varint must fail");
+
+        // 3. Opcode::Closure referencing a non-Lambda constant must fail.
+        let mut l3 = Lambda::empty();
+        l3.constants.push(Data::Integer(42));
+        l3.emit(Opcode::Closure);
+        l3.code.extend(split_number(0));
+        assert!(!l3.verify(), "Closure pointing at Int constant must fail");
+
+        // 4. Jump landing in the middle of a multi-byte Jump instruction must fail.
+        let mut l4 = Lambda::empty();
+        l4.emit(Opcode::Jump);
+        l4.code.extend(&2u32.to_le_bytes()); // offset 2 is mid-instruction of Jump at 0..5
+        assert!(!l4.verify(), "mid-instruction jump target must fail");
     }
 }

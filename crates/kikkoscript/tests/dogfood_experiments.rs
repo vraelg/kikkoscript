@@ -944,14 +944,27 @@ left-rec-caught = handle {
     );
 
     // 5. ReDoS protection: pathological backtracking halts cleanly at Fiber step_budget
-    let mut sandbox = kikkoscript::Host::sandbox(5_000);
-    let redos_err = sandbox
-        .eval_str(r#"regex-match (Qr{ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' }, "aaaaaaaaaaaaaaaaaaaaaaaaaac")"#)
-        .expect_err("pathological backtracking must halt cleanly inside Host::sandbox");
+    //    with trace kind `"Budget"` (skipping untrusted user `defer` cleanups).
+    let mut redos_log = Vec::new();
+    let redos_err = {
+        let mut sandbox = kikkoscript::Host::sandbox(5_000).with_io(&mut redos_log);
+        sandbox.eval_str(
+            r#"
+effect Write
+defer (Write "must-not-run")
+regex-match (Qr{ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' }, "aaaaaaaaaaaaaaaaaaaaaaaaaac")
+"#,
+        )
+    }
+    .expect_err("pathological backtracking must halt cleanly inside Host::sandbox");
     assert!(
-        redos_err.to_string().contains("StepBudget"),
-        "expected StepBudget error on ReDoS input, got: {}",
+        redos_err.to_string().contains("Budget"),
+        "expected Budget error on ReDoS input, got: {}",
         redos_err
+    );
+    assert!(
+        redos_log.is_empty(),
+        "untrusted defer must NOT execute after ReDoS budget exhaustion"
     );
 }
 

@@ -618,7 +618,7 @@ impl Fiber {
                                         "Restart",
                                         &format!(
                                             "Expected restart name String as first tuple element, found '{}'",
-                                            other
+                                            other.format_preview(256)
                                         ),
                                         vec![self.current_span()],
                                     ))
@@ -631,7 +631,7 @@ impl Fiber {
                                 "Restart",
                                 &format!(
                                     "Expected `invoke-restart (\"name\", value)` or `invoke-restart \"name\"`, found '{}'",
-                                    other
+                                    other.format_preview(256)
                                 ),
                                 vec![self.current_span()],
                             ))
@@ -733,7 +733,10 @@ impl Fiber {
                 o => {
                     return Err(Trace::error(
                         "Call",
-                        &format!("The data '{}' is not a function and can not be called", o),
+                        &format!(
+                            "The data '{}' is not a function and can not be called",
+                            o.format_preview(256)
+                        ),
                         vec![self.current_span()],
                     ))
                 }
@@ -832,28 +835,88 @@ impl Fiber {
         self.done()
     }
 
-    /// Replaces any strong self-capture of `proto` inside a registered protocol
+    /// Recursively replaces any strong self-capture of `proto` (including inside
+    /// nested records, tuples, lists, or labels) inside a registered protocol
     /// implementation closure with a [`ProtocolRef::Weak`] reference so local
     /// recursively extended protocols drop cleanly with zero `Arc` cycles.
     fn weaken_protocol_self_capture(impl_fn: Data, proto: &ProtocolHandle) -> Data {
+        fn weaken_data(val: &mut Data, proto: &ProtocolHandle, depth: usize) -> bool {
+            if depth > 64 {
+                return false;
+            }
+            match val {
+                Data::ProtocolMethod(pm) => match &pm.0 {
+                    ProtocolRef::Strong(p) if p.0.id == proto.0.id => {
+                        *val = Data::protocol_method(ProtocolRef::weak(proto), pm.1.clone());
+                        true
+                    }
+                    _ => false,
+                },
+                Data::Label(lbl) => {
+                    let mut inner = lbl.1.clone();
+                    let changed = weaken_data(&mut inner, proto, depth + 1);
+                    if changed {
+                        *val = Data::label(lbl.0.clone(), inner);
+                    }
+                    changed
+                }
+                Data::Tuple(elems) => {
+                    let mut v = elems.to_vec();
+                    let mut changed = false;
+                    for item in &mut v {
+                        changed |= weaken_data(item, proto, depth + 1);
+                    }
+                    if changed {
+                        *val = Data::tuple(v);
+                    }
+                    changed
+                }
+                Data::List(items) => {
+                    let mut v = items.to_vec();
+                    let mut changed = false;
+                    for item in &mut v {
+                        changed |= weaken_data(item, proto, depth + 1);
+                    }
+                    if changed {
+                        *val = Data::list(v);
+                    }
+                    changed
+                }
+                Data::Record(rec) => {
+                    let mut map = BTreeMap::new();
+                    let mut changed = false;
+                    for (k, v) in rec.iter() {
+                        let mut cloned = v.clone();
+                        changed |= weaken_data(&mut cloned, proto, depth + 1);
+                        map.insert(k.clone(), cloned);
+                    }
+                    if changed {
+                        *val = Data::record(map);
+                    }
+                    changed
+                }
+                _ => false,
+            }
+        }
+
         match impl_fn {
             Data::Closure(mut c) => {
                 for upval in &mut c.captures {
                     if let Upvalue::Strong(cell) = upval {
                         let replacement = {
                             let guard = lock_unpoisoned(cell);
-                            match guard.as_ref() {
-                                Some(Data::ProtocolMethod(pm)) => match &pm.0 {
-                                    ProtocolRef::Strong(p) if p.0.id == proto.0.id => Some(
-                                        Data::protocol_method(ProtocolRef::weak(proto), pm.1.clone()),
-                                    ),
-                                    _ => None,
-                                },
-                                _ => None,
+                            if let Some(mut cloned) = guard.clone() {
+                                if weaken_data(&mut cloned, proto, 0) {
+                                    Some(cloned)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
                             }
                         };
-                        if let Some(weak_method) = replacement {
-                            *upval = Upvalue::Strong(Arc::new(Lock::new(Some(weak_method))));
+                        if let Some(weakened) = replacement {
+                            *upval = Upvalue::Strong(Arc::new(Lock::new(Some(weakened))));
                         }
                     }
                 }

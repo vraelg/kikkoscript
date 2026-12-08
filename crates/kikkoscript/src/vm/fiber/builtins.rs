@@ -66,20 +66,58 @@ fn parse_node_to_summary_data(node: &ParseNode) -> Data {
     Data::record(fields)
 }
 
-fn parse_node_to_adt_data(node: ParseNode) -> Data {
-    let mut caps = BTreeMap::new();
-    for (k, v) in node.captures {
-        caps.insert(Data::string(k), Data::string(v));
+/// Iterative post-order lowering of a [`ParseNode`] tree into nested
+/// `Parse-Node` ADT values so deep parse trees never overflow the Rust stack.
+fn parse_node_to_adt_data(root: ParseNode) -> Data {
+    struct Frame {
+        rule: String,
+        text: String,
+        start: usize,
+        end: usize,
+        captures: BTreeMap<String, String>,
+        pending_children: Vec<ParseNode>,
+        built_children: Vec<Data>,
     }
-    let children: Vec<Data> = node.children.into_iter().map(parse_node_to_adt_data).collect();
-    let mut fields = BTreeMap::new();
-    fields.insert("rule".into(), Data::string(node.rule));
-    fields.insert("text".into(), Data::string(node.text));
-    fields.insert("start".into(), Data::Integer(node.start as i64));
-    fields.insert("end".into(), Data::Integer(node.end as i64));
-    fields.insert("captures".into(), Data::map(caps));
-    fields.insert("children".into(), Data::list(children));
-    Data::label("Parse-Node", Data::record(fields))
+
+    let make_frame = |mut node: ParseNode| {
+        node.children.reverse();
+        Frame {
+            rule: node.rule,
+            text: node.text,
+            start: node.start,
+            end: node.end,
+            captures: node.captures,
+            pending_children: node.children,
+            built_children: Vec::new(),
+        }
+    };
+
+    let mut stack = vec![make_frame(root)];
+    while let Some(top) = stack.last_mut() {
+        if let Some(child) = top.pending_children.pop() {
+            stack.push(make_frame(child));
+            continue;
+        }
+        let frame = stack.pop().unwrap();
+        let mut caps = BTreeMap::new();
+        for (k, v) in frame.captures {
+            caps.insert(Data::string(k), Data::string(v));
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert("rule".into(), Data::string(frame.rule));
+        fields.insert("text".into(), Data::string(frame.text));
+        fields.insert("start".into(), Data::Integer(frame.start as i64));
+        fields.insert("end".into(), Data::Integer(frame.end as i64));
+        fields.insert("captures".into(), Data::map(caps));
+        fields.insert("children".into(), Data::list(frame.built_children));
+        let built = Data::label("Parse-Node", Data::record(fields));
+        if let Some(parent) = stack.last_mut() {
+            parent.built_children.push(built);
+        } else {
+            return built;
+        }
+    }
+    unreachable!("parse_node_to_adt_data stack always starts with root")
 }
 
 fn trace_event_to_data(ev: TraceEvent) -> Data {
@@ -124,7 +162,7 @@ fn extract_grammar_map(
 fn regex_err_to_outcome(err: RegexRuntimeError, op: &str, span: &crate::common::span::Span) -> Result<BuiltinOutcome, Trace> {
     match err {
         RegexRuntimeError::StepBudgetExceeded => Err(Trace::error(
-            "StepBudget",
+            "Budget",
             &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
             vec![span.clone()],
         )),
@@ -161,7 +199,8 @@ impl Fiber {
                 Data::Integer(n) => Ok(n),
                 other => Err(type_err(&format!(
                     "`{}` expects an Int, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -170,7 +209,8 @@ impl Fiber {
                 Data::Float(f) => Ok(f),
                 other => Err(type_err(&format!(
                     "`{}` expects a Float, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -179,7 +219,8 @@ impl Fiber {
                 Data::Rat(r) => Ok(*r),
                 other => Err(type_err(&format!(
                     "`{}` expects a Rat, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -188,7 +229,8 @@ impl Fiber {
                 Data::Bytes(b) => Ok(b),
                 other => Err(type_err(&format!(
                     "`{}` expects Bytes, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -197,7 +239,8 @@ impl Fiber {
                 Data::FloatArray(v) => Ok(v),
                 other => Err(type_err(&format!(
                     "`{}` expects an F64Array, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -206,7 +249,8 @@ impl Fiber {
                 Data::String(s) => Ok(s.into_string()),
                 other => Err(type_err(&format!(
                     "`{}` expects a String, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -220,7 +264,8 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`{}` expects a 2-tuple, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -235,7 +280,8 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`{}` expects a 3-tuple, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -329,10 +375,11 @@ impl Fiber {
                     *sb = budget;
                 }
                 match res {
-                    Ok(Some(m)) => Ok(BuiltinOutcome::Value(Data::label(
-                        "Some",
-                        regex_match_to_data(m),
-                    ))),
+                    Ok(Some(m)) => {
+                        let out = Data::label("Some", regex_match_to_data(m));
+                        self.charge_host_value(&out)?;
+                        Ok(BuiltinOutcome::Value(out))
+                    }
                     Ok(None) => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
                     Err(e) => regex_err_to_outcome(e, "regex-match", &span),
                 }
@@ -342,7 +389,7 @@ impl Fiber {
                 let Data::Regex(rx) = rx_data else {
                     return Err(type_err(&format!(
                         "`regex-find-all` expects a Regex, found '{}'",
-                        rx_data
+                        rx_data.format_preview(256)
                     )));
                 };
                 let text = expect_str(txt_data, "regex-find-all")?;
@@ -354,7 +401,9 @@ impl Fiber {
                 match res {
                     Ok(ms) => {
                         let items: Vec<Data> = ms.into_iter().map(regex_match_to_data).collect();
-                        Ok(BuiltinOutcome::Value(Data::list(items)))
+                        let out = Data::list(items);
+                        self.charge_host_value(&out)?;
+                        Ok(BuiltinOutcome::Value(out))
                     }
                     Err(e) => regex_err_to_outcome(e, "regex-find-all", &span),
                 }
@@ -364,7 +413,7 @@ impl Fiber {
                 let Data::Regex(rx) = rx_data else {
                     return Err(type_err(&format!(
                         "`regex-replace` expects a Regex, found '{}'",
-                        rx_data
+                        rx_data.format_preview(256)
                     )));
                 };
                 let text = expect_str(txt_data, "regex-replace")?;
@@ -393,10 +442,11 @@ impl Fiber {
                     *sb = budget;
                 }
                 match res {
-                    Ok((Some(node), _)) => Ok(BuiltinOutcome::Value(Data::label(
-                        "Some",
-                        parse_node_to_summary_data(&node),
-                    ))),
+                    Ok((Some(node), _)) => {
+                        let out = Data::label("Some", parse_node_to_summary_data(&node));
+                        self.charge_host_value(&out)?;
+                        Ok(BuiltinOutcome::Value(out))
+                    }
                     Ok((None, _)) => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
                     Err(e) => regex_err_to_outcome(e, "grammar-parse", &span),
                 }
@@ -412,10 +462,11 @@ impl Fiber {
                     *sb = budget;
                 }
                 match res {
-                    Ok((Some(node), _)) => Ok(BuiltinOutcome::Value(Data::label(
-                        "Some",
-                        parse_node_to_adt_data(node),
-                    ))),
+                    Ok((Some(node), _)) => {
+                        let out = Data::label("Some", parse_node_to_adt_data(node));
+                        self.charge_host_value(&out)?;
+                        Ok(BuiltinOutcome::Value(out))
+                    }
                     Ok((None, _)) => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
                     Err(e) => regex_err_to_outcome(e, "grammar-parse-tree", &span),
                 }
@@ -438,10 +489,9 @@ impl Fiber {
                         };
                         let ev_list: Vec<Data> =
                             events.into_iter().map(trace_event_to_data).collect();
-                        Ok(BuiltinOutcome::Value(Data::tuple(vec![
-                            node_val,
-                            Data::list(ev_list),
-                        ])))
+                        let out = Data::tuple(vec![node_val, Data::list(ev_list)]);
+                        self.charge_host_value(&out)?;
+                        Ok(BuiltinOutcome::Value(out))
                     }
                     Err(e) => regex_err_to_outcome(e, "grammar-trace", &span),
                 }

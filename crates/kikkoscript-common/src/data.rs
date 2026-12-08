@@ -1804,6 +1804,23 @@ impl Data {
         Ok(out)
     }
 
+    /// Formats a bounded human-readable preview (at most `max_bytes` bytes plus
+    /// `"..."`) for VM, builtin, and host error diagnostics so hostile DAGs or
+    /// huge collections can never DoS error formatting.
+    pub fn format_preview(&self, max_bytes: usize) -> String {
+        let mut out = String::new();
+        match self.write_iterative(&mut out, Some(max_bytes)) {
+            Ok(()) => out,
+            Err(()) => {
+                while out.len() > max_bytes || !out.is_char_boundary(out.len()) {
+                    out.pop();
+                }
+                out.push_str("...");
+                out
+            }
+        }
+    }
+
     fn write_iterative<W: FmtWrite>(
         &self,
         out: &mut W,
@@ -1815,6 +1832,7 @@ impl Data {
             Val(&'a Data),
         }
 
+        let cap_opt = max_bytes.map(|l| l.saturating_add(2));
         let mut written = 0usize;
         let mut push_str = |s: &str, out: &mut W| -> core::result::Result<(), ()> {
             written = written.saturating_add(s.len());
@@ -1883,8 +1901,13 @@ impl Data {
                     }
                     Data::Unit => push_str("()", out)?,
                     Data::Tuple(t) => {
+                        let cap = cap_opt;
+                        let len = cap.map_or(t.len(), |c| t.len().min(c));
+                        if cap.is_some_and(|c| t.len() > c) {
+                            stack.push(Task::Lit("..."));
+                        }
                         stack.push(Task::Lit(")"));
-                        for (idx, item) in t.iter().enumerate().rev() {
+                        for (idx, item) in t.iter().take(len).enumerate().rev() {
                             stack.push(Task::Val(item));
                             if idx > 0 {
                                 stack.push(Task::Lit(", "));
@@ -1893,8 +1916,13 @@ impl Data {
                         stack.push(Task::Lit("("));
                     }
                     Data::List(items) => {
+                        let cap = cap_opt;
+                        let len = cap.map_or(items.len(), |c| items.len().min(c));
+                        if cap.is_some_and(|c| items.len() > c) {
+                            stack.push(Task::Lit("..."));
+                        }
                         stack.push(Task::Lit("]"));
-                        for (idx, item) in items.iter().enumerate().rev() {
+                        for (idx, item) in items.iter().take(len).enumerate().rev() {
                             stack.push(Task::Val(item));
                             if idx > 0 {
                                 stack.push(Task::Lit(", "));
@@ -1903,7 +1931,11 @@ impl Data {
                         stack.push(Task::Lit("["));
                     }
                     Data::Record(fields) => {
-                        let entries: Vec<(&String, &Data)> = fields.iter().collect();
+                        let cap = cap_opt;
+                        let entries: Vec<(&String, &Data)> = match cap {
+                            Some(c) => fields.iter().take(c).collect(),
+                            None => fields.iter().collect(),
+                        };
                         stack.push(Task::Lit(" }"));
                         for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
                             stack.push(Task::Val(v));
@@ -1916,7 +1948,11 @@ impl Data {
                         stack.push(Task::Lit("{ "));
                     }
                     Data::Map(entries) => {
-                        let items: Vec<(&Data, &Data)> = entries.iter().collect();
+                        let cap = cap_opt;
+                        let items: Vec<(&Data, &Data)> = match cap {
+                            Some(c) => entries.iter().take(c).collect(),
+                            None => entries.iter().collect(),
+                        };
                         stack.push(Task::Lit(" }"));
                         for (idx, (k, v)) in items.into_iter().enumerate().rev() {
                             stack.push(Task::Val(v));
@@ -1929,7 +1965,11 @@ impl Data {
                         stack.push(Task::Lit("{ "));
                     }
                     Data::Set(items) => {
-                        let elems: Vec<&Data> = items.iter().collect();
+                        let cap = cap_opt;
+                        let elems: Vec<&Data> = match cap {
+                            Some(c) => items.iter().take(c).collect(),
+                            None => items.iter().collect(),
+                        };
                         stack.push(Task::Lit(" }"));
                         for (idx, item) in elems.into_iter().enumerate().rev() {
                             stack.push(Task::Val(item));
@@ -2330,6 +2370,8 @@ mod tests {
         assert_eq!(dag.cmp(&dag.clone()), Ordering::Equal);
         // Bounded formatter halts cleanly well before 2^45 expansion.
         assert!(dag.format_bounded(1024).is_err());
+        let preview = dag.format_preview(128);
+        assert!(preview.len() <= 131 && preview.ends_with("..."));
 
         // 2. 40,000-deep nested Label + List drops & compares without stack overflow.
         let mut deep_a = Data::Integer(7);

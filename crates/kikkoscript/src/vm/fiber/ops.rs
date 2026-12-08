@@ -60,7 +60,8 @@ impl Fiber {
                 "Pattern Matching",
                 &format!(
                     "The data '{}' does not match the expected data '{}'",
-                    data, expected
+                    data.format_preview(256),
+                    expected.format_preview(256)
                 ),
                 vec![self.current_span()],
             ));
@@ -80,7 +81,11 @@ impl Fiber {
             other => {
                 return Err(Trace::error(
                     "Pattern Matching",
-                    &format!("The data '{}' does not match the Label '{}'", other, kind),
+                    &format!(
+                        "The data '{}' does not match the Label '{}'",
+                        other.format_preview(256),
+                        kind
+                    ),
                     vec![self.current_span()],
                 ))
             }
@@ -100,7 +105,7 @@ impl Fiber {
                         "Indexing",
                         &format!(
                             "The tuple '{}' is of length {}, so the index {} is out-of-bounds",
-                            self.stack.peek_data(),
+                            self.stack.peek_data().format_preview(256),
                             t.len(),
                             index
                         ),
@@ -112,7 +117,7 @@ impl Fiber {
             other => {
                 return Err(Trace::error(
                     "Pattern Matching",
-                    &format!("The data '{}' is not a tuple", other),
+                    &format!("The data '{}' is not a tuple", other.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -182,7 +187,7 @@ impl Fiber {
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
-                    &format!("Cannot add '{}' and '{}'", l, r),
+                    &format!("Cannot add '{}' and '{}'", l.format_preview(256), r.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -217,7 +222,7 @@ impl Fiber {
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
-                    &format!("Cannot subtract '{}' from '{}'", r, l),
+                    &format!("Cannot subtract '{}' from '{}'", r.format_preview(256), l.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -247,7 +252,7 @@ impl Fiber {
             other => {
                 return Err(Trace::error(
                     "Type",
-                    &format!("Cannot negate '{}'", other),
+                    &format!("Cannot negate '{}'", other.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -282,7 +287,7 @@ impl Fiber {
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
-                    &format!("Cannot multiply '{}' and '{}'", l, r),
+                    &format!("Cannot multiply '{}' and '{}'", l.format_preview(256), r.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -359,7 +364,7 @@ impl Fiber {
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
-                    &format!("Cannot divide '{}' by '{}'", l, r),
+                    &format!("Cannot divide '{}' by '{}'", l.format_preview(256), r.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -421,7 +426,7 @@ impl Fiber {
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
-                    &format!("Cannot take remainder of '{}' by '{}'", l, r),
+                    &format!("Cannot take remainder of '{}' by '{}'", l.format_preview(256), r.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -493,7 +498,7 @@ impl Fiber {
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
-                    &format!("Cannot raise '{}' to the power of '{}'", l, r),
+                    &format!("Cannot raise '{}' to the power of '{}'", l.format_preview(256), r.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -531,7 +536,7 @@ impl Fiber {
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
-                    &format!("Cannot compare '{}' and '{}'", l, r),
+                    &format!("Cannot compare '{}' and '{}'", l.format_preview(256), r.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -586,7 +591,7 @@ impl Fiber {
                 "Type",
                 &format!(
                     "Condition in `if` expression must be a Boolean, found '{}'",
-                    other
+                    other.format_preview(256)
                 ),
                 vec![self.current_span()],
             )),
@@ -693,7 +698,7 @@ impl Fiber {
                         "Indexing",
                         &format!(
                             "The list '{}' has length {}, so index {} is out of bounds",
-                            self.stack.peek_data(),
+                            self.stack.peek_data().format_preview(256),
                             list.len(),
                             index
                         ),
@@ -705,7 +710,7 @@ impl Fiber {
             other => {
                 return Err(Trace::error(
                     "Pattern Matching",
-                    &format!("The data '{}' is not a list", other),
+                    &format!("The data '{}' is not a list", other.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -724,7 +729,7 @@ impl Fiber {
                         "Pattern Matching",
                         &format!(
                             "The list '{}' has length {}, fewer than {} required elements",
-                            self.stack.peek_data(),
+                            self.stack.peek_data().format_preview(256),
                             list.len(),
                             start
                         ),
@@ -736,7 +741,7 @@ impl Fiber {
             other => {
                 return Err(Trace::error(
                     "Pattern Matching",
-                    &format!("The data '{}' is not a list", other),
+                    &format!("The data '{}' is not a list", other.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -808,7 +813,7 @@ impl Fiber {
                     "Record",
                     &format!(
                         "Cannot spread non-record '{}' inside `{{ ..base, ... }}`",
-                        other
+                        other.format_preview(256)
                     ),
                     vec![self.current_span()],
                 ))
@@ -845,7 +850,7 @@ impl Fiber {
             (other, Data::String(key)) => {
                 return Err(Trace::error(
                     "Field",
-                    &format!("Cannot access field `{}` on non-record '{}'", key, other),
+                    &format!("Cannot access field `{}` on non-record '{}'", key, other.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }
@@ -888,7 +893,7 @@ impl Fiber {
             (other, Data::String(_)) => {
                 return Err(Trace::error(
                     "Pattern Matching",
-                    &format!("The data '{}' is not a record", other),
+                    &format!("The data '{}' is not a record", other.format_preview(256)),
                     vec![self.current_span()],
                 ))
             }

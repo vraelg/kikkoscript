@@ -31,14 +31,13 @@ impl RecGroup {
         })
     }
 
-    /// Stores `data` into `slot`, stripping any strong reference back to
-    /// `self_arc` so `RecGroup` remains strictly acyclical.
+    /// Stores `data` into `slot`, recursively stripping any strong reference
+    /// back to `self_arc` (including closures nested inside records, tuples,
+    /// lists, and labels) so `RecGroup` remains strictly acyclical.
     /// Drops any replaced value *after* releasing the lock guard so custom
     /// `Drop` hooks cannot re-enter the same `Lock`.
     pub fn store_stripped(self_arc: &Arc<RecGroup>, slot: usize, mut data: Data) {
-        if let Data::Closure(ref mut closure) = data {
-            closure.rec_groups.retain(|g| !Arc::ptr_eq(g, self_arc));
-        }
+        Self::strip_rec_group(&mut data, self_arc, 0);
         let old = {
             let mut guard = lock_unpoisoned(&self_arc.slots);
             core::mem::replace(&mut guard[slot], Some(data))
@@ -46,15 +45,94 @@ impl RecGroup {
         drop(old);
     }
 
-    /// Loads `slot`, attaching a strong ownership handle to `self_arc` on any
-    /// returned `Data::Closure` so the caller keeps the group alive for as long
-    /// as the closure remains reachable.
+    fn strip_rec_group(data: &mut Data, self_arc: &Arc<RecGroup>, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match data {
+            Data::Closure(closure) => {
+                closure.rec_groups.retain(|g| !Arc::ptr_eq(g, self_arc));
+            }
+            Data::Label(lbl) => {
+                let mut inner = lbl.1.clone();
+                Self::strip_rec_group(&mut inner, self_arc, depth + 1);
+                *data = Data::label(lbl.0.clone(), inner);
+            }
+            Data::Tuple(elems) => {
+                let mut v = elems.to_vec();
+                for item in &mut v {
+                    Self::strip_rec_group(item, self_arc, depth + 1);
+                }
+                *data = Data::tuple(v);
+            }
+            Data::List(items) => {
+                let mut v = items.to_vec();
+                for item in &mut v {
+                    Self::strip_rec_group(item, self_arc, depth + 1);
+                }
+                *data = Data::list(v);
+            }
+            Data::Record(rec) => {
+                let mut map = alloc::collections::BTreeMap::new();
+                for (k, v) in rec.iter() {
+                    let mut cloned = v.clone();
+                    Self::strip_rec_group(&mut cloned, self_arc, depth + 1);
+                    map.insert(k.clone(), cloned);
+                }
+                *data = Data::record(map);
+            }
+            _ => {}
+        }
+    }
+
+    /// Loads `slot`, recursively attaching a strong ownership handle to
+    /// `self_arc` on any returned `Data::Closure` (including inside containers)
+    /// so the caller keeps the group alive for as long as the closure remains
+    /// reachable.
     pub fn load_with_owner(self_arc: &Arc<RecGroup>, slot: usize) -> Option<Data> {
         let mut data = lock_unpoisoned(&self_arc.slots)[slot].clone()?;
-        if let Data::Closure(ref mut closure) = data {
-            closure.retain_rec_group(Arc::clone(self_arc));
-        }
+        Self::retain_rec_group_in_data(&mut data, self_arc, 0);
         Some(data)
+    }
+
+    fn retain_rec_group_in_data(data: &mut Data, self_arc: &Arc<RecGroup>, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match data {
+            Data::Closure(closure) => {
+                closure.retain_rec_group(Arc::clone(self_arc));
+            }
+            Data::Label(lbl) => {
+                let mut inner = lbl.1.clone();
+                Self::retain_rec_group_in_data(&mut inner, self_arc, depth + 1);
+                *data = Data::label(lbl.0.clone(), inner);
+            }
+            Data::Tuple(elems) => {
+                let mut v = elems.to_vec();
+                for item in &mut v {
+                    Self::retain_rec_group_in_data(item, self_arc, depth + 1);
+                }
+                *data = Data::tuple(v);
+            }
+            Data::List(items) => {
+                let mut v = items.to_vec();
+                for item in &mut v {
+                    Self::retain_rec_group_in_data(item, self_arc, depth + 1);
+                }
+                *data = Data::list(v);
+            }
+            Data::Record(rec) => {
+                let mut map = alloc::collections::BTreeMap::new();
+                for (k, v) in rec.iter() {
+                    let mut cloned = v.clone();
+                    Self::retain_rec_group_in_data(&mut cloned, self_arc, depth + 1);
+                    map.insert(k.clone(), cloned);
+                }
+                *data = Data::record(map);
+            }
+            _ => {}
+        }
     }
 }
 
