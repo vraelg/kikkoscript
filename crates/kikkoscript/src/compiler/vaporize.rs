@@ -177,9 +177,13 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
             | Base::Lit(_)
             | Base::Effect(_, _)
             | Base::Builtin(_)
-            | Base::TypeDecl(_)
             | Base::Trait(_)
             | Base::Use(_) => {}
+            Base::TypeDecl(td) => {
+                if let crate::construct::tree::TypeDeclBody::Contract { predicate, .. } = &td.body {
+                    collect_captured_locals(predicate, captured);
+                }
+            }
             Base::Impl(decl) => {
                 for (_, _, expr) in &decl.methods {
                     collect_captured_locals(expr, captured);
@@ -270,9 +274,13 @@ fn number_symbol_sites(
             | Base::Label(_, _)
             | Base::Effect(_, _)
             | Base::Builtin(_)
-            | Base::TypeDecl(_)
             | Base::Trait(_)
             | Base::Use(_) => {}
+            Base::TypeDecl(td) => {
+                if let crate::construct::tree::TypeDeclBody::Contract { predicate, .. } = &td.body {
+                    number_symbol_sites(predicate, site_ids, next_site);
+                }
+            }
             Base::Impl(decl) => {
                 for (_, _, expr) in &decl.methods {
                     number_symbol_sites(expr, site_ids, next_site);
@@ -367,8 +375,18 @@ fn analyze_backward(
             | Base::Lit(_)
             | Base::Label(_, _)
             | Base::Builtin(_)
-            | Base::TypeDecl(_)
             | Base::Use(_) => {}
+            Base::TypeDecl(td) => {
+                if let crate::construct::tree::TypeDeclBody::Contract {
+                    predicate,
+                    check_sym,
+                    ..
+                } = &td.body
+                {
+                    live.remove(check_sym);
+                    analyze_backward(predicate, scope, captured, site_ids, live, move_sites);
+                }
+            }
             Base::Effect(sym, _) => {
                 live.remove(sym);
             }

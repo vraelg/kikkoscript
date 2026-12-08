@@ -174,7 +174,34 @@ impl Desugarer {
             ),
             Base::Effect(s, name) => Base::Effect(s, name),
             Base::Builtin(b) => Base::Builtin(b),
-            Base::TypeDecl(td) => Base::TypeDecl(td),
+            Base::TypeDecl(td) => {
+                let td = *td;
+                let body = match td.body {
+                    crate::construct::tree::TypeDeclBody::Adt(vs) => {
+                        crate::construct::tree::TypeDeclBody::Adt(vs)
+                    }
+                    crate::construct::tree::TypeDeclBody::Alias(te) => {
+                        crate::construct::tree::TypeDeclBody::Alias(te)
+                    }
+                    crate::construct::tree::TypeDeclBody::Contract {
+                        base,
+                        predicate,
+                        check_sym,
+                        check_field_name,
+                    } => crate::construct::tree::TypeDeclBody::Contract {
+                        base,
+                        predicate: Box::new(self.walk(*predicate)?),
+                        check_sym,
+                        check_field_name,
+                    },
+                };
+                Base::TypeDecl(Box::new(crate::construct::tree::TypeDecl {
+                    name: td.name,
+                    params: td.params,
+                    is_opaque: td.is_opaque,
+                    body,
+                }))
+            }
             Base::Trait(decl) => Base::Trait(decl),
             Base::Impl(impl_decl) => Base::Impl(Box::new(crate::construct::tree::ImplDecl {
                 constraints: impl_decl.constraints,

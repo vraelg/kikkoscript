@@ -115,7 +115,13 @@ fn sst_contains_decimal(sst: &SST) -> bool {
     match sst {
         SST::Base(base) => match base {
             Base::Lit(Lit::Decimal(_)) => true,
-            Base::Lit(_) | Base::Wildcard | Base::Symbol(_) | Base::Builtin(_) | Base::Effect(_, _) | Base::TypeDecl(_) | Base::Trait(_) => false,
+            Base::Lit(_) | Base::Wildcard | Base::Symbol(_) | Base::Builtin(_) | Base::Effect(_, _) | Base::Trait(_) => false,
+            Base::TypeDecl(td) => match &td.body {
+                crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
+                    sst_contains_decimal(&predicate.item)
+                }
+                _ => false,
+            },
             Base::Label(_, _) | Base::Use(_) => false,
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => xs.iter().any(|x| sst_contains_decimal(&x.item)),
             Base::Record(fs) => fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
@@ -153,12 +159,18 @@ pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
     match sst {
         SST::Base(base) => match base {
             Base::Trait(_) | Base::Impl(_) => true,
+            Base::TypeDecl(td) => {
+                td.is_opaque
+                    || matches!(
+                        td.body,
+                        crate::construct::tree::TypeDeclBody::Contract { .. }
+                    )
+            }
             Base::Lit(_)
             | Base::Wildcard
             | Base::Symbol(_)
             | Base::Builtin(_)
             | Base::Effect(_, _)
-            | Base::TypeDecl(_)
             | Base::Label(_, _)
             | Base::Use(_) => false,
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
@@ -271,6 +283,7 @@ pub(crate) fn compile_session_wrapper(
     user_span: Span,
     mut symbols: HashMap<String, SharedSymbol>,
     global_tys: &BTreeMap<String, crate::common::ty::Ty>,
+    env_schemes: &HashMap<String, crate::common::ty::Scheme>,
     float_spans: Option<Arc<HashSet<(usize, usize, usize)>>>,
 ) -> Result<(Arc<Lambda>, Vec<String>), Syntax> {
     let build_lambda = |mut stmts: Vec<Spanned<AST>>,
@@ -338,8 +351,12 @@ pub(crate) fn compile_session_wrapper(
     let check_cst = Desugarer::desugar(check_lambda)?;
     let (check_sst, _check_scope, check_meta) =
         Hoister::hoist_with_meta(check_cst, symbols.clone())?;
-    let (_inferred, _floats, check_plan, _next) =
-        Unifier::check_with_global_tys_and_resolutions(&check_sst, &check_meta, global_tys)?;
+    let (_inferred, _floats, check_plan, _next) = Unifier::check_with_globals_and_env_schemes(
+        &check_sst,
+        &check_meta,
+        global_tys,
+        Some(("__repl_env", env_schemes)),
+    )?;
 
     let constrained_set: HashSet<String> = check_plan
         .constrained_syms
@@ -367,7 +384,12 @@ pub(crate) fn compile_session_wrapper(
     let final_cst = Desugarer::desugar(final_lambda)?;
     let (final_sst, final_scope, final_meta) = Hoister::hoist_with_meta(final_cst, symbols)?;
     let (_inferred, resolved_floats, trait_plan, mut next_sym) =
-        Unifier::check_with_global_tys_and_resolutions(&final_sst, &final_meta, global_tys)?;
+        Unifier::check_with_globals_and_env_schemes(
+            &final_sst,
+            &final_meta,
+            global_tys,
+            Some(("__repl_env", env_schemes)),
+        )?;
     let mut combined = float_spans.map(|s| (*s).clone()).unwrap_or_default();
     combined.extend(resolved_floats);
     let (final_sst, final_scope) =
@@ -380,6 +402,13 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
     match ast {
         AST::Base(base) => match base {
             Base::Trait(_) | Base::Impl(_) => true,
+            Base::TypeDecl(td) => {
+                td.is_opaque
+                    || matches!(
+                        td.body,
+                        crate::construct::tree::TypeDeclBody::Contract { .. }
+                    )
+            }
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 xs.iter().any(|x| ast_contains_trait_or_impl(&x.item))
             }
@@ -432,7 +461,6 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             | Base::Label(_, _)
             | Base::Effect(_, _)
             | Base::Builtin(_)
-            | Base::TypeDecl(_)
             | Base::Use(_) => false,
         },
         AST::Lambda(l) => ast_contains_trait_or_impl(&l.body.item),

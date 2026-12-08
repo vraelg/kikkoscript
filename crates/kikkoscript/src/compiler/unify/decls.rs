@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-use super::{AdtDef, TypeDef, Unifier};
+use super::{AdtDef, ContractKind, DictAccess, TypeDef, Unifier};
 
 impl Unifier {
     /// Lowers a surface [`TypeExpr`] annotation into a unification [`Ty`],
@@ -172,7 +172,12 @@ impl Unifier {
                         }
                         Ok(Ty::Named(name.clone(), resolved))
                     }
-                    TypeDef::Alias { params, target } => {
+                    TypeDef::Alias {
+                        params,
+                        target,
+                        is_opaque,
+                        ..
+                    } => {
                         if args.len() != params.len() {
                             return Err(Syntax::error(
                                 &format!(
@@ -184,6 +189,13 @@ impl Unifier {
                                 &te.span,
                             ));
                         }
+                        let mut resolved = Vec::with_capacity(args.len());
+                        for arg in args {
+                            resolved.push(self.resolve_type_expr(arg)?);
+                        }
+                        if is_opaque {
+                            return Ok(Ty::Named(name.clone(), resolved));
+                        }
                         if self.alias_depth >= 32 {
                             return Err(Syntax::error(
                                 &format!(
@@ -193,10 +205,6 @@ impl Unifier {
                                 &te.span,
                             ));
                         }
-                        let mut resolved = Vec::with_capacity(args.len());
-                        for arg in args {
-                            resolved.push(self.resolve_type_expr(arg)?);
-                        }
                         let mut scope = HashMap::new();
                         for (param, ty) in params.iter().zip(resolved.into_iter()) {
                             scope.insert(*param, ty);
@@ -204,6 +212,47 @@ impl Unifier {
                         self.alias_depth += 1;
                         self.push_ann_scope(scope);
                         let res = self.resolve_type_expr(&target);
+                        self.pop_ann_scope();
+                        self.alias_depth -= 1;
+                        res
+                    }
+                    TypeDef::Contract {
+                        params,
+                        base,
+                        is_opaque,
+                        ..
+                    } => {
+                        if args.len() != params.len() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Contract type `{}` expects {} type argument(s), found {}",
+                                    name,
+                                    params.len(),
+                                    args.len()
+                                ),
+                                &te.span,
+                            ));
+                        }
+                        let mut resolved = Vec::with_capacity(args.len());
+                        for arg in args {
+                            resolved.push(self.resolve_type_expr(arg)?);
+                        }
+                        if is_opaque {
+                            return Ok(Ty::Named(name.clone(), resolved));
+                        }
+                        if self.alias_depth >= 32 {
+                            return Err(Syntax::error(
+                                &format!("Cyclic contract type `{}` detected", name),
+                                &te.span,
+                            ));
+                        }
+                        let mut scope = HashMap::new();
+                        for (param, ty) in params.iter().zip(resolved.into_iter()) {
+                            scope.insert(*param, ty);
+                        }
+                        self.alias_depth += 1;
+                        self.push_ann_scope(scope);
+                        let res = self.resolve_type_expr(&base);
                         self.pop_ann_scope();
                         self.alias_depth -= 1;
                         res
@@ -235,7 +284,152 @@ impl Unifier {
         }
     }
 
-    pub(super) fn register_type_decl(&mut self, td: &TypeDecl, span: &Span) -> Result<(), Syntax> {
+    /// If `name` is an unsealed `opaque type` alias or contract (i.e. we are
+    /// currently inside its defining module), resolves and returns its
+    /// underlying representation type. Returns `None` once sealed outside `mod`.
+    pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
+        let (params, target) = match self.type_defs.get(name)?.clone() {
+            TypeDef::Alias {
+                params,
+                target,
+                is_opaque: true,
+                sealed: false,
+            } => (params, target),
+            TypeDef::Contract {
+                params,
+                base,
+                is_opaque: true,
+                sealed: false,
+                ..
+            } => (params, base),
+            _ => return None,
+        };
+        if params.len() != args.len() || self.alias_depth >= 32 {
+            return None;
+        }
+        let mut scope = HashMap::new();
+        for (p, a) in params.iter().zip(args.iter()) {
+            scope.insert(*p, a.clone());
+        }
+        self.alias_depth += 1;
+        self.push_ann_scope(scope);
+        let res = self.resolve_type_expr(&target).ok();
+        self.pop_ann_scope();
+        self.alias_depth -= 1;
+        res
+    }
+
+    /// Returns `true` if `name` is an unsealed opaque alias/contract whose
+    /// underlying type expression contains a union or closed effect row.
+    pub(super) fn is_unsealed_bidirectional_opaque(&self, name: &str) -> bool {
+        fn te_needs_bidir(te: &TypeExpr) -> bool {
+            match te {
+                TypeExpr::Union(_) => true,
+                TypeExpr::Function { arg, ret, effects } => {
+                    matches!(
+                        effects,
+                        Some(spec) if matches!(spec.tail, TypeEffectTail::Closed)
+                    ) || te_needs_bidir(&arg.item)
+                        || te_needs_bidir(&ret.item)
+                }
+                TypeExpr::Tuple(xs) => xs.iter().any(|x| te_needs_bidir(&x.item)),
+                TypeExpr::List(inner) => te_needs_bidir(&inner.item),
+                TypeExpr::Record { fields, .. } => {
+                    fields.iter().any(|(_, f)| te_needs_bidir(&f.item))
+                }
+                TypeExpr::Named(_, args) => args.iter().any(|a| te_needs_bidir(&a.item)),
+                TypeExpr::Constrained { ty, .. } => te_needs_bidir(&ty.item),
+                _ => false,
+            }
+        }
+        match self.type_defs.get(name) {
+            Some(TypeDef::Alias {
+                target,
+                is_opaque: true,
+                sealed: false,
+                ..
+            }) => te_needs_bidir(&target.item),
+            Some(TypeDef::Contract {
+                base,
+                is_opaque: true,
+                sealed: false,
+                ..
+            }) => te_needs_bidir(&base.item),
+            _ => false,
+        }
+    }
+
+    /// Collects the ordered boundary contract chain (outermost-base first) for
+    /// a surface [`TypeExpr`], chasing transparent aliases and chained contracts.
+    ///
+    /// When `check_opaque` is `true` (value introduction: ascription, binding,
+    /// return, or ADT constructor), unsealed `opaque` contracts inside their
+    /// defining module are enforced. When `check_opaque` is `false` (parameter
+    /// consumption), `opaque` contracts are skipped so consumers of already-
+    /// validated opaque types remain pure `/ {}`.
+    pub(super) fn contract_chain_for_type_expr(
+        &self,
+        te: &TypeExpr,
+        check_opaque: bool,
+    ) -> Vec<(String, DictAccess)> {
+        fn go(
+            u: &Unifier,
+            te: &TypeExpr,
+            check_opaque: bool,
+            depth: usize,
+            out: &mut Vec<(String, DictAccess)>,
+        ) {
+            if depth >= 8 {
+                return;
+            }
+            match te {
+                TypeExpr::Constrained { ty, .. } => go(u, &ty.item, check_opaque, depth + 1, out),
+                TypeExpr::Named(name, _) => match u.type_defs.get(name) {
+                    Some(TypeDef::Alias {
+                        is_opaque: false,
+                        target,
+                        ..
+                    }) => go(u, &target.item, check_opaque, depth + 1, out),
+                    Some(TypeDef::Contract {
+                        base,
+                        is_opaque,
+                        sealed,
+                        check_access,
+                        ..
+                    }) => {
+                        if *is_opaque && (!check_opaque || *sealed) {
+                            return;
+                        }
+                        go(u, &base.item, check_opaque, depth + 1, out);
+                        if !out.iter().any(|(n, _)| n == name) {
+                            out.push((name.clone(), check_access.clone()));
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        go(self, te, check_opaque, 0, &mut out);
+        out
+    }
+
+    /// Returns the raw payload [`TypeExpr`] of a declared ADT constructor, if
+    /// `tag` belongs to an in-scope ADT and takes a payload.
+    pub(super) fn adt_ctor_payload_type_expr(&self, tag: &str) -> Option<Spanned<TypeExpr>> {
+        let adt_name = self.ctor_to_adt.get(tag)?;
+        match self.type_defs.get(adt_name) {
+            Some(TypeDef::Adt(adt)) => adt.constructors.get(tag).cloned().flatten(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn register_type_decl(
+        &mut self,
+        td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
         if matches!(
             td.name.as_str(),
             "Int" | "Float" | "Rat" | "Bool" | "String" | "Bytes" | "F64Array" | "Regex" | "Map" | "Set"
@@ -261,6 +455,8 @@ impl Unifier {
                         params: td.params.clone(),
                         constructors,
                         ctor_order,
+                        is_opaque: td.is_opaque,
+                        sealed: false,
                     }),
                 );
             }
@@ -270,6 +466,27 @@ impl Unifier {
                     TypeDef::Alias {
                         params: td.params.clone(),
                         target: target.clone(),
+                        is_opaque: td.is_opaque,
+                        sealed: false,
+                    },
+                );
+            }
+            TypeDeclBody::Contract {
+                base,
+                check_sym,
+                check_field_name,
+                ..
+            } => {
+                self.type_defs.insert(
+                    td.name.clone(),
+                    TypeDef::Contract {
+                        params: td.params.clone(),
+                        base: base.clone(),
+                        is_opaque: td.is_opaque,
+                        sealed: false,
+                        check_access: DictAccess::Local(*check_sym),
+                        check_field_name: check_field_name.clone(),
+                        kind: ContractKind::Fn,
                     },
                 );
             }
@@ -277,7 +494,11 @@ impl Unifier {
         Ok(())
     }
 
-    pub(super) fn validate_type_decl(&mut self, td: &TypeDecl, _span: &Span) -> Result<(), Syntax> {
+    pub(super) fn validate_type_decl(
+        &mut self,
+        td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
+        _span: &Span,
+    ) -> Result<(), Syntax> {
         let mut scope = HashMap::new();
         for &p in &td.params {
             scope.insert(p, self.fresh_ty_var(VarKind::Any));
@@ -297,15 +518,84 @@ impl Unifier {
                 out
             }
             TypeDeclBody::Alias(target) => self.resolve_type_expr(target).map(|_| ()),
+            TypeDeclBody::Contract { base, .. } => self.resolve_type_expr(base).map(|_| ()),
         };
         self.pop_ann_scope();
         res
     }
 
+    /// Type-checks the `where` predicate (or `Qr{...}` regex) of a boundary
+    /// contract declaration and records its [`ContractKind`] in [`TraitPlan`].
+    pub(super) fn infer_contract_decl(
+        &mut self,
+        td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
+        eff: &EffectRow,
+        _span: &Span,
+    ) -> Result<(), Syntax> {
+        let TypeDeclBody::Contract {
+            base,
+            predicate,
+            check_sym,
+            ..
+        } = &td.body
+        else {
+            return Ok(());
+        };
+
+        let mut scope = HashMap::new();
+        for (idx, &p) in td.params.iter().enumerate() {
+            scope.insert(p, self.fresh_skolem(&format!("c{}", idx)));
+        }
+        self.push_ann_scope(scope);
+        let base_ty_res = self.resolve_type_expr(base);
+        self.pop_ann_scope();
+        let base_ty = base_ty_res?;
+
+        let pred_ty = self.infer(predicate, eff)?;
+        let kind = if matches!(self.prune_ty(&pred_ty), Ty::Regex) {
+            if self.unify(&base_ty, &Ty::String, &base.span).is_err() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Regex boundary contract for `{}` requires base type `String`, found `{}`",
+                        td.name,
+                        self.resolve_ty(&base_ty)
+                    ),
+                    &base.span,
+                ));
+            }
+            ContractKind::Regex
+        } else {
+            let allowed_eff = EffectRow::Extend {
+                tag: EffectTag::condition(),
+                tail: Box::new(EffectRow::Empty),
+            };
+            let expected_pred = Ty::Function {
+                arg: Box::new(base_ty),
+                ret: Box::new(Ty::Bool),
+                effect: allowed_eff,
+            };
+            self.check_subtype(&pred_ty, &expected_pred, &predicate.span)?;
+            ContractKind::Fn
+        };
+
+        self.trait_plan.contract_defs.insert(*check_sym, kind);
+        if let Some(TypeDef::Contract { kind: ref mut k, .. }) = self.type_defs.get_mut(&td.name) {
+            *k = kind;
+        }
+        // Bind `check_sym` so module export records include `__contract_*` cleanly.
+        self.env.insert(*check_sym, Scheme::mono(Ty::Unit));
+        Ok(())
+    }
+
     /// Instantiates a declared ADT constructor with fresh type parameters,
     /// returning `Some((payload_ty, adt_ty, is_nullary))` or `None` if `tag` is
-    /// an unbound open nominal label.
-    pub(super) fn instantiate_adt_ctor(&mut self, tag: &str) -> Result<Option<(Ty, Ty, bool)>, Syntax> {
+    /// an unbound open nominal label. Rejects sealed `opaque type` constructors
+    /// outside their defining module.
+    pub(super) fn instantiate_adt_ctor(
+        &mut self,
+        tag: &str,
+        span: &Span,
+    ) -> Result<Option<(Ty, Ty, bool)>, Syntax> {
         let adt_name = match self.ctor_to_adt.get(tag) {
             Some(name) => name.clone(),
             None => return Ok(None),
@@ -314,6 +604,15 @@ impl Unifier {
             Some(TypeDef::Adt(def)) => def.clone(),
             _ => return Ok(None),
         };
+        if adt.is_opaque && adt.sealed {
+            return Err(Syntax::error(
+                &format!(
+                    "Cannot construct or pattern-match opaque type `{}` outside its defining module",
+                    adt.name
+                ),
+                span,
+            ));
+        }
         let mut param_tys = Vec::with_capacity(adt.params.len());
         let mut scope = HashMap::new();
         for &p in &adt.params {
@@ -339,6 +638,8 @@ impl Unifier {
 
     /// Instantiates all constructors of `adt_name` with concrete `type_args`
     /// for Maranget exhaustiveness checking (`exhaust::check_match`).
+    /// Sealed `opaque` ADTs return `None` so external `match` expressions treat
+    /// them as opaque and require a wildcard arm without leaking internal tags.
     pub(super) fn resolve_adt_ctors_for_exhaust(
         &mut self,
         adt_name: &str,
@@ -348,6 +649,9 @@ impl Unifier {
             Some(TypeDef::Adt(def)) => def.clone(),
             _ => return None,
         };
+        if adt.is_opaque && adt.sealed {
+            return None;
+        }
         if adt.params.len() != type_args.len() {
             return None;
         }
@@ -391,9 +695,12 @@ pub(super) fn is_non_expansive(sst: &Spanned<SST>) -> bool {
             | Base::Label(_, _)
             | Base::Effect(_, _)
             | Base::Builtin(_)
-            | Base::TypeDecl(_)
             | Base::Trait(_)
             | Base::Impl(_) => true,
+            Base::TypeDecl(td) => match &td.body {
+                TypeDeclBody::Contract { predicate, .. } => is_non_expansive(predicate),
+                _ => true,
+            },
             Base::TypeAscribe(e, _) => is_non_expansive(e),
             Base::Tuple(xs) | Base::List(xs) => xs.iter().all(is_non_expansive),
             Base::Record(fs) => fs.iter().all(|(_, v)| is_non_expansive(v)),
@@ -471,9 +778,13 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
             | Base::Label(_, _)
             | Base::Effect(_, _)
             | Base::Builtin(_)
-            | Base::TypeDecl(_)
             | Base::Trait(_)
             | Base::Use(_) => {}
+            Base::TypeDecl(td) => {
+                if let TypeDeclBody::Contract { predicate, .. } = &td.body {
+                    collect_sst_refs(predicate, refs);
+                }
+            }
             Base::Impl(impl_decl) => {
                 for (_, _, expr) in &impl_decl.methods {
                     collect_sst_refs(expr, refs);

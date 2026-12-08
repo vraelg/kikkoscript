@@ -73,12 +73,21 @@ impl Unifier {
                 // constructor or an unbound open nominal tag.
                 Base::Label(_, name) => {
                     if let Some((payload_ty, adt_ty, is_nullary)) =
-                        self.instantiate_adt_ctor(name)?
+                        self.instantiate_adt_ctor(name, span)?
                     {
                         if is_nullary {
                             return Ok(adt_ty);
                         } else {
                             let fn_eff = self.fresh_effect_row();
+                            if let Some(payload_te) = self.adt_ctor_payload_type_expr(name) {
+                                let checks = self.contract_chain_for_type_expr(&payload_te.item, true);
+                                if !checks.is_empty() {
+                                    self.add_effect_tag(&fn_eff, EffectTag::condition(), span)?;
+                                    self.trait_plan
+                                        .contract_ctor_fn_sites
+                                        .insert(span.key(), (name.clone(), checks));
+                                }
+                            }
                             return Ok(Ty::Function {
                                 arg: Box::new(payload_ty),
                                 ret: Box::new(adt_ty),
@@ -261,6 +270,7 @@ impl Unifier {
                 Base::TypeDecl(td) => {
                     self.register_type_decl(td, span)?;
                     self.validate_type_decl(td, span)?;
+                    self.infer_contract_decl(td, eff, span)?;
                     Ok(Ty::Unit)
                 }
 
@@ -276,6 +286,13 @@ impl Unifier {
 
                 Base::TypeAscribe(expr, ty_expr) => {
                     let ann_ty = self.resolve_type_expr(ty_expr)?;
+                    let checks = self.contract_chain_for_type_expr(&ty_expr.item, true);
+                    if !checks.is_empty() {
+                        self.add_effect_tag(eff, EffectTag::condition(), &ty_expr.span)?;
+                        self.trait_plan
+                            .contract_ascribe_sites
+                            .insert(span.key(), checks);
+                    }
                     if self.ty_needs_bidirectional(&ann_ty) {
                         self.check_expr(expr, &ann_ty, eff)?;
                     } else {
@@ -468,7 +485,7 @@ impl Unifier {
                                 let ann_ty = self.resolve_type_expr(ann);
                                 self.pop_ann_scope();
                                 let ann_ty = ann_ty?;
-                                if self.ty_needs_bidirectional(&ann_ty) {
+                                let ty = if self.ty_needs_bidirectional(&ann_ty) {
                                     self.check_expr(expr, &ann_ty, eff)?;
                                     ann_ty
                                 } else {
@@ -478,9 +495,18 @@ impl Unifier {
                                         ann_ty
                                     } else {
                                         self.unify(&inferred, &ann_ty, &ann.span)?;
-                                        inferred
+                                        ann_ty
                                     }
+                                };
+                                let checks = self.contract_chain_for_type_expr(&ann.item, true);
+                                if !checks.is_empty() {
+                                    self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
+                                    self.trait_plan
+                                        .contract_assign_sites
+                                        .insert(pat.span.key(), checks);
                                 }
+                                self.attach_fn_type_contracts(expr, &ann.item, &ty, &ann.span)?;
+                                ty
                             } else {
                                 self.infer(expr, eff)?
                             };
@@ -629,6 +655,32 @@ impl Unifier {
                                 }
                             }
                         }
+                        // Also propagate module-exported boundary contract access paths.
+                        for (cname, (field_name, _kind)) in &mt.contracts {
+                            let access = match &expr.item {
+                                SST::Base(Base::Symbol(mod_sym)) => {
+                                    super::DictAccess::ModuleField(*mod_sym, field_name.clone())
+                                }
+                                SST::Base(Base::Field(outer, seg)) => {
+                                    if let SST::Base(Base::Symbol(outer_sym)) = &outer.item {
+                                        super::DictAccess::NestedModuleField(
+                                            *outer_sym,
+                                            seg.clone(),
+                                            field_name.clone(),
+                                        )
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                _ => continue,
+                            };
+                            if let Some(super::TypeDef::Contract {
+                                check_access, ..
+                            }) = self.type_defs.get_mut(cname)
+                            {
+                                *check_access = access;
+                            }
+                        }
                     }
                     return Ok(());
                 }
@@ -662,11 +714,45 @@ impl Unifier {
                     }
                     self.unify(&existing.ty, &rhs_ty, &pat.span)?;
                 }
+                let mut checks = self
+                    .mut_sym_contracts
+                    .get(&sym)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(ann) = ty_ann {
+                    for c in self.contract_chain_for_type_expr(&ann.item, true) {
+                        if !checks.iter().any(|(n, _)| n == &c.0) {
+                            checks.push(c);
+                        }
+                    }
+                }
+                if !checks.is_empty() {
+                    self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
+                    self.trait_plan
+                        .contract_assign_sites
+                        .insert(pat.span.key(), checks);
+                }
                 return Ok(());
             }
 
             let is_mut = self.mutable_symbols.contains(&sym);
-            let non_exp = !is_mut && is_non_expansive(expr);
+            // Preserve polymorphic schemes when re-binding a statically known
+            // module field (`f = m.id`, or REPL wrapper `assert-eq = __repl_env.assert-eq`).
+            if !is_mut && ty_ann.is_none() {
+                if let SST::Base(Base::Field(rec, field)) = &expr.item {
+                    if let Some(field_scheme) = self.lookup_module_field_scheme(rec, field) {
+                        if field_scheme.trait_bounds.is_empty() {
+                            self.env.insert(sym, field_scheme);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let assign_contract_checks = ty_ann
+                .map(|ann| self.contract_chain_for_type_expr(&ann.item, true))
+                .unwrap_or_default();
+            let non_exp =
+                !is_mut && assign_contract_checks.is_empty() && is_non_expansive(expr);
 
             // Check for direct self-recursion (`f = pat -> ... f ...`).
             let mut rhs_refs = HashSet::new();
@@ -759,7 +845,7 @@ impl Unifier {
                             ann
                         } else {
                             self.unify(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
-                            rhs_ty
+                            ann
                         }
                     } else {
                         rhs_ty
@@ -782,6 +868,30 @@ impl Unifier {
                     return Err(err);
                 }
             };
+
+            // Enforce boundary contracts on the binding's value or function signature.
+            let contract_res: Result<(), Syntax> = (|| {
+                if !assign_contract_checks.is_empty() {
+                    self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
+                    self.trait_plan
+                        .contract_assign_sites
+                        .insert(pat.span.key(), assign_contract_checks.clone());
+                    if is_mut {
+                        self.mut_sym_contracts.insert(sym, assign_contract_checks);
+                    }
+                }
+                if let Some(ann) = ty_ann {
+                    self.attach_fn_type_contracts(expr, &ann.item, &final_ty, &ann.span)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = contract_res {
+                self.given_dicts.truncate(prev_givens_len);
+                if non_exp {
+                    self.level -= 1;
+                }
+                return Err(err);
+            }
 
             if non_exp {
                 self.level -= 1;
@@ -824,9 +934,30 @@ impl Unifier {
                 }
             }
             if let Some(mt) = mod_traits_out {
+                for (cname, (field_name, _kind)) in &mt.contracts {
+                    if let Some(super::TypeDef::Contract { check_access, .. }) =
+                        self.type_defs.get_mut(cname)
+                    {
+                        *check_access =
+                            super::DictAccess::ModuleField(sym, field_name.clone());
+                    }
+                }
                 self.module_traits.insert(sym, mt);
             }
             if let Some(nt) = nested_traits_out {
+                for (sub_name, sub_mt) in &nt {
+                    for (cname, (field_name, _kind)) in &sub_mt.contracts {
+                        if let Some(super::TypeDef::Contract { check_access, .. }) =
+                            self.type_defs.get_mut(cname)
+                        {
+                            *check_access = super::DictAccess::NestedModuleField(
+                                sym,
+                                sub_name.clone(),
+                                field_name.clone(),
+                            );
+                        }
+                    }
+                }
                 if !nt.is_empty() {
                     self.nested_module_traits.insert(sym, nt);
                 }
@@ -851,6 +982,7 @@ impl Unifier {
             };
             let mut bound = Vec::new();
             self.bind_pattern(pat, &rhs_ty, &mut bound, false)?;
+            self.attach_pattern_typed_contracts(pat, eff)?;
             Ok(bound)
         })();
         self.pop_ann_scope();
@@ -900,6 +1032,10 @@ impl Unifier {
         }
 
         let body_eff = self.fresh_effect_row();
+        if let Err(err) = self.attach_pattern_typed_contracts(&sl.arg, &body_eff) {
+            self.pop_ann_scope();
+            return Err(err);
+        }
         let ret_ty = self.infer(&sl.body, &body_eff);
         self.pop_ann_scope();
         let ret_ty = ret_ty?;
@@ -1579,17 +1715,23 @@ impl Unifier {
     > {
         let prev_traits = self.trait_defs.clone();
         let prev_impls_len = self.impl_defs.len();
+        let prev_type_defs = self.type_defs.clone();
+        let prev_ctor_to_adt = self.ctor_to_adt.clone();
         self.wanted_stack.push(Vec::new());
         let body_res = self.infer(&sm.body, eff);
         let mod_wanted = self.wanted_stack.pop().unwrap_or_default();
         if let Err(err) = body_res {
             self.trait_defs = prev_traits;
             self.impl_defs.truncate(prev_impls_len);
+            self.type_defs = prev_type_defs;
+            self.ctor_to_adt = prev_ctor_to_adt;
             return Err(err);
         }
         if let Err(err) = self.resolve_wanted_for_scope(mod_wanted, None, &[], None, false) {
             self.trait_defs = prev_traits;
             self.impl_defs.truncate(prev_impls_len);
+            self.type_defs = prev_type_defs;
+            self.ctor_to_adt = prev_ctor_to_adt;
             return Err(err);
         }
 
@@ -1601,6 +1743,42 @@ impl Unifier {
         }
         mod_traits.impls = self.impl_defs.split_off(prev_impls_len);
         self.trait_defs = prev_traits;
+
+        // Seal any `opaque type` declared inside this module and export boundary
+        // contract checker field names so external callers can enforce them.
+        for (tname, tdef) in self.type_defs.iter_mut() {
+            if prev_type_defs.contains_key(tname) {
+                continue;
+            }
+            match tdef {
+                super::TypeDef::Adt(adt) => {
+                    if adt.is_opaque {
+                        adt.sealed = true;
+                    }
+                }
+                super::TypeDef::Alias {
+                    is_opaque, sealed, ..
+                } => {
+                    if *is_opaque {
+                        *sealed = true;
+                    }
+                }
+                super::TypeDef::Contract {
+                    is_opaque,
+                    sealed,
+                    check_field_name,
+                    kind,
+                    ..
+                } => {
+                    if *is_opaque {
+                        *sealed = true;
+                    }
+                    mod_traits
+                        .contracts
+                        .insert(tname.clone(), (check_field_name.clone(), *kind));
+                }
+            }
+        }
 
         let mut record_fields = BTreeMap::new();
         let mut export_schemes = HashMap::new();
@@ -1657,7 +1835,18 @@ impl Unifier {
         // Direct nominal label or declared ADT constructor application:
         // `Leaf 42`, `Branch [Leaf 1]`, `Some 42`, `Not-Found { item-id: 404 }`
         if let SST::Base(Base::Label(_, tag)) = &fun.item {
-            if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag)? {
+            if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag, span)? {
+                if !is_nullary {
+                    if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {
+                        let checks = self.contract_chain_for_type_expr(&payload_te.item, true);
+                        if !checks.is_empty() {
+                            self.add_effect_tag(eff, EffectTag::condition(), &arg.span)?;
+                            self.trait_plan
+                                .contract_ctor_arg_sites
+                                .insert(span.key(), checks);
+                        }
+                    }
+                }
                 if is_nullary {
                     let arg_ty = self.infer(arg, eff)?;
                     self.unify(&arg_ty, &Ty::Unit, &arg.span)?;
@@ -1817,10 +2006,16 @@ impl Unifier {
         span: &Span,
     ) -> Result<Ty, Syntax> {
         let scrut_ty = self.infer(scrutinee, eff)?;
+        let scrut_unsealed = match self.prune_ty(&scrut_ty) {
+            Ty::Named(ref n, ref a) => self
+                .unseal_opaque_alias_ty(n, a)
+                .unwrap_or_else(|| scrut_ty.clone()),
+            _ => scrut_ty.clone(),
+        };
 
         // Flow-sensitively narrow explicit `Ty::Union` scrutinees across
         // guarded `is-*` match arms and verify Castagna union exhaustiveness.
-        if let Ty::Union(members) = self.prune_ty(&scrut_ty) {
+        if let Ty::Union(members) = self.prune_ty(&scrut_unsealed) {
             return self.infer_union_match_hybrid(members, arms, expected, eff, span);
         }
 
@@ -2209,7 +2404,9 @@ impl Unifier {
                 self.unify(expected, &lit_ty, span)
             }
             Pattern::Label(tag, inner) => {
-                if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag)? {
+                if let Some((payload_ty, adt_ty, is_nullary)) =
+                    self.instantiate_adt_ctor(tag, span)?
+                {
                     self.unify(expected, &adt_ty, span)?;
                     if is_nullary {
                         self.bind_pattern(inner, &Ty::Unit, out, allow_open_label)
@@ -2339,6 +2536,147 @@ impl Unifier {
                 Ok(Some(Ty::Record(FieldRow::from_fields(field_tys, tail))))
             }
             _ => Ok(None),
+        }
+    }
+
+    fn push_param_contract_checks(
+        &mut self,
+        sym: UniqueSymbol,
+        checks: &[(String, super::DictAccess)],
+    ) {
+        let entry = self.trait_plan.contract_param_checks.entry(sym).or_default();
+        for c in checks {
+            if !entry.iter().any(|(n, _)| n == &c.0) {
+                entry.push(c.clone());
+            }
+        }
+    }
+
+    /// Walks a pattern and registers any inline `Pattern::Typed(_, Contract)`
+    /// boundary checks onto the bound parameter symbols (and adds `Condition`
+    /// to `eff`).
+    pub(super) fn attach_pattern_typed_contracts(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        eff: &EffectRow,
+    ) -> Result<(), Syntax> {
+        match &pat.item {
+            Pattern::Typed(inner, ty_expr) => {
+                let checks = self.contract_chain_for_type_expr(&ty_expr.item, false);
+                if !checks.is_empty() {
+                    if let Some(sym) = single_pattern_sym(&inner.item) {
+                        self.add_effect_tag(eff, EffectTag::condition(), &ty_expr.span)?;
+                        self.push_param_contract_checks(sym, &checks);
+                    }
+                }
+                self.attach_pattern_typed_contracts(inner, eff)
+            }
+            Pattern::Label(_, inner) => self.attach_pattern_typed_contracts(inner, eff),
+            Pattern::Tuple(elems) => {
+                for e in elems {
+                    self.attach_pattern_typed_contracts(e, eff)?;
+                }
+                Ok(())
+            }
+            Pattern::List { head, rest } => {
+                for e in head {
+                    self.attach_pattern_typed_contracts(e, eff)?;
+                }
+                if let Some(r) = rest {
+                    self.attach_pattern_typed_contracts(r, eff)?;
+                }
+                Ok(())
+            }
+            Pattern::Record(fields) => {
+                for (_, p) in fields {
+                    self.attach_pattern_typed_contracts(p, eff)?;
+                }
+                Ok(())
+            }
+            Pattern::Symbol(_) | Pattern::Wildcard | Pattern::Lit(_) => Ok(()),
+        }
+    }
+
+    /// Attaches boundary contract checks from an explicit function type
+    /// annotation (`f: (Port -> Zip -> String) = p -> z -> ...`,
+    /// `make-port: (Int -> Port) = n -> n`) onto the lambda's parameter symbols
+    /// and return expression.
+    fn attach_fn_type_contracts(
+        &mut self,
+        expr: &Spanned<SST>,
+        te: &TypeExpr,
+        fn_ty: &Ty,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let te = match te {
+            TypeExpr::Constrained { ty, .. } => &ty.item,
+            other => other,
+        };
+        let (
+            SST::ScopedLambda(sl),
+            TypeExpr::Function { arg, ret, .. },
+            Ty::Function {
+                ret: fn_ret,
+                effect: fn_eff,
+                ..
+            },
+        ) = (&expr.item, te, self.prune_ty(fn_ty))
+        else {
+            return Ok(());
+        };
+
+        self.attach_pattern_type_expr_contracts(&sl.arg, &arg.item, &fn_eff, &arg.span)?;
+
+        let ret_checks = self.contract_chain_for_type_expr(&ret.item, true);
+        if !ret_checks.is_empty() {
+            self.add_effect_tag(&fn_eff, EffectTag::condition(), &ret.span)?;
+            self.trait_plan
+                .contract_return_sites
+                .insert(expr.span.key(), ret_checks);
+        } else if matches!(&sl.body.item, SST::ScopedLambda(_)) {
+            self.attach_fn_type_contracts(&sl.body, &ret.item, &fn_ret, span)?;
+        }
+        Ok(())
+    }
+
+    fn attach_pattern_type_expr_contracts(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        te: &TypeExpr,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let te = match te {
+            TypeExpr::Constrained { ty, .. } => &ty.item,
+            other => other,
+        };
+        let checks = self.contract_chain_for_type_expr(te, false);
+        if !checks.is_empty() {
+            if let Some(sym) = single_pattern_sym(&pat.item) {
+                self.add_effect_tag(eff, EffectTag::condition(), span)?;
+                self.push_param_contract_checks(sym, &checks);
+                return Ok(());
+            }
+        }
+        match (&pat.item, te) {
+            (Pattern::Typed(inner, _), _) => {
+                self.attach_pattern_type_expr_contracts(inner, te, eff, span)
+            }
+            (Pattern::Tuple(ps), TypeExpr::Tuple(tes)) if ps.len() == tes.len() => {
+                for (p, t) in ps.iter().zip(tes.iter()) {
+                    self.attach_pattern_type_expr_contracts(p, &t.item, eff, &t.span)?;
+                }
+                Ok(())
+            }
+            (Pattern::Record(pfs), TypeExpr::Record { fields: tfs, .. }) => {
+                for (name, p) in pfs {
+                    if let Some((_, t)) = tfs.iter().find(|(k, _)| k == name) {
+                        self.attach_pattern_type_expr_contracts(p, &t.item, eff, &t.span)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 }

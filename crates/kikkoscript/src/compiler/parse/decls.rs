@@ -17,15 +17,21 @@ use crate::{
 use super::{Parser, Prec};
 
 impl Parser {
-    /// Parses `type Name [a b ...] = | Ctor1 Payload | Ctor2` (closed ADT)
-    /// or `type Name [a ...] = TypeExpr` (transparent type alias).
+    /// Parses `[opaque] type Name [a b ...] = | Ctor1 Payload | Ctor2` (closed ADT),
+    /// `[opaque] type Name [a ...] = TypeExpr` (alias), or
+    /// `[opaque] type Name [a ...] = BaseType where predicate-or-regex` (boundary contract).
     pub(super) fn parse_type_decl(
         &mut self,
         trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
+        is_opaque: bool,
     ) -> Result<Spanned<AST>, Syntax> {
         let kw_span = trees[*trees_idx].span.clone();
         *trees_idx += 1;
+        if is_opaque {
+            // Consume the `type` token immediately following contextual `opaque`.
+            *trees_idx += 1;
+        }
         if *trees_idx >= trees.len() {
             return Err(Syntax::error(
                 "Expected a capitalized type name after `type`",
@@ -123,6 +129,62 @@ impl Parser {
                 ));
             }
             TypeDeclBody::Adt(variants)
+        } else if let Some(where_pos) = rhs
+            .iter()
+            .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "where"))
+        {
+            let base_slice = &rhs[..where_pos];
+            let pred_slice = &rhs[where_pos + 1..];
+            if base_slice.is_empty() {
+                return Err(Syntax::error(
+                    &format!("Expected a base type before `where` in `type {}`", name),
+                    &rhs[where_pos].span,
+                ));
+            }
+            if pred_slice.is_empty() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected a predicate function or regex after `where` in `type {}`",
+                        name
+                    ),
+                    &rhs[where_pos].span,
+                ));
+            }
+            let mut base_idx = 0;
+            let base_ast = self.expr_in_type_mode(base_slice, &mut base_idx, Prec::None)?;
+            if base_idx < base_slice.len() {
+                return Err(Syntax::error(
+                    "Unexpected trailing tokens before `where` in contract type definition",
+                    &base_slice[base_idx].span,
+                ));
+            }
+            let base = TypeExpr::try_from_ast(base_ast)
+                .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+
+            let mut pred_idx = 0;
+            let pred_ast = self.expr(pred_slice, &mut pred_idx, Prec::None)?;
+            if pred_idx < pred_slice.len() {
+                return Err(Syntax::error(
+                    "Unexpected trailing tokens in `where` contract predicate",
+                    &pred_slice[pred_idx].span,
+                ));
+            }
+
+            let mut suffix = 0usize;
+            let check_field_name = loop {
+                let candidate = format!("__contract_{}_{}", name, suffix);
+                if !self.symbols.contains_key(&candidate) {
+                    break candidate;
+                }
+                suffix += 1;
+            };
+            let check_sym = self.intern_symbol(&check_field_name);
+            TypeDeclBody::Contract {
+                base,
+                predicate: Box::new(pred_ast),
+                check_sym,
+                check_field_name,
+            }
         } else {
             let mut rhs_idx = 0;
             let rhs_ast = self.expr_in_type_mode(rhs, &mut rhs_idx, Prec::None)?;
@@ -138,7 +200,12 @@ impl Parser {
         };
 
         Ok(Spanned::new(
-            AST::Base(Base::TypeDecl(TypeDecl { name, params, body })),
+            AST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                name,
+                params,
+                is_opaque,
+                body,
+            }))),
             Span::combine(&kw_span, &end_span),
         ))
     }

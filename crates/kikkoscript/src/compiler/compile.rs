@@ -1312,8 +1312,18 @@ fn collect_writes_and_defs<'a>(
             | Base::Label(_, _)
             | Base::Lit(_)
             | Base::Builtin(_)
-            | Base::TypeDecl(_)
             | Base::Use(_) => {}
+            Base::TypeDecl(td) => {
+                if let crate::construct::tree::TypeDeclBody::Contract {
+                    predicate,
+                    check_sym,
+                    ..
+                } = &td.body
+                {
+                    *write_counts.entry(*check_sym).or_insert(0) += 1;
+                    collect_writes_and_defs(predicate, scope, false, write_counts, lambda_defs);
+                }
+            }
             Base::Effect(sym, _) => {
                 *write_counts.entry(*sym).or_insert(0) += 1;
             }
@@ -1465,9 +1475,14 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::Lit(_)
             | Base::Effect(_, _)
             | Base::Builtin(_)
-            | Base::TypeDecl(_)
             | Base::Trait(_)
             | Base::Use(_) => false,
+            Base::TypeDecl(td) => match &td.body {
+                crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
+                    captures_in_nested_scopes(predicate, target)
+                }
+                _ => false,
+            },
             Base::Impl(decl) => decl
                 .methods
                 .iter()

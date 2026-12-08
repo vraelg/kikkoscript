@@ -262,7 +262,10 @@ impl Unifier {
                 let (fields, _) = self.flatten_field_row(&row);
                 fields.values().any(|v| self.ty_contains_union(v))
             }
-            Ty::Named(_, args) => args.iter().any(|a| self.ty_contains_union(a)),
+            Ty::Named(name, args) => {
+                self.is_unsealed_bidirectional_opaque(&name)
+                    || args.iter().any(|a| self.ty_contains_union(a))
+            }
             Ty::EffectHandle { arg, ret, .. } => {
                 self.ty_contains_union(&arg) || self.ty_contains_union(&ret)
             }
@@ -297,8 +300,14 @@ impl Unifier {
     }
 
     /// Returns `true` if checking/subtyping against `ty` should use bidirectional
-    /// Hybrid B rules (either explicit unions or closed exact effect rows).
+    /// Hybrid B rules (either explicit unions, closed exact effect rows, or an
+    /// unsealed opaque alias wrapping one).
     pub(super) fn ty_needs_bidirectional(&self, ty: &Ty) -> bool {
+        if let Ty::Named(name, _) = self.prune_ty(ty) {
+            if self.is_unsealed_bidirectional_opaque(&name) {
+                return true;
+            }
+        }
         self.ty_contains_union(ty) || self.ty_has_closed_effect(ty)
     }
 
@@ -656,6 +665,23 @@ impl Unifier {
                 }
                 Ok(())
             }
+            (Ty::Named(n, args), rhs) => {
+                if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
+                    return self.check_subtype(&unsealed, &rhs, span);
+                }
+                if let Ty::Named(n2, a2) = &rhs {
+                    if let Some(unsealed2) = self.unseal_opaque_alias_ty(n2, a2) {
+                        return self.check_subtype(&Ty::Named(n, args), &unsealed2, span);
+                    }
+                }
+                self.unify(&Ty::Named(n, args), &rhs, span)
+            }
+            (lhs, Ty::Named(n, args)) => {
+                if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
+                    return self.check_subtype(&lhs, &unsealed, span);
+                }
+                self.unify(&lhs, &Ty::Named(n, args), span)
+            }
             (lhs, rhs) => self.unify(&lhs, &rhs, span),
         }
     }
@@ -669,34 +695,96 @@ impl Unifier {
     fn adt_param_variances(&self, adt_name: &str) -> Vec<Variance> {
         let mut table: HashMap<String, Vec<Variance>> = HashMap::new();
         for (name, def) in &self.type_defs {
-            if let TypeDef::Adt(adt) = def {
-                table.insert(name.clone(), vec![Variance::Bivariant; adt.params.len()]);
+            match def {
+                TypeDef::Adt(adt) => {
+                    table.insert(name.clone(), vec![Variance::Bivariant; adt.params.len()]);
+                }
+                TypeDef::Alias {
+                    params,
+                    is_opaque: true,
+                    ..
+                }
+                | TypeDef::Contract {
+                    params,
+                    is_opaque: true,
+                    ..
+                } => {
+                    table.insert(name.clone(), vec![Variance::Bivariant; params.len()]);
+                }
+                _ => {}
             }
         }
         let max_iters = table.len().saturating_mul(4).saturating_add(4);
         for _ in 0..max_iters {
             let mut changed = false;
             for (name, def) in &self.type_defs {
-                let TypeDef::Adt(adt) = def else {
-                    continue;
+                let next = match def {
+                    TypeDef::Adt(adt) => {
+                        let mut v = vec![Variance::Bivariant; adt.params.len()];
+                        let param_map: HashMap<SharedSymbol, usize> = adt
+                            .params
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| (*s, i))
+                            .collect();
+                        for payload in adt.constructors.values().flatten() {
+                            self.collect_type_expr_variance(
+                                &payload.item,
+                                Variance::Covariant,
+                                &param_map,
+                                &table,
+                                &mut v,
+                                0,
+                            );
+                        }
+                        v
+                    }
+                    TypeDef::Alias {
+                        params,
+                        target,
+                        is_opaque: true,
+                        ..
+                    } => {
+                        let mut v = vec![Variance::Bivariant; params.len()];
+                        let param_map: HashMap<SharedSymbol, usize> = params
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| (*s, i))
+                            .collect();
+                        self.collect_type_expr_variance(
+                            &target.item,
+                            Variance::Covariant,
+                            &param_map,
+                            &table,
+                            &mut v,
+                            0,
+                        );
+                        v
+                    }
+                    TypeDef::Contract {
+                        params,
+                        base,
+                        is_opaque: true,
+                        ..
+                    } => {
+                        let mut v = vec![Variance::Bivariant; params.len()];
+                        let param_map: HashMap<SharedSymbol, usize> = params
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| (*s, i))
+                            .collect();
+                        self.collect_type_expr_variance(
+                            &base.item,
+                            Variance::Covariant,
+                            &param_map,
+                            &table,
+                            &mut v,
+                            0,
+                        );
+                        v
+                    }
+                    _ => continue,
                 };
-                let mut next = vec![Variance::Bivariant; adt.params.len()];
-                let param_map: HashMap<SharedSymbol, usize> = adt
-                    .params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| (*s, i))
-                    .collect();
-                for payload in adt.constructors.values().flatten() {
-                    self.collect_type_expr_variance(
-                        &payload.item,
-                        Variance::Covariant,
-                        &param_map,
-                        &table,
-                        &mut next,
-                        0,
-                    );
-                }
                 if table.get(name) != Some(&next) {
                     table.insert(name.clone(), next);
                     changed = true;
@@ -785,7 +873,9 @@ impl Unifier {
                 );
             }
             TypeExpr::Named(name, args) => match self.type_defs.get(name) {
-                Some(TypeDef::Adt(_)) => {
+                Some(TypeDef::Adt(_))
+                | Some(TypeDef::Alias { is_opaque: true, .. })
+                | Some(TypeDef::Contract { is_opaque: true, .. }) => {
                     if let Some(vars) = table.get(name) {
                         for (arg, &v) in args.iter().zip(vars.iter()) {
                             let composed = Variance::compose(polarity, v);
@@ -802,7 +892,12 @@ impl Unifier {
                         }
                     }
                 }
-                Some(TypeDef::Alias { params, target }) => {
+                Some(TypeDef::Alias { params, target, .. })
+                | Some(TypeDef::Contract {
+                    params,
+                    base: target,
+                    ..
+                }) => {
                     let mut alias_vars = vec![Variance::Bivariant; params.len()];
                     let alias_map: HashMap<SharedSymbol, usize> =
                         params.iter().enumerate().map(|(i, s)| (*s, i)).collect();
@@ -880,6 +975,11 @@ impl Unifier {
         eff: &EffectRow,
     ) -> Result<(), Syntax> {
         let exp = self.prune_ty(expected);
+        if let Ty::Named(ref name, ref args) = exp {
+            if let Some(unsealed) = self.unseal_opaque_alias_ty(name, args) {
+                return self.check_expr(expr, &unsealed, eff);
+            }
+        }
         if !self.ty_needs_bidirectional(&exp) {
             let actual = self.infer(expr, eff)?;
             return self.check_subtype(&actual, &exp, &expr.span);
@@ -929,6 +1029,10 @@ impl Unifier {
                 self.push_ann_scope(HashMap::new());
                 let mut bound = Vec::new();
                 if let Err(err) = self.bind_pattern(arg, exp_arg, &mut bound, false) {
+                    self.pop_ann_scope();
+                    return Err(err);
+                }
+                if let Err(err) = self.attach_pattern_typed_contracts(arg, exp_eff) {
                     self.pop_ann_scope();
                     return Err(err);
                 }
@@ -1114,7 +1218,22 @@ impl Unifier {
                 let SST::Base(Base::Label(_, tag)) = &fun.item else {
                     unreachable!()
                 };
-                if let Some(payload_exp) = self.adt_ctor_payload_ty(adt_name, args, tag)? {
+                if let Some(payload_exp) =
+                    self.adt_ctor_payload_ty(adt_name, args, tag, &expr.span)?
+                {
+                    if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {
+                        let checks = self.contract_chain_for_type_expr(&payload_te.item, true);
+                        if !checks.is_empty() {
+                            self.add_effect_tag(
+                                eff,
+                                crate::common::ty::EffectTag::condition(),
+                                &arg.span,
+                            )?;
+                            self.trait_plan
+                                .contract_ctor_arg_sites
+                                .insert(expr.span.key(), checks);
+                        }
+                    }
                     self.check_expr(arg, &payload_exp, eff)
                 } else {
                     let actual = self.infer(expr, eff)?;
@@ -1205,6 +1324,17 @@ impl Unifier {
             }
             (SST::Base(Base::TypeAscribe(inner, ty_expr)), _) => {
                 let ann_ty = self.resolve_type_expr(ty_expr)?;
+                let checks = self.contract_chain_for_type_expr(&ty_expr.item, true);
+                if !checks.is_empty() {
+                    self.add_effect_tag(
+                        eff,
+                        crate::common::ty::EffectTag::condition(),
+                        &ty_expr.span,
+                    )?;
+                    self.trait_plan
+                        .contract_ascribe_sites
+                        .insert(expr.span.key(), checks);
+                }
                 self.check_expr(inner, &ann_ty, eff)?;
                 self.check_subtype(&ann_ty, &exp, &ty_expr.span)
             }
@@ -1274,11 +1404,21 @@ impl Unifier {
         adt_name: &str,
         args: &[Ty],
         ctor: &str,
+        span: &Span,
     ) -> Result<Option<Ty>, Syntax> {
         let def = match self.type_defs.get(adt_name).cloned() {
             Some(TypeDef::Adt(adt)) => adt,
             _ => return Ok(None),
         };
+        if def.is_opaque && def.sealed {
+            return Err(Syntax::error(
+                &format!(
+                    "Cannot construct or pattern-match opaque type `{}` outside its defining module",
+                    def.name
+                ),
+                span,
+            ));
+        }
         let Some(payload_opt) = def.constructors.get(ctor) else {
             return Ok(None);
         };
@@ -1309,7 +1449,12 @@ impl Unifier {
         let Some(orig_scheme) = self.env.get(&guard.sym).cloned() else {
             return Ok(None);
         };
-        let Ty::Union(members) = self.prune_ty(&orig_scheme.ty) else {
+        let pruned = self.prune_ty(&orig_scheme.ty);
+        let effective = match &pruned {
+            Ty::Named(n, a) => self.unseal_opaque_alias_ty(n, a).unwrap_or(pruned),
+            _ => pruned,
+        };
+        let Ty::Union(members) = self.prune_ty(&effective) else {
             return Ok(None);
         };
         let (matched, rest) = self.partition_union_by_pred(&members, guard.pred);

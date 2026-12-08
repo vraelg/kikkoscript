@@ -353,6 +353,26 @@ fn cached_prelude_type_baseline(with_std_concurrency: bool) -> &'static PreludeT
     }
 }
 
+/// Infers the exact polymorphic [`Scheme`](crate::common::ty::Scheme) of every
+/// top-level binding defined in `prelude.kk` for `Session` wrapper checking.
+#[cfg(feature = "std")]
+pub(crate) fn prelude_binding_schemes() -> HashMap<String, crate::common::ty::Scheme> {
+    let mut symbols = HashMap::new();
+    let (stmts, _) = parse_prelude(&mut symbols).expect("built-in prelude must parse cleanly");
+    let span = stmts
+        .last()
+        .map(|s| s.span.clone())
+        .unwrap_or_else(|| crate::common::Span::point(&prelude_source(), 0));
+    let prelude_ast = Spanned::new(AST::Base(Base::Block(stmts)), span);
+    let prelude_cst =
+        Desugarer::desugar(prelude_ast).expect("built-in prelude must desugar cleanly");
+    let (prelude_sst, _scope, meta) =
+        Hoister::hoist_with_meta(prelude_cst, symbols).expect("built-in prelude must hoist cleanly");
+    Unifier::check_with_bindings(&prelude_sst, &meta)
+        .map(|(_, bindings)| bindings)
+        .unwrap_or_default()
+}
+
 /// Statically type-checks `source` against the standard prelude, returning both
 /// the inferred type and any `Lit::Decimal` span keys resolved to `Ty::Float`.
 ///

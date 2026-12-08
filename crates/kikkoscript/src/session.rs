@@ -16,7 +16,7 @@ use crate::{
         data::Data,
         effect::Effect as RaisedEffect,
         lit::Lit,
-        ty::{EffectRow, FieldRow, InferredType, RowVarId, Ty, TyVarId},
+        ty::{EffectRow, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId},
         Source, Spanned,
     },
     compat::*,
@@ -82,6 +82,12 @@ pub struct Session {
     trait_bound_names: HashSet<String>,
     /// Constrained polymorphic function names persisted across prompts.
     constrained_fn_names: HashSet<String>,
+    /// Whether any boundary contract (`type T = Base where ...`) or `opaque type`
+    /// has been declared in this session.
+    has_persisted_contracts: bool,
+    /// Polymorphic schemes for persisted prelude functions so static trait and
+    /// boundary-contract elaboration preserves full polymorphism across calls.
+    env_schemes: HashMap<String, Scheme>,
     /// Committed declaration sources kept purely for zero-execution static
     /// `:type` inference across prompts.
     type_history: Vec<Arc<Source>>,
@@ -114,6 +120,7 @@ impl Session {
                         }
                     })
                     .expect("built-in prelude.kk must evaluate cleanly into Session");
+                session.env_schemes = crate::prelude::prelude_binding_schemes();
                 Box::new(session)
             });
             return Ok((**cached).clone());
@@ -162,6 +169,8 @@ impl Session {
         self.adt_ctors.clear();
         self.trait_bound_names.clear();
         self.constrained_fn_names.clear();
+        self.has_persisted_contracts = false;
+        self.env_schemes.clear();
         self.type_history.clear();
     }
 
@@ -364,6 +373,7 @@ impl Session {
         let mut new_trait_names: Vec<String> = Vec::new();
         let mut introduced_decls = false;
         let mut prompt_has_traits = false;
+        let mut prompt_has_contracts = false;
 
         for stmt in &stmts {
             match &stmt.item {
@@ -395,6 +405,10 @@ impl Session {
                 }
                 AST::Base(Base::TypeDecl(td)) => {
                     introduced_decls = true;
+                    if td.is_opaque || matches!(td.body, TypeDeclBody::Contract { .. }) {
+                        prompt_has_traits = true;
+                        prompt_has_contracts = true;
+                    }
                     if let TypeDeclBody::Adt(variants) = &td.body {
                         for v in variants {
                             new_adt_ctors.push((v.name.clone(), td.name.clone()));
@@ -421,11 +435,14 @@ impl Session {
         // Re-parse persisted `type`, `trait`, `impl`, and constrained function
         // declarations directly into this prompt's `symbols` table when static
         // traits are active so SharedSymbols never alias across prompts.
-        let needs_trait_context = prompt_has_traits || !self.trait_bound_names.is_empty();
+        let needs_trait_context = prompt_has_traits
+            || !self.trait_bound_names.is_empty()
+            || self.has_persisted_contracts;
         let mut hist_type_decls: Vec<Spanned<AST>> = Vec::new();
         let mut hist_trait_and_impl_decls: Vec<Spanned<AST>> = Vec::new();
         if needs_trait_context && !self.decl_sources.is_empty() {
             let mut hist_impl_counter = 0usize;
+            let mut hist_contract_counter = 0usize;
             for decl_src in &self.decl_sources {
                 let d_toks = Lexer::lex(Arc::clone(decl_src))?;
                 let d_tree = Reader::read(d_toks)?;
@@ -439,7 +456,27 @@ impl Session {
                     symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
                 for s in d_stmts {
                     match s.item {
-                        AST::Base(Base::TypeDecl(_)) => hist_type_decls.push(s),
+                        AST::Base(Base::TypeDecl(mut td)) => {
+                            if let TypeDeclBody::Contract {
+                                ref mut check_sym,
+                                ref mut check_field_name,
+                                ..
+                            } = td.body
+                            {
+                                let uniq_name = format!(
+                                    "__contract_{}_hist_{}",
+                                    td.name, hist_contract_counter
+                                );
+                                hist_contract_counter += 1;
+                                *check_sym = intern_sym(&mut symbols, &uniq_name);
+                                *check_field_name = uniq_name;
+                                hist_trait_and_impl_decls
+                                    .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s.span));
+                            } else {
+                                hist_type_decls
+                                    .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s.span));
+                            }
+                        }
                         AST::Base(Base::Trait(_)) => hist_trait_and_impl_decls.push(s),
                         AST::Base(Base::Impl(mut imp)) => {
                             let uniq_name = format!(
@@ -575,6 +612,7 @@ impl Session {
             user_span.clone(),
             symbols,
             &global_tys,
+            &self.env_schemes,
             float_spans,
         )?;
         let wrapper_closure = match Fiber::init(Closure::wrap(outer_lambda)).eval()? {
@@ -643,6 +681,9 @@ impl Session {
         }
         for tname in new_trait_names {
             self.trait_bound_names.insert(tname);
+        }
+        if prompt_has_contracts {
+            self.has_persisted_contracts = true;
         }
         let had_decl_to_persist = introduced_decls || !newly_constrained_user.is_empty();
         for cname in newly_constrained_user {

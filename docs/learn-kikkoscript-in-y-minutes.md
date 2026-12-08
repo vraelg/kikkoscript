@@ -968,6 +968,54 @@ pick: (Bool -> Int | String) = flag -> if flag { 42 } else { "oops" }
 (pick False) + 1
 ```
 
+### `opaque type` Module Boundaries & Nickel-Style Boundary Contracts (`where`)
+
+Prefix any `type` declaration inside a `mod { ... }` with `opaque` to keep its
+representation transparent inside the defining module and strictly sealed
+outside it (zero runtime wrapper allocation for opaque aliases). Pair `type` or
+`opaque type` with `where` to attach Nickel-style runtime boundary contracts
+backed by arbitrary KikkoScript predicates or Raku `Qr{...}` regexes — lowering
+to a recoverable `Contract-Failed { contract, value }` condition with a
+`use-value` restart and zero new VM opcodes:
+
+```kk
+# 1. `opaque type` + `where` contract: validated once at construction, pure `/ {}` outside
+net = mod {
+    opaque type Port = Int where n -> and (n >= 1) (n <= 65535)
+    make: (Int -> Port / <Condition>) = n -> n
+    raw: (Port -> Int / {}) = p -> p + 0
+}
+use net.{ make, raw }
+
+format-port: (Port -> String / {}) = p -> ":" + to-string (raw p)
+assert-eq (format-port (make 8080), ":8080")
+
+# 2. Transparent predicate and Raku regex boundary contracts with `use-value` recovery
+type Zip = String where Qr{ ^ \d ** 5 $ }
+type Code = String where Qr{ \h+ \d+ '.' }
+
+zip: Zip = "94107"
+code: Code = "  42."
+recovered = handle {
+    bad: Zip = "not-a-zip"
+    bad
+} {
+    | Contract-Failed { contract } ->
+        invoke-restart ("use-value", if contract == "Zip" { "00000" } else { "" })
+}
+assert-eq ((zip, code, recovered), ("94107", "  42.", "00000"))
+```
+
+Forging a sealed `opaque type` outside its defining module is rejected at compile time:
+
+```kk,compile_fail
+ids = mod {
+    opaque type User-Id = | User-Id Int
+    make = (n: Int) -> User-Id n
+}
+User-Id 99
+```
+
 ---
 
 ## 15. Embedding KikkoScript in Rust (`Host` API) & CLI Cheat Sheet

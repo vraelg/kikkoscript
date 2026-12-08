@@ -43,7 +43,7 @@ mod infer;
 mod solve;
 mod traits;
 
-pub use traits::{DictAccess, DictExpr, ImplElabInfo, TraitPlan};
+pub use traits::{ContractKind, DictAccess, DictExpr, ImplElabInfo, TraitPlan};
 
 use decls::collect_bound_schemes;
 use traits::{ActiveSelfImpl, GivenDict, ImplDef, ModuleTraitExports, TraitDef, WantedConstraint};
@@ -69,6 +69,8 @@ struct AdtDef {
     params: Vec<SharedSymbol>,
     constructors: BTreeMap<String, Option<Spanned<TypeExpr>>>,
     ctor_order: Vec<String>,
+    is_opaque: bool,
+    sealed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +79,17 @@ enum TypeDef {
     Alias {
         params: Vec<SharedSymbol>,
         target: Spanned<TypeExpr>,
+        is_opaque: bool,
+        sealed: bool,
+    },
+    Contract {
+        params: Vec<SharedSymbol>,
+        base: Spanned<TypeExpr>,
+        is_opaque: bool,
+        sealed: bool,
+        check_access: DictAccess,
+        check_field_name: String,
+        kind: ContractKind,
     },
 }
 
@@ -199,6 +212,9 @@ pub struct Unifier {
     /// unconstrained fractionals default cleanly to `Rat` while float-constrained
     /// decimals lower to `Data::Float`.
     decimal_lit_vars: Vec<((usize, usize, usize), TyVarId)>,
+    /// Tracks boundary contracts attached to `mut` bindings so later `x := ...`
+    /// mutations enforce the same contract as the initial declaration.
+    mut_sym_contracts: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
 }
 
 impl Unifier {
@@ -241,6 +257,7 @@ impl Unifier {
             module_traits: HashMap::new(),
             nested_module_traits: HashMap::new(),
             decimal_lit_vars: Vec::new(),
+            mut_sym_contracts: HashMap::new(),
         }
     }
 
@@ -271,6 +288,20 @@ impl Unifier {
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
     ) -> Result<(InferredType, HashSet<(usize, usize, usize)>, TraitPlan, usize), Syntax> {
+        Self::check_with_globals_and_env_schemes(sst, meta, global_tys, None)
+    }
+
+    /// Like [`Unifier::check_with_global_tys_and_resolutions`], optionally
+    /// registering polymorphic field schemes on a wrapper lambda parameter
+    /// (used by REPL [`Session`](crate::Session) wrappers so persisted prelude
+    /// functions like `assert-eq`, `map`, and `fold` stay polymorphic during
+    /// static trait and boundary-contract elaboration).
+    pub(crate) fn check_with_globals_and_env_schemes(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        global_tys: &BTreeMap<String, Ty>,
+        env_schemes: Option<(&str, &HashMap<String, Scheme>)>,
+    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>, TraitPlan, usize), Syntax> {
         let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
@@ -297,6 +328,17 @@ impl Unifier {
                             }
                             let scheme = unifier.template_ty_to_scheme(template_ty);
                             unifier.env.insert(sym, scheme);
+                        }
+                        if let Some((env_param_name, scheme_map)) = env_schemes {
+                            if name == env_param_name && !scheme_map.is_empty() {
+                                let imported: Vec<(String, Scheme)> = scheme_map
+                                    .iter()
+                                    .map(|(fname, ext_sch)| {
+                                        (fname.clone(), unifier.import_scheme(ext_sch))
+                                    })
+                                    .collect();
+                                unifier.module_schemes.entry(sym).or_default().extend(imported);
+                            }
                         }
                     }
                 }
@@ -404,6 +446,37 @@ impl Unifier {
         let (effects, _) = resolved_eff.flatten();
 
         Ok((InferredType { scheme, effects }, float_spans))
+    }
+
+    /// Imports a standalone [`Scheme`] created by another [`Unifier`] instance,
+    /// allocating fresh local type/row variables (preserving [`VarKind`] and
+    /// homogeneous row constraints) and re-generalizing cleanly.
+    fn import_scheme(&mut self, ext: &Scheme) -> Scheme {
+        self.level += 1;
+        let mut ty_map: HashMap<TyVarId, Ty> = HashMap::new();
+        for &(id, kind) in &ext.ty_vars {
+            ty_map.insert(id, self.fresh_ty_var(kind));
+        }
+        let mut field_row_map: HashMap<RowVarId, RowVarId> = HashMap::new();
+        let mut eff_row_map: HashMap<RowVarId, RowVarId> = HashMap::new();
+        for (rv, elem_ty) in &ext.homogeneous_rows {
+            let refreshed_elem = self.refresh_template_ty(
+                elem_ty,
+                &mut ty_map,
+                &mut field_row_map,
+                &mut eff_row_map,
+            );
+            let fresh_rv = self.fresh_homogeneous_field_row_var(refreshed_elem);
+            field_row_map.insert(*rv, fresh_rv);
+        }
+        let instantiated = self.refresh_template_ty(
+            &ext.ty,
+            &mut ty_map,
+            &mut field_row_map,
+            &mut eff_row_map,
+        );
+        self.level -= 1;
+        self.generalize_unbounded(&instantiated)
     }
 
     /// Converts a template [`Ty`] produced by [`Inject::ty`](crate::common::Inject::ty)

@@ -71,8 +71,10 @@
 - [x] **10 of 16 Dogfood Experiments Realized**: Exp #3 (TOML parser), #5 (Mini O'Doyle Rules), #6 (Shell `Qx`/`QQx` + `Exec`), #8 (u64 wrapping + `Bytes` crypto primitives), #9 (Kikko/Nix config evaluator), #10 (Non-blocking TCP health checker + `std.concurrency`), #11 (Raku regexes + composable record grammars + `quote` DSL), #13 (Deterministic `EffectTrace` replay + `Host::with_seed`), #14 (JSON/`jq`-lite), #16 (`F64Array` math).
 - [ ] **Remaining Stage-3 Dogfooding Experiments (Optional)**: XitDB slice (Exp #1), Ratatui TUI (Exp #2), Rust-crate TOML bridge (Exp #4), HTTP recipe scraper (Exp #7), streaming CSV ETL (Exp #12), pure-`.kk` linter/formatter (Exp #15).
 - [x] **Closed-Pure & Exact/Open Effect Rows + Transactional Union Backtracking (`7d244c0`)**: Added `/ {}` and `/ <>` closed-pure annotations, exact `/ <Eff>` vs. open `/ <Eff | e>` syntax, covariant closed-effect subtyping, and two-pass non-polluting union matching.
-- [x] **Static Single-Parameter Traits (`trait` / `impl`) & Records-of-Functions Dictionaries**: Deleted all dynamic mutable `protocol`/`extend`/`seal-protocol` runtime state and opcodes; replaced with statically coherent single-parameter traits elaborated into pure immutable records of functions (`compiler/unify/traits.rs` + `compiler/elaborate.rs`).
-- [ ] **Post-Hybrid-B Type Ergonomics**: `opaque type` module boundaries, Nickel-style runtime boundary contracts (`type Port = Int where ...` with arbitrary `.kk` predicates & `Qr{...}` regexes), and optional Castagna extensions (`not A`, singleton literal types, function intersections `A & B`).
+- [x] **Static Single-Parameter Traits (`trait` / `impl`) & Records-of-Functions Dictionaries (`51d76e0`)**: Deleted all dynamic mutable `protocol`/`extend`/`seal-protocol` runtime state and opcodes; replaced with statically coherent single-parameter traits elaborated into pure immutable records of functions (`compiler/unify/traits.rs` + `compiler/elaborate.rs`).
+- [x] **CFG Stack-Height Bytecode Verifier, Adversarial Async Closure Tests & QuickCheck Interpolation Suite (`8ff62ef`)**: Full 56-opcode CFG abstract-interpreting bytecode verifier (`Lambda::verify_detailed`), zero malformed-bytecode VM `unreachable!` panics, adversarial async/closure/cancellation/defer/budget tests, canonical `escape_kk_string`, and 128-case `proptest` interpolation/shell-quoting smoke suite.
+- [x] **`opaque type` Module Boundaries & Nickel-Style Boundary Contracts (`where`)**: Contextual `opaque type` sealing across `mod`/`use` (ADTs, zero-cost nominal aliases, parametric variance, distinct trait impls) and `[opaque] type Name = Base where pred-or-regex` (arbitrary `.kk` predicates + Raku `Qr{...}` regexes including `\h`/`\H`/`\v`/`\V`, lowering to recoverable `Contract-Failed` + `use-value` restarts, keeping sealed opaque consumers pure `/ {}`).
+- [ ] **Optional Castagna Semantic-Subtyping Extensions**: Optional `not A`, singleton literal types, and function intersections `A & B` (gated on concrete real-program need).
 
 ---
 
@@ -105,7 +107,7 @@
 
 - [ ] **Resolve dual prelude naming (`first`/`head`, `reduce`/`fold`, `count`/`length`)** into one canonical vocabulary.
 - [x] **Final `protocol` dispatch model** — retired dynamic mutable protocols in favor of static single-parameter traits (`trait` / `impl`) elaborated to plain immutable records of functions.
-- [ ] **Module visibility & unforgeable invariants** (`opaque type` vs. generative sealer/unsealer brands vs. boundary specs) + optional/default record params.
+- [x] **Module visibility & unforgeable invariants** — implemented `opaque type` module sealing (ADTs, zero-cost nominal aliases, and opaque `where` boundary contracts); optional/default record params remain open if needed.
 - [ ] **`Record` vs. `Map` deeper convergence** (map literal syntax `%{ ... }`, unified `Lookup` trait).
 
 ---

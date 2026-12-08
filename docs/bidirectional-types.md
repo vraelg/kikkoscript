@@ -128,4 +128,25 @@ assert-eq (count items, 3)
 assert-eq (map-count cfg, 3)
 assert-eq (pair-sum (10, 32), 42)
 assert-eq (pair-sum (10, "hi"), 12)
+
+# `opaque type` module sealing and Nickel-style `where` boundary contracts
+net = mod {
+    opaque type Port = Int where n -> and (n >= 1) (n <= 65535)
+    make: (Int -> Port / <Condition>) = n -> n
+    raw: (Port -> Int / {}) = p -> p + 0
+}
+use net.{ make, raw }
+
+show-port: (Port -> String / {}) = p -> ":" + to-string (raw p)
+assert-eq (show-port (make 443), ":443")
+
+type Zip = String where Qr{ ^ \d ** 5 $ }
+ok-zip: Zip = "94107"
+fixed-zip = handle {
+    bad: Zip = "abc"
+    bad
+} {
+    | Contract-Failed { contract } -> invoke-restart ("use-value", contract)
+}
+assert-eq ((ok-zip, fixed-zip), ("94107", "Zip"))
 ```

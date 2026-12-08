@@ -80,6 +80,8 @@ pub enum BuiltinClass {
     Alnum,
     XDigit,
     Space,
+    HSpace,
+    VSpace,
     Blank,
     Upper,
     Lower,
@@ -102,6 +104,8 @@ impl BuiltinClass {
             "alnum" => BuiltinClass::Alnum,
             "xdigit" => BuiltinClass::XDigit,
             "space" => BuiltinClass::Space,
+            "hspace" => BuiltinClass::HSpace,
+            "vspace" => BuiltinClass::VSpace,
             "blank" => BuiltinClass::Blank,
             "upper" => BuiltinClass::Upper,
             "lower" => BuiltinClass::Lower,
@@ -123,6 +127,17 @@ impl BuiltinClass {
             BuiltinClass::Alnum => ch.is_alphanumeric(),
             BuiltinClass::XDigit => ch.is_ascii_hexdigit(),
             BuiltinClass::Space => ch.is_whitespace(),
+            BuiltinClass::HSpace => {
+                ch.is_whitespace()
+                    && !matches!(
+                        ch,
+                        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+                    )
+            }
+            BuiltinClass::VSpace => matches!(
+                ch,
+                '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+            ),
             BuiltinClass::Blank => ch == ' ' || ch == '\t',
             BuiltinClass::Upper => ch.is_uppercase(),
             BuiltinClass::Lower => ch.is_lowercase(),
@@ -991,6 +1006,10 @@ impl<'a> RxParser<'a> {
             'W' => RxNode::NegBuiltin(BuiltinClass::Word),
             's' => RxNode::Builtin(BuiltinClass::Space),
             'S' => RxNode::NegBuiltin(BuiltinClass::Space),
+            'h' => RxNode::Builtin(BuiltinClass::HSpace),
+            'H' => RxNode::NegBuiltin(BuiltinClass::HSpace),
+            'v' => RxNode::Builtin(BuiltinClass::VSpace),
+            'V' => RxNode::NegBuiltin(BuiltinClass::VSpace),
             'b' => RxNode::Anchor(Anchor::WordBoundary),
             'n' => RxNode::Literal("\n".to_string()),
             'r' => RxNode::Literal("\r".to_string()),

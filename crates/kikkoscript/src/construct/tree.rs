@@ -101,22 +101,33 @@ pub struct VariantDef {
     pub span: Span,
 }
 
-/// Body of a `type Name a ... = ...` declaration.
+/// Body of a `[opaque] type Name a ... = ...` declaration.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TypeDeclBody {
+pub enum TypeDeclBody<T, S> {
     /// Closed nominal algebraic data type (`| Ctor1 T | Ctor2`).
     Adt(Vec<VariantDef>),
-    /// Transparent type alias (`type Point = { x: Int, y: Int }`).
+    /// Type alias (`type Point = { x: Int, y: Int }`, or opaque alias inside `mod`).
     Alias(Spanned<TypeExpr>),
+    /// Nickel-style boundary contract (`type Port = Int where n -> ...` or
+    /// `type Zip = String where Qr{ ... }`), statically verified and lowered
+    /// at type boundaries to a recoverable `Contract-Failed` condition with
+    /// a `use-value` restart.
+    Contract {
+        base: Spanned<TypeExpr>,
+        predicate: Box<T>,
+        check_sym: S,
+        check_field_name: String,
+    },
 }
 
-/// Surface & IR representation of a named type declaration (`type Tree a = ...`).
-/// Verified statically by `Unifier` and erased to `()` at bytecode generation.
+/// Surface & IR representation of a named type declaration (`type Tree a = ...`,
+/// `opaque type User-Id = ...`, or `type Port = Int where ...`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct TypeDecl {
+pub struct TypeDecl<T, S> {
     pub name: String,
     pub params: Vec<SharedSymbol>,
-    pub body: TypeDeclBody,
+    pub is_opaque: bool,
+    pub body: TypeDeclBody<T, S>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,8 +304,8 @@ pub enum Base<T, S> {
     Effect(S, String),
     /// First-class built-in pure VM primitive (e.g. `map-assoc`, `set-union`).
     Builtin(Builtin),
-    /// Named algebraic data type or type alias declaration (`type Tree a = ...`).
-    TypeDecl(TypeDecl),
+    /// Named algebraic data type, type alias, opaque type, or boundary contract declaration.
+    TypeDecl(Box<TypeDecl<T, S>>),
     /// Static single-parameter trait declaration (`trait Describe a = { ... }`).
     Trait(Box<TraitDecl<S>>),
     /// Static trait implementation (`impl [C =>] Trait Target = { method = fn, ... }`),

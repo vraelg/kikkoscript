@@ -44,7 +44,8 @@ patterns, and discarding whatever doesn't survive scrutiny.
 > `#![no_std] + alloc`-compatible, zero-runtime-dependency compiler and bytecode VM
 > with **Hybrid B** static typing (Hindley-Milner + Leijen Scoped Labels + closed/open Koka effect rows
 > + Dotty-style opt-in `A | B` unions + occurrence typing + unified Maranget/Castagna
-> exhaustiveness + automatic ADT variance + static single-parameter `trait`/`impl` dictionaries),
+> exhaustiveness + automatic ADT variance + static single-parameter `trait`/`impl` dictionaries
+> + `opaque type` module sealing + Nickel-style `where` boundary contracts),
 > zero-dep Raku regexes & composable record grammars,
 > hygienic token-tree macros (`quote`), Lisp-grade conditions & restarts,
 > zero-opcode structured concurrency (`std.concurrency`: `scope`/`fork`/`await`/`race`/`make-queue`),

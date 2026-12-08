@@ -92,6 +92,39 @@ impl Unifier {
                 Ok(())
             }
 
+            (Ty::Named(n, args), other) => {
+                if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
+                    return self.unify(&unsealed, &other, span);
+                }
+                if let Ty::Named(n2, a2) = &other {
+                    if let Some(unsealed2) = self.unseal_opaque_alias_ty(n2, a2) {
+                        return self.unify(&Ty::Named(n, args), &unsealed2, span);
+                    }
+                }
+                Err(Syntax::error(
+                    &format!(
+                        "Type mismatch: cannot unify `{}` with `{}`",
+                        self.resolve_ty(&Ty::Named(n, args)),
+                        self.resolve_ty(&other)
+                    ),
+                    span,
+                ))
+            }
+
+            (other, Ty::Named(n, args)) => {
+                if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
+                    return self.unify(&other, &unsealed, span);
+                }
+                Err(Syntax::error(
+                    &format!(
+                        "Type mismatch: cannot unify `{}` with `{}`",
+                        self.resolve_ty(&other),
+                        self.resolve_ty(&Ty::Named(n, args))
+                    ),
+                    span,
+                ))
+            }
+
             (
                 Ty::EffectHandle {
                     tag: tag1,
@@ -238,6 +271,17 @@ impl Unifier {
             );
             self.set_ty_var(var, TyVarState::Link(Ty::Var(other)));
             return Ok(());
+        }
+
+        // Inside the defining module of an `opaque type` alias/contract, allow
+        // constrained numeric/addable operations (`p + 1`, `e + "@host"`) by
+        // unsealing while keeping unconstrained `VarKind::Any` opaque.
+        if var_kind != VarKind::Any {
+            if let Ty::Named(ref name, ref args) = target {
+                if let Some(unsealed) = self.unseal_opaque_alias_ty(name, args) {
+                    return self.bind_ty_var(var, unsealed, span);
+                }
+            }
         }
 
         // Validate constraint kind (`Addable` / `Numeric` / `Fractional`) against concrete type.

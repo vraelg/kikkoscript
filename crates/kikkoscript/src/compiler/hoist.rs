@@ -11,7 +11,8 @@ use crate::{
         tree::{
             Base, HandleArm, HandleArmMatch, HandleCapabilities, ImplDecl, Lambda, MatchArm,
             Pattern, RestartArm, ScopedHandle, ScopedHandleArm, ScopedLambda, ScopedModule,
-            ScopedRestart, TraitDecl, TraitMethodSig, UseImport, UseItems, CST, SST,
+            ScopedRestart, TraitDecl, TraitMethodSig, TypeDecl, TypeDeclBody, UseImport, UseItems,
+            CST, SST,
         },
     },
 };
@@ -347,7 +348,7 @@ impl Hoister {
                 SST::Base(Base::Effect(unique, name))
             }
             CST::Base(Base::Builtin(b)) => SST::Base(Base::Builtin(b)),
-            CST::Base(Base::TypeDecl(td)) => SST::Base(Base::TypeDecl(td)),
+            CST::Base(Base::TypeDecl(td)) => self.hoist_type_decl(*td)?,
             CST::Base(Base::Trait(decl)) => self.hoist_trait(*decl),
             CST::Base(Base::Impl(decl)) => self.hoist_impl(*decl)?,
             CST::Base(Base::TypeAscribe(expr, ty)) => {
@@ -422,6 +423,38 @@ impl Hoister {
         let sst_else = self.walk(else_branch);
         self.local_scope().exit_arm();
         Ok(SST::Base(Base::if_expr(sst_cond, sst_then?, sst_else?)))
+    }
+
+    #[inline(never)]
+    fn hoist_type_decl(
+        &mut self,
+        td: TypeDecl<Spanned<CST>, SharedSymbol>,
+    ) -> Result<SST, Syntax> {
+        let body = match td.body {
+            TypeDeclBody::Adt(vs) => TypeDeclBody::Adt(vs),
+            TypeDeclBody::Alias(te) => TypeDeclBody::Alias(te),
+            TypeDeclBody::Contract {
+                base,
+                predicate,
+                check_sym,
+                check_field_name,
+            } => {
+                let pred_sst = self.walk(*predicate)?;
+                let check_unique = self.resolve_bind(check_sym, false, false);
+                TypeDeclBody::Contract {
+                    base,
+                    predicate: Box::new(pred_sst),
+                    check_sym: check_unique,
+                    check_field_name,
+                }
+            }
+        };
+        Ok(SST::Base(Base::TypeDecl(Box::new(TypeDecl {
+            name: td.name,
+            params: td.params,
+            is_opaque: td.is_opaque,
+            body,
+        }))))
     }
 
     #[inline(never)]

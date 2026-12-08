@@ -469,8 +469,16 @@ impl Parser {
                 ));
             }
         } else if let TokenTree::Iden(iden) = &trees[*trees_idx].item {
-            match ResIden::try_new(iden) {
-                Some(ResIden::Type) => self.parse_type_decl(trees, trees_idx)?,
+            if iden == "opaque"
+                && matches!(
+                    trees.get(*trees_idx + 1).map(|t| &t.item),
+                    Some(TokenTree::Iden(next)) if next == "type"
+                )
+            {
+                self.parse_type_decl(trees, trees_idx, true)?
+            } else {
+                match ResIden::try_new(iden) {
+                    Some(ResIden::Type) => self.parse_type_decl(trees, trees_idx, false)?,
                 Some(ResIden::Trait) => self.parse_trait(trees, trees_idx)?,
                 Some(ResIden::Impl) => self.parse_impl(trees, trees_idx)?,
                 Some(ResIden::Effect) => self.parse_effect(trees, trees_idx)?,
@@ -490,10 +498,11 @@ impl Parser {
                         &trees[*trees_idx].span,
                     ))
                 }
-                _ => {
-                    let prefix = self.rule_prefix(&trees[*trees_idx])?;
-                    *trees_idx += 1;
-                    prefix
+                    _ => {
+                        let prefix = self.rule_prefix(&trees[*trees_idx])?;
+                        *trees_idx += 1;
+                        prefix
+                    }
                 }
             }
         } else {

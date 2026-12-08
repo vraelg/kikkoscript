@@ -62,8 +62,16 @@ pub struct ImplElabInfo {
     pub method_syms: Vec<(String, UniqueSymbol)>,
 }
 
-/// Full compile-time dictionary elaboration plan emitted by [`Unifier`] and
-/// consumed by [`crate::compiler::elaborate`].
+/// Whether a boundary contract (`type Name = Base where pred`) is checked via a
+/// predicate function (`Base -> Bool`) or a Raku regex (`Qr{...}` on `String`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractKind {
+    Fn,
+    Regex,
+}
+
+/// Full compile-time dictionary and boundary-contract elaboration plan emitted
+/// by [`Unifier`] and consumed by [`crate::compiler::elaborate`].
 #[derive(Debug, Clone, Default)]
 pub struct TraitPlan {
     /// Maps `(span.key(), sym)` of a trait method reference (e.g.
@@ -89,6 +97,20 @@ pub struct TraitPlan {
     pub impl_info: HashMap<UniqueSymbol, ImplElabInfo>,
     /// Resolved deferred constraints (`constraint_id -> DictExpr`).
     pub resolved_constraints: HashMap<usize, DictExpr>,
+    /// Maps a boundary contract declaration's `check_sym` to its [`ContractKind`].
+    pub contract_defs: HashMap<UniqueSymbol, ContractKind>,
+    /// Maps `span.key()` of a `Base::TypeAscribe` node to its boundary checks.
+    pub contract_ascribe_sites: HashMap<(usize, usize, usize), Vec<(String, DictAccess)>>,
+    /// Maps `pat.span.key()` of a `Base::Assign` node to RHS boundary checks.
+    pub contract_assign_sites: HashMap<(usize, usize, usize), Vec<(String, DictAccess)>>,
+    /// Maps `span.key()` of a `Base::Call(Label, arg)` ADT constructor site to arg boundary checks.
+    pub contract_ctor_arg_sites: HashMap<(usize, usize, usize), Vec<(String, DictAccess)>>,
+    /// Maps `span.key()` of a first-class `Base::Label` ADT constructor value to arg boundary checks.
+    pub contract_ctor_fn_sites: HashMap<(usize, usize, usize), (String, Vec<(String, DictAccess)>)>,
+    /// Maps `span.key()` of an `SST::ScopedLambda` node to return-value boundary checks.
+    pub contract_return_sites: HashMap<(usize, usize, usize), Vec<(String, DictAccess)>>,
+    /// Maps a bound parameter or pattern `UniqueSymbol` to its entry boundary checks.
+    pub contract_param_checks: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
 }
 
 impl TraitPlan {
@@ -100,6 +122,13 @@ impl TraitPlan {
             && self.fn_dict_params.is_empty()
             && self.impl_info.is_empty()
             && self.resolved_constraints.is_empty()
+            && self.contract_defs.is_empty()
+            && self.contract_ascribe_sites.is_empty()
+            && self.contract_assign_sites.is_empty()
+            && self.contract_ctor_arg_sites.is_empty()
+            && self.contract_ctor_fn_sites.is_empty()
+            && self.contract_return_sites.is_empty()
+            && self.contract_param_checks.is_empty()
     }
 
     /// Recursively chases `DictExpr::Deferred` indirections into a concrete
@@ -177,13 +206,15 @@ pub(super) struct WantedConstraint {
     pub method_name: Option<String>,
 }
 
-/// Trait and impl exports collected when inferring a `mod { ... }` block.
+/// Trait, impl, and boundary-contract exports collected when inferring a `mod { ... }` block.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ModuleTraitExports {
     pub traits: HashMap<String, TraitDef>,
     /// Maps exported method name (`"describe"`) -> `(trait_name, method_name)`.
     pub method_to_trait: HashMap<String, (String, String)>,
     pub impls: Vec<ImplDef>,
+    /// Maps exported contract type name -> `(check_field_name, ContractKind)`.
+    pub contracts: HashMap<String, (String, ContractKind)>,
 }
 
 impl Unifier {
