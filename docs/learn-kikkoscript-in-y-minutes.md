@@ -92,12 +92,12 @@ assert-eq (clamp (150, 0, 100), 100)
 
 # Exact rationals (`Rat`): Raku-style decimals (`0.1`) default to exact `Rat`
 # while unifying seamlessly with `Float` inside float APIs (`sqrt 81.0`).
-# Clojure-style ratio literals (`1/10`, `2/3`) handle non-terminating fractions.
+# Use `rat (num, den)` for non-terminating fractions and runtime integer pairs.
 assert-eq (0.1 + 0.2, 0.3)
-assert-eq (1/10 + 2/10, 3/10)
-assert-eq (0.1, 1/10)
-assert-eq (2/3 ** (-2/1), 9/4)
-assert-eq (7/4 % 1/2, 1/4)
+assert-eq (rat (1, 10) + rat (2, 10), rat (3, 10))
+assert-eq (0.1, rat (1, 10))
+assert-eq (rat (2, 3) ** rat (-2, 1), rat (9, 4))
+assert-eq (rat (7, 4) % rat (1, 2), rat (1, 4))
 
 # Booleans and short-circuiting prelude macros (`and`, `or`, `when`, `unless`, `if-not`)
 # Note: `1 / 0` is never evaluated in the short-circuited branches below.

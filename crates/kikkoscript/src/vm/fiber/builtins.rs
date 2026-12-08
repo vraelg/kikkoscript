@@ -241,6 +241,22 @@ impl Fiber {
         };
 
         match builtin {
+            Builtin::RatNew => {
+                let (a, b) = expect_tuple2(arg, "rat")?;
+                let num = expect_int(a, "rat")?;
+                let den = expect_int(b, "rat")?;
+                match Rat::new(num as i128, den as i128) {
+                    Ok(r) => {
+                        self.charge_bytes(core::mem::size_of::<Rat>())?;
+                        Ok(BuiltinOutcome::Value(Data::rat(r)))
+                    }
+                    Err(msg) => Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Zero-Div",
+                        "rat",
+                        msg.to_string(),
+                    ))),
+                }
+            }
             Builtin::RatFromInt => {
                 let n = expect_int(arg, "rat-from-int")?;
                 self.charge_bytes(core::mem::size_of::<Rat>())?;
@@ -1638,6 +1654,7 @@ impl Fiber {
             | Builtin::Ceil
             | Builtin::Round
             | Builtin::FloatToInt
+            | Builtin::RatNew
             | Builtin::RatFromInt
             | Builtin::RatNum
             | Builtin::RatDen

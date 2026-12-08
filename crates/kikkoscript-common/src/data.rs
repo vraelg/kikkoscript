@@ -108,7 +108,8 @@ pub enum Builtin {
     RecordToMap,
     SealProtocol,
     // Exact rational arithmetic (`Rat`)
-    // Exact 128-bit rational helpers (`Rat`; literals use `0.1` or `1/10`)
+    // Exact 128-bit rational helpers (`Rat`; decimal literals use `0.1`, constructor `rat (n, d)`)
+    RatNew,
     RatFromInt,
     RatNum,
     RatDen,
@@ -249,6 +250,7 @@ impl Builtin {
             "record-has" => Builtin::RecordHas,
             "record-to-map" => Builtin::RecordToMap,
             "seal-protocol" => Builtin::SealProtocol,
+            "rat" => Builtin::RatNew,
             "rat-from-int" => Builtin::RatFromInt,
             "rat-num" => Builtin::RatNum,
             "rat-den" => Builtin::RatDen,
@@ -384,6 +386,7 @@ impl Builtin {
             Builtin::RecordHas => "record-has",
             Builtin::RecordToMap => "record-to-map",
             Builtin::SealProtocol => "seal-protocol",
+            Builtin::RatNew => "rat",
             Builtin::RatFromInt => "rat-from-int",
             Builtin::RatNum => "rat-num",
             Builtin::RatDen => "rat-den",

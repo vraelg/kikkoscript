@@ -882,6 +882,17 @@ impl Unifier {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::Unit)
             }
+            Builtin::RatNew => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![Ty::Int, Ty::Int])),
+                    ret: Box::new(Ty::Rat),
+                    effect: eff,
+                }
+            }
             Builtin::RatFromInt => pure_fn(self, Ty::Int, Ty::Rat),
             Builtin::RatNum | Builtin::RatDen => {
                 let eff = EffectRow::Extend {

@@ -1096,43 +1096,6 @@ impl Lexer {
             .take_while(&mut remaining, |_| (), |n| n.is_digit(10))
             .1;
 
-        // Clojure-style exact ratio literal (`1/10`, `2/3`, `7/4`) when `/` is
-        // immediately followed by digits with zero whitespace.
-        if matches!(remaining.peek(), Some(&'/')) {
-            let after_slash = &self.source.contents[self.index + len + 1..self.end];
-            if after_slash
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_digit)
-            {
-                let num_str = self.grab_from_index(len);
-                remaining.next(); // consume '/'
-                len += 1;
-                let den_start = len;
-                let den_len = self
-                    .take_while(&mut remaining, |_| (), |n| n.is_digit(10))
-                    .1;
-                len += den_len;
-                let den_str = &self.grab_from_index(len)[den_start..];
-                let num = i128::from_str(num_str).map_err(|_| {
-                    Syntax::error(
-                        "Rational literal numerator does not fit in 128-bit integer",
-                        &Span::new(&self.source, self.index, len),
-                    )
-                })?;
-                let den = i128::from_str(den_str).map_err(|_| {
-                    Syntax::error(
-                        "Rational literal denominator does not fit in 128-bit integer",
-                        &Span::new(&self.source, self.index, len),
-                    )
-                })?;
-                let rat = Rat::new(num, den).map_err(|msg| {
-                    Syntax::error(msg, &Span::new(&self.source, self.index, len))
-                })?;
-                return Ok((Token::Lit(Lit::rat(rat)), len));
-            }
-        }
-
         let mut has_dot = false;
         let mut has_exp = false;
 

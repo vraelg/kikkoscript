@@ -1411,16 +1411,18 @@ fn exact_rat_bytes_and_dense_f64_arrays() {
     assert!(std::mem::size_of::<Data>() <= 32);
 
     let src = r#"
-# 1. Exact rational arithmetic (`Rat`): Raku-style decimals (`0.1`) and Clojure-style ratios (`1/10`).
+# 1. Exact rational arithmetic (`Rat`): Raku-style decimals (`0.1`) and `rat (n, d)` constructor.
 a: Rat = 0.1
-b: Rat = 2/10
-sum-exact = and (a + b == 0.3) (0.1 == 1/10)
-prod = 2/3 * 9/4
-quot = 3/4 / 3/8
+b: Rat = rat (2, 10)
+dyn-n = 1
+dyn-d = 10
+sum-exact = and (a + b == 0.3) (and (0.1 == rat (dyn-n, dyn-d)) (1/2 == 1 / 2))
+prod = rat (2, 3) * rat (9, 4)
+quot = rat (3, 4) / rat (3, 8)
 neg-abs = abs (-prod) == prod
-clamped = clamp (5/2, 0/1, 2/1)
-ord-ok = and (1/3 < 1/2) (2/3 >= 4/6)
-zero-recovered = handle (1/1 / 0/1) {
+clamped = clamp (rat (5, 2), rat (0, 1), rat (2, 1))
+ord-ok = and (rat (1, 3) < rat (1, 2)) (rat (2, 3) >= rat (4, 6))
+zero-recovered = handle (rat (1, 0)) {
     | Zero-Div _ -> rat-from-int 0
 }
 
@@ -1560,23 +1562,23 @@ mapped = map (x -> x + 1, evens)
 
     // 2. Exact `Rat` `%` (Euclidean remainder) and `**` (integer exponentiation + Zero-Div)
     let rat_ops = r#"
-a = 7/4
+a = rat (7, 4)
 b = 0.5
 r1 = a % b
-r2 = (-1/4) % 1/2
-p1 = 2/3 ** 3/1
-p2 = 2/3 ** (-2/1)
-p0 = 5/7 ** 0/1
-zdiv = handle { 0/1 ** (-1/1) } {
-    | Condition (Zero-Div _) -> 0/1
+r2 = rat (-1, 4) % rat (1, 2)
+p1 = rat (2, 3) ** rat (3, 1)
+p2 = rat (2, 3) ** rat (-2, 1)
+p0 = rat (5, 7) ** rat (0, 1)
+zdiv = handle { rat (0, 1) ** rat (-1, 1) } {
+    | Condition (Zero-Div _) -> rat (0, 1)
 }
 (
     r1 == 0.25,
-    r2 == 1/4,
-    p1 == 8/27,
-    p2 == 9/4,
-    p0 == 1/1,
-    zdiv == 0/1,
+    r2 == rat (1, 4),
+    p1 == rat (8, 27),
+    p2 == rat (9, 4),
+    p0 == rat (1, 1),
+    zdiv == rat (0, 1),
 )
 "#;
     let (closure, _) =
