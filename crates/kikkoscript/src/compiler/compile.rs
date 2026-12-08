@@ -620,6 +620,8 @@ impl Compiler {
         self.enter_scope(handle.dispatch_scope);
         {
             self.lambda.captures = dispatch_captures;
+            let arm_bodies: Vec<Spanned<SST>> = handle.arms.iter().map(|a| a.body.clone()).collect();
+            self.setup_scope_recursion(&Spanned::new(SST::Base(Base::Block(arm_bodies)), span.clone()));
             self.move_plan = analyze_handle_dispatch_moves(&handle.arms, &self.scope);
             let locals_count = self.scope.locals.len();
 
@@ -764,6 +766,8 @@ impl Compiler {
         self.enter_scope(restart.dispatch_scope);
         {
             self.lambda.captures = dispatch_captures;
+            let arm_bodies: Vec<Spanned<SST>> = restart.arms.iter().map(|a| a.body.clone()).collect();
+            self.setup_scope_recursion(&Spanned::new(SST::Base(Base::Block(arm_bodies)), span.clone()));
             self.move_plan = analyze_restart_dispatch_moves(&restart.arms, &self.scope);
             let locals_count = self.scope.locals.len();
 
@@ -853,6 +857,16 @@ impl Compiler {
                 self.destructure(*pattern, redeclare);
             }
             Pattern::Tuple(tuple) => {
+                // Verify exact tuple arity so `(a, b) = (1, 2, 3)` raises
+                // `Match-Fail` instead of silently discarding trailing elements.
+                self.lambda.emit(Opcode::Copy);
+                let fail = self.lambda.emit_try_tuple_len(tuple.len());
+                self.lambda.emit(Opcode::Del);
+                let ok = self.lambda.emit_jump(Opcode::Jump);
+                self.lambda.patch_jump(fail);
+                self.lambda.emit(Opcode::MatchFail);
+                self.lambda.patch_jump(ok);
+
                 for (index, sub_pattern) in tuple.into_iter().enumerate() {
                     self.lambda.emit(Opcode::UnTuple);
                     self.lambda.emit_bytes(&mut split_number(index));
@@ -866,13 +880,15 @@ impl Compiler {
                 let exact = rest.is_none();
                 // Verify the scrutinee is a list with exact length (no `..rest`)
                 // or at least `head_len` elements (with `..rest`) before unpacking.
+                // `Del` MUST run before `Jump ok` so resuming `Match-Fail` with
+                // a replacement list keeps the resumed value on the stack.
                 self.lambda.emit(Opcode::Copy);
                 let fail = self.lambda.emit_try_list_len(head_len, exact);
+                self.lambda.emit(Opcode::Del);
                 let ok = self.lambda.emit_jump(Opcode::Jump);
                 self.lambda.patch_jump(fail);
                 self.lambda.emit(Opcode::MatchFail);
                 self.lambda.patch_jump(ok);
-                self.lambda.emit(Opcode::Del);
 
                 for (index, sub_pattern) in head.into_iter().enumerate() {
                     self.lambda.emit(Opcode::UnList);

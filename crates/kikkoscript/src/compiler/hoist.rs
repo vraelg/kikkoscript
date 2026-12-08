@@ -983,7 +983,8 @@ impl Hoister {
             return Some(unique_symbol);
         }
 
-        if let Some(scope) = self.exit_scope() {
+        if self.scopes.len() > 1 {
+            let scope = self.scopes.pop().unwrap();
             let resolved = self.try_resolve(name);
             self.reenter_scope(scope);
             if let Some(unique_symbol) = resolved {

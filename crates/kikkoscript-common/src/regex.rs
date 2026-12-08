@@ -90,7 +90,7 @@ pub enum BuiltinClass {
     Cntrl,
     /// Raku smart word-boundary whitespace (`\s+` between word chars, `\s*` otherwise).
     Ws,
-    /// Raku/KikkoScript identifier (`<[a..z A..Z _]><[a..z A..Z 0..9 _ -]>*` without trailing `-`).
+    /// Raku identifier (`<[a..z A..Z _]><[a..z A..Z 0..9 _]>*`).
     Ident,
 }
 
@@ -150,10 +150,9 @@ impl CharSet {
         if !hit {
             hit = self.ranges.iter().any(|&(lo, hi)| {
                 if ignore_case {
-                    let lc = ch.to_ascii_lowercase();
-                    let uc = ch.to_ascii_uppercase();
-                    (lc >= lo.to_ascii_lowercase() && lc <= hi.to_ascii_lowercase())
-                        || (uc >= lo.to_ascii_uppercase() && uc <= hi.to_ascii_uppercase())
+                    (ch >= lo && ch <= hi)
+                        || ch.to_lowercase().any(|c| c >= lo && c <= hi)
+                        || ch.to_uppercase().any(|c| c >= lo && c <= hi)
                 } else {
                     ch >= lo && ch <= hi
                 }
@@ -313,7 +312,7 @@ fn eq_char(a: char, b: char, ignore_case: bool) -> bool {
     if a == b {
         true
     } else if ignore_case {
-        a.to_ascii_lowercase() == b.to_ascii_lowercase()
+        a.to_lowercase().eq(b.to_lowercase())
     } else {
         false
     }
@@ -335,6 +334,7 @@ impl RegexProgram {
             src: pattern,
             pos: 0,
             flags,
+            depth: 0,
         };
         let root = parser.parse_alt(None)?;
         parser.skip_ws_and_comments();
@@ -628,10 +628,13 @@ pub fn parse_grammar(
 // Parser
 // -----------------------------------------------------------------------------
 
+const MAX_RX_PARSE_DEPTH: usize = 64;
+
 struct RxParser<'a> {
     src: &'a str,
     pos: usize,
     flags: RegexFlags,
+    depth: usize,
 }
 
 impl<'a> RxParser<'a> {
@@ -673,17 +676,25 @@ impl<'a> RxParser<'a> {
     }
 
     fn parse_alt(&mut self, stop: Option<char>) -> Result<RxNode, String> {
-        // Parse `||` (lowest precedence, ordered) over `|` (longest-match).
-        let mut ordered = vec![self.parse_ltm_alt(stop)?];
-        while self.rest().starts_with("||") {
-            self.pos += 2;
-            ordered.push(self.parse_ltm_alt(stop)?);
+        if self.depth >= MAX_RX_PARSE_DEPTH {
+            return Err("Regex nesting exceeded maximum parser depth".to_string());
         }
-        if ordered.len() == 1 {
-            Ok(ordered.pop().unwrap())
-        } else {
-            Ok(RxNode::AltOrdered(ordered))
-        }
+        self.depth += 1;
+        let res = (|| {
+            // Parse `||` (lowest precedence, ordered) over `|` (longest-match).
+            let mut ordered = vec![self.parse_ltm_alt(stop)?];
+            while self.rest().starts_with("||") {
+                self.pos += 2;
+                ordered.push(self.parse_ltm_alt(stop)?);
+            }
+            if ordered.len() == 1 {
+                Ok(ordered.pop().unwrap())
+            } else {
+                Ok(RxNode::AltOrdered(ordered))
+            }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_ltm_alt(&mut self, stop: Option<char>) -> Result<RxNode, String> {
@@ -1260,7 +1271,9 @@ impl<'a> Matcher<'a> {
                     Ok(None)
                 }
             }
-            RxNode::Seq(items) => self.match_seq(items, 0, state, depth),
+            RxNode::Seq(items) => {
+                self.match_seq_with_k(items, 0, state, depth, &mut |_, st| Ok(Some(st)))
+            }
             RxNode::AltOrdered(branches) => {
                 for b in branches {
                     if let Some(res) = self.match_node(b, state.clone(), depth)? {
@@ -1291,7 +1304,17 @@ impl<'a> Matcher<'a> {
                 mode,
                 sep,
                 trailing_sep,
-            } => self.match_quant(body, *min, *max, *mode, sep.as_deref(), *trailing_sep, state, depth, &[]),
+            } => self.match_quant_with_k(
+                body,
+                *min,
+                *max,
+                *mode,
+                sep.as_deref(),
+                *trailing_sep,
+                state,
+                depth,
+                &mut |_, st| Ok(Some(st)),
+            ),
             RxNode::PosCapture(inner) => {
                 let start = state.pos;
                 let Some(mut next) = self.match_node(inner, state, depth)? else {
@@ -1378,21 +1401,63 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    /// Sequence matcher supporting proper backtracking across quantifiers and
-    /// ordered alternations within the remaining suffix `items[idx..]`.
-    fn match_seq(
+    /// Continuation-passing matcher that threads `k` through sequences,
+    /// positional/named captures, alternations, and quantified groups so
+    /// backtracking crosses capture boundaries (`$<stem>=<alpha>+ 's'`) and
+    /// quantified groups (`('ab' | 'a')+ 'b'`) cleanly.
+    fn match_with_k(
         &mut self,
-        items: &[RxNode],
-        idx: usize,
+        node: &RxNode,
         state: MatchState,
         depth: usize,
+        k: &mut dyn FnMut(&mut Self, MatchState) -> Result<Option<MatchState>, RegexRuntimeError>,
     ) -> Result<Option<MatchState>, RegexRuntimeError> {
-        if idx >= items.len() {
-            return Ok(Some(state));
-        }
         self.tick()?;
-        let tail = &items[idx + 1..];
-        match &items[idx] {
+        match node {
+            RxNode::Seq(items) => self.match_seq_with_k(items, 0, state, depth, k),
+            RxNode::PosCapture(inner) => {
+                let start = state.pos;
+                self.match_with_k(inner, state, depth, &mut |eng, mut mid| {
+                    mid.pos_caps.push(eng.input[start..mid.pos].to_string());
+                    k(eng, mid)
+                })
+            }
+            RxNode::NamedCapture(name, inner) => {
+                let start = state.pos;
+                let name = name.clone();
+                self.match_with_k(inner, state, depth, &mut |eng, mut mid| {
+                    mid.captures
+                        .insert(name.clone(), eng.input[start..mid.pos].to_string());
+                    k(eng, mid)
+                })
+            }
+            RxNode::AltOrdered(branches) => {
+                for b in branches {
+                    if let Some(done) = self.match_with_k(b, state.clone(), depth, k)? {
+                        return Ok(Some(done));
+                    }
+                }
+                Ok(None)
+            }
+            RxNode::AltLongest(branches) => {
+                // Collect candidate matches from every branch (allowing internal
+                // backtracking per branch), sort longest-first (ties left-to-right),
+                // then invoke continuation `k` in priority order.
+                let mut cands: Vec<(usize, usize, MatchState)> = Vec::new();
+                for (bi, b) in branches.iter().enumerate() {
+                    let _ = self.match_with_k(b, state.clone(), depth, &mut |_, mid| {
+                        cands.push((mid.pos, bi, mid));
+                        Ok(None)
+                    })?;
+                }
+                cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, _, mid) in cands {
+                    if let Some(done) = k(self, mid)? {
+                        return Ok(Some(done));
+                    }
+                }
+                Ok(None)
+            }
             RxNode::Quant {
                 body,
                 min,
@@ -1400,7 +1465,7 @@ impl<'a> Matcher<'a> {
                 mode,
                 sep,
                 trailing_sep,
-            } => self.match_quant(
+            } => self.match_quant_with_k(
                 body,
                 *min,
                 *max,
@@ -1409,46 +1474,48 @@ impl<'a> Matcher<'a> {
                 *trailing_sep,
                 state,
                 depth,
-                tail,
+                k,
             ),
-            RxNode::AltOrdered(branches) => {
-                for b in branches {
-                    if let Some(mid) = self.match_node(b, state.clone(), depth)? {
-                        if let Some(done) = self.match_seq(items, idx + 1, mid, depth)? {
-                            return Ok(Some(done));
-                        }
-                    }
-                }
-                Ok(None)
-            }
-            RxNode::AltLongest(branches) => {
-                // Collect succeeding branch states sorted by descending match length,
-                // allowing backtracking into shorter matches if `tail` fails.
-                let mut cands: Vec<(usize, usize, MatchState)> = Vec::new();
-                for (bi, b) in branches.iter().enumerate() {
-                    if let Some(mid) = self.match_node(b, state.clone(), depth)? {
-                        cands.push((mid.pos, bi, mid));
-                    }
-                }
-                cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                for (_, _, mid) in cands {
-                    if let Some(done) = self.match_seq(items, idx + 1, mid, depth)? {
-                        return Ok(Some(done));
-                    }
-                }
-                Ok(None)
-            }
             other => {
                 let Some(mid) = self.match_node(other, state, depth)? else {
                     return Ok(None);
                 };
-                self.match_seq(items, idx + 1, mid, depth)
+                k(self, mid)
             }
         }
     }
 
+    fn match_seq_with_k(
+        &mut self,
+        items: &[RxNode],
+        idx: usize,
+        state: MatchState,
+        depth: usize,
+        k: &mut dyn FnMut(&mut Self, MatchState) -> Result<Option<MatchState>, RegexRuntimeError>,
+    ) -> Result<Option<MatchState>, RegexRuntimeError> {
+        if idx >= items.len() {
+            return k(self, state);
+        }
+        self.match_with_k(&items[idx], state, depth, &mut |eng, mid| {
+            eng.match_seq_with_k(items, idx + 1, mid, depth, k)
+        })
+    }
+
+    fn is_simple_atomic(node: &RxNode) -> bool {
+        matches!(
+            node,
+            RxNode::Empty
+                | RxNode::Literal(_)
+                | RxNode::AnyChar
+                | RxNode::Anchor(_)
+                | RxNode::Builtin(_)
+                | RxNode::NegBuiltin(_)
+                | RxNode::Class(_)
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn match_quant(
+    fn match_quant_with_k(
         &mut self,
         body: &RxNode,
         min: usize,
@@ -1458,108 +1525,383 @@ impl<'a> Matcher<'a> {
         trailing_sep: bool,
         state: MatchState,
         depth: usize,
-        tail: &[RxNode],
+        k: &mut dyn FnMut(&mut Self, MatchState) -> Result<Option<MatchState>, RegexRuntimeError>,
     ) -> Result<Option<MatchState>, RegexRuntimeError> {
-        // Collect states after `0, 1, 2, ...` repetitions (preventing zero-width infinite loops).
-        let mut states: Vec<MatchState> = vec![state];
-        let mut count = 0usize;
-
-        loop {
-            if max.is_some_and(|m| count >= m) {
-                break;
+        // Fast iterative path when `body` (and any `sep`) are deterministic atoms
+        // (zero Rust call-stack growth even on 100k-char strings, and true O(1)
+        // lazy evaluation for `.*?` / `.+?`).
+        if Self::is_simple_atomic(body) && sep.is_none_or(Self::is_simple_atomic) {
+            if mode == QuantMode::Lazy {
+                let mut cur = state;
+                let mut count = 0usize;
+                loop {
+                    if count >= min {
+                        if let Some(done) = self.match_quant_finish_k(
+                            cur.clone(),
+                            count,
+                            sep,
+                            trailing_sep,
+                            depth,
+                            k,
+                        )? {
+                            return Ok(Some(done));
+                        }
+                    }
+                    if max.is_some_and(|m| count >= m) {
+                        return Ok(None);
+                    }
+                    let step_state = if count > 0 {
+                        if let Some(sep_node) = sep {
+                            match self.match_node(sep_node, cur, depth)? {
+                                Some(after_sep) => after_sep,
+                                None => return Ok(None),
+                            }
+                        } else {
+                            cur
+                        }
+                    } else {
+                        cur
+                    };
+                    let prev_pos = step_state.pos;
+                    let Some(next) = self.match_node(body, step_state, depth)? else {
+                        return Ok(None);
+                    };
+                    count += 1;
+                    if next.pos == prev_pos && count >= min {
+                        return self.match_quant_finish_k(
+                            next,
+                            count,
+                            sep,
+                            trailing_sep,
+                            depth,
+                            k,
+                        );
+                    }
+                    cur = next;
+                }
             }
-            let cur = states.last().unwrap().clone();
-            let step_state = if count > 0 {
-                if let Some(sep_node) = sep {
-                    match self.match_node(sep_node, cur, depth)? {
-                        Some(after_sep) => after_sep,
-                        None => break,
+
+            let mut states: Vec<MatchState> = vec![state];
+            let mut count = 0usize;
+            loop {
+                if max.is_some_and(|m| count >= m) {
+                    break;
+                }
+                let cur = states.last().unwrap().clone();
+                let step_state = if count > 0 {
+                    if let Some(sep_node) = sep {
+                        match self.match_node(sep_node, cur, depth)? {
+                            Some(after_sep) => after_sep,
+                            None => break,
+                        }
+                    } else {
+                        cur
                     }
                 } else {
                     cur
+                };
+                let prev_pos = step_state.pos;
+                let Some(next) = self.match_node(body, step_state, depth)? else {
+                    break;
+                };
+                let progressed = next.pos > prev_pos;
+                count += 1;
+                states.push(next);
+                if !progressed && count >= min {
+                    break;
                 }
-            } else {
-                cur
-            };
-            let prev_pos = step_state.pos;
-            let Some(next) = self.match_node(body, step_state, depth)? else {
-                break;
-            };
-            let progressed = next.pos > prev_pos;
-            count += 1;
-            states.push(next);
-            if !progressed && count >= min {
-                break;
             }
+            if count < min {
+                return Ok(None);
+            }
+            return match mode {
+                QuantMode::Ratchet => {
+                    let last = states.pop().unwrap();
+                    self.match_quant_finish_k(last, count, sep, trailing_sep, depth, k)
+                }
+                QuantMode::Greedy => {
+                    for idx in (min..states.len()).rev() {
+                        if idx < states.len() - 1 && self.record_trace {
+                            self.trace.push(TraceEvent {
+                                kind: "backtrack",
+                                rule: "<quant>".to_string(),
+                                depth,
+                                offset: states[idx].pos,
+                                end: states[idx].pos,
+                                detail: format!("count={}", idx),
+                            });
+                        }
+                        if let Some(done) = self.match_quant_finish_k(
+                            states[idx].clone(),
+                            idx,
+                            sep,
+                            trailing_sep,
+                            depth,
+                            k,
+                        )? {
+                            return Ok(Some(done));
+                        }
+                    }
+                    Ok(None)
+                }
+                QuantMode::Lazy => unreachable!(),
+            };
         }
 
-        if count < min {
-            return Ok(None);
-        }
-
+        // General CPS quantifier for compound bodies (alternations, captures,
+        // sequences, nested quantifiers): backtracks seamlessly inside `body`.
         match mode {
             QuantMode::Ratchet => {
-                // Possessive / non-backtracking: commit strictly to maximum count.
-                let last = states.pop().unwrap();
-                self.match_quant_finish(last, count, sep, trailing_sep, depth, tail)
-            }
-            QuantMode::Lazy => {
-                for (offset, st) in states.into_iter().enumerate().skip(min) {
-                    if let Some(done) =
-                        self.match_quant_finish(st, offset, sep, trailing_sep, depth, tail)?
-                    {
-                        return Ok(Some(done));
+                let mut cur = state;
+                let mut count = 0usize;
+                loop {
+                    if max.is_some_and(|m| count >= m) {
+                        break;
+                    }
+                    let step_state = if count > 0 {
+                        if let Some(sep_node) = sep {
+                            match self.match_node(sep_node, cur.clone(), depth)? {
+                                Some(after_sep) => after_sep,
+                                None => break,
+                            }
+                        } else {
+                            cur.clone()
+                        }
+                    } else {
+                        cur.clone()
+                    };
+                    let prev_pos = step_state.pos;
+                    let Some(next) = self.match_node(body, step_state, depth)? else {
+                        break;
+                    };
+                    count += 1;
+                    cur = next;
+                    if cur.pos == prev_pos && count >= min {
+                        break;
                     }
                 }
-                Ok(None)
-            }
-            QuantMode::Greedy => {
-                for idx in (min..states.len()).rev() {
-                    if idx < states.len() - 1 && self.record_trace {
-                        self.trace.push(TraceEvent {
-                            kind: "backtrack",
-                            rule: "<quant>".to_string(),
-                            depth,
-                            offset: states[idx].pos,
-                            end: states[idx].pos,
-                            detail: format!("count={}", idx),
-                        });
-                    }
-                    if let Some(done) = self.match_quant_finish(
-                        states[idx].clone(),
-                        idx,
-                        sep,
-                        trailing_sep,
-                        depth,
-                        tail,
-                    )? {
-                        return Ok(Some(done));
-                    }
+                if count < min {
+                    return Ok(None);
                 }
-                Ok(None)
+                self.match_quant_finish_k(cur, count, sep, trailing_sep, depth, k)
             }
+            QuantMode::Lazy => self.match_quant_compound_lazy(
+                body,
+                0,
+                min,
+                max,
+                sep,
+                trailing_sep,
+                state,
+                depth,
+                k,
+            ),
+            QuantMode::Greedy => self.match_quant_compound_greedy(
+                body,
+                0,
+                min,
+                max,
+                sep,
+                trailing_sep,
+                state,
+                depth,
+                k,
+            ),
         }
     }
 
-    fn match_quant_finish(
+    #[allow(clippy::too_many_arguments)]
+    fn match_quant_compound_lazy(
+        &mut self,
+        body: &RxNode,
+        count: usize,
+        min: usize,
+        max: Option<usize>,
+        sep: Option<&RxNode>,
+        trailing_sep: bool,
+        state: MatchState,
+        depth: usize,
+        k: &mut dyn FnMut(&mut Self, MatchState) -> Result<Option<MatchState>, RegexRuntimeError>,
+    ) -> Result<Option<MatchState>, RegexRuntimeError> {
+        self.tick()?;
+        if count >= min {
+            if let Some(done) =
+                self.match_quant_finish_k(state.clone(), count, sep, trailing_sep, depth, k)?
+            {
+                return Ok(Some(done));
+            }
+        }
+        if max.is_some_and(|m| count >= m) || count >= MAX_RULE_DEPTH * 4 {
+            return Ok(None);
+        }
+        let prev_pos = state.pos;
+        if count > 0 {
+            if let Some(sep_node) = sep {
+                return self.match_with_k(sep_node, state, depth, &mut |eng, after_sep| {
+                    eng.match_with_k(body, after_sep, depth, &mut |eng2, next| {
+                        if next.pos == prev_pos && count + 1 >= min {
+                            return eng2.match_quant_finish_k(
+                                next,
+                                count + 1,
+                                sep,
+                                trailing_sep,
+                                depth,
+                                k,
+                            );
+                        }
+                        eng2.match_quant_compound_lazy(
+                            body,
+                            count + 1,
+                            min,
+                            max,
+                            sep,
+                            trailing_sep,
+                            next,
+                            depth,
+                            k,
+                        )
+                    })
+                });
+            }
+        }
+        self.match_with_k(body, state, depth, &mut |eng, next| {
+            if next.pos == prev_pos && count + 1 >= min {
+                return eng.match_quant_finish_k(next, count + 1, sep, trailing_sep, depth, k);
+            }
+            eng.match_quant_compound_lazy(
+                body,
+                count + 1,
+                min,
+                max,
+                sep,
+                trailing_sep,
+                next,
+                depth,
+                k,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_quant_compound_greedy(
+        &mut self,
+        body: &RxNode,
+        count: usize,
+        min: usize,
+        max: Option<usize>,
+        sep: Option<&RxNode>,
+        trailing_sep: bool,
+        state: MatchState,
+        depth: usize,
+        k: &mut dyn FnMut(&mut Self, MatchState) -> Result<Option<MatchState>, RegexRuntimeError>,
+    ) -> Result<Option<MatchState>, RegexRuntimeError> {
+        self.tick()?;
+        if max.is_none_or(|m| count < m) && count < MAX_RULE_DEPTH * 4 {
+            let prev_pos = state.pos;
+            let extended = if count > 0 {
+                if let Some(sep_node) = sep {
+                    self.match_with_k(sep_node, state.clone(), depth, &mut |eng, after_sep| {
+                        eng.match_with_k(body, after_sep, depth, &mut |eng2, next| {
+                            if next.pos == prev_pos && count + 1 >= min {
+                                return eng2.match_quant_finish_k(
+                                    next,
+                                    count + 1,
+                                    sep,
+                                    trailing_sep,
+                                    depth,
+                                    k,
+                                );
+                            }
+                            eng2.match_quant_compound_greedy(
+                                body,
+                                count + 1,
+                                min,
+                                max,
+                                sep,
+                                trailing_sep,
+                                next,
+                                depth,
+                                k,
+                            )
+                        })
+                    })?
+                } else {
+                    self.match_with_k(body, state.clone(), depth, &mut |eng, next| {
+                        if next.pos == prev_pos && count + 1 >= min {
+                            return eng.match_quant_finish_k(
+                                next,
+                                count + 1,
+                                sep,
+                                trailing_sep,
+                                depth,
+                                k,
+                            );
+                        }
+                        eng.match_quant_compound_greedy(
+                            body,
+                            count + 1,
+                            min,
+                            max,
+                            sep,
+                            trailing_sep,
+                            next,
+                            depth,
+                            k,
+                        )
+                    })?
+                }
+            } else {
+                self.match_with_k(body, state.clone(), depth, &mut |eng, next| {
+                    if next.pos == prev_pos && count + 1 >= min {
+                        return eng.match_quant_finish_k(
+                            next,
+                            count + 1,
+                            sep,
+                            trailing_sep,
+                            depth,
+                            k,
+                        );
+                    }
+                    eng.match_quant_compound_greedy(
+                        body,
+                        count + 1,
+                        min,
+                        max,
+                        sep,
+                        trailing_sep,
+                        next,
+                        depth,
+                        k,
+                    )
+                })?
+            };
+            if let Some(done) = extended {
+                return Ok(Some(done));
+            }
+        }
+        if count >= min {
+            return self.match_quant_finish_k(state, count, sep, trailing_sep, depth, k);
+        }
+        Ok(None)
+    }
+
+    fn match_quant_finish_k(
         &mut self,
         st: MatchState,
         matched_count: usize,
         sep: Option<&RxNode>,
         trailing_sep: bool,
         depth: usize,
-        tail: &[RxNode],
+        k: &mut dyn FnMut(&mut Self, MatchState) -> Result<Option<MatchState>, RegexRuntimeError>,
     ) -> Result<Option<MatchState>, RegexRuntimeError> {
         if trailing_sep && matched_count > 0 {
             if let Some(sep_node) = sep {
-                if let Some(with_trail) = self.match_node(sep_node, st.clone(), depth)? {
-                    if let Some(done) = self.match_seq(tail, 0, with_trail, depth)? {
-                        return Ok(Some(done));
-                    }
+                if let Some(done) = self.match_with_k(sep_node, st.clone(), depth, k)? {
+                    return Ok(Some(done));
                 }
             }
         }
-        self.match_seq(tail, 0, st, depth)
+        k(self, st)
     }
 
     fn match_literal(
@@ -1724,5 +2066,40 @@ mod tests {
         );
         let err = check_grammar_left_recursion(&g).expect_err("must reject left recursion");
         assert!(matches!(err, RegexRuntimeError::LeftRecursion(_)));
+    }
+
+    #[test]
+    fn round_5_regex_capture_backtracking_lazy_perf_case_range_and_depth_cap() {
+        // 1. Named & positional captures backtrack across suffix `'s'` / `'0'`.
+        let rx_named = RegexProgram::compile("$<stem>=<alpha>+ 's'", RegexFlags::default()).unwrap();
+        let mut budget = 10_000;
+        let m = rx_named.find_first("cats", &mut budget).unwrap().expect("must backtrack inside named capture");
+        assert_eq!(m.captures.get("stem").map(String::as_str), Some("cat"));
+
+        let rx_pos = RegexProgram::compile("(<digit>+) '0'", RegexFlags::default()).unwrap();
+        let m2 = rx_pos.find_first("100", &mut budget).unwrap().expect("must backtrack inside pos capture");
+        assert_eq!(m2.pos, vec!["10".to_string()]);
+
+        // 2. Quantified group backtracks inside alternation (`('ab' | 'a')+ 'b'` on `"ab"`).
+        let rx_grp = RegexProgram::compile("['ab' | 'a']+ 'b'", RegexFlags::default()).unwrap();
+        let m3 = rx_grp.find_first("ab", &mut budget).unwrap().expect("must backtrack inside quantified group");
+        assert_eq!(m3.text, "ab");
+
+        // 3. True lazy quantifier finishes in O(1) steps on a 50k string.
+        let rx_lazy = RegexProgram::compile(".*? 'x'", RegexFlags::default()).unwrap();
+        let mut big = String::from("x");
+        big.push_str(&"a".repeat(50_000));
+        let mut tight_budget = 200;
+        let m4 = rx_lazy.find_first(&big, &mut tight_budget).unwrap().expect("lazy .*? must match immediately");
+        assert_eq!(m4.text, "x");
+
+        // 4. Case-insensitive `:i` cross-case range `<[Z..a]>` and Unicode folding.
+        let rx_ci = RegexProgram::compile("<[Z..a]>", RegexFlags { ignore_case: true, ..Default::default() }).unwrap();
+        assert!(rx_ci.find_first("A", &mut budget).unwrap().is_some());
+        assert!(rx_ci.find_first("z", &mut budget).unwrap().is_some());
+
+        // 5. Deeply nested groups fail cleanly at compile time (no stack overflow).
+        let deep = format!("{}{}", "(".repeat(100), ")".repeat(100));
+        assert!(RegexProgram::compile(&deep, RegexFlags::default()).is_err());
     }
 }
