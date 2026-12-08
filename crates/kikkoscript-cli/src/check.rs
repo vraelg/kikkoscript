@@ -135,13 +135,16 @@ mod tests {
 
     #[test]
     fn json_output_formats_ok_and_syntax_error() {
-        let ok_json = format_json_ok("hm", "Int -> Int");
-        assert_eq!(ok_json, "{\"ok\":true,\"checker\":\"hm\",\"type\":\"Int -> Int\"}");
+        let ok_json = format_json_ok("hybrid", "Int -> Int");
+        assert_eq!(
+            ok_json,
+            "{\"ok\":true,\"checker\":\"hybrid\",\"type\":\"Int -> Int\"}"
+        );
 
         let src = Source::source("1 + \"oops\"");
         let err = typecheck_with_prelude(src).unwrap_err();
-        let err_json = format_json_err("hm", &CheckFailure::Syntax(err));
-        assert!(err_json.starts_with("{\"ok\":false,\"checker\":\"hm\",\"error\":{"));
+        let err_json = format_json_err("hybrid", &CheckFailure::Syntax(err));
+        assert!(err_json.starts_with("{\"ok\":false,\"checker\":\"hybrid\",\"error\":{"));
         assert!(err_json.contains("\"notes\":[{\"file\":"));
         assert!(err_json.contains("\"line\":1"));
     }

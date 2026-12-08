@@ -1911,6 +1911,57 @@ scope (s -> {
     );
 }
 
+#[test]
+fn round_16_prelude_and_then_sort_and_map_map() {
+    use kikkoscript::{compile_with_prelude_checked, run, Source};
+
+    let src = r#"
+opt-ok = option-and-then (x -> Some (x * 2), Some 21)
+opt-none = option-and-then (x -> Some (x * 2), None)
+res-ok = result-and-then (x -> Ok (x + 1), Ok 41)
+res-err = result-and-then (x -> Ok (x + 1), Err "bad")
+sorted = list-sort [5, 1, 4, 1, 5, 9, 2, 6]
+# Verify merge sort stability on equal keys:
+pairs = [(2, "a"), (1, "b"), (2, "c"), (1, "d")]
+stable = list-sort-by ((p, q) -> {
+    (k1, _) = p
+    (k2, _) = q
+    k1 <= k2
+}, pairs)
+mapped = map-map (v -> v * 10, map-from [("a", 1), ("b", 2)])
+(opt-ok, opt-none, res-ok, res-err, sorted, stable, map-get (mapped, "b"))
+"#;
+    let (closure, _ty) =
+        compile_with_prelude_checked(Source::source(src)).expect("round 16 prelude combinators type-check");
+    let val = run(closure).expect("round 16 prelude combinators run");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::label("Some", Data::Integer(42)),
+            Data::label("None", Data::Unit),
+            Data::label("Ok", Data::Integer(42)),
+            Data::label("Err", Data::string("bad")),
+            Data::list(vec![
+                Data::Integer(1),
+                Data::Integer(1),
+                Data::Integer(2),
+                Data::Integer(4),
+                Data::Integer(5),
+                Data::Integer(5),
+                Data::Integer(6),
+                Data::Integer(9),
+            ]),
+            Data::list(vec![
+                Data::tuple(vec![Data::Integer(1), Data::string("b")]),
+                Data::tuple(vec![Data::Integer(1), Data::string("d")]),
+                Data::tuple(vec![Data::Integer(2), Data::string("a")]),
+                Data::tuple(vec![Data::Integer(2), Data::string("c")]),
+            ]),
+            Data::label("Some", Data::Integer(20)),
+        ])
+    );
+}
+
 
 
 

@@ -306,10 +306,46 @@ map-option = (transform, opt) -> match opt {
     | None       -> None
 }
 
+option-and-then = (transform, opt) -> match opt {
+    | Some inner -> transform inner
+    | None       -> None
+}
+
 map-ok = (transform, res) -> match res {
     | Ok inner   -> Ok (transform inner)
     | Err reason -> Err reason
 }
+
+result-and-then = (transform, res) -> match res {
+    | Ok inner   -> transform inner
+    | Err reason -> Err reason
+}
+
+# Stable pure O(N log N) merge sort parameterized by a `<=` predicate `(a, a) -> Bool`.
+list-sort-by = (lte, coll) -> {
+    merge = (xs, ys, acc) -> match (xs, ys) {
+        | ([], _)                -> acc + ys
+        | (_, [])                -> acc + xs
+        | ([x, ..rx], [y, ..ry]) -> if lte (x, y) {
+            merge (rx, ys, [..acc, x])
+        } else {
+            merge (xs, ry, [..acc, y])
+        }
+    }
+    sort = items -> {
+        n = count items
+        if n <= 1 {
+            items
+        } else {
+            mid = n / 2
+            merge (sort (take (mid, items)), sort (drop (mid, items)), [])
+        }
+    }
+    sort coll
+}
+
+# Stable ascending sort over numeric lists (`Num a => [a] -> [a]`).
+list-sort = coll -> list-sort-by ((a, b) -> a <= b, coll)
 
 # --- Condition & Warning Combinators -----------------------------------------
 
@@ -380,6 +416,8 @@ map-update = (coll, key, fallback, transform) ->
     map-assoc (coll, key, transform (map-get-or (coll, key, fallback)))
 
 map-filter = (pred, coll) -> map-from (filter (pred, map-entries coll))
+
+map-map = (transform, coll) -> map-from (map ((key, value) -> (key, transform value), map-entries coll))
 
 map-select-keys = (coll, keys) -> reduce (
     map-empty (),

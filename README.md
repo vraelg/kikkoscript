@@ -42,10 +42,13 @@ patterns, and discarding whatever doesn't survive scrutiny.
 
 > **Status**: Active (`0.1.0`). KikkoScript is a working, `#![forbid(unsafe_code)]`,
 > `#![no_std] + alloc`-compatible, zero-runtime-dependency compiler and bytecode VM
-> with static Hindley-Milner + open Rémy row + Koka effect-row type inference,
+> with **Hybrid B** static typing (Hindley-Milner + Leijen Scoped Labels + Koka effect rows
+> + Dotty-style opt-in `A | B` unions + occurrence typing + unified Maranget/Castagna
+> exhaustiveness + automatic ADT variance), zero-dep Raku regexes & composable record grammars,
 > hygienic token-tree macros (`quote`), Lisp-grade conditions & restarts,
-> zero-opcode structured concurrency (`scope`/`fork`/`await`), exact `Rat` / `Bytes` / `F64Array`,
-> static last-use Vaporization, and the `kk` CLI (`new`, `run`, `check`, `test`, `fmt`, `repl`).
+> zero-opcode structured concurrency (`std.concurrency`: `scope`/`fork`/`await`/`race`/`make-queue`),
+> exact `Rat` / `Bytes` / `F64Array`, static last-use Vaporization, and the `kk` CLI
+> (`new`, `run`, `check`, `test`, `fmt`, `repl`, `debug-grammar`).
 
 ## Core Design Pillars
 
@@ -68,7 +71,7 @@ patterns, and discarding whatever doesn't survive scrutiny.
 | Element | Convention |
 |---|---|
 | Source file extension | `.kk` |
-| CLI binary | `kk` (`kk new`, `kk run`, `kk check`, `kk test`, `kk fmt`, `kk repl`) |
+| CLI binary | `kk` (`kk new`, `kk run`, `kk check`, `kk test`, `kk fmt`, `kk repl`, `kk debug-grammar`) |
 | Package manifest | `Umibudo.toml` |
 | Entrypoint | `src/main.kk` |
 | Naming style | `kebab-case` values/keys/files; `Title-Kebab` labels/types/effects ([Style Guide](./docs/style-guide.md)) |
@@ -84,6 +87,7 @@ crates/
 └── kikkoscript-cli/      # `kk` CLI
 docs/
 ├── adr/                  # Architecture Decision Records
+├── audits/               # Multi-round adversarial audit records & dialogs
 ├── epics/                # Living architecture & engineering epics
 └── upstream/             # Primary-source Passerine vision & commit audit
 ```
@@ -105,6 +109,10 @@ cargo test
   — Canonical `kebab-case` & `Title-Kebab` naming guidelines (Clojure semantics translated to ML).
 - [`docs/epics/0001-completing-passerines-core.md`](./docs/epics/0001-completing-passerines-core.md)
   — Living epic: Isaac Clayton self-critique, literate design walkthroughs, and phased roadmap.
+- [`docs/epics/0002-hardening-types-and-structured-concurrency.md`](./docs/epics/0002-hardening-types-and-structured-concurrency.md)
+  — Epic 0002: production hardening, Platinum Rust Host FFI, `no_std`, Hybrid B adoption, structured concurrency, and the 16-round audit.
+- [`docs/audits/16-round-rockstar-and-friends-audit.md`](./docs/audits/16-round-rockstar-and-friends-audit.md)
+  — Verbatim record of the 16-round Rockstar Games & phone-a-friend audit dialogs and resulting commits.
 - [`docs/upstream/passerine-vision-audit.md`](./docs/upstream/passerine-vision-audit.md)
   — Primary-source audit of Isaac Clayton’s essays, commits, and code.
 - [`docs/adr/0001-bootstrap-and-conventions.md`](./docs/adr/0001-bootstrap-and-conventions.md)

@@ -17,17 +17,17 @@
 
 ---
 
-## Tier 0 — Architectural Decision Gate (Unblocks Tier 3)
+## Tier 0 — Architectural Decision Gate (Closed: Hybrid B Adopted)
 
-- [ ] **Type-System Philosophy Decision: Hindley-Milner + Leijen Scoped Labels vs. Polar Algebraic Subtyping (`Simple-Sub`) + Row-Preserving Overlays**
-  - [x] **Brought BOTH checkers to full feature parity (`compiler/unify/` & `compiler/simplesub/`)** and ran unbiased head-to-head split-tests (`tests/hm_vs_simplesub.rs`, `tests/dogfood_experiments.rs`):
-    - **HM (`--types=hm`)**: Upgraded with **Leijen Scoped Labels** (polymorphic `{ ..cfg, new: val }` extension passes BOTH Test B1 & B2 with zero annotations), rigid protocol `Skolem`s, first-class homogeneous `record-to-map`, guard/handle soundness fixes, higher-order/multi-arg/open-record annotations, and HM/exhaustiveness DoS caps.
-    - **`Simple-Sub` (`--types=union`)**: Modularized into `compiler/simplesub/{mod,solve,infer,coalesce}.rs` at full feature parity (`TypeDecl` ADTs/aliases, `Protocol`/`Extend` rigid skolems, Maranget exhaustiveness, covariant effect rows + irrefutable `handle` discharge, `mut` Value Restriction, static Host FFI typing), **polar `RecordOverlay`** (passes BOTH Test B1 & B2 with zero annotations), **flow-sensitive occurrence typing** (`is-string`, `is-list`, ... in `if`/`match` guards), persistent `extrude_cache` + step/memo DoS caps, and human-readable **union provenance diagnostics** (eliminating raw `Never -> Any` leaks).
-  - **Empirical Findings (Truly Fair Comparison, Ready for Final Choice):**
-    - *`Simple-Sub` wins on:* wrapper-free `(A | B)` unions, heterogeneous collections (`[Int | String]`, `Map String (Int | String)`), open heterogeneous fact lists, and flow-sensitive occurrence typing (`if is-string tf` — Test A is shorter & wrapper-free).
-    - *HM + Leijen Scoped Labels wins on:* simpler mental model & smaller solver surface, immediate definition-site error reporting on accidental branch mismatches (`if prod { 443 } else { "8080" }` fails at line 2 rather than at call site + provenance note), and principal types without union widening.
-    - *Tie:* Both now pass 3-stage Kikko/NixOS record override (Test B1) AND brand-new field extension (Test B2) with zero annotations, and both enforce ADTs, protocols, exhaustiveness, effects, and static Host FFI.
-  - Directly governs prelude single-vocabulary consolidation, `Record` vs. `Map` unification, `opaque type` vs. boundary contracts, lexical/immutable `protocol` dispatch, and concurrency typing.
+- [x] **Type-System Philosophy Decision: Hybrid B (Hindley-Milner + Leijen Scoped Labels + Koka Effect Rows + Dotty-Style Opt-In Unions + Occurrence Typing)**
+  - [x] Brought both HM and `Simple-Sub` to full feature parity and ran unbiased head-to-head split-tests, then **selected and completed Hybrid B** as KikkoScript's sole static type system (retiring parallel `simplesub.rs`).
+  - [x] **Core Hybrid B Guarantees (1-Page Spec Wall)**:
+    - Zero implicit union widening on unannotated `if`/`match` branches (immediate definition-site diagnostics).
+    - Opt-in `A | B` union types on explicit annotations, with exact automatic ADT parameter variance (`Bivariant`/`Covariant`/`Contravariant`/`Invariant`).
+    - Flow-sensitive occurrence typing (`is-int`, `is-string`, `is-list`, `is-record`, etc.) integrated into `if` and `match` guards.
+    - Castagna/Maranget unified union exhaustiveness directly inside `compiler/exhaust.rs` (`Ty::Union` splitting, `Pat::TypeGuard`, `Ctor::ListAny`, `Ctor::Regex`).
+    - Property-based type-soundness fuzzing (`tests/soundness_fuzzer.rs`) and effect-row polymorphism boundary tests (`effect_row_polymorphism_challenge_scenarios`).
+  - [x] **16-Round Rockstar Games & Phone-a-Friend Audit**: Completed 16 rounds of deep codebase hardening across VM continuations, bytecode verification, regex backtracking, lexer/parser/macro hygiene, type inference, FFI/derive, REPL/CLI tooling, `std.concurrency` O(1) Perceus FIFO queues, module collision checks, and prelude combinators (recorded in `docs/audits/16-round-rockstar-and-friends-audit.md`).
 
 ---
 
@@ -68,8 +68,9 @@
 - [x] **Zero-Opcode Library-Level Structured Concurrency (`prelude.kk`) & Multi-Core `Host::par_call`** — lexically scoped Trio-style nurseries (`scope`), polymorphic typed `fork`/`await`, cooperative `yield`, `cancel-task`, `race`, bounded backpressure `make-queue`, LIFO `defer` cleanup on sibling failure/cancellation, and circular `await` deadlock detection (`Scope-Deadlock`) built purely on `handle`/`resume`/`defer` with zero new VM opcodes (passes both HM and `Simple-Sub`), plus `#[cfg(feature = "std")] Host::par_call` via `std::thread::scope`.
 
 ### Next High-Compounding Priorities
-- [ ] **Remaining Stage-3 Dogfooding Experiments**
-  - XitDB slice (Exp #1, now unblocked by `Bytes`), Ratatui TUI via `Host::with_fn` + `UserDataHandle` (Exp #2), Rust-crate TOML bridge (Exp #4), CLI shell-out config tool (Exp #6), pure-`.kk` crypto primitives (Exp #8, now unblocked by `Bytes` + bitwise ops).
+- [x] **10 of 16 Dogfood Experiments Realized**: Exp #3 (TOML parser), #5 (Mini O'Doyle Rules), #6 (Shell `Qx`/`QQx` + `Exec`), #8 (u64 wrapping + `Bytes` crypto primitives), #9 (Kikko/Nix config evaluator), #10 (Non-blocking TCP health checker + `std.concurrency`), #11 (Raku regexes + composable record grammars + `quote` DSL), #13 (Deterministic `EffectTrace` replay + `Host::with_seed`), #14 (JSON/`jq`-lite), #16 (`F64Array` math).
+- [ ] **Remaining Stage-3 Dogfooding Experiments (Optional)**: XitDB slice (Exp #1), Ratatui TUI (Exp #2), Rust-crate TOML bridge (Exp #4), HTTP recipe scraper (Exp #7), streaming CSV ETL (Exp #12), pure-`.kk` linter/formatter (Exp #15).
+- [ ] **Post-Hybrid-B Type Ergonomics**: Closed-pure effect annotations (`/ {}`), boundary contract types (`type Port = Int where ...`), and `opaque type` module boundaries.
 
 ---
 

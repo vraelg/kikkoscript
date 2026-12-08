@@ -176,6 +176,47 @@ impl Module {
         })?;
 
         children.sort_by(|a, b| a.name().cmp(&b.name()));
+        for pair in children.windows(2) {
+            if let (Some(left_name), Some(right_name)) = (pair[0].name(), pair[1].name()) {
+                if left_name == right_name {
+                    return Err(format!(
+                        "Duplicate child module `{}` (found both `{}` and `{}`)",
+                        left_name,
+                        pair[0].source.path.display(),
+                        pair[1].source.path.display(),
+                    ));
+                }
+            }
+        }
         Ok(Module { source, children })
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::Module;
+    use std::fs;
+
+    #[test]
+    fn rejects_duplicate_file_and_directory_module_collision() {
+        let base = std::env::temp_dir().join(format!(
+            "kk-mod-collision-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("foo")).unwrap();
+        fs::write(base.join("main.kk"), "1\n").unwrap();
+        fs::write(base.join("foo.kk"), "2\n").unwrap();
+        fs::write(base.join("foo").join("main.kk"), "3\n").unwrap();
+
+        let err = Module::new_from_dir(&base)
+            .expect_err("foo.kk and foo/main.kk must be rejected as duplicate modules");
+        assert!(
+            err.contains("Duplicate child module `foo`"),
+            "unexpected error: {}",
+            err
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

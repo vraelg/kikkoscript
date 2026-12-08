@@ -98,7 +98,7 @@ impl DocTestResult {
     }
 }
 
-/// Parses a Markdown fenced code block info string (e.g. `kk,union,no_run`).
+/// Parses a Markdown fenced code block info string (e.g. `kk,no_run`).
 /// Returns `None` if the block is not a KikkoScript (`kk` / `kikkoscript`) fence.
 fn parse_fence_info(info: &str) -> Option<DocTestMode> {
     let mut parts = info
@@ -666,7 +666,7 @@ doc-str = Q:to/MD/
         for i in 0..60 {
             let _ = writeln!(
                 md,
-                "```kk,hybrid\nv: Int | String = if {} {{ {} }} else {{ \"s\" }}\nassert-eq (if is-int v {{ v + 1 }} else {{ 0 }}, {})\n```\n",
+                "```kk\nv: Int | String = if {} {{ {} }} else {{ \"s\" }}\nassert-eq (if is-int v {{ v + 1 }} else {{ 0 }}, {})\n```\n",
                 if i % 2 == 0 { "True" } else { "False" },
                 i,
                 if i % 2 == 0 { i + 1 } else { 0 }
