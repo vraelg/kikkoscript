@@ -37,8 +37,9 @@ struct ParsedGap {
     events: Vec<GapEvent>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct OpenDelim {
+    delim: Delim,
     close_indent: usize,
     inner_indent: usize,
 }
@@ -274,8 +275,9 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 // Record the last token of the finishing line for continuation heuristics.
                 prev_line_last_tok = Some(&tokens[idx - 1]);
                 let delim_just_opened_on_prev_line = matches!(tokens[idx - 1].token, Token::Open(_));
-                if !matches!(delim_stack.last(), Some(_))
-                    || matches!(tokens[idx - 1].token, Token::Open(Delim::Curly))
+                if delim_stack
+                    .last()
+                    .is_none_or(|d| d.delim == Delim::Curly)
                 {
                     // Newline is a statement separator at top-level or inside `{ ... }`.
                     prev_token_in_expr = None;
@@ -344,8 +346,9 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
 
         // Update delimiter stack.
         match tok.token {
-            Token::Open(_) => {
+            Token::Open(ref delim) => {
                 delim_stack.push(OpenDelim {
+                    delim: delim.clone(),
                     close_indent: current_line_indent,
                     inner_indent: current_line_indent + 1,
                 });
@@ -561,8 +564,8 @@ fn needs_space_between(prev: &RawToken<'_>, curr: &RawToken<'_>, prev_was_unary_
         return !attaches;
     }
 
-    // Macro splice `$` attaches tightly to its name (`$name`, `$body`).
-    if matches!(&prev.token, Token::Op(op) if op == "$") {
+    // Macro splice `$`, `..$`, and `$$` attach tightly to their operand (`$name`, `..$xs`, `$$x`).
+    if matches!(&prev.token, Token::Op(op) if op == "$" || op == "..$" || op == "$$") {
         return false;
     }
 
@@ -683,5 +686,21 @@ doc = Q:to/END/
     fn rejects_unbalanced_source() {
         let err = format_source("f = (x -> { x + 1 }").unwrap_err();
         assert!(!format!("{}", err).is_empty());
+    }
+
+    #[test]
+    fn formats_block_unary_minus_and_splice_unquote_idempotently() {
+        let src = "{\n    x = 1\n    -5\n}\n";
+        let once = format_source(src).expect("format unary minus after newline in block");
+        let twice = format_source(&once).expect("second pass");
+        assert_eq!(once, twice);
+        assert!(once.contains("    -5\n"), "got:\n{}", once);
+
+        let splice = "quote (..$xs, $$y)\n";
+        let s_once = format_source(splice).expect("format splice unquote");
+        let s_twice = format_source(&s_once).expect("second pass splice");
+        assert_eq!(s_once, s_twice);
+        assert!(s_once.contains("..$xs"), "got: {}", s_once);
+        assert!(s_once.contains("$$y"), "got: {}", s_once);
     }
 }

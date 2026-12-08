@@ -235,13 +235,17 @@ pub fn extract_markdown_doctests(markdown: &str) -> Vec<DocTest> {
 /// `QQ{...}`, `Qx{...}`, `QQx{...}`, `Q(...)`, `Q<...>`), or heredocs
 /// (`Q:to/DELIM/`, `QQ:to/DELIM/`) via the shared lexer quote scanner.
 pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
-    use crate::compiler::lex::scan_raku_quote_span;
+    use crate::compiler::lex::{find_interpolation_close, scan_raku_quote_span};
 
     let mut out = Vec::new();
     let mut block: Vec<(usize, &str)> = Vec::new();
     let bytes = source.as_bytes();
     let mut line_no = 1usize;
     let mut pos = 0usize;
+    // Persist string state across lines so `##` lines inside multi-line `"..."`
+    // literals are never misread as doc-comment tests.
+    let mut in_str = false;
+    let mut escaped = false;
 
     while pos < bytes.len() {
         let line_start = pos;
@@ -254,7 +258,7 @@ pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
             .unwrap_or(&source[line_start..line_end]);
         let trimmed = raw_line.trim_start_matches([' ', '\t']);
 
-        if trimmed.starts_with("##") && !trimmed.starts_with("###") {
+        if !in_str && trimmed.starts_with("##") && !trimmed.starts_with("###") {
             let after = &trimmed[2..];
             let stripped = after.strip_prefix(' ').unwrap_or(after);
             block.push((line_no, stripped));
@@ -269,31 +273,48 @@ pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
         }
 
         // Scan the code line for comments, normal strings, and multi-line Raku
-        // quotes/heredocs using the exact lexer scanner so embedded `##` inside
-        // multi-line literals can never masquerade as doc comments.
+        // quotes/heredocs using char-boundary-safe UTF-8 stepping so non-ASCII
+        // identifiers never panic and embedded `##` inside literals are skipped.
         let mut i = line_start;
-        let mut in_str = false;
-        let mut escaped = false;
         let mut jumped_to: Option<usize> = None;
         while i < line_end {
-            let b = bytes[i];
+            let ch = source[i..line_end].chars().next().unwrap();
+            let cl = ch.len_utf8();
             if in_str {
                 if escaped {
                     escaped = false;
-                } else if b == b'\\' {
+                    i += cl;
+                } else if ch == '\\' {
                     escaped = true;
-                } else if b == b'"' {
+                    i += cl;
+                } else if ch == '#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    match find_interpolation_close(source, i, bytes.len()) {
+                        Ok((_, _, after_close)) => {
+                            if after_close > line_end {
+                                jumped_to = Some(after_close);
+                                break;
+                            }
+                            i = after_close;
+                        }
+                        Err(_) => {
+                            jumped_to = Some(bytes.len());
+                            break;
+                        }
+                    }
+                } else if ch == '"' {
                     in_str = false;
+                    i += cl;
+                } else {
+                    i += cl;
                 }
-                i += 1;
                 continue;
             }
-            if b == b'"' {
+            if ch == '"' {
                 in_str = true;
-                i += 1;
+                i += cl;
                 continue;
             }
-            if b == b'#' {
+            if ch == '#' {
                 break;
             }
             if let Some(end_opt) = scan_raku_quote_span(source, i) {
@@ -313,7 +334,7 @@ pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
                     }
                 }
             }
-            i += 1;
+            i += cl;
         }
 
         if let Some(end_off) = jumped_to {
@@ -656,5 +677,29 @@ doc-str = Q:to/MD/
         for res in &results {
             assert!(res.is_passed(), "snippet failed: {:?}", res);
         }
+    }
+
+    #[test]
+    fn kk_doctest_extractor_handles_multiline_strings_and_multibyte_utf8() {
+        let kk = r#"
+## Computes π double.
+##
+## ```kk
+## assert-eq (double-π 2, 6)
+## ```
+double-π = n: Int -> n * 3
+
+msg = "first line with π
+## not a doc comment
+```kk
+1 + \"bad\"
+```
+last line"
+"#;
+        let extracted = extract_kk_doc_comment_tests(kk);
+        assert_eq!(extracted.len(), 1);
+        let results = run_kk_doctests("utf8.kk", kk);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_passed(), "{:?}", results[0]);
     }
 }

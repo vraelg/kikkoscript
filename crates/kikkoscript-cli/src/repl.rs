@@ -15,18 +15,22 @@ fn is_balanced(input: &str) -> bool {
     let mut i = 0usize;
 
     while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let cl = ch.len_utf8();
         if in_str {
-            let b = bytes[i];
-            if b == b'\\' {
-                i = (i + 2).min(bytes.len());
+            if ch == '\\' {
+                i += cl;
+                if i < bytes.len() {
+                    i += input[i..].chars().next().unwrap().len_utf8();
+                }
                 continue;
             }
-            if b == b'"' {
+            if ch == '"' {
                 in_str = false;
-                i += 1;
+                i += cl;
                 continue;
             }
-            if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if ch == '#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
                 match find_interpolation_close(input, i, bytes.len()) {
                     Ok((_, _, after_close)) => {
                         i = after_close;
@@ -35,7 +39,7 @@ fn is_balanced(input: &str) -> bool {
                     Err(_) => return false,
                 }
             }
-            i += 1;
+            i += cl;
             continue;
         }
 
@@ -52,8 +56,7 @@ fn is_balanced(input: &str) -> bool {
             }
         }
 
-        let b = bytes[i];
-        if b == b'#' {
+        if ch == '#' {
             // Skip line comment up to '\n'.
             if let Some(nl_off) = input[i..].find('\n') {
                 i += nl_off + 1;
@@ -62,17 +65,17 @@ fn is_balanced(input: &str) -> bool {
             }
             continue;
         }
-        if b == b'"' {
+        if ch == '"' {
             in_str = true;
-            i += 1;
+            i += cl;
             continue;
         }
-        match b {
-            b'(' | b'{' | b'[' => overall_depth += 1,
-            b')' | b'}' | b']' => overall_depth -= 1,
+        match ch {
+            '(' | '{' | '[' => overall_depth += 1,
+            ')' | '}' | ']' => overall_depth -= 1,
             _ => {}
         }
-        i += 1;
+        i += cl;
     }
 
     !in_str && overall_depth <= 0
@@ -122,6 +125,9 @@ impl ReplSession {
             .session
             .eval_source(Source::source(input), |mut eff, snap| {
                 if let Some(res) = kernel::handle_io(&mut eff, out) {
+                    return res.map(ResumeSignal::Value);
+                }
+                if let Some(res) = kernel::handle_shell(&mut eff) {
                     return res.map(ResumeSignal::Value);
                 }
                 if eff.is_condition() && !eff.restarts().is_empty() {
@@ -410,5 +416,12 @@ mod tests {
         assert_eq!(session.type_of("sq").unwrap(), "Num a => a -> a");
         assert_eq!(session.type_of("double 21").unwrap(), "Int");
         assert!(session.type_of("1 + \"bad\"").is_err());
+    }
+
+    #[test]
+    fn repl_is_balanced_handles_multibyte_utf8_identifiers_and_strings() {
+        assert!(is_balanced("π = 3"));
+        assert!(is_balanced("\"héllo #{π}\""));
+        assert!(!is_balanced("f = π -> {\n    π + 1"));
     }
 }

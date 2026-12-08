@@ -139,6 +139,8 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
         }
     }
 
+    test_fns.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut results = Vec::new();
     if test_fns.is_empty() {
         results.push(TestCaseResult {
@@ -152,7 +154,9 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
 
         for (fn_name, closure) in test_fns {
             let case_name = format!("{}::{}", label, fn_name);
-            let mut fiber = Fiber::init_call(closure, Data::Unit, span.clone());
+            let mut fiber = Fiber::init_call(closure, Data::Unit, span.clone())
+                .with_step_budget(2_000_000)
+                .with_max_frames(256);
             let mut out = Vec::new();
             let mut input: Option<ResumeSignal> = None;
 
@@ -214,6 +218,11 @@ fn collect_files_with_ext(
 
     for path in paths {
         if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if matches!(name, ".git" | "target" | "result" | "node_modules") {
+                    continue;
+                }
+            }
             collect_files_with_ext(&path, ext, suffix_filter, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
             let matches_filter = match suffix_filter {
@@ -280,9 +289,10 @@ pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, Str
             }
         }
 
-        // If invoked on a standalone docs directory (not a package with `.kk` tests),
-        // also discover Markdown files containing fenced `kk` doctests.
+        // If invoked on a standalone directory (not a package with `tests/` or `src/`),
+        // discover standalone `.kk` files as well as Markdown doctests.
         if !is_pkg && test_kk_files.is_empty() && doc_kk_files.is_empty() {
+            collect_files_with_ext(&root, "kk", None, &mut test_kk_files);
             collect_files_with_ext(&root, "md", None, &mut md_files);
             collect_files_with_ext(&root, "markdown", None, &mut md_files);
         }

@@ -1,10 +1,32 @@
-use std::{env::current_dir, ffi::OsStr, path::PathBuf};
+use std::{
+    env::current_dir,
+    ffi::OsStr,
+    path::{Component, PathBuf},
+};
 
 pub fn package_dir(path: &OsStr) -> PathBuf {
-    if path == "." {
-        current_dir().expect("Can not determine package directory")
+    let pb = PathBuf::from(path);
+    if path == "." || pb.file_name().is_none() {
+        let base = if pb.is_absolute() {
+            pb
+        } else {
+            current_dir()
+                .expect("Can not determine package directory")
+                .join(pb)
+        };
+        let mut normalized = PathBuf::new();
+        for comp in base.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
     } else {
-        PathBuf::from(path)
+        pb
     }
 }
 

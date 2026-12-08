@@ -283,7 +283,14 @@ fn strip_toml_comment(line: &str) -> &str {
 
 fn parse_toml_string(val: &str, line_no: usize) -> Result<String, String> {
     if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
-        return Ok(val[1..val.len() - 1].to_string());
+        let inner = &val[1..val.len() - 1];
+        if inner.contains('\'') {
+            return Err(format!(
+                "Could not parse manifest file: unescaped single quote on line {}",
+                line_no
+            ));
+        }
+        return Ok(inner.to_string());
     }
     if !(val.starts_with('"') && val.ends_with('"') && val.len() >= 2) {
         return Err(format!(
@@ -295,7 +302,12 @@ fn parse_toml_string(val: &str, line_no: usize) -> Result<String, String> {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
+        if ch == '"' {
+            return Err(format!(
+                "Could not parse manifest file: unescaped quote inside string on line {}",
+                line_no
+            ));
+        } else if ch == '\\' {
             match chars.next() {
                 Some('"') => out.push('"'),
                 Some('\\') => out.push('\\'),
@@ -404,5 +416,14 @@ foo = "1.0"
         let parsed = Manifest::parse(src).expect("should parse");
         let err = parsed.validate().unwrap_err();
         assert!(err.contains("foo"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_unescaped_interior_quotes_in_manifest_strings() {
+        let bad_double = "[package]\nname = \"a\"b\"\nversion = \"0.1.0\"\n";
+        assert!(Manifest::parse(bad_double).is_err());
+
+        let bad_single = "[package]\nname = 'a'b'\nversion = '0.1.0'\n";
+        assert!(Manifest::parse(bad_single).is_err());
     }
 }

@@ -112,16 +112,23 @@ pub fn run_debugger_loop<R: BufRead, W: Write>(
 ) -> io::Result<()> {
     let mut breakpoints: BTreeSet<String> = BTreeSet::new();
     let mut continuing = false;
+    let mut next_rule_depth: Option<usize> = None;
     let mut line = String::new();
 
     writeln!(
         writer,
-        "KikkoScript Grammar Debugger ({} trace events; commands: [Enter/s] step, [b <rule>] break, [d <rule>] unbreak, [c] continue, [q] quit)",
+        "KikkoScript Grammar Debugger ({} trace events; commands: [Enter/s] step, [n] next rule, [b <rule>] break, [d <rule>] unbreak, [c] continue, [q] quit)",
         events.len()
     )?;
 
     for (idx, ev) in events.iter().enumerate() {
         let hit_bp = ev.kind == "enter" && breakpoints.contains(&ev.rule);
+        if let Some(target_depth) = next_rule_depth {
+            if !hit_bp && (ev.depth > target_depth || ev.kind != "enter") {
+                continue;
+            }
+            next_rule_depth = None;
+        }
         if continuing && !hit_bp {
             continue;
         }
@@ -137,6 +144,9 @@ pub fn run_debugger_loop<R: BufRead, W: Write>(
             }
             let cmd = line.trim();
             if cmd.is_empty() || cmd == "s" || cmd == "step" {
+                break;
+            } else if cmd == "n" || cmd == "next" {
+                next_rule_depth = Some(ev.depth);
                 break;
             } else if cmd == "c" || cmd == "continue" {
                 continuing = true;
@@ -156,7 +166,7 @@ pub fn run_debugger_loop<R: BufRead, W: Write>(
             } else {
                 writeln!(
                     writer,
-                    "  unknown command `{}` (use Enter/s, b <rule>, d <rule>, c, or q)",
+                    "  unknown command `{}` (use Enter/s, n, b <rule>, d <rule>, c, or q)",
                     cmd
                 )?;
             }
@@ -175,6 +185,25 @@ pub fn run_debugger_loop<R: BufRead, W: Write>(
     Ok(())
 }
 
+/// Escapes an arbitrary string into a safe KikkoScript double-quoted string
+/// body, neutralizing backslashes, quotes, control characters, and `#{...}`
+/// interpolation injection.
+pub fn escape_kk_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '#' => out.push_str("\\#"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Evaluates `file`, runs `grammar-trace (grammar_expr, start_rule, input)`,
 /// and launches the interactive TUI step debugger.
 pub fn debug_grammar(
@@ -185,11 +214,8 @@ pub fn debug_grammar(
 ) -> Result<(), String> {
     let file_src = std::fs::read_to_string(&path)
         .map_err(|e| format!("Could not read '{}': {}", path.display(), e))?;
-    let escaped_rule = start_rule.replace('\\', "\\\\").replace('"', "\\\"");
-    let escaped_input = input
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n");
+    let escaped_rule = escape_kk_string(&start_rule);
+    let escaped_input = escape_kk_string(&input);
     let driver = format!(
         "{}\ngrammar-trace ({}, \"{}\", \"{}\")\n",
         file_src, grammar_expr, escaped_rule, escaped_input
@@ -268,5 +294,58 @@ grammar-trace (g, "top", "port = 8080")
         assert!(rendered.contains("breakpoint set on rule `pair`"));
         assert!(rendered.contains("pair"));
         assert!(rendered.contains("MATCHED"));
+    }
+
+    #[test]
+    fn escape_kk_string_neutralizes_interpolation_injection_and_supports_next_command() {
+        let hostile = "hello #{1 + 2} \"quoted\"\r\n\t\\end";
+        let escaped = escape_kk_string(hostile);
+        let src = format!("\"{}\"", escaped);
+        let closure = compile_with_prelude(Source::source(&src)).unwrap();
+        let val = run(closure).unwrap();
+        assert_eq!(val, Data::string(hostile));
+
+        // Exercise `n` / `next` stepping over nested child rule events.
+        let events = vec![
+            DebugEvent {
+                kind: "enter".into(),
+                rule: "top".into(),
+                depth: 0,
+                offset: 0,
+                end: 0,
+                detail: String::new(),
+            },
+            DebugEvent {
+                kind: "enter".into(),
+                rule: "child".into(),
+                depth: 1,
+                offset: 0,
+                end: 0,
+                detail: String::new(),
+            },
+            DebugEvent {
+                kind: "match".into(),
+                rule: "child".into(),
+                depth: 1,
+                offset: 0,
+                end: 1,
+                detail: String::new(),
+            },
+            DebugEvent {
+                kind: "enter".into(),
+                rule: "sibling".into(),
+                depth: 0,
+                offset: 1,
+                end: 1,
+                detail: String::new(),
+            },
+        ];
+        let mut reader = io::Cursor::new(b"n\nq\n");
+        let mut out = Vec::new();
+        run_debugger_loop("ab", &events, true, &mut reader, &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("top"));
+        assert!(!rendered.contains("child"));
+        assert!(rendered.contains("sibling"));
     }
 }
