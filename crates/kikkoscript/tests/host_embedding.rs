@@ -1101,5 +1101,64 @@ f ()
     );
 }
 
+#[test]
+fn rounds_9_and_10_type_soundness_and_host_ffi_derive() {
+    use kikkoscript::{typecheck_with_prelude, Data, Host, Inject, Source};
+
+    // 1. Round 9 (#19): bare label unified as function closes its variant tail
+    //    so a multi-variant value (`if True { None } else { Some 42 }`) cannot
+    //    be called as a constructor and crash at runtime.
+    let bad_label_call = r#"
+x = if True { None } else { Some 42 }
+map (x, [1, 2])
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(bad_label_call)).is_err(),
+        "multi-variant value must NOT unify as a bare label constructor function"
+    );
+
+    // 2. Round 9 (#19): `type Regex = Int` cannot shadow built-in `Regex`.
+    assert!(
+        typecheck_with_prelude(Source::source("type Regex = Int\n1")).is_err(),
+        "redefining built-in Regex must fail"
+    );
+
+    // 3. Round 10 (#20): `Host::with_fn::<(Data, Data), Data>` freshens each
+    //    wildcard `TyVarId(0)` independently (typing as `(a, b) -> c`, not `(a, a) -> a`).
+    let mut host = Host::new().with_fn("pair-tag", |(a, b): (Data, Data)| {
+        Ok(Data::string(format!("{}:{}", a, b)))
+    });
+    assert_eq!(
+        host.eval_str(r#"pair-tag (42, "kikko")"#).unwrap(),
+        Data::string("42:kikko")
+    );
+
+    // 4. Round 10 (#20): `#[derive(Inject)]` strips `r#` on raw identifier fields.
+    #[derive(Debug, PartialEq, Inject)]
+    #[inject(crate = "kikkoscript::common")]
+    struct Event {
+        r#type: String,
+        r#match: i64,
+    }
+    let ev = Event {
+        r#type: "click".to_string(),
+        r#match: 7,
+    };
+    let serialized = Event::serialize(ev);
+    let mut host2 = Host::new().with_value("ev", serialized.clone());
+    assert_eq!(
+        host2.eval_str("(ev.type, ev.match)").unwrap(),
+        Data::tuple(vec![Data::string("click"), Data::Integer(7)])
+    );
+    assert_eq!(
+        Event::deserialize(serialized),
+        Some(Event {
+            r#type: "click".to_string(),
+            r#match: 7,
+        })
+    );
+}
+
+
 
 

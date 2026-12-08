@@ -106,6 +106,11 @@ fn add_inject_bounds(mut generics: Generics, krate: &Path) -> Generics {
     generics
 }
 
+fn ident_raw_name(ident: &Ident) -> String {
+    let s = ident.to_string();
+    s.strip_prefix("r#").unwrap_or(&s).to_string()
+}
+
 fn pascal_to_title_kebab(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     let chars: Vec<char> = s.chars().collect();
@@ -173,7 +178,7 @@ fn derive_enum(
 
     for variant in &data.variants {
         let v_ident = &variant.ident;
-        let default_name = v_ident.to_string();
+        let default_name = ident_raw_name(v_ident);
         let kebab_name = pascal_to_title_kebab(&default_name);
         let explicit_name = parse_variant_name(&variant.attrs)?;
         let ser_name = explicit_name.clone().unwrap_or_else(|| default_name.clone());
@@ -300,7 +305,7 @@ fn derive_enum(
                     .collect();
                 let into_inserts = fields.named.iter().map(|f| {
                     let name = f.ident.as_ref().expect("named field");
-                    let kebab = name.to_string().replace('_', "-");
+                    let kebab = ident_raw_name(name).replace('_', "-");
                     quote_spanned! { f.span() =>
                         __fields.insert(
                             #krate::alloc_export::String::from(#kebab),
@@ -310,7 +315,7 @@ fn derive_enum(
                 });
                 let from_fields = fields.named.iter().map(|f| {
                     let name = f.ident.as_ref().expect("named field");
-                    let raw_key = name.to_string();
+                    let raw_key = ident_raw_name(name);
                     let kebab_key = raw_key.replace('_', "-");
                     quote_spanned! { f.span() =>
                         #name: {
@@ -500,7 +505,7 @@ fn derive_struct_named(
     });
     let from_record = fields.named.iter().map(|f| {
         let name = f.ident.as_ref().expect("named field");
-        let raw_key = name.to_string();
+        let raw_key = ident_raw_name(name);
         let kebab_key = raw_key.replace('_', "-");
         quote_spanned! { f.span() =>
             #name: {
@@ -514,7 +519,7 @@ fn derive_struct_named(
     });
     let into_record = fields.named.iter().map(|f| {
         let name = f.ident.as_ref().expect("named field");
-        let kebab_key = name.to_string().replace('_', "-");
+        let kebab_key = ident_raw_name(name).replace('_', "-");
         quote_spanned! { f.span() =>
             fields.insert(
                 #krate::alloc_export::String::from(#kebab_key),
@@ -524,7 +529,7 @@ fn derive_struct_named(
     });
     let ty_record = fields.named.iter().map(|f| {
         let name = f.ident.as_ref().expect("named field");
-        let kebab_key = name.to_string().replace('_', "-");
+        let kebab_key = ident_raw_name(name).replace('_', "-");
         let fty = &f.ty;
         quote_spanned! { f.span() =>
             __fields.insert(

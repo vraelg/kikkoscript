@@ -389,6 +389,7 @@ impl Unifier {
             | Ty::Regex
             | Ty::ProtocolHandle { .. }
             | Ty::Skolem(_, _) => ty.clone(),
+            Ty::Var(TyVarId(0)) => self.fresh_ty_var(VarKind::Any),
             Ty::Var(id) => ty_map
                 .entry(*id)
                 .or_insert_with(|| self.fresh_ty_var(VarKind::Any))
@@ -449,6 +450,7 @@ impl Unifier {
     ) -> FieldRow {
         match row {
             FieldRow::Empty => FieldRow::Empty,
+            FieldRow::Var(RowVarId(0)) => FieldRow::Var(self.fresh_field_row_var()),
             FieldRow::Var(id) => {
                 let fresh = *field_row_map
                     .entry(*id)

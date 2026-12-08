@@ -167,7 +167,12 @@ impl Unifier {
                 },
                 Ty::Variant(row),
             ) if self.is_bare_label_ctor(&row) => {
-                let (fields, _) = self.flatten_field_row(&row);
+                let (fields, tail) = self.flatten_field_row(&row);
+                // Close the bare label's variant tail so a value that may also
+                // carry another label (`Other 42`) can never be called as a constructor.
+                if let Some(rv) = tail {
+                    self.unify_field_row(&FieldRow::Var(rv), &FieldRow::Empty, false, span)?;
+                }
                 let tag = fields.into_keys().next().unwrap();
                 let open_tail = self.fresh_field_row();
                 let constructed = Ty::Variant(FieldRow::Extend {

@@ -381,16 +381,29 @@ impl Unifier {
             if forward_group_active {
                 if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
                     if let Some(sym) = single_pattern_sym(&pat.item) {
-                        if forward_syms.contains(&sym) {
+                        if forward_syms.remove(&sym) {
                             let existing = self.env[&sym].ty.clone();
-                            let rhs_ty = self.infer(expr, eff)?;
-                            if let Pattern::Typed(_, ann) = &pat.item {
+                            let rhs_ty = if let Pattern::Typed(_, ann) = &pat.item {
                                 self.ann_var_scopes.push(HashMap::new());
                                 let ann_ty = self.resolve_type_expr(ann);
                                 self.ann_var_scopes.pop();
                                 let ann_ty = ann_ty?;
-                                self.unify(&rhs_ty, &ann_ty, &ann.span)?;
-                            }
+                                if self.ty_contains_union(&ann_ty) {
+                                    self.check_expr(expr, &ann_ty, eff)?;
+                                    ann_ty
+                                } else {
+                                    let inferred = self.infer(expr, eff)?;
+                                    if self.ty_contains_union(&inferred) {
+                                        self.check_subtype(&inferred, &ann_ty, &ann.span)?;
+                                        ann_ty
+                                    } else {
+                                        self.unify(&inferred, &ann_ty, &ann.span)?;
+                                        inferred
+                                    }
+                                }
+                            } else {
+                                self.infer(expr, eff)?
+                            };
                             self.unify(&existing, &rhs_ty, &stmt.span)?;
                             if is_non_expansive(expr) && !self.mutable_symbols.contains(&sym) {
                                 forward_pending_gen.push((sym, existing));
@@ -1233,10 +1246,12 @@ impl Unifier {
             Builtin::GrammarParseTree => {
                 let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
                 let mut opt_fields = BTreeMap::new();
-                opt_fields.insert(
-                    "Some".to_string(),
-                    Ty::Named("Parse-Node".to_string(), Vec::new()),
-                );
+                let node_ty = if self.type_defs.contains_key("Parse-Node") {
+                    Ty::Named("Parse-Node".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                opt_fields.insert("Some".to_string(), node_ty);
                 opt_fields.insert("None".to_string(), Ty::Unit);
                 let opt_tail = Some(self.fresh_field_row_var());
                 let eff = EffectRow::Extend {
