@@ -1,0 +1,1128 @@
+//! Static dictionary-passing elaboration for single-parameter traits
+//! (`trait` / `impl`).
+//!
+//! Runs immediately after [`Unifier`](crate::compiler::Unifier) produces a
+//! [`TraitPlan`] and rewrites all trait declarations, `impl` blocks, trait
+//! method references, and constrained polymorphic calls into plain immutable
+//! KikkoScript records of functions and curried dictionary arguments.
+//!
+//! After this pass, zero `Base::Trait` or `Base::Impl` nodes remain in the
+//! [`SST`], and bytecode compilation + VM execution require zero trait-specific
+//! opcodes or mutable runtime dispatch tables.
+
+use crate::{
+    common::{
+        lit::Lit,
+        span::{Span, Spanned},
+    },
+    compat::*,
+    compiler::unify::{DictAccess, DictExpr, TraitPlan},
+    construct::{
+        scope::Scope,
+        symbol::UniqueSymbol,
+        tree::{
+            Base, HandleArmMatch, MatchArm, Pattern, RestartArm, ScopedHandle, ScopedHandleArm,
+            ScopedLambda, ScopedModule, ScopedRestart, SST,
+        },
+    },
+};
+
+/// Rewrites trait declarations, `impl` declarations, constrained bindings, and
+/// trait call sites in `sst` according to `plan`, then recomputes exact lexical
+/// [`Scope`] local/capture tables across all scopes.
+pub fn elaborate_traits(
+    sst: Spanned<SST>,
+    mut root_scope: Scope,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+) -> (Spanned<SST>, Scope) {
+    let mut rewritten = rewrite_sst(sst, plan, next_sym);
+    recompute_root_scope(&mut rewritten, &mut root_scope);
+    (rewritten, root_scope)
+}
+
+fn alloc_sym(next_sym: &mut usize) -> UniqueSymbol {
+    let s = UniqueSymbol(*next_sym);
+    *next_sym += 1;
+    s
+}
+
+fn build_access_sst(access: &DictAccess, span: &Span) -> Spanned<SST> {
+    match access {
+        DictAccess::Local(sym) => Spanned::new(SST::Base(Base::Symbol(*sym)), span.clone()),
+        DictAccess::ModuleField(mod_sym, field) => {
+            let base = Spanned::new(SST::Base(Base::Symbol(*mod_sym)), span.clone());
+            Spanned::new(SST::Base(Base::field(base, field.clone())), span.clone())
+        }
+        DictAccess::NestedModuleField(outer_sym, sub, field) => {
+            let outer = Spanned::new(SST::Base(Base::Symbol(*outer_sym)), span.clone());
+            let inner = Spanned::new(SST::Base(Base::field(outer, sub.clone())), span.clone());
+            Spanned::new(SST::Base(Base::field(inner, field.clone())), span.clone())
+        }
+    }
+}
+
+fn build_dict_sst(expr: &DictExpr, plan: &TraitPlan, span: &Span) -> Spanned<SST> {
+    let resolved = plan.resolve_dict(expr);
+    match resolved {
+        DictExpr::ImplRef(access) => build_access_sst(&access, span),
+        DictExpr::ImplApp(access, sub_args) => {
+            let mut acc = build_access_sst(&access, span);
+            for arg in &sub_args {
+                let arg_sst = build_dict_sst(arg, plan, span);
+                acc = Spanned::new(SST::Base(Base::call(acc, arg_sst)), span.clone());
+            }
+            acc
+        }
+        DictExpr::LocalParam(sym) | DictExpr::SelfImplMethod(sym) => {
+            Spanned::new(SST::Base(Base::Symbol(sym)), span.clone())
+        }
+        DictExpr::Deferred(_) => Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
+    }
+}
+
+fn wrap_with_dict_params(
+    mut body: Spanned<SST>,
+    param_syms: &[UniqueSymbol],
+    span: &Span,
+) -> Spanned<SST> {
+    for &p_sym in param_syms.iter().rev() {
+        let arg = Spanned::new(Pattern::Symbol(p_sym), span.clone());
+        body = Spanned::new(
+            SST::ScopedLambda(ScopedLambda::new(arg, body, Scope::new())),
+            span.clone(),
+        );
+    }
+    body
+}
+
+fn unwrap_single_symbol(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
+    match pat {
+        Pattern::Symbol(sym) => Some(*sym),
+        Pattern::Typed(inner, _) => unwrap_single_symbol(&inner.item),
+        _ => None,
+    }
+}
+
+fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spanned<SST> {
+    let span = sst.span;
+    match sst.item {
+        SST::Base(base) => match base {
+            Base::Trait(decl) => {
+                let decl = *decl;
+                // Bind the trait marker and method placeholder symbols to `()`
+                // so module export records include them cleanly for `use`.
+                let mut stmts = Vec::with_capacity(decl.methods.len() + 2);
+                stmts.push(Spanned::new(
+                    SST::Base(Base::assign(
+                        Spanned::new(Pattern::Symbol(decl.sym.item), decl.sym.span.clone()),
+                        Spanned::new(SST::Base(Base::Lit(Lit::Unit)), decl.sym.span),
+                    )),
+                    span.clone(),
+                ));
+                for m in decl.methods {
+                    stmts.push(Spanned::new(
+                        SST::Base(Base::assign(
+                            Spanned::new(Pattern::Symbol(m.sym.item), m.sym.span.clone()),
+                            Spanned::new(SST::Base(Base::Lit(Lit::Unit)), m.sym.span),
+                        )),
+                        span.clone(),
+                    ));
+                }
+                stmts.push(Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()));
+                Spanned::new(SST::Base(Base::Block(stmts)), span)
+            }
+
+            Base::Impl(decl) => {
+                let decl = *decl;
+                let info = plan.impl_info.get(&decl.dict_sym);
+                let mut method_sym_map: HashMap<&str, UniqueSymbol> = HashMap::new();
+                if let Some(info) = info {
+                    for (m_name, m_sym) in &info.method_syms {
+                        method_sym_map.insert(m_name.as_str(), *m_sym);
+                    }
+                }
+
+                let mut block_stmts = Vec::with_capacity(decl.methods.len() + 1);
+                let mut record_fields = Vec::with_capacity(decl.methods.len());
+                for (m_name, m_span, m_expr) in decl.methods {
+                    let rewritten_expr = rewrite_sst(m_expr, plan, next_sym);
+                    let m_local = method_sym_map
+                        .get(m_name.as_str())
+                        .copied()
+                        .unwrap_or_else(|| alloc_sym(next_sym));
+                    block_stmts.push(Spanned::new(
+                        SST::Base(Base::assign(
+                            Spanned::new(Pattern::Symbol(m_local), m_span.clone()),
+                            rewritten_expr,
+                        )),
+                        m_span.clone(),
+                    ));
+                    record_fields.push((
+                        m_name,
+                        Spanned::new(SST::Base(Base::Symbol(m_local)), m_span),
+                    ));
+                }
+                block_stmts.push(Spanned::new(
+                    SST::Base(Base::Record(record_fields)),
+                    span.clone(),
+                ));
+                let dict_body = Spanned::new(SST::Base(Base::Block(block_stmts)), span.clone());
+                let dict_rhs = match info {
+                    Some(info) if !info.param_syms.is_empty() => {
+                        wrap_with_dict_params(dict_body, &info.param_syms, &span)
+                    }
+                    _ => dict_body,
+                };
+                Spanned::new(
+                    SST::Base(Base::assign(
+                        Spanned::new(Pattern::Symbol(decl.dict_sym), span.clone()),
+                        dict_rhs,
+                    )),
+                    span,
+                )
+            }
+
+            Base::Assign(pat, rhs) => {
+                let mut rhs_rewritten = rewrite_sst(*rhs, plan, next_sym);
+                if let Some(sym) = unwrap_single_symbol(&pat.item) {
+                    if let Some(param_syms) = plan.fn_dict_params.get(&sym) {
+                        if !param_syms.is_empty() {
+                            if sst_references_sym(&rhs_rewritten, sym) {
+                                let self_sym = alloc_sym(next_sym);
+                                substitute_sym(&mut rhs_rewritten, sym, self_sym);
+                                let rhs_span = rhs_rewritten.span.clone();
+                                let inner_block = Spanned::new(
+                                    SST::Base(Base::Block(vec![
+                                        Spanned::new(
+                                            SST::Base(Base::assign(
+                                                Spanned::new(
+                                                    Pattern::Symbol(self_sym),
+                                                    rhs_span.clone(),
+                                                ),
+                                                rhs_rewritten,
+                                            )),
+                                            rhs_span.clone(),
+                                        ),
+                                        Spanned::new(SST::Base(Base::Symbol(self_sym)), rhs_span),
+                                    ])),
+                                    span.clone(),
+                                );
+                                rhs_rewritten =
+                                    wrap_with_dict_params(inner_block, param_syms, &span);
+                            } else {
+                                rhs_rewritten =
+                                    wrap_with_dict_params(rhs_rewritten, param_syms, &span);
+                            }
+                        }
+                    }
+                }
+                Spanned::new(SST::Base(Base::assign(pat, rhs_rewritten)), span)
+            }
+
+            Base::Symbol(sym) => {
+                let site_key = (span.key(), sym);
+                if let Some((method_name, dict_expr)) = plan.method_sites.get(&site_key) {
+                    let resolved = plan.resolve_dict(dict_expr);
+                    if let DictExpr::SelfImplMethod(local_sym) = resolved {
+                        return Spanned::new(SST::Base(Base::Symbol(local_sym)), span);
+                    }
+                    let dict_sst = build_dict_sst(&resolved, plan, &span);
+                    return Spanned::new(
+                        SST::Base(Base::field(dict_sst, method_name.clone())),
+                        span,
+                    );
+                }
+                if let Some(dict_args) = plan.call_sites.get(&site_key) {
+                    let mut acc = Spanned::new(SST::Base(Base::Symbol(sym)), span.clone());
+                    for d in dict_args {
+                        let d_sst = build_dict_sst(d, plan, &span);
+                        acc = Spanned::new(SST::Base(Base::call(acc, d_sst)), span.clone());
+                    }
+                    return acc;
+                }
+                Spanned::new(SST::Base(Base::Symbol(sym)), span)
+            }
+
+            Base::Field(rec, field) => {
+                let field_key = span.key();
+                if let Some((method_name, dict_expr)) = plan.field_method_sites.get(&field_key) {
+                    let resolved = plan.resolve_dict(dict_expr);
+                    if let DictExpr::SelfImplMethod(local_sym) = resolved {
+                        return Spanned::new(SST::Base(Base::Symbol(local_sym)), span);
+                    }
+                    let dict_sst = build_dict_sst(&resolved, plan, &span);
+                    return Spanned::new(
+                        SST::Base(Base::field(dict_sst, method_name.clone())),
+                        span,
+                    );
+                }
+                let rec_rewritten = rewrite_sst(*rec, plan, next_sym);
+                let mut acc =
+                    Spanned::new(SST::Base(Base::field(rec_rewritten, field)), span.clone());
+                if let Some(dict_args) = plan.field_call_sites.get(&field_key) {
+                    for d in dict_args {
+                        let d_sst = build_dict_sst(d, plan, &span);
+                        acc = Spanned::new(SST::Base(Base::call(acc, d_sst)), span.clone());
+                    }
+                }
+                acc
+            }
+
+            Base::Block(xs) => Spanned::new(
+                SST::Base(Base::Block(
+                    xs.into_iter()
+                        .map(|x| rewrite_sst(x, plan, next_sym))
+                        .collect(),
+                )),
+                span,
+            ),
+            Base::Tuple(xs) => Spanned::new(
+                SST::Base(Base::Tuple(
+                    xs.into_iter()
+                        .map(|x| rewrite_sst(x, plan, next_sym))
+                        .collect(),
+                )),
+                span,
+            ),
+            Base::List(xs) => Spanned::new(
+                SST::Base(Base::List(
+                    xs.into_iter()
+                        .map(|x| rewrite_sst(x, plan, next_sym))
+                        .collect(),
+                )),
+                span,
+            ),
+            Base::Record(fs) => Spanned::new(
+                SST::Base(Base::Record(
+                    fs.into_iter()
+                        .map(|(k, v)| (k, rewrite_sst(v, plan, next_sym)))
+                        .collect(),
+                )),
+                span,
+            ),
+            Base::RecordUpdate(b, fs) => Spanned::new(
+                SST::Base(Base::RecordUpdate(
+                    Box::new(rewrite_sst(*b, plan, next_sym)),
+                    fs.into_iter()
+                        .map(|(k, v)| (k, rewrite_sst(v, plan, next_sym)))
+                        .collect(),
+                )),
+                span,
+            ),
+            Base::Call(f, a) => Spanned::new(
+                SST::Base(Base::call(
+                    rewrite_sst(*f, plan, next_sym),
+                    rewrite_sst(*a, plan, next_sym),
+                )),
+                span,
+            ),
+            Base::BinOp(op, l, r) => Spanned::new(
+                SST::Base(Base::binop(
+                    op,
+                    rewrite_sst(*l, plan, next_sym),
+                    rewrite_sst(*r, plan, next_sym),
+                )),
+                span,
+            ),
+            Base::UnaryOp(op, e) => Spanned::new(
+                SST::Base(Base::unary_op(op, rewrite_sst(*e, plan, next_sym))),
+                span,
+            ),
+            Base::If(c, t, e) => Spanned::new(
+                SST::Base(Base::if_expr(
+                    rewrite_sst(*c, plan, next_sym),
+                    rewrite_sst(*t, plan, next_sym),
+                    rewrite_sst(*e, plan, next_sym),
+                )),
+                span,
+            ),
+            Base::Match(s, arms) => Spanned::new(
+                SST::Base(Base::match_expr(
+                    rewrite_sst(*s, plan, next_sym),
+                    arms.into_iter()
+                        .map(|a| MatchArm {
+                            pattern: a.pattern,
+                            guard: a.guard.map(|g| rewrite_sst(g, plan, next_sym)),
+                            body: rewrite_sst(a.body, plan, next_sym),
+                        })
+                        .collect(),
+                )),
+                span,
+            ),
+            Base::TypeAscribe(e, ty) => Spanned::new(
+                SST::Base(Base::TypeAscribe(
+                    Box::new(rewrite_sst(*e, plan, next_sym)),
+                    ty,
+                )),
+                span,
+            ),
+            Base::Raise(e) => Spanned::new(
+                SST::Base(Base::Raise(Box::new(rewrite_sst(*e, plan, next_sym)))),
+                span,
+            ),
+            Base::Warn(e) => Spanned::new(
+                SST::Base(Base::Warn(Box::new(rewrite_sst(*e, plan, next_sym)))),
+                span,
+            ),
+            Base::Defer(e) => Spanned::new(
+                SST::Base(Base::Defer(Box::new(rewrite_sst(*e, plan, next_sym)))),
+                span,
+            ),
+            Base::Module(e) => Spanned::new(
+                SST::Base(Base::Module(Box::new(rewrite_sst(*e, plan, next_sym)))),
+                span,
+            ),
+            Base::DeclareMut(p, e) => Spanned::new(
+                SST::Base(Base::declare_mut(p, rewrite_sst(*e, plan, next_sym))),
+                span,
+            ),
+            Base::MutAssign(p, e) => Spanned::new(
+                SST::Base(Base::mut_assign(p, rewrite_sst(*e, plan, next_sym))),
+                span,
+            ),
+            Base::Restart { body, arms } => Spanned::new(
+                SST::Base(Base::Restart {
+                    body: Box::new(rewrite_sst(*body, plan, next_sym)),
+                    arms: arms
+                        .into_iter()
+                        .map(|a| RestartArm {
+                            name: a.name,
+                            pattern: a.pattern,
+                            body: rewrite_sst(a.body, plan, next_sym),
+                        })
+                        .collect(),
+                }),
+                span,
+            ),
+            Base::Handle { body, arms, caps } => Spanned::new(
+                SST::Base(Base::Handle {
+                    body: Box::new(rewrite_sst(*body, plan, next_sym)),
+                    arms: arms
+                        .into_iter()
+                        .map(|a| crate::construct::tree::HandleArm {
+                            effect: rewrite_sst(a.effect, plan, next_sym),
+                            pattern: a.pattern,
+                            body: rewrite_sst(a.body, plan, next_sym),
+                        })
+                        .collect(),
+                    caps,
+                }),
+                span,
+            ),
+            other @ (Base::Wildcard
+            | Base::Lit(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::Builtin(_)
+            | Base::TypeDecl(_)
+            | Base::Use(_)) => Spanned::new(SST::Base(other), span),
+        },
+
+        SST::ScopedLambda(sl) => Spanned::new(
+            SST::ScopedLambda(ScopedLambda {
+                arg: sl.arg,
+                body: Box::new(rewrite_sst(*sl.body, plan, next_sym)),
+                scope: sl.scope,
+            }),
+            span,
+        ),
+
+        SST::ScopedDefer(sd) => Spanned::new(
+            SST::ScopedDefer(ScopedLambda {
+                arg: sd.arg,
+                body: Box::new(rewrite_sst(*sd.body, plan, next_sym)),
+                scope: sd.scope,
+            }),
+            span,
+        ),
+
+        SST::ScopedModule(sm) => Spanned::new(
+            SST::ScopedModule(ScopedModule {
+                body: Box::new(rewrite_sst(*sm.body, plan, next_sym)),
+                scope: sm.scope,
+                exports: sm.exports,
+            }),
+            span,
+        ),
+
+        SST::ScopedHandle(sh) => Spanned::new(
+            SST::ScopedHandle(ScopedHandle {
+                body: Box::new(rewrite_sst(*sh.body, plan, next_sym)),
+                body_scope: sh.body_scope,
+                arms: sh
+                    .arms
+                    .into_iter()
+                    .map(|a| ScopedHandleArm {
+                        matcher: match a.matcher {
+                            HandleArmMatch::Effect(e) => {
+                                HandleArmMatch::Effect(rewrite_sst(e, plan, next_sym))
+                            }
+                            other => other,
+                        },
+                        pattern: a.pattern,
+                        body: rewrite_sst(a.body, plan, next_sym),
+                    })
+                    .collect(),
+                dispatch_scope: sh.dispatch_scope,
+                raised_eff_sym: sh.raised_eff_sym,
+                payload_sym: sh.payload_sym,
+                caps: sh.caps,
+            }),
+            span,
+        ),
+
+        SST::ScopedRestart(sr) => Spanned::new(
+            SST::ScopedRestart(ScopedRestart {
+                body: Box::new(rewrite_sst(*sr.body, plan, next_sym)),
+                body_scope: sr.body_scope,
+                arms: sr
+                    .arms
+                    .into_iter()
+                    .map(|a| RestartArm {
+                        name: a.name,
+                        pattern: a.pattern,
+                        body: rewrite_sst(a.body, plan, next_sym),
+                    })
+                    .collect(),
+                dispatch_scope: sr.dispatch_scope,
+                name_sym: sr.name_sym,
+                arg_sym: sr.arg_sym,
+            }),
+            span,
+        ),
+    }
+}
+
+fn sst_references_sym(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
+    match &sst.item {
+        SST::Base(base) => match base {
+            Base::Symbol(s) => *s == target,
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::Builtin(_)
+            | Base::TypeDecl(_)
+            | Base::Trait(_)
+            | Base::Use(_) => false,
+            Base::Impl(d) => d.methods.iter().any(|(_, _, e)| sst_references_sym(e, target)),
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                xs.iter().any(|x| sst_references_sym(x, target))
+            }
+            Base::Record(fs) => fs.iter().any(|(_, v)| sst_references_sym(v, target)),
+            Base::RecordUpdate(b, fs) => {
+                sst_references_sym(b, target)
+                    || fs.iter().any(|(_, v)| sst_references_sym(v, target))
+            }
+            Base::Field(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e)
+            | Base::Module(e)
+            | Base::Assign(_, e)
+            | Base::DeclareMut(_, e)
+            | Base::MutAssign(_, e) => sst_references_sym(e, target),
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                sst_references_sym(a, target) || sst_references_sym(b, target)
+            }
+            Base::If(c, t, e) => {
+                sst_references_sym(c, target)
+                    || sst_references_sym(t, target)
+                    || sst_references_sym(e, target)
+            }
+            Base::Match(s, arms) => {
+                sst_references_sym(s, target)
+                    || arms.iter().any(|a| {
+                        a.guard
+                            .as_ref()
+                            .is_some_and(|g| sst_references_sym(g, target))
+                            || sst_references_sym(&a.body, target)
+                    })
+            }
+            Base::Restart { body, arms } => {
+                sst_references_sym(body, target)
+                    || arms.iter().any(|a| sst_references_sym(&a.body, target))
+            }
+            Base::Handle { body, arms, .. } => {
+                sst_references_sym(body, target)
+                    || arms.iter().any(|a| {
+                        sst_references_sym(&a.effect, target)
+                            || sst_references_sym(&a.body, target)
+                    })
+            }
+        },
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => sst_references_sym(&sl.body, target),
+        SST::ScopedModule(sm) => sst_references_sym(&sm.body, target),
+        SST::ScopedHandle(sh) => {
+            sst_references_sym(&sh.body, target)
+                || sh.arms.iter().any(|a| {
+                    matches!(&a.matcher, HandleArmMatch::Effect(e) if sst_references_sym(e, target))
+                        || sst_references_sym(&a.body, target)
+                })
+        }
+        SST::ScopedRestart(sr) => {
+            sst_references_sym(&sr.body, target)
+                || sr.arms.iter().any(|a| sst_references_sym(&a.body, target))
+        }
+    }
+}
+
+fn substitute_sym(sst: &mut Spanned<SST>, from: UniqueSymbol, to: UniqueSymbol) {
+    match &mut sst.item {
+        SST::Base(base) => match base {
+            Base::Symbol(s) => {
+                if *s == from {
+                    *s = to;
+                }
+            }
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::Builtin(_)
+            | Base::TypeDecl(_)
+            | Base::Trait(_)
+            | Base::Use(_) => {}
+            Base::Impl(d) => {
+                for (_, _, e) in &mut d.methods {
+                    substitute_sym(e, from, to);
+                }
+            }
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    substitute_sym(x, from, to);
+                }
+            }
+            Base::Record(fs) => {
+                for (_, v) in fs {
+                    substitute_sym(v, from, to);
+                }
+            }
+            Base::RecordUpdate(b, fs) => {
+                substitute_sym(b, from, to);
+                for (_, v) in fs {
+                    substitute_sym(v, from, to);
+                }
+            }
+            Base::Field(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e)
+            | Base::Module(e)
+            | Base::Assign(_, e)
+            | Base::DeclareMut(_, e)
+            | Base::MutAssign(_, e) => substitute_sym(e, from, to),
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                substitute_sym(a, from, to);
+                substitute_sym(b, from, to);
+            }
+            Base::If(c, t, e) => {
+                substitute_sym(c, from, to);
+                substitute_sym(t, from, to);
+                substitute_sym(e, from, to);
+            }
+            Base::Match(s, arms) => {
+                substitute_sym(s, from, to);
+                for a in arms {
+                    if let Some(g) = &mut a.guard {
+                        substitute_sym(g, from, to);
+                    }
+                    substitute_sym(&mut a.body, from, to);
+                }
+            }
+            Base::Restart { body, arms } => {
+                substitute_sym(body, from, to);
+                for a in arms {
+                    substitute_sym(&mut a.body, from, to);
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                substitute_sym(body, from, to);
+                for a in arms {
+                    substitute_sym(&mut a.effect, from, to);
+                    substitute_sym(&mut a.body, from, to);
+                }
+            }
+        },
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => substitute_sym(&mut sl.body, from, to),
+        SST::ScopedModule(sm) => substitute_sym(&mut sm.body, from, to),
+        SST::ScopedHandle(sh) => {
+            substitute_sym(&mut sh.body, from, to);
+            for a in &mut sh.arms {
+                if let HandleArmMatch::Effect(e) = &mut a.matcher {
+                    substitute_sym(e, from, to);
+                }
+                substitute_sym(&mut a.body, from, to);
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            substitute_sym(&mut sr.body, from, to);
+            for a in &mut sr.arms {
+                substitute_sym(&mut a.body, from, to);
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Exact Bottom-Up Lexical Scope Recomputation
+// -----------------------------------------------------------------------------
+
+fn recompute_root_scope(sst: &mut Spanned<SST>, root_scope: &mut Scope) {
+    let enclosing = HashSet::new();
+    let mut new_scope = Scope::new();
+    collect_scope_locals(sst, &enclosing, &mut new_scope);
+
+    let mut child_enclosing = HashSet::new();
+    for sym in new_scope.locals.items() {
+        child_enclosing.insert(sym);
+    }
+
+    let mut refs = Vec::new();
+    recompute_expr_refs(sst, &enclosing, &child_enclosing, &mut refs);
+    for r in refs {
+        if !new_scope.is_local(r) {
+            new_scope.nonlocals.push(r);
+        }
+    }
+    *root_scope = new_scope;
+}
+
+fn collect_pattern_locals(
+    pat: &Pattern<UniqueSymbol>,
+    enclosing: &HashSet<UniqueSymbol>,
+    allow_enclosing_mut: bool,
+    scope: &mut Scope,
+) {
+    match pat {
+        Pattern::Symbol(sym) => {
+            if !(allow_enclosing_mut && enclosing.contains(sym)) {
+                scope.locals.push(*sym);
+            }
+        }
+        Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
+            collect_pattern_locals(&inner.item, enclosing, allow_enclosing_mut, scope);
+        }
+        Pattern::Tuple(xs) => {
+            for x in xs {
+                collect_pattern_locals(&x.item, enclosing, allow_enclosing_mut, scope);
+            }
+        }
+        Pattern::List { head, rest } => {
+            for x in head {
+                collect_pattern_locals(&x.item, enclosing, allow_enclosing_mut, scope);
+            }
+            if let Some(r) = rest {
+                collect_pattern_locals(&r.item, enclosing, allow_enclosing_mut, scope);
+            }
+        }
+        Pattern::Record(fs) => {
+            for (_, p) in fs {
+                collect_pattern_locals(&p.item, enclosing, allow_enclosing_mut, scope);
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+    }
+}
+
+fn collect_pattern_enclosing_refs(
+    pat: &Pattern<UniqueSymbol>,
+    enclosing: &HashSet<UniqueSymbol>,
+    refs: &mut Vec<UniqueSymbol>,
+) {
+    match pat {
+        Pattern::Symbol(sym) => {
+            if enclosing.contains(sym) {
+                refs.push(*sym);
+            }
+        }
+        Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
+            collect_pattern_enclosing_refs(&inner.item, enclosing, refs);
+        }
+        Pattern::Tuple(xs) => {
+            for x in xs {
+                collect_pattern_enclosing_refs(&x.item, enclosing, refs);
+            }
+        }
+        Pattern::List { head, rest } => {
+            for x in head {
+                collect_pattern_enclosing_refs(&x.item, enclosing, refs);
+            }
+            if let Some(r) = rest {
+                collect_pattern_enclosing_refs(&r.item, enclosing, refs);
+            }
+        }
+        Pattern::Record(fs) => {
+            for (_, p) in fs {
+                collect_pattern_enclosing_refs(&p.item, enclosing, refs);
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+    }
+}
+
+/// Pass A: collects every symbol bound in the current lexical frame without
+/// crossing into nested scoped constructs.
+fn collect_scope_locals(
+    sst: &Spanned<SST>,
+    enclosing: &HashSet<UniqueSymbol>,
+    scope: &mut Scope,
+) {
+    match &sst.item {
+        SST::ScopedLambda(_)
+        | SST::ScopedDefer(_)
+        | SST::ScopedModule(_)
+        | SST::ScopedHandle(_)
+        | SST::ScopedRestart(_) => {}
+        SST::Base(base) => match base {
+            Base::Wildcard
+            | Base::Symbol(_)
+            | Base::Lit(_)
+            | Base::Label(_, _)
+            | Base::Builtin(_)
+            | Base::TypeDecl(_)
+            | Base::Use(_) => {}
+            Base::Effect(sym, _) => {
+                scope.locals.push(*sym);
+            }
+            Base::Trait(decl) => {
+                scope.locals.push(decl.sym.item);
+                for m in &decl.methods {
+                    scope.locals.push(m.sym.item);
+                }
+            }
+            Base::Impl(decl) => {
+                scope.locals.push(decl.dict_sym);
+                for (_, _, e) in &decl.methods {
+                    collect_scope_locals(e, enclosing, scope);
+                }
+            }
+            Base::Assign(pat, rhs) => {
+                collect_scope_locals(rhs, enclosing, scope);
+                collect_pattern_locals(&pat.item, enclosing, true, scope);
+            }
+            Base::DeclareMut(pat, rhs) | Base::MutAssign(pat, rhs) => {
+                collect_scope_locals(rhs, enclosing, scope);
+                collect_pattern_locals(&pat.item, enclosing, true, scope);
+            }
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    collect_scope_locals(x, enclosing, scope);
+                }
+            }
+            Base::Record(fs) => {
+                for (_, v) in fs {
+                    collect_scope_locals(v, enclosing, scope);
+                }
+            }
+            Base::RecordUpdate(b, fs) => {
+                collect_scope_locals(b, enclosing, scope);
+                for (_, v) in fs {
+                    collect_scope_locals(v, enclosing, scope);
+                }
+            }
+            Base::Field(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e)
+            | Base::Module(e) => collect_scope_locals(e, enclosing, scope),
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                collect_scope_locals(a, enclosing, scope);
+                collect_scope_locals(b, enclosing, scope);
+            }
+            Base::If(c, t, e) => {
+                collect_scope_locals(c, enclosing, scope);
+                collect_scope_locals(t, enclosing, scope);
+                collect_scope_locals(e, enclosing, scope);
+            }
+            Base::Match(s, arms) => {
+                collect_scope_locals(s, enclosing, scope);
+                for a in arms {
+                    collect_pattern_locals(&a.pattern.item, enclosing, false, scope);
+                    if let Some(g) = &a.guard {
+                        collect_scope_locals(g, enclosing, scope);
+                    }
+                    collect_scope_locals(&a.body, enclosing, scope);
+                }
+            }
+            Base::Restart { body, arms } => {
+                collect_scope_locals(body, enclosing, scope);
+                for a in arms {
+                    collect_pattern_locals(&a.pattern.item, enclosing, false, scope);
+                    collect_scope_locals(&a.body, enclosing, scope);
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                collect_scope_locals(body, enclosing, scope);
+                for a in arms {
+                    collect_scope_locals(&a.effect, enclosing, scope);
+                    collect_pattern_locals(&a.pattern.item, enclosing, false, scope);
+                    collect_scope_locals(&a.body, enclosing, scope);
+                }
+            }
+        },
+    }
+}
+
+/// Pass B: recursively recomputes nested scopes and appends every symbol
+/// referenced in the current frame (including nested captures) to `refs`.
+fn recompute_expr_refs(
+    sst: &mut Spanned<SST>,
+    enclosing: &HashSet<UniqueSymbol>,
+    child_enclosing: &HashSet<UniqueSymbol>,
+    refs: &mut Vec<UniqueSymbol>,
+) {
+    match &mut sst.item {
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
+            let mut scope = Scope::new();
+            collect_pattern_locals(&sl.arg.item, child_enclosing, false, &mut scope);
+            collect_scope_locals(&sl.body, child_enclosing, &mut scope);
+
+            let mut next_enclosing = child_enclosing.clone();
+            for sym in scope.locals.items() {
+                next_enclosing.insert(sym);
+            }
+
+            let mut inner_refs = Vec::new();
+            recompute_expr_refs(&mut sl.body, child_enclosing, &next_enclosing, &mut inner_refs);
+            for r in inner_refs {
+                if !scope.is_local(r) {
+                    scope.nonlocals.push(r);
+                }
+            }
+            for nl in scope.nonlocals.items() {
+                refs.push(nl);
+            }
+            sl.scope = scope;
+        }
+
+        SST::ScopedModule(sm) => {
+            let mut scope = Scope::new();
+            collect_scope_locals(&sm.body, child_enclosing, &mut scope);
+            for (_, sym) in &sm.exports {
+                if !child_enclosing.contains(sym) {
+                    scope.locals.push(*sym);
+                }
+            }
+
+            let mut next_enclosing = child_enclosing.clone();
+            for sym in scope.locals.items() {
+                next_enclosing.insert(sym);
+            }
+
+            let mut inner_refs = Vec::new();
+            recompute_expr_refs(&mut sm.body, child_enclosing, &next_enclosing, &mut inner_refs);
+            for (_, sym) in &sm.exports {
+                inner_refs.push(*sym);
+            }
+            for r in inner_refs {
+                if !scope.is_local(r) {
+                    scope.nonlocals.push(r);
+                }
+            }
+            for nl in scope.nonlocals.items() {
+                refs.push(nl);
+            }
+            sm.scope = scope;
+        }
+
+        SST::ScopedHandle(sh) => {
+            // 1. Body thunk scope
+            let mut body_scope = Scope::new();
+            collect_scope_locals(&sh.body, child_enclosing, &mut body_scope);
+            let mut body_enclosing = child_enclosing.clone();
+            for sym in body_scope.locals.items() {
+                body_enclosing.insert(sym);
+            }
+            let mut body_refs = Vec::new();
+            recompute_expr_refs(&mut sh.body, child_enclosing, &body_enclosing, &mut body_refs);
+            for r in body_refs {
+                if !body_scope.is_local(r) {
+                    body_scope.nonlocals.push(r);
+                }
+            }
+            for nl in body_scope.nonlocals.items() {
+                refs.push(nl);
+            }
+            sh.body_scope = body_scope;
+
+            // 2. Dispatch closure scope
+            let mut dispatch_scope = Scope::new();
+            dispatch_scope.locals.push(sh.raised_eff_sym);
+            dispatch_scope.locals.push(sh.payload_sym);
+            dispatch_scope.locals.push(sh.caps.resume);
+            dispatch_scope.locals.push(sh.caps.invoke_restart);
+            dispatch_scope.locals.push(sh.caps.has_restart);
+            dispatch_scope.locals.push(sh.caps.available_restarts);
+            dispatch_scope.locals.push(sh.caps.decline);
+            for arm in &sh.arms {
+                if let HandleArmMatch::Effect(eff) = &arm.matcher {
+                    collect_scope_locals(eff, child_enclosing, &mut dispatch_scope);
+                }
+                collect_pattern_locals(&arm.pattern.item, child_enclosing, false, &mut dispatch_scope);
+                collect_scope_locals(&arm.body, child_enclosing, &mut dispatch_scope);
+            }
+            let mut dispatch_enclosing = child_enclosing.clone();
+            for sym in dispatch_scope.locals.items() {
+                dispatch_enclosing.insert(sym);
+            }
+            let mut dispatch_refs = Vec::new();
+            for arm in &mut sh.arms {
+                if let HandleArmMatch::Effect(eff) = &mut arm.matcher {
+                    recompute_expr_refs(eff, child_enclosing, &dispatch_enclosing, &mut dispatch_refs);
+                }
+                recompute_expr_refs(
+                    &mut arm.body,
+                    child_enclosing,
+                    &dispatch_enclosing,
+                    &mut dispatch_refs,
+                );
+            }
+            for r in dispatch_refs {
+                if !dispatch_scope.is_local(r) {
+                    dispatch_scope.nonlocals.push(r);
+                }
+            }
+            for nl in dispatch_scope.nonlocals.items() {
+                refs.push(nl);
+            }
+            sh.dispatch_scope = dispatch_scope;
+        }
+
+        SST::ScopedRestart(sr) => {
+            // 1. Body thunk scope
+            let mut body_scope = Scope::new();
+            collect_scope_locals(&sr.body, child_enclosing, &mut body_scope);
+            let mut body_enclosing = child_enclosing.clone();
+            for sym in body_scope.locals.items() {
+                body_enclosing.insert(sym);
+            }
+            let mut body_refs = Vec::new();
+            recompute_expr_refs(&mut sr.body, child_enclosing, &body_enclosing, &mut body_refs);
+            for r in body_refs {
+                if !body_scope.is_local(r) {
+                    body_scope.nonlocals.push(r);
+                }
+            }
+            for nl in body_scope.nonlocals.items() {
+                refs.push(nl);
+            }
+            sr.body_scope = body_scope;
+
+            // 2. Dispatch closure scope
+            let mut dispatch_scope = Scope::new();
+            dispatch_scope.locals.push(sr.name_sym);
+            dispatch_scope.locals.push(sr.arg_sym);
+            for arm in &sr.arms {
+                collect_pattern_locals(&arm.pattern.item, child_enclosing, false, &mut dispatch_scope);
+                collect_scope_locals(&arm.body, child_enclosing, &mut dispatch_scope);
+            }
+            let mut dispatch_enclosing = child_enclosing.clone();
+            for sym in dispatch_scope.locals.items() {
+                dispatch_enclosing.insert(sym);
+            }
+            let mut dispatch_refs = Vec::new();
+            for arm in &mut sr.arms {
+                recompute_expr_refs(
+                    &mut arm.body,
+                    child_enclosing,
+                    &dispatch_enclosing,
+                    &mut dispatch_refs,
+                );
+            }
+            for r in dispatch_refs {
+                if !dispatch_scope.is_local(r) {
+                    dispatch_scope.nonlocals.push(r);
+                }
+            }
+            for nl in dispatch_scope.nonlocals.items() {
+                refs.push(nl);
+            }
+            sr.dispatch_scope = dispatch_scope;
+        }
+
+        SST::Base(base) => match base {
+            Base::Symbol(sym) => refs.push(*sym),
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::Builtin(_)
+            | Base::TypeDecl(_)
+            | Base::Trait(_)
+            | Base::Use(_) => {}
+            Base::Impl(d) => {
+                for (_, _, e) in &mut d.methods {
+                    recompute_expr_refs(e, enclosing, child_enclosing, refs);
+                }
+            }
+            Base::Assign(pat, rhs)
+            | Base::DeclareMut(pat, rhs)
+            | Base::MutAssign(pat, rhs) => {
+                recompute_expr_refs(rhs, enclosing, child_enclosing, refs);
+                collect_pattern_enclosing_refs(&pat.item, enclosing, refs);
+            }
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    recompute_expr_refs(x, enclosing, child_enclosing, refs);
+                }
+            }
+            Base::Record(fs) => {
+                for (_, v) in fs {
+                    recompute_expr_refs(v, enclosing, child_enclosing, refs);
+                }
+            }
+            Base::RecordUpdate(b, fs) => {
+                recompute_expr_refs(b, enclosing, child_enclosing, refs);
+                for (_, v) in fs {
+                    recompute_expr_refs(v, enclosing, child_enclosing, refs);
+                }
+            }
+            Base::Field(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e)
+            | Base::Module(e) => recompute_expr_refs(e, enclosing, child_enclosing, refs),
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                recompute_expr_refs(a, enclosing, child_enclosing, refs);
+                recompute_expr_refs(b, enclosing, child_enclosing, refs);
+            }
+            Base::If(c, t, e) => {
+                recompute_expr_refs(c, enclosing, child_enclosing, refs);
+                recompute_expr_refs(t, enclosing, child_enclosing, refs);
+                recompute_expr_refs(e, enclosing, child_enclosing, refs);
+            }
+            Base::Match(s, arms) => {
+                recompute_expr_refs(s, enclosing, child_enclosing, refs);
+                for a in arms {
+                    if let Some(g) = &mut a.guard {
+                        recompute_expr_refs(g, enclosing, child_enclosing, refs);
+                    }
+                    recompute_expr_refs(&mut a.body, enclosing, child_enclosing, refs);
+                }
+            }
+            Base::Restart { body, arms } => {
+                recompute_expr_refs(body, enclosing, child_enclosing, refs);
+                for a in arms {
+                    recompute_expr_refs(&mut a.body, enclosing, child_enclosing, refs);
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                recompute_expr_refs(body, enclosing, child_enclosing, refs);
+                for a in arms {
+                    recompute_expr_refs(&mut a.effect, enclosing, child_enclosing, refs);
+                    recompute_expr_refs(&mut a.body, enclosing, child_enclosing, refs);
+                }
+            }
+        },
+    }
+}

@@ -3,7 +3,7 @@ use crate::{
         data::Builtin,
         lit::Lit,
         span::{Span, Spanned},
-        ty::{EffectRow, EffectTag, FieldRow, Scheme, Ty, VarKind},
+        ty::{EffectRow, EffectTag, FieldRow, Scheme, Ty, TyVarId, VarKind},
     },
     compat::*,
     compiler::{exhaust, syntax::Syntax},
@@ -64,7 +64,7 @@ impl Unifier {
                             span,
                         )
                     })?;
-                    self.instantiate(&scheme, span)
+                    self.instantiate_at_site(*sym, &scheme, span)
                 }
 
                 // In hoisted SST, bound labels (such as `effect Write`) have
@@ -144,10 +144,75 @@ impl Unifier {
                 }
 
                 Base::Field(rec, field) => {
-                    // Preserve polymorphic schemes when projecting directly from
-                    // a statically known module (e.g. `m.id 1`, `m.id "hi"`).
+                    // Preserve polymorphic schemes (and trait constraints) when projecting
+                    // directly from a statically known module (e.g. `m.id 1`, `m.describe 42`).
                     if let Some(scheme) = self.lookup_module_field_scheme(rec, field) {
-                        return self.instantiate(&scheme, span);
+                        if scheme.trait_bounds.is_empty() {
+                            return self.instantiate(&scheme, span);
+                        }
+                        let mut ty_subst: HashMap<TyVarId, Ty> = HashMap::new();
+                        for &(id, kind) in &scheme.ty_vars {
+                            ty_subst.insert(id, self.fresh_ty_var(kind));
+                        }
+                        let mut row_subst: HashMap<crate::common::ty::RowVarId, crate::common::ty::RowVarId> =
+                            HashMap::new();
+                        for &rv in &scheme.row_vars {
+                            let fresh = match self.row_vars[rv.0] {
+                                super::RowVarState::UnboundField { .. }
+                                | super::RowVarState::LinkField(_)
+                                | super::RowVarState::SkolemField { .. } => self.fresh_field_row_var(),
+                                super::RowVarState::UnboundEffect { .. }
+                                | super::RowVarState::LinkEffect(_) => self.fresh_effect_row_var(),
+                            };
+                            row_subst.insert(rv, fresh);
+                        }
+                        let mut budget = super::MAX_RESOLVE_NODES;
+                        let inst_ty = self
+                            .apply_subst(&scheme.ty, &ty_subst, &row_subst, &mut budget)
+                            .map_err(|()| {
+                                Syntax::error(
+                                    "Type inference exceeded complexity limit (instantiated type too large)",
+                                    span,
+                                )
+                            })?;
+                        let is_trait_method = self
+                            .lookup_module_traits(rec)
+                            .and_then(|mt| mt.method_to_trait.get(field).cloned());
+                        let field_key = span.key();
+                        if let Some((trait_name, method_name)) = is_trait_method {
+                            let (_, bound_var) = &scheme.trait_bounds[0];
+                            let inst_bound_ty = ty_subst
+                                .get(bound_var)
+                                .cloned()
+                                .unwrap_or_else(|| Ty::Var(*bound_var));
+                            let cid = self.push_wanted_constraint(
+                                trait_name,
+                                inst_bound_ty,
+                                span.clone(),
+                                Some(method_name.clone()),
+                            );
+                            self.trait_plan.field_method_sites.insert(
+                                field_key,
+                                (method_name, super::DictExpr::Deferred(cid)),
+                            );
+                        } else {
+                            let mut args = Vec::with_capacity(scheme.trait_bounds.len());
+                            for (trait_name, bound_var) in &scheme.trait_bounds {
+                                let inst_bound_ty = ty_subst
+                                    .get(bound_var)
+                                    .cloned()
+                                    .unwrap_or_else(|| Ty::Var(*bound_var));
+                                let cid = self.push_wanted_constraint(
+                                    trait_name.clone(),
+                                    inst_bound_ty,
+                                    span.clone(),
+                                    None,
+                                );
+                                args.push(super::DictExpr::Deferred(cid));
+                            }
+                            self.trait_plan.field_call_sites.insert(field_key, args);
+                        }
+                        return Ok(inst_ty);
                     }
                     let rec_ty = self.infer(rec, eff)?;
                     let field_ty = self.fresh_ty_var(VarKind::Any);
@@ -199,18 +264,13 @@ impl Unifier {
                     Ok(Ty::Unit)
                 }
 
-                Base::Protocol(decl) => {
-                    self.infer_protocol(decl)?;
+                Base::Trait(decl) => {
+                    self.infer_trait(decl)?;
                     Ok(Ty::Unit)
                 }
 
-                Base::Extend {
-                    target,
-                    target_span,
-                    protocol,
-                    methods,
-                } => {
-                    self.infer_extend(target, target_span, protocol, methods, eff, span)?;
+                Base::Impl(impl_decl) => {
+                    self.infer_impl(impl_decl, eff, span)?;
                     Ok(Ty::Unit)
                 }
 
@@ -277,6 +337,26 @@ impl Unifier {
                 let _ = self.infer(&sl.body, eff)?;
                 Ok(Ty::Unit)
             }
+        }
+    }
+
+    pub(super) fn lookup_module_traits(
+        &self,
+        rec: &Spanned<SST>,
+    ) -> Option<super::ModuleTraitExports> {
+        match &rec.item {
+            SST::Base(Base::Symbol(sym)) => self.module_traits.get(sym).cloned(),
+            SST::Base(Base::Field(outer, seg)) => {
+                if let SST::Base(Base::Symbol(sym)) = &outer.item {
+                    self.nested_module_traits
+                        .get(sym)?
+                        .get(seg)
+                        .cloned()
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
@@ -469,10 +549,26 @@ impl Unifier {
                     }
                 }
                 if all_symbol_pats {
+                    let mod_traits_opt = self.lookup_module_traits(expr);
+                    let mut imported_trait_names: HashSet<String> = HashSet::new();
                     for (field, sub_pat) in field_pats {
                         if let Pattern::Symbol(local_sym) = sub_pat.item {
                             let scheme = schemes[field].clone();
                             self.env.insert(local_sym, scheme);
+                            if let Some(ref mt) = mod_traits_opt {
+                                if let Some(tdef) = mt.traits.get(field) {
+                                    self.trait_defs.insert(tdef.name.clone(), tdef.clone());
+                                    imported_trait_names.insert(tdef.name.clone());
+                                }
+                                if let Some((tname, mname)) = mt.method_to_trait.get(field) {
+                                    if let Some(tdef) = mt.traits.get(tname) {
+                                        self.trait_defs.insert(tdef.name.clone(), tdef.clone());
+                                    }
+                                    self.trait_method_syms
+                                        .insert(local_sym, (tname.clone(), mname.clone()));
+                                    imported_trait_names.insert(tname.clone());
+                                }
+                            }
                             // Also propagate nested submodule exports if imported.
                             if let SST::Base(Base::Symbol(parent_sym)) = &expr.item {
                                 if let Some(sub_mod) = self
@@ -482,6 +578,54 @@ impl Unifier {
                                     .cloned()
                                 {
                                     self.module_schemes.insert(local_sym, sub_mod);
+                                }
+                                if let Some(sub_tr) = self
+                                    .nested_module_traits
+                                    .get(parent_sym)
+                                    .and_then(|m| m.get(field))
+                                    .cloned()
+                                {
+                                    self.module_traits.insert(local_sym, sub_tr);
+                                }
+                            }
+                        }
+                    }
+                    // Import lexical `impl` dictionaries exported by the module.
+                    if let Some(mt) = mod_traits_opt {
+                        for imp in mt.impls {
+                            if imported_trait_names.contains(&imp.trait_name)
+                                || self.trait_defs.contains_key(&imp.trait_name)
+                            {
+                                let access = match &expr.item {
+                                    SST::Base(Base::Symbol(mod_sym)) => {
+                                        super::DictAccess::ModuleField(
+                                            *mod_sym,
+                                            imp.dict_field_name.clone(),
+                                        )
+                                    }
+                                    SST::Base(Base::Field(outer, seg)) => {
+                                        if let SST::Base(Base::Symbol(outer_sym)) = &outer.item {
+                                            super::DictAccess::NestedModuleField(
+                                                *outer_sym,
+                                                seg.clone(),
+                                                imp.dict_field_name.clone(),
+                                            )
+                                        } else {
+                                            imp.access.clone()
+                                        }
+                                    }
+                                    _ => imp.access.clone(),
+                                };
+                                let imported_imp = super::ImplDef {
+                                    access,
+                                    ..imp
+                                };
+                                let already = self.impl_defs.iter().any(|e| {
+                                    e.trait_name == imported_imp.trait_name
+                                        && e.dict_field_name == imported_imp.dict_field_name
+                                });
+                                if !already {
+                                    self.impl_defs.push(imported_imp);
                                 }
                             }
                         }
@@ -533,10 +677,28 @@ impl Unifier {
                 self.level += 1;
             }
             self.push_ann_scope(HashMap::new());
-            let ann_ty = match ty_ann {
-                Some(ann) => Some(self.resolve_type_expr(ann)?),
-                None => None,
+            let (ann_ty, explicit_bounds) = match ty_ann {
+                Some(ann) => {
+                    let (t, bounds) = self.resolve_maybe_constrained_type(ann)?;
+                    (Some(t), bounds)
+                }
+                None => (None, Vec::new()),
             };
+            let prev_givens_len = self.given_dicts.len();
+            let mut explicit_bounds_with_syms: Vec<(String, TyVarId, UniqueSymbol)> =
+                Vec::with_capacity(explicit_bounds.len());
+            for (trait_name, v_id) in &explicit_bounds {
+                let p_sym = UniqueSymbol(self.next_synthetic_sym);
+                self.next_synthetic_sym += 1;
+                explicit_bounds_with_syms.push((trait_name.clone(), *v_id, p_sym));
+                self.given_dicts.push(super::GivenDict {
+                    trait_name: trait_name.clone(),
+                    target_ty: Ty::Var(*v_id),
+                    expr: super::DictExpr::LocalParam(p_sym),
+                });
+            }
+            self.wanted_stack.push(Vec::new());
+
             let placeholder = if is_self_rec {
                 let v = ann_ty
                     .clone()
@@ -551,53 +713,105 @@ impl Unifier {
                 .as_ref()
                 .is_some_and(|t| self.ty_needs_bidirectional(t));
 
-            // Track static module polymorphic export schemes when `m = mod { ... }`.
-            let (rhs_ty, mod_exports, nested_exports) = if bidirectional_union {
+            // Track static module polymorphic export schemes and trait exports when `m = mod { ... }`.
+            let infer_rhs_res: Result<_, Syntax> = if bidirectional_union {
                 let target_ann = ann_ty.clone().unwrap();
-                self.check_expr(expr, &target_ann, eff)?;
-                (target_ann, None, None)
+                self.check_expr(expr, &target_ann, eff)
+                    .map(|()| (target_ann, None, None, None, None))
             } else {
                 match &expr.item {
-                    SST::ScopedModule(sm) => {
-                        let (ty, exports, nested) = self.infer_module_detailed(sm, eff)?;
-                        (ty, Some(exports), Some(nested))
-                    }
-                    SST::Base(Base::Symbol(other)) => {
-                        let ty = self.infer(expr, eff)?;
+                    SST::ScopedModule(sm) => self
+                        .infer_module_detailed(sm, eff)
+                        .map(|(ty, exports, nested, mod_tr, nested_tr)| {
+                            (ty, Some(exports), Some(nested), Some(mod_tr), Some(nested_tr))
+                        }),
+                    SST::Base(Base::Symbol(other)) => self.infer(expr, eff).map(|ty| {
                         let ex = self.module_schemes.get(other).cloned();
                         let nx = self.nested_module_schemes.get(other).cloned();
-                        (ty, ex, nx)
-                    }
-                    _ => (self.infer(expr, eff)?, None, None),
+                        let mt = self.module_traits.get(other).cloned();
+                        let nt = self.nested_module_traits.get(other).cloned();
+                        (ty, ex, nx, mt, nt)
+                    }),
+                    _ => self.infer(expr, eff).map(|ty| (ty, None, None, None, None)),
                 }
             };
             self.pop_ann_scope();
 
-            let final_ty = if !bidirectional_union {
-                if let Some(ann) = ann_ty {
-                    if self.ty_needs_bidirectional(&rhs_ty) {
-                        self.check_subtype(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
-                        ann
+            let (rhs_ty, mod_exports, nested_exports, mod_traits_out, nested_traits_out) =
+                match infer_rhs_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.given_dicts.truncate(prev_givens_len);
+                        self.wanted_stack.pop();
+                        if non_exp {
+                            self.level -= 1;
+                        }
+                        return Err(err);
+                    }
+                };
+            let rhs_wanted = self.wanted_stack.pop().unwrap_or_default();
+
+            let unify_res: Result<Ty, Syntax> = (|| {
+                let final_ty = if !bidirectional_union {
+                    if let Some(ann) = ann_ty {
+                        if self.ty_needs_bidirectional(&rhs_ty) {
+                            self.check_subtype(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+                            ann
+                        } else {
+                            self.unify(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+                            rhs_ty
+                        }
                     } else {
-                        self.unify(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
                         rhs_ty
                     }
                 } else {
                     rhs_ty
+                };
+                if let Some(p) = placeholder {
+                    self.unify(&p, &final_ty, &pat.span)?;
                 }
-            } else {
-                rhs_ty
+                Ok(final_ty)
+            })();
+            let final_ty = match unify_res {
+                Ok(t) => t,
+                Err(err) => {
+                    self.given_dicts.truncate(prev_givens_len);
+                    if non_exp {
+                        self.level -= 1;
+                    }
+                    return Err(err);
+                }
             };
-            if let Some(p) = placeholder {
-                self.unify(&p, &final_ty, &pat.span)?;
-            }
 
             if non_exp {
                 self.level -= 1;
-                let scheme = self.generalize_checked(&final_ty, &pat.span)?;
+                let mut scheme = match self.generalize_checked(&final_ty, &pat.span) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.given_dicts.truncate(prev_givens_len);
+                        return Err(err);
+                    }
+                };
+                let explicit_opt = if explicit_bounds_with_syms.is_empty() {
+                    None
+                } else {
+                    Some(explicit_bounds_with_syms.as_slice())
+                };
+                let abstracted = self.resolve_wanted_for_scope(
+                    rhs_wanted,
+                    Some(sym),
+                    &scheme.ty_vars,
+                    explicit_opt,
+                    false,
+                );
+                self.given_dicts.truncate(prev_givens_len);
+                scheme.trait_bounds = abstracted?;
                 self.env.insert(sym, scheme);
             } else {
                 self.clamp_levels(&final_ty, self.level);
+                let res = self.resolve_wanted_for_scope(rhs_wanted, None, &[], None, false);
+                self.given_dicts.truncate(prev_givens_len);
+                let _ = res?;
                 self.env.insert(sym, Scheme::mono(final_ty));
             }
 
@@ -607,6 +821,14 @@ impl Unifier {
             if let Some(nested) = nested_exports {
                 if !nested.is_empty() {
                     self.nested_module_schemes.insert(sym, nested);
+                }
+            }
+            if let Some(mt) = mod_traits_out {
+                self.module_traits.insert(sym, mt);
+            }
+            if let Some(nt) = nested_traits_out {
+                if !nt.is_empty() {
+                    self.nested_module_traits.insert(sym, nt);
                 }
             }
             return Ok(());
@@ -924,10 +1146,6 @@ impl Unifier {
                     Ty::Record(FieldRow::Var(row_var)),
                     Ty::Map(Box::new(Ty::String), Box::new(v)),
                 )
-            }
-            Builtin::SealProtocol => {
-                let a = self.fresh_ty_var(VarKind::Any);
-                pure_fn(self, a, Ty::Unit)
             }
             Builtin::RatNew => {
                 let eff = EffectRow::Extend {
@@ -1340,7 +1558,7 @@ impl Unifier {
         sm: &ScopedModule<Spanned<SST>>,
         eff: &EffectRow,
     ) -> Result<Ty, Syntax> {
-        let (ty, _, _) = self.infer_module_detailed(sm, eff)?;
+        let (ty, _, _, _, _) = self.infer_module_detailed(sm, eff)?;
         Ok(ty)
     }
 
@@ -1354,13 +1572,40 @@ impl Unifier {
             Ty,
             HashMap<String, Scheme>,
             HashMap<String, HashMap<String, Scheme>>,
+            super::ModuleTraitExports,
+            HashMap<String, super::ModuleTraitExports>,
         ),
         Syntax,
     > {
-        let _ = self.infer(&sm.body, eff)?;
+        let prev_traits = self.trait_defs.clone();
+        let prev_impls_len = self.impl_defs.len();
+        self.wanted_stack.push(Vec::new());
+        let body_res = self.infer(&sm.body, eff);
+        let mod_wanted = self.wanted_stack.pop().unwrap_or_default();
+        if let Err(err) = body_res {
+            self.trait_defs = prev_traits;
+            self.impl_defs.truncate(prev_impls_len);
+            return Err(err);
+        }
+        if let Err(err) = self.resolve_wanted_for_scope(mod_wanted, None, &[], None, false) {
+            self.trait_defs = prev_traits;
+            self.impl_defs.truncate(prev_impls_len);
+            return Err(err);
+        }
+
+        let mut mod_traits = super::ModuleTraitExports::default();
+        for (tname, tdef) in &self.trait_defs {
+            if !prev_traits.contains_key(tname) {
+                mod_traits.traits.insert(tname.clone(), tdef.clone());
+            }
+        }
+        mod_traits.impls = self.impl_defs.split_off(prev_impls_len);
+        self.trait_defs = prev_traits;
+
         let mut record_fields = BTreeMap::new();
         let mut export_schemes = HashMap::new();
         let mut nested_schemes = HashMap::new();
+        let mut nested_traits = HashMap::new();
 
         for (name, unique) in &sm.exports {
             let scheme = self
@@ -1371,8 +1616,16 @@ impl Unifier {
             let field_ty = self.instantiate(&scheme, &sm.body.span)?;
             record_fields.insert(name.clone(), field_ty);
             export_schemes.insert(name.clone(), scheme);
+            if let Some((tname, mname)) = self.trait_method_syms.get(unique) {
+                mod_traits
+                    .method_to_trait
+                    .insert(name.clone(), (tname.clone(), mname.clone()));
+            }
             if let Some(sub) = self.module_schemes.get(unique) {
                 nested_schemes.insert(name.clone(), sub.clone());
+            }
+            if let Some(sub_tr) = self.module_traits.get(unique) {
+                nested_traits.insert(name.clone(), sub_tr.clone());
             }
         }
 
@@ -1380,6 +1633,8 @@ impl Unifier {
             Ty::Record(FieldRow::from_fields(record_fields, None)),
             export_schemes,
             nested_schemes,
+            mod_traits,
+            nested_traits,
         ))
     }
 
@@ -1390,28 +1645,13 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        // Soundness check for `record-to-map` and `seal-protocol` calls:
+        // Soundness check for `record-to-map` calls:
         if let SST::Base(Base::Builtin(Builtin::RecordToMap)) = &fun.item {
             let arg_ty = self.infer(arg, eff)?;
             let val_ty = self.fresh_ty_var(VarKind::Any);
             let hom_row = FieldRow::Var(self.fresh_homogeneous_field_row_var(val_ty.clone()));
             self.unify(&arg_ty, &Ty::Record(hom_row), &arg.span)?;
             return Ok(Ty::Map(Box::new(Ty::String), Box::new(val_ty)));
-        }
-        if let SST::Base(Base::Builtin(Builtin::SealProtocol)) = &fun.item {
-            let arg_ty = self.infer(arg, eff)?;
-            match self.prune_ty(&arg_ty) {
-                Ty::ProtocolHandle { .. } | Ty::Var(_) => return Ok(Ty::Unit),
-                other => {
-                    return Err(Syntax::error(
-                        &format!(
-                            "`seal-protocol` expects a protocol handle, found `{}`",
-                            self.resolve_ty(&other)
-                        ),
-                        &arg.span,
-                    ))
-                }
-            }
         }
 
         // Direct nominal label or declared ADT constructor application:

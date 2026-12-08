@@ -41,8 +41,12 @@ mod decls;
 mod hybrid;
 mod infer;
 mod solve;
+mod traits;
+
+pub use traits::{DictAccess, DictExpr, ImplElabInfo, TraitPlan};
 
 use decls::collect_bound_schemes;
+use traits::{ActiveSelfImpl, GivenDict, ImplDef, ModuleTraitExports, TraitDef, WantedConstraint};
 
 use crate::construct::tree::Pattern;
 
@@ -77,12 +81,6 @@ enum TypeDef {
 }
 
 #[derive(Debug, Clone)]
-struct ProtocolDef {
-    name: String,
-    methods: Vec<(String, Spanned<TypeExpr>)>,
-}
-
-#[derive(Debug, Clone)]
 pub(super) enum TyVarState {
     Unbound { level: usize, kind: VarKind },
     Link(Ty),
@@ -110,6 +108,7 @@ pub(super) struct TrailMark {
     ty_vars_len: usize,
     row_vars_len: usize,
     decimal_lit_vars_len: usize,
+    wanted_top_len: usize,
     level: usize,
 }
 
@@ -121,8 +120,8 @@ pub(super) enum RowVarState {
         /// field unified into this row must unify with this element type.
         homogeneous: Option<Ty>,
     },
-    /// Rigid skolem field row (used for `extend Record with Proto` so method
-    /// bodies cannot assume arbitrary fields exist on every `Record`).
+    /// Rigid skolem field row (used for `impl Trait { field: T, .. }` so method
+    /// bodies cannot assume arbitrary fields beyond the declared record shape).
     SkolemField { name: String },
     LinkField(FieldRow),
     UnboundEffect { level: usize },
@@ -174,10 +173,28 @@ pub struct Unifier {
     ctor_to_adt: HashMap<String, String>,
     /// Guard depth for transparent `type` alias expansion to catch cyclic aliases.
     alias_depth: usize,
-    /// Next generative static identity for `protocol Name = { ... }`.
-    next_protocol_id: u64,
-    /// Declared open protocols keyed by static protocol ID.
-    protocols: HashMap<u64, ProtocolDef>,
+    /// Declared static single-parameter traits keyed by trait name.
+    trait_defs: HashMap<String, TraitDef>,
+    /// Maps a trait method's `UniqueSymbol` to `(trait_name, method_name)`.
+    trait_method_syms: HashMap<UniqueSymbol, (String, String)>,
+    /// In-scope static `impl` declarations (ordered lexically).
+    impl_defs: Vec<ImplDef>,
+    /// Local given dictionaries (from constrained `impl`s and `Trait a => ...`).
+    given_dicts: Vec<GivenDict>,
+    /// Enclosing `impl` blocks allowing zero-allocation direct recursive method calls.
+    active_self_impls: Vec<ActiveSelfImpl>,
+    /// Stack of unsolved wanted trait constraints per generalization scope.
+    wanted_stack: Vec<Vec<WantedConstraint>>,
+    /// Next unique wanted-constraint ID for `DictExpr::Deferred`.
+    next_constraint_id: usize,
+    /// Next fresh synthetic `UniqueSymbol` ID for impl-local method bindings.
+    next_synthetic_sym: usize,
+    /// Output compile-time dictionary elaboration plan consumed by `elaborate.rs`.
+    trait_plan: TraitPlan,
+    /// Trait and impl exports for statically known `mod { ... }` bindings.
+    module_traits: HashMap<UniqueSymbol, ModuleTraitExports>,
+    /// Nested submodule trait and impl exports (`outer.inner`).
+    nested_module_traits: HashMap<UniqueSymbol, HashMap<String, ModuleTraitExports>>,
     /// Tracks `(span_key, ty_var)` for bare `Lit::Decimal` literals so
     /// unconstrained fractionals default cleanly to `Rat` while float-constrained
     /// decimals lower to `Data::Float`.
@@ -212,8 +229,17 @@ impl Unifier {
             type_defs: HashMap::new(),
             ctor_to_adt: HashMap::new(),
             alias_depth: 0,
-            next_protocol_id: 1,
-            protocols: HashMap::new(),
+            trait_defs: HashMap::new(),
+            trait_method_syms: HashMap::new(),
+            impl_defs: Vec::new(),
+            given_dicts: Vec::new(),
+            active_self_impls: Vec::new(),
+            wanted_stack: vec![Vec::new()],
+            next_constraint_id: 0,
+            next_synthetic_sym: meta.next_unique_id + 1,
+            trait_plan: TraitPlan::default(),
+            module_traits: HashMap::new(),
+            nested_module_traits: HashMap::new(),
             decimal_lit_vars: Vec::new(),
         }
     }
@@ -237,15 +263,14 @@ impl Unifier {
         Ok(Self::check_with_global_tys_and_resolutions(sst, meta, global_tys)?.0)
     }
 
-    /// Like [`Unifier::check_with_global_tys`], also returning the set of
-    /// `Lit::Decimal` span keys that resolved to `Ty::Float` so bytecode lowering
-    /// emits `Data::Float` for float-constrained decimals and exact `Data::Rat`
-    /// for all others.
+    /// Like [`Unifier::check_with_global_tys`], also returning both the set of
+    /// `Lit::Decimal` span keys that resolved to `Ty::Float` and the compiled
+    /// [`TraitPlan`] for static dictionary elaboration.
     pub(crate) fn check_with_global_tys_and_resolutions(
         sst: &Spanned<SST>,
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
-    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
+    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>, TraitPlan, usize), Syntax> {
         let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
@@ -289,11 +314,23 @@ impl Unifier {
 
         let scheme = unifier.generalize_checked(&ty, &target.span)?;
         unifier.default_fractional_vars_above(0);
+        let top_wanted = unifier.wanted_stack.pop().unwrap_or_default();
+        let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], None, true)?;
+        for (&sym, sch) in &unifier.env {
+            if !sch.trait_bounds.is_empty() {
+                unifier.trait_plan.constrained_syms.insert(sym);
+            }
+        }
         let float_spans = unifier.collect_decimal_float_spans();
         let resolved_eff = unifier.resolve_effect_row(&root_eff);
         let (effects, _) = resolved_eff.flatten();
 
-        Ok((InferredType { scheme, effects }, float_spans))
+        Ok((
+            InferredType { scheme, effects },
+            float_spans,
+            unifier.trait_plan,
+            unifier.next_synthetic_sym,
+        ))
     }
 
     /// Best-effort decimal literal float-resolution pass used by unchecked
@@ -325,6 +362,9 @@ impl Unifier {
         let _ = unifier.infer(prelude_sst, &root_eff)?;
         unifier.level -= 1;
         unifier.default_fractional_vars_above(0);
+        let top_wanted = unifier.wanted_stack.pop().unwrap_or_default();
+        let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], None, true)?;
+        unifier.wanted_stack.push(Vec::new());
         // Reset per-run counters and decimal tracking so each user suffix
         // starts with a full step budget and clean span set.
         unifier.unify_steps = 0;
@@ -348,12 +388,17 @@ impl Unifier {
         for (&sym, name) in &meta.symbol_names {
             self.symbol_names.entry(sym).or_insert_with(|| name.clone());
         }
+        if meta.next_unique_id + 1 > self.next_synthetic_sym {
+            self.next_synthetic_sym = meta.next_unique_id + 1;
+        }
         self.level += 1;
         let ty = self.infer(user_sst, root_eff)?;
         self.level -= 1;
 
         let scheme = self.generalize_checked(&ty, &user_sst.span)?;
         self.default_fractional_vars_above(0);
+        let top_wanted = self.wanted_stack.pop().unwrap_or_default();
+        let _ = self.resolve_wanted_for_scope(top_wanted, None, &[], None, true)?;
         let float_spans = self.collect_decimal_float_spans();
         let resolved_eff = self.resolve_effect_row(root_eff);
         let (effects, _) = resolved_eff.flatten();
@@ -396,7 +441,6 @@ impl Unifier {
             | Ty::Bytes
             | Ty::FloatArray
             | Ty::Regex
-            | Ty::ProtocolHandle { .. }
             | Ty::Skolem(_, _) => ty.clone(),
             Ty::Var(TyVarId(0)) => self.fresh_ty_var(VarKind::Any),
             Ty::Var(id) => ty_map
@@ -527,10 +571,7 @@ impl Unifier {
                             named.insert(name.clone(), unifier.resolve_scheme(scheme));
                         }
                     }
-                    SST::Base(Base::Protocol(decl)) => {
-                        if let Some(scheme) = unifier.env.get(&decl.sym.item) {
-                            named.insert(decl.name.clone(), unifier.resolve_scheme(scheme));
-                        }
+                    SST::Base(Base::Trait(decl)) => {
                         for m in &decl.methods {
                             if let Some(scheme) = unifier.env.get(&m.sym.item) {
                                 named.insert(m.name.clone(), unifier.resolve_scheme(scheme));
@@ -684,7 +725,6 @@ impl Unifier {
                 arg: Box::new(self.resolve_ty_bounded(&arg, budget)),
                 ret: Box::new(self.resolve_ty_bounded(&ret, budget)),
             },
-            Ty::ProtocolHandle { id, name } => Ty::ProtocolHandle { id, name },
             Ty::Skolem(id, name) => Ty::Skolem(id, name),
             Ty::Union(members) => Ty::union(
                 members
@@ -740,10 +780,19 @@ impl Unifier {
             .iter()
             .map(|(rv, ety)| (*rv, self.resolve_ty(ety)))
             .collect();
+        let trait_bounds = scheme
+            .trait_bounds
+            .iter()
+            .filter_map(|(t, id)| match self.prune_ty(&Ty::Var(*id)) {
+                Ty::Var(resolved_id) => Some((t.clone(), resolved_id)),
+                _ => None,
+            })
+            .collect();
         Scheme {
             ty_vars,
             row_vars: scheme.row_vars.clone(),
             homogeneous_rows,
+            trait_bounds,
             ty,
         }
     }
@@ -876,7 +925,7 @@ impl Unifier {
                 self.collect_unbound_vars(&arg, min_level_exclusive, ty_out, row_out, budget);
                 self.collect_unbound_vars(&ret, min_level_exclusive, ty_out, row_out, budget);
             }
-            Ty::ProtocolHandle { .. } | Ty::Skolem(_, _) => {}
+            Ty::Skolem(_, _) => {}
             Ty::Union(members) => {
                 for m in &members {
                     self.collect_unbound_vars(m, min_level_exclusive, ty_out, row_out, budget);
@@ -904,6 +953,7 @@ impl Unifier {
             ty_vars,
             row_vars,
             homogeneous_rows,
+            trait_bounds: Vec::new(),
             ty: self.resolve_ty(ty),
         }
     }
@@ -989,6 +1039,7 @@ impl Unifier {
             ty_vars_len: self.ty_vars.len(),
             row_vars_len: self.row_vars.len(),
             decimal_lit_vars_len: self.decimal_lit_vars.len(),
+            wanted_top_len: self.wanted_stack.last().map_or(0, Vec::len),
             level: self.level,
         }
     }
@@ -1017,6 +1068,9 @@ impl Unifier {
         self.ty_vars.truncate(mark.ty_vars_len);
         self.row_vars.truncate(mark.row_vars_len);
         self.decimal_lit_vars.truncate(mark.decimal_lit_vars_len);
+        if let Some(top) = self.wanted_stack.last_mut() {
+            top.truncate(mark.wanted_top_len);
+        }
         self.level = mark.level;
         self.trail_depth -= 1;
         if self.trail_depth == 0 {
@@ -1104,6 +1158,7 @@ impl Unifier {
             ty_vars,
             row_vars,
             homogeneous_rows,
+            trait_bounds: Vec::new(),
             ty: resolved_ty,
         })
     }
@@ -1121,7 +1176,6 @@ impl Unifier {
             | Ty::Bytes
             | Ty::FloatArray
             | Ty::Regex
-            | Ty::ProtocolHandle { .. }
             | Ty::Skolem(_, _) => {}
             Ty::Var(id) => {
                 self.lower_ty_var_level(id, max_level);
@@ -1290,7 +1344,6 @@ impl Unifier {
                 arg: Box::new(self.apply_subst(&arg, ty_subst, row_subst, budget)?),
                 ret: Box::new(self.apply_subst(&ret, ty_subst, row_subst, budget)?),
             },
-            Ty::ProtocolHandle { id, name } => Ty::ProtocolHandle { id, name },
             Ty::Skolem(id, name) => Ty::Skolem(id, name),
             Ty::Union(members) => {
                 let mut out = Vec::with_capacity(members.len());

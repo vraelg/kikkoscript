@@ -183,11 +183,6 @@ impl Unifier {
                 self.unify(&constructed, &fr, span)
             }
 
-            (
-                Ty::ProtocolHandle { id: id1, .. },
-                Ty::ProtocolHandle { id: id2, .. },
-            ) if id1 == id2 => Ok(()),
-
             (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2 => Ok(()),
 
             (Ty::Union(u1), Ty::Union(u2)) => {
@@ -364,7 +359,7 @@ impl Unifier {
                 self.occurs_and_adjust_ty(target_var, target_level, &arg, span)?;
                 self.occurs_and_adjust_ty(target_var, target_level, &ret, span)
             }
-            Ty::ProtocolHandle { .. } | Ty::Skolem(_, _) => Ok(()),
+            Ty::Skolem(_, _) => Ok(()),
             Ty::Union(members) => {
                 for m in &members {
                     self.occurs_and_adjust_ty(target_var, target_level, m, span)?;
@@ -391,7 +386,6 @@ impl Unifier {
             | Ty::Bytes
             | Ty::FloatArray
             | Ty::Regex
-            | Ty::ProtocolHandle { .. }
             | Ty::Skolem(_, _) => Ok(()),
             Ty::Var(id) => {
                 self.lower_ty_var_level(id, target_level);

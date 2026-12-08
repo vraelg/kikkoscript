@@ -1,7 +1,7 @@
 use crate::{
     common::{
         closure::{Closure, Upvalue},
-        data::{ContinuationHandle, Data, ProtocolHandle},
+        data::{ContinuationHandle, Data},
         effect::Effect,
         lambda::{Captured, Lambda},
         number::{build_number, split_number},
@@ -66,9 +66,6 @@ struct FrameExit {
     /// suspended continuation segment so aborting without calling `resume` /
     /// `invoke-restart` / `decline` still runs the segment's pending `defer`s.
     owned_cont: Option<ContinuationHandle>,
-    /// Strong handles to protocols currently dispatching in this frame so
-    /// weakened self-recursive captures remain alive until the frame exits.
-    pinned_protocols: Vec<ProtocolHandle>,
 }
 
 #[derive(Debug)]
@@ -435,9 +432,6 @@ impl Fiber {
             Opcode::Restart => self.restart(),
             Opcode::IsCondition => self.is_condition().map(|()| Tick::Continue),
             Opcode::Defer => self.register_defer().map(|()| Tick::Continue),
-            Opcode::Protocol => self.protocol().map(|()| Tick::Continue),
-            Opcode::ProtocolMethod => self.protocol_method().map(|()| Tick::Continue),
-            Opcode::ExtendProtocol => self.extend_protocol(),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
         }
     }

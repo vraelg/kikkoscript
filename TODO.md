@@ -12,8 +12,8 @@
 > - **Eager / strict evaluation by default** (use delimited effect coroutines via `handle`/`resume` for lazy streams).
 >
 > **Conceptual North Star (Two Orthogonal Axes):**
-> 1. **Immutable Data & Scopes**: `Record`, `ADT`, `Map`/`Set`, `mod` (= lexical export record), `use` (= record destructuring).
-> 2. **Delimited Effect Scopes**: `handle` (= capability/control interceptor), `restart` (= named recovery point), `defer` (= LIFO scope-exit cleanup), and scoped concurrency / protocol dispatch.
+> 1. **Immutable Data & Scopes**: `Record`, `ADT`, `Map`/`Set`, `mod` (= lexical export record), `use` (= record destructuring), and static `trait` / `impl` (= pure compile-time records of functions).
+> 2. **Delimited Effect Scopes**: `handle` (= capability/control interceptor), `restart` (= named recovery point), `defer` (= LIFO scope-exit cleanup), and library-level structured concurrency.
 
 ---
 
@@ -70,7 +70,9 @@
 ### Next High-Compounding Priorities
 - [x] **10 of 16 Dogfood Experiments Realized**: Exp #3 (TOML parser), #5 (Mini O'Doyle Rules), #6 (Shell `Qx`/`QQx` + `Exec`), #8 (u64 wrapping + `Bytes` crypto primitives), #9 (Kikko/Nix config evaluator), #10 (Non-blocking TCP health checker + `std.concurrency`), #11 (Raku regexes + composable record grammars + `quote` DSL), #13 (Deterministic `EffectTrace` replay + `Host::with_seed`), #14 (JSON/`jq`-lite), #16 (`F64Array` math).
 - [ ] **Remaining Stage-3 Dogfooding Experiments (Optional)**: XitDB slice (Exp #1), Ratatui TUI (Exp #2), Rust-crate TOML bridge (Exp #4), HTTP recipe scraper (Exp #7), streaming CSV ETL (Exp #12), pure-`.kk` linter/formatter (Exp #15).
-- [ ] **Post-Hybrid-B Type Ergonomics**: Closed-pure effect annotations (`/ {}`), boundary contract types (`type Port = Int where ...`), and `opaque type` module boundaries.
+- [x] **Closed-Pure & Exact/Open Effect Rows + Transactional Union Backtracking (`7d244c0`)**: Added `/ {}` and `/ <>` closed-pure annotations, exact `/ <Eff>` vs. open `/ <Eff | e>` syntax, covariant closed-effect subtyping, and two-pass non-polluting union matching.
+- [x] **Static Single-Parameter Traits (`trait` / `impl`) & Records-of-Functions Dictionaries**: Deleted all dynamic mutable `protocol`/`extend`/`seal-protocol` runtime state and opcodes; replaced with statically coherent single-parameter traits elaborated into pure immutable records of functions (`compiler/unify/traits.rs` + `compiler/elaborate.rs`).
+- [ ] **Post-Hybrid-B Type Ergonomics**: `opaque type` module boundaries, Nickel-style runtime boundary contracts (`type Port = Int where ...` with arbitrary `.kk` predicates & `Qr{...}` regexes), and optional Castagna extensions (`not A`, singleton literal types, function intersections `A & B`).
 
 ---
 
@@ -92,7 +94,7 @@
 - [ ] **Lightweight LSP** (building on shipped `kk check --json`: hover inferred types, go-to-definition, live diagnostics).
 - [ ] **Live function redefinition in `kk repl`** (Common Lisp-style interactive patching mid-session).
 - [ ] **Evaluate typed-AST macro introspection** (for ORM/serialization/DSL macros).
-- [ ] **Type-specialized bytecode (`AddInt`, `LessInt`) & static/inline-cached protocol fast paths (PIC)** *(after Tier 0 type-system decision)*.
+- [ ] **Type-specialized bytecode (`AddInt`, `LessInt`)** *(after Tier 0 type-system decision)*.
 - [ ] **Inter-procedural `Opcode::Move` (`sink`) Vaporization** (extending intra-scope last-use moves across function call boundaries).
 - [ ] **Evaluate persistent HAMT / RRB-vector structural sharing** only if benchmarks on large *multi-version shared* maps/lists justify ~2k LOC complexity over `Arc::make_mut` Vaporization.
 - [ ] **Cross-platform CI matrix & versioned bytecode ABI** (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin` + microbenchmarks).
@@ -102,9 +104,9 @@
 ## Tier 3 — Gated on Tier 0 (HM vs. Rich Hickey Type-System Decision)
 
 - [ ] **Resolve dual prelude naming (`first`/`head`, `reduce`/`fold`, `count`/`length`)** into one canonical vocabulary.
-- [ ] **Final `protocol` dispatch model** (sealed/lexically scoped immutable protocol handlers vs. static dictionary passing).
+- [x] **Final `protocol` dispatch model** — retired dynamic mutable protocols in favor of static single-parameter traits (`trait` / `impl`) elaborated to plain immutable records of functions.
 - [ ] **Module visibility & unforgeable invariants** (`opaque type` vs. generative sealer/unsealer brands vs. boundary specs) + optional/default record params.
-- [ ] **`Record` vs. `Map` deeper convergence** (map literal syntax `%{ ... }`, unified `Lookup` protocol).
+- [ ] **`Record` vs. `Map` deeper convergence** (map literal syntax `%{ ... }`, unified `Lookup` trait).
 
 ---
 

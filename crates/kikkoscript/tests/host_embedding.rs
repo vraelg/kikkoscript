@@ -443,8 +443,9 @@ effect Read-File
     );
     let _ = fs::remove_dir_all(&tmp);
 
-    // 4. Local recursively extended `protocol` drops with ZERO `Arc` cycle leak.
-    let proto_handle_data = Host::new()
+    // 4. Local recursively defined static `trait`/`impl` dictionary drops cleanly
+    //    with zero `Arc` cycle leaks (elaborated to an immutable record of closures).
+    let dict_and_rendered = Host::new()
         .eval_str(
             r#"
 type Node =
@@ -452,46 +453,47 @@ type Node =
     | Fork [Node]
 
 make-and-run = () -> {
-    protocol Show-Node = {
+    trait Show-Node a = {
         show-node: a -> String
     }
-    extend Node with Show-Node {
+    impl Show-Node Node = {
         show-node = n -> match n {
             | Tip x -> to-string x
             | Fork kids -> "[" + str-join (",", map (show-node, kids)) + "]"
         }
     }
-    (Show-Node, show-node (Fork [Tip 1, Fork [Tip 2, Tip 3]]))
+    fn-ref = (x: Node) -> show-node x
+    (fn-ref, show-node (Fork [Tip 1, Fork [Tip 2, Tip 3]]))
 }
 
 make-and-run ()
 "#,
         )
         .unwrap();
-    let (proto_handle, rendered) = match proto_handle_data {
+    let (fn_val, rendered) = match dict_and_rendered {
         Data::Tuple(items) => {
             let mut items = items.into_vec();
             let s = items.pop().unwrap();
-            let p = items.pop().unwrap();
-            (p, s)
+            let f = items.pop().unwrap();
+            (f, s)
         }
         other => panic!("expected 2-tuple, got {:?}", other),
     };
     assert_eq!(rendered, Data::String("[1,[2,3]]".into()));
-    let weak_inner = match proto_handle {
-        Data::Protocol(ref h) => std::sync::Arc::downgrade(&h.0),
-        other => panic!("expected Data::Protocol, got {:?}", other),
+    let weak_lambda = match fn_val {
+        Data::Closure(ref c) => std::sync::Arc::downgrade(&c.lambda),
+        other => panic!("expected Data::Closure, got {:?}", other),
     };
     assert_eq!(
-        weak_inner.strong_count(),
+        weak_lambda.strong_count(),
         1,
-        "only the returned ProtocolHandle should hold a strong reference (recursive impl must hold Weak)"
+        "only the returned closure should hold a strong reference to its lambda"
     );
-    drop(proto_handle);
+    drop(fn_val);
     assert_eq!(
-        weak_inner.strong_count(),
+        weak_lambda.strong_count(),
         0,
-        "local recursive protocol must drop with zero Arc reference cycles!"
+        "local recursive static trait impl must drop with zero Arc reference cycles"
     );
 }
 
@@ -763,21 +765,22 @@ boom 0
         "exponential macro DAG output must be rejected by node limit"
     );
 
-    // 3. Mutual protocol delegation cycle halts cleanly via MAX_PROTOCOL_HOPS.
-    let proto_cycle = r#"
-protocol P = { f: Int -> Int }
-protocol Q = { g: Int -> Int }
-extend Int with P { f = g }
-extend Int with Q { g = f }
+    // 3. Static trait impls cannot form dynamic cross-protocol delegation cycles
+    //    because each `impl` must resolve against already-declared `impl`s in scope.
+    let forward_trait_cycle = r#"
+trait P a = { f: a -> Int }
+trait Q a = { g: a -> Int }
+impl P Int = { f = g }
+impl Q Int = { g = f }
 f 1
 "#;
     let mut host = Host::sandbox(100_000);
     let err = host
-        .eval_str(proto_cycle)
-        .expect_err("mutual protocol cycle must fail cleanly");
+        .eval_str(forward_trait_cycle)
+        .expect_err("unresolved cross-trait delegation must be rejected statically");
     assert!(
-        err.to_string().contains("delegation depth"),
-        "unexpected protocol cycle error: {}",
+        err.to_string().contains("No `impl` of trait `Q`"),
+        "unexpected trait error: {}",
         err
     );
 
@@ -1163,13 +1166,13 @@ map (x, [1, 2])
 fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels() {
     use kikkoscript::{Data, Host, ResumeSignal, Session};
 
-    // 1. Round 11 (#21): ADT declared in prompt 1 persists its constructor table
-    //    into prompt 2 so `extend Boxed with Show` dispatches on `Boxed-Val`.
+    // 1. Round 11 (#21): ADT, `trait`, `impl`, persisted ADT values, and
+    //    constrained polymorphic functions persist cleanly across `Session` prompts.
     let mut sess = Session::with_prelude().unwrap();
     sess.eval_str("type Boxed = | Boxed-Val Int | Boxed-Empty")
         .unwrap();
     sess.eval_str(
-        "protocol Describe = { desc: a -> String }\nextend Boxed with Describe { desc = b -> match b { | Boxed-Val n -> to-string n | Boxed-Empty -> \"empty\" } }",
+        "trait Describe a = { desc: a -> String }\nimpl Describe Boxed = { desc = b -> match b { | Boxed-Val n -> to-string n | Boxed-Empty -> \"empty\" } }",
     )
     .unwrap();
     let res = sess
@@ -1178,6 +1181,16 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
     assert_eq!(
         res,
         Data::tuple(vec![Data::string("42"), Data::string("empty")])
+    );
+    sess.eval_str("item = Boxed-Val 99").unwrap();
+    sess.eval_str("shout = x -> str-upper (desc x)").unwrap();
+    assert_eq!(
+        sess.eval_str("(desc item, shout item, shout Boxed-Empty)").unwrap(),
+        Data::tuple(vec![
+            Data::string("99"),
+            Data::string("99"),
+            Data::string("EMPTY"),
+        ])
     );
 
     // 2. Round 11 (#21): typed recursive redefinition in Session works cleanly.

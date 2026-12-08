@@ -7,14 +7,11 @@ use crate::{
     compiler::syntax::Syntax,
     construct::{
         symbol::UniqueSymbol,
-        tree::{
-            Base, HandleArmMatch, Pattern, ProtocolDecl, TypeDecl, TypeDeclBody, TypeEffectTail,
-            TypeExpr, SST,
-        },
+        tree::{Base, HandleArmMatch, Pattern, TypeDecl, TypeDeclBody, TypeEffectTail, TypeExpr, SST},
     },
 };
 
-use super::{AdtDef, ProtocolDef, TypeDef, Unifier};
+use super::{AdtDef, TypeDef, Unifier};
 
 impl Unifier {
     /// Lowers a surface [`TypeExpr`] annotation into a unification [`Ty`],
@@ -220,6 +217,21 @@ impl Unifier {
                 }
                 Ok(Ty::union(resolved))
             }
+            TypeExpr::Constrained { constraints, ty } => {
+                for c in constraints {
+                    if !self.trait_defs.contains_key(&c.trait_name) {
+                        return Err(Syntax::error(
+                            &format!("Unknown trait `{}` in type constraint", c.trait_name),
+                            &c.span,
+                        ));
+                    }
+                    let _ = self.resolve_type_expr(&Spanned::new(
+                        TypeExpr::Var(c.type_var),
+                        c.span.clone(),
+                    ))?;
+                }
+                self.resolve_type_expr(ty)
+            }
         }
     }
 
@@ -288,182 +300,6 @@ impl Unifier {
         };
         self.pop_ann_scope();
         res
-    }
-
-    pub(super) fn infer_protocol(&mut self, decl: &ProtocolDecl<UniqueSymbol>) -> Result<(), Syntax> {
-        let id = self.next_protocol_id;
-        self.next_protocol_id += 1;
-
-        let mut method_defs = Vec::with_capacity(decl.methods.len());
-        for m in &decl.methods {
-            self.level += 1;
-            self.push_ann_scope(HashMap::new());
-            let resolved = self.resolve_type_expr(&m.ty);
-            self.pop_ann_scope();
-            let resolved = match resolved {
-                Ok(ty) => ty,
-                Err(err) => {
-                    self.level -= 1;
-                    return Err(err);
-                }
-            };
-            if !matches!(self.prune_ty(&resolved), Ty::Function { .. }) {
-                self.level -= 1;
-                return Err(Syntax::error(
-                    &format!(
-                        "Protocol method `{}.{}` must have a function type (e.g. `a -> String`), found `{}`",
-                        decl.name,
-                        m.name,
-                        self.resolve_ty(&resolved)
-                    ),
-                    &m.ty.span,
-                ));
-            }
-            self.level -= 1;
-            let scheme = self.generalize_checked(&resolved, &m.ty.span)?;
-            self.env.insert(m.sym.item, scheme);
-            method_defs.push((m.name.clone(), m.ty.clone()));
-        }
-
-        self.protocols.insert(
-            id,
-            ProtocolDef {
-                name: decl.name.clone(),
-                methods: method_defs,
-            },
-        );
-        self.env.insert(
-            decl.sym.item,
-            Scheme::mono(Ty::ProtocolHandle {
-                id,
-                name: decl.name.clone(),
-            }),
-        );
-        Ok(())
-    }
-
-    pub(super) fn resolve_extend_target_ty(&mut self, target: &str) -> Result<Ty, Syntax> {
-        match target {
-            "Int" => Ok(Ty::Int),
-            "Float" => Ok(Ty::Float),
-            "Rat" => Ok(Ty::Rat),
-            "Bool" => Ok(Ty::Bool),
-            "String" => Ok(Ty::String),
-            "Bytes" => Ok(Ty::Bytes),
-            "F64Array" => Ok(Ty::FloatArray),
-            "Regex" => Ok(Ty::Regex),
-            "Unit" => Ok(Ty::Unit),
-            "List" => Ok(Ty::List(Box::new(self.fresh_skolem("a")))),
-            "Map" => Ok(Ty::Map(
-                Box::new(self.fresh_skolem("k")),
-                Box::new(self.fresh_skolem("v")),
-            )),
-            "Set" => Ok(Ty::Set(Box::new(self.fresh_skolem("a")))),
-            "Record" => Ok(Ty::Record(self.fresh_skolem_field_row("Record"))),
-            "Tuple" => Ok(self.fresh_skolem("Tuple")),
-            "Function" => Ok(self.fresh_skolem("Function")),
-            "Any" => Ok(self.fresh_skolem("Any")),
-            other => {
-                if let Some(TypeDef::Adt(adt)) = self.type_defs.get(other).cloned() {
-                    let params = adt
-                        .params
-                        .iter()
-                        .enumerate()
-                        .map(|(i, _)| self.fresh_skolem(&format!("t{}", i)))
-                        .collect();
-                    return Ok(Ty::Named(adt.name, params));
-                }
-                if let Some((_, adt_ty, _)) = self.instantiate_adt_ctor(other)? {
-                    return Ok(adt_ty);
-                }
-                Ok(Ty::Variant(FieldRow::Extend {
-                    label: other.to_string(),
-                    ty: Box::new(self.fresh_ty_var(VarKind::Any)),
-                    tail: Box::new(FieldRow::Empty),
-                }))
-            }
-        }
-    }
-
-    pub(super) fn infer_extend(
-        &mut self,
-        target: &str,
-        target_span: &Span,
-        protocol: &Spanned<SST>,
-        methods: &[(String, Spanned<SST>)],
-        eff: &EffectRow,
-        span: &Span,
-    ) -> Result<(), Syntax> {
-        let proto_ty = self.infer(protocol, eff)?;
-        let proto_id = match self.prune_ty(&proto_ty) {
-            Ty::ProtocolHandle { id, .. } => id,
-            other => {
-                return Err(Syntax::error(
-                    &format!(
-                        "Expected a protocol handle after `with`, found `{}`",
-                        self.resolve_ty(&other)
-                    ),
-                    &protocol.span,
-                ))
-            }
-        };
-        let proto_def = self.protocols.get(&proto_id).cloned().ok_or_else(|| {
-            Syntax::error("Unknown protocol handle in `extend`", &protocol.span)
-        })?;
-
-        let sig_map: HashMap<&str, &Spanned<TypeExpr>> = proto_def
-            .methods
-            .iter()
-            .map(|(n, ty)| (n.as_str(), ty))
-            .collect();
-
-        let mut provided: HashSet<&str> = HashSet::new();
-        for (m_name, m_expr) in methods {
-            if !sig_map.contains_key(m_name.as_str()) {
-                return Err(Syntax::error(
-                    &format!("Protocol `{}` has no method `{}`", proto_def.name, m_name),
-                    &m_expr.span,
-                ));
-            }
-            provided.insert(m_name.as_str());
-        }
-        for (req_name, _) in &proto_def.methods {
-            if !provided.contains(req_name.as_str()) {
-                return Err(Syntax::error(
-                    &format!(
-                        "Missing implementation of method `{}` when extending `{}` with protocol `{}`",
-                        req_name, target, proto_def.name
-                    ),
-                    span,
-                ));
-            }
-        }
-
-        for (m_name, m_expr) in methods {
-            let target_ty = self.resolve_extend_target_ty(target)?;
-            let sig_te = sig_map[m_name.as_str()];
-
-            self.push_ann_scope(HashMap::new());
-            let sig_ty = self.resolve_type_expr(sig_te);
-            self.pop_ann_scope();
-            let sig_ty = sig_ty?;
-
-            let (sig_arg, sig_ret, sig_eff) = match self.prune_ty(&sig_ty) {
-                Ty::Function { arg, ret, effect } => (*arg, *ret, effect),
-                _ => unreachable!("Protocol methods are validated to be functions"),
-            };
-            self.unify(&sig_arg, &target_ty, target_span)?;
-
-            let impl_ty = self.infer(m_expr, eff)?;
-            let expected_fn = Ty::Function {
-                arg: Box::new(sig_arg),
-                ret: Box::new(sig_ret),
-                effect: sig_eff,
-            };
-            self.unify(&impl_ty, &expected_fn, &m_expr.span)?;
-        }
-
-        Ok(())
     }
 
     /// Instantiates a declared ADT constructor with fresh type parameters,
@@ -556,7 +392,8 @@ pub(super) fn is_non_expansive(sst: &Spanned<SST>) -> bool {
             | Base::Effect(_, _)
             | Base::Builtin(_)
             | Base::TypeDecl(_)
-            | Base::Protocol(_) => true,
+            | Base::Trait(_)
+            | Base::Impl(_) => true,
             Base::TypeAscribe(e, _) => is_non_expansive(e),
             Base::Tuple(xs) | Base::List(xs) => xs.iter().all(is_non_expansive),
             Base::Record(fs) => fs.iter().all(|(_, v)| is_non_expansive(v)),
@@ -635,13 +472,10 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
             | Base::Effect(_, _)
             | Base::Builtin(_)
             | Base::TypeDecl(_)
-            | Base::Protocol(_)
+            | Base::Trait(_)
             | Base::Use(_) => {}
-            Base::Extend {
-                protocol, methods, ..
-            } => {
-                collect_sst_refs(protocol, refs);
-                for (_, expr) in methods {
+            Base::Impl(impl_decl) => {
+                for (_, _, expr) in &impl_decl.methods {
                     collect_sst_refs(expr, refs);
                 }
             }

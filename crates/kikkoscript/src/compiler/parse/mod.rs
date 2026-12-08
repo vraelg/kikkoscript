@@ -471,8 +471,8 @@ impl Parser {
         } else if let TokenTree::Iden(iden) = &trees[*trees_idx].item {
             match ResIden::try_new(iden) {
                 Some(ResIden::Type) => self.parse_type_decl(trees, trees_idx)?,
-                Some(ResIden::Protocol) => self.parse_protocol(trees, trees_idx)?,
-                Some(ResIden::Extend) => self.parse_extend(trees, trees_idx)?,
+                Some(ResIden::Trait) => self.parse_trait(trees, trees_idx)?,
+                Some(ResIden::Impl) => self.parse_impl(trees, trees_idx)?,
                 Some(ResIden::Effect) => self.parse_effect(trees, trees_idx)?,
                 Some(ResIden::Handle) => self.parse_handle(trees, trees_idx)?,
                 Some(ResIden::Raise) => self.parse_raise(trees, trees_idx, false)?,
@@ -532,6 +532,15 @@ impl Parser {
                 let combined = Span::combine(&left.span, &right.span);
                 Ok(Spanned::new(
                     AST::Sugar(Sugar::TypeUnion(Box::new(left), Box::new(right))),
+                    combined,
+                ))
+            }
+            TokenTree::Op(name) if self.in_type_expr && name == "=>" => {
+                *trees_idx += 1;
+                let right = self.expr(trees, trees_idx, Prec::Compose)?;
+                let combined = Span::combine(&left.span, &right.span);
+                Ok(Spanned::new(
+                    AST::Sugar(Sugar::TypeConstrained(Box::new(left), Box::new(right))),
                     combined,
                 ))
             }
@@ -907,6 +916,7 @@ impl Parser {
 
             // Infix ops
             TokenTree::Op(name) if self.in_type_expr && name == "|" => Prec::Union,
+            TokenTree::Op(name) if self.in_type_expr && name == "=>" => Prec::Compose,
             TokenTree::Op(name) => Parser::op_prec(Parser::to_op(name, &tree.span)?),
         };
 

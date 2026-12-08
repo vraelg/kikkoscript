@@ -1610,16 +1610,6 @@ impl Fiber {
                     other
                 ))),
             },
-            Builtin::SealProtocol => match arg {
-                Data::Protocol(proto) => {
-                    proto.0.seal();
-                    Ok(Data::Unit)
-                }
-                other => Err(type_err(&format!(
-                    "`seal-protocol` expects a Protocol handle, found '{}'",
-                    other
-                ))),
-            },
             Builtin::ListReverse => match arg {
                 Data::List(mut list) => {
                     if list.offset() > 0 || list.strong_count() > 1 {

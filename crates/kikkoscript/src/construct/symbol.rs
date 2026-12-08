@@ -43,6 +43,10 @@ impl SymbolTable {
         return UniqueSymbol(index);
     }
 
+    pub fn len(&self) -> usize {
+        self.interns.len()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (UniqueSymbol, &SharedSymbol)> {
         self.interns
             .iter()

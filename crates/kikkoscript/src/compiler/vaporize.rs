@@ -178,13 +178,10 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
             | Base::Effect(_, _)
             | Base::Builtin(_)
             | Base::TypeDecl(_)
-            | Base::Protocol(_)
+            | Base::Trait(_)
             | Base::Use(_) => {}
-            Base::Extend {
-                protocol, methods, ..
-            } => {
-                collect_captured_locals(protocol, captured);
-                for (_, expr) in methods {
+            Base::Impl(decl) => {
+                for (_, _, expr) in &decl.methods {
                     collect_captured_locals(expr, captured);
                 }
             }
@@ -274,13 +271,10 @@ fn number_symbol_sites(
             | Base::Effect(_, _)
             | Base::Builtin(_)
             | Base::TypeDecl(_)
-            | Base::Protocol(_)
+            | Base::Trait(_)
             | Base::Use(_) => {}
-            Base::Extend {
-                protocol, methods, ..
-            } => {
-                number_symbol_sites(protocol, site_ids, next_site);
-                for (_, expr) in methods {
+            Base::Impl(decl) => {
+                for (_, _, expr) in &decl.methods {
                     number_symbol_sites(expr, site_ids, next_site);
                 }
             }
@@ -378,19 +372,17 @@ fn analyze_backward(
             Base::Effect(sym, _) => {
                 live.remove(sym);
             }
-            Base::Protocol(decl) => {
+            Base::Trait(decl) => {
                 live.remove(&decl.sym.item);
                 for m in &decl.methods {
                     live.remove(&m.sym.item);
                 }
             }
-            Base::Extend {
-                protocol, methods, ..
-            } => {
-                for (_, expr) in methods.iter().rev() {
+            Base::Impl(decl) => {
+                live.remove(&decl.dict_sym);
+                for (_, _, expr) in decl.methods.iter().rev() {
                     analyze_backward(expr, scope, captured, site_ids, live, move_sites);
                 }
-                analyze_backward(protocol, scope, captured, site_ids, live, move_sites);
             }
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 for x in xs.iter().rev() {

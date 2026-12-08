@@ -53,10 +53,12 @@
 //! 5. **Desugaring & Hoisting** ([`Desugarer`](compiler::desugar::Desugarer),
 //!    [`Hoister`](compiler::hoist::Hoister)): resolves lexical scopes, captures,
 //!    module exports, and produces a scoped syntax tree ([`SST`](construct::tree::SST)).
-//! 6. **Static Type Checking & Exhaustiveness** ([`Unifier`](compiler::unify::Unifier)):
-//!    checks Dotty-style Hybrid B types (strict Hindley-Milner + Rémy rows +
-//!    explicit opt-in `A | B` unions + flow-sensitive occurrence typing),
-//!    Koka effect rows, protocols, and Maranget pattern exhaustiveness.
+//! 6. **Static Type Checking, Trait Elaboration & Exhaustiveness** ([`Unifier`](compiler::unify::Unifier),
+//!    [`elaborate`](compiler::elaborate)): checks Dotty-style Hybrid B types
+//!    (strict Hindley-Milner + Leijen Scoped Labels + explicit opt-in `A | B`
+//!    unions + flow-sensitive occurrence typing), closed/open Koka effect rows,
+//!    static single-parameter traits elaborated to pure records of functions,
+//!    and Maranget pattern exhaustiveness.
 //! 7. **Vaporization & Bytecode Generation** ([`Compiler`](compiler::compile::Compiler)):
 //!    performs backward last-use liveness analysis (`Opcode::Move`) and emits a
 //!    verified [`Lambda`].

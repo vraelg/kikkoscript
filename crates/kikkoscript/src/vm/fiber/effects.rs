@@ -2,8 +2,8 @@ use core::mem;
 
 use crate::{
     common::{
-        closure::{Closure, Upvalue},
-        data::{ContinuationHandle, Data, ProtocolHandle, ProtocolRef},
+        closure::Closure,
+        data::{ContinuationHandle, Data},
         effect::{Effect, EffectId, CONDITION_EFFECT_ID},
         number::build_number,
         opcode::Opcode,
@@ -450,98 +450,28 @@ impl Fiber {
     /// argument.
     pub(super) fn call(&mut self) -> Result<Tick, Trace> {
         // get the callable and argument
-        let mut callee = self.stack.pop_data();
+        let callee = self.stack.pop_data();
         let arg = self.stack.pop_data();
-        let mut pinned_protocols: Vec<ProtocolHandle> = Vec::new();
-        const MAX_PROTOCOL_HOPS: usize = 16;
-        let mut protocol_hops: usize = 0;
 
-        let fun = loop {
-            match callee {
-                Data::Closure(c) => break *c,
-                Data::ProtocolMethod(pm) => {
-                    protocol_hops += 1;
-                    if protocol_hops > MAX_PROTOCOL_HOPS {
-                        return Err(Trace::error(
-                            "Protocol",
-                            &format!(
-                                "Protocol dispatch exceeded maximum delegation depth ({})",
-                                MAX_PROTOCOL_HOPS
-                            ),
-                            vec![self.current_span()],
-                        ));
-                    }
-                    if let Some(ref mut remaining) = self.step_budget {
-                        if *remaining == 0 {
-                            return Err(Trace::error(
-                                "Budget",
-                                "Fiber exceeded its configured instruction step budget",
-                                vec![self.current_span()],
-                            ));
-                        }
-                        *remaining -= 1;
-                    }
-                    let (proto_ref, method) = *pm;
-                    let Some(proto) = proto_ref.upgrade() else {
-                        return Err(Trace::error(
-                            "Protocol",
-                            &format!(
-                                "Protocol `{}.{}` is no longer alive (protocol handle was dropped)",
-                                proto_ref.name(),
-                                method
-                            ),
-                            vec![self.current_span()],
-                        ));
-                    };
-                    let tag = Self::protocol_dispatch_tag(&arg).to_string();
-                    let found = {
-                        let map = proto.0.lock_impls();
-                        map.get(&(method.clone(), tag.clone()))
-                            .or_else(|| map.get(&(method.clone(), "Any".to_string())))
-                            .cloned()
-                    };
-                    match found {
-                        Some(impl_fn) => {
-                            pinned_protocols.push(proto);
-                            callee = impl_fn;
-                            continue;
-                        }
-                        None => {
-                            let message = format!(
-                                "Protocol `{}.{}` is not implemented for `{}`",
-                                proto.0.name, method, tag
-                            );
-                            let mut fields = BTreeMap::new();
-                            fields.insert("protocol".into(), Data::string(proto.0.name.clone()));
-                            fields.insert("method".into(), Data::string(method));
-                            fields.insert("tag".into(), Data::string(tag));
-                            fields.insert("value".into(), arg);
-                            fields.insert("message".into(), Data::string(message));
-                            self.next();
-                            return Ok(Tick::Yield(Effect::condition(Data::label(
-                                "Protocol-Not-Implemented",
-                                Data::record(fields),
-                            ))));
-                        }
-                    }
-                }
-                Data::Label(lbl) if lbl.1 == Data::Unit => {
-                    // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
-                    self.stack.push_data(Data::label(lbl.into_parts().0, arg));
+        let fun = match callee {
+            Data::Closure(c) => *c,
+            Data::Label(lbl) if lbl.1 == Data::Unit => {
+                // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
+                self.stack.push_data(Data::label(lbl.into_parts().0, arg));
+                self.next();
+                return Ok(Tick::Continue);
+            }
+            Data::Builtin(builtin) => match self.call_builtin_tick(builtin, arg)? {
+                super::builtins::BuiltinOutcome::Value(res) => {
+                    self.stack.push_data(res);
                     self.next();
                     return Ok(Tick::Continue);
                 }
-                Data::Builtin(builtin) => match self.call_builtin_tick(builtin, arg)? {
-                    super::builtins::BuiltinOutcome::Value(res) => {
-                        self.stack.push_data(res);
-                        self.next();
-                        return Ok(Tick::Continue);
-                    }
-                    super::builtins::BuiltinOutcome::Condition(cond) => {
-                        self.next();
-                        return Ok(Tick::Yield(cond));
-                    }
-                },
+                super::builtins::BuiltinOutcome::Condition(cond) => {
+                    self.next();
+                    return Ok(Tick::Yield(cond));
+                }
+            },
                 Data::HostFn(hf) => {
                     let res = hf.invoke(arg).map_err(|msg| {
                         Trace::error("HostFn", &msg, vec![self.current_span()])
@@ -740,7 +670,6 @@ impl Fiber {
                         vec![self.current_span()],
                     ))
                 }
-            }
         };
 
         // TODO: make all programs end in return,
@@ -749,19 +678,6 @@ impl Fiber {
         let tail_locals = self.tail_return_locals();
 
         self.enter_closure(fun, arg, tail_locals)?;
-        if !pinned_protocols.is_empty() {
-            if let Some(exit) = self.frame_exits.last_mut() {
-                for proto in pinned_protocols {
-                    if !exit
-                        .pinned_protocols
-                        .iter()
-                        .any(|existing| Arc::ptr_eq(&existing.0, &proto.0))
-                    {
-                        exit.pinned_protocols.push(proto);
-                    }
-                }
-            }
-        }
         Ok(Tick::Continue)
     }
 
@@ -779,228 +695,6 @@ impl Fiber {
             exit.defers.push((closure, span));
         }
         self.done()
-    }
-
-    pub(super) fn protocol_dispatch_tag(val: &Data) -> &str {
-        match val {
-            Data::Unit => "Unit",
-            Data::Boolean(_) => "Bool",
-            Data::Integer(_) => "Int",
-            Data::Float(_) => "Float",
-            Data::Rat(_) => "Rat",
-            Data::String(_) => "String",
-            Data::Bytes(_) => "Bytes",
-            Data::FloatArray(_) => "F64Array",
-            Data::Regex(_) => "Regex",
-            Data::Label(lbl) => lbl.0.as_str(),
-            Data::Kind(tag) => tag.as_str(),
-            Data::Tuple(_) => "Tuple",
-            Data::List(_) => "List",
-            Data::Record(_) => "Record",
-            Data::Map(_) => "Map",
-            Data::Set(_) => "Set",
-            Data::Closure(_)
-            | Data::Lambda(_)
-            | Data::Builtin(_)
-            | Data::HostFn(_)
-            | Data::ProtocolMethod(_) => "Function",
-            Data::UserData(_) => "UserData",
-            Data::Effect(_) => "Effect",
-            Data::Protocol(_) => "Protocol",
-            _ => "Value",
-        }
-    }
-
-    pub(super) fn protocol(&mut self) -> Result<(), Trace> {
-        let name = match self.stack.pop_data() {
-            Data::String(name) => name.into_string(),
-            other => unreachable!("Expected String protocol name, found {:?}", other),
-        };
-        self.stack
-            .push_data(Data::Protocol(ProtocolHandle::fresh(name)));
-        self.done()
-    }
-
-    pub(super) fn protocol_method(&mut self) -> Result<(), Trace> {
-        let method = match self.stack.pop_data() {
-            Data::String(name) => name.into_string(),
-            other => unreachable!("Expected String protocol method name, found {:?}", other),
-        };
-        let proto = match self.stack.pop_data() {
-            Data::Protocol(p) => p,
-            other => unreachable!("Expected Data::Protocol handle, found {:?}", other),
-        };
-        self.stack
-            .push_data(Data::protocol_method(ProtocolRef::strong(proto), method));
-        self.done()
-    }
-
-    /// Recursively replaces any strong self-capture of `proto` (including inside
-    /// nested records, tuples, lists, or labels) inside a registered protocol
-    /// implementation closure with a [`ProtocolRef::Weak`] reference so local
-    /// recursively extended protocols drop cleanly with zero `Arc` cycles.
-    fn weaken_protocol_self_capture(impl_fn: Data, proto: &ProtocolHandle) -> Data {
-        fn weaken_data(val: &mut Data, proto: &ProtocolHandle, depth: usize) -> bool {
-            if depth > 64 {
-                return false;
-            }
-            match val {
-                Data::ProtocolMethod(pm) => match &pm.0 {
-                    ProtocolRef::Strong(p) if p.0.id == proto.0.id => {
-                        *val = Data::protocol_method(ProtocolRef::weak(proto), pm.1.clone());
-                        true
-                    }
-                    _ => false,
-                },
-                Data::Label(lbl) => {
-                    let mut inner = lbl.1.clone();
-                    let changed = weaken_data(&mut inner, proto, depth + 1);
-                    if changed {
-                        *val = Data::label(lbl.0.clone(), inner);
-                    }
-                    changed
-                }
-                Data::Tuple(elems) => {
-                    let mut v = elems.to_vec();
-                    let mut changed = false;
-                    for item in &mut v {
-                        changed |= weaken_data(item, proto, depth + 1);
-                    }
-                    if changed {
-                        *val = Data::tuple(v);
-                    }
-                    changed
-                }
-                Data::List(items) => {
-                    let mut v = items.to_vec();
-                    let mut changed = false;
-                    for item in &mut v {
-                        changed |= weaken_data(item, proto, depth + 1);
-                    }
-                    if changed {
-                        *val = Data::list(v);
-                    }
-                    changed
-                }
-                Data::Record(rec) => {
-                    let mut map = BTreeMap::new();
-                    let mut changed = false;
-                    for (k, v) in rec.iter() {
-                        let mut cloned = v.clone();
-                        changed |= weaken_data(&mut cloned, proto, depth + 1);
-                        map.insert(k.clone(), cloned);
-                    }
-                    if changed {
-                        *val = Data::record(map);
-                    }
-                    changed
-                }
-                _ => false,
-            }
-        }
-
-        match impl_fn {
-            Data::Closure(mut c) => {
-                for upval in &mut c.captures {
-                    if let Upvalue::Strong(cell) = upval {
-                        let replacement = {
-                            let guard = lock_unpoisoned(cell);
-                            if let Some(mut cloned) = guard.clone() {
-                                if weaken_data(&mut cloned, proto, 0) {
-                                    Some(cloned)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(weakened) = replacement {
-                            *upval = Upvalue::Strong(Arc::new(Lock::new(Some(weakened))));
-                        }
-                    }
-                }
-                Data::Closure(c)
-            }
-            other => other,
-        }
-    }
-
-    pub(super) fn extend_protocol(&mut self) -> Result<Tick, Trace> {
-        let count = self.next_number();
-        let mut pairs = Vec::with_capacity(count);
-        for _ in 0..count {
-            let impl_fn = self.stack.pop_data();
-            let method_name = match self.stack.pop_data() {
-                Data::String(s) => s,
-                other => unreachable!("Expected String method name, found {:?}", other),
-            };
-            pairs.push((method_name, impl_fn));
-        }
-        pairs.reverse();
-
-        let tags = match self.stack.pop_data() {
-            Data::List(items) => items,
-            other => unreachable!("Expected target tags List, found {:?}", other),
-        };
-        let proto = match self.stack.pop_data() {
-            Data::Protocol(p) => p,
-            other => {
-                return Err(Trace::error(
-                    "Protocol",
-                    &format!("Cannot `extend` non-protocol value '{}'", other),
-                    vec![self.current_span()],
-                ))
-            }
-        };
-
-        if proto.0.is_sealed() {
-            let message = format!(
-                "Protocol `{}` is sealed and cannot be extended further",
-                proto.0.name
-            );
-            let mut fields = BTreeMap::new();
-            fields.insert("protocol".into(), Data::string(proto.0.name.clone()));
-            fields.insert("message".into(), Data::string(message));
-            self.next();
-            return Ok(Tick::Yield(Effect::condition(Data::label(
-                "Protocol-Sealed",
-                Data::record(fields),
-            ))));
-        }
-
-        self.charge_bytes(
-            pairs
-                .len()
-                .saturating_mul(tags.len().max(1))
-                .saturating_mul(core::mem::size_of::<Data>() + 48),
-        )?;
-
-        let mut replaced = Vec::new();
-        {
-            let mut table = proto.0.lock_impls();
-            for (method_name, impl_fn) in pairs {
-                let cycle_free = Self::weaken_protocol_self_capture(impl_fn, &proto);
-                let method_str = method_name.into_string();
-                for tag_data in tags.iter() {
-                    if let Data::String(tag) = tag_data {
-                        if let Some(old) = table.insert(
-                            (method_str.clone(), tag.as_str().to_string()),
-                            cycle_free.clone(),
-                        ) {
-                            replaced.push(old);
-                        }
-                    }
-                }
-            }
-        }
-        // Drop overwritten protocol implementations *after* releasing the lock
-        // guard so `no_std` `RefCell` locks can never re-entrantly panic.
-        drop(replaced);
-
-        self.stack.push_data(Data::Unit);
-        self.done()?;
-        Ok(Tick::Continue)
     }
 
     /// Return a value from a function.

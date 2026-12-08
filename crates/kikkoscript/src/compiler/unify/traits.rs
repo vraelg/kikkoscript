@@ -1,0 +1,1311 @@
+//! Static single-parameter traits (`trait` / `impl`) and compile-time
+//! dictionary constraint solving for KikkoScript's Hybrid B type system.
+//!
+//! At runtime every trait dictionary is a plain immutable KikkoScript record
+//! of functions (`{ describe: x -> ... }`) — zero new VM opcodes and zero
+//! global mutable dispatch tables.
+
+use crate::{
+    common::{
+        span::{Span, Spanned},
+        ty::{EffectRow, FieldRow, Scheme, Ty, TyVarId, VarKind},
+    },
+    compat::*,
+    compiler::syntax::Syntax,
+    construct::{
+        symbol::{SharedSymbol, UniqueSymbol},
+        tree::{ImplDecl, TraitDecl, TypeExpr, SST},
+    },
+};
+
+use super::Unifier;
+
+const MAX_IMPL_SEARCH_DEPTH: usize = 16;
+
+/// How a resolved `impl` dictionary is accessed in lexical scope at runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DictAccess {
+    /// Local or top-level `impl` dictionary symbol (`__impl_Describe_0`).
+    Local(UniqueSymbol),
+    /// Dictionary exported inside a module record (`mod_sym.__impl_Describe_0`).
+    ModuleField(UniqueSymbol, String),
+    /// Dictionary exported inside a nested submodule (`outer_sym.sub.__impl_Describe_0`).
+    NestedModuleField(UniqueSymbol, String, String),
+}
+
+/// Compile-time recipe for constructing a trait dictionary record at runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DictExpr {
+    /// Direct reference to an unconstrained `impl` dictionary record.
+    ImplRef(DictAccess),
+    /// Application of a constrained `impl` dictionary constructor function to
+    /// its sub-dictionaries (curried: `((dict_fn sub_0) sub_1)`).
+    ImplApp(DictAccess, Vec<DictExpr>),
+    /// Exact synthetic parameter symbol of the enclosing constrained function
+    /// or constrained `impl` (globally unique so nested constrained scopes
+    /// never shadow each other).
+    LocalParam(UniqueSymbol),
+    /// Direct local symbol reference to a method inside the currently executing
+    /// `impl` block (enables cycle-free O(1) self-recursion and mutual method calls).
+    SelfImplMethod(UniqueSymbol),
+    /// Deferred constraint ID resolved in `TraitPlan::resolved_constraints` once
+    /// its enclosing generalization scope finishes solving.
+    Deferred(usize),
+}
+
+/// Elaboration metadata for a single `impl` declaration.
+#[derive(Debug, Clone)]
+pub struct ImplElabInfo {
+    /// Ordered synthetic dictionary parameter symbols (`impl (A a, B b) => ...` -> 2 syms).
+    pub param_syms: Vec<UniqueSymbol>,
+    /// Ordered `(method_name, synthetic_local_sym)` pairs inside this impl block.
+    pub method_syms: Vec<(String, UniqueSymbol)>,
+}
+
+/// Full compile-time dictionary elaboration plan emitted by [`Unifier`] and
+/// consumed by [`crate::compiler::elaborate`].
+#[derive(Debug, Clone, Default)]
+pub struct TraitPlan {
+    /// Maps `(span.key(), sym)` of a trait method reference (e.g.
+    /// `describe`) to `(method_name, dict_expr)`.
+    pub method_sites: HashMap<((usize, usize, usize), UniqueSymbol), (String, DictExpr)>,
+    /// Maps `span.key()` of a qualified module trait method access
+    /// (`m.describe`) to `(method_name, dict_expr)`.
+    pub field_method_sites: HashMap<(usize, usize, usize), (String, DictExpr)>,
+    /// Maps `(span.key(), sym)` of a constrained polymorphic binding
+    /// reference (e.g. `shout`) to the dictionary arguments to pass at that site.
+    pub call_sites: HashMap<((usize, usize, usize), UniqueSymbol), Vec<DictExpr>>,
+    /// Maps `span.key()` of a qualified module constrained function
+    /// access (`m.shout`) to the dictionary arguments to pass at that site.
+    pub field_call_sites: HashMap<(usize, usize, usize), Vec<DictExpr>>,
+    /// Maps a constrained polymorphic binding's `UniqueSymbol` to its ordered
+    /// synthetic dictionary parameter symbols.
+    pub fn_dict_params: HashMap<UniqueSymbol, Vec<UniqueSymbol>>,
+    /// Every bound `UniqueSymbol` in `Unifier::env` whose inferred `Scheme`
+    /// carries at least one trait bound (including local trait methods,
+    /// `use`-imported trait methods, and constrained polymorphic functions).
+    pub constrained_syms: HashSet<UniqueSymbol>,
+    /// Maps an `ImplDecl`'s `dict_sym` to its elaboration metadata.
+    pub impl_info: HashMap<UniqueSymbol, ImplElabInfo>,
+    /// Resolved deferred constraints (`constraint_id -> DictExpr`).
+    pub resolved_constraints: HashMap<usize, DictExpr>,
+}
+
+impl TraitPlan {
+    pub fn is_empty(&self) -> bool {
+        self.method_sites.is_empty()
+            && self.field_method_sites.is_empty()
+            && self.call_sites.is_empty()
+            && self.field_call_sites.is_empty()
+            && self.fn_dict_params.is_empty()
+            && self.impl_info.is_empty()
+            && self.resolved_constraints.is_empty()
+    }
+
+    /// Recursively chases `DictExpr::Deferred` indirections into a concrete
+    /// dictionary expression.
+    pub fn resolve_dict(&self, expr: &DictExpr) -> DictExpr {
+        fn go(plan: &TraitPlan, expr: &DictExpr, depth: usize) -> DictExpr {
+            if depth > 64 {
+                return expr.clone();
+            }
+            match expr {
+                DictExpr::Deferred(id) => match plan.resolved_constraints.get(id) {
+                    Some(next) => go(plan, next, depth + 1),
+                    None => expr.clone(),
+                },
+                DictExpr::ImplApp(access, args) => DictExpr::ImplApp(
+                    access.clone(),
+                    args.iter().map(|a| go(plan, a, depth + 1)).collect(),
+                ),
+                other => other.clone(),
+            }
+        }
+        go(self, expr, 0)
+    }
+}
+
+/// Static definition of a declared single-parameter trait.
+#[derive(Debug, Clone)]
+pub(super) struct TraitDef {
+    pub name: String,
+    pub param: SharedSymbol,
+    pub methods: Vec<(String, Spanned<TypeExpr>)>,
+}
+
+/// Static definition of an in-scope `impl` declaration.
+#[derive(Debug, Clone)]
+pub(super) struct ImplDef {
+    pub trait_name: String,
+    /// Number of type parameters quantified in `target_template` (`TyVarId(0..param_count)`).
+    pub param_count: usize,
+    /// Normalized target type template whose free parameters are `Ty::Var(TyVarId(0..param_count))`.
+    pub target_template: Ty,
+    /// Required sub-constraints `(required_trait_name, param_index)`.
+    pub constraints: Vec<(String, usize)>,
+    /// Runtime lexical dictionary access path.
+    pub access: DictAccess,
+    /// Stable export field name (`__impl_<Trait>_<n>`) for module re-exporting.
+    pub dict_field_name: String,
+}
+
+/// Local given dictionary available inside a constrained `impl` or explicitly
+/// constrained function (`Describe a => ...`).
+#[derive(Debug, Clone)]
+pub(super) struct GivenDict {
+    pub trait_name: String,
+    pub target_ty: Ty,
+    pub expr: DictExpr,
+}
+
+/// Active self-impl context allowing direct zero-allocation recursive calls to
+/// the current `impl`'s own methods.
+#[derive(Debug, Clone)]
+pub(super) struct ActiveSelfImpl {
+    pub trait_name: String,
+    pub skolem_target: Ty,
+    pub method_syms: HashMap<String, UniqueSymbol>,
+}
+
+/// Unsolved trait constraint recorded during expression inference.
+#[derive(Debug, Clone)]
+pub(super) struct WantedConstraint {
+    pub id: usize,
+    pub trait_name: String,
+    pub ty: Ty,
+    pub span: Span,
+    pub method_name: Option<String>,
+}
+
+/// Trait and impl exports collected when inferring a `mod { ... }` block.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ModuleTraitExports {
+    pub traits: HashMap<String, TraitDef>,
+    /// Maps exported method name (`"describe"`) -> `(trait_name, method_name)`.
+    pub method_to_trait: HashMap<String, (String, String)>,
+    pub impls: Vec<ImplDef>,
+}
+
+impl Unifier {
+    pub(super) fn alloc_constraint_id(&mut self) -> usize {
+        let id = self.next_constraint_id;
+        self.next_constraint_id += 1;
+        id
+    }
+
+    pub(super) fn push_wanted_constraint(
+        &mut self,
+        trait_name: String,
+        ty: Ty,
+        span: Span,
+        method_name: Option<String>,
+    ) -> usize {
+        let id = self.alloc_constraint_id();
+        let wc = WantedConstraint {
+            id,
+            trait_name,
+            ty,
+            span,
+            method_name,
+        };
+        if let Some(frame) = self.wanted_stack.last_mut() {
+            frame.push(wc);
+        } else {
+            self.wanted_stack.push(vec![wc]);
+        }
+        id
+    }
+
+    /// Registers a static single-parameter trait (`trait Describe a = { ... }`).
+    pub(super) fn infer_trait(&mut self, decl: &TraitDecl<UniqueSymbol>) -> Result<(), Syntax> {
+        if matches!(
+            decl.name.as_str(),
+            "Int" | "Float" | "Rat" | "Bool" | "String" | "Bytes" | "F64Array" | "Regex" | "Map" | "Set"
+        ) {
+            return Err(Syntax::error(
+                &format!("Cannot name a trait after built-in type `{}`", decl.name),
+                &decl.sym.span,
+            ));
+        }
+
+        let mut method_defs = Vec::with_capacity(decl.methods.len());
+        let mut bound_schemes = Vec::with_capacity(decl.methods.len());
+
+        for m in &decl.methods {
+            self.level += 1;
+            let param_var = self.fresh_ty_var(VarKind::Any);
+            let param_var_id = match param_var {
+                Ty::Var(id) => id,
+                _ => unreachable!(),
+            };
+            let mut scope = HashMap::new();
+            scope.insert(decl.param, param_var);
+            self.push_ann_scope(scope);
+            let resolved = self.resolve_type_expr(&m.ty);
+            self.pop_ann_scope();
+            let resolved = match resolved {
+                Ok(ty) => ty,
+                Err(err) => {
+                    self.level -= 1;
+                    return Err(err);
+                }
+            };
+            self.level -= 1;
+
+            if !self.ty_mentions_var(&resolved, param_var_id) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Trait method `{}.{}` must reference trait type parameter `{}`",
+                        decl.name, m.name, decl.param_name
+                    ),
+                    &m.ty.span,
+                ));
+            }
+
+            let mut scheme = self.generalize_checked(&resolved, &m.ty.span)?;
+            if !scheme
+                .trait_bounds
+                .iter()
+                .any(|(t, v)| t == &decl.name && *v == param_var_id)
+            {
+                scheme.trait_bounds.push((decl.name.clone(), param_var_id));
+            }
+            bound_schemes.push((m.sym.item, m.name.clone(), scheme));
+            method_defs.push((m.name.clone(), m.ty.clone()));
+        }
+
+        self.trait_defs.insert(
+            decl.name.clone(),
+            TraitDef {
+                name: decl.name.clone(),
+                param: decl.param,
+                methods: method_defs,
+            },
+        );
+        // Bind the trait name marker as `()` so `mod { trait Describe a = ... }`
+        // exports `"Describe"` cleanly for `use m.{ Describe, describe }`.
+        self.env.insert(decl.sym.item, Scheme::mono(Ty::Unit));
+        for (m_sym, m_name, scheme) in bound_schemes {
+            self.env.insert(m_sym, scheme);
+            self.trait_method_syms
+                .insert(m_sym, (decl.name.clone(), m_name));
+        }
+
+        Ok(())
+    }
+
+    /// Type-checks a static trait implementation (`impl [C =>] Trait Target = { ... }`),
+    /// enforcing coherence (no duplicate/overlapping impls), rigid Skolem
+    /// soundness on generic parameters, exhaustiveness, and full constraint
+    /// resolution for all method bodies.
+    pub(super) fn infer_impl(
+        &mut self,
+        decl: &ImplDecl<Spanned<SST>, UniqueSymbol>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let trait_def = self.trait_defs.get(&decl.trait_name).cloned().ok_or_else(|| {
+            Syntax::error(
+                &format!(
+                    "Unknown trait `{}` in `impl` (declare `trait {} a = {{ ... }}` or import it with `use` first)",
+                    decl.trait_name, decl.trait_name
+                ),
+                &decl.trait_span,
+            )
+        })?;
+
+        // Validate method names match the trait definition 1-to-1.
+        let sig_map: HashMap<&str, &Spanned<TypeExpr>> = trait_def
+            .methods
+            .iter()
+            .map(|(n, te)| (n.as_str(), te))
+            .collect();
+        let mut provided: HashSet<&str> = HashSet::new();
+        for (m_name, m_span, _) in &decl.methods {
+            if !sig_map.contains_key(m_name.as_str()) {
+                return Err(Syntax::error(
+                    &format!("Trait `{}` has no method `{}`", trait_def.name, m_name),
+                    m_span,
+                ));
+            }
+            provided.insert(m_name.as_str());
+        }
+        for (req_name, _) in &trait_def.methods {
+            if !provided.contains(req_name.as_str()) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Missing implementation of method `{}` in `impl {}`",
+                        req_name, trait_def.name
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        // Reject bare type-variable target (`impl Describe a`) which would overlap everything.
+        if matches!(decl.target.item, TypeExpr::Var(_) | TypeExpr::Wildcard) {
+            return Err(Syntax::error(
+                &format!(
+                    "Blanket `impl {}` over an unconstrained type variable is not permitted; implement for a concrete or parametric type (e.g. `Int`, `[a]`, `Tree a`)",
+                    decl.trait_name
+                ),
+                &decl.target.span,
+            ));
+        }
+        if matches!(decl.target.item, TypeExpr::Union(_)) {
+            return Err(Syntax::error(
+                &format!(
+                    "Cannot implement trait `{}` directly for a union type; implement `{}` for each member type instead",
+                    decl.trait_name, decl.trait_name
+                ),
+                &decl.target.span,
+            ));
+        }
+
+        // Collect free lowercase type variables in `decl.target` in deterministic order.
+        let mut param_syms: Vec<SharedSymbol> = Vec::new();
+        collect_type_expr_vars(&decl.target.item, &mut param_syms);
+
+        // Validate every `impl` constraint (`TraitC v`).
+        let mut template_constraints: Vec<(String, usize)> = Vec::with_capacity(decl.constraints.len());
+        for c in &decl.constraints {
+            if !self.trait_defs.contains_key(&c.trait_name) {
+                return Err(Syntax::error(
+                    &format!("Unknown trait `{}` in `impl` constraint", c.trait_name),
+                    &c.span,
+                ));
+            }
+            let Some(p_idx) = param_syms.iter().position(|&s| s == c.type_var) else {
+                return Err(Syntax::error(
+                    &format!(
+                        "Constraint `{}` references a type variable not present in the `impl` target type",
+                        c.trait_name
+                    ),
+                    &c.span,
+                ));
+            };
+            template_constraints.push((c.trait_name.clone(), p_idx));
+        }
+
+        // Build normalized template target type (with `Ty::Var(TyVarId(i))` for each param).
+        let mut tmpl_scope = HashMap::new();
+        for (idx, &p_sym) in param_syms.iter().enumerate() {
+            tmpl_scope.insert(p_sym, Ty::Var(TyVarId(idx)));
+        }
+        self.push_ann_scope(tmpl_scope);
+        let target_template_raw = self.resolve_type_expr(&decl.target);
+        self.pop_ann_scope();
+        let target_template = self.normalize_template_ty(&target_template_raw?, param_syms.len());
+
+        // Static coherence check: reject duplicate or overlapping impls in scope.
+        for existing in &self.impl_defs {
+            if existing.trait_name == decl.trait_name
+                && impl_targets_overlap(
+                    &existing.target_template,
+                    existing.param_count,
+                    &target_template,
+                    param_syms.len(),
+                )
+            {
+                return Err(Syntax::error(
+                    &format!(
+                        "Duplicate or overlapping `impl` of trait `{}` for `{}`",
+                        decl.trait_name,
+                        self.format_template_ty(&target_template)
+                    ),
+                    &decl.target.span,
+                ));
+            }
+        }
+
+        // Create rigid Skolems for every generic parameter in the target type so
+        // method bodies cannot unsoundly assume `a = Int` or arbitrary fields.
+        let mut skolem_scope = HashMap::new();
+        let mut skolem_tys = Vec::with_capacity(param_syms.len());
+        for (idx, &p_sym) in param_syms.iter().enumerate() {
+            let sk = self.fresh_skolem(&format!("t{}", idx));
+            skolem_scope.insert(p_sym, sk.clone());
+            skolem_tys.push(sk);
+        }
+        self.push_ann_scope(skolem_scope);
+        let skolem_target_res = self.resolve_type_expr(&decl.target);
+        self.pop_ann_scope();
+        let skolem_target_raw = self.resolve_ty(&skolem_target_res?);
+        let skolem_target = match skolem_target_raw {
+            Ty::Record(ref row) => {
+                let (fields, tail) = self.flatten_field_row(row);
+                if tail.is_some() {
+                    let sk_row = self.fresh_skolem_field_row("Record");
+                    let mut out = sk_row;
+                    for (k, v) in fields.into_iter().rev() {
+                        out = FieldRow::Extend {
+                            label: k,
+                            ty: Box::new(v),
+                            tail: Box::new(out),
+                        };
+                    }
+                    Ty::Record(out)
+                } else {
+                    skolem_target_raw
+                }
+            }
+            other => other,
+        };
+
+        // Allocate synthetic local method symbols inside this impl block so
+        // direct recursive/mutual calls resolve cleanly without extra allocations.
+        let mut method_syms_vec = Vec::with_capacity(decl.methods.len());
+        let mut method_syms_map = HashMap::new();
+        for (m_name, _, _) in &decl.methods {
+            let sym = UniqueSymbol(self.next_synthetic_sym);
+            self.next_synthetic_sym += 1;
+            method_syms_vec.push((m_name.clone(), sym));
+            method_syms_map.insert(m_name.clone(), sym);
+        }
+
+        // Register the new `ImplDef` BEFORE checking bodies (enabling polymorphic
+        // recursion on nested types like `Tree (Tree a)`).
+        let new_impl = ImplDef {
+            trait_name: decl.trait_name.clone(),
+            param_count: param_syms.len(),
+            target_template,
+            constraints: template_constraints.clone(),
+            access: DictAccess::Local(decl.dict_sym),
+            dict_field_name: decl.dict_field_name.clone(),
+        };
+        self.impl_defs.push(new_impl);
+
+        // Push local given dictionaries (for each `impl` constraint) and active self-impl.
+        let mut impl_param_syms = Vec::with_capacity(template_constraints.len());
+        let prev_givens_len = self.given_dicts.len();
+        for (c_trait, p_idx) in &template_constraints {
+            let p_sym = UniqueSymbol(self.next_synthetic_sym);
+            self.next_synthetic_sym += 1;
+            impl_param_syms.push(p_sym);
+            self.given_dicts.push(GivenDict {
+                trait_name: c_trait.clone(),
+                target_ty: skolem_tys[*p_idx].clone(),
+                expr: DictExpr::LocalParam(p_sym),
+            });
+        }
+        self.active_self_impls.push(ActiveSelfImpl {
+            trait_name: decl.trait_name.clone(),
+            skolem_target: skolem_target.clone(),
+            method_syms: method_syms_map,
+        });
+        self.wanted_stack.push(Vec::new());
+
+        let check_res: Result<(), Syntax> = (|| {
+            for (m_name, _m_span, m_expr) in &decl.methods {
+                let sig_te = sig_map[m_name.as_str()];
+                let mut m_scope = HashMap::new();
+                m_scope.insert(trait_def.param, skolem_target.clone());
+                self.push_ann_scope(m_scope);
+                let expected_ty = self.resolve_type_expr(sig_te);
+                self.pop_ann_scope();
+                let expected_ty = expected_ty?;
+
+                if self.ty_needs_bidirectional(&expected_ty) {
+                    self.check_expr(m_expr, &expected_ty, eff)?;
+                } else {
+                    let impl_ty = self.infer(m_expr, eff)?;
+                    if self.ty_needs_bidirectional(&impl_ty) {
+                        self.check_subtype(&impl_ty, &expected_ty, &m_expr.span)?;
+                    } else {
+                        self.unify(&impl_ty, &expected_ty, &m_expr.span)?;
+                    }
+                }
+            }
+
+            // Solve every wanted constraint emitted inside the impl body.
+            let wanted = self.wanted_stack.pop().unwrap_or_default();
+            self.default_fractional_vars_above(self.level);
+            for wc in wanted {
+                let target = self.resolve_ty(&wc.ty);
+                if let Some(dict) =
+                    self.solve_constraint(&wc.trait_name, &target, wc.method_name.as_deref(), 0)
+                {
+                    self.trait_plan.resolved_constraints.insert(wc.id, dict);
+                } else if self.ty_has_unbound_var(&target) {
+                    // Defer constraints referencing outer-scope type variables upward.
+                    if let Some(parent) = self.wanted_stack.last_mut() {
+                        parent.push(wc);
+                    } else {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Ambiguous type `{}` for trait `{}` inside `impl {}`",
+                                target, wc.trait_name, decl.trait_name
+                            ),
+                            &wc.span,
+                        ));
+                    }
+                } else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "No `impl` of trait `{}` for `{}`",
+                            wc.trait_name, target
+                        ),
+                        &wc.span,
+                    ));
+                }
+            }
+            Ok(())
+        })();
+
+        self.active_self_impls.pop();
+        self.given_dicts.truncate(prev_givens_len);
+        if check_res.is_err() {
+            self.impl_defs.pop();
+            // Ensure wanted_stack is balanced on early error.
+            if self.wanted_stack.len() > 1 {
+                self.wanted_stack.pop();
+            }
+            return check_res;
+        }
+
+        self.trait_plan.impl_info.insert(
+            decl.dict_sym,
+            ImplElabInfo {
+                param_syms: impl_param_syms,
+                method_syms: method_syms_vec,
+            },
+        );
+        // Bind `dict_sym` as a unit-typed internal marker so module records include it.
+        self.env.insert(decl.dict_sym, Scheme::mono(Ty::Unit));
+        Ok(())
+    }
+
+    /// Solves or generalizes the wanted constraints popped for a `let`-binding
+    /// (or final top-level check when `binding_sym` is `None`).
+    pub(super) fn resolve_wanted_for_scope(
+        &mut self,
+        wanted: Vec<WantedConstraint>,
+        binding_sym: Option<UniqueSymbol>,
+        gen_ty_vars: &[(TyVarId, VarKind)],
+        explicit_bounds: Option<&[(String, TyVarId, UniqueSymbol)]>,
+        is_top_level: bool,
+    ) -> Result<Vec<(String, TyVarId)>, Syntax> {
+        let gen_set: HashSet<TyVarId> = gen_ty_vars.iter().map(|(id, _)| *id).collect();
+        let mut abstracted: Vec<(String, TyVarId, UniqueSymbol)> = Vec::new();
+        if let Some(explicit) = explicit_bounds {
+            for (t, v, psym) in explicit {
+                let resolved_id = match self.prune_ty(&Ty::Var(*v)) {
+                    Ty::Var(id) if gen_set.contains(&id) => id,
+                    other => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Constrained type variable in `{}` was specialized to `{}`",
+                                t, other
+                            ),
+                            &wanted
+                                .first()
+                                .map(|w| w.span.clone())
+                                .unwrap_or_else(|| Span::point(&crate::common::Source::source(""), 0)),
+                        ));
+                    }
+                };
+                abstracted.push((t.clone(), resolved_id, *psym));
+            }
+        }
+
+        let allow_abstract = !is_top_level && explicit_bounds.is_none();
+
+        for wc in wanted {
+            let target = self.resolve_ty(&wc.ty);
+            if let Some(dict) = self.solve_constraint_reducing(
+                &wc.trait_name,
+                &target,
+                wc.method_name.as_deref(),
+                &gen_set,
+                allow_abstract,
+                !is_top_level,
+                &mut abstracted,
+                0,
+            ) {
+                self.trait_plan.resolved_constraints.insert(wc.id, dict);
+                continue;
+            }
+
+            if !is_top_level && explicit_bounds.is_some() {
+                if let Ty::Var(v_id) = target {
+                    if gen_set.contains(&v_id) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Missing trait constraint `{}` in explicit type annotation",
+                                wc.trait_name
+                            ),
+                            &wc.span,
+                        ));
+                    }
+                }
+            }
+
+            if !is_top_level && self.ty_has_unbound_var(&target) {
+                if let Some(parent) = self.wanted_stack.last_mut() {
+                    parent.push(wc);
+                    continue;
+                }
+            }
+
+            if self.ty_has_unbound_var(&target) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Ambiguous type `{}` for trait `{}` (add a type annotation to select an `impl`)",
+                        target, wc.trait_name
+                    ),
+                    &wc.span,
+                ));
+            }
+            return Err(Syntax::error(
+                &format!(
+                    "No `impl` of trait `{}` for `{}`",
+                    wc.trait_name, target
+                ),
+                &wc.span,
+            ));
+        }
+
+        if let Some(sym) = binding_sym {
+            if !abstracted.is_empty() {
+                let param_syms: Vec<UniqueSymbol> = abstracted.iter().map(|(_, _, s)| *s).collect();
+                self.trait_plan.fn_dict_params.insert(sym, param_syms);
+            }
+        }
+        Ok(abstracted.into_iter().map(|(t, v, _)| (t, v)).collect())
+    }
+
+    /// Context-reducing constraint solver used during let-generalization: solves
+    /// concrete targets via `impl`s, reuses existing abstracted bounds, and
+    /// (when `allow_abstract` is `true`) abstracts bare generalized `Ty::Var`s
+    /// into new dictionary parameters (even underneath `impl Describe a => Describe [a]`).
+    #[allow(clippy::too_many_arguments)]
+    fn solve_constraint_reducing(
+        &mut self,
+        trait_name: &str,
+        ty: &Ty,
+        method_name: Option<&str>,
+        gen_set: &HashSet<TyVarId>,
+        allow_abstract: bool,
+        allow_existing_abstract: bool,
+        abstracted: &mut Vec<(String, TyVarId, UniqueSymbol)>,
+        depth: usize,
+    ) -> Option<DictExpr> {
+        if depth > MAX_IMPL_SEARCH_DEPTH {
+            return None;
+        }
+        let target = self.resolve_ty(ty);
+
+        // 1. Direct zero-allocation self-impl shortcut.
+        if let Some(m_name) = method_name {
+            for active in self.active_self_impls.iter().rev() {
+                if active.trait_name == trait_name && active.skolem_target == target {
+                    if let Some(&local_sym) = active.method_syms.get(m_name) {
+                        return Some(DictExpr::SelfImplMethod(local_sym));
+                    }
+                }
+            }
+        }
+
+        // 2. Local given dictionaries.
+        for given in self.given_dicts.iter().rev() {
+            if given.trait_name == trait_name && self.resolve_ty(&given.target_ty) == target {
+                return Some(given.expr.clone());
+            }
+        }
+
+        // 3. Bare generalized type variable: reuse or abstract into a dictionary param.
+        if let Ty::Var(v_id) = target {
+            if allow_existing_abstract && gen_set.contains(&v_id) {
+                if let Some((_, _, p_sym)) = abstracted
+                    .iter()
+                    .find(|(t, id, _)| t == trait_name && *id == v_id)
+                {
+                    return Some(DictExpr::LocalParam(*p_sym));
+                }
+                if allow_abstract {
+                    let p_sym = UniqueSymbol(self.next_synthetic_sym);
+                    self.next_synthetic_sym += 1;
+                    abstracted.push((trait_name.to_string(), v_id, p_sym));
+                    return Some(DictExpr::LocalParam(p_sym));
+                }
+            }
+            return None;
+        }
+
+        // 4. In-scope `impl` declarations (with recursive context reduction).
+        let impl_count = self.impl_defs.len();
+        for idx in (0..impl_count).rev() {
+            if self.impl_defs[idx].trait_name != trait_name {
+                continue;
+            }
+            let matched = match_impl_target(
+                &self.impl_defs[idx].target_template,
+                self.impl_defs[idx].param_count,
+                &target,
+            );
+            if let Some(bindings) = matched {
+                let access = self.impl_defs[idx].access.clone();
+                let constraints = self.impl_defs[idx].constraints.clone();
+                if constraints.is_empty() {
+                    return Some(DictExpr::ImplRef(access));
+                }
+                let saved_abs_len = abstracted.len();
+                let mut sub_dicts = Vec::with_capacity(constraints.len());
+                let mut all_ok = true;
+                for (sub_trait, p_idx) in &constraints {
+                    if let Some(sub_dict) = self.solve_constraint_reducing(
+                        sub_trait,
+                        &bindings[*p_idx],
+                        None,
+                        gen_set,
+                        allow_abstract,
+                        allow_existing_abstract,
+                        abstracted,
+                        depth + 1,
+                    ) {
+                        sub_dicts.push(sub_dict);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    return Some(DictExpr::ImplApp(access, sub_dicts));
+                }
+                abstracted.truncate(saved_abs_len);
+            }
+        }
+
+        None
+    }
+
+    /// Attempts to construct a [`DictExpr`] proving `trait_name` holds for `ty`
+    /// using local givens, active self-impls, and in-scope `impl` declarations.
+    pub(super) fn solve_constraint(
+        &self,
+        trait_name: &str,
+        ty: &Ty,
+        method_name: Option<&str>,
+        depth: usize,
+    ) -> Option<DictExpr> {
+        if depth > MAX_IMPL_SEARCH_DEPTH {
+            return None;
+        }
+        let target = self.resolve_ty(ty);
+
+        // 1. Direct zero-allocation self-impl shortcut (recursive / mutual methods).
+        if let Some(m_name) = method_name {
+            for active in self.active_self_impls.iter().rev() {
+                if active.trait_name == trait_name && active.skolem_target == target {
+                    if let Some(&local_sym) = active.method_syms.get(m_name) {
+                        return Some(DictExpr::SelfImplMethod(local_sym));
+                    }
+                }
+            }
+        }
+
+        // 2. Local given dictionaries (constrained `impl` or `Trait a => ...`).
+        for given in self.given_dicts.iter().rev() {
+            if given.trait_name == trait_name && self.resolve_ty(&given.target_ty) == target {
+                return Some(given.expr.clone());
+            }
+        }
+
+        // Never eagerly pick an `impl` for an unconstrained bare type variable.
+        if matches!(target, Ty::Var(_)) {
+            return None;
+        }
+
+        // 3. In-scope `impl` declarations (search most-recent lexical scope first).
+        for imp in self.impl_defs.iter().rev() {
+            if imp.trait_name != trait_name {
+                continue;
+            }
+            if let Some(bindings) =
+                match_impl_target(&imp.target_template, imp.param_count, &target)
+            {
+                if imp.constraints.is_empty() {
+                    return Some(DictExpr::ImplRef(imp.access.clone()));
+                }
+                let mut sub_dicts = Vec::with_capacity(imp.constraints.len());
+                let mut all_ok = true;
+                for (sub_trait, p_idx) in &imp.constraints {
+                    if let Some(sub_dict) =
+                        self.solve_constraint(sub_trait, &bindings[*p_idx], None, depth + 1)
+                    {
+                        sub_dicts.push(sub_dict);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    return Some(DictExpr::ImplApp(imp.access.clone(), sub_dicts));
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Instantiates a polymorphic [`Scheme`] at a concrete expression site,
+    /// recording wanted trait constraints and populating `TraitPlan`.
+    pub(super) fn instantiate_at_site(
+        &mut self,
+        sym: UniqueSymbol,
+        scheme: &Scheme,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        if scheme.ty_vars.is_empty() && scheme.row_vars.is_empty() && scheme.trait_bounds.is_empty()
+        {
+            return Ok(scheme.ty.clone());
+        }
+        let mut ty_subst: HashMap<TyVarId, Ty> = HashMap::new();
+        for &(id, kind) in &scheme.ty_vars {
+            ty_subst.insert(id, self.fresh_ty_var(kind));
+        }
+        let mut row_subst: HashMap<crate::common::ty::RowVarId, crate::common::ty::RowVarId> =
+            HashMap::new();
+        for &rv in &scheme.row_vars {
+            let fresh = match self.row_vars[rv.0] {
+                super::RowVarState::UnboundField { .. }
+                | super::RowVarState::LinkField(_)
+                | super::RowVarState::SkolemField { .. } => self.fresh_field_row_var(),
+                super::RowVarState::UnboundEffect { .. } | super::RowVarState::LinkEffect(_) => {
+                    self.fresh_effect_row_var()
+                }
+            };
+            row_subst.insert(rv, fresh);
+        }
+        let mut budget = super::MAX_RESOLVE_NODES;
+        for (rv, elem_ty) in &scheme.homogeneous_rows {
+            if let Some(&fresh_rv) = row_subst.get(rv) {
+                let inst_elem = self
+                    .apply_subst(elem_ty, &ty_subst, &row_subst, &mut budget)
+                    .map_err(|()| {
+                        Syntax::error(
+                            "Type inference exceeded complexity limit (instantiated type too large)",
+                            span,
+                        )
+                    })?;
+                if let super::RowVarState::UnboundField { level, .. } = self.row_vars[fresh_rv.0] {
+                    self.set_row_var(
+                        fresh_rv,
+                        super::RowVarState::UnboundField {
+                            level,
+                            homogeneous: Some(inst_elem),
+                        },
+                    );
+                }
+            }
+        }
+        let inst_ty = self
+            .apply_subst(&scheme.ty, &ty_subst, &row_subst, &mut budget)
+            .map_err(|()| {
+                Syntax::error(
+                    "Type inference exceeded complexity limit (instantiated type too large)",
+                    span,
+                )
+            })?;
+
+        if !scheme.trait_bounds.is_empty() {
+            let site_key = (span.key(), sym);
+            if let Some((trait_name, method_name)) = self.trait_method_syms.get(&sym).cloned() {
+                let (_, bound_var) = &scheme.trait_bounds[0];
+                let inst_bound_ty = ty_subst
+                    .get(bound_var)
+                    .cloned()
+                    .unwrap_or_else(|| Ty::Var(*bound_var));
+                let cid = self.push_wanted_constraint(
+                    trait_name,
+                    inst_bound_ty,
+                    span.clone(),
+                    Some(method_name.clone()),
+                );
+                self.trait_plan
+                    .method_sites
+                    .insert(site_key, (method_name, DictExpr::Deferred(cid)));
+            } else {
+                let mut args = Vec::with_capacity(scheme.trait_bounds.len());
+                for (trait_name, bound_var) in &scheme.trait_bounds {
+                    let inst_bound_ty = ty_subst
+                        .get(bound_var)
+                        .cloned()
+                        .unwrap_or_else(|| Ty::Var(*bound_var));
+                    let cid = self.push_wanted_constraint(
+                        trait_name.clone(),
+                        inst_bound_ty,
+                        span.clone(),
+                        None,
+                    );
+                    args.push(DictExpr::Deferred(cid));
+                }
+                self.trait_plan.call_sites.insert(site_key, args);
+            }
+        }
+
+        Ok(inst_ty)
+    }
+
+    /// Resolves a potentially constrained surface type annotation
+    /// (`Describe a => a -> String` or plain `Int -> Int`), returning the
+    /// resolved `Ty` plus any explicit `(trait_name, TyVarId)` bounds in order.
+    pub(super) fn resolve_maybe_constrained_type(
+        &mut self,
+        te: &Spanned<TypeExpr>,
+    ) -> Result<(Ty, Vec<(String, TyVarId)>), Syntax> {
+        match &te.item {
+            TypeExpr::Constrained { constraints, ty } => {
+                let mut bounds = Vec::with_capacity(constraints.len());
+                for c in constraints {
+                    if !self.trait_defs.contains_key(&c.trait_name) {
+                        return Err(Syntax::error(
+                            &format!("Unknown trait `{}` in type constraint", c.trait_name),
+                            &c.span,
+                        ));
+                    }
+                    let var_ty = self.resolve_type_expr(&Spanned::new(
+                        TypeExpr::Var(c.type_var),
+                        c.span.clone(),
+                    ))?;
+                    let Ty::Var(v_id) = self.prune_ty(&var_ty) else {
+                        return Err(Syntax::error(
+                            "Trait constraint argument must be a type variable",
+                            &c.span,
+                        ));
+                    };
+                    bounds.push((c.trait_name.clone(), v_id));
+                }
+                let inner_ty = self.resolve_type_expr(ty)?;
+                Ok((inner_ty, bounds))
+            }
+            _ => Ok((self.resolve_type_expr(te)?, Vec::new())),
+        }
+    }
+
+    fn ty_mentions_var(&self, ty: &Ty, target: TyVarId) -> bool {
+        match self.prune_ty(ty) {
+            Ty::Var(id) => id == target,
+            Ty::Tuple(xs) | Ty::Union(xs) => xs.iter().any(|x| self.ty_mentions_var(x, target)),
+            Ty::List(e) | Ty::Set(e) => self.ty_mentions_var(&e, target),
+            Ty::Map(k, v) => self.ty_mentions_var(&k, target) || self.ty_mentions_var(&v, target),
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                self.ty_mentions_var(&arg, target) || self.ty_mentions_var(&ret, target)
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let (fields, _) = self.flatten_field_row(&row);
+                fields.values().any(|v| self.ty_mentions_var(v, target))
+            }
+            Ty::Named(_, args) => args.iter().any(|a| self.ty_mentions_var(a, target)),
+            _ => false,
+        }
+    }
+
+    fn ty_has_unbound_var(&self, ty: &Ty) -> bool {
+        match self.prune_ty(ty) {
+            Ty::Var(_) => true,
+            Ty::Tuple(xs) | Ty::Union(xs) => xs.iter().any(|x| self.ty_has_unbound_var(x)),
+            Ty::List(e) | Ty::Set(e) => self.ty_has_unbound_var(&e),
+            Ty::Map(k, v) => self.ty_has_unbound_var(&k) || self.ty_has_unbound_var(&v),
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                self.ty_has_unbound_var(&arg) || self.ty_has_unbound_var(&ret)
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let (fields, _) = self.flatten_field_row(&row);
+                fields.values().any(|v| self.ty_has_unbound_var(v))
+            }
+            Ty::Named(_, args) => args.iter().any(|a| self.ty_has_unbound_var(a)),
+            _ => false,
+        }
+    }
+
+    /// Normalizes a resolved template type while preserving placeholder
+    /// `TyVarId(0..param_count)` slots untouched.
+    fn normalize_template_ty(&self, ty: &Ty, param_count: usize) -> Ty {
+        match ty {
+            Ty::Var(id) if id.0 < param_count => Ty::Var(*id),
+            Ty::Var(_) => self.resolve_ty(ty),
+            Ty::Tuple(xs) => Ty::Tuple(
+                xs.iter()
+                    .map(|x| self.normalize_template_ty(x, param_count))
+                    .collect(),
+            ),
+            Ty::List(e) => Ty::List(Box::new(self.normalize_template_ty(e, param_count))),
+            Ty::Set(e) => Ty::Set(Box::new(self.normalize_template_ty(e, param_count))),
+            Ty::Map(k, v) => Ty::Map(
+                Box::new(self.normalize_template_ty(k, param_count)),
+                Box::new(self.normalize_template_ty(v, param_count)),
+            ),
+            Ty::Named(n, args) => Ty::Named(
+                n.clone(),
+                args.iter()
+                    .map(|a| self.normalize_template_ty(a, param_count))
+                    .collect(),
+            ),
+            Ty::Record(row) => {
+                let (fields, tail) = self.flatten_field_row(row);
+                let norm: BTreeMap<String, Ty> = fields
+                    .into_iter()
+                    .map(|(k, v)| (k, self.normalize_template_ty(&v, param_count)))
+                    .collect();
+                Ty::Record(FieldRow::from_fields(norm, tail))
+            }
+            Ty::Function { arg, ret, effect } => Ty::Function {
+                arg: Box::new(self.normalize_template_ty(arg, param_count)),
+                ret: Box::new(self.normalize_template_ty(ret, param_count)),
+                effect: self.resolve_effect_row(effect),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn format_template_ty(&self, ty: &Ty) -> String {
+        format!("{}", ty)
+    }
+}
+
+/// Collects every free lowercase type variable appearing inside a `TypeExpr` in
+/// deterministic first-seen order.
+fn collect_type_expr_vars(te: &TypeExpr, out: &mut Vec<SharedSymbol>) {
+    match te {
+        TypeExpr::Var(sym) => {
+            if !out.contains(sym) {
+                out.push(*sym);
+            }
+        }
+        TypeExpr::Tuple(xs) | TypeExpr::Union(xs) => {
+            for x in xs {
+                collect_type_expr_vars(&x.item, out);
+            }
+        }
+        TypeExpr::List(inner) => collect_type_expr_vars(&inner.item, out),
+        TypeExpr::Record { fields, .. } => {
+            for (_, f) in fields {
+                collect_type_expr_vars(&f.item, out);
+            }
+        }
+        TypeExpr::Function { arg, ret, .. } => {
+            collect_type_expr_vars(&arg.item, out);
+            collect_type_expr_vars(&ret.item, out);
+        }
+        TypeExpr::Named(_, args) => {
+            for a in args {
+                collect_type_expr_vars(&a.item, out);
+            }
+        }
+        TypeExpr::Constrained { ty, .. } => collect_type_expr_vars(&ty.item, out),
+        TypeExpr::Unit
+        | TypeExpr::Int
+        | TypeExpr::Float
+        | TypeExpr::Bool
+        | TypeExpr::String
+        | TypeExpr::Wildcard => {}
+    }
+}
+
+/// Pure, side-effect-free pattern match of a concrete/Skolem `target` type
+/// against an `ImplDef`'s `template` (`TyVarId(0..param_count)`).
+fn match_impl_target(template: &Ty, param_count: usize, target: &Ty) -> Option<Vec<Ty>> {
+    let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
+    fn go(tmpl: &Ty, target: &Ty, bindings: &mut [Option<Ty>]) -> bool {
+        match (tmpl, target) {
+            (Ty::Var(id), actual) if id.0 < bindings.len() => match &bindings[id.0] {
+                Some(prev) => prev == actual,
+                None => {
+                    bindings[id.0] = Some(actual.clone());
+                    true
+                }
+            },
+            (Ty::Unit, Ty::Unit)
+            | (Ty::Int, Ty::Int)
+            | (Ty::Float, Ty::Float)
+            | (Ty::Rat, Ty::Rat)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::String, Ty::String)
+            | (Ty::Bytes, Ty::Bytes)
+            | (Ty::FloatArray, Ty::FloatArray)
+            | (Ty::Regex, Ty::Regex) => true,
+            (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => go(a, b, bindings),
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => go(k1, k2, bindings) && go(v1, v2, bindings),
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                xs.iter().zip(ys.iter()).all(|(x, y)| go(x, y, bindings))
+            }
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
+                a1.iter().zip(a2.iter()).all(|(x, y)| go(x, y, bindings))
+            }
+            (Ty::Record(r1), Ty::Record(r2)) => {
+                let (f1, t1) = r1.flatten();
+                let (f2, t2) = r2.flatten();
+                if t1.is_none() && (t2.is_some() || f1.len() != f2.len()) {
+                    return false;
+                }
+                for (k, v1) in &f1 {
+                    let Some(v2) = f2.get(k) else {
+                        return false;
+                    };
+                    if !go(v1, v2, bindings) {
+                        return false;
+                    }
+                }
+                true
+            }
+            (
+                Ty::Function {
+                    arg: a1, ret: r1, ..
+                },
+                Ty::Function {
+                    arg: a2, ret: r2, ..
+                },
+            ) => go(a1, a2, bindings) && go(r1, r2, bindings),
+            _ => false,
+        }
+    }
+
+    if !go(template, target, &mut bindings) {
+        return None;
+    }
+    bindings.into_iter().collect()
+}
+
+/// Coherence overlap check: returns `true` if there exists ANY substitution of
+/// `a`'s parameters (`0..a_params`) and `b`'s parameters (`0..b_params`) that
+/// makes `a` and `b` equal (e.g. `Int` & `Int`, `[a]` & `[Int]`, `Tree a` & `Tree b`).
+fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: usize) -> bool {
+    let total = a_params + b_params;
+    let mut subst: Vec<Option<Ty>> = vec![None; total];
+
+    fn shift_vars(ty: &Ty, offset: usize, limit: usize) -> Ty {
+        match ty {
+            Ty::Var(id) if id.0 < limit => Ty::Var(TyVarId(id.0 + offset)),
+            Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| shift_vars(x, offset, limit)).collect()),
+            Ty::List(e) => Ty::List(Box::new(shift_vars(e, offset, limit))),
+            Ty::Set(e) => Ty::Set(Box::new(shift_vars(e, offset, limit))),
+            Ty::Map(k, v) => Ty::Map(
+                Box::new(shift_vars(k, offset, limit)),
+                Box::new(shift_vars(v, offset, limit)),
+            ),
+            Ty::Named(n, args) => Ty::Named(
+                n.clone(),
+                args.iter().map(|x| shift_vars(x, offset, limit)).collect(),
+            ),
+            Ty::Record(row) => {
+                let (fs, t) = row.flatten();
+                let mapped: BTreeMap<String, Ty> = fs
+                    .into_iter()
+                    .map(|(k, v)| (k, shift_vars(&v, offset, limit)))
+                    .collect();
+                Ty::Record(FieldRow::from_fields(mapped, t))
+            }
+            Ty::Function { arg, ret, effect } => Ty::Function {
+                arg: Box::new(shift_vars(arg, offset, limit)),
+                ret: Box::new(shift_vars(ret, offset, limit)),
+                effect: effect.clone(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn prune(ty: &Ty, subst: &[Option<Ty>]) -> Ty {
+        let mut cur = ty.clone();
+        for _ in 0..64 {
+            if let Ty::Var(id) = cur {
+                if let Some(Some(next)) = subst.get(id.0) {
+                    cur = next.clone();
+                    continue;
+                }
+            }
+            break;
+        }
+        cur
+    }
+
+    fn occurs(var: usize, ty: &Ty, subst: &[Option<Ty>]) -> bool {
+        match prune(ty, subst) {
+            Ty::Var(id) => id.0 == var,
+            Ty::Tuple(xs) => xs.iter().any(|x| occurs(var, x, subst)),
+            Ty::List(e) | Ty::Set(e) => occurs(var, &e, subst),
+            Ty::Map(k, v) => occurs(var, &k, subst) || occurs(var, &v, subst),
+            Ty::Named(_, args) => args.iter().any(|x| occurs(var, x, subst)),
+            Ty::Record(r) => r.flatten().0.values().any(|v| occurs(var, v, subst)),
+            Ty::Function { arg, ret, .. } => occurs(var, &arg, subst) || occurs(var, &ret, subst),
+            _ => false,
+        }
+    }
+
+    fn unify_pair(t1: &Ty, t2: &Ty, subst: &mut [Option<Ty>]) -> bool {
+        let p1 = prune(t1, subst);
+        let p2 = prune(t2, subst);
+        match (p1, p2) {
+            (Ty::Var(i1), Ty::Var(i2)) if i1 == i2 => true,
+            (Ty::Var(id), other) if id.0 < subst.len() => {
+                if occurs(id.0, &other, subst) {
+                    return false;
+                }
+                subst[id.0] = Some(other);
+                true
+            }
+            (other, Ty::Var(id)) if id.0 < subst.len() => {
+                if occurs(id.0, &other, subst) {
+                    return false;
+                }
+                subst[id.0] = Some(other);
+                true
+            }
+            (Ty::Unit, Ty::Unit)
+            | (Ty::Int, Ty::Int)
+            | (Ty::Float, Ty::Float)
+            | (Ty::Rat, Ty::Rat)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::String, Ty::String)
+            | (Ty::Bytes, Ty::Bytes)
+            | (Ty::FloatArray, Ty::FloatArray)
+            | (Ty::Regex, Ty::Regex) => true,
+            (Ty::List(x), Ty::List(y)) | (Ty::Set(x), Ty::Set(y)) => unify_pair(&x, &y, subst),
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                unify_pair(&k1, &k2, subst) && unify_pair(&v1, &v2, subst)
+            }
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
+                .iter()
+                .zip(ys.iter())
+                .all(|(x, y)| unify_pair(x, y, subst)),
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => a1
+                .iter()
+                .zip(a2.iter())
+                .all(|(x, y)| unify_pair(x, y, subst)),
+            (Ty::Record(r1), Ty::Record(r2)) => {
+                let (f1, t1) = r1.flatten();
+                let (f2, t2) = r2.flatten();
+                if t1.is_none() && t2.is_none() && f1.len() != f2.len() {
+                    return false;
+                }
+                for (k, v1) in &f1 {
+                    if let Some(v2) = f2.get(k) {
+                        if !unify_pair(v1, v2, subst) {
+                            return false;
+                        }
+                    } else if t2.is_none() {
+                        return false;
+                    }
+                }
+                for k in f2.keys() {
+                    if !f1.contains_key(k) && t1.is_none() {
+                        return false;
+                    }
+                }
+                true
+            }
+            (
+                Ty::Function {
+                    arg: a1, ret: r1, ..
+                },
+                Ty::Function {
+                    arg: a2, ret: r2, ..
+                },
+            ) => unify_pair(&a1, &a2, subst) && unify_pair(&r1, &r2, subst),
+            _ => false,
+        }
+    }
+
+    let b_shifted = shift_vars(b, a_params, b_params);
+    unify_pair(a, &b_shifted, &mut subst)
+}

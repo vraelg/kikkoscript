@@ -6,7 +6,7 @@ language designed to embed cleanly in Rust (`#![forbid(unsafe_code)]`,
 via the `kk` CLI.
 
 It blends ML-style static type inference and pattern matching, Clojure-style
-immutable data and open protocols, hygienic token-tree macros, single-stack
+immutable data and static single-parameter traits, hygienic token-tree macros, single-stack
 algebraic effects, Common Lisp conditions & restarts, and library-level
 Trio-style structured concurrency.
 
@@ -29,7 +29,7 @@ Trio-style structured concurrency.
 
 KikkoScript uses universal **`kebab-case`** for values, functions, modules, and
 record keys, and **`Title-Kebab`** for types, nominal labels, effects, and
-protocols. Bindings are **immutable by default**; opt into local mutation
+traits. Bindings are **immutable by default**; opt into local mutation
 explicitly with `mut` and `:=`.
 
 ```kk
@@ -413,97 +413,70 @@ name-of Red
 
 ---
 
-## 8. Modules (`mod` / `use`) and Open Protocols (`protocol` / `extend` / `seal-protocol`)
+## 8. Modules (`mod` / `use`), Records of Functions, and Static Traits (`trait` / `impl`)
 
 ### Modules (`mod` and `use`)
 
 `mod { ... }` creates a first-class lexical namespace (which compiles to a
-record of its top-level bindings, types, effects, protocols, and macros). In a
+record of its top-level bindings, types, effects, traits, impls, and macros). In a
 multi-file package, every sibling `.kk` file under `src/` is automatically a
 module you can import with `use`.
 
-### Open Protocols (`protocol`, `extend`, `seal-protocol`)
+### Records of Functions and Static Single-Parameter Traits (`trait`, `impl`)
 
-Inspired by Clojure protocols, `protocol` solves the Expression Problem:
-any module can extend *existing* types (primitives, lists, records, ADTs, open
-nominal labels, or a wildcard `Any` fallback) with *new* protocols without
-modifying the original type definition. Call `seal-protocol` after bootstrap to
-lock a protocol against post-init monkey-patching (raising a recoverable
-`Protocol-Sealed` condition on any later `extend`).
+KikkoScript offers zero-magic polymorphism with zero global mutable dispatch
+tables. You can pass plain immutable **records of functions** explicitly when
+you want full first-class control, or declare lexically scoped **static
+single-parameter traits** (`trait Name a = { ... }` + `impl [C =>] Name T = { ... }`)
+which the compiler checks for coherence and elaborates directly into those same
+immutable records of functions at compile time.
 
 ```kk
-# Inline module exporting both a protocol and default implementations
+# 1. Plain immutable record-of-functions dictionary (explicit passing)
+render-with = (dict, x) -> "<#{dict.render x}>"
+int-renderer = { render: n -> "raw:#{n}" }
+assert-eq (render-with (int-renderer, 7), "<raw:7>")
+
+# 2. Inline module exporting a static trait and default implementations
 fmt-mod = mod {
-    protocol Describe = {
+    trait Describe a = {
         describe: a -> String
     }
 
-    extend Int with Describe {
+    impl Describe Int = {
         describe = n -> "Int(#{n})"
     }
 
-    extend String with Describe {
+    impl Describe String = {
         describe = s -> "Str(#{s})"
     }
 }
 
-# Selective import from a module
+# Selective import brings the trait, methods, and lexical impls into scope
 use fmt-mod.{Describe, describe}
 
-# Extend a brand-new recursive ADT with the imported protocol
+# Constrained recursive impl over a brand-new parametric ADT
 type Tree a =
     | Leaf a
     | Branch [Tree a]
 
-extend Tree with Describe {
+impl Describe a => Describe (Tree a) = {
     describe = node -> match node {
-        | Leaf v      -> "Leaf(#{v})"
+        | Leaf v      -> "Leaf(#{describe v})"
         | Branch kids -> "Branch[" + str-join (", ", map (describe, kids)) + "]"
     }
 }
 
+# Constrained polymorphic helpers (inferred or explicitly annotated with `=>`)
+shout: (Describe a => a -> String) = x -> str-upper (describe x)
+
 assert-eq (describe 42, "Int(42)")
 assert-eq (describe "kikko", "Str(kikko)")
-assert-eq (describe (Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]), "Branch[Leaf(1), Branch[Leaf(2), Leaf(3)]]")
-
-# Missing protocol implementations raise a recoverable `Protocol-Not-Implemented` condition.
-# Bare decimal `3.5` defaults to exact `Rat`; scientific `3.5e0` is `Float`.
-recovered-rat = handle (describe 3.5) {
-    | Protocol-Not-Implemented { protocol: p, method: m, tag: t } ->
-        resume "#{p}.#{m}:#{t}"
-}
-assert-eq (recovered-rat, "Describe.describe:Rat")
-
-recovered-float = handle (describe 3.5e0) {
-    | Protocol-Not-Implemented { protocol: p, method: m, tag: t } ->
-        resume "#{p}.#{m}:#{t}"
-}
-assert-eq (recovered-float, "Describe.describe:Float")
-
-# Seal a protocol after initialization to forbid runtime monkey-patching
-protocol Tag-Of = {
-    tag-of: a -> String
-}
-extend Int with Tag-Of {
-    tag-of = _ -> "int"
-}
-extend Any with Tag-Of {
-    tag-of = _ -> "other"
-}
-seal-protocol Tag-Of
-
-assert-eq (tag-of 7, "int")
-assert-eq (tag-of "hi", "other")
-
-sealed-msg = handle {
-    extend Bool with Tag-Of {
-        tag-of = _ -> "bool"
-    }
-    "unexpected"
-} {
-    | Protocol-Sealed { protocol: p } -> "sealed:#{p}"
-}
-assert-eq (sealed-msg, "sealed:Tag-Of")
+assert-eq (shout 42, "INT(42)")
+assert-eq (
+    describe (Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]),
+    "Branch[Leaf(Int(1)), Branch[Leaf(Int(2)), Leaf(Int(3))]]",
+)
 ```
 
 ---

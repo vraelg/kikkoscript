@@ -1074,105 +1074,140 @@ rep = str-repeat ("ab", 3)
 }
 
 #[test]
-fn open_protocols_adt_dispatch_lifecycle_and_conditions() {
-    // 1. Primitives, recursive ADTs, higher-order `map`, cross-module extend,
-    //    `Any` fallback, and recoverable `Protocol-Not-Implemented` condition.
+fn static_traits_dictionary_elaboration_coherence_lifecycle_and_record_dicts() {
+    // 1. Both Option A (explicit plain record-of-functions dictionaries) and
+    //    Option B (static single-parameter `trait` / `impl` elaborated to
+    //    immutable records of functions), including constrained recursive ADTs,
+    //    multi-constraint tuples, explicit `Describe a => ...` signatures,
+    //    inferred context reduction, self-recursive constrained functions,
+    //    nested constrained scopes, higher-order `map`, and lexical `mod`/`use`.
     let src = r#"
+# Option A: explicit plain record-of-functions dictionary (zero magic)
+render-with = (dict, x) -> "<" + dict.render x + ">"
+int-renderer = { render: n -> "raw:" + to-string n }
+opt-a = render-with (int-renderer, 7)
+
+# Option B: static single-parameter traits + constrained impls
 type Tree a =
     | Leaf a
     | Branch [Tree a]
 
 fmt-mod = mod {
-    protocol Describe = {
+    trait Describe a = {
         describe: a -> String
     }
 
-    extend Int with Describe {
+    impl Describe Int = {
         describe = n -> "Int(" + to-string n + ")"
     }
 
-    extend String with Describe {
+    impl Describe String = {
         describe = s -> "Str(" + s + ")"
     }
+
+    shout-mod = x -> str-upper (describe x)
 }
 
-use fmt-mod.{Describe, describe}
+use fmt-mod.{Describe, describe, shout-mod}
 
-extend Tree with Describe {
+# Built-in function used directly as trait method implementation
+impl Describe Bool = {
+    describe = to-string
+}
+
+# Constrained impl for lists
+impl Describe a => Describe [a] = {
+    describe = xs -> "[" + str-join (", ", map (describe, xs)) + "]"
+}
+
+# Recursive constrained impl over a parametric ADT
+impl Describe a => Describe (Tree a) = {
     describe = node -> match node {
-        | Leaf v -> "Leaf(" + to-string v + ")"
+        | Leaf v -> "Leaf(" + describe v + ")"
         | Branch kids -> "Branch[" + str-join (", ", map (describe, kids)) + "]"
     }
 }
 
-# Built-in function used directly as protocol implementation
-extend Bool with Describe {
-    describe = to-string
+# Multi-constraint impl over tuples
+impl (Describe a, Describe b) => Describe (a, b) = {
+    describe = (x, y) -> "(" + describe x + ", " + describe y + ")"
 }
 
-# Wildcard `Any` fallback on a separate protocol
-protocol Tag-Name = {
-    tag-name: a -> String
-}
-extend Int with Tag-Name {
-    tag-name = _ -> "int"
-}
-extend Any with Tag-Name {
-    tag-name = _ -> "other"
+# Explicit constrained type annotation
+banner: (Describe a => a -> String) = x -> "<<" + describe x + ">>"
+
+# Inferred constrained function with context reduction (`Describe [a]` -> `Describe a`)
+wrap-desc = x -> describe [x]
+
+# Directly self-recursive constrained polymorphic function
+repeat-desc = (n, x) ->
+    if n <= 1 { describe x } else { describe x + "|" + repeat-desc (n - 1, x) }
+
+# Nested constrained function referencing both outer and inner dictionaries
+outer-inner = x -> {
+    inner = y -> describe x + ":" + describe y
+    inner True
 }
 
 tree = Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]
 
-# Missing implementation raises recoverable `Protocol-Not-Implemented` condition
-recovered = handle (describe 3.5) {
-    | Protocol-Not-Implemented { protocol: p, method: m, tag: t } ->
-        resume (p + "." + m + ":" + t)
-}
-
 (
+    opt-a,
     describe 42,
     describe "kikko",
     describe True,
     describe tree,
+    describe (1, "ok"),
     map (describe, [1, 2]),
-    tag-name 99,
-    tag-name "hello",
-    recovered,
+    shout-mod "hi",
+    banner 9,
+    wrap-desc "z",
+    repeat-desc (3, 5),
+    outer-inner 42,
 )
 "#;
     let (closure, _) = compile_with_prelude_checked(Source::source(src))
-        .expect("protocol program should typecheck");
+        .expect("static trait program should typecheck");
     assert!(closure.lambda.verify());
     assert_eq!(
         run(closure).unwrap(),
         Data::tuple(vec![
+            Data::String("<raw:7>".into()),
             Data::String("Int(42)".into()),
             Data::String("Str(kikko)".into()),
             Data::String("True".into()),
-            Data::String("Branch[Leaf(1), Branch[Leaf(2), Leaf(3)]]".into()),
+            Data::String(
+                "Branch[Leaf(Int(1)), Branch[Leaf(Int(2)), Leaf(Int(3))]]".into()
+            ),
+            Data::String("(Int(1), Str(ok))".into()),
             Data::list(vec![
                 Data::String("Int(1)".into()),
                 Data::String("Int(2)".into()),
             ]),
-            Data::String("int".into()),
-            Data::String("other".into()),
-            Data::String("Describe.describe:Rat".into()),
+            Data::String("STR(HI)".into()),
+            Data::String("<<Int(9)>>".into()),
+            Data::String("[Str(z)]".into()),
+            Data::String("Int(5)|Int(5)|Int(5)".into()),
+            Data::String("Int(42):True".into()),
         ])
     );
 
-    // 2. Mini Integrant-style `Lifecycle` protocol paired with `defer` and `Write`
+    // 2. Mini Integrant-style `Lifecycle` trait paired with `defer` and `Write`
     let mut out = Vec::new();
     let port = {
         let mut host = Host::new().with_io(&mut out);
         let lifecycle_src = r#"
 effect Write
 
-protocol Lifecycle = {
-    start: a -> a
-    stop: a -> ()
+type Db-Pool = | Db-Pool { url: String, connected: Bool }
+type Http-Server = | Http-Server { port: Int, listening: Bool }
+
+trait Lifecycle a = {
+    start: a -> a / Write
+    stop: a -> () / Write
 }
 
-extend Db-Pool with Lifecycle {
+impl Lifecycle Db-Pool = {
     start = Db-Pool cfg -> {
         Write ("start:db:" + cfg.url + ",")
         Db-Pool { ..cfg, connected: True }
@@ -1180,7 +1215,7 @@ extend Db-Pool with Lifecycle {
     stop = Db-Pool cfg -> Write ("stop:db:" + cfg.url + ",")
 }
 
-extend Http-Server with Lifecycle {
+impl Lifecycle Http-Server = {
     start = Http-Server cfg -> {
         Write ("start:http:" + to-string cfg.port + ",")
         Http-Server { ..cfg, listening: True }
@@ -1212,59 +1247,88 @@ boot ()
         "start:db:pg://local,start:http:8080,stop:http:8080,stop:db:pg://local,"
     );
 
-    // 3. Static type-checker rejections for invalid `protocol` / `extend` usage.
-    assert!(
-        typecheck_with_prelude(Source::source(
-            "protocol P = { f: a -> String }\nextend Int with P { g = x -> \"no\" }\n"
-        ))
-        .is_err(),
-        "unknown protocol method in extend must be rejected"
-    );
-    assert!(
-        typecheck_with_prelude(Source::source(
-            "protocol P = { f: a -> String, g: a -> Int }\nextend Int with P { f = x -> \"ok\" }\n"
-        ))
-        .is_err(),
-        "missing required protocol method in extend must be rejected"
-    );
-    assert!(
-        typecheck_with_prelude(Source::source(
-            "protocol P = { f: a -> String }\nextend Int with P { f = n -> n + 1 }\n"
-        ))
-        .is_err(),
-        "wrong return type in protocol extend must be rejected"
-    );
-    assert!(
-        typecheck_with_prelude(Source::source(
-            "protocol P = { id-self: a -> a }\nextend Db-Pool with P { id-self = Db-Pool _ -> Http-Server 1 }\n"
-        ))
-        .is_err(),
-        "mismatched nominal tag return type in a -> a method must be rejected"
-    );
-    assert!(
-        typecheck_with_prelude(Source::source(
-            "type Color = | Red | Blue\nprotocol P = { show: a -> String }\nextend Color with P { show = c -> match c { | Red -> \"r\" } }\n"
-        ))
-        .is_err(),
-        "non-exhaustive ADT match inside protocol extend must be rejected"
-    );
+    // 3. Static type-checker rejections for invalid `trait` / `impl` usage and coherence.
+    for (desc, bad_src) in [
+        (
+            "unknown trait method in impl",
+            "trait P a = { f: a -> String }\nimpl P Int = { g = x -> \"no\" }\n",
+        ),
+        (
+            "missing required trait method in impl",
+            "trait P a = { f: a -> String, g: a -> Int }\nimpl P Int = { f = x -> \"ok\" }\n",
+        ),
+        (
+            "wrong return type in trait impl",
+            "trait P a = { f: a -> String }\nimpl P Int = { f = n -> n + 1 }\n",
+        ),
+        (
+            "missing impl at concrete call site",
+            "trait P a = { f: a -> String }\nimpl P Int = { f = n -> to-string n }\nf \"oops\"\n",
+        ),
+        (
+            "duplicate impl coherence violation",
+            "trait P a = { f: a -> String }\nimpl P Int = { f = _ -> \"a\" }\nimpl P Int = { f = _ -> \"b\" }\n",
+        ),
+        (
+            "overlapping parametric impl coherence violation",
+            "trait P a = { f: a -> Int }\nimpl P [a] = { f = xs -> count xs }\nimpl P [Int] = { f = _ -> 0 }\n",
+        ),
+        (
+            "blanket unconstrained impl over type variable",
+            "trait P a = { f: a -> Int }\nimpl P a = { f = _ -> 0 }\n",
+        ),
+        (
+            "non-exhaustive ADT match inside trait impl",
+            "type Color = | Red | Blue\ntrait P a = { show: a -> String }\nimpl P Color = { show = c -> match c { | Red -> \"r\" } }\n",
+        ),
+        (
+            "missing trait constraint in explicit constrained annotation",
+            "trait A a = { fa: a -> String }\ntrait B a = { fb: a -> String }\nbad: (A a => a -> String) = x -> fb x\n",
+        ),
+        (
+            "specialized constrained type variable in explicit annotation",
+            "trait A a = { fa: a -> String }\nbad: (A a => a -> Int) = x -> x + 1\n",
+        ),
+        (
+            "trait method not referencing trait parameter",
+            "trait Bad a = { const-zero: () -> Int }\n",
+        ),
+    ] {
+        assert!(
+            typecheck_with_prelude(Source::source(bad_src)).is_err(),
+            "invalid trait program must be rejected ({})",
+            desc
+        );
+    }
 
-    // 4. Incremental `Session` persistence across separate prompts.
+    // 4. Incremental `Session` persistence across separate prompts (including
+    //    coherence checks and constrained polymorphic helpers).
     let mut session = Session::with_prelude().unwrap();
     session
-        .eval_str("protocol Render = { render: a -> String }")
+        .eval_str("trait Render a = { render: a -> String }")
         .unwrap();
     session
-        .eval_str("extend Int with Render { render = n -> \"#\" + to-string n }")
+        .eval_str("impl Render Int = { render = n -> \"#\" + to-string n }")
         .unwrap();
     assert_eq!(
         session.eval_str("render 7").unwrap(),
         Data::String("#7".into())
     );
+    assert!(
+        session
+            .eval_str("impl Render Int = { render = _ -> \"dup\" }")
+            .is_err(),
+        "duplicate impl across Session prompts must be rejected by coherence"
+    );
+    session.eval_str("wrap = x -> \"[\" + render x + \"]\"").unwrap();
+    assert_eq!(
+        session.eval_str("wrap 42").unwrap(),
+        Data::String("[#42]".into())
+    );
 }
 
 #[test]
-fn math_bitwise_record_map_bridges_data_selectors_and_sealed_protocols() {
+fn math_bitwise_record_map_bridges_and_data_selectors() {
     let src = r#"
 # 1. Core math, conversions & bitwise ops
 a = abs (-42)
@@ -1304,23 +1368,6 @@ incoming = map-from [("host", "db.local"), ("extra", "ignored")]
 sel = select-map (schema, incoming)
 sel-all = select-all-map (schema, incoming)
 
-# 3. `seal-protocol` prevents post-init monkey-patching (raising recoverable `Protocol-Sealed`)
-protocol Label-Of = {
-    label-of: a -> String
-}
-extend Int with Label-Of {
-    label-of = n -> "int:" + to-string n
-}
-seal-protocol Label-Of
-sealed-caught = handle {
-    extend String with Label-Of {
-        label-of = s -> s
-    }
-    "unexpected"
-} {
-    | Protocol-Sealed { protocol: p } -> "sealed:" + p
-}
-
 (
     (a, b, c, d, fl, cl, rd, sq, el, tr, conv, p-ok, p-err, pf-ok),
     bw,
@@ -1333,7 +1380,6 @@ sealed-caught = handle {
         map-has (sel-all.selected, "extra"),
         sel-all.missing,
     ),
-    (label-of 7, sealed-caught),
 )
 "#;
     let (closure, _) =
@@ -1382,10 +1428,6 @@ sealed-caught = handle {
                 Data::Boolean(true),
                 Data::list(vec![Data::String("db".into())]),
             ]),
-            Data::tuple(vec![
-                Data::String("int:7".into()),
-                Data::String("sealed:Label-Of".into()),
-            ]),
         ])
     );
 
@@ -1396,11 +1438,6 @@ sealed-caught = handle {
         ))
         .is_err(),
         "record-to-map on heterogeneous record must be rejected statically"
-    );
-    // Soundness: `seal-protocol` statically rejects non-protocol arguments.
-    assert!(
-        typecheck_with_prelude(Source::source("seal-protocol 42")).is_err(),
-        "seal-protocol on Int must be rejected statically"
     );
 }
 
@@ -1672,47 +1709,45 @@ maybe-tag (False, { id: 1 })
         "conditional record extension must require field on non-extending branch"
     );
 
-    // 2. Hole 1 — Rigid skolems reject unsound `extend Any/List/Record/ADT`
-    for (desc, bad_ext) in [
+    // 2. Hole 1 — Rigid skolems reject unsound parametric `impl` bodies
+    for (desc, bad_impl) in [
         (
-            "extend Any assuming Int annotation",
-            "protocol P = { f: a -> Int }\nextend Any with P { f = (x: Int) -> x + 1 }",
+            "impl [a] assuming Int elements",
+            "trait P a = { f: a -> Int }\nimpl P [a] = { f = xs -> head xs + 1 }",
         ),
         (
-            "extend Any assuming Addable",
-            "protocol P = { f: a -> a }\nextend Any with P { f = x -> x + 1 }",
+            "impl open Record assuming arbitrary field `.foo`",
+            "trait P a = { f: a -> Int }\nimpl P { name: String, .. } = { f = r -> r.foo }",
         ),
         (
-            "extend List assuming Int elements",
-            "protocol P = { f: a -> Int }\nextend List with P { f = xs -> head xs + 1 }",
+            "impl parametric ADT assuming Int payload",
+            "type Box a = | Box a\ntrait P a = { f: a -> Int }\nimpl P (Box a) = { f = b -> match b { | Box v -> v + 1 } }",
         ),
         (
-            "extend Record assuming arbitrary field `.foo`",
-            "protocol P = { f: a -> Int }\nextend Record with P { f = r -> r.foo }",
-        ),
-        (
-            "extend parametric ADT assuming Int payload",
-            "type Box a = | Box a\nprotocol P = { f: a -> Int }\nextend Box with P { f = b -> match b { | Box v -> v + 1 } }",
+            "impl (a, b) assuming Addable on rigid param",
+            "trait P a = { f: a -> a }\nimpl P (a, b) = { f = (x, y) -> (x + 1, y) }",
         ),
     ] {
         assert!(
-            typecheck_with_prelude(Source::source(bad_ext)).is_err(),
-            "unsound protocol extend must be rejected ({})",
+            typecheck_with_prelude(Source::source(bad_impl)).is_err(),
+            "unsound parametric trait impl must be rejected ({})",
             desc
         );
     }
 
-    // Valid polymorphic extensions over Any/List/Record still pass.
+    // Valid polymorphic trait impls over `[a]`, open `{ name: String, .. }`, and `Box a` pass.
     typecheck_with_prelude(Source::source(
         r#"
-protocol Size = { size-of: a -> Int }
-extend Any with Size { size-of = _ -> 0 }
-extend List with Size { size-of = xs -> count xs }
-extend Record with Size { size-of = r -> count (record-keys r) }
-(size-of 1, size-of [1, 2], size-of { a: 1, b: "x" })
+type Box a = | Box a
+trait Size a = { size-of: a -> Int }
+impl Size Int = { size-of = _ -> 1 }
+impl Size [a] = { size-of = xs -> count xs }
+impl Size { name: String, .. } = { size-of = r -> str-len r.name }
+impl Size (Box a) = { size-of = b -> match b { | Box _ -> 1 } }
+(size-of 1, size-of [1, 2], size-of { name: "abc", extra: 9 }, size-of (Box "ok"))
 "#,
     ))
-    .expect("valid polymorphic extend Any/List/Record must succeed");
+    .expect("valid polymorphic trait impls must succeed");
 
     // 3. Hole 2 — `record-to-map` first-class & higher-order homogeneity soundness.
     assert!(

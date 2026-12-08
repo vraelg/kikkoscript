@@ -3,7 +3,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
-    sync::{Arc, Weak},
+    sync::Arc,
     vec,
     vec::Vec,
 };
@@ -13,7 +13,6 @@ use core::{
     fmt::{Debug, Display, Formatter, Result, Write as FmtWrite},
     hash::Hash,
     ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
 };
 
 use crate::{
@@ -22,7 +21,7 @@ use crate::{
     lambda::Lambda,
     rat::Rat,
     regex::RegexProgram,
-    sync::{lock_unpoisoned, Lock, LockGuard},
+    sync::Lock,
 };
 
 /// Newtype wrapper for passing [`Data::Bytes`] across Rust's [`Inject`](crate::Inject) boundary
@@ -102,11 +101,10 @@ pub enum Builtin {
     BitNot,
     BitShl,
     BitShr,
-    // Record/Map interoperability & protocol sealing
+    // Record/Map interoperability
     RecordKeys,
     RecordHas,
     RecordToMap,
-    SealProtocol,
     // Exact rational arithmetic (`Rat`)
     // Exact 128-bit rational helpers (`Rat`; decimal literals use `0.1`, constructor `rat (n, d)`)
     RatNew,
@@ -249,7 +247,6 @@ impl Builtin {
             "record-keys" => Builtin::RecordKeys,
             "record-has" => Builtin::RecordHas,
             "record-to-map" => Builtin::RecordToMap,
-            "seal-protocol" => Builtin::SealProtocol,
             "rat" => Builtin::RatNew,
             "rat-from-int" => Builtin::RatFromInt,
             "rat-num" => Builtin::RatNum,
@@ -385,7 +382,6 @@ impl Builtin {
             Builtin::RecordKeys => "record-keys",
             Builtin::RecordHas => "record-has",
             Builtin::RecordToMap => "record-to-map",
-            Builtin::SealProtocol => "seal-protocol",
             Builtin::RatNew => "rat",
             Builtin::RatFromInt => "rat-from-int",
             Builtin::RatNum => "rat-num",
@@ -488,149 +484,6 @@ impl Ord for ContinuationHandle {
 }
 
 impl PartialOrd for ContinuationHandle {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-static NEXT_PROTOCOL_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Runtime dispatch table for a lexically scoped open `protocol`.
-pub struct ProtocolInner {
-    pub id: u64,
-    pub name: String,
-    pub sealed: AtomicBool,
-    /// Maps `(method_name, dispatch_tag)` to the implementation `Data::Closure`.
-    pub impls: Lock<BTreeMap<(String, String), Data>>,
-}
-
-impl ProtocolInner {
-    /// Poison-safe lock access to the protocol implementation table.
-    pub fn lock_impls(&self) -> LockGuard<'_, BTreeMap<(String, String), Data>> {
-        lock_unpoisoned(&self.impls)
-    }
-
-    pub fn is_sealed(&self) -> bool {
-        self.sealed.load(AtomicOrdering::Acquire)
-    }
-
-    pub fn seal(&self) {
-        self.sealed.store(true, AtomicOrdering::Release);
-    }
-}
-
-/// First-class, generative handle to an open protocol (`protocol Name = { ... }`).
-#[derive(Clone)]
-pub struct ProtocolHandle(pub Arc<ProtocolInner>);
-
-impl ProtocolHandle {
-    pub fn fresh(name: String) -> Self {
-        let id = NEXT_PROTOCOL_ID.fetch_add(1, AtomicOrdering::Relaxed);
-        ProtocolHandle(Arc::new(ProtocolInner {
-            id,
-            name,
-            sealed: AtomicBool::new(false),
-            impls: Lock::new(BTreeMap::new()),
-        }))
-    }
-}
-
-/// Strong or weak reference to a [`ProtocolHandle`] inside [`Data::ProtocolMethod`].
-///
-/// Recursive protocol extensions downgrade self-referencing method captures to
-/// [`ProtocolRef::Weak`] so local protocols drop with zero `Arc` reference cycles.
-#[derive(Clone)]
-pub enum ProtocolRef {
-    Strong(ProtocolHandle),
-    Weak {
-        id: u64,
-        name: String,
-        inner: Weak<ProtocolInner>,
-    },
-}
-
-impl ProtocolRef {
-    pub fn strong(handle: ProtocolHandle) -> Self {
-        ProtocolRef::Strong(handle)
-    }
-
-    pub fn weak(handle: &ProtocolHandle) -> Self {
-        ProtocolRef::Weak {
-            id: handle.0.id,
-            name: handle.0.name.clone(),
-            inner: Arc::downgrade(&handle.0),
-        }
-    }
-
-    pub fn id(&self) -> u64 {
-        match self {
-            ProtocolRef::Strong(h) => h.0.id,
-            ProtocolRef::Weak { id, .. } => *id,
-        }
-    }
-
-    pub fn name(&self) -> &str {
-        match self {
-            ProtocolRef::Strong(h) => &h.0.name,
-            ProtocolRef::Weak { name, .. } => name,
-        }
-    }
-
-    pub fn upgrade(&self) -> Option<ProtocolHandle> {
-        match self {
-            ProtocolRef::Strong(h) => Some(h.clone()),
-            ProtocolRef::Weak { inner, .. } => inner.upgrade().map(ProtocolHandle),
-        }
-    }
-}
-
-impl Debug for ProtocolRef {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        write!(f, "ProtocolRef({}, {:?})", self.id(), self.name())
-    }
-}
-
-impl PartialEq for ProtocolRef {
-    fn eq(&self, other: &Self) -> bool {
-        self.id() == other.id()
-    }
-}
-
-impl Eq for ProtocolRef {}
-
-impl Ord for ProtocolRef {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.id().cmp(&other.id())
-    }
-}
-
-impl PartialOrd for ProtocolRef {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Debug for ProtocolHandle {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        write!(f, "ProtocolHandle({}, {:?})", self.0.id, self.0.name)
-    }
-}
-
-impl PartialEq for ProtocolHandle {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.id == other.0.id
-    }
-}
-
-impl Eq for ProtocolHandle {}
-
-impl Ord for ProtocolHandle {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.id.cmp(&other.0.id)
-    }
-}
-
-impl PartialOrd for ProtocolHandle {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -1613,12 +1466,6 @@ pub enum Data {
     /// First-class built-in pure VM primitive (e.g. `map-assoc`, `set-union`).
     Builtin(Builtin),
 
-    /// A lexically scoped open protocol handle (`protocol Describe = { ... }`).
-    Protocol(ProtocolHandle),
-
-    /// A first-class callable method bound to a [`ProtocolHandle`].
-    ProtocolMethod(Box<(ProtocolRef, String)>),
-
     /// A first-class algebraic effect handle with a generative nominal
     /// [`EffectId`] that yields to an enclosing `handle` block or host
     /// scheduler when invoked.
@@ -1697,11 +1544,6 @@ impl Data {
     /// Convenience constructor for a first-class `Data::Effect`.
     pub fn effect(id: EffectId, name: impl Into<String>) -> Data {
         Data::Effect(Box::new((id, name.into())))
-    }
-
-    /// Convenience constructor for a `Data::ProtocolMethod`.
-    pub fn protocol_method(proto: ProtocolRef, method: impl Into<String>) -> Data {
-        Data::ProtocolMethod(Box::new((proto, method.into())))
     }
 
     /// Convenience constructor for a copy-on-write `Data::String`.
@@ -1788,10 +1630,8 @@ impl Data {
             Data::RestartInvoker(_) => 20,
             Data::RestartChecker(_) => 21,
             Data::Decliner(_) => 22,
-            Data::Protocol(_) => 23,
-            Data::ProtocolMethod(_) => 24,
-            Data::UserData(_) => 25,
-            Data::HostFn(_) => 26,
+            Data::UserData(_) => 23,
+            Data::HostFn(_) => 24,
         }
     }
 
@@ -1880,10 +1720,6 @@ impl Data {
                     Data::Lambda(_) => push_str("Lambda", out)?,
                     Data::Closure(_) => push_str("Function", out)?,
                     Data::Builtin(b) => push_str(&format!("Builtin({})", b.name()), out)?,
-                    Data::Protocol(p) => push_str(&format!("Protocol({})", p.0.name), out)?,
-                    Data::ProtocolMethod(pm) => {
-                        push_str(&format!("ProtocolMethod({}.{})", pm.0.name(), pm.1), out)?;
-                    }
                     Data::Effect(eff) => push_str(&format!("Effect({})", eff.1), out)?,
                     Data::Continuation(_) => push_str("Continuation", out)?,
                     Data::RestartInvoker(_) => push_str("RestartInvoker", out)?,
@@ -2170,10 +2006,6 @@ impl Data {
                                 a.as_slice().cmp(b.as_slice())
                             }
                         }
-                        (Data::Protocol(a), Data::Protocol(b)) => a.cmp(b),
-                        (Data::ProtocolMethod(a), Data::ProtocolMethod(b)) => {
-                            a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-                        }
                         (Data::UserData(a), Data::UserData(b)) => a.cmp(b),
                         (Data::HostFn(a), Data::HostFn(b)) => a.cmp(b),
                         _ => unreachable!("discriminant_rank matched identically"),
@@ -2250,8 +2082,6 @@ impl Debug for Data {
                 Data::Lambda(_) => write!(f, "Function(...)"),
                 Data::Closure(_c) => write!(f, "Closure(...)"),
                 Data::Builtin(b) => write!(f, "Builtin({:?})", b),
-                Data::Protocol(p) => write!(f, "Protocol({:?})", p),
-                Data::ProtocolMethod(pm) => write!(f, "ProtocolMethod({:?}, {:?})", pm.0, pm.1),
                 Data::Effect(eff) => write!(f, "Effect({}, {:?})", eff.0 .0, eff.1),
                 Data::Continuation(_) => write!(f, "Continuation(...)"),
                 Data::RestartInvoker(_) => write!(f, "RestartInvoker(...)"),

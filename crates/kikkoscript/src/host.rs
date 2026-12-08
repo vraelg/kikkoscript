@@ -1003,7 +1003,7 @@ impl<'a> Host<'a> {
     }
 
     /// Invokes a KikkoScript function value (`Closure`, `HostFn`, `Builtin`, or
-    /// `ProtocolMethod`) previously returned by a script with `arg`, reusing
+    /// bare `Label`) previously returned by a script with `arg`, reusing
     /// all host effects, condition hooks, and sandbox guardrails without
     /// recompiling the script.
     pub fn call_fn(&mut self, func: &Data, arg: Data) -> Result<Data, HostError> {
@@ -1020,7 +1020,7 @@ impl<'a> Host<'a> {
                 }
                 self.run_fiber_inner(fiber, None)
             }
-            Data::Builtin(_) | Data::ProtocolMethod(_) => {
+            Data::Builtin(_) => {
                 let span = Span::point(&Source::source("<host>"), 0);
                 let mut fiber = Fiber::init_call_value(func.clone(), arg, span)
                     .with_max_frames(self.max_frames);
@@ -1041,7 +1041,7 @@ impl<'a> Host<'a> {
             }),
             Data::Label(lbl) if matches!(lbl.1, Data::Unit) => Ok(Data::label(lbl.0.clone(), arg)),
             other => Err(HostError::TypeMismatch {
-                expected: "Function (Closure, HostFn, Builtin, ProtocolMethod, or bare Label)",
+                expected: "Function (Closure, HostFn, Builtin, or bare Label)",
                 actual: other.clone(),
             }),
         }
@@ -1096,7 +1096,7 @@ impl<'a> Host<'a> {
     }
 
     /// True multi-core CPU fan-out (`std` only): invokes a pure KikkoScript
-    /// callable (`Closure`, `HostFn`, `Builtin`, or `ProtocolMethod`) over
+    /// callable (`Closure`, `HostFn`, `Builtin`, or bare `Label`) over
     /// `inputs` using a bounded worker pool capped at
     /// `std::thread::available_parallelism()` inside `std::thread::scope` and
     /// independent `Send` [`Fiber`]s, preserving exact input order and
@@ -1112,14 +1112,11 @@ impl<'a> Host<'a> {
             return Ok(Vec::new());
         }
         match func {
-            Data::Closure(_)
-            | Data::HostFn(_)
-            | Data::Builtin(_)
-            | Data::ProtocolMethod(_) => {}
+            Data::Closure(_) | Data::HostFn(_) | Data::Builtin(_) => {}
             Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {}
             other => {
                 return Err(HostError::TypeMismatch {
-                    expected: "Function (Closure, HostFn, Builtin, ProtocolMethod, or bare Label)",
+                    expected: "Function (Closure, HostFn, Builtin, or bare Label)",
                     actual: other.clone(),
                 });
             }
@@ -1166,7 +1163,7 @@ impl<'a> Host<'a> {
                                 }
                                 fiber.eval().map_err(HostError::Runtime)?
                             }
-                            Data::Builtin(_) | Data::ProtocolMethod(_) => {
+                            Data::Builtin(_) => {
                                 let span = Span::point(&Source::source("<host>"), 0);
                                 let mut fiber = Fiber::init_call_value(func_clone.clone(), arg, span)
                                     .with_max_frames(max_frames);

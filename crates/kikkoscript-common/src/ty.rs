@@ -217,14 +217,10 @@ pub enum Ty {
         arg: Box<Ty>,
         ret: Box<Ty>,
     },
-    /// First-class open protocol handle (`protocol Describe = { ... }`).
-    ProtocolHandle {
-        id: u64,
-        name: String,
-    },
     /// Rigid skolem type constant (used when checking universally quantified
-    /// protocol extensions such as `extend Any`, `extend List`, or `extend Tree`
-    /// so method bodies cannot unsoundly assume concrete element/target types).
+    /// generic trait implementations such as `impl Size [a]` or
+    /// `impl Describe a => Describe (Tree a)` so method bodies cannot unsoundly
+    /// assume concrete type arguments).
     Skolem(u64, String),
     /// Explicit Dotty-style set-theoretic union type (`A | B`), introduced via
     /// explicit type annotations in KikkoScript's Hybrid B type system.
@@ -284,10 +280,9 @@ fn ty_discriminant(ty: &Ty) -> u8 {
         Ty::Named(_, _) => 15,
         Ty::Function { .. } => 16,
         Ty::EffectHandle { .. } => 17,
-        Ty::ProtocolHandle { .. } => 18,
-        Ty::Skolem(_, _) => 19,
-        Ty::Var(_) => 20,
-        Ty::Union(_) => 21,
+        Ty::Skolem(_, _) => 18,
+        Ty::Var(_) => 19,
+        Ty::Union(_) => 20,
     }
 }
 
@@ -383,16 +378,12 @@ pub fn ty_canonical_cmp(a: &Ty, b: &Ty) -> core::cmp::Ordering {
             .cmp(t2)
             .then_with(|| ty_canonical_cmp(a1, a2))
             .then_with(|| ty_canonical_cmp(r1, r2)),
-        (
-            Ty::ProtocolHandle { id: i1, name: n1 },
-            Ty::ProtocolHandle { id: i2, name: n2 },
-        ) => i1.cmp(i2).then_with(|| n1.cmp(n2)),
         (Ty::Skolem(i1, n1), Ty::Skolem(i2, n2)) => i1.cmp(i2).then_with(|| n1.cmp(n2)),
         _ => Ordering::Equal,
     }
 }
 
-/// Polymorphic type scheme (`forall a b r e. ty`).
+/// Polymorphic type scheme (`forall a b r e. (Trait a) => ty`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scheme {
     pub ty_vars: Vec<(TyVarId, VarKind)>,
@@ -400,6 +391,9 @@ pub struct Scheme {
     /// Qualified homogeneity predicates `(row_var, elem_ty)` asserting that
     /// every field in `row_var` must unify with `elem_ty` (e.g. `record-to-map`).
     pub homogeneous_rows: Vec<(RowVarId, Ty)>,
+    /// Qualified single-parameter trait bounds `(trait_name, ty_var)` elaborated
+    /// to compile-time dictionary parameters (e.g. `Describe a => a -> String`).
+    pub trait_bounds: Vec<(String, TyVarId)>,
     pub ty: Ty,
 }
 
@@ -409,6 +403,7 @@ impl Scheme {
             ty_vars: Vec::new(),
             row_vars: Vec::new(),
             homogeneous_rows: Vec::new(),
+            trait_bounds: Vec::new(),
             ty,
         }
     }
@@ -435,7 +430,7 @@ impl Display for InferredType {
 
 impl Display for Scheme {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let mut printer = PrettyPrinter::new(&self.ty_vars, &self.ty);
+        let mut printer = PrettyPrinter::new(&self.ty_vars, &self.trait_bounds, &self.ty);
         let body = printer.fmt_ty(&self.ty, false);
         if printer.has_constraints() {
             let constraints = printer.format_constraints();
@@ -448,7 +443,7 @@ impl Display for Scheme {
 
 impl Display for Ty {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let mut printer = PrettyPrinter::new(&[], self);
+        let mut printer = PrettyPrinter::new(&[], &[], self);
         write!(f, "{}", printer.fmt_ty(self, false))
     }
 }
@@ -471,6 +466,7 @@ fn format_effect_tag_names(tags: &BTreeSet<EffectTag>) -> Vec<String> {
 
 struct PrettyPrinter {
     ty_kinds: HashMap<TyVarId, VarKind>,
+    trait_bounds: Vec<(String, TyVarId)>,
     ty_names: HashMap<TyVarId, String>,
     ty_order: Vec<TyVarId>,
     row_names: HashMap<RowVarId, String>,
@@ -482,11 +478,12 @@ struct PrettyPrinter {
 }
 
 impl PrettyPrinter {
-    fn new(ty_vars: &[(TyVarId, VarKind)], root: &Ty) -> Self {
+    fn new(ty_vars: &[(TyVarId, VarKind)], trait_bounds: &[(String, TyVarId)], root: &Ty) -> Self {
         let mut eff_var_counts = HashMap::new();
         count_eff_vars_in_ty(root, &mut eff_var_counts);
         PrettyPrinter {
             ty_kinds: ty_vars.iter().copied().collect(),
+            trait_bounds: trait_bounds.to_vec(),
             ty_names: HashMap::new(),
             ty_order: Vec::new(),
             row_names: HashMap::new(),
@@ -504,7 +501,10 @@ impl PrettyPrinter {
                 self.ty_kinds.get(id),
                 Some(VarKind::Addable | VarKind::Numeric | VarKind::Fractional)
             )
-        })
+        }) || self
+            .trait_bounds
+            .iter()
+            .any(|(_, id)| self.ty_names.contains_key(id))
     }
 
     fn format_constraints(&self) -> String {
@@ -518,6 +518,11 @@ impl PrettyPrinter {
                     VarKind::Addable => parts.push(format!("Add {}", name)),
                     VarKind::Any => {}
                 }
+            }
+        }
+        for (trait_name, id) in &self.trait_bounds {
+            if let Some(name) = self.ty_names.get(id) {
+                parts.push(format!("{} {}", trait_name, name));
             }
         }
         if parts.len() == 1 {
@@ -709,7 +714,6 @@ impl PrettyPrinter {
                     self.fmt_ty(ret, false)
                 )
             }
-            Ty::ProtocolHandle { name, .. } => format!("Protocol {}", name),
             Ty::Skolem(_, name) => name.clone(),
             Ty::Union(members) => {
                 let parts: Vec<String> = members
@@ -811,7 +815,7 @@ fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
             count_eff_vars_in_ty(arg, counts);
             count_eff_vars_in_ty(ret, counts);
         }
-        Ty::ProtocolHandle { .. } | Ty::Skolem(_, _) => {}
+        Ty::Skolem(_, _) => {}
         Ty::Union(members) => {
             for m in members {
                 count_eff_vars_in_ty(m, counts);

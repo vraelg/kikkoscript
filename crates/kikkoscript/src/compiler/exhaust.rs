@@ -465,7 +465,6 @@ where
         | Ty::Var(_)
         | Ty::Function { .. }
         | Ty::EffectHandle { .. }
-        | Ty::ProtocolHandle { .. }
         | Ty::Skolem(_, _)
         | Ty::Union(_) => None,
     }

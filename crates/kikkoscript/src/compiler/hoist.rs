@@ -9,9 +9,9 @@ use crate::{
         scope::Scope,
         symbol::{SharedSymbol, SymbolTable, UniqueSymbol},
         tree::{
-            Base, HandleArm, HandleArmMatch, HandleCapabilities, Lambda, MatchArm, Pattern,
-            ProtocolDecl, ProtocolMethodSig, RestartArm, ScopedHandle, ScopedHandleArm,
-            ScopedLambda, ScopedModule, ScopedRestart, UseImport, UseItems, CST, SST,
+            Base, HandleArm, HandleArmMatch, HandleCapabilities, ImplDecl, Lambda, MatchArm,
+            Pattern, RestartArm, ScopedHandle, ScopedHandleArm, ScopedLambda, ScopedModule,
+            ScopedRestart, TraitDecl, TraitMethodSig, UseImport, UseItems, CST, SST,
         },
     },
 };
@@ -55,6 +55,9 @@ pub struct HoistMeta {
     pub mutable_symbols: HashSet<UniqueSymbol>,
     /// Human-readable source name for each `UniqueSymbol` (used in type errors).
     pub symbol_names: HashMap<UniqueSymbol, String>,
+    /// Next unused `UniqueSymbol` ID so post-typecheck elaboration (`elaborate.rs`)
+    /// can allocate fresh synthetic dictionary/method locals without collisions.
+    pub next_unique_id: usize,
 }
 
 /// Keeps track of:
@@ -158,6 +161,7 @@ impl Hoister {
             let meta = HoistMeta {
                 mutable_symbols: hoister.mutable_symbols,
                 symbol_names,
+                next_unique_id: hoister.symbol_table.len(),
             };
             Ok((sst, scope, meta))
         }
@@ -237,6 +241,7 @@ impl Hoister {
         HoistMeta {
             mutable_symbols: self.mutable_symbols.clone(),
             symbol_names,
+            next_unique_id: self.symbol_table.len(),
         }
     }
 
@@ -343,13 +348,8 @@ impl Hoister {
             }
             CST::Base(Base::Builtin(b)) => SST::Base(Base::Builtin(b)),
             CST::Base(Base::TypeDecl(td)) => SST::Base(Base::TypeDecl(td)),
-            CST::Base(Base::Protocol(decl)) => self.hoist_protocol(decl),
-            CST::Base(Base::Extend {
-                target,
-                target_span,
-                protocol,
-                methods,
-            }) => self.hoist_extend(target, target_span, *protocol, methods)?,
+            CST::Base(Base::Trait(decl)) => self.hoist_trait(*decl),
+            CST::Base(Base::Impl(decl)) => self.hoist_impl(*decl)?,
             CST::Base(Base::TypeAscribe(expr, ty)) => {
                 SST::Base(Base::TypeAscribe(Box::new(self.walk(*expr)?), ty))
             }
@@ -425,43 +425,42 @@ impl Hoister {
     }
 
     #[inline(never)]
-    fn hoist_protocol(&mut self, decl: ProtocolDecl<SharedSymbol>) -> SST {
-        let proto_unique = self.resolve_bind(decl.sym.item, false, false);
+    fn hoist_trait(&mut self, decl: TraitDecl<SharedSymbol>) -> SST {
+        let trait_unique = self.resolve_bind(decl.sym.item, false, false);
         let mut methods = Vec::with_capacity(decl.methods.len());
         for m in decl.methods {
             let m_unique = self.resolve_bind(m.sym.item, false, false);
-            methods.push(ProtocolMethodSig {
+            methods.push(TraitMethodSig {
                 name: m.name,
                 sym: Spanned::new(m_unique, m.sym.span),
                 ty: m.ty,
             });
         }
-        SST::Base(Base::Protocol(ProtocolDecl {
+        SST::Base(Base::Trait(Box::new(TraitDecl {
             name: decl.name,
-            sym: Spanned::new(proto_unique, decl.sym.span),
+            sym: Spanned::new(trait_unique, decl.sym.span),
+            param: decl.param,
+            param_name: decl.param_name,
             methods,
-        }))
+        })))
     }
 
     #[inline(never)]
-    fn hoist_extend(
-        &mut self,
-        target: String,
-        target_span: Span,
-        protocol: Spanned<CST>,
-        methods: Vec<(String, Spanned<CST>)>,
-    ) -> Result<SST, Syntax> {
-        let sst_proto = self.walk(protocol)?;
-        let mut sst_methods = Vec::with_capacity(methods.len());
-        for (m_name, m_expr) in methods {
-            sst_methods.push((m_name, self.walk(m_expr)?));
+    fn hoist_impl(&mut self, decl: ImplDecl<Spanned<CST>, SharedSymbol>) -> Result<SST, Syntax> {
+        let dict_unique = self.resolve_bind(decl.dict_sym, false, false);
+        let mut sst_methods = Vec::with_capacity(decl.methods.len());
+        for (m_name, m_span, m_expr) in decl.methods {
+            sst_methods.push((m_name, m_span, self.walk(m_expr)?));
         }
-        Ok(SST::Base(Base::Extend {
-            target,
-            target_span,
-            protocol: Box::new(sst_proto),
+        Ok(SST::Base(Base::Impl(Box::new(ImplDecl {
+            constraints: decl.constraints,
+            trait_name: decl.trait_name,
+            trait_span: decl.trait_span,
+            target: decl.target,
+            dict_sym: dict_unique,
+            dict_field_name: decl.dict_field_name,
             methods: sst_methods,
-        }))
+        }))))
     }
 
     #[inline(never)]

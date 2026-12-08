@@ -730,5 +730,11 @@ doc = Q:to/END/
         let e_twice = format_source(&e_once).expect("reformat effect rows");
         assert_eq!(e_once, e_twice);
         assert_eq!(e_once, eff);
+
+        let tr = "trait Describe a = {\n    describe: a -> String / {}\n}\nimpl Describe a => Describe [a] = {\n    describe = xs -> str-join (\", \", map (describe, xs))\n}\nshout: (Describe a => a -> String) = x -> str-upper (describe x)\n";
+        let t_once = format_source(tr).expect("format static traits");
+        let t_twice = format_source(&t_once).expect("reformat static traits");
+        assert_eq!(t_once, t_twice);
+        assert_eq!(t_once, tr);
     }
 }

@@ -175,21 +175,20 @@ impl Desugarer {
             Base::Effect(s, name) => Base::Effect(s, name),
             Base::Builtin(b) => Base::Builtin(b),
             Base::TypeDecl(td) => Base::TypeDecl(td),
-            Base::Protocol(decl) => Base::Protocol(decl),
-            Base::Extend {
-                target,
-                target_span,
-                protocol,
-                methods,
-            } => Base::Extend {
-                target,
-                target_span,
-                protocol: Box::new(self.walk(*protocol)?),
-                methods: methods
+            Base::Trait(decl) => Base::Trait(decl),
+            Base::Impl(impl_decl) => Base::Impl(Box::new(crate::construct::tree::ImplDecl {
+                constraints: impl_decl.constraints,
+                trait_name: impl_decl.trait_name,
+                trait_span: impl_decl.trait_span,
+                target: impl_decl.target,
+                dict_sym: impl_decl.dict_sym,
+                dict_field_name: impl_decl.dict_field_name,
+                methods: impl_decl
+                    .methods
                     .into_iter()
-                    .map(|(m, e)| Ok((m, self.walk(e)?)))
+                    .map(|(m, sp, e)| Ok((m, sp, self.walk(e)?)))
                     .collect::<Result<Vec<_>, Syntax>>()?,
-            },
+            })),
             Base::TypeAscribe(e, ty) => Base::TypeAscribe(Box::new(self.walk(*e)?), ty),
             Base::Raise(e) => Base::Raise(Box::new(self.walk(*e)?)),
             Base::Warn(e) => Base::Warn(Box::new(self.walk(*e)?)),
@@ -263,6 +262,10 @@ impl Desugarer {
             )),
             Sugar::TypeUnion(lhs, _) => Err(Syntax::error(
                 "Union type operator `|` is only valid inside type annotations (e.g. `Int | String`)",
+                &lhs.span,
+            )),
+            Sugar::TypeConstrained(lhs, _) => Err(Syntax::error(
+                "Trait constraint arrow `=>` is only valid inside type annotations or `impl` headers (e.g. `Describe a => a -> String`)",
                 &lhs.span,
             )),
             Sugar::EffectRow(_) => Err(Syntax::error(

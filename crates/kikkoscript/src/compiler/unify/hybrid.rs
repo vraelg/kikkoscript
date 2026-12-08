@@ -736,6 +736,9 @@ impl Unifier {
                     out[idx] = out[idx].join(polarity);
                 }
             }
+            TypeExpr::Constrained { ty, .. } => {
+                self.collect_type_expr_variance(&ty.item, polarity, param_map, table, out, depth + 1);
+            }
             TypeExpr::Tuple(elems) | TypeExpr::Union(elems) => {
                 for e in elems {
                     self.collect_type_expr_variance(&e.item, polarity, param_map, table, out, depth + 1);
@@ -1154,7 +1157,7 @@ impl Unifier {
             (SST::Base(Base::Call(fun, arg)), _)
                 if !matches!(
                     &fun.item,
-                    SST::Base(Base::Builtin(Builtin::RecordToMap | Builtin::SealProtocol))
+                    SST::Base(Base::Builtin(Builtin::RecordToMap))
                         | SST::Base(Base::Label(_, _))
                 ) && !matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.invoke_restart_syms.contains(s)) =>
             {

@@ -12,17 +12,21 @@ use core::fmt;
 
 use crate::{
     common::{
-        closure::Closure, data::Data, effect::Effect as RaisedEffect, lit::Lit, ty::InferredType,
+        closure::Closure,
+        data::Data,
+        effect::Effect as RaisedEffect,
+        lit::Lit,
+        ty::{EffectRow, FieldRow, InferredType, RowVarId, Ty, TyVarId},
         Source, Spanned,
     },
     compat::*,
     compiler::{
-        compile_ast, compile_ast_with_float_spans, typecheck_ast, Expander, Lexer, MacroModule,
-        Parser, Reader, Syntax,
+        compile_session_wrapper, typecheck_ast, Expander, Lexer, MacroModule, Parser, Reader,
+        Syntax,
     },
     construct::{
         symbol::SharedSymbol,
-        tree::{Base, Lambda, Pattern, UseItems, AST},
+        tree::{Base, Pattern, TypeDeclBody, UseItems, AST},
     },
     prelude::{prelude_source, std_concurrency_source, tokens_reference_std_concurrency},
     vm::{
@@ -68,9 +72,16 @@ pub struct Session {
     values: BTreeMap<String, Data>,
     mutable_names: HashSet<String>,
     macros: MacroModule,
-    /// Committed `type` ADT/alias declarations re-injected into subsequent
-    /// prompt wrappers so `extend My-Adt with Proto` resolves all constructors.
-    type_decls: Vec<Spanned<AST>>,
+    /// Committed declaration prompt sources containing `type`, `trait`, `impl`,
+    /// or constrained polymorphic function definitions, re-parsed into each
+    /// prompt's symbol table when static trait elaboration is needed.
+    decl_sources: Vec<Arc<Source>>,
+    /// Maps declared ADT constructor names (`"Boxed-Val"`) to their ADT name (`"Boxed"`).
+    adt_ctors: HashMap<String, String>,
+    /// Trait and trait-method names currently declared in the session.
+    trait_bound_names: HashSet<String>,
+    /// Constrained polymorphic function names persisted across prompts.
+    constrained_fn_names: HashSet<String>,
     /// Committed declaration sources kept purely for zero-execution static
     /// `:type` inference across prompts.
     type_history: Vec<Arc<Source>>,
@@ -147,6 +158,10 @@ impl Session {
         self.values.clear();
         self.mutable_names.clear();
         self.macros = MacroModule::default();
+        self.decl_sources.clear();
+        self.adt_ctors.clear();
+        self.trait_bound_names.clear();
+        self.constrained_fn_names.clear();
         self.type_history.clear();
     }
 
@@ -345,8 +360,10 @@ impl Session {
         // `f: T = pat -> ...`).
         let mut newly_bound: BTreeMap<String, bool> = BTreeMap::new();
         let mut top_level_lambda_defs: HashSet<String> = HashSet::new();
-        let mut new_type_decls: Vec<Spanned<AST>> = Vec::new();
+        let mut new_adt_ctors: Vec<(String, String)> = Vec::new();
+        let mut new_trait_names: Vec<String> = Vec::new();
         let mut introduced_decls = false;
+        let mut prompt_has_traits = false;
 
         for stmt in &stmts {
             match &stmt.item {
@@ -368,18 +385,25 @@ impl Session {
                 AST::Base(Base::Effect(_, name)) => {
                     newly_bound.insert(name.clone(), false);
                 }
-                AST::Base(Base::Protocol(decl)) => {
-                    newly_bound.insert(decl.name.clone(), false);
+                AST::Base(Base::Trait(decl)) => {
+                    introduced_decls = true;
+                    prompt_has_traits = true;
+                    new_trait_names.push(decl.name.clone());
                     for m in &decl.methods {
-                        newly_bound.insert(m.name.clone(), false);
+                        new_trait_names.push(m.name.clone());
                     }
                 }
-                AST::Base(Base::TypeDecl(_)) => {
+                AST::Base(Base::TypeDecl(td)) => {
                     introduced_decls = true;
-                    new_type_decls.push(stmt.clone());
+                    if let TypeDeclBody::Adt(variants) = &td.body {
+                        for v in variants {
+                            new_adt_ctors.push((v.name.clone(), td.name.clone()));
+                        }
+                    }
                 }
-                AST::Base(Base::Extend { .. }) => {
+                AST::Base(Base::Impl(_)) => {
                     introduced_decls = true;
+                    prompt_has_traits = true;
                 }
                 AST::Base(Base::Use(spec)) => {
                     if let UseItems::Named(entries) = &spec.items {
@@ -394,9 +418,66 @@ impl Session {
             }
         }
 
+        // Re-parse persisted `type`, `trait`, `impl`, and constrained function
+        // declarations directly into this prompt's `symbols` table when static
+        // traits are active so SharedSymbols never alias across prompts.
+        let needs_trait_context = prompt_has_traits || !self.trait_bound_names.is_empty();
+        let mut hist_type_decls: Vec<Spanned<AST>> = Vec::new();
+        let mut hist_trait_and_impl_decls: Vec<Spanned<AST>> = Vec::new();
+        if needs_trait_context && !self.decl_sources.is_empty() {
+            let mut hist_impl_counter = 0usize;
+            for decl_src in &self.decl_sources {
+                let d_toks = Lexer::lex(Arc::clone(decl_src))?;
+                let d_tree = Reader::read(d_toks)?;
+                let (d_expanded, _) = Expander::expand_with_env(d_tree, &self.macros)?;
+                let d_ast = Parser::parse_with_symbols(d_expanded, &mut symbols)?;
+                let d_stmts = match d_ast.item {
+                    AST::Base(Base::Block(s)) => s,
+                    other => vec![Spanned::new(other, d_ast.span)],
+                };
+                let d_sym_to_name: HashMap<SharedSymbol, String> =
+                    symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
+                for s in d_stmts {
+                    match s.item {
+                        AST::Base(Base::TypeDecl(_)) => hist_type_decls.push(s),
+                        AST::Base(Base::Trait(_)) => hist_trait_and_impl_decls.push(s),
+                        AST::Base(Base::Impl(mut imp)) => {
+                            let uniq_name = format!(
+                                "__impl_{}_hist_{}",
+                                imp.trait_name, hist_impl_counter
+                            );
+                            hist_impl_counter += 1;
+                            imp.dict_sym = intern_sym(&mut symbols, &uniq_name);
+                            imp.dict_field_name = uniq_name;
+                            hist_trait_and_impl_decls
+                                .push(Spanned::new(AST::Base(Base::Impl(imp)), s.span));
+                        }
+                        AST::Base(Base::Assign(ref pat, _)) => {
+                            let mut unwrapped = &pat.item;
+                            while let Pattern::Typed(inner, _) = unwrapped {
+                                unwrapped = &inner.item;
+                            }
+                            if let Pattern::Symbol(psym) = unwrapped {
+                                if let Some(name) = d_sym_to_name.get(psym) {
+                                    if self.constrained_fn_names.contains(name)
+                                        && !top_level_lambda_defs.contains(name)
+                                    {
+                                        hist_trait_and_impl_decls.push(s);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         // Build wrapper lambda:
         // `__repl_env -> {
+        //     <persisted type decls>
         //     <unpack persisted bindings>
+        //     <persisted trait/impl/constrained fn decls>
         //     <user statements>
         //     (__repl_result, { <updated bindings> })
         // }`
@@ -404,13 +485,15 @@ impl Session {
         let res_sym = intern_sym(&mut symbols, "__repl_result");
 
         let mut wrapper_stmts: Vec<Spanned<AST>> = Vec::new();
-        // Re-register committed ADT/alias declarations so `extend My-Adt with Proto`
-        // in later prompts knows every constructor tag without re-evaluating values.
-        wrapper_stmts.extend(self.type_decls.iter().cloned());
+        wrapper_stmts.extend(hist_type_decls);
         for name in self.values.keys() {
-            // Skip pre-loading a name being redefined as a top-level function
-            // so recursive self-calls bind to the new definition.
-            if top_level_lambda_defs.contains(name) {
+            // Skip pre-loading names redefined as top-level functions or
+            // re-injected as static traits/constrained functions.
+            if top_level_lambda_defs.contains(name)
+                || (needs_trait_context
+                    && (self.trait_bound_names.contains(name)
+                        || self.constrained_fn_names.contains(name)))
+            {
                 continue;
             }
             let var_sym = intern_sym(&mut symbols, name);
@@ -427,6 +510,7 @@ impl Session {
             };
             wrapper_stmts.push(Spanned::new(AST::Base(bind_node), user_span.clone()));
         }
+        wrapper_stmts.extend(hist_trait_and_impl_decls);
 
         let last_stmt = stmts.pop().unwrap();
         wrapper_stmts.extend(stmts);
@@ -439,8 +523,8 @@ impl Session {
                     | Base::MutAssign(_, _)
                     | Base::Effect(_, _)
                     | Base::TypeDecl(_)
-                    | Base::Protocol(_)
-                    | Base::Extend { .. }
+                    | Base::Trait(_)
+                    | Base::Impl(_)
                     | Base::Use(_)
             )
         );
@@ -463,45 +547,36 @@ impl Session {
 
         // Export every newly bound name PLUS every previously persisted `mut`
         // variable (in case the snippet mutated it via `:=`).
-        let mut export_names: BTreeMap<String, ()> = BTreeMap::new();
+        let mut export_names_map: BTreeMap<String, ()> = BTreeMap::new();
         for name in newly_bound.keys() {
-            export_names.insert(name.clone(), ());
+            if !self.trait_bound_names.contains(name)
+                && !new_trait_names.iter().any(|t| t == name)
+            {
+                export_names_map.insert(name.clone(), ());
+            }
         }
         for name in &self.mutable_names {
-            export_names.insert(name.clone(), ());
+            export_names_map.insert(name.clone(), ());
         }
+        let export_names: Vec<String> = export_names_map.into_keys().collect();
 
-        let mut export_fields = Vec::with_capacity(export_names.len());
-        for name in export_names.keys() {
-            let sym = intern_sym(&mut symbols, name);
-            export_fields.push((
-                name.clone(),
-                Spanned::new(AST::Base(Base::Symbol(sym)), user_span.clone()),
-            ));
+        let mut global_tys = BTreeMap::new();
+        if needs_trait_context {
+            global_tys.insert(
+                "__repl_env".to_string(),
+                infer_session_env_ty(&self.values, &self.adt_ctors),
+            );
         }
-
-        let out_tuple = Spanned::new(
-            AST::Base(Base::Tuple(vec![
-                Spanned::new(AST::Base(Base::Symbol(res_sym)), user_span.clone()),
-                Spanned::new(AST::Base(Base::Record(export_fields)), user_span.clone()),
-            ])),
+        let (outer_lambda, newly_constrained) = compile_session_wrapper(
+            wrapper_stmts,
+            export_names,
+            env_sym,
+            res_sym,
             user_span.clone(),
-        );
-        wrapper_stmts.push(out_tuple);
-
-        let wrapper_body = Spanned::new(AST::Base(Base::Block(wrapper_stmts)), user_span.clone());
-        let wrapper_lambda = Spanned::new(
-            AST::Lambda(Lambda::new(
-                Spanned::new(Pattern::Symbol(env_sym), user_span.clone()),
-                wrapper_body,
-            )),
-            user_span.clone(),
-        );
-
-        let outer_lambda = match float_spans {
-            Some(spans) => compile_ast_with_float_spans(wrapper_lambda, symbols, spans)?,
-            None => compile_ast(wrapper_lambda, symbols)?,
-        };
+            symbols,
+            &global_tys,
+            float_spans,
+        )?;
         let wrapper_closure = match Fiber::init(Closure::wrap(outer_lambda)).eval()? {
             Data::Closure(c) => *c,
             other => unreachable!("Expected compiled REPL wrapper Closure, found {:?}", other),
@@ -555,13 +630,32 @@ impl Session {
             other => unreachable!("Expected REPL (result, exports) Tuple, found {:?}", other),
         };
 
-        if !new_type_decls.is_empty() {
-            self.type_decls.extend(new_type_decls);
+        let mut newly_constrained_user: Vec<String> = Vec::new();
+        for cname in newly_constrained {
+            if newly_bound.contains_key(&cname) {
+                newly_constrained_user.push(cname);
+            }
         }
+        for (ctor, adt) in new_adt_ctors {
+            self.adt_ctors.insert(ctor, adt);
+        }
+        for tname in new_trait_names {
+            self.trait_bound_names.insert(tname);
+        }
+        let had_decl_to_persist = introduced_decls || !newly_constrained_user.is_empty();
+        for cname in newly_constrained_user {
+            self.constrained_fn_names.insert(cname);
+        }
+        if had_decl_to_persist {
+            self.decl_sources.push(Arc::clone(&source));
+        }
+
         let introduced_bindings =
             !newly_bound.is_empty() || !new_macros.is_empty() || introduced_decls;
         for (k, v) in updated_map.iter() {
-            self.values.insert(k.clone(), v.clone());
+            if !self.constrained_fn_names.contains(k) {
+                self.values.insert(k.clone(), v.clone());
+            }
         }
         for (name, is_mut) in newly_bound {
             if is_mut {
@@ -667,5 +761,106 @@ fn merge_macro_module(target: &mut MacroModule, incoming: MacroModule) {
     }
     for (k, sub) in incoming.submodules {
         target.submodules.insert(k, sub);
+    }
+}
+
+/// Derives a template `Ty::Record` describing persisted [`Session`] bindings so
+/// static trait resolution works seamlessly on previously bound values (such as
+/// `Int`, `String`, records, lists, and declared ADT values) and standard
+/// prelude higher-order functions (`map`, `filter`, `fold`, etc.).
+fn infer_session_env_ty(
+    values: &BTreeMap<String, Data>,
+    adt_ctors: &HashMap<String, String>,
+) -> Ty {
+    let mut fields = BTreeMap::new();
+    for (name, val) in values {
+        let ty = match name.as_str() {
+            "map" => {
+                let a = Ty::Var(TyVarId(1));
+                let b = Ty::Var(TyVarId(2));
+                let f = Ty::Function {
+                    arg: Box::new(a.clone()),
+                    ret: Box::new(b.clone()),
+                    effect: EffectRow::Var(RowVarId(1)),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![f, Ty::List(Box::new(a))])),
+                    ret: Box::new(Ty::List(Box::new(b))),
+                    effect: EffectRow::Var(RowVarId(1)),
+                }
+            }
+            "filter" => {
+                let a = Ty::Var(TyVarId(1));
+                let p = Ty::Function {
+                    arg: Box::new(a.clone()),
+                    ret: Box::new(Ty::Bool),
+                    effect: EffectRow::Var(RowVarId(1)),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![p, Ty::List(Box::new(a.clone()))])),
+                    ret: Box::new(Ty::List(Box::new(a))),
+                    effect: EffectRow::Var(RowVarId(1)),
+                }
+            }
+            "fold" => {
+                let acc = Ty::Var(TyVarId(1));
+                let a = Ty::Var(TyVarId(2));
+                let step = Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![acc.clone(), a.clone()])),
+                    ret: Box::new(acc.clone()),
+                    effect: EffectRow::Var(RowVarId(1)),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Tuple(vec![acc.clone(), step, Ty::List(Box::new(a))])),
+                    ret: Box::new(acc),
+                    effect: EffectRow::Var(RowVarId(1)),
+                }
+            }
+            _ => infer_data_template_ty(val, adt_ctors),
+        };
+        fields.insert(name.clone(), ty);
+    }
+    Ty::Record(FieldRow::from_fields(fields, None))
+}
+
+fn infer_data_template_ty(data: &Data, adt_ctors: &HashMap<String, String>) -> Ty {
+    match data {
+        Data::Unit => Ty::Unit,
+        Data::Integer(_) => Ty::Int,
+        Data::Float(_) => Ty::Float,
+        Data::Rat(_) => Ty::Rat,
+        Data::Boolean(_) => Ty::Bool,
+        Data::String(_) => Ty::String,
+        Data::Bytes(_) => Ty::Bytes,
+        Data::FloatArray(_) => Ty::FloatArray,
+        Data::Regex(_) => Ty::Regex,
+        Data::Tuple(elems) => Ty::Tuple(
+            elems
+                .iter()
+                .map(|e| infer_data_template_ty(e, adt_ctors))
+                .collect(),
+        ),
+        Data::List(elems) => {
+            let elem_ty = elems
+                .first()
+                .map(|e| infer_data_template_ty(e, adt_ctors))
+                .unwrap_or(Ty::Var(TyVarId(0)));
+            Ty::List(Box::new(elem_ty))
+        }
+        Data::Record(map) => {
+            let fields = map
+                .iter()
+                .map(|(k, v)| (k.clone(), infer_data_template_ty(v, adt_ctors)))
+                .collect();
+            Ty::Record(FieldRow::from_fields(fields, None))
+        }
+        Data::Label(lbl) => {
+            if let Some(adt_name) = adt_ctors.get(lbl.0.as_str()) {
+                Ty::Named(adt_name.clone(), Vec::new())
+            } else {
+                Ty::Var(TyVarId(0))
+            }
+        }
+        _ => Ty::Var(TyVarId(0)),
     }
 }

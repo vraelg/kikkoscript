@@ -386,7 +386,9 @@ pub(crate) fn typecheck_with_prelude_and_floats(
         let (combined, symbols) = build_source_with_prelude_ast(source)?;
         let cst = Desugarer::desugar(combined)?;
         let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-        Unifier::check_with_global_tys_and_resolutions(&sst, &meta, &BTreeMap::new())
+        let (inferred, float_spans, _, _) =
+            Unifier::check_with_global_tys_and_resolutions(&sst, &meta, &BTreeMap::new())?;
+        Ok((inferred, float_spans))
     }
 }
 

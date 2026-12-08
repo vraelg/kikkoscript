@@ -76,6 +76,21 @@ pub enum TypeExpr {
     Named(String, Vec<Spanned<TypeExpr>>),
     /// Explicit set-theoretic union type annotation (`Int | String`, `String | [String]`).
     Union(Vec<Spanned<TypeExpr>>),
+    /// Qualified single-parameter trait constraint annotation
+    /// (`Describe a => a -> String`, `(Describe a, Size b) => (a, b) -> String`).
+    Constrained {
+        constraints: Vec<TraitConstraint>,
+        ty: Box<Spanned<TypeExpr>>,
+    },
+}
+
+/// A single single-parameter trait constraint (`Describe a`) appearing before
+/// `=>` in a constrained `impl` header or qualified type annotation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitConstraint {
+    pub trait_name: String,
+    pub type_var: SharedSymbol,
+    pub span: Span,
 }
 
 /// A single constructor arm inside `type Name a ... = | Ctor Payload`.
@@ -168,20 +183,38 @@ pub struct RestartArm<T, S> {
     pub body: T,
 }
 
-/// A single method signature inside `protocol Name = { method: Type, ... }`.
+/// A single method signature inside `trait Name a = { method: Type, ... }`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ProtocolMethodSig<S> {
+pub struct TraitMethodSig<S> {
     pub name: String,
     pub sym: Spanned<S>,
     pub ty: Spanned<TypeExpr>,
 }
 
-/// An open protocol declaration (`protocol Name = { m1: T1, ... }`).
+/// A static single-parameter trait declaration (`trait Describe a = { describe: a -> String }`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct ProtocolDecl<S> {
+pub struct TraitDecl<S> {
     pub name: String,
     pub sym: Spanned<S>,
-    pub methods: Vec<ProtocolMethodSig<S>>,
+    pub param: SharedSymbol,
+    pub param_name: String,
+    pub methods: Vec<TraitMethodSig<S>>,
+}
+
+/// A static trait implementation (`impl [Constraints =>] Trait Target = { m = fn, ... }`),
+/// elaborated at compile time into a pure lexical record-of-functions dictionary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplDecl<T, S> {
+    pub constraints: Vec<TraitConstraint>,
+    pub trait_name: String,
+    pub trait_span: Span,
+    pub target: Spanned<TypeExpr>,
+    /// Hidden lexical symbol holding this impl's compiled dictionary record (or
+    /// dictionary constructor closure when `constraints` is non-empty).
+    pub dict_sym: S,
+    /// Export field name (`__impl_<Trait>_<n>`) for module record lookup.
+    pub dict_field_name: String,
+    pub methods: Vec<(String, Span, T)>,
 }
 
 /// What bindings a `use` import brings into the current lexical scope.
@@ -262,16 +295,11 @@ pub enum Base<T, S> {
     Builtin(Builtin),
     /// Named algebraic data type or type alias declaration (`type Tree a = ...`).
     TypeDecl(TypeDecl),
-    /// Lexically scoped open protocol declaration (`protocol Name = { ... }`).
-    Protocol(ProtocolDecl<S>),
-    /// Extends a built-in type, declared ADT, or nominal label with a protocol
-    /// (`extend Target with Proto { method = fn, ... }`).
-    Extend {
-        target: String,
-        target_span: Span,
-        protocol: Box<T>,
-        methods: Vec<(String, T)>,
-    },
+    /// Static single-parameter trait declaration (`trait Describe a = { ... }`).
+    Trait(Box<TraitDecl<S>>),
+    /// Static trait implementation (`impl [C =>] Trait Target = { method = fn, ... }`),
+    /// elaborated into a pure lexical record-of-functions dictionary at compile time.
+    Impl(Box<ImplDecl<T, S>>),
     /// Optional inline type ascription (`expr: Type`), verified by `Unifier`
     /// and erased cleanly during bytecode generation.
     TypeAscribe(Box<T>, Spanned<TypeExpr>),
@@ -350,6 +378,7 @@ pub enum Sugar<T> {
     OpenRecord(Vec<(String, T)>), // `{ x: Int, .. }` open structural record type
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
     TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
+    TypeConstrained(Box<T>, Box<T>), // `Trait a => Ty` in type annotation position
     EffectRow(TypeEffectRow),  // `/ {}`, `/ <>`, `/ <Ask>`, `/ <Ask | e>` in type position
     Is(Box<T>, Box<T>),    // expr, type
     Comp(Box<T>, Box<T>),  // arg, function
@@ -711,6 +740,14 @@ impl TypeExpr {
                 collect_union(*rhs, &mut members)?;
                 TypeExpr::Union(members)
             }
+            AST::Sugar(Sugar::TypeConstrained(lhs, rhs)) => {
+                let constraints = parse_trait_constraints(*lhs)?;
+                let body = TypeExpr::try_from_ast(*rhs)?;
+                TypeExpr::Constrained {
+                    constraints,
+                    ty: Box::new(body),
+                }
+            }
             AST::Base(Base::BinOp(BinOp::Div, lhs, eff_ast)) => {
                 let lhs_ty = TypeExpr::try_from_ast(*lhs)?;
                 let effs = parse_effect_list(*eff_ast)?;
@@ -792,6 +829,69 @@ impl TypeExpr {
             }
         };
         Ok(Spanned::new(ty, span))
+    }
+}
+
+/// Parses one or more single-parameter trait constraints on the LHS of `=>`,
+/// e.g. `Describe a` or `(Describe a, Size b)`.
+pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>, (String, Span)> {
+    fn parse_one(node: Spanned<AST>) -> Result<TraitConstraint, (String, Span)> {
+        let span = node.span.clone();
+        match node.item {
+            AST::Sugar(Sugar::Group(inner)) => parse_one(*inner),
+            AST::Sugar(Sugar::Form(mut items)) if items.len() == 2 => {
+                let head = items.remove(0);
+                let arg = items.remove(0);
+                let trait_name = match head.item {
+                    AST::Base(Base::Label(_, name)) => name,
+                    _ => {
+                        return Err((
+                            "Trait constraint must start with a capitalized trait name (e.g. `Describe a`)"
+                                .into(),
+                            head.span,
+                        ))
+                    }
+                };
+                let type_var = match arg.item {
+                    AST::Base(Base::Symbol(sym)) => sym,
+                    _ => {
+                        return Err((
+                            "Trait constraint argument must be a lowercase type variable (e.g. `Describe a`)"
+                                .into(),
+                            arg.span,
+                        ))
+                    }
+                };
+                Ok(TraitConstraint {
+                    trait_name,
+                    type_var,
+                    span,
+                })
+            }
+            _ => Err((
+                "Expected a trait constraint like `Describe a` or `(Describe a, Size b)` before `=>`"
+                    .into(),
+                span,
+            )),
+        }
+    }
+
+    match ast.item {
+        AST::Sugar(Sugar::Group(inner)) => parse_trait_constraints(*inner),
+        AST::Base(Base::Tuple(elems)) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for elem in elems {
+                out.push(parse_one(elem)?);
+            }
+            if out.is_empty() {
+                return Err((
+                    "Expected at least one trait constraint before `=>`".into(),
+                    ast.span,
+                ));
+            }
+            Ok(out)
+        }
+        other => Ok(vec![parse_one(Spanned::new(other, ast.span))?]),
     }
 }
 

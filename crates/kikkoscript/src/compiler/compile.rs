@@ -49,7 +49,7 @@ use crate::{
         symbol::UniqueSymbol,
         tree::{
             Base, BinOp, HandleArmMatch, MatchArm, Pattern, ScopedHandle, ScopedLambda,
-            ScopedModule, ScopedRestart, TypeDeclBody, UnaryOp, SST,
+            ScopedModule, ScopedRestart, UnaryOp, SST,
         },
     },
 };
@@ -75,8 +75,6 @@ pub struct Compiler {
     move_plan: MovePlan,
     /// Preorder count of `Base::Symbol` nodes visited in the current scope.
     sym_visit_count: usize,
-    /// Declared ADT constructor lists in this lexical scope (for `extend Adt with Proto`).
-    adt_ctors: HashMap<String, Vec<String>>,
     /// Span keys `(source_ptr, offset, len)` of `Lit::Decimal` literals that
     /// type-inference constrained to `Ty::Float` (all others lower to exact `Rat`).
     decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
@@ -115,20 +113,8 @@ impl Compiler {
             load_self_candidates: HashSet::new(),
             move_plan: MovePlan::default(),
             sym_visit_count: 0,
-            adt_ctors: HashMap::new(),
             decimal_float_spans,
         }
-    }
-
-    fn lookup_adt_ctors(&self, name: &str) -> Option<Vec<String>> {
-        let mut cur = Some(self);
-        while let Some(comp) = cur {
-            if let Some(ctors) = comp.adt_ctors.get(name) {
-                return Some(ctors.clone());
-            }
-            cur = comp.enclosing.as_deref();
-        }
-        None
     }
 
     /// Analyzes the current scope's `SST` for recursive closure cycles (ADR-0003):
@@ -276,65 +262,14 @@ impl Compiler {
                 self.lambda.emit_bytes(&mut split_number(index));
                 Ok(())
             }
-            // Type declarations & ascriptions are statically verified in `Unifier`
-            // and erased here with zero runtime overhead (while recording ADT
-            // constructor lists so `extend Adt with Proto` registers all variants).
-            SST::Base(Base::TypeDecl(td)) => {
-                if let TypeDeclBody::Adt(variants) = td.body {
-                    self.adt_ctors.insert(
-                        td.name,
-                        variants.into_iter().map(|v| v.name).collect(),
-                    );
-                }
+            // Type declarations and ascriptions are statically verified in `Unifier`
+            // and erased here with zero runtime overhead.
+            SST::Base(Base::TypeDecl(_)) => {
                 self.lit(Lit::Unit);
                 Ok(())
             }
-            SST::Base(Base::Protocol(decl)) => {
-                let name_idx = self.lambda.index_data(Data::string(decl.name));
-                self.lambda.emit(Opcode::Con);
-                self.lambda.emit_bytes(&mut split_number(name_idx));
-                self.lambda.emit(Opcode::Protocol);
-
-                for m in decl.methods {
-                    self.lambda.emit(Opcode::Copy);
-                    let m_idx = self.lambda.index_data(Data::string(m.name));
-                    self.lambda.emit(Opcode::Con);
-                    self.lambda.emit_bytes(&mut split_number(m_idx));
-                    self.lambda.emit(Opcode::ProtocolMethod);
-                    self.resolve_assign(m.sym.item);
-                }
-
-                self.resolve_assign(decl.sym.item);
-                self.lit(Lit::Unit);
-                Ok(())
-            }
-            SST::Base(Base::Extend {
-                target,
-                protocol,
-                methods,
-                ..
-            }) => {
-                self.walk(&protocol)?;
-                let tags: Vec<Data> = match self.lookup_adt_ctors(&target) {
-                    Some(ctors) => ctors.into_iter().map(Data::string).collect(),
-                    None => vec![Data::string(target)],
-                };
-                let tags_idx = self.lambda.index_data(Data::list(tags));
-                self.lambda.emit(Opcode::Con);
-                self.lambda.emit_bytes(&mut split_number(tags_idx));
-
-                let count = methods.len();
-                for (m_name, m_expr) in methods {
-                    let m_idx = self.lambda.index_data(Data::string(m_name));
-                    self.lambda.emit(Opcode::Con);
-                    self.lambda.emit_bytes(&mut split_number(m_idx));
-                    self.walk(&m_expr)?;
-                }
-
-                self.lambda.emit_span(&sst.span);
-                self.lambda.emit(Opcode::ExtendProtocol);
-                self.lambda.emit_bytes(&mut split_number(count));
-                Ok(())
+            SST::Base(Base::Trait(_) | Base::Impl(_)) => {
+                unreachable!("trait and impl declarations are elaborated before bytecode compilation")
             }
             SST::Base(Base::TypeAscribe(expr, _)) => self.walk(&expr),
         };
@@ -1376,17 +1311,15 @@ fn collect_writes_and_defs<'a>(
             Base::Effect(sym, _) => {
                 *write_counts.entry(*sym).or_insert(0) += 1;
             }
-            Base::Protocol(decl) => {
+            Base::Trait(decl) => {
                 *write_counts.entry(decl.sym.item).or_insert(0) += 1;
                 for m in &decl.methods {
                     *write_counts.entry(m.sym.item).or_insert(0) += 1;
                 }
             }
-            Base::Extend {
-                protocol, methods, ..
-            } => {
-                collect_writes_and_defs(protocol, scope, in_this_scope, write_counts, lambda_defs);
-                for (_, expr) in methods {
+            Base::Impl(decl) => {
+                *write_counts.entry(decl.dict_sym).or_insert(0) += 1;
+                for (_, _, expr) in &decl.methods {
                     collect_writes_and_defs(expr, scope, in_this_scope, write_counts, lambda_defs);
                 }
             }
@@ -1527,16 +1460,12 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::Effect(_, _)
             | Base::Builtin(_)
             | Base::TypeDecl(_)
-            | Base::Protocol(_)
+            | Base::Trait(_)
             | Base::Use(_) => false,
-            Base::Extend {
-                protocol, methods, ..
-            } => {
-                captures_in_nested_scopes(protocol, target)
-                    || methods
-                        .iter()
-                        .any(|(_, expr)| captures_in_nested_scopes(expr, target))
-            }
+            Base::Impl(decl) => decl
+                .methods
+                .iter()
+                .any(|(_, _, expr)| captures_in_nested_scopes(expr, target)),
             Base::Tuple(items) | Base::List(items) | Base::Block(items) => {
                 items.iter().any(|i| captures_in_nested_scopes(i, target))
             }

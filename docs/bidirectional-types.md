@@ -19,22 +19,31 @@ Unions are flattened, deduplicated, and canonically sorted (`A | B == B | A`,
 `A | A == A`, `(A | B) | C == A | B | C`).
 
 - **Strict value-type boundary**: Unions appear only in value types. Effect rows
-  remain strictly row-polymorphic (`<Ask, Condition | e>`) and never mix with
-  set-theoretic subtyping.
+  remain strictly row-polymorphic with explicit closed-pure (`/ {}` or `/ <>`),
+  exact closed (`/ <Ask>`, `/ <Ask, Write>`), and open polymorphic (`/ <Ask | e>`,
+  `/ <Ask | ..>`, `/ e`) annotations, plus covariant closed-effect subtyping so
+  narrower callbacks can safely enter wider effectful containers without
+  polluting their own inferred row.
 - **Zero implicit widening**: Without an explicit union annotation, branch
   mismatches (`if flag { 443 } else { "8080" }`) always fail in synthesis mode
   at the definition site.
+- **Static Single-Parameter Traits (`trait` / `impl`)**: Traits (`trait Describe a = { ... }`)
+  and constrained implementations (`impl Describe a => Describe (Tree a) = { ... }`)
+  are checked statically for coherence (rejecting duplicate/overlapping impls)
+  and rigid Skolem parametricity, then elaborated at compile time into plain
+  immutable records of functions with zero VM opcodes and zero mutable global state.
 
 ## 2. Subtyping Rules (`T1 <: T2`)
 
 When neither side contains a `Ty::Union`, `T1 <: T2` reduces directly to HM
-unification `T1 ~ T2`. Otherwise:
+unification `T1 ~ T2` (with covariant effect-row subtyping `E1 <: E2` on
+function types). Otherwise:
 
 | Rule | Condition |
 |---|---|
 | `U-Left` | `(A1 \| ... \| An) <: B` iff for every `i`, `Ai <: B` |
-| `U-Right` | `A <: (B1 \| ... \| Bn)` iff there exists `j` with `A <: Bj` (WAM undo-trail rollback, capped at backtracking depth `12`) |
-| `Fn` | `(A1 -> R1 / E1) <: (A2 -> R2 / E2)` iff `A2 <: A1` (contravariant), `R1 <: R2` (covariant), and `E1 ~ E2` |
+| `U-Right` | `A <: (B1 \| ... \| Bn)` iff there exists `j` with `A <: Bj` (two-pass non-polluting probe + transactional WAM undo-trail rollback, capped at backtracking depth `12`) |
+| `Fn` | `(A1 -> R1 / E1) <: (A2 -> R2 / E2)` iff `A2 <: A1` (contravariant), `R1 <: R2` (covariant), and `E1 <: E2` (covariant closed-effect subtyping) |
 | `Containers` | `[A] <: [B]`, `Set A <: Set B`, `Map K1 V1 <: Map K2 V2`, `(A1, ..., An) <: (B1, ..., Bn)`, and variants `[Tag A \| r]` are checked covariantly; declared ADTs (`Adt A1... <: Adt B1...`) check each type parameter by computed variance (`Covariant`, `Contravariant`, `Invariant`, or `Bivariant`) |
 | `Record` | `{ f: Ai \| r1 } <: { f: Bi \| r2 }` checks shared fields covariantly (`Ai <: Bi`), forbids extra fields when `r2` is closed, and requires all fields of `r2` |
 
