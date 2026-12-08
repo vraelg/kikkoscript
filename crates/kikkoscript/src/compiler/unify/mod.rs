@@ -217,11 +217,6 @@ impl Unifier {
         Ok(Self::check_with_global_tys_and_resolutions(sst, meta, &BTreeMap::new())?.0)
     }
 
-    /// Alias for [`Unifier::check`].
-    pub fn check_hybrid(sst: &Spanned<SST>, meta: &HoistMeta) -> Result<InferredType, Syntax> {
-        Self::check(sst, meta)
-    }
-
     /// Infers and verifies the static type and residual effect row of a hoisted
     /// [`SST`] program with statically typed host globals (from `Host::with_fn`,
     /// `Host::with_value`, `Host::with_user_data`, and `HostModule`).

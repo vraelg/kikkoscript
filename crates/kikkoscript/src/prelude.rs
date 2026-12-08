@@ -395,11 +395,6 @@ pub fn typecheck_with_prelude(source: Arc<Source>) -> Result<InferredType, Synta
     Ok(typecheck_with_prelude_and_floats(source)?.0)
 }
 
-/// Alias for [`typecheck_with_prelude`].
-pub fn typecheck_with_prelude_hybrid(source: Arc<Source>) -> Result<InferredType, Syntax> {
-    typecheck_with_prelude(source)
-}
-
 /// Statically type-checks and compiles `source` with the standard prelude.
 pub fn compile_with_prelude_checked(
     source: Arc<Source>,
@@ -420,11 +415,6 @@ pub fn compile_module_tree_with_prelude(module: &Module) -> Result<Arc<Lambda>, 
 pub fn typecheck_module_with_prelude(module: &Module) -> Result<InferredType, Syntax> {
     let (combined, symbols) = build_module_with_prelude_ast(module)?;
     typecheck_ast(combined, symbols)
-}
-
-/// Alias for [`typecheck_module_with_prelude`].
-pub fn typecheck_module_with_prelude_hybrid(module: &Module) -> Result<InferredType, Syntax> {
-    typecheck_module_with_prelude(module)
 }
 
 /// Statically type-checks and compiles a multi-file [`Module`] tree with the

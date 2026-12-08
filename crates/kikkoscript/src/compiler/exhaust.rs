@@ -28,7 +28,25 @@ use crate::{
 #[derive(Debug, Clone)]
 enum Pat {
     Wildcard,
+    /// Pure type-predicate union guard (e.g. `| s if is-string s -> ...` or
+    /// `| x if not (is-int x) -> ...`) that matches any value belonging to
+    /// one of `matched_members`.
+    TypeGuard(Vec<Ty>),
     Ctor { ctor: Ctor, args: Vec<Pat> },
+}
+
+/// Optional Hybrid B union type-guard coverage metadata for a single `match` arm.
+#[derive(Debug, Clone)]
+pub(crate) enum ArmGuardKind {
+    /// Standard pattern arm (unguarded or guarded by an arbitrary runtime predicate).
+    Normal,
+    /// Arm whose guard is a pure type-predicate test (`is-* x` or `not (is-* x)`)
+    /// matching `matched_members` unconditionally.
+    PureTypeGuard(Vec<Ty>),
+    /// Arm whose guard narrows via `and (is-* x) extra_cond`: only matches
+    /// `matched_members` for dead-arm checking, but cannot satisfy exhaustiveness
+    /// because `extra_cond` may evaluate to `False`.
+    PartialTypeGuard(Vec<Ty>),
 }
 
 /// Canonical head constructor for pattern matrix specialization.
@@ -41,10 +59,14 @@ enum Ctor {
     Float(u64),
     /// Exact normalized rational `(num, den)` for `Rat` / `Decimal` patterns.
     Rat(i128, u128),
+    /// Compiled regex literal (formatted as `Qr...{...}`).
+    Regex(String),
     String(String),
     Tuple(usize),
     ListNil,
     ListCons,
+    /// Spread-only list pattern `[..r]` (matches any runtime list, never non-lists).
+    ListAny,
     /// Product over a fixed sorted set of record field names for this column.
     Record(Vec<String>),
     /// Nominal label or declared ADT constructor (payload arity = 1, or 0 for
@@ -60,10 +82,12 @@ impl Ctor {
             | Ctor::Int(_)
             | Ctor::Float(_)
             | Ctor::Rat(_, _)
+            | Ctor::Regex(_)
             | Ctor::String(_)
             | Ctor::ListNil => 0,
             Ctor::Tuple(n) => *n,
             Ctor::ListCons => 2,
+            Ctor::ListAny => 1,
             Ctor::Record(fields) => fields.len(),
             Ctor::Label(_) => 1,
         }
@@ -84,13 +108,34 @@ pub(crate) fn check_match<T, F>(
 where
     F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
 {
+    let guard_kinds = vec![ArmGuardKind::Normal; arms.len()];
+    check_match_with_guards(arms, &guard_kinds, scrut_ty, match_span, resolve_adt_ctors)
+}
+
+/// Unified Maranget pattern-matrix redundancy and exhaustiveness checker for
+/// both standard HM scrutinees and Hybrid B `Ty::Union` scrutinees (including
+/// pure `is-*` / `not (is-*)` type-predicate arms and arbitrarily nested unions).
+pub(crate) fn check_match_with_guards<T, F>(
+    arms: &[MatchArm<T, UniqueSymbol>],
+    guard_kinds: &[ArmGuardKind],
+    scrut_ty: &Ty,
+    match_span: &Span,
+    resolve_adt_ctors: &mut F,
+) -> Result<(), Syntax>
+where
+    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+{
     let mut matrix: Vec<Vec<Pat>> = Vec::with_capacity(arms.len());
     let col_tys = vec![scrut_ty.clone()];
     let mut steps = 0usize;
 
-    for arm in arms {
-        let pat = lower_pattern(&arm.pattern.item);
-        let row = vec![pat.clone()];
+    for (arm, guard_kind) in arms.iter().zip(guard_kinds.iter()) {
+        let (pat, contributes_coverage) = match guard_kind {
+            ArmGuardKind::PureTypeGuard(matched) => (Pat::TypeGuard(matched.clone()), true),
+            ArmGuardKind::PartialTypeGuard(matched) => (Pat::TypeGuard(matched.clone()), false),
+            ArmGuardKind::Normal => (lower_pattern(&arm.pattern.item), arm.guard.is_none()),
+        };
+        let row = vec![pat];
 
         let useful = is_useful(&matrix, &row, &col_tys, resolve_adt_ctors, &mut steps).map_err(
             |()| {
@@ -110,11 +155,65 @@ where
             ));
         }
 
-        // Guarded arms (`| pat if cond -> ...`) may fail at runtime, so they
-        // never contribute unconditional coverage to the exhaustiveness matrix.
-        if arm.guard.is_none() {
+        if contributes_coverage {
             matrix.push(row);
         }
+    }
+
+    // For top-level union scrutinees, check each union member individually so
+    // non-exhaustiveness errors identify either the exact concrete missing
+    // pattern (e.g. `(True, False)`) or the exact unhandled union member type
+    // (e.g. `String`).
+    if let Ty::Union(members) = scrut_ty {
+        let mut missing_members: Vec<String> = Vec::new();
+        for member in members {
+            let sub_mat = filter_matrix_for_member(&matrix, member, resolve_adt_ctors);
+            let witness_opt = find_witness(
+                &sub_mat,
+                &[Pat::Wildcard],
+                core::slice::from_ref(member),
+                resolve_adt_ctors,
+                &mut steps,
+            )
+            .map_err(|()| {
+                Syntax::error(
+                    "Match exhaustiveness/redundancy check exceeded complexity limit",
+                    match_span,
+                )
+            })?;
+            if let Some(mut witnesses) = witness_opt {
+                let witness = witnesses.pop().unwrap_or(Pat::Wildcard);
+                if matches!(witness, Pat::Wildcard) {
+                    missing_members.push(member.to_string());
+                } else {
+                    let rendered = format_witness(&witness, member, resolve_adt_ctors);
+                    let hint = format!(
+                        "Add a matching arm such as `| {} -> ...` (or a wildcard `| _ -> ...`)",
+                        rendered
+                    );
+                    return Err(Syntax::error_with_note(
+                        &format!(
+                            "Non-exhaustive match on union: pattern `{}` is not covered for `{}`",
+                            rendered, member
+                        ),
+                        Note::new_with_hint(&hint, match_span),
+                    ));
+                }
+            }
+        }
+        if !missing_members.is_empty() {
+            return Err(Syntax::error_with_note(
+                &format!(
+                    "Non-exhaustive match on union: unhandled type(s): {}",
+                    missing_members.join(", ")
+                ),
+                Note::new_with_hint(
+                    "Add arms handling each remaining union member (or a catch-all `| _ -> ...`)",
+                    match_span,
+                ),
+            ));
+        }
+        return Ok(());
     }
 
     let witness_opt =
@@ -144,6 +243,53 @@ where
     }
 
     Ok(())
+}
+
+/// Computes which members of a `Ty::Union` are still NOT fully covered after
+/// applying `covered_arms` (each either an unguarded `Pattern` or a pure
+/// `TypeGuard`), using the Maranget pattern-matrix engine directly.
+///
+/// Used by Hybrid B union `match` typing so flow-sensitive Castagna subtraction
+/// automatically narrows later binder/wildcard arms after multi-arm structural
+/// coverage (for example `(True, True)`, `(True, False)`, `(False, _)` fully
+/// subtracts `(Bool, Bool)` from `(Bool, Bool) | String`).
+pub(crate) fn uncovered_union_members<F>(
+    covered_arms: &[(&Pattern<UniqueSymbol>, &ArmGuardKind)],
+    members: &[Ty],
+    resolve_adt_ctors: &mut F,
+) -> Result<Vec<Ty>, ()>
+where
+    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+{
+    let mut matrix: Vec<Vec<Pat>> = Vec::with_capacity(covered_arms.len());
+    for (pat, kind) in covered_arms {
+        match kind {
+            ArmGuardKind::PureTypeGuard(matched) => {
+                matrix.push(vec![Pat::TypeGuard(matched.clone())]);
+            }
+            ArmGuardKind::PartialTypeGuard(_) => {}
+            ArmGuardKind::Normal => {
+                matrix.push(vec![lower_pattern(pat)]);
+            }
+        }
+    }
+
+    let mut steps = 0usize;
+    let mut uncovered = Vec::new();
+    for member in members {
+        let sub_mat = filter_matrix_for_member(&matrix, member, resolve_adt_ctors);
+        let witness = find_witness(
+            &sub_mat,
+            &[Pat::Wildcard],
+            core::slice::from_ref(member),
+            resolve_adt_ctors,
+            &mut steps,
+        )?;
+        if witness.is_some() {
+            uncovered.push(member.clone());
+        }
+    }
+    Ok(uncovered)
 }
 
 /// Converts a KikkoScript surface [`Pattern`] into a normalized [`Pat`].
@@ -176,7 +322,10 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
                 ctor: Ctor::Rat(pair.0.num(), pair.0.den()),
                 args: Vec::new(),
             },
-            Lit::Regex(_) => Pat::Wildcard,
+            Lit::Regex(rx) => Pat::Ctor {
+                ctor: Ctor::Regex(rx.to_string()),
+                args: Vec::new(),
+            },
             Lit::String(s) => Pat::Ctor {
                 ctor: Ctor::String(s.clone()),
                 args: Vec::new(),
@@ -191,6 +340,18 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
             args: elems.iter().map(|e| lower_pattern(&e.item)).collect(),
         },
         Pattern::List { head, rest } => {
+            if head.is_empty() {
+                return match rest {
+                    Some(r) => Pat::Ctor {
+                        ctor: Ctor::ListAny,
+                        args: vec![lower_pattern(&r.item)],
+                    },
+                    None => Pat::Ctor {
+                        ctor: Ctor::ListNil,
+                        args: Vec::new(),
+                    },
+                };
+            }
             let mut acc = match rest {
                 Some(r) => lower_pattern(&r.item),
                 None => Pat::Ctor {
@@ -424,6 +585,103 @@ where
     Ok(find_witness(matrix, vec, col_tys, resolve_adt_ctors, steps)?.is_some())
 }
 
+/// Returns `true` iff a value of concrete non-union type `member` can match
+/// constructor `ctor`.
+///
+/// When `for_coverage` is `true` (filtering earlier matrix rows that prove
+/// coverage), open record rows only count as covered if EVERY key in
+/// `pat_keys` is statically guaranteed present in the record row (never relying
+/// on an unknown row tail), and `Ty::Var` is never considered covered by a
+/// concrete constructor.
+fn ctor_matches_member<F>(
+    ctor: &Ctor,
+    member: &Ty,
+    for_coverage: bool,
+    resolve_adt_ctors: &mut F,
+) -> bool
+where
+    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+{
+    if let Ty::Var(_) = member {
+        return !for_coverage;
+    }
+    match ctor {
+        Ctor::Unit => matches!(member, Ty::Unit),
+        Ctor::Bool(_) => matches!(member, Ty::Bool),
+        Ctor::Int(_) => matches!(member, Ty::Int),
+        Ctor::Float(_) => matches!(member, Ty::Float),
+        Ctor::Rat(_, _) => matches!(member, Ty::Rat | Ty::Float),
+        Ctor::Regex(_) => matches!(member, Ty::Regex),
+        Ctor::String(_) => matches!(member, Ty::String),
+        Ctor::Tuple(n) => matches!(member, Ty::Tuple(ts) if ts.len() == *n),
+        Ctor::ListNil | Ctor::ListCons | Ctor::ListAny => matches!(member, Ty::List(_)),
+        Ctor::Record(pat_keys) => {
+            // An empty `{}` emits no runtime record-field check, so it never
+            // discriminates or covers a record inside a union.
+            if pat_keys.is_empty() {
+                return false;
+            }
+            match member {
+                Ty::Record(row) => {
+                    let (fields, tail) = row.flatten();
+                    pat_keys.iter().all(|k| {
+                        fields.contains_key(k) || (!for_coverage && tail.is_some())
+                    })
+                }
+                _ => false,
+            }
+        }
+        Ctor::Label(tag) => match member {
+            Ty::Named(name, args) => resolve_adt_ctors(name, args)
+                .is_some_and(|ctors| ctors.iter().any(|(c, _, _)| c == tag)),
+            Ty::Variant(row) => {
+                let (fields, tail) = row.flatten();
+                fields.contains_key(tag) || (!for_coverage && tail.is_some())
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Filters `matrix` rows for a single concrete union member `member`:
+/// - `Pat::Wildcard` rows remain `Pat::Wildcard`.
+/// - `Pat::TypeGuard(matched)` rows matching `member` become `Pat::Wildcard`;
+///   non-matching guards are dropped.
+/// - `Pat::Ctor` rows compatible with `member` are kept; incompatible
+///   constructors are dropped.
+fn filter_matrix_for_member<F>(
+    matrix: &[Vec<Pat>],
+    member: &Ty,
+    resolve_adt_ctors: &mut F,
+) -> Vec<Vec<Pat>>
+where
+    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+{
+    let mut out = Vec::with_capacity(matrix.len());
+    for row in matrix {
+        let Some((head, tail)) = row.split_first() else {
+            continue;
+        };
+        match head {
+            Pat::Wildcard => out.push(row.clone()),
+            Pat::TypeGuard(matched) => {
+                if matched.iter().any(|m| m == member) {
+                    let mut new_row = Vec::with_capacity(row.len());
+                    new_row.push(Pat::Wildcard);
+                    new_row.extend_from_slice(tail);
+                    out.push(new_row);
+                }
+            }
+            Pat::Ctor { ctor, .. } => {
+                if ctor_matches_member(ctor, member, true, resolve_adt_ctors) {
+                    out.push(row.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Maranget's witness-constructing `U_rec(P, q)`: returns `Some(witness_row)`
 /// if `vec` is useful against `matrix`, or `None` if `matrix` already covers
 /// every value matched by `vec`.
@@ -455,6 +713,83 @@ where
     let head_ty = &col_tys[0];
     let tail_tys = &col_tys[1..];
 
+    // Union column specialization: a pattern vector `vec` is useful on
+    // `Ty::Union(members)` iff there exists a concrete union member `m`
+    // compatible with `vec[0]` for which `vec` is useful against the
+    // member-filtered sub-matrix. This unifies arbitrary nested unions (such as
+    // `(Bool, Bool) | String` or `Maybe (Int | ())`) directly into Maranget.
+    if let Ty::Union(members) = head_ty {
+        for member in members {
+            let member_vec0 = match &vec[0] {
+                Pat::Wildcard => Some(Pat::Wildcard),
+                Pat::TypeGuard(matched) => {
+                    if matched.iter().any(|m| m == member) {
+                        Some(Pat::Wildcard)
+                    } else {
+                        None
+                    }
+                }
+                Pat::Ctor { ctor, .. } => {
+                    if ctor_matches_member(ctor, member, false, resolve_adt_ctors) {
+                        Some(vec[0].clone())
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some(head_pat) = member_vec0 else {
+                continue;
+            };
+            let sub_mat = filter_matrix_for_member(matrix, member, resolve_adt_ctors);
+            let mut sub_vec = Vec::with_capacity(vec.len());
+            sub_vec.push(head_pat);
+            sub_vec.extend_from_slice(&vec[1..]);
+            let mut sub_tys = Vec::with_capacity(col_tys.len());
+            sub_tys.push(member.clone());
+            sub_tys.extend_from_slice(tail_tys);
+            if let Some(wit) =
+                find_witness(&sub_mat, &sub_vec, &sub_tys, resolve_adt_ctors, steps)?
+            {
+                return Ok(Some(wit));
+            }
+        }
+        return Ok(None);
+    }
+
+    // Once narrowed to a concrete `Ty::List(_)`, a spread-only pattern `[..r]`
+    // (`Ctor::ListAny(r)`) matches every list iff `r` matches it.
+    if matches!(head_ty, Ty::List(_)) {
+        let has_list_any = matches!(&vec[0], Pat::Ctor { ctor: Ctor::ListAny, .. })
+            || matrix
+                .iter()
+                .any(|r| matches!(r.first(), Some(Pat::Ctor { ctor: Ctor::ListAny, .. })));
+        if has_list_any {
+            let norm_mat: Vec<Vec<Pat>> = matrix
+                .iter()
+                .map(|r| {
+                    let mut nr = r.clone();
+                    if let Some(Pat::Ctor {
+                        ctor: Ctor::ListAny,
+                        args,
+                    }) = nr.first().cloned()
+                    {
+                        nr[0] = args.into_iter().next().unwrap_or(Pat::Wildcard);
+                    }
+                    nr
+                })
+                .collect();
+            let mut norm_vec = vec.to_vec();
+            if let Pat::Ctor {
+                ctor: Ctor::ListAny,
+                args,
+            } = &norm_vec[0]
+            {
+                norm_vec[0] = args.first().cloned().unwrap_or(Pat::Wildcard);
+            }
+            return find_witness(&norm_mat, &norm_vec, col_tys, resolve_adt_ctors, steps);
+        }
+    }
+
     // If the column is a `Record`, normalize every head constructor to the
     // column's unified field set before specializing.
     if let Ty::Record(_) = head_ty {
@@ -485,6 +820,19 @@ where
     }
 
     match &vec[0] {
+        Pat::TypeGuard(_) => {
+            // Outside a `Ty::Union` column (only reachable for non-union fallback),
+            // conservatively treat as wildcard.
+            let def_mat = default_matrix(matrix);
+            let Some(rest) =
+                find_witness(&def_mat, &vec[1..], tail_tys, resolve_adt_ctors, steps)?
+            else {
+                return Ok(None);
+            };
+            let mut res = vec![Pat::Wildcard];
+            res.extend(rest);
+            Ok(Some(res))
+        }
         Pat::Ctor { ctor, args } => {
             let spec_mat = specialize_matrix(matrix, ctor);
             let mut spec_vec = args.clone();
@@ -588,7 +936,7 @@ where
     F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
 {
     match pat {
-        Pat::Wildcard => "_".to_string(),
+        Pat::Wildcard | Pat::TypeGuard(_) => "_".to_string(),
         Pat::Ctor { ctor, args } => match ctor {
             Ctor::Unit => "()".to_string(),
             Ctor::Bool(true) => "True".to_string(),
@@ -599,9 +947,10 @@ where
                 if *d == 1 {
                     format!("{}", n)
                 } else {
-                    format!("{}/{}", n, d)
+                    format!("rat ({}, {})", n, d)
                 }
             }
+            Ctor::Regex(s) => s.clone(),
             Ctor::String(s) => format!("{:?}", s),
             Ctor::Tuple(_) => {
                 let elem_tys = match ty {
@@ -620,6 +969,7 @@ where
             }
             Ctor::ListNil => "[]".to_string(),
             Ctor::ListCons => format_list_witness(pat, ty, resolve_adt_ctors),
+            Ctor::ListAny => "[.._]".to_string(),
             Ctor::Record(keys) => {
                 let row_fields = match ty {
                     Ty::Record(row) => row.flatten().0,

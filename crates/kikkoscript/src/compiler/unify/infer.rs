@@ -173,16 +173,21 @@ impl Unifier {
                 }
 
                 Base::Effect(sym, name) => {
-                    let tag = self.fresh_effect_tag(name.clone());
-                    self.effect_tags_by_name.insert(name.clone(), tag.clone());
-                    let arg = self.fresh_ty_var(VarKind::Any);
-                    let ret = self.fresh_ty_var(VarKind::Any);
-                    let eff_ty = Ty::EffectHandle {
-                        tag,
-                        arg: Box::new(arg),
-                        ret: Box::new(ret),
-                    };
-                    self.env.insert(*sym, Scheme::mono(eff_ty));
+                    // May already be pre-registered by `infer_block` so `type`
+                    // aliases referencing `/ Eff` resolve against the exact
+                    // same generative `EffectTag`.
+                    if !self.env.contains_key(sym) {
+                        let tag = self.fresh_effect_tag(name.clone());
+                        self.effect_tags_by_name.insert(name.clone(), tag.clone());
+                        let arg = self.fresh_ty_var(VarKind::Any);
+                        let ret = self.fresh_ty_var(VarKind::Any);
+                        let eff_ty = Ty::EffectHandle {
+                            tag,
+                            arg: Box::new(arg),
+                            ret: Box::new(ret),
+                        };
+                        self.env.insert(*sym, Scheme::mono(eff_ty));
+                    }
                     Ok(Ty::Unit)
                 }
 
@@ -215,7 +220,11 @@ impl Unifier {
                         self.check_expr(expr, &ann_ty, eff)?;
                     } else {
                         let expr_ty = self.infer(expr, eff)?;
-                        self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
+                        if self.ty_contains_union(&expr_ty) {
+                            self.check_subtype(&expr_ty, &ann_ty, &ty_expr.span)?;
+                        } else {
+                            self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
+                        }
                     }
                     Ok(ann_ty)
                 }
@@ -294,6 +303,26 @@ impl Unifier {
     pub(super) fn infer_block(&mut self, stmts: &[Spanned<SST>], eff: &EffectRow) -> Result<Ty, Syntax> {
         if stmts.is_empty() {
             return Ok(Ty::Unit);
+        }
+
+        // Pre-register `effect` declarations in this block BEFORE validating
+        // `type` declarations so type aliases such as `type Cb = () -> Int / Ask`
+        // resolve against the exact same generative `EffectTag`.
+        for stmt in stmts {
+            if let SST::Base(Base::Effect(sym, name)) = &stmt.item {
+                if !self.env.contains_key(sym) {
+                    let tag = self.fresh_effect_tag(name.clone());
+                    self.effect_tags_by_name.insert(name.clone(), tag.clone());
+                    let arg = self.fresh_ty_var(VarKind::Any);
+                    let ret = self.fresh_ty_var(VarKind::Any);
+                    let eff_ty = Ty::EffectHandle {
+                        tag,
+                        arg: Box::new(arg),
+                        ret: Box::new(ret),
+                    };
+                    self.env.insert(*sym, Scheme::mono(eff_ty));
+                }
+            }
         }
 
         // Pre-register all `type` declarations in this block so mutually
@@ -531,22 +560,32 @@ impl Unifier {
             };
             self.ann_var_scopes.pop();
 
-            if !bidirectional_union {
+            let final_ty = if !bidirectional_union {
                 if let Some(ann) = ann_ty {
-                    self.unify(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+                    if self.ty_contains_union(&rhs_ty) {
+                        self.check_subtype(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+                        ann
+                    } else {
+                        self.unify(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+                        rhs_ty
+                    }
+                } else {
+                    rhs_ty
                 }
-            }
+            } else {
+                rhs_ty
+            };
             if let Some(p) = placeholder {
-                self.unify(&p, &rhs_ty, &pat.span)?;
+                self.unify(&p, &final_ty, &pat.span)?;
             }
 
             if non_exp {
                 self.level -= 1;
-                let scheme = self.generalize_checked(&rhs_ty, &pat.span)?;
+                let scheme = self.generalize_checked(&final_ty, &pat.span)?;
                 self.env.insert(sym, scheme);
             } else {
-                self.clamp_levels(&rhs_ty, self.level);
-                self.env.insert(sym, Scheme::mono(rhs_ty));
+                self.clamp_levels(&final_ty, self.level);
+                self.env.insert(sym, Scheme::mono(final_ty));
             }
 
             if let Some(exports) = mod_exports {
@@ -599,7 +638,7 @@ impl Unifier {
             for (sym, ty) in bound {
                 self.clamp_levels(&ty, self.level);
                 if let Some(existing) = self.env.get(&sym).cloned() {
-                    if self.ty_contains_union(&existing.ty) {
+                    if self.ty_contains_union(&existing.ty) || self.ty_contains_union(&ty) {
                         self.check_subtype(&ty, &existing.ty, &pat.span)?;
                     } else {
                         self.unify(&existing.ty, &ty, &pat.span)?;
@@ -1735,17 +1774,16 @@ impl Unifier {
             let inv_scheme = self.generalize_checked(&inv_fn, span)?;
             self.env.insert(sh.caps.invoke_restart, inv_scheme);
 
-            let arm_irrefutable = is_irrefutable_handle_pattern(&arm.pattern.item);
             let (resume_arg_ty, decline_eff) = match &arm.matcher {
                 HandleArmMatch::Effect(eff_expr) => {
                     let eff_handle_ty = self.infer(eff_expr, outer_eff)?;
                     match self.prune_ty(&eff_handle_ty) {
                         Ty::EffectHandle { tag, arg, ret } => {
-                            if arm_irrefutable {
-                                discharged.insert(tag.clone());
-                            }
                             let mut bound = Vec::new();
                             self.bind_pattern(&arm.pattern, &arg, &mut bound, true)?;
+                            if self.is_irrefutable_for_ty(&arm.pattern.item, &arg) {
+                                discharged.insert(tag.clone());
+                            }
                             for (sym, ty) in bound {
                                 self.env.insert(sym, Scheme::mono(ty));
                             }
@@ -1767,7 +1805,7 @@ impl Unifier {
                     }
                 }
                 HandleArmMatch::AnyCondition => {
-                    if arm_irrefutable {
+                    if is_unconditional_wildcard(&arm.pattern.item) {
                         discharged.insert(EffectTag::condition());
                         discharged.insert(EffectTag::warning());
                     }
@@ -1784,7 +1822,7 @@ impl Unifier {
                     (self.fresh_ty_var(VarKind::Any), decline_eff)
                 }
                 HandleArmMatch::AnyWarning => {
-                    if arm_irrefutable {
+                    if is_unconditional_wildcard(&arm.pattern.item) {
                         discharged.insert(EffectTag::warning());
                     }
                     let warn_ty = self.fresh_ty_var(VarKind::Any);
@@ -1862,6 +1900,33 @@ impl Unifier {
         allow_open_label: bool,
     ) -> Result<(), Syntax> {
         let span = &pat.span;
+        // In fallible pattern positions (`match` / `handle` arms), nested union
+        // slots such as `(Int | (), Int)` or `Maybe (Bool | ())` narrow to the
+        // member(s) compatible with the concrete subpattern.
+        if allow_open_label {
+            if let Ty::Union(members) = self.prune_ty(expected) {
+                if !matches!(
+                    &pat.item,
+                    Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Typed(_, _)
+                ) {
+                    if let Some(matched) = self.filter_union_for_pattern(&members, &pat.item) {
+                        if matched.is_empty() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Pattern does not match any member of union `{}`",
+                                    self.resolve_ty(&Ty::Union(members))
+                                ),
+                                span,
+                            ));
+                        }
+                        let narrowed = self.synthesize_pattern_target_ty(&matched, &pat.item);
+                        if !matches!(self.prune_ty(&narrowed), Ty::Union(_)) {
+                            return self.bind_pattern(pat, &narrowed, out, allow_open_label);
+                        }
+                    }
+                }
+            }
+        }
         match &pat.item {
             Pattern::Wildcard => Ok(()),
             Pattern::Symbol(sym) => {
@@ -2036,20 +2101,5 @@ fn is_unconditional_wildcard(pat: &Pattern<UniqueSymbol>) -> bool {
         Pattern::Wildcard | Pattern::Symbol(_) => true,
         Pattern::Typed(inner, _) => is_unconditional_wildcard(&inner.item),
         _ => false,
-    }
-}
-
-/// Returns `true` iff a `handle` arm pattern matches every payload of its
-/// well-typed effect unconditionally, allowing the effect to be statically
-/// discharged from the body's effect row.
-fn is_irrefutable_handle_pattern(pat: &Pattern<UniqueSymbol>) -> bool {
-    match pat {
-        Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(Lit::Unit) => true,
-        Pattern::Typed(inner, _) => is_irrefutable_handle_pattern(&inner.item),
-        Pattern::Tuple(elems) => elems.iter().all(|e| is_irrefutable_handle_pattern(&e.item)),
-        Pattern::Record(fields) => fields
-            .iter()
-            .all(|(_, p)| is_irrefutable_handle_pattern(&p.item)),
-        Pattern::Lit(_) | Pattern::Label(_, _) | Pattern::List { .. } => false,
     }
 }

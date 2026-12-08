@@ -1482,9 +1482,7 @@ z-slice = f64-slice (z, 1, 3)
 "#;
 
     let (closure, _) =
-        compile_with_prelude_checked(Source::source(src)).expect("Rat/Bytes/F64Array HM check");
-    typecheck_with_prelude_hybrid(Source::source(src))
-        .expect("Rat/Bytes/F64Array Hybrid B check");
+        compile_with_prelude_checked(Source::source(src)).expect("Rat/Bytes/F64Array check");
     assert!(closure.lambda.verify());
 
     let val = run(closure).expect("Rat/Bytes/F64Array runtime");

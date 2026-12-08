@@ -35,7 +35,7 @@ unification `T1 ~ T2`. Otherwise:
 | `U-Left` | `(A1 \| ... \| An) <: B` iff for every `i`, `Ai <: B` |
 | `U-Right` | `A <: (B1 \| ... \| Bn)` iff there exists `j` with `A <: Bj` (WAM undo-trail rollback, capped at backtracking depth `12`) |
 | `Fn` | `(A1 -> R1 / E1) <: (A2 -> R2 / E2)` iff `A2 <: A1` (contravariant), `R1 <: R2` (covariant), and `E1 ~ E2` |
-| `Containers` | `[A] <: [B]`, `Set A <: Set B`, `Map K1 V1 <: Map K2 V2`, `(A1, ..., An) <: (B1, ..., Bn)`, and `Adt A1... <: Adt B1...` are checked covariantly |
+| `Containers` | `[A] <: [B]`, `Set A <: Set B`, `Map K1 V1 <: Map K2 V2`, `(A1, ..., An) <: (B1, ..., Bn)`, and variants `[Tag A \| r]` are checked covariantly; declared ADTs (`Adt A1... <: Adt B1...`) check each type parameter by computed variance (`Covariant`, `Contravariant`, `Invariant`, or `Bivariant`) |
 | `Record` | `{ f: Ai \| r1 } <: { f: Bi \| r2 }` checks shared fields covariantly (`Ai <: Bi`), forbids extra fields when `r2` is closed, and requires all fields of `r2` |
 
 ## 3. Bidirectional Checking Judgments (`Gamma |- e <= T / E`)
@@ -75,13 +75,14 @@ and checks `S <: T`):
   - `not (is-* x)` swaps the narrowed `then` and `else` sets.
   - `and (is-* x) c2` narrows `x` inside both `c2` and `then`, while keeping
     `else` unnarrowed (sound because `c2` may evaluate to `False`).
-- **Castagna structural subtraction in `match`**:
-  - Unguarded arms subtract a union member `M` only when the pattern is provably
-    irrefutable for `M` (checked type-aware via `is_irrefutable_for_ty`, so
-    `Pattern::Lit(())` covers `Unit` but never `Int | ()`), or when finite
-    constructors cumulatively exhaust `M` (`True` + `False` for `Bool`, `[]` +
-    `[h, ..t]` for `[A]` with irrefutable `h`, or every constructor of an ADT /
-    closed variant with irrefutable payloads).
+- **Unified Maranget Castagna subtraction in `match`**:
+  - Both standard HM `match` and Hybrid B `Ty::Union` `match` share one Maranget
+    pattern-matrix engine (`exhaust.rs`) that splits `Ty::Union` columns by
+    member constructor at any nesting depth (`(Bool, Bool) | String`,
+    `Maybe (Bool | ()) | String`, `(Int | (), Int)`).
+  - Pure `is-*` / `not (is-*)` guarded arms participate directly in the matrix
+    alongside structural arms, catching unreachable dead guards and reporting
+    exact concrete missing witnesses (e.g., `(True, False)`).
   - Multi-member structural patterns (`{ a }` over `{ a: Int } | { a: String }`,
     `(a, b)` over `(Int, Int) | (Int, String)`, `[h, ..t]` over `[Int] | [String]`)
     synthesize component-wise union bindings cleanly.

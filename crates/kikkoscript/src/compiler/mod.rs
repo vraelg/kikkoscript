@@ -182,14 +182,6 @@ pub fn typecheck_ast(
     Unifier::check(&sst, &meta)
 }
 
-/// Alias for [`typecheck_ast`].
-pub fn typecheck_ast_hybrid(
-    ast: Spanned<AST>,
-    symbols: HashMap<String, SharedSymbol>,
-) -> Result<InferredType, Syntax> {
-    typecheck_ast(ast, symbols)
-}
-
 /// Runs static type & effect inference before compiling an [`AST`] into
 /// verified bytecode.
 pub fn compile_ast_checked(
@@ -218,11 +210,6 @@ pub fn compile_ast_checked_with_globals(
 pub fn typecheck_source(source: Arc<Source>) -> Result<InferredType, Syntax> {
     let (ast, symbols) = parse(source)?;
     typecheck_ast(ast, symbols)
-}
-
-/// Alias for [`typecheck_source`].
-pub fn typecheck_source_hybrid(source: Arc<Source>) -> Result<InferredType, Syntax> {
-    typecheck_source(source)
 }
 
 /// Type-checks and compiles `source` into bytecode.

@@ -226,8 +226,8 @@ pub enum Ty {
     /// protocol extensions such as `extend Any`, `extend List`, or `extend Tree`
     /// so method bodies cannot unsoundly assume concrete element/target types).
     Skolem(u64, String),
-    /// Explicit Dotty-style set-theoretic union type (`A | B`), enabled in
-    /// Hybrid B (`--types=hybrid`) mode when explicitly annotated.
+    /// Explicit Dotty-style set-theoretic union type (`A | B`), introduced via
+    /// explicit type annotations in KikkoScript's Hybrid B type system.
     Union(Vec<Ty>),
 }
 

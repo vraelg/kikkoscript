@@ -903,7 +903,7 @@ left-rec-caught = handle {
 (hit, ci-ok, custom-ok, all-nums, replaced, is-rx-ok, sec-summary, traced-ok, trace-len-ok, left-rec-caught)
 "###;
 
-    let ty = kikkoscript::typecheck_with_prelude_hybrid(Source::source(code))
+    let ty = kikkoscript::typecheck_with_prelude(Source::source(code))
         .expect("Raku regexes, record grammars, Actions, and trace must type-check");
     assert!(ty.to_string().starts_with("("));
 
@@ -961,11 +961,11 @@ fn hybrid_b_hardening_soundness_bidirectional_castagna_and_dos_caps() {
     let eval_hybrid = |code: &str| -> Data { eval_kk(code) };
 
     // 1. Canonical Ty::Union sorting (`String | Int` == `Int | String`)
-    let t1 = kikkoscript::typecheck_with_prelude_hybrid(Source::source(
+    let t1 = kikkoscript::typecheck_with_prelude(Source::source(
         "f = (x: String | Int) -> x\nf",
     ))
     .expect("canonical union must check");
-    let t2 = kikkoscript::typecheck_with_prelude_hybrid(Source::source(
+    let t2 = kikkoscript::typecheck_with_prelude(Source::source(
         "f = (x: Int | String) -> x\nf",
     ))
     .expect("canonical union must check");
@@ -984,7 +984,7 @@ if is-int x {
 }
 "#;
     assert!(
-        kikkoscript::typecheck_with_prelude_hybrid(Source::source(mut_narrow_exploit)).is_err(),
+        kikkoscript::typecheck_with_prelude(Source::source(mut_narrow_exploit)).is_err(),
         "Hybrid B must reject narrowed arithmetic on a mutable union binding"
     );
 
@@ -1000,7 +1000,7 @@ if is-int v {
     0
 }
 "#;
-    kikkoscript::typecheck_with_prelude_hybrid(Source::source(mut_snapshot_safe))
+    kikkoscript::typecheck_with_prelude(Source::source(mut_snapshot_safe))
         .expect("immutable snapshot of mutable union must narrow safely");
     assert_eq!(eval_hybrid(mut_snapshot_safe), Data::Integer(43));
 
@@ -1009,7 +1009,7 @@ if is-int v {
 mut x: Int | String = 42
 if is-int x { "int" } else { "str" }
 "#;
-    kikkoscript::typecheck_with_prelude_hybrid(Source::source(mut_check_only))
+    kikkoscript::typecheck_with_prelude(Source::source(mut_check_only))
         .expect("testing is-int on mut union without narrowed use must succeed");
 
     // 3. P0 Soundness #2: open-row `record-to-map` tail homogeneity check
@@ -1021,7 +1021,7 @@ f = r -> {
 f { a: 1, bad: True }
 "#;
     assert!(
-        kikkoscript::typecheck_with_prelude_hybrid(Source::source(open_row_exploit)).is_err(),
+        kikkoscript::typecheck_with_prelude(Source::source(open_row_exploit)).is_err(),
         "Hybrid B must reject Bool flowing through open-row record-to-map into Map String (Int | String)"
     );
 
@@ -1033,7 +1033,7 @@ f = r -> {
 m = f { a: 1, b: "ok" }
 map-count m
 "#;
-    kikkoscript::typecheck_with_prelude_hybrid(Source::source(open_row_valid))
+    kikkoscript::typecheck_with_prelude(Source::source(open_row_valid))
         .expect("polymorphic open-row record-to-map with valid union fields must pass");
     assert_eq!(eval_hybrid(open_row_valid), Data::Integer(2));
 
@@ -1045,7 +1045,7 @@ map-count m
         deep_val = format!("[{}]", deep_val);
     }
     dos_code.push_str(&format!("x: U14 = {}\nx\n", deep_val));
-    let dos_err = kikkoscript::typecheck_with_prelude_hybrid(Source::source(&dos_code))
+    let dos_err = kikkoscript::typecheck_with_prelude(Source::source(&dos_code))
         .expect_err("deep union backtracking must fail cleanly within depth cap");
     assert!(
         dos_err.to_string().contains("backtracking depth"),
@@ -1103,7 +1103,7 @@ b1: Boxed (Int | String) = Boxed (if True { 10 } else { "ten" })
     match b1 { | Boxed v -> if is-int v { v } else { 0 } },
 )
 "#;
-    kikkoscript::typecheck_with_prelude_hybrid(Source::source(bidir_code))
+    kikkoscript::typecheck_with_prelude(Source::source(bidir_code))
         .expect("bidirectional propagation across handle, restart, record update, +, Pattern::Typed, and polymorphic calls must pass");
     assert_eq!(
         eval_hybrid(bidir_code),
@@ -1179,7 +1179,7 @@ narrow-rx = (x: Regex | String) -> if is-regex x {
     narrow-rx (Qr{ <digit>+ }),
 )
 "#;
-    kikkoscript::typecheck_with_prelude_hybrid(Source::source(occurrence_code))
+    kikkoscript::typecheck_with_prelude(Source::source(occurrence_code))
         .expect("occurrence typing with not, and, Castagna structural subtraction, and bytes/f64/regex predicates must pass");
     assert_eq!(
         eval_hybrid(occurrence_code),
@@ -1203,7 +1203,7 @@ narrow-rx = (x: Regex | String) -> if is-regex x {
 f = (x: Int | String) -> if is-bool x { 1 } else { 2 }
 f 1
 "#;
-    let dead_err = kikkoscript::typecheck_with_prelude_hybrid(Source::source(impossible_guard))
+    let dead_err = kikkoscript::typecheck_with_prelude(Source::source(impossible_guard))
         .expect_err("impossible type guard on union must be rejected");
     assert!(
         dead_err.to_string().contains("Impossible type guard"),
@@ -1221,7 +1221,7 @@ f = (x: Int | String) -> if and (is-string x) (str-len x > 0) {
 f ""
 "#;
     assert!(
-        kikkoscript::typecheck_with_prelude_hybrid(Source::source(bad_and_else)).is_err(),
+        kikkoscript::typecheck_with_prelude(Source::source(bad_and_else)).is_err(),
         "else branch of conjunctive guard must NOT narrow x to Int"
     );
 
@@ -1292,7 +1292,7 @@ fn proptest_hybrid_b_soundness_fuzzer() {
     let mut runner = TestRunner::new(Config::with_cases(48));
     runner
         .run(&arb_prog, |src| {
-            let checked = kikkoscript::typecheck_with_prelude_hybrid(Source::source(&src));
+            let checked = kikkoscript::typecheck_with_prelude(Source::source(&src));
             if checked.is_ok() {
                 let closure = kikkoscript::compile_with_prelude(Source::source(&src))
                     .expect("Hybrid B well-typed program must compile");

@@ -239,3 +239,252 @@ rendered
         Data::string("127.0.0.1,::1")
     );
 }
+
+#[test]
+fn unified_maranget_nested_union_exhaustiveness_variance_regex_and_handle_soundness() {
+    // 1. Nested cross-product exhaustiveness inside a union:
+    //    `(True, True)`, `(True, False)`, `(False, _)` fully covers `(Bool, Bool)`,
+    //    narrowing the final bare binder `s` to `String` without needing `is-string`.
+    let nested_cross_product = r#"
+f = (x: (Bool, Bool) | String) -> match x {
+    | (True, True)  -> "tt"
+    | (True, False) -> "tf"
+    | (False, _)    -> "f"
+    | s             -> "str:" + s
+}
+(f (True, True), f (True, False), f (False, True), f "hi")
+"#;
+    let ty = typecheck_with_prelude(src(nested_cross_product))
+        .expect("nested (Bool, Bool) cross-product must subtract cleanly from union");
+    assert_eq!(ty.to_string(), "(String, String, String, String)");
+    let mut host = Host::new();
+    assert_eq!(
+        host.eval_str(nested_cross_product).unwrap(),
+        Data::tuple(vec![
+            Data::string("tt"),
+            Data::string("tf"),
+            Data::string("f"),
+            Data::string("str:hi"),
+        ])
+    );
+
+    // 2. Missing `(True, False)` in `(Bool, Bool) | String` produces concrete witness.
+    let missing_pair = r#"
+f = (x: (Bool, Bool) | String) -> match x {
+    | (True, True) -> "tt"
+    | (False, _)   -> "f"
+    | s if is-string s -> s
+}
+f (True, False)
+"#;
+    let err = typecheck_with_prelude(src(missing_pair)).unwrap_err();
+    assert!(
+        err.to_string().contains("(True, False)"),
+        "expected concrete witness `(True, False)`, got: {}",
+        err
+    );
+
+    // 3. Nested union inside ADT payload (`Maybe (Bool | ()) | String`) and
+    //    inside non-top-level tuple (`(Int | (), Int)`).
+    let nested_adt_and_tuple = r#"
+type Maybe a = | Just a | Nothing
+
+g = (x: Maybe (Bool | ()) | String) -> match x {
+    | Just True  -> 1
+    | Just False -> 2
+    | Just ()    -> 3
+    | Nothing    -> 4
+    | s          -> str-len s
+}
+
+h = (p: (Int | (), Int)) -> match p {
+    | ((), b) -> b
+    | (n, b)  -> if is-int n { n + b } else { b }
+}
+
+(g (Just True), g (Just ()), g Nothing, g "kikko", h ((), 7), h (35, 7))
+"#;
+    assert_eq!(
+        typecheck_with_prelude(src(nested_adt_and_tuple))
+            .expect("nested Maybe (Bool | ()) and (Int | (), Int) must check")
+            .to_string(),
+        "(Int, Int, Int, Int, Int, Int)"
+    );
+    assert_eq!(
+        host.eval_str(nested_adt_and_tuple).unwrap(),
+        Data::tuple(vec![
+            Data::Integer(1),
+            Data::Integer(3),
+            Data::Integer(4),
+            Data::Integer(5),
+            Data::Integer(7),
+            Data::Integer(42),
+        ])
+    );
+
+    // 4. Unreachable `is-bool` guard after `True` + `False` must be caught.
+    let dead_guard = r#"
+f = (x: Bool | Int) -> match x {
+    | True -> 1
+    | False -> 2
+    | b if is-bool b -> 3
+    | n if is-int n -> n
+}
+f True
+"#;
+    assert!(
+        typecheck_with_prelude(src(dead_guard)).is_err(),
+        "dead is-bool arm after True and False must fail as unreachable"
+    );
+
+    // 5. ADT variance soundness: contravariant `Sink` MUST NOT widen covariantly,
+    //    invariant `Endo` MUST stay invariant, covariant `Box` MAY widen.
+    let unsound_sink = r#"
+type Sink a = | Sink (a -> Int)
+f: Sink Int = Sink (n -> n + 1)
+g: Sink (Int | String) = f
+match g { | Sink h -> h "boom" }
+"#;
+    assert!(
+        typecheck_with_prelude(src(unsound_sink)).is_err(),
+        "contravariant Sink Int must NOT widen to Sink (Int | String)"
+    );
+
+    let sound_sink = r#"
+type Sink a = | Sink (a -> Int)
+f: Sink (Int | String) = Sink (x -> if is-int x { x + 1 } else { str-len x })
+g: Sink Int = f
+match g { | Sink h -> h 41 }
+"#;
+    assert_eq!(
+        typecheck_with_prelude(src(sound_sink))
+            .expect("contravariant Sink (Int | String) <: Sink Int must succeed")
+            .to_string(),
+        "Int"
+    );
+    assert_eq!(host.eval_str(sound_sink).unwrap(), Data::Integer(42));
+
+    let unsound_endo = r#"
+type Endo a = | Endo (a -> a)
+e: Endo Int = Endo (n -> n + 1)
+bad: Endo (Int | String) = e
+bad
+"#;
+    assert!(
+        typecheck_with_prelude(src(unsound_endo)).is_err(),
+        "invariant Endo Int must NOT widen to Endo (Int | String)"
+    );
+
+    let sound_box = r#"
+type Box a = | Box a
+b: Box Int = Box 42
+w: Box (Int | String) = b
+match w { | Box v -> if is-int v { v } else { str-len v } }
+"#;
+    assert_eq!(
+        typecheck_with_prelude(src(sound_box))
+            .expect("covariant Box Int <: Box (Int | String) must succeed")
+            .to_string(),
+        "Int"
+    );
+
+    // 6. Regex literal in `match` must NEVER be treated as exhaustive wildcard.
+    let non_exhaustive_regex = r#"
+f = (r: Regex) -> match r {
+    | Qr{'foo'} -> 1
+}
+f Qr{'bar'}
+"#;
+    assert!(
+        typecheck_with_prelude(src(non_exhaustive_regex)).is_err(),
+        "single regex pattern arm must NOT mark match over Regex exhaustive"
+    );
+
+    // 7. Refutable `| Condition () -> ...` arm MUST NOT discharge `Condition`.
+    let refutable_cond_handle = r#"
+handle {
+    raise (Div-Zero 1)
+} {
+    | Condition () -> 0
+}
+"#;
+    let inferred = typecheck_with_prelude(src(refutable_cond_handle))
+        .expect("refutable Condition () handle still typechecks with residual Condition");
+    assert!(
+        inferred
+            .effects
+            .iter()
+            .any(|e| e.name == "Condition"),
+        "refutable `Condition ()` arm must NOT statically discharge `Condition`, got effects: {:?}",
+        inferred.effects
+    );
+}
+
+#[test]
+fn effect_row_polymorphism_challenge_scenarios() {
+    // Contrived Challenge 1 (Effect pollution via row unification):
+    // Placing `f-a` (only raises `Eff-A`) and `f-b` (only raises `Eff-B`) into
+    // a single homogeneous list forces BOTH callbacks to unify to
+    // `() -> Int / <Eff-A, Eff-B | e>`. Calling ONLY `f-a` under a handler that
+    // discharges `Eff-A` STILL reports a phantom residual effect `Eff-B`.
+    let list_pollution = r#"
+effect Eff-A
+effect Eff-B
+
+f-a = () -> Eff-A ()
+f-b = () -> Eff-B ()
+
+callbacks = [f-a, f-b]
+handle {
+    match callbacks {
+        | [first-cb, .._] -> first-cb ()
+        | [] -> 0
+    }
+} {
+    | Eff-A () -> resume 42
+}
+"#;
+    let inferred = typecheck_with_prelude(src(list_pollution))
+        .expect("list of heterogeneous effectful closures checks with unified row");
+    assert!(
+        inferred.effects.iter().any(|e| e.name == "Eff-B"),
+        "Koka row unification pollutes `first-cb` with phantom `Eff-B`: {:?}",
+        inferred.effects
+    );
+    // Yet at runtime `first-cb` NEVER actually raises `Eff-B` and returns 42 cleanly.
+    let mut host = Host::new();
+    assert_eq!(host.eval_str(list_pollution).unwrap(), Data::Integer(42));
+
+    // Contrived Challenge 2 (Open-row union backtracking conflation):
+    // Every `/ Eff` annotation currently attaches an open row tail `| e`, and
+    // `Ty::union` canonically sorts members (`Cb-A` before `Cb-B`). Passing a
+    // callback `(cb: Cb-B)` that ONLY performs `Eff-B` into `u: Cb-A | Cb-B`
+    // hits `Cb-A` first during union backtracking; because both rows are open,
+    // `unify_effect_row(<Eff-B | e1>, <Eff-A | e2>)` SUCCEEDS and silently
+    // pollutes `cb` with phantom `Eff-A`.
+    let union_effect_conflation = r#"
+effect Eff-A
+effect Eff-B
+
+type Cb-A = () -> Int / Eff-A
+type Cb-B = () -> Int / Eff-B
+
+use-cb = (cb: Cb-B) -> {
+    u: Cb-A | Cb-B = cb
+    cb ()
+}
+
+handle {
+    use-cb (() -> Eff-B ())
+} {
+    | Eff-B () -> resume 7
+}
+"#;
+    let inferred_u = typecheck_with_prelude(src(union_effect_conflation))
+        .expect("open-row union check currently unifies against the first sorted branch");
+    assert!(
+        inferred_u.effects.iter().any(|e| e.name == "Eff-A"),
+        "open-row unification in union backtracking leaked `Eff-A` into `cb`: {:?}",
+        inferred_u.effects
+    );
+}

@@ -17,12 +17,60 @@ use crate::{
         ty::{EffectRow, FieldRow, Scheme, Ty, VarKind},
     },
     compat::*,
-    compiler::syntax::Syntax,
+    compiler::{
+        exhaust::{self, ArmGuardKind},
+        syntax::Syntax,
+    },
     construct::{
-        symbol::UniqueSymbol,
-        tree::{Base, BinOp, MatchArm, Pattern, ScopedLambda, SST},
+        symbol::{SharedSymbol, UniqueSymbol},
+        tree::{Base, BinOp, MatchArm, Pattern, ScopedLambda, TypeExpr, SST},
     },
 };
+
+/// Parameter variance for declared algebraic data types (`type Foo a = ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Variance {
+    /// Type parameter never appears (phantom): both `Foo A <: Foo B` and `Foo B <: Foo A`.
+    Bivariant,
+    /// Type parameter appears only in positive/output positions (`Foo A <: Foo B` iff `A <: B`).
+    Covariant,
+    /// Type parameter appears only in negative/function-input positions (`Foo A <: Foo B` iff `B <: A`).
+    Contravariant,
+    /// Type parameter appears in both positive and negative positions (`Foo A <: Foo B` iff `A ~ B`).
+    Invariant,
+}
+
+impl Variance {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Variance::Bivariant, x) | (x, Variance::Bivariant) => x,
+            (Variance::Covariant, Variance::Covariant) => Variance::Covariant,
+            (Variance::Contravariant, Variance::Contravariant) => Variance::Contravariant,
+            _ => Variance::Invariant,
+        }
+    }
+
+    fn flip(self) -> Self {
+        match self {
+            Variance::Bivariant => Variance::Bivariant,
+            Variance::Covariant => Variance::Contravariant,
+            Variance::Contravariant => Variance::Covariant,
+            Variance::Invariant => Variance::Invariant,
+        }
+    }
+
+    fn compose(outer: Self, inner: Self) -> Self {
+        match outer {
+            Variance::Bivariant => Variance::Bivariant,
+            Variance::Covariant => inner,
+            Variance::Contravariant => inner.flip(),
+            Variance::Invariant => match inner {
+                Variance::Bivariant => Variance::Bivariant,
+                _ => Variance::Invariant,
+            },
+        }
+    }
+}
 
 use super::{
     TypeDef, Unifier, MAX_HYBRID_BACKTRACK_DEPTH, MAX_HYBRID_CHECK_DEPTH,
@@ -428,13 +476,235 @@ impl Unifier {
                 }
                 Ok(())
             }
+            (Ty::Variant(r1), Ty::Variant(r2)) => {
+                let (f1, t1) = self.flatten_field_row(&r1);
+                let (f2, t2) = self.flatten_field_row(&r2);
+                for (tag, act_ty) in &f1 {
+                    match f2.get(tag) {
+                        Some(exp_ty) => self.check_subtype(act_ty, exp_ty, span)?,
+                        None => {
+                            if t2.is_some() {
+                                self.unify(
+                                    &Ty::Variant(r1.clone()),
+                                    &Ty::Variant(r2.clone()),
+                                    span,
+                                )?;
+                                return Ok(());
+                            }
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Variant `{}` has tag `{}` not present in `{}`",
+                                    self.resolve_ty(&Ty::Variant(r1)),
+                                    tag,
+                                    self.resolve_ty(&Ty::Variant(r2))
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                if t1.is_some() && t2.is_none() {
+                    if let Some(t1_rv) = t1 {
+                        self.unify_field_row(&FieldRow::Var(t1_rv), &FieldRow::Empty, false, span)?;
+                    }
+                }
+                Ok(())
+            }
             (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
-                for (x, y) in a1.iter().zip(a2.iter()) {
-                    self.check_subtype(x, y, span)?;
+                let variances = self.adt_param_variances(&n1);
+                for ((x, y), var) in a1.iter().zip(a2.iter()).zip(variances.into_iter()) {
+                    match var {
+                        Variance::Bivariant => {}
+                        Variance::Covariant => self.check_subtype(x, y, span)?,
+                        Variance::Contravariant => self.check_subtype(y, x, span)?,
+                        Variance::Invariant => self.unify(x, y, span)?,
+                    }
                 }
                 Ok(())
             }
             (lhs, rhs) => self.unify(&lhs, &rhs, span),
+        }
+    }
+
+    /// Computes exact parameter variance (`Bivariant`, `Covariant`,
+    /// `Contravariant`, or `Invariant`) for declared ADT `adt_name` via a
+    /// bounded least fixed-point over all ADTs in scope.
+    ///
+    /// Prevents the textbook soundness hole where `type Sink a = | Sink (a -> Int)`
+    /// would falsely treat `Sink Int` as a subtype of `Sink (Int | String)`.
+    fn adt_param_variances(&self, adt_name: &str) -> Vec<Variance> {
+        let mut table: HashMap<String, Vec<Variance>> = HashMap::new();
+        for (name, def) in &self.type_defs {
+            if let TypeDef::Adt(adt) = def {
+                table.insert(name.clone(), vec![Variance::Bivariant; adt.params.len()]);
+            }
+        }
+        let max_iters = table.len().saturating_mul(4).saturating_add(4);
+        for _ in 0..max_iters {
+            let mut changed = false;
+            for (name, def) in &self.type_defs {
+                let TypeDef::Adt(adt) = def else {
+                    continue;
+                };
+                let mut next = vec![Variance::Bivariant; adt.params.len()];
+                let param_map: HashMap<SharedSymbol, usize> = adt
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (*s, i))
+                    .collect();
+                for payload in adt.constructors.values().flatten() {
+                    self.collect_type_expr_variance(
+                        &payload.item,
+                        Variance::Covariant,
+                        &param_map,
+                        &table,
+                        &mut next,
+                        0,
+                    );
+                }
+                if table.get(name) != Some(&next) {
+                    table.insert(name.clone(), next);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        table.remove(adt_name).unwrap_or_default()
+    }
+
+    fn collect_type_expr_variance(
+        &self,
+        te: &TypeExpr,
+        polarity: Variance,
+        param_map: &HashMap<SharedSymbol, usize>,
+        table: &HashMap<String, Vec<Variance>>,
+        out: &mut [Variance],
+        depth: usize,
+    ) {
+        if depth > 32 {
+            for slot in out.iter_mut() {
+                *slot = Variance::Invariant;
+            }
+            return;
+        }
+        match te {
+            TypeExpr::Unit
+            | TypeExpr::Int
+            | TypeExpr::Float
+            | TypeExpr::Bool
+            | TypeExpr::String
+            | TypeExpr::Wildcard => {}
+            TypeExpr::Var(sym) => {
+                if let Some(&idx) = param_map.get(sym) {
+                    out[idx] = out[idx].join(polarity);
+                }
+            }
+            TypeExpr::Tuple(elems) | TypeExpr::Union(elems) => {
+                for e in elems {
+                    self.collect_type_expr_variance(&e.item, polarity, param_map, table, out, depth + 1);
+                }
+            }
+            TypeExpr::List(inner) => {
+                self.collect_type_expr_variance(
+                    &inner.item,
+                    polarity,
+                    param_map,
+                    table,
+                    out,
+                    depth + 1,
+                );
+            }
+            TypeExpr::Record { fields, .. } => {
+                for (_, fty) in fields {
+                    self.collect_type_expr_variance(
+                        &fty.item,
+                        polarity,
+                        param_map,
+                        table,
+                        out,
+                        depth + 1,
+                    );
+                }
+            }
+            TypeExpr::Function { arg, ret, .. } => {
+                self.collect_type_expr_variance(
+                    &arg.item,
+                    polarity.flip(),
+                    param_map,
+                    table,
+                    out,
+                    depth + 1,
+                );
+                self.collect_type_expr_variance(
+                    &ret.item,
+                    polarity,
+                    param_map,
+                    table,
+                    out,
+                    depth + 1,
+                );
+            }
+            TypeExpr::Named(name, args) => match self.type_defs.get(name) {
+                Some(TypeDef::Adt(_)) => {
+                    if let Some(vars) = table.get(name) {
+                        for (arg, &v) in args.iter().zip(vars.iter()) {
+                            let composed = Variance::compose(polarity, v);
+                            if composed != Variance::Bivariant {
+                                self.collect_type_expr_variance(
+                                    &arg.item,
+                                    composed,
+                                    param_map,
+                                    table,
+                                    out,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(TypeDef::Alias { params, target }) => {
+                    let mut alias_vars = vec![Variance::Bivariant; params.len()];
+                    let alias_map: HashMap<SharedSymbol, usize> =
+                        params.iter().enumerate().map(|(i, s)| (*s, i)).collect();
+                    self.collect_type_expr_variance(
+                        &target.item,
+                        Variance::Covariant,
+                        &alias_map,
+                        table,
+                        &mut alias_vars,
+                        depth + 1,
+                    );
+                    for (arg, v) in args.iter().zip(alias_vars.into_iter()) {
+                        let composed = Variance::compose(polarity, v);
+                        if composed != Variance::Bivariant {
+                            self.collect_type_expr_variance(
+                                &arg.item,
+                                composed,
+                                param_map,
+                                table,
+                                out,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+                None => {
+                    // Built-in immutable containers (`Map`, `Set`, etc.) are covariant.
+                    for arg in args {
+                        self.collect_type_expr_variance(
+                            &arg.item,
+                            polarity,
+                            param_map,
+                            table,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
+            },
         }
     }
 
@@ -1010,8 +1280,9 @@ impl Unifier {
     }
 
     /// Flow-sensitive occurrence-typed `match` over a `Ty::Union` scrutinee in
-    /// Hybrid B mode, verifying arm narrowing, Castagna structural subtraction,
-    /// and union exhaustiveness.
+    /// Hybrid B mode, verifying arm narrowing and delegating Castagna structural
+    /// subtraction, dead-arm redundancy, and exhaustiveness directly to the
+    /// unified Maranget pattern-matrix engine in [`exhaust`].
     pub(super) fn infer_union_match_hybrid(
         &mut self,
         scrut_members: Vec<Ty>,
@@ -1020,20 +1291,17 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
+        let initial_resolved: Vec<Ty> = scrut_members.iter().map(|m| self.resolve_ty(m)).collect();
         let mut remaining = scrut_members;
         let result_ty = match expected {
             Some(exp) => exp.clone(),
             None => self.fresh_ty_var(VarKind::Any),
         };
 
-        // Track per-member partial multi-arm structural coverage (Castagna subtraction).
-        let mut seen_bool_true = false;
-        let mut seen_bool_false = false;
-        let mut seen_list_coverage: HashMap<String, (bool, bool)> = HashMap::new();
-        let mut seen_adt_ctors: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut seen_variant_tags: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut guard_kinds: Vec<ArmGuardKind> = Vec::with_capacity(arms.len());
+        let mut covered_arm_indices: Vec<usize> = Vec::new();
 
-        for arm in arms {
+        for (arm_idx, arm) in arms.iter().enumerate() {
             if remaining.is_empty() {
                 return Err(Syntax::error(
                     "Unreachable match arm: all union members have already been covered",
@@ -1072,11 +1340,6 @@ impl Unifier {
                                 &guard.span,
                             ));
                         }
-                        let rest_after: Vec<Ty> = remaining
-                            .iter()
-                            .filter(|m| !cur_matched.contains(m))
-                            .cloned()
-                            .collect();
 
                         // Typecheck the guard with `sym` bound to `remaining` so
                         // `and (is-string s) (str-len s > 0)` narrows naturally inside
@@ -1108,11 +1371,20 @@ impl Unifier {
                         if expected.is_none() {
                             self.unify(&result_ty, &body_ty, &arm.body.span)?;
                         }
-                        // Only subtract covered members when the guard is purely a
-                        // type predicate (no extra runtime boolean condition that
-                        // could fail at runtime).
+                        let resolved_matched: Vec<Ty> =
+                            cur_matched.iter().map(|m| self.resolve_ty(m)).collect();
                         if is_pure_type_guard {
-                            remaining = rest_after;
+                            guard_kinds.push(ArmGuardKind::PureTypeGuard(resolved_matched));
+                            covered_arm_indices.push(arm_idx);
+                            remaining = self.recompute_remaining_union(
+                                &initial_resolved,
+                                arms,
+                                &guard_kinds,
+                                &covered_arm_indices,
+                                span,
+                            )?;
+                        } else {
+                            guard_kinds.push(ArmGuardKind::PartialTypeGuard(resolved_matched));
                         }
                         continue;
                     }
@@ -1133,6 +1405,8 @@ impl Unifier {
                         if expected.is_none() {
                             self.unify(&result_ty, &body_ty, &arm.body.span)?;
                         }
+                        guard_kinds.push(ArmGuardKind::Normal);
+                        covered_arm_indices.push(arm_idx);
                         remaining.clear();
                         continue;
                     }
@@ -1155,6 +1429,8 @@ impl Unifier {
                         if expected.is_none() {
                             self.unify(&result_ty, &body_ty, &arm.body.span)?;
                         }
+                        guard_kinds.push(ArmGuardKind::Normal);
+                        covered_arm_indices.push(arm_idx);
                         remaining.clear();
                         continue;
                     }
@@ -1210,40 +1486,60 @@ impl Unifier {
                 self.unify(&result_ty, &body_ty, &arm.body.span)?;
             }
 
-            // Castagna structural subtraction for unguarded irrefutable / exhaustive arms.
+            guard_kinds.push(ArmGuardKind::Normal);
             if arm.guard.is_none() {
-                self.subtract_covered_union_members(
-                    &arm.pattern.item,
-                    &mut remaining,
-                    &mut seen_bool_true,
-                    &mut seen_bool_false,
-                    &mut seen_list_coverage,
-                    &mut seen_adt_ctors,
-                    &mut seen_variant_tags,
+                covered_arm_indices.push(arm_idx);
+                remaining = self.recompute_remaining_union(
+                    &initial_resolved,
+                    arms,
+                    &guard_kinds,
+                    &covered_arm_indices,
+                    span,
                 )?;
             }
         }
 
-        if !remaining.is_empty() {
-            let missing: Vec<String> = remaining
-                .iter()
-                .map(|m| self.resolve_ty(m).to_string())
-                .collect();
-            return Err(Syntax::error(
-                &format!(
-                    "Non-exhaustive match on union: unhandled type(s): {}",
-                    missing.join(", ")
-                ),
-                span,
-            ));
-        }
+        // Run unified Maranget redundancy and exhaustiveness verification over
+        // the resolved union scrutinee and all recorded arm guard kinds.
+        let resolved_scrut = Ty::union(initial_resolved.iter().map(|m| self.resolve_ty(m)).collect());
+        exhaust::check_match_with_guards(
+            arms,
+            &guard_kinds,
+            &resolved_scrut,
+            span,
+            &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
+        )?;
 
         Ok(result_ty)
     }
 
+    fn recompute_remaining_union(
+        &mut self,
+        initial_members: &[Ty],
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        guard_kinds: &[ArmGuardKind],
+        covered_arm_indices: &[usize],
+        span: &Span,
+    ) -> Result<Vec<Ty>, Syntax> {
+        let resolved_members: Vec<Ty> = initial_members.iter().map(|m| self.resolve_ty(m)).collect();
+        let covered_pairs: Vec<(&Pattern<UniqueSymbol>, &ArmGuardKind)> = covered_arm_indices
+            .iter()
+            .map(|&idx| (&arms[idx].pattern.item, &guard_kinds[idx]))
+            .collect();
+        exhaust::uncovered_union_members(&covered_pairs, &resolved_members, &mut |name, args| {
+            self.resolve_adt_ctors_for_exhaust(name, args)
+        })
+        .map_err(|()| {
+            Syntax::error(
+                "Match exhaustiveness/redundancy check exceeded complexity limit",
+                span,
+            )
+        })
+    }
+
     /// Filters `remaining` union members to those structurally compatible with
     /// `pat`, returning `None` only for wildcard/symbol/unclassified patterns.
-    fn filter_union_for_pattern(
+    pub(super) fn filter_union_for_pattern(
         &self,
         remaining: &[Ty],
         pat: &Pattern<UniqueSymbol>,
@@ -1309,7 +1605,7 @@ impl Unifier {
     /// yields `(Int, Int | String)`; `{ a: Int } | { a: String }` matched by `{ a }`
     /// yields `{ a: Int | String | r }`; `[Int] | [String]` matched by `[h, ..t]`
     /// yields `[Int | String]`).
-    fn synthesize_pattern_target_ty(
+    pub(super) fn synthesize_pattern_target_ty(
         &mut self,
         matched: &[Ty],
         pat: &Pattern<UniqueSymbol>,
@@ -1381,7 +1677,7 @@ impl Unifier {
     ///
     /// Crucially, `Pattern::Lit(Lit::Unit)` is irrefutable ONLY against `Ty::Unit`,
     /// never against a union like `Int | ()`.
-    fn is_irrefutable_for_ty(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> bool {
+    pub(super) fn is_irrefutable_for_ty(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> bool {
         let pruned = self.prune_ty(ty);
         match pat {
             Pattern::Wildcard | Pattern::Symbol(_) => true,
@@ -1412,150 +1708,6 @@ impl Unifier {
             Pattern::Typed(inner, _) => self.is_irrefutable_for_ty(&inner.item, &pruned),
             _ => false,
         }
-    }
-
-    /// Subtracts union members irrefutably covered by an unguarded structural
-    /// pattern (or cumulatively covered by `True`/`False`, per-member
-    /// `[]`/`[h, ..t]`, or all constructors of a declared ADT / closed variant
-    /// with irrefutable payload patterns for each constructor's exact type).
-    #[allow(clippy::too_many_arguments)]
-    fn subtract_covered_union_members(
-        &mut self,
-        pat: &Pattern<UniqueSymbol>,
-        remaining: &mut Vec<Ty>,
-        seen_bool_true: &mut bool,
-        seen_bool_false: &mut bool,
-        seen_list_coverage: &mut HashMap<String, (bool, bool)>,
-        seen_adt_ctors: &mut HashMap<String, HashSet<String>>,
-        seen_variant_tags: &mut HashMap<String, HashSet<String>>,
-    ) -> Result<(), Syntax> {
-        match pat {
-            Pattern::Lit(Lit::Unit) => {
-                remaining.retain(|m| !matches!(self.prune_ty(m), Ty::Unit));
-            }
-            Pattern::Lit(Lit::Boolean(true)) => {
-                *seen_bool_true = true;
-                if *seen_bool_true && *seen_bool_false {
-                    remaining.retain(|m| !matches!(self.prune_ty(m), Ty::Bool));
-                }
-            }
-            Pattern::Lit(Lit::Boolean(false)) => {
-                *seen_bool_false = true;
-                if *seen_bool_true && *seen_bool_false {
-                    remaining.retain(|m| !matches!(self.prune_ty(m), Ty::Bool));
-                }
-            }
-            Pattern::List { head, rest } => {
-                let mut keep = Vec::with_capacity(remaining.len());
-                for m in remaining.drain(..) {
-                    let pruned = self.prune_ty(&m);
-                    if let Ty::List(elem_ty) = &pruned {
-                        let key = self.resolve_ty(&pruned).to_string();
-                        if head.is_empty() && rest.is_none() {
-                            let entry = seen_list_coverage.entry(key).or_insert((false, false));
-                            entry.0 = true;
-                            if !(entry.0 && entry.1) {
-                                keep.push(m);
-                            }
-                            continue;
-                        }
-                        if head.is_empty()
-                            && rest
-                                .as_ref()
-                                .is_some_and(|r| self.is_irrefutable_for_ty(&r.item, &pruned))
-                        {
-                            continue;
-                        }
-                        if head.len() == 1
-                            && self.is_irrefutable_for_ty(&head[0].item, elem_ty)
-                            && rest
-                                .as_ref()
-                                .is_some_and(|r| self.is_irrefutable_for_ty(&r.item, &pruned))
-                        {
-                            let entry = seen_list_coverage.entry(key).or_insert((false, false));
-                            entry.1 = true;
-                            if !(entry.0 && entry.1) {
-                                keep.push(m);
-                            }
-                            continue;
-                        }
-                    }
-                    keep.push(m);
-                }
-                *remaining = keep;
-            }
-            Pattern::Tuple(_) | Pattern::Record(_) => {
-                remaining.retain(|m| !self.is_irrefutable_for_ty(pat, m));
-            }
-            Pattern::Label(tag, inner) => {
-                let mut keep = Vec::with_capacity(remaining.len());
-                for m in remaining.drain(..) {
-                    let pruned = self.prune_ty(&m);
-                    match &pruned {
-                        Ty::Named(adt_name, args) => {
-                            let key = self.resolve_ty(&pruned).to_string();
-                            let maybe_payload = self.adt_ctor_payload_ty(adt_name, args, tag)?;
-                            if let Some(payload_ty) = maybe_payload {
-                                if self.is_irrefutable_for_ty(&inner.item, &payload_ty) {
-                                    seen_adt_ctors
-                                        .entry(key.clone())
-                                        .or_default()
-                                        .insert(tag.clone());
-                                }
-                            }
-                            let fully_covered =
-                                if let Some(TypeDef::Adt(adt)) = self.type_defs.get(adt_name) {
-                                    seen_adt_ctors.get(&key).is_some_and(|seen| {
-                                        adt.constructors.keys().all(|c| seen.contains(c))
-                                    })
-                                } else {
-                                    false
-                                };
-                            if !fully_covered {
-                                keep.push(m);
-                            }
-                        }
-                        Ty::Variant(row) => {
-                            let (fields, tail) = self.flatten_field_row(row);
-                            if tail.is_none() && !fields.is_empty() {
-                                let key = self.resolve_ty(&pruned).to_string();
-                                if let Some(field_ty) = fields.get(tag) {
-                                    if self.is_irrefutable_for_ty(&inner.item, field_ty) {
-                                        seen_variant_tags
-                                            .entry(key.clone())
-                                            .or_default()
-                                            .insert(tag.clone());
-                                    }
-                                }
-                                let fully_covered = seen_variant_tags
-                                    .get(&key)
-                                    .is_some_and(|seen| fields.keys().all(|k| seen.contains(k)));
-                                if !fully_covered {
-                                    keep.push(m);
-                                }
-                            } else {
-                                keep.push(m);
-                            }
-                        }
-                        _ => keep.push(m),
-                    }
-                }
-                *remaining = keep;
-            }
-            Pattern::Typed(inner, _) => {
-                self.subtract_covered_union_members(
-                    &inner.item,
-                    remaining,
-                    seen_bool_true,
-                    seen_bool_false,
-                    seen_list_coverage,
-                    seen_adt_ctors,
-                    seen_variant_tags,
-                )?;
-            }
-            _ => {}
-        }
-        Ok(())
     }
 }
 
