@@ -29,7 +29,13 @@ impl Fiber {
     pub(super) fn label(&mut self) -> Result<(), Trace> {
         let kind = match self.stack.pop_data() {
             Data::Kind(name) => name,
-            _ => unreachable!(),
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected label kind for Label opcode, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         let data = self.stack.pop_data();
         self.charge_bytes(core::mem::size_of::<(String, Data)>().saturating_add(kind.len()))?;
@@ -73,7 +79,13 @@ impl Fiber {
     pub(super) fn un_label(&mut self) -> Result<(), Trace> {
         let kind = match self.stack.pop_data() {
             Data::Kind(name) => name,
-            _ => unreachable!(),
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected label kind for UnLabel opcode, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
 
         let d = match self.stack.pop_data() {
@@ -616,7 +628,13 @@ impl Fiber {
         let target = self.read_jump_target();
         let kind = match self.stack.pop_data() {
             Data::Kind(name) => name,
-            _ => unreachable!("Expected Data::Kind for TryUnLabel"),
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected label kind for TryUnLabel opcode, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         match self.stack.pop_data() {
             Data::Label(lbl) if lbl.0 == kind => {
@@ -791,7 +809,13 @@ impl Fiber {
             let val = self.stack.pop_data();
             let key = match self.stack.pop_data() {
                 Data::String(s) => s.into_string(),
-                other => unreachable!("Expected String record key, found {:?}", other),
+                other => {
+                    return Err(Trace::error(
+                        "Bytecode",
+                        &format!("Expected String record key, found '{}'", other.format_preview(128)),
+                        vec![self.current_span()],
+                    ))
+                }
             };
             pairs.push((key, val));
         }
@@ -824,7 +848,13 @@ impl Fiber {
             let val = self.stack.pop_data();
             let key = match self.stack.pop_data() {
                 Data::String(s) => s.into_string(),
-                other => unreachable!("Expected String record key, found {:?}", other),
+                other => {
+                    return Err(Trace::error(
+                        "Bytecode",
+                        &format!("Expected String record key, found '{}'", other.format_preview(128)),
+                        vec![self.current_span()],
+                    ))
+                }
             };
             pairs.push((key, val));
         }
@@ -854,7 +884,13 @@ impl Fiber {
                     vec![self.current_span()],
                 ))
             }
-            (_, other) => unreachable!("Expected String field name, found {:?}", other),
+            (_, other) => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected String field name, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         if let Some(value) = found {
             self.stack.discard(1);
@@ -897,7 +933,13 @@ impl Fiber {
                     vec![self.current_span()],
                 ))
             }
-            (_, other) => unreachable!("Expected String field name, found {:?}", other),
+            (_, other) => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected String field name, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         self.stack.replace_top_data(value);
         self.done()
@@ -910,7 +952,13 @@ impl Fiber {
         let found = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
             (Data::Record(map), Data::String(key)) => map.get(key).cloned(),
             (_, Data::String(_)) => None,
-            (_, other) => unreachable!("Expected String field name, found {:?}", other),
+            (_, other) => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected String field name, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         if let Some(val) = found {
             self.stack.replace_top_data(val);

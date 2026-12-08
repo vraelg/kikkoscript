@@ -1242,6 +1242,264 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
     );
 }
 
+#[test]
+fn adversarial_async_closures_cancellation_defer_restarts_and_budgets() {
+    use kikkoscript::{Data, Host, HostError, ResumeSignal};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use std::task::{Context, Poll, Waker};
+
+    // Custom multi-poll Future that yields `Poll::Pending` `remaining` times
+    // before resolving, proving `run_closure_async` survives real suspension.
+    struct YieldTimes<T> {
+        remaining: usize,
+        value: Option<T>,
+    }
+    impl<T: Unpin> Future for YieldTimes<T> {
+        type Output = T;
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                Poll::Pending
+            } else {
+                Poll::Ready(self.value.take().expect("polled after completion"))
+            }
+        }
+    }
+
+    fn drive_to_ready<F: Future>(fut: F) -> (F::Output, usize) {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = std::pin::pin!(fut);
+        let mut polls = 0usize;
+        loop {
+            polls += 1;
+            if let Poll::Ready(val) = pinned.as_mut().poll(&mut cx) {
+                return (val, polls);
+            }
+            assert!(polls < 10_000, "async test future did not make progress");
+        }
+    }
+
+    // 1. Stateful `FnMut` closure + multi-poll `Poll::Pending` + async
+    //    `InvokeRestart` + sync `Host::with_fn` + sync `on_effect` interop.
+    let shared_counter = Arc::new(AtomicUsize::new(0));
+    let counter_for_fn = Arc::clone(&shared_counter);
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    #[derive(Effect)]
+    struct SyncTag(String);
+
+    let sync_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sync_seen_cb = Arc::clone(&sync_seen);
+
+    let mut host = Host::new()
+        .with_fn("bump", move |delta: i64| -> Result<i64, String> {
+            let prev = counter_for_fn.fetch_add(delta as usize, Ordering::SeqCst);
+            Ok((prev as i64) + delta)
+        })
+        .on_effect::<SyncTag, (), _>(move |SyncTag(s)| {
+            sync_seen_cb.lock().unwrap().push(s);
+            Ok(())
+        });
+
+    let script = r#"
+effect SyncTag
+effect AsyncFetch
+
+a = bump 10
+SyncTag "sync-1"
+b = AsyncFetch "first"
+c = restart {
+    raise (Need-Fix "bad-input")
+} {
+    | repair v -> v + bump 5
+}
+d = AsyncFetch "second"
+(a, b, c, d)
+"#;
+    let mut call_seq = 0usize;
+    let log_for_async2 = Arc::clone(&log);
+    let (res, polls) = drive_to_ready(host.eval_str_async(script, move |eff| {
+        call_seq += 1;
+        let seq = call_seq;
+        let log_clone = Arc::clone(&log_for_async2);
+        async move {
+            YieldTimes {
+                remaining: 2,
+                value: Some(()),
+            }
+            .await;
+            log_clone
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}", seq, eff.name()));
+            if eff.is_condition() {
+                Some(Ok(ResumeSignal::InvokeRestart(
+                    "repair".into(),
+                    Data::Integer(100),
+                )))
+            } else if eff.name() == "AsyncFetch" {
+                Some(Ok(ResumeSignal::Value(Data::Integer((seq * 7) as i64))))
+            } else {
+                None
+            }
+        }
+    }));
+    assert!(polls >= 7, "expected real multi-poll suspension, got {}", polls);
+    assert_eq!(
+        res.unwrap(),
+        Data::tuple(vec![
+            Data::Integer(10),
+            Data::Integer(7),
+            Data::Integer(115),
+            Data::Integer(21),
+        ])
+    );
+    assert_eq!(*sync_seen.lock().unwrap(), vec!["sync-1".to_string()]);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "1:AsyncFetch".to_string(),
+            "2:Condition".to_string(),
+            "3:AsyncFetch".to_string(),
+        ]
+    );
+
+    // 2. Async `defer` unwinding: an inner `defer` fails asynchronously while
+    //    the outer `defer` STILL executes cleanly in LIFO order with no loop.
+    let defer_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let defer_log_cb = Arc::clone(&defer_log);
+    let mut defer_host = Host::new();
+    let defer_script = r#"
+effect AsyncLog
+defer (AsyncLog "outer-cleanup")
+defer (AsyncLog "inner-fails")
+raise (Trigger 1)
+"#;
+    let (err, _) = drive_to_ready(defer_host.eval_str_async(defer_script, move |eff| {
+        let log_c = Arc::clone(&defer_log_cb);
+        async move {
+            YieldTimes {
+                remaining: 1,
+                value: Some(()),
+            }
+            .await;
+            if eff.name() == "AsyncLog" {
+                let msg = match eff.data() {
+                    Some(Data::String(s)) => s.as_str().to_string(),
+                    _ => String::new(),
+                };
+                log_c.lock().unwrap().push(msg.clone());
+                if msg == "inner-fails" {
+                    Some(Err("inner-cleanup-broken".into()))
+                } else {
+                    Some(Ok(ResumeSignal::Value(Data::Unit)))
+                }
+            } else {
+                None
+            }
+        }
+    }));
+    assert!(
+        err.is_err(),
+        "unhandled condition plus failing inner defer must return Err"
+    );
+    assert_eq!(
+        *defer_log.lock().unwrap(),
+        vec!["inner-fails".to_string(), "outer-cleanup".to_string()]
+    );
+
+    // 3. Rejecting an advisory `Warning` in `async_handler` tags Trace as `"Warning"`.
+    let mut warn_host = Host::new();
+    let (warn_res, _) = drive_to_ready(warn_host.eval_str_async(
+        "warn (Deprecated \"old-api\")\n1",
+        |eff| async move {
+            if eff.is_warning() {
+                Some(Err("warnings are fatal".into()))
+            } else {
+                None
+            }
+        },
+    ));
+    match warn_res {
+        Err(HostError::Runtime(trace)) => assert_eq!(trace.kind(), "Warning"),
+        other => panic!("expected Warning trace error, got {:?}", other),
+    }
+
+    // 4. Mid-`.await` Future cancellation (dropping pinned future while suspended)
+    //    must drop cleanly with zero Arc leaks and leave `Host` reusable.
+    let mut cancel_host = Host::new();
+    let compiled = cancel_host
+        .compile_source(Source::source(
+            "effect Wait\nclosure-val = x -> x + 1\nWait ()\nclosure-val 41",
+        ))
+        .unwrap();
+    let weak_lambda = Arc::downgrade(&compiled.lambda);
+    {
+        let fut = cancel_host.run_closure_async(compiled, |_eff| async move {
+            YieldTimes {
+                remaining: 5,
+                value: Some(Some(Ok(ResumeSignal::Value(Data::Unit)))),
+            }
+            .await
+        });
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = std::pin::pin!(fut);
+        assert!(matches!(pinned.as_mut().poll(&mut cx), Poll::Pending));
+        // Drop `pinned` immediately while the Fiber is suspended mid-effect.
+    }
+    assert_eq!(
+        weak_lambda.strong_count(),
+        0,
+        "dropped mid-yield async Future must release all Lambda/Fiber Arcs"
+    );
+    assert_eq!(cancel_host.eval_str("1 + 2").unwrap(), Data::Integer(3));
+
+    // 5. Budget exhaustion inside `eval_str_async` skips untrusted `defer`s cleanly.
+    let defer_ran = Arc::new(AtomicUsize::new(0));
+    let defer_ran_cb = Arc::clone(&defer_ran);
+    let mut strict_host = Host::sandbox(400);
+    let (budget_err, _) = drive_to_ready(strict_host.eval_str_async(
+        "effect Ping\nloop = n -> loop (n + 1)\ndefer (Ping ())\nloop 0",
+        move |_eff| {
+            let c = Arc::clone(&defer_ran_cb);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Some(Ok(ResumeSignal::Value(Data::Unit)))
+            }
+        },
+    ));
+    match budget_err {
+        Err(HostError::Runtime(trace)) => assert_eq!(trace.kind(), "Budget"),
+        other => panic!("expected Budget error in async sandbox, got {:?}", other),
+    }
+    assert_eq!(
+        defer_ran.load(Ordering::SeqCst),
+        0,
+        "untrusted defer must not execute after async step budget exhaustion"
+    );
+
+    // 6. Concurrent `Host::par_call` invoking a stateful Rust `HostFn` closure
+    //    capturing `Arc<Mutex<...>>` across worker threads.
+    let par_sum = Arc::new(Mutex::new(0_i64));
+    let par_sum_cb = Arc::clone(&par_sum);
+    let mut par_host = Host::new().with_fn("add-shared", move |x: i64| -> Result<i64, String> {
+        let mut guard = par_sum_cb.lock().unwrap();
+        *guard += x;
+        Ok(x * 2)
+    });
+    let fn_val = par_host.eval_str("x -> add-shared x").unwrap();
+    let results: Vec<i64> = par_host.par_call(&fn_val, (1..=32_i64).collect()).unwrap();
+    assert_eq!(results, (1..=32_i64).map(|x| x * 2).collect::<Vec<_>>());
+    assert_eq!(*par_sum.lock().unwrap(), 32 * 33 / 2);
+}
+
 
 
 

@@ -598,7 +598,9 @@ impl Session {
             match step {
                 Step::Done(val) => break val,
                 Step::Effect(eff) => {
-                    let eff_kind = if eff.is_condition() {
+                    let eff_kind = if eff.is_warning() {
+                        "Warning"
+                    } else if eff.is_condition() {
                         "Condition"
                     } else {
                         "Effect"

@@ -23,7 +23,13 @@ impl Fiber {
     pub(super) fn effect(&mut self) -> Result<(), Trace> {
         let name = match self.stack.pop_data() {
             Data::String(name) => name,
-            other => unreachable!("Expected String effect name, found {:?}", other),
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected String effect name, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         self.stack.push_data(Data::effect(EffectId::fresh(), name));
         self.done()
@@ -270,21 +276,48 @@ impl Fiber {
     pub(super) fn restart(&mut self) -> Result<Tick, Trace> {
         let dispatch = match self.stack.pop_data() {
             Data::Closure(c) => *c,
-            other => unreachable!("Expected restart dispatch Closure, found {:?}", other),
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected restart dispatch Closure, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         let names = match self.stack.pop_data() {
-            Data::List(items) => items
-                .iter()
-                .map(|d| match d {
-                    Data::String(s) => s.as_str().to_string(),
-                    other => unreachable!("Expected String restart name, found {:?}", other),
-                })
-                .collect::<Vec<String>>(),
-            other => unreachable!("Expected restart names List, found {:?}", other),
+            Data::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for d in items.iter() {
+                    match d {
+                        Data::String(s) => out.push(s.as_str().to_string()),
+                        other => {
+                            return Err(Trace::error(
+                                "Bytecode",
+                                &format!("Expected String restart name, found '{}'", other.format_preview(128)),
+                                vec![self.current_span()],
+                            ))
+                        }
+                    }
+                }
+                out
+            }
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected restart names List, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         let body_thunk = match self.stack.pop_data() {
             Data::Closure(c) => *c,
-            other => unreachable!("Expected restart body thunk Closure, found {:?}", other),
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected restart body thunk Closure, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         self.next();
         let base_frame = self.stack.frame_depth() - 1;
@@ -301,11 +334,23 @@ impl Fiber {
     pub(super) fn handler(&mut self) -> Result<Tick, Trace> {
         let dispatch = match self.stack.pop_data() {
             Data::Closure(c) => *c,
-            other => unreachable!("Expected handler dispatch Closure, found {:?}", other),
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected handler dispatch Closure, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         let body_thunk = match self.stack.pop_data() {
             Data::Closure(c) => *c,
-            other => unreachable!("Expected handle body thunk Closure, found {:?}", other),
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected handle body thunk Closure, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         let span = self.current_span();
 
@@ -687,7 +732,13 @@ impl Fiber {
     pub(super) fn register_defer(&mut self) -> Result<(), Trace> {
         let closure = match self.stack.pop_data() {
             Data::Closure(c) => *c,
-            other => unreachable!("Expected defer cleanup Closure, found {:?}", other),
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected defer cleanup Closure, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
         self.charge_bytes(core::mem::size_of::<(Closure, crate::common::span::Span)>())?;
         let span = self.current_span();

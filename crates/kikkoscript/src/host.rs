@@ -1338,7 +1338,9 @@ impl<'a> Host<'a> {
                             step = fiber.resume_signal(Some(signal))?;
                         }
                         Some(Err(msg)) => {
-                            let kind = if effect.is_condition() {
+                            let kind = if effect.is_warning() {
+                                "Warning"
+                            } else if effect.is_condition() {
                                 "Condition"
                             } else {
                                 "Effect"

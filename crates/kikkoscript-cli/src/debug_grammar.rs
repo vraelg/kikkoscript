@@ -186,22 +186,10 @@ pub fn run_debugger_loop<R: BufRead, W: Write>(
 }
 
 /// Escapes an arbitrary string into a safe KikkoScript double-quoted string
-/// body, neutralizing backslashes, quotes, control characters, and `#{...}`
-/// interpolation injection.
+/// body via `kikkoscript::escape_kk_string`, neutralizing backslashes, quotes,
+/// control characters, and `#{...}` interpolation injection.
 pub fn escape_kk_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '#' => out.push_str("\\#"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
+    kikkoscript::escape_kk_string(s)
 }
 
 /// Evaluates `file`, runs `grammar-trace (grammar_expr, start_rule, input)`,

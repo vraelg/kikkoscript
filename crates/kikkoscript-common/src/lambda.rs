@@ -154,28 +154,83 @@ impl Lambda {
         }
     }
 
-    /// Statically verifies bytecode safety by ensuring every opcode, jump
-    /// target (landing on a real instruction boundary), closure constant type,
-    /// and operand argument is within bounds (recursively across nested
-    /// constant lambdas). Returns `false` if the bytecode is invalid.
+    /// Statically verifies bytecode safety by decoding every instruction,
+    /// validating all operand bounds, jump-target alignment, closure capture
+    /// indices against the enclosing frame, and running a full control-flow
+    /// graph (CFG) stack-height analysis recursively across all nested
+    /// `Data::Lambda` constants.
+    ///
+    /// Returns `Ok(max_stack_height)` when valid, or `Err(reason)` describing
+    /// the exact bytecode or stack-height invariant violation.
+    pub fn verify_detailed(&self) -> Result<usize, String> {
+        self.verify_frame(true, None)
+    }
+
+    /// Boolean convenience wrapper around [`Lambda::verify_detailed`].
     pub fn verify(&self) -> bool {
-        use alloc::collections::BTreeSet;
+        self.verify_detailed().is_ok()
+    }
 
-        let mut index = 0;
-        let mut valid_offsets: BTreeSet<usize> = BTreeSet::new();
-        let mut jump_targets: Vec<usize> = Vec::new();
+    fn verify_frame(
+        &self,
+        is_root: bool,
+        parent: Option<(usize, usize)>,
+    ) -> Result<usize, String> {
+        use alloc::collections::{BTreeMap, BTreeSet};
 
-        while index < self.code.len() {
-            valid_offsets.insert(index);
-            // safely decode an opcode
-            let opcode = match Opcode::from_byte_safe(self.code[index]) {
-                Some(o) => o,
-                None => {
-                    return false;
+        // Validate every capture against the enclosing lambda frame when nested.
+        if let Some((parent_decls, parent_caps)) = parent {
+            for (c_idx, cap) in self.captures.iter().enumerate() {
+                match *cap {
+                    Captured::Local(local_idx) => {
+                        if local_idx >= parent_decls {
+                            return Err(alloc::format!(
+                                "closure capture {} references local {} out of parent decls {}",
+                                c_idx, local_idx, parent_decls
+                            ));
+                        }
+                    }
+                    Captured::Nonlocal(up_idx) => {
+                        if up_idx >= parent_caps {
+                            return Err(alloc::format!(
+                                "closure capture {} references nonlocal {} out of parent captures {}",
+                                c_idx, up_idx, parent_caps
+                            ));
+                        }
+                    }
                 }
-            };
+            }
+        } else if !self.captures.is_empty() {
+            return Err(alloc::format!(
+                "root lambda cannot declare {} capture(s)",
+                self.captures.len()
+            ));
+        }
 
+        // Pass 1: Decode every instruction, verify operand bounds, record valid
+        // instruction boundaries, and collect CFG edges.
+        #[derive(Clone, Copy)]
+        struct DecodedOp {
+            opcode: Opcode,
+            next_pc: usize,
+            operand: usize,
+            jump_target: Option<usize>,
+        }
+
+        let mut decoded: BTreeMap<usize, DecodedOp> = BTreeMap::new();
+        let mut valid_offsets: BTreeSet<usize> = BTreeSet::new();
+        let mut jump_targets: Vec<(usize, usize)> = Vec::new();
+        let mut closure_children: Vec<usize> = Vec::new();
+
+        let mut index = 0usize;
+        while index < self.code.len() {
+            let op_pc = index;
+            valid_offsets.insert(op_pc);
+            let opcode = Opcode::from_byte_safe(self.code[index]).ok_or_else(|| {
+                alloc::format!("invalid opcode byte {} at pc {}", self.code[index], op_pc)
+            })?;
             index += 1;
+
             if matches!(
                 opcode,
                 Opcode::Jump
@@ -185,7 +240,10 @@ impl Lambda {
                     | Opcode::TryRecordField
             ) {
                 if index + 4 > self.code.len() {
-                    return false;
+                    return Err(alloc::format!(
+                        "truncated 4-byte jump target for {:?} at pc {}",
+                        opcode, op_pc
+                    ));
                 }
                 let target = u32::from_le_bytes([
                     self.code[index],
@@ -194,15 +252,30 @@ impl Lambda {
                     self.code[index + 3],
                 ]) as usize;
                 if target > self.code.len() {
-                    return false;
+                    return Err(alloc::format!(
+                        "out-of-bounds jump target {} for {:?} at pc {}",
+                        target, opcode, op_pc
+                    ));
                 }
-                jump_targets.push(target);
+                jump_targets.push((op_pc, target));
                 index += 4;
+                decoded.insert(
+                    op_pc,
+                    DecodedOp {
+                        opcode,
+                        next_pc: index,
+                        operand: 0,
+                        jump_target: Some(target),
+                    },
+                );
                 continue;
             }
             if opcode == Opcode::TryTupleLen {
                 if index + 8 > self.code.len() {
-                    return false;
+                    return Err(alloc::format!(
+                        "truncated TryTupleLen operands at pc {}",
+                        op_pc
+                    ));
                 }
                 let target = u32::from_le_bytes([
                     self.code[index + 4],
@@ -211,15 +284,30 @@ impl Lambda {
                     self.code[index + 7],
                 ]) as usize;
                 if target > self.code.len() {
-                    return false;
+                    return Err(alloc::format!(
+                        "out-of-bounds TryTupleLen target {} at pc {}",
+                        target, op_pc
+                    ));
                 }
-                jump_targets.push(target);
+                jump_targets.push((op_pc, target));
                 index += 8;
+                decoded.insert(
+                    op_pc,
+                    DecodedOp {
+                        opcode,
+                        next_pc: index,
+                        operand: 0,
+                        jump_target: Some(target),
+                    },
+                );
                 continue;
             }
             if opcode == Opcode::TryListLen {
                 if index + 9 > self.code.len() {
-                    return false;
+                    return Err(alloc::format!(
+                        "truncated TryListLen operands at pc {}",
+                        op_pc
+                    ));
                 }
                 let target = u32::from_le_bytes([
                     self.code[index + 5],
@@ -228,63 +316,386 @@ impl Lambda {
                     self.code[index + 8],
                 ]) as usize;
                 if target > self.code.len() {
-                    return false;
+                    return Err(alloc::format!(
+                        "out-of-bounds TryListLen target {} at pc {}",
+                        target, op_pc
+                    ));
                 }
-                jump_targets.push(target);
+                jump_targets.push((op_pc, target));
                 index += 9;
+                decoded.insert(
+                    op_pc,
+                    DecodedOp {
+                        opcode,
+                        next_pc: index,
+                        operand: 0,
+                        jump_target: Some(target),
+                    },
+                );
                 continue;
             }
             if opcode == Opcode::InitRecGroup {
                 let Some((count_args, consumed)) = self.args_safe(index, &[usize::MAX]) else {
-                    return false;
+                    return Err(alloc::format!(
+                        "invalid InitRecGroup count varint at pc {}",
+                        op_pc
+                    ));
                 };
                 index += consumed;
                 let count = count_args[0];
                 // Each slot requires at least 1 byte; validate in-place with zero OOM allocation.
                 if count > self.code.len().saturating_sub(index) {
-                    return false;
+                    return Err(alloc::format!(
+                        "InitRecGroup count {} exceeds remaining code at pc {}",
+                        count, op_pc
+                    ));
                 }
                 for _ in 0..count {
                     let Some((_slot, c)) = self.args_safe(index, &[self.decls]) else {
-                        return false;
+                        return Err(alloc::format!(
+                            "out-of-bounds InitRecGroup slot at pc {}",
+                            op_pc
+                        ));
                     };
                     index += c;
                 }
+                decoded.insert(
+                    op_pc,
+                    DecodedOp {
+                        opcode,
+                        next_pc: index,
+                        operand: count,
+                        jump_target: None,
+                    },
+                );
                 continue;
             }
-            let bounds = self.bounds(opcode);
-            let args_result = self.args_safe(index, &bounds);
 
-            let (args, consumed) = match args_result {
-                Some(v) => v,
-                None => {
-                    return false;
-                }
+            let bounds = self.bounds(opcode);
+            let Some((args, consumed)) = self.args_safe(index, &bounds) else {
+                return Err(alloc::format!(
+                    "out-of-bounds or truncated operand for {:?} at pc {}",
+                    opcode, op_pc
+                ));
             };
-            if opcode == Opcode::Closure
-                && !matches!(self.constants.get(args[0]), Some(Data::Lambda(_)))
-            {
-                return false;
+            let operand = args.first().copied().unwrap_or(0);
+            if opcode == Opcode::Closure {
+                if !matches!(self.constants.get(operand), Some(Data::Lambda(_))) {
+                    return Err(alloc::format!(
+                        "Closure operand {} at pc {} does not point to Data::Lambda",
+                        operand, op_pc
+                    ));
+                }
+                closure_children.push(operand);
             }
             index += consumed;
+            decoded.insert(
+                op_pc,
+                DecodedOp {
+                    opcode,
+                    next_pc: index,
+                    operand,
+                    jump_target: None,
+                },
+            );
         }
 
+        // Every jump target must land on a real instruction boundary (or EOF for root).
         valid_offsets.insert(self.code.len());
-        for target in jump_targets {
+        for (src_pc, target) in jump_targets {
             if !valid_offsets.contains(&target) {
-                return false;
+                return Err(alloc::format!(
+                    "jump at pc {} targets mid-instruction offset {}",
+                    src_pc, target
+                ));
             }
         }
 
-        for constant in &self.constants {
-            if let Data::Lambda(inner) = constant {
-                if !inner.verify() {
-                    return false;
+        // Pass 2: Abstract-interpreting CFG stack-height verification.
+        let mut heights: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut worklist: Vec<usize> = Vec::new();
+        let entry_height = if is_root { 0 } else { 1 };
+        let mut max_height = entry_height;
+
+        if self.code.is_empty() {
+            if !is_root {
+                return Err(String::from("callable lambda cannot have empty bytecode"));
+            }
+        } else {
+            heights.insert(0, entry_height);
+            worklist.push(0);
+        }
+
+        let push_edge = |target: usize,
+                             next_h: usize,
+                             heights: &mut BTreeMap<usize, usize>,
+                             worklist: &mut Vec<usize>,
+                             max_h: &mut usize|
+         -> Result<(), String> {
+            if next_h > *max_h {
+                *max_h = next_h;
+            }
+            if target == self.code.len() {
+                if !is_root {
+                    return Err(alloc::format!(
+                        "callable lambda falls off EOF without Opcode::Return (stack height {})",
+                        next_h
+                    ));
+                }
+                if next_h != 1 {
+                    return Err(alloc::format!(
+                        "root lambda reaches EOF with stack height {} (expected 1)",
+                        next_h
+                    ));
+                }
+                return Ok(());
+            }
+            match heights.get(&target) {
+                Some(&prev) if prev != next_h => Err(alloc::format!(
+                    "stack height mismatch at pc {}: incoming {} vs recorded {}",
+                    target, next_h, prev
+                )),
+                Some(_) => Ok(()),
+                None => {
+                    heights.insert(target, next_h);
+                    worklist.push(target);
+                    Ok(())
+                }
+            }
+        };
+
+        while let Some(pc) = worklist.pop() {
+            let h = heights[&pc];
+            let Some(&op) = decoded.get(&pc) else {
+                return Err(alloc::format!("missing decoded instruction at pc {}", pc));
+            };
+
+            let underflow = |need: usize| {
+                Err(alloc::format!(
+                    "stack underflow at pc {} ({:?}): height {} < required {}",
+                    pc, op.opcode, h, need
+                ))
+            };
+
+            match op.opcode {
+                // +1 (requires 0)
+                Opcode::Con
+                | Opcode::NotInit
+                | Opcode::Load
+                | Opcode::Move
+                | Opcode::LoadCap
+                | Opcode::LoadSelf
+                | Opcode::Closure => {
+                    push_edge(op.next_pc, h + 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                // +1 (requires 1 peek)
+                Opcode::Copy | Opcode::UnTuple | Opcode::UnList | Opcode::UnListSlice => {
+                    if h < 1 {
+                        return underflow(1);
+                    }
+                    push_edge(op.next_pc, h + 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                // 0 (requires 0)
+                Opcode::Capture | Opcode::InitRecGroup | Opcode::Noop => {
+                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                // 0 (requires 1: pops 1, pushes 1)
+                Opcode::Effect
+                | Opcode::Neg
+                | Opcode::IsCondition
+                | Opcode::Raise
+                | Opcode::Warn
+                | Opcode::MatchFail => {
+                    if h < 1 {
+                        return underflow(1);
+                    }
+                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                // 0 (requires 2: record + key -> record + val)
+                Opcode::UnRecord => {
+                    if h < 2 {
+                        return underflow(2);
+                    }
+                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                // -1 (requires 1: pops 1, pushes 0)
+                Opcode::Del | Opcode::Save | Opcode::SaveCap | Opcode::Defer => {
+                    if h < 1 {
+                        return underflow(1);
+                    }
+                    push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                // -1 (requires 2: pops 2, pushes 1)
+                Opcode::Call
+                | Opcode::Handler
+                | Opcode::Label
+                | Opcode::UnLabel
+                | Opcode::Field
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Rem
+                | Opcode::Pow
+                | Opcode::Equal
+                | Opcode::NotEqual
+                | Opcode::Less
+                | Opcode::Greater
+                | Opcode::LessEqual
+                | Opcode::GreaterEqual => {
+                    if h < 2 {
+                        return underflow(2);
+                    }
+                    push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                // -2 (requires 2: pops 2, pushes 0)
+                Opcode::UnData => {
+                    if h < 2 {
+                        return underflow(2);
+                    }
+                    push_edge(op.next_pc, h - 2, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                // -2 (requires 3: body_thunk, names, dispatch -> result)
+                Opcode::Restart => {
+                    if h < 3 {
+                        return underflow(3);
+                    }
+                    push_edge(op.next_pc, h - 2, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                // Variable-arity constructors
+                Opcode::Tuple | Opcode::List => {
+                    let n = op.operand;
+                    if h < n {
+                        return underflow(n);
+                    }
+                    push_edge(
+                        op.next_pc,
+                        h - n + 1,
+                        &mut heights,
+                        &mut worklist,
+                        &mut max_height,
+                    )?;
+                }
+                Opcode::Record => {
+                    let Some(need) = op.operand.checked_mul(2) else {
+                        return Err(alloc::format!("Record arity overflow at pc {}", pc));
+                    };
+                    if h < need {
+                        return underflow(need);
+                    }
+                    push_edge(
+                        op.next_pc,
+                        h - need + 1,
+                        &mut heights,
+                        &mut worklist,
+                        &mut max_height,
+                    )?;
+                }
+                Opcode::RecordUpdate => {
+                    let Some(pairs) = op.operand.checked_mul(2) else {
+                        return Err(alloc::format!("RecordUpdate arity overflow at pc {}", pc));
+                    };
+                    let Some(need) = pairs.checked_add(1) else {
+                        return Err(alloc::format!("RecordUpdate arity overflow at pc {}", pc));
+                    };
+                    if h < need {
+                        return underflow(need);
+                    }
+                    push_edge(
+                        op.next_pc,
+                        h - pairs,
+                        &mut heights,
+                        &mut worklist,
+                        &mut max_height,
+                    )?;
+                }
+                // Control-flow branches
+                Opcode::Jump => {
+                    let target = op.jump_target.unwrap();
+                    push_edge(target, h, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::JumpIfFalse => {
+                    if h < 1 {
+                        return underflow(1);
+                    }
+                    let target = op.jump_target.unwrap();
+                    push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::TryUnData => {
+                    if h < 2 {
+                        return underflow(2);
+                    }
+                    let target = op.jump_target.unwrap();
+                    push_edge(op.next_pc, h - 2, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h - 2, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::TryUnLabel => {
+                    if h < 2 {
+                        return underflow(2);
+                    }
+                    let target = op.jump_target.unwrap();
+                    push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h - 2, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::TryTupleLen | Opcode::TryListLen => {
+                    if h < 1 {
+                        return underflow(1);
+                    }
+                    let target = op.jump_target.unwrap();
+                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::TryRecordField => {
+                    if h < 2 {
+                        return underflow(2);
+                    }
+                    let target = op.jump_target.unwrap();
+                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::Return => {
+                    if is_root {
+                        return Err(alloc::format!(
+                            "Opcode::Return is not permitted in root lambda at pc {}",
+                            pc
+                        ));
+                    }
+                    if op.operand != self.decls {
+                        return Err(alloc::format!(
+                            "Return at pc {} discards {} locals but frame declares {}",
+                            pc, op.operand, self.decls
+                        ));
+                    }
+                    if h != 1 {
+                        return Err(alloc::format!(
+                            "Return at pc {} has stack height {} (expected 1)",
+                            pc, h
+                        ));
+                    }
                 }
             }
         }
 
-        true
+        // Pass 3: Recursively verify every child Lambda constant (verifying
+        // captures against this frame when referenced by Opcode::Closure).
+        let mut verified_consts: BTreeSet<usize> = BTreeSet::new();
+        for c_idx in closure_children {
+            if verified_consts.insert(c_idx) {
+                if let Some(Data::Lambda(inner)) = self.constants.get(c_idx) {
+                    inner.verify_frame(false, Some((self.decls, self.captures.len())))?;
+                }
+            }
+        }
+        for (c_idx, constant) in self.constants.iter().enumerate() {
+            if !verified_consts.contains(&c_idx) {
+                if let Data::Lambda(inner) = constant {
+                    inner.verify_frame(false, Some((self.decls, self.captures.len())))?;
+                }
+            }
+        }
+
+        Ok(max_height)
     }
 
     /// Recursively counts occurrences of `target` opcode across this `Lambda`
@@ -664,5 +1075,114 @@ mod tests {
         l4.emit(Opcode::Jump);
         l4.code.extend(&2u32.to_le_bytes()); // offset 2 is mid-instruction of Jump at 0..5
         assert!(!l4.verify(), "mid-instruction jump target must fail");
+
+        // 5. Stack underflow at entry must fail CFG verification.
+        let mut l5 = Lambda::empty();
+        l5.emit(Opcode::Add);
+        assert!(
+            l5.verify_detailed()
+                .unwrap_err()
+                .contains("stack underflow"),
+            "Add on empty stack must fail with stack underflow"
+        );
+
+        // 6. Branch stack-height mismatch at merge point must fail CFG verification.
+        let mut l6 = Lambda::empty();
+        l6.constants.push(Data::Boolean(true));
+        l6.constants.push(Data::Integer(1));
+        l6.emit(Opcode::Con);
+        l6.code.extend(split_number(0)); // h = 1
+        let j_else = l6.emit_jump(Opcode::JumpIfFalse); // both arms h = 0
+        // then branch pushes 2 values (h = 2)
+        l6.emit(Opcode::Con);
+        l6.code.extend(split_number(1));
+        l6.emit(Opcode::Con);
+        l6.code.extend(split_number(1));
+        let j_end = l6.emit_jump(Opcode::Jump);
+        // else branch pushes 1 value (h = 1)
+        l6.patch_jump(j_else);
+        l6.emit(Opcode::Con);
+        l6.code.extend(split_number(1));
+        l6.patch_jump(j_end); // merge mismatch: 2 vs 1
+        l6.emit(Opcode::Noop);
+        assert!(
+            l6.verify_detailed()
+                .unwrap_err()
+                .contains("stack height mismatch"),
+            "branch height mismatch must fail CFG verifier"
+        );
+
+        // 7. Root lambda reaching EOF with wrong height (2 instead of 1) must fail.
+        let mut l7 = Lambda::empty();
+        l7.constants.push(Data::Integer(1));
+        l7.emit(Opcode::Con);
+        l7.code.extend(split_number(0));
+        l7.emit(Opcode::Con);
+        l7.code.extend(split_number(0));
+        assert!(
+            l7.verify_detailed()
+                .unwrap_err()
+                .contains("stack height 2"),
+            "root lambda leaving 2 values on stack must fail"
+        );
+
+        // 8. Opcode::Return inside root lambda must fail.
+        let mut l8 = Lambda::empty();
+        l8.constants.push(Data::Unit);
+        l8.emit(Opcode::Con);
+        l8.code.extend(split_number(0));
+        l8.emit(Opcode::Return);
+        l8.code.extend(split_number(0));
+        assert!(
+            l8.verify_detailed().unwrap_err().contains("root lambda"),
+            "Return inside root lambda must fail"
+        );
+
+        // 9. Child closure with out-of-bounds Captured::Local or falling off EOF must fail.
+        let mut bad_cap_child = Lambda::empty();
+        bad_cap_child.captures.push(Captured::Local(5));
+        bad_cap_child.emit(Opcode::Return);
+        bad_cap_child.code.extend(split_number(0));
+        let mut l9 = Lambda::empty();
+        l9.decls = 1;
+        l9.constants
+            .push(Data::Lambda(alloc::sync::Arc::new(bad_cap_child)));
+        l9.emit(Opcode::Closure);
+        l9.code.extend(split_number(0));
+        assert!(
+            l9.verify_detailed()
+                .unwrap_err()
+                .contains("out of parent decls"),
+            "out-of-bounds closure capture must fail"
+        );
+
+        let mut eof_child = Lambda::empty();
+        eof_child.emit(Opcode::Noop); // falls off EOF without Return
+        let mut l10 = Lambda::empty();
+        l10.constants
+            .push(Data::Lambda(alloc::sync::Arc::new(eof_child)));
+        l10.emit(Opcode::Closure);
+        l10.code.extend(split_number(0));
+        assert!(
+            l10.verify_detailed().unwrap_err().contains("falls off EOF"),
+            "callable lambda falling off EOF without Return must fail"
+        );
+
+        // 10. Child closure with Return discarding wrong local count must fail.
+        let mut bad_ret_child = Lambda::empty();
+        bad_ret_child.decls = 2;
+        bad_ret_child.emit(Opcode::Return);
+        bad_ret_child.code.extend(split_number(1)); // mismatch: 1 != 2
+        let mut l11 = Lambda::empty();
+        l11.constants
+            .push(Data::Lambda(alloc::sync::Arc::new(bad_ret_child)));
+        l11.emit(Opcode::Closure);
+        l11.code.extend(split_number(0));
+        assert!(
+            l11.verify_detailed()
+                .unwrap_err()
+                .contains("discards 1 locals"),
+            "Return discarding wrong local count must fail"
+        );
     }
 }

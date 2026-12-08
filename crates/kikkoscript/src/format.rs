@@ -44,6 +44,36 @@ struct OpenDelim {
     inner_indent: usize,
 }
 
+/// Escapes an arbitrary Rust string into a safe KikkoScript double-quoted
+/// string body, neutralizing backslashes, quotes, control characters (including
+/// NUL), and `#{...}` interpolation injection so untrusted text can never
+/// trigger code evaluation when embedded in `.kk` source.
+pub fn escape_kk_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '#' => out.push_str("\\#"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Formats an arbitrary Rust string as a complete, injection-safe KikkoScript
+/// double-quoted string literal (`"..."`).
+pub fn format_kk_string_literal(s: &str) -> String {
+    format!("\"{}\"", escape_kk_string(s))
+}
+
 /// Formats KikkoScript source code according to the canonical style rules.
 ///
 /// Validates that the input lexes cleanly and has balanced delimiters before

@@ -373,3 +373,131 @@ fn proptest_effect_handle_discharge_soundness() {
         })
         .expect("effect-discharge soundness fuzzer must never miss an unhandled runtime effect");
 }
+
+#[test]
+fn proptest_string_interpolation_escape_and_shell_quote_safety() {
+    use kikkoscript::{escape_kk_string, format_kk_string_literal, Data, Host};
+
+    // Biased adversarial alphabet combining arbitrary Unicode with KikkoScript
+    // interpolation, escape, quote, control, and POSIX shell metacharacters.
+    let hostile_token = prop_oneof![
+        Just("#{raise (Pwned 1)}".to_string()),
+        Just("#{= 1 + 2 =}".to_string()),
+        Just("\\#{raise (Pwned 2)}".to_string()),
+        Just("\\\\#{raise (Pwned 3)}".to_string()),
+        Just("#{".to_string()),
+        Just("}".to_string()),
+        Just("\"".to_string()),
+        Just("'".to_string()),
+        Just("\\".to_string()),
+        Just("#".to_string()),
+        Just("\n".to_string()),
+        Just("\r".to_string()),
+        Just("\t".to_string()),
+        Just("\0".to_string()),
+        Just("\x1b[31m".to_string()),
+        Just("; rm -rf /".to_string()),
+        Just("$(whoami)".to_string()),
+        Just("`id`".to_string()),
+        Just("日本語🚀".to_string()),
+        ".{0,12}",
+    ];
+    let payload_strategy = proptest::collection::vec(hostile_token, 0..10)
+        .prop_map(|parts| parts.concat());
+
+    let mut runner = TestRunner::new(Config {
+        failure_persistence: None,
+        ..Config::with_cases(128)
+    });
+
+    // 1. Property: `format_kk_string_literal(&s)` ALWAYS compiles purely (zero
+    //    effects, zero code execution) and evaluates to the exact original `s`.
+    runner
+        .run(&payload_strategy, |payload| {
+            let lit = format_kk_string_literal(&payload);
+            let inferred = typecheck_with_prelude(Source::source(&lit));
+            prop_assert!(
+                inferred.is_ok(),
+                "escaped literal failed to typecheck for payload {:?}: {:?}\nsource: {}",
+                payload,
+                inferred.err(),
+                lit
+            );
+            prop_assert!(
+                inferred.unwrap().effects.is_empty(),
+                "escaped literal must be strictly pure (no interpolated effects) for {:?}",
+                payload
+            );
+            let mut host = Host::sandbox(50_000);
+            let val = host.eval_str(&lit);
+            prop_assert_eq!(
+                val.ok(),
+                Some(Data::string(payload.clone())),
+                "round-trip mismatch for payload {:?}",
+                payload
+            );
+
+            // 2. Single-pass interpolation invariance: splicing a hostile
+            //    string variable into `"..."`, `QQ{...}`, and `QQ:to/END/` must
+            //    NEVER re-interpolate `#{...}` inside the runtime value.
+            let splice_src = format!(
+                "v = {}\n(\n    \"A#{{v}}B\",\n    QQ{{A#{{v}}B}},\n    QQ:to/END/\n      A#{{v}}B\n      END\n)\n",
+                lit
+            );
+            let expected = format!("A{}B", payload);
+            let spliced = host.eval_str(&splice_src);
+            prop_assert!(
+                spliced.is_ok(),
+                "splice eval failed for {:?}: {:?}\nsrc:\n{}",
+                payload,
+                spliced.err(),
+                splice_src
+            );
+            prop_assert_eq!(
+                spliced.unwrap(),
+                Data::tuple(vec![
+                    Data::string(expected.clone()),
+                    Data::string(expected.clone()),
+                    Data::string(expected),
+                ]),
+                "interpolation double-evaluated payload {:?}",
+                payload
+            );
+
+            // 3. `QQx{echo #{v}}` shell-quoting invariant: every spliced string
+            //    must be enclosed in single quotes with every interior `'`
+            //    escaped strictly as `'\''`.
+            let shell_src = format!("v = {}\nQQx{{echo #{{v}}}}\n", lit);
+            let mut captured_cmd = String::new();
+            {
+                let mut sh_host = Host::sandbox(50_000)
+                    .on_effect::<kikkoscript::kernel::ExecShell, String, _>(|cmd| {
+                        captured_cmd = cmd.0;
+                        Ok(String::new())
+                    });
+                prop_assert!(
+                    sh_host.eval_str(&shell_src).is_ok(),
+                    "QQx shell-quote eval failed for {:?}",
+                    payload
+                );
+            }
+            let expected_cmd = format!(
+                "echo '{}'",
+                payload.replace('\'', "'\\''")
+            );
+            prop_assert_eq!(captured_cmd, expected_cmd);
+
+            // 4. Nested interpolation with comments and inner strings containing
+            //    escaped hostile text must never prematurely close `#{...}`.
+            let nested_src = format!("\"X#{{ # }}\n  \"{}\"\n}}Y\"", escape_kk_string(&payload));
+            let nested_val = host.eval_str(&nested_src);
+            prop_assert_eq!(
+                nested_val.ok(),
+                Some(Data::string(format!("X{}Y", payload))),
+                "nested comment/string interpolation broke for {:?}",
+                payload
+            );
+            Ok(())
+        })
+        .expect("string interpolation safety QuickCheck smoke test must pass 100%");
+}

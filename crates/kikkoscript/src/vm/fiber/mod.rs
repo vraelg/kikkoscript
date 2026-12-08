@@ -813,7 +813,9 @@ impl Fiber {
                     Some(Err(msg)) => {
                         let spans =
                             vec![self.closure.lambda.index_span(self.ip.saturating_sub(1))];
-                        let kind = if effect.is_condition() {
+                        let kind = if effect.is_warning() {
+                            "Warning"
+                        } else if effect.is_condition() {
                             "Condition"
                         } else {
                             "Effect"
@@ -975,7 +977,13 @@ impl Fiber {
 
         let lambda = match self.closure.lambda.constants[index].clone() {
             Data::Lambda(lambda) => lambda,
-            _ => unreachable!("Expected a lambda to be wrapped with a closure"),
+            other => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!("Expected Lambda constant for Closure opcode, found '{}'", other.format_preview(128)),
+                    vec![self.current_span()],
+                ))
+            }
         };
 
         self.charge_bytes(

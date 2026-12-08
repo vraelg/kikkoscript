@@ -95,6 +95,12 @@ impl Compiler {
         compiler.move_plan = analyze_scope_moves(&tree, &compiler.scope, &[]);
         compiler.walk(&tree)?;
         debug_assert_eq!(compiler.sym_visit_count, compiler.move_plan.total_sites);
+        debug_assert_eq!(
+            compiler.lambda.verify_detailed().err(),
+            None,
+            "compiled bytecode failed CFG stack-height verifier:\n{}",
+            compiler.lambda
+        );
         return Ok(Arc::new(compiler.lambda));
     }
 
