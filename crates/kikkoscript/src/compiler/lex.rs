@@ -1052,14 +1052,20 @@ impl Lexer {
         radix: u32,
         mut remaining: RemainingIter!(),
     ) -> Result<(Token, usize), Syntax> {
-        let len = 2 + self
+        let digits_len = self
             .take_while(&mut remaining, |_| (), |n| n.is_digit(radix))
             .1;
+        let len = 2 + digits_len;
+        if digits_len == 0 {
+            return Err(Syntax::error(
+                "Expected digits after integer radix prefix",
+                &Span::new(&self.source, self.index, len),
+            ));
+        }
 
         let integer = i64::from_str_radix(&self.grab_from_index(len)[2..], radix).map_err(|_| {
             Syntax::error(
                 "Integer literal too large to fit in a signed 64-bit integer",
-                // hate the + 2 hack
                 // + 2 chars to take the `0?` into account
                 &Span::new(&self.source, self.index, len),
             )
@@ -1138,17 +1144,17 @@ impl Lexer {
 
         let raw = self.grab_from_index(len);
         if has_exp {
-            let float = f64::from_str(raw).map_err(|_| {
+            let float = f64::from_str(raw).ok().filter(|f| f.is_finite()).ok_or_else(|| {
                 Syntax::error(
-                    "Float literal does not fit in a 64-bit floating-point number",
+                    "Float literal does not fit in a finite 64-bit floating-point number",
                     &Span::new(&self.source, self.index, len),
                 )
             })?;
             Ok((Token::Lit(Lit::Float(float)), len))
         } else if has_dot {
-            let float = f64::from_str(raw).map_err(|_| {
+            let float = f64::from_str(raw).ok().filter(|f| f.is_finite()).ok_or_else(|| {
                 Syntax::error(
-                    "Decimal literal does not fit in a 64-bit floating-point number",
+                    "Decimal literal does not fit in a finite 64-bit floating-point number",
                     &Span::new(&self.source, self.index, len),
                 )
             })?;
@@ -1204,11 +1210,14 @@ impl Lexer {
         let mut remaining = self.remaining().peekable();
 
         let (token, len) = match remaining.next().unwrap() {
-            // separator
-            c @ ('\n' | ';') => self.take_while(
-                &mut once(c).chain(remaining).peekable(),
+            // Explicit hard statement separator `;` (never merges across lines)
+            ';' => (Token::Semi, 1),
+
+            // Soft newline separator
+            '\n' => self.take_while(
+                &mut once('\n').chain(remaining).peekable(),
                 |_| Token::Sep,
-                |n| n.is_whitespace() || n == ';'
+                |n| n.is_whitespace()
             ),
 
             // the unit type, `()`
@@ -1442,12 +1451,39 @@ pub fn match_raku_quote_open(s: &str) -> Option<QuoteOpen> {
 
 /// Scans `contents[splice_start..limit]` starting at `#{` (supporting both
 /// `#{expr}` and custom-delimiter `#{= expr =}` / `#{== expr ==}`), returning
+const MAX_INTERP_SCAN_DEPTH: usize = 32;
+
+/// Returns `true` iff byte offset `start` sits at a valid word boundary where
+/// a Raku quote prefix (`Q{...}`, `Q(...)`, `Q<...>`, `QQ{...}`, etc.) may
+/// legally begin (never mid-identifier such as `EQ(x)` or `xQ<5`).
+fn is_raku_quote_boundary(contents: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    match contents[..start].chars().next_back() {
+        Some(prev) => !(prev.is_alphanumeric() || prev == '_'),
+        None => true,
+    }
+}
+
 /// `Ok((expr_start, expr_end, after_close))` or `Err((eq_count, open_len))`.
 pub fn find_interpolation_close(
     contents: &str,
     splice_start: usize,
     limit: usize,
 ) -> Result<(usize, usize, usize), (usize, usize)> {
+    find_interpolation_close_inner(contents, splice_start, limit, 0)
+}
+
+fn find_interpolation_close_inner(
+    contents: &str,
+    splice_start: usize,
+    limit: usize,
+    rec_depth: usize,
+) -> Result<(usize, usize, usize), (usize, usize)> {
+    if rec_depth >= MAX_INTERP_SCAN_DEPTH {
+        return Err((0, 2));
+    }
     let bytes = contents.as_bytes();
     let mut eq_count = 0usize;
     let mut scan = splice_start + 2;
@@ -1475,13 +1511,25 @@ pub fn find_interpolation_close(
                     str_esc = false;
                 } else if c == '\\' {
                     str_esc = true;
+                } else if c == '#' && cur + 1 < limit && bytes[cur + 1] == b'{' {
+                    let (_, _, after_close) =
+                        find_interpolation_close_inner(contents, cur, limit, rec_depth + 1)?;
+                    cur = after_close;
+                    continue;
                 } else if c == '"' {
                     in_str = false;
                 }
-            } else if let Some(nested_open) = match_raku_quote_open(&contents[cur..limit]) {
-                if let Some((_, close_end)) =
-                    find_raku_quote_close(contents, cur + nested_open.open_len, limit, nested_open)
-                {
+            } else if is_raku_quote_boundary(contents, cur)
+                && match_raku_quote_open(&contents[cur..limit]).is_some()
+            {
+                let nested_open = match_raku_quote_open(&contents[cur..limit]).unwrap();
+                if let Some((_, close_end)) = find_raku_quote_close_inner(
+                    contents,
+                    cur + nested_open.open_len,
+                    limit,
+                    nested_open,
+                    rec_depth + 1,
+                ) {
                     cur = close_end;
                     continue;
                 }
@@ -1516,22 +1564,36 @@ pub fn find_interpolation_close(
             }
             if in_str {
                 let c = contents[cur..limit].chars().next().unwrap();
-                cur += c.len_utf8();
                 if str_esc {
                     str_esc = false;
+                    cur += c.len_utf8();
                 } else if c == '\\' {
                     str_esc = true;
+                    cur += c.len_utf8();
+                } else if c == '#' && cur + 1 < limit && bytes[cur + 1] == b'{' {
+                    let (_, _, after_close) =
+                        find_interpolation_close_inner(contents, cur, limit, rec_depth + 1)?;
+                    cur = after_close;
                 } else if c == '"' {
                     in_str = false;
+                    cur += c.len_utf8();
+                } else {
+                    cur += c.len_utf8();
                 }
                 continue;
             }
-            if let Some(nested_open) = match_raku_quote_open(&contents[cur..limit]) {
-                if let Some((_, close_end)) =
-                    find_raku_quote_close(contents, cur + nested_open.open_len, limit, nested_open)
-                {
-                    cur = close_end;
-                    continue;
+            if is_raku_quote_boundary(contents, cur) {
+                if let Some(nested_open) = match_raku_quote_open(&contents[cur..limit]) {
+                    if let Some((_, close_end)) = find_raku_quote_close_inner(
+                        contents,
+                        cur + nested_open.open_len,
+                        limit,
+                        nested_open,
+                        rec_depth + 1,
+                    ) {
+                        cur = close_end;
+                        continue;
+                    }
                 }
             }
             if cur + eq_count < limit
@@ -1560,6 +1622,19 @@ pub fn find_raku_quote_close(
     limit: usize,
     open: QuoteOpen,
 ) -> Option<(usize, usize)> {
+    find_raku_quote_close_inner(contents, body_start, limit, open, 0)
+}
+
+fn find_raku_quote_close_inner(
+    contents: &str,
+    body_start: usize,
+    limit: usize,
+    open: QuoteOpen,
+    rec_depth: usize,
+) -> Option<(usize, usize)> {
+    if rec_depth >= MAX_INTERP_SCAN_DEPTH {
+        return None;
+    }
     let bytes = contents.as_bytes();
     let interp = open.kind.is_interpolated();
     match open.delim {
@@ -1577,7 +1652,8 @@ pub fn find_raku_quote_close(
                     }
                     if bytes[i] == b'#' && i + 1 < limit && bytes[i + 1] == b'{' {
                         let (_, _, after_close) =
-                            find_interpolation_close(contents, i, limit).ok()?;
+                            find_interpolation_close_inner(contents, i, limit, rec_depth + 1)
+                                .ok()?;
                         i = after_close;
                         continue;
                     }
@@ -1608,7 +1684,8 @@ pub fn find_raku_quote_close(
                     }
                     if b == b'#' && i + 1 < limit && bytes[i + 1] == b'{' {
                         let (_, _, after_close) =
-                            find_interpolation_close(contents, i, limit).ok()?;
+                            find_interpolation_close_inner(contents, i, limit, rec_depth + 1)
+                                .ok()?;
                         i = after_close;
                         continue;
                     }
@@ -1637,6 +1714,9 @@ pub fn find_raku_quote_close(
 /// `QQ:to/DELIM/`), returns `Some(Some(end_offset))` when properly closed or
 /// `Some(None)` when opened but not yet closed; returns `None` otherwise.
 pub fn scan_raku_quote_span(src: &str, start: usize) -> Option<Option<usize>> {
+    if !is_raku_quote_boundary(src, start) {
+        return None;
+    }
     let rest = &src[start..];
     for (prefix, interp) in [("QQ:to/", true), ("Q:to/", false)] {
         if rest.starts_with(prefix) {

@@ -1192,11 +1192,22 @@ fn collect_macro_binders(tree: &RawTree, binders: &mut HashSet<String>) {
 }
 
 fn collect_binders_in_seq(seq: &[RawTree], binders: &mut HashSet<String>) {
-    // Recurse into nested groups (skipping top-level export names of generated `mod { ... }`).
+    // Recurse into nested groups (skipping top-level export names of generated `mod { ... }`,
+    // and skipping effect/restart heads in `handle` / `restart` arm blocks).
     for (idx, item) in seq.iter().enumerate() {
         let is_mod_block = matches!(item.kind, RawKind::Block(_))
             && idx > 0
             && matches!(&seq[idx - 1].kind, RawKind::Iden { name, .. } if name == "mod");
+        // Detect the trailing arm block of `handle <body...> { | eff pat -> ... }` or
+        // `restart <body...> { | name pat -> ... }` so effect paths (`io.Read`) and
+        // restart labels (`retry`) are never mistaken for local pattern binders.
+        let is_handle_or_restart_arms = matches!(item.kind, RawKind::Block(_))
+            && idx > 0
+            && seq[..idx]
+                .iter()
+                .any(|t| matches!(&t.kind, RawKind::Iden { name, .. } if name == "handle" || name == "restart"))
+            && matches!(&item.kind, RawKind::Block(lines) if lines.iter().any(|l| find_op(&l.item, "->").is_some()));
+
         if is_mod_block {
             if let RawKind::Block(lines) = &item.kind {
                 for line in lines {
@@ -1208,22 +1219,57 @@ fn collect_binders_in_seq(seq: &[RawTree], binders: &mut HashSet<String>) {
                     }
                 }
             }
+        } else if is_handle_or_restart_arms {
+            if let RawKind::Block(lines) = &item.kind {
+                for line in lines {
+                    collect_binders_in_handle_or_restart_line(&line.item, binders);
+                }
+            }
         } else {
             collect_macro_binders(item, binders);
         }
     }
 
     if let Some(eq) = find_op(seq, "=") {
-        collect_pattern_binders(&seq[..eq], binders);
+        collect_pattern_binders(&seq[..eq], binders, false);
         if let Some(arrow) = find_op(&seq[eq + 1..], "->") {
             let pat_slice = match_arm_pattern_prefix(&seq[eq + 1..eq + 1 + arrow]);
-            collect_pattern_binders(pat_slice, binders);
+            collect_pattern_binders(pat_slice, binders, false);
         }
     } else if let Some(arrow) = find_op(seq, "->") {
         // For match arms `| pat if guard -> body`, stop extracting binders at `if`
         // so functions/variables referenced inside the guard are never treated as binders.
         let pat_slice = match_arm_pattern_prefix(&seq[..arrow]);
-        collect_pattern_binders(pat_slice, binders);
+        collect_pattern_binders(pat_slice, binders, false);
+    }
+}
+
+/// Collects binders from a `handle` or `restart` arm line such as
+/// `| io.Read x -> body` or `| retry v -> body`, skipping the leading
+/// effect path / restart name head so it is never alpha-renamed.
+fn collect_binders_in_handle_or_restart_line(seq: &[RawTree], binders: &mut HashSet<String>) {
+    if let Some(arrow) = find_op(seq, "->") {
+        let mut head_start = 0usize;
+        if matches!(seq.first().map(|t| &t.kind), Some(RawKind::Op(op)) if op == "|") {
+            head_start = 1;
+        }
+        // Skip the head token (and any `.Field` segments like `io.Read` or `Condition`).
+        let mut pat_start = head_start;
+        if pat_start < arrow {
+            pat_start += 1;
+            while pat_start + 1 < arrow
+                && matches!(&seq[pat_start].kind, RawKind::Op(op) if op == ".")
+            {
+                pat_start += 2;
+            }
+        }
+        if pat_start < arrow {
+            let pat_slice = match_arm_pattern_prefix(&seq[pat_start..arrow]);
+            collect_pattern_binders(pat_slice, binders, false);
+        }
+        collect_binders_in_seq(&seq[arrow + 1..], binders);
+    } else {
+        collect_binders_in_seq(seq, binders);
     }
 }
 
@@ -1250,12 +1296,31 @@ fn is_record_update_lines(lines: &[Spanned<Vec<RawTree>>]) -> bool {
         .is_some_and(|t| matches!(&t.kind, RawKind::Op(op) if op == ".."))
 }
 
-fn collect_pattern_binders(pat_tokens: &[RawTree], binders: &mut HashSet<String>) {
+fn collect_pattern_binders(
+    pat_tokens: &[RawTree],
+    binders: &mut HashSet<String>,
+    in_record_block: bool,
+) {
+    let mut skip_type_ann = false;
     for (idx, tok) in pat_tokens.iter().enumerate() {
+        if !in_record_block {
+            if matches!(&tok.kind, RawKind::Op(op) if op == ":") {
+                skip_type_ann = true;
+                continue;
+            }
+            if matches!(&tok.kind, RawKind::Op(op) if op == ",") {
+                skip_type_ann = false;
+                continue;
+            }
+            if skip_type_ann {
+                continue;
+            }
+        }
         let after_dot = idx > 0 && matches!(&pat_tokens[idx - 1].kind, RawKind::Op(op) if op == ".");
-        let before_colon = pat_tokens
-            .get(idx + 1)
-            .is_some_and(|next| matches!(&next.kind, RawKind::Op(op) if op == ":"));
+        let before_colon = in_record_block
+            && pat_tokens
+                .get(idx + 1)
+                .is_some_and(|next| matches!(&next.kind, RawKind::Op(op) if op == ":"));
 
         match &tok.kind {
             RawKind::Iden {
@@ -1265,14 +1330,14 @@ fn collect_pattern_binders(pat_tokens: &[RawTree], binders: &mut HashSet<String>
                 binders.insert(name.clone());
             }
             RawKind::Form(inner) | RawKind::List(inner) => {
-                collect_pattern_binders(inner, binders);
+                collect_pattern_binders(inner, binders, false);
             }
             RawKind::Block(lines) => {
                 // Record pattern `{ field: binder, punned, .. }`: explicit keys before `:`
                 // are skipped; punned bare identifiers are recorded as binders and later
                 // expanded to `punned: punned#mN` by `apply_hygiene_record_block`.
                 for line in lines {
-                    collect_pattern_binders(&line.item, binders);
+                    collect_pattern_binders(&line.item, binders, true);
                 }
             }
             _ => {}
@@ -1417,12 +1482,6 @@ fn apply_hygiene_seq(
     });
 
     let mut out = Vec::with_capacity(seq.len());
-    let len = seq.len();
-    let is_colon_next: Vec<bool> = (0..len)
-        .map(|i| {
-            i + 1 < len && matches!(&seq[i + 1].kind, RawKind::Op(op) if op == ":")
-        })
-        .collect();
     let mut prev_was_dot = false;
 
     for (idx, item) in seq.into_iter().enumerate() {
@@ -1438,12 +1497,11 @@ fn apply_hygiene_seq(
                 name,
                 is_macro_origin,
             } => {
-                // Never rename field names after `.` or record keys before `:`.
-                let final_name = if is_macro_origin
-                    && !prev_was_dot
-                    && !is_colon_next[idx]
-                    && binders.contains(&name)
-                {
+                // Never rename field names after `.`. Record keys inside
+                // `{ key: val }` are preserved by `apply_hygiene_record_block`;
+                // outside record blocks, typed binders (`tmp: Int = 1`) and
+                // ascribed variables (`x: Int`) rename cleanly.
+                let final_name = if is_macro_origin && !prev_was_dot && binders.contains(&name) {
                     format!("{}#m{}", name, expansion_id)
                 } else {
                     name

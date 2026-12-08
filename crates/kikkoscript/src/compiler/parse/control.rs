@@ -13,6 +13,64 @@ use crate::{
 
 use super::{Parser, Prec};
 
+/// Returns `true` when a `TokenTree::Block` looks like a record literal or
+/// record update (`{ k: v, ... }`, `{ ..base, ... }`, or `{}`) rather than a
+/// control-flow or `match`/`handle` arm block.
+fn is_record_shaped_block(tt: &TokenTree) -> bool {
+    let TokenTree::Block(lines) = tt else {
+        return false;
+    };
+    if lines.is_empty() {
+        return true;
+    }
+    if lines.iter().any(|l| {
+        l.item
+            .iter()
+            .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "->" || op == "="))
+    }) {
+        return false;
+    }
+    let first = &lines[0].item;
+    matches!(first.first().map(|t| &t.item), Some(TokenTree::Op(op)) if op == "..")
+        || matches!(
+            (first.first().map(|t| &t.item), first.get(1).map(|t| &t.item)),
+            (Some(TokenTree::Iden(_)), Some(TokenTree::Op(op))) if op == ":"
+        )
+}
+
+/// Splits a `match` / `handle` / `restart` arm line on top-level `|` arm
+/// delimiters while preserving `|` inside inline union type annotations
+/// (`| x: Int | String -> ...`) before `->`.
+fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]> {
+    let mut arm_slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
+    let mut slice_start = 0usize;
+    let mut in_type_ann = false;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match &tok.item {
+            TokenTree::Op(op) if op == ":" => {
+                in_type_ann = true;
+            }
+            TokenTree::Op(op) if op == "->" => {
+                in_type_ann = false;
+            }
+            TokenTree::Iden(kw) if kw == "if" => {
+                in_type_ann = false;
+            }
+            TokenTree::Op(op) if op == "|" && !in_type_ann => {
+                if idx > slice_start {
+                    arm_slices.push(&tokens[slice_start..idx]);
+                }
+                slice_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if slice_start < tokens.len() {
+        arm_slices.push(&tokens[slice_start..]);
+    }
+    arm_slices
+}
+
 impl Parser {
     /// Parses `if <cond> { <then> } [else { <otherwise> } | else if ...]`.
     pub(super) fn parse_if(
@@ -27,6 +85,14 @@ impl Parser {
         let mut cond_end = cond_start;
         while cond_end < trees.len() {
             if matches!(trees[cond_end].item, TokenTree::Block(_)) {
+                let has_later_then_block = trees[cond_end + 1..]
+                    .iter()
+                    .take_while(|t| !matches!(&t.item, TokenTree::Iden(s) if s == "else"))
+                    .any(|t| matches!(t.item, TokenTree::Block(_)));
+                if has_later_then_block && is_record_shaped_block(&trees[cond_end].item) {
+                    cond_end += 1;
+                    continue;
+                }
                 break;
             }
             cond_end += 1;
@@ -104,6 +170,13 @@ impl Parser {
         let mut scrut_end = scrut_start;
         while scrut_end < trees.len() {
             if matches!(trees[scrut_end].item, TokenTree::Block(_)) {
+                let has_later_block = trees[scrut_end + 1..]
+                    .iter()
+                    .any(|t| matches!(t.item, TokenTree::Block(_)));
+                if has_later_block && is_record_shaped_block(&trees[scrut_end].item) {
+                    scrut_end += 1;
+                    continue;
+                }
                 break;
             }
             scrut_end += 1;
@@ -132,22 +205,9 @@ impl Parser {
 
         let mut arms = Vec::new();
         for line in lines {
-            // Split each line on top-level `|` delimiters so both
-            // newline-separated arms and `| pat -> body` arms work seamlessly.
-            let mut slice_start = 0;
-            let tokens = &line.item;
-            let mut arm_slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
-            for (idx, tok) in tokens.iter().enumerate() {
-                if matches!(&tok.item, TokenTree::Op(op) if op == "|") {
-                    if idx > slice_start {
-                        arm_slices.push(&tokens[slice_start..idx]);
-                    }
-                    slice_start = idx + 1;
-                }
-            }
-            if slice_start < tokens.len() {
-                arm_slices.push(&tokens[slice_start..]);
-            }
+            // Split each line on top-level `|` delimiters (preserving union `|`
+            // inside type annotations such as `| x: Int | String -> ...`).
+            let arm_slices = split_arms_on_bar(&line.item);
 
             for mut slice in arm_slices {
                 if let Some(last) = slice.last() {

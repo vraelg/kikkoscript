@@ -129,8 +129,20 @@ fn sst_contains_decimal(sst: &SST) -> bool {
         },
         SST::ScopedLambda(l) => pat_contains_decimal(&l.arg.item) || sst_contains_decimal(&l.body.item),
         SST::ScopedModule(m) => sst_contains_decimal(&m.body.item),
-        SST::ScopedHandle(h) => sst_contains_decimal(&h.body.item) || h.arms.iter().any(|a| sst_contains_decimal(&a.body.item)),
-        SST::ScopedRestart(r) => sst_contains_decimal(&r.body.item) || r.arms.iter().any(|a| sst_contains_decimal(&a.body.item)),
+        SST::ScopedHandle(h) => {
+            sst_contains_decimal(&h.body.item)
+                || h.arms.iter().any(|a| {
+                    pat_contains_decimal(&a.pattern.item)
+                        || matches!(&a.matcher, crate::construct::tree::HandleArmMatch::Effect(e) if sst_contains_decimal(&e.item))
+                        || sst_contains_decimal(&a.body.item)
+                })
+        }
+        SST::ScopedRestart(r) => {
+            sst_contains_decimal(&r.body.item)
+                || r.arms
+                    .iter()
+                    .any(|a| pat_contains_decimal(&a.pattern.item) || sst_contains_decimal(&a.body.item))
+        }
         SST::ScopedDefer(d) => sst_contains_decimal(&d.body.item),
     }
 }

@@ -65,7 +65,7 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
     let lexed_items: Vec<_> = lexed
         .item
         .into_iter()
-        .filter(|t| !matches!(t.item, Token::Sep))
+        .filter(|t| !matches!(t.item, Token::Sep | Token::Semi))
         .collect();
     let mut raw_tokens: Vec<RawToken<'_>> = Vec::with_capacity(lexed_items.len());
     let mut i = 0;

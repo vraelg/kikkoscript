@@ -1358,3 +1358,89 @@ total
     assert_eq!(run(pkg_closure).unwrap(), Data::Integer(36));
 }
 
+#[test]
+fn rounds_7_and_8_lexer_reader_hygiene_and_parser_control_heads() {
+    // 1. Round 7 (#14): `;` is a hard statement separator (never merges `-5` onto `x = 1`).
+    let mut host = Host::new();
+    assert_eq!(host.eval_str("x = 1; -5").unwrap(), Data::Integer(-5));
+
+    // 2. Round 7 (#15): overflow floats (`1e500`) and empty radix (`0x`) error cleanly;
+    //    nested string interpolation and mid-identifier `EQ(x)` work cleanly.
+    assert!(compile(Source::source("1e500")).is_err());
+    let radix_err = compile(Source::source("0x")).unwrap_err();
+    assert!(
+        radix_err.to_string().contains("Expected digits"),
+        "expected missing radix digits error, got: {}",
+        radix_err
+    );
+    assert_eq!(
+        host.eval_str(r##" "a #{ "b #{ "c" }" }" "##).unwrap(),
+        Data::string("a b c")
+    );
+    assert_eq!(
+        host.eval_str(r##"xQ = x -> x + 1; "#{xQ(41)}""##).unwrap(),
+        Data::string("42")
+    );
+
+    // 3. Round 8 (#16): macro hygiene on typed bindings (`tmp: Int = ...`) and
+    //    `restart` / `handle` arm heads (`| retry x -> ...`).
+    let macro_hyg = r#"
+macro with-tmp = [expr] -> quote {
+    tmp: Int = $expr
+    tmp + 1
+}
+macro with-retry = [body] -> quote {
+    restart $body {
+        | retry v -> v
+    }
+}
+tmp = 100
+a = with-tmp 41
+b = handle {
+    with-retry {
+        raise (Fail 7)
+    }
+} {
+    | Fail n -> invoke-restart ("retry", n * 6)
+}
+(tmp, a, b)
+"#;
+    assert_eq!(
+        host.eval_str(macro_hyg).unwrap(),
+        Data::tuple(vec![Data::Integer(100), Data::Integer(42), Data::Integer(42)])
+    );
+
+    // 4. Round 8 (#17): record literals in `match` and `if` heads + union `|` in match arm.
+    let ctrl_heads = r#"
+r1 = match { x: 41 } {
+    | { x } -> x + 1
+}
+a = { x: 1 }
+r2 = if a == { x: 1 } { 10 } else { 20 }
+f = (v: Int | String) -> match v {
+    | x: Int | String -> if is-int x { x } else { str-len x }
+}
+(r1, r2, f 7, f "hi")
+"#;
+    assert_eq!(
+        host.eval_str(ctrl_heads).unwrap(),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Integer(10),
+            Data::Integer(7),
+            Data::Integer(2),
+        ])
+    );
+
+    // 5. Round 8 (#18): decimal `1.0` inside `handle` pattern resolves to Float cleanly.
+    let dec_handle = r#"
+effect Ask
+handle (Ask 1e0) {
+    | Ask 1.0 -> resume 42
+    | Ask _   -> resume 0
+}
+"#;
+    assert_eq!(host.eval_str(dec_handle).unwrap(), Data::Integer(42));
+}
+
+

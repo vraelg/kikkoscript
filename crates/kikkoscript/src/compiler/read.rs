@@ -87,7 +87,7 @@ impl Reader {
                     let span = self.exit_group(Spanned::new(delim, span))?;
                     break span;
                 }
-                Token::Sep => continue,
+                Token::Sep | Token::Semi => continue,
 
                 // Trivial conversion
                 other => Spanned::new(Self::trivial(other).unwrap(), span),
@@ -125,6 +125,18 @@ impl Reader {
                 }
                 Token::Sep => {
                     after_sep = true;
+                    continue;
+                }
+                Token::Semi => {
+                    // Explicit `;` is a hard statement boundary: never merge
+                    // leading operators such as `-5` into the prior statement.
+                    if !line.is_empty() {
+                        let line_span = Spanned::build(&line).unwrap();
+                        lines.push(Spanned::new(line, line_span));
+                        line = vec![];
+                    }
+                    after_sep = false;
+                    after_op = false;
                     continue;
                 }
 
@@ -242,6 +254,7 @@ mod test {
                 Token::Open(_) => "{",
                 Token::Close(_) => "}",
                 Token::Sep => "\n",
+                Token::Semi => ";",
                 Token::Iden(_) => " x ",
                 Token::Label(_) => " X ",
                 Token::Op(_) => " + ",
