@@ -18,7 +18,7 @@ Use lowercase `kebab-case` everywhere an identifier begins with a lowercase lett
 | Test functions (`kk test`) | `test-record-update = () -> ...` | `test_record_update` |
 | Source files & modules | `src/my-math.kk`, `tests/odd-even.kk` | `src/my_math.kk` |
 
-- **Underscore `_` is reserved for wildcard patterns** (`_ -> ...`, `[_, ..rest] -> ...`). Do not use underscores inside multi-word identifiers.
+- **Underscore `_` is reserved for wildcard patterns and `|>` placeholder holes** (`_ -> ...`, `[_, ..rest] -> ...`, `xs |> map (_, inc)`). Do not use underscores inside multi-word identifiers.
 - **Spaces around subtraction `-`**: Because internal hyphens continue identifiers (`my-var`, `utf-8`), always put spaces around binary subtraction (`x - y`, `n - 1`).
 
 ---
@@ -51,10 +51,11 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 
 | Clojure Convention | KikkoScript (ML Translation) | Rationale |
 |---|---|---|
-| Trailing `?` predicates (`empty?`, `some?`, `even?`, `contains?`) | `is-*` / `has-*` prefixes (`is-empty`, `is-some`, `is-even`, `has-restart`) and `every` / `some` | Keeps `?` and `!` free for ML operator syntax (`!=`, future `?` operators) while reading naturally in prefix application (`if is-empty items { ... }`). |
+| Trailing `?` predicates (`empty?`, `some?`, `even?`, `contains?`) | `is-*` / `has-*` prefixes (`is-empty`, `is-some`, `is-even`, `has-restart`) and `all` / `any` | Keeps `?` and `!` free for ML operator syntax (`!=`, future `?` operators) while reading naturally in prefix application (`if is-empty items { ... }`) and avoiding any collision between `some` and the `Some` constructor. |
 | Trailing `!` for mutation / side effects (`swap!`, `reset!`) | Grammar-level `mut` / `:=` for local mutation; uppercase `Effect` tags for host IO (`Write`, `State-Put`) | Mutability and effects are enforced by the compiler and effect-row type system rather than relying only on naming discipline. |
 | `*earmuffs*` for dynamic variables (`*out*`, `*state*`) | Algebraic effects (`Write`, `State-Get`, `State-Put`) and `handle` / `restart` scopes | Delimited effect handlers give lexically composable dynamic context with static effect rows and zero hidden global state. |
-| Domain-neutral data verbs (`identity`, `constantly`, `comp`, `partial`, `complement`, `inc`, `dec`, `first`, `rest`, `nth`, `count`, `reduce`, `map`, `filter`, `remove`, `keep`, `mapcat`, `concat`, `interpose`, `every`, `some`) | Provided directly in [prelude.kk](../crates/kikkoscript/src/prelude.kk) alongside classic ML aliases (`head`, `tail`, `at`, `length`, `fold`, `compose`, `flat-map`, `all`, `any`) | Encourages operating on open immutable values (lists, records, tuples) with small composable functions rather than rigid class hierarchies. |
+| Single canonical vocabulary (zero duplicate aliases) | `first`, `rest`, `nth`, `count`, `reduce`, `reduce-right`, `map`, `filter`, `remove`, `keep`, `flat-map`, `concat`, `interpose`, `any`, `all`, `find`, `take`, `drop`, `identity`, `constantly`, `compose`, `partial`, `complement`, `inc`, `dec` in [prelude.kk](../crates/kikkoscript/src/prelude.kk) | One canonical name per concept eliminates alias drift across libraries, docs, and AI-assisted code while combining domain-neutral sequence verbs (`first`/`rest`/`count`/`nth`/`reduce`) with clear, unambiguous ML/modern names (`flat-map`, `any`/`all`, `compose`). |
+| Universal Data-First ("Subject Always First") | `map (xs, f)`, `filter (xs, p)`, `reduce (xs, init, step)`, `take (xs, n)`, `nth (xs, i)`, `unwrap-or (opt, fb)`, `map-option (opt, f)`, `select-map (m, spec)`, `str-join (parts, sep)`, `f64-scale (arr, k)` | Every collection, container, `Option`/`Result`, `Map`, `Set`, `String`, `Bytes`, and `F64Array` function takes its data subject in slot 1 so `|>` pipelines place `_` uniformly in position 1 (`xs |> filter (_, is-even) |> map (_, inc) |> take (_, 2)`), with trailing multi-line lambdas reading top-to-bottom. |
 | Persistent map updates `(assoc user :age (inc (:age user)))` | Functional record spread updates `{ ..user, age: inc user.age }` | Same open immutable value semantics, compiled via static last-use Vaporization (`Opcode::Move` + `Arc::make_mut`) to mutate in place whenever uniquely owned. |
 
 ---

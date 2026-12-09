@@ -354,7 +354,7 @@ parse-val = raw -> {
                 TArr []
             } else {
                 parts = str-split (inner, ",")
-                TArr (map (parse-val, parts))
+                TArr (map (parts, parse-val))
             }
         }
         | s -> match parse-int s {
@@ -459,15 +459,15 @@ type Fact =
     | Damage { target: Int, amount: Int }
 
 fire-rules = facts -> {
-    total-dmg = target-id -> fold (0, ((acc, f) -> match f {
+    total-dmg = target-id -> reduce (facts, 0, (acc, f) -> match f {
         | Damage { target: t, amount: amt } if t == target-id -> acc + amt
         | _ -> acc
-    }), facts)
+    })
 
-    keep (f -> match f {
+    keep (facts, f -> match f {
         | Player { id: pid, hp: php } -> Some { id: pid, remaining-hp: max (0, php - total-dmg pid) }
         | Damage _ -> None
-    }, facts)
+    })
 }
 
 fire-rules [
@@ -516,7 +516,7 @@ jq-step = (node, seg) -> match node {
     | JObj m -> map-get (m, seg)
     | JArr xs -> match parse-int seg {
         | Ok idx -> if (and (idx >= 0) (idx < count xs)) {
-            Some (nth (idx, xs))
+            Some (nth (xs, idx))
         } else {
             None
         }
@@ -526,7 +526,7 @@ jq-step = (node, seg) -> match node {
 }
 
 jq-path = (root, path) -> {
-    segs = filter (s -> not (str-is-empty s), str-split (path, "."))
+    segs = filter (str-split (path, "."), s -> not (str-is-empty s))
     go = (cur, rem) -> match rem {
         | [] -> Some cur
         | [s, ..rest] -> match jq-step (cur, s) {
@@ -820,7 +820,7 @@ custom-ok = match regex-match (custom-rx, "x a{b} y") {
     | Some m -> m.text
     | None   -> ""
 }
-all-nums = map (m -> m.text, regex-find-all (Qr:r{ <digit>+ }, "a12 b345 c6"))
+all-nums = map (regex-find-all (Qr:r{ <digit>+ }, "a12 b345 c6"), m -> m.text)
 replaced = regex-replace (Qr:r{ <digit>+ }, "p=80 q=443", "X")
 is-rx-ok = and (is-regex kv-rx) (not (is-regex "not-a-regex"))
 

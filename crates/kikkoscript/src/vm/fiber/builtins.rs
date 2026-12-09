@@ -900,9 +900,9 @@ impl Fiber {
                 Ok(BuiltinOutcome::Value(Data::float_array(out)))
             }
             Builtin::F64Scale => {
-                let (s_data, v_data) = expect_tuple2(arg, "f64-scale")?;
-                let factor = expect_float(s_data, "f64-scale")?;
+                let (v_data, s_data) = expect_tuple2(arg, "f64-scale")?;
                 let mut vals = expect_f64_arr(v_data, "f64-scale")?;
+                let factor = expect_float(s_data, "f64-scale")?;
                 if Arc::strong_count(&vals) > 1 {
                     self.charge_bytes(vals.len().saturating_mul(core::mem::size_of::<f64>()))?;
                 }
@@ -1276,8 +1276,7 @@ impl Fiber {
                 Ok(Data::list(parts))
             }
             Builtin::StrJoin => {
-                let (sep_data, list_data) = expect_tuple2(arg, "str-join")?;
-                let sep = expect_str(sep_data, "str-join")?;
+                let (list_data, sep_data) = expect_tuple2(arg, "str-join")?;
                 let items = match list_data {
                     Data::List(items) => items,
                     other => {
@@ -1287,6 +1286,7 @@ impl Fiber {
                         )))
                     }
                 };
+                let sep = expect_str(sep_data, "str-join")?;
                 let mut parts = Vec::with_capacity(items.len());
                 let mut total_bytes: usize = 0;
                 for item in items.iter() {

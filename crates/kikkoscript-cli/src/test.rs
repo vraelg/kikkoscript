@@ -404,12 +404,12 @@ mod tests {
             r#"
 test-math = () -> {
     assert-eq (2 + 2, 4)
-    assert (length [1, 2, 3] == 3, "length must be 3")
+    assert (count [1, 2, 3] == 3, "count must be 3")
 }
 
 test-conditions = () -> {
-    assert-raises (() -> head [], "empty head must raise")
-    assert-eq (with-default (99, () -> head []), 99)
+    assert-raises (() -> first [], "empty first must raise")
+    assert-eq (with-default (99, () -> first []), 99)
 }
 
 test-failing = () -> {

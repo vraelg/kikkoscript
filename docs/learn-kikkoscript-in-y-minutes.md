@@ -201,7 +201,7 @@ assert-eq (count (str-graphemes accented), 1)
 
 # Handy string utilities
 assert-eq (str-words "  foo\tbar\nbaz  ", ["foo", "bar", "baz"])
-assert-eq (str-join (" | ", str-split ("a,b,c", ",")), "a | b | c")
+assert-eq (str-join (str-split ("a,b,c", ","), " | "), "a | b | c")
 ```
 
 ---
@@ -221,11 +221,11 @@ assert-eq (year, 2026)
 
 # Lists (immutable, O(1) tail slicing on `[head, ..tail]` traversal)
 nums = range (1, 6)
-evens-doubled = map (n -> n * 2, filter (is-even, nums))
+evens-doubled = nums |> filter (_, is-even) |> map (_, n -> n * 2)
 assert-eq (evens-doubled, [4, 8])
 assert-eq (sum nums, 15)
-assert-eq (zip (take (2, nums), drop (3, nums)), [(1, 4), (2, 5)])
-assert-eq (interpose (0, [1, 2, 3]), [1, 0, 2, 0, 3])
+assert-eq (zip (take (nums, 2), drop (nums, 3)), [(1, 4), (2, 5)])
+assert-eq (interpose ([1, 2, 3], 0), [1, 0, 2, 0, 3])
 
 # Persistent ordered Maps and Sets
 m = map-from [("host", "localhost"), ("port", "8080")]
@@ -244,7 +244,7 @@ schema = {
     defaults: map-from [("port", "5432"), ("tls", "true")],
 }
 incoming = map-from [("host", "db.local"), ("extra", "ignored")]
-sel = select-map (schema, incoming)
+sel = select-map (incoming, schema)
 assert-eq (map-get (sel.selected, "host"), Some "db.local")
 assert-eq (map-get (sel.selected, "port"), Some "5432")
 assert-eq (sel.missing, ["db"])
@@ -258,7 +258,7 @@ assert-eq (bytes-to-hex (bytes-from-list [0xde, 0xad]), "dead")
 
 # Dense contiguous `F64Array` for numerical kernels
 v1: F64Array = f64-from-list [1.0, 2.0, 3.0]
-v2 = f64-scale (2.0, v1)
+v2 = f64-scale (v1, 2.0)
 assert-eq (f64-dot (v1, v2), 28.0)
 assert-eq (f64-sum (f64-add (v1, v2)), 18.0)
 ```
@@ -329,14 +329,14 @@ clamp-double = n -> {
     double clamped
 }
 
-# Pipelines with `|>` (unary calls and Gleam-style `_` placeholder holes for any slot)
+# Pipelines with `|>` (Universal Data-First puts `_` in slot 1 across every collection/container)
 piped = 15 |> clamp-double |> inc
 assert-eq (piped, 31)
 
 top-evens = [1, 2, 3, 4, 5, 6]
-    |> filter (is-even, _)
-    |> map (inc, _)
-    |> take (2, _)
+    |> filter (_, is-even)
+    |> map (_, inc)
+    |> take (_, 2)
 assert-eq (top-evens, [3, 5])
 
 slug = "  Hello World  "
@@ -361,7 +361,7 @@ safe-run = (f: (() -> Int / Condition)) -> with-default (0, f)
 assert-eq (swap-pair (1, "a"), ("a", 1))
 assert-eq (greet { name: "Ada", role: "admin" }, "Hi, Ada")
 assert-eq (apply-twice (double, 3), 12)
-assert-eq (safe-run (() -> head []), 0)
+assert-eq (safe-run (() -> first []), 0)
 ```
 
 ---
@@ -475,7 +475,7 @@ type Tree a =
 impl Describe a => Describe (Tree a) = {
     describe = node -> match node {
         | Leaf v      -> "Leaf(#{describe v})"
-        | Branch kids -> "Branch[" + str-join (", ", map (describe, kids)) + "]"
+        | Branch kids -> "Branch[" + str-join (map (kids, describe), ", ") + "]"
     }
 }
 
@@ -632,7 +632,7 @@ parse-port = raw -> restart (match parse-int raw {
 }
 
 # Caller 1: recover bad entries with a default port while keeping the list intact
-ports-defaulted = handle (map (parse-port, ["80", "oops", "443"])) {
+ports-defaulted = handle (map (["80", "oops", "443"], parse-port)) {
     | Invalid-Port _ -> if has-restart "use-value" {
         invoke-restart ("use-value", 8080)
     } else {
@@ -643,15 +643,15 @@ assert-eq (ports-defaulted, [80, 8080, 443])
 
 # Caller 2: choose the `skip` restart instead, then filter out skipped entries
 ports-skipped = filter (
-    p -> p >= 0,
-    handle (map (parse-port, ["80", "oops", "443"])) {
+    handle (map (["80", "oops", "443"], parse-port)) {
         | Invalid-Port _ -> invoke-restart "skip"
     },
+    p -> p >= 0,
 )
 assert-eq (ports-skipped, [80, 443])
 
 # Built-in prelude condition combinators (`with-default`, `try-condition`, `collect-warnings`)
-assert-eq (with-default (99, () -> head []), 99)
+assert-eq (with-default (99, () -> first []), 99)
 assert-eq (is-err (try-condition (() -> unwrap None)), True)
 
 (val, warnings) = collect-warnings (() -> {
@@ -972,7 +972,7 @@ type Tag-Input = String | [String]
 
 normalize-tags = (raw: Tag-Input) -> match raw {
     | [] -> []
-    | [..ts] -> map (t -> str-lower (str-trim t), ts)
+    | [..ts] -> map (ts, t -> str-lower (str-trim t))
     | s if is-string s -> [str-lower (str-trim s)]
 }
 assert-eq (normalize-tags "  Kikko ", ["kikko"])

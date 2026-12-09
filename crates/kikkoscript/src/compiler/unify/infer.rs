@@ -1105,7 +1105,8 @@ impl Unifier {
                 let mut fields = BTreeMap::new();
                 fields.insert("Some".to_string(), v.clone());
                 fields.insert("None".to_string(), Ty::Unit);
-                let opt = Ty::Variant(FieldRow::from_fields(fields, None));
+                let tail = Some(self.fresh_field_row_var());
+                let opt = Ty::Variant(FieldRow::from_fields(fields, tail));
                 let arg = Ty::Tuple(vec![Ty::Map(Box::new(k.clone()), Box::new(v)), k]);
                 pure_fn(self, arg, opt)
             }
@@ -1212,7 +1213,7 @@ impl Unifier {
             ),
             Builtin::StrJoin => pure_fn(
                 self,
-                Ty::Tuple(vec![Ty::String, Ty::List(Box::new(Ty::String))]),
+                Ty::Tuple(vec![Ty::List(Box::new(Ty::String)), Ty::String]),
                 Ty::String,
             ),
             Builtin::StrTrim | Builtin::StrUpper | Builtin::StrLower => {
@@ -1519,7 +1520,7 @@ impl Unifier {
             }
             Builtin::F64Scale => pure_fn(
                 self,
-                Ty::Tuple(vec![Ty::Float, Ty::FloatArray]),
+                Ty::Tuple(vec![Ty::FloatArray, Ty::Float]),
                 Ty::FloatArray,
             ),
             Builtin::ListReverse => {

@@ -219,7 +219,7 @@ as-map: Map String Option-Val = record-to-map base-service
 render-opt = (v: Option-Val) -> match v {
     | True  -> "true"
     | False -> "false"
-    | [..items] -> str-join (",", items)
+    | [..items] -> str-join (items, ",")
     | n if is-int n -> to-string n
     | s if is-string s -> s
 }

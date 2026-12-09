@@ -246,10 +246,10 @@ std = mod {
             cancel-by-id = target-id -> if set-has (done-ids, target-id) {
                 ()
             } else {
-                kept-front = filter ((tid, _) -> tid != target-id, ready-front)
-                hit-front = filter ((tid, _) -> tid == target-id, ready-front)
-                kept-back = filter ((tid, _) -> tid != target-id, ready-back)
-                hit-back = filter ((tid, _) -> tid == target-id, ready-back)
+                kept-front = filter (ready-front, (tid, _) -> tid != target-id)
+                hit-front = filter (ready-front, (tid, _) -> tid == target-id)
+                kept-back = filter (ready-back, (tid, _) -> tid != target-id)
+                hit-back = filter (ready-back, (tid, _) -> tid == target-id)
                 ready-front := kept-front
                 ready-back := kept-back
                 hit-ready = hit-front + hit-back
@@ -259,8 +259,8 @@ std = mod {
                 walk-waiters = entries -> match entries {
                     | [] -> ()
                     | [(wtid, wlist), ..more] -> {
-                        kept-w = filter ((tid, _) -> tid != target-id, wlist)
-                        matched-w = filter ((tid, _) -> tid == target-id, wlist)
+                        kept-w = filter (wlist, (tid, _) -> tid != target-id)
+                        matched-w = filter (wlist, (tid, _) -> tid == target-id)
                         hit-wait := hit-wait + matched-w
                         when (count kept-w > 0) {
                             new-waiters := map-assoc (new-waiters, wtid, kept-w)

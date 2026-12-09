@@ -760,22 +760,22 @@ sc-or  = or True (1 / 0)
 w-val  = when True { 7 }
 u-val  = unless False { 8 }
 
-# Combinators & tail-recursive immutable list ops
+# Combinators & tail-recursive immutable list ops (Universal Data-First)
 nums = range (1, 6)
-evens-doubled = map (x -> x * 2, filter (x -> x % 2 == 0, nums))
-sum = fold (0, (acc, x) -> acc + x, nums)
-right-diff = fold-right (0, (x, acc) -> x - acc, [1, 2, 3])
-flat = flat-map (x -> [x, x * 10], [1, 2])
-found = find (x -> x > 3, nums)
-zipped = zip (take (2, nums), drop (3, nums))
-comp = compose (x -> x + 1, x -> x * 2) 10
+evens-doubled = map (filter (nums, x -> x % 2 == 0), x -> x * 2)
+sum = reduce (nums, 0, (acc, x) -> acc + x)
+right-diff = reduce-right ([1, 2, 3], 0, (x, acc) -> x - acc)
+flat = flat-map ([1, 2], x -> [x, x * 10])
+found = find (nums, x -> x > 3)
+zipped = zip (take (nums, 2), drop (nums, 3))
+composed = compose (x -> x + 1, x -> x * 2) 10
 
 # Condition-first partial accessors & restarts
-h-ok = head nums
-t-ok = tail [10, 20, 30]
-a-ok = at (2, [10, 20, 30])
-h-fallback = with-default (99, () -> head [])
-a-fallback = with-default (-1, () -> at (9, [1, 2]))
+h-ok = first nums
+t-ok = rest [10, 20, 30]
+a-ok = nth ([10, 20, 30], 2)
+h-fallback = with-default (99, () -> first [])
+a-fallback = with-default (-1, () -> nth ([1, 2], 9))
 u-fallback = with-default ("safe", () -> unwrap None)
 err-caught = match try-condition (() -> unwrap (Err "boom")) {
     | Err (Unwrap-Err { error: e }) -> e
@@ -813,10 +813,10 @@ state-res = run-state (10, () -> {
     flat,
     found,
     zipped,
-    comp,
-    length nums,
-    any (x -> x == 4, nums),
-    all (x -> x > 0, nums),
+    composed,
+    count nums,
+    any (nums, x -> x == 4),
+    all (nums, x -> x > 0),
     h-ok,
     t-ok,
     a-ok,
@@ -825,7 +825,7 @@ state-res = run-state (10, () -> {
     u-fallback,
     err-caught,
     warn-res,
-    length warn-list,
+    count warn-list,
     strict-res,
     state-res,
 )
@@ -888,7 +888,7 @@ state-res = run-state (10, () -> {
     // Multi-file package with prelude: both child modules and main get prelude.
     let util = Module::from_parts(
         Source::new(
-            "sum-evens = xs -> fold (0, (a, b) -> a + b, filter (x -> x % 2 == 0, xs))\n",
+            "sum-evens = xs -> reduce (filter (xs, x -> x % 2 == 0), 0, (a, b) -> a + b)\n",
             &PathBuf::from("src/util.kk"),
         ),
         vec![],
@@ -904,7 +904,7 @@ state-res = run-state (10, () -> {
     assert!(pkg.lambda.verify());
     assert_eq!(run(pkg).unwrap(), Data::Integer(12));
 
-    // Clojure-to-ML prelude vocabulary (statistically typechecked + Vaporized):
+    // Canonical deduplicated prelude vocabulary (statically typechecked + Vaporized):
     let clj_src = r#"
 add-pair = (a, b) -> a + b
 add-ten = partial (add-pair, 10)
@@ -912,29 +912,29 @@ always-seven = constantly 7
 not-even = complement is-even
 
 nums = range (1, 6)
-odds = remove (is-even, nums)
-kept = keep (n -> if is-even n { Some (inc n) } else { None }, nums)
+odds = remove (nums, is-even)
+kept = keep (nums, n -> if is-even n { Some (inc n) } else { None })
 flattened = concat [[1, 2], [3], [4, 5]]
-spaced = interpose (0, [1, 2, 3])
+spaced = interpose ([1, 2, 3], 0)
 branched = if-not (is-zero 0) { "no" } { "yes" }
 
 (
     add-ten 5,
     always-seven "ignored",
     not-even 3,
-    comp (inc, dec) 42,
+    compose (inc, dec) 42,
     count odds,
     first odds,
     rest [10, 20, 30],
-    nth (1, kept),
+    nth (kept, 1),
     kept,
     flattened,
     spaced,
-    every (is-odd, odds),
-    some (is-zero, spaced),
+    all (odds, is-odd),
+    any (spaced, is-zero),
     sum nums,
     product nums,
-    mapcat (n -> [n, dec n], [2, 3]),
+    flat-map ([2, 3], n -> [n, dec n]),
     is-some (Some 1),
     is-none None,
     is-ok (Ok 1),
@@ -2014,19 +2014,19 @@ fn round_16_prelude_and_then_sort_and_map_map() {
     use kikkoscript::{compile_with_prelude_checked, run, Source};
 
     let src = r#"
-opt-ok = option-and-then (x -> Some (x * 2), Some 21)
-opt-none = option-and-then (x -> Some (x * 2), None)
-res-ok = result-and-then (x -> Ok (x + 1), Ok 41)
-res-err = result-and-then (x -> Ok (x + 1), Err "bad")
+opt-ok = option-and-then (Some 21, x -> Some (x * 2))
+opt-none = option-and-then (None, x -> Some (x * 2))
+res-ok = result-and-then (Ok 41, x -> Ok (x + 1))
+res-err = result-and-then (Err "bad", x -> Ok (x + 1))
 sorted = list-sort [5, 1, 4, 1, 5, 9, 2, 6]
 # Verify merge sort stability on equal keys:
 pairs = [(2, "a"), (1, "b"), (2, "c"), (1, "d")]
-stable = list-sort-by ((p, q) -> {
+stable = list-sort-by (pairs, (p, q) -> {
     (k1, _) = p
     (k2, _) = q
     k1 <= k2
-}, pairs)
-mapped = map-map (v -> v * 10, map-from [("a", 1), ("b", 2)])
+})
+mapped = map-map (map-from [("a", 1), ("b", 2)], v -> v * 10)
 (opt-ok, opt-none, res-ok, res-err, sorted, stable, map-get (mapped, "b"))
 "#;
     let (closure, _ty) =
@@ -2057,6 +2057,138 @@ mapped = map-map (v -> v * 10, map-from [("a", 1), ("b", 2)])
             ]),
             Data::label("Some", Data::Integer(20)),
         ])
+    );
+}
+
+#[test]
+fn canonical_prelude_dedup_and_universal_data_first_pipelines() {
+    use kikkoscript::{compile_with_prelude_checked, run, typecheck_with_prelude, Source};
+
+    // 1. All 11 removed duplicate aliases / old names must no longer be bound in prelude.
+    for removed in [
+        "head",
+        "tail",
+        "length",
+        "fold",
+        "fold-right",
+        "mapcat",
+        "some",
+        "every",
+        "at",
+        "comp",
+        "const",
+    ] {
+        let err = typecheck_with_prelude(Source::source(removed))
+            .expect_err(&format!("removed alias `{}` must not be bound in prelude", removed));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("referenced before assignment"),
+            "expected unbound error for removed alias `{}`, got:\n{}",
+            removed,
+            msg
+        );
+    }
+
+    // 2. Universal Data-First (`_` uniformly in slot 1 across lists, maps, options,
+    //    results, strings, and dense F64Arrays).
+    let src = r#"
+seq-res = [1, 2, 3, 4, 5, 6]
+    |> remove (_, is-odd)
+    |> flat-map (_, n -> [n, n + 10])
+    |> take (_, 5)
+    |> drop (_, 1)
+    |> interpose (_, 0)
+    |> reduce (_, 0, (acc, n) -> acc + n)
+
+right-res = [10, 4, 1] |> reduce-right (_, 0, (x, acc) -> x - acc)
+pred-res = (
+    [2, 4, 6] |> all (_, is-even),
+    [1, 3, 4] |> any (_, is-even),
+    [1, 3, 4] |> find (_, is-even),
+    [10, 20, 30] |> nth (_, 2),
+)
+
+opt-res = Some 20
+    |> map-option (_, inc)
+    |> option-and-then (_, n -> Some (n * 2))
+    |> unwrap-option (_, 0)
+
+res-res = Ok 10
+    |> map-ok (_, n -> n + 5)
+    |> result-and-then (_, n -> Ok (n * 3))
+    |> unwrap-ok (_, -1)
+
+or-res = (
+    None |> unwrap-or (_, 7),
+    Ok 9 |> unwrap-or (_, 7),
+)
+
+schema = {
+    required: ["host"],
+    defaults: map-from [("port", "443")],
+}
+map-res = map-from [("host", "kikko.local"), ("drop", "no")]
+    |> map-filter (_, (k, _) -> k != "drop")
+    |> map-map (_, str-upper)
+    |> select-map (_, schema)
+    |> _.selected
+    |> map-get (_, "host")
+    |> unwrap-or (_, "")
+
+all-map-res = map-from [("host", "a"), ("extra", "b")]
+    |> select-all-map (_, schema)
+    |> _.selected
+    |> map-count
+
+str-res = "a,b,c"
+    |> str-split (_, ",")
+    |> map (_, str-upper)
+    |> str-join (_, "-")
+
+vec-res = f64-from-list [1.0, 2.0, 3.0]
+    |> f64-scale (_, 2.0)
+    |> f64-sum
+
+(seq-res, right-res, pred-res, opt-res, res-res, or-res, map-res, all-map-res, str-res, vec-res)
+"#;
+    let (closure, _) = compile_with_prelude_checked(Source::source(src))
+        .expect("Universal Data-First pipeline program must typecheck");
+    assert!(closure.lambda.verify_detailed().is_ok());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            // remove is-odd -> [2, 4, 6]
+            // flat-map -> [2, 12, 4, 14, 6, 16]
+            // take 5 -> [2, 12, 4, 14, 6]
+            // drop 1 -> [12, 4, 14, 6]
+            // interpose 0 -> [12, 0, 4, 0, 14, 0, 6], sum = 36
+            Data::Integer(36),
+            // 10 - (4 - (1 - 0)) = 7
+            Data::Integer(7),
+            Data::tuple(vec![
+                Data::Boolean(true),
+                Data::Boolean(true),
+                Data::label("Some", Data::Integer(4)),
+                Data::Integer(30),
+            ]),
+            Data::Integer(42),
+            Data::Integer(45),
+            Data::tuple(vec![Data::Integer(7), Data::Integer(9)]),
+            Data::string("KIKKO.LOCAL"),
+            Data::Integer(3),
+            Data::string("A-B-C"),
+            Data::Float(12.0),
+        ])
+    );
+
+    // 3. Exhaustiveness soundness: `map-get` open variant tail allows `unwrap-or`
+    //    while STILL rejecting non-exhaustive matches that omit `None`.
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "match map-get (map-from [(\"a\", 1)], \"a\") { | Some v -> v }"
+        ))
+        .is_err(),
+        "omitting None when matching map-get must still fail exhaustiveness"
     );
 }
 

@@ -345,7 +345,7 @@ mod tests {
         let mut out2 = Vec::new();
         assert_eq!(
             session
-                .eval("map (x -> x * 2, filter (x -> x > 2, range (1, 5)))", &mut out2)
+                .eval("map (filter (range (1, 5), x -> x > 2), x -> x * 2)", &mut out2)
                 .unwrap(),
             Some(Data::list(vec![Data::Integer(6), Data::Integer(8)]))
         );
@@ -375,12 +375,12 @@ mod tests {
         let mut session = ReplSession::new().unwrap();
         let mut out = Vec::new();
 
-        // Define a session binding `fallback = 40` and trigger prelude `head []`
+        // Define a session binding `fallback = 40` and trigger prelude `first []`
         // (which signals `Empty-List` offering the `use-value` restart).
         assert_eq!(session.eval("fallback = 40", &mut out).unwrap(), None);
 
         let recovered = session
-            .eval_interactive("head [] + 2", &mut out, |eff, snap| {
+            .eval_interactive("first [] + 2", &mut out, |eff, snap| {
                 assert_eq!(eff.restarts(), &["use-value".to_string()]);
                 // Simulate the user typing `0 fallback` at the `restart>` prompt.
                 parse_restart_choice("0 fallback", eff.restarts(), snap).unwrap()
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(recovered, Some(Data::Integer(42)));
 
         // Simulate user choosing `a` (abort) -> returns clean error, session intact.
-        let aborted = session.eval_interactive("head []", &mut out, |eff, snap| {
+        let aborted = session.eval_interactive("first []", &mut out, |eff, snap| {
             parse_restart_choice("a", eff.restarts(), snap).unwrap()
         });
         assert!(aborted.is_err());
@@ -404,9 +404,9 @@ mod tests {
         let mut session = ReplSession::new().unwrap();
         let mut out = Vec::new();
 
-        assert_eq!(session.type_of("length").unwrap(), "[a] -> Int");
+        assert_eq!(session.type_of("count").unwrap(), "[a] -> Int");
         assert_eq!(
-            session.type_of("head").unwrap(),
+            session.type_of("first").unwrap(),
             "[a] -> a / <Condition>"
         );
 

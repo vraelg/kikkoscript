@@ -246,7 +246,7 @@ info = Fetch-Pkg { pkg-name: "kikko-core", max-retries: 2, extra-tag: True }
 env-hit = Read-Env "KIKKO_ENV"
 env-miss = Read-Env "SECRET_UNLISTED"
 
-good-file = unwrap-ok ("missing", Read-File "greeting.txt")
+good-file = unwrap-ok (Read-File "greeting.txt", "missing")
 escaped-blocked = is-err (Read-File "../secret.txt")
 abs-blocked = is-err (Read-File "/etc/hostname")
 
@@ -309,7 +309,7 @@ recovered = first []
     //    `HostError::TypeMismatch`.
     let mut typed_host = Host::new();
     let doubled: Vec<i64> = typed_host
-        .eval_str_as("map (n -> n * 2, range (1, 5))")
+        .eval_str_as("map (range (1, 5), n -> n * 2)")
         .unwrap();
     assert_eq!(doubled, vec![2, 4, 6, 8]);
 
@@ -459,7 +459,7 @@ make-and-run = () -> {
     impl Show-Node Node = {
         show-node = n -> match n {
             | Tip x -> to-string x
-            | Fork kids -> "[" + str-join (",", map (show-node, kids)) + "]"
+            | Fork kids -> "[" + str-join (map (kids, show-node), ",") + "]"
         }
     }
     fn-ref = (x: Node) -> show-node x
@@ -506,7 +506,7 @@ effect Read-Env
 effect Random
 effect Write
 
-env-tag = unwrap-option ("dev", Read-Env "APP_ENV")
+env-tag = unwrap-option (Read-Env "APP_ENV", "dev")
 r1 = Random ()
 r2 = Random ()
 warn (Audit-Note { step: 1 })
@@ -1113,7 +1113,7 @@ fn rounds_9_and_10_type_soundness_and_host_ffi_derive() {
     //    be called as a constructor and crash at runtime.
     let bad_label_call = r#"
 x = if True { None } else { Some 42 }
-map (x, [1, 2])
+map ([1, 2], x)
 "#;
     assert!(
         typecheck_with_prelude(Source::source(bad_label_call)).is_err(),

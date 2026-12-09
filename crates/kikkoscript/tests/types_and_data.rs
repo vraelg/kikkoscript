@@ -301,10 +301,10 @@ handle {
     assert_eq!(full.to_string(), "Int");
     assert!(full.effects.is_empty());
 
-    // 2. First-class effect passed into higher-order `map`: `map (Ask, [1, 2])`
+    // 2. First-class effect passed into higher-order `map`: `map ([1, 2], Ask)`
     let src_ho_eff = r#"
 effect Ask
-map (Ask, [1, 2, 3])
+map ([1, 2, 3], Ask)
 "#;
     let ho_eff = typecheck_with_prelude(Source::source(src_ho_eff)).unwrap();
     assert!(
@@ -359,17 +359,17 @@ handle (
 
     // Verify exact inferred types of key prelude functions via `Session::type_of`
     let session = Session::with_prelude().unwrap();
-    assert_eq!(session.type_of("length").unwrap().to_string(), "[a] -> Int");
+    assert_eq!(session.type_of("count").unwrap().to_string(), "[a] -> Int");
     assert_eq!(
         session.type_of("map").unwrap().to_string(),
-        "(a -> b / e, [a]) -> [b] / e"
+        "([a], a -> b / e) -> [b] / e"
     );
     assert_eq!(
         session.type_of("filter").unwrap().to_string(),
-        "(a -> Bool / e, [a]) -> [a] / e"
+        "([a], a -> Bool / e) -> [a] / e"
     );
     assert_eq!(
-        session.type_of("head").unwrap().to_string(),
+        session.type_of("first").unwrap().to_string(),
         "[a] -> a / <Condition>"
     );
     assert_eq!(
@@ -377,11 +377,11 @@ handle (
         "(a, () -> b / <State-Get, State-Put | e>) -> (b, a) / e"
     );
     assert_eq!(
-        session.type_of("with-default (0, () -> head [])").unwrap().to_string(),
+        session.type_of("with-default (0, () -> first [])").unwrap().to_string(),
         "Int"
     );
     assert_eq!(
-        session.type_of("map (Some, [1, 2])").unwrap().to_string(),
+        session.type_of("map ([1, 2], Some)").unwrap().to_string(),
         "[[ Some Int | r ]]"
     );
 
@@ -397,7 +397,7 @@ handle (
     );
 
     let child = Module::from_parts(
-        Source::new("double-all = xs -> map (x -> x * 2, xs)\n", &PathBuf::from("src/m.kk")),
+        Source::new("double-all = xs -> map (xs, x -> x * 2)\n", &PathBuf::from("src/m.kk")),
         vec![],
     );
     let root = Module::from_parts(
@@ -452,7 +452,7 @@ from-block = {
     greet { name: "Ada", age: 36, active: True },
     origin.x,
     apply-twice (n -> n + 3, 10),
-    safe-run (() -> head []),
+    safe-run (() -> first []),
     fact 5,
     from-block,
 )
@@ -611,7 +611,7 @@ s := s + "script"
     //    5,000-step Functional-but-in-Place record update loop.
     let scale_src = r#"
 xs = range (0, 10000)
-evens = filter (n -> n % 2 == 0, xs)
+evens = filter (xs, n -> n % 2 == 0)
 
 bump = (n, rec) -> if n == 0 {
     rec
@@ -620,7 +620,7 @@ bump = (n, rec) -> if n == 0 {
 }
 final-rec = bump (5000, { count: 0, tag: "fbip" })
 
-(length xs, length evens, final-rec.count, final-rec.tag)
+(count xs, count evens, final-rec.count, final-rec.tag)
 "#;
     let (scale_closure, scale_ty) =
         compile_with_prelude_checked(Source::source(scale_src)).unwrap();
@@ -669,12 +669,12 @@ type Pair a = (a, a)
 
 tree-sum = (t: Tree Int) -> match t {
     | Leaf n    -> n
-    | Branch xs -> reduce (0, (acc, child) -> acc + tree-sum child, xs)
+    | Branch xs -> reduce (xs, 0, (acc, child) -> acc + tree-sum child)
 }
 
-tree-map = (f, t) -> match t {
+tree-map = (t, f) -> match t {
     | Leaf v    -> Leaf (f v)
-    | Branch xs -> Branch (map (child -> tree-map (f, child), xs))
+    | Branch xs -> Branch (map (xs, child -> tree-map (child, f)))
 }
 
 json-nodes = (j: Json) -> match j {
@@ -682,8 +682,8 @@ json-nodes = (j: Json) -> match j {
     | J-Bool _   -> 1
     | J-Int _    -> 1
     | J-Str _    -> 1
-    | J-Arr xs   -> 1 + reduce (0, (acc, item) -> acc + json-nodes item, xs)
-    | J-Obj kvs  -> 1 + reduce (0, (acc, pair) -> { (_, v) = pair; acc + json-nodes v }, kvs)
+    | J-Arr xs   -> 1 + reduce (xs, 0, (acc, item) -> acc + json-nodes item)
+    | J-Obj kvs  -> 1 + reduce (kvs, 0, (acc, pair) -> { (_, v) = pair; acc + json-nodes v })
 }
 
 eval-expr = e -> match e {
@@ -699,9 +699,9 @@ eval-stmt = s -> match s {
 add-point = (p: Point) -> p.x + p.y
 swap-pair = (p: Pair a) -> { (l, r) = p; (r, l) }
 
-leaves = map (Leaf, [1, 2, 3])
+leaves = map ([1, 2, 3], Leaf)
 sample-tree = Branch [Leaf 10, Branch leaves]
-doubled-tree = tree-map (n -> n * 2, sample-tree)
+doubled-tree = tree-map (sample-tree, n -> n * 2)
 
 sample-json = J-Obj [
     ("ok", J-Bool True),
@@ -853,7 +853,7 @@ m3 = map-dissoc (m2, "a")
 m4 = map-merge (m3, map-from [("b", 20), ("d", 4)])
 m5 = map-update (m4, "b", 0, n -> n + 5)
 m6 = map-select-keys (m5, ["b", "d", "missing"])
-m7 = map-filter (entry -> { (_, v) = entry; v >= 10 }, m5)
+m7 = map-filter (m5, entry -> { (_, v) = entry; v >= 10 })
 
 # Compound structural keys (tuples & records) with universal structural equality.
 coord-a = map-assoc (map-empty (), (1, "north"), 100)
@@ -978,7 +978,7 @@ fn string_primitives_and_source_formatter() {
 greeting = "  Hello, 世界!  "
 trimmed = str-trim greeting
 parts = str-split ("alpha,beta,gamma", ",")
-joined = str-join (" | ", parts)
+joined = str-join (parts, " | ")
 replaced = str-replace ("kikko-beta-v1", "beta", "stable")
 chars = str-chars "AλZ"
 sliced = str-slice ("héllo-world", 1, 5)
@@ -1057,7 +1057,7 @@ rep = str-repeat ("ab", 3)
         "str-len on Int must be rejected statically"
     );
     assert!(
-        typecheck_with_prelude(Source::source("str-join (\", \", [1, 2])")).is_err(),
+        typecheck_with_prelude(Source::source("str-join ([1, 2], \", \")")).is_err(),
         "str-join on [Int] must be rejected statically"
     );
 
@@ -1117,14 +1117,14 @@ impl Describe Bool = {
 
 # Constrained impl for lists
 impl Describe a => Describe [a] = {
-    describe = xs -> "[" + str-join (", ", map (describe, xs)) + "]"
+    describe = xs -> "[" + str-join (map (xs, describe), ", ") + "]"
 }
 
 # Recursive constrained impl over a parametric ADT
 impl Describe a => Describe (Tree a) = {
     describe = node -> match node {
         | Leaf v -> "Leaf(" + describe v + ")"
-        | Branch kids -> "Branch[" + str-join (", ", map (describe, kids)) + "]"
+        | Branch kids -> "Branch[" + str-join (map (kids, describe), ", ") + "]"
     }
 }
 
@@ -1158,7 +1158,7 @@ tree = Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]
     describe True,
     describe tree,
     describe (1, "ok"),
-    map (describe, [1, 2]),
+    map ([1, 2], describe),
     shout-mod "hi",
     banner 9,
     wrap-desc "z",
@@ -1342,9 +1342,9 @@ sq = round (sqrt 81.0)
 el = round (ln (exp 4.0))
 tr = round (cos 0.0 + sin 0.0 + tan 0.0)
 conv = float-to-int (int-to-float 19)
-p-ok = unwrap-ok (0, parse-int " 42 ")
+p-ok = unwrap-ok (parse-int " 42 ", 0)
 p-err = is-err (parse-int "nope")
-pf-ok = round (unwrap-ok (0.0, parse-float "3.5"))
+pf-ok = round (unwrap-ok (parse-float "3.5", 0.0))
 bw = (
     bit-and (12, 10),
     bit-or (12, 10),
@@ -1365,8 +1365,8 @@ schema = {
     defaults: map-from [("port", "5432"), ("tls", "true")],
 }
 incoming = map-from [("host", "db.local"), ("extra", "ignored")]
-sel = select-map (schema, incoming)
-sel-all = select-all-map (schema, incoming)
+sel = select-map (incoming, schema)
+sel-all = select-all-map (incoming, schema)
 
 (
     (a, b, c, d, fl, cl, rd, sq, el, tr, conv, p-ok, p-err, pf-ok),
@@ -1486,7 +1486,7 @@ b-mut-str = bytes-to-str b-acc
 
 # 3. Dense contiguous `F64Array`
 v1: F64Array = f64-from-list [1.0, 2.0, 3.0]
-v2 = f64-scale (2.0, v1)
+v2 = f64-scale (v1, 2.0)
 v3 = f64-add (v1, v2)
 dot-val = f64-dot (v1, v2)
 sum-val = f64-sum v3
@@ -1577,8 +1577,8 @@ build = (n, acc) -> if n == 0 { acc } else { build (n - 1, [..acc, n]) }
 xs = build (2000, [])
 len = count xs
 rev = reverse xs
-evens = filter (x -> x % 2 == 0, rev)
-mapped = map (x -> x + 1, evens)
+evens = filter (rev, x -> x % 2 == 0)
+mapped = map (evens, x -> x + 1)
 (len, count rev, count mapped, first mapped)
 "#;
     let mut host = Host::sandbox(2_000_000).with_memory_budget(1024 * 1024);
@@ -1713,7 +1713,7 @@ maybe-tag (False, { id: 1 })
     for (desc, bad_impl) in [
         (
             "impl [a] assuming Int elements",
-            "trait P a = { f: a -> Int }\nimpl P [a] = { f = xs -> head xs + 1 }",
+            "trait P a = { f: a -> Int }\nimpl P [a] = { f = xs -> first xs + 1 }",
         ),
         (
             "impl open Record assuming arbitrary field `.foo`",
@@ -1759,10 +1759,10 @@ impl Size (Box a) = { size-of = b -> match b { | Box _ -> 1 } }
     );
     assert!(
         typecheck_with_prelude(Source::source(
-            "map (record-to-map, [{ a: 1, b: \"hi\" }])"
+            "map ([{ a: 1, b: \"hi\" }], record-to-map)"
         ))
         .is_err(),
-        "higher-order map(record-to-map, ...) must reject heterogeneous record"
+        "higher-order map(..., record-to-map) must reject heterogeneous record"
     );
     let poly_rtm = typecheck_with_prelude(Source::source(
         "f = r -> record-to-map r\n(f { a: 1, b: 2 }, f { x: \"a\", y: \"b\" })",
@@ -2529,10 +2529,10 @@ users = [
 ]
 
 top-score = users
-    |> filter (u -> u.active, _)
-    |> map (u -> u.score, _)
-    |> take (2, _)
-    |> reduce (0, (acc, n) -> acc + n, _)
+    |> filter (_, u -> u.active)
+    |> map (_, u -> u.score)
+    |> take (_, 2)
+    |> reduce (_, 0, (acc, n) -> acc + n)
 
 cfg = map-from [("debug", "1"), ("retries", "2")]
     |> map-assoc (_, "env", "prod")
@@ -2567,7 +2567,7 @@ lit-pipe: True = "a" |> eq-a (_, "a")
 
 # Module top-level pipes must not leak synthetic pipe temps as exports
 m = mod {
-    exported = [1, 2, 3] |> map (inc, _)
+    exported = [1, 2, 3] |> map (_, inc)
 }
 
 (
@@ -2647,11 +2647,11 @@ step "first" |> pair (step "second", _)
     );
 
     // 3. Formatter idempotence on multiline `|>` pipelines with `_` holes.
-    let fmt_src = "top = users\n    |> filter (u -> u.active, _)\n    |> map (u -> u.score, _)\n    |> map-assoc (_, \"k\", 1)\n";
+    let fmt_src = "top = users\n    |> filter (_, u -> u.active)\n    |> map (_, u -> u.score)\n    |> map-assoc (_, \"k\", 1)\n";
     let once = format_source(fmt_src).expect("format pipe with _");
     let twice = format_source(&once).expect("format pipe with _ twice");
     assert_eq!(once, twice, "formatting `|>` with `_` must be idempotent");
-    assert!(once.contains("filter (u -> u.active, _)"));
+    assert!(once.contains("filter (_, u -> u.active)"));
     assert!(once.contains("map-assoc (_, \"k\", 1)"));
 
     // 4. Reject multiple `_` placeholders with actionable lambda hint.

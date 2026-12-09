@@ -293,7 +293,7 @@ fn boundary_contract_enforced_at_functions_mut_destruct_adt_ctors_and_chains() {
 type Positive = Int where n -> n > 0
 type Port = Positive where n -> n <= 65535
 type Http-Port = Port
-type Non-Empty-List a = [a] where xs -> length xs > 0
+type Non-Empty-List a = [a] where xs -> count xs > 0
 type Endpoint = | Endpoint Port
 
 connect = (p: Port) -> "http://localhost:" + to-string p
@@ -349,13 +349,13 @@ ep-bad = handle {
     | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Positive" { 443 } else { 0 })
 }
 ep-mapped = handle {
-    map (Endpoint, [80, 70000])
+    map ([80, 70000], Endpoint)
 } {
     | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" { 443 } else { 0 })
 }
 
 ep-num = e -> match e { | Endpoint n -> n }
-(ok1, ok2, ok3, ok4, chain-neg, chain-hi, mut-res, destruct-res, ep-num ep1, ep-num ep-bad, map (ep-num, ep-mapped))
+(ok1, ok2, ok3, ok4, chain-neg, chain-hi, mut-res, destruct-res, ep-num ep1, ep-num ep-bad, map (ep-mapped, ep-num))
 "#;
     let val = eval_with_prelude(code).expect("all contract boundary sites must work");
     assert_eq!(
