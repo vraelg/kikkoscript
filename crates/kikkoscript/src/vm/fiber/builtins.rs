@@ -128,6 +128,11 @@ fn trace_event_to_data(ev: TraceEvent) -> Data {
     fields.insert("offset".into(), Data::Integer(ev.offset as i64));
     fields.insert("end".into(), Data::Integer(ev.end as i64));
     fields.insert("detail".into(), Data::string(ev.detail));
+    let mut cap_map = BTreeMap::new();
+    for (k, v) in ev.captures {
+        cap_map.insert(Data::string(k), Data::string(v));
+    }
+    fields.insert("captures".into(), Data::map(cap_map));
     Data::record(fields)
 }
 

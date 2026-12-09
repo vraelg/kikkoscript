@@ -1500,6 +1500,183 @@ raise (Trigger 1)
     assert_eq!(*par_sum.lock().unwrap(), 32 * 33 / 2);
 }
 
+#[test]
+fn multithreaded_send_closure_per_task_hosts_and_multi_hop_fiber_migration() {
+    use kikkoscript::{compile_source_checked, HostBytecode, Lambda, Source};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+
+    // 1. Compile-time proof that `Fiber`, `Closure`, `Lambda`, `Data`, and
+    //    `HostBytecode` are `Send` (and `Lambda`/`HostBytecode` are `Sync` too).
+    assert_send::<Fiber>();
+    assert_send::<Closure>();
+    assert_send::<Lambda>();
+    assert_send::<Data>();
+    assert_send::<HostBytecode>();
+    assert_sync::<Lambda>();
+    assert_sync::<HostBytecode>();
+
+    struct YieldOnce(bool);
+    impl Future for YieldOnce {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            if self.0 {
+                self.0 = false;
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }
+    }
+
+    fn poll_ready<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = std::pin::pin!(fut);
+        loop {
+            if let Poll::Ready(v) = pinned.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    // 2. Compile once on the main thread into `Send + Sync` `HostBytecode`, then
+    //    spawn 4 worker threads, each owning a per-task `Host` running
+    //    `run_closure_async` concurrently with distinct local mutable state.
+    let template_host = Host::new();
+    let bytecode = template_host
+        .compile_bytecode(Source::source(
+            r#"
+effect WorkerId
+effect AsyncStep
+w = WorkerId ()
+a = AsyncStep (w * 10)
+b = AsyncStep (a + 1)
+(w, a, b)
+"#,
+        ))
+        .expect("bytecode must compile cleanly");
+    let shared_bc = Arc::new(bytecode);
+
+    let mut handles = Vec::new();
+    for worker_id in 1_i64..=4_i64 {
+        let bc = Arc::clone(&shared_bc);
+        handles.push(std::thread::spawn(move || {
+            let mut local_host = Host::new();
+            let closure = Closure::wrap(Arc::clone(bc.lambda()));
+            let mut calls = 0_i64;
+            poll_ready(local_host.run_closure_async(closure, move |eff| {
+                calls += 1;
+                let step_no = calls;
+                async move {
+                    YieldOnce(true).await;
+                    match eff.name() {
+                        "WorkerId" => Some(Ok(ResumeSignal::Value(Data::Integer(worker_id)))),
+                        "AsyncStep" => {
+                            let n = match eff.data() {
+                                Some(Data::Integer(v)) => *v,
+                                _ => 0,
+                            };
+                            Some(Ok(ResumeSignal::Value(Data::Integer(n + step_no))))
+                        }
+                        _ => None,
+                    }
+                }
+            }))
+            .unwrap()
+        }));
+    }
+
+    for (idx, h) in handles.into_iter().enumerate() {
+        let w = (idx + 1) as i64;
+        let expected_a = w * 10 + 2; // step_no = 2 (after WorkerId was step 1)
+        let expected_b = expected_a + 1 + 3; // step_no = 3
+        assert_eq!(
+            h.join().unwrap(),
+            Data::tuple(vec![
+                Data::Integer(w),
+                Data::Integer(expected_a),
+                Data::Integer(expected_b),
+            ])
+        );
+    }
+
+    // 3. Multi-hop suspended `Fiber` migration across 2 worker threads with LIFO `defer`:
+    //    Main starts Fiber -> Worker 1 handles `StepA` -> Worker 2 handles `StepB`
+    //    and `LogDefer` -> Main verifies final result and cleanup log.
+    let (lam, _) = compile_source_checked(Source::source(
+        r#"
+effect StepA
+effect StepB
+effect LogDefer
+
+defer (LogDefer "cleaned-on-worker-2")
+x = StepA 10
+y = StepB (x + 5)
+x + y
+"#,
+    ))
+    .unwrap();
+    let mut fiber = Fiber::init(Closure::wrap(lam));
+    let eff_a = match fiber.resume(None).unwrap() {
+        Step::Effect(e) => e,
+        other => panic!("expected StepA on main thread, got {:?}", other),
+    };
+    assert_eq!(eff_a.name(), "StepA");
+    let a_arg = match eff_a.data() {
+        Some(Data::Integer(n)) => *n,
+        other => panic!("expected Int payload, got {:?}", other),
+    };
+
+    let (fiber_after_w1, b_arg) = std::thread::spawn(move || {
+        let eff_b = match fiber.resume(Some(Data::Integer(a_arg * 2))).unwrap() {
+            Step::Effect(e) => e,
+            other => panic!("expected StepB on worker 1, got {:?}", other),
+        };
+        assert_eq!(eff_b.name(), "StepB");
+        let n = match eff_b.data() {
+            Some(Data::Integer(v)) => *v,
+            other => panic!("expected Int payload, got {:?}", other),
+        };
+        (fiber, n)
+    })
+    .join()
+    .unwrap();
+
+    let defer_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let defer_seen_w2 = Arc::clone(&defer_seen);
+    let final_val = std::thread::spawn(move || {
+        let mut f = fiber_after_w1;
+        let mut step = f.resume(Some(Data::Integer(b_arg + 100))).unwrap();
+        loop {
+            match step {
+                Step::Done(val) => return val,
+                Step::Effect(eff) if eff.name() == "LogDefer" => {
+                    if let Some(Data::String(s)) = eff.data() {
+                        defer_seen_w2.lock().unwrap().push(s.as_str().to_string());
+                    }
+                    step = f.resume(Some(Data::Unit)).unwrap();
+                }
+                other => panic!("unexpected step on worker 2: {:?}", other),
+            }
+        }
+    })
+    .join()
+    .unwrap();
+
+    // x = 20, b_arg = 25, y = 125, x + y = 145
+    assert_eq!(final_val, Data::Integer(145));
+    assert_eq!(
+        *defer_seen.lock().unwrap(),
+        vec!["cleaned-on-worker-2".to_string()]
+    );
+}
+
 
 
 

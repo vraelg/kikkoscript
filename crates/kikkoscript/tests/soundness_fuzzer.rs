@@ -216,7 +216,7 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
 
     let mut runner = TestRunner::new(Config {
         failure_persistence: None,
-        ..Config::with_cases(180)
+        ..Config::with_cases(240)
     });
     let accepted = std::cell::Cell::new(0usize);
     runner

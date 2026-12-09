@@ -374,16 +374,16 @@ strict-warnings = thunk -> handle (thunk ()) {
     | Warning warning -> raise warning
 }
 
-# Evaluates `thunk ()`, returning `(result, collected-warnings)`.
+# Evaluates `thunk ()`, returning `(result, collected-warnings)` purely with
+# zero mutable variables via delimited-continuation state passing.
 collect-warnings = thunk -> {
-    mut collected = []
-    result = handle (thunk ()) {
-        | Warning warning -> {
-            collected := collected + [warning]
-            resume ()
-        }
+    runner = handle {
+        val = thunk ()
+        acc -> (val, acc)
+    } {
+        | Warning warning -> acc -> (resume ()) [..acc, warning]
     }
-    (result, collected)
+    runner []
 }
 
 # --- Pure Algebraic State Combinator -----------------------------------------
@@ -526,15 +526,11 @@ assert-eq = (actual, expected) -> when (actual != expected) {
 # Asserts that evaluating `thunk ()` signals a condition (useful for testing
 # custom conditions and error paths).
 assert-raises = (thunk, message) -> {
-    mut caught = False
-    handle {
+    caught = handle {
         thunk ()
-        ()
+        False
     } {
-        | Condition _ -> {
-            caught := True
-            ()
-        }
+        | Condition _ -> True
     }
     assert (caught, message)
 }
@@ -571,21 +567,19 @@ grammar-parse-with = (grammar, start-rule, input, actions, fallback) -> {
     action-map = record-to-map actions
     reduce-node = node -> match node {
         | Parse-Node info -> {
-            mut made = map-empty ()
-            walk-kids = kids -> match kids {
-                | [] -> ()
-                | [kid, ..rest-kids] -> {
+            made = fold (
+                map-empty (),
+                (acc, kid) -> {
                     kid-rule = match kid { | Parse-Node kr -> kr.rule }
                     kid-val = reduce-node kid
-                    prev = match map-get (made, kid-rule) {
+                    prev = match map-get (acc, kid-rule) {
                         | Some vs -> vs
-                        | None    -> []
+                        | None -> []
                     }
-                    made := map-assoc (made, kid-rule, [..prev, kid-val])
-                    walk-kids rest-kids
-                }
-            }
-            walk-kids info.children
+                    map-assoc (acc, kid-rule, [..prev, kid-val])
+                },
+                info.children,
+            )
             ctx = {
                 rule: info.rule,
                 text: info.text,

@@ -1185,4 +1185,344 @@ mod tests {
             "Return discarding wrong local count must fail"
         );
     }
+
+    #[test]
+    fn verify_exhaustive_merge_point_stack_heights_underflow_and_nested_captures() {
+        // --- Part A: Merge-point stack-height equality across branch, match, and loop edges ---
+
+        // A1. Backward loop edge leaking 1 value per iteration must fail at merge pc 0.
+        let mut loop_leak = Lambda::empty();
+        loop_leak.constants.push(Data::Integer(1));
+        loop_leak.emit(Opcode::Con);
+        loop_leak.code.extend(split_number(0)); // pc 0: h=0 -> h=1
+        loop_leak.emit(Opcode::Jump);
+        loop_leak.code.extend(&0u32.to_le_bytes()); // back-edge to pc 0 with h=1 != 0
+        assert!(
+            loop_leak
+                .verify_detailed()
+                .unwrap_err()
+                .contains("stack height mismatch"),
+            "backward loop leaking stack slot must fail merge check"
+        );
+
+        // A2. Valid balanced backward loop (height 0 -> push -> pop -> Jump 0) with exit passes.
+        let mut loop_ok = Lambda::empty();
+        loop_ok.constants.push(Data::Boolean(false));
+        loop_ok.constants.push(Data::Integer(42));
+        let loop_head = loop_ok.code.len();
+        loop_ok.emit(Opcode::Con);
+        loop_ok.code.extend(split_number(0)); // h = 1
+        let j_exit = loop_ok.emit_jump(Opcode::JumpIfFalse); // both arms h = 0
+        loop_ok.emit(Opcode::Jump);
+        loop_ok.code.extend(&(loop_head as u32).to_le_bytes()); // back-edge h = 0 == 0
+        loop_ok.patch_jump(j_exit);
+        loop_ok.emit(Opcode::Con);
+        loop_ok.code.extend(split_number(1)); // exit h = 1
+        assert!(loop_ok.verify_detailed().is_ok());
+
+        // A3. TryUnLabel match-vs-fail diamond with wrong fail-path height must fail.
+        let mut bad_try_label = Lambda::empty();
+        bad_try_label.constants.push(Data::label("Some", Data::Integer(1)));
+        bad_try_label.constants.push(Data::string("Some"));
+        bad_try_label.emit(Opcode::Con);
+        bad_try_label.code.extend(split_number(0)); // h = 1
+        bad_try_label.emit(Opcode::Con);
+        bad_try_label.code.extend(split_number(1)); // h = 2
+        let j_fail = bad_try_label.emit_jump(Opcode::TryUnLabel);
+        // match path: h = 1; jump to merge
+        let j_merge = bad_try_label.emit_jump(Opcode::Jump);
+        // fail path: h = 0; forget to push a replacement -> merge sees 0 vs 1
+        bad_try_label.patch_jump(j_fail);
+        bad_try_label.patch_jump(j_merge);
+        bad_try_label.emit(Opcode::Con);
+        bad_try_label.code.extend(split_number(0)); // h=0 path reaches EOF at 1, so j_merge triggers merge mismatch
+        assert!(
+            bad_try_label
+                .verify_detailed()
+                .unwrap_err()
+                .contains("stack height mismatch"),
+            "TryUnLabel branch height mismatch must fail"
+        );
+
+        // A4. TryTupleLen, TryListLen, and TryRecordField branch mismatches must fail.
+        let mut bad_tuple_len = Lambda::empty();
+        bad_tuple_len.constants.push(Data::Unit);
+        bad_tuple_len.emit(Opcode::Con);
+        bad_tuple_len.code.extend(split_number(0)); // h = 1
+        bad_tuple_len.emit(Opcode::TryTupleLen);
+        bad_tuple_len.code.extend(&2u32.to_le_bytes());
+        let patch_tl = bad_tuple_len.code.len();
+        bad_tuple_len.code.extend(&0u32.to_le_bytes());
+        // fallthrough h = 1, fail target h = 0 -> landing at same instruction mismatches
+        let target_pc = bad_tuple_len.code.len() as u32;
+        bad_tuple_len.code[patch_tl..patch_tl + 4].copy_from_slice(&target_pc.to_le_bytes());
+        bad_tuple_len.emit(Opcode::Noop);
+        assert!(
+            bad_tuple_len
+                .verify_detailed()
+                .unwrap_err()
+                .contains("stack height mismatch"),
+            "TryTupleLen fallthrough vs fail merge mismatch must fail"
+        );
+
+        let mut bad_list_len = Lambda::empty();
+        bad_list_len.constants.push(Data::Unit);
+        bad_list_len.emit(Opcode::Con);
+        bad_list_len.code.extend(split_number(0)); // h = 1
+        bad_list_len.emit(Opcode::TryListLen);
+        bad_list_len.code.extend(&1u32.to_le_bytes());
+        bad_list_len.code.push(1u8); // exact
+        let patch_ll = bad_list_len.code.len();
+        bad_list_len.code.extend(&0u32.to_le_bytes());
+        let target_ll = bad_list_len.code.len() as u32;
+        bad_list_len.code[patch_ll..patch_ll + 4].copy_from_slice(&target_ll.to_le_bytes());
+        bad_list_len.emit(Opcode::Noop);
+        assert!(
+            bad_list_len
+                .verify_detailed()
+                .unwrap_err()
+                .contains("stack height mismatch"),
+            "TryListLen fallthrough vs fail merge mismatch must fail"
+        );
+
+        let mut bad_rec_field = Lambda::empty();
+        bad_rec_field.constants.push(Data::Unit);
+        bad_rec_field.constants.push(Data::string("x"));
+        bad_rec_field.emit(Opcode::Con);
+        bad_rec_field.code.extend(split_number(0)); // h = 1
+        bad_rec_field.emit(Opcode::Con);
+        bad_rec_field.code.extend(split_number(1)); // h = 2
+        let j_rf = bad_rec_field.emit_jump(Opcode::TryRecordField); // match h = 2, fail h = 1
+        bad_rec_field.patch_jump(j_rf);
+        bad_rec_field.emit(Opcode::Del); // merge sees 2 vs 1
+        assert!(
+            bad_rec_field
+                .verify_detailed()
+                .unwrap_err()
+                .contains("stack height mismatch"),
+            "TryRecordField fallthrough vs fail merge mismatch must fail"
+        );
+
+        // --- Part B: Stack underflow across every distinct arity class ---
+        let underflow_cases: Vec<(&str, Lambda)> = vec![
+            ("Copy at h=0", {
+                let mut l = Lambda::empty();
+                l.emit(Opcode::Copy);
+                l
+            }),
+            ("Del at h=0", {
+                let mut l = Lambda::empty();
+                l.emit(Opcode::Del);
+                l
+            }),
+            ("JumpIfFalse at h=0", {
+                let mut l = Lambda::empty();
+                let j = l.emit_jump(Opcode::JumpIfFalse);
+                l.patch_jump(j);
+                l
+            }),
+            ("UnTuple at h=0", {
+                let mut l = Lambda::empty();
+                l.emit(Opcode::UnTuple);
+                l.code.extend(split_number(0));
+                l
+            }),
+            ("Call at h=1 (needs 2)", {
+                let mut l = Lambda::empty();
+                l.constants.push(Data::Unit);
+                l.emit(Opcode::Con);
+                l.code.extend(split_number(0));
+                l.emit(Opcode::Call);
+                l
+            }),
+            ("UnRecord at h=1 (needs 2)", {
+                let mut l = Lambda::empty();
+                l.constants.push(Data::Unit);
+                l.emit(Opcode::Con);
+                l.code.extend(split_number(0));
+                l.emit(Opcode::UnRecord);
+                l
+            }),
+            ("Restart at h=2 (needs 3)", {
+                let mut l = Lambda::empty();
+                l.constants.push(Data::Unit);
+                l.emit(Opcode::Con);
+                l.code.extend(split_number(0));
+                l.emit(Opcode::Con);
+                l.code.extend(split_number(0));
+                l.emit(Opcode::Restart);
+                l
+            }),
+            ("Tuple(3) at h=2", {
+                let mut l = Lambda::empty();
+                l.constants.push(Data::Integer(1));
+                l.emit(Opcode::Con);
+                l.code.extend(split_number(0));
+                l.emit(Opcode::Con);
+                l.code.extend(split_number(0));
+                l.emit(Opcode::Tuple);
+                l.code.extend(split_number(3));
+                l
+            }),
+            ("Record(2) at h=3 (needs 4)", {
+                let mut l = Lambda::empty();
+                l.constants.push(Data::Integer(1));
+                for _ in 0..3 {
+                    l.emit(Opcode::Con);
+                    l.code.extend(split_number(0));
+                }
+                l.emit(Opcode::Record);
+                l.code.extend(split_number(2));
+                l
+            }),
+            ("RecordUpdate(1) at h=2 (needs 3)", {
+                let mut l = Lambda::empty();
+                l.constants.push(Data::Integer(1));
+                for _ in 0..2 {
+                    l.emit(Opcode::Con);
+                    l.code.extend(split_number(0));
+                }
+                l.emit(Opcode::RecordUpdate);
+                l.code.extend(split_number(1));
+                l
+            }),
+            ("TryUnData at h=1 (needs 2)", {
+                let mut l = Lambda::empty();
+                l.constants.push(Data::Unit);
+                l.emit(Opcode::Con);
+                l.code.extend(split_number(0));
+                let j = l.emit_jump(Opcode::TryUnData);
+                l.patch_jump(j);
+                l
+            }),
+            ("Return at h=0 in callable after Del", {
+                let mut child = Lambda::empty();
+                child.emit(Opcode::Del); // entry h=1 -> h=0
+                child.emit(Opcode::Return);
+                child.code.extend(split_number(0));
+                let mut root = Lambda::empty();
+                root.constants.push(Data::Lambda(alloc::sync::Arc::new(child)));
+                root.emit(Opcode::Closure);
+                root.code.extend(split_number(0));
+                root
+            }),
+        ];
+        for (label, lam) in underflow_cases {
+            let err = lam
+                .verify_detailed()
+                .expect_err(&alloc::format!("{} must fail verification", label));
+            assert!(
+                err.contains("stack underflow") || err.contains("stack height 0"),
+                "case `{}` returned unexpected error: {}",
+                label,
+                err
+            );
+        }
+
+        // --- Part C: Child & grandchild closure capture bounds ---
+
+        // C1. Child capturing Nonlocal(0) when root has 0 captures must fail.
+        let mut bad_nonlocal = Lambda::empty();
+        bad_nonlocal.captures.push(Captured::Nonlocal(0));
+        bad_nonlocal.emit(Opcode::Return);
+        bad_nonlocal.code.extend(split_number(0));
+        let mut root_c1 = Lambda::empty();
+        root_c1.decls = 1;
+        root_c1
+            .constants
+            .push(Data::Lambda(alloc::sync::Arc::new(bad_nonlocal)));
+        root_c1.emit(Opcode::Closure);
+        root_c1.code.extend(split_number(0));
+        assert!(
+            root_c1
+                .verify_detailed()
+                .unwrap_err()
+                .contains("out of parent captures"),
+            "Captured::Nonlocal(0) against 0-capture root must fail"
+        );
+
+        // C2. 3-level nested grandchild closure with out-of-bounds Nonlocal(1) against 1-capture child.
+        let mut bad_grandchild = Lambda::empty();
+        bad_grandchild.captures.push(Captured::Nonlocal(1)); // child only has 1 capture (idx 0)
+        bad_grandchild.emit(Opcode::Return);
+        bad_grandchild.code.extend(split_number(0));
+
+        let mut mid_child = Lambda::empty();
+        mid_child.decls = 1;
+        mid_child.captures.push(Captured::Local(0)); // valid against root.decls = 1
+        mid_child
+            .constants
+            .push(Data::Lambda(alloc::sync::Arc::new(bad_grandchild)));
+        mid_child.emit(Opcode::Del); // drop arg
+        mid_child.emit(Opcode::Closure);
+        mid_child.code.extend(split_number(0));
+        mid_child.emit(Opcode::Return);
+        mid_child.code.extend(split_number(1));
+
+        let mut root_c2 = Lambda::empty();
+        root_c2.decls = 1;
+        root_c2
+            .constants
+            .push(Data::Lambda(alloc::sync::Arc::new(mid_child)));
+        root_c2.emit(Opcode::Closure);
+        root_c2.code.extend(split_number(0));
+        assert!(
+            root_c2
+                .verify_detailed()
+                .unwrap_err()
+                .contains("out of parent captures"),
+            "grandchild Nonlocal(1) out of child captures(1) must fail"
+        );
+
+        // C3. Valid 3-level nested closure (root -> child -> grandchild) passes cleanly.
+        let mut ok_grandchild = Lambda::empty();
+        ok_grandchild.captures.push(Captured::Nonlocal(0));
+        ok_grandchild.captures.push(Captured::Local(0));
+        ok_grandchild.emit(Opcode::Del);
+        ok_grandchild.emit(Opcode::LoadCap);
+        ok_grandchild.code.extend(split_number(0));
+        ok_grandchild.emit(Opcode::Return);
+        ok_grandchild.code.extend(split_number(0));
+
+        let mut ok_child = Lambda::empty();
+        ok_child.decls = 1;
+        ok_child.captures.push(Captured::Local(0));
+        ok_child
+            .constants
+            .push(Data::Lambda(alloc::sync::Arc::new(ok_grandchild)));
+        ok_child.emit(Opcode::Del);
+        ok_child.emit(Opcode::Closure);
+        ok_child.code.extend(split_number(0));
+        ok_child.emit(Opcode::Return);
+        ok_child.code.extend(split_number(1));
+
+        let mut root_c3 = Lambda::empty();
+        root_c3.decls = 1;
+        root_c3
+            .constants
+            .push(Data::Lambda(alloc::sync::Arc::new(ok_child)));
+        root_c3.emit(Opcode::Closure);
+        root_c3.code.extend(split_number(0));
+        assert!(root_c3.verify_detailed().is_ok());
+
+        // C4. LoadCap out of lambda's own captures bounds must fail.
+        let mut bad_loadcap = Lambda::empty();
+        bad_loadcap.captures.push(Captured::Local(0));
+        bad_loadcap.emit(Opcode::Del);
+        bad_loadcap.emit(Opcode::LoadCap);
+        bad_loadcap.code.extend(split_number(1)); // only 1 capture (idx 0)
+        bad_loadcap.emit(Opcode::Return);
+        bad_loadcap.code.extend(split_number(0));
+        let mut root_c4 = Lambda::empty();
+        root_c4.decls = 1;
+        root_c4
+            .constants
+            .push(Data::Lambda(alloc::sync::Arc::new(bad_loadcap)));
+        root_c4.emit(Opcode::Closure);
+        root_c4.code.extend(split_number(0));
+        assert!(
+            !root_c4.verify(),
+            "LoadCap referencing capture idx >= captures.len() must fail"
+        );
+    }
 }

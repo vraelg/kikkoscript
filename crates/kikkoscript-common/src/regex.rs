@@ -212,7 +212,9 @@ pub enum RxNode {
     Seq(Vec<RxNode>),
     /// Strictly ordered alternation (`||`): first succeeding branch wins.
     AltOrdered(Vec<RxNode>),
-    /// Raku LTM-lite alternation (`|`): longest match wins (ties broken left-to-right).
+    /// Raku S05 Longest-Token Matching alternation (`|`): ranks branches by
+    /// declarative prefix length, then exact literal prefix specificity, then
+    /// declaration order, with full CPS backtracking (or ratchet cut under `:r`).
     AltLongest(Vec<RxNode>),
     Quant {
         body: Box<RxNode>,
@@ -290,6 +292,7 @@ pub struct TraceEvent {
     pub offset: usize,
     pub end: usize,
     pub detail: String,
+    pub captures: BTreeMap<String, String>,
 }
 
 /// Runtime failure while executing a regex or grammar.
@@ -598,6 +601,7 @@ pub fn parse_grammar(
             offset: 0,
             end: 0,
             detail: root_prog.source.clone(),
+            captures: BTreeMap::new(),
         });
     }
     let res = matcher.match_node(&root_prog.root, MatchState::at(0), 0)?;
@@ -611,6 +615,7 @@ pub fn parse_grammar(
                     offset: 0,
                     end: st.pos,
                     detail: input[0..st.pos].to_string(),
+                    captures: st.captures.clone(),
                 });
             }
             let node = ParseNode {
@@ -625,13 +630,16 @@ pub fn parse_grammar(
         }
         None => {
             if record_trace {
+                let fail_end = matcher.furthest_pos;
+                let detail = matcher.format_furthest_detail();
                 matcher.trace.push(TraceEvent {
                     kind: "fail",
                     rule: start_rule.to_string(),
                     depth: 0,
                     offset: 0,
-                    end: 0,
-                    detail: String::new(),
+                    end: fail_end,
+                    detail,
+                    captures: BTreeMap::new(),
                 });
             }
             Ok((None, matcher.trace))
@@ -1198,6 +1206,84 @@ impl MatchState {
     }
 }
 
+/// Declarative prefix score for Raku S05 Longest-Token Matching (`|`).
+///
+/// Branches are ranked by:
+/// 1. Longest declarative prefix (`decl_len`, stopping before any frugal/lazy
+///    quantifier boundary).
+/// 2. Longest exact literal prefix (`lit_prefix`, so `'ifdef'` beats `<ident>`
+///    or `'if' <alpha>+` on equal-length matches).
+/// 3. Earlier branch declaration order on exact ties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LtmScore {
+    decl_len: usize,
+    lit_prefix: usize,
+    still_lit: bool,
+}
+
+impl LtmScore {
+    const fn zero() -> Self {
+        LtmScore {
+            decl_len: 0,
+            lit_prefix: 0,
+            still_lit: true,
+        }
+    }
+
+    fn key(self) -> (usize, usize) {
+        (self.decl_len, self.lit_prefix)
+    }
+}
+
+fn describe_expected_atom(node: &RxNode) -> Option<String> {
+    match node {
+        RxNode::Literal(s) => Some(format!("'{}'", s)),
+        RxNode::AnyChar => Some(".".to_string()),
+        RxNode::Anchor(a) => Some(
+            match a {
+                Anchor::StartOfString => "^",
+                Anchor::EndOfString => "$",
+                Anchor::StartOfLine => "^^",
+                Anchor::EndOfLine => "$$",
+                Anchor::WordBoundary => "\\b",
+            }
+            .to_string(),
+        ),
+        RxNode::Builtin(c) => Some(format!("<{}>", builtin_class_name(*c))),
+        RxNode::NegBuiltin(c) => Some(format!("<-{}>", builtin_class_name(*c))),
+        RxNode::Class(cs) => {
+            if cs.negated {
+                Some("<-[...]>".to_string())
+            } else {
+                Some("<[...]>".to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn builtin_class_name(cls: BuiltinClass) -> &'static str {
+    match cls {
+        BuiltinClass::Alpha => "alpha",
+        BuiltinClass::Digit => "digit",
+        BuiltinClass::Alnum => "alnum",
+        BuiltinClass::XDigit => "xdigit",
+        BuiltinClass::Space => "space",
+        BuiltinClass::HSpace => "hspace",
+        BuiltinClass::VSpace => "vspace",
+        BuiltinClass::Blank => "blank",
+        BuiltinClass::Upper => "upper",
+        BuiltinClass::Lower => "lower",
+        BuiltinClass::Word => "word",
+        BuiltinClass::Print => "print",
+        BuiltinClass::Graph => "graph",
+        BuiltinClass::Punct => "punct",
+        BuiltinClass::Cntrl => "cntrl",
+        BuiltinClass::Ws => "ws",
+        BuiltinClass::Ident => "ident",
+    }
+}
+
 struct Matcher<'a> {
     input: &'a str,
     grammar: &'a BTreeMap<String, Arc<RegexProgram>>,
@@ -1205,6 +1291,8 @@ struct Matcher<'a> {
     step_budget: &'a mut usize,
     record_trace: bool,
     trace: Vec<TraceEvent>,
+    furthest_pos: usize,
+    furthest_expected: Vec<String>,
 }
 
 impl<'a> Matcher<'a> {
@@ -1222,6 +1310,35 @@ impl<'a> Matcher<'a> {
             step_budget,
             record_trace,
             trace: Vec::new(),
+            furthest_pos: 0,
+            furthest_expected: Vec::new(),
+        }
+    }
+
+    fn note_failure(&mut self, pos: usize, node: &RxNode) {
+        if !self.record_trace {
+            return;
+        }
+        let Some(desc) = describe_expected_atom(node) else {
+            return;
+        };
+        if pos > self.furthest_pos {
+            self.furthest_pos = pos;
+            self.furthest_expected.clear();
+            self.furthest_expected.push(desc);
+        } else if pos == self.furthest_pos
+            && self.furthest_expected.len() < 12
+            && !self.furthest_expected.contains(&desc)
+        {
+            self.furthest_expected.push(desc);
+        }
+    }
+
+    fn format_furthest_detail(&self) -> String {
+        if self.furthest_expected.is_empty() {
+            String::new()
+        } else {
+            format!("expected {}", self.furthest_expected.join(" or "))
         }
     }
 
@@ -1243,13 +1360,22 @@ impl<'a> Matcher<'a> {
         self.tick()?;
         match node {
             RxNode::Empty => Ok(Some(state)),
-            RxNode::Literal(lit) => self.match_literal(lit, state),
+            RxNode::Literal(lit) => {
+                let pos = state.pos;
+                let res = self.match_literal(lit, state)?;
+                if res.is_none() {
+                    self.note_failure(pos, node);
+                }
+                Ok(res)
+            }
             RxNode::AnyChar => {
                 let rest = &self.input[state.pos..];
                 let Some(ch) = rest.chars().next() else {
+                    self.note_failure(state.pos, node);
                     return Ok(None);
                 };
                 if ch == '\n' {
+                    self.note_failure(state.pos, node);
                     return Ok(None);
                 }
                 let mut next = state;
@@ -1260,13 +1386,22 @@ impl<'a> Matcher<'a> {
                 if self.check_anchor(*anchor, state.pos) {
                     Ok(Some(state))
                 } else {
+                    self.note_failure(state.pos, node);
                     Ok(None)
                 }
             }
-            RxNode::Builtin(cls) => self.match_builtin(*cls, state),
+            RxNode::Builtin(cls) => {
+                let pos = state.pos;
+                let res = self.match_builtin(*cls, state)?;
+                if res.is_none() {
+                    self.note_failure(pos, node);
+                }
+                Ok(res)
+            }
             RxNode::NegBuiltin(cls) => {
                 let rest = &self.input[state.pos..];
                 let Some(ch) = rest.chars().next() else {
+                    self.note_failure(state.pos, node);
                     return Ok(None);
                 };
                 if !cls.matches_char(ch) {
@@ -1274,12 +1409,14 @@ impl<'a> Matcher<'a> {
                     next.pos += ch.len_utf8();
                     Ok(Some(next))
                 } else {
+                    self.note_failure(state.pos, node);
                     Ok(None)
                 }
             }
             RxNode::Class(set) => {
                 let rest = &self.input[state.pos..];
                 let Some(ch) = rest.chars().next() else {
+                    self.note_failure(state.pos, node);
                     return Ok(None);
                 };
                 if set.matches(ch, self.flags.ignore_case) {
@@ -1287,34 +1424,15 @@ impl<'a> Matcher<'a> {
                     next.pos += ch.len_utf8();
                     Ok(Some(next))
                 } else {
+                    self.note_failure(state.pos, node);
                     Ok(None)
                 }
             }
             RxNode::Seq(items) => {
                 self.match_seq_with_k(items, 0, state, depth, &mut |_, st| Ok(Some(st)))
             }
-            RxNode::AltOrdered(branches) => {
-                for b in branches {
-                    if let Some(res) = self.match_node(b, state.clone(), depth)? {
-                        return Ok(Some(res));
-                    }
-                }
-                Ok(None)
-            }
-            RxNode::AltLongest(branches) => {
-                let mut best: Option<MatchState> = None;
-                for b in branches {
-                    if let Some(cand) = self.match_node(b, state.clone(), depth)? {
-                        let replace = match &best {
-                            None => true,
-                            Some(cur) => cand.pos > cur.pos,
-                        };
-                        if replace {
-                            best = Some(cand);
-                        }
-                    }
-                }
-                Ok(best)
+            RxNode::AltOrdered(_) | RxNode::AltLongest(_) => {
+                self.match_with_k(node, state, depth, &mut |_, st| Ok(Some(st)))
             }
             RxNode::Quant {
                 body,
@@ -1367,12 +1485,38 @@ impl<'a> Matcher<'a> {
                         offset: start,
                         end: start,
                         detail: prog.source.clone(),
+                        captures: BTreeMap::new(),
                     });
                 }
                 let prev_flags = self.flags;
+                let outer_furthest_pos = self.furthest_pos;
+                let outer_furthest_expected = core::mem::take(&mut self.furthest_expected);
+                self.furthest_pos = start;
                 self.flags = prog.flags;
                 let sub_res = self.match_node(&prog.root, MatchState::at(start), depth + 1);
                 self.flags = prev_flags;
+                let sub_furthest_pos = self.furthest_pos;
+                let sub_furthest_expected = core::mem::take(&mut self.furthest_expected);
+
+                // Merge subrule high-water mark back into the enclosing matcher.
+                if sub_furthest_pos > outer_furthest_pos {
+                    self.furthest_pos = sub_furthest_pos;
+                    self.furthest_expected = sub_furthest_expected.clone();
+                } else if sub_furthest_pos == outer_furthest_pos {
+                    self.furthest_pos = outer_furthest_pos;
+                    self.furthest_expected = outer_furthest_expected;
+                    for item in &sub_furthest_expected {
+                        if self.furthest_expected.len() < 12
+                            && !self.furthest_expected.contains(item)
+                        {
+                            self.furthest_expected.push(item.clone());
+                        }
+                    }
+                } else {
+                    self.furthest_pos = outer_furthest_pos;
+                    self.furthest_expected = outer_furthest_expected;
+                }
+
                 let sub_opt = sub_res?;
 
                 match sub_opt {
@@ -1386,6 +1530,7 @@ impl<'a> Matcher<'a> {
                                 offset: start,
                                 end: sub_st.pos,
                                 detail: matched_text.clone(),
+                                captures: sub_st.captures.clone(),
                             });
                         }
                         let mut next = state;
@@ -1404,13 +1549,19 @@ impl<'a> Matcher<'a> {
                     }
                     None => {
                         if self.record_trace {
+                            let detail = if sub_furthest_expected.is_empty() {
+                                String::new()
+                            } else {
+                                format!("expected {}", sub_furthest_expected.join(" or "))
+                            };
                             self.trace.push(TraceEvent {
                                 kind: "fail",
                                 rule: rule_name.clone(),
                                 depth: depth + 1,
                                 offset: start,
-                                end: start,
-                                detail: String::new(),
+                                end: sub_furthest_pos.max(start),
+                                detail,
+                                captures: BTreeMap::new(),
                             });
                         }
                         Ok(None)
@@ -1459,20 +1610,90 @@ impl<'a> Matcher<'a> {
                 Ok(None)
             }
             RxNode::AltLongest(branches) => {
-                // Collect candidate matches from every branch (allowing internal
-                // backtracking per branch), sort longest-first (ties left-to-right),
-                // then invoke continuation `k` in priority order.
-                let mut cands: Vec<(usize, usize, MatchState)> = Vec::new();
-                for (bi, b) in branches.iter().enumerate() {
-                    let _ = self.match_with_k(b, state.clone(), depth, &mut |_, mid| {
-                        cands.push((mid.pos, bi, mid));
-                        Ok(None)
-                    })?;
+                // True Raku S05 Longest-Token Matching (`|`):
+                // 1. Probe each branch's declarative prefix without emitting
+                //    speculative trace events, computing `(decl_len, lit_prefix)`.
+                // 2. Rank surviving branches by:
+                //      (decl_len DESC, lit_prefix DESC, declaration_order ASC).
+                // 3. Execute ranked branches via CPS `k` (honoring `:r` ratchet
+                //    cuts once the highest-ranked branch matches its body).
+                let prev_trace = self.record_trace;
+                let saved_furthest_pos = self.furthest_pos;
+                let saved_furthest_expected = self.furthest_expected.clone();
+                self.record_trace = false;
+
+                let mut ranked: Vec<(usize, usize, usize)> = Vec::with_capacity(branches.len());
+                let probe_res: Result<(), RegexRuntimeError> = (|| {
+                    for (bi, b) in branches.iter().enumerate() {
+                        if let Some((_, score)) =
+                            self.probe_declarative_prefix(b, state.pos, depth, LtmScore::zero())?
+                        {
+                            ranked.push((score.decl_len, score.lit_prefix, bi));
+                        }
+                    }
+                    Ok(())
+                })();
+
+                self.record_trace = prev_trace;
+                self.furthest_pos = saved_furthest_pos;
+                self.furthest_expected = saved_furthest_expected;
+                probe_res?;
+
+                if ranked.is_empty() {
+                    return Ok(None);
                 }
-                cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                for (_, _, mid) in cands {
-                    if let Some(done) = k(self, mid)? {
-                        return Ok(Some(done));
+                ranked.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+
+                if self.record_trace && ranked.len() > 1 {
+                    let (w_decl, w_lit, w_idx) = ranked[0];
+                    self.trace.push(TraceEvent {
+                        kind: "ltm",
+                        rule: "<ltm>".to_string(),
+                        depth,
+                        offset: state.pos,
+                        end: state.pos + w_decl,
+                        detail: format!(
+                            "branch #{} won (decl={}, lit={}) over {} alt(s)",
+                            w_idx,
+                            w_decl,
+                            w_lit,
+                            ranked.len() - 1
+                        ),
+                        captures: state.captures.clone(),
+                    });
+                }
+
+                for (rank_pos, &(_, _, bi)) in ranked.iter().enumerate() {
+                    if rank_pos > 0 && self.record_trace {
+                        self.trace.push(TraceEvent {
+                            kind: "backtrack",
+                            rule: "<ltm>".to_string(),
+                            depth,
+                            offset: state.pos,
+                            end: state.pos,
+                            detail: format!("try branch #{}", bi),
+                            captures: state.captures.clone(),
+                        });
+                    }
+                    let mut body_matched = false;
+                    let done = self.match_with_k(
+                        &branches[bi],
+                        state.clone(),
+                        depth,
+                        &mut |eng, mid| {
+                            body_matched = true;
+                            k(eng, mid)
+                        },
+                    )?;
+                    if let Some(res) = done {
+                        return Ok(Some(res));
+                    }
+                    if self.flags.ratchet && body_matched {
+                        return Ok(None);
                     }
                 }
                 Ok(None)
@@ -1500,6 +1721,207 @@ impl<'a> Matcher<'a> {
                     return Ok(None);
                 };
                 k(self, mid)
+            }
+        }
+    }
+
+    /// Probes the Raku S05 declarative prefix of `node` starting at `pos`
+    /// without recording trace events, returning the best reachable
+    /// `(end_pos, LtmScore)` before any frugal/lazy quantifier boundary.
+    fn probe_declarative_prefix(
+        &mut self,
+        node: &RxNode,
+        pos: usize,
+        depth: usize,
+        score: LtmScore,
+    ) -> Result<Option<(usize, LtmScore)>, RegexRuntimeError> {
+        self.tick()?;
+        match node {
+            RxNode::Empty => Ok(Some((pos, score))),
+            RxNode::Anchor(anchor) => {
+                if self.check_anchor(*anchor, pos) {
+                    Ok(Some((pos, score)))
+                } else {
+                    Ok(None)
+                }
+            }
+            RxNode::Literal(lit) => match self.match_literal(lit, MatchState::at(pos))? {
+                Some(next) => {
+                    let consumed = next.pos - pos;
+                    let mut next_score = score;
+                    next_score.decl_len += consumed;
+                    if next_score.still_lit {
+                        next_score.lit_prefix += consumed;
+                    }
+                    Ok(Some((next.pos, next_score)))
+                }
+                None => Ok(None),
+            },
+            RxNode::AnyChar | RxNode::Builtin(_) | RxNode::NegBuiltin(_) | RxNode::Class(_) => {
+                match self.match_node(node, MatchState::at(pos), depth)? {
+                    Some(next) => {
+                        let consumed = next.pos - pos;
+                        Ok(Some((
+                            next.pos,
+                            LtmScore {
+                                decl_len: score.decl_len + consumed,
+                                lit_prefix: score.lit_prefix,
+                                still_lit: false,
+                            },
+                        )))
+                    }
+                    None => Ok(None),
+                }
+            }
+            RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
+                self.probe_declarative_prefix(inner, pos, depth, score)
+            }
+            RxNode::Seq(items) => self.probe_seq_declarative(items, 0, pos, depth, score),
+            RxNode::AltLongest(branches) | RxNode::AltOrdered(branches) => {
+                let mut best: Option<(usize, LtmScore)> = None;
+                for b in branches {
+                    if let Some(cand) = self.probe_declarative_prefix(b, pos, depth, score)? {
+                        let better = match best {
+                            None => true,
+                            Some((_, cur)) => cand.1.key() > cur.key(),
+                        };
+                        if better {
+                            best = Some(cand);
+                        }
+                    }
+                }
+                Ok(best)
+            }
+            RxNode::Quant {
+                mode: QuantMode::Lazy,
+                ..
+            } => {
+                // Raku S05: frugal/lazy quantifiers end the declarative prefix.
+                Ok(Some((pos, score)))
+            }
+            RxNode::Quant {
+                body,
+                min,
+                max,
+                mode,
+                sep,
+                trailing_sep,
+            } => {
+                let is_fixed_lit = matches!(body.as_ref(), RxNode::Literal(_))
+                    && sep.is_none()
+                    && *max == Some(*min);
+                let mut best: Option<(usize, LtmScore)> = None;
+                let _ = self.match_quant_with_k(
+                    body,
+                    *min,
+                    *max,
+                    *mode,
+                    sep.as_deref(),
+                    *trailing_sep,
+                    MatchState::at(pos),
+                    depth,
+                    &mut |_, mid| {
+                        let consumed = mid.pos - pos;
+                        let cand_score = LtmScore {
+                            decl_len: score.decl_len + consumed,
+                            lit_prefix: if score.still_lit && is_fixed_lit {
+                                score.lit_prefix + consumed
+                            } else {
+                                score.lit_prefix
+                            },
+                            still_lit: score.still_lit && is_fixed_lit,
+                        };
+                        if best.is_none_or(|(_, cur)| cand_score.key() > cur.key()) {
+                            best = Some((mid.pos, cand_score));
+                        }
+                        Ok(None)
+                    },
+                )?;
+                Ok(best)
+            }
+            RxNode::Subrule(rule_name) => {
+                if depth >= MAX_RULE_DEPTH {
+                    return Err(RegexRuntimeError::MaxDepthExceeded);
+                }
+                let Some(prog) = self.grammar.get(rule_name).cloned() else {
+                    return Err(RegexRuntimeError::MissingRule(rule_name.clone()));
+                };
+                let prev_flags = self.flags;
+                self.flags = prog.flags;
+                let res = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
+                self.flags = prev_flags;
+                res
+            }
+        }
+    }
+
+    fn probe_seq_declarative(
+        &mut self,
+        items: &[RxNode],
+        idx: usize,
+        pos: usize,
+        depth: usize,
+        score: LtmScore,
+    ) -> Result<Option<(usize, LtmScore)>, RegexRuntimeError> {
+        if idx >= items.len() {
+            return Ok(Some((pos, score)));
+        }
+        match &items[idx] {
+            RxNode::Quant {
+                mode: QuantMode::Lazy,
+                ..
+            } => Ok(Some((pos, score))),
+            RxNode::Quant {
+                body,
+                min,
+                max,
+                mode,
+                sep,
+                trailing_sep,
+            } => {
+                let is_fixed_lit = matches!(body.as_ref(), RxNode::Literal(_))
+                    && sep.is_none()
+                    && *max == Some(*min);
+                let mut best: Option<(usize, LtmScore)> = None;
+                let _ = self.match_quant_with_k(
+                    body,
+                    *min,
+                    *max,
+                    *mode,
+                    sep.as_deref(),
+                    *trailing_sep,
+                    MatchState::at(pos),
+                    depth,
+                    &mut |eng, mid| {
+                        let consumed = mid.pos - pos;
+                        let mid_score = LtmScore {
+                            decl_len: score.decl_len + consumed,
+                            lit_prefix: if score.still_lit && is_fixed_lit {
+                                score.lit_prefix + consumed
+                            } else {
+                                score.lit_prefix
+                            },
+                            still_lit: score.still_lit && is_fixed_lit,
+                        };
+                        if let Some(done) =
+                            eng.probe_seq_declarative(items, idx + 1, mid.pos, depth, mid_score)?
+                        {
+                            if best.is_none_or(|(_, cur)| done.1.key() > cur.key()) {
+                                best = Some(done);
+                            }
+                        }
+                        Ok(None)
+                    },
+                )?;
+                Ok(best)
+            }
+            other => {
+                let Some((mid_pos, mid_score)) =
+                    self.probe_declarative_prefix(other, pos, depth, score)?
+                else {
+                    return Ok(None);
+                };
+                self.probe_seq_declarative(items, idx + 1, mid_pos, depth, mid_score)
             }
         }
     }
@@ -1648,6 +2070,7 @@ impl<'a> Matcher<'a> {
                                 offset: states[idx].pos,
                                 end: states[idx].pos,
                                 detail: format!("count={}", idx),
+                                captures: states[idx].captures.clone(),
                             });
                         }
                         if let Some(done) = self.match_quant_finish_k(
@@ -2120,5 +2543,129 @@ mod tests {
         // 5. Deeply nested groups fail cleanly at compile time (no stack overflow).
         let deep = format!("{}{}", "(".repeat(100), ")".repeat(100));
         assert!(RegexProgram::compile(&deep, RegexFlags::default()).is_err());
+    }
+
+    #[test]
+    fn raku_s05_ltm_longest_token_literal_specificity_declarative_prefix_and_ratchet() {
+        let mut budget = 100_000;
+
+        // 1. `|` (LTM) picks longest match `'ab'`, whereas `||` (ordered) picks `'a'`.
+        let rx_ltm = RegexProgram::compile("'a' | 'ab'", RegexFlags::default()).unwrap();
+        let rx_ord = RegexProgram::compile("'a' || 'ab'", RegexFlags::default()).unwrap();
+        assert_eq!(rx_ltm.find_first("ab", &mut budget).unwrap().unwrap().text, "ab");
+        assert_eq!(rx_ord.find_first("ab", &mut budget).unwrap().unwrap().text, "a");
+
+        // 2. Literal specificity tie-break: exact literal `'ifdef'` beats `<ident>` and
+        //    `'if' <alpha>+` on equal-length matches regardless of branch order.
+        let rx_spec =
+            RegexProgram::compile("$<id>=<ident> | $<kw>='ifdef'", RegexFlags::default()).unwrap();
+        let m_spec = rx_spec.find_first("ifdef", &mut budget).unwrap().unwrap();
+        assert_eq!(m_spec.captures.get("kw").map(String::as_str), Some("ifdef"));
+        assert!(!m_spec.captures.contains_key("id"));
+
+        let rx_partial_lit = RegexProgram::compile(
+            "$<gen>=['if' <alpha>+] | $<exact>='ifdef'",
+            RegexFlags::default(),
+        )
+        .unwrap();
+        let m_part = rx_partial_lit
+            .find_first("ifdef", &mut budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            m_part.captures.get("exact").map(String::as_str),
+            Some("ifdef")
+        );
+
+        // 3. Declarative prefix stops at frugal/lazy quantifier `.+?`:
+        //    `'abcd'` (decl=4, lit=4) beats `'a' .+? 'z'` (decl=1, lit=1) on `"abcdz"`.
+        let rx_decl =
+            RegexProgram::compile("'a' .+? 'z' | 'abcd'", RegexFlags::default()).unwrap();
+        let m_decl = rx_decl.find_first("abcdz", &mut budget).unwrap().unwrap();
+        assert_eq!(m_decl.text, "abcd");
+
+        // 4. Grammar subrule LTM specificity: `<kw>` ('return') beats `<id>` (<alpha>+)
+        //    even when `<id>` is declared first.
+        let mut g = BTreeMap::new();
+        g.insert(
+            "id".to_string(),
+            Arc::new(RegexProgram::compile("<alpha>+", RegexFlags::default()).unwrap()),
+        );
+        g.insert(
+            "kw".to_string(),
+            Arc::new(RegexProgram::compile("'return'", RegexFlags::default()).unwrap()),
+        );
+        g.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile("^ [ <id> | <kw> ] $", RegexFlags::default()).unwrap()),
+        );
+        let (node, events) = parse_grammar(&g, "top", "return", &mut budget, true).unwrap();
+        let root = node.expect("grammar must match");
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.children[0].rule, "kw");
+        assert!(
+            events.iter().any(|ev| ev.kind == "ltm"),
+            "trace must record LTM decision event"
+        );
+
+        // 5. CPS continuation backtracking vs `:r` ratchet cut on LTM `|`.
+        let rx_bt = RegexProgram::compile("[ 'a' | 'ab' ] 'b'", RegexFlags::default()).unwrap();
+        assert_eq!(rx_bt.find_first("ab", &mut budget).unwrap().unwrap().text, "ab");
+
+        let rx_ratchet = RegexProgram::compile(
+            "[ 'a' | 'ab' ] 'b'",
+            RegexFlags {
+                ratchet: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            rx_ratchet.find_first("ab", &mut budget).unwrap().is_none(),
+            ":r ratchet must not backtrack out of LTM winner `'ab'`"
+        );
+
+        // 6. Deepest-offset failure diagnostic and live trace captures.
+        let mut g_fail = BTreeMap::new();
+        g_fail.insert(
+            "pair".to_string(),
+            Arc::new(
+                RegexProgram::compile(
+                    "$<k>=<ident> '=' $<v>=<digit>+",
+                    RegexFlags {
+                        sigspace: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            ),
+        );
+        g_fail.insert(
+            "top".to_string(),
+            Arc::new(RegexProgram::compile("^ <pair> $", RegexFlags::default()).unwrap()),
+        );
+        let (ok_node, ok_events) =
+            parse_grammar(&g_fail, "top", "port = 8080", &mut budget, true).unwrap();
+        assert!(ok_node.is_some());
+        let pair_match = ok_events
+            .iter()
+            .find(|e| e.kind == "match" && e.rule == "pair")
+            .expect("pair match event");
+        assert_eq!(pair_match.captures.get("k").map(String::as_str), Some("port"));
+        assert_eq!(pair_match.captures.get("v").map(String::as_str), Some("8080"));
+
+        let (fail_node, fail_events) =
+            parse_grammar(&g_fail, "top", "port = abc", &mut budget, true).unwrap();
+        assert!(fail_node.is_none());
+        let pair_fail = fail_events
+            .iter()
+            .find(|e| e.kind == "fail" && e.rule == "pair")
+            .expect("pair fail event");
+        assert_eq!(pair_fail.end, 7, "must pinpoint byte 7 where <digit> failed");
+        assert!(
+            pair_fail.detail.contains("<digit>"),
+            "expected <digit> in failure detail, got: {}",
+            pair_fail.detail
+        );
     }
 }

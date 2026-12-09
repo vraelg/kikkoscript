@@ -803,7 +803,8 @@ expression and grammar engine (`Qr{...}`):
 - **Readable Raku primitives**: quoted literals (`'...'`), named character
   classes (`<digit>`, `<alpha>`, `<ident>`, `<[a..z _]>`, `<-[\n]>`),
   list separators (`%` and `%%`), named captures (`$<key>=...`), ordered
-  alternation (`||`), and LTM-lite longest-match alternation (`|`).
+  alternation (`||`), and Raku S05 Longest-Token Matching (`|`, ranking
+  declarative prefixes by length, exact literal specificity, and branch order).
 - **Composable record grammars**: grammars are plain KikkoScript records of
   `Regex` values — inherit and extend them via Leijen record spread
   `{ ..base-grammar, ... }`, with static left-recursion detection and Fiber
@@ -826,6 +827,19 @@ matched-kv = match regex-match (kv-rx, "ports = 80, 443, 8080,") {
 assert-eq (matched-kv, (Some "ports", Some "80, 443, 8080,"))
 assert-eq (regex-replace (Qr:r{ <digit>+ }, "p=80 q=443", "X"), "p=X q=X")
 assert-eq (is-regex kv-rx, True)
+
+# Raku S05 Longest-Token Matching (`|`) vs. sequential ordered alternation (`||`):
+# `'ifdef'` beats `<ident>` on equal length via literal specificity, and `'ab'` beats `'a'`.
+ltm-hit = match regex-match (Qr{ $<id>=<ident> | $<kw>='ifdef' }, "ifdef") {
+    | Some m -> map-get (m.captures, "kw")
+    | None   -> None
+}
+assert-eq (ltm-hit, Some "ifdef")
+ord-hit = match regex-match (Qr{ 'a' || 'ab' }, "ab") {
+    | Some m -> m.text
+    | None   -> ""
+}
+assert-eq (ord-hit, "a")
 
 # 2. Composable record grammars inherited via `{ ..base-grammar, ... }`
 base-grammar = {

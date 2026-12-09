@@ -1652,6 +1652,10 @@ impl Unifier {
                 ev_fields.insert("offset".to_string(), Ty::Int);
                 ev_fields.insert("end".to_string(), Ty::Int);
                 ev_fields.insert("detail".to_string(), Ty::String);
+                ev_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
                 let ev_rec = Ty::Record(FieldRow::from_fields(ev_fields, None));
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
