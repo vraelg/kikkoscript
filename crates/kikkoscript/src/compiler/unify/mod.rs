@@ -215,6 +215,28 @@ pub struct Unifier {
     /// Tracks boundary contracts attached to `mut` bindings so later `x := ...`
     /// mutations enforce the same contract as the initial declaration.
     mut_sym_contracts: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
+    /// Active Castagna function-intersection arm context for pinpointed diagnostics
+    /// and per-arm match-branch skipping.
+    intersection_arm_ctx: Option<IntersectionArmCtx>,
+    /// Optional per-arm source spans from an outer `TypeExpr::Intersection`
+    /// annotation, consumed when entering the annotated lambda so diagnostics
+    /// can point directly at the violated signature arm.
+    pending_inter_arm_spans: Option<Vec<crate::common::span::Span>>,
+}
+
+/// Active Castagna function-intersection arm context carried while checking
+/// each arm of `(A1 -> B1) & (A2 -> B2) & ...` so errors report the exact
+/// failing arm signature, input slice, catch-all interception site, and
+/// mismatching return expression.
+#[derive(Debug, Clone)]
+pub(super) struct IntersectionArmCtx {
+    pub(super) arm_index: usize,
+    pub(super) total_arms: usize,
+    pub(super) arm_sig: String,
+    pub(super) arm_span: Option<crate::common::span::Span>,
+    pub(super) param_name: Option<String>,
+    pub(super) active_input: Option<Ty>,
+    pub(super) catchall_pat_span: Option<crate::common::span::Span>,
 }
 
 impl Unifier {
@@ -258,6 +280,8 @@ impl Unifier {
             nested_module_traits: HashMap::new(),
             decimal_lit_vars: Vec::new(),
             mut_sym_contracts: HashMap::new(),
+            intersection_arm_ctx: None,
+            pending_inter_arm_spans: None,
         }
     }
 
@@ -564,6 +588,17 @@ impl Unifier {
                     .map(|m| self.refresh_template_ty(m, ty_map, field_row_map, eff_row_map))
                     .collect(),
             ),
+            Ty::Intersection(members) => Ty::intersection(
+                members
+                    .iter()
+                    .map(|m| self.refresh_template_ty(m, ty_map, field_row_map, eff_row_map))
+                    .collect(),
+            ),
+            Ty::Neg(inner) => Ty::neg(
+                self.refresh_template_ty(inner, ty_map, field_row_map, eff_row_map),
+            ),
+            Ty::Never => Ty::Never,
+            Ty::Singleton(s) => Ty::Singleton(s.clone()),
         }
     }
 
@@ -805,6 +840,15 @@ impl Unifier {
                     .map(|m| self.resolve_ty_bounded(m, budget))
                     .collect(),
             ),
+            Ty::Intersection(members) => Ty::intersection(
+                members
+                    .iter()
+                    .map(|m| self.resolve_ty_bounded(m, budget))
+                    .collect(),
+            ),
+            Ty::Neg(inner) => Ty::neg(self.resolve_ty_bounded(&inner, budget)),
+            Ty::Never => Ty::Never,
+            Ty::Singleton(s) => Ty::Singleton(s),
         }
     }
 
@@ -998,8 +1042,11 @@ impl Unifier {
                 self.collect_unbound_vars(&arg, min_level_exclusive, ty_out, row_out, budget);
                 self.collect_unbound_vars(&ret, min_level_exclusive, ty_out, row_out, budget);
             }
-            Ty::Skolem(_, _) => {}
-            Ty::Union(members) => {
+            Ty::Skolem(_, _) | Ty::Never | Ty::Singleton(_) => {}
+            Ty::Neg(inner) => {
+                self.collect_unbound_vars(&inner, min_level_exclusive, ty_out, row_out, budget);
+            }
+            Ty::Union(members) | Ty::Intersection(members) => {
                 for m in &members {
                     self.collect_unbound_vars(m, min_level_exclusive, ty_out, row_out, budget);
                 }
@@ -1296,11 +1343,13 @@ impl Unifier {
                 self.clamp_levels(&arg, max_level);
                 self.clamp_levels(&ret, max_level);
             }
-            Ty::Union(members) => {
+            Ty::Union(members) | Ty::Intersection(members) => {
                 for m in &members {
                     self.clamp_levels(m, max_level);
                 }
             }
+            Ty::Neg(inner) => self.clamp_levels(&inner, max_level),
+            Ty::Never | Ty::Singleton(_) => {}
         }
     }
 
@@ -1418,12 +1467,22 @@ impl Unifier {
                 ret: Box::new(self.apply_subst(&ret, ty_subst, row_subst, budget)?),
             },
             Ty::Skolem(id, name) => Ty::Skolem(id, name),
+            Ty::Never => Ty::Never,
+            Ty::Singleton(s) => Ty::Singleton(s),
+            Ty::Neg(inner) => Ty::neg(self.apply_subst(&inner, ty_subst, row_subst, budget)?),
             Ty::Union(members) => {
                 let mut out = Vec::with_capacity(members.len());
                 for m in &members {
                     out.push(self.apply_subst(m, ty_subst, row_subst, budget)?);
                 }
                 Ty::union(out)
+            }
+            Ty::Intersection(members) => {
+                let mut out = Vec::with_capacity(members.len());
+                for m in &members {
+                    out.push(self.apply_subst(m, ty_subst, row_subst, budget)?);
+                }
+                Ty::intersection(out)
             }
         })
     }

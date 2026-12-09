@@ -1923,3 +1923,487 @@ f-ok = and (is-f64-array (f64-zeros 2)) (not (is-f64-array [1.0]))
         ])
     );
 }
+
+#[test]
+fn castagna_function_intersections_raku_reduce_singletons_negation_and_stress_suite() {
+    // 1. Two-arm exact singleton + negation dispatch (`A & B`, `not "a"`).
+    let two_arm = r#"
+is-a: (("a" -> True) & ((String & not "a") -> False)) = s ->
+    match s {
+        | "a" -> True
+        | _   -> False
+    }
+
+t: True = is-a "a"
+f: False = is-a "b"
+apply-str: ((String -> Bool) -> Bool) = fn -> fn "hello"
+dyn-res: Bool = apply-str is-a
+(t, f, dyn-res)
+"#;
+    let (cl, _) = compile_with_prelude_checked(Source::source(two_arm))
+        .expect("two-arm Castagna singleton intersection must typecheck");
+    assert_eq!(
+        run(cl).unwrap(),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+        ])
+    );
+
+    // Passing `is-a` where `String -> True` is required must fail.
+    let bad_ho = r#"
+is-a: (("a" -> True) & ((String & not "a") -> False)) = s ->
+    match s {
+        | "a" -> True
+        | _   -> False
+    }
+needs-true: ((String -> True) -> True) = fn -> fn "hello"
+needs-true is-a
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(bad_ho)).is_err(),
+        "passing String -> Bool intersection where String -> True is required must fail"
+    );
+
+    // 2. Andrew's exact 4-arm Raku `[&]` snippet — BUGGY body missing Int handling:
+    //    must fail specifically on arm 4 of 4 `(Int & not 0) -> True` and point
+    //    its span directly at `False` on `| _ -> False`.
+    let buggy_four_arm = r#"is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | _   -> False
+    }
+"#;
+    let err = typecheck_with_prelude(Source::source(buggy_four_arm))
+        .expect_err("buggy 4-arm is-a must be rejected on arm 4");
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("Intersection arm 4 of 4")
+            && rendered.contains("(Int & not 0) -> True")
+            && rendered.contains("s : Int & not 0")
+            && rendered.contains("returns `False` instead of expected `True`"),
+        "expected pinpointed arm-4 diagnostic, got:\n{}",
+        rendered
+    );
+    assert!(
+        rendered.contains("| _   -> False"),
+        "diagnostic span must point directly at the offending `False` branch, got:\n{}",
+        rendered
+    );
+    assert!(
+        rendered.contains("catch-all pattern intercepted `s : Int & not 0`")
+            && rendered.contains("required by intersection arm 4 of 4 `(Int & not 0) -> True`"),
+        "expected multi-span diagnostic notes for catch-all and signature arm, got:\n{}",
+        rendered
+    );
+    assert_eq!(
+        err.notes.len(),
+        3,
+        "expected 3 pinpointed diagnostic notes (return expr, catch-all pattern, signature arm), got:\n{}",
+        rendered
+    );
+
+    // 3. Fixed 4-arm Raku `[&]` snippet — Idiom A (`| n if is-int n -> n != 0`),
+    //    Idiom B (explicit `| 0 -> False | n if is-int n -> True`), and
+    //    Idiom C (pure `if` chain with `is-string` and `s == "a"` / `s != 0`).
+    let fixed_idiom_a = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | n if is-int n -> n != 0
+        | _   -> False
+    }
+
+r1: True  = is-a "a"
+r2: False = is-a "hello"
+r3: False = is-a 0
+r4: True  = is-a 42
+r5: True  = is-a (-7)
+check-union: ((Int | String) -> Bool) = u -> is-a u
+(r1, r2, r3, r4, r5, check-union "a", check-union 0, check-union 9)
+"#;
+    let (cl_a, _) = compile_with_prelude_checked(Source::source(fixed_idiom_a))
+        .expect("fixed 4-arm `[&]` with `n != 0` must typecheck");
+    assert_eq!(
+        run(cl_a).unwrap(),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+        ])
+    );
+
+    let fixed_idiom_b = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | 0   -> False
+        | n if is-int n -> True
+        | _   -> False
+    }
+(is-a "a", is-a "z", is-a 0, is-a 99)
+"#;
+    let (cl_b, _) = compile_with_prelude_checked(Source::source(fixed_idiom_b))
+        .expect("fixed 4-arm `[&]` with explicit `0` arm must typecheck");
+    assert_eq!(
+        run(cl_b).unwrap(),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+        ])
+    );
+
+    let fixed_idiom_c = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    if is-string s {
+        s == "a"
+    } else {
+        s != 0
+    }
+(is-a "a", is-a "z", is-a 0, is-a 99)
+"#;
+    let (cl_c, _) = compile_with_prelude_checked(Source::source(fixed_idiom_c))
+        .expect("fixed 4-arm `[&]` with `if is-string` must typecheck");
+    assert_eq!(
+        run(cl_c).unwrap(),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+        ])
+    );
+
+    // Calling outside intersection domain (`Bool`) must fail with clean domain error.
+    let bad_call_domain = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | n if is-int n -> n != 0
+        | _   -> False
+    }
+is-a True
+"#;
+    let dom_err = typecheck_with_prelude(Source::source(bad_call_domain))
+        .expect_err("calling is-a with Bool must be rejected")
+        .to_string();
+    assert!(
+        dom_err.contains("outside intersection function domain")
+            && dom_err.contains("Int | String"),
+        "expected clean domain mismatch error, got:\n{}",
+        dom_err
+    );
+
+    // 4. Stress Test 1 — Wrong constant `n != 1` instead of `n != 0`:
+    //    must reject BOTH arm 3 (`0 != 1` is True) and arm 4 (`Int & not 0` includes 1 -> Bool).
+    let wrong_const = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | n if is-int n -> n != 1
+        | _   -> False
+    }
+"#;
+    let wc_err = typecheck_with_prelude(Source::source(wrong_const))
+        .expect_err("n != 1 must be rejected for 0 and Int & not 0")
+        .to_string();
+    assert!(
+        wc_err.contains("Intersection arm 3 of 4")
+            && wc_err.contains("Intersection arm 4 of 4")
+            && wc_err.contains("cannot prove value is always `True`"),
+        "expected multi-arm diagnostic with precision hint, got:\n{}",
+        wc_err
+    );
+
+    // 5. Stress Test 2 — Swapped polarity `n == 0` instead of `n != 0`:
+    //    must fail on both arm 3 and arm 4.
+    let swapped_op = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | n if is-int n -> n == 0
+        | _   -> False
+    }
+"#;
+    let sw_err = typecheck_with_prelude(Source::source(swapped_op))
+        .expect_err("swapped `n == 0` must fail")
+        .to_string();
+    assert!(
+        sw_err.contains("Intersection arm 3 of 4") && sw_err.contains("Intersection arm 4 of 4"),
+        "expected both arm 3 and arm 4 failures, got:\n{}",
+        sw_err
+    );
+
+    // 6. Stress Test 3 — Off-by-one singleton leak (`| 1 -> False` under `(Int & not 0) -> True`):
+    //    diagnostic must narrow all the way down to `s : 1`.
+    let off_by_one = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | 0   -> False
+        | 1   -> False
+        | n if is-int n -> True
+        | _   -> False
+    }
+"#;
+    let obo_err = typecheck_with_prelude(Source::source(off_by_one))
+        .expect_err("off-by-one `| 1 -> False` must violate arm 4")
+        .to_string();
+    assert!(
+        obo_err.contains("Intersection arm 4 of 4")
+            && obo_err.contains("s : 1")
+            && obo_err.contains("returns `False` instead of expected `True`"),
+        "expected pinpointed `s : 1` counterexample diagnostic, got:\n{}",
+        obo_err
+    );
+
+    // 7. Stress Test 4 — Non-exhaustive match inside an intersection arm:
+    //    forgetting `| _ -> False` leaves `String & not "a"` unhandled.
+    let non_exhaustive = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | n if is-int n -> n != 0
+    }
+"#;
+    let ne_err = typecheck_with_prelude(Source::source(non_exhaustive))
+        .expect_err("missing catch-all must fail non-exhaustiveness on arm 2")
+        .to_string();
+    assert!(
+        ne_err.contains("Intersection arm 2 of 4")
+            && ne_err.contains("non-exhaustive match")
+            && ne_err.contains("String & not \"a\""),
+        "expected pinpointed non-exhaustive arm-2 error, got:\n{}",
+        ne_err
+    );
+
+    // 8. Stress Test 5 — Overloaded multi-dispatch (`[&] (Int -> String) (String -> Int)`)
+    //    plus negative singletons, `[|]` union reduction, and De Morgan negation.
+    let multi_and_neg = r#"
+flip: ([&] (Int -> String) (String -> Int)) = x ->
+    match x {
+        | n if is-int n -> to-string n
+        | s if is-string s -> str-len s
+    }
+
+sign-tag: ([&] (0 -> "zero") (-1 -> "neg-one") (Int & not 0 & not -1 -> "other")) = n ->
+    match n {
+        | 0  -> "zero"
+        | -1 -> "neg-one"
+        | _  -> "other"
+    }
+
+a: String = flip 42
+b: Int = flip "hello"
+ok-bool: Bool & not True = False
+ok-union: ([|] "x" "y" "z") = "y"
+ok-demorgan: String & not ("a" | "b") = "c"
+t0: "zero" = sign-tag 0
+tm1: "neg-one" = sign-tag (-1)
+to: "other" = sign-tag 7
+(a + "?", b + 1, ok-bool, ok-union, ok-demorgan, t0, tm1, to)
+"#;
+    let (cl_m, _) = compile_with_prelude_checked(Source::source(multi_and_neg))
+        .expect("multi-dispatch, negative singletons, `[|]`, and De Morgan negation must pass");
+    assert_eq!(
+        run(cl_m).unwrap(),
+        Data::tuple(vec![
+            Data::string("42?"),
+            Data::Integer(6),
+            Data::Boolean(false),
+            Data::string("y"),
+            Data::string("c"),
+            Data::string("zero"),
+            Data::string("neg-one"),
+            Data::string("other"),
+        ])
+    );
+
+    let bad_demorgan = r#"bad: String & not ("a" | "b") = "b""#;
+    let dm_err = typecheck_with_prelude(Source::source(bad_demorgan))
+        .expect_err("\"b\" violates String & not (\"a\" | \"b\")")
+        .to_string();
+    assert!(
+        dm_err.contains("\"b\""),
+        "expected De Morgan negation error mentioning \"b\", got:\n{}",
+        dm_err
+    );
+
+    // 9. Stress Test 6 — Effect-sensitive Castagna intersection arms:
+    //    pure arm `"a"` must not perform `Log`; calling `f "a"` in `/ {}` passes,
+    //    calling `f "b"` in `/ {}` fails with unhandled `<Log>`.
+    let eff_inter_ok = r#"
+effect Log
+f: ([&] ("a" -> True / {}) ((String & not "a") -> False / <Log>)) = s ->
+    match s {
+        | "a" -> True
+        | other -> {
+            _ = Log other
+            False
+        }
+    }
+pure-caller: (() -> True / {}) = () -> f "a"
+pure-caller ()
+"#;
+    typecheck_with_prelude(Source::source(eff_inter_ok))
+        .expect("pure arm call inside / {} must pass");
+
+    let eff_inter_bad_call = r#"
+effect Log
+f: ([&] ("a" -> True / {}) ((String & not "a") -> False / <Log>)) = s ->
+    match s {
+        | "a" -> True
+        | other -> {
+            _ = Log other
+            False
+        }
+    }
+pure-caller: (() -> False / {}) = () -> f "b"
+pure-caller ()
+"#;
+    let eff_err = typecheck_with_prelude(Source::source(eff_inter_bad_call))
+        .expect_err("effectful arm call inside / {} must fail")
+        .to_string();
+    assert!(
+        eff_err.contains("Log"),
+        "expected unhandled Log effect error, got:\n{}",
+        eff_err
+    );
+
+    let eff_inter_bad_arm = r#"
+effect Log
+f: ([&] ("a" -> True / {}) ((String & not "a") -> False / <Log>)) = s -> {
+    _ = Log s
+    match s {
+        | "a" -> True
+        | _   -> False
+    }
+}
+"#;
+    let arm_eff_err = typecheck_with_prelude(Source::source(eff_inter_bad_arm))
+        .expect_err("performing Log on pure arm 1 must fail")
+        .to_string();
+    assert!(
+        arm_eff_err.contains("Intersection arm 1 of 2") && arm_eff_err.contains("Log"),
+        "expected arm-1 effect error, got:\n{}",
+        arm_eff_err
+    );
+
+    // 10. Adversarial Stress Test 7 — Intermediate `let` binding, `mut` escape,
+    //     non-exhaustive partial guard (`n > 0`), and tuple-of-singletons dispatch.
+    let bad_via_let = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s -> {
+    res = match s {
+        | "a" -> True
+        | _   -> False
+    }
+    res
+}
+"#;
+    let bvl_err = typecheck_with_prelude(Source::source(bad_via_let))
+        .expect_err("buggy body routed through local `res` must still be rejected on arm 4")
+        .to_string();
+    assert!(
+        bvl_err.contains("Intersection arm 4 of 4")
+            && bvl_err.contains("returns `False` instead of expected `True`"),
+        "expected sharp `False` vs `True` error through local binding, got:\n{}",
+        bvl_err
+    );
+
+    let ok_via_let = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s -> {
+    res = match s {
+        | "a" -> True
+        | n if is-int n -> n != 0
+        | _   -> False
+    }
+    res
+}
+(is-a "a", is-a 0, is-a 5)
+"#;
+    typecheck_with_prelude(Source::source(ok_via_let))
+        .expect("valid body routed through local `res` must preserve singleton precision");
+
+    let bad_mut_escape = r#"
+bad: (("a" -> True) & ((String & not "a") -> False)) = _ -> {
+    mut x = True
+    x := False
+    x
+}
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(bad_mut_escape)).is_err(),
+        "mutable variable cannot unsoundly satisfy singleton True arm"
+    );
+
+    let bad_partial_guard = r#"
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | n if and (is-int n) (n > 0) -> True
+        | _   -> False
+    }
+"#;
+    let pg_err = typecheck_with_prelude(Source::source(bad_partial_guard))
+        .expect_err("partial guard `n > 0` leaks negative ints into `| _ -> False`")
+        .to_string();
+    assert!(
+        pg_err.contains("Intersection arm 4 of 4"),
+        "expected arm-4 rejection on partial guard, got:\n{}",
+        pg_err
+    );
+
+    let tuple_singletons = r#"
+pair-check: ([&] (("a", 0) -> True) (("a", Int & not 0) -> False)) = pair ->
+    match pair {
+        | ("a", 0) -> True
+        | _        -> False
+    }
+t: True = pair-check ("a", 0)
+f: False = pair-check ("a", 7)
+(t, f)
+"#;
+    let (cl_tp, _) = compile_with_prelude_checked(Source::source(tuple_singletons))
+        .expect("tuple-of-singletons Castagna intersection must typecheck");
+    assert_eq!(
+        run(cl_tp).unwrap(),
+        Data::tuple(vec![Data::Boolean(true), Data::Boolean(false)])
+    );
+
+    let bad_tuple_singletons = r#"
+pair-check: ([&] (("a", 0) -> True) (("a", Int & not 0) -> False)) = pair ->
+    match pair {
+        | ("a", 1) -> True
+        | _        -> False
+    }
+"#;
+    let bts_err = typecheck_with_prelude(Source::source(bad_tuple_singletons))
+        .expect_err("wrong tuple singleton arm must fail on BOTH arms")
+        .to_string();
+    assert!(
+        bts_err.contains("Intersection arm 1 of 2") && bts_err.contains("Intersection arm 2 of 2"),
+        "expected both tuple intersection arms to fail, got:\n{}",
+        bts_err
+    );
+
+    // 11. Pathological DNF distribution guard: 12-way union intersection stays
+    //     fast and bounded without panicking or blowing up memory.
+    let dnf_stress = r#"
+f: ((("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b")) -> Bool) = s ->
+    match s {
+        | "a" -> True
+        | "b" -> False
+    }
+f "a"
+"#;
+    typecheck_with_prelude(Source::source(dnf_stress))
+        .expect("12-way union-intersection distribution must stay bounded and pass");
+}

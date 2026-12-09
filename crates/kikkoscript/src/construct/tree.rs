@@ -74,8 +74,21 @@ pub enum TypeExpr {
     /// Named (built-in or user-declared) type constructor application,
     /// e.g. `Json`, `Tree Int`, `Either Int String`.
     Named(String, Vec<Spanned<TypeExpr>>),
-    /// Explicit set-theoretic union type annotation (`Int | String`, `String | [String]`).
+    /// Uninhabited bottom type (`Never`).
+    Never,
+    /// Singleton boolean literal type (`True`, `False`).
+    LitBool(bool),
+    /// Singleton integer literal type (`0`, `-1`, `42`).
+    LitInt(i64),
+    /// Singleton string literal type (`"a"`, `"GET"`).
+    LitString(String),
+    /// Set-theoretic negation type (`not "a"`, `not 0`, `not Int`).
+    Neg(Box<Spanned<TypeExpr>>),
+    /// Explicit set-theoretic union type annotation (`Int | String`, `[|] Int String`).
     Union(Vec<Spanned<TypeExpr>>),
+    /// Explicit set-theoretic intersection type annotation (`String & not "a"`,
+    /// `[&] ("a" -> True) ((String & not "a") -> False)`).
+    Intersection(Vec<Spanned<TypeExpr>>),
     /// Qualified single-parameter trait constraint annotation
     /// (`Describe a => a -> String`, `(Describe a, Size b) => (a, b) -> String`).
     Constrained {
@@ -389,6 +402,9 @@ pub enum Sugar<T> {
     OpenRecord(Vec<(String, T)>), // `{ x: Int, .. }` open structural record type
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
     TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
+    TypeIntersection(Box<T>, Box<T>), // `A & B` in type annotation position
+    TypeNot(Box<T>), // `not A` in type annotation position
+    TypeReduce(bool), // `[&]` (`true`) or `[|]` (`false`) prefix reduction in type position
     TypeConstrained(Box<T>, Box<T>), // `Trait a => Ty` in type annotation position
     EffectRow(TypeEffectRow),  // `/ {}`, `/ <>`, `/ <Ask>`, `/ <Ask | e>` in type position
     Is(Box<T>, Box<T>),    // expr, type
@@ -616,6 +632,27 @@ impl TypeExpr {
         let ty = match item {
             AST::Sugar(Sugar::Group(inner)) => return TypeExpr::try_from_ast(*inner),
             AST::Base(Base::Lit(Lit::Unit)) => TypeExpr::Unit,
+            AST::Base(Base::Lit(Lit::Boolean(b))) => TypeExpr::LitBool(b),
+            AST::Base(Base::Lit(Lit::Integer(n))) => TypeExpr::LitInt(n),
+            AST::Base(Base::Lit(Lit::String(s))) => TypeExpr::LitString(s),
+            AST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => match inner.item {
+                AST::Base(Base::Lit(Lit::Integer(n))) => {
+                    let Some(neg) = n.checked_neg() else {
+                        return Err((
+                            "Negative integer singleton type overflows i64".into(),
+                            span,
+                        ));
+                    };
+                    TypeExpr::LitInt(neg)
+                }
+                _ => {
+                    return Err((
+                        "Unary `-` in type annotations is only valid on integer literal singletons (e.g. `-1`)"
+                            .into(),
+                        span,
+                    ))
+                }
+            },
             AST::Base(Base::Wildcard) => TypeExpr::Wildcard,
             AST::Base(Base::Symbol(sym)) => TypeExpr::Var(sym),
             AST::Base(Base::Label(_, name)) => match name.as_str() {
@@ -623,8 +660,19 @@ impl TypeExpr {
                 "Float" => TypeExpr::Float,
                 "Bool" => TypeExpr::Bool,
                 "String" => TypeExpr::String,
+                "Never" => TypeExpr::Never,
                 _ => TypeExpr::Named(name, Vec::new()),
             },
+            AST::Sugar(Sugar::TypeReduce(is_inter)) => {
+                let op = if is_inter { "[&]" } else { "[|]" };
+                return Err((
+                    format!(
+                        "Type reduction `{}` requires at least one operand type (e.g. `{} (Int -> Bool) (String -> Bool)`)",
+                        op, op
+                    ),
+                    span,
+                ));
+            }
             AST::Sugar(Sugar::Form(mut items)) => {
                 if items.is_empty() {
                     return Err(("Empty type application".into(), span));
@@ -638,9 +686,30 @@ impl TypeExpr {
                         }
                         TypeExpr::Named(name, args)
                     }
+                    AST::Sugar(Sugar::TypeReduce(is_inter)) => {
+                        if items.is_empty() {
+                            let op = if is_inter { "[&]" } else { "[|]" };
+                            return Err((
+                                format!("Type reduction `{}` requires at least one operand type", op),
+                                head.span,
+                            ));
+                        }
+                        let mut args = Vec::with_capacity(items.len());
+                        for item in items {
+                            args.push(TypeExpr::try_from_ast(item)?);
+                        }
+                        if args.len() == 1 {
+                            return Ok(args.pop().unwrap());
+                        }
+                        if is_inter {
+                            TypeExpr::Intersection(args)
+                        } else {
+                            TypeExpr::Union(args)
+                        }
+                    }
                     _ => {
                         return Err((
-                            "Type application must start with a capitalized type name (e.g. `Tree Int`)"
+                            "Type application must start with a capitalized type name (e.g. `Tree Int`) or reduction operator (`[&]`, `[|]`)"
                                 .into(),
                             head.span,
                         ))
@@ -751,6 +820,30 @@ impl TypeExpr {
                 collect_union(*rhs, &mut members)?;
                 TypeExpr::Union(members)
             }
+            AST::Sugar(Sugar::TypeIntersection(lhs, rhs)) => {
+                let mut members = Vec::new();
+                fn collect_inter(
+                    node: Spanned<AST>,
+                    out: &mut Vec<Spanned<TypeExpr>>,
+                ) -> Result<(), (String, Span)> {
+                    match node.item {
+                        AST::Sugar(Sugar::TypeIntersection(l, r)) => {
+                            collect_inter(*l, out)?;
+                            collect_inter(*r, out)
+                        }
+                        _ => {
+                            out.push(TypeExpr::try_from_ast(node)?);
+                            Ok(())
+                        }
+                    }
+                }
+                collect_inter(*lhs, &mut members)?;
+                collect_inter(*rhs, &mut members)?;
+                TypeExpr::Intersection(members)
+            }
+            AST::Sugar(Sugar::TypeNot(inner)) => {
+                TypeExpr::Neg(Box::new(TypeExpr::try_from_ast(*inner)?))
+            }
             AST::Sugar(Sugar::TypeConstrained(lhs, rhs)) => {
                 let constraints = parse_trait_constraints(*lhs)?;
                 let body = TypeExpr::try_from_ast(*rhs)?;
@@ -795,6 +888,9 @@ impl TypeExpr {
         let Spanned { item, span } = pat;
         let ty = match item {
             Pattern::Lit(Lit::Unit) => TypeExpr::Unit,
+            Pattern::Lit(Lit::Boolean(b)) => TypeExpr::LitBool(b),
+            Pattern::Lit(Lit::Integer(n)) => TypeExpr::LitInt(n),
+            Pattern::Lit(Lit::String(s)) => TypeExpr::LitString(s),
             Pattern::Wildcard => TypeExpr::Wildcard,
             Pattern::Symbol(sym) => TypeExpr::Var(sym),
             Pattern::Label(name, inner) => {

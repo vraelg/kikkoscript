@@ -48,6 +48,8 @@ pub enum Prec {
     Is,
     /// `|` union operator inside type annotations (`Int | String`)
     Union,
+    /// `&` intersection operator inside type annotations (`String & not "a"`)
+    Inter,
     /// Implicit function call operator.
     Call,
     /// `.`
@@ -77,7 +79,8 @@ impl Prec {
             Prec::MulDiv => Prec::Pow,
             Prec::Pow => Prec::Is,
             Prec::Is => Prec::Union,
-            Prec::Union => Prec::Call,
+            Prec::Union => Prec::Inter,
+            Prec::Inter => Prec::Call,
             Prec::Call => Prec::Field,
             Prec::Field => Prec::End,
             Prec::End => panic!("Can not associate further left"),
@@ -341,6 +344,16 @@ impl Parser {
         }
 
         if self.in_type_expr && !trees.is_empty() {
+            if trees.len() == 1 {
+                if let TokenTree::Op(op) = &trees[0].item {
+                    if op == "&" || op == "|" {
+                        return Ok(Spanned::new(
+                            AST::Sugar(Sugar::TypeReduce(op == "&")),
+                            span.clone(),
+                        ));
+                    }
+                }
+            }
             let mut idx = 0;
             let elem = self.expr(trees, &mut idx, Prec::None)?;
             if idx < trees.len() {
@@ -469,7 +482,13 @@ impl Parser {
                 ));
             }
         } else if let TokenTree::Iden(iden) = &trees[*trees_idx].item {
-            if iden == "opaque"
+            if self.in_type_expr && iden == "not" && *trees_idx + 1 < trees.len() {
+                let not_span = trees[*trees_idx].span.clone();
+                *trees_idx += 1;
+                let operand = self.expr(trees, trees_idx, Prec::Call)?;
+                let combined = Span::combine(&not_span, &operand.span);
+                Spanned::new(AST::Sugar(Sugar::TypeNot(Box::new(operand))), combined)
+            } else if iden == "opaque"
                 && matches!(
                     trees.get(*trees_idx + 1).map(|t| &t.item),
                     Some(TokenTree::Iden(next)) if next == "type"
@@ -541,6 +560,15 @@ impl Parser {
                 let combined = Span::combine(&left.span, &right.span);
                 Ok(Spanned::new(
                     AST::Sugar(Sugar::TypeUnion(Box::new(left), Box::new(right))),
+                    combined,
+                ))
+            }
+            TokenTree::Op(name) if self.in_type_expr && name == "&" => {
+                *trees_idx += 1;
+                let right = self.expr(trees, trees_idx, Prec::Inter.left())?;
+                let combined = Span::combine(&left.span, &right.span);
+                Ok(Spanned::new(
+                    AST::Sugar(Sugar::TypeIntersection(Box::new(left), Box::new(right))),
                     combined,
                 ))
             }
@@ -925,6 +953,7 @@ impl Parser {
 
             // Infix ops
             TokenTree::Op(name) if self.in_type_expr && name == "|" => Prec::Union,
+            TokenTree::Op(name) if self.in_type_expr && name == "&" => Prec::Inter,
             TokenTree::Op(name) if self.in_type_expr && name == "=>" => Prec::Compose,
             TokenTree::Op(name) => Parser::op_prec(Parser::to_op(name, &tree.span)?),
         };

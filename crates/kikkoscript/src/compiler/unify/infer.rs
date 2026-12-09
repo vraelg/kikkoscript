@@ -802,8 +802,18 @@ impl Unifier {
             // Track static module polymorphic export schemes and trait exports when `m = mod { ... }`.
             let infer_rhs_res: Result<_, Syntax> = if bidirectional_union {
                 let target_ann = ann_ty.clone().unwrap();
-                self.check_expr(expr, &target_ann, eff)
-                    .map(|()| (target_ann, None, None, None, None))
+                let prev_spans = self.pending_inter_arm_spans.take();
+                if let Some(ann) = ty_ann {
+                    if let TypeExpr::Intersection(arm_exprs) = &ann.item {
+                        self.pending_inter_arm_spans =
+                            Some(arm_exprs.iter().map(|a| a.span.clone()).collect());
+                    }
+                }
+                let res = self
+                    .check_expr(expr, &target_ann, eff)
+                    .map(|()| (target_ann, None, None, None, None));
+                self.pending_inter_arm_spans = prev_spans;
+                res
             } else {
                 match &expr.item {
                     SST::ScopedModule(sm) => self
@@ -1907,6 +1917,17 @@ impl Unifier {
 
         let fun_ty = self.infer(fun, eff)?;
 
+        // Castagna function intersection dispatch: `(A1 -> B1) & (A2 -> B2) & ...`
+        if let Ty::Intersection(arms) = self.prune_ty(&fun_ty) {
+            if arms
+                .iter()
+                .all(|a| matches!(self.prune_ty(a), Ty::Function { .. }))
+            {
+                let arg_ty = self.refine_expr_ty_shallow(arg, eff)?;
+                return self.apply_intersection_arrows(&arms, &arg_ty, eff, span, &arg.span);
+            }
+        }
+
         // Bidirectional argument checking: if the callee expects a type
         // containing an explicit union (e.g. `norm : (String | [String]) -> [String]`),
         // check the argument against the expected union directly.
@@ -1946,7 +1967,21 @@ impl Unifier {
         } = self.prune_ty(&fun_ty)
         {
             if self.ty_needs_bidirectional(&arg_ty) || self.ty_needs_bidirectional(&fn_arg) {
-                self.check_subtype(&arg_ty, &fn_arg, &arg.span)?;
+                let mark = self.begin_trail();
+                if self.check_subtype(&arg_ty, &fn_arg, &arg.span).is_ok() {
+                    self.commit_trail(mark);
+                } else {
+                    self.rollback_trail(mark);
+                    // Sound subsumption fallback: `arg_ty <: widen_set_types_deep(arg_ty)`
+                    // lets singleton-typed values pass cleanly to polymorphic HM callees
+                    // like `assert-eq (t-str, True)` without losing precision on exact calls.
+                    let widened = self.widen_set_types_deep(&arg_ty);
+                    if widened != arg_ty {
+                        self.check_subtype(&widened, &fn_arg, &arg.span)?;
+                    } else {
+                        self.check_subtype(&arg_ty, &fn_arg, &arg.span)?;
+                    }
+                }
             } else {
                 self.unify(&arg_ty, &fn_arg, &arg.span)?;
             }
@@ -1995,7 +2030,9 @@ impl Unifier {
                 Ok(Ty::Bool)
             }
             BinOp::Equal | BinOp::NotEqual => {
-                self.unify(&lt, &rt, span)?;
+                let w_lt = self.widen_singleton_or_refinement(&lt);
+                let w_rt = self.widen_singleton_or_refinement(&rt);
+                self.unify(&w_lt, &w_rt, span)?;
                 Ok(Ty::Bool)
             }
         }
@@ -2017,9 +2054,30 @@ impl Unifier {
             _ => scrut_ty.clone(),
         };
 
+        // Castagna set-theoretic match narrowing when inside an active
+        // function-intersection arm or matching directly on a singleton,
+        // negated, intersection, or `Never` scrutinee.
+        let pruned_scrut = self.prune_ty(&scrut_unsealed);
+        let union_has_set_atoms = matches!(
+            &pruned_scrut,
+            Ty::Union(ms) if ms.iter().any(|m| matches!(
+                self.prune_ty(m),
+                Ty::Singleton(_) | Ty::Neg(_) | Ty::Intersection(_) | Ty::Never
+            ))
+        );
+        if self.intersection_arm_ctx.is_some()
+            || union_has_set_atoms
+            || matches!(
+                pruned_scrut,
+                Ty::Singleton(_) | Ty::Neg(_) | Ty::Intersection(_) | Ty::Never
+            )
+        {
+            return self.infer_set_match_hybrid(pruned_scrut, arms, expected, eff, span);
+        }
+
         // Flow-sensitively narrow explicit `Ty::Union` scrutinees across
         // guarded `is-*` match arms and verify Castagna union exhaustiveness.
-        if let Ty::Union(members) = self.prune_ty(&scrut_unsealed) {
+        if let Ty::Union(members) = pruned_scrut {
             return self.infer_union_match_hybrid(members, arms, expected, eff, span);
         }
 
@@ -2389,6 +2447,28 @@ impl Unifier {
                 Ok(())
             }
             Pattern::Lit(lit) => {
+                let exact_ty = match lit {
+                    Lit::Unit => Some(Ty::Unit),
+                    Lit::Integer(n) => Some(Ty::singleton_int(*n)),
+                    Lit::Boolean(b) => Some(Ty::singleton_bool(*b)),
+                    Lit::String(s) => Some(Ty::singleton_str(s.clone())),
+                    _ => None,
+                };
+                if let Some(ex) = exact_ty {
+                    if matches!(
+                        self.prune_ty(expected),
+                        Ty::Singleton(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Never
+                    ) {
+                        let res_exp = self.resolve_ty(expected);
+                        if !matches!(Ty::intersection(vec![res_exp.clone(), ex.clone()]), Ty::Never) {
+                            return Ok(());
+                        }
+                        return Err(Syntax::error(
+                            &format!("Pattern `{}` cannot match type `{}`", ex, res_exp),
+                            span,
+                        ));
+                    }
+                }
                 let lit_ty = match lit {
                     Lit::Unit => Ty::Unit,
                     Lit::Integer(_) => Ty::Int,

@@ -24,6 +24,11 @@ impl Unifier {
             TypeExpr::Float => Ok(Ty::Float),
             TypeExpr::Bool => Ok(Ty::Bool),
             TypeExpr::String => Ok(Ty::String),
+            TypeExpr::Never => Ok(Ty::Never),
+            TypeExpr::LitBool(b) => Ok(Ty::singleton_bool(*b)),
+            TypeExpr::LitInt(n) => Ok(Ty::singleton_int(*n)),
+            TypeExpr::LitString(s) => Ok(Ty::singleton_str(s.clone())),
+            TypeExpr::Neg(inner) => Ok(Ty::neg(self.resolve_type_expr(inner)?)),
             TypeExpr::Wildcard => Ok(self.fresh_ty_var(VarKind::Any)),
             TypeExpr::Var(sym) => {
                 if let Some(scope) = self.ann_var_scopes.last() {
@@ -266,6 +271,13 @@ impl Unifier {
                 }
                 Ok(Ty::union(resolved))
             }
+            TypeExpr::Intersection(members) => {
+                let mut resolved = Vec::with_capacity(members.len());
+                for m in members {
+                    resolved.push(self.resolve_type_expr(m)?);
+                }
+                Ok(Ty::intersection(resolved))
+            }
             TypeExpr::Constrained { constraints, ty } => {
                 for c in constraints {
                     if !self.trait_defs.contains_key(&c.trait_name) {
@@ -324,7 +336,13 @@ impl Unifier {
     pub(super) fn is_unsealed_bidirectional_opaque(&self, name: &str) -> bool {
         fn te_needs_bidir(te: &TypeExpr) -> bool {
             match te {
-                TypeExpr::Union(_) => true,
+                TypeExpr::Union(_)
+                | TypeExpr::Intersection(_)
+                | TypeExpr::Neg(_)
+                | TypeExpr::Never
+                | TypeExpr::LitBool(_)
+                | TypeExpr::LitInt(_)
+                | TypeExpr::LitString(_) => true,
                 TypeExpr::Function { arg, ret, effects } => {
                     matches!(
                         effects,

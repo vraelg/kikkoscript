@@ -8,7 +8,7 @@ use std::io;
 
 use kikkoscript_derive::Effect;
 
-use crate::common::data::Data;
+use crate::common::data::{Data, UserDataHandle};
 #[cfg(feature = "std")]
 use crate::common::effect::Effect as RaisedEffect;
 
@@ -65,7 +65,7 @@ pub struct TcpOpen {
 #[derive(Effect, Debug, Clone, PartialEq)]
 #[effect(name = "Tcp-Write")]
 pub struct TcpWrite {
-    pub handle: i64,
+    pub handle: UserDataHandle,
     pub data: String,
 }
 
@@ -75,14 +75,14 @@ pub struct TcpWrite {
 #[derive(Effect, Debug, Clone, PartialEq)]
 #[effect(name = "Tcp-Try-Read")]
 pub struct TcpTryRead {
-    pub handle: i64,
+    pub handle: UserDataHandle,
     pub max_bytes: i64,
 }
 
 /// Capability-gated TCP socket close effect (`effect Tcp-Close`).
 #[derive(Effect, Debug, Clone, PartialEq)]
 #[effect(name = "Tcp-Close")]
-pub struct TcpClose(pub i64);
+pub struct TcpClose(pub UserDataHandle);
 
 /// Capability-gated shell command effect (`effect Exec-Shell`), targeted by
 /// Raku-inspired `Qx{...}` and `QQx{...}` syntax sugar.

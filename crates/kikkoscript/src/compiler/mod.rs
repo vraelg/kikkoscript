@@ -468,7 +468,9 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             crate::construct::tree::Sugar::Form(xs) => {
                 xs.iter().any(|x| ast_contains_trait_or_impl(&x.item))
             }
-            crate::construct::tree::Sugar::Group(e) | crate::construct::tree::Sugar::Spread(e) => {
+            crate::construct::tree::Sugar::Group(e)
+            | crate::construct::tree::Sugar::Spread(e)
+            | crate::construct::tree::Sugar::TypeNot(e) => {
                 ast_contains_trait_or_impl(&e.item)
             }
             crate::construct::tree::Sugar::OpenRecord(fs) => {
@@ -476,6 +478,7 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             }
             crate::construct::tree::Sugar::Arrow(a, b)
             | crate::construct::tree::Sugar::TypeUnion(a, b)
+            | crate::construct::tree::Sugar::TypeIntersection(a, b)
             | crate::construct::tree::Sugar::TypeConstrained(a, b)
             | crate::construct::tree::Sugar::Is(a, b)
             | crate::construct::tree::Sugar::Comp(a, b)
@@ -483,7 +486,8 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
                 ast_contains_trait_or_impl(&a.item) || ast_contains_trait_or_impl(&b.item)
             }
             crate::construct::tree::Sugar::Keyword(_)
-            | crate::construct::tree::Sugar::EffectRow(_) => false,
+            | crate::construct::tree::Sugar::EffectRow(_)
+            | crate::construct::tree::Sugar::TypeReduce(_) => false,
         },
     }
 }

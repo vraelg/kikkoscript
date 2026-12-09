@@ -466,7 +466,11 @@ where
         | Ty::Function { .. }
         | Ty::EffectHandle { .. }
         | Ty::Skolem(_, _)
-        | Ty::Union(_) => None,
+        | Ty::Union(_)
+        | Ty::Never
+        | Ty::Singleton(_)
+        | Ty::Neg(_)
+        | Ty::Intersection(_) => None,
     }
 }
 

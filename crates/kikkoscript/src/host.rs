@@ -635,6 +635,12 @@ impl<'a> Host<'a> {
     /// `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close`) restricted strictly to hosts
     /// in `allowed_hosts` (e.g. `["127.0.0.1", "localhost"]`).
     ///
+    /// Each open socket is wrapped in an opaque [`UserDataHandle`] owned by the
+    /// guest fiber rather than stored in a `Host`-scoped table. Dropping the
+    /// fiber (including on `Budget` exhaustion when untrusted `defer` blocks
+    /// are skipped) immediately closes the OS `TcpStream` via Rust RAII and
+    /// releases its slot toward the concurrent socket cap.
+    ///
     /// Sockets are opened with `set_nonblocking(true)` so `Tcp-Try-Read`
     /// returns `Tcp-Would-Block ()` immediately without blocking the fiber,
     /// enabling cooperative multiplexing inside `std.concurrency.scope` with
@@ -645,10 +651,14 @@ impl<'a> Host<'a> {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        use crate::common::data::UserDataHandle;
         use std::{
             io::{Read, Write},
             net::{TcpStream, ToSocketAddrs},
-            sync::Mutex,
+            sync::{
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+                Mutex,
+            },
             time::Duration,
         };
 
@@ -656,74 +666,135 @@ impl<'a> Host<'a> {
         const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
         const MAX_READ_CHUNK: usize = 65_536;
 
+        struct ManagedTcpSocket {
+            stream: Mutex<Option<TcpStream>>,
+            active_sockets: Arc<AtomicUsize>,
+            slot_held: AtomicBool,
+        }
+
+        impl ManagedTcpSocket {
+            fn close_now(&self) {
+                {
+                    let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.take();
+                }
+                if self.slot_held.swap(false, Ordering::AcqRel) {
+                    self.active_sockets.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        impl Drop for ManagedTcpSocket {
+            fn drop(&mut self) {
+                self.close_now();
+            }
+        }
+
+        struct SlotReservation {
+            active_sockets: Arc<AtomicUsize>,
+            armed: bool,
+        }
+
+        impl SlotReservation {
+            fn try_acquire(active_sockets: &Arc<AtomicUsize>) -> Option<Self> {
+                let mut cur = active_sockets.load(Ordering::Acquire);
+                loop {
+                    if cur >= MAX_SOCKETS {
+                        return None;
+                    }
+                    match active_sockets.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            return Some(SlotReservation {
+                                active_sockets: Arc::clone(active_sockets),
+                                armed: true,
+                            });
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+
+            fn into_socket(mut self, stream: TcpStream) -> ManagedTcpSocket {
+                self.armed = false;
+                ManagedTcpSocket {
+                    stream: Mutex::new(Some(stream)),
+                    active_sockets: Arc::clone(&self.active_sockets),
+                    slot_held: AtomicBool::new(true),
+                }
+            }
+        }
+
+        impl Drop for SlotReservation {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.active_sockets.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+
         let allow: Arc<BTreeSet<String>> = Arc::new(
             allowed_hosts
                 .into_iter()
                 .map(|h| h.into().to_ascii_lowercase())
                 .collect(),
         );
-        let sockets: Arc<Mutex<(i64, BTreeMap<i64, TcpStream>)>> =
-            Arc::new(Mutex::new((1, BTreeMap::new())));
+        let active_sockets: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 
         let allow_open = Arc::clone(&allow);
-        let socks_open = Arc::clone(&sockets);
-        let socks_write = Arc::clone(&sockets);
-        let socks_read = Arc::clone(&sockets);
-        let socks_close = Arc::clone(&sockets);
+        let active_open = Arc::clone(&active_sockets);
 
-        self.on_effect::<TcpOpen, Result<i64, String>, _>(move |TcpOpen { host, port }| {
-            let norm = host.trim().to_ascii_lowercase();
-            if !allow_open.contains(&norm) {
-                return Ok(Err(format!(
-                    "TCP access denied: host '{}' is not in allowlist",
-                    host
-                )));
-            }
-            if !(1..=65535).contains(&port) {
-                return Ok(Err(format!("Invalid TCP port {}", port)));
-            }
-            {
-                let guard = socks_open.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.1.len() >= MAX_SOCKETS {
+        self.on_effect::<TcpOpen, Result<UserDataHandle, String>, _>(
+            move |TcpOpen { host, port }| {
+                let norm = host.trim().to_ascii_lowercase();
+                if !allow_open.contains(&norm) {
+                    return Ok(Err(format!(
+                        "TCP access denied: host '{}' is not in allowlist",
+                        host
+                    )));
+                }
+                if !(1..=65535).contains(&port) {
+                    return Ok(Err(format!("Invalid TCP port {}", port)));
+                }
+                // Reserve a concurrent-socket slot atomically before DNS/connect
+                // so no mutex is held across blocking network I/O and failed
+                // connects release their slot automatically via RAII.
+                let Some(slot) = SlotReservation::try_acquire(&active_open) else {
                     return Ok(Err(format!(
                         "TCP socket limit ({}) exceeded",
                         MAX_SOCKETS
                     )));
+                };
+                let addr = match (norm.as_str(), port as u16)
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut it| it.next())
+                {
+                    Some(a) => a,
+                    None => return Ok(Err(format!("Could not resolve '{}:{}'", host, port))),
+                };
+                let stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                    Ok(s) => s,
+                    Err(err) => return Ok(Err(format!("TCP connect failed: {}", err))),
+                };
+                if let Err(err) = stream.set_nonblocking(true) {
+                    return Ok(Err(format!("Failed to set non-blocking mode: {}", err)));
                 }
-            }
-            // Perform blocking DNS resolution and TCP connect WITHOUT holding
-            // the shared socket-table mutex.
-            let addr = match (norm.as_str(), port as u16)
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.next())
-            {
-                Some(a) => a,
-                None => return Ok(Err(format!("Could not resolve '{}:{}'", host, port))),
-            };
-            let stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                Ok(s) => s,
-                Err(err) => return Ok(Err(format!("TCP connect failed: {}", err))),
-            };
-            if let Err(err) = stream.set_nonblocking(true) {
-                return Ok(Err(format!("Failed to set non-blocking mode: {}", err)));
-            }
-            let mut guard = socks_open.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.1.len() >= MAX_SOCKETS {
-                return Ok(Err(format!(
-                    "TCP socket limit ({}) exceeded",
-                    MAX_SOCKETS
-                )));
-            }
-            let id = guard.0;
-            guard.0 += 1;
-            guard.1.insert(id, stream);
-            Ok(Ok(id))
-        })
+                let handle = UserDataHandle::new(slot.into_socket(stream));
+                Ok(Ok(handle))
+            },
+        )
         .on_effect::<TcpWrite, Result<i64, String>, _>(move |TcpWrite { handle, data }| {
-            let mut guard = socks_write.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(stream) = guard.1.get_mut(&handle) else {
-                return Ok(Err(format!("Invalid TCP handle {}", handle)));
+            let Some(sock) = handle.downcast_ref::<ManagedTcpSocket>() else {
+                return Ok(Err(String::from("Invalid TCP handle")));
+            };
+            let mut guard = sock.stream.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(stream) = guard.as_mut() else {
+                return Ok(Err(String::from("TCP handle is already closed")));
             };
             match stream.write(data.as_bytes()) {
                 Ok(n) => Ok(Ok(n as i64)),
@@ -732,11 +803,17 @@ impl<'a> Host<'a> {
             }
         })
         .on_effect::<TcpTryRead, Data, _>(move |TcpTryRead { handle, max_bytes }| {
-            let mut guard = socks_read.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(stream) = guard.1.get_mut(&handle) else {
+            let Some(sock) = handle.downcast_ref::<ManagedTcpSocket>() else {
                 return Ok(Data::label(
                     "Tcp-Err",
-                    Data::string(format!("Invalid TCP handle {}", handle)),
+                    Data::string(String::from("Invalid TCP handle")),
+                ));
+            };
+            let mut guard = sock.stream.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(stream) = guard.as_mut() else {
+                return Ok(Data::label(
+                    "Tcp-Err",
+                    Data::string(String::from("TCP handle is already closed")),
                 ));
             };
             let cap = (max_bytes.clamp(1, MAX_READ_CHUNK as i64)) as usize;
@@ -758,8 +835,9 @@ impl<'a> Host<'a> {
             }
         })
         .on_effect::<TcpClose, (), _>(move |TcpClose(handle)| {
-            let mut guard = socks_close.lock().unwrap_or_else(|e| e.into_inner());
-            guard.1.remove(&handle);
+            if let Some(sock) = handle.downcast_ref::<ManagedTcpSocket>() {
+                sock.close_now();
+            }
             Ok(())
         })
     }

@@ -180,6 +180,26 @@ impl EffectRow {
     }
 }
 
+/// Literal singleton type (`"a"`, `0`, `True`, `False`) for exact
+/// Castagna-style set-theoretic dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SingletonTy {
+    Bool(bool),
+    Int(i64),
+    String(String),
+}
+
+impl SingletonTy {
+    /// Returns the primitive base type that widens this literal singleton.
+    pub fn base_ty(&self) -> Ty {
+        match self {
+            SingletonTy::Bool(_) => Ty::Bool,
+            SingletonTy::Int(_) => Ty::Int,
+            SingletonTy::String(_) => Ty::String,
+        }
+    }
+}
+
 /// Static KikkoScript value type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
@@ -192,6 +212,14 @@ pub enum Ty {
     Bytes,
     FloatArray,
     Regex,
+    /// Uninhabited bottom type (`Never`, e.g. `Int & String`, `"a" & not "a"`).
+    Never,
+    /// Literal singleton type (`"a"`, `0`, `True`, `False`).
+    Singleton(SingletonTy),
+    /// Set-theoretic negation type (`not "a"`, `not 0`, `not Int`).
+    Neg(Box<Ty>),
+    /// Set-theoretic intersection type (`String & not "a"`, `("a" -> True) & ...`).
+    Intersection(Vec<Ty>),
     Var(TyVarId),
     Tuple(Vec<Ty>),
     List(Box<Ty>),
@@ -227,14 +255,45 @@ pub enum Ty {
     Union(Vec<Ty>),
 }
 
+/// Maximum number of union arms created while distributing `&` over `|`,
+/// preventing exponential DNF blowup on pathological annotations.
+const MAX_SET_DISTRIBUTE_TERMS: usize = 64;
+const MAX_SET_OP_DEPTH: usize = 16;
+
 impl Ty {
+    pub fn singleton_bool(b: bool) -> Ty {
+        Ty::Singleton(SingletonTy::Bool(b))
+    }
+
+    pub fn singleton_int(n: i64) -> Ty {
+        Ty::Singleton(SingletonTy::Int(n))
+    }
+
+    pub fn singleton_str(s: impl Into<String>) -> Ty {
+        Ty::Singleton(SingletonTy::String(s.into()))
+    }
+
+    /// Constructs a canonical set-theoretic negation `not inner`.
+    pub fn neg(inner: Ty) -> Ty {
+        match inner {
+            Ty::Neg(x) => *x,
+            Ty::Union(items) => {
+                let negated: Vec<Ty> = items.into_iter().map(Ty::neg).collect();
+                Ty::intersection(negated)
+            }
+            other => Ty::Neg(Box::new(other)),
+        }
+    }
+
     /// Constructs a canonical flattened, deduplicated, deterministically sorted
     /// union type so `Int | String` and `String | Int` are structurally equal.
-    /// Collapses single-member unions back to the member itself.
+    /// Drops `Never`, collapses `True | False` to `Bool`, absorbs singletons
+    /// into their base type, and simplifies `X | (Base & not X)` back to `Base`.
     pub fn union(members: Vec<Ty>) -> Ty {
         let mut flat = Vec::new();
         fn push_flat(t: Ty, out: &mut Vec<Ty>) {
             match t {
+                Ty::Never => {}
                 Ty::Union(items) => {
                     for item in items {
                         push_flat(item, out);
@@ -250,13 +309,356 @@ impl Ty {
         for m in members {
             push_flat(m, &mut flat);
         }
+
+        // Simplify `X | (Base & not X & rest)` -> `Base & rest` when `X` is a singleton
+        // (e.g. `"a" | (String & not "a")` -> `String`, `0 | (Int & not 0)` -> `Int`).
+        let mut changed = true;
+        let mut rounds = 0;
+        while changed && rounds < 16 {
+            changed = false;
+            rounds += 1;
+            let singletons: Vec<SingletonTy> = flat
+                .iter()
+                .filter_map(|t| match t {
+                    Ty::Singleton(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            for s in &singletons {
+                let neg_s = Ty::Neg(Box::new(Ty::Singleton(s.clone())));
+                let base = s.base_ty();
+                for slot in &mut flat {
+                    if let Ty::Intersection(parts) = slot {
+                        if parts.contains(&base) && parts.contains(&neg_s) {
+                            let reduced: Vec<Ty> =
+                                parts.iter().filter(|p| *p != &neg_s).cloned().collect();
+                            *slot = Ty::intersection(reduced);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            // Collapse `True | False` -> `Bool`.
+            let has_true = flat.contains(&Ty::singleton_bool(true));
+            let has_false = flat.contains(&Ty::singleton_bool(false));
+            if has_true && has_false {
+                flat.retain(|t| !matches!(t, Ty::Singleton(SingletonTy::Bool(_))));
+                if !flat.contains(&Ty::Bool) {
+                    flat.push(Ty::Bool);
+                }
+                changed = true;
+            }
+            // Absorb singletons and cofinite subsets covered by their base type.
+            let has_bool = flat.contains(&Ty::Bool);
+            let has_int = flat.contains(&Ty::Int);
+            let has_str = flat.contains(&Ty::String);
+            let before = flat.len();
+            flat.retain(|t| match t {
+                Ty::Never => false,
+                Ty::Singleton(SingletonTy::Bool(_)) => !has_bool,
+                Ty::Singleton(SingletonTy::Int(_)) => !has_int,
+                Ty::Singleton(SingletonTy::String(_)) => !has_str,
+                Ty::Intersection(parts) => {
+                    !(has_bool && parts.contains(&Ty::Bool)
+                        || has_int && parts.contains(&Ty::Int)
+                        || has_str && parts.contains(&Ty::String))
+                }
+                _ => true,
+            });
+            if flat.len() != before {
+                changed = true;
+            }
+        }
+
         flat.sort_by(ty_canonical_cmp);
         flat.dedup();
-        if flat.len() == 1 {
+        if flat.is_empty() {
+            Ty::Never
+        } else if flat.len() == 1 {
             flat.pop().unwrap()
         } else {
             Ty::Union(flat)
         }
+    }
+
+    /// Constructs a canonical set-theoretic intersection `A & B & ...`.
+    /// Simplifies disjoint base/singleton types to `Never`, absorbs redundant
+    /// supertypes (`"a" & String -> "a"`), reduces `Bool & not True -> False`,
+    /// and preserves declaration order for function intersection arms so
+    /// diagnostics match source order.
+    pub fn intersection(members: Vec<Ty>) -> Ty {
+        Self::intersection_depth(members, 0)
+    }
+
+    fn intersection_depth(members: Vec<Ty>, depth: usize) -> Ty {
+        let mut flat = Vec::new();
+        fn push_flat(t: Ty, out: &mut Vec<Ty>) {
+            match t {
+                Ty::Intersection(items) => {
+                    for item in items {
+                        push_flat(item, out);
+                    }
+                }
+                other => {
+                    if !out.contains(&other) {
+                        out.push(other);
+                    }
+                }
+            }
+        }
+        for m in members {
+            push_flat(m, &mut flat);
+        }
+        if flat.is_empty() {
+            return Ty::Never;
+        }
+        if flat.iter().any(|t| matches!(t, Ty::Never)) {
+            return Ty::Never;
+        }
+
+        // Bounded distributivity over unions: `(A | B) & C` -> `(A & C) | (B & C)`.
+        if depth < MAX_SET_OP_DEPTH {
+            if let Some(u_idx) = flat.iter().position(|t| matches!(t, Ty::Union(_))) {
+                let union_ty = flat.remove(u_idx);
+                if let Ty::Union(u_members) = union_ty {
+                    if u_members.len() <= MAX_SET_DISTRIBUTE_TERMS {
+                        let distributed: Vec<Ty> = u_members
+                            .into_iter()
+                            .map(|branch| {
+                                let mut next = Vec::with_capacity(flat.len() + 1);
+                                next.push(branch);
+                                next.extend(flat.iter().cloned());
+                                Self::intersection_depth(next, depth + 1)
+                            })
+                            .collect();
+                        return Ty::union(distributed);
+                    } else {
+                        flat.insert(u_idx, Ty::Union(u_members));
+                    }
+                }
+            }
+        }
+
+        let mut positives: Vec<Ty> = Vec::new();
+        let mut negatives: Vec<Ty> = Vec::new();
+        for item in flat {
+            match item {
+                Ty::Neg(inner) => {
+                    if !negatives.contains(&inner) {
+                        negatives.push(*inner);
+                    }
+                }
+                other => {
+                    if !positives.contains(&other) {
+                        positives.push(other);
+                    }
+                }
+            }
+        }
+
+        // Pairwise check among positives for disjointness and singleton absorption.
+        for i in 0..positives.len() {
+            for j in (i + 1)..positives.len() {
+                if concrete_types_disjoint(&positives[i], &positives[j]) {
+                    return Ty::Never;
+                }
+            }
+        }
+        // Drop redundant wider base types when a tighter singleton is present
+        // (e.g. `String & "a"` -> `"a"`).
+        let pos_snapshot = positives.clone();
+        positives.retain(|p| {
+            !pos_snapshot
+                .iter()
+                .any(|other| other != p && concrete_strict_subtype(other, p))
+        });
+
+        // Finite-domain Boolean complement reduction:
+        // `Bool & not True` -> `False`, `Bool & not False` -> `True`.
+        if positives.contains(&Ty::Bool) {
+            let neg_true = negatives.contains(&Ty::singleton_bool(true));
+            let neg_false = negatives.contains(&Ty::singleton_bool(false));
+            if neg_true && neg_false {
+                return Ty::Never;
+            } else if neg_true {
+                positives.retain(|p| *p != Ty::Bool);
+                positives.push(Ty::singleton_bool(false));
+                negatives.retain(|n| *n != Ty::singleton_bool(true));
+            } else if neg_false {
+                positives.retain(|p| *p != Ty::Bool);
+                positives.push(Ty::singleton_bool(true));
+                negatives.retain(|n| *n != Ty::singleton_bool(false));
+            }
+        }
+
+        // Re-check positives after Bool reduction.
+        for i in 0..positives.len() {
+            for j in (i + 1)..positives.len() {
+                if concrete_types_disjoint(&positives[i], &positives[j]) {
+                    return Ty::Never;
+                }
+            }
+        }
+
+        // Simplify negatives against positives.
+        let mut kept_negatives = Vec::new();
+        for n in negatives {
+            // If any positive is guaranteed inside `n`, `p & not n` is empty.
+            if positives
+                .iter()
+                .any(|p| p == &n || concrete_strict_subtype(p, &n))
+            {
+                return Ty::Never;
+            }
+            // If some positive is already disjoint from `n`, `not n` is redundant.
+            if positives.iter().any(|p| concrete_types_disjoint(p, &n)) {
+                continue;
+            }
+            if !kept_negatives.contains(&n) {
+                kept_negatives.push(n);
+            }
+        }
+
+        // Preserve declaration order when intersecting function signatures
+        // (so "arm 4 of 4" in diagnostics matches source order).
+        let all_fns =
+            kept_negatives.is_empty() && positives.iter().all(|p| matches!(p, Ty::Function { .. }));
+        if !all_fns {
+            positives.sort_by(ty_canonical_cmp);
+            kept_negatives.sort_by(ty_canonical_cmp);
+        }
+
+        let mut result = positives;
+        for n in kept_negatives {
+            result.push(Ty::Neg(Box::new(n)));
+        }
+        if result.is_empty() {
+            Ty::Never
+        } else if result.len() == 1 {
+            result.pop().unwrap()
+        } else {
+            Ty::Intersection(result)
+        }
+    }
+
+    /// Computes set-theoretic type difference `a \ b` (`a & not b`) with
+    /// De Morgan expansion and bounded recursion depth.
+    pub fn subtract(a: &Ty, b: &Ty) -> Ty {
+        Self::subtract_depth(a, b, 0)
+    }
+
+    fn subtract_depth(a: &Ty, b: &Ty, depth: usize) -> Ty {
+        if matches!(a, Ty::Never) || a == b {
+            return Ty::Never;
+        }
+        if matches!(b, Ty::Never) {
+            return a.clone();
+        }
+        if concrete_strict_subtype(a, b) {
+            return Ty::Never;
+        }
+        if concrete_types_disjoint(a, b) {
+            return a.clone();
+        }
+        if depth >= MAX_SET_OP_DEPTH {
+            return Ty::intersection_depth(
+                alloc::vec![a.clone(), Ty::Neg(Box::new(b.clone()))],
+                depth,
+            );
+        }
+        match (a, b) {
+            (Ty::Union(ms), _) => {
+                let parts: Vec<Ty> = ms
+                    .iter()
+                    .map(|m| Self::subtract_depth(m, b, depth + 1))
+                    .collect();
+                Ty::union(parts)
+            }
+            (_, Ty::Union(ms)) => {
+                let mut cur = a.clone();
+                for m in ms {
+                    cur = Self::subtract_depth(&cur, m, depth + 1);
+                    if matches!(cur, Ty::Never) {
+                        return Ty::Never;
+                    }
+                }
+                cur
+            }
+            (_, Ty::Intersection(ms)) => {
+                // `A \ (B1 & B2) == (A \ B1) | (A \ B2)`.
+                let parts: Vec<Ty> = ms
+                    .iter()
+                    .map(|m| Self::subtract_depth(a, m, depth + 1))
+                    .collect();
+                Ty::union(parts)
+            }
+            (_, Ty::Neg(inner)) => {
+                // `A \ (not X) == A & X`.
+                Self::intersection_depth(alloc::vec![a.clone(), (**inner).clone()], depth + 1)
+            }
+            _ => Self::intersection_depth(
+                alloc::vec![a.clone(), Ty::Neg(Box::new(b.clone()))],
+                depth + 1,
+            ),
+        }
+    }
+}
+
+/// Returns `true` when `sub` is strictly contained in `sup` for concrete
+/// primitive/singleton types (e.g. `"a" < String`, `0 < Int`, `True < Bool`).
+pub fn concrete_strict_subtype(sub: &Ty, sup: &Ty) -> bool {
+    matches!(
+        (sub, sup),
+        (Ty::Singleton(SingletonTy::Bool(_)), Ty::Bool)
+            | (Ty::Singleton(SingletonTy::Int(_)), Ty::Int)
+            | (Ty::Singleton(SingletonTy::String(_)), Ty::String)
+    )
+}
+
+/// Returns `true` when two concrete non-variable types have provably empty
+/// intersection at runtime.
+pub fn concrete_types_disjoint(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (Ty::Never, _) | (_, Ty::Never) => true,
+        (Ty::Var(_), _)
+        | (_, Ty::Var(_))
+        | (Ty::Skolem(_, _), _)
+        | (_, Ty::Skolem(_, _))
+        | (Ty::Neg(_), _)
+        | (_, Ty::Neg(_))
+        | (Ty::Union(_), _)
+        | (_, Ty::Union(_))
+        | (Ty::Intersection(_), _)
+        | (_, Ty::Intersection(_)) => false,
+        (Ty::Singleton(s1), Ty::Singleton(s2)) => s1 != s2,
+        (Ty::Singleton(s), other) | (other, Ty::Singleton(s)) => &s.base_ty() != other,
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => xs.len() != ys.len(),
+        (Ty::Named(n1, _), Ty::Named(n2, _)) => n1 != n2,
+        _ => ty_head_tag(a) != ty_head_tag(b),
+    }
+}
+
+fn ty_head_tag(ty: &Ty) -> u8 {
+    match ty {
+        Ty::Unit => 1,
+        Ty::Bool => 2,
+        Ty::Int => 3,
+        Ty::Float => 4,
+        Ty::Rat => 5,
+        Ty::String => 6,
+        Ty::Bytes => 7,
+        Ty::FloatArray => 8,
+        Ty::Regex => 9,
+        Ty::Tuple(_) => 10,
+        Ty::List(_) => 11,
+        Ty::Map(_, _) => 12,
+        Ty::Set(_) => 13,
+        Ty::Function { .. } => 14,
+        Ty::Record(_) => 15,
+        Ty::Variant(_) => 16,
+        Ty::Named(_, _) => 17,
+        Ty::EffectHandle { .. } => 18,
+        _ => 0,
     }
 }
 
@@ -283,6 +685,10 @@ fn ty_discriminant(ty: &Ty) -> u8 {
         Ty::Skolem(_, _) => 18,
         Ty::Var(_) => 19,
         Ty::Union(_) => 20,
+        Ty::Never => 21,
+        Ty::Singleton(_) => 22,
+        Ty::Neg(_) => 23,
+        Ty::Intersection(_) => 24,
     }
 }
 
@@ -322,9 +728,14 @@ pub fn ty_canonical_cmp(a: &Ty, b: &Ty) -> core::cmp::Ordering {
         | (Ty::String, Ty::String)
         | (Ty::Bytes, Ty::Bytes)
         | (Ty::FloatArray, Ty::FloatArray)
-        | (Ty::Regex, Ty::Regex) => Ordering::Equal,
+        | (Ty::Regex, Ty::Regex)
+        | (Ty::Never, Ty::Never) => Ordering::Equal,
+        (Ty::Singleton(s1), Ty::Singleton(s2)) => s1.cmp(s2),
+        (Ty::Neg(a), Ty::Neg(b)) => ty_canonical_cmp(a, b),
         (Ty::Var(x), Ty::Var(y)) => x.cmp(y),
-        (Ty::Tuple(xs), Ty::Tuple(ys)) | (Ty::Union(xs), Ty::Union(ys)) => {
+        (Ty::Tuple(xs), Ty::Tuple(ys))
+        | (Ty::Union(xs), Ty::Union(ys))
+        | (Ty::Intersection(xs), Ty::Intersection(ys)) => {
             for (x, y) in xs.iter().zip(ys.iter()) {
                 let ord = ty_canonical_cmp(x, y);
                 if ord != Ordering::Equal {
@@ -585,6 +996,50 @@ impl PrettyPrinter {
             Ty::Bytes => "Bytes".to_string(),
             Ty::FloatArray => "F64Array".to_string(),
             Ty::Regex => "Regex".to_string(),
+            Ty::Never => "Never".to_string(),
+            Ty::Singleton(s) => match s {
+                SingletonTy::Bool(true) => "True".to_string(),
+                SingletonTy::Bool(false) => "False".to_string(),
+                SingletonTy::Int(n) => n.to_string(),
+                SingletonTy::String(text) => format_singleton_string(text),
+            },
+            Ty::Neg(inner) => {
+                let needs_parens = matches!(
+                    inner.as_ref(),
+                    Ty::Function { .. }
+                        | Ty::Union(_)
+                        | Ty::Intersection(_)
+                        | Ty::Neg(_)
+                        | Ty::Map(_, _)
+                        | Ty::Set(_)
+                ) || matches!(inner.as_ref(), Ty::Named(_, sub) if !sub.is_empty());
+                let rendered = self.fmt_ty(inner, false);
+                let out = if needs_parens {
+                    format!("not ({})", rendered)
+                } else {
+                    format!("not {}", rendered)
+                };
+                if parens_for_fn {
+                    format!("({})", out)
+                } else {
+                    out
+                }
+            }
+            Ty::Intersection(members) => {
+                let parts: Vec<String> = members
+                    .iter()
+                    .map(|m| match m {
+                        Ty::Neg(_) => self.fmt_ty(m, false),
+                        _ => self.fmt_ty(m, true),
+                    })
+                    .collect();
+                let rendered = parts.join(" & ");
+                if parens_for_fn {
+                    format!("({})", rendered)
+                } else {
+                    rendered
+                }
+            }
             Ty::Var(id) => self.name_ty_var(*id),
             Ty::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|t| self.fmt_ty(t, false)).collect();
@@ -595,7 +1050,12 @@ impl PrettyPrinter {
                 let fmt_arg = |printer: &mut Self, t: &Ty| {
                     let needs_parens = matches!(
                         t,
-                        Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_) | Ty::Union(_)
+                        Ty::Function { .. }
+                            | Ty::Map(_, _)
+                            | Ty::Set(_)
+                            | Ty::Union(_)
+                            | Ty::Intersection(_)
+                            | Ty::Neg(_)
                     ) || matches!(t, Ty::Named(_, sub) if !sub.is_empty());
                     let s = printer.fmt_ty(t, false);
                     if needs_parens {
@@ -611,7 +1071,12 @@ impl PrettyPrinter {
             Ty::Set(elem) => {
                 let needs_parens = matches!(
                     elem.as_ref(),
-                    Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_) | Ty::Union(_)
+                    Ty::Function { .. }
+                        | Ty::Map(_, _)
+                        | Ty::Set(_)
+                        | Ty::Union(_)
+                        | Ty::Intersection(_)
+                        | Ty::Neg(_)
                 ) || matches!(elem.as_ref(), Ty::Named(_, sub) if !sub.is_empty());
                 let es = self.fmt_ty(elem, false);
                 if needs_parens {
@@ -693,7 +1158,12 @@ impl PrettyPrinter {
                         .map(|a| {
                             let needs_parens = matches!(
                                 a,
-                                Ty::Function { .. } | Ty::Map(_, _) | Ty::Set(_) | Ty::Union(_)
+                                Ty::Function { .. }
+                                    | Ty::Map(_, _)
+                                    | Ty::Set(_)
+                                    | Ty::Union(_)
+                                    | Ty::Intersection(_)
+                                    | Ty::Neg(_)
                             ) || matches!(a, Ty::Named(_, sub) if !sub.is_empty());
                             let rendered = self.fmt_ty(a, false);
                             if needs_parens {
@@ -770,6 +1240,23 @@ fn alpha_name(idx: usize) -> String {
     }
 }
 
+fn format_singleton_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
     match ty {
         Ty::Unit
@@ -781,7 +1268,15 @@ fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
         | Ty::Bytes
         | Ty::FloatArray
         | Ty::Regex
+        | Ty::Never
+        | Ty::Singleton(_)
         | Ty::Var(_) => {}
+        Ty::Neg(inner) => count_eff_vars_in_ty(inner, counts),
+        Ty::Intersection(members) => {
+            for m in members {
+                count_eff_vars_in_ty(m, counts);
+            }
+        }
         Ty::Tuple(elems) => {
             for e in elems {
                 count_eff_vars_in_ty(e, counts);

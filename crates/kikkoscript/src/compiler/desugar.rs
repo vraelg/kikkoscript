@@ -291,6 +291,22 @@ impl Desugarer {
                 "Union type operator `|` is only valid inside type annotations (e.g. `Int | String`)",
                 &lhs.span,
             )),
+            Sugar::TypeIntersection(lhs, _) => Err(Syntax::error(
+                "Intersection type operator `&` is only valid inside type annotations (e.g. `String & not \"a\"`)",
+                &lhs.span,
+            )),
+            Sugar::TypeNot(inner) => Err(Syntax::error(
+                "Type negation `not T` is only valid inside type annotations",
+                &inner.span,
+            )),
+            Sugar::TypeReduce(is_inter) => Err(Syntax::error(
+                if is_inter {
+                    "Type reduction `[&]` is only valid inside type annotations"
+                } else {
+                    "Type reduction `[|]` is only valid inside type annotations"
+                },
+                span,
+            )),
             Sugar::TypeConstrained(lhs, _) => Err(Syntax::error(
                 "Trait constraint arrow `=>` is only valid inside type annotations or `impl` headers (e.g. `Describe a => a -> String`)",
                 &lhs.span,

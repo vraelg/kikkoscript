@@ -1030,6 +1030,40 @@ ids = mod {
 User-Id 99
 ```
 
+### Castagna Function Intersections (`A & B`), Negation (`not A`), Singletons & Raku `[&]`
+
+Explicit type annotations also support literal singleton types (`"a"`, `0`,
+`-1`, `True`, `False`), set negation (`not "a"`), binary intersections
+(`A & B`), and Raku-style prefix reductions (`[&]` and `[|]`):
+
+```kk
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | n if is-int n -> n != 0
+        | _   -> False
+    }
+
+t-str: True  = is-a "a"
+f-str: False = is-a "other"
+f-zero: False = is-a 0
+t-nz: True   = is-a 42
+assert-eq ((t-str, f-str, f-zero, t-nz), (True, False, False, True))
+```
+
+Violating any intersection arm (such as letting `Int & not 0` fall through to
+`| _ -> False`) is rejected at compile time with multi-span diagnostics
+pointing directly at the failing return expression, intercepting catch-all
+pattern, and violated signature arm:
+
+```kk,compile_fail
+is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    match s {
+        | "a" -> True
+        | _   -> False
+    }
+```
+
 ---
 
 ## 15. Embedding KikkoScript in Rust (`Host` API) & CLI Cheat Sheet

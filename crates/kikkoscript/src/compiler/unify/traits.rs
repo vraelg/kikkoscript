@@ -383,10 +383,19 @@ impl Unifier {
                 &decl.target.span,
             ));
         }
-        if matches!(decl.target.item, TypeExpr::Union(_)) {
+        if matches!(
+            decl.target.item,
+            TypeExpr::Union(_)
+                | TypeExpr::Intersection(_)
+                | TypeExpr::Neg(_)
+                | TypeExpr::Never
+                | TypeExpr::LitBool(_)
+                | TypeExpr::LitInt(_)
+                | TypeExpr::LitString(_)
+        ) {
             return Err(Syntax::error(
                 &format!(
-                    "Cannot implement trait `{}` directly for a union type; implement `{}` for each member type instead",
+                    "Cannot implement trait `{}` directly for a set-theoretic union, intersection, negation, or singleton type; implement `{}` for concrete base types instead",
                     decl.trait_name, decl.trait_name
                 ),
                 &decl.target.span,
@@ -1017,7 +1026,10 @@ impl Unifier {
     fn ty_mentions_var(&self, ty: &Ty, target: TyVarId) -> bool {
         match self.prune_ty(ty) {
             Ty::Var(id) => id == target,
-            Ty::Tuple(xs) | Ty::Union(xs) => xs.iter().any(|x| self.ty_mentions_var(x, target)),
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                xs.iter().any(|x| self.ty_mentions_var(x, target))
+            }
+            Ty::Neg(inner) => self.ty_mentions_var(&inner, target),
             Ty::List(e) | Ty::Set(e) => self.ty_mentions_var(&e, target),
             Ty::Map(k, v) => self.ty_mentions_var(&k, target) || self.ty_mentions_var(&v, target),
             Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
@@ -1035,7 +1047,10 @@ impl Unifier {
     fn ty_has_unbound_var(&self, ty: &Ty) -> bool {
         match self.prune_ty(ty) {
             Ty::Var(_) => true,
-            Ty::Tuple(xs) | Ty::Union(xs) => xs.iter().any(|x| self.ty_has_unbound_var(x)),
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                xs.iter().any(|x| self.ty_has_unbound_var(x))
+            }
+            Ty::Neg(inner) => self.ty_has_unbound_var(&inner),
             Ty::List(e) | Ty::Set(e) => self.ty_has_unbound_var(&e),
             Ty::Map(k, v) => self.ty_has_unbound_var(&k) || self.ty_has_unbound_var(&v),
             Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
@@ -1104,11 +1119,12 @@ fn collect_type_expr_vars(te: &TypeExpr, out: &mut Vec<SharedSymbol>) {
                 out.push(*sym);
             }
         }
-        TypeExpr::Tuple(xs) | TypeExpr::Union(xs) => {
+        TypeExpr::Tuple(xs) | TypeExpr::Union(xs) | TypeExpr::Intersection(xs) => {
             for x in xs {
                 collect_type_expr_vars(&x.item, out);
             }
         }
+        TypeExpr::Neg(inner) => collect_type_expr_vars(&inner.item, out),
         TypeExpr::List(inner) => collect_type_expr_vars(&inner.item, out),
         TypeExpr::Record { fields, .. } => {
             for (_, f) in fields {
@@ -1130,6 +1146,10 @@ fn collect_type_expr_vars(te: &TypeExpr, out: &mut Vec<SharedSymbol>) {
         | TypeExpr::Float
         | TypeExpr::Bool
         | TypeExpr::String
+        | TypeExpr::Never
+        | TypeExpr::LitBool(_)
+        | TypeExpr::LitInt(_)
+        | TypeExpr::LitString(_)
         | TypeExpr::Wildcard => {}
     }
 }

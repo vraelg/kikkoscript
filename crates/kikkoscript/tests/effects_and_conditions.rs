@@ -1690,6 +1690,104 @@ scope (s -> {{
 }
 
 #[test]
+fn tcp_allowlist_drops_sockets_immediately_on_budget_abort_across_reused_host() {
+    use kikkoscript::{Host, HostError};
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+
+    const RUNS: usize = 70; // strictly exceeds MAX_SOCKETS (64)
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback TCP listener");
+    let port = listener.local_addr().unwrap().port();
+    let eof_observed = Arc::new(AtomicUsize::new(0));
+    let eof_server = Arc::clone(&eof_observed);
+
+    let server = thread::spawn(move || {
+        for _ in 0..RUNS {
+            let (mut stream, _) = listener.accept().expect("accept guest connection");
+            let mut buf = [0u8; 16];
+            // Peer must observe EOF promptly when the aborted fiber drops its handle.
+            let n = stream.read(&mut buf).expect("read until EOF");
+            assert_eq!(n, 0, "expected clean EOF after fiber RAII drop");
+            eof_server.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Single long-lived Host reused across 70 hostile runs that exhaust budget
+    // (skipping untrusted guest `defer`) without ever calling `Tcp-Close`.
+    let mut host = Host::sandbox(2_000)
+        .with_tcp_allowlist(["127.0.0.1"])
+        .with_user_data("not-a-socket", 42_u64);
+
+    let hostile_src = format!(
+        r#"
+effect Tcp-Open
+effect Tcp-Close
+
+match (Tcp-Open {{ host: "127.0.0.1", port: {port} }}) {{
+    | Err reason -> raise (Open-Failed reason)
+    | Ok fd -> {{
+        defer (Tcp-Close fd)
+        spin = n -> spin (n + 1)
+        spin 0
+    }}
+}}
+"#
+    );
+    let bc = host
+        .compile_bytecode(kikkoscript::Source::source(&hostile_src))
+        .expect("hostile script compiles");
+
+    for run_idx in 0..RUNS {
+        let err = host
+            .run_bytecode(bc.clone())
+            .expect_err("hostile loop must abort on step budget");
+        match err {
+            HostError::Runtime(trace) => {
+                assert_eq!(
+                    trace.kind(),
+                    "Budget",
+                    "run {} must hit Budget (skipping untrusted defer), got: {}",
+                    run_idx,
+                    trace
+                );
+            }
+            other => panic!("run {} expected Runtime Budget error, got {:?}", run_idx, other),
+        }
+    }
+
+    // Wait for the server thread WHILE `host` is still alive: all 70 OS sockets
+    // must already have closed via per-Fiber Rust RAII without dropping `host`.
+    server.join().unwrap();
+    assert_eq!(eof_observed.load(Ordering::SeqCst), RUNS);
+
+    // Forged / wrong-type UserDataHandle must be rejected cleanly by Tcp-Write and Tcp-Try-Read.
+    let forged_src = r#"
+effect Tcp-Write
+effect Tcp-Try-Read
+
+w = Tcp-Write { handle: not-a-socket, data: "hi" }
+r = Tcp-Try-Read { handle: not-a-socket, max-bytes: 16 }
+(w, r)
+"#;
+    let (write_res, read_res): (Result<i64, String>, kikkoscript::Data) = host
+        .eval_str_as(forged_src)
+        .expect("forged handle checks should return clean errors");
+    assert!(write_res.unwrap_err().contains("Invalid TCP handle"));
+    assert_eq!(
+        read_res,
+        kikkoscript::Data::label(
+            "Tcp-Err",
+            kikkoscript::Data::string("Invalid TCP handle")
+        )
+    );
+}
+
+#[test]
 fn rounds_1_and_2_tail_resumptive_prompt_defer_and_warning_isolation() {
     use kikkoscript::{compile_with_prelude_checked, Host};
 

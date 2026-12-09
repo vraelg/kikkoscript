@@ -218,6 +218,14 @@ impl Unifier {
 
             (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2 => Ok(()),
 
+            (Ty::Never, Ty::Never) => Ok(()),
+            (Ty::Singleton(s1), Ty::Singleton(s2)) if s1 == s2 => Ok(()),
+            (Ty::Neg(a), Ty::Neg(b)) => self.unify(&a, &b, span),
+            (Ty::Intersection(i1), Ty::Intersection(i2)) => {
+                self.check_subtype(&Ty::Intersection(i1.clone()), &Ty::Intersection(i2.clone()), span)?;
+                self.check_subtype(&Ty::Intersection(i2), &Ty::Intersection(i1), span)
+            }
+
             (Ty::Union(u1), Ty::Union(u2)) => {
                 for m in &u1 {
                     self.check_subtype(m, &Ty::Union(u2.clone()), span)?;
@@ -285,6 +293,11 @@ impl Unifier {
         }
 
         // Validate constraint kind (`Addable` / `Numeric` / `Fractional`) against concrete type.
+        let target = if var_kind != VarKind::Any {
+            self.widen_singleton_or_refinement(&target)
+        } else {
+            target
+        };
         match var_kind {
             VarKind::Any => {}
             VarKind::Fractional => match &target {
@@ -403,8 +416,11 @@ impl Unifier {
                 self.occurs_and_adjust_ty(target_var, target_level, &arg, span)?;
                 self.occurs_and_adjust_ty(target_var, target_level, &ret, span)
             }
-            Ty::Skolem(_, _) => Ok(()),
-            Ty::Union(members) => {
+            Ty::Skolem(_, _) | Ty::Never | Ty::Singleton(_) => Ok(()),
+            Ty::Neg(inner) => {
+                self.occurs_and_adjust_ty(target_var, target_level, &inner, span)
+            }
+            Ty::Union(members) | Ty::Intersection(members) => {
                 for m in &members {
                     self.occurs_and_adjust_ty(target_var, target_level, m, span)?;
                 }
@@ -430,7 +446,10 @@ impl Unifier {
             | Ty::Bytes
             | Ty::FloatArray
             | Ty::Regex
+            | Ty::Never
+            | Ty::Singleton(_)
             | Ty::Skolem(_, _) => Ok(()),
+            Ty::Neg(inner) => self.occurs_row_in_ty(target_row, target_level, &inner, span),
             Ty::Var(id) => {
                 self.lower_ty_var_level(id, target_level);
                 Ok(())
@@ -493,7 +512,7 @@ impl Unifier {
                 self.occurs_row_in_ty(target_row, target_level, &arg, span)?;
                 self.occurs_row_in_ty(target_row, target_level, &ret, span)
             }
-            Ty::Union(members) => {
+            Ty::Union(members) | Ty::Intersection(members) => {
                 for m in &members {
                     self.occurs_row_in_ty(target_row, target_level, m, span)?;
                 }

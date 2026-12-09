@@ -14,16 +14,16 @@ use crate::{
         data::Builtin,
         lit::Lit,
         span::{Span, Spanned},
-        ty::{EffectRow, FieldRow, Scheme, Ty, VarKind},
+        ty::{EffectRow, FieldRow, Scheme, SingletonTy, Ty, VarKind},
     },
     compat::*,
     compiler::{
         exhaust::{self, ArmGuardKind},
-        syntax::Syntax,
+        syntax::{Note, Syntax},
     },
     construct::{
         symbol::{SharedSymbol, UniqueSymbol},
-        tree::{Base, BinOp, MatchArm, Pattern, ScopedLambda, TypeExpr, SST},
+        tree::{Base, BinOp, MatchArm, Pattern, ScopedLambda, TypeExpr, UnaryOp, SST},
     },
 };
 
@@ -73,7 +73,7 @@ impl Variance {
 }
 
 use super::{
-    TypeDef, Unifier, MAX_HYBRID_BACKTRACK_DEPTH, MAX_HYBRID_CHECK_DEPTH,
+    IntersectionArmCtx, TypeDef, Unifier, MAX_HYBRID_BACKTRACK_DEPTH, MAX_HYBRID_CHECK_DEPTH,
     MAX_HYBRID_SUBTYPE_DEPTH, MAX_UNIFY_STEPS,
 };
 
@@ -131,6 +131,21 @@ impl TypePred {
             TypePred::Bytes => "Bytes",
             TypePred::FloatArray => "F64Array",
             TypePred::Regex => "Regex",
+        }
+    }
+
+    pub(super) fn primitive_ty(self) -> Option<Ty> {
+        match self {
+            TypePred::Unit => Some(Ty::Unit),
+            TypePred::Int => Some(Ty::Int),
+            TypePred::Float => Some(Ty::Float),
+            TypePred::Rat => Some(Ty::Rat),
+            TypePred::Bool => Some(Ty::Bool),
+            TypePred::String => Some(Ty::String),
+            TypePred::Bytes => Some(Ty::Bytes),
+            TypePred::FloatArray => Some(Ty::FloatArray),
+            TypePred::Regex => Some(Ty::Regex),
+            TypePred::List | TypePred::Record | TypePred::Map | TypePred::Set => None,
         }
     }
 }
@@ -248,10 +263,15 @@ impl Unifier {
         }
     }
 
-    /// Returns `true` if `ty` (after pruning links) contains any `Ty::Union`.
+    /// Returns `true` if `ty` (after pruning links) contains any set-theoretic
+    /// construct (`Union`, `Intersection`, `Neg`, `Singleton`, or `Never`).
     pub(super) fn ty_contains_union(&self, ty: &Ty) -> bool {
         match self.prune_ty(ty) {
-            Ty::Union(_) => true,
+            Ty::Union(_)
+            | Ty::Intersection(_)
+            | Ty::Neg(_)
+            | Ty::Singleton(_)
+            | Ty::Never => true,
             Ty::Tuple(xs) => xs.iter().any(|x| self.ty_contains_union(x)),
             Ty::List(e) | Ty::Set(e) => self.ty_contains_union(&e),
             Ty::Map(k, v) => self.ty_contains_union(&k) || self.ty_contains_union(&v),
@@ -273,11 +293,74 @@ impl Unifier {
         }
     }
 
+    /// Widens a singleton literal (`"a"`, `0`, `True`) or cofinite refinement
+    /// (`String & not "a"`, `Int & not 0`) to its primitive base type for
+    /// arithmetic/equality/comparison operator checks.
+    pub(super) fn widen_singleton_or_refinement(&self, ty: &Ty) -> Ty {
+        match self.prune_ty(ty) {
+            Ty::Singleton(s) => s.base_ty(),
+            Ty::Intersection(members) => {
+                let positives: Vec<Ty> = members
+                    .iter()
+                    .filter(|m| !matches!(m, Ty::Neg(_)))
+                    .cloned()
+                    .collect();
+                if positives.len() == 1 {
+                    self.widen_singleton_or_refinement(&positives[0])
+                } else {
+                    Ty::Intersection(members)
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Recursively widens singletons and cofinite refinements (`"a"` -> `String`,
+    /// `True` -> `Bool`, `Int & not 0` -> `Int`) in covariant positions so a
+    /// subtype argument can soundly satisfy an invariant HM polymorphic callee
+    /// such as `assert-eq : (a, a) -> ()` when exact unification fails.
+    pub(super) fn widen_set_types_deep(&self, ty: &Ty) -> Ty {
+        match self.prune_ty(ty) {
+            Ty::Singleton(s) => s.base_ty(),
+            Ty::Intersection(members) => {
+                let positives: Vec<Ty> = members
+                    .iter()
+                    .filter(|m| !matches!(m, Ty::Neg(_)))
+                    .cloned()
+                    .collect();
+                if positives.len() == 1 {
+                    self.widen_set_types_deep(&positives[0])
+                } else {
+                    Ty::Intersection(members)
+                }
+            }
+            Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| self.widen_set_types_deep(x)).collect()),
+            Ty::List(e) => Ty::List(Box::new(self.widen_set_types_deep(&e))),
+            Ty::Set(e) => Ty::Set(Box::new(self.widen_set_types_deep(&e))),
+            Ty::Map(k, v) => Ty::Map(
+                Box::new(self.widen_set_types_deep(&k)),
+                Box::new(self.widen_set_types_deep(&v)),
+            ),
+            Ty::Record(row) => {
+                let (fields, tail) = self.flatten_field_row(&row);
+                let mapped = fields
+                    .into_iter()
+                    .map(|(k, v)| (k, self.widen_set_types_deep(&v)))
+                    .collect();
+                Ty::Record(FieldRow::from_fields(mapped, tail))
+            }
+            other => other,
+        }
+    }
+
     /// Returns `true` if `ty` contains any function with a closed (exact) effect row
     /// (`/ {}`, `/ <>`, `/ <Ask>`), which requires covariant effect-row checking.
     pub(super) fn ty_has_closed_effect(&self, ty: &Ty) -> bool {
         match self.prune_ty(ty) {
-            Ty::Union(ms) => ms.iter().any(|m| self.ty_has_closed_effect(m)),
+            Ty::Union(ms) | Ty::Intersection(ms) => {
+                ms.iter().any(|m| self.ty_has_closed_effect(m))
+            }
+            Ty::Neg(inner) => self.ty_has_closed_effect(&inner),
             Ty::Tuple(xs) => xs.iter().any(|x| self.ty_has_closed_effect(x)),
             Ty::List(e) | Ty::Set(e) => self.ty_has_closed_effect(&e),
             Ty::Map(k, v) => self.ty_has_closed_effect(&k) || self.ty_has_closed_effect(&v),
@@ -402,11 +485,11 @@ impl Unifier {
     fn ty_matches_pred(&self, ty: &Ty, pred: TypePred) -> bool {
         match (self.prune_ty(ty), pred) {
             (Ty::Unit, TypePred::Unit) => true,
-            (Ty::Int, TypePred::Int) => true,
+            (Ty::Int | Ty::Singleton(SingletonTy::Int(_)), TypePred::Int) => true,
             (Ty::Float, TypePred::Float) => true,
             (Ty::Rat, TypePred::Rat) => true,
-            (Ty::Bool, TypePred::Bool) => true,
-            (Ty::String, TypePred::String) => true,
+            (Ty::Bool | Ty::Singleton(SingletonTy::Bool(_)), TypePred::Bool) => true,
+            (Ty::String | Ty::Singleton(SingletonTy::String(_)), TypePred::String) => true,
             (Ty::List(_), TypePred::List) => true,
             (Ty::Record(_), TypePred::Record) => true,
             (Ty::Map(_, _), TypePred::Map) => true,
@@ -414,8 +497,90 @@ impl Unifier {
             (Ty::Bytes, TypePred::Bytes) => true,
             (Ty::FloatArray, TypePred::FloatArray) => true,
             (Ty::Regex, TypePred::Regex) => true,
+            (Ty::Intersection(members), p) => members
+                .iter()
+                .any(|m| !matches!(m, Ty::Neg(_)) && self.ty_matches_pred(m, p)),
             _ => false,
         }
+    }
+
+    /// Formats a pinpointed set-theoretic type mismatch diagnostic. When
+    /// checking inside a Castagna function intersection arm, names the exact
+    /// failing arm index/signature, active narrowed input domain, and returned
+    /// vs. expected type so the mistake is immediately actionable.
+    pub(super) fn format_set_mismatch(&self, actual: &Ty, expected: &Ty, span: &Span) -> Syntax {
+        let act_res = self.resolve_ty(actual);
+        let exp_res = self.resolve_ty(expected);
+        let precision_hint = match (&act_res, &exp_res) {
+            (Ty::Bool, Ty::Singleton(SingletonTy::Bool(b))) => format!(
+                " (cannot prove value is always `{}`)",
+                if *b { "True" } else { "False" }
+            ),
+            (Ty::Int, Ty::Singleton(SingletonTy::Int(n))) => {
+                format!(" (cannot prove integer is always `{}`)", n)
+            }
+            (Ty::String, Ty::Singleton(SingletonTy::String(_))) => {
+                format!(" (cannot prove string is always `{}`)", exp_res)
+            }
+            _ => String::new(),
+        };
+        if let Some(ref ctx) = self.intersection_arm_ctx {
+            let input_label = match (&ctx.param_name, &ctx.active_input) {
+                (Some(name), Some(inp)) => format!("`{} : {}`", name, self.resolve_ty(inp)),
+                (None, Some(inp)) => format!("`{}`", self.resolve_ty(inp)),
+                _ => String::new(),
+            };
+            let input_desc = if input_label.is_empty() {
+                String::new()
+            } else {
+                format!("for input {}, ", input_label)
+            };
+            let reason = format!(
+                "Intersection arm {} of {} `{}` failed: {}branch returns `{}` instead of expected `{}`{}",
+                ctx.arm_index,
+                ctx.total_arms,
+                ctx.arm_sig,
+                input_desc,
+                act_res,
+                exp_res,
+                precision_hint
+            );
+            let primary_hint = format!(
+                "returns `{}`{} (expected `{}`)",
+                act_res,
+                if input_label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" when input is {}", input_label)
+                },
+                exp_res
+            );
+            let mut err = Syntax::error_with_note(&reason, Note::new_with_hint(&primary_hint, span));
+            if let Some(ref pat_span) = ctx.catchall_pat_span {
+                if !input_label.is_empty() {
+                    let pat_hint = format!(
+                        "catch-all pattern intercepted {}; handle it in an earlier match arm",
+                        input_label
+                    );
+                    err = err.add_note(Note::new_with_hint(&pat_hint, pat_span));
+                }
+            }
+            if let Some(ref arm_span) = ctx.arm_span {
+                let sig_hint = format!(
+                    "required by intersection arm {} of {} `{}`",
+                    ctx.arm_index, ctx.total_arms, ctx.arm_sig
+                );
+                err = err.add_note(Note::new_with_hint(&sig_hint, arm_span));
+            }
+            return err;
+        }
+        Syntax::error(
+            &format!(
+                "Type mismatch: expected `{}`, found `{}`{}",
+                exp_res, act_res, precision_hint
+            ),
+            span,
+        )
     }
 
     fn partition_union_by_pred(&self, members: &[Ty], pred: TypePred) -> (Vec<Ty>, Vec<Ty>) {
@@ -475,11 +640,27 @@ impl Unifier {
         let b = self.prune_ty(expected);
 
         match (a, b) {
-            // Passing a union into a polymorphic type variable (`is-int x`, `to-string x`, `id x`):
-            // bind directly (`bind_ty_var` still rejects `Addable`/`Numeric`/`Fractional` vars).
-            (Ty::Union(lhs_members), Ty::Var(v)) => {
-                self.unify(&Ty::Union(lhs_members), &Ty::Var(v), span)
+            // Bottom type `Never` is a subtype of every type.
+            (Ty::Never, _) => Ok(()),
+            (lhs, Ty::Never) => Err(self.format_set_mismatch(&lhs, &Ty::Never, span)),
+
+            // Right intersection: `lhs` must satisfy EVERY member of `rhs_members`.
+            (lhs, Ty::Intersection(rhs_members)) => {
+                if let Ty::Var(_) = lhs {
+                    return self.unify(&lhs, &Ty::Intersection(rhs_members), span);
+                }
+                for m in &rhs_members {
+                    self.check_subtype(&lhs, m, span)?;
+                }
+                Ok(())
             }
+
+            // Passing a union/singleton/negation/intersection into a polymorphic type variable:
+            // bind directly (`bind_ty_var` validates `Addable`/`Numeric`/`Fractional` vars).
+            (lhs @ (Ty::Union(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Singleton(_)), Ty::Var(v)) => {
+                self.unify(&lhs, &Ty::Var(v), span)
+            }
+
             // Left union: EVERY member of `lhs_members` must satisfy `rhs`.
             (Ty::Union(lhs_members), rhs) => {
                 for m in &lhs_members {
@@ -487,12 +668,87 @@ impl Unifier {
                 }
                 Ok(())
             }
-            // Right union: `lhs` must satisfy at least one member of `rhs_members`.
-            // Uses two-pass transactional WAM-trail backtracking:
-            //   Pass 1 (`strict_effect_match = true`): prefers non-polluting exact
-            //     effect matches so an open-row callback `<Eff-B | e>` matches
-            //     `Cb-B` instead of greedily mutating to absorb `Cb-A`.
-            //   Pass 2 (`strict_effect_match = false`): general covariant fallback.
+
+            // Literal singletons: `"a" <: "a"`, `"a" <: String`, `0 <: Int`, `True <: Bool`.
+            (Ty::Singleton(s1), Ty::Singleton(s2)) => {
+                if s1 == s2 {
+                    Ok(())
+                } else {
+                    Err(self.format_set_mismatch(
+                        &Ty::Singleton(s1),
+                        &Ty::Singleton(s2),
+                        span,
+                    ))
+                }
+            }
+            (Ty::Singleton(s), rhs) if s.base_ty() == rhs => Ok(()),
+            (lhs @ (Ty::Bool | Ty::Int | Ty::String), rhs @ Ty::Singleton(_)) => {
+                Err(self.format_set_mismatch(&lhs, &rhs, span))
+            }
+
+            // Contravariant negation: `not A <: not B` iff `B <: A`.
+            (Ty::Neg(a), Ty::Neg(b)) => self.check_subtype(&b, &a, span),
+            // Right negation: `lhs <: not inner` iff `lhs & inner == Never`.
+            (lhs, Ty::Neg(inner)) => {
+                let res_lhs = self.resolve_ty(&lhs);
+                let res_inner = self.resolve_ty(&inner);
+                let overlap = Ty::intersection(vec![res_lhs.clone(), res_inner.clone()]);
+                if matches!(overlap, Ty::Never) {
+                    Ok(())
+                } else {
+                    Err(Syntax::error(
+                        &format!(
+                            "Type mismatch: `{}` violates `{}` (overlapping slice: `{}`)",
+                            res_lhs,
+                            Ty::neg(res_inner),
+                            overlap
+                        ),
+                        span,
+                    ))
+                }
+            }
+
+            // Castagna arrow-intersection subtyping:
+            // `(A1 -> B1) & ... & (An -> Bn) <: (A -> B / eff)` when `A` is covered
+            // by `A1 | ... | An` and the resulting output `<: B`.
+            (
+                Ty::Intersection(lhs_members),
+                Ty::Function {
+                    arg: a2,
+                    ret: r2,
+                    effect: e2,
+                },
+            ) if lhs_members
+                .iter()
+                .all(|m| matches!(self.prune_ty(m), Ty::Function { .. })) =>
+            {
+                let out_ty =
+                    self.apply_intersection_arrows(&lhs_members, &a2, &e2, span, span)?;
+                self.check_subtype(&out_ty, &r2, span)
+            }
+
+            // Left intersection: holds if `lhs \ rhs == Never` or any conjunct `<: rhs`.
+            (Ty::Intersection(lhs_members), rhs) => {
+                let res_lhs = self.resolve_ty(&Ty::Intersection(lhs_members.clone()));
+                let res_rhs = self.resolve_ty(&rhs);
+                if matches!(Ty::subtract(&res_lhs, &res_rhs), Ty::Never) {
+                    return Ok(());
+                }
+                for m in &lhs_members {
+                    let mark = self.begin_trail();
+                    if self.check_subtype(m, &rhs, span).is_ok() {
+                        self.commit_trail(mark);
+                        return Ok(());
+                    }
+                    self.rollback_trail(mark);
+                }
+                Err(self.format_set_mismatch(&res_lhs, &res_rhs, span))
+            }
+
+            // Right union: `lhs` must satisfy at least one member of `rhs_members`,
+            // OR have empty set-theoretic residual `lhs \ Union(rhs_members) == Never`
+            // (covering `Bool <: True | False`, `String <: "a" | (String & not "a")`,
+            // and `Int <: 0 | (Int & not 0)`).
             (lhs, Ty::Union(rhs_members)) => {
                 if let Ty::Var(_) = lhs {
                     return self.unify(&lhs, &Ty::Union(rhs_members), span);
@@ -537,11 +793,25 @@ impl Unifier {
                 if matched {
                     Ok(())
                 } else {
+                    // Exact Castagna subtraction fallback for finite/partitioned domains.
+                    let res_lhs = self.resolve_ty(&lhs);
+                    let res_rhs = self.resolve_ty(&Ty::Union(rhs_members.clone()));
+                    let residual = Ty::subtract(&res_lhs, &res_rhs);
+                    if matches!(residual, Ty::Never) {
+                        return Ok(());
+                    }
+                    if self.intersection_arm_ctx.is_some() {
+                        return Err(self.format_set_mismatch(&res_lhs, &res_rhs, span));
+                    }
+                    let extra = if residual != res_lhs {
+                        format!(" (uncovered slice: `{}`)", residual)
+                    } else {
+                        String::new()
+                    };
                     Err(Syntax::error(
                         &format!(
-                            "Type mismatch: `{}` is not a member of union `{}`",
-                            self.resolve_ty(&lhs),
-                            self.resolve_ty(&Ty::Union(rhs_members))
+                            "Type mismatch: `{}` is not a member of union `{}`{}",
+                            res_lhs, res_rhs, extra
                         ),
                         span,
                     ))
@@ -818,6 +1088,10 @@ impl Unifier {
             | TypeExpr::Float
             | TypeExpr::Bool
             | TypeExpr::String
+            | TypeExpr::Never
+            | TypeExpr::LitBool(_)
+            | TypeExpr::LitInt(_)
+            | TypeExpr::LitString(_)
             | TypeExpr::Wildcard => {}
             TypeExpr::Var(sym) => {
                 if let Some(&idx) = param_map.get(sym) {
@@ -827,7 +1101,17 @@ impl Unifier {
             TypeExpr::Constrained { ty, .. } => {
                 self.collect_type_expr_variance(&ty.item, polarity, param_map, table, out, depth + 1);
             }
-            TypeExpr::Tuple(elems) | TypeExpr::Union(elems) => {
+            TypeExpr::Neg(inner) => {
+                self.collect_type_expr_variance(
+                    &inner.item,
+                    polarity.flip(),
+                    param_map,
+                    table,
+                    out,
+                    depth + 1,
+                );
+            }
+            TypeExpr::Tuple(elems) | TypeExpr::Union(elems) | TypeExpr::Intersection(elems) => {
                 for e in elems {
                     self.collect_type_expr_variance(&e.item, polarity, param_map, table, out, depth + 1);
                 }
@@ -1017,6 +1301,104 @@ impl Unifier {
             (SST::ScopedRestart(sr), _) => {
                 let _ = self.infer_restart_with_expected(sr, Some(&exp), eff)?;
                 Ok(())
+            }
+            (
+                SST::ScopedLambda(ScopedLambda { arg, body, .. }),
+                Ty::Intersection(arms),
+            ) if arms
+                .iter()
+                .all(|m| matches!(self.prune_ty(m), Ty::Function { .. })) =>
+            {
+                let param_name = match &arg.item {
+                    Pattern::Symbol(sym) => self.symbol_names.get(sym).cloned(),
+                    Pattern::Typed(inner, _) => match &inner.item {
+                        Pattern::Symbol(sym) => self.symbol_names.get(sym).cloned(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let arm_spans = self.pending_inter_arm_spans.take();
+                let total_arms = arms.len();
+                let mut failures: Vec<Syntax> = Vec::new();
+                for (idx, arm) in arms.iter().enumerate() {
+                    let Ty::Function {
+                        arg: exp_arg,
+                        ret: exp_ret,
+                        effect: exp_eff,
+                    } = self.prune_ty(arm)
+                    else {
+                        unreachable!()
+                    };
+                    let arm_sig = format!("{}", self.resolve_ty(arm));
+                    let arm_span = arm_spans.as_ref().and_then(|v| v.get(idx)).cloned();
+                    let prev_ctx = self.intersection_arm_ctx.replace(IntersectionArmCtx {
+                        arm_index: idx + 1,
+                        total_arms,
+                        arm_sig: arm_sig.clone(),
+                        arm_span: arm_span.clone(),
+                        param_name: param_name.clone(),
+                        active_input: Some(self.resolve_ty(&exp_arg)),
+                        catchall_pat_span: None,
+                    });
+                    let mark = self.begin_trail();
+                    let saved_env = self.env.clone();
+                    let saved_mut_contracts = self.mut_sym_contracts.clone();
+                    self.push_ann_scope(HashMap::new());
+                    let arm_res = (|| -> Result<(), Syntax> {
+                        let mut bound = Vec::new();
+                        self.bind_pattern(arg, &exp_arg, &mut bound, false)?;
+                        self.attach_pattern_typed_contracts(arg, &exp_eff)?;
+                        for (sym, ty) in bound {
+                            self.env.insert(sym, Scheme::mono(ty));
+                        }
+                        self.check_expr(body, &exp_ret, &exp_eff)
+                    })();
+                    self.env = saved_env;
+                    self.mut_sym_contracts = saved_mut_contracts;
+                    self.pop_ann_scope();
+                    self.intersection_arm_ctx = prev_ctx;
+                    match arm_res {
+                        Ok(()) => self.commit_trail(mark),
+                        Err(mut err) => {
+                            self.rollback_trail(mark);
+                            if !err.reason.starts_with("Intersection arm ") {
+                                err.reason = format!(
+                                    "Intersection arm {} of {} `{}` failed: {}",
+                                    idx + 1,
+                                    total_arms,
+                                    arm_sig,
+                                    err.reason
+                                );
+                                if let Some(ref sp) = arm_span {
+                                    err = err.add_note(Note::new_with_hint(
+                                        &format!(
+                                            "required by intersection arm {} of {} `{}`",
+                                            idx + 1,
+                                            total_arms,
+                                            arm_sig
+                                        ),
+                                        sp,
+                                    ));
+                                }
+                            }
+                            failures.push(err);
+                        }
+                    }
+                }
+                if failures.is_empty() {
+                    Ok(())
+                } else if failures.len() == 1 {
+                    Err(failures.pop().unwrap())
+                } else {
+                    let mut primary = failures.remove(0);
+                    let extra: Vec<String> = failures
+                        .into_iter()
+                        .take(3)
+                        .map(|e| e.reason)
+                        .collect();
+                    primary.reason = format!("{}\n  ; also: {}", primary.reason, extra.join("\n  ; also: "));
+                    Err(primary)
+                }
             }
             (
                 SST::ScopedLambda(ScopedLambda { arg, body, .. }),
@@ -1335,7 +1717,14 @@ impl Unifier {
                         .contract_ascribe_sites
                         .insert(expr.span.key(), checks);
                 }
-                self.check_expr(inner, &ann_ty, eff)?;
+                let prev_spans = self.pending_inter_arm_spans.take();
+                if let TypeExpr::Intersection(arm_exprs) = &ty_expr.item {
+                    self.pending_inter_arm_spans =
+                        Some(arm_exprs.iter().map(|a| a.span.clone()).collect());
+                }
+                let check_res = self.check_expr(inner, &ann_ty, eff);
+                self.pending_inter_arm_spans = prev_spans;
+                check_res?;
                 self.check_subtype(&ann_ty, &exp, &ty_expr.span)
             }
             // When checking a compound expression directly against a top-level
@@ -1391,9 +1780,189 @@ impl Unifier {
                 }
             }
             _ => {
-                let actual = self.infer(expr, eff)?;
+                let actual = self.refine_expr_ty_shallow(expr, eff)?;
                 self.check_subtype(&actual, &exp, &expr.span)
             }
+        }
+    }
+
+    /// Computes a precise set-theoretic type for literals, unary `-n`,
+    /// static singleton equality/inequality (`n != 0`, `s == "a"`), and
+    /// boolean `not` when checking against set-theoretic annotations or
+    /// calling intersection functions. Falls back to standard HM `infer`
+    /// everywhere else so ordinary inference is unaffected.
+    pub(super) fn refine_expr_ty_shallow(
+        &mut self,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        match &expr.item {
+            SST::Base(Base::Lit(Lit::Boolean(b))) => Ok(Ty::singleton_bool(*b)),
+            SST::Base(Base::Lit(Lit::Integer(n))) => Ok(Ty::singleton_int(*n)),
+            SST::Base(Base::Lit(Lit::String(s))) => Ok(Ty::singleton_str(s.clone())),
+            SST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => {
+                if let SST::Base(Base::Lit(Lit::Integer(n))) = &inner.item {
+                    if let Some(neg) = n.checked_neg() {
+                        return Ok(Ty::singleton_int(neg));
+                    }
+                }
+                self.infer(expr, eff)
+            }
+            SST::Base(Base::Block(stmts)) if stmts.len() == 1 => {
+                self.refine_expr_ty_shallow(&stmts[0], eff)
+            }
+            SST::Base(Base::BinOp(op @ (BinOp::Equal | BinOp::NotEqual), left, right)) => {
+                let lt = self.refine_expr_ty_shallow(left, eff)?;
+                let rt = self.refine_expr_ty_shallow(right, eff)?;
+                let w_lt = self.widen_singleton_or_refinement(&lt);
+                let w_rt = self.widen_singleton_or_refinement(&rt);
+                self.unify(&w_lt, &w_rt, &expr.span)?;
+                let r_lt = self.resolve_ty(&lt);
+                let r_rt = self.resolve_ty(&rt);
+                let is_eq = matches!(op, BinOp::Equal);
+                if let (Ty::Singleton(s1), Ty::Singleton(s2)) = (&r_lt, &r_rt) {
+                    let holds = if is_eq { s1 == s2 } else { s1 != s2 };
+                    return Ok(Ty::singleton_bool(holds));
+                }
+                if matches!(Ty::intersection(vec![r_lt, r_rt]), Ty::Never) {
+                    return Ok(Ty::singleton_bool(!is_eq));
+                }
+                Ok(Ty::Bool)
+            }
+            SST::Base(Base::Call(fun, arg))
+                if matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.symbol_names.get(s).is_some_and(|n| n == "not")) =>
+            {
+                let arg_ty = self.refine_expr_ty_shallow(arg, eff)?;
+                let w_arg = self.widen_singleton_or_refinement(&arg_ty);
+                self.unify(&w_arg, &Ty::Bool, &arg.span)?;
+                if let Ty::Singleton(SingletonTy::Bool(b)) = self.resolve_ty(&arg_ty) {
+                    return Ok(Ty::singleton_bool(!b));
+                }
+                Ok(Ty::Bool)
+            }
+            SST::Base(Base::Tuple(elems)) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    out.push(self.refine_expr_ty_shallow(e, eff)?);
+                }
+                Ok(Ty::Tuple(out))
+            }
+            _ => self.infer(expr, eff),
+        }
+    }
+
+    /// Applies a Castagna function intersection `(A1 -> B1) & ... & (An -> Bn)`
+    /// to an argument type `arg_ty`, enforcing domain coverage `arg_ty <: A1 | ... | An`
+    /// and returning the tightest sound output type (intersection of containing
+    /// arms when exact, or union of overlapping arms when split across domains).
+    pub(super) fn apply_intersection_arrows(
+        &mut self,
+        arms: &[Ty],
+        arg_ty: &Ty,
+        call_eff: &EffectRow,
+        call_span: &Span,
+        arg_span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let resolved_arg = self.resolve_ty(arg_ty);
+        let mut arm_specs: Vec<(Ty, Ty, EffectRow)> = Vec::with_capacity(arms.len());
+        for arm in arms {
+            if let Ty::Function { arg, ret, effect } = self.prune_ty(arm) {
+                arm_specs.push((self.resolve_ty(&arg), self.resolve_ty(&ret), effect));
+            }
+        }
+        if arm_specs.is_empty() {
+            return Err(Syntax::error(
+                "Intersection type contains no callable function arms",
+                call_span,
+            ));
+        }
+
+        // Case 1: One or more arms contain `arg_ty` outright (`arg_ty <: arm_arg`).
+        let mut containing_rets: Vec<Ty> = Vec::new();
+        let mut containing_effs: Vec<EffectRow> = Vec::new();
+        for (a_arg, a_ret, a_eff) in &arm_specs {
+            let contained = matches!(Ty::subtract(&resolved_arg, a_arg), Ty::Never) || {
+                let mark = self.begin_trail();
+                let ok = self.check_subtype(&resolved_arg, a_arg, arg_span).is_ok();
+                self.rollback_trail(mark);
+                ok
+            };
+            if contained {
+                containing_rets.push(a_ret.clone());
+                containing_effs.push(a_eff.clone());
+            }
+        }
+        if !containing_rets.is_empty() {
+            // Soundness: an intersection function satisfies EVERY containing arm's
+            // effect contract, so it suffices that at least one containing arm's
+            // effect row fits `call_eff`.
+            let mut eff_ok = false;
+            let mut first_eff_err: Option<Syntax> = None;
+            for eff in &containing_effs {
+                let mark = self.begin_trail();
+                match self.check_effect_subtype(eff, call_eff, call_span) {
+                    Ok(()) => {
+                        self.commit_trail(mark);
+                        eff_ok = true;
+                        break;
+                    }
+                    Err(err) => {
+                        self.rollback_trail(mark);
+                        if first_eff_err.is_none() {
+                            first_eff_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if !eff_ok {
+                if let Some(err) = first_eff_err {
+                    return Err(err);
+                }
+            }
+            return Ok(Ty::intersection(containing_rets));
+        }
+
+        // Case 2: `arg_ty` splits across multiple arms (e.g. `String` across
+        // `"a"` and `String & not "a"`). Verify full domain coverage first.
+        let total_domain = Ty::union(arm_specs.iter().map(|(a, _, _)| a.clone()).collect());
+        let uncovered = Ty::subtract(&resolved_arg, &total_domain);
+        if !matches!(uncovered, Ty::Never) {
+            let mark = self.begin_trail();
+            let covered_by_subtype = self
+                .check_subtype(&resolved_arg, &total_domain, arg_span)
+                .is_ok();
+            self.rollback_trail(mark);
+            if !covered_by_subtype {
+                let detail = if uncovered != resolved_arg {
+                    format!(" (uncovered slice: `{}`)", uncovered)
+                } else {
+                    String::new()
+                };
+                return Err(Syntax::error(
+                    &format!(
+                        "Argument type `{}` is outside intersection function domain `{}`{}",
+                        resolved_arg, total_domain, detail
+                    ),
+                    arg_span,
+                ));
+            }
+        }
+
+        let mut overlap_rets: Vec<Ty> = Vec::new();
+        for (a_arg, a_ret, a_eff) in &arm_specs {
+            let disjoint = matches!(
+                Ty::intersection(vec![resolved_arg.clone(), a_arg.clone()]),
+                Ty::Never
+            );
+            if !disjoint {
+                self.check_effect_subtype(a_eff, call_eff, call_span)?;
+                overlap_rets.push(a_ret.clone());
+            }
+        }
+        if overlap_rets.is_empty() {
+            Ok(Ty::Never)
+        } else {
+            Ok(Ty::union(overlap_rets))
         }
     }
 
@@ -1490,9 +2059,34 @@ impl Unifier {
         Ok(Some((guard.sym, orig_scheme)))
     }
 
+    /// Extracts an equality/inequality singleton guard (`x == <lit>` or `x != <lit>`
+    /// or `<lit> == x`) for flow-sensitive narrowing in `if` and `match`.
+    fn extract_eq_literal_guard(&self, cond: &Spanned<SST>) -> Option<(UniqueSymbol, Ty, bool)> {
+        match &cond.item {
+            SST::Base(Base::BinOp(op @ (BinOp::Equal | BinOp::NotEqual), left, right)) => {
+                let negated = matches!(op, BinOp::NotEqual);
+                if let (SST::Base(Base::Symbol(sym)), Some(lit_ty)) =
+                    (&left.item, sst_singleton_ty(&right.item))
+                {
+                    Some((*sym, lit_ty, negated))
+                } else if let (Some(lit_ty), SST::Base(Base::Symbol(sym))) =
+                    (sst_singleton_ty(&left.item), &right.item)
+                {
+                    Some((*sym, lit_ty, negated))
+                } else {
+                    None
+                }
+            }
+            SST::Base(Base::Block(stmts)) if stmts.len() == 1 => {
+                self.extract_eq_literal_guard(&stmts[0])
+            }
+            _ => None,
+        }
+    }
+
     /// Hybrid B `if` inference with flow-sensitive occurrence typing on
-    /// `is-* x`, `not (is-* x)`, and `and (is-* x) cond2`, plus optional
-    /// bidirectional expected type propagation.
+    /// `is-* x`, `not (is-* x)`, `and (is-* x) cond2`, and singleton `x == lit` /
+    /// `x != lit` guards, plus dead-branch skipping inside Castagna intersection arms.
     pub(super) fn infer_if_hybrid(
         &mut self,
         cond: &Spanned<SST>,
@@ -1505,7 +2099,167 @@ impl Unifier {
         let cond_ty = self.infer(cond, eff)?;
         self.unify(&cond_ty, &Ty::Bool, &cond.span)?;
 
+        // Singleton equality / inequality narrowing (`if s == "a" { ... } else { ... }`).
+        // Hybrid B invariant: only introduce singleton/negation narrowing when
+        // already inside a Castagna intersection arm, checking against an explicit
+        // set-theoretic expected type, or narrowing a variable whose type already
+        // carries a set-theoretic union/intersection/singleton/negation.
+        if let Some((sym, lit_ty, negated)) = self.extract_eq_literal_guard(cond) {
+            if !self.mutable_symbols.contains(&sym) {
+                if let Some(orig_scheme) = self.env.get(&sym).cloned() {
+                    let orig_ty = self.resolve_ty(&orig_scheme.ty);
+                    let in_inter = self.intersection_arm_ctx.is_some();
+                    let set_mode = in_inter
+                        || self.ty_contains_union(&orig_ty)
+                        || expected.is_some_and(|e| self.ty_contains_union(e));
+                    if !set_mode {
+                        // Stay in pure Hindley-Milner mode so `if n == 0` never
+                        // contaminates unannotated container keys with `Int & not 0`.
+                    } else {
+                        let (then_ty_sym, else_ty_sym) = if negated {
+                            (
+                                Ty::subtract(&orig_ty, &lit_ty),
+                                Ty::intersection(vec![orig_ty.clone(), lit_ty.clone()]),
+                            )
+                        } else {
+                            (
+                                Ty::intersection(vec![orig_ty.clone(), lit_ty.clone()]),
+                                Ty::subtract(&orig_ty, &lit_ty),
+                            )
+                        };
+                        let check_then = !in_inter || !matches!(then_ty_sym, Ty::Never);
+                        let check_else = !in_inter || !matches!(else_ty_sym, Ty::Never);
+
+                        let mut then_out: Option<Ty> = None;
+                        if check_then {
+                            let prev_inp = self
+                                .intersection_arm_ctx
+                                .as_mut()
+                                .map(|c| core::mem::replace(&mut c.active_input, Some(then_ty_sym.clone())));
+                            self.env.insert(sym, Scheme::mono(then_ty_sym));
+                            let res = match expected {
+                                Some(exp) => self.check_expr(then_b, exp, eff).map(|()| exp.clone()),
+                                None => self.infer(then_b, eff),
+                            };
+                            self.env.insert(sym, orig_scheme.clone());
+                            if let (Some(ctx), Some(old)) = (self.intersection_arm_ctx.as_mut(), prev_inp) {
+                                ctx.active_input = old;
+                            }
+                            then_out = Some(res?);
+                        }
+                        let mut else_out: Option<Ty> = None;
+                        if check_else {
+                            let prev_inp = self
+                                .intersection_arm_ctx
+                                .as_mut()
+                                .map(|c| core::mem::replace(&mut c.active_input, Some(else_ty_sym.clone())));
+                            self.env.insert(sym, Scheme::mono(else_ty_sym));
+                            let res = match expected {
+                                Some(exp) => self.check_expr(else_b, exp, eff).map(|()| exp.clone()),
+                                None => self.infer(else_b, eff),
+                            };
+                            self.env.insert(sym, orig_scheme);
+                            if let (Some(ctx), Some(old)) = (self.intersection_arm_ctx.as_mut(), prev_inp) {
+                                ctx.active_input = old;
+                            }
+                            else_out = Some(res?);
+                        }
+                        return match (then_out, else_out) {
+                            (Some(t), Some(e)) => {
+                                if expected.is_none() {
+                                    self.unify(&t, &e, span)?;
+                                }
+                                Ok(t)
+                            }
+                            (Some(t), None) => Ok(t),
+                            (None, Some(e)) => Ok(e),
+                            (None, None) => Ok(expected.cloned().unwrap_or(Ty::Never)),
+                        };
+                    }
+                }
+            }
+        }
+
         if let Some(narrowing) = self.extract_guard_narrowing(cond) {
+            // Inside a Castagna intersection arm, handle exact set-theoretic
+            // narrowing even on non-union types (e.g. `is-string s` when `s : 0`
+            // skips the unreachable `then` branch cleanly).
+            if self.intersection_arm_ctx.is_some()
+                && narrowing.then_guards.len() == 1
+                && narrowing.else_guard.is_some()
+            {
+                let (g, _) = narrowing.then_guards[0];
+                if !self.mutable_symbols.contains(&g.sym) {
+                    if let Some(orig_scheme) = self.env.get(&g.sym).cloned() {
+                        let orig_ty = self.resolve_ty(&orig_scheme.ty);
+                        if let Some(pred_ty) = g.pred.primitive_ty() {
+                            let (then_sym_ty, else_sym_ty) = if g.negated {
+                                (
+                                    Ty::subtract(&orig_ty, &pred_ty),
+                                    Ty::intersection(vec![orig_ty.clone(), pred_ty]),
+                                )
+                            } else {
+                                (
+                                    Ty::intersection(vec![orig_ty.clone(), pred_ty.clone()]),
+                                    Ty::subtract(&orig_ty, &pred_ty),
+                                )
+                            };
+                            let mut then_out: Option<Ty> = None;
+                            if !matches!(then_sym_ty, Ty::Never) {
+                                let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                                    core::mem::replace(&mut c.active_input, Some(then_sym_ty.clone()))
+                                });
+                                self.env.insert(g.sym, Scheme::mono(then_sym_ty));
+                                let res = match expected {
+                                    Some(exp) => {
+                                        self.check_expr(then_b, exp, eff).map(|()| exp.clone())
+                                    }
+                                    None => self.infer(then_b, eff),
+                                };
+                                self.env.insert(g.sym, orig_scheme.clone());
+                                if let (Some(ctx), Some(old)) =
+                                    (self.intersection_arm_ctx.as_mut(), prev_inp)
+                                {
+                                    ctx.active_input = old;
+                                }
+                                then_out = Some(res?);
+                            }
+                            let mut else_out: Option<Ty> = None;
+                            if !matches!(else_sym_ty, Ty::Never) {
+                                let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                                    core::mem::replace(&mut c.active_input, Some(else_sym_ty.clone()))
+                                });
+                                self.env.insert(g.sym, Scheme::mono(else_sym_ty));
+                                let res = match expected {
+                                    Some(exp) => {
+                                        self.check_expr(else_b, exp, eff).map(|()| exp.clone())
+                                    }
+                                    None => self.infer(else_b, eff),
+                                };
+                                self.env.insert(g.sym, orig_scheme);
+                                if let (Some(ctx), Some(old)) =
+                                    (self.intersection_arm_ctx.as_mut(), prev_inp)
+                                {
+                                    ctx.active_input = old;
+                                }
+                                else_out = Some(res?);
+                            }
+                            return match (then_out, else_out) {
+                                (Some(t), Some(e)) => {
+                                    if expected.is_none() {
+                                        self.unify(&t, &e, span)?;
+                                    }
+                                    Ok(t)
+                                }
+                                (Some(t), None) => Ok(t),
+                                (None, Some(e)) => Ok(e),
+                                (None, None) => Ok(expected.cloned().unwrap_or(Ty::Never)),
+                            };
+                        }
+                    }
+                }
+            }
+
             let mut saved_then: Vec<(UniqueSymbol, Scheme)> = Vec::new();
             for (g, g_span) in &narrowing.then_guards {
                 match self.apply_atomic_guard(*g, g_span) {
@@ -1838,9 +2592,19 @@ impl Unifier {
                     .filter(|m| match self.prune_ty(m) {
                         Ty::Record(row) => {
                             let (rec_fields, tail) = self.flatten_field_row(&row);
-                            pat_fields
-                                .iter()
-                                .all(|(k, _)| rec_fields.contains_key(k) || tail.is_some())
+                            pat_fields.iter().all(|(k, p)| match rec_fields.get(k) {
+                                Some(ft) => {
+                                    if let Some(ex) = pattern_exact_ty(&p.item) {
+                                        !matches!(
+                                            Ty::intersection(vec![self.resolve_ty(ft), ex]),
+                                            Ty::Never
+                                        )
+                                    } else {
+                                        true
+                                    }
+                                }
+                                None => tail.is_some(),
+                            })
                         }
                         _ => false,
                     })
@@ -1851,7 +2615,21 @@ impl Unifier {
             Pattern::Tuple(elems) => {
                 let matched = remaining
                     .iter()
-                    .filter(|m| matches!(self.prune_ty(m), Ty::Tuple(ts) if ts.len() == elems.len()))
+                    .filter(|m| match self.prune_ty(m) {
+                        Ty::Tuple(ts) if ts.len() == elems.len() => {
+                            elems.iter().zip(ts.iter()).all(|(e, t)| {
+                                if let Some(ex) = pattern_exact_ty(&e.item) {
+                                    !matches!(
+                                        Ty::intersection(vec![self.resolve_ty(t), ex]),
+                                        Ty::Never
+                                    )
+                                } else {
+                                    true
+                                }
+                            })
+                        }
+                        _ => false,
+                    })
                     .cloned()
                     .collect();
                 Some(matched)
@@ -1954,6 +2732,435 @@ impl Unifier {
         }
     }
 
+    fn narrow_set_by_pred(&self, ty: &Ty, pred: TypePred, negated: bool) -> Ty {
+        if let Some(prim) = pred.primitive_ty() {
+            if negated {
+                Ty::subtract(ty, &prim)
+            } else {
+                Ty::intersection(vec![ty.clone(), prim])
+            }
+        } else {
+            let members = match self.prune_ty(ty) {
+                Ty::Union(ms) => ms,
+                other => vec![other],
+            };
+            let (matched, rest) = self.partition_union_by_pred(&members, pred);
+            let chosen = if negated { rest } else { matched };
+            if chosen.is_empty() {
+                Ty::Never
+            } else {
+                Ty::union(chosen)
+            }
+        }
+    }
+
+    /// Set-theoretic `match` checking for singleton, negated, intersection, and
+    /// Castagna function-intersection domains. Skips provably disjoint match arms
+    /// within an active intersection arm, narrows scrutinee slices via exact
+    /// set subtraction (`A \ B`), and emits pinpointed non-exhaustiveness /
+    /// arm-failure diagnostics naming the exact uncovered slice.
+    pub(super) fn infer_set_match_hybrid(
+        &mut self,
+        scrut_ty: Ty,
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let mut remaining = self.resolve_ty(&scrut_ty);
+        let result_ty = match expected {
+            Some(exp) => exp.clone(),
+            None => self.fresh_ty_var(VarKind::Any),
+        };
+        let in_inter = self.intersection_arm_ctx.is_some();
+        let mut inter_inferred_outputs: Vec<Ty> = Vec::new();
+
+        for arm in arms {
+            if matches!(remaining, Ty::Never) {
+                if in_inter {
+                    continue;
+                }
+                return Err(Syntax::error(
+                    "Unreachable match arm: all input values have already been covered",
+                    &arm.pattern.span,
+                ));
+            }
+
+            // Case 1: Type-predicate guarded binder (`| x if is-* x`, `| x if not (is-* x)`).
+            if let (Pattern::Symbol(sym), Some(guard)) = (&arm.pattern.item, &arm.guard) {
+                if let Some(narrowing) = self.extract_guard_narrowing(guard) {
+                    let matching_guards: Vec<(AtomicGuard, Span)> = narrowing
+                        .then_guards
+                        .iter()
+                        .filter(|(g, _)| g.sym == *sym)
+                        .cloned()
+                        .collect();
+                    if !matching_guards.is_empty() {
+                        let is_pure = narrowing.else_guard.is_some();
+                        let mut matched = remaining.clone();
+                        for (g, _) in &matching_guards {
+                            matched = self.narrow_set_by_pred(&matched, g.pred, g.negated);
+                        }
+                        if matches!(matched, Ty::Never) {
+                            if in_inter {
+                                continue;
+                            }
+                            return Err(Syntax::error(
+                                "Unreachable match arm: no remaining value matches this type guard",
+                                &guard.span,
+                            ));
+                        }
+                        let prev = self.env.insert(*sym, Scheme::mono(remaining.clone()));
+                        let g_res = self
+                            .infer(guard, eff)
+                            .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &guard.span));
+                        let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                            core::mem::replace(&mut c.active_input, Some(matched.clone()))
+                        });
+                        let body_res = g_res.and_then(|()| {
+                            self.env.insert(*sym, Scheme::mono(matched.clone()));
+                            match expected {
+                                Some(exp) => {
+                                    self.check_expr(&arm.body, exp, eff).map(|()| exp.clone())
+                                }
+                                None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
+                                None => self.infer(&arm.body, eff),
+                            }
+                        });
+                        if let (Some(ctx), Some(old)) =
+                            (self.intersection_arm_ctx.as_mut(), prev_inp)
+                        {
+                            ctx.active_input = old;
+                        }
+                        match prev {
+                            Some(old) => {
+                                self.env.insert(*sym, old);
+                            }
+                            None => {
+                                self.env.remove(sym);
+                            }
+                        }
+                        let body_ty = body_res?;
+                        if expected.is_none() {
+                            if in_inter {
+                                inter_inferred_outputs.push(body_ty);
+                            } else {
+                                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                            }
+                        }
+                        if is_pure {
+                            remaining = Ty::subtract(&remaining, &matched);
+                        }
+                        continue;
+                    }
+                }
+
+                // Case 2: Singleton equality/inequality guard (`| n if n == 0`, `| n if n != 0`).
+                if let Some((g_sym, lit_ty, negated)) = self.extract_eq_literal_guard(guard) {
+                    if g_sym == *sym {
+                        let matched = if negated {
+                            Ty::subtract(&remaining, &lit_ty)
+                        } else {
+                            Ty::intersection(vec![remaining.clone(), lit_ty.clone()])
+                        };
+                        if matches!(matched, Ty::Never) {
+                            if in_inter {
+                                continue;
+                            }
+                            return Err(Syntax::error(
+                                "Unreachable match arm: no remaining value satisfies this guard",
+                                &guard.span,
+                            ));
+                        }
+                        let prev = self.env.insert(*sym, Scheme::mono(remaining.clone()));
+                        let g_res = self
+                            .infer(guard, eff)
+                            .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &guard.span));
+                        let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                            core::mem::replace(&mut c.active_input, Some(matched.clone()))
+                        });
+                        let body_res = g_res.and_then(|()| {
+                            self.env.insert(*sym, Scheme::mono(matched.clone()));
+                            match expected {
+                                Some(exp) => {
+                                    self.check_expr(&arm.body, exp, eff).map(|()| exp.clone())
+                                }
+                                None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
+                                None => self.infer(&arm.body, eff),
+                            }
+                        });
+                        if let (Some(ctx), Some(old)) =
+                            (self.intersection_arm_ctx.as_mut(), prev_inp)
+                        {
+                            ctx.active_input = old;
+                        }
+                        match prev {
+                            Some(old) => {
+                                self.env.insert(*sym, old);
+                            }
+                            None => {
+                                self.env.remove(sym);
+                            }
+                        }
+                        let body_ty = body_res?;
+                        if expected.is_none() {
+                            if in_inter {
+                                inter_inferred_outputs.push(body_ty);
+                            } else {
+                                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                            }
+                        }
+                        remaining = Ty::subtract(&remaining, &matched);
+                        continue;
+                    }
+                }
+            }
+
+            // Case 3: Unconditional catch-all (`_` or bare symbol `x`).
+            if arm.guard.is_none() {
+                match &arm.pattern.item {
+                    Pattern::Wildcard => {
+                        let prev_state = self.intersection_arm_ctx.as_mut().map(|c| {
+                            (
+                                core::mem::replace(&mut c.active_input, Some(remaining.clone())),
+                                core::mem::replace(
+                                    &mut c.catchall_pat_span,
+                                    Some(arm.pattern.span.clone()),
+                                ),
+                            )
+                        });
+                        let body_res = match expected {
+                            Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
+                            None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
+                            None => self.infer(&arm.body, eff),
+                        };
+                        if let (Some(ctx), Some((old_inp, old_pat))) =
+                            (self.intersection_arm_ctx.as_mut(), prev_state)
+                        {
+                            ctx.active_input = old_inp;
+                            ctx.catchall_pat_span = old_pat;
+                        }
+                        let body_ty = body_res?;
+                        if expected.is_none() {
+                            if in_inter {
+                                inter_inferred_outputs.push(body_ty);
+                            } else {
+                                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                            }
+                        }
+                        remaining = Ty::Never;
+                        continue;
+                    }
+                    Pattern::Symbol(sym) => {
+                        let prev = self.env.insert(*sym, Scheme::mono(remaining.clone()));
+                        let prev_state = self.intersection_arm_ctx.as_mut().map(|c| {
+                            (
+                                core::mem::replace(&mut c.active_input, Some(remaining.clone())),
+                                core::mem::replace(
+                                    &mut c.catchall_pat_span,
+                                    Some(arm.pattern.span.clone()),
+                                ),
+                            )
+                        });
+                        let body_res = match expected {
+                            Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
+                            None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
+                            None => self.infer(&arm.body, eff),
+                        };
+                        if let (Some(ctx), Some((old_inp, old_pat))) =
+                            (self.intersection_arm_ctx.as_mut(), prev_state)
+                        {
+                            ctx.active_input = old_inp;
+                            ctx.catchall_pat_span = old_pat;
+                        }
+                        match prev {
+                            Some(old) => {
+                                self.env.insert(*sym, old);
+                            }
+                            None => {
+                                self.env.remove(sym);
+                            }
+                        }
+                        let body_ty = body_res?;
+                        if expected.is_none() {
+                            if in_inter {
+                                inter_inferred_outputs.push(body_ty);
+                            } else {
+                                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                            }
+                        }
+                        remaining = Ty::Never;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Case 4: Exact singleton / unit literal pattern (`"a"`, `0`, `True`, `False`, `()`).
+            if let Some(pat_ty) = pattern_exact_ty(&arm.pattern.item) {
+                let matched = Ty::intersection(vec![remaining.clone(), pat_ty.clone()]);
+                if matches!(matched, Ty::Never) {
+                    if in_inter {
+                        continue;
+                    }
+                    return Err(Syntax::error(
+                        &format!(
+                            "Pattern `{}` cannot match any remaining value of type `{}`",
+                            pat_ty, remaining
+                        ),
+                        &arm.pattern.span,
+                    ));
+                }
+                let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                    core::mem::replace(&mut c.active_input, Some(matched.clone()))
+                });
+                let arm_res = (|| -> Result<Ty, Syntax> {
+                    if let Some(guard) = &arm.guard {
+                        let g_ty = self.infer(guard, eff)?;
+                        self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                    }
+                    match expected {
+                        Some(exp) => {
+                            self.check_expr(&arm.body, exp, eff)?;
+                            Ok(exp.clone())
+                        }
+                        None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
+                        None => self.infer(&arm.body, eff),
+                    }
+                })();
+                if let (Some(ctx), Some(old)) = (self.intersection_arm_ctx.as_mut(), prev_inp) {
+                    ctx.active_input = old;
+                }
+                let body_ty = arm_res?;
+                if expected.is_none() {
+                    if in_inter {
+                        inter_inferred_outputs.push(body_ty);
+                    } else {
+                        self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                    }
+                }
+                if arm.guard.is_none() {
+                    remaining = Ty::subtract(&remaining, &pat_ty);
+                }
+                continue;
+            }
+
+            // Case 5: Structural pattern or general guarded binder.
+            let cands = match &remaining {
+                Ty::Union(ms) => ms.clone(),
+                other => vec![other.clone()],
+            };
+            let matched_members = self.filter_union_for_pattern(&cands, &arm.pattern.item);
+            let target_ty = if let Some(matched) = matched_members {
+                if matched.is_empty() {
+                    if in_inter {
+                        continue;
+                    }
+                    return Err(Syntax::error(
+                        "Pattern does not match any remaining member of type",
+                        &arm.pattern.span,
+                    ));
+                }
+                self.synthesize_pattern_target_ty(&matched, &arm.pattern.item)
+            } else {
+                remaining.clone()
+            };
+
+            let mut bound = Vec::new();
+            self.bind_pattern(&arm.pattern, &target_ty, &mut bound, true)?;
+            let mut saved = Vec::with_capacity(bound.len());
+            for (sym, ty) in bound {
+                saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+            }
+            let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                core::mem::replace(&mut c.active_input, Some(target_ty.clone()))
+            });
+            let arm_res = (|| -> Result<Ty, Syntax> {
+                if let Some(guard) = &arm.guard {
+                    let g_ty = self.infer(guard, eff)?;
+                    self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                }
+                match expected {
+                    Some(exp) => {
+                        self.check_expr(&arm.body, exp, eff)?;
+                        Ok(exp.clone())
+                    }
+                    None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
+                    None => self.infer(&arm.body, eff),
+                }
+            })();
+            if let (Some(ctx), Some(old)) = (self.intersection_arm_ctx.as_mut(), prev_inp) {
+                ctx.active_input = old;
+            }
+            for (sym, prev) in saved {
+                match prev {
+                    Some(old) => {
+                        self.env.insert(sym, old);
+                    }
+                    None => {
+                        self.env.remove(&sym);
+                    }
+                }
+            }
+            let body_ty = arm_res?;
+            if expected.is_none() {
+                if in_inter {
+                    inter_inferred_outputs.push(body_ty);
+                } else {
+                    self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                }
+            }
+            if arm.guard.is_none() && self.is_irrefutable_for_ty(&arm.pattern.item, &target_ty) {
+                remaining = Ty::subtract(&remaining, &target_ty);
+            }
+        }
+
+        if !matches!(remaining, Ty::Never) {
+            if let Some(ref ctx) = self.intersection_arm_ctx {
+                let input_desc = match &ctx.param_name {
+                    Some(name) => format!("`{} : {}`", name, self.resolve_ty(&remaining)),
+                    None => format!("`{}`", self.resolve_ty(&remaining)),
+                };
+                let mut err = Syntax::error_with_note(
+                    &format!(
+                        "Intersection arm {} of {} `{}` failed: non-exhaustive match does not handle input {}",
+                        ctx.arm_index, ctx.total_arms, ctx.arm_sig, input_desc
+                    ),
+                    Note::new_with_hint(
+                        &format!("unhandled input {}", input_desc),
+                        span,
+                    ),
+                );
+                if let Some(ref arm_span) = ctx.arm_span {
+                    err = err.add_note(Note::new_with_hint(
+                        &format!(
+                            "required by intersection arm {} of {} `{}`",
+                            ctx.arm_index, ctx.total_arms, ctx.arm_sig
+                        ),
+                        arm_span,
+                    ));
+                }
+                return Err(err);
+            }
+            return Err(Syntax::error(
+                &format!(
+                    "Non-exhaustive match: unhandled input `{}`",
+                    self.resolve_ty(&remaining)
+                ),
+                span,
+            ));
+        }
+
+        if expected.is_none() && in_inter {
+            return Ok(if inter_inferred_outputs.is_empty() {
+                Ty::Never
+            } else {
+                Ty::union(inter_inferred_outputs)
+            });
+        }
+        Ok(result_ty)
+    }
+
     /// Sound, type-aware irrefutability check: returns `true` only when `pat` is
     /// guaranteed to match EVERY runtime value of type `ty`.
     ///
@@ -1961,6 +3168,11 @@ impl Unifier {
     /// never against a union like `Int | ()`.
     pub(super) fn is_irrefutable_for_ty(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> bool {
         let pruned = self.prune_ty(ty);
+        if let Some(exact) = pattern_exact_ty(pat) {
+            if exact == pruned {
+                return true;
+            }
+        }
         match pat {
             Pattern::Wildcard | Pattern::Symbol(_) => true,
             Pattern::Lit(Lit::Unit) => matches!(pruned, Ty::Unit),
@@ -1998,6 +3210,32 @@ fn is_bool_lit(sst: &SST, expected: bool) -> bool {
         SST::Base(Base::Lit(Lit::Boolean(b))) => *b == expected,
         SST::Base(Base::Block(stmts)) if stmts.len() == 1 => is_bool_lit(&stmts[0].item, expected),
         _ => false,
+    }
+}
+
+fn sst_singleton_ty(sst: &SST) -> Option<Ty> {
+    match sst {
+        SST::Base(Base::Lit(Lit::Unit)) => Some(Ty::Unit),
+        SST::Base(Base::Lit(Lit::Boolean(b))) => Some(Ty::singleton_bool(*b)),
+        SST::Base(Base::Lit(Lit::Integer(n))) => Some(Ty::singleton_int(*n)),
+        SST::Base(Base::Lit(Lit::String(s))) => Some(Ty::singleton_str(s.clone())),
+        SST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => match &inner.item {
+            SST::Base(Base::Lit(Lit::Integer(n))) => n.checked_neg().map(Ty::singleton_int),
+            _ => None,
+        },
+        SST::Base(Base::Block(stmts)) if stmts.len() == 1 => sst_singleton_ty(&stmts[0].item),
+        _ => None,
+    }
+}
+
+fn pattern_exact_ty(pat: &Pattern<UniqueSymbol>) -> Option<Ty> {
+    match pat {
+        Pattern::Lit(Lit::Unit) => Some(Ty::Unit),
+        Pattern::Lit(Lit::Boolean(b)) => Some(Ty::singleton_bool(*b)),
+        Pattern::Lit(Lit::Integer(n)) => Some(Ty::singleton_int(*n)),
+        Pattern::Lit(Lit::String(s)) => Some(Ty::singleton_str(s.clone())),
+        Pattern::Typed(inner, _) => pattern_exact_ty(&inner.item),
+        _ => None,
     }
 }
 
