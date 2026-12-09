@@ -456,6 +456,49 @@ impl Ty {
             }
         }
 
+        // Any tuple containing an uninhabited slot (`Never`) is uninhabited.
+        if positives
+            .iter()
+            .any(|p| matches!(p, Ty::Tuple(xs) if xs.iter().any(|x| matches!(x, Ty::Never))))
+        {
+            return Ty::Never;
+        }
+
+        // Collapse multiple positive equal-length tuples componentwise:
+        // `(A0, A1, ...) & (B0, B1, ...) == (A0 & B0, A1 & B1, ...)`.
+        if depth < MAX_SET_OP_DEPTH {
+            let mut merged_tuple: Option<Vec<Ty>> = None;
+            let mut other_positives: Vec<Ty> = Vec::with_capacity(positives.len());
+            for p in positives {
+                match p {
+                    Ty::Tuple(xs) => match merged_tuple {
+                        None => merged_tuple = Some(xs),
+                        Some(acc) => {
+                            if acc.len() != xs.len() {
+                                return Ty::Never;
+                            }
+                            let combined: Vec<Ty> = acc
+                                .into_iter()
+                                .zip(xs.into_iter())
+                                .map(|(x, y)| {
+                                    Self::intersection_depth(alloc::vec![x, y], depth + 1)
+                                })
+                                .collect();
+                            if combined.iter().any(|t| matches!(t, Ty::Never)) {
+                                return Ty::Never;
+                            }
+                            merged_tuple = Some(combined);
+                        }
+                    },
+                    other => other_positives.push(other),
+                }
+            }
+            if let Some(t) = merged_tuple {
+                other_positives.push(Ty::Tuple(t));
+            }
+            positives = other_positives;
+        }
+
         // Pairwise check among positives for disjointness and singleton absorption.
         for i in 0..positives.len() {
             for j in (i + 1)..positives.len() {
@@ -596,6 +639,33 @@ impl Ty {
                 // `A \ (not X) == A & X`.
                 Self::intersection_depth(alloc::vec![a.clone(), (**inner).clone()], depth + 1)
             }
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                // Exact Cartesian product difference for arbitrary-arity tuples:
+                // `(A0, ..., Ak-1) \ (B0, ..., Bk-1) = U_i (A0&B0, ..., Ai\Bi, ..., Ak-1)`.
+                let mut slices: Vec<Ty> = Vec::new();
+                let mut prefix: Vec<Ty> = Vec::with_capacity(xs.len());
+                for i in 0..xs.len() {
+                    let diff_i = Self::subtract_depth(&xs[i], &ys[i], depth + 1);
+                    if !matches!(diff_i, Ty::Never) {
+                        let mut tuple_slots = Vec::with_capacity(xs.len());
+                        tuple_slots.extend(prefix.iter().cloned());
+                        tuple_slots.push(diff_i);
+                        tuple_slots.extend(xs[(i + 1)..].iter().cloned());
+                        if !tuple_slots.iter().any(|t| matches!(t, Ty::Never)) {
+                            slices.push(Ty::Tuple(tuple_slots));
+                        }
+                    }
+                    let inter_i = Self::intersection_depth(
+                        alloc::vec![xs[i].clone(), ys[i].clone()],
+                        depth + 1,
+                    );
+                    if matches!(inter_i, Ty::Never) {
+                        break;
+                    }
+                    prefix.push(inter_i);
+                }
+                Ty::union(slices)
+            }
             _ => Self::intersection_depth(
                 alloc::vec![a.clone(), Ty::Neg(Box::new(b.clone()))],
                 depth + 1,
@@ -632,7 +702,13 @@ pub fn concrete_types_disjoint(a: &Ty, b: &Ty) -> bool {
         | (_, Ty::Intersection(_)) => false,
         (Ty::Singleton(s1), Ty::Singleton(s2)) => s1 != s2,
         (Ty::Singleton(s), other) | (other, Ty::Singleton(s)) => &s.base_ty() != other,
-        (Ty::Tuple(xs), Ty::Tuple(ys)) => xs.len() != ys.len(),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() != ys.len()
+                || xs
+                    .iter()
+                    .zip(ys.iter())
+                    .any(|(x, y)| concrete_types_disjoint(x, y))
+        }
         (Ty::Named(n1, _), Ty::Named(n2, _)) => n1 != n2,
         _ => ty_head_tag(a) != ty_head_tag(b),
     }

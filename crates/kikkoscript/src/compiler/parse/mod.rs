@@ -472,7 +472,12 @@ impl Parser {
             if let ResOp::Sub = Parser::to_op(name, &trees[*trees_idx].span)? {
                 let op_span = trees[*trees_idx].span.clone();
                 *trees_idx += 1;
-                let operand = self.expr(trees, trees_idx, Prec::Pow)?;
+                let neg_prec = if self.in_type_expr {
+                    Prec::Field
+                } else {
+                    Prec::Pow
+                };
+                let operand = self.expr(trees, trees_idx, neg_prec)?;
                 let span = Span::combine(&op_span, &operand.span);
                 Spanned::new(AST::Base(Base::unary_op(UnaryOp::Neg, operand)), span)
             } else {

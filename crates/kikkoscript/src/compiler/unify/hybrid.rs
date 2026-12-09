@@ -3045,7 +3045,79 @@ impl Unifier {
                 continue;
             }
 
-            // Case 5: Structural pattern or general guarded binder.
+            // Case 5: Exact arbitrary-arity tuple pattern with literal / wildcard / symbol slots
+            // (enabling exact Castagna Cartesian subtraction across k-argument multi-dispatch).
+            if let Pattern::Tuple(_) = &arm.pattern.item {
+                if let Some(pat_dom) = pattern_domain_against(&arm.pattern.item, &remaining) {
+                    let matched = Ty::intersection(vec![remaining.clone(), pat_dom.clone()]);
+                    if matches!(matched, Ty::Never) {
+                        if in_inter {
+                            continue;
+                        }
+                        return Err(Syntax::error(
+                            &format!(
+                                "Tuple pattern `{}` cannot match any remaining value of type `{}`",
+                                pat_dom, remaining
+                            ),
+                            &arm.pattern.span,
+                        ));
+                    }
+                    let bind_target = match &matched {
+                        Ty::Union(ms) => self.synthesize_pattern_target_ty(ms, &arm.pattern.item),
+                        other => other.clone(),
+                    };
+                    let mut bound = Vec::new();
+                    self.bind_pattern(&arm.pattern, &bind_target, &mut bound, true)?;
+                    let mut saved = Vec::with_capacity(bound.len());
+                    for (sym, ty) in bound {
+                        saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+                    }
+                    let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                        core::mem::replace(&mut c.active_input, Some(matched.clone()))
+                    });
+                    let arm_res = (|| -> Result<Ty, Syntax> {
+                        if let Some(guard) = &arm.guard {
+                            let g_ty = self.infer(guard, eff)?;
+                            self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                        }
+                        match expected {
+                            Some(exp) => {
+                                self.check_expr(&arm.body, exp, eff)?;
+                                Ok(exp.clone())
+                            }
+                            None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
+                            None => self.infer(&arm.body, eff),
+                        }
+                    })();
+                    if let (Some(ctx), Some(old)) = (self.intersection_arm_ctx.as_mut(), prev_inp) {
+                        ctx.active_input = old;
+                    }
+                    for (sym, prev) in saved {
+                        match prev {
+                            Some(old) => {
+                                self.env.insert(sym, old);
+                            }
+                            None => {
+                                self.env.remove(&sym);
+                            }
+                        }
+                    }
+                    let body_ty = arm_res?;
+                    if expected.is_none() {
+                        if in_inter {
+                            inter_inferred_outputs.push(body_ty);
+                        } else {
+                            self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                        }
+                    }
+                    if arm.guard.is_none() {
+                        remaining = Ty::subtract(&remaining, &pat_dom);
+                    }
+                    continue;
+                }
+            }
+
+            // Case 6: General structural pattern or general guarded binder.
             let cands = match &remaining {
                 Ty::Union(ms) => ms.clone(),
                 other => vec![other.clone()],
@@ -3236,6 +3308,42 @@ fn pattern_exact_ty(pat: &Pattern<UniqueSymbol>) -> Option<Ty> {
         Pattern::Lit(Lit::String(s)) => Some(Ty::singleton_str(s.clone())),
         Pattern::Typed(inner, _) => pattern_exact_ty(&inner.item),
         _ => None,
+    }
+}
+
+/// Computes the exact set-theoretic domain matched by `pat` against `ty` for
+/// arbitrary-arity tuples built from literals, wildcards, symbols, and nested tuples.
+fn pattern_domain_against(pat: &Pattern<UniqueSymbol>, ty: &Ty) -> Option<Ty> {
+    if let Ty::Union(members) = ty {
+        let mut slices = Vec::new();
+        for m in members {
+            if let Some(sub) = pattern_domain_against(pat, m) {
+                let inter = Ty::intersection(vec![m.clone(), sub]);
+                if !matches!(inter, Ty::Never) {
+                    slices.push(inter);
+                }
+            }
+        }
+        return Some(Ty::union(slices));
+    }
+    match pat {
+        Pattern::Wildcard | Pattern::Symbol(_) => Some(ty.clone()),
+        Pattern::Typed(inner, _) => pattern_domain_against(&inner.item, ty),
+        Pattern::Tuple(elems) => match ty {
+            Ty::Tuple(ts) if ts.len() == elems.len() => {
+                let mut slots = Vec::with_capacity(elems.len());
+                for (e, t) in elems.iter().zip(ts.iter()) {
+                    slots.push(pattern_domain_against(&e.item, t)?);
+                }
+                if slots.iter().any(|s| matches!(s, Ty::Never)) {
+                    Some(Ty::Never)
+                } else {
+                    Some(Ty::Tuple(slots))
+                }
+            }
+            _ => Some(Ty::Never),
+        },
+        other => pattern_exact_ty(other),
     }
 }
 

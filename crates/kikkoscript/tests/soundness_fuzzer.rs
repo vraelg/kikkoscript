@@ -501,3 +501,369 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
         })
         .expect("string interpolation safety QuickCheck smoke test must pass 100%");
 }
+
+#[test]
+fn proptest_castagna_arbitrary_arity_multi_dispatch() {
+    use kikkoscript::{compile_with_prelude_checked, run, Data};
+
+    #[derive(Debug, Clone, Copy)]
+    enum ColKind {
+        Str,
+        Int,
+        Bool,
+    }
+
+    impl ColKind {
+        fn base_ty(self) -> &'static str {
+            match self {
+                ColKind::Str => "String",
+                ColKind::Int => "Int",
+                ColKind::Bool => "Bool",
+            }
+        }
+
+        fn sample_val(self, idx: usize) -> (&'static str, &'static str) {
+            // Returns (type/pattern syntax, expression syntax)
+            match self {
+                ColKind::Str => {
+                    const VALS: [&str; 6] = ["\"a\"", "\"b\"", "\"c\"", "\"d\"", "\"e\"", "\"f\""];
+                    let v = VALS[idx % VALS.len()];
+                    (v, v)
+                }
+                ColKind::Int => {
+                    const TY_VALS: [&str; 6] = ["0", "1", "-1", "2", "-7", "42"];
+                    const EXPR_VALS: [&str; 6] = ["0", "1", "(-1)", "2", "(-7)", "42"];
+                    (TY_VALS[idx % TY_VALS.len()], EXPR_VALS[idx % EXPR_VALS.len()])
+                }
+                ColKind::Bool => {
+                    if idx % 2 == 0 {
+                        ("True", "True")
+                    } else {
+                        ("False", "False")
+                    }
+                }
+            }
+        }
+
+        fn complement_witness(self) -> &'static str {
+            match self {
+                ColKind::Str => "\"zz\"",
+                ColKind::Int => "999",
+                ColKind::Bool => "False",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct MultiSpec {
+        arity: usize,
+        col_kinds: Vec<ColKind>,
+        pivot_col: usize,
+        num_specific: usize,
+        cartesian_split: bool,
+        mutate_arm: usize,
+        delete_arm_mutation: bool,
+    }
+
+    let col_kind_strat = prop_oneof![Just(ColKind::Str), Just(ColKind::Int), Just(ColKind::Bool)];
+    let spec_strat = (
+        1usize..=4usize,
+        proptest::collection::vec(col_kind_strat, 4),
+        0usize..4usize,
+        1usize..=5usize,
+        any::<bool>(),
+        0usize..7usize,
+        any::<bool>(),
+    )
+        .prop_map(
+            |(arity, mut kinds, pivot_raw, num_specific, cartesian_split, mutate_arm, delete_arm_mutation)| {
+                kinds.truncate(arity);
+                let pivot_col = pivot_raw % arity;
+                // Keep pivot column infinite-domain (`String` or `Int`) so cofinite
+                // `& not ...` complements are always inhabited regardless of arm count.
+                if matches!(kinds[pivot_col], ColKind::Bool) {
+                    kinds[pivot_col] = if pivot_raw % 2 == 0 {
+                        ColKind::Str
+                    } else {
+                        ColKind::Int
+                    };
+                }
+                MultiSpec {
+                    arity,
+                    col_kinds: kinds,
+                    pivot_col,
+                    num_specific,
+                    cartesian_split: cartesian_split && arity >= 2,
+                    mutate_arm,
+                    delete_arm_mutation,
+                }
+            },
+        );
+
+    let fmt_tuple = |parts: &[String]| -> String {
+        if parts.len() == 1 {
+            parts[0].clone()
+        } else {
+            format!("({})", parts.join(", "))
+        }
+    };
+
+    let mut runner = TestRunner::new(Config {
+        failure_persistence: None,
+        ..Config::with_cases(64)
+    });
+
+    runner
+        .run(&spec_strat, |spec| {
+            // Each arm: (type_dom, match_pat, witness_expr, out_lit)
+            let mut arms: Vec<(String, String, String, String)> = Vec::new();
+            let mut excluded_pivots: Vec<&'static str> = Vec::new();
+
+            if spec.cartesian_split {
+                // Multi-column Cartesian split across arity `k >= 2`:
+                // Arm 0: pivot = v0, secondary = s0 -> "arm-0"
+                // Arm 1: pivot = v0, secondary = Base_sec & not s0 -> "arm-1"
+                // Arm 2..m: pivot = v_i, other cols wildcard -> "arm-i"
+                // Final arm: pivot = Base_p & not v0 & not v_i..., other cols base -> "arm-last"
+                let sec_col = (spec.pivot_col + 1) % spec.arity;
+                let (p0_ty, p0_ex) = spec.col_kinds[spec.pivot_col].sample_val(0);
+                excluded_pivots.push(p0_ty);
+
+                let sec_kind = spec.col_kinds[sec_col];
+                let (s0_ty, s0_ex) = sec_kind.sample_val(0);
+                let (s_comp_ty, s_comp_ex) = match sec_kind {
+                    ColKind::Bool => ("False".to_string(), "False"),
+                    _ => (
+                        format!("{} & not {}", sec_kind.base_ty(), s0_ty),
+                        sec_kind.complement_witness(),
+                    ),
+                };
+
+                // Arm 0: exact (p0, s0, ...)
+                let mut t0 = Vec::new();
+                let mut pat0 = Vec::new();
+                let mut w0 = Vec::new();
+                for c in 0..spec.arity {
+                    if c == spec.pivot_col {
+                        t0.push(p0_ty.to_string());
+                        pat0.push(p0_ty.to_string());
+                        w0.push(p0_ex.to_string());
+                    } else if c == sec_col {
+                        t0.push(s0_ty.to_string());
+                        pat0.push(s0_ty.to_string());
+                        w0.push(s0_ex.to_string());
+                    } else {
+                        t0.push(spec.col_kinds[c].base_ty().to_string());
+                        pat0.push("_".to_string());
+                        w0.push(spec.col_kinds[c].sample_val(0).1.to_string());
+                    }
+                }
+                arms.push((
+                    fmt_tuple(&t0),
+                    fmt_tuple(&pat0),
+                    fmt_tuple(&w0),
+                    "\"arm-0\"".to_string(),
+                ));
+
+                // Arm 1: (p0, not s0, ...) matched by (p0, _, ...)
+                let mut t1 = Vec::new();
+                let mut pat1 = Vec::new();
+                let mut w1 = Vec::new();
+                for c in 0..spec.arity {
+                    if c == spec.pivot_col {
+                        t1.push(p0_ty.to_string());
+                        pat1.push(p0_ty.to_string());
+                        w1.push(p0_ex.to_string());
+                    } else if c == sec_col {
+                        t1.push(s_comp_ty.clone());
+                        pat1.push("_".to_string());
+                        w1.push(s_comp_ex.to_string());
+                    } else {
+                        t1.push(spec.col_kinds[c].base_ty().to_string());
+                        pat1.push("_".to_string());
+                        w1.push(spec.col_kinds[c].sample_val(1).1.to_string());
+                    }
+                }
+                arms.push((
+                    fmt_tuple(&t1),
+                    fmt_tuple(&pat1),
+                    fmt_tuple(&w1),
+                    "\"arm-1\"".to_string(),
+                ));
+
+                // Additional distinct pivot arms up to `num_specific`
+                for k in 1..spec.num_specific.min(4) {
+                    let (pk_ty, pk_ex) = spec.col_kinds[spec.pivot_col].sample_val(k);
+                    excluded_pivots.push(pk_ty);
+                    let mut tk = Vec::new();
+                    let mut patk = Vec::new();
+                    let mut wk = Vec::new();
+                    for c in 0..spec.arity {
+                        if c == spec.pivot_col {
+                            tk.push(pk_ty.to_string());
+                            patk.push(pk_ty.to_string());
+                            wk.push(pk_ex.to_string());
+                        } else {
+                            tk.push(spec.col_kinds[c].base_ty().to_string());
+                            patk.push("_".to_string());
+                            wk.push(spec.col_kinds[c].sample_val(k).1.to_string());
+                        }
+                    }
+                    let arm_no = arms.len();
+                    arms.push((
+                        fmt_tuple(&tk),
+                        fmt_tuple(&patk),
+                        fmt_tuple(&wk),
+                        format!("\"arm-{}\"", arm_no),
+                    ));
+                }
+            } else {
+                // Distinct pivot singletons across 1..=4 arguments.
+                for k in 0..spec.num_specific {
+                    let (pk_ty, pk_ex) = spec.col_kinds[spec.pivot_col].sample_val(k);
+                    excluded_pivots.push(pk_ty);
+                    let mut tk = Vec::new();
+                    let mut patk = Vec::new();
+                    let mut wk = Vec::new();
+                    for c in 0..spec.arity {
+                        if c == spec.pivot_col {
+                            tk.push(pk_ty.to_string());
+                            patk.push(pk_ty.to_string());
+                            wk.push(pk_ex.to_string());
+                        } else {
+                            tk.push(spec.col_kinds[c].base_ty().to_string());
+                            patk.push("_".to_string());
+                            wk.push(spec.col_kinds[c].sample_val(k).1.to_string());
+                        }
+                    }
+                    arms.push((
+                        fmt_tuple(&tk),
+                        fmt_tuple(&patk),
+                        fmt_tuple(&wk),
+                        format!("\"arm-{}\"", k),
+                    ));
+                }
+            }
+
+            // Catch-all complement arm: excludes every pivot literal used above.
+            let mut pivot_neg = spec.col_kinds[spec.pivot_col].base_ty().to_string();
+            for ex in &excluded_pivots {
+                pivot_neg.push_str(&format!(" & not {}", ex));
+            }
+            let mut t_last = Vec::new();
+            let mut w_last = Vec::new();
+            for c in 0..spec.arity {
+                if c == spec.pivot_col {
+                    t_last.push(pivot_neg.clone());
+                    w_last.push(spec.col_kinds[c].complement_witness().to_string());
+                } else {
+                    t_last.push(spec.col_kinds[c].base_ty().to_string());
+                    w_last.push(spec.col_kinds[c].sample_val(0).1.to_string());
+                }
+            }
+            let last_idx = arms.len();
+            arms.push((
+                fmt_tuple(&t_last),
+                "_".to_string(),
+                fmt_tuple(&w_last),
+                format!("\"arm-{}\"", last_idx),
+            ));
+
+            let n = arms.len();
+            let sig_arms: Vec<String> = arms
+                .iter()
+                .map(|(dom, _, _, out)| format!("({} -> {})", dom, out))
+                .collect();
+            let sig = format!("([&] {})", sig_arms.join(" "));
+
+            // Property 1: Valid multi-dispatch definition compiles, passes CFG
+            // verifier, checks every witness against its exact singleton output
+            // type, and evaluates at runtime to those exact outputs.
+            let mut valid_src = format!("multi-fn: {} = x -> match x {{\n", sig);
+            for (_, pat, _, out) in &arms {
+                valid_src.push_str(&format!("    | {} -> {}\n", pat, out));
+            }
+            valid_src.push_str("}\n");
+            let mut call_names = Vec::new();
+            for (idx, (_, _, wit, out)) in arms.iter().enumerate() {
+                valid_src.push_str(&format!("r{}: {} = multi-fn {}\n", idx, out, wit));
+                call_names.push(format!("r{}", idx));
+            }
+            valid_src.push_str(&format!("res: [String] = [{}]\nres\n", call_names.join(", ")));
+
+            let compiled = compile_with_prelude_checked(Source::source(&valid_src));
+            prop_assert!(
+                compiled.is_ok(),
+                "valid {}-arg {}-arm multi-dispatch failed to typecheck:\n{:?}\nsrc:\n{}",
+                spec.arity,
+                n,
+                compiled.err(),
+                valid_src
+            );
+            let (closure, _) = compiled.unwrap();
+            prop_assert!(closure.lambda.verify_detailed().is_ok());
+            let expected_list: Vec<Data> = (0..n)
+                .map(|i| Data::string(format!("arm-{}", i)))
+                .collect();
+            prop_assert_eq!(run(closure).unwrap(), Data::list(expected_list));
+
+            // Property 2: Adversarial mutation of any arm MUST be rejected and
+            // pinpoint that exact intersection arm (`Intersection arm (bad+1) of n`).
+            let bad_idx = spec.mutate_arm % n;
+            let mut mutated_src = format!("multi-fn: {} = x -> match x {{\n", sig);
+            for (idx, (_, pat, _, out)) in arms.iter().enumerate() {
+                if idx == bad_idx {
+                    if spec.delete_arm_mutation && bad_idx + 1 < n {
+                        // Drop this arm so its domain falls through to a later arm/catch-all
+                        // returning a different output.
+                        continue;
+                    } else {
+                        mutated_src.push_str(&format!("    | {} -> \"WRONG\"\n", pat));
+                    }
+                } else {
+                    mutated_src.push_str(&format!("    | {} -> {}\n", pat, out));
+                }
+            }
+            mutated_src.push_str("}\n");
+
+            let mut_err = typecheck_with_prelude(Source::source(&mutated_src));
+            prop_assert!(
+                mut_err.is_err(),
+                "mutated arm {} of {} must be rejected\nsrc:\n{}",
+                bad_idx + 1,
+                n,
+                mutated_src
+            );
+            let err_text = mut_err.unwrap_err().to_string();
+            let expected_arm_tag = format!("Intersection arm {} of {}", bad_idx + 1, n);
+            prop_assert!(
+                err_text.contains(&expected_arm_tag),
+                "expected diagnostic naming `{}` for mutated arm, got:\n{}\nsrc:\n{}",
+                expected_arm_tag,
+                err_text,
+                mutated_src
+            );
+
+            // Property 3: Out-of-domain call (`()`) MUST be rejected statically.
+            let mut bad_call_src = format!("multi-fn: {} = x -> match x {{\n", sig);
+            for (_, pat, _, out) in &arms {
+                bad_call_src.push_str(&format!("    | {} -> {}\n", pat, out));
+            }
+            bad_call_src.push_str("}\nmulti-fn ()\n");
+            let dom_err = typecheck_with_prelude(Source::source(&bad_call_src));
+            prop_assert!(
+                dom_err.is_err(),
+                "out-of-domain call `multi-fn ()` must be rejected"
+            );
+            prop_assert!(
+                dom_err
+                    .unwrap_err()
+                    .to_string()
+                    .contains("outside intersection function domain"),
+                "out-of-domain call must report domain mismatch"
+            );
+
+            Ok(())
+        })
+        .expect("arbitrary-arity Castagna multi-dispatch QuickCheck suite must pass 100%");
+}

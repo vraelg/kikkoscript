@@ -112,10 +112,31 @@ impl Unifier {
                 }
 
                 Base::List(items) => {
-                    let elem_ty = self.fresh_ty_var(VarKind::Any);
+                    let mut elem_ty = self.fresh_ty_var(VarKind::Any);
+                    let mut seen_tys: Vec<(Ty, Span)> = Vec::with_capacity(items.len());
                     for item in items {
                         let item_ty = self.infer(item, eff)?;
-                        self.unify(&elem_ty, &item_ty, &item.span)?;
+                        let mark = self.begin_trail();
+                        if self.unify(&elem_ty, &item_ty, &item.span).is_ok() {
+                            self.commit_trail(mark);
+                            seen_tys.push((item_ty, item.span.clone()));
+                        } else {
+                            self.rollback_trail(mark);
+                            let w_elem = self.widen_set_types_deep(&elem_ty);
+                            let w_item = self.widen_set_types_deep(&item_ty);
+                            if w_elem != self.prune_ty(&elem_ty) || w_item != self.prune_ty(&item_ty) {
+                                let widened_var = self.fresh_ty_var(VarKind::Any);
+                                for (prev_ty, prev_sp) in &seen_tys {
+                                    let w_prev = self.widen_set_types_deep(prev_ty);
+                                    self.unify(&widened_var, &w_prev, prev_sp)?;
+                                }
+                                self.unify(&widened_var, &w_item, &item.span)?;
+                                elem_ty = widened_var;
+                                seen_tys.push((item_ty, item.span.clone()));
+                            } else {
+                                self.unify(&elem_ty, &item_ty, &item.span)?;
+                            }
+                        }
                     }
                     Ok(Ty::List(Box::new(elem_ty)))
                 }
