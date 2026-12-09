@@ -329,9 +329,21 @@ clamp-double = n -> {
     double clamped
 }
 
-# Data-first pipelines with `|>`
+# Pipelines with `|>` (unary calls and Gleam-style `_` placeholder holes for any slot)
 piped = 15 |> clamp-double |> inc
 assert-eq (piped, 31)
+
+top-evens = [1, 2, 3, 4, 5, 6]
+    |> filter (is-even, _)
+    |> map (inc, _)
+    |> take (2, _)
+assert-eq (top-evens, [3, 5])
+
+slug = "  Hello World  "
+    |> str-trim
+    |> str-lower
+    |> str-replace (_, " ", "-")
+assert-eq (slug, "hello-world")
 
 # Tail-recursive functions run in constant stack space (TCO)
 fact: (Int -> Int) = n -> {

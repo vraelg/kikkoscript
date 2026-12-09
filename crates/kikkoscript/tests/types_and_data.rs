@@ -2406,4 +2406,280 @@ f "a"
 "#;
     typecheck_with_prelude(Source::source(dnf_stress))
         .expect("12-way union-intersection distribution must stay bounded and pass");
+
+    // 12. Overlapping / Clojure-style diamond ambiguity rejection vs. consistent agreement:
+    //     (a) Conflicting diamond: `("a", 0)` belongs to BOTH `("a", Int) -> True` and
+    //         `(String, 0) -> False`. No body can satisfy both simultaneously.
+    let diamond_conflict_1 = r#"
+collide: ([&] (("a", Int) -> True) ((String, 0) -> False)) = p ->
+    match p {
+        | ("a", _) -> True
+        | (_, 0)   -> False
+    }
+"#;
+    let dc1 = typecheck_with_prelude(Source::source(diamond_conflict_1))
+        .expect_err("conflicting diamond returning True for (\"a\", 0) must fail arm 2")
+        .to_string();
+    assert!(
+        dc1.contains("Intersection arm 2 of 2")
+            && dc1.contains("(\"a\", 0)")
+            && dc1.contains("returns `True` instead of expected `False`"),
+        "expected pinpointed diamond overlap conflict on (\"a\", 0), got:\n{}",
+        dc1
+    );
+
+    let diamond_conflict_2 = r#"
+collide: ([&] (("a", Int) -> True) ((String, 0) -> False)) = p ->
+    match p {
+        | (_, 0)   -> False
+        | ("a", _) -> True
+    }
+"#;
+    let dc2 = typecheck_with_prelude(Source::source(diamond_conflict_2))
+        .expect_err("conflicting diamond returning False for (\"a\", 0) must fail arm 1")
+        .to_string();
+    assert!(
+        dc2.contains("Intersection arm 1 of 2")
+            && dc2.contains("(\"a\", 0)")
+            && dc2.contains("returns `False` instead of expected `True`"),
+        "expected pinpointed diamond overlap conflict on arm 1 for (\"a\", 0), got:\n{}",
+        dc2
+    );
+
+    //     (b) Consistent diamond: both overlapping arms agree on `"hit"` for `("a", 0)`.
+    let diamond_agree = r#"
+collide: ([&]
+    (("a", Int) -> "hit")
+    ((String, 0) -> "hit")
+    ((String & not "a", Int & not 0) -> "miss")
+) = p ->
+    match p {
+        | ("a", _) -> "hit"
+        | (_, 0)   -> "hit"
+        | _        -> "miss"
+    }
+h1: "hit"  = collide ("a", 0)
+h2: "hit"  = collide ("a", 9)
+h3: "hit"  = collide ("z", 0)
+m1: "miss" = collide ("z", 9)
+(h1, h2, h3, m1)
+"#;
+    let (cl_da, _) = compile_with_prelude_checked(Source::source(diamond_agree))
+        .expect("agreeing diamond intersection must typecheck cleanly");
+    assert_eq!(
+        run(cl_da).unwrap(),
+        Data::tuple(vec![
+            Data::string("hit"),
+            Data::string("hit"),
+            Data::string("hit"),
+            Data::string("miss"),
+        ])
+    );
+
+    //     (c) Subsumed arm conflict (`"a" -> True` & `String -> False`) must reject loudly.
+    let subsumed_conflict = r#"
+bad: (("a" -> True) & (String -> False)) = s ->
+    match s {
+        | "a" -> True
+        | _   -> False
+    }
+"#;
+    let sc_err = typecheck_with_prelude(Source::source(subsumed_conflict))
+        .expect_err("subsumed conflicting arm must fail on arm 2 for input \"a\"")
+        .to_string();
+    assert!(
+        sc_err.contains("Intersection arm 2 of 2") && sc_err.contains("s : \"a\""),
+        "expected subsumed overlap failure naming `s : \"a\"`, got:\n{}",
+        sc_err
+    );
+
+    //     (d) Subsumed arm agreement (`"a" -> True` & `String -> Bool`): `True <: Bool`,
+    //         so calling with `"a"` refines to `True` (`True & Bool = True`) while `"b"` is `Bool`.
+    let subsumed_agree = r#"
+ok: (("a" -> True) & (String -> Bool)) = s ->
+    match s {
+        | "a" -> True
+        | _   -> False
+    }
+exact-a: True = ok "a"
+gen-b: Bool   = ok "b"
+(exact-a, gen-b)
+"#;
+    let (cl_sa, _) = compile_with_prelude_checked(Source::source(subsumed_agree))
+        .expect("subsumed agreeing arms (`True <: Bool`) must pass");
+    assert_eq!(
+        run(cl_sa).unwrap(),
+        Data::tuple(vec![Data::Boolean(true), Data::Boolean(false)])
+    );
+}
+
+#[test]
+fn gleam_style_pipe_placeholder_holes_order_format_macros_and_errors() {
+    use kikkoscript::{format_source, Host};
+
+    // 1. Sequence pipelines, data-first map & string pipelines, middle slots,
+    //    constructors, record updates, field access, operators, list spread,
+    //    `match _`, nested `|>`, and Castagna singleton literal piping.
+    let src = r#"
+users = [
+    { name: "Ada", active: True, score: 10 },
+    { name: "Bob", active: False, score: 99 },
+    { name: "Lin", active: True, score: 25 },
+    { name: "Kai", active: True, score: 7 },
+]
+
+top-score = users
+    |> filter (u -> u.active, _)
+    |> map (u -> u.score, _)
+    |> take (2, _)
+    |> reduce (0, (acc, n) -> acc + n, _)
+
+cfg = map-from [("debug", "1"), ("retries", "2")]
+    |> map-assoc (_, "env", "prod")
+    |> map-dissoc (_, "debug")
+    |> map-get-or (_, "env", "dev")
+
+slug = "  Hello World  "
+    |> str-trim
+    |> str-lower
+    |> str-replace (_, " ", "-")
+    |> str-split (_, "-")
+
+mid = 150 |> clamp (_, 0, 100)
+mid-second = 42 |> ((lo, v, hi) -> clamp (v, lo, hi)) (0, _, 100)
+arith = 10 |> _ * 2 |> _ + 1
+rec-up = { name: "Ada", active: False } |> { .._, active: True } |> _.active
+wrapped = "ok" |> Http-Ok { body: _, status: 200 }
+spread = [2, 3] |> [1, .._]
+matched = Some 7 |> match _ {
+    | Some v -> v * 3
+    | None   -> 0
+}
+nested = 10 |> ((a, b) -> a + b) (20 |> _ - 5, _)
+
+# Macro expansion & quote hygiene with `|>` `_` holes
+macro pipe-inc = [expr] -> quote { ($expr) |> _ + 1 }
+mac-res = pipe-inc 41
+
+# Castagna literal singleton precision preserved across `|>` `_`
+eq-a: ([&] (("a", "a") -> True) (("a", String & not "a") -> False)) = (x, y) -> x == y
+lit-pipe: True = "a" |> eq-a (_, "a")
+
+# Module top-level pipes must not leak synthetic pipe temps as exports
+m = mod {
+    exported = [1, 2, 3] |> map (inc, _)
+}
+
+(
+    top-score,
+    cfg,
+    slug,
+    mid,
+    mid-second,
+    arith,
+    rec-up,
+    wrapped,
+    spread,
+    matched,
+    nested,
+    mac-res,
+    lit-pipe,
+    m.exported,
+)
+"#;
+    let (closure, _) = compile_with_prelude_checked(Source::source(src))
+        .expect("Gleam-style `|>` `_` placeholder program must typecheck");
+    assert!(closure.lambda.verify_detailed().is_ok());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            Data::Integer(35),
+            Data::string("prod"),
+            Data::list(vec![Data::string("hello"), Data::string("world")]),
+            Data::Integer(100),
+            Data::Integer(42),
+            Data::Integer(21),
+            Data::Boolean(true),
+            Data::label(
+                "Http-Ok",
+                Data::record(
+                    [
+                        ("body".into(), Data::string("ok")),
+                        ("status".into(), Data::Integer(200)),
+                    ]
+                    .into_iter()
+                    .collect()
+                )
+            ),
+            Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
+            Data::Integer(21),
+            Data::Integer(25),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::list(vec![Data::Integer(2), Data::Integer(3), Data::Integer(4)]),
+        ])
+    );
+
+    // 2. Strict left-to-right effect order & single-evaluation invariant:
+    //    LHS MUST execute BEFORE sibling RHS arguments even when `_` is in a later slot.
+    let order_src = r#"
+effect Write
+step = tag -> {
+    _ = Write (tag + ";")
+    tag
+}
+pair = (a, b) -> (a, b)
+step "first" |> pair (step "second", _)
+"#;
+    let mut out = Vec::new();
+    let val = {
+        let mut h = Host::sandbox(50_000).with_io(&mut out);
+        h.eval_str(order_src).expect("effect-order pipe must succeed")
+    };
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "first;second;",
+        "pipe LHS must evaluate strictly once and before RHS sibling arguments"
+    );
+    assert_eq!(
+        val,
+        Data::tuple(vec![Data::string("second"), Data::string("first")])
+    );
+
+    // 3. Formatter idempotence on multiline `|>` pipelines with `_` holes.
+    let fmt_src = "top = users\n    |> filter (u -> u.active, _)\n    |> map (u -> u.score, _)\n    |> map-assoc (_, \"k\", 1)\n";
+    let once = format_source(fmt_src).expect("format pipe with _");
+    let twice = format_source(&once).expect("format pipe with _ twice");
+    assert_eq!(once, twice, "formatting `|>` with `_` must be idempotent");
+    assert!(once.contains("filter (u -> u.active, _)"));
+    assert!(once.contains("map-assoc (_, \"k\", 1)"));
+
+    // 4. Reject multiple `_` placeholders with actionable lambda hint.
+    let multi_hole = "add = (a, b) -> a + b\n10 |> add (_, _)\n";
+    let mh_err = typecheck_with_prelude(Source::source(multi_hole))
+        .expect_err("multiple `_` holes in one pipe step must be rejected")
+        .to_string();
+    assert!(
+        mh_err.contains("more than one `_` placeholder") && mh_err.contains("v ->"),
+        "expected helpful multi-hole hint, got:\n{}",
+        mh_err
+    );
+
+    // 5. Reject `_` trapped inside a nested lambda on the RHS (no implicit closure capture).
+    let inner_lambda_hole = "10 |> (y -> y + _)\n";
+    let il_err = typecheck_with_prelude(Source::source(inner_lambda_hole))
+        .expect_err("`_` inside nested lambda on pipe RHS must be rejected")
+        .to_string();
+    assert!(
+        il_err.contains("wildcard pattern") && il_err.contains("|>"),
+        "expected clear stray-`_` error, got:\n{}",
+        il_err
+    );
+
+    // 6. Reject bare `_` outside `|>`.
+    let bare_hole = "x = _ + 1\n";
+    assert!(
+        typecheck_with_prelude(Source::source(bare_hole)).is_err(),
+        "stray `_` outside `|>` must still be rejected"
+    );
 }
