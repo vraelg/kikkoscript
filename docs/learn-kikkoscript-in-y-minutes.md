@@ -100,9 +100,9 @@ assert-eq Q{={ "raw" {nested} #{verbatim} }=} " \"raw\" {nested} \#{verbatim} "
 
 # Shell quoting (`Qx`, `QQx`) desugars to the `Exec-Shell` effect (sealed in
 # `Host::sandbox`, trivially mockable via `handle`, auto-quoting `#{...}` splices).
-arg = "a'b; rm -rf /"
+arg = "a'b; echo injected"
 cmd = handle (QQx{ echo #{arg} }) { | Exec-Shell s -> resume s }
-assert-eq cmd " echo 'a'\\''b; rm -rf /' "
+assert-eq cmd " echo 'a'\\''b; echo injected' "
 
 # Explicit UTF-8 layers (no ambiguous `.len()`): bytes, scalars, UAX #29 graphemes.
 family = "👨‍👩‍👧‍👦"

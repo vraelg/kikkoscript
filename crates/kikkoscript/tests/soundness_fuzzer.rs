@@ -396,7 +396,7 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
         Just("\t".to_string()),
         Just("\0".to_string()),
         Just("\x1b[31m".to_string()),
-        Just("; rm -rf /".to_string()),
+        Just("; echo injected".to_string()),
         Just("$(whoami)".to_string()),
         Just("`id`".to_string()),
         Just("日本語🚀".to_string()),

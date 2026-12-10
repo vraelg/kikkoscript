@@ -258,7 +258,7 @@ interp-custom = QQ{={
 custom-interp = "a=#{= ({ x: 40 }).x + 2 =}, b=#{== "inner=}" ==}"
 
 # 5. Capability-gated `Qx{...}` and injection-safe `QQx{...}` mocked via `handle`
-evil = "foo'; rm -rf / #"
+evil = "foo'; echo injected #"
 shell-mock = handle {
     r1 = Qx{ git status --short }
     r2 = QQx{ echo #{evil} }
@@ -296,7 +296,7 @@ shell-mock = handle {
         Data::string("a=42, b=inner=}"),
         Data::tuple(vec![
             Data::string("cmd: git status --short "),
-            Data::string("cmd: echo 'foo'\\''; rm -rf / #' "),
+            Data::string("cmd: echo 'foo'\\''; echo injected #' "),
         ]),
     ]);
     assert_eq!(eval_kk(code), expected);
