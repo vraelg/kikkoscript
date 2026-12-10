@@ -151,7 +151,7 @@ impl Unifier {
             }
 
             // First-class effect handle passed where a function is expected
-            // (e.g. `map (Ask, [1, 2, 3])`): unifies arg/ret and adds `tag` to effect row.
+            // (e.g. `map Ask [1, 2, 3]`): unifies arg/ret and adds `tag` to effect row.
             (
                 Ty::EffectHandle {
                     tag,
@@ -182,7 +182,7 @@ impl Unifier {
             }
 
             // First-class bare label constructor passed where a function is
-            // expected (e.g. `map (Some, [1, 2, 3])`): a single unit-payload
+            // expected (e.g. `map Some [1, 2, 3]`): a single unit-payload
             // open label `[Tag () | r]` acts as `a -> [Tag a | r']`.
             (
                 Ty::Variant(row),

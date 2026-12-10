@@ -1652,9 +1652,10 @@ impl Unifier {
                     }
                 }
             }
-            // Generic bidirectional polymorphic call checking: propagates expected
-            // union types backwards through `map-from`, `map-assoc`, `set-from`,
-            // `id`, and user-defined polymorphic constructors uniformly.
+            // Spine-based bidirectional polymorphic call checking: unwinds curried
+            // application spines `(((head a1) a2) ... an)` so expected union types
+            // propagate backwards through `map-from`, `map-assoc`, `set-conj`, `set-from`,
+            // `id`, and user-defined curried polymorphic functions before checking args.
             (SST::Base(Base::Call(fun, arg)), _)
                 if !matches!(
                     &fun.item,
@@ -1662,46 +1663,92 @@ impl Unifier {
                         | SST::Base(Base::Label(_, _))
                 ) && !matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.invoke_restart_syms.contains(s)) =>
             {
-                let fun_ty = self.infer(fun, eff)?;
-                match self.prune_ty(&fun_ty) {
-                    Ty::Function {
-                        arg: p_arg,
-                        ret: p_ret,
-                        effect: p_eff,
-                    } => {
-                        self.check_effect_subtype(&p_eff, eff, &expr.span)?;
-                        let mark = self.begin_trail();
-                        let mut first_err: Option<Syntax> = None;
-                        if self.unify(&p_ret, &exp, &expr.span).is_ok() {
-                            let p_arg_pruned = self.prune_ty(&p_arg);
-                            match self.check_expr(arg, &p_arg_pruned, eff) {
-                                Ok(()) => {
-                                    self.commit_trail(mark);
-                                    return Ok(());
+                let mut spine: Vec<(&Spanned<SST>, &Span)> = vec![(arg, &expr.span)];
+                let mut head: &Spanned<SST> = fun;
+                while let SST::Base(Base::Call(inner_fun, inner_arg)) = &head.item {
+                    if matches!(
+                        &inner_fun.item,
+                        SST::Base(Base::Builtin(Builtin::RecordToMap))
+                            | SST::Base(Base::Label(_, _))
+                    ) || matches!(&inner_fun.item, SST::Base(Base::Symbol(s)) if self.invoke_restart_syms.contains(s))
+                    {
+                        break;
+                    }
+                    spine.push((inner_arg, &head.span));
+                    head = inner_fun;
+                }
+                spine.reverse();
+
+                let head_ty = self.infer(head, eff)?;
+                let mut cur_ty = head_ty.clone();
+                let mut arg_params: Vec<(Ty, EffectRow, &Spanned<SST>, &Span)> =
+                    Vec::with_capacity(spine.len());
+                let mut peeled_all = true;
+                for &(arg_node, call_span) in &spine {
+                    match self.prune_ty(&cur_ty) {
+                        Ty::Function {
+                            arg: p_arg,
+                            ret: p_ret,
+                            effect: p_eff,
+                        } => {
+                            arg_params.push((*p_arg, p_eff, arg_node, call_span));
+                            cur_ty = *p_ret;
+                        }
+                        _ => {
+                            peeled_all = false;
+                            break;
+                        }
+                    }
+                }
+
+                if peeled_all {
+                    let p_ret = cur_ty;
+                    for (_, p_eff, _, call_span) in &arg_params {
+                        self.check_effect_subtype(p_eff, eff, call_span)?;
+                    }
+                    let mark = self.begin_trail();
+                    let mut first_err: Option<Syntax> = None;
+                    if self.unify(&p_ret, &exp, &expr.span).is_ok() {
+                        let mut all_ok = true;
+                        for (p_arg, _, arg_node, _) in &arg_params {
+                            let p_arg_pruned = self.prune_ty(p_arg);
+                            if let Err(err) = self.check_expr(arg_node, &p_arg_pruned, eff) {
+                                if self.ty_contains_union(&p_arg_pruned) {
+                                    first_err = Some(err);
                                 }
-                                Err(err) => {
-                                    if self.ty_contains_union(&p_arg_pruned) {
-                                        first_err = Some(err);
-                                    }
-                                }
+                                all_ok = false;
+                                break;
                             }
                         }
-                        self.rollback_trail(mark);
-
-                        let p_arg_pruned = self.prune_ty(&p_arg);
-                        let fallback = self
-                            .check_expr(arg, &p_arg_pruned, eff)
-                            .and_then(|()| self.check_subtype(&p_ret, &exp, &expr.span));
-                        match (fallback, first_err) {
-                            (Ok(()), _) => Ok(()),
-                            (Err(_), Some(err)) => Err(err),
-                            (Err(err), None) => Err(err),
+                        if all_ok {
+                            self.commit_trail(mark);
+                            return Ok(());
                         }
                     }
-                    _ => {
-                        let actual = self.infer_call(fun, arg, eff, &expr.span)?;
-                        self.check_subtype(&actual, &exp, &expr.span)
+                    self.rollback_trail(mark);
+
+                    let mut fallback: Result<(), Syntax> = Ok(());
+                    for (p_arg, _, arg_node, _) in &arg_params {
+                        let p_arg_pruned = self.prune_ty(p_arg);
+                        if let Err(err) = self.check_expr(arg_node, &p_arg_pruned, eff) {
+                            fallback = Err(err);
+                            break;
+                        }
                     }
+                    if fallback.is_ok() {
+                        fallback = self.check_subtype(&p_ret, &exp, &expr.span);
+                    }
+                    match (fallback, first_err) {
+                        (Ok(()), _) => Ok(()),
+                        (Err(_), Some(err)) => Err(err),
+                        (Err(err), None) => Err(err),
+                    }
+                } else {
+                    let mut actual = head_ty;
+                    for &(arg_node, call_span) in &spine {
+                        actual = self.infer_call_applied(actual, arg_node, eff, call_span)?;
+                    }
+                    self.check_subtype(&actual, &exp, &expr.span)
                 }
             }
             (SST::Base(Base::TypeAscribe(inner, ty_expr)), _) => {

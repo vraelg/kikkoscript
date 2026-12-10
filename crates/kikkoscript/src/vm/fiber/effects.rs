@@ -506,17 +506,58 @@ impl Fiber {
                 self.next();
                 return Ok(Tick::Continue);
             }
-            Data::Builtin(builtin) => match self.call_builtin_tick(builtin, arg)? {
-                super::builtins::BuiltinOutcome::Value(res) => {
-                    self.stack.push_data(res);
+            Data::Builtin(builtin) => {
+                let arity = builtin.arity();
+                if arity > 1 {
+                    self.charge_bytes(core::mem::size_of::<Data>())?;
+                    let mut args = Vec::with_capacity(arity);
+                    args.push(arg);
+                    self.stack.push_data(Data::partial_builtin(builtin, args));
                     self.next();
                     return Ok(Tick::Continue);
                 }
-                super::builtins::BuiltinOutcome::Condition(cond) => {
-                    self.next();
-                    return Ok(Tick::Yield(cond));
+                match self.call_builtin_tick(builtin, arg)? {
+                    super::builtins::BuiltinOutcome::Value(res) => {
+                        self.stack.push_data(res);
+                        self.next();
+                        return Ok(Tick::Continue);
+                    }
+                    super::builtins::BuiltinOutcome::Condition(cond) => {
+                        self.next();
+                        return Ok(Tick::Yield(cond));
+                    }
                 }
-            },
+            }
+            Data::PartialBuiltin(pb) => {
+                let builtin = pb.0.builtin;
+                let (mut args, cloned) = match Arc::try_unwrap(pb.0) {
+                    Ok(inner) => (inner.args, false),
+                    Err(shared) => {
+                        let mut v = Vec::with_capacity(builtin.arity());
+                        v.extend(shared.args.iter().cloned());
+                        (v, true)
+                    }
+                };
+                args.push(arg);
+                if args.len() < builtin.arity() {
+                    let charge_elems = if cloned { args.len() } else { 1 };
+                    self.charge_bytes(core::mem::size_of::<Data>() * charge_elems)?;
+                    self.stack.push_data(Data::partial_builtin(builtin, args));
+                    self.next();
+                    return Ok(Tick::Continue);
+                }
+                match self.call_builtin_tick(builtin, Data::tuple(args))? {
+                    super::builtins::BuiltinOutcome::Value(res) => {
+                        self.stack.push_data(res);
+                        self.next();
+                        return Ok(Tick::Continue);
+                    }
+                    super::builtins::BuiltinOutcome::Condition(cond) => {
+                        self.next();
+                        return Ok(Tick::Yield(cond));
+                    }
+                }
+            }
                 Data::HostFn(hf) => {
                     let res = hf.invoke(arg).map_err(|msg| {
                         Trace::error("HostFn", &msg, vec![self.current_span()])

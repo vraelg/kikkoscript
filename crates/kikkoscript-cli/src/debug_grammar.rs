@@ -415,7 +415,7 @@ pub fn escape_kk_string(s: &str) -> String {
     kikkoscript::escape_kk_string(s)
 }
 
-/// Evaluates `file`, runs `grammar-trace (grammar_expr, start_rule, input)`,
+/// Evaluates `file`, runs `grammar-trace grammar_expr start_rule input`,
 /// and launches the interactive TUI step debugger.
 pub fn debug_grammar(
     path: PathBuf,
@@ -428,7 +428,7 @@ pub fn debug_grammar(
     let escaped_rule = escape_kk_string(&start_rule);
     let escaped_input = escape_kk_string(&input);
     let driver = format!(
-        "{}\ngrammar-trace ({}, \"{}\", \"{}\")\n",
+        "{}\ngrammar-trace ({}) \"{}\" \"{}\"\n",
         file_src, grammar_expr, escaped_rule, escaped_input
     );
     let closure = compile_with_prelude(Source::named(&driver, &path.display().to_string()))
@@ -503,7 +503,7 @@ g = {
     top: Qr:s{ <pair>+ },
     pair: Qr:s{ $<k>=<ident> '=' $<v>=<digit>+ },
 }
-grammar-trace (g, "top", "port = 8080")
+grammar-trace g "top" "port = 8080"
 "#;
         let closure = compile_with_prelude(Source::source(src)).unwrap();
         let val = run(closure).unwrap();
@@ -585,7 +585,7 @@ g = {
     top: Qr:s{ <pair>+ },
     pair: Qr:s{ $<k>=<ident> '=' $<v>=<digit>+ },
 }
-grammar-trace (g, "top", "port = 8080\nhost = 443")
+grammar-trace g "top" "port = 8080\nhost = 443"
 "#;
         let closure = compile_with_prelude(Source::source(src_ok)).unwrap();
         let val = run(closure).unwrap();
@@ -607,7 +607,7 @@ g = {
     top: Qr:s{ ^ <pair> $ },
     pair: Qr:s{ $<k>=<ident> '=' $<v>=<digit>+ },
 }
-grammar-trace (g, "top", "port = oops")
+grammar-trace g "top" "port = oops"
 "#;
         let closure2 = compile_with_prelude(Source::source(src_fail)).unwrap();
         let val2 = run(closure2).unwrap();

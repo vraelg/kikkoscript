@@ -238,7 +238,7 @@ fn arithmetic_negation_concat_and_comparisons() {
         ("3.0 % 2.0", Data::rat(kikkoscript::Rat::from_int(1))),
         ("3e0 % 2e0", Data::Float(1.0)),
         ("0.1 + 0.2 == 0.3", Data::Boolean(true)),
-        ("rat (1, 10) + rat (2, 10) == 0.3", Data::Boolean(true)),
+        ("rat 1 10 + rat 2 10 == 0.3", Data::Boolean(true)),
         ("1/2 == 0", Data::Boolean(true)),
         ("10/2 == 5", Data::Boolean(true)),
         ("(-3) % 5", Data::Integer(2)),

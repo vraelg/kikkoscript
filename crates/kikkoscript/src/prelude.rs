@@ -1,6 +1,6 @@
 //! Built-in pure-KikkoScript standard prelude (`prelude.kk`).
 //!
-//! Provides idiomatic kebab-case, Universal Data-First combinators, tail-recursive
+//! Provides idiomatic kebab-case, curried ML data-last combinators, tail-recursive
 //! immutable list operations, Lisp-grade condition & restart helpers (`first`,
 //! `rest`, `nth`, `unwrap`, `with-default`, `try-condition`, `strict-warnings`,
 //! `collect-warnings`), algebraic `State` helpers (`run-state`), and standard

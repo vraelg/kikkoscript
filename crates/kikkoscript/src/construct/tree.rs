@@ -603,7 +603,7 @@ impl Pattern<SharedSymbol> {
                     Pattern::Label(name, Box::new(inner))
                 } else {
                     return Err((
-                        "Chained patterns like `a b` are not yet supported; use tuples `(a, b)` or curried lambdas `a -> b -> ...`"
+                        "Chained patterns like `a b` are only valid as curried lambda parameters (`a b -> ...`); use tuples `(a, b)` in match/binding patterns"
                             .into(),
                         span,
                     ));

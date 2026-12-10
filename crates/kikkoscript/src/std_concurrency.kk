@@ -31,7 +31,7 @@ std = mod {
 
         # Spawns a typed concurrent task inside lexical nursery `s`. Different tasks in
         # the same `scope` may return completely different types.
-        fork = (s, thunk) -> {
+        fork = s thunk -> {
             mut slot = Task-Pending ()
             tid = s.spawn (() -> {
                 handle {
@@ -53,7 +53,7 @@ std = mod {
         }
 
         # Cooperatively waits for `task` to finish and returns its typed value.
-        await = (s, task) -> {
+        await = s task -> {
             go = () -> match task.read () {
                 | Task-Done val           -> val
                 | Task-Failed err         -> raise err
@@ -77,7 +77,7 @@ std = mod {
         # Cooperatively cancels a running, queued, or waiting task inside `s`, firing
         # its `defer` cleanups in LIFO order. Calling `cancel-task` on the currently
         # executing task immediately aborts it via `Task-Cancelled ()`.
-        cancel-task = (s, task) -> s.cancel task.id
+        cancel-task = s task -> s.cancel task.id
 
         # Lexically scoped structured concurrency nursery (Trio ethos).
         # - No child task can outlive `scope`.
@@ -156,7 +156,7 @@ std = mod {
             mut waiters = map-empty ()
             # `-1` represents a task forked during cancellation teardown so awaiting it
             # unblocks immediately into `Task-Cancelled ()`.
-            mut done-ids = set-conj (set-empty (), -1)
+            mut done-ids = set-conj (-1) (set-empty ())
             mut first-err = None
             mut root-cancelled = False
 
@@ -192,32 +192,32 @@ std = mod {
             ready-is-empty = () -> and (is-empty ready-front) (is-empty ready-back)
 
             wake-waiters = tid -> {
-                done-ids := set-conj (done-ids, tid)
-                match map-get (waiters, tid) {
+                done-ids := set-conj tid done-ids
+                match map-get tid waiters {
                     | Some ws -> {
-                        waiters := map-dissoc (waiters, tid)
+                        waiters := map-dissoc tid waiters
                         push-ready-all ws
                     }
                     | None -> ()
                 }
             }
 
-            wake-signal = (key, wake-all-flag) -> match map-get (waiters, key) {
+            wake-signal = (key, wake-all-flag) -> match map-get key waiters {
                 | None -> ()
                 | Some ws -> if wake-all-flag {
-                    waiters := map-dissoc (waiters, key)
+                    waiters := map-dissoc key waiters
                     push-ready-all ws
                 } else {
                     match ws {
                         | [] -> {
-                            waiters := map-dissoc (waiters, key)
+                            waiters := map-dissoc key waiters
                             ()
                         }
                         | [first-w, ..rest-w] -> {
                             if is-empty rest-w {
-                                waiters := map-dissoc (waiters, key)
+                                waiters := map-dissoc key waiters
                             } else {
-                                waiters := map-assoc (waiters, key, rest-w)
+                                waiters := map-assoc key rest-w waiters
                             }
                             push-ready first-w
                         }
@@ -243,13 +243,13 @@ std = mod {
                 | Task-Cancelled () -> ()
             }
 
-            cancel-by-id = target-id -> if set-has (done-ids, target-id) {
+            cancel-by-id = target-id -> if set-has target-id done-ids {
                 ()
             } else {
-                kept-front = filter (ready-front, (tid, _) -> tid != target-id)
-                hit-front = filter (ready-front, (tid, _) -> tid == target-id)
-                kept-back = filter (ready-back, (tid, _) -> tid != target-id)
-                hit-back = filter (ready-back, (tid, _) -> tid == target-id)
+                kept-front = filter ((tid, _) -> tid != target-id) ready-front
+                hit-front = filter ((tid, _) -> tid == target-id) ready-front
+                kept-back = filter ((tid, _) -> tid != target-id) ready-back
+                hit-back = filter ((tid, _) -> tid == target-id) ready-back
                 ready-front := kept-front
                 ready-back := kept-back
                 hit-ready = hit-front + hit-back
@@ -259,11 +259,11 @@ std = mod {
                 walk-waiters = entries -> match entries {
                     | [] -> ()
                     | [(wtid, wlist), ..more] -> {
-                        kept-w = filter (wlist, (tid, _) -> tid != target-id)
-                        matched-w = filter (wlist, (tid, _) -> tid == target-id)
+                        kept-w = filter ((tid, _) -> tid != target-id) wlist
+                        matched-w = filter ((tid, _) -> tid == target-id) wlist
                         hit-wait := hit-wait + matched-w
                         when (count kept-w > 0) {
-                            new-waiters := map-assoc (new-waiters, wtid, kept-w)
+                            new-waiters := map-assoc wtid kept-w new-waiters
                         }
                         walk-waiters more
                     }
@@ -288,7 +288,7 @@ std = mod {
                     | [] -> ()
                     | [(tid, k), ..more] -> {
                         drain-cancel (k Coop-Abort)
-                        done-ids := set-conj (done-ids, tid)
+                        done-ids := set-conj tid done-ids
                         drain-list more
                     }
                 }
@@ -329,7 +329,7 @@ std = mod {
                     wake-waiters cur-id
                 }
                 | Coop-Step-Fail err -> {
-                    done-ids := set-conj (done-ids, cur-id)
+                    done-ids := set-conj cur-id done-ids
                     match first-err {
                         | None   -> { first-err := Some err }
                         | Some _ -> ()
@@ -346,14 +346,14 @@ std = mod {
                     })
                     handle-step (cur-id, k-id child-id)
                 }
-                | Coop-Step-Wait (target-id, k) -> if set-has (done-ids, target-id) {
+                | Coop-Step-Wait (target-id, k) -> if set-has target-id done-ids {
                     handle-step (cur-id, k Coop-Continue)
                 } else {
-                    existing = match map-get (waiters, target-id) {
+                    existing = match map-get target-id waiters {
                         | Some ws -> ws
                         | None    -> []
                     }
-                    waiters := map-assoc (waiters, target-id, [..existing, (cur-id, k)])
+                    waiters := map-assoc target-id [..existing, (cur-id, k)] waiters
                     ()
                 }
                 | Coop-Step-Cancel (target-id, k-sig) -> if target-id == cur-id {
@@ -376,11 +376,11 @@ std = mod {
                     handle-step (cur-id, k-sig Coop-Continue)
                 }
                 | Coop-Step-Park (key, k) -> {
-                    existing = match map-get (waiters, key) {
+                    existing = match map-get key waiters {
                         | Some ws -> ws
                         | None    -> []
                     }
-                    waiters := map-assoc (waiters, key, [..existing, (cur-id, k)])
+                    waiters := map-assoc key [..existing, (cur-id, k)] waiters
                     ()
                 }
                 | Coop-Step-Wake (key, wake-all-flag, k-unit) -> {
@@ -427,7 +427,7 @@ std = mod {
         # losing branch on first completion so late loser failures cannot poison a won
         # race, and raises `Task-Cancelled ()` if both branches cancel without producing
         # a value.
-        race = (fn-a, fn-b) -> scope (s -> {
+        race = fn-a fn-b -> scope (s -> {
             done-sig = s.new-signal ()
             mut winner = None
             mut cancelled-count = 0
@@ -462,14 +462,14 @@ std = mod {
                     }
                 }
             }
-            t-a = fork (s, () -> run-branch (fn-a, () -> peer-b))
-            t-b = fork (s, () -> run-branch (fn-b, () -> peer-a))
+            t-a = fork s (() -> run-branch (fn-a, () -> peer-b))
+            t-b = fork s (() -> run-branch (fn-b, () -> peer-a))
             peer-a := t-a.id
             peer-b := t-b.id
             wait-winner = () -> match winner {
                 | Some val -> {
-                    cancel-task (s, t-a)
-                    cancel-task (s, t-b)
+                    cancel-task s t-a
+                    cancel-task s t-b
                     val
                 }
                 | None -> if cancelled-count >= 2 {
@@ -488,8 +488,8 @@ std = mod {
         # - `send item` parks while full; raises `Queue-Closed` if closed.
         # - `recv ()` parks while empty; returns `Some item` or `None` once drained & closed.
         # - `close ()` marks the queue closed and wakes all waiting senders and receivers.
-        make-queue = (s, capacity) -> {
-            cap = max (1, capacity)
+        make-queue = s capacity -> {
+            cap = max 1 capacity
             not-full = s.new-signal ()
             not-empty = s.new-signal ()
             mut front = []

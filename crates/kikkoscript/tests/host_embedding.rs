@@ -246,7 +246,7 @@ info = Fetch-Pkg { pkg-name: "kikko-core", max-retries: 2, extra-tag: True }
 env-hit = Read-Env "KIKKO_ENV"
 env-miss = Read-Env "SECRET_UNLISTED"
 
-good-file = unwrap-ok (Read-File "greeting.txt", "missing")
+good-file = unwrap-ok "missing" (Read-File "greeting.txt")
 escaped-blocked = is-err (Read-File "../secret.txt")
 abs-blocked = is-err (Read-File "/etc/hostname")
 
@@ -309,7 +309,7 @@ recovered = first []
     //    `HostError::TypeMismatch`.
     let mut typed_host = Host::new();
     let doubled: Vec<i64> = typed_host
-        .eval_str_as("map (range (1, 5), n -> n * 2)")
+        .eval_str_as("range 1 5 |> map (n -> n * 2)")
         .unwrap();
     assert_eq!(doubled, vec![2, 4, 6, 8]);
 
@@ -400,8 +400,8 @@ blow (30, "AAAA")
     let amp_err = mem_sandbox
         .eval_str(
             r#"
-big = str-repeat ("x", 500)
-str-replace (big, "x", big)
+big = str-repeat 500 "x"
+str-replace "x" big big
 "#,
         )
         .unwrap_err();
@@ -459,7 +459,7 @@ make-and-run = () -> {
     impl Show-Node Node = {
         show-node = n -> match n {
             | Tip x -> to-string x
-            | Fork kids -> "[" + str-join (map (kids, show-node), ",") + "]"
+            | Fork kids -> "[" + str-join "," (map show-node kids) + "]"
         }
     }
     fn-ref = (x: Node) -> show-node x
@@ -506,7 +506,7 @@ effect Read-Env
 effect Random
 effect Write
 
-env-tag = unwrap-option (Read-Env "APP_ENV", "dev")
+env-tag = unwrap-option "dev" (Read-Env "APP_ENV")
 r1 = Random ()
 r2 = Random ()
 warn (Audit-Note { step: 1 })
@@ -810,7 +810,7 @@ loop 0
 
     // 5. Map/Set allocations respect sandbox memory budget.
     let map_bomb = r#"
-build = (n, m) -> if n == 0 { m } else { build (n - 1, map-assoc (m, n, n)) }
+build = (n, m) -> if n == 0 { m } else { build (n - 1, map-assoc n n m) }
 build (500, map-empty ())
 "#;
     let mut mem_host = Host::sandbox(200_000).with_memory_budget(4096);
@@ -835,7 +835,7 @@ build (500, map-empty ())
     //    raise recoverable conditions on invalid inputs instead of silently corrupting.
     let numeric_guards = r#"
 nan-val = sqrt (-1.0)
-clamped-nan = clamp (nan-val, 0.0, 1.0)
+clamped-nan = clamp 0.0 1.0 nan-val
 f-rec = handle { floor nan-val } { | Condition (Invalid-Float _) -> -1 }
 u32-rec = handle { bytes-write-u32-be (-5) } { | Condition (Invalid-Range _) -> bytes-empty () }
 z-rec = handle { f64-zeros (-3) } { | Condition (Invalid-Length _) -> f64-zeros 0 }
@@ -1113,7 +1113,7 @@ fn rounds_9_and_10_type_soundness_and_host_ffi_derive() {
     //    be called as a constructor and crash at runtime.
     let bad_label_call = r#"
 x = if True { None } else { Some 42 }
-map ([1, 2], x)
+map x [1, 2]
 "#;
     assert!(
         typecheck_with_prelude(Source::source(bad_label_call)).is_err(),

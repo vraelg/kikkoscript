@@ -1,8 +1,9 @@
 # KikkoScript Standard Prelude
 #
 # Pure KikkoScript core library built on universal kebab-case naming,
-# Universal Data-First argument order, immutable data, hygienic token-tree
-# macros, algebraic effects, and Lisp-grade conditions & restarts.
+# ML-style currying (operation and config first, data subject last),
+# immutable data, hygienic token-tree macros, algebraic effects, and
+# Lisp-grade conditions & restarts.
 
 # --- Standard Hygienic Control & Logic Macros --------------------------------
 
@@ -30,15 +31,15 @@ macro or = [left, right] -> Form [
 
 identity = value -> value
 
-constantly = value -> _ -> value
+constantly = value _ -> value
+
+flip = func first-arg second-arg -> func second-arg first-arg
 
 not = flag -> if flag { False } else { True }
 
-complement = pred -> value -> not (pred value)
+complement = pred value -> not (pred value)
 
-compose = (outer, inner) -> value -> outer (inner value)
-
-partial = (func, first-arg) -> second-arg -> func (first-arg, second-arg)
+compose = outer inner value -> outer (inner value)
 
 inc = n -> n + 1
 
@@ -67,20 +68,23 @@ count = coll -> {
 
 reverse = coll -> list-reverse coll
 
-reduce = (coll, init, step) -> {
+reduce = step init coll -> {
     go = (acc, remaining) -> match remaining {
         | []                   -> acc
-        | [item, ..tail-items] -> go (step (acc, item), tail-items)
+        | [item, ..tail-items] -> go (step acc item, tail-items)
     }
     go (init, coll)
 }
 
-reduce-right = (coll, init, step) -> match coll {
-    | []                   -> init
-    | [item, ..tail-items] -> step (item, reduce-right (tail-items, init, step))
+reduce-right = step init coll -> {
+    go = remaining -> match remaining {
+        | []                   -> init
+        | [item, ..tail-items] -> step item (go tail-items)
+    }
+    go coll
 }
 
-map = (coll, transform) -> {
+map = transform coll -> {
     go = (acc, remaining) -> match remaining {
         | []                   -> acc
         | [item, ..tail-items] -> go ([..acc, transform item], tail-items)
@@ -88,7 +92,7 @@ map = (coll, transform) -> {
     go ([], coll)
 }
 
-filter = (coll, pred) -> {
+filter = pred coll -> {
     go = (acc, remaining) -> match remaining {
         | []                   -> acc
         | [item, ..tail-items] -> if pred item {
@@ -100,9 +104,9 @@ filter = (coll, pred) -> {
     go ([], coll)
 }
 
-remove = (coll, pred) -> filter (coll, complement pred)
+remove = pred coll -> filter (complement pred) coll
 
-keep = (coll, transform) -> {
+keep = transform coll -> {
     go = (acc, remaining) -> match remaining {
         | []                   -> acc
         | [item, ..tail-items] -> match transform item {
@@ -113,7 +117,7 @@ keep = (coll, transform) -> {
     go ([], coll)
 }
 
-flat-map = (coll, transform) -> {
+flat-map = transform coll -> {
     go = (acc, remaining) -> match remaining {
         | []                   -> acc
         | [item, ..tail-items] -> go (acc + transform item, tail-items)
@@ -121,9 +125,9 @@ flat-map = (coll, transform) -> {
     go ([], coll)
 }
 
-concat = colls -> reduce (colls, [], (acc, coll) -> acc + coll)
+concat = colls -> reduce (acc coll -> acc + coll) [] colls
 
-interpose = (coll, sep) -> match coll {
+interpose = sep coll -> match coll {
     | []                         -> []
     | [first-item, ..rest-items] -> {
         go = (acc, remaining) -> match remaining {
@@ -134,22 +138,31 @@ interpose = (coll, sep) -> match coll {
     }
 }
 
-any = (coll, pred) -> match coll {
-    | []                   -> False
-    | [item, ..tail-items] -> if pred item { True } else { any (tail-items, pred) }
+any = pred coll -> {
+    go = remaining -> match remaining {
+        | []                   -> False
+        | [item, ..tail-items] -> if pred item { True } else { go tail-items }
+    }
+    go coll
 }
 
-all = (coll, pred) -> match coll {
-    | []                   -> True
-    | [item, ..tail-items] -> if pred item { all (tail-items, pred) } else { False }
+all = pred coll -> {
+    go = remaining -> match remaining {
+        | []                   -> True
+        | [item, ..tail-items] -> if pred item { go tail-items } else { False }
+    }
+    go coll
 }
 
-find = (coll, pred) -> match coll {
-    | []                   -> None
-    | [item, ..tail-items] -> if pred item { Some item } else { find (tail-items, pred) }
+find = pred coll -> {
+    go = remaining -> match remaining {
+        | []                   -> None
+        | [item, ..tail-items] -> if pred item { Some item } else { go tail-items }
+    }
+    go coll
 }
 
-take = (coll, limit) -> {
+take = limit coll -> {
     go = (rem, acc, remaining) -> if rem <= 0 {
         acc
     } else {
@@ -161,16 +174,19 @@ take = (coll, limit) -> {
     go (limit, [], coll)
 }
 
-drop = (coll, limit) -> if limit <= 0 {
-    coll
-} else {
-    match coll {
-        | []                -> []
-        | [_, ..tail-items] -> drop (tail-items, limit - 1)
+drop = limit coll -> {
+    go = (rem, remaining) -> if rem <= 0 {
+        remaining
+    } else {
+        match remaining {
+            | []                -> []
+            | [_, ..tail-items] -> go (rem - 1, tail-items)
+        }
     }
+    go (limit, coll)
 }
 
-range = (start, end) -> {
+range = start end -> {
     go = (current, acc) -> if current >= end {
         acc
     } else {
@@ -179,7 +195,7 @@ range = (start, end) -> {
     go (start, [])
 }
 
-zip = (left, right) -> {
+zip = left right -> {
     go = (acc, left-rem, right-rem) -> match (left-rem, right-rem) {
         | ([left-item, ..left-tail], [right-item, ..right-tail]) ->
             go ([..acc, (left-item, right-item)], left-tail, right-tail)
@@ -188,9 +204,9 @@ zip = (left, right) -> {
     go ([], left, right)
 }
 
-sum = nums -> reduce (nums, 0, (acc, n) -> acc + n)
+sum = nums -> reduce (acc n -> acc + n) 0 nums
 
-product = nums -> reduce (nums, 1, (acc, n) -> acc * n)
+product = nums -> reduce (acc n -> acc * n) 1 nums
 
 # --- Condition-First Partial Accessors (with Named Restarts) -----------------
 
@@ -214,7 +230,7 @@ rest = coll -> restart (match coll {
     | use-value value -> value
 }
 
-nth = (coll, index) -> restart ({
+nth = index coll -> restart ({
     go = (remaining-idx, remaining) -> match remaining {
         | [] -> raise (Index-Out-Of-Bounds {
             index: index,
@@ -260,17 +276,17 @@ is-err = res -> match res {
     | Ok _  -> False
 }
 
-unwrap-option = (opt, fallback) -> match opt {
+unwrap-option = fallback opt -> match opt {
     | Some inner -> inner
     | None       -> fallback
 }
 
-unwrap-ok = (res, fallback) -> match res {
+unwrap-ok = fallback res -> match res {
     | Ok inner -> inner
     | Err _    -> fallback
 }
 
-unwrap-or = (value, fallback) -> match value {
+unwrap-or = fallback value -> match value {
     | Some inner -> inner
     | Ok inner   -> inner
     | _          -> fallback
@@ -290,32 +306,32 @@ unwrap = value -> restart (match value {
     | use-value replacement -> replacement
 }
 
-map-option = (opt, transform) -> match opt {
+map-option = transform opt -> match opt {
     | Some inner -> Some (transform inner)
     | None       -> None
 }
 
-option-and-then = (opt, transform) -> match opt {
+option-and-then = transform opt -> match opt {
     | Some inner -> transform inner
     | None       -> None
 }
 
-map-ok = (res, transform) -> match res {
+map-ok = transform res -> match res {
     | Ok inner   -> Ok (transform inner)
     | Err reason -> Err reason
 }
 
-result-and-then = (res, transform) -> match res {
+result-and-then = transform res -> match res {
     | Ok inner   -> transform inner
     | Err reason -> Err reason
 }
 
-# Stable pure O(N log N) merge sort parameterized by a `<=` predicate `(a, a) -> Bool`.
-list-sort-by = (coll, lte) -> {
+# Stable pure O(N log N) merge sort parameterized by a curried `<=` predicate `a -> a -> Bool`.
+list-sort-by = lte coll -> {
     merge = (xs, ys, acc) -> match (xs, ys) {
         | ([], _)                -> acc + ys
         | (_, [])                -> acc + xs
-        | ([x, ..rx], [y, ..ry]) -> if lte (x, y) {
+        | ([x, ..rx], [y, ..ry]) -> if lte x y {
             merge (rx, ys, [..acc, x])
         } else {
             merge (xs, ry, [..acc, y])
@@ -327,20 +343,20 @@ list-sort-by = (coll, lte) -> {
             items
         } else {
             mid = n / 2
-            merge (sort (take (items, mid)), sort (drop (items, mid)), [])
+            merge (sort (take mid items), sort (drop mid items), [])
         }
     }
     sort coll
 }
 
 # Stable ascending sort over numeric lists (`Num a => [a] -> [a]`).
-list-sort = coll -> list-sort-by (coll, (a, b) -> a <= b)
+list-sort = coll -> list-sort-by (a b -> a <= b) coll
 
 # --- Condition & Warning Combinators -----------------------------------------
 
 # Runs `thunk ()`; if any condition is signaled, invokes its `use-value`
 # restart with `fallback` when available, or returns `fallback` directly.
-with-default = (fallback, thunk) -> handle (thunk ()) {
+with-default = fallback thunk -> handle (thunk ()) {
     | Condition _ -> if has-restart "use-value" {
         invoke-restart ("use-value", fallback)
     } else {
@@ -384,9 +400,9 @@ get-state = () -> State-Get ()
 put-state = next-state -> State-Put next-state
 modify-state = update -> State-Put (update (State-Get ()))
 
-# Runs a pure stateful computation `(init, thunk)` with zero `mut` bindings,
-# returning `(result, final-state)`.
-run-state = (init, thunk) -> {
+# Runs a pure stateful computation `run-state init thunk` with zero `mut`
+# bindings, returning `(result, final-state)`.
+run-state = init thunk -> {
     runner = handle {
         result = thunk ()
         state -> (result, state)
@@ -399,60 +415,49 @@ run-state = (init, thunk) -> {
 
 # --- Immutable Map & Set Helpers ---------------------------------------------
 
-map-get-or = (coll, key, fallback) -> unwrap-option (map-get (coll, key), fallback)
+map-get-or = key fallback coll -> unwrap-option fallback (map-get key coll)
 
-map-update = (coll, key, fallback, transform) ->
-    map-assoc (coll, key, transform (map-get-or (coll, key, fallback)))
+map-update = key fallback transform coll ->
+    map-assoc key (transform (map-get-or key fallback coll)) coll
 
-map-filter = (coll, pred) -> map-from (filter (map-entries coll, pred))
+map-filter = pred coll -> map-from (filter ((key, value) -> pred key value) (map-entries coll))
 
-map-map = (coll, transform) -> map-from (map (map-entries coll, (key, value) -> (key, transform value)))
+map-map = transform coll -> map-from (map ((key, value) -> (key, transform value)) (map-entries coll))
 
-map-select-keys = (coll, keys) -> reduce (
-    keys,
-    map-empty (),
-    (acc, key) -> match map-get (coll, key) {
-        | Some value -> map-assoc (acc, key, value)
+map-select-keys = keys coll -> reduce (
+    acc key -> match map-get key coll {
+        | Some value -> map-assoc key value acc
         | None       -> acc
-    },
-)
+    }
+) (map-empty ()) keys
 
-set-is-subset = (sub, sup) -> all (set-to-list sub, item -> set-has (sup, item))
+# Returns True when every element of `candidate` is in `superset`
+# (`candidate |> set-is-subset superset`).
+set-is-subset = superset candidate -> all (item -> set-has item superset) (set-to-list candidate)
 
 # Data-driven boundary map selector (Clojure 1.13 `:select` / `:missing` / `:excess`):
-# `coll` is `Map k v` and `spec` is `{ required: [k], defaults: Map k v }`.
+# `spec` is `{ required: [k], defaults: Map k v }` and `coll` is `Map k v`.
 # Returns `{ selected: Map k v, missing: [k], excess: Map k v }`.
-select-map = (coll, spec) -> {
+select-map = spec coll -> {
     default-keys = map-keys spec.defaults
-    allowed = set-union (set-from spec.required, set-from default-keys)
+    allowed = set-union (set-from default-keys) (set-from spec.required)
     selected = reduce (
-        set-to-list allowed,
-        spec.defaults,
-        (acc, key) -> match map-get (coll, key) {
-            | Some value -> map-assoc (acc, key, value)
+        acc key -> match map-get key coll {
+            | Some value -> map-assoc key value acc
             | None       -> acc
-        },
-    )
-    missing = filter (
-        spec.required,
-        key -> not (map-has (selected, key)),
-    )
-    excess = map-filter (
-        coll,
-        (key, _) -> not (set-has (allowed, key)),
-    )
+        }
+    ) spec.defaults (set-to-list allowed)
+    missing = filter (key -> not (map-has key selected)) spec.required
+    excess = map-filter (key _ -> not (set-has key allowed)) coll
     { selected: selected, missing: missing, excess: excess }
 }
 
 # Data-driven open map selector (Clojure 1.13 `:all` / `:missing`):
 # Retains every key in `coll`, fills absent defaults from `spec.defaults`, and
 # lists any missing keys from `spec.required`.
-select-all-map = (coll, spec) -> {
-    merged = map-merge (spec.defaults, coll)
-    missing = filter (
-        spec.required,
-        key -> not (map-has (merged, key)),
-    )
+select-all-map = spec coll -> {
+    merged = map-merge coll spec.defaults
+    missing = filter (key -> not (map-has key merged)) spec.required
     { selected: merged, missing: missing }
 }
 
@@ -463,7 +468,7 @@ str-is-empty = text -> str-len text == 0
 str-lines = text -> if str-len text == 0 {
     []
 } else {
-    str-split (text, "\n")
+    str-split "\n" text
 }
 
 str-words = text -> {
@@ -482,7 +487,7 @@ str-words = text -> {
     go (str-chars text, "", [])
 }
 
-str-repeat = (text, count) -> {
+str-repeat = count text -> {
     go = (remaining, acc) -> if remaining <= 0 {
         acc
     } else {
@@ -494,7 +499,7 @@ str-repeat = (text, count) -> {
 # --- Condition-Powered Testing Assertions ------------------------------------
 
 # Signals `Assertion-Failed` (with a `continue` restart) if `cond` is `False`.
-assert = (cond, message) -> when (not cond) {
+assert = cond message -> when (not cond) {
     restart (raise (Assertion-Failed { message: message })) {
         | continue _ -> ()
     }
@@ -502,7 +507,7 @@ assert = (cond, message) -> when (not cond) {
 
 # Signals `Assertion-Failed` with structured `actual` / `expected` fields when
 # `actual != expected`.
-assert-eq = (actual, expected) -> when (actual != expected) {
+assert-eq = actual expected -> when (actual != expected) {
     restart (raise (Assertion-Failed {
         actual: actual,
         expected: expected,
@@ -514,14 +519,14 @@ assert-eq = (actual, expected) -> when (actual != expected) {
 
 # Asserts that evaluating `thunk ()` signals a condition (useful for testing
 # custom conditions and error paths).
-assert-raises = (thunk, message) -> {
+assert-raises = thunk message -> {
     caught = handle {
         thunk ()
         False
     } {
         | Condition _ -> True
     }
-    assert (caught, message)
+    assert caught message
 }
 
 # --- Capability-Gated Subprocess Shell & Exec Effects ------------------------
@@ -534,7 +539,7 @@ effect Exec
 
 # POSIX-safe single-quoting helper used automatically by `QQx{...}` splices so
 # interpolated values cannot inject shell metacharacters.
-__shell-quote = raw -> "'" + str-replace (raw, "'", "'\\''") + "'"
+__shell-quote = raw -> "'" + str-replace "'" "'\\''" raw + "'"
 
 # --- Composable Record Grammars & Pure `Actions` Reduction -------------------
 # Structured parse tree node returned by `grammar-parse-tree`.
@@ -552,23 +557,21 @@ type Parse-Node =
 # rule-reduction functions bottom-up over the matched `Parse-Node` tree.
 # Each action receives `{ rule, text, start, end, captures, made }` where
 # `made: Map String [a]` collects already-reduced child values by rule name.
-grammar-parse-with = (grammar, start-rule, input, actions, fallback) -> {
+grammar-parse-with = grammar start-rule actions fallback input -> {
     action-map = record-to-map actions
     reduce-node = node -> match node {
         | Parse-Node info -> {
             made = reduce (
-                info.children,
-                map-empty (),
-                (acc, kid) -> {
+                acc kid -> {
                     kid-rule = match kid { | Parse-Node kr -> kr.rule }
                     kid-val = reduce-node kid
-                    prev = match map-get (acc, kid-rule) {
+                    prev = match map-get kid-rule acc {
                         | Some vs -> vs
                         | None -> []
                     }
-                    map-assoc (acc, kid-rule, [..prev, kid-val])
-                },
-            )
+                    map-assoc kid-rule [..prev, kid-val] acc
+                }
+            ) (map-empty ()) info.children
             ctx = {
                 rule: info.rule,
                 text: info.text,
@@ -577,16 +580,14 @@ grammar-parse-with = (grammar, start-rule, input, actions, fallback) -> {
                 captures: info.captures,
                 made: made,
             }
-            match map-get (action-map, info.rule) {
+            match map-get info.rule action-map {
                 | Some act -> act ctx
                 | None     -> fallback ctx
             }
         }
     }
-    match grammar-parse-tree (grammar, start-rule, input) {
+    match grammar-parse-tree grammar start-rule input {
         | Some root -> Some (reduce-node root)
         | None      -> None
     }
 }
-
-

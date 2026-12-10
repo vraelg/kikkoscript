@@ -361,7 +361,7 @@ mod tests {
         let mut out2 = Vec::new();
         assert_eq!(
             session
-                .eval("map (filter (range (1, 5), x -> x > 2), x -> x * 2)", &mut out2)
+                .eval("range 1 5 |> filter (x -> x > 2) |> map (x -> x * 2)", &mut out2)
                 .unwrap(),
             Some(Data::list(vec![Data::Integer(6), Data::Integer(8)]))
         );

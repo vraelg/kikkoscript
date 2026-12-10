@@ -1079,13 +1079,28 @@ impl Unifier {
     }
 
 
-    /// Instantiates a fresh pure polymorphic function type for a built-in
-    /// immutable `Map` or `Set` VM primitive.
+    /// Instantiates a fresh polymorphic curried function type for a built-in
+    /// VM primitive. Multi-argument primitives take operation/config parameters
+    /// first and the data subject last, with any `Condition` effect attached to
+    /// the final arrow so partial application remains pure.
     pub(super) fn infer_builtin(&mut self, builtin: Builtin) -> Ty {
         let pure_fn = |u: &mut Self, arg: Ty, ret: Ty| Ty::Function {
             arg: Box::new(arg),
             ret: Box::new(ret),
             effect: u.fresh_effect_row(),
+        };
+        let curried_fn = |u: &mut Self, args: Vec<Ty>, ret: Ty, final_eff: Option<EffectRow>| {
+            let mut result = ret;
+            let mut eff = final_eff;
+            for arg in args.into_iter().rev() {
+                let effect = eff.take().unwrap_or_else(|| u.fresh_effect_row());
+                result = Ty::Function {
+                    arg: Box::new(arg),
+                    ret: Box::new(result),
+                    effect,
+                };
+            }
+            result
         };
         match builtin {
             Builtin::MapEmpty => {
@@ -1107,36 +1122,32 @@ impl Unifier {
                 fields.insert("None".to_string(), Ty::Unit);
                 let tail = Some(self.fresh_field_row_var());
                 let opt = Ty::Variant(FieldRow::from_fields(fields, tail));
-                let arg = Ty::Tuple(vec![Ty::Map(Box::new(k.clone()), Box::new(v)), k]);
-                pure_fn(self, arg, opt)
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
+                curried_fn(self, vec![k, map_ty], opt, None)
             }
             Builtin::MapAssoc => {
                 let k = self.fresh_ty_var(VarKind::Any);
                 let v = self.fresh_ty_var(VarKind::Any);
                 let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v.clone()));
-                pure_fn(self, Ty::Tuple(vec![map_ty.clone(), k, v]), map_ty)
+                curried_fn(self, vec![k, v, map_ty.clone()], map_ty, None)
             }
             Builtin::MapDissoc => {
                 let k = self.fresh_ty_var(VarKind::Any);
                 let v = self.fresh_ty_var(VarKind::Any);
                 let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
-                pure_fn(self, Ty::Tuple(vec![map_ty.clone(), k]), map_ty)
+                curried_fn(self, vec![k, map_ty.clone()], map_ty, None)
             }
             Builtin::MapMerge => {
                 let k = self.fresh_ty_var(VarKind::Any);
                 let v = self.fresh_ty_var(VarKind::Any);
                 let map_ty = Ty::Map(Box::new(k), Box::new(v));
-                pure_fn(
-                    self,
-                    Ty::Tuple(vec![map_ty.clone(), map_ty.clone()]),
-                    map_ty,
-                )
+                curried_fn(self, vec![map_ty.clone(), map_ty.clone()], map_ty, None)
             }
             Builtin::MapHas => {
                 let k = self.fresh_ty_var(VarKind::Any);
                 let v = self.fresh_ty_var(VarKind::Any);
                 let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
-                pure_fn(self, Ty::Tuple(vec![map_ty, k]), Ty::Bool)
+                curried_fn(self, vec![k, map_ty], Ty::Bool, None)
             }
             Builtin::MapCount => {
                 let k = self.fresh_ty_var(VarKind::Any);
@@ -1181,12 +1192,12 @@ impl Unifier {
             Builtin::SetConj | Builtin::SetDisj => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 let set_ty = Ty::Set(Box::new(a.clone()));
-                pure_fn(self, Ty::Tuple(vec![set_ty.clone(), a]), set_ty)
+                curried_fn(self, vec![a, set_ty.clone()], set_ty, None)
             }
             Builtin::SetHas => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 let set_ty = Ty::Set(Box::new(a.clone()));
-                pure_fn(self, Ty::Tuple(vec![set_ty, a]), Ty::Bool)
+                curried_fn(self, vec![a, set_ty], Ty::Bool, None)
             }
             Builtin::SetCount => {
                 let a = self.fresh_ty_var(VarKind::Any);
@@ -1195,47 +1206,44 @@ impl Unifier {
             Builtin::SetUnion | Builtin::SetIntersect | Builtin::SetDiff => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 let set_ty = Ty::Set(Box::new(a));
-                pure_fn(
-                    self,
-                    Ty::Tuple(vec![set_ty.clone(), set_ty.clone()]),
-                    set_ty,
-                )
+                curried_fn(self, vec![set_ty.clone(), set_ty.clone()], set_ty, None)
             }
             Builtin::SetToList => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, Ty::Set(Box::new(a.clone())), Ty::List(Box::new(a)))
             }
             Builtin::StrLen => pure_fn(self, Ty::String, Ty::Int),
-            Builtin::StrSplit => pure_fn(
+            Builtin::StrSplit => curried_fn(
                 self,
-                Ty::Tuple(vec![Ty::String, Ty::String]),
+                vec![Ty::String, Ty::String],
                 Ty::List(Box::new(Ty::String)),
+                None,
             ),
-            Builtin::StrJoin => pure_fn(
+            Builtin::StrJoin => curried_fn(
                 self,
-                Ty::Tuple(vec![Ty::List(Box::new(Ty::String)), Ty::String]),
+                vec![Ty::String, Ty::List(Box::new(Ty::String))],
                 Ty::String,
+                None,
             ),
             Builtin::StrTrim | Builtin::StrUpper | Builtin::StrLower => {
                 pure_fn(self, Ty::String, Ty::String)
             }
             Builtin::StrContains | Builtin::StrStartsWith | Builtin::StrEndsWith => {
-                pure_fn(self, Ty::Tuple(vec![Ty::String, Ty::String]), Ty::Bool)
+                curried_fn(self, vec![Ty::String, Ty::String], Ty::Bool, None)
             }
-            Builtin::StrReplace => pure_fn(
+            Builtin::StrReplace => curried_fn(
                 self,
-                Ty::Tuple(vec![Ty::String, Ty::String, Ty::String]),
+                vec![Ty::String, Ty::String, Ty::String],
                 Ty::String,
+                None,
             ),
             Builtin::StrChars | Builtin::StrScalars | Builtin::StrGraphemes => {
                 pure_fn(self, Ty::String, Ty::List(Box::new(Ty::String)))
             }
             Builtin::StrBytes => pure_fn(self, Ty::String, Ty::List(Box::new(Ty::Int))),
-            Builtin::StrSlice => pure_fn(
-                self,
-                Ty::Tuple(vec![Ty::String, Ty::Int, Ty::Int]),
-                Ty::String,
-            ),
+            Builtin::StrSlice => {
+                curried_fn(self, vec![Ty::Int, Ty::Int, Ty::String], Ty::String, None)
+            }
             Builtin::ToString => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::String)
@@ -1246,11 +1254,11 @@ impl Unifier {
             }
             Builtin::Min | Builtin::Max => {
                 let n = self.fresh_ty_var(VarKind::Numeric);
-                pure_fn(self, Ty::Tuple(vec![n.clone(), n.clone()]), n)
+                curried_fn(self, vec![n.clone(), n.clone()], n, None)
             }
             Builtin::Clamp => {
                 let n = self.fresh_ty_var(VarKind::Numeric);
-                pure_fn(self, Ty::Tuple(vec![n.clone(), n.clone(), n.clone()]), n)
+                curried_fn(self, vec![n.clone(), n.clone(), n.clone()], n, None)
             }
             Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::FloatToInt => {
                 let eff = EffectRow::Extend {
@@ -1296,7 +1304,7 @@ impl Unifier {
             | Builtin::BitOr
             | Builtin::BitXor
             | Builtin::BitShl
-            | Builtin::BitShr => pure_fn(self, Ty::Tuple(vec![Ty::Int, Ty::Int]), Ty::Int),
+            | Builtin::BitShr => curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Int, None),
             Builtin::BitNot => pure_fn(self, Ty::Int, Ty::Int),
             Builtin::RecordKeys => {
                 let row = self.fresh_field_row();
@@ -1304,7 +1312,7 @@ impl Unifier {
             }
             Builtin::RecordHas => {
                 let row = self.fresh_field_row();
-                pure_fn(self, Ty::Tuple(vec![Ty::Record(row), Ty::String]), Ty::Bool)
+                curried_fn(self, vec![Ty::String, Ty::Record(row)], Ty::Bool, None)
             }
             Builtin::RecordToMap => {
                 let v = self.fresh_ty_var(VarKind::Any);
@@ -1320,11 +1328,7 @@ impl Unifier {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![Ty::Int, Ty::Int])),
-                    ret: Box::new(Ty::Rat),
-                    effect: eff,
-                }
+                curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Rat, Some(eff))
             }
             Builtin::RatFromInt => pure_fn(self, Ty::Int, Ty::Rat),
             Builtin::RatNum | Builtin::RatDen => {
@@ -1370,10 +1374,11 @@ impl Unifier {
                 fields.insert("Some".to_string(), Ty::Int);
                 fields.insert("None".to_string(), Ty::Unit);
                 let tail = Some(self.fresh_field_row_var());
-                pure_fn(
+                curried_fn(
                     self,
-                    Ty::Tuple(vec![Ty::Bytes, Ty::Int]),
+                    vec![Ty::Int, Ty::Bytes],
                     Ty::Variant(FieldRow::from_fields(fields, tail)),
+                    None,
                 )
             }
             Builtin::BytesSet => {
@@ -1381,38 +1386,29 @@ impl Unifier {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![Ty::Bytes, Ty::Int, Ty::Int])),
-                    ret: Box::new(Ty::Bytes),
-                    effect: eff,
-                }
+                curried_fn(
+                    self,
+                    vec![Ty::Int, Ty::Int, Ty::Bytes],
+                    Ty::Bytes,
+                    Some(eff),
+                )
             }
             Builtin::BytesPush => {
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![Ty::Bytes, Ty::Int])),
-                    ret: Box::new(Ty::Bytes),
-                    effect: eff,
-                }
+                curried_fn(self, vec![Ty::Int, Ty::Bytes], Ty::Bytes, Some(eff))
             }
-            Builtin::BytesSlice => pure_fn(
-                self,
-                Ty::Tuple(vec![Ty::Bytes, Ty::Int, Ty::Int]),
-                Ty::Bytes,
-            ),
+            Builtin::BytesSlice => {
+                curried_fn(self, vec![Ty::Int, Ty::Int, Ty::Bytes], Ty::Bytes, None)
+            }
             Builtin::BytesXor => {
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![Ty::Bytes, Ty::Bytes])),
-                    ret: Box::new(Ty::Bytes),
-                    effect: eff,
-                }
+                curried_fn(self, vec![Ty::Bytes, Ty::Bytes], Ty::Bytes, Some(eff))
             }
             Builtin::BytesToHex => pure_fn(self, Ty::Bytes, Ty::String),
             Builtin::BytesFromHex => {
@@ -1431,10 +1427,11 @@ impl Unifier {
                 fields.insert("Some".to_string(), Ty::Int);
                 fields.insert("None".to_string(), Ty::Unit);
                 let tail = Some(self.fresh_field_row_var());
-                pure_fn(
+                curried_fn(
                     self,
-                    Ty::Tuple(vec![Ty::Bytes, Ty::Int]),
+                    vec![Ty::Int, Ty::Bytes],
                     Ty::Variant(FieldRow::from_fields(fields, tail)),
+                    None,
                 )
             }
             Builtin::BytesWriteU32Be => {
@@ -1468,10 +1465,11 @@ impl Unifier {
                 fields.insert("Some".to_string(), Ty::Float);
                 fields.insert("None".to_string(), Ty::Unit);
                 let tail = Some(self.fresh_field_row_var());
-                pure_fn(
+                curried_fn(
                     self,
-                    Ty::Tuple(vec![Ty::FloatArray, Ty::Int]),
+                    vec![Ty::Int, Ty::FloatArray],
                     Ty::Variant(FieldRow::from_fields(fields, tail)),
+                    None,
                 )
             }
             Builtin::F64Set => {
@@ -1479,21 +1477,21 @@ impl Unifier {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![Ty::FloatArray, Ty::Int, Ty::Float])),
-                    ret: Box::new(Ty::FloatArray),
-                    effect: eff,
-                }
+                curried_fn(
+                    self,
+                    vec![Ty::Int, Ty::Float, Ty::FloatArray],
+                    Ty::FloatArray,
+                    Some(eff),
+                )
             }
-            Builtin::F64Push => pure_fn(
+            Builtin::F64Push => {
+                curried_fn(self, vec![Ty::Float, Ty::FloatArray], Ty::FloatArray, None)
+            }
+            Builtin::F64Slice => curried_fn(
                 self,
-                Ty::Tuple(vec![Ty::FloatArray, Ty::Float]),
+                vec![Ty::Int, Ty::Int, Ty::FloatArray],
                 Ty::FloatArray,
-            ),
-            Builtin::F64Slice => pure_fn(
-                self,
-                Ty::Tuple(vec![Ty::FloatArray, Ty::Int, Ty::Int]),
-                Ty::FloatArray,
+                None,
             ),
             Builtin::F64Sum => pure_fn(self, Ty::FloatArray, Ty::Float),
             Builtin::F64Dot => {
@@ -1501,28 +1499,28 @@ impl Unifier {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![Ty::FloatArray, Ty::FloatArray])),
-                    ret: Box::new(Ty::Float),
-                    effect: eff,
-                }
+                curried_fn(
+                    self,
+                    vec![Ty::FloatArray, Ty::FloatArray],
+                    Ty::Float,
+                    Some(eff),
+                )
             }
             Builtin::F64Add => {
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![Ty::FloatArray, Ty::FloatArray])),
-                    ret: Box::new(Ty::FloatArray),
-                    effect: eff,
-                }
+                curried_fn(
+                    self,
+                    vec![Ty::FloatArray, Ty::FloatArray],
+                    Ty::FloatArray,
+                    Some(eff),
+                )
             }
-            Builtin::F64Scale => pure_fn(
-                self,
-                Ty::Tuple(vec![Ty::FloatArray, Ty::Float]),
-                Ty::FloatArray,
-            ),
+            Builtin::F64Scale => {
+                curried_fn(self, vec![Ty::Float, Ty::FloatArray], Ty::FloatArray, None)
+            }
             Builtin::ListReverse => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 let list = Ty::List(Box::new(a));
@@ -1533,20 +1531,16 @@ impl Unifier {
             | Builtin::U64Mul
             | Builtin::U64Shr
             | Builtin::U64Rotl
-            | Builtin::U64Rotr => pure_fn(self, Ty::Tuple(vec![Ty::Int, Ty::Int]), Ty::Int),
+            | Builtin::U64Rotr => curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Int, None),
             Builtin::U64Div | Builtin::U64Rem => {
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![Ty::Int, Ty::Int])),
-                    ret: Box::new(Ty::Int),
-                    effect: eff,
-                }
+                curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Int, Some(eff))
             }
             Builtin::U64Lt | Builtin::U64Le => {
-                pure_fn(self, Ty::Tuple(vec![Ty::Int, Ty::Int]), Ty::Bool)
+                curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Bool, None)
             }
             Builtin::U64ToString => pure_fn(self, Ty::Int, Ty::String),
             Builtin::RegexMatch => {
@@ -1564,10 +1558,11 @@ impl Unifier {
                 opt_fields.insert("Some".to_string(), match_rec);
                 opt_fields.insert("None".to_string(), Ty::Unit);
                 let opt_tail = Some(self.fresh_field_row_var());
-                pure_fn(
+                curried_fn(
                     self,
-                    Ty::Tuple(vec![Ty::Regex, Ty::String]),
+                    vec![Ty::Regex, Ty::String],
                     Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail)),
+                    None,
                 )
             }
             Builtin::RegexFindAll => {
@@ -1581,16 +1576,18 @@ impl Unifier {
                 );
                 m_fields.insert("pos".to_string(), Ty::List(Box::new(Ty::String)));
                 let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
-                pure_fn(
+                curried_fn(
                     self,
-                    Ty::Tuple(vec![Ty::Regex, Ty::String]),
+                    vec![Ty::Regex, Ty::String],
                     Ty::List(Box::new(match_rec)),
+                    None,
                 )
             }
-            Builtin::RegexReplace => pure_fn(
+            Builtin::RegexReplace => curried_fn(
                 self,
-                Ty::Tuple(vec![Ty::Regex, Ty::String, Ty::String]),
+                vec![Ty::Regex, Ty::String, Ty::String],
                 Ty::String,
+                None,
             ),
             Builtin::GrammarParse => {
                 let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
@@ -1619,15 +1616,12 @@ impl Unifier {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![
-                        Ty::Record(FieldRow::Var(g_row)),
-                        Ty::String,
-                        Ty::String,
-                    ])),
-                    ret: Box::new(Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail))),
-                    effect: eff,
-                }
+                curried_fn(
+                    self,
+                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail)),
+                    Some(eff),
+                )
             }
             Builtin::GrammarParseTree => {
                 let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
@@ -1644,15 +1638,12 @@ impl Unifier {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![
-                        Ty::Record(FieldRow::Var(g_row)),
-                        Ty::String,
-                        Ty::String,
-                    ])),
-                    ret: Box::new(Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail))),
-                    effect: eff,
-                }
+                curried_fn(
+                    self,
+                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail)),
+                    Some(eff),
+                )
             }
             Builtin::GrammarTrace => {
                 let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
@@ -1693,18 +1684,15 @@ impl Unifier {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![
-                        Ty::Record(FieldRow::Var(g_row)),
-                        Ty::String,
-                        Ty::String,
-                    ])),
-                    ret: Box::new(Ty::Tuple(vec![
+                curried_fn(
+                    self,
+                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    Ty::Tuple(vec![
                         Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail)),
                         Ty::List(Box::new(ev_rec)),
-                    ])),
-                    effect: eff,
-                }
+                    ]),
+                    Some(eff),
+                )
             }
             Builtin::IsUnit
             | Builtin::IsInt
@@ -1938,6 +1926,16 @@ impl Unifier {
         }
 
         let fun_ty = self.infer(fun, eff)?;
+        self.infer_call_applied(fun_ty, arg, eff, span)
+    }
+
+    pub(super) fn infer_call_applied(
+        &mut self,
+        fun_ty: Ty,
+        arg: &Spanned<SST>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
 
         // Castagna function intersection dispatch: `(A1 -> B1) & (A2 -> B2) & ...`
         if let Ty::Intersection(arms) = self.prune_ty(&fun_ty) {
@@ -1996,7 +1994,7 @@ impl Unifier {
                     self.rollback_trail(mark);
                     // Sound subsumption fallback: `arg_ty <: widen_set_types_deep(arg_ty)`
                     // lets singleton-typed values pass cleanly to polymorphic HM callees
-                    // like `assert-eq (t-str, True)` without losing precision on exact calls.
+                    // like `assert-eq t-str True` without losing precision on exact calls.
                     let widened = self.widen_set_types_deep(&arg_ty);
                     if widened != arg_ty {
                         self.check_subtype(&widened, &fn_arg, &arg.span)?;

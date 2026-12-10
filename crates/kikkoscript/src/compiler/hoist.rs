@@ -295,7 +295,7 @@ impl Hoister {
         let sst: SST = match tree.item {
             CST::Base(Base::Wildcard) => {
                 return Err(Syntax::error(
-                    "`_` is only valid as a wildcard pattern or as a single placeholder on the right-hand side of `|>` (e.g. `xs |> map (_, inc)`)",
+                    "`_` is only valid as a wildcard pattern or as a single placeholder on the right-hand side of `|>` (e.g. `10 |> _ * 2` or `cfg |> { .._, tls: True }`)",
                     &tree.span,
                 ));
             }

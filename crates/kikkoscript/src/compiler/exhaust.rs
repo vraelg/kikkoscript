@@ -950,7 +950,7 @@ where
                 if *d == 1 {
                     format!("{}", n)
                 } else {
-                    format!("rat ({}, {})", n, d)
+                    format!("rat {} {}", n, d)
                 }
             }
             Ctor::Regex(s) => s.clone(),

@@ -414,15 +414,15 @@ impl Fiber {
                 }
             }
             Builtin::RegexReplace => {
-                let (rx_data, txt_data, rep_data) = expect_tuple3(arg, "regex-replace")?;
+                let (rx_data, rep_data, txt_data) = expect_tuple3(arg, "regex-replace")?;
                 let Data::Regex(rx) = rx_data else {
                     return Err(type_err(&format!(
                         "`regex-replace` expects a Regex, found '{}'",
                         rx_data.format_preview(256)
                     )));
                 };
-                let text = expect_str(txt_data, "regex-replace")?;
                 let rep = expect_str(rep_data, "regex-replace")?;
+                let text = expect_str(txt_data, "regex-replace")?;
                 let mut budget = self.step_budget.unwrap_or(5_000_000);
                 let res = rx.replace_all(&text, &rep, &mut budget);
                 if let Some(ref mut sb) = self.step_budget {
@@ -572,9 +572,9 @@ impl Fiber {
                 Ok(BuiltinOutcome::Value(Data::Integer(buf.len() as i64)))
             }
             Builtin::BytesGet => {
-                let (b_data, idx_data) = expect_tuple2(arg, "bytes-get")?;
-                let buf = expect_bytes(b_data, "bytes-get")?;
+                let (idx_data, b_data) = expect_tuple2(arg, "bytes-get")?;
                 let idx = expect_int(idx_data, "bytes-get")?;
+                let buf = expect_bytes(b_data, "bytes-get")?;
                 if idx < 0 || (idx as usize) >= buf.len() {
                     Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
                 } else {
@@ -585,10 +585,10 @@ impl Fiber {
                 }
             }
             Builtin::BytesSet => {
-                let (b_data, idx_data, val_data) = expect_tuple3(arg, "bytes-set")?;
-                let mut buf = expect_bytes(b_data, "bytes-set")?;
+                let (idx_data, val_data, b_data) = expect_tuple3(arg, "bytes-set")?;
                 let idx = expect_int(idx_data, "bytes-set")?;
                 let val = expect_int(val_data, "bytes-set")?;
+                let mut buf = expect_bytes(b_data, "bytes-set")?;
                 if !(0..=255).contains(&val) {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
                         "Invalid-Byte",
@@ -610,9 +610,9 @@ impl Fiber {
                 Ok(BuiltinOutcome::Value(Data::Bytes(buf)))
             }
             Builtin::BytesPush => {
-                let (b_data, val_data) = expect_tuple2(arg, "bytes-push")?;
-                let mut buf = expect_bytes(b_data, "bytes-push")?;
+                let (val_data, b_data) = expect_tuple2(arg, "bytes-push")?;
                 let val = expect_int(val_data, "bytes-push")?;
+                let mut buf = expect_bytes(b_data, "bytes-push")?;
                 if !(0..=255).contains(&val) {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
                         "Invalid-Byte",
@@ -630,10 +630,10 @@ impl Fiber {
                 Ok(BuiltinOutcome::Value(Data::Bytes(buf)))
             }
             Builtin::BytesSlice => {
-                let (b_data, start_data, end_data) = expect_tuple3(arg, "bytes-slice")?;
-                let buf = expect_bytes(b_data, "bytes-slice")?;
+                let (start_data, end_data, b_data) = expect_tuple3(arg, "bytes-slice")?;
                 let start = expect_int(start_data, "bytes-slice")?.max(0) as usize;
                 let end = expect_int(end_data, "bytes-slice")?.max(0) as usize;
+                let buf = expect_bytes(b_data, "bytes-slice")?;
                 let s = start.min(buf.len());
                 let e = end.min(buf.len()).max(s);
                 self.charge_bytes(e - s)?;
@@ -700,9 +700,9 @@ impl Fiber {
                 Ok(BuiltinOutcome::Value(Data::label("Ok", Data::bytes(out))))
             }
             Builtin::BytesReadU32Be => {
-                let (b_data, off_data) = expect_tuple2(arg, "bytes-read-u32-be")?;
-                let buf = expect_bytes(b_data, "bytes-read-u32-be")?;
+                let (off_data, b_data) = expect_tuple2(arg, "bytes-read-u32-be")?;
                 let off = expect_int(off_data, "bytes-read-u32-be")?;
+                let buf = expect_bytes(b_data, "bytes-read-u32-be")?;
                 if off < 0 || (off as usize).saturating_add(4) > buf.len() {
                     Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
                 } else {
@@ -729,9 +729,9 @@ impl Fiber {
                 )))
             }
             Builtin::BytesReadU64Be => {
-                let (b_data, off_data) = expect_tuple2(arg, "bytes-read-u64-be")?;
-                let buf = expect_bytes(b_data, "bytes-read-u64-be")?;
+                let (off_data, b_data) = expect_tuple2(arg, "bytes-read-u64-be")?;
                 let off = expect_int(off_data, "bytes-read-u64-be")?;
+                let buf = expect_bytes(b_data, "bytes-read-u64-be")?;
                 if off < 0 || (off as usize).saturating_add(8) > buf.len() {
                     Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
                 } else {
@@ -802,9 +802,9 @@ impl Fiber {
                 Ok(BuiltinOutcome::Value(Data::Integer(vals.len() as i64)))
             }
             Builtin::F64Get => {
-                let (v_data, idx_data) = expect_tuple2(arg, "f64-get")?;
-                let vals = expect_f64_arr(v_data, "f64-get")?;
+                let (idx_data, v_data) = expect_tuple2(arg, "f64-get")?;
                 let idx = expect_int(idx_data, "f64-get")?;
+                let vals = expect_f64_arr(v_data, "f64-get")?;
                 if idx < 0 || (idx as usize) >= vals.len() {
                     Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
                 } else {
@@ -815,10 +815,10 @@ impl Fiber {
                 }
             }
             Builtin::F64Set => {
-                let (v_data, idx_data, f_data) = expect_tuple3(arg, "f64-set")?;
-                let mut vals = expect_f64_arr(v_data, "f64-set")?;
+                let (idx_data, f_data, v_data) = expect_tuple3(arg, "f64-set")?;
                 let idx = expect_int(idx_data, "f64-set")?;
                 let f = expect_float(f_data, "f64-set")?;
+                let mut vals = expect_f64_arr(v_data, "f64-set")?;
                 if idx < 0 || (idx as usize) >= vals.len() {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
                         "Index-Out-Of-Bounds",
@@ -833,9 +833,9 @@ impl Fiber {
                 Ok(BuiltinOutcome::Value(Data::FloatArray(vals)))
             }
             Builtin::F64Push => {
-                let (v_data, f_data) = expect_tuple2(arg, "f64-push")?;
-                let mut vals = expect_f64_arr(v_data, "f64-push")?;
+                let (f_data, v_data) = expect_tuple2(arg, "f64-push")?;
                 let f = expect_float(f_data, "f64-push")?;
+                let mut vals = expect_f64_arr(v_data, "f64-push")?;
                 let charge = if Arc::strong_count(&vals) == 1 {
                     core::mem::size_of::<f64>()
                 } else {
@@ -848,10 +848,10 @@ impl Fiber {
                 Ok(BuiltinOutcome::Value(Data::FloatArray(vals)))
             }
             Builtin::F64Slice => {
-                let (v_data, start_data, end_data) = expect_tuple3(arg, "f64-slice")?;
-                let vals = expect_f64_arr(v_data, "f64-slice")?;
+                let (start_data, end_data, v_data) = expect_tuple3(arg, "f64-slice")?;
                 let start = expect_int(start_data, "f64-slice")?.max(0) as usize;
                 let end = expect_int(end_data, "f64-slice")?.max(0) as usize;
+                let vals = expect_f64_arr(v_data, "f64-slice")?;
                 let s = start.min(vals.len());
                 let e = end.min(vals.len()).max(s);
                 self.charge_bytes((e - s).saturating_mul(core::mem::size_of::<f64>()))?;
@@ -900,9 +900,9 @@ impl Fiber {
                 Ok(BuiltinOutcome::Value(Data::float_array(out)))
             }
             Builtin::F64Scale => {
-                let (v_data, s_data) = expect_tuple2(arg, "f64-scale")?;
-                let mut vals = expect_f64_arr(v_data, "f64-scale")?;
+                let (s_data, v_data) = expect_tuple2(arg, "f64-scale")?;
                 let factor = expect_float(s_data, "f64-scale")?;
+                let mut vals = expect_f64_arr(v_data, "f64-scale")?;
                 if Arc::strong_count(&vals) > 1 {
                     self.charge_bytes(vals.len().saturating_mul(core::mem::size_of::<f64>()))?;
                 }
@@ -1042,7 +1042,7 @@ impl Fiber {
                 ))),
             },
             Builtin::MapGet => {
-                let (m_data, key) = expect_tuple2(arg, "map-get")?;
+                let (key, m_data) = expect_tuple2(arg, "map-get")?;
                 let m = expect_map(m_data, "map-get")?;
                 match m.get(&key).cloned() {
                     Some(v) => Ok(Data::label("Some", v)),
@@ -1050,7 +1050,7 @@ impl Fiber {
                 }
             }
             Builtin::MapAssoc => {
-                let (m_data, key, val) = expect_tuple3(arg, "map-assoc")?;
+                let (key, val, m_data) = expect_tuple3(arg, "map-assoc")?;
                 let mut m = expect_map(m_data, "map-assoc")?;
                 let entry_bytes = core::mem::size_of::<Data>() * 2 + 24;
                 let needed = if m.strong_count() == 1 {
@@ -1063,7 +1063,7 @@ impl Fiber {
                 Ok(Data::Map(m))
             }
             Builtin::MapDissoc => {
-                let (m_data, key) = expect_tuple2(arg, "map-dissoc")?;
+                let (key, m_data) = expect_tuple2(arg, "map-dissoc")?;
                 let mut m = expect_map(m_data, "map-dissoc")?;
                 if m.contains_key(&key) {
                     if m.strong_count() > 1 {
@@ -1077,7 +1077,7 @@ impl Fiber {
                 Ok(Data::Map(m))
             }
             Builtin::MapMerge => {
-                let (l_data, r_data) = expect_tuple2(arg, "map-merge")?;
+                let (r_data, l_data) = expect_tuple2(arg, "map-merge")?;
                 let mut left = expect_map(l_data, "map-merge")?;
                 let right = expect_map(r_data, "map-merge")?;
                 if !right.is_empty() {
@@ -1104,7 +1104,7 @@ impl Fiber {
                 Ok(Data::Map(left))
             }
             Builtin::MapHas => {
-                let (m_data, key) = expect_tuple2(arg, "map-has")?;
+                let (key, m_data) = expect_tuple2(arg, "map-has")?;
                 let m = expect_map(m_data, "map-has")?;
                 Ok(Data::Boolean(m.contains_key(&key)))
             }
@@ -1154,7 +1154,7 @@ impl Fiber {
                 ))),
             },
             Builtin::SetConj => {
-                let (s_data, item) = expect_tuple2(arg, "set-conj")?;
+                let (item, s_data) = expect_tuple2(arg, "set-conj")?;
                 let mut s = expect_set(s_data, "set-conj")?;
                 if !s.contains(&item) {
                     let entry_bytes = core::mem::size_of::<Data>() + 24;
@@ -1169,7 +1169,7 @@ impl Fiber {
                 Ok(Data::Set(s))
             }
             Builtin::SetDisj => {
-                let (s_data, item) = expect_tuple2(arg, "set-disj")?;
+                let (item, s_data) = expect_tuple2(arg, "set-disj")?;
                 let mut s = expect_set(s_data, "set-disj")?;
                 if s.contains(&item) {
                     if s.strong_count() > 1 {
@@ -1182,7 +1182,7 @@ impl Fiber {
                 Ok(Data::Set(s))
             }
             Builtin::SetHas => {
-                let (s_data, item) = expect_tuple2(arg, "set-has")?;
+                let (item, s_data) = expect_tuple2(arg, "set-has")?;
                 let s = expect_set(s_data, "set-has")?;
                 Ok(Data::Boolean(s.contains(&item)))
             }
@@ -1191,7 +1191,7 @@ impl Fiber {
                 Ok(Data::Integer(s.len() as i64))
             }
             Builtin::SetUnion => {
-                let (l_data, r_data) = expect_tuple2(arg, "set-union")?;
+                let (r_data, l_data) = expect_tuple2(arg, "set-union")?;
                 let mut left = expect_set(l_data, "set-union")?;
                 let right = expect_set(r_data, "set-union")?;
                 if !right.is_empty() {
@@ -1227,7 +1227,7 @@ impl Fiber {
                 Ok(Data::set(out))
             }
             Builtin::SetDiff => {
-                let (l_data, r_data) = expect_tuple2(arg, "set-diff")?;
+                let (r_data, l_data) = expect_tuple2(arg, "set-diff")?;
                 let mut left = expect_set(l_data, "set-diff")?;
                 let right = expect_set(r_data, "set-diff")?;
                 if !right.is_empty() && !left.is_empty() {
@@ -1254,9 +1254,9 @@ impl Fiber {
                 Ok(Data::Integer(s.chars().count() as i64))
             }
             Builtin::StrSplit => {
-                let (s_data, delim_data) = expect_tuple2(arg, "str-split")?;
-                let s = expect_str(s_data, "str-split")?;
+                let (delim_data, s_data) = expect_tuple2(arg, "str-split")?;
                 let delim = expect_str(delim_data, "str-split")?;
+                let s = expect_str(s_data, "str-split")?;
                 let count = if delim.is_empty() {
                     s.chars().count()
                 } else {
@@ -1276,7 +1276,8 @@ impl Fiber {
                 Ok(Data::list(parts))
             }
             Builtin::StrJoin => {
-                let (list_data, sep_data) = expect_tuple2(arg, "str-join")?;
+                let (sep_data, list_data) = expect_tuple2(arg, "str-join")?;
+                let sep = expect_str(sep_data, "str-join")?;
                 let items = match list_data {
                     Data::List(items) => items,
                     other => {
@@ -1286,7 +1287,6 @@ impl Fiber {
                         )))
                     }
                 };
-                let sep = expect_str(sep_data, "str-join")?;
                 let mut parts = Vec::with_capacity(items.len());
                 let mut total_bytes: usize = 0;
                 for item in items.iter() {
@@ -1317,28 +1317,28 @@ impl Fiber {
                 Ok(Data::string(trimmed))
             }
             Builtin::StrContains => {
-                let (s_data, sub_data) = expect_tuple2(arg, "str-contains")?;
-                let s = expect_str(s_data, "str-contains")?;
+                let (sub_data, s_data) = expect_tuple2(arg, "str-contains")?;
                 let sub = expect_str(sub_data, "str-contains")?;
+                let s = expect_str(s_data, "str-contains")?;
                 Ok(Data::Boolean(s.contains(&sub)))
             }
             Builtin::StrStartsWith => {
-                let (s_data, pre_data) = expect_tuple2(arg, "str-starts-with")?;
-                let s = expect_str(s_data, "str-starts-with")?;
+                let (pre_data, s_data) = expect_tuple2(arg, "str-starts-with")?;
                 let pre = expect_str(pre_data, "str-starts-with")?;
+                let s = expect_str(s_data, "str-starts-with")?;
                 Ok(Data::Boolean(s.starts_with(&pre)))
             }
             Builtin::StrEndsWith => {
-                let (s_data, suf_data) = expect_tuple2(arg, "str-ends-with")?;
-                let s = expect_str(s_data, "str-ends-with")?;
+                let (suf_data, s_data) = expect_tuple2(arg, "str-ends-with")?;
                 let suf = expect_str(suf_data, "str-ends-with")?;
+                let s = expect_str(s_data, "str-ends-with")?;
                 Ok(Data::Boolean(s.ends_with(&suf)))
             }
             Builtin::StrReplace => {
-                let (s_data, from_data, to_data) = expect_tuple3(arg, "str-replace")?;
-                let s = expect_str(s_data, "str-replace")?;
+                let (from_data, to_data, s_data) = expect_tuple3(arg, "str-replace")?;
                 let from = expect_str(from_data, "str-replace")?;
                 let to = expect_str(to_data, "str-replace")?;
+                let s = expect_str(s_data, "str-replace")?;
                 let matches = if from.is_empty() {
                     s.chars().count().saturating_add(1)
                 } else {
@@ -1388,10 +1388,10 @@ impl Fiber {
                 Ok(Data::list(clusters.into_iter().map(Data::string).collect()))
             }
             Builtin::StrSlice => {
-                let (s_data, start_data, end_data) = expect_tuple3(arg, "str-slice")?;
-                let s = expect_str(s_data, "str-slice")?;
+                let (start_data, end_data, s_data) = expect_tuple3(arg, "str-slice")?;
                 let start = expect_int(start_data, "str-slice")?;
                 let end = expect_int(end_data, "str-slice")?;
+                let s = expect_str(s_data, "str-slice")?;
                 let char_len = s.chars().count();
                 let lo = start.max(0) as usize;
                 let hi = end.max(0).min(char_len as i64) as usize;
@@ -1482,7 +1482,7 @@ impl Fiber {
                 }
             }
             Builtin::Clamp => {
-                let (v, lo, hi) = expect_tuple3(arg, "clamp")?;
+                let (lo, hi, v) = expect_tuple3(arg, "clamp")?;
                 match (v, lo, hi) {
                     (Data::Integer(x), Data::Integer(a), Data::Integer(b)) => {
                         let (min_b, max_b) = if a <= b { (a, b) } else { (b, a) };
@@ -1591,7 +1591,7 @@ impl Fiber {
                 ))),
             },
             Builtin::RecordHas => {
-                let (r_data, k_data) = expect_tuple2(arg, "record-has")?;
+                let (k_data, r_data) = expect_tuple2(arg, "record-has")?;
                 let key = expect_str(k_data, "record-has")?;
                 match r_data {
                     Data::Record(rec) => Ok(Data::Boolean(rec.contains_key(&key))),

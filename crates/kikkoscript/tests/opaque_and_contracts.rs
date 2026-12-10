@@ -349,13 +349,13 @@ ep-bad = handle {
     | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Positive" { 443 } else { 0 })
 }
 ep-mapped = handle {
-    map ([80, 70000], Endpoint)
+    map Endpoint [80, 70000]
 } {
     | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" { 443 } else { 0 })
 }
 
 ep-num = e -> match e { | Endpoint n -> n }
-(ok1, ok2, ok3, ok4, chain-neg, chain-hi, mut-res, destruct-res, ep-num ep1, ep-num ep-bad, map (ep-mapped, ep-num))
+(ok1, ok2, ok3, ok4, chain-neg, chain-hi, mut-res, destruct-res, ep-num ep1, ep-num ep-bad, map ep-num ep-mapped)
 "#;
     let val = eval_with_prelude(code).expect("all contract boundary sites must work");
     assert_eq!(

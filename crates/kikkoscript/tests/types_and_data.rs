@@ -301,10 +301,10 @@ handle {
     assert_eq!(full.to_string(), "Int");
     assert!(full.effects.is_empty());
 
-    // 2. First-class effect passed into higher-order `map`: `map ([1, 2], Ask)`
+    // 2. First-class effect passed into higher-order `map`: `map Ask [1, 2, 3]`
     let src_ho_eff = r#"
 effect Ask
-map ([1, 2, 3], Ask)
+map Ask [1, 2, 3]
 "#;
     let ho_eff = typecheck_with_prelude(Source::source(src_ho_eff)).unwrap();
     assert!(
@@ -362,11 +362,11 @@ handle (
     assert_eq!(session.type_of("count").unwrap().to_string(), "[a] -> Int");
     assert_eq!(
         session.type_of("map").unwrap().to_string(),
-        "([a], a -> b / e) -> [b] / e"
+        "(a -> b / e) -> [a] -> [b] / e"
     );
     assert_eq!(
         session.type_of("filter").unwrap().to_string(),
-        "([a], a -> Bool / e) -> [a] / e"
+        "(a -> Bool / e) -> [a] -> [a] / e"
     );
     assert_eq!(
         session.type_of("first").unwrap().to_string(),
@@ -374,20 +374,20 @@ handle (
     );
     assert_eq!(
         session.type_of("run-state").unwrap().to_string(),
-        "(a, () -> b / <State-Get, State-Put | e>) -> (b, a) / e"
+        "a -> (() -> b / <State-Get, State-Put | e>) -> (b, a) / e"
     );
     assert_eq!(
-        session.type_of("with-default (0, () -> first [])").unwrap().to_string(),
+        session.type_of("with-default 0 (() -> first [])").unwrap().to_string(),
         "Int"
     );
     assert_eq!(
-        session.type_of("map ([1, 2], Some)").unwrap().to_string(),
+        session.type_of("map Some [1, 2]").unwrap().to_string(),
         "[[ Some Int | r ]]"
     );
 
     // 5. End-to-end checked compile + run with prelude and multi-file module tree
     let (checked_closure, checked_ty) = compile_with_prelude_checked(Source::source(
-        "run-state (10, () -> { a = get-state (); put-state (a + 5); a * 2 })",
+        "run-state 10 (() -> { a = get-state (); put-state (a + 5); a * 2 })",
     ))
     .unwrap();
     assert_eq!(checked_ty.to_string(), "(Int, Int)");
@@ -397,7 +397,7 @@ handle (
     );
 
     let child = Module::from_parts(
-        Source::new("double-all = xs -> map (xs, x -> x * 2)\n", &PathBuf::from("src/m.kk")),
+        Source::new("double-all = map (x -> x * 2)\n", &PathBuf::from("src/m.kk")),
         vec![],
     );
     let root = Module::from_parts(
@@ -433,7 +433,7 @@ origin: { x: Int, y: Int } = { x: 0, y: 0 }
 
 # Higher-order function parameter annotation + effect row annotation
 apply-twice = (f: (Int -> Int), n: Int) -> f (f n)
-safe-run = (f: (() -> Int / Condition)) -> with-default (0, f)
+safe-run = (f: (() -> Int / Condition)) -> with-default 0 f
 
 # Unparenthesized typed parameter (`x: Int -> ...`) & recursive signature annotation
 inc = x: Int -> x + 1
@@ -499,7 +499,7 @@ from-block = {
     ))
     .is_err());
     // Prelude assertion helpers also type-check cleanly
-    let assert_ty = typecheck_with_prelude(Source::source("assert-eq (1, 1)")).unwrap();
+    let assert_ty = typecheck_with_prelude(Source::source("assert-eq 1 1")).unwrap();
     assert_eq!(assert_ty.to_string(), "() / <Condition>");
 }
 
@@ -610,8 +610,8 @@ s := s + "script"
     //    10,000-element Vaporized list pipeline (`range` -> `map` -> `filter`) +
     //    5,000-step Functional-but-in-Place record update loop.
     let scale_src = r#"
-xs = range (0, 10000)
-evens = filter (xs, n -> n % 2 == 0)
+xs = range 0 10000
+evens = filter (n -> n % 2 == 0) xs
 
 bump = (n, rec) -> if n == 0 {
     rec
@@ -669,12 +669,12 @@ type Pair a = (a, a)
 
 tree-sum = (t: Tree Int) -> match t {
     | Leaf n    -> n
-    | Branch xs -> reduce (xs, 0, (acc, child) -> acc + tree-sum child)
+    | Branch xs -> reduce (acc child -> acc + tree-sum child) 0 xs
 }
 
-tree-map = (t, f) -> match t {
+tree-map = f t -> match t {
     | Leaf v    -> Leaf (f v)
-    | Branch xs -> Branch (map (xs, child -> tree-map (child, f)))
+    | Branch xs -> Branch (map (tree-map f) xs)
 }
 
 json-nodes = (j: Json) -> match j {
@@ -682,8 +682,8 @@ json-nodes = (j: Json) -> match j {
     | J-Bool _   -> 1
     | J-Int _    -> 1
     | J-Str _    -> 1
-    | J-Arr xs   -> 1 + reduce (xs, 0, (acc, item) -> acc + json-nodes item)
-    | J-Obj kvs  -> 1 + reduce (kvs, 0, (acc, pair) -> { (_, v) = pair; acc + json-nodes v })
+    | J-Arr xs   -> 1 + reduce (acc item -> acc + json-nodes item) 0 xs
+    | J-Obj kvs  -> 1 + reduce (acc pair -> { (_, v) = pair; acc + json-nodes v }) 0 kvs
 }
 
 eval-expr = e -> match e {
@@ -699,9 +699,9 @@ eval-stmt = s -> match s {
 add-point = (p: Point) -> p.x + p.y
 swap-pair = (p: Pair a) -> { (l, r) = p; (r, l) }
 
-leaves = map ([1, 2, 3], Leaf)
+leaves = map Leaf [1, 2, 3]
 sample-tree = Branch [Leaf 10, Branch leaves]
-doubled-tree = tree-map (sample-tree, n -> n * 2)
+doubled-tree = tree-map (n -> n * 2) sample-tree
 
 sample-json = J-Obj [
     ("ok", J-Bool True),
@@ -848,39 +848,39 @@ fn immutable_maps_and_sets_vaporized_structural_eq_and_inject() {
     let src = r#"
 # 1. Immutable Maps with inline type annotations & aliasing CoW safety
 m1: Map String Int = map-from [("a", 1), ("b", 2)]
-m2 = map-assoc (m1, "c", 3)
-m3 = map-dissoc (m2, "a")
-m4 = map-merge (m3, map-from [("b", 20), ("d", 4)])
-m5 = map-update (m4, "b", 0, n -> n + 5)
-m6 = map-select-keys (m5, ["b", "d", "missing"])
-m7 = map-filter (m5, entry -> { (_, v) = entry; v >= 10 })
+m2 = map-assoc "c" 3 m1
+m3 = map-dissoc "a" m2
+m4 = m3 |> map-merge (map-from [("b", 20), ("d", 4)])
+m5 = m4 |> map-update "b" 0 (n -> n + 5)
+m6 = m5 |> map-select-keys ["b", "d", "missing"]
+m7 = m5 |> map-filter (_ v -> v >= 10)
 
 # Compound structural keys (tuples & records) with universal structural equality.
-coord-a = map-assoc (map-empty (), (1, "north"), 100)
+coord-a = map-assoc (1, "north") 100 (map-empty ())
 coord-b = map-from [((1, "north"), 100)]
 same-coord-map = coord-a == coord-b
 
 # 2. Immutable Sets with algebraic set operations & structural equality
 s1: Set Int = set-from [3, 1, 2, 2, 3]
-s2 = set-conj (s1, 4)
-s3 = set-disj (s2, 1)
+s2 = set-conj 4 s1
+s3 = set-disj 1 s2
 s-other = set-from [3, 4, 5]
-s-union = set-union (s3, s-other)
-s-inter = set-intersect (s3, s-other)
-s-diff = set-diff (s3, s-other)
+s-union = s3 |> set-union s-other
+s-inter = set-intersect s3 s-other
+s-diff = s3 |> set-diff s-other
 
 # 3. Vaporized scale test: 5,000-entry Map and 5,000-element Set built via TCO
 build-map = (n, acc) -> if n == 0 {
     acc
 } else {
-    build-map (n - 1, map-assoc (acc, n, n * 2))
+    build-map (n - 1, map-assoc n (n * 2) acc)
 }
 big-map = build-map (5000, map-empty ())
 
 build-set = (n, acc) -> if n == 0 {
     acc
 } else {
-    build-set (n - 1, set-conj (acc, n))
+    build-set (n - 1, set-conj n acc)
 }
 big-set = build-set (5000, set-empty ())
 
@@ -892,9 +892,9 @@ shadowed = (() -> {
 
 (
     map-count m1,
-    map-has (m1, "c"),
-    map-get (m5, "b"),
-    map-get (m5, "nope"),
+    map-has "c" m1,
+    map-get "b" m5,
+    map-get "nope" m5,
     map-keys m6,
     map-vals m6,
     map-entries m7,
@@ -903,12 +903,12 @@ shadowed = (() -> {
     set-to-list s-union,
     set-to-list s-inter,
     set-to-list s-diff,
-    set-is-subset (s-inter, s-union),
+    s-inter |> set-is-subset s-union,
     s-union == set-from [2, 3, 4, 5],
     map-count big-map,
-    map-get-or (big-map, 2500, -1),
+    map-get-or 2500 (-1) big-map,
     set-count big-set,
-    set-has (big-set, 4999),
+    set-has 4999 big-set,
     shadowed,
 )
 "#;
@@ -950,11 +950,11 @@ shadowed = (() -> {
 
     // Static HM type errors caught for mismatched Map/Set element/key types:
     assert!(typecheck(Source::source(
-        "m = map-from [(\"a\", 1)]\nmap-assoc (m, 99, 2)\n"
+        "m = map-from [(\"a\", 1)]\nmap-assoc 99 2 m\n"
     ))
     .is_err());
     assert!(typecheck(Source::source(
-        "s = set-from [1, 2]\nset-conj (s, \"oops\")\n"
+        "s = set-from [1, 2]\nset-conj \"oops\" s\n"
     ))
     .is_err());
 
@@ -967,7 +967,7 @@ shadowed = (() -> {
     assert_eq!(rust_map.get("workers"), Some(&4));
 
     let rust_set: BTreeSet<i64> = host
-        .eval_str_as("set-union (set-from [1, 2], set-from [2, 3])")
+        .eval_str_as("set-union (set-from [1, 2]) (set-from [2, 3])")
         .unwrap();
     assert_eq!(rust_set, [1, 2, 3].into_iter().collect());
 }
@@ -977,24 +977,24 @@ fn string_primitives_and_source_formatter() {
     let src = r#"
 greeting = "  Hello, 世界!  "
 trimmed = str-trim greeting
-parts = str-split ("alpha,beta,gamma", ",")
-joined = str-join (parts, " | ")
-replaced = str-replace ("kikko-beta-v1", "beta", "stable")
+parts = str-split "," "alpha,beta,gamma"
+joined = str-join " | " parts
+replaced = str-replace "beta" "stable" "kikko-beta-v1"
 chars = str-chars "AλZ"
-sliced = str-slice ("héllo-world", 1, 5)
-clamped = str-slice ("abc", -5, 99)
-empty-slice = str-slice ("abc", 3, 1)
+sliced = str-slice 1 5 "héllo-world"
+clamped = str-slice (-5) 99 "abc"
+empty-slice = str-slice 3 1 "abc"
 lines = str-lines "one\ntwo\nthree"
 words = str-words "  foo   bar  baz  "
-rep = str-repeat ("ab", 3)
+rep = str-repeat 3 "ab"
 
 (
     str-len "héllo",
     trimmed,
     joined,
-    str-contains ("kikkoscript", "script"),
-    str-starts-with ("kikko-core", "kikko"),
-    str-ends-with ("main.kk", ".kk"),
+    str-contains "script" "kikkoscript",
+    str-starts-with "kikko" "kikko-core",
+    str-ends-with ".kk" "main.kk",
     replaced,
     str-upper "kikko",
     str-lower "KIKKO",
@@ -1057,7 +1057,7 @@ rep = str-repeat ("ab", 3)
         "str-len on Int must be rejected statically"
     );
     assert!(
-        typecheck_with_prelude(Source::source("str-join ([1, 2], \", \")")).is_err(),
+        typecheck_with_prelude(Source::source("str-join \", \" [1, 2]")).is_err(),
         "str-join on [Int] must be rejected statically"
     );
 
@@ -1117,14 +1117,14 @@ impl Describe Bool = {
 
 # Constrained impl for lists
 impl Describe a => Describe [a] = {
-    describe = xs -> "[" + str-join (map (xs, describe), ", ") + "]"
+    describe = xs -> "[" + str-join ", " (map describe xs) + "]"
 }
 
 # Recursive constrained impl over a parametric ADT
 impl Describe a => Describe (Tree a) = {
     describe = node -> match node {
         | Leaf v -> "Leaf(" + describe v + ")"
-        | Branch kids -> "Branch[" + str-join (map (kids, describe), ", ") + "]"
+        | Branch kids -> "Branch[" + str-join ", " (map describe kids) + "]"
     }
 }
 
@@ -1158,7 +1158,7 @@ tree = Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]
     describe True,
     describe tree,
     describe (1, "ok"),
-    map ([1, 2], describe),
+    map describe [1, 2],
     shout-mod "hi",
     banner 9,
     wrap-desc "z",
@@ -1332,9 +1332,9 @@ fn math_bitwise_record_map_bridges_and_data_selectors() {
     let src = r#"
 # 1. Core math, conversions & bitwise ops
 a = abs (-42)
-b = min (9, 3)
-c = max (2.5, 7.5)
-d = clamp (150, 0, 100)
+b = min 9 3
+c = max 2.5 7.5
+d = clamp 0 100 150
 fl = floor 3.9
 cl = ceil 3.1
 rd = round 3.6
@@ -1342,22 +1342,22 @@ sq = round (sqrt 81.0)
 el = round (ln (exp 4.0))
 tr = round (cos 0.0 + sin 0.0 + tan 0.0)
 conv = float-to-int (int-to-float 19)
-p-ok = unwrap-ok (parse-int " 42 ", 0)
+p-ok = unwrap-ok 0 (parse-int " 42 ")
 p-err = is-err (parse-int "nope")
-pf-ok = round (unwrap-ok (parse-float "3.5", 0.0))
+pf-ok = round (unwrap-ok 0.0 (parse-float "3.5"))
 bw = (
-    bit-and (12, 10),
-    bit-or (12, 10),
-    bit-xor (12, 10),
-    bit-shl (1, 4),
-    bit-shr (32, 2),
+    bit-and 12 10,
+    bit-or 12 10,
+    bit-xor 12 10,
+    bit-shl 1 4,
+    bit-shr 32 2,
     bit-not 0,
 )
 
 # 2. Record <-> Map bridges & Clojure 1.13-style data-driven `select-map` / `select-all-map`
 cfg-rec = { host: "localhost", user: "admin" }
 r-keys = record-keys cfg-rec
-r-has = (record-has (cfg-rec, "host"), record-has (cfg-rec, "nope"))
+r-has = (record-has "host" cfg-rec, record-has "nope" cfg-rec)
 cfg-map = record-to-map cfg-rec
 
 schema = {
@@ -1365,19 +1365,19 @@ schema = {
     defaults: map-from [("port", "5432"), ("tls", "true")],
 }
 incoming = map-from [("host", "db.local"), ("extra", "ignored")]
-sel = select-map (incoming, schema)
-sel-all = select-all-map (incoming, schema)
+sel = incoming |> select-map schema
+sel-all = incoming |> select-all-map schema
 
 (
     (a, b, c, d, fl, cl, rd, sq, el, tr, conv, p-ok, p-err, pf-ok),
     bw,
-    (r-keys, r-has, map-get (cfg-map, "user")),
+    (r-keys, r-has, map-get "user" cfg-map),
     (
-        map-get (sel.selected, "host"),
-        map-get (sel.selected, "port"),
+        map-get "host" sel.selected,
+        map-get "port" sel.selected,
         sel.missing,
         map-keys sel.excess,
-        map-has (sel-all.selected, "extra"),
+        map-has "extra" sel-all.selected,
         sel-all.missing,
     ),
 )
@@ -1448,18 +1448,18 @@ fn exact_rat_bytes_and_dense_f64_arrays() {
     assert!(std::mem::size_of::<Data>() <= 32);
 
     let src = r#"
-# 1. Exact rational arithmetic (`Rat`): Raku-style decimals (`0.1`) and `rat (n, d)` constructor.
+# 1. Exact rational arithmetic (`Rat`): Raku-style decimals (`0.1`) and `rat n d` constructor.
 a: Rat = 0.1
-b: Rat = rat (2, 10)
+b: Rat = rat 2 10
 dyn-n = 1
 dyn-d = 10
-sum-exact = and (a + b == 0.3) (and (0.1 == rat (dyn-n, dyn-d)) (1/2 == 1 / 2))
-prod = rat (2, 3) * rat (9, 4)
-quot = rat (3, 4) / rat (3, 8)
+sum-exact = and (a + b == 0.3) (and (0.1 == rat dyn-n dyn-d) (1/2 == 1 / 2))
+prod = rat 2 3 * rat 9 4
+quot = rat 3 4 / rat 3 8
 neg-abs = abs (-prod) == prod
-clamped = clamp (rat (5, 2), rat (0, 1), rat (2, 1))
-ord-ok = and (rat (1, 3) < rat (1, 2)) (rat (2, 3) >= rat (4, 6))
-zero-recovered = handle (rat (1, 0)) {
+clamped = clamp (rat 0 1) (rat 2 1) (rat 5 2)
+ord-ok = and (rat 1 3 < rat 1 2) (rat 2 3 >= rat 4 6)
+zero-recovered = handle (rat 1 0) {
     | Zero-Div _ -> rat-from-int 0
 }
 
@@ -1467,33 +1467,33 @@ zero-recovered = handle (rat (1, 0)) {
 hdr: Bytes = bytes-write-u32-be 0x12345678
 body = bytes-from-str "hi"
 frame = hdr + body
-u32-back = bytes-read-u32-be (frame, 0)
+u32-back = bytes-read-u32-be 0 frame
 u64-buf = bytes-write-u64-be 9876543210123
-u64-back = bytes-read-u64-be (u64-buf, 0)
-sliced = bytes-slice (frame, 4, 6)
+u64-back = bytes-read-u64-be 0 u64-buf
+sliced = bytes-slice 4 6 frame
 text-back = bytes-to-str sliced
 hex-str = bytes-to-hex (bytes-from-list [0xde, 0xad, 0xbe, 0xef])
 hex-rt = match bytes-from-hex hex-str {
     | Ok bs -> bytes-len bs
     | Err _ -> -1
 }
-xored = bytes-to-hex (bytes-xor (bytes-from-list [0xff, 0x0f], bytes-from-list [0x0f, 0xf0]))
+xored = bytes-to-hex (bytes-xor (bytes-from-list [0xff, 0x0f]) (bytes-from-list [0x0f, 0xf0]))
 mut b-acc = bytes-empty ()
-b-acc := bytes-push (b-acc, 65)
-b-acc := bytes-push (b-acc, 66)
-b-acc := bytes-set (b-acc, 1, 90)
+b-acc := bytes-push 65 b-acc
+b-acc := bytes-push 66 b-acc
+b-acc := bytes-set 1 90 b-acc
 b-mut-str = bytes-to-str b-acc
 
 # 3. Dense contiguous `F64Array`
 v1: F64Array = f64-from-list [1.0, 2.0, 3.0]
-v2 = f64-scale (v1, 2.0)
-v3 = f64-add (v1, v2)
-dot-val = f64-dot (v1, v2)
+v2 = f64-scale 2.0 v1
+v3 = f64-add v1 v2
+dot-val = f64-dot v1 v2
 sum-val = f64-sum v3
 mut z = f64-zeros 2
-z := f64-set (z, 1, 4.5)
-z := f64-push (z, 5.5)
-z-slice = f64-slice (z, 1, 3)
+z := f64-set 1 4.5 z
+z := f64-push 5.5 z
+z-slice = f64-slice 1 3 z
 
 (
     sum-exact,
@@ -1513,7 +1513,7 @@ z-slice = f64-slice (z, 1, 3)
     b-mut-str,
     dot-val,
     sum-val,
-    f64-get (z-slice, 0),
+    f64-get 0 z-slice,
     f64-to-list z-slice,
 )
 "#;
@@ -1577,8 +1577,8 @@ build = (n, acc) -> if n == 0 { acc } else { build (n - 1, [..acc, n]) }
 xs = build (2000, [])
 len = count xs
 rev = reverse xs
-evens = filter (rev, x -> x % 2 == 0)
-mapped = map (evens, x -> x + 1)
+evens = filter (x -> x % 2 == 0) rev
+mapped = map (x -> x + 1) evens
 (len, count rev, count mapped, first mapped)
 "#;
     let mut host = Host::sandbox(2_000_000).with_memory_budget(1024 * 1024);
@@ -1597,23 +1597,23 @@ mapped = map (evens, x -> x + 1)
 
     // 2. Exact `Rat` `%` (Euclidean remainder) and `**` (integer exponentiation + Zero-Div)
     let rat_ops = r#"
-a = rat (7, 4)
+a = rat 7 4
 b = 0.5
 r1 = a % b
-r2 = rat (-1, 4) % rat (1, 2)
-p1 = rat (2, 3) ** rat (3, 1)
-p2 = rat (2, 3) ** rat (-2, 1)
-p0 = rat (5, 7) ** rat (0, 1)
-zdiv = handle { rat (0, 1) ** rat (-1, 1) } {
-    | Condition (Zero-Div _) -> rat (0, 1)
+r2 = rat (-1) 4 % rat 1 2
+p1 = rat 2 3 ** rat 3 1
+p2 = rat 2 3 ** rat (-2) 1
+p0 = rat 5 7 ** rat 0 1
+zdiv = handle { rat 0 1 ** rat (-1) 1 } {
+    | Condition (Zero-Div _) -> rat 0 1
 }
 (
     r1 == 0.25,
-    r2 == rat (1, 4),
-    p1 == rat (8, 27),
-    p2 == rat (9, 4),
-    p0 == rat (1, 1),
-    zdiv == rat (0, 1),
+    r2 == rat 1 4,
+    p1 == rat 8 27,
+    p2 == rat 9 4,
+    p0 == rat 1 1,
+    zdiv == rat 0 1,
 )
 "#;
     let (closure, _) =
@@ -1759,10 +1759,10 @@ impl Size (Box a) = { size-of = b -> match b { | Box _ -> 1 } }
     );
     assert!(
         typecheck_with_prelude(Source::source(
-            "map ([{ a: 1, b: \"hi\" }], record-to-map)"
+            "map record-to-map [{ a: 1, b: \"hi\" }]"
         ))
         .is_err(),
-        "higher-order map(..., record-to-map) must reject heterogeneous record"
+        "higher-order `map record-to-map ...` must reject heterogeneous record"
     );
     let poly_rtm = typecheck_with_prelude(Source::source(
         "f = r -> record-to-map r\n(f { a: 1, b: 2 }, f { x: \"a\", y: \"b\" })",
@@ -1886,18 +1886,18 @@ fn u64_wrapping_arithmetic_and_binary_type_predicates() {
     let src = r#"
 # Wrapping u64 arithmetic over 64-bit bit patterns (e.g. XitDB hashes & offsets)
 max-u64 = -1
-wrapped = u64-add (max-u64, 1)
-underflowed = u64-sub (0, 1)
+wrapped = u64-add max-u64 1
+underflowed = u64-sub 0 1
 fnv-prime = 1099511628211
-h = u64-mul (u64-add (max-u64, 42), fnv-prime)
-half-max = u64-div (max-u64, 2)
-rem-max = u64-rem (max-u64, 10)
-div-zero = handle (u64-div (10, 0)) {
+h = u64-mul (u64-add max-u64 42) fnv-prime
+half-max = u64-div max-u64 2
+rem-max = u64-rem max-u64 10
+div-zero = handle (u64-div 10 0) {
     | Condition (Zero-Div _) -> 0
 }
-unsigned-ord = and (u64-lt (1, max-u64)) (u64-le (half-max, max-u64))
-logical-shr = u64-shr (max-u64, 60)
-rot = u64-rotr (u64-rotl (0x12345678, 13), 13)
+unsigned-ord = and (u64-lt 1 max-u64) (u64-le half-max max-u64)
+logical-shr = u64-shr max-u64 60
+rot = u64-rotr (u64-rotl 0x12345678 13) 13
 max-str = u64-to-string max-u64
 b-ok = and (is-bytes (bytes-empty ())) (not (is-bytes "hi"))
 f-ok = and (is-f64-array (f64-zeros 2)) (not (is-f64-array [1.0]))
@@ -2529,24 +2529,24 @@ users = [
 ]
 
 top-score = users
-    |> filter (_, u -> u.active)
-    |> map (_, u -> u.score)
-    |> take (_, 2)
-    |> reduce (_, 0, (acc, n) -> acc + n)
+    |> filter (u -> u.active)
+    |> map (u -> u.score)
+    |> take 2
+    |> reduce (acc n -> acc + n) 0
 
 cfg = map-from [("debug", "1"), ("retries", "2")]
-    |> map-assoc (_, "env", "prod")
-    |> map-dissoc (_, "debug")
-    |> map-get-or (_, "env", "dev")
+    |> map-assoc "env" "prod"
+    |> map-dissoc "debug"
+    |> map-get-or "env" "dev"
 
 slug = "  Hello World  "
     |> str-trim
     |> str-lower
-    |> str-replace (_, " ", "-")
-    |> str-split (_, "-")
+    |> str-replace " " "-"
+    |> str-split "-"
 
-mid = 150 |> clamp (_, 0, 100)
-mid-second = 42 |> ((lo, v, hi) -> clamp (v, lo, hi)) (0, _, 100)
+mid = 150 |> clamp 0 100
+mid-second = 42 |> ((lo, v, hi) -> clamp lo hi v) (0, _, 100)
 arith = 10 |> _ * 2 |> _ + 1
 rec-up = { name: "Ada", active: False } |> { .._, active: True } |> _.active
 wrapped = "ok" |> Http-Ok { body: _, status: 200 }
@@ -2555,7 +2555,7 @@ matched = Some 7 |> match _ {
     | Some v -> v * 3
     | None   -> 0
 }
-nested = 10 |> ((a, b) -> a + b) (20 |> _ - 5, _)
+nested = 10 |> (a b -> a + b) (20 |> _ - 5) _
 
 # Macro expansion & quote hygiene with `|>` `_` holes
 macro pipe-inc = [expr] -> quote { ($expr) |> _ + 1 }
@@ -2567,11 +2567,11 @@ lit-pipe: True = "a" |> eq-a (_, "a")
 
 # Module top-level pipes must not leak synthetic pipe temps as exports
 m = mod {
-    exported = [1, 2, 3] |> map (_, inc)
+    exported = [1, 2, 3] |> map inc
 }
 
 # Unparenthesized lambda body containing `|>` chain (including inside tuples)
-pipe-fn = xs -> xs |> filter (_, is-even) |> map (_, inc)
+pipe-fn = xs -> xs |> filter is-even |> map inc
 (fn-a, fn-b) = (x -> x |> inc, y -> y |> dec)
 fn-pipe-res = (pipe-fn [1, 2, 3, 4], fn-a 9, fn-b 9)
 
@@ -2657,13 +2657,13 @@ step "first" |> pair (step "second", _)
         Data::tuple(vec![Data::string("second"), Data::string("first")])
     );
 
-    // 3. Formatter idempotence on multiline `|>` pipelines with `_` holes.
-    let fmt_src = "top = users\n    |> filter (_, u -> u.active)\n    |> map (_, u -> u.score)\n    |> map-assoc (_, \"k\", 1)\n";
+    // 3. Formatter idempotence on multiline `|>` pipelines (curried + `_` escape hatch).
+    let fmt_src = "top = users\n    |> filter (u -> u.active)\n    |> map (u -> u.score)\n    |> { .._, ok: True }\n";
     let once = format_source(fmt_src).expect("format pipe with _");
     let twice = format_source(&once).expect("format pipe with _ twice");
     assert_eq!(once, twice, "formatting `|>` with `_` must be idempotent");
-    assert!(once.contains("filter (_, u -> u.active)"));
-    assert!(once.contains("map-assoc (_, \"k\", 1)"));
+    assert!(once.contains("filter (u -> u.active)"));
+    assert!(once.contains("{ .._, ok: True }"));
 
     // 4. Reject multiple `_` placeholders with actionable lambda hint.
     let multi_hole = "add = (a, b) -> a + b\n10 |> add (_, _)\n";
@@ -2692,5 +2692,144 @@ step "first" |> pair (step "second", _)
     assert!(
         typecheck_with_prelude(Source::source(bare_hole)).is_err(),
         "stray `_` outside `|>` must still be rejected"
+    );
+}
+
+#[test]
+fn ml_curried_lambdas_partial_builtins_purity_and_host_call_fn() {
+    use kikkoscript::{format_source, Host};
+
+    // 1. Multi-parameter curried lambdas with identifiers, wildcards, tuples,
+    //    typed parameters, and constructor patterns (`Some x`, `(Some x) y`, `x (Some y)`).
+    let src = r#"
+linear = m b x -> b + m * x
+scale-shift = linear 3 10
+ignore-mid = a _ c -> a + c
+pair-scale = (a, b) k -> (a * k, b * k)
+typed-add = (x: Int) (y: Int) -> x + y
+add-opt-l = (Some x) y -> x + y
+add-opt-r = x (Some y) -> x + y
+unwrap-single = Some x -> x
+
+# First-class partial application of prelude functions AND VM builtins
+double-all = map (n -> n * 2)
+split-csv = str-split ','
+with-host = map-assoc 'host' 'kikko.local'
+clamp-pct = clamp 0 100
+mask-digits = regex-replace (Qr:r{ <digit>+ }) 'X'
+
+# Partial application of a Condition-raising builtin is PURE until saturated
+pure-partial: (Bytes -> Bytes / <Condition>) = bytes-set 0 65
+bs-updated = pure-partial (bytes-from-str 'hi')
+
+# Zero-`_` curried data-last pipelines
+nums-res = [1, 2, 3, 4, 5, 6]
+    |> filter is-even
+    |> double-all
+    |> take 2
+    |> reduce (acc n -> acc + n) 0
+
+cfg-res = map-empty ()
+    |> with-host
+    |> map-assoc 'port' '443'
+    |> map-get 'host'
+    |> unwrap-or 'none'
+
+(
+    scale-shift 4,
+    ignore-mid 10 'ignored' 32,
+    pair-scale (2, 5) 3,
+    typed-add 19 23,
+    add-opt-l (Some 10) 5,
+    add-opt-r 7 (Some 8),
+    unwrap-single (Some 99),
+    split-csv 'a,b,c',
+    clamp-pct 150,
+    mask-digits 'v1.23',
+    bytes-to-str bs-updated,
+    nums-res,
+    cfg-res,
+)
+"#;
+    let (closure, _) = compile_with_prelude_checked(Source::source(src))
+        .expect("ML curried lambdas and partial builtins must typecheck");
+    assert!(closure.lambda.verify_detailed().is_ok());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            Data::Integer(22),
+            Data::Integer(42),
+            Data::tuple(vec![Data::Integer(6), Data::Integer(15)]),
+            Data::Integer(42),
+            Data::Integer(15),
+            Data::Integer(15),
+            Data::Integer(99),
+            Data::list(vec![
+                Data::string("a"),
+                Data::string("b"),
+                Data::string("c"),
+            ]),
+            Data::Integer(100),
+            Data::string("vX.X"),
+            Data::label("Ok", Data::string("Ai")),
+            Data::Integer(12),
+            Data::string("kikko.local"),
+        ])
+    );
+
+    // 2. Partial application of a Condition-raising builtin itself carries ZERO effects
+    //    at the definition site (only the final saturated arrow raises Condition).
+    let pure_check = typecheck_with_prelude(Source::source(
+        "f = bytes-set 0 65\ng = rat 1\n(f, g)",
+    ))
+    .expect("partial application of effectful builtins must typecheck");
+    assert!(
+        pure_check.effects.is_empty(),
+        "partially applying effectful builtins must be pure, got effects: {:?}",
+        pure_check.effects
+    );
+
+    // 3. `PartialBuiltin` structural equality, ordering, formatting, and direct Rust
+    //    `Host::call_fn` / `Host::par_call` invocation.
+    let mut host = Host::new();
+    let pb1 = host.eval_str("str-split ','").expect("partial builtin 1");
+    let pb2 = host.eval_str("str-split ','").expect("partial builtin 2");
+    let pb3 = host.eval_str("str-split ';'").expect("partial builtin 3");
+    assert_eq!(pb1, pb2);
+    assert_ne!(pb1, pb3);
+    assert!(pb1.to_string().contains("str-split"));
+
+    let single = host
+        .call_fn(&pb1, Data::string("x,y,z"))
+        .expect("Host::call_fn must invoke Data::PartialBuiltin");
+    assert_eq!(
+        single,
+        Data::list(vec![
+            Data::string("x"),
+            Data::string("y"),
+            Data::string("z"),
+        ])
+    );
+
+    let batch: Vec<Vec<String>> = host
+        .par_call(
+            &pb1,
+            vec!["a,b".to_string(), "c,d,e".to_string()],
+        )
+        .expect("Host::par_call must invoke Data::PartialBuiltin");
+    assert_eq!(
+        batch,
+        vec![
+            vec!["a".to_string(), "b".to_string()],
+            vec!["c".to_string(), "d".to_string(), "e".to_string()],
+        ]
+    );
+
+    // 4. Formatter idempotence on curried lambdas and zero-`_` pipelines.
+    let formatted = format_source(src).expect("format curried ML source");
+    assert_eq!(
+        format_source(&formatted).unwrap(),
+        formatted,
+        "formatting curried lambdas must be idempotent"
     );
 }

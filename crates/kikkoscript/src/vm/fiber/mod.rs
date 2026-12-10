@@ -272,6 +272,17 @@ impl Fiber {
                         stack.push(item);
                     }
                 }
+                Data::PartialBuiltin(pb) => {
+                    bytes = bytes.saturating_add(
+                        pb.0.args
+                            .len()
+                            .saturating_add(2)
+                            .saturating_mul(core::mem::size_of::<Data>()),
+                    );
+                    for item in &pb.0.args {
+                        stack.push(item);
+                    }
+                }
                 _ => {}
             }
         }

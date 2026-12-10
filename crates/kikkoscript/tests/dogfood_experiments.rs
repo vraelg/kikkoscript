@@ -360,13 +360,13 @@ type Expr =
 
 eval-expr = (env, e) -> match e {
     | ENum n -> n
-    | EVar k -> match map-get (env, k) {
+    | EVar k -> match map-get k env {
         | Some v -> v
         | None -> 0
     }
     | EAdd (a, b) -> eval-expr (env, a) + eval-expr (env, b)
     | EMul (a, b) -> eval-expr (env, a) * eval-expr (env, b)
-    | ELet (k, v, body) -> eval-expr (map-assoc (env, k, eval-expr (env, v)), body)
+    | ELet (k, v, body) -> eval-expr (map-assoc k (eval-expr (env, v)) env, body)
 }
 
 macro let-expr = [name, val, body] -> quote {
@@ -410,8 +410,8 @@ type TomlVal =
 strip-quotes = s -> {
     t = str-trim s
     n = str-len t
-    if (and (n >= 2) (and (str-starts-with (t, "\"")) (str-ends-with (t, "\"")))) {
-        str-slice (t, 1, n - 1)
+    if (and (n >= 2) (and (str-starts-with "\"" t) (str-ends-with "\"" t))) {
+        str-slice 1 (n - 1) t
     } else {
         raise (Parse-Error "Expected quoted string: #{t}")
     }
@@ -422,15 +422,15 @@ parse-val = raw -> {
     match t {
         | "true" -> TBool True
         | "false" -> TBool False
-        | s if str-starts-with (s, "\"") -> TStr (strip-quotes s)
-        | s if str-starts-with (s, "[") -> {
+        | s if str-starts-with "\"" s -> TStr (strip-quotes s)
+        | s if str-starts-with "[" s -> {
             n = str-len s
-            inner = str-trim (str-slice (s, 1, n - 1))
+            inner = str-trim (str-slice 1 (n - 1) s)
             if str-is-empty inner {
                 TArr []
             } else {
-                parts = str-split (inner, ",")
-                TArr (map (parts, parse-val))
+                parts = str-split "," inner
+                TArr (map parse-val parts)
             }
         }
         | s -> match parse-int s {
@@ -448,14 +448,14 @@ parse-toml = text -> {
             t = str-trim line
             match t {
                 | "" -> go (section, acc, rest)
-                | s if str-starts-with (s, "#") -> go (section, acc, rest)
-                | s if str-starts-with (s, "[") -> {
+                | s if str-starts-with "#" s -> go (section, acc, rest)
+                | s if str-starts-with "[" s -> {
                     n = str-len s
-                    sec = str-trim (str-slice (s, 1, n - 1))
+                    sec = str-trim (str-slice 1 (n - 1) s)
                     go (sec, acc, rest)
                 }
                 | s -> {
-                    parts = str-split (s, "=")
+                    parts = str-split "=" s
                     match parts {
                         | [k, v] -> {
                             key = if str-is-empty section {
@@ -463,7 +463,7 @@ parse-toml = text -> {
                             } else {
                                 "#{section}.#{str-trim k}"
                             }
-                            go (section, map-assoc (acc, key, parse-val v), rest)
+                            go (section, map-assoc key (parse-val v) acc, rest)
                         }
                         | _ -> raise (Parse-Error "Malformed TOML line: #{s}")
                     }
@@ -491,10 +491,10 @@ parsed = handle (Ok (parse-toml sample)) {
 
 match parsed {
     | Ok tbl -> (
-        map-get (tbl, "name"),
-        map-get (tbl, "server.port"),
-        map-get (tbl, "server.tls"),
-        map-get (tbl, "server.tags"),
+        map-get "name" tbl,
+        map-get "server.port" tbl,
+        map-get "server.tls" tbl,
+        map-get "server.tags" tbl,
     )
     | Err _ -> (None, None, None, None)
 }
@@ -535,15 +535,15 @@ type Fact =
     | Damage { target: Int, amount: Int }
 
 fire-rules = facts -> {
-    total-dmg = target-id -> reduce (facts, 0, (acc, f) -> match f {
+    total-dmg = target-id -> reduce (acc f -> match f {
         | Damage { target: t, amount: amt } if t == target-id -> acc + amt
         | _ -> acc
-    })
+    }) 0 facts
 
-    keep (facts, f -> match f {
-        | Player { id: pid, hp: php } -> Some { id: pid, remaining-hp: max (0, php - total-dmg pid) }
+    keep (f -> match f {
+        | Player { id: pid, hp: php } -> Some { id: pid, remaining-hp: max 0 (php - total-dmg pid) }
         | Damage _ -> None
-    })
+    }) facts
 }
 
 fire-rules [
@@ -589,10 +589,10 @@ type Json =
     | JObj (Map String Json)
 
 jq-step = (node, seg) -> match node {
-    | JObj m -> map-get (m, seg)
+    | JObj m -> map-get seg m
     | JArr xs -> match parse-int seg {
         | Ok idx -> if (and (idx >= 0) (idx < count xs)) {
-            Some (nth (xs, idx))
+            Some (nth idx xs)
         } else {
             None
         }
@@ -602,7 +602,7 @@ jq-step = (node, seg) -> match node {
 }
 
 jq-path = (root, path) -> {
-    segs = filter (str-split (path, "."), s -> not (str-is-empty s))
+    segs = path |> str-split "." |> filter (s -> not (str-is-empty s))
     go = (cur, rem) -> match rem {
         | [] -> Some cur
         | [s, ..rest] -> match jq-step (cur, s) {
@@ -829,7 +829,7 @@ dollar-block-ok = match (quote { $$ }) {
     | Block [[Op "$"]] -> True
     | _ -> False
 }
-assert-eq (dollar-block-ok, True)
+assert-eq dollar-block-ok True
 one-line-is-block = match (quote { a = 1 }) {
     | Block [[Iden "a", Op "=", Lit 1]] -> True
     | _ -> False
@@ -838,8 +838,8 @@ two-line-is-block = match (quote { a = 1; b = 2 }) {
     | Block [[Iden "a", Op "=", Lit 1], [Iden "b", Op "=", Lit 2]] -> True
     | _ -> False
 }
-assert-eq (one-line-is-block, True)
-assert-eq (two-line-is-block, True)
+assert-eq one-line-is-block True
+assert-eq two-line-is-block True
 
 target = 500
 pun-res = extract-target { target: 41, other: "ignored" }
@@ -883,21 +883,21 @@ kv-rx: Regex = Qr:s{
     # Comments and insignificant whitespace work just like Raku
     $<key>=<ident> '=' $<nums>=[ [ <digit>+ ]+ %% ',' ]
 }
-hit = match regex-match (kv-rx, "ports = 80, 443, 8080,") {
-    | Some m -> (map-get (m.captures, "key"), map-get (m.captures, "nums"))
+hit = match regex-match kv-rx "ports = 80, 443, 8080," {
+    | Some m -> (map-get "key" m.captures, map-get "nums" m.captures)
     | None   -> (None, None)
 }
-ci-ok = match regex-match (Qr:i{ 'hello' }, "HeLLo world") {
+ci-ok = match regex-match (Qr:i{ 'hello' }) "HeLLo world" {
     | Some m -> m.text
     | None   -> ""
 }
 custom-rx = Qr{={ 'a' '{' 'b' '}' }=}
-custom-ok = match regex-match (custom-rx, "x a{b} y") {
+custom-ok = match regex-match custom-rx "x a{b} y" {
     | Some m -> m.text
     | None   -> ""
 }
-all-nums = map (regex-find-all (Qr:r{ <digit>+ }, "a12 b345 c6"), m -> m.text)
-replaced = regex-replace (Qr:r{ <digit>+ }, "p=80 q=443", "X")
+all-nums = "a12 b345 c6" |> regex-find-all (Qr:r{ <digit>+ }) |> map (m -> m.text)
+replaced = "p=80 q=443" |> regex-replace (Qr:r{ <digit>+ }) "X"
 is-rx-ok = and (is-regex kv-rx) (not (is-regex "not-a-regex"))
 
 # 2. Composable record grammars + Leijen spread inheritance + pure `Actions`
@@ -921,26 +921,26 @@ type Ini-Ast =
 
 ini-actions = {
     pair: ctx -> {
-        k = match map-get (ctx.captures, "k") { | Some s -> s | None -> "" }
-        v = match map-get (ctx.captures, "v") { | Some s -> str-trim s | None -> "" }
+        k = match map-get "k" ctx.captures { | Some s -> s | None -> "" }
+        v = match map-get "v" ctx.captures { | Some s -> str-trim s | None -> "" }
         A-Pair (k, v)
     },
-    header: ctx -> match map-get (ctx.captures, "name") {
+    header: ctx -> match map-get "name" ctx.captures {
         | Some s -> A-Text s
         | None   -> A-Text ""
     },
     section: ctx -> {
-        sec-name = match map-get (ctx.made, "header") {
+        sec-name = match map-get "header" ctx.made {
             | Some [A-Text s, .._] -> s
             | _ -> ""
         }
-        pairs = match map-get (ctx.made, "pair") {
+        pairs = match map-get "pair" ctx.made {
             | Some ps -> ps
             | None    -> []
         }
         A-Section (sec-name, pairs)
     },
-    top: ctx -> match map-get (ctx.made, "section") {
+    top: ctx -> match map-get "section" ctx.made {
         | Some secs -> A-Doc secs
         | None      -> A-Doc []
     },
@@ -954,14 +954,14 @@ ini-input = Q:to/INI/
     pool = 16
     INI
 
-parsed-ast = grammar-parse-with (ini-grammar, "top", ini-input, ini-actions, ctx -> A-Text ctx.text)
+parsed-ast = ini-input |> grammar-parse-with ini-grammar "top" ini-actions (ctx -> A-Text ctx.text)
 sec-summary = match parsed-ast {
     | Some (A-Doc [A-Section (s1, p1), A-Section (s2, p2)]) -> (s1, count p1, s2, count p2)
     | _ -> ("err", 0, "err", 0)
 }
 
 # 3. `grammar-trace` records step-by-step rule events for `@jnthn`-style debugging
-(traced-match, trace-events) = grammar-trace (ini-grammar, "top", ini-input)
+(traced-match, trace-events) = grammar-trace ini-grammar "top" ini-input
 traced-ok = match traced-match { | Some _ -> True | None -> False }
 trace-len-ok = count trace-events >= 10
 
@@ -970,7 +970,7 @@ bad-grammar = {
     expr: Qr{ <expr> '+' <digit> },
 }
 left-rec-caught = handle {
-    _ = grammar-parse (bad-grammar, "expr", "1+2")
+    _ = grammar-parse bad-grammar "expr" "1+2"
     False
 } {
     | Condition (Grammar-Left-Recursion _) -> True
@@ -1028,7 +1028,7 @@ left-rec-caught = handle {
             r#"
 effect Write
 defer (Write "must-not-run")
-regex-match (Qr{ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' }, "aaaaaaaaaaaaaaaaaaaaaaaaaac")
+regex-match (Qr{ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' }) "aaaaaaaaaaaaaaaaaaaaaaaaaac"
 "#,
         )
     }
@@ -1171,7 +1171,7 @@ wrap = x -> [x]
 wrapped: [Int | String] = wrap (if True { 7 } else { "seven" })
 
 m1: Map String (Int | String) = map-from [("a", 1), ("b", "two")]
-m2: Map String (Int | String) = map-assoc (m1, "c", 3)
+m2: Map String (Int | String) = map-assoc "c" 3 m1
 s1: Set (Int | String) = set-from [1, "two"]
 
 type Boxed a = | Boxed a
@@ -1249,7 +1249,7 @@ castagna-rec-tup = (x: { host: String, port: Int } | (Int, Int) | String) -> mat
 narrow-bytes = (x: Bytes | String) -> if is-bytes x { bytes-len x } else { str-len x }
 narrow-f64 = (x: F64Array | [Float]) -> if is-f64-array x { f64-len x } else { count x }
 narrow-rx = (x: Regex | String) -> if is-regex x {
-    match regex-match (x, "123") { | Some m -> str-len m.text | None -> 0 }
+    match regex-match x "123" { | Some m -> str-len m.text | None -> 0 }
 } else {
     str-len x
 }

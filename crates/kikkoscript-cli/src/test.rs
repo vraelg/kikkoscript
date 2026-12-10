@@ -403,17 +403,17 @@ mod tests {
         let src = Source::source(
             r#"
 test-math = () -> {
-    assert-eq (2 + 2, 4)
-    assert (count [1, 2, 3] == 3, "count must be 3")
+    assert-eq (2 + 2) 4
+    assert (count [1, 2, 3] == 3) "count must be 3"
 }
 
 test-conditions = () -> {
-    assert-raises (() -> first [], "empty first must raise")
-    assert-eq (with-default (99, () -> first []), 99)
+    assert-raises (() -> first []) "empty first must raise"
+    assert-eq (with-default 99 (() -> first [])) 99
 }
 
 test-failing = () -> {
-    assert-eq (1 + 2, 4)
+    assert-eq (1 + 2) 4
 }
 "#,
         );
@@ -441,7 +441,7 @@ test-failing = () -> {
 
     #[test]
     fn standalone_assertion_file_and_type_errors_are_handled_cleanly() {
-        let ok_src = Source::source("x: Int = 40 + 2\nassert-eq (x, 42)\n");
+        let ok_src = Source::source("x: Int = 40 + 2\nassert-eq x 42\n");
         let ok_res = run_test_source("smoke.kk", ok_src);
         assert_eq!(ok_res.len(), 1);
         assert!(ok_res[0].passed);
@@ -459,12 +459,12 @@ test-failing = () -> {
 # Example Doc
 
 ```kk
-assert-eq (inc 41, 42)
+assert-eq (inc 41) 42
 ```
 
 ```kk
 val: Int | String = if True { 10 } else { "ten" }
-assert (is-int val, "should be int")
+assert (is-int val) "should be int"
 ```
 
 ```kk,compile_fail
@@ -472,7 +472,7 @@ assert (is-int val, "should be int")
 ```
 
 ```kk,should_fail
-assert-eq (1, 2)
+assert-eq 1 2
 ```
 
 ```kk,ignore
@@ -490,11 +490,11 @@ this is skipped intentionally
 ## Adds 10 to `n`.
 ##
 ## ```kk
-## assert-eq (add-ten 32, 42)
+## assert-eq (add-ten 32) 42
 ## ```
 add-ten = n -> n + 10
 
-test-add-ten = () -> assert-eq (add-ten 0, 10)
+test-add-ten = () -> assert-eq (add-ten 0) 10
 "#,
         );
         let kk_cases = run_test_source("lib.kk", kk_with_docs);

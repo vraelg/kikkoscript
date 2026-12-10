@@ -146,8 +146,9 @@ impl Parser {
         Ok(Spanned::new(make_ast(left, right), combined))
     }
 
-    /// Parses a lambda definition (`pat -> body`) or a type-level function arrow
-    /// (`(Int -> Int) -> Int`, `Map String Int -> Int`, `{ x: Int, .. } -> Int`),
+    /// Parses a lambda definition (`p0 p1 ... -> body`, desugaring multi-parameter
+    /// curried lambdas right-to-left into nested unary lambdas `p0 -> p1 -> ... -> body`)
+    /// or a type-level function arrow (`Int -> Int -> Int`, `Map String Int -> Int`),
     /// associating right.
     pub(super) fn lambda(
         &mut self,
@@ -160,13 +161,47 @@ impl Parser {
                 AST::Sugar(Sugar::Arrow(Box::new(l), Box::new(r)))
             });
         }
-        let pattern = self.ast_to_pattern(left)?;
+        let params: Vec<Spanned<Pattern<SharedSymbol>>> = match left.item {
+            AST::Sugar(Sugar::Form(form)) => {
+                let mut pats = Vec::with_capacity(form.len());
+                let mut iter = form.into_iter();
+                while let Some(item) = iter.next() {
+                    if matches!(item.item, AST::Base(Base::Label(_, _))) {
+                        // Preserve single constructor-application patterns (`Some x`, `Some Ok x`)
+                        // while still allowing subsequent curried parameters (`(Some x) y -> ...`).
+                        let mut chain = vec![item];
+                        for next in iter.by_ref() {
+                            let is_lbl = matches!(next.item, AST::Base(Base::Label(_, _)));
+                            chain.push(next);
+                            if !is_lbl {
+                                break;
+                            }
+                        }
+                        if chain.len() == 1 {
+                            pats.push(self.ast_to_pattern(chain.pop().unwrap())?);
+                        } else {
+                            let sp = Spanned::build(&chain).unwrap();
+                            pats.push(
+                                self.ast_to_pattern(Spanned::new(AST::Sugar(Sugar::Form(chain)), sp))?,
+                            );
+                        }
+                    } else {
+                        pats.push(self.ast_to_pattern(item)?);
+                    }
+                }
+                pats
+            }
+            other => vec![self.ast_to_pattern(Spanned::new(other, left.span))?],
+        };
         *trees_idx += 1; // move past `->`
         // Allow pipe chains inside unparenthesized lambda bodies (`x -> x |> f |> g`)
         // while still terminating before `,` (`Prec::Pair`) so `(x -> x |> f, y)` works.
-        let right = self.expr(trees, trees_idx, Prec::Compose)?;
-        let combined = Span::combine(&pattern.span, &right.span);
-        Ok(Spanned::new(AST::Lambda(Lambda::new(pattern, right)), combined))
+        let mut body = self.expr(trees, trees_idx, Prec::Compose)?;
+        for pat in params.into_iter().rev() {
+            let combined = Span::combine(&pat.span, &body.span);
+            body = Spanned::new(AST::Lambda(Lambda::new(pat, body)), combined);
+        }
+        Ok(body)
     }
 
     /// Parses an immutable lexical binding (`pattern = expr`), associates right.

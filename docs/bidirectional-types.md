@@ -123,11 +123,11 @@ pair-sum = (p: (Int, Int) | (Int, String)) -> match p {
     | (a, b) -> if is-int b { a + b } else { a + str-len b }
 }
 
-assert-eq (describe-val chosen, "from-handler")
-assert-eq (count items, 3)
-assert-eq (map-count cfg, 3)
-assert-eq (pair-sum (10, 32), 42)
-assert-eq (pair-sum (10, "hi"), 12)
+assert-eq (describe-val chosen) "from-handler"
+assert-eq (count items) 3
+assert-eq (map-count cfg) 3
+assert-eq (pair-sum (10, 32)) 42
+assert-eq (pair-sum (10, "hi")) 12
 
 # `opaque type` module sealing and Nickel-style `where` boundary contracts
 net = mod {
@@ -138,7 +138,7 @@ net = mod {
 use net.{ make, raw }
 
 show-port: (Port -> String / {}) = p -> ":" + to-string (raw p)
-assert-eq (show-port (make 443), ":443")
+assert-eq (show-port (make 443)) ":443"
 
 type Zip = String where Qr{ ^ \d ** 5 $ }
 ok-zip: Zip = "94107"
@@ -148,5 +148,5 @@ fixed-zip = handle {
 } {
     | Contract-Failed { contract } -> invoke-restart ("use-value", contract)
 }
-assert-eq ((ok-zip, fixed-zip), ("94107", "Zip"))
+assert-eq (ok-zip, fixed-zip) ("94107", "Zip")
 ```

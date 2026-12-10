@@ -352,14 +352,17 @@ fn rewrite_type_decl(
                 let s_sym = alloc_sym(next_sym);
                 let match_call = Spanned::new(
                     SST::Base(Base::call(
-                        Spanned::new(SST::Base(Base::Builtin(Builtin::RegexMatch)), span.clone()),
                         Spanned::new(
-                            SST::Base(Base::Tuple(vec![
+                            SST::Base(Base::call(
+                                Spanned::new(
+                                    SST::Base(Base::Builtin(Builtin::RegexMatch)),
+                                    span.clone(),
+                                ),
                                 Spanned::new(SST::Base(Base::Symbol(rx_sym)), span.clone()),
-                                Spanned::new(SST::Base(Base::Symbol(s_sym)), span.clone()),
-                            ])),
+                            )),
                             span.clone(),
                         ),
+                        Spanned::new(SST::Base(Base::Symbol(s_sym)), span.clone()),
                     )),
                     span.clone(),
                 );

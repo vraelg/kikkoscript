@@ -1098,7 +1098,7 @@ impl<'a> Host<'a> {
                 }
                 self.run_fiber_inner(fiber, None)
             }
-            Data::Builtin(_) => {
+            Data::Builtin(_) | Data::PartialBuiltin(_) => {
                 let span = Span::point(&Source::source("<host>"), 0);
                 let mut fiber = Fiber::init_call_value(func.clone(), arg, span)
                     .with_max_frames(self.max_frames);
@@ -1190,7 +1190,7 @@ impl<'a> Host<'a> {
             return Ok(Vec::new());
         }
         match func {
-            Data::Closure(_) | Data::HostFn(_) | Data::Builtin(_) => {}
+            Data::Closure(_) | Data::HostFn(_) | Data::Builtin(_) | Data::PartialBuiltin(_) => {}
             Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {}
             other => {
                 return Err(HostError::TypeMismatch {
@@ -1241,7 +1241,7 @@ impl<'a> Host<'a> {
                                 }
                                 fiber.eval().map_err(HostError::Runtime)?
                             }
-                            Data::Builtin(_) => {
+                            Data::Builtin(_) | Data::PartialBuiltin(_) => {
                                 let span = Span::point(&Source::source("<host>"), 0);
                                 let mut fiber = Fiber::init_call_value(func_clone.clone(), arg, span)
                                     .with_max_frames(max_frames);

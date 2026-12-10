@@ -106,7 +106,7 @@ pub enum Builtin {
     RecordHas,
     RecordToMap,
     // Exact rational arithmetic (`Rat`)
-    // Exact 128-bit rational helpers (`Rat`; decimal literals use `0.1`, constructor `rat (n, d)`)
+    // Exact 128-bit rational helpers (`Rat`; decimal literals use `0.1`, constructor `rat n d`)
     RatNew,
     RatFromInt,
     RatNum,
@@ -448,6 +448,169 @@ impl Builtin {
             Builtin::IsFloatArray => "is-f64-array",
             Builtin::IsRegex => "is-regex",
         }
+    }
+
+    /// Number of curried arguments expected by this [`Builtin`].
+    #[inline]
+    pub const fn arity(self) -> usize {
+        match self {
+            // Arity 3 (curried data-last)
+            Builtin::MapAssoc
+            | Builtin::StrReplace
+            | Builtin::StrSlice
+            | Builtin::Clamp
+            | Builtin::BytesSet
+            | Builtin::BytesSlice
+            | Builtin::F64Set
+            | Builtin::F64Slice
+            | Builtin::RegexReplace
+            | Builtin::GrammarParse
+            | Builtin::GrammarParseTree
+            | Builtin::GrammarTrace => 3,
+
+            // Arity 2 (curried)
+            Builtin::MapGet
+            | Builtin::MapDissoc
+            | Builtin::MapMerge
+            | Builtin::MapHas
+            | Builtin::SetConj
+            | Builtin::SetDisj
+            | Builtin::SetHas
+            | Builtin::SetUnion
+            | Builtin::SetIntersect
+            | Builtin::SetDiff
+            | Builtin::StrSplit
+            | Builtin::StrJoin
+            | Builtin::StrContains
+            | Builtin::StrStartsWith
+            | Builtin::StrEndsWith
+            | Builtin::Min
+            | Builtin::Max
+            | Builtin::BitAnd
+            | Builtin::BitOr
+            | Builtin::BitXor
+            | Builtin::BitShl
+            | Builtin::BitShr
+            | Builtin::RecordHas
+            | Builtin::RatNew
+            | Builtin::BytesGet
+            | Builtin::BytesPush
+            | Builtin::BytesXor
+            | Builtin::BytesReadU32Be
+            | Builtin::BytesReadU64Be
+            | Builtin::F64Get
+            | Builtin::F64Push
+            | Builtin::F64Dot
+            | Builtin::F64Add
+            | Builtin::F64Scale
+            | Builtin::U64Add
+            | Builtin::U64Sub
+            | Builtin::U64Mul
+            | Builtin::U64Div
+            | Builtin::U64Rem
+            | Builtin::U64Lt
+            | Builtin::U64Le
+            | Builtin::U64Shr
+            | Builtin::U64Rotl
+            | Builtin::U64Rotr
+            | Builtin::RegexMatch
+            | Builtin::RegexFindAll => 2,
+
+            // Arity 1
+            Builtin::MapEmpty
+            | Builtin::MapFrom
+            | Builtin::MapCount
+            | Builtin::MapKeys
+            | Builtin::MapVals
+            | Builtin::MapEntries
+            | Builtin::SetEmpty
+            | Builtin::SetFrom
+            | Builtin::SetCount
+            | Builtin::SetToList
+            | Builtin::StrLen
+            | Builtin::StrTrim
+            | Builtin::StrUpper
+            | Builtin::StrLower
+            | Builtin::StrChars
+            | Builtin::StrBytes
+            | Builtin::StrScalars
+            | Builtin::StrGraphemes
+            | Builtin::ToString
+            | Builtin::Abs
+            | Builtin::Floor
+            | Builtin::Ceil
+            | Builtin::Round
+            | Builtin::Sqrt
+            | Builtin::Exp
+            | Builtin::Ln
+            | Builtin::Sin
+            | Builtin::Cos
+            | Builtin::Tan
+            | Builtin::IntToFloat
+            | Builtin::FloatToInt
+            | Builtin::ParseInt
+            | Builtin::ParseFloat
+            | Builtin::BitNot
+            | Builtin::RecordKeys
+            | Builtin::RecordToMap
+            | Builtin::RatFromInt
+            | Builtin::RatNum
+            | Builtin::RatDen
+            | Builtin::RatToFloat
+            | Builtin::BytesEmpty
+            | Builtin::BytesFromList
+            | Builtin::BytesToList
+            | Builtin::BytesFromStr
+            | Builtin::BytesToStr
+            | Builtin::BytesLen
+            | Builtin::BytesToHex
+            | Builtin::BytesFromHex
+            | Builtin::BytesWriteU32Be
+            | Builtin::BytesWriteU64Be
+            | Builtin::F64Zeros
+            | Builtin::F64FromList
+            | Builtin::F64ToList
+            | Builtin::F64Len
+            | Builtin::F64Sum
+            | Builtin::ListReverse
+            | Builtin::U64ToString
+            | Builtin::IsUnit
+            | Builtin::IsInt
+            | Builtin::IsFloat
+            | Builtin::IsRat
+            | Builtin::IsBool
+            | Builtin::IsString
+            | Builtin::IsList
+            | Builtin::IsRecord
+            | Builtin::IsMap
+            | Builtin::IsSet
+            | Builtin::IsBytes
+            | Builtin::IsFloatArray
+            | Builtin::IsRegex => 1,
+        }
+    }
+}
+
+/// Inner storage for a partially applied curried [`Builtin`] (`map-assoc 'k'`).
+#[derive(Clone, Debug)]
+pub struct PartialBuiltinInner {
+    pub builtin: Builtin,
+    pub args: Vec<Data>,
+}
+
+/// Compact `Arc`-wrapped partial application of a multi-argument curried
+/// [`Builtin`] (occupies 8 bytes inside [`Data`], keeping `Data` at 24 bytes).
+#[derive(Clone, Debug)]
+pub struct PartialBuiltin(pub Arc<PartialBuiltinInner>);
+
+impl PartialBuiltin {
+    pub fn new(builtin: Builtin, args: Vec<Data>) -> Self {
+        PartialBuiltin(Arc::new(PartialBuiltinInner { builtin, args }))
+    }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -1425,6 +1588,11 @@ fn drain_drop_stack(mut stack: Vec<Data>) {
                     stack.extend(core::mem::take(Arc::make_mut(&mut s.0)));
                 }
             }
+            Data::PartialBuiltin(pb) => {
+                if Arc::strong_count(&pb.0) == 1 && !pb.0.args.is_empty() {
+                    stack.extend(core::mem::take(&mut Arc::make_mut(&mut pb.0).args));
+                }
+            }
             _ => {}
         }
     }
@@ -1465,6 +1633,9 @@ pub enum Data {
 
     /// First-class built-in pure VM primitive (e.g. `map-assoc`, `set-union`).
     Builtin(Builtin),
+
+    /// Partially applied curried built-in VM primitive (e.g. `map-assoc 'k'`).
+    PartialBuiltin(PartialBuiltin),
 
     /// A first-class algebraic effect handle with a generative nominal
     /// [`EffectId`] that yields to an enclosing `handle` block or host
@@ -1526,6 +1697,11 @@ impl Data {
             Data::UserData(handle) => handle.downcast_ref::<T>(),
             _ => None,
         }
+    }
+
+    /// Convenience constructor for a partially applied curried `Builtin`.
+    pub fn partial_builtin(builtin: Builtin, args: Vec<Data>) -> Data {
+        Data::PartialBuiltin(PartialBuiltin::new(builtin, args))
     }
 
     /// Convenience constructor for a first-class native Rust [`Data::HostFn`].
@@ -1624,6 +1800,7 @@ impl Data {
             Data::Set(_) => 14,
             Data::Effect(_) => 15,
             Data::Builtin(_) => 16,
+            Data::PartialBuiltin(_) => 28,
             Data::Lambda(_) => 17,
             Data::Closure(_) => 18,
             Data::Continuation(_) => 19,
@@ -1720,6 +1897,9 @@ impl Data {
                     Data::Lambda(_) => push_str("Lambda", out)?,
                     Data::Closure(_) => push_str("Function", out)?,
                     Data::Builtin(b) => push_str(&format!("Builtin({})", b.name()), out)?,
+                    Data::PartialBuiltin(pb) => {
+                        push_str(&format!("Builtin({})", pb.0.builtin.name()), out)?
+                    }
                     Data::Effect(eff) => push_str(&format!("Effect({})", eff.1), out)?,
                     Data::Continuation(_) => push_str("Continuation", out)?,
                     Data::RestartInvoker(_) => push_str("RestartInvoker", out)?,
@@ -1988,6 +2168,22 @@ impl Data {
                             a.0 .0.cmp(&b.0 .0).then_with(|| a.1.cmp(&b.1))
                         }
                         (Data::Builtin(a), Data::Builtin(b)) => a.cmp(b),
+                        (Data::PartialBuiltin(a), Data::PartialBuiltin(b)) => {
+                            if a.ptr_eq(b) {
+                                Ordering::Equal
+                            } else {
+                                let ord = a.0.builtin.cmp(&b.0.builtin);
+                                if ord != Ordering::Equal {
+                                    ord
+                                } else {
+                                    stack.push(CmpTask::Usize(a.0.args.len(), b.0.args.len()));
+                                    for (xa, xb) in a.0.args.iter().zip(b.0.args.iter()).rev() {
+                                        stack.push(CmpTask::Data(xa, xb));
+                                    }
+                                    Ordering::Equal
+                                }
+                            }
+                        }
                         (Data::Lambda(a), Data::Lambda(b)) => {
                             if Arc::ptr_eq(a, b) {
                                 Ordering::Equal
@@ -2082,6 +2278,16 @@ impl Debug for Data {
                 Data::Lambda(_) => write!(f, "Function(...)"),
                 Data::Closure(_c) => write!(f, "Closure(...)"),
                 Data::Builtin(b) => write!(f, "Builtin({:?})", b),
+                Data::PartialBuiltin(pb) => {
+                    write!(f, "PartialBuiltin({:?}, [", pb.0.builtin)?;
+                    for (i, item) in pb.0.args.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        fmt_depth(item, f, depth + 1)?;
+                    }
+                    write!(f, "])")
+                }
                 Data::Effect(eff) => write!(f, "Effect({}, {:?})", eff.0 .0, eff.1),
                 Data::Continuation(_) => write!(f, "Continuation(...)"),
                 Data::RestartInvoker(_) => write!(f, "RestartInvoker(...)"),

@@ -37,15 +37,15 @@ normalize = (v: Fact-Val) -> match v {
 }
 
 facts: Map String Fact-Val = map-from [("port", 443), ("host", "kikko.local"), ("tls", True)]
-host-str = match map-get (facts, "host") {
+host-str = match map-get "host" facts {
     | Some v -> normalize v
     | None   -> ""
 }
-port-str = match map-get (facts, "port") {
+port-str = match map-get "port" facts {
     | Some v -> normalize v
     | None   -> ""
 }
-tls-str = match map-get (facts, "tls") {
+tls-str = match map-get "tls" facts {
     | Some v -> normalize v
     | None   -> ""
 }
@@ -219,12 +219,12 @@ as-map: Map String Option-Val = record-to-map base-service
 render-opt = (v: Option-Val) -> match v {
     | True  -> "true"
     | False -> "false"
-    | [..items] -> str-join (items, ",")
+    | [..items] -> str-join "," items
     | n if is-int n -> to-string n
     | s if is-string s -> s
 }
 
-rendered = match map-get (as-map, "allowed-hosts") {
+rendered = match map-get "allowed-hosts" as-map {
     | Some v -> render-opt v
     | None   -> ""
 }

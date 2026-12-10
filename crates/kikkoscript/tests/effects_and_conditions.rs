@@ -760,23 +760,23 @@ sc-or  = or True (1 / 0)
 w-val  = when True { 7 }
 u-val  = unless False { 8 }
 
-# Combinators & tail-recursive immutable list ops (Universal Data-First)
-nums = range (1, 6)
-evens-doubled = map (filter (nums, x -> x % 2 == 0), x -> x * 2)
-sum = reduce (nums, 0, (acc, x) -> acc + x)
-right-diff = reduce-right ([1, 2, 3], 0, (x, acc) -> x - acc)
-flat = flat-map ([1, 2], x -> [x, x * 10])
-found = find (nums, x -> x > 3)
-zipped = zip (take (nums, 2), drop (nums, 3))
-composed = compose (x -> x + 1, x -> x * 2) 10
+# Combinators & tail-recursive immutable list ops (Curried Data-Last)
+nums = range 1 6
+evens-doubled = nums |> filter (x -> x % 2 == 0) |> map (x -> x * 2)
+sum = reduce (acc x -> acc + x) 0 nums
+right-diff = reduce-right (x acc -> x - acc) 0 [1, 2, 3]
+flat = flat-map (x -> [x, x * 10]) [1, 2]
+found = find (x -> x > 3) nums
+zipped = zip (take 2 nums) (drop 3 nums)
+composed = compose (x -> x + 1) (x -> x * 2) 10
 
 # Condition-first partial accessors & restarts
 h-ok = first nums
 t-ok = rest [10, 20, 30]
-a-ok = nth ([10, 20, 30], 2)
-h-fallback = with-default (99, () -> first [])
-a-fallback = with-default (-1, () -> nth ([1, 2], 9))
-u-fallback = with-default ("safe", () -> unwrap None)
+a-ok = nth 2 [10, 20, 30]
+h-fallback = with-default 99 (() -> first [])
+a-fallback = with-default (-1) (() -> nth 9 [1, 2])
+u-fallback = with-default "safe" (() -> unwrap None)
 err-caught = match try-condition (() -> unwrap (Err "boom")) {
     | Err (Unwrap-Err { error: e }) -> e
     | _ -> "unexpected"
@@ -794,7 +794,7 @@ strict-res = match try-condition (() -> strict-warnings (() -> { warn (Old 1); 0
 }
 
 # Pure algebraic State combinator (zero `mut`)
-state-res = run-state (10, () -> {
+state-res = run-state 10 (() -> {
     a = get-state ()
     modify-state (s -> s * 3)
     b = get-state ()
@@ -815,8 +815,8 @@ state-res = run-state (10, () -> {
     zipped,
     composed,
     count nums,
-    any (nums, x -> x == 4),
-    all (nums, x -> x > 0),
+    any (x -> x == 4) nums,
+    all (x -> x > 0) nums,
     h-ok,
     t-ok,
     a-ok,
@@ -888,14 +888,14 @@ state-res = run-state (10, () -> {
     // Multi-file package with prelude: both child modules and main get prelude.
     let util = Module::from_parts(
         Source::new(
-            "sum-evens = xs -> reduce (filter (xs, x -> x % 2 == 0), 0, (a, b) -> a + b)\n",
+            "sum-evens = xs -> xs |> filter (x -> x % 2 == 0) |> reduce (a b -> a + b) 0\n",
             &PathBuf::from("src/util.kk"),
         ),
         vec![],
     );
     let main_m = Module::from_parts(
         Source::new(
-            "use util.{sum-evens}\nwhen True { sum-evens (range (1, 7)) }\n",
+            "use util.{sum-evens}\nwhen True { sum-evens (range 1 7) }\n",
             &PathBuf::from("src/main.kk"),
         ),
         vec![util],
@@ -906,35 +906,35 @@ state-res = run-state (10, () -> {
 
     // Canonical deduplicated prelude vocabulary (statically typechecked + Vaporized):
     let clj_src = r#"
-add-pair = (a, b) -> a + b
-add-ten = partial (add-pair, 10)
+add = a b -> a + b
+add-ten = add 10
 always-seven = constantly 7
 not-even = complement is-even
 
-nums = range (1, 6)
-odds = remove (nums, is-even)
-kept = keep (nums, n -> if is-even n { Some (inc n) } else { None })
+nums = range 1 6
+odds = remove is-even nums
+kept = keep (n -> if is-even n { Some (inc n) } else { None }) nums
 flattened = concat [[1, 2], [3], [4, 5]]
-spaced = interpose ([1, 2, 3], 0)
+spaced = interpose 0 [1, 2, 3]
 branched = if-not (is-zero 0) { "no" } { "yes" }
 
 (
     add-ten 5,
     always-seven "ignored",
     not-even 3,
-    compose (inc, dec) 42,
+    compose inc dec 42,
     count odds,
     first odds,
     rest [10, 20, 30],
-    nth (kept, 1),
+    nth 1 kept,
     kept,
     flattened,
     spaced,
-    all (odds, is-odd),
-    any (spaced, is-zero),
+    all is-odd odds,
+    any is-zero spaced,
     sum nums,
     product nums,
-    flat-map ([2, 3], n -> [n, dec n]),
+    flat-map (n -> [n, dec n]) [2, 3],
     is-some (Some 1),
     is-none None,
     is-ok (Ok 1),
@@ -1191,29 +1191,29 @@ effect Write
 #    + outer host `Write` effect bubbling right through `scope`
 mut interleave = []
 hetero = scope (s -> {
-    t-int = fork (s, () -> {
+    t-int = fork s (() -> {
         interleave := [..interleave, "A1"]
         yield s
         interleave := [..interleave, "A2"]
         Write "from-A,"
         40 + 2
     })
-    t-str = fork (s, () -> {
+    t-str = fork s (() -> {
         interleave := [..interleave, "B1"]
         yield s
         interleave := [..interleave, "B2"]
         Write "from-B,"
         "hello"
     })
-    t-rec = fork (s, () -> { ok: True, n: 7 })
-    (await (s, t-int), await (s, t-str), (await (s, t-rec)).n)
+    t-rec = fork s (() -> { ok: True, n: 7 })
+    (await s t-int, await s t-str, (await s t-rec).n)
 })
 
 # 2. Trio nursery lifetime guarantee: child finishes BEFORE `scope` exits even
 #    when the main body returns early without calling `await`
 mut bg-done = False
 early-ret = scope (s -> {
-    _ = fork (s, () -> {
+    _ = fork s (() -> {
         yield s
         yield s
         bg-done := True
@@ -1224,18 +1224,18 @@ early-ret = scope (s -> {
 
 # 3. Nested `scope` inside a `scope`
 nested-val = scope (outer -> {
-    t = fork (outer, () -> scope (inner -> {
-        a = fork (inner, () -> { yield inner; 10 })
-        b = fork (inner, () -> { yield inner; 20 })
-        await (inner, a) + await (inner, b)
+    t = fork outer (() -> scope (inner -> {
+        a = fork inner (() -> { yield inner; 10 })
+        b = fork inner (() -> { yield inner; 20 })
+        await inner a + await inner b
     }))
-    await (outer, t) + 5
+    await outer t + 5
 })
 
 # 4. Structured failure cancellation + LIFO `defer` cleanup on sibling tasks.
 mut cancel-log = []
 fail-caught = handle (scope (s -> {
-    _ = fork (s, () -> {
+    _ = fork s (() -> {
         defer (cancel-log := [..cancel-log, "sibling-defer-1"])
         defer (cancel-log := [..cancel-log, "sibling-defer-2"])
         yield s
@@ -1243,7 +1243,7 @@ fail-caught = handle (scope (s -> {
         cancel-log := [..cancel-log, "sibling-UNREACHABLE"]
         ()
     })
-    _ = fork (s, () -> {
+    _ = fork s (() -> {
         defer (cancel-log := [..cancel-log, "crasher-defer"])
         yield s
         raise (Worker-Crash "db-down")
@@ -1255,26 +1255,23 @@ fail-caught = handle (scope (s -> {
 
 # 5. `race` returns faster winner and cancels slower loser (firing loser's `defer`s LIFO)
 mut race-log = []
-race-winner = race (
-    s -> {
-        defer (race-log := [..race-log, "slow-defer-1"])
-        defer (race-log := [..race-log, "slow-defer-2"])
-        yield s
-        yield s
-        yield s
-        race-log := [..race-log, "slow-UNREACHABLE"]
-        "slow"
-    },
-    s -> {
-        yield s
-        "fast"
-    },
-)
+race-winner = race (s -> {
+    defer (race-log := [..race-log, "slow-defer-1"])
+    defer (race-log := [..race-log, "slow-defer-2"])
+    yield s
+    yield s
+    yield s
+    race-log := [..race-log, "slow-UNREACHABLE"]
+    "slow"
+}) (s -> {
+    yield s
+    "fast"
+})
 # Explicit cooperative race with yields using `scope` + `cancel-task`:
 mut coop-race-log = []
 coop-winner = scope (s -> {
     mut win = None
-    t-slow = fork (s, () -> {
+    t-slow = fork s (() -> {
         defer (coop-race-log := [..coop-race-log, "slow-1"])
         defer (coop-race-log := [..coop-race-log, "slow-2"])
         yield s
@@ -1283,21 +1280,21 @@ coop-winner = scope (s -> {
         coop-race-log := [..coop-race-log, "slow-UNREACHABLE"]
         "slow"
     })
-    t-fast = fork (s, () -> {
+    t-fast = fork s (() -> {
         yield s
         win := Some "fast-won"
-        cancel-task (s, t-slow)
+        cancel-task s t-slow
         "fast-won"
     })
-    await (s, t-fast)
+    await s t-fast
 })
 
-# 6. Bounded cooperative backpressure queue (`make-queue (s, 2)`)
+# 6. Bounded cooperative backpressure queue (`make-queue s 2`)
 mut max-seen-pending = 0
 mut pending = 0
 queue-items = scope (s -> {
-    q = make-queue (s, 2)
-    _ = fork (s, () -> {
+    q = make-queue s 2
+    _ = fork s (() -> {
         send-all = xs -> match xs {
             | [] -> q.close ()
             | [x, ..more] -> {
@@ -1311,7 +1308,7 @@ queue-items = scope (s -> {
         }
         send-all [10, 20, 30, 40, 50]
     })
-    consumer = fork (s, () -> {
+    consumer = fork s (() -> {
         drain = acc -> match q.recv () {
             | None   -> acc
             | Some v -> {
@@ -1321,27 +1318,27 @@ queue-items = scope (s -> {
         }
         drain []
     })
-    await (s, consumer)
+    await s consumer
 })
 
 # 7. Deadlock detection: circular `await` fires BOTH tasks' `defer`s and raises `Scope-Deadlock`
 mut dl-log = []
 deadlock-caught = handle (scope (s -> {
     mut t2-box = None
-    t1 = fork (s, () -> {
+    t1 = fork s (() -> {
         defer (dl-log := [..dl-log, "t1-defer"])
         yield s
         match t2-box {
-            | Some t2 -> await (s, t2)
+            | Some t2 -> await s t2
             | None    -> 0
         }
     })
-    t2 = fork (s, () -> {
+    t2 = fork s (() -> {
         defer (dl-log := [..dl-log, "t2-defer"])
-        await (s, t1)
+        await s t1
     })
     t2-box := Some t2
-    _ = (await (s, t1), await (s, t2))
+    _ = (await s t1, await s t2)
     "unreachable"
 })) {
     | Scope-Deadlock _ -> "deadlock-detected"
@@ -1452,68 +1449,65 @@ use std.concurrency.{..}
 # (a) Cancel task BEFORE its first tick, then `await` it
 mut never-started = True
 cancel-before-start = handle (scope (s -> {
-    t = fork (s, () -> {
+    t = fork s (() -> {
         never-started := False
         "not-cancelled"
     })
-    cancel-task (s, t)
-    await (s, t)
+    cancel-task s t
+    await s t
 })) {
     | Task-Cancelled () -> "cancelled-before-start"
 }
 
-# (b) Self-cancellation (`cancel-task (s, self)`) aborts immediately and fires `defer`
+# (b) Self-cancellation (`cancel-task s self`) aborts immediately and fires `defer`
 mut self-log = []
 self-cancel = handle (scope (s -> {
     mut self-box = None
-    t = fork (s, () -> {
+    t = fork s (() -> {
         defer (self-log := [..self-log, "self-defer"])
         yield s
         match self-box {
-            | Some me -> cancel-task (s, me)
+            | Some me -> cancel-task s me
             | None    -> ()
         }
         self-log := [..self-log, "UNREACHABLE"]
         "not-cancelled"
     })
     self-box := Some t
-    await (s, t)
+    await s t
 })) {
     | Task-Cancelled () -> "self-cancelled"
 }
 
 # (c) Blocked empty `make-queue` with zero producers parks & detects `Scope-Deadlock`
 queue-deadlock = handle (scope (s -> {
-    q = make-queue (s, 2)
-    t = fork (s, () -> q.recv ())
-    await (s, t)
+    q = make-queue s 2
+    t = fork s (() -> q.recv ())
+    await s t
     "unreachable"
 })) {
     | Scope-Deadlock _ -> "queue-deadlock"
 }
 
 # (d) Dual-cancelled `race` raises `Task-Cancelled ()` cleanly
-dual-cancel-race = handle (race (
-    s -> { raise (Task-Cancelled ()); "a" },
-    s -> { raise (Task-Cancelled ()); "b" },
-)) {
+dual-cancel-race = handle (race (s -> { raise (Task-Cancelled ()); "a" }) (s -> { raise (Task-Cancelled ()); "b" })) {
     | Task-Cancelled () -> "both-cancelled"
 }
 
 # (e) `fork` inside `defer` during sibling crash cancellation cleans up cleanly
 mut cleanup-ran = False
 defer-fork = handle (scope (s -> {
-    _ = fork (s, () -> {
+    _ = fork s (() -> {
         defer {
             cleanup-ran := True
-            _ = fork (s, () -> 1)
+            _ = fork s (() -> 1)
             ()
         }
         yield s
         yield s
         ()
     })
-    _ = fork (s, () -> {
+    _ = fork s (() -> {
         yield s
         raise (Boom "err")
     })
@@ -1659,10 +1653,10 @@ probe = (s, host, port) -> match (Tcp-Open {{ host: host, port: port }}) {{
 }}
 
 scope (s -> {{
-    t-a = fork (s, () -> probe (s, "127.0.0.1", {port_a}))
-    t-b = fork (s, () -> probe (s, "127.0.0.1", {port_b}))
-    t-denied = fork (s, () -> probe (s, "example.com", 80))
-    (await (s, t-a), await (s, t-b), await (s, t-denied))
+    t-a = fork s (() -> probe (s, "127.0.0.1", {port_a}))
+    t-b = fork s (() -> probe (s, "127.0.0.1", {port_b}))
+    t-denied = fork s (() -> probe (s, "example.com", 80))
+    (await s t-a, await s t-b, await s t-denied)
 }})
 "#
     );
@@ -1849,16 +1843,16 @@ r1 = try-condition (() -> {
     warn (Deprecated "old-flag")
     42
 })
-r2 = with-default (0, () -> {
+r2 = with-default 0 (() -> {
     warn (Deprecated "still-ok")
     7
 })
 r3 = scope (s -> {
-    t = fork (s, () -> {
+    t = fork s (() -> {
         warn (Deprecated "in-task")
         10
     })
-    await (s, t) + 1
+    await s t + 1
 })
 (r1, r2, r3)
 "#;
@@ -1868,7 +1862,7 @@ r1 = try-condition (() -> {
     warn (Deprecated "old-flag")
     42
 })
-r2 = with-default (0, () -> {
+r2 = with-default 0 (() -> {
     warn (Deprecated "still-ok")
     7
 })
@@ -1912,17 +1906,14 @@ fn round_15_concurrency_race_suppression_root_self_cancel_and_two_slice_queues()
 effect Write
 use std.concurrency.{..}
 
-winner = race (
-    s -> {
-        yield s
-        "fast-wins"
-    },
-    s -> {
-        defer (Write "loser-defer,")
-        yield s
-        raise (Late-Failure "should-never-poison-winner")
-    },
-)
+winner = race (s -> {
+    yield s
+    "fast-wins"
+}) (s -> {
+    defer (Write "loser-defer,")
+    yield s
+    raise (Late-Failure "should-never-poison-winner")
+})
 winner
 "#,
         )
@@ -1944,7 +1935,7 @@ use std.concurrency.{..}
 
 match try-condition (() -> scope (s -> {
     defer (Write "root-defer,")
-    _ = fork (s, () -> {
+    _ = fork s (() -> {
         defer (Write "child-defer,")
         yield s
         Write "child-unreachable,"
@@ -1973,8 +1964,8 @@ match try-condition (() -> scope (s -> {
 use std.concurrency.{..}
 
 scope (s -> {
-    q = make-queue (s, 16)
-    producer = fork (s, () -> {
+    q = make-queue s 16
+    producer = fork s (() -> {
         send-n = i -> if i < 150 {
             q.send i
             send-n (i + 1)
@@ -1983,7 +1974,7 @@ scope (s -> {
         }
         send-n 0
     })
-    consumer = fork (s, () -> {
+    consumer = fork s (() -> {
         recv-all = (expected, acc) -> match q.recv () {
             | None -> (expected, acc)
             | Some v -> if v == expected {
@@ -1994,8 +1985,8 @@ scope (s -> {
         }
         recv-all (0, 0)
     })
-    await (s, producer)
-    await (s, consumer)
+    await s producer
+    await s consumer
 })
 "#;
     let mut sandbox = Host::sandbox(2_000_000).with_memory_budget(512 * 1024);
@@ -2014,20 +2005,20 @@ fn round_16_prelude_and_then_sort_and_map_map() {
     use kikkoscript::{compile_with_prelude_checked, run, Source};
 
     let src = r#"
-opt-ok = option-and-then (Some 21, x -> Some (x * 2))
-opt-none = option-and-then (None, x -> Some (x * 2))
-res-ok = result-and-then (Ok 41, x -> Ok (x + 1))
-res-err = result-and-then (Err "bad", x -> Ok (x + 1))
+opt-ok = Some 21 |> option-and-then (x -> Some (x * 2))
+opt-none = None |> option-and-then (x -> Some (x * 2))
+res-ok = Ok 41 |> result-and-then (x -> Ok (x + 1))
+res-err = Err "bad" |> result-and-then (x -> Ok (x + 1))
 sorted = list-sort [5, 1, 4, 1, 5, 9, 2, 6]
 # Verify merge sort stability on equal keys:
 pairs = [(2, "a"), (1, "b"), (2, "c"), (1, "d")]
-stable = list-sort-by (pairs, (p, q) -> {
+stable = pairs |> list-sort-by (p q -> {
     (k1, _) = p
     (k2, _) = q
     k1 <= k2
 })
-mapped = map-map (map-from [("a", 1), ("b", 2)], v -> v * 10)
-(opt-ok, opt-none, res-ok, res-err, sorted, stable, map-get (mapped, "b"))
+mapped = map-from [("a", 1), ("b", 2)] |> map-map (v -> v * 10)
+(opt-ok, opt-none, res-ok, res-err, sorted, stable, map-get "b" mapped)
 "#;
     let (closure, _ty) =
         compile_with_prelude_checked(Source::source(src)).expect("round 16 prelude combinators type-check");
@@ -2061,10 +2052,10 @@ mapped = map-map (map-from [("a", 1), ("b", 2)], v -> v * 10)
 }
 
 #[test]
-fn canonical_prelude_dedup_and_universal_data_first_pipelines() {
+fn canonical_prelude_dedup_and_curried_data_last_pipelines() {
     use kikkoscript::{compile_with_prelude_checked, run, typecheck_with_prelude, Source};
 
-    // 1. All 11 removed duplicate aliases / old names must no longer be bound in prelude.
+    // 1. All 12 removed duplicate aliases / tuple-era helpers must no longer be bound in prelude.
     for removed in [
         "head",
         "tail",
@@ -2077,6 +2068,7 @@ fn canonical_prelude_dedup_and_universal_data_first_pipelines() {
         "at",
         "comp",
         "const",
+        "partial",
     ] {
         let err = typecheck_with_prelude(Source::source(removed))
             .expect_err(&format!("removed alias `{}` must not be bound in prelude", removed));
@@ -2089,38 +2081,38 @@ fn canonical_prelude_dedup_and_universal_data_first_pipelines() {
         );
     }
 
-    // 2. Universal Data-First (`_` uniformly in slot 1 across lists, maps, options,
-    //    results, strings, and dense F64Arrays).
+    // 2. Curried Data-Last pipelines (zero `_` noise across lists, maps, options,
+    //    results, strings, and dense F64Arrays, plus `flip`).
     let src = r#"
 seq-res = [1, 2, 3, 4, 5, 6]
-    |> remove (_, is-odd)
-    |> flat-map (_, n -> [n, n + 10])
-    |> take (_, 5)
-    |> drop (_, 1)
-    |> interpose (_, 0)
-    |> reduce (_, 0, (acc, n) -> acc + n)
+    |> remove is-odd
+    |> flat-map (n -> [n, n + 10])
+    |> take 5
+    |> drop 1
+    |> interpose 0
+    |> reduce (acc n -> acc + n) 0
 
-right-res = [10, 4, 1] |> reduce-right (_, 0, (x, acc) -> x - acc)
+right-res = [10, 4, 1] |> reduce-right (x acc -> x - acc) 0
 pred-res = (
-    [2, 4, 6] |> all (_, is-even),
-    [1, 3, 4] |> any (_, is-even),
-    [1, 3, 4] |> find (_, is-even),
-    [10, 20, 30] |> nth (_, 2),
+    [2, 4, 6] |> all is-even,
+    [1, 3, 4] |> any is-even,
+    [1, 3, 4] |> find is-even,
+    [10, 20, 30] |> nth 2,
 )
 
 opt-res = Some 20
-    |> map-option (_, inc)
-    |> option-and-then (_, n -> Some (n * 2))
-    |> unwrap-option (_, 0)
+    |> map-option inc
+    |> option-and-then (n -> Some (n * 2))
+    |> unwrap-option 0
 
 res-res = Ok 10
-    |> map-ok (_, n -> n + 5)
-    |> result-and-then (_, n -> Ok (n * 3))
-    |> unwrap-ok (_, -1)
+    |> map-ok (n -> n + 5)
+    |> result-and-then (n -> Ok (n * 3))
+    |> unwrap-ok (-1)
 
 or-res = (
-    None |> unwrap-or (_, 7),
-    Ok 9 |> unwrap-or (_, 7),
+    None |> unwrap-or 7,
+    Ok 9 |> unwrap-or 7,
 )
 
 schema = {
@@ -2128,31 +2120,33 @@ schema = {
     defaults: map-from [("port", "443")],
 }
 map-res = map-from [("host", "kikko.local"), ("drop", "no")]
-    |> map-filter (_, (k, _) -> k != "drop")
-    |> map-map (_, str-upper)
-    |> select-map (_, schema)
+    |> map-filter (k _ -> k != "drop")
+    |> map-map str-upper
+    |> select-map schema
     |> _.selected
-    |> map-get (_, "host")
-    |> unwrap-or (_, "")
+    |> map-get "host"
+    |> unwrap-or ""
 
 all-map-res = map-from [("host", "a"), ("extra", "b")]
-    |> select-all-map (_, schema)
+    |> select-all-map schema
     |> _.selected
     |> map-count
 
 str-res = "a,b,c"
-    |> str-split (_, ",")
-    |> map (_, str-upper)
-    |> str-join (_, "-")
+    |> str-split ","
+    |> map str-upper
+    |> str-join "-"
 
 vec-res = f64-from-list [1.0, 2.0, 3.0]
-    |> f64-scale (_, 2.0)
+    |> f64-scale 2.0
     |> f64-sum
 
-(seq-res, right-res, pred-res, opt-res, res-res, or-res, map-res, all-map-res, str-res, vec-res)
+flipped = flip (a b -> a - b) 3 10
+
+(seq-res, right-res, pred-res, opt-res, res-res, or-res, map-res, all-map-res, str-res, vec-res, flipped)
 "#;
     let (closure, _) = compile_with_prelude_checked(Source::source(src))
-        .expect("Universal Data-First pipeline program must typecheck");
+        .expect("Curried Data-Last pipeline program must typecheck");
     assert!(closure.lambda.verify_detailed().is_ok());
     assert_eq!(
         run(closure).unwrap(),
@@ -2178,6 +2172,7 @@ vec-res = f64-from-list [1.0, 2.0, 3.0]
             Data::Integer(3),
             Data::string("A-B-C"),
             Data::Float(12.0),
+            Data::Integer(7),
         ])
     );
 
@@ -2185,7 +2180,7 @@ vec-res = f64-from-list [1.0, 2.0, 3.0]
     //    while STILL rejecting non-exhaustive matches that omit `None`.
     assert!(
         typecheck_with_prelude(Source::source(
-            "match map-get (map-from [(\"a\", 1)], \"a\") { | Some v -> v }"
+            "match map-get \"a\" (map-from [(\"a\", 1)]) { | Some v -> v }"
         ))
         .is_err(),
         "omitting None when matching map-get must still fail exhaustiveness"
