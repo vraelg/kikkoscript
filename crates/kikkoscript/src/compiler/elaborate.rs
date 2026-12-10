@@ -135,15 +135,14 @@ fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>
 
 /// Builds an in-place validation statement for `val_sym`:
 /// ```kk
-/// val_sym = if (check val_sym) {
+/// val_sym = if (check val_sym) then
 ///   val_sym
-/// } else {
+/// else
 ///   restart {
 ///     raise (Contract-Failed { contract: "<name>", value: val_sym })
 ///   } {
 ///     | use-value __fixed -> __fixed
 ///   }
-/// }
 /// ```
 fn build_contract_check_stmt(
     val_sym: UniqueSymbol,

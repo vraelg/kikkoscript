@@ -8,23 +8,23 @@
 # --- Standard Hygienic Control & Logic Macros --------------------------------
 
 macro when = [cond, body] -> Form [
-    Iden "if", cond, body, Iden "else", Block [[Lit ()]],
+    Iden "if", cond, Iden "then", body, Iden "else", Lit (),
 ]
 
 macro unless = [cond, body] -> Form [
-    Iden "if", cond, Block [[Lit ()]], Iden "else", body,
+    Iden "if", cond, Iden "then", Lit (), Iden "else", body,
 ]
 
 macro if-not = [cond, then-branch, else-branch] -> Form [
-    Iden "if", cond, else-branch, Iden "else", then-branch,
+    Iden "if", cond, Iden "then", else-branch, Iden "else", then-branch,
 ]
 
 macro and = [left, right] -> Form [
-    Iden "if", left, Block [[right]], Iden "else", Block [[Lit False]],
+    Iden "if", left, Iden "then", right, Iden "else", Lit False,
 ]
 
 macro or = [left, right] -> Form [
-    Iden "if", left, Block [[Lit True]], Iden "else", Block [[right]],
+    Iden "if", left, Iden "then", Lit True, Iden "else", right,
 ]
 
 # --- Core Value Combinators & Numeric Helpers --------------------------------
@@ -35,7 +35,7 @@ constantly = value _ -> value
 
 flip = func first-arg second-arg -> func second-arg first-arg
 
-not = flag -> if flag { False } else { True }
+not = flag -> if flag then False else True
 
 complement = pred value -> not (pred value)
 
@@ -95,11 +95,10 @@ map = transform coll -> {
 filter = pred coll -> {
     go = (acc, remaining) -> match remaining {
         | []                   -> acc
-        | [item, ..tail-items] -> if pred item {
+        | [item, ..tail-items] -> if pred item then
             go ([..acc, item], tail-items)
-        } else {
+        else
             go (acc, tail-items)
-        }
     }
     go ([], coll)
 }
@@ -141,7 +140,7 @@ interpose = sep coll -> match coll {
 any = pred coll -> {
     go = remaining -> match remaining {
         | []                   -> False
-        | [item, ..tail-items] -> if pred item { True } else { go tail-items }
+        | [item, ..tail-items] -> if pred item then True else go tail-items
     }
     go coll
 }
@@ -149,7 +148,7 @@ any = pred coll -> {
 all = pred coll -> {
     go = remaining -> match remaining {
         | []                   -> True
-        | [item, ..tail-items] -> if pred item { go tail-items } else { False }
+        | [item, ..tail-items] -> if pred item then go tail-items else False
     }
     go coll
 }
@@ -157,41 +156,38 @@ all = pred coll -> {
 find = pred coll -> {
     go = remaining -> match remaining {
         | []                   -> None
-        | [item, ..tail-items] -> if pred item { Some item } else { go tail-items }
+        | [item, ..tail-items] -> if pred item then Some item else go tail-items
     }
     go coll
 }
 
 take = limit coll -> {
-    go = (rem, acc, remaining) -> if rem <= 0 {
+    go = (rem, acc, remaining) -> if rem <= 0 then
         acc
-    } else {
+    else
         match remaining {
             | []                   -> acc
             | [item, ..tail-items] -> go (rem - 1, [..acc, item], tail-items)
         }
-    }
     go (limit, [], coll)
 }
 
 drop = limit coll -> {
-    go = (rem, remaining) -> if rem <= 0 {
+    go = (rem, remaining) -> if rem <= 0 then
         remaining
-    } else {
+    else
         match remaining {
             | []                -> []
             | [_, ..tail-items] -> go (rem - 1, tail-items)
         }
-    }
     go (limit, coll)
 }
 
 range = start end -> {
-    go = (current, acc) -> if current >= end {
+    go = (current, acc) -> if current >= end then
         acc
-    } else {
+    else
         go (current + 1, [..acc, current])
-    }
     go (start, [])
 }
 
@@ -236,20 +232,18 @@ nth = index coll -> restart ({
             index: index,
             message: "List index out of bounds",
         })
-        | [item, ..tail-items] -> if remaining-idx == 0 {
+        | [item, ..tail-items] -> if remaining-idx == 0 then
             item
-        } else {
+        else
             go (remaining-idx - 1, tail-items)
-        }
     }
-    if index < 0 {
+    if index < 0 then
         raise (Index-Out-Of-Bounds {
             index: index,
             message: "List index cannot be negative",
         })
-    } else {
+    else
         go (index, coll)
-    }
 }) {
     | use-value value -> value
 }
@@ -331,17 +325,16 @@ list-sort-by = lte coll -> {
     merge = (xs, ys, acc) -> match (xs, ys) {
         | ([], _)                -> acc + ys
         | (_, [])                -> acc + xs
-        | ([x, ..rx], [y, ..ry]) -> if lte x y {
+        | ([x, ..rx], [y, ..ry]) -> if lte x y then
             merge (rx, ys, [..acc, x])
-        } else {
+        else
             merge (xs, ry, [..acc, y])
-        }
     }
     sort = items -> {
         n = count items
-        if n <= 1 {
+        if n <= 1 then
             items
-        } else {
+        else {
             mid = n / 2
             merge (sort (take mid items), sort (drop mid items), [])
         }
@@ -357,11 +350,10 @@ list-sort = coll -> list-sort-by (a b -> a <= b) coll
 # Runs `thunk ()`; if any condition is signaled, invokes its `use-value`
 # restart with `fallback` when available, or returns `fallback` directly.
 with-default = fallback thunk -> handle (thunk ()) {
-    | Condition _ -> if has-restart "use-value" {
+    | Condition _ -> if has-restart "use-value" then
         invoke-restart ("use-value", fallback)
-    } else {
+    else
         fallback
-    }
 }
 
 # Evaluates `thunk ()` and converts any signaled condition into `Err cond`.
@@ -465,34 +457,24 @@ select-all-map = spec coll -> {
 
 str-is-empty = text -> str-len text == 0
 
-str-lines = text -> if str-len text == 0 {
-    []
-} else {
-    str-split "\n" text
-}
+str-lines = text -> if str-len text == 0 then [] else str-split "\n" text
 
 str-words = text -> {
     go = (remaining, cur, acc) -> match remaining {
-        | [] -> if str-len cur > 0 { [..acc, cur] } else { acc }
-        | [ch, ..rest] -> if str-len (str-trim ch) == 0 {
-            if str-len cur > 0 {
-                go (rest, "", [..acc, cur])
-            } else {
-                go (rest, "", acc)
-            }
-        } else {
+        | [] -> if str-len cur > 0 then [..acc, cur] else acc
+        | [ch, ..rest] -> if str-len (str-trim ch) == 0 then
+            if str-len cur > 0 then go (rest, "", [..acc, cur]) else go (rest, "", acc)
+        else
             go (rest, cur + ch, acc)
-        }
     }
     go (str-chars text, "", [])
 }
 
 str-repeat = count text -> {
-    go = (remaining, acc) -> if remaining <= 0 {
+    go = (remaining, acc) -> if remaining <= 0 then
         acc
-    } else {
+    else
         go (remaining - 1, acc + text)
-    }
     go (count, "")
 }
 

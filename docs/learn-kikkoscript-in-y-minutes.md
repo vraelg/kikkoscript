@@ -77,7 +77,7 @@ assert-eq (1.0 / 3.0 + 1.0 / 6.0) 0.5
 
 # Booleans & short-circuiting prelude macros (`and`, `or`, `when`, `unless`, `if-not`).
 assert-eq (and False (1 / 0 == 0)) False
-assert-eq (if-not (is-zero 0) { 'no' } { 'yes' }) 'yes'
+assert-eq (if-not (is-zero 0) 'no' 'yes') 'yes'
 
 # Strings: `"..."` supports recursive `#{expr}` / `#{= expr =}` interpolation, `\xHH`, `\u{...}`.
 # Raku-style `'...'` is verbatim (zero interpolation; only `\'` and `\\` escape).
@@ -122,18 +122,17 @@ x := 2
 
 Clojure gives you open maps and `->`/`->>` threading; OCaml, Haskell, and Elm
 give you **ML-style currying** (`a b -> body`) with **data-last** argument
-order so partial application feeds `|>` pipelines directly with zero
-placeholder clutter. KikkoScript pairs that ML core with **Leijen Scoped
-Labels** for open records and keeps Gleam-style `|>` `_` holes as an optional
-escape hatch for infix operators (`10 |> _ * 2`), record spreads, and non-last
-slots:
+order so partial application feeds pure `|>` pipelines (`x |> f` === `f x`)
+with zero placeholder clutter. KikkoScript pairs that ML core with **Leijen
+Scoped Labels** for open records and ML-style `if ... then ... else ...`
+conditionals:
 
 ```kk
 # Open structural records (no struct declaration needed).
 # `{ ..r, k: v }` extends or overrides polymorphically, compiled via static
 # last-use Vaporization (`Opcode::Move`) to mutate in place when uniquely owned.
 with-tls = cfg -> { ..cfg, tls: True, port: 443 }
-with-fw = cfg -> { ..cfg, open: if cfg.tls { [cfg.port] } else { [80] } }
+with-fw = cfg -> { ..cfg, open: if cfg.tls then [cfg.port] else [80] }
 
 host = 'kikko.local'
 prod = { host, port: 80, workers: 4 } |> with-tls |> with-fw
@@ -144,7 +143,7 @@ linear = m b x -> b + m * x
 scale-ten = linear 10 0
 assert-eq (scale-ten 4) 40
 
-# Immutable lists + curried data-last `|>` pipelines (zero `_` placeholders).
+# Immutable lists + pure curried data-last `|>` pipelines (`x |> f` === `f x`).
 score = range 1 7
     |> filter is-even
     |> map scale-ten
@@ -158,10 +157,6 @@ slug = '  Hello World  '
     |> str-split ' '
     |> str-join '-'
 assert-eq slug 'hello-world'
-
-# Optional `|>` `_` escape hatch for operators, record spreads, and constructors.
-assert-eq (10 |> _ * 2 |> _ + 1) 21
-assert-eq ({ host: 'a', tls: False } |> { .._, tls: True } |> _.tls) True
 
 # Persistent ordered `Map` and `Set`, plus Clojure 1.13-style `select-map`.
 schema = {
@@ -248,7 +243,7 @@ Rust requires wrapping heterogeneous values in a nominal `enum` (`Val::Int(443)`
 Clojure skips wrappers and puts raw values straight into open maps. KikkoScript
 takes **Scala 3 (Dotty)'s** middle path (**Hybrid B**):
 
-- Unannotated code stays **strict Hindley-Milner** (accidental `if c { 443 } else { "8080" }` fails immediately).
+- Unannotated code stays **strict Hindley-Milner** (accidental `if c then 443 else "8080"` fails immediately).
 - Annotating a union `A | B` opts into **untagged set-theoretic unions** (Rich Hickey-style open heterogeneous data without wrapper enums), narrowed safely via flow-sensitive `is-*` occurrence typing and Castagna subtraction.
 
 ```kk
@@ -277,25 +272,22 @@ assert-eq (cfg |> map-get 'port' |> map-option render-fact) (Some '443')
 assert-eq (cfg |> map-get 'tags' |> map-option render-fact) (Some 'nix,edge')
 
 # Conjunctive `and` / `not` occurrence narrowing in `if`
-score-val = (x: Int | String) -> if and (is-string x) (str-len x > 0) {
-    str-len x
-} else if not (is-string x) {
-    x + 1
-} else {
-    0
-}
+score-val = (x: Int | String) ->
+    if and (is-string x) (str-len x > 0) then str-len x
+    else if not (is-string x) then x + 1
+    else 0
 assert-eq (score-val 'kikko', score-val 41, score-val '') (5, 42, 0)
 ```
 
 Accidental unannotated branch mismatches and un-narrowed union ops are rejected statically:
 
 ```kk,compile_fail
-bad = flag -> if flag { 443 } else { "8080" }
+bad = flag -> if flag then 443 else "8080"
 bad
 ```
 
 ```kk,compile_fail
-pick: (Bool -> Int | String) = flag -> if flag { 42 } else { "oops" }
+pick: (Bool -> Int | String) = flag -> if flag then 42 else "oops"
 (pick False) + 1
 ```
 
@@ -329,7 +321,7 @@ recovered = handle {
     z
 } {
     | Contract-Failed { contract } ->
-        invoke-restart ('use-value', if contract == 'Zip' { '00000' } else { '' })
+        invoke-restart ('use-value', if contract == 'Zip' then '00000' else '')
 }
 assert-eq recovered '00000'
 ```

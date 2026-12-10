@@ -500,6 +500,11 @@ impl Parser {
                 )
             {
                 self.parse_type_decl(trees, trees_idx, true)?
+            } else if iden == "then" || iden == "else" {
+                return Err(Syntax::error(
+                    &format!("Unexpected `{}` without a matching `if`", iden),
+                    &trees[*trees_idx].span,
+                ));
             } else {
                 match ResIden::try_new(iden) {
                     Some(ResIden::Type) => self.parse_type_decl(trees, trees_idx, false)?,
@@ -536,6 +541,10 @@ impl Parser {
         };
 
         while *trees_idx < trees.len() {
+            if matches!(&trees[*trees_idx].item, TokenTree::Iden(kw) if kw == "then" || kw == "else")
+            {
+                break;
+            }
             if self.prec(&trees[*trees_idx])? < prec {
                 break;
             }

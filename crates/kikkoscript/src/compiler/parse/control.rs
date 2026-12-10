@@ -72,7 +72,7 @@ fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]
 }
 
 impl Parser {
-    /// Parses `if <cond> { <then> } [else { <otherwise> } | else if ...]`.
+    /// Parses ML-style `if <cond> then <then-expr> [else <else-expr>]`.
     pub(super) fn parse_if(
         &mut self,
         trees: &[Spanned<TokenTree>],
@@ -81,37 +81,39 @@ impl Parser {
         let kw_span = trees[*trees_idx].span.clone();
         *trees_idx += 1; // consume `if`
 
-        let cond_start = *trees_idx;
-        let mut cond_end = cond_start;
-        while cond_end < trees.len() {
-            if matches!(trees[cond_end].item, TokenTree::Block(_)) {
-                let has_later_then_block = trees[cond_end + 1..]
-                    .iter()
-                    .take_while(|t| !matches!(&t.item, TokenTree::Iden(s) if s == "else"))
-                    .any(|t| matches!(t.item, TokenTree::Block(_)));
-                if has_later_then_block && is_record_shaped_block(&trees[cond_end].item) {
-                    cond_end += 1;
-                    continue;
-                }
-                break;
-            }
-            cond_end += 1;
-        }
-        if cond_end == cond_start {
+        if *trees_idx >= trees.len()
+            || matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "then" || s == "else")
+        {
             return Err(Syntax::error("Expected a condition after `if`", &kw_span));
         }
-        if cond_end >= trees.len() {
+
+        let cond = self.expr(trees, trees_idx, Prec::Compose)?;
+
+        if *trees_idx >= trees.len()
+            || !matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "then")
+        {
+            let err_span = trees
+                .get(*trees_idx)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| cond.span.clone());
             return Err(Syntax::error(
-                "Expected a `{ ... }` block after `if` condition",
-                &trees[cond_end - 1].span,
+                "Expected `then` after `if` condition (e.g. `if cond then expr else other`)",
+                &err_span,
+            ));
+        }
+        let then_kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1; // consume `then`
+
+        if *trees_idx >= trees.len()
+            || matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "else")
+        {
+            return Err(Syntax::error(
+                "Expected an expression after `then`",
+                &then_kw_span,
             ));
         }
 
-        let cond = self.expr(&trees[cond_start..cond_end], &mut 0, Prec::None)?;
-        *trees_idx = cond_end;
-
-        let then_branch = self.rule_prefix(&trees[*trees_idx])?;
-        *trees_idx += 1;
+        let then_branch = self.expr(trees, trees_idx, Prec::Compose)?;
 
         let (else_branch, end_span) = if *trees_idx < trees.len()
             && matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "else")
@@ -120,24 +122,11 @@ impl Parser {
             *trees_idx += 1; // consume `else`
             if *trees_idx >= trees.len() {
                 return Err(Syntax::error(
-                    "Expected `if` or `{ ... }` block after `else`",
+                    "Expected an expression after `else`",
                     &else_kw_span,
                 ));
             }
-            let branch = match &trees[*trees_idx].item {
-                TokenTree::Iden(s) if s == "if" => self.parse_if(trees, trees_idx)?,
-                TokenTree::Block(_) => {
-                    let b = self.rule_prefix(&trees[*trees_idx])?;
-                    *trees_idx += 1;
-                    b
-                }
-                other => {
-                    return Err(Syntax::error(
-                        &format!("Expected `if` or block after `else`, found {}", other),
-                        &trees[*trees_idx].span,
-                    ))
-                }
-            };
+            let branch = self.expr(trees, trees_idx, Prec::Compose)?;
             let span = branch.span.clone();
             (branch, span)
         } else {

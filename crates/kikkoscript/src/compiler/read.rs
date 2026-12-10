@@ -49,6 +49,10 @@ impl Reader {
         }
     }
 
+    fn peek_token(&self) -> Option<&Token> {
+        self.tokens.item.get(self.index).map(|t| &t.item)
+    }
+
     /// Performs a trivial identity conversion.
     /// If the conversion is not trivial, this returns None.
     /// Yes, I know this is opaque.
@@ -104,6 +108,7 @@ impl Reader {
         let mut line: TokenTrees = vec![];
         let mut after_sep = false;
         let mut after_op = false;
+        let mut after_kw_cont = false;
         let mut in_eff_angle = false;
 
         let entire_span = loop {
@@ -138,6 +143,7 @@ impl Reader {
                     }
                     after_sep = false;
                     after_op = false;
+                    after_kw_cont = false;
                     in_eff_angle = false;
                     continue;
                 }
@@ -148,6 +154,7 @@ impl Reader {
                     // across a newline.
                     if after_sep
                         && !after_op
+                        && !after_kw_cont
                         && !line.is_empty()
                         && matches!(op.as_str(), "$" | "..$" | "$$")
                     {
@@ -174,6 +181,7 @@ impl Reader {
                     line.push(spanned);
                     after_sep = false;
                     after_op = !closes_eff_row;
+                    after_kw_cont = false;
                     continue;
                 }
 
@@ -181,7 +189,11 @@ impl Reader {
                 other => Spanned::new(Self::trivial(other).unwrap(), span),
             };
 
-            if after_sep && !after_op && !line.is_empty() {
+            let is_if_clause_kw =
+                matches!(&item.item, TokenTree::Iden(s) if s == "then" || s == "else")
+                    && !matches!(self.peek_token(), Some(Token::Op(op)) if op == ":");
+
+            if after_sep && !after_op && !after_kw_cont && !is_if_clause_kw && !line.is_empty() {
                 // we can unwrap because we checked the line isn't empty
                 let line_span = Spanned::build(&line).unwrap();
                 let spanned_line = Spanned::new(line, line_span);
@@ -189,8 +201,16 @@ impl Reader {
                 line = vec![];
             }
 
+            let prev_was_dot = line
+                .last()
+                .is_some_and(|t| matches!(&t.item, TokenTree::Op(op) if op == "."));
+            let ends_with_if_kw = !prev_was_dot
+                && matches!(&item.item, TokenTree::Iden(s) if matches!(s.as_str(), "if" | "then" | "else"))
+                && !matches!(self.peek_token(), Some(Token::Op(op)) if op == ":");
+
             after_sep = false;
             after_op = false;
+            after_kw_cont = ends_with_if_kw;
             line.push(item);
         };
 

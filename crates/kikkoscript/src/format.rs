@@ -531,7 +531,7 @@ fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
                     | ">"
                     | ">="
             )
-    )
+    ) || matches!(&tok.token, Token::Iden(kw) if matches!(kw.as_str(), "then" | "else"))
 }
 
 fn should_continuation_indent(
@@ -561,7 +561,8 @@ fn is_prefix_position(prev: Option<&RawToken<'_>>) -> bool {
             Token::Open(_) | Token::Op(_) => true,
             Token::Iden(name) => matches!(
                 name.as_str(),
-                "if" | "else"
+                "if" | "then"
+                    | "else"
                     | "match"
                     | "raise"
                     | "warn"

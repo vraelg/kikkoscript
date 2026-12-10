@@ -25,7 +25,7 @@ Unions are flattened, deduplicated, and canonically sorted (`A | B == B | A`,
   narrower callbacks can safely enter wider effectful containers without
   polluting their own inferred row.
 - **Zero implicit widening**: Without an explicit union annotation, branch
-  mismatches (`if flag { 443 } else { "8080" }`) always fail in synthesis mode
+  mismatches (`if flag then 443 else "8080"`) always fail in synthesis mode
   at the definition site.
 - **Static Single-Parameter Traits (`trait` / `impl`)**: Traits (`trait Describe a = { ... }`)
   and constrained implementations (`impl Describe a => Describe (Tree a) = { ... }`)
@@ -57,7 +57,7 @@ and checks `S <: T`):
 |---|---|
 | `x: T = e`, `(a, b): T = e`, `e: T` | Enters checking mode `e <= T` |
 | `{ s1; ...; sn }` | Synthesizes `s1 .. s(n-1)`, checks `sn <= T` |
-| `if c { t } else { f }` | Synthesizes `c => Bool`, applies occurrence narrowing, checks `t <= T` and `f <= T` |
+| `if c then t else f` | Synthesizes `c => Bool`, applies occurrence narrowing, checks `t <= T` and `f <= T` |
 | `match s { arms }` | Synthesizes `s`; checks every arm body `<= T` |
 | `handle b { arms }` / `restart b { arms }` | Checks `b <= T` and every arm body `<= T` (with `resume`/`decline`/`invoke-restart` returning `T`) |
 | `p -> b <= A -> R / Ef` | Binds `p : A`, checks `b <= R / Ef` |
@@ -103,7 +103,7 @@ type Val = Bool | Int | String
 # Bidirectional checking across handle, list +, and record-to-map
 effect Flag
 chosen: Val = handle {
-    if Flag () { 42 } else { "from-body" }
+    if Flag () then 42 else "from-body"
 } {
     | Flag () -> "from-handler"
 }
@@ -120,7 +120,7 @@ describe-val = (v: Val) -> match v {
 }
 
 pair-sum = (p: (Int, Int) | (Int, String)) -> match p {
-    | (a, b) -> if is-int b { a + b } else { a + str-len b }
+    | (a, b) -> if is-int b then a + b else a + str-len b
 }
 
 assert-eq (describe-val chosen) "from-handler"

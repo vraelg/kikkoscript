@@ -56,7 +56,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
                 "| \"kikko\" -> 4",
                 "| n if is-int n -> n + 1",
                 "| s if is-string s -> str-len s",
-                "| b if is-bool b -> if b { 1 } else { 0 }",
+                "| b if is-bool b -> if b then 1 else 0",
                 "| s if and (is-string s) (str-len s > 0) -> str-len s",
                 "| x if not (is-int x) -> 7",
                 "| _ -> 99",
@@ -72,7 +72,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
                 "| (False, True) -> 3",
                 "| (False, False) -> 4",
                 "| (False, _) -> 5",
-                "| (a, b) -> if a { 10 } else { if b { 11 } else { 12 } }",
+                "| (a, b) -> if a then 10 else if b then 11 else 12",
                 "| s if is-string s -> str-len s",
                 "| s -> str-len s",
                 "| _ -> 99",
@@ -85,7 +85,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
             arm_pool: &[
                 "| ((), b) -> b",
                 "| (0, b) -> b + 1",
-                "| (a, b) -> if is-int a { a + b } else { b }",
+                "| (a, b) -> if is-int a then a + b else b",
                 "| s if is-string s -> str-len s",
                 "| _ -> 99",
             ],
@@ -98,7 +98,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
                 "| Just True -> 1",
                 "| Just False -> 2",
                 "| Just () -> 3",
-                "| Just v -> if is-bool v { 4 } else { 5 }",
+                "| Just v -> if is-bool v then 4 else 5",
                 "| Nothing -> 6",
                 "| s if is-string s -> str-len s",
                 "| s -> str-len s",
@@ -124,7 +124,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
             inhabitants: &["[]", "[1, 2]", "[\"ab\"]", "\"cd\""],
             arm_pool: &[
                 "| [] -> 0",
-                "| [h, .._] -> if is-int h { h } else { str-len h }",
+                "| [h, .._] -> if is-int h then h else str-len h",
                 "| [..xs] -> count xs",
                 "| s if is-string s -> str-len s",
                 "| _ -> 99",
@@ -200,14 +200,14 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
         prop_oneof![
             Just("x + 1"),
             Just("str-len x"),
-            Just("if x { 1 } else { 0 }"),
+            Just("if x then 1 else 0"),
             Just("str-len (to-string x)"),
             Just("0"),
         ],
         prop_oneof![
             Just("x + 2"),
             Just("str-len x"),
-            Just("if x { 3 } else { 4 }"),
+            Just("if x then 3 else 4"),
             Just("str-len (to-string x)"),
             Just("0"),
         ],
@@ -240,12 +240,12 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
                 // Attempt to mutate `x` inside condition or body: if `mut`,
                 // occurrence narrowing MUST be disabled.
                 format!(
-                    "f = (init: {}) -> {{\n    mut x: {} = init\n    if {} {{ {} }} else {{ {} }}\n}}\n",
+                    "f = (init: {}) -> {{\n    mut x: {} = init\n    if {} then {} else {}\n}}\n",
                     union_ty, union_ty, cond, then_e, else_e
                 )
             } else {
                 format!(
-                    "f = (x: {}) -> if {} {{ {} }} else {{ {} }}\n",
+                    "f = (x: {}) -> if {} then {} else {}\n",
                     union_ty, cond, then_e, else_e
                 )
             };
@@ -280,7 +280,7 @@ fn proptest_adt_variance_and_bidirectional_containers_soundness() {
             Just((
                 "SinkWide",
                 "type Sink a = | Sink (a -> Int)\n",
-                "Sink (x -> if is-int x { x + 1 } else { str-len x })",
+                "Sink (x -> if is-int x then x + 1 else str-len x)",
                 "match dst { | Sink g -> g 41 }"
             )),
             Just((

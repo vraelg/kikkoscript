@@ -195,7 +195,7 @@ val = handle {
     // 3. 10,000 tail-resumptive effects run in O(1) stack space via TCO
     let src_tco_eff = r#"
 effect Tick
-count = n -> if n == 0 { 0 } else {
+count = n -> if n == 0 then 0 else {
     Tick ()
     count (n - 1)
 }
@@ -283,11 +283,10 @@ with-introspect = handle (parse-all entries) {
         observed-restarts := available-restarts
         has-skip := has-restart "skip-entry"
         has-nope := has-restart "does-not-exist"
-        if has-restart "use-value" {
+        if has-restart "use-value" then
             invoke-restart ("use-value", 99)
-        } else {
+        else
             invoke-restart "skip-entry"
-        }
     }
 }
 
@@ -622,7 +621,7 @@ v-res = v 41
 
 # 4. Branch-scoped shadowing in `if` and `match` never leaks out
 base = 100
-from-if = if True {
+from-if = if True then {
     base = 200
     base
 } else {
@@ -652,7 +651,7 @@ shadow-not-mutate = () -> {
 }
 inc ()
 shadowed-count = shadow-not-mutate ()
-if True { count := count + 1 }
+if True then { count := count + 1 }
 mut (a, b) = (10, 20)
 (a, b) := (b, a)
 
@@ -913,10 +912,10 @@ not-even = complement is-even
 
 nums = range 1 6
 odds = remove is-even nums
-kept = keep (n -> if is-even n { Some (inc n) } else { None }) nums
+kept = keep (n -> if is-even n then Some (inc n) else None) nums
 flattened = concat [[1, 2], [3], [4, 5]]
 spaced = interpose 0 [1, 2, 3]
-branched = if-not (is-zero 0) { "no" } { "yes" }
+branched = if-not (is-zero 0) "no" "yes"
 
 (
     add-ten 5,
@@ -1040,11 +1039,11 @@ m = mod {
 
     // 4. Redefining a recursive function recurses into the NEW definition
     session
-        .eval_str("f = n -> if n == 0 { 0 } else { 1 + f (n - 1) }")
+        .eval_str("f = n -> if n == 0 then 0 else 1 + f (n - 1)")
         .unwrap();
     assert_eq!(session.eval_str("f 3").unwrap(), Data::Integer(3));
     session
-        .eval_str("f = n -> if n == 0 { 0 } else { 10 + f (n - 1) }")
+        .eval_str("f = n -> if n == 0 then 0 else 10 + f (n - 1)")
         .unwrap();
     assert_eq!(session.eval_str("f 3").unwrap(), Data::Integer(30));
 
@@ -1966,7 +1965,7 @@ use std.concurrency.{..}
 scope (s -> {
     q = make-queue s 16
     producer = fork s (() -> {
-        send-n = i -> if i < 150 {
+        send-n = i -> if i < 150 then {
             q.send i
             send-n (i + 1)
         } else {
@@ -1977,11 +1976,10 @@ scope (s -> {
     consumer = fork s (() -> {
         recv-all = (expected, acc) -> match q.recv () {
             | None -> (expected, acc)
-            | Some v -> if v == expected {
+            | Some v -> if v == expected then
                 recv-all (expected + 1, acc + v)
-            } else {
+            else
                 raise (Out-Of-Order (expected, v))
-            }
         }
         recv-all (0, 0)
     })
@@ -2123,13 +2121,13 @@ map-res = map-from [("host", "kikko.local"), ("drop", "no")]
     |> map-filter (k _ -> k != "drop")
     |> map-map str-upper
     |> select-map schema
-    |> _.selected
+    |> (r -> r.selected)
     |> map-get "host"
     |> unwrap-or ""
 
 all-map-res = map-from [("host", "a"), ("extra", "b")]
     |> select-all-map schema
-    |> _.selected
+    |> (r -> r.selected)
     |> map-count
 
 str-res = "a,b,c"

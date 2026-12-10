@@ -89,9 +89,9 @@ fn hm_type_inference_polymorphism_and_constrained_operators() {
 id = x -> x
 add = (a, b) -> a + b
 sq = x -> x * x
-fib = n -> if n <= 1 { n } else { fib (n - 1) + fib (n - 2) }
-even = n -> if n == 0 { True } else { odd (n - 1) }
-odd  = n -> if n == 0 { False } else { even (n - 1) }
+fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
+even = n -> if n == 0 then True else odd (n - 1)
+odd  = n -> if n == 0 then False else even (n - 1)
 
 (
     id 1,
@@ -141,8 +141,8 @@ odd  = n -> if n == 0 { False } else { even (n - 1) }
     assert!(typecheck(Source::source("1 + \"hi\"")).is_err());
     assert!(typecheck(Source::source("True + False")).is_err());
     assert!(typecheck(Source::source("\"a\" - \"b\"")).is_err());
-    assert!(typecheck(Source::source("if 123 { 1 } else { 2 }")).is_err());
-    assert!(typecheck(Source::source("if True { 1 } else { \"no\" }")).is_err());
+    assert!(typecheck(Source::source("if 123 then 1 else 2")).is_err());
+    assert!(typecheck(Source::source("if True then 1 else \"no\"")).is_err());
     assert!(typecheck(Source::source("(1, 2) == (1, 2, 3)")).is_err());
 
     // 3. Occurs check catches unguarded infinite type (`x -> x x`)
@@ -336,11 +336,10 @@ handle (
         | skip _      -> 0
     }
 ) {
-    | Bad _ -> if has-restart "use-value" {
+    | Bad _ -> if has-restart "use-value" then
         invoke-restart ("use-value", 42)
-    } else {
+    else
         invoke-restart "skip"
-    }
 }
 "#,
     ))
@@ -437,7 +436,7 @@ safe-run = (f: (() -> Int / Condition)) -> with-default 0 f
 
 # Unparenthesized typed parameter (`x: Int -> ...`) & recursive signature annotation
 inc = x: Int -> x + 1
-fact: (Int -> Int) = n -> if n <= 1 { 1 } else { n * fact (n - 1) }
+fact: (Int -> Int) = n -> if n <= 1 then 1 else n * fact (n - 1)
 
 # Block containing a single annotated binding must NOT be misparsed as a record.
 from-block = {
@@ -557,9 +556,9 @@ prod = { ..cfg, port: 443, tls: True }
 
 # Branch liveness: `xs` moved in BOTH branches when dead after `if`,
 # and preserved in BOTH branches when live after `if`.
-pick = (flag, xs) -> if flag { [..xs, 1] } else { [..xs, 2] }
+pick = (flag, xs) -> if flag then [..xs, 1] else [..xs, 2]
 keep = (flag, xs) -> {
-    next = if flag { [..xs, 1] } else { [..xs, 2] }
+    next = if flag then [..xs, 1] else [..xs, 2]
     (xs, next)
 }
 
@@ -613,11 +612,10 @@ s := s + "script"
 xs = range 0 10000
 evens = filter (n -> n % 2 == 0) xs
 
-bump = (n, rec) -> if n == 0 {
+bump = (n, rec) -> if n == 0 then
     rec
-} else {
+else
     bump (n - 1, { ..rec, count: rec.count + 1 })
-}
 final-rec = bump (5000, { count: 0, tag: "fbip" })
 
 (count xs, count evens, final-rec.count, final-rec.tag)
@@ -870,18 +868,16 @@ s-inter = set-intersect s3 s-other
 s-diff = s3 |> set-diff s-other
 
 # 3. Vaporized scale test: 5,000-entry Map and 5,000-element Set built via TCO
-build-map = (n, acc) -> if n == 0 {
+build-map = (n, acc) -> if n == 0 then
     acc
-} else {
+else
     build-map (n - 1, map-assoc n (n * 2) acc)
-}
 big-map = build-map (5000, map-empty ())
 
-build-set = (n, acc) -> if n == 0 {
+build-set = (n, acc) -> if n == 0 then
     acc
-} else {
+else
     build-set (n - 1, set-conj n acc)
-}
 big-set = build-set (5000, set-empty ())
 
 # 4. Built-ins are 100% shadowable inside lexical closure scopes
@@ -1141,7 +1137,7 @@ wrap-desc = x -> describe [x]
 
 # Directly self-recursive constrained polymorphic function
 repeat-desc = (n, x) ->
-    if n <= 1 { describe x } else { describe x + "|" + repeat-desc (n - 1, x) }
+    if n <= 1 then describe x else describe x + "|" + repeat-desc (n - 1, x)
 
 # Nested constrained function referencing both outer and inner dictionaries
 outer-inner = x -> {
@@ -1573,7 +1569,7 @@ fn o1_list_slice_on_linear_traversals_rat_rem_pow_and_dag_format_budget() {
     //    fits effortlessly inside a tight 256 KB memory budget (the previous
     //    O(N^2) `to_vec()` tail copy would have needed ~64 MB).
     let linear_src = r#"
-build = (n, acc) -> if n == 0 { acc } else { build (n - 1, [..acc, n]) }
+build = (n, acc) -> if n == 0 then acc else build (n - 1, [..acc, n])
 xs = build (2000, [])
 len = count xs
 rev = reverse xs
@@ -1636,7 +1632,7 @@ type Tree = {
     | Leaf String
     | Node (Tree, Tree)
 }
-dup = (n, x) -> if n == 0 { x } else { dup (n - 1, Node (x, x)) }
+dup = (n, x) -> if n == 0 then x else dup (n - 1, Node (x, x))
 boom = dup (30, Leaf "abcdef")
 to-string boom
 "#;
@@ -1660,7 +1656,7 @@ fn hm_scoped_labels_soundness_annotations_and_dos_caps() {
     let scoped_src = r#"
 with-tls = cfg -> { ..cfg, tls: True, port: 443 }
 with-metrics = cfg -> { ..cfg, metrics: "/metrics" }
-with-firewall = cfg -> { ..cfg, firewall: if cfg.tls { [cfg.port] } else { [80] } }
+with-firewall = cfg -> { ..cfg, firewall: if cfg.tls then [cfg.port] else [80] }
 
 base = { host: "kikko.local", port: 80, workers: 4 }
 final-cfg = base |> with-tls |> with-metrics |> with-firewall
@@ -1669,8 +1665,8 @@ final-cfg = base |> with-tls |> with-metrics |> with-firewall
 retype-port = r -> { ..r, port: to-string r.port }
 str-cfg = retype-port base
 
-# Conditional branch `if flag { { ..r, x: "hi" } } else { r }` requires `r.x: String`
-maybe-tag = (flag, r) -> if flag { { ..r, tag: "yes" } } else { r }
+# Conditional branch `if flag then { ..r, x: "hi" } else r` requires `r.x: String`
+maybe-tag = (flag, r) -> if flag then { ..r, tag: "yes" } else r
 tagged = maybe-tag (True, { tag: "init", id: 1 })
 
 (final-cfg.host, final-cfg.port, final-cfg.tls, final-cfg.metrics, final-cfg.workers, final-cfg.firewall, str-cfg.port, str-cfg.host, tagged.tag, tagged.id)
@@ -1701,7 +1697,7 @@ tagged = maybe-tag (True, { tag: "init", id: 1 })
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
-maybe-tag = (flag, r) -> if flag { { ..r, tag: "yes" } } else { r }
+maybe-tag = (flag, r) -> if flag then { ..r, tag: "yes" } else r
 maybe-tag (False, { id: 1 })
 "#
         ))
@@ -1834,9 +1830,9 @@ read-x = (f: ({ x: Int, .. } -> Int)) -> f { x: 10, extra: "ok" }
 
     // 7. Typed self-recursion & mutual recursion (unwrapping `Pattern::Typed` & `TypeAscribe`)
     let rec_src = r#"
-fact: (Int -> Int) = n -> if n <= 1 { 1 } else { n * fact (n - 1) }
-is-ev: (Int -> Bool) = n -> if n == 0 { True } else { is-od (n - 1) }
-is-od: (Int -> Bool) = n -> if n == 0 { False } else { is-ev (n - 1) }
+fact: (Int -> Int) = n -> if n <= 1 then 1 else n * fact (n - 1)
+is-ev: (Int -> Bool) = n -> if n == 0 then True else is-od (n - 1)
+is-od: (Int -> Bool) = n -> if n == 0 then False else is-ev (n - 1)
 (fact 5, is-ev 6, is-od 5)
 "#;
     let (rec_closure, _) = compile_with_prelude_checked(Source::source(rec_src))
@@ -2063,11 +2059,10 @@ is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0
 
     let fixed_idiom_c = r#"
 is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
-    if is-string s {
+    if is-string s then
         s == "a"
-    } else {
+    else
         s != 0
-    }
 (is-a "a", is-a "z", is-a 0, is-a 99)
 "#;
     let (cl_c, _) = compile_with_prelude_checked(Source::source(fixed_idiom_c))
@@ -2514,12 +2509,12 @@ gen-b: Bool   = ok "b"
 }
 
 #[test]
-fn gleam_style_pipe_placeholder_holes_order_format_macros_and_errors() {
+fn pure_ml_pipelines_and_ml_if_then_else_syntax_and_errors() {
     use kikkoscript::{format_source, Host};
 
-    // 1. Sequence pipelines, data-first map & string pipelines, middle slots,
-    //    constructors, record updates, field access, operators, list spread,
-    //    `match _`, nested `|>`, and Castagna singleton literal piping.
+    // 1. Pure ML pipelines (`x |> f === f x`) with curried data-last functions,
+    //    explicit lambdas for operators/record updates/constructors, `flip`,
+    //    macros, Castagna literal precision, and module-level pipes.
     let src = r#"
 users = [
     { name: "Ada", active: True, score: 10 },
@@ -2545,27 +2540,29 @@ slug = "  Hello World  "
     |> str-replace " " "-"
     |> str-split "-"
 
+sub = a b -> a - b
 mid = 150 |> clamp 0 100
-mid-second = 42 |> ((lo, v, hi) -> clamp lo hi v) (0, _, 100)
-arith = 10 |> _ * 2 |> _ + 1
-rec-up = { name: "Ada", active: False } |> { .._, active: True } |> _.active
-wrapped = "ok" |> Http-Ok { body: _, status: 200 }
-spread = [2, 3] |> [1, .._]
-matched = Some 7 |> match _ {
+flipped = 10 |> flip sub 3
+arith = 10 |> (x -> x * 2) |> (x -> x + 1)
+rec-up = { name: "Ada", active: False }
+    |> (r -> { ..r, active: True })
+    |> (r -> r.active)
+wrapped = "ok" |> (b -> Http-Ok { body: b, status: 200 })
+spread = [2, 3] |> (xs -> [1, ..xs])
+matched = Some 7 |> (opt -> match opt {
     | Some v -> v * 3
     | None   -> 0
-}
-nested = 10 |> (a b -> a + b) (20 |> _ - 5) _
+})
 
-# Macro expansion & quote hygiene with `|>` `_` holes
-macro pipe-inc = [expr] -> quote { ($expr) |> _ + 1 }
+# Macro expansion & quote hygiene with pure `|>`
+macro pipe-inc = [expr] -> quote { ($expr) |> inc }
 mac-res = pipe-inc 41
 
-# Castagna literal singleton precision preserved across `|>` `_`
+# Castagna literal singleton precision preserved across pure `|>`
 eq-a: ([&] (("a", "a") -> True) (("a", String & not "a") -> False)) = (x, y) -> x == y
-lit-pipe: True = "a" |> eq-a (_, "a")
+lit-pipe: True = "a" |> (s -> eq-a (s, "a"))
 
-# Module top-level pipes must not leak synthetic pipe temps as exports
+# Module top-level pipes must not leak synthetic temps as exports
 m = mod {
     exported = [1, 2, 3] |> map inc
 }
@@ -2580,13 +2577,12 @@ fn-pipe-res = (pipe-fn [1, 2, 3, 4], fn-a 9, fn-b 9)
     cfg,
     slug,
     mid,
-    mid-second,
+    flipped,
     arith,
     rec-up,
     wrapped,
     spread,
     matched,
-    nested,
     mac-res,
     lit-pipe,
     m.exported,
@@ -2594,7 +2590,7 @@ fn-pipe-res = (pipe-fn [1, 2, 3, 4], fn-a 9, fn-b 9)
 )
 "#;
     let (closure, _) = compile_with_prelude_checked(Source::source(src))
-        .expect("Gleam-style `|>` `_` placeholder program must typecheck");
+        .expect("pure ML pipeline program must typecheck");
     assert!(closure.lambda.verify_detailed().is_ok());
     assert_eq!(
         run(closure).unwrap(),
@@ -2603,7 +2599,7 @@ fn-pipe-res = (pipe-fn [1, 2, 3, 4], fn-a 9, fn-b 9)
             Data::string("prod"),
             Data::list(vec![Data::string("hello"), Data::string("world")]),
             Data::Integer(100),
-            Data::Integer(42),
+            Data::Integer(7),
             Data::Integer(21),
             Data::Boolean(true),
             Data::label(
@@ -2619,7 +2615,6 @@ fn-pipe-res = (pipe-fn [1, 2, 3, 4], fn-a 9, fn-b 9)
             ),
             Data::list(vec![Data::Integer(1), Data::Integer(2), Data::Integer(3)]),
             Data::Integer(21),
-            Data::Integer(25),
             Data::Integer(42),
             Data::Boolean(true),
             Data::list(vec![Data::Integer(2), Data::Integer(3), Data::Integer(4)]),
@@ -2631,8 +2626,7 @@ fn-pipe-res = (pipe-fn [1, 2, 3, 4], fn-a 9, fn-b 9)
         ])
     );
 
-    // 2. Strict left-to-right effect order & single-evaluation invariant:
-    //    LHS MUST execute BEFORE sibling RHS arguments even when `_` is in a later slot.
+    // 2. Strict left-to-right effect order with explicit lambda on pipe RHS.
     let order_src = r#"
 effect Write
 step = tag -> {
@@ -2640,7 +2634,7 @@ step = tag -> {
     tag
 }
 pair = (a, b) -> (a, b)
-step "first" |> pair (step "second", _)
+step "first" |> (x -> pair (step "second", x))
 "#;
     let mut out = Vec::new();
     let val = {
@@ -2650,49 +2644,156 @@ step "first" |> pair (step "second", _)
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "first;second;",
-        "pipe LHS must evaluate strictly once and before RHS sibling arguments"
+        "pipe LHS must evaluate before RHS lambda body"
     );
     assert_eq!(
         val,
         Data::tuple(vec![Data::string("second"), Data::string("first")])
     );
 
-    // 3. Formatter idempotence on multiline `|>` pipelines (curried + `_` escape hatch).
-    let fmt_src = "top = users\n    |> filter (u -> u.active)\n    |> map (u -> u.score)\n    |> { .._, ok: True }\n";
-    let once = format_source(fmt_src).expect("format pipe with _");
-    let twice = format_source(&once).expect("format pipe with _ twice");
-    assert_eq!(once, twice, "formatting `|>` with `_` must be idempotent");
+    // 3. Reject `_` in expression positions, including on the RHS of `|>`.
+    for (desc, bad) in [
+        ("operator hole on pipe RHS", "10 |> _ * 2\n"),
+        ("record spread hole on pipe RHS", "{ a: 1 } |> { .._, b: 2 }\n"),
+        ("hole inside nested lambda on pipe RHS", "10 |> (y -> y + _)\n"),
+        ("bare `_` outside `|>`", "x = _ + 1\n"),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad))
+            .expect_err(&format!("{} must be rejected", desc))
+            .to_string();
+        assert!(
+            err.contains("wildcard pattern"),
+            "expected wildcard pattern error for {}, got:\n{}",
+            desc,
+            err
+        );
+    }
+
+    // 4. Exhaustive ML `if <cond> then <expr> else <expr>` coverage:
+    //    one-liners, unparenthesized nested `if` in cond/then/else, multi-line
+    //    layouts, block branches, branchless `if`, record keys `then`/`else`,
+    //    record literal in cond, inline macros, unary minus, pipes, and lambdas.
+    let if_src = r#"
+one-liner = cfg -> { open: if cfg.tls then [cfg.port] else [80] }
+nested-cond = (a, b, c) -> if if a then b else c then 1 else 2
+nested-then = (a, b) -> if a then if b then 1 else 2 else 3
+else-if = n -> if n < 0 then -1 else if n == 0 then 0 else 1
+
+ml-layout-1 = flag ->
+    if flag
+        then 10
+        else 20
+
+ml-layout-2 = flag ->
+    if flag then
+        10
+    else
+        20
+
+block-branches = flag -> if flag then {
+    a = 10
+    a + 5
+} else {
+    b = 20
+    b + 7
+}
+
+mut hit = 0
+if True then { hit := 1 }
+
+# `then` and `else` remain legal as record keys and field accesses
+rec = { cond: True, then: 41, else: 99 }
+rec-cond = if { ok: True }.ok then rec.then + 1 else rec.else
+
+# Inline macros after `if`, `then`, and `else`
+mac-if = (a, b, c, d, e) -> if and a b then or c d else if-not e True False
+
+# Unary minus, pipes, and lambdas directly inside branches
+neg-branch = c -> if c then -1 else -2
+pipe-branch = c -> if c then [1, 2] |> map inc else [0]
+lam-branch = c -> if c then x -> x + 1 else x -> x - 1
+
+(
+    (one-liner { tls: True, port: 443 }).open,
+    (one-liner { tls: False, port: 443 }).open,
+    nested-cond (True, False, True),
+    nested-cond (False, False, True),
+    nested-then (True, False),
+    nested-then (False, True),
+    else-if (-5),
+    else-if 0,
+    else-if 9,
+    ml-layout-1 True,
+    ml-layout-2 False,
+    block-branches True,
+    block-branches False,
+    hit,
+    rec-cond,
+    mac-if (True, True, False, True, False),
+    mac-if (True, False, False, False, False),
+    neg-branch True,
+    neg-branch False,
+    pipe-branch True,
+    (lam-branch True) 10,
+    (lam-branch False) 10,
+)
+"#;
+    let (if_closure, _) = compile_with_prelude_checked(Source::source(if_src))
+        .expect("ML `if ... then ... else ...` suite must typecheck");
+    assert!(if_closure.lambda.verify_detailed().is_ok());
+    assert_eq!(
+        run(if_closure).unwrap(),
+        Data::tuple(vec![
+            Data::list(vec![Data::Integer(443)]),
+            Data::list(vec![Data::Integer(80)]),
+            Data::Integer(2),
+            Data::Integer(1),
+            Data::Integer(2),
+            Data::Integer(3),
+            Data::Integer(-1),
+            Data::Integer(0),
+            Data::Integer(1),
+            Data::Integer(10),
+            Data::Integer(20),
+            Data::Integer(15),
+            Data::Integer(27),
+            Data::Integer(1),
+            Data::Integer(42),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Integer(-1),
+            Data::Integer(-2),
+            Data::list(vec![Data::Integer(2), Data::Integer(3)]),
+            Data::Integer(11),
+            Data::Integer(9),
+        ])
+    );
+
+    // 5. Reject legacy C-brace `if` and stray `then`/`else` with actionable errors.
+    let legacy_err = typecheck_with_prelude(Source::source("if True { 1 } else { 2 }\n"))
+        .expect_err("legacy brace-delimited `if` must be rejected")
+        .to_string();
+    assert!(
+        legacy_err.contains("Expected `then`"),
+        "expected actionable `then` hint for legacy `if`, got:\n{}",
+        legacy_err
+    );
+    assert!(
+        typecheck_with_prelude(Source::source("then 1\n")).is_err(),
+        "stray `then` must be rejected"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source("else 2\n")).is_err(),
+        "stray `else` must be rejected"
+    );
+
+    // 6. Formatter idempotence on pure `|>` pipelines and multi-line ML `if ... then ... else ...`.
+    let fmt_src = "top = users\n    |> filter (u -> u.active)\n    |> map (u -> u.score)\n\nclassify = n ->\n    if n > 0 then\n        1\n    else\n        -1\n";
+    let once = format_source(fmt_src).expect("format pure pipe and ML if");
+    let twice = format_source(&once).expect("format pure pipe and ML if twice");
+    assert_eq!(once, twice, "formatting pure `|>` and ML `if` must be idempotent");
     assert!(once.contains("filter (u -> u.active)"));
-    assert!(once.contains("{ .._, ok: True }"));
-
-    // 4. Reject multiple `_` placeholders with actionable lambda hint.
-    let multi_hole = "add = (a, b) -> a + b\n10 |> add (_, _)\n";
-    let mh_err = typecheck_with_prelude(Source::source(multi_hole))
-        .expect_err("multiple `_` holes in one pipe step must be rejected")
-        .to_string();
-    assert!(
-        mh_err.contains("more than one `_` placeholder") && mh_err.contains("v ->"),
-        "expected helpful multi-hole hint, got:\n{}",
-        mh_err
-    );
-
-    // 5. Reject `_` trapped inside a nested lambda on the RHS (no implicit closure capture).
-    let inner_lambda_hole = "10 |> (y -> y + _)\n";
-    let il_err = typecheck_with_prelude(Source::source(inner_lambda_hole))
-        .expect_err("`_` inside nested lambda on pipe RHS must be rejected")
-        .to_string();
-    assert!(
-        il_err.contains("wildcard pattern") && il_err.contains("|>"),
-        "expected clear stray-`_` error, got:\n{}",
-        il_err
-    );
-
-    // 6. Reject bare `_` outside `|>`.
-    let bare_hole = "x = _ + 1\n";
-    assert!(
-        typecheck_with_prelude(Source::source(bare_hole)).is_err(),
-        "stray `_` outside `|>` must still be rejected"
-    );
+    assert!(once.contains("if n > 0 then"));
 }
 
 #[test]

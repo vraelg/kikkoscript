@@ -519,8 +519,8 @@ impl Expander {
 
     /// Lowers `quote { ... }` templates and expands unambiguous inline macros
     /// within a token sequence:
-    /// - `if <macro> <args...> { ... }` and match guards `| pat if <macro> <args...> -> ...`
-    /// - `else <macro> <args...>`
+    /// - `if <macro> <args...> then ...` and match guards `| pat if <macro> <args...> -> ...`
+    /// - `then <macro> <args...>` and `else <macro> <args...>`
     /// - `defer <macro> <args...>`
     /// - RHS of `=`, `:=`, and `->` (e.g., `res = unless False { 42 }`, `f = x -> and x True`)
     fn expand_inline_macros(
@@ -534,12 +534,13 @@ impl Expander {
         let mut i = 0;
 
         while i < lowered.len() {
-            // 1. `if <macro> <args...> (<Block> | "->")`: unambiguous condition boundary.
+            // 1. `if <macro> <args...> ("then" | "->")`: unambiguous condition boundary
+            //    (handles both `if and a b then ...` and match guards `| x if and a b -> ...`).
             if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "if") && i + 1 < lowered.len() {
                 if let TokenTree::Iden(name) = &lowered[i + 1].item {
                     if let Some(macro_fn) = self.lookup(name) {
                         if let Some(end_rel) = lowered[i + 2..].iter().position(|t| {
-                            matches!(&t.item, TokenTree::Block(_))
+                            matches!(&t.item, TokenTree::Iden(kw) if kw == "then")
                                 || matches!(&t.item, TokenTree::Op(op) if op == "->")
                         }) {
                             let end_idx = i + 2 + end_rel;
@@ -563,14 +564,24 @@ impl Expander {
                 }
             }
 
-            // 2. `else <macro> <args...>`: splice `if`-headed forms flat so `parse_if`
-            //    handles `else if-not ...` / `else unless ...`, and wrap plain values
-            //    in a `{ ... }` block so `parse_if` accepts any expression macro after `else`.
-            if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "else") && i + 1 < lowered.len()
+            // 2. `then <macro> <args...>` / `else <macro> <args...>`:
+            //    stop before `else` (for `then`) or `,` so inline macros work in both branches.
+            if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "then" || s == "else")
+                && i + 1 < lowered.len()
             {
+                let is_then = matches!(&lowered[i].item, TokenTree::Iden(s) if s == "then");
                 if let TokenTree::Iden(name) = &lowered[i + 1].item {
                     if let Some(macro_fn) = self.lookup(name) {
-                        let call_tokens = &lowered[i + 1..];
+                        let end_idx = lowered[i + 1..]
+                            .iter()
+                            .position(|t| {
+                                matches!(&t.item, TokenTree::Op(op) if op == ",")
+                                    || (is_then
+                                        && matches!(&t.item, TokenTree::Iden(kw) if kw == "else"))
+                            })
+                            .map(|rel| i + 1 + rel)
+                            .unwrap_or(lowered.len());
+                        let call_tokens = &lowered[i + 1..end_idx];
                         let call_span =
                             Spanned::build(call_tokens).unwrap_or_else(|| line_span.clone());
                         let expanded = self.invoke_macro(
@@ -583,7 +594,6 @@ impl Expander {
                         let expanded = self.walk(expanded, depth + 1)?;
                         out.push(lowered[i].clone());
                         match expanded.item {
-                            TokenTree::Block(_) => out.push(expanded),
                             TokenTree::Form(inner)
                                 if inner
                                     .first()
@@ -591,15 +601,10 @@ impl Expander {
                             {
                                 out.extend(inner);
                             }
-                            _ => {
-                                let exp_span = expanded.span.clone();
-                                out.push(Spanned::new(
-                                    TokenTree::Block(vec![Spanned::new(vec![expanded], exp_span.clone())]),
-                                    exp_span,
-                                ));
-                            }
+                            _ => out.push(expanded),
                         }
-                        break;
+                        i = end_idx;
+                        continue;
                     }
                 }
             }
@@ -1167,7 +1172,7 @@ fn raw_span_union(nodes: &[RawTree], fallback: &Span) -> Span {
 }
 
 fn is_non_renameable(name: &str) -> bool {
-    name == "_" || name == "else" || ResIden::try_new(name).is_some()
+    name == "_" || name == "then" || name == "else" || ResIden::try_new(name).is_some()
 }
 
 /// Collects every macro-origin identifier that is introduced as a binding

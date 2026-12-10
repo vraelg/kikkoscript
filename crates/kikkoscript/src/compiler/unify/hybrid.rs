@@ -3,7 +3,7 @@
 //!
 //! Unlike Polar Algebraic Subtyping (`Simple-Sub` / Hybrid A), Hybrid B keeps
 //! strict Hindley-Milner inference by default: unannotated branch mismatches
-//! (`if flag { 443 } else { "8080" }`) remain immediate compile errors. Unions
+//! (`if flag then 443 else "8080"`) remain immediate compile errors. Unions
 //! are introduced only through explicit type annotations (`Int | String`,
 //! `String | [String]`, `Map String (Int | String)`), verified bidirectionally,
 //! and safely narrowed via `is-*` type predicates (including `not` and `and`
@@ -202,7 +202,7 @@ impl Unifier {
                 }
                 _ => None,
             },
-            // Support inlined negation `if inner { False } else { True }`.
+            // Support inlined negation `if inner then False else True`.
             SST::Base(Base::If(inner, then_b, else_b))
                 if is_bool_lit(&then_b.item, false) && is_bool_lit(&else_b.item, true) =>
             {
@@ -219,7 +219,7 @@ impl Unifier {
 
     /// Extracts flow-sensitive narrowing facts from `is-* x`, `not (is-* x)`,
     /// and conjunctive `and (is-* x) cond2` (which expands to
-    /// `if c1 { c2 } else { False }`).
+    /// `if c1 then c2 else False`).
     fn extract_guard_narrowing(&self, cond: &Spanned<SST>) -> Option<GuardNarrowing> {
         if let Some((g, span)) = self.extract_atomic_guard(cond) {
             let flipped = AtomicGuard {
@@ -233,7 +233,7 @@ impl Unifier {
             });
         }
 
-        // Conjunctive `and c1 c2` expands to `if c1 { c2 } else { False }`.
+        // Conjunctive `and c1 c2` expands to `if c1 then c2 else False`.
         let mut then_guards = Vec::new();
         self.collect_conjunctive_guards(cond, &mut then_guards);
         if then_guards.is_empty() {
@@ -1570,7 +1570,7 @@ impl Unifier {
                 }
                 Ok(())
             }
-            // Label / ADT constructor checking (e.g. `Some (if flag { 1 } else { "x" }) : Option (Int | String)`).
+            // Label / ADT constructor checking (e.g. `Some (if flag then 1 else "x") : Option (Int | String)`).
             (SST::Base(Base::Call(fun, arg)), Ty::Variant(row))
                 if matches!(&fun.item, SST::Base(Base::Label(_, _))) =>
             {
@@ -1776,7 +1776,7 @@ impl Unifier {
             }
             // When checking a compound expression directly against a top-level
             // `Ty::Union(members)`, try members transactionally if standard
-            // inference fails (e.g. `Some (if flag { 1 } else { "x" }) : Option (Int | String) | Bool`).
+            // inference fails (e.g. `Some (if flag then 1 else "x") : Option (Int | String) | Bool`).
             (
                 SST::Base(
                     Base::List(_)
@@ -2146,7 +2146,7 @@ impl Unifier {
         let cond_ty = self.infer(cond, eff)?;
         self.unify(&cond_ty, &Ty::Bool, &cond.span)?;
 
-        // Singleton equality / inequality narrowing (`if s == "a" { ... } else { ... }`).
+        // Singleton equality / inequality narrowing (`if s == "a" then ... else ...`).
         // Hybrid B invariant: only introduce singleton/negation narrowing when
         // already inside a Castagna intersection arm, checking against an explicit
         // set-theoretic expected type, or narrowing a variable whose type already

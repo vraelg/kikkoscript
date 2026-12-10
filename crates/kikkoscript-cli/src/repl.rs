@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(session.eval("effect Write", &mut out).unwrap(), None);
         assert_eq!(
             session
-                .eval("fib = n -> if n <= 1 { n } else { fib (n - 1) + fib (n - 2) }", &mut out)
+                .eval("fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)", &mut out)
                 .unwrap(),
             None
         );

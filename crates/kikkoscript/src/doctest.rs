@@ -600,7 +600,7 @@ this is inside an outer markdown fence and MUST NOT be extracted
 ````
 
 ```kk
-v: Int | String = if True { 1 } else { "two" }
+v: Int | String = if True then 1 else "two"
 assert (is-int v) "expected int"
 ```
 
@@ -684,7 +684,7 @@ doc-str = Q:to/MD/
         for i in 0..60 {
             let _ = writeln!(
                 md,
-                "```kk\nv: Int | String = if {} {{ {} }} else {{ \"s\" }}\nassert-eq (if is-int v {{ v + 1 }} else {{ 0 }}) {}\n```\n",
+                "```kk\nv: Int | String = if {} then {} else \"s\"\nassert-eq (if is-int v then v + 1 else 0) {}\n```\n",
                 if i % 2 == 0 { "True" } else { "False" },
                 i,
                 if i % 2 == 0 { i + 1 } else { 0 }

@@ -238,11 +238,10 @@ recovered = handle {
     bad
 } {
     | Contract-Failed { contract, value } ->
-        if and (contract == "Port") (value == 70000) {
+        if and (contract == "Port") (value == 70000) then
             invoke-restart ("use-value", 443)
-        } else {
+        else
             invoke-restart ("use-value", 80)
-        }
 }
 
 recovered-zip = handle {
@@ -315,13 +314,13 @@ chain-neg = handle {
     x: Port = -5
     x
 } {
-    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Positive" { 1 } else { 2 })
+    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Positive" then 1 else 2)
 }
 chain-hi = handle {
     x: Port = 70000
     x
 } {
-    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" { 3 } else { 4 })
+    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" then 3 else 4)
 }
 
 # 3. `mut` binding reassignment enforces the declared contract
@@ -330,7 +329,7 @@ mut-res = handle {
     p := 99999
     p
 } {
-    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" { 8081 } else { 0 })
+    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" then 8081 else 0)
 }
 
 # 4. Compound destructuring enforces inline typed contracts
@@ -338,7 +337,7 @@ destruct-res = handle {
     (a: Port, b: Positive) = (80, -3)
     a + b
 } {
-    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Positive" { 7 } else { 0 })
+    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Positive" then 7 else 0)
 }
 
 # 5. ADT constructor payload (both direct call and first-class `map`)
@@ -346,12 +345,12 @@ ep1 = Endpoint 8080
 ep-bad = handle {
     Endpoint 0
 } {
-    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Positive" { 443 } else { 0 })
+    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Positive" then 443 else 0)
 }
 ep-mapped = handle {
     map Endpoint [80, 70000]
 } {
-    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" { 443 } else { 0 })
+    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" then 443 else 0)
 }
 
 ep-num = e -> match e { | Endpoint n -> n }
@@ -395,11 +394,7 @@ bad-fallback = handle {
     make 99999
 } {
     | Contract-Failed { contract } ->
-        if contract == "Port" {
-            make 443
-        } else {
-            make 80
-        }
+        if contract == "Port" then make 443 else make 80
 }
 (format-port p, format-port bad-fallback)
 "#;
@@ -435,7 +430,7 @@ recovered = handle {
     bad: Port = 0
     bad
 } {
-    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" { net.default-port } else { 1 })
+    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" then net.default-port else 1)
 }
 recovered
 "#;
@@ -534,7 +529,7 @@ handle {
     bad: Port = 70000
     bad
 } {
-    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" { 443 } else { 0 })
+    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" then 443 else 0)
 }
 "#,
         )
@@ -613,7 +608,7 @@ use-port = (p: Port) -> p + 1
 recovered = handle {
     use-port 70000
 } {
-    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" { 443 } else { 0 })
+    | Contract-Failed { contract } -> invoke-restart ("use-value", if contract == "Port" then 443 else 0)
 }
 z: Zip = "94107"
 (use-port 8080, recovered, z)

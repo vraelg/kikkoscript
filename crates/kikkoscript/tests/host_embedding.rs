@@ -382,7 +382,7 @@ hang
     let oom_err = mem_sandbox
         .eval_str(
             r#"
-blow = (n, s) -> if n == 0 { s } else { blow (n - 1, s + s) }
+blow = (n, s) -> if n == 0 then s else blow (n - 1, s + s)
 blow (30, "AAAA")
 "#,
         )
@@ -755,7 +755,7 @@ macro bad = {
     // 2. Macro DAG amplification bomb is caught by MAX_DECODED_NODES.
     let macro_dag_dos = r#"
 macro boom = [_] -> {
-    dup = (n, t) -> if n == 0 { t } else { dup (n - 1, Form [t, t]) }
+    dup = (n, t) -> if n == 0 then t else dup (n - 1, Form [t, t])
     dup (22, Lit 1)
 }
 boom 0
@@ -810,7 +810,7 @@ loop 0
 
     // 5. Map/Set allocations respect sandbox memory budget.
     let map_bomb = r#"
-build = (n, m) -> if n == 0 { m } else { build (n - 1, map-assoc n n m) }
+build = (n, m) -> if n == 0 then m else build (n - 1, map-assoc n n m)
 build (500, map-empty ())
 "#;
     let mut mem_host = Host::sandbox(200_000).with_memory_budget(4096);
@@ -1112,7 +1112,7 @@ fn rounds_9_and_10_type_soundness_and_host_ffi_derive() {
     //    so a multi-variant value (`if True { None } else { Some 42 }`) cannot
     //    be called as a constructor and crash at runtime.
     let bad_label_call = r#"
-x = if True { None } else { Some 42 }
+x = if True then None else Some 42
 map x [1, 2]
 "#;
     assert!(
@@ -1195,7 +1195,7 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
 
     // 2. Round 11 (#21): typed recursive redefinition in Session works cleanly.
     sess.eval_str("fact = n -> n").unwrap();
-    sess.eval_str("fact: (Int -> Int) = n -> if n <= 1 { 1 } else { n * fact (n - 1) }")
+    sess.eval_str("fact: (Int -> Int) = n -> if n <= 1 then 1 else n * fact (n - 1)")
         .unwrap();
     assert_eq!(sess.eval_str("fact 5").unwrap(), Data::Integer(120));
 

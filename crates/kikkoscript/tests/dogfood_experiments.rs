@@ -168,7 +168,7 @@ fn raku_heredocs_string_interpolation_and_utf8_graphemes() {
     let code = r#"
 name = "Kikko"
 port = 8080
-greeting = "Hello, #{name}! Port=#{port + 1}, nested=#{if port > 8000 { "hi-#{name}" } else { "lo" }}"
+greeting = "Hello, #{name}! Port=#{port + 1}, nested=#{if port > 8000 then "hi-#{name}" else "lo"}"
 escaped = "literal \#{not-interpolated}"
 
 heredoc = Q:to/END/
@@ -410,11 +410,10 @@ type TomlVal =
 strip-quotes = s -> {
     t = str-trim s
     n = str-len t
-    if (and (n >= 2) (and (str-starts-with "\"" t) (str-ends-with "\"" t))) {
+    if (and (n >= 2) (and (str-starts-with "\"" t) (str-ends-with "\"" t))) then
         str-slice 1 (n - 1) t
-    } else {
+    else
         raise (Parse-Error "Expected quoted string: #{t}")
-    }
 }
 
 parse-val = raw -> {
@@ -426,9 +425,9 @@ parse-val = raw -> {
         | s if str-starts-with "[" s -> {
             n = str-len s
             inner = str-trim (str-slice 1 (n - 1) s)
-            if str-is-empty inner {
+            if str-is-empty inner then
                 TArr []
-            } else {
+            else {
                 parts = str-split "," inner
                 TArr (map parse-val parts)
             }
@@ -458,11 +457,10 @@ parse-toml = text -> {
                     parts = str-split "=" s
                     match parts {
                         | [k, v] -> {
-                            key = if str-is-empty section {
+                            key = if str-is-empty section then
                                 str-trim k
-                            } else {
+                            else
                                 "#{section}.#{str-trim k}"
-                            }
                             go (section, map-assoc key (parse-val v) acc, rest)
                         }
                         | _ -> raise (Parse-Error "Malformed TOML line: #{s}")
@@ -561,7 +559,7 @@ fire-rules [
 
     // --- Experiment #9 (Kikko / NixOS Config Module Evaluator) ---------------
     let nix_cfg = r#"
-enable-tls = cfg -> { ..cfg, tls: True, port: if cfg.port == 80 { 443 } else { cfg.port } }
+enable-tls = cfg -> { ..cfg, tls: True, port: if cfg.port == 80 then 443 else cfg.port }
 base = { host: "kikko.local", port: 80, tls: False, workers: 4 }
 prod = enable-tls base
 (prod.host, prod.port, prod.tls, prod.workers)
@@ -591,11 +589,10 @@ type Json =
 jq-step = (node, seg) -> match node {
     | JObj m -> map-get seg m
     | JArr xs -> match parse-int seg {
-        | Ok idx -> if (and (idx >= 0) (idx < count xs)) {
+        | Ok idx -> if (and (idx >= 0) (idx < count xs)) then
             Some (nth idx xs)
-        } else {
+        else
             None
-        }
         | Err _ -> None
     }
     | _ -> None
@@ -726,19 +723,15 @@ classify = rec -> match rec {
 mut trace = []
 check-branch = (a, b, c) -> {
     defer when a { trace := [..trace, "cleaned"] }
-    if and a b {
+    if and a b then
         "both"
-    } else if or b c {
+    else if or b c then
         "either"
-    } else if-not c {
-        "neither"
-    } {
-        "unreachable"
-    }
+    else if-not c "neither" "unreachable"
 }
 
 # 5. Single-identifier `{ x }` in expression position STILL behaves as a block.
-blk-val = if True { only-one } else { 0 }
+blk-val = if True then { only-one } else 0
 
 (
     host,
@@ -1065,12 +1058,11 @@ fn hybrid_b_hardening_soundness_bidirectional_castagna_and_dos_caps() {
     let mut_narrow_exploit = r#"
 mut x: Int | String = 42
 clobber = () -> { x := "boom"; () }
-if is-int x {
+if is-int x then {
     clobber ()
     x + 1
-} else {
+} else
     0
-}
 "#;
     assert!(
         kikkoscript::typecheck_with_prelude(Source::source(mut_narrow_exploit)).is_err(),
@@ -1082,12 +1074,11 @@ if is-int x {
 mut x: Int | String = 42
 clobber = () -> { x := "boom"; () }
 v = x
-if is-int v {
+if is-int v then {
     clobber ()
     v + 1
-} else {
+} else
     0
-}
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(mut_snapshot_safe))
         .expect("immutable snapshot of mutable union must narrow safely");
@@ -1096,7 +1087,7 @@ if is-int v {
     // Non-narrowing `if is-int mut_x` still works cleanly
     let mut_check_only = r#"
 mut x: Int | String = 42
-if is-int x { "int" } else { "str" }
+if is-int x then "int" else "str"
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(mut_check_only))
         .expect("testing is-int on mut union without narrowed use must succeed");
@@ -1148,7 +1139,7 @@ map-count m
 effect Ask
 
 handled: Int | String = handle {
-    if Ask () { 42 } else { "from-body" }
+    if Ask () then 42 else "from-body"
 } {
     | Ask _ -> "from-handler"
 }
@@ -1164,18 +1155,18 @@ updated: { host: String, port: Int | String } = { ..base, port: "8080" }
 
 joined: [Int | String] = [1] + ["two"]
 
-(p1, p2): (Int | String, Int | String) = (if True { 1 } else { "a" }, if False { 2 } else { "b" })
-(q1: Int | String, q2: Int) = (if False { 1 } else { "q" }, 9)
+(p1, p2): (Int | String, Int | String) = (if True then 1 else "a", if False then 2 else "b")
+(q1: Int | String, q2: Int) = (if False then 1 else "q", 9)
 
 wrap = x -> [x]
-wrapped: [Int | String] = wrap (if True { 7 } else { "seven" })
+wrapped: [Int | String] = wrap (if True then 7 else "seven")
 
 m1: Map String (Int | String) = map-from [("a", 1), ("b", "two")]
 m2: Map String (Int | String) = map-assoc "c" 3 m1
 s1: Set (Int | String) = set-from [1, "two"]
 
 type Boxed a = | Boxed a
-b1: Boxed (Int | String) = Boxed (if True { 10 } else { "ten" })
+b1: Boxed (Int | String) = Boxed (if True then 10 else "ten")
 
 (
     handled,
@@ -1189,7 +1180,7 @@ b1: Boxed (Int | String) = Boxed (if True { 10 } else { "ten" })
     count wrapped,
     map-count m2,
     set-count s1,
-    match b1 { | Boxed v -> if is-int v { v } else { 0 } },
+    match b1 { | Boxed v -> if is-int v then v else 0 },
 )
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(bidir_code))
@@ -1215,17 +1206,15 @@ b1: Boxed (Int | String) = Boxed (if True { 10 } else { "ten" })
     // 6. P1 Occurrence typing: `not`, `and`, dead-branch diagnostic, Castagna
     //    structural subtraction, and `is-bytes`/`is-f64-array`/`is-regex`
     let occurrence_code = r#"
-not-narrow = (x: Int | String) -> if not (is-string x) {
+not-narrow = (x: Int | String) -> if not (is-string x) then
     x + 1
-} else {
+else
     str-len x
-}
 
-and-narrow = (x: Int | String) -> if and (is-string x) (str-len x > 2) {
+and-narrow = (x: Int | String) -> if and (is-string x) (str-len x > 2) then
     str-len x
-} else {
+else
     0
-}
 
 castagna-bool = (x: Bool | Int | String) -> match x {
     | True  -> 1
@@ -1246,13 +1235,12 @@ castagna-rec-tup = (x: { host: String, port: Int } | (Int, Int) | String) -> mat
     | s if is-string s -> str-len s
 }
 
-narrow-bytes = (x: Bytes | String) -> if is-bytes x { bytes-len x } else { str-len x }
-narrow-f64 = (x: F64Array | [Float]) -> if is-f64-array x { f64-len x } else { count x }
-narrow-rx = (x: Regex | String) -> if is-regex x {
+narrow-bytes = (x: Bytes | String) -> if is-bytes x then bytes-len x else str-len x
+narrow-f64 = (x: F64Array | [Float]) -> if is-f64-array x then f64-len x else count x
+narrow-rx = (x: Regex | String) -> if is-regex x then
     match regex-match x "123" { | Some m -> str-len m.text | None -> 0 }
-} else {
+else
     str-len x
-}
 
 (
     not-narrow 10,
@@ -1289,7 +1277,7 @@ narrow-rx = (x: Regex | String) -> if is-regex x {
 
     // Dead-branch diagnostic on impossible `is-bool` over `Int | String`
     let impossible_guard = r#"
-f = (x: Int | String) -> if is-bool x { 1 } else { 2 }
+f = (x: Int | String) -> if is-bool x then 1 else 2
 f 1
 "#;
     let dead_err = kikkoscript::typecheck_with_prelude(Source::source(impossible_guard))
@@ -1302,11 +1290,10 @@ f 1
 
     // `and` else-branch MUST NOT unsoundly narrow `x`
     let bad_and_else = r#"
-f = (x: Int | String) -> if and (is-string x) (str-len x > 0) {
+f = (x: Int | String) -> if and (is-string x) (str-len x > 0) then
     str-len x
-} else {
+else
     x + 1
-}
 f ""
 "#;
     assert!(
@@ -1373,7 +1360,7 @@ fn proptest_hybrid_b_soundness_fuzzer() {
                 format!("{} v", pred)
             };
             format!(
-                "v: {} = if {} {{ {} }} else {{ {} }}\nif {} {{ to-string v }} else {{ to-string v }}\n",
+                "v: {} = if {} then {} else {}\nif {} then to-string v else to-string v\n",
                 union_ty, cond, a, b, guard
             )
         });

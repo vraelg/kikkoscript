@@ -12,7 +12,7 @@ fn src(code: &str) -> std::sync::Arc<Source> {
 #[test]
 fn hybrid_b_catches_accidental_branch_mismatch_at_definition_site() {
     let buggy = r#"
-default-port = custom -> if custom { 443 } else { "8080" }
+default-port = custom -> if custom then 443 else "8080"
 default-port
 "#;
     let err = typecheck_with_prelude(src(buggy))
@@ -71,7 +71,7 @@ tls-str = match map-get "tls" facts {
 
     let mut session = Session::with_prelude().expect("prelude session");
     session
-        .eval_str("pick: (Bool -> Int | String) = f -> if f { 42 } else { \"ok\" }")
+        .eval_str("pick: (Bool -> Int | String) = f -> if f then 42 else \"ok\"")
         .expect("session eval");
     let inferred = session
         .type_of("pick")
@@ -82,7 +82,7 @@ tls-str = match map-get "tls" facts {
 #[test]
 fn hybrid_b_soundness_rejects_unnarrowed_operations_and_incomplete_matches() {
     let bad_arith = r#"
-pick: (Bool -> Int | String) = flag -> if flag { 42 } else { "oops" }
+pick: (Bool -> Int | String) = flag -> if flag then 42 else "oops"
 pick True + 1
 "#;
     assert!(
@@ -168,12 +168,12 @@ handle-rec = (x: { a: Int } | { b: String }) -> match x {
 }
 
 handle-tup = (x: (Int, Int) | (Int, String)) -> match x {
-    | (a, b) -> if is-int b { a + b } else { a + str-len b }
+    | (a, b) -> if is-int b then a + b else a + str-len b
 }
 
 handle-list = (x: [Int] | [String]) -> match x {
     | [] -> 0
-    | [h, .._] -> if is-int h { h } else { str-len h }
+    | [h, .._] -> if is-int h then h else str-len h
 }
 
 (
@@ -299,7 +299,7 @@ g = (x: Maybe (Bool | ()) | String) -> match x {
 
 h = (p: (Int | (), Int)) -> match p {
     | ((), b) -> b
-    | (n, b)  -> if is-int n { n + b } else { b }
+    | (n, b)  -> if is-int n then n + b else b
 }
 
 (g (Just True), g (Just ()), g Nothing, g "kikko", h ((), 7), h (35, 7))
@@ -352,7 +352,7 @@ match g { | Sink h -> h "boom" }
 
     let sound_sink = r#"
 type Sink a = | Sink (a -> Int)
-f: Sink (Int | String) = Sink (x -> if is-int x { x + 1 } else { str-len x })
+f: Sink (Int | String) = Sink (x -> if is-int x then x + 1 else str-len x)
 g: Sink Int = f
 match g { | Sink h -> h 41 }
 "#;
@@ -379,7 +379,7 @@ bad
 type Box a = | Box a
 b: Box Int = Box 42
 w: Box (Int | String) = b
-match w { | Box v -> if is-int v { v } else { str-len v } }
+match w { | Box v -> if is-int v then v else str-len v }
 "#;
     assert_eq!(
         typecheck_with_prelude(src(sound_box))

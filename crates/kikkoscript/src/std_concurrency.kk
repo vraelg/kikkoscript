@@ -204,7 +204,7 @@ std = mod {
 
             wake-signal = (key, wake-all-flag) -> match map-get key waiters {
                 | None -> ()
-                | Some ws -> if wake-all-flag {
+                | Some ws -> if wake-all-flag then {
                     waiters := map-dissoc key waiters
                     push-ready-all ws
                 } else {
@@ -214,7 +214,7 @@ std = mod {
                             ()
                         }
                         | [first-w, ..rest-w] -> {
-                            if is-empty rest-w {
+                            if is-empty rest-w then {
                                 waiters := map-dissoc key waiters
                             } else {
                                 waiters := map-assoc key rest-w waiters
@@ -243,7 +243,7 @@ std = mod {
                 | Task-Cancelled () -> ()
             }
 
-            cancel-by-id = target-id -> if set-has target-id done-ids {
+            cancel-by-id = target-id -> if set-has target-id done-ids then {
                 ()
             } else {
                 kept-front = filter ((tid, _) -> tid != target-id) ready-front
@@ -301,7 +301,7 @@ std = mod {
                 }
                 # Loop until both `ready` and `waiters` are empty so any task woken
                 # or enqueued during cancellation teardown is also cancelled.
-                drain-until-empty = () -> if and (ready-is-empty ()) (map-count waiters == 0) {
+                drain-until-empty = () -> if and (ready-is-empty ()) (map-count waiters == 0) then {
                     ()
                 } else {
                     pending-front = ready-front
@@ -321,7 +321,7 @@ std = mod {
 
             handle-step = (cur-id, step) -> match step {
                 | Coop-Step-Done    -> wake-waiters cur-id
-                | Coop-Step-Aborted -> if cur-id == 0 {
+                | Coop-Step-Aborted -> if cur-id == 0 then {
                     root-cancelled := True
                     wake-waiters cur-id
                     cancel-all ()
@@ -346,7 +346,7 @@ std = mod {
                     })
                     handle-step (cur-id, k-id child-id)
                 }
-                | Coop-Step-Wait (target-id, k) -> if set-has target-id done-ids {
+                | Coop-Step-Wait (target-id, k) -> if set-has target-id done-ids then {
                     handle-step (cur-id, k Coop-Continue)
                 } else {
                     existing = match map-get target-id waiters {
@@ -356,7 +356,7 @@ std = mod {
                     waiters := map-assoc target-id [..existing, (cur-id, k)] waiters
                     ()
                 }
-                | Coop-Step-Cancel (target-id, k-sig) -> if target-id == cur-id {
+                | Coop-Step-Cancel (target-id, k-sig) -> if target-id == cur-id then {
                     when (cur-id == 0) {
                         root-cancelled := True
                     }
@@ -365,7 +365,7 @@ std = mod {
                     when (cur-id == 0) {
                         cancel-all ()
                     }
-                } else if target-id == 0 {
+                } else if target-id == 0 then {
                     root-cancelled := True
                     cancel-by-id 0
                     drain-cancel (k-sig Coop-Abort)
@@ -390,7 +390,7 @@ std = mod {
             }
 
             sched-loop = () -> match pop-ready () {
-                | None -> if map-count waiters > 0 {
+                | None -> if map-count waiters > 0 then {
                     cancel-all ()
                     raise (Scope-Deadlock {
                         message: "All remaining tasks in `scope` are mutually blocked on `await` or queues",
@@ -410,7 +410,7 @@ std = mod {
                 | Some err -> raise err
                 | None     -> match root-result {
                     | Some val -> val
-                    | None     -> if root-cancelled {
+                    | None     -> if root-cancelled then {
                         raise (Task-Cancelled ())
                     } else {
                         raise (Scope-Aborted {
@@ -472,7 +472,7 @@ std = mod {
                     cancel-task s t-b
                     val
                 }
-                | None -> if cancelled-count >= 2 {
+                | None -> if cancelled-count >= 2 then {
                     raise (Task-Cancelled ())
                 } else {
                     s.park done-sig
@@ -498,11 +498,11 @@ std = mod {
             mut closed = False
             {
                 send: item -> {
-                    go = () -> if closed {
+                    go = () -> if closed then {
                         raise (Queue-Closed {
                             message: "Cannot send to a closed queue",
                         })
-                    } else if len < cap {
+                    } else if len < cap then {
                         b = back
                         back := []
                         back := [..b, item]
@@ -531,7 +531,7 @@ std = mod {
                                 s.wake not-full
                                 Some item
                             }
-                            | [] -> if closed {
+                            | [] -> if closed then {
                                 None
                             } else {
                                 s.park not-empty

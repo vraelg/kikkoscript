@@ -4,7 +4,7 @@ use crate::{
     compiler::syntax::Syntax,
     construct::{
         symbol::SharedSymbol,
-        tree::{Base, BinOp, HandleArm, Lambda, MatchArm, Pattern, RestartArm, Sugar, TypeExpr, AST, CST},
+        tree::{Base, BinOp, HandleArm, Lambda, MatchArm, RestartArm, Sugar, TypeExpr, AST, CST},
     },
 };
 
@@ -12,24 +12,14 @@ const MAX_DESUGAR_DEPTH: usize = 256;
 
 pub struct Desugarer {
     depth: usize,
-    pipe_counter: usize,
 }
 
 type SharedBase<T> = Base<Spanned<T>, SharedSymbol>;
 
 impl Desugarer {
     pub fn desugar(ast: Spanned<AST>) -> Result<Spanned<CST>, Syntax> {
-        let mut d = Desugarer {
-            depth: 0,
-            pipe_counter: 0,
-        };
+        let mut d = Desugarer { depth: 0 };
         d.walk(ast)
-    }
-
-    fn fresh_pipe_sym(&mut self) -> SharedSymbol {
-        let sym = SharedSymbol(usize::MAX - self.pipe_counter);
-        self.pipe_counter += 1;
-        sym
     }
 
     fn walk(&mut self, ast: Spanned<AST>) -> Result<Spanned<CST>, Syntax> {
@@ -326,43 +316,7 @@ impl Desugarer {
                 span,
             )),
             Sugar::Comp(arg, fun) => {
-                let lhs = self.walk(*arg)?;
-                let rhs = self.walk(*fun)?;
-                let mut hole_spans: Vec<Span> = Vec::new();
-                collect_pipe_holes(&rhs, &mut hole_spans);
-                match hole_spans.len() {
-                    0 => Ok(CST::Base(Base::call(rhs, lhs))),
-                    1 => {
-                        // Pure literal LHS can be substituted directly without a
-                        // temporary binding so Castagna singleton literal types
-                        // (`"a" |> eq-tag (_, "a")`) remain exact. Every other
-                        // expression is bound first in a lexical block to preserve
-                        // strict left-to-right effect order with zero closure cost.
-                        if matches!(lhs.item, CST::Base(Base::Lit(_))) {
-                            Ok(subst_pipe_hole(rhs, &lhs).item)
-                        } else {
-                            let tmp_sym = self.fresh_pipe_sym();
-                            let lhs_span = lhs.span.clone();
-                            let tmp_ref = Spanned::new(
-                                CST::Base(Base::Symbol(tmp_sym)),
-                                hole_spans[0].clone(),
-                            );
-                            let substituted = subst_pipe_hole(rhs, &tmp_ref);
-                            let bind_stmt = Spanned::new(
-                                CST::Base(Base::assign(
-                                    Spanned::new(Pattern::Symbol(tmp_sym), lhs_span.clone()),
-                                    lhs,
-                                )),
-                                lhs_span,
-                            );
-                            Ok(CST::Base(Base::Block(vec![bind_stmt, substituted])))
-                        }
-                    }
-                    _ => Err(Syntax::error(
-                        "Pipe target contains more than one `_` placeholder; use an explicit lambda (e.g. `x |> (v -> f (v, v))`) to reference the piped value multiple times",
-                        &hole_spans[1],
-                    )),
-                }
+                Ok(CST::Base(Base::call(self.walk(*fun)?, self.walk(*arg)?)))
             }
             Sugar::Field(_, _) => Err(Syntax::error(
                 "Unexpected unlowered field access expression",
@@ -378,124 +332,4 @@ impl Desugarer {
             )),
         }
     }
-}
-
-/// Collects direct expression-position `_` placeholder holes inside the RHS of
-/// a `|>` pipeline step without crossing nested lambda, module, handler,
-/// defer, or match-arm scope boundaries.
-fn collect_pipe_holes(node: &Spanned<CST>, out: &mut Vec<Span>) {
-    match &node.item {
-        CST::Base(Base::Wildcard) => out.push(node.span.clone()),
-        CST::Base(Base::Call(f, a)) => {
-            collect_pipe_holes(f, out);
-            collect_pipe_holes(a, out);
-        }
-        CST::Base(Base::Tuple(xs)) | CST::Base(Base::List(xs)) => {
-            for x in xs {
-                collect_pipe_holes(x, out);
-            }
-        }
-        CST::Base(Base::Record(fields)) => {
-            for (_, v) in fields {
-                collect_pipe_holes(v, out);
-            }
-        }
-        CST::Base(Base::RecordUpdate(base, fields)) => {
-            collect_pipe_holes(base, out);
-            for (_, v) in fields {
-                collect_pipe_holes(v, out);
-            }
-        }
-        CST::Base(Base::Field(rec, _))
-        | CST::Base(Base::UnaryOp(_, rec))
-        | CST::Base(Base::TypeAscribe(rec, _))
-        | CST::Base(Base::Raise(rec))
-        | CST::Base(Base::Warn(rec)) => collect_pipe_holes(rec, out),
-        CST::Base(Base::BinOp(_, l, r)) => {
-            collect_pipe_holes(l, out);
-            collect_pipe_holes(r, out);
-        }
-        CST::Base(Base::If(c, t, e)) => {
-            collect_pipe_holes(c, out);
-            collect_pipe_holes(t, out);
-            collect_pipe_holes(e, out);
-        }
-        CST::Base(Base::Match(scrut, _)) => {
-            collect_pipe_holes(scrut, out);
-        }
-        CST::Base(Base::Block(stmts)) if stmts.len() == 1 => {
-            collect_pipe_holes(&stmts[0], out);
-        }
-        _ => {}
-    }
-}
-
-/// Substitutes the single verified `_` placeholder hole in `node` with
-/// `replacement` (matching the exact traversal boundary of `collect_pipe_holes`).
-fn subst_pipe_hole(node: Spanned<CST>, replacement: &Spanned<CST>) -> Spanned<CST> {
-    let span = node.span;
-    let item = match node.item {
-        CST::Base(Base::Wildcard) => return replacement.clone(),
-        CST::Base(Base::Call(f, a)) => CST::Base(Base::call(
-            subst_pipe_hole(*f, replacement),
-            subst_pipe_hole(*a, replacement),
-        )),
-        CST::Base(Base::Tuple(xs)) => CST::Base(Base::Tuple(
-            xs.into_iter()
-                .map(|x| subst_pipe_hole(x, replacement))
-                .collect(),
-        )),
-        CST::Base(Base::List(xs)) => CST::Base(Base::List(
-            xs.into_iter()
-                .map(|x| subst_pipe_hole(x, replacement))
-                .collect(),
-        )),
-        CST::Base(Base::Record(fields)) => CST::Base(Base::Record(
-            fields
-                .into_iter()
-                .map(|(k, v)| (k, subst_pipe_hole(v, replacement)))
-                .collect(),
-        )),
-        CST::Base(Base::RecordUpdate(base, fields)) => CST::Base(Base::RecordUpdate(
-            Box::new(subst_pipe_hole(*base, replacement)),
-            fields
-                .into_iter()
-                .map(|(k, v)| (k, subst_pipe_hole(v, replacement)))
-                .collect(),
-        )),
-        CST::Base(Base::Field(rec, name)) => {
-            CST::Base(Base::field(subst_pipe_hole(*rec, replacement), name))
-        }
-        CST::Base(Base::UnaryOp(op, e)) => {
-            CST::Base(Base::unary_op(op, subst_pipe_hole(*e, replacement)))
-        }
-        CST::Base(Base::TypeAscribe(e, ty)) => {
-            CST::Base(Base::TypeAscribe(Box::new(subst_pipe_hole(*e, replacement)), ty))
-        }
-        CST::Base(Base::Raise(e)) => {
-            CST::Base(Base::Raise(Box::new(subst_pipe_hole(*e, replacement))))
-        }
-        CST::Base(Base::Warn(e)) => {
-            CST::Base(Base::Warn(Box::new(subst_pipe_hole(*e, replacement))))
-        }
-        CST::Base(Base::BinOp(op, l, r)) => CST::Base(Base::binop(
-            op,
-            subst_pipe_hole(*l, replacement),
-            subst_pipe_hole(*r, replacement),
-        )),
-        CST::Base(Base::If(c, t, e)) => CST::Base(Base::if_expr(
-            subst_pipe_hole(*c, replacement),
-            subst_pipe_hole(*t, replacement),
-            subst_pipe_hole(*e, replacement),
-        )),
-        CST::Base(Base::Match(scrut, arms)) => {
-            CST::Base(Base::match_expr(subst_pipe_hole(*scrut, replacement), arms))
-        }
-        CST::Base(Base::Block(mut stmts)) if stmts.len() == 1 => {
-            let only = subst_pipe_hole(stmts.pop().unwrap(), replacement);
-            CST::Base(Base::Block(vec![only]))
-        }
-        other => other,
-    };
-    Spanned::new(item, span)
 }
