@@ -161,9 +161,12 @@ impl Parser {
             });
         }
         let pattern = self.ast_to_pattern(left)?;
-        self.binop(pattern, trees, trees_idx, false, ResOp::Lambda, |l, r| {
-            AST::Lambda(Lambda::new(l, r))
-        })
+        *trees_idx += 1; // move past `->`
+        // Allow pipe chains inside unparenthesized lambda bodies (`x -> x |> f |> g`)
+        // while still terminating before `,` (`Prec::Pair`) so `(x -> x |> f, y)` works.
+        let right = self.expr(trees, trees_idx, Prec::Compose)?;
+        let combined = Span::combine(&pattern.span, &right.span);
+        Ok(Spanned::new(AST::Lambda(Lambda::new(pattern, right)), combined))
     }
 
     /// Parses an immutable lexical binding (`pattern = expr`), associates right.

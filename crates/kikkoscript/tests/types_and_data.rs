@@ -2570,6 +2570,11 @@ m = mod {
     exported = [1, 2, 3] |> map (_, inc)
 }
 
+# Unparenthesized lambda body containing `|>` chain (including inside tuples)
+pipe-fn = xs -> xs |> filter (_, is-even) |> map (_, inc)
+(fn-a, fn-b) = (x -> x |> inc, y -> y |> dec)
+fn-pipe-res = (pipe-fn [1, 2, 3, 4], fn-a 9, fn-b 9)
+
 (
     top-score,
     cfg,
@@ -2585,6 +2590,7 @@ m = mod {
     mac-res,
     lit-pipe,
     m.exported,
+    fn-pipe-res,
 )
 "#;
     let (closure, _) = compile_with_prelude_checked(Source::source(src))
@@ -2617,6 +2623,11 @@ m = mod {
             Data::Integer(42),
             Data::Boolean(true),
             Data::list(vec![Data::Integer(2), Data::Integer(3), Data::Integer(4)]),
+            Data::tuple(vec![
+                Data::list(vec![Data::Integer(3), Data::Integer(5)]),
+                Data::Integer(10),
+                Data::Integer(8),
+            ]),
         ])
     );
 

@@ -1677,6 +1677,69 @@ x + y
     );
 }
 
+#[test]
+fn learn_x_in_y_minutes_rust_crate_condition_restart_example() {
+    use kikkoscript::{Data, Effect, Host, Inject, ResumeSignal};
+
+    #[derive(Debug, PartialEq, Inject)]
+    struct ServiceSpec {
+        service_name: String,
+        listen_port: i64,
+        secret_uri: String,
+    }
+
+    #[derive(Effect, Debug, Clone)]
+    #[effect(name = "Fetch-Secret")]
+    struct FetchSecret {
+        key_name: String,
+    }
+
+    fn eval_policy(script: &str, strict_prod: bool) -> Result<ServiceSpec, kikkoscript::HostError> {
+        let mut host = Host::sandbox(200_000)
+            .with_fn("slugify", |s: String| Ok(s.to_lowercase()))
+            .on_effect::<FetchSecret, String, _>(|req| Ok(format!("vault://{}", req.key_name)))
+            .on_warning(|_eff| Ok(ResumeSignal::Value(Data::Unit)))
+            .on_condition(move |eff| {
+                if !strict_prod && eff.restarts().iter().any(|r| r == "use-value") {
+                    Some(Ok(ResumeSignal::InvokeRestart(
+                        "use-value".into(),
+                        Data::Integer(8080),
+                    )))
+                } else {
+                    None
+                }
+            });
+
+        host.eval_str_as(script)
+    }
+
+    let script = r#"
+effect Fetch-Secret
+type Port = Int where n -> and (n >= 1) (n <= 65535)
+
+port: Port = 99999
+token = Fetch-Secret { key-name: "edge-api" }
+{ service-name: slugify "Edge-Gateway", listen-port: port, secret-uri: token }
+"#;
+
+    let dev = eval_policy(script, false).expect("dev mode must patch port in place via use-value");
+    assert_eq!(
+        dev,
+        ServiceSpec {
+            service_name: "edge-gateway".into(),
+            listen_port: 8080,
+            secret_uri: "vault://edge-api".into(),
+        }
+    );
+
+    let prod_err = eval_policy(script, true).expect_err("strict prod mode must abort on bad port");
+    assert!(
+        prod_err.to_string().contains("Contract-Failed"),
+        "expected Contract-Failed in strict prod mode, got: {}",
+        prod_err
+    );
+}
+
 
 
 
