@@ -715,16 +715,18 @@ total = items
     #[test]
     fn formats_interpolated_strings_and_heredocs_idempotently() {
         let src = r#"name = "world"
+raw = 'don\'t interpolate #{name} or \n'
 msg = "hello #{name}, nested #{"ok #{1 + 2}"}!"
 doc = Q:to/END/
   line 1
     line 2
   END
-(msg, doc)
+(raw, msg, doc)
 "#;
         let once = format_source(src).expect("format interpolated strings and heredocs");
         let twice = format_source(&once).expect("second pass must succeed");
         assert_eq!(once, twice, "formatting interpolated strings and heredocs must be idempotent");
+        assert!(once.contains(r#"raw = 'don\'t interpolate #{name} or \n'"#));
         assert!(once.contains(r#""hello #{name}, nested #{"ok #{1 + 2}"}!""#));
         assert!(once.contains("Q:to/END/"));
 

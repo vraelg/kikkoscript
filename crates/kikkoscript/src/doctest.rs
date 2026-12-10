@@ -235,7 +235,9 @@ pub fn extract_markdown_doctests(markdown: &str) -> Vec<DocTest> {
 /// `QQ{...}`, `Qx{...}`, `QQx{...}`, `Q(...)`, `Q<...>`), or heredocs
 /// (`Q:to/DELIM/`, `QQ:to/DELIM/`) via the shared lexer quote scanner.
 pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
-    use crate::compiler::lex::{find_interpolation_close, scan_raku_quote_span};
+    use crate::compiler::lex::{
+        find_interpolation_close, scan_raku_quote_span, scan_single_quoted_string_end,
+    };
 
     let mut out = Vec::new();
     let mut block: Vec<(usize, &str)> = Vec::new();
@@ -313,6 +315,22 @@ pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
                 in_str = true;
                 i += cl;
                 continue;
+            }
+            if ch == '\'' {
+                match scan_single_quoted_string_end(source, i, bytes.len()) {
+                    Some(end_off) if end_off > line_end => {
+                        jumped_to = Some(end_off);
+                        break;
+                    }
+                    Some(end_off) => {
+                        i = end_off;
+                        continue;
+                    }
+                    None => {
+                        jumped_to = Some(bytes.len());
+                        break;
+                    }
+                }
             }
             if ch == '#' {
                 break;
@@ -695,6 +713,13 @@ msg = "first line with π
 1 + \"bad\"
 ```
 last line"
+
+raw-msg = 'single-quoted line
+## also not a doc comment
+```kk
+1 + "bad-single"
+```
+end\'s here'
 "#;
         let extracted = extract_kk_doc_comment_tests(kk);
         assert_eq!(extracted.len(), 1);

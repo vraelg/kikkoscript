@@ -14,6 +14,82 @@ fn eval_kk(code: &str) -> Data {
 }
 
 #[test]
+fn raku_single_quoted_strings_minimal_escapes_interp_nesting_and_singletons() {
+    let code = r#"
+empty = ''
+plain = 'hello world'
+no-interp = '#{1 + 2} #{= x =} "quotes"'
+apostrophe = 'don\'t stop'
+backslash = 'a\\b'
+trailing-bs = 'end\\'
+mixed-esc = 'a\\\'b'
+verbatim-esc = 'C:\new\tab\d+\x41\u{41}'
+multiline = 'line1
+line2'
+in-interp = "val=#{ 'a}b' }"
+in-custom-interp = "val=#{= 'a=}b' =}"
+
+# Single-quoted literals also work seamlessly as Castagna singleton types & patterns.
+is-ok-tag: ([&] ('ok' -> True) ((String & not 'ok') -> False)) = s -> match s {
+    | 'ok' -> True
+    | _    -> False
+}
+t: True = is-ok-tag 'ok'
+f: False = is-ok-tag 'no'
+
+(
+    empty,
+    plain,
+    no-interp,
+    apostrophe,
+    backslash,
+    trailing-bs,
+    mixed-esc,
+    verbatim-esc,
+    multiline,
+    in-interp,
+    in-custom-interp,
+    t,
+    f,
+)
+"#;
+    let ty = typecheck_with_prelude(Source::source(code))
+        .expect("single-quoted string program must type-check");
+    assert!(ty.effects.is_empty());
+    assert_eq!(
+        eval_kk(code),
+        Data::tuple(vec![
+            Data::string(""),
+            Data::string("hello world"),
+            Data::string("#{1 + 2} #{= x =} \"quotes\""),
+            Data::string("don't stop"),
+            Data::string("a\\b"),
+            Data::string("end\\"),
+            Data::string("a\\'b"),
+            Data::string("C:\\new\\tab\\d+\\x41\\u{41}"),
+            Data::string("line1\nline2"),
+            Data::string("val=a}b"),
+            Data::string("val=a=}b"),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ])
+    );
+
+    // Unterminated single-quoted strings (including escaped closing quote) must fail cleanly.
+    for bad in ["'unterminated", "'escaped \\'", "'triple \\\\\\'"] {
+        let err = typecheck_with_prelude(Source::source(bad))
+            .expect_err(&format!("unterminated `{}` must fail lexing", bad))
+            .to_string();
+        assert!(
+            err.contains("single-quoted string"),
+            "expected clear single-quoted error for `{}`, got:\n{}",
+            bad,
+            err
+        );
+    }
+}
+
+#[test]
 fn match_guards_semantics_exhaustiveness_and_typechecking() {
     let code = r#"
 classify = n -> match n {

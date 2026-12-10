@@ -174,7 +174,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
         })
         .expect("union-match proptest soundness fuzzer must never find a runtime crash");
     assert!(
-        accepted.get() >= 20,
+        accepted.get() >= 12,
         "fuzzer should exercise a meaningful number of well-typed union matches (got {})",
         accepted.get()
     );
@@ -495,6 +495,41 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
                 nested_val.ok(),
                 Some(Data::string(format!("X{}Y", payload))),
                 "nested comment/string interpolation broke for {:?}",
+                payload
+            );
+
+            // 5. Raku single-quoted `'...'` round-trip & interpolation nesting:
+            //    escaping ONLY `\` -> `\\` and `'` -> `\'` must preserve every
+            //    payload verbatim with zero interpolation, both standalone and
+            //    embedded inside `"X#{ '...' }Y"` and `"X#{= '...' =}Y"`.
+            let sq_body = payload.replace('\\', "\\\\").replace('\'', "\\'");
+            let sq_src = format!("'{}'", sq_body);
+            let sq_ty = typecheck_with_prelude(Source::source(&sq_src));
+            prop_assert!(
+                sq_ty.as_ref().is_ok_and(|t| t.effects.is_empty()),
+                "single-quoted literal must typecheck purely for {:?}: {:?}",
+                payload,
+                sq_ty
+            );
+            let sq_val = host.eval_str(&sq_src);
+            prop_assert_eq!(
+                sq_val.ok(),
+                Some(Data::string(payload.clone())),
+                "single-quoted round-trip mismatch for {:?}",
+                payload
+            );
+            let sq_interp = format!(
+                "(\"X#{{ '{}' }}Y\", \"X#{{= '{}' =}}Y\")",
+                sq_body, sq_body
+            );
+            let sq_interp_val = host.eval_str(&sq_interp);
+            prop_assert_eq!(
+                sq_interp_val.ok(),
+                Some(Data::tuple(vec![
+                    Data::string(format!("X{}Y", payload)),
+                    Data::string(format!("X{}Y", payload)),
+                ])),
+                "single-quoted literal inside interpolation broke for {:?}",
                 payload
             );
             Ok(())

@@ -79,11 +79,12 @@ assert-eq (1.0 / 3.0 + 1.0 / 6.0, 0.5)
 assert-eq ((and False (1 / 0 == 0)), False)
 assert-eq ((if-not (is-zero 0) { "no" } { "yes" }), "yes")
 
-# Strings: recursive `#{expr}` and custom `#{= expr =}` interpolation, `\xHH`, `\u{...}`.
-host = "kikko"
-assert-eq ("#{host}:#{port + 1}", "kikko:8081")
-assert-eq ("v=#{= ({ n: 40 }).n + 2 =}", "v=42")
-assert-eq ("\#{raw}", "#" + "{raw}")
+# Strings: `"..."` supports recursive `#{expr}` / `#{= expr =}` interpolation, `\xHH`, `\u{...}`.
+# Raku-style `'...'` is verbatim (zero interpolation; only `\'` and `\\` escape).
+host = 'kikko'
+assert-eq ("#{host}:#{port + 1}", 'kikko:8081')
+assert-eq ("v=#{= ({ n: 40 }).n + 2 =}", 'v=42')
+assert-eq ('don\'t interpolate #{host} or \n', "don't interpolate \#{host} or \\n")
 
 # Raku-style quoting: indented raw `Q:to/DELIM/` and interpolated `QQ:to/DELIM/`
 # strip the closing delimiter's leading indentation.

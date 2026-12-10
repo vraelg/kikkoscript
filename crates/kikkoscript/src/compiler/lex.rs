@@ -307,6 +307,45 @@ impl Lexer {
         ))
     }
 
+    /// Lexes a Raku-style single-quoted string literal (`'...'`).
+    ///
+    /// Performs zero interpolation (`#{...}` is kept verbatim) and recognizes
+    /// only the minimal escapes `\'` (literal `'`) and `\\` (literal `\`);
+    /// every other backslash sequence (such as `\n`, `\t`, `\d`, or Windows
+    /// paths) is preserved literally.
+    fn single_quoted_string(&self) -> Result<(Token, usize), Syntax> {
+        let mut pos = self.index + 1; // skip opening '\''
+        let mut string = String::new();
+        let bytes = self.source.contents.as_bytes();
+
+        while pos < self.end {
+            match bytes[pos] {
+                b'\\' => {
+                    if pos + 1 < self.end && matches!(bytes[pos + 1], b'\'' | b'\\') {
+                        string.push(bytes[pos + 1] as char);
+                        pos += 2;
+                    } else {
+                        string.push('\\');
+                        pos += 1;
+                    }
+                }
+                b'\'' => {
+                    return Ok((Token::Lit(Lit::String(string)), (pos + 1) - self.index));
+                }
+                _ => {
+                    let c = self.source.contents[pos..self.end].chars().next().unwrap();
+                    string.push(c);
+                    pos += c.len_utf8();
+                }
+            }
+        }
+
+        Err(Syntax::error(
+            "Unexpected end of source while parsing single-quoted string literal",
+            &Span::point(&self.source, pos),
+        ))
+    }
+
     /// Lookahead check for whether the string literal starting at `self.index`
     /// contains an unescaped `#{` interpolation splice.
     fn string_has_interpolation(&self) -> bool {
@@ -1279,8 +1318,9 @@ impl Lexer {
                 }
             }
 
-            // String
+            // String (double-quoted with escapes/interpolation, or Raku single-quoted)
             '"' => self.string()?,
+            '\'' => self.single_quoted_string()?,
 
             // TODO: choose characters for operator set
             // don't have both a list and `is_ascii_punctuation`
@@ -1536,6 +1576,13 @@ fn find_interpolation_close_inner(
             } else {
                 match c {
                     '"' => in_str = true,
+                    '\'' => match scan_single_quoted_string_end(contents, cur, limit) {
+                        Some(end_off) => {
+                            cur = end_off;
+                            continue;
+                        }
+                        None => return Err((0, 2)),
+                    },
                     '#' => in_comment = true,
                     '{' => depth += 1,
                     '}' => depth -= 1,
@@ -1605,6 +1652,13 @@ fn find_interpolation_close_inner(
             let c = contents[cur..limit].chars().next().unwrap();
             match c {
                 '"' => in_str = true,
+                '\'' => match scan_single_quoted_string_end(contents, cur, limit) {
+                    Some(end_off) => {
+                        cur = end_off;
+                        continue;
+                    }
+                    None => return Err((eq_count, 2 + eq_count)),
+                },
                 '#' => in_comment = true,
                 _ => {}
             }
@@ -1612,6 +1666,35 @@ fn find_interpolation_close_inner(
         }
         Err((eq_count, 2 + eq_count))
     }
+}
+
+/// Scans a Raku-style single-quoted string literal (`'...'`, verbatim except
+/// `\'` and `\\`, zero interpolation) starting at byte offset `start` (which
+/// must point to `'`) within `limit`, returning the byte offset immediately
+/// after the closing `'` or `None` if unterminated.
+pub fn scan_single_quoted_string_end(contents: &str, start: usize, limit: usize) -> Option<usize> {
+    let bytes = contents.as_bytes();
+    if start >= limit || bytes[start] != b'\'' {
+        return None;
+    }
+    let mut pos = start + 1;
+    while pos < limit {
+        match bytes[pos] {
+            b'\\' => {
+                if pos + 1 < limit && matches!(bytes[pos + 1], b'\'' | b'\\') {
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            b'\'' => return Some(pos + 1),
+            _ => {
+                let ch = contents[pos..limit].chars().next().unwrap();
+                pos += ch.len_utf8();
+            }
+        }
+    }
+    None
 }
 
 /// Finds the closing delimiter of a Raku-style quote starting at `body_start`

@@ -3,7 +3,9 @@ use std::io::{self, BufRead, Write};
 use kikkoscript::{kernel, Data, RaisedEffect, ResumeSignal, Session, Source};
 
 fn is_balanced(input: &str) -> bool {
-    use kikkoscript::compiler::lex::{find_interpolation_close, scan_raku_quote_span};
+    use kikkoscript::compiler::lex::{
+        find_interpolation_close, scan_raku_quote_span, scan_single_quoted_string_end,
+    };
 
     // Track nested string / interpolation contexts on a small state stack so
     // `"hello #{"world"}"`, `#{= expr =}`, `Q:to/END/`, `QQ:to/END/`, `Q{...}`,
@@ -69,6 +71,15 @@ fn is_balanced(input: &str) -> bool {
             in_str = true;
             i += cl;
             continue;
+        }
+        if ch == '\'' {
+            match scan_single_quoted_string_end(input, i, bytes.len()) {
+                Some(end_off) => {
+                    i = end_off;
+                    continue;
+                }
+                None => return false,
+            }
         }
         match ch {
             '(' | '{' | '[' => overall_depth += 1,
@@ -316,6 +327,11 @@ mod tests {
         assert!(is_balanced("rx = Qr{={ a } b }=}"));
         assert!(!is_balanced("\"x=#{= { a: 1 }\""));
         assert!(is_balanced("\"x=#{= ({ a: 1 }).a =}\""));
+        assert!(!is_balanced("s = 'unclosed { brace"));
+        assert!(!is_balanced("s = 'escaped \\'"));
+        assert!(is_balanced("s = 'don\\'t close { brace'"));
+        assert!(is_balanced("s = 'trailing backslash \\\\'"));
+        assert!(is_balanced("s = \"interp=#{ 'a}b' }\""));
     }
 
     #[test]
