@@ -114,7 +114,7 @@ cfg: Map String Val = record-to-map { port: 443, host: "kikko", tls: True }
 describe-val = (v: Val) -> match v {
     | True  -> "true"
     | False -> "false"
-    | s if and (is-string s) (str-len s > 0) -> s
+    | s if is-string s and str-len s > 0 -> s
     | n if is-int n -> to-string n
     | _ -> "empty"
 }
@@ -131,7 +131,7 @@ assert-eq (pair-sum (10, "hi")) 12
 
 # `opaque type` module sealing and Nickel-style `where` boundary contracts
 net = mod {
-    opaque type Port = Int where n -> and (n >= 1) (n <= 65535)
+    opaque type Port = Int where n -> n >= 1 and n <= 65535
     make: (Int -> Port / <Condition>) = n -> n
     raw: (Port -> Int / {}) = p -> p + 0
 }

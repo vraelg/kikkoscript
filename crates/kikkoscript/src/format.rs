@@ -361,7 +361,12 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             } else {
                 let mut indent = delim_stack.last().map_or(0, |d| d.inner_indent);
                 if !prev_line_closed_eff_angle
-                    && should_continuation_indent(prev_line_last_tok, tok, &delim_stack)
+                    && should_continuation_indent(
+                        prev_line_last_tok,
+                        tok,
+                        tokens.get(idx + 1),
+                        &delim_stack,
+                    )
                 {
                     indent += 1;
                 }
@@ -531,12 +536,13 @@ fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
                     | ">"
                     | ">="
             )
-    ) || matches!(&tok.token, Token::Iden(kw) if matches!(kw.as_str(), "then" | "else"))
+    ) || matches!(&tok.token, Token::Iden(kw) if matches!(kw.as_str(), "then" | "else" | "and" | "or"))
 }
 
 fn should_continuation_indent(
     prev_line_last: Option<&RawToken<'_>>,
     curr: &RawToken<'_>,
+    next: Option<&RawToken<'_>>,
     delim_stack: &[OpenDelim],
 ) -> bool {
     if let Some(prev) = prev_line_last {
@@ -545,6 +551,12 @@ fn should_continuation_indent(
         }
     }
     if matches!(&curr.token, Token::Op(op) if op == "|>") {
+        return true;
+    }
+    // Multi-line leading `and` / `or` continuations (excluding record keys `and:` / `or:`).
+    if matches!(&curr.token, Token::Iden(kw) if matches!(kw.as_str(), "and" | "or"))
+        && !next.is_some_and(|n| matches!(&n.token, Token::Op(op) if op == ":"))
+    {
         return true;
     }
     // Multi-line ADT variants outside `{ ... }` (`type Tree a =\n    | Leaf a\n    | Branch ...`).
@@ -563,6 +575,8 @@ fn is_prefix_position(prev: Option<&RawToken<'_>>) -> bool {
                 name.as_str(),
                 "if" | "then"
                     | "else"
+                    | "and"
+                    | "or"
                     | "match"
                     | "raise"
                     | "warn"

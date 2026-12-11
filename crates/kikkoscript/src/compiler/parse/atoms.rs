@@ -194,9 +194,10 @@ impl Parser {
             other => vec![self.ast_to_pattern(Spanned::new(other, left.span))?],
         };
         *trees_idx += 1; // move past `->`
-        // Allow pipe chains inside unparenthesized lambda bodies (`x -> x |> f |> g`)
-        // while still terminating before `,` (`Prec::Pair`) so `(x -> x |> f, y)` works.
-        let mut body = self.expr(trees, trees_idx, Prec::Compose)?;
+        // Allow boolean chains and pipelines inside unparenthesized lambda bodies
+        // (`n -> n >= 1 and n <= 65535`, `x -> x |> f |> g`) while still terminating
+        // before `,` (`Prec::Pair`) so `(x -> x |> f, y)` works.
+        let mut body = self.expr(trees, trees_idx, Prec::Or)?;
         for pat in params.into_iter().rev() {
             let combined = Span::combine(&pat.span, &body.span);
             body = Spanned::new(AST::Lambda(Lambda::new(pat, body)), combined);

@@ -189,7 +189,7 @@ std = mod {
                 }
             }
 
-            ready-is-empty = () -> and (is-empty ready-front) (is-empty ready-back)
+            ready-is-empty = () -> is-empty ready-front and is-empty ready-back
 
             wake-waiters = tid -> {
                 done-ids := set-conj tid done-ids
@@ -301,7 +301,7 @@ std = mod {
                 }
                 # Loop until both `ready` and `waiters` are empty so any task woken
                 # or enqueued during cancellation teardown is also cancelled.
-                drain-until-empty = () -> if and (ready-is-empty ()) (map-count waiters == 0) then {
+                drain-until-empty = () -> if ready-is-empty () and map-count waiters == 0 then {
                     ()
                 } else {
                     pending-front = ready-front

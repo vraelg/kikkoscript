@@ -87,7 +87,7 @@ impl Parser {
             return Err(Syntax::error("Expected a condition after `if`", &kw_span));
         }
 
-        let cond = self.expr(trees, trees_idx, Prec::Compose)?;
+        let cond = self.expr(trees, trees_idx, Prec::Or)?;
 
         if *trees_idx >= trees.len()
             || !matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "then")
@@ -113,7 +113,7 @@ impl Parser {
             ));
         }
 
-        let then_branch = self.expr(trees, trees_idx, Prec::Compose)?;
+        let then_branch = self.expr(trees, trees_idx, Prec::Or)?;
 
         let (else_branch, end_span) = if *trees_idx < trees.len()
             && matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "else")
@@ -126,7 +126,7 @@ impl Parser {
                     &else_kw_span,
                 ));
             }
-            let branch = self.expr(trees, trees_idx, Prec::Compose)?;
+            let branch = self.expr(trees, trees_idx, Prec::Or)?;
             let span = branch.span.clone();
             (branch, span)
         } else {

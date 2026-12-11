@@ -410,7 +410,7 @@ type TomlVal =
 strip-quotes = s -> {
     t = str-trim s
     n = str-len t
-    if (and (n >= 2) (and (str-starts-with "\"" t) (str-ends-with "\"" t))) then
+    if n >= 2 and str-starts-with "\"" t and str-ends-with "\"" t then
         str-slice 1 (n - 1) t
     else
         raise (Parse-Error "Expected quoted string: #{t}")
@@ -589,7 +589,7 @@ type Json =
 jq-step = (node, seg) -> match node {
     | JObj m -> map-get seg m
     | JArr xs -> match parse-int seg {
-        | Ok idx -> if (and (idx >= 0) (idx < count xs)) then
+        | Ok idx -> if idx >= 0 and idx < count xs then
             Some (nth idx xs)
         else
             None
@@ -711,21 +711,21 @@ bonus = 5
 built = { host, port: port + 1, bonus }
 updated = { ..built, port, extra: False }
 
-# 3. Record pattern punning in lambdas, match arms, and match guards + inline `if and/or` macros.
+# 3. Record pattern punning in lambdas, match arms, and match guards + infix `and`/`or`.
 sum-fields = { host, port } -> "#{host}:#{port}"
 classify = rec -> match rec {
-    | { target, amount } if and (amount > 0) (target != "") -> "ok:#{target}:#{amount}"
-    | { target } if or (target == "boss") (target == "admin") -> "special:#{target}"
+    | { target, amount } if amount > 0 and target != "" -> "ok:#{target}:#{amount}"
+    | { target } if target == "boss" or target == "admin" -> "special:#{target}"
     | _ -> "skip"
 }
 
-# 4. Inline macros after `if`, `else`, and `defer` without extra parens.
+# 4. Infix `and`/`or` in `if` conditions and inline macros after `else` and `defer`.
 mut trace = []
 check-branch = (a, b, c) -> {
     defer when a { trace := [..trace, "cleaned"] }
-    if and a b then
+    if a and b then
         "both"
-    else if or b c then
+    else if b or c then
         "either"
     else if-not c "neither" "unreachable"
 }
@@ -841,8 +841,8 @@ guard-odd = even-or-zero 7
 spliced = with-preamble 2
 
 # 5. Inline macro expansion stops at `,` inside tuples and works on record field values.
-(fn-and, num) = (x -> and x True, 2)
-rec = { a: and True False, b: or False True }
+(fn-and, num) = (x -> if-not x False True, 2)
+rec = { a: if-not True True False, b: if-not False True False }
 
 (target, pun-res, guard-even, guard-odd, spliced, is-dollar-op, fn-and True, fn-and False, num, rec.a, rec.b)
 "#;
@@ -891,7 +891,7 @@ custom-ok = match regex-match custom-rx "x a{b} y" {
 }
 all-nums = "a12 b345 c6" |> regex-find-all (Qr:r{ <digit>+ }) |> map (m -> m.text)
 replaced = "p=80 q=443" |> regex-replace (Qr:r{ <digit>+ }) "X"
-is-rx-ok = and (is-regex kv-rx) (not (is-regex "not-a-regex"))
+is-rx-ok = is-regex kv-rx and not (is-regex "not-a-regex")
 
 # 2. Composable record grammars + Leijen spread inheritance + pure `Actions`
 base-grammar = {
@@ -1211,7 +1211,7 @@ not-narrow = (x: Int | String) -> if not (is-string x) then
 else
     str-len x
 
-and-narrow = (x: Int | String) -> if and (is-string x) (str-len x > 2) then
+and-narrow = (x: Int | String) -> if is-string x and str-len x > 2 then
     str-len x
 else
     0
@@ -1290,7 +1290,7 @@ f 1
 
     // `and` else-branch MUST NOT unsoundly narrow `x`
     let bad_and_else = r#"
-f = (x: Int | String) -> if and (is-string x) (str-len x > 0) then
+f = (x: Int | String) -> if is-string x and str-len x > 0 then
     str-len x
 else
     x + 1

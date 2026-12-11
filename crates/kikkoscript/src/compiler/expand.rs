@@ -522,7 +522,7 @@ impl Expander {
     /// - `if <macro> <args...> then ...` and match guards `| pat if <macro> <args...> -> ...`
     /// - `then <macro> <args...>` and `else <macro> <args...>`
     /// - `defer <macro> <args...>`
-    /// - RHS of `=`, `:=`, and `->` (e.g., `res = unless False { 42 }`, `f = x -> and x True`)
+    /// - RHS of `=`, `:=`, `:`, and `->` (e.g., `res = unless False { 42 }`, `f = x -> if-not x 0 1`)
     fn expand_inline_macros(
         &mut self,
         tokens: TokenTrees,
@@ -534,13 +534,13 @@ impl Expander {
         let mut i = 0;
 
         while i < lowered.len() {
-            // 1. `if <macro> <args...> ("then" | "->")`: unambiguous condition boundary
-            //    (handles both `if and a b then ...` and match guards `| x if and a b -> ...`).
+            // 1. `if <macro> <args...> ("then" | "->" | "and" | "or")`: unambiguous condition
+            //    boundary for inline macros inside `if` conditions and match guards.
             if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "if") && i + 1 < lowered.len() {
                 if let TokenTree::Iden(name) = &lowered[i + 1].item {
                     if let Some(macro_fn) = self.lookup(name) {
                         if let Some(end_rel) = lowered[i + 2..].iter().position(|t| {
-                            matches!(&t.item, TokenTree::Iden(kw) if kw == "then")
+                            matches!(&t.item, TokenTree::Iden(kw) if matches!(kw.as_str(), "then" | "and" | "or"))
                                 || matches!(&t.item, TokenTree::Op(op) if op == "->")
                         }) {
                             let end_idx = i + 2 + end_rel;
@@ -1172,7 +1172,7 @@ fn raw_span_union(nodes: &[RawTree], fallback: &Span) -> Span {
 }
 
 fn is_non_renameable(name: &str) -> bool {
-    name == "_" || name == "then" || name == "else" || ResIden::try_new(name).is_some()
+    matches!(name, "_" | "then" | "else" | "and" | "or") || ResIden::try_new(name).is_some()
 }
 
 /// Collects every macro-origin identifier that is introduced as a binding

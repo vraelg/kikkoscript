@@ -19,14 +19,6 @@ macro if-not = [cond, then-branch, else-branch] -> Form [
     Iden "if", cond, Iden "then", else-branch, Iden "else", then-branch,
 ]
 
-macro and = [left, right] -> Form [
-    Iden "if", left, Iden "then", right, Iden "else", Lit False,
-]
-
-macro or = [left, right] -> Form [
-    Iden "if", left, Iden "then", Lit True, Iden "else", right,
-]
-
 # --- Core Value Combinators & Numeric Helpers --------------------------------
 
 identity = value -> value

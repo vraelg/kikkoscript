@@ -223,7 +223,7 @@ bad
 #[test]
 fn boundary_contract_predicates_and_raku_regexes_enforce_and_recover() {
     let code = r#"
-type Port = Int where n -> and (n >= 1) (n <= 65535)
+type Port = Int where n -> n >= 1 and n <= 65535
 type Zip = String where Qr{ ^ \d ** 5 $ }
 type Code = String where Qr{ \h+ \d+ '.' }
 type Range = { lo: Int, hi: Int } where r -> r.lo <= r.hi
@@ -238,7 +238,7 @@ recovered = handle {
     bad
 } {
     | Contract-Failed { contract, value } ->
-        if and (contract == "Port") (value == 70000) then
+        if contract == "Port" and value == 70000 then
             invoke-restart ("use-value", 443)
         else
             invoke-restart ("use-value", 80)
@@ -379,7 +379,7 @@ ep-num = e -> match e { | Endpoint n -> n }
 fn opaque_boundary_contract_enforces_at_mod_boundary_and_keeps_external_consumers_pure() {
     let code = r#"
 net = mod {
-    opaque type Port = Int where n -> and (n >= 1) (n <= 65535)
+    opaque type Port = Int where n -> n >= 1 and n <= 65535
     make: (Int -> Port / <Condition>) = n -> n
     raw: (Port -> Int / {}) = p -> p + 0
 }
@@ -409,7 +409,7 @@ bad-fallback = handle {
     // Forging an opaque contract from a raw Int outside `net` must be rejected statically.
     let bad_forge = r#"
 net = mod {
-    opaque type Port = Int where n -> and (n >= 1) (n <= 65535)
+    opaque type Port = Int where n -> n >= 1 and n <= 65535
     make: (Int -> Port / <Condition>) = n -> n
 }
 bad: Port = 8080
@@ -423,7 +423,7 @@ bad
     // Transparent (non-opaque) contract exported from `mod` works outside `mod` too.
     let mod_transparent = r#"
 net = mod {
-    type Port = Int where n -> and (n >= 1) (n <= 65535)
+    type Port = Int where n -> n >= 1 and n <= 65535
     default-port: Port = 8080
 }
 recovered = handle {
@@ -508,7 +508,7 @@ type Non-Empty a = [a] where xs -> match xs {
 fn boundary_contracts_persist_across_repl_session_prompts() {
     let mut session = Session::with_prelude().expect("prelude session");
     session
-        .eval_str("type Port = Int where n -> and (n >= 1) (n <= 65535)")
+        .eval_str("type Port = Int where n -> n >= 1 and n <= 65535")
         .expect("declare Port contract");
     session
         .eval_str(r#"type Zip = String where Qr{ ^ \d ** 5 $ }"#)
@@ -545,7 +545,7 @@ handle {
 #[test]
 fn format_source_handles_opaque_type_and_where_contracts_idempotently() {
     let raw = r#"net = mod {
-opaque type Port = Int where n -> and (n >= 1) (n <= 65535)
+opaque type Port = Int where n -> n >= 1 and n <= 65535
 type Zip = String where Qr{ ^ \d ** 5 $ }
 make: (Int -> Port / <Condition>) = n -> n
 }
@@ -597,7 +597,7 @@ outer
 
     // 3. Named predicate function, regex variable, and shadowing immunity.
     let named_and_shadow = r#"
-valid-port = n -> and (n >= 1) (n <= 65535)
+valid-port = n -> n >= 1 and n <= 65535
 zip-rx = Qr{ ^ \d ** 5 $ }
 type Port = Int where valid-port
 type Zip = String where zip-rx

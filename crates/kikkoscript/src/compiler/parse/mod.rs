@@ -32,11 +32,15 @@ pub enum Prec {
     Assign,
     /// `,`
     Pair,
+    /// `or` (short-circuiting boolean disjunction)
+    Or,
+    /// `and` (short-circuiting boolean conjunction)
+    And,
     /// `|>`
     Compose,
     /// `->`
     Lambda,
-    /// Boolean logic.
+    /// Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`).
     Logic,
     /// `+`, `-`
     AddSub,
@@ -71,7 +75,9 @@ impl Prec {
         match self {
             Prec::None => Prec::Assign,
             Prec::Assign => Prec::Pair,
-            Prec::Pair => Prec::Compose,
+            Prec::Pair => Prec::Or,
+            Prec::Or => Prec::And,
+            Prec::And => Prec::Compose,
             Prec::Compose => Prec::Lambda,
             Prec::Lambda => Prec::Logic,
             Prec::Logic => Prec::AddSub,
@@ -249,7 +255,10 @@ impl Parser {
             entry.len() == 1
                 && matches!(
                     &entry[0].item,
-                    TokenTree::Iden(s) if s != "_" && ResIden::try_new(s).is_none()
+                    TokenTree::Iden(s)
+                        if s != "_"
+                            && !matches!(s.as_str(), "then" | "else" | "and" | "or")
+                            && ResIden::try_new(s).is_none()
                 )
         };
         let is_record_field = |entry: &[Spanned<TokenTree>]| {
@@ -461,6 +470,85 @@ impl Parser {
         res
     }
 
+    #[cold]
+    #[inline(never)]
+    fn prefix_keyword_error(iden: &str, span: &Span) -> Syntax {
+        if iden == "then" || iden == "else" {
+            Syntax::error(
+                &format!("Unexpected `{}` without a matching `if`", iden),
+                span,
+            )
+        } else {
+            Syntax::error(
+                &format!(
+                    "`{0}` is an infix operator (write `left {0} right` instead of prefix `{0} left right`)",
+                    iden
+                ),
+                span,
+            )
+        }
+    }
+
+    #[inline(never)]
+    fn parse_short_circuit_logic(
+        &mut self,
+        left: Spanned<AST>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        is_and: bool,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_str = if is_and { "and" } else { "or" };
+        let rhs_prec = if is_and {
+            Prec::And.left()
+        } else {
+            Prec::Or.left()
+        };
+        let mut operands = vec![left];
+        let mut kw_spans = Vec::new();
+        loop {
+            let kw_span = trees[*trees_idx].span.clone();
+            if self.depth + operands.len() >= MAX_PARSE_DEPTH {
+                return Err(Syntax::error(
+                    &format!(
+                        "Maximum expression nesting depth ({}) exceeded",
+                        MAX_PARSE_DEPTH
+                    ),
+                    &kw_span,
+                ));
+            }
+            *trees_idx += 1;
+            if *trees_idx >= trees.len() {
+                return Err(Syntax::error(
+                    &format!("Expected an expression after `{}`", kw_str),
+                    &kw_span,
+                ));
+            }
+            kw_spans.push(kw_span);
+            operands.push(self.expr(trees, trees_idx, rhs_prec)?);
+            if *trees_idx >= trees.len()
+                || !matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == kw_str)
+            {
+                break;
+            }
+        }
+        // Fold right-to-left so `a and b and c` / `a or b or c` lower to nested
+        // right-associative `Base::If` trees without recursing on the Rust stack,
+        // preserving strict left-to-right short-circuiting and chained occurrence narrowing.
+        let mut acc = operands.pop().unwrap();
+        for (lhs, kw_span) in operands.into_iter().rev().zip(kw_spans.into_iter().rev()) {
+            let combined = Span::combine(&lhs.span, &acc.span);
+            let node = if is_and {
+                let false_ast = Spanned::new(AST::Base(Base::Lit(Lit::Boolean(false))), kw_span);
+                AST::Base(Base::if_expr(lhs, acc, false_ast))
+            } else {
+                let true_ast = Spanned::new(AST::Base(Base::Lit(Lit::Boolean(true))), kw_span);
+                AST::Base(Base::if_expr(lhs, true_ast, acc))
+            };
+            acc = Spanned::new(node, combined);
+        }
+        Ok(acc)
+    }
+
     pub(super) fn expr_inner(
         &mut self,
         trees: &[Spanned<TokenTree>],
@@ -500,11 +588,11 @@ impl Parser {
                 )
             {
                 self.parse_type_decl(trees, trees_idx, true)?
-            } else if iden == "then" || iden == "else" {
-                return Err(Syntax::error(
-                    &format!("Unexpected `{}` without a matching `if`", iden),
-                    &trees[*trees_idx].span,
-                ));
+            } else if iden == "then"
+                || iden == "else"
+                || (!self.in_type_expr && (iden == "and" || iden == "or"))
+            {
+                return Err(Self::prefix_keyword_error(iden, &trees[*trees_idx].span));
             } else {
                 match ResIden::try_new(iden) {
                     Some(ResIden::Type) => self.parse_type_decl(trees, trees_idx, false)?,
@@ -696,6 +784,11 @@ impl Parser {
                     AST::Base(Base::binop(BinOp::GreaterEqual, l, r))
                 }),
             },
+
+            TokenTree::Iden(name) if !self.in_type_expr && (name == "and" || name == "or") => {
+                let is_and = name == "and";
+                self.parse_short_circuit_logic(left, trees, trees_idx, is_and)
+            }
 
             _ => self.call(left, trees, trees_idx),
         }
@@ -957,6 +1050,10 @@ impl Parser {
     /// being parsed.
     fn prec(&mut self, tree: &Spanned<TokenTree>) -> Result<Prec, Syntax> {
         let result = match &tree.item {
+            // Infix keyword operators (`and`, `or`)
+            TokenTree::Iden(name) if !self.in_type_expr && name == "or" => Prec::Or,
+            TokenTree::Iden(name) if !self.in_type_expr && name == "and" => Prec::And,
+
             // Prefix
             TokenTree::Label(_)
             | TokenTree::Iden(_)

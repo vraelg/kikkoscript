@@ -1449,12 +1449,12 @@ a: Rat = 0.1
 b: Rat = rat 2 10
 dyn-n = 1
 dyn-d = 10
-sum-exact = and (a + b == 0.3) (and (0.1 == rat dyn-n dyn-d) (1/2 == 1 / 2))
+sum-exact = a + b == 0.3 and 0.1 == rat dyn-n dyn-d and 1/2 == 1 / 2
 prod = rat 2 3 * rat 9 4
 quot = rat 3 4 / rat 3 8
 neg-abs = abs (-prod) == prod
 clamped = clamp (rat 0 1) (rat 2 1) (rat 5 2)
-ord-ok = and (rat 1 3 < rat 1 2) (rat 2 3 >= rat 4 6)
+ord-ok = rat 1 3 < rat 1 2 and rat 2 3 >= rat 4 6
 zero-recovered = handle (rat 1 0) {
     | Zero-Div _ -> rat-from-int 0
 }
@@ -1891,12 +1891,12 @@ rem-max = u64-rem max-u64 10
 div-zero = handle (u64-div 10 0) {
     | Condition (Zero-Div _) -> 0
 }
-unsigned-ord = and (u64-lt 1 max-u64) (u64-le half-max max-u64)
+unsigned-ord = u64-lt 1 max-u64 and u64-le half-max max-u64
 logical-shr = u64-shr max-u64 60
 rot = u64-rotr (u64-rotl 0x12345678 13) 13
 max-str = u64-to-string max-u64
-b-ok = and (is-bytes (bytes-empty ())) (not (is-bytes "hi"))
-f-ok = and (is-f64-array (f64-zeros 2)) (not (is-f64-array [1.0]))
+b-ok = is-bytes (bytes-empty ()) and not (is-bytes "hi")
+f-ok = is-f64-array (f64-zeros 2) and not (is-f64-array [1.0])
 (wrapped, underflowed, h == h, half-max, rem-max, div-zero, unsigned-ord, logical-shr, rot, max-str, b-ok, f-ok)
 "#;
     let (closure, _) = compile_with_prelude_checked(Source::source(src))
@@ -2343,7 +2343,7 @@ bad: (("a" -> True) & ((String & not "a") -> False)) = _ -> {
 is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
     match s {
         | "a" -> True
-        | n if and (is-int n) (n > 0) -> True
+        | n if is-int n and n > 0 -> True
         | _   -> False
     }
 "#;
@@ -2706,7 +2706,7 @@ rec = { cond: True, then: 41, else: 99 }
 rec-cond = if { ok: True }.ok then rec.then + 1 else rec.else
 
 # Inline macros after `if`, `then`, and `else`
-mac-if = (a, b, c, d, e) -> if and a b then or c d else if-not e True False
+mac-if = (a, b, c, d, e) -> if if-not a False b then if-not c d True else if-not e True False
 
 # Unary minus, pipes, and lambdas directly inside branches
 neg-branch = c -> if c then -1 else -2
@@ -2787,13 +2787,136 @@ lam-branch = c -> if c then x -> x + 1 else x -> x - 1
         "stray `else` must be rejected"
     );
 
-    // 6. Formatter idempotence on pure `|>` pipelines and multi-line ML `if ... then ... else ...`.
-    let fmt_src = "top = users\n    |> filter (u -> u.active)\n    |> map (u -> u.score)\n\nclassify = n ->\n    if n > 0 then\n        1\n    else\n        -1\n";
-    let once = format_source(fmt_src).expect("format pure pipe and ML if");
-    let twice = format_source(&once).expect("format pure pipe and ML if twice");
-    assert_eq!(once, twice, "formatting pure `|>` and ML `if` must be idempotent");
+    // 6. Formatter idempotence on pure `|>`, ML `if ... then ... else ...`, and infix `and`/`or`.
+    let fmt_src = "top = users\n    |> filter (u -> u.active)\n    |> map (u -> u.score)\n\nclassify = n ->\n    if n > 0\n        and n < 100\n        and -n < 0 then\n        1\n    else\n        -1\n\ntags = {\n    and: True,\n    or: False,\n}\n";
+    let once = format_source(fmt_src).expect("format pure pipe, ML if, and infix and/or");
+    let twice = format_source(&once).expect("format pure pipe, ML if, and infix and/or twice");
+    assert_eq!(once, twice, "formatting pure `|>`, ML `if`, and infix `and`/`or` must be idempotent");
     assert!(once.contains("filter (u -> u.active)"));
-    assert!(once.contains("if n > 0 then"));
+    assert!(once.contains("and -n < 0 then"));
+    assert!(once.contains("    and: True,"));
+
+    // 7. Comprehensive built-in short-circuiting infix `and` / `or` coverage:
+    //    precedence (`or < and < |> < -> < ==`), right-assoc chained occurrence
+    //    narrowing, short-circuiting, multi-line continuations, record keys &
+    //    field accesses, macro quote hygiene, and prefix-usage diagnostics.
+    let logic_src = r#"
+# Precedence: `and` binds tighter than `or`, comparisons & `|>` bind tighter than `and`
+prec-1 = True or False and False
+prec-2 = False and True or True
+prec-3 = [1, 2, 3] |> any is-even and [2, 4] |> all is-even
+prec-4 = not False and not False
+prec-5 = 5 > 0 and -5 < 0
+
+# Contract `where` predicate with zero extra parens
+type Port = Int where n -> n >= 1 and n <= 65535
+ok-port: Port = 443
+
+# Multi-line leading and trailing `and` / `or`
+ml-lead = n -> n >= 1
+    and n <= 65535
+    and n != 8080
+ml-trail = n -> n == 80 or
+    n == 443
+
+# Short-circuiting (must never evaluate division by zero)
+sc-and = False and (1 / 0 == 0)
+sc-or = True or (1 / 0 == 0)
+
+# Chained occurrence narrowing through right-associative `and` and `or`
+narrow-and = (x: Int | String) ->
+    if is-string x and str-len x > 0 and str-starts-with "k" x then
+        str-len x
+    else
+        0
+narrow-or = (x: Int | String) ->
+    not (is-string x) or str-len x == 0 or str-starts-with "k" x
+
+# `and` / `or` remain legal as record keys and field accesses
+flags = { and: True, or: False }
+flag-res = flags.and and not flags.or
+
+# Hygienic `quote` preserves `and` / `or` without alpha-renaming
+macro both-pos = [a, b] -> quote { $a > 0 and $b > 0 }
+mac-and = both-pos 3 4
+
+(
+    prec-1,
+    prec-2,
+    prec-3,
+    prec-4,
+    prec-5,
+    ok-port,
+    ml-lead 443,
+    ml-lead 8080,
+    ml-trail 443,
+    ml-trail 22,
+    sc-and,
+    sc-or,
+    narrow-and "kikko",
+    narrow-and "other",
+    narrow-and 42,
+    narrow-or "kikko",
+    narrow-or "other",
+    narrow-or 42,
+    flag-res,
+    mac-and,
+)
+"#;
+    let (logic_closure, _) = compile_with_prelude_checked(Source::source(logic_src))
+        .expect("built-in infix `and` / `or` suite must typecheck");
+    assert!(logic_closure.lambda.verify_detailed().is_ok());
+    assert_eq!(
+        run(logic_closure).unwrap(),
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Integer(443),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Integer(5),
+            Data::Integer(0),
+            Data::Integer(0),
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+        ])
+    );
+
+    // Actionable diagnostics for legacy prefix `and` / `or` and missing RHS
+    let prefix_and_err = typecheck_with_prelude(Source::source("and True False\n"))
+        .expect_err("prefix `and` must be rejected")
+        .to_string();
+    assert!(
+        prefix_and_err.contains("infix operator"),
+        "expected actionable infix hint for prefix `and`, got:\n{}",
+        prefix_and_err
+    );
+    let prefix_or_err = typecheck_with_prelude(Source::source("or True False\n"))
+        .expect_err("prefix `or` must be rejected")
+        .to_string();
+    assert!(
+        prefix_or_err.contains("infix operator"),
+        "expected actionable infix hint for prefix `or`, got:\n{}",
+        prefix_or_err
+    );
+    assert!(
+        typecheck_with_prelude(Source::source("True and\n")).is_err(),
+        "trailing `and` without RHS must fail"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source("False or\n")).is_err(),
+        "trailing `or` without RHS must fail"
+    );
 }
 
 #[test]

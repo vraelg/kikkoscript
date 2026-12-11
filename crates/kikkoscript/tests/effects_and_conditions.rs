@@ -753,9 +753,9 @@ state-result = with-state (10, () -> {
 #[test]
 fn standard_prelude_lists_conditions_state_and_macros() {
     let src = r#"
-# Short-circuiting prelude macros (must NOT trigger 1 / 0)
-sc-and = and False (1 / 0)
-sc-or  = or True (1 / 0)
+# Short-circuiting infix `and` / `or` & prelude macros (must NOT trigger 1 / 0)
+sc-and = False and (1 / 0 == 0)
+sc-or  = True or (1 / 0 == 0)
 w-val  = when True { 7 }
 u-val  = unless False { 8 }
 

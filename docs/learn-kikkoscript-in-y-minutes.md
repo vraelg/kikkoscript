@@ -75,8 +75,9 @@ assert-eq (1 / 3 + 1 / 6) 0
 assert-eq (rat 1 3 + rat 1 6) 0.5
 assert-eq (1.0 / 3.0 + 1.0 / 6.0) 0.5
 
-# Booleans & short-circuiting prelude macros (`and`, `or`, `when`, `unless`, `if-not`).
-assert-eq (and False (1 / 0 == 0)) False
+# Booleans, short-circuiting infix `and` / `or`, and prelude control macros (`when`, `unless`, `if-not`).
+assert-eq (False and (1 / 0 == 0)) False
+assert-eq (True or (1 / 0 == 0)) True
 assert-eq (if-not (is-zero 0) 'no' 'yes') 'yes'
 
 # Strings: `"..."` supports recursive `#{expr}` / `#{= expr =}` interpolation, `\xHH`, `\u{...}`.
@@ -273,7 +274,7 @@ assert-eq (cfg |> map-get 'tags' |> map-option render-fact) (Some 'nix,edge')
 
 # Conjunctive `and` / `not` occurrence narrowing in `if`
 score-val = (x: Int | String) ->
-    if and (is-string x) (str-len x > 0) then str-len x
+    if is-string x and str-len x > 0 then str-len x
     else if not (is-string x) then x + 1
     else 0
 assert-eq (score-val 'kikko', score-val 41, score-val '') (5, 42, 0)
@@ -304,7 +305,7 @@ pair with `opaque type` module sealing and lower to recoverable
 # Like Raku `subset Port of Int where 1..65535`, sealed inside a module:
 # validated once at `make`, so external consumers stay pure `/ {}`.
 net = mod {
-    opaque type Port = Int where n -> and (n >= 1) (n <= 65535)
+    opaque type Port = Int where n -> n >= 1 and n <= 65535
     make: (Int -> Port / <Condition>) = n -> n
     raw: (Port -> Int / {}) = p -> p + 0
 }
@@ -611,7 +612,7 @@ or prod mode is driving its restarts:
 
 ```kk,ignore
 effect Fetch-Secret
-type Port = Int where n -> and (n >= 1) (n <= 65535)
+type Port = Int where n -> n >= 1 and n <= 65535
 
 # In dev (`strict_prod = false`), Rust's `.on_condition` catches `Contract-Failed`
 # and invokes `use-value 8080` in place; in prod, this aborts cleanly.

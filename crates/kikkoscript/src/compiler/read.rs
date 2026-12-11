@@ -189,11 +189,12 @@ impl Reader {
                 other => Spanned::new(Self::trivial(other).unwrap(), span),
             };
 
-            let is_if_clause_kw =
-                matches!(&item.item, TokenTree::Iden(s) if s == "then" || s == "else")
-                    && !matches!(self.peek_token(), Some(Token::Op(op)) if op == ":");
+            let is_cont_head_kw = matches!(
+                &item.item,
+                TokenTree::Iden(s) if matches!(s.as_str(), "then" | "else" | "and" | "or")
+            ) && !matches!(self.peek_token(), Some(Token::Op(op)) if op == ":");
 
-            if after_sep && !after_op && !after_kw_cont && !is_if_clause_kw && !line.is_empty() {
+            if after_sep && !after_op && !after_kw_cont && !is_cont_head_kw && !line.is_empty() {
                 // we can unwrap because we checked the line isn't empty
                 let line_span = Spanned::build(&line).unwrap();
                 let spanned_line = Spanned::new(line, line_span);
@@ -204,13 +205,17 @@ impl Reader {
             let prev_was_dot = line
                 .last()
                 .is_some_and(|t| matches!(&t.item, TokenTree::Op(op) if op == "."));
-            let ends_with_if_kw = !prev_was_dot
-                && matches!(&item.item, TokenTree::Iden(s) if matches!(s.as_str(), "if" | "then" | "else"))
+            let ends_with_cont_kw = !prev_was_dot
+                && matches!(
+                    &item.item,
+                    TokenTree::Iden(s)
+                        if matches!(s.as_str(), "if" | "then" | "else" | "and" | "or")
+                )
                 && !matches!(self.peek_token(), Some(Token::Op(op)) if op == ":");
 
             after_sep = false;
             after_op = false;
-            after_kw_cont = ends_with_if_kw;
+            after_kw_cont = ends_with_cont_kw;
             line.push(item);
         };
 

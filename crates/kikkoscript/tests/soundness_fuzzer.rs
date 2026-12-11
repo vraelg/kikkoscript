@@ -57,7 +57,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
                 "| n if is-int n -> n + 1",
                 "| s if is-string s -> str-len s",
                 "| b if is-bool b -> if b then 1 else 0",
-                "| s if and (is-string s) (str-len s > 0) -> str-len s",
+                "| s if is-string s and str-len s > 0 -> str-len s",
                 "| x if not (is-int x) -> 7",
                 "| _ -> 99",
             ],

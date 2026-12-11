@@ -824,6 +824,8 @@ build (500, map-empty ())
     assert!(compile_with_prelude(Source::source(&deep_parens)).is_err());
     let flat_unary = format!("{}1", "- ".repeat(200));
     assert!(compile_with_prelude(Source::source(&flat_unary)).is_err());
+    let flat_and = format!("{}True", "True and ".repeat(200));
+    assert!(compile_with_prelude(Source::source(&flat_and)).is_err());
     let deep_interp = format!("{}1{}", "\"#{".repeat(80), "}\"".repeat(80));
     assert!(compile_with_prelude(Source::source(&deep_interp)).is_err());
 
@@ -1715,7 +1717,7 @@ fn learn_x_in_y_minutes_rust_crate_condition_restart_example() {
 
     let script = r#"
 effect Fetch-Secret
-type Port = Int where n -> and (n >= 1) (n <= 65535)
+type Port = Int where n -> n >= 1 and n <= 65535
 
 port: Port = 99999
 token = Fetch-Secret { key-name: "edge-api" }

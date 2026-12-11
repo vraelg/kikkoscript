@@ -233,7 +233,7 @@ impl Unifier {
             });
         }
 
-        // Conjunctive `and c1 c2` expands to `if c1 then c2 else False`.
+        // Conjunctive `c1 and c2` lowers to `if c1 then c2 else False`.
         let mut then_guards = Vec::new();
         self.collect_conjunctive_guards(cond, &mut then_guards);
         if then_guards.is_empty() {
