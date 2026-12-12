@@ -271,7 +271,7 @@ module.exports = grammar({
       seq($.label, optional($.pattern)),
       seq('(', optional(seq($.pattern, repeat(seq(',', $.pattern)))), ')'),
       seq('[', optional(seq($.pattern, repeat(seq(',', $.pattern)), optional(seq('..', $.pattern)))), ']'),
-      seq('{', optional(seq($.identifier, optional(seq(':', $.pattern)), repeat(seq(',', $.identifier, optional(seq(':', $.pattern)))))), '}'),
+      seq('{', optional(seq($.identifier, optional(seq(':', $.pattern)), repeat(seq(',', $.identifier, optional(seq(':', $.pattern)))), optional(seq(',', '..', optional($.pattern))))), '}'),
     ),
 
     _type_expr: $ => choice(

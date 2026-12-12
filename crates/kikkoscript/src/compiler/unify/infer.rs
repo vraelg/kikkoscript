@@ -197,6 +197,50 @@ impl Unifier {
                             row_subst.insert(rv, fresh);
                         }
                         let mut budget = super::MAX_RESOLVE_NODES;
+                        for (rv, elem_ty) in &scheme.homogeneous_rows {
+                            if let Some(&fresh_rv) = row_subst.get(rv) {
+                                let inst_elem = self
+                                    .apply_subst(elem_ty, &ty_subst, &row_subst, &mut budget)
+                                    .map_err(|()| {
+                                        Syntax::error(
+                                            "Type inference exceeded complexity limit (instantiated type too large)",
+                                            span,
+                                        )
+                                    })?;
+                                if let super::RowVarState::UnboundField { level, lacks, .. } =
+                                    self.row_vars[fresh_rv.0].clone()
+                                {
+                                    self.set_row_var(
+                                        fresh_rv,
+                                        super::RowVarState::UnboundField {
+                                            level,
+                                            homogeneous: Some(inst_elem),
+                                            lacks,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        for (rv, lacks) in &scheme.lacks_rows {
+                            if let Some(&fresh_rv) = row_subst.get(rv) {
+                                if let super::RowVarState::UnboundField {
+                                    level,
+                                    homogeneous,
+                                    lacks: mut existing,
+                                } = self.row_vars[fresh_rv.0].clone()
+                                {
+                                    existing.extend(lacks.iter().cloned());
+                                    self.set_row_var(
+                                        fresh_rv,
+                                        super::RowVarState::UnboundField {
+                                            level,
+                                            homogeneous,
+                                            lacks: existing,
+                                        },
+                                    );
+                                }
+                            }
+                        }
                         let inst_ty = self
                             .apply_subst(&scheme.ty, &ty_subst, &row_subst, &mut budget)
                             .map_err(|()| {
@@ -576,7 +620,11 @@ impl Unifier {
         // Special case: `use m.{a, b}` lowered to `Pattern::Record` over a
         // statically known module preserves each exported symbol's polymorphic
         // `Scheme`
-        if let Pattern::Record(ref field_pats) = pat.item {
+        if let Pattern::Record {
+            fields: ref field_pats,
+            rest: None,
+        } = pat.item
+        {
             let mod_map = match &expr.item {
                 SST::Base(Base::Symbol(sym)) => self.module_schemes.get(sym).cloned(),
                 SST::Base(Base::Field(outer, seg)) => {
@@ -1727,6 +1775,11 @@ impl Unifier {
                 let label = Ty::Variant(self.fresh_field_row());
                 curried_fn(self, vec![label, ret.clone()], ret, None)
             }
+            Builtin::RecordRest => {
+                let in_rec = Ty::Record(self.fresh_field_row());
+                let out_rec = Ty::Record(self.fresh_field_row());
+                curried_fn(self, vec![Ty::List(Box::new(Ty::String)), in_rec], out_rec, None)
+            }
         }
     }
 
@@ -2621,7 +2674,7 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Pattern::Record(fields) => {
+            Pattern::Record { fields, rest } => {
                 let mut field_tys = BTreeMap::new();
                 let mut pairs = Vec::with_capacity(fields.len());
                 for (name, sub) in fields {
@@ -2629,11 +2682,19 @@ impl Unifier {
                     field_tys.insert(name.clone(), fty.clone());
                     pairs.push((sub, fty));
                 }
-                let tail = Some(self.fresh_field_row_var());
-                let rec_ty = Ty::Record(FieldRow::from_fields(field_tys, tail));
+                let tail_var = self.fresh_field_row_var();
+                if rest.is_some() && !field_tys.is_empty() {
+                    let lacks: BTreeSet<String> = field_tys.keys().cloned().collect();
+                    self.attach_lacks(tail_var, &lacks, span)?;
+                }
+                let rec_ty = Ty::Record(FieldRow::from_fields(field_tys, Some(tail_var)));
                 self.unify(expected, &rec_ty, span)?;
                 for (sub, ty) in pairs {
                     self.bind_pattern(sub, &ty, out, allow_open_label)?;
+                }
+                if let Some(rest_pat) = rest {
+                    let rest_ty = Ty::Record(FieldRow::Var(tail_var));
+                    self.bind_pattern(rest_pat, &rest_ty, out, allow_open_label)?;
                 }
                 Ok(())
             }
@@ -2683,7 +2744,7 @@ impl Unifier {
                     .collect();
                 Ok(Some(Ty::Tuple(tys)))
             }
-            Pattern::Record(fields) => {
+            Pattern::Record { fields, .. } => {
                 let mut any_union = false;
                 let mut field_hints = Vec::with_capacity(fields.len());
                 for (name, sub) in fields {
@@ -2756,9 +2817,12 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Pattern::Record(fields) => {
+            Pattern::Record { fields, rest } => {
                 for (_, p) in fields {
                     self.attach_pattern_typed_contracts(p, eff)?;
+                }
+                if let Some(r) = rest {
+                    self.attach_pattern_typed_contracts(r, eff)?;
                 }
                 Ok(())
             }
@@ -2837,7 +2901,7 @@ impl Unifier {
                 }
                 Ok(())
             }
-            (Pattern::Record(pfs), TypeExpr::Record { fields: tfs, .. }) => {
+            (Pattern::Record { fields: pfs, .. }, TypeExpr::Record { fields: tfs, .. }) => {
                 for (name, p) in pfs {
                     if let Some((_, t)) = tfs.iter().find(|(k, _)| k == name) {
                         self.attach_pattern_type_expr_contracts(p, &t.item, eff, &t.span)?;

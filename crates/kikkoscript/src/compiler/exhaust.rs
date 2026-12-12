@@ -13,7 +13,7 @@
 use crate::{
     common::{
         lit::Lit,
-        span::Span,
+        span::{Span, Spanned},
         ty::{FieldRow, Ty},
     },
     compat::*,
@@ -367,11 +367,31 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
             }
             acc
         }
-        Pattern::Record(fields) => {
+        Pattern::Record { fields, rest } => {
             let mut sorted: BTreeMap<String, Pat> = BTreeMap::new();
-            for (k, sub) in fields {
-                sorted.insert(k.clone(), lower_pattern(&sub.item));
+            fn collect_rec_fields(
+                fields: &[(String, Spanned<Pattern<UniqueSymbol>>)],
+                rest: &Option<Box<Spanned<Pattern<UniqueSymbol>>>>,
+                sorted: &mut BTreeMap<String, Pat>,
+            ) {
+                for (k, sub) in fields {
+                    sorted.entry(k.clone()).or_insert_with(|| lower_pattern(&sub.item));
+                }
+                if let Some(r) = rest {
+                    let mut cur = &r.item;
+                    while let Pattern::Typed(inner, _) = cur {
+                        cur = &inner.item;
+                    }
+                    if let Pattern::Record {
+                        fields: inner_fields,
+                        rest: inner_rest,
+                    } = cur
+                    {
+                        collect_rec_fields(inner_fields, inner_rest, sorted);
+                    }
+                }
             }
+            collect_rec_fields(fields, rest, &mut sorted);
             let keys: Vec<String> = sorted.keys().cloned().collect();
             let args: Vec<Pat> = sorted.into_values().collect();
             Pat::Ctor {
@@ -618,22 +638,15 @@ where
         Ctor::String(_) => matches!(member, Ty::String),
         Ctor::Tuple(n) => matches!(member, Ty::Tuple(ts) if ts.len() == *n),
         Ctor::ListNil | Ctor::ListCons | Ctor::ListAny => matches!(member, Ty::List(_)),
-        Ctor::Record(pat_keys) => {
-            // An empty `{}` emits no runtime record-field check, so it never
-            // discriminates or covers a record inside a union.
-            if pat_keys.is_empty() {
-                return false;
+        Ctor::Record(pat_keys) => match member {
+            Ty::Record(row) => {
+                let (fields, tail) = row.flatten();
+                pat_keys.iter().all(|k| {
+                    fields.contains_key(k) || (!for_coverage && tail.is_some())
+                })
             }
-            match member {
-                Ty::Record(row) => {
-                    let (fields, tail) = row.flatten();
-                    pat_keys.iter().all(|k| {
-                        fields.contains_key(k) || (!for_coverage && tail.is_some())
-                    })
-                }
-                _ => false,
-            }
-        }
+            _ => false,
+        },
         Ctor::Label(tag) => match member {
             Ty::Named(name, args) => resolve_adt_ctors(name, args)
                 .is_some_and(|ctors| ctors.iter().any(|(c, _, _)| c == tag)),

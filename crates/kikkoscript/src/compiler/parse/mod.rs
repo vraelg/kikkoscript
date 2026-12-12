@@ -364,10 +364,18 @@ impl Parser {
             )));
         }
 
-        let is_open_tail = entries.len() >= 2
-            && entries.last().is_some_and(|last| {
-                last.len() == 1 && matches!(&last[0].item, TokenTree::Op(op) if op == "..")
-            });
+        let tail_kind = entries.last().and_then(|last| {
+            if matches!(last.first().map(|t| &t.item), Some(TokenTree::Op(op)) if op == "..") {
+                if last.len() == 1 {
+                    Some(None)
+                } else {
+                    Some(Some(&last[1..]))
+                }
+            } else {
+                None
+            }
+        });
+        let is_open_tail = tail_kind.is_some();
         let field_entries = if is_open_tail {
             &entries[..entries.len() - 1]
         } else {
@@ -377,10 +385,14 @@ impl Parser {
         if !field_entries.iter().all(|e| is_record_field(e)) {
             return Ok(None);
         }
-        // Without a trailing `..`, require at least one explicit `k: v` entry here
-        // so expression blocks like `{ x }` stay blocks (all-punned record patterns
-        // `{ target, amount }` are resolved unambiguously in `Pattern::try_from_spanned_with`).
+        // Without a trailing `..` or `..rest`, require at least one explicit `k: v`
+        // entry here so expression blocks like `{ x }` stay blocks (all-punned
+        // record patterns `{ target, amount }` are resolved unambiguously in
+        // `Pattern::try_from_spanned_with`). Also keep bare `{ .. }` rejected.
         if !is_open_tail && !field_entries.iter().any(|e| is_explicit_field(e)) {
+            return Ok(None);
+        }
+        if field_entries.is_empty() && matches!(tail_kind, Some(None)) {
             return Ok(None);
         }
 
@@ -403,8 +415,12 @@ impl Parser {
             }
         }
 
-        let node = if is_open_tail {
-            AST::Sugar(Sugar::OpenRecord(fields))
+        let node = if let Some(rest_slice_opt) = tail_kind {
+            let rest_ast = match rest_slice_opt {
+                Some(rest_slice) => Some(Box::new(self.expr(rest_slice, &mut 0, Prec::None)?)),
+                None => None,
+            };
+            AST::Sugar(Sugar::OpenRecord(fields, rest_ast))
         } else {
             AST::Base(Base::Record(fields))
         };

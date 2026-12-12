@@ -3063,3 +3063,276 @@ cfg-res = map-empty ()
         "formatting curried lambdas must be idempotent"
     );
 }
+
+#[test]
+fn record_rest_capture_row_polymorphism_match_hygiene_and_formatting() {
+    // 1. Core row-polymorphic `{ secret, ..rest }` extraction, renaming, empty remainder,
+    //    functional update reconstruction, nested rest-capture, pure `{ ..all }`,
+    //    wildcard `{ a, .._ }`, and fallible `match` over Hybrid B unions.
+    let src = r##"
+strip-secret = { secret, ..rest } -> rest
+
+redact-secret = { secret, ..rest } -> { ..rest, secret: "REDACTED" }
+
+cfg = { secret: "tok-99", host: "db.local", port: 5432, tls: True }
+pub-cfg = strip-secret cfg
+only-secret = strip-secret { secret: "only" }
+redacted = redact-secret { secret: 12345, host: "api.local" }
+
+# Explicit rename + punning + rest capture in let binding
+{ host: h, port, ..meta } = cfg
+rebuilt = { ..meta, host: h }
+
+# Nested record rest-capture `{ a, ..{ b, ..more } }`
+extract-nested = { a, ..{ b, ..more } } -> (a, b, more)
+nested-res = extract-nested { a: 1, b: 2, c: 3, d: 4 }
+
+# Pure rest capture `{ ..all }` and wildcard rest `{ host, .._ }`
+{ ..cloned } = { x: 10, y: 20 }
+{ host: h2, .._ } = cfg
+
+# Fallible `match` over a Hybrid B union with `{ a, ..rest }` and `{ ..rest }`
+type Payload = Int | { tag: String, code: Int, extra: Bool } | { raw: String }
+
+describe: (Payload -> String) = p -> match p {
+    | { tag, ..rest } -> "#{tag}:#{rest.code}:#{rest.extra}"
+    | { ..rest }      -> "other:#{rest.raw}"
+    | n               -> "num:#{n}"
+}
+
+(
+    pub-cfg.host,
+    pub-cfg.port,
+    pub-cfg.tls,
+    record-keys pub-cfg,
+    record-keys only-secret,
+    redacted.secret,
+    redacted.host,
+    port,
+    record-keys meta,
+    rebuilt.host,
+    rebuilt.tls,
+    nested-res,
+    cloned.x + cloned.y,
+    h2,
+    describe { tag: "ok", code: 200, extra: True },
+    describe { raw: "hello" },
+    describe 42,
+)
+"##;
+    let (closure, _) = compile_with_prelude_checked(Source::source(src))
+        .expect("record rest-capture program must typecheck");
+    assert!(closure.lambda.verify_detailed().is_ok());
+
+    let mut expected_more = std::collections::BTreeMap::new();
+    expected_more.insert("c".to_string(), Data::Integer(3));
+    expected_more.insert("d".to_string(), Data::Integer(4));
+
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            Data::string("db.local"),
+            Data::Integer(5432),
+            Data::Boolean(true),
+            Data::list(vec![
+                Data::string("host"),
+                Data::string("port"),
+                Data::string("tls"),
+            ]),
+            Data::list(vec![]),
+            Data::string("REDACTED"),
+            Data::string("api.local"),
+            Data::Integer(5432),
+            Data::list(vec![Data::string("secret"), Data::string("tls")]),
+            Data::string("db.local"),
+            Data::Boolean(true),
+            Data::tuple(vec![
+                Data::Integer(1),
+                Data::Integer(2),
+                Data::record(expected_more),
+            ]),
+            Data::Integer(30),
+            Data::string("db.local"),
+            Data::string("ok:200:True"),
+            Data::string("other:hello"),
+            Data::string("num:42"),
+        ])
+    );
+
+    // 2. Compile-time row-subtraction safety: removed field must NOT exist on `rest`.
+    let missing_removed = compile_with_prelude_checked(Source::source(
+        r#"
+strip-secret = { secret, ..rest } -> rest
+pub-cfg = strip-secret { secret: "x", host: "db" }
+pub-cfg.secret
+"#,
+    ));
+    let err = missing_removed
+        .expect_err("accessing stripped field on rest must fail at compile time")
+        .to_string();
+    assert!(
+        err.contains("secret"),
+        "expected missing-field error mentioning `secret`, got: {}",
+        err
+    );
+
+    // Calling or defining a function that illegally reads `rest.a` from `{ a, ..rest }`
+    // must fail statically via Rémy lacks constraints (even before any call site).
+    let self_read = compile_with_prelude_checked(Source::source(
+        r#"
+bad = { a, ..rest } -> rest.a
+bad { a: 1, b: 2 }
+"#,
+    ));
+    let self_read_err = self_read
+        .expect_err("reading extracted field `a` from `rest` must be rejected statically")
+        .to_string();
+    assert!(
+        self_read_err.contains("removed") || self_read_err.contains("a"),
+        "expected lacks diagnostic, got: {}",
+        self_read_err
+    );
+
+    // Generalized lacks constraint preserved through a polymorphic wrapper.
+    assert!(
+        compile_with_prelude_checked(Source::source(
+            "strip-a = { a, ..rest } -> rest\nf = r -> (strip-a r).a\nf",
+        ))
+        .is_err(),
+        "generalized lacks constraint must reject accessing removed field `a`"
+    );
+
+    // Unifying original record `r` with its stripped `rest` must be rejected statically.
+    assert!(
+        compile_with_prelude_checked(Source::source(
+            "f = r -> {\n    { a, ..rest } = r\n    if True then r else rest\n}\nf",
+        ))
+        .is_err(),
+        "unifying record with its stripped rest must be rejected"
+    );
+
+    // Extracting the same field twice via nested rest must be rejected statically.
+    assert!(
+        compile_with_prelude_checked(Source::source(
+            "f = { a, ..{ a: b, ..more } } -> (a, b, more)\nf",
+        ))
+        .is_err(),
+        "nested rest extracting already-removed field must be rejected"
+    );
+
+    // Multi-record union match with `{ a, ..rest }` must close `rest` to shared fields only.
+    assert!(
+        compile_with_prelude_checked(Source::source(
+            "type U = { a: Int, b: String } | { a: Int, c: Bool }\nf: (U -> String) = x -> match x {\n    | { a, ..rest } -> rest.b\n}\nf",
+        ))
+        .is_err(),
+        "union rest capture must reject projecting a field missing from one matched member"
+    );
+
+    // 3. Exhaustiveness check on refutable nested rest pattern `{ a, ..{ b: True } }`.
+    let non_exhaustive = compile_with_prelude_checked(Source::source(
+        r#"
+f = r -> match r {
+    | { a, ..{ b: True } } -> a
+}
+f { a: 1, b: False }
+"#,
+    ));
+    let exh_err = non_exhaustive
+        .expect_err("refutable nested rest pattern without catch-all must fail exhaustiveness")
+        .to_string();
+    assert!(
+        exh_err.to_lowercase().contains("exhaustive") || exh_err.contains("False"),
+        "expected exhaustiveness diagnostic, got: {}",
+        exh_err
+    );
+
+    // 4. Clean syntax errors for misplaced `..rest` in pattern, expression, and type positions.
+    let bad_pattern_order = compile_with_prelude_checked(Source::source(
+        "{ ..rest, a: x } = { a: 1, b: 2 }\nrest",
+    ));
+    let err_pat = bad_pattern_order
+        .expect_err("`{ ..rest, a: x }` pattern must be rejected")
+        .to_string();
+    assert!(
+        err_pat.contains("last entry"),
+        "expected clear order diagnostic, got: {}",
+        err_pat
+    );
+
+    let bad_expr_pos = compile_with_prelude_checked(Source::source(
+        "base = { b: 2 }\n{ a: 1, ..base }",
+    ));
+    let err_expr = bad_expr_pos
+        .expect_err("`{ a: 1, ..base }` expression must be rejected")
+        .to_string();
+    assert!(
+        err_expr.contains("destructuring patterns"),
+        "expected clear expression-position diagnostic, got: {}",
+        err_expr
+    );
+
+    let bad_type_pos = compile_with_prelude_checked(Source::source(
+        "f: ({ a: Int, ..rest } -> Int) = r -> r.a\nf { a: 1 }",
+    ));
+    let err_ty = bad_type_pos
+        .expect_err("`{ a: Int, ..rest }` type annotation must be rejected")
+        .to_string();
+    assert!(
+        err_ty.contains("destructuring patterns"),
+        "expected clear type-annotation diagnostic, got: {}",
+        err_ty
+    );
+
+    // 5. Hygienic `quote { ... }` macro using `{ secret, ..rest }` without capturing caller's `rest`.
+    let macro_src = r#"
+macro drop-secret = [rec] -> quote {
+    { secret, ..rest } = $rec
+    rest
+}
+
+rest = "caller-binding"
+cleaned = drop-secret { secret: "pw", host: "box", port: 80 }
+(rest, cleaned.host, cleaned.port, record-keys cleaned)
+"#;
+    let (macro_closure, _) = compile_with_prelude_checked(Source::source(macro_src))
+        .expect("hygienic macro with `{ secret, ..rest }` must compile");
+    assert_eq!(
+        run(macro_closure).unwrap(),
+        Data::tuple(vec![
+            Data::string("caller-binding"),
+            Data::string("box"),
+            Data::Integer(80),
+            Data::list(vec![Data::string("host"), Data::string("port")]),
+        ])
+    );
+
+    // 6. Formatter idempotency on `{ secret, ..rest }`, `{ ..cloned }`, and nested rest.
+    let formatted = format_source(src).expect("format record rest-capture source");
+    assert_eq!(
+        format_source(&formatted).unwrap(),
+        formatted,
+        "formatting record rest-capture syntax must be idempotent"
+    );
+
+    // 7. LSP inspection hover reports the inferred remainder record type on `rest`.
+    let analysis = inspect::analyze_document(Source::source(
+        "cfg = { secret: \"x\", host: \"db\", port: 5432 }\n{ secret, ..rest } = cfg\nrest",
+    ));
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "LSP analysis must have zero diagnostics, got: {:?}",
+        analysis.diagnostics
+    );
+    let has_rest_hover = analysis.hovers.iter().any(|h| {
+        h.contents.contains("rest")
+            && h.contents.contains("host")
+            && h.contents.contains("port")
+            && !h.contents.contains("secret")
+    });
+    assert!(
+        has_rest_hover,
+        "LSP hover for `rest` should show inferred remainder record without `secret`, got: {:?}",
+        analysis.hovers
+    );
+}

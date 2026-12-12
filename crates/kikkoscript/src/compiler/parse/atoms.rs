@@ -290,7 +290,10 @@ fn pattern_binds_symbol<S>(pattern: &Pattern<S>) -> bool {
             head.iter().any(|e| pattern_binds_symbol(&e.item))
                 || rest.as_ref().is_some_and(|r| pattern_binds_symbol(&r.item))
         }
-        Pattern::Record(fields) => fields.iter().any(|(_, p)| pattern_binds_symbol(&p.item)),
+        Pattern::Record { fields, rest } => {
+            fields.iter().any(|(_, p)| pattern_binds_symbol(&p.item))
+                || rest.as_ref().is_some_and(|r| pattern_binds_symbol(&r.item))
+        }
         Pattern::Typed(inner, _) => pattern_binds_symbol(&inner.item),
         Pattern::Wildcard | Pattern::Lit(_) => false,
     }

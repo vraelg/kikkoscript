@@ -928,12 +928,35 @@ impl Unifier {
                             span,
                         )
                     })?;
-                if let super::RowVarState::UnboundField { level, .. } = self.row_vars[fresh_rv.0] {
+                if let super::RowVarState::UnboundField { level, lacks, .. } =
+                    self.row_vars[fresh_rv.0].clone()
+                {
                     self.set_row_var(
                         fresh_rv,
                         super::RowVarState::UnboundField {
                             level,
                             homogeneous: Some(inst_elem),
+                            lacks,
+                        },
+                    );
+                }
+            }
+        }
+        for (rv, lacks) in &scheme.lacks_rows {
+            if let Some(&fresh_rv) = row_subst.get(rv) {
+                if let super::RowVarState::UnboundField {
+                    level,
+                    homogeneous,
+                    lacks: mut existing,
+                } = self.row_vars[fresh_rv.0].clone()
+                {
+                    existing.extend(lacks.iter().cloned());
+                    self.set_row_var(
+                        fresh_rv,
+                        super::RowVarState::UnboundField {
+                            level,
+                            homogeneous,
+                            lacks: existing,
                         },
                     );
                 }

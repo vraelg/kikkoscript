@@ -845,13 +845,35 @@ impl Compiler {
                 }
                 self.lambda.emit(Opcode::Del);
             }
-            Pattern::Record(fields) => {
+            Pattern::Record { fields, rest } => {
+                let excluded_keys: Vec<Data> = fields
+                    .iter()
+                    .map(|(name, _)| Data::string(name.clone()))
+                    .collect();
                 for (name, sub_pattern) in fields {
                     let key_index = self.lambda.index_data(Data::string(name));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(key_index));
                     self.lambda.emit(Opcode::UnRecord);
                     self.destructure(sub_pattern, redeclare);
+                }
+                if let Some(rest_pat) = rest {
+                    if !matches!(rest_pat.item, Pattern::Wildcard) {
+                        // Stack: [..., record] -> copy record, invoke `RecordRest excluded_keys record`,
+                        // destructure resulting sub-record into `rest_pat`, leaving original record for `Del`.
+                        self.lambda.emit(Opcode::Copy);
+                        let keys_idx = self.lambda.index_data(Data::list(excluded_keys));
+                        self.lambda.emit(Opcode::Con);
+                        self.lambda.emit_bytes(&mut split_number(keys_idx));
+                        let fn_idx = self
+                            .lambda
+                            .index_data(Data::Builtin(crate::common::data::Builtin::RecordRest));
+                        self.lambda.emit(Opcode::Con);
+                        self.lambda.emit_bytes(&mut split_number(fn_idx));
+                        self.lambda.emit(Opcode::Call);
+                        self.lambda.emit(Opcode::Call);
+                        self.destructure(*rest_pat, redeclare);
+                    }
                 }
                 self.lambda.emit(Opcode::Del);
             }
@@ -940,14 +962,45 @@ impl Compiler {
                     self.lambda.patch_jump(skip_cleanup);
                 }
             }
-            Pattern::Record(fields) => {
+            Pattern::Record { fields, rest } => {
                 let mut inner_fails = Vec::new();
+                let excluded_keys: Vec<Data> = fields
+                    .iter()
+                    .map(|(name, _)| Data::string(name.clone()))
+                    .collect();
+                if fields.is_empty() {
+                    // Verify top-of-stack is a Record before matching `{}` or `{ ..rest }`.
+                    self.lambda.emit(Opcode::Copy);
+                    let is_rec_idx = self
+                        .lambda
+                        .index_data(Data::Builtin(crate::common::data::Builtin::IsRecord));
+                    self.lambda.emit(Opcode::Con);
+                    self.lambda.emit_bytes(&mut split_number(is_rec_idx));
+                    self.lambda.emit(Opcode::Call);
+                    inner_fails.push(self.lambda.emit_jump(Opcode::JumpIfFalse));
+                }
                 for (name, sub_pattern) in fields {
                     let key_index = self.lambda.index_data(Data::string(name));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(key_index));
                     inner_fails.push(self.lambda.emit_jump(Opcode::TryRecordField));
                     self.destructure_fallible(sub_pattern, &mut inner_fails);
+                }
+                if let Some(rest_pat) = rest {
+                    if !matches!(rest_pat.item, Pattern::Wildcard) {
+                        self.lambda.emit(Opcode::Copy);
+                        let keys_idx = self.lambda.index_data(Data::list(excluded_keys));
+                        self.lambda.emit(Opcode::Con);
+                        self.lambda.emit_bytes(&mut split_number(keys_idx));
+                        let fn_idx = self
+                            .lambda
+                            .index_data(Data::Builtin(crate::common::data::Builtin::RecordRest));
+                        self.lambda.emit(Opcode::Con);
+                        self.lambda.emit_bytes(&mut split_number(fn_idx));
+                        self.lambda.emit(Opcode::Call);
+                        self.lambda.emit(Opcode::Call);
+                        self.destructure_fallible(*rest_pat, &mut inner_fails);
+                    }
                 }
                 self.lambda.emit(Opcode::Del);
 
@@ -1352,9 +1405,12 @@ fn count_pattern_writes(pattern: &Pattern<UniqueSymbol>, counts: &mut HashMap<Un
                 count_pattern_writes(&rest_pat.item, counts);
             }
         }
-        Pattern::Record(fields) => {
+        Pattern::Record { fields, rest } => {
             for (_, pat) in fields {
                 count_pattern_writes(&pat.item, counts);
+            }
+            if let Some(rest_pat) = rest {
+                count_pattern_writes(&rest_pat.item, counts);
             }
         }
         Pattern::Typed(inner, _) => count_pattern_writes(&inner.item, counts),

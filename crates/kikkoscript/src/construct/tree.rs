@@ -161,8 +161,12 @@ pub enum Pattern<S> {
         head: Vec<Spanned<Self>>,
         rest: Option<Box<Spanned<Self>>>,
     },
-    /// Structural record destructuring pattern (`{ x: a, y: b }`).
-    Record(Vec<(String, Spanned<Self>)>),
+    /// Structural record destructuring pattern (`{ x: a, y: b }`, `{ x, .. }`,
+    /// `{ x, ..rest }`, `{ ..rest }`).
+    Record {
+        fields: Vec<(String, Spanned<Self>)>,
+        rest: Option<Box<Spanned<Self>>>,
+    },
     /// Optional inline type annotation on a pattern (`x: Int`, `(a: Int, b: Int)`).
     Typed(Box<Spanned<Self>>, Spanned<TypeExpr>),
 }
@@ -401,7 +405,7 @@ pub enum Sugar<T> {
     Form(Vec<T>),
     Keyword(ResIden),
     Spread(Box<T>),        // `..rest` inside list patterns
-    OpenRecord(Vec<(String, T)>), // `{ x: Int, .. }` open structural record type
+    OpenRecord(Vec<(String, T)>, Option<Box<T>>), // `{ x: Int, .. }` or `{ x, ..rest }`
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
     TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
     TypeIntersection(Box<T>, Box<T>), // `A & B` in type annotation position
@@ -544,12 +548,33 @@ impl Pattern<SharedSymbol> {
                 }
                 Pattern::List { head, rest }
             }
-            AST::Base(Base::Record(fields)) | AST::Sugar(Sugar::OpenRecord(fields)) => {
+            AST::Base(Base::Record(fields)) => {
                 let mut pats = Vec::with_capacity(fields.len());
                 for (name, val) in fields {
                     pats.push((name, Pattern::try_from_spanned_with(val, resolve_name)?));
                 }
-                Pattern::Record(pats)
+                Pattern::Record {
+                    fields: pats,
+                    rest: None,
+                }
+            }
+            AST::Sugar(Sugar::OpenRecord(fields, rest_ast)) => {
+                let mut pats = Vec::with_capacity(fields.len());
+                for (name, val) in fields {
+                    pats.push((name, Pattern::try_from_spanned_with(val, resolve_name)?));
+                }
+                let rest = match rest_ast {
+                    Some(r) => Some(Box::new(Pattern::try_from_spanned_with(*r, resolve_name)?)),
+                    None => None,
+                };
+                Pattern::Record { fields: pats, rest }
+            }
+            AST::Base(Base::RecordUpdate(_, _)) => {
+                return Err((
+                    "Record rest pattern `..rest` must be the last entry in `{ ... }` (e.g. `{ a, ..rest }`)"
+                        .into(),
+                    span,
+                ));
             }
             AST::Base(Base::Block(exprs)) if !exprs.is_empty() => {
                 // Shorthand record-pattern punning: `{ target, amount }` or `{ target }`.
@@ -585,7 +610,10 @@ impl Pattern<SharedSymbol> {
                         }
                     }
                 }
-                Pattern::Record(pats)
+                Pattern::Record {
+                    fields: pats,
+                    rest: None,
+                }
             }
             AST::Sugar(Sugar::Form(mut form)) => {
                 // Label application pattern: `Banana color`, `Some (a, b)`, `Some Ok x`.
@@ -746,7 +774,14 @@ impl TypeExpr {
                     open: false,
                 }
             }
-            AST::Sugar(Sugar::OpenRecord(fields)) => {
+            AST::Sugar(Sugar::OpenRecord(fields, rest)) => {
+                if let Some(r) = rest {
+                    return Err((
+                        "Named row capture `..rest` is only valid in destructuring patterns; use `{ field: Type, .. }` for open record types"
+                            .into(),
+                        r.span,
+                    ));
+                }
                 let mut out = Vec::with_capacity(fields.len());
                 for (name, val) in fields {
                     out.push((name, TypeExpr::try_from_ast(val)?));
@@ -920,7 +955,7 @@ impl TypeExpr {
                 let inner = TypeExpr::try_from_pattern(head.pop().unwrap())?;
                 TypeExpr::List(Box::new(inner))
             }
-            Pattern::Record(fields) => {
+            Pattern::Record { fields, rest } if rest.is_none() => {
                 let mut out = Vec::with_capacity(fields.len());
                 for (name, sub) in fields {
                     out.push((name, TypeExpr::try_from_pattern(sub)?));

@@ -124,9 +124,12 @@ fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>
                 collect_pattern_syms(&r.item, out);
             }
         }
-        Pattern::Record(fs) => {
-            for (_, p) in fs {
+        Pattern::Record { fields, rest } => {
+            for (_, p) in fields {
                 collect_pattern_syms(&p.item, out);
+            }
+            if let Some(r) = rest {
+                collect_pattern_syms(&r.item, out);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}
@@ -1117,9 +1120,12 @@ fn collect_pattern_locals(
                 collect_pattern_locals(&r.item, enclosing, allow_enclosing_mut, scope);
             }
         }
-        Pattern::Record(fs) => {
-            for (_, p) in fs {
+        Pattern::Record { fields, rest } => {
+            for (_, p) in fields {
                 collect_pattern_locals(&p.item, enclosing, allow_enclosing_mut, scope);
+            }
+            if let Some(r) = rest {
+                collect_pattern_locals(&r.item, enclosing, allow_enclosing_mut, scope);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}
@@ -1153,9 +1159,12 @@ fn collect_pattern_enclosing_refs(
                 collect_pattern_enclosing_refs(&r.item, enclosing, refs);
             }
         }
-        Pattern::Record(fs) => {
-            for (_, p) in fs {
+        Pattern::Record { fields, rest } => {
+            for (_, p) in fields {
                 collect_pattern_enclosing_refs(&p.item, enclosing, refs);
+            }
+            if let Some(r) = rest {
+                collect_pattern_enclosing_refs(&r.item, enclosing, refs);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}

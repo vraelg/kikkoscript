@@ -2640,20 +2640,42 @@ impl Unifier {
         pat: &Pattern<UniqueSymbol>,
     ) -> Option<Vec<Ty>> {
         match pat {
-            Pattern::Record(pat_fields) => {
-                // An empty `{}` pattern emits no `TryRecordField` check at runtime,
-                // so never treat it as discriminating record members of a union.
-                if pat_fields.is_empty() {
-                    return Some(Vec::new());
+            Pattern::Record {
+                fields: pat_fields,
+                rest,
+            } => {
+                fn collect_req_fields<'a>(
+                    fields: &'a [(String, Spanned<Pattern<UniqueSymbol>>)],
+                    rest: &'a Option<Box<Spanned<Pattern<UniqueSymbol>>>>,
+                    out: &mut Vec<(&'a str, &'a Pattern<UniqueSymbol>)>,
+                ) {
+                    for (k, p) in fields {
+                        out.push((k.as_str(), &p.item));
+                    }
+                    if let Some(r) = rest {
+                        let mut cur = &r.item;
+                        while let Pattern::Typed(inner, _) = cur {
+                            cur = &inner.item;
+                        }
+                        if let Pattern::Record {
+                            fields: inner_fields,
+                            rest: inner_rest,
+                        } = cur
+                        {
+                            collect_req_fields(inner_fields, inner_rest, out);
+                        }
+                    }
                 }
+                let mut req_fields = Vec::new();
+                collect_req_fields(pat_fields, rest, &mut req_fields);
                 let matched = remaining
                     .iter()
                     .filter(|m| match self.prune_ty(m) {
                         Ty::Record(row) => {
                             let (rec_fields, tail) = self.flatten_field_row(&row);
-                            pat_fields.iter().all(|(k, p)| match rec_fields.get(k) {
+                            req_fields.iter().all(|(k, p)| match rec_fields.get(*k) {
                                 Some(ft) => {
-                                    if let Some(ex) = pattern_exact_ty(&p.item) {
+                                    if let Some(ex) = pattern_exact_ty(p) {
                                         !matches!(
                                             Ty::intersection(vec![self.resolve_ty(ft), ex]),
                                             Ty::Never
@@ -2733,7 +2755,10 @@ impl Unifier {
             return matched[0].clone();
         }
         match pat {
-            Pattern::Record(pat_fields) => {
+            Pattern::Record {
+                fields: pat_fields,
+                rest,
+            } => {
                 let mut combined_fields = BTreeMap::new();
                 for (k, _) in pat_fields {
                     let mut vals = Vec::new();
@@ -2751,8 +2776,36 @@ impl Unifier {
                         combined_fields.insert(k.clone(), Ty::union(vals));
                     }
                 }
-                let tail = Some(self.fresh_field_row_var());
-                Ty::Record(FieldRow::from_fields(combined_fields, tail))
+                if rest.is_some() {
+                    // Soundly intersect remaining fields present across ALL matched
+                    // record members and close the row tail so `rest` can never project
+                    // fields absent from one of the matched union variants.
+                    let member_maps: Vec<BTreeMap<String, Ty>> = matched
+                        .iter()
+                        .filter_map(|m| match self.prune_ty(m) {
+                            Ty::Record(row) => Some(self.flatten_field_row(&row).0),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(first_map) = member_maps.first() {
+                        for k in first_map.keys() {
+                            if combined_fields.contains_key(k) {
+                                continue;
+                            }
+                            if member_maps[1..].iter().all(|m| m.contains_key(k)) {
+                                let vals: Vec<Ty> = member_maps
+                                    .iter()
+                                    .filter_map(|m| m.get(k).cloned())
+                                    .collect();
+                                combined_fields.insert(k.clone(), Ty::union(vals));
+                            }
+                        }
+                    }
+                    Ty::Record(FieldRow::from_fields(combined_fields, None))
+                } else {
+                    let tail = Some(self.fresh_field_row_var());
+                    Ty::Record(FieldRow::from_fields(combined_fields, tail))
+                }
             }
             Pattern::Tuple(elems) => {
                 let mut slots = Vec::with_capacity(elems.len());
@@ -3314,22 +3367,33 @@ impl Unifier {
                     .all(|(e, t)| self.is_irrefutable_for_ty(&e.item, t)),
                 _ => false,
             },
-            Pattern::Record(pat_fields) => {
-                if pat_fields.is_empty() {
-                    return false;
-                }
-                match pruned {
-                    Ty::Record(row) => {
-                        let (rec_fields, _) = self.flatten_field_row(&row);
-                        pat_fields.iter().all(|(k, p)| {
-                            rec_fields
-                                .get(k)
-                                .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
-                        })
+            Pattern::Record {
+                fields: pat_fields,
+                rest,
+            } => match pruned {
+                Ty::Record(row) => {
+                    let (rec_fields, tail) = self.flatten_field_row(&row);
+                    let fields_ok = pat_fields.iter().all(|(k, p)| {
+                        rec_fields
+                            .get(k)
+                            .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
+                    });
+                    if !fields_ok {
+                        return false;
                     }
-                    _ => false,
+                    if let Some(rp) = rest {
+                        let mut rem = rec_fields;
+                        for (k, _) in pat_fields {
+                            rem.remove(k);
+                        }
+                        let rem_ty = Ty::Record(FieldRow::from_fields(rem, tail));
+                        self.is_irrefutable_for_ty(&rp.item, &rem_ty)
+                    } else {
+                        true
+                    }
                 }
-            }
+                _ => false,
+            },
             Pattern::Typed(inner, _) => self.is_irrefutable_for_ty(&inner.item, &pruned),
             _ => false,
         }
@@ -3417,7 +3481,7 @@ fn pattern_type_pred(pat: &Pattern<UniqueSymbol>) -> Option<TypePred> {
         Pattern::Lit(Lit::Boolean(_)) => Some(TypePred::Bool),
         Pattern::Lit(Lit::String(_)) => Some(TypePred::String),
         Pattern::List { .. } => Some(TypePred::List),
-        Pattern::Record(_) => Some(TypePred::Record),
+        Pattern::Record { .. } => Some(TypePred::Record),
         _ => None,
     }
 }

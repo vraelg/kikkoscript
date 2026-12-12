@@ -1816,6 +1816,50 @@ impl Fiber {
                 "`try-restart` may only be invoked via a handler capability record",
                 vec![self.current_span()],
             )),
+            Builtin::RecordRest => {
+                let (keys_arg, rec_arg) = expect_tuple2(arg, "record-rest")?;
+                let keys_list = match keys_arg {
+                    Data::List(xs) => xs,
+                    other => {
+                        return Err(Trace::error(
+                            "Type",
+                            &format!(
+                                "`record-rest` expects a list of field names, found '{}'",
+                                other.format_preview(256)
+                            ),
+                            vec![self.current_span()],
+                        ))
+                    }
+                };
+                let rec = match rec_arg {
+                    Data::Record(r) => r,
+                    other => {
+                        return Err(Trace::error(
+                            "Type",
+                            &format!(
+                                "Expected a Record for record rest pattern, found '{}'",
+                                other.format_preview(256)
+                            ),
+                            vec![self.current_span()],
+                        ))
+                    }
+                };
+                let mut excluded_owned: Vec<String> = Vec::with_capacity(keys_list.len());
+                for item in keys_list.iter() {
+                    if let Data::String(s) = item {
+                        excluded_owned.push(s.as_str().to_string());
+                    }
+                }
+                let excluded_refs: Vec<&str> = excluded_owned.iter().map(String::as_str).collect();
+                self.charge_work_steps(rec.len().saturating_mul(excluded_refs.len().max(1)))?;
+                let rest_rec = rec.without_keys(&excluded_refs);
+                self.charge_bytes(
+                    rest_rec
+                        .len()
+                        .saturating_mul(core::mem::size_of::<(String, Data)>()),
+                )?;
+                Ok(Data::Record(Arc::new(rest_rec)))
+            }
             Builtin::Floor
             | Builtin::Ceil
             | Builtin::Round

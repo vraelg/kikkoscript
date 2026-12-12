@@ -933,9 +933,12 @@ fn collect_pattern_names(
                 collect_pattern_names(&r.item, sym_to_name, is_mut, out);
             }
         }
-        Pattern::Record(fields) => {
+        Pattern::Record { fields, rest } => {
             for (_, p) in fields {
                 collect_pattern_names(&p.item, sym_to_name, is_mut, out);
+            }
+            if let Some(r) = rest {
+                collect_pattern_names(&r.item, sym_to_name, is_mut, out);
             }
         }
         Pattern::Typed(inner, _) => collect_pattern_names(&inner.item, sym_to_name, is_mut, out),

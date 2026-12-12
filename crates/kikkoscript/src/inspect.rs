@@ -427,7 +427,7 @@ fn collect_pattern_defs(
                 }
             }
         }
-        Pattern::Record(fields) => {
+        Pattern::Record { fields, rest } => {
             if let Some((names, schemes, kind, full_range, out)) = top_level_sink {
                 for (_, p) in fields {
                     collect_pattern_defs(
@@ -437,9 +437,20 @@ fn collect_pattern_defs(
                         Some((names, schemes, kind, full_range, out)),
                     );
                 }
+                if let Some(r) = rest {
+                    collect_pattern_defs(
+                        r,
+                        user_source,
+                        def_spans,
+                        Some((names, schemes, kind, full_range, out)),
+                    );
+                }
             } else {
                 for (_, p) in fields {
                     collect_pattern_defs(p, user_source, def_spans, None);
+                }
+                if let Some(r) = rest {
+                    collect_pattern_defs(r, user_source, def_spans, None);
                 }
             }
         }
@@ -830,9 +841,12 @@ fn collect_pattern_hovers(
                 collect_pattern_hovers(r, user_source, names, schemes, hovers);
             }
         }
-        Pattern::Record(fs) => {
-            for (_, p) in fs {
+        Pattern::Record { fields, rest } => {
+            for (_, p) in fields {
                 collect_pattern_hovers(p, user_source, names, schemes, hovers);
+            }
+            if let Some(r) = rest {
+                collect_pattern_hovers(r, user_source, names, schemes, hovers);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}

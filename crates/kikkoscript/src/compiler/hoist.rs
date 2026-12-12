@@ -541,12 +541,13 @@ impl Hoister {
                     .collect(),
                 rest: rest.map(|r| Box::new(self.walk_pattern(*r, is_mut, always_fresh))),
             },
-            Pattern::Record(fields) => Pattern::Record(
-                fields
+            Pattern::Record { fields, rest } => Pattern::Record {
+                fields: fields
                     .into_iter()
                     .map(|(k, p)| (k, self.walk_pattern(p, is_mut, always_fresh)))
                     .collect(),
-            ),
+                rest: rest.map(|r| Box::new(self.walk_pattern(*r, is_mut, always_fresh))),
+            },
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_pattern(*inner, is_mut, always_fresh)), ty)
             }
@@ -614,12 +615,16 @@ impl Hoister {
                     None => None,
                 },
             },
-            Pattern::Record(fields) => Pattern::Record(
-                fields
+            Pattern::Record { fields, rest } => Pattern::Record {
+                fields: fields
                     .into_iter()
                     .map(|(k, p)| Ok((k, self.walk_mut_pattern(p)?)))
                     .collect::<Result<Vec<_>, Syntax>>()?,
-            ),
+                rest: match rest {
+                    Some(r) => Some(Box::new(self.walk_mut_pattern(*r)?)),
+                    None => None,
+                },
+            },
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_mut_pattern(*inner)?), ty)
             }
@@ -657,12 +662,13 @@ impl Hoister {
                     .collect(),
                 rest: rest.map(|r| Box::new(self.walk_match_pattern(*r))),
             },
-            Pattern::Record(fields) => Pattern::Record(
-                fields
+            Pattern::Record { fields, rest } => Pattern::Record {
+                fields: fields
                     .into_iter()
                     .map(|(k, p)| (k, self.walk_match_pattern(p)))
                     .collect(),
-            ),
+                rest: rest.map(|r| Box::new(self.walk_match_pattern(*r))),
+            },
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_match_pattern(*inner)), ty)
             }
@@ -740,7 +746,13 @@ impl Hoister {
                     record_pats.push((field_name, Spanned::new(Pattern::Symbol(unique), local_sym.span)));
                 }
                 Ok(SST::Base(Base::assign(
-                    Spanned::new(Pattern::Record(record_pats), span),
+                    Spanned::new(
+                        Pattern::Record {
+                            fields: record_pats,
+                            rest: None,
+                        },
+                        span,
+                    ),
                     target,
                 )))
             }
@@ -768,7 +780,13 @@ impl Hoister {
                     record_pats.push((field_name, Spanned::new(Pattern::Symbol(unique), span.clone())));
                 }
                 Ok(SST::Base(Base::assign(
-                    Spanned::new(Pattern::Record(record_pats), span),
+                    Spanned::new(
+                        Pattern::Record {
+                            fields: record_pats,
+                            rest: None,
+                        },
+                        span,
+                    ),
                     target,
                 )))
             }

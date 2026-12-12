@@ -65,7 +65,7 @@ assert-eq total 42
 - **Primitives**: `Unit` (`()`), `Bool` (`True`, `False`), `Int`, `Rat`, `Float`, `String`, `Bytes`, `FloatArray`, `Regex`.
 - **Tuples**: `(a, b, c)`.
 - **Lists**: `[1, 2, 3]` (O(1) reference-counted slices with Perceus FBIP copy-on-write mutation when uniquely owned).
-- **Records**: Open structurally typed key-value maps `{ host: "localhost", port: 8080 }` with punning (`{ host, port }`) and functional update (`{ ..cfg, port: 9090 }`).
+- **Records**: Open structurally typed key-value maps `{ host: "localhost", port: 8080 }` with punning (`{ host, port }`), functional update (`{ ..cfg, port: 9090 }`), and row-polymorphic rest-capture destructuring (`{ secret, ..rest }`, statically enforcing Rémy lacks constraints so extracted fields cannot be projected from `rest`).
 - **Maps and Sets**: `Map k v` (`map-empty`, `map-assoc`, `map-get`) and `Set a` (`set-empty`, `set-conj`, `set-has`).
 - **Nominal Variants and ADTs**: Declared with leading `|` arms (`type Result a e = | Ok a | Err e`) or used structurally as `Title-Kebab` labels (`Some 42`, `None`).
 - **Pattern Matching**: `match expr { | pat [if guard] -> body }`. Exhaustiveness is checked statically via Maranget usefulness matrices.
@@ -80,7 +80,11 @@ area = s -> match s {
     | Rect (w, h) -> w * h
 }
 
+strip-secret = { secret, ..rest } -> rest
+pub = strip-secret { secret: 'tok', host: 'db.local', port: 5432 }
+
 assert-eq (area (Rect (3.0, 4.0))) 12.0
+assert-eq (pub.host, pub.port, record-keys pub) ('db.local', 5432, ['host', 'port'])
 ```
 
 ## 5. Type System (Hybrid B + Castagna)

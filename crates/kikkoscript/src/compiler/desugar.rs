@@ -296,8 +296,12 @@ impl Desugarer {
                     .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
                 Ok(CST::Base(Base::TypeAscribe(Box::new(desugared), ty)))
             }
-            Sugar::OpenRecord(_) => Err(Syntax::error(
-                "Open record row `..` is only valid in type annotations (e.g. `{ x: Int, .. }`)",
+            Sugar::OpenRecord(_, Some(_)) => Err(Syntax::error(
+                "Record rest-capture `..rest` is only valid in destructuring patterns; for record updates put `..base` first: `{ ..base, field: val }`",
+                span,
+            )),
+            Sugar::OpenRecord(_, None) => Err(Syntax::error(
+                "Open record row `..` is only valid in type annotations or patterns (e.g. `{ x: Int, .. }`)",
                 span,
             )),
             Sugar::Arrow(lhs, _) => Err(Syntax::error(

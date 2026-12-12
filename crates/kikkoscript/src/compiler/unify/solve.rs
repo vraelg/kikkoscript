@@ -543,6 +543,101 @@ impl Unifier {
         }
     }
 
+    pub(super) fn field_row_lacks(&self, rv: RowVarId) -> BTreeSet<String> {
+        match &self.row_vars[rv.0] {
+            RowVarState::UnboundField { lacks, .. } => lacks.clone(),
+            _ => BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn attach_lacks(
+        &mut self,
+        rv: RowVarId,
+        keys: &BTreeSet<String>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let state = self.row_vars[rv.0].clone();
+        match state {
+            RowVarState::UnboundField {
+                level,
+                homogeneous,
+                mut lacks,
+            } => {
+                lacks.extend(keys.iter().cloned());
+                self.set_row_var(
+                    rv,
+                    RowVarState::UnboundField {
+                        level,
+                        homogeneous,
+                        lacks,
+                    },
+                );
+                Ok(())
+            }
+            RowVarState::SkolemField { name } => {
+                let names: Vec<&str> = keys.iter().map(String::as_str).collect();
+                Err(Syntax::error(
+                    &format!(
+                        "Cannot assume abstract `{}` lacks field(s): {}",
+                        name,
+                        names.join(", ")
+                    ),
+                    span,
+                ))
+            }
+            RowVarState::LinkField(next) => {
+                let (fields, tail) = self.flatten_field_row(&next);
+                for k in keys {
+                    if fields.contains_key(k) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Record field `{}` was removed by a record rest pattern and is absent here",
+                                k
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                if let Some(tail_rv) = tail {
+                    self.attach_lacks(tail_rv, keys, span)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn enforce_lacks_on_fields(
+        &mut self,
+        rv: RowVarId,
+        fields: &BTreeMap<String, Ty>,
+        next_tail: Option<RowVarId>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let lacks = self.field_row_lacks(rv);
+        if lacks.is_empty() {
+            return Ok(());
+        }
+        for k in &lacks {
+            if fields.contains_key(k) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Record field `{}` was removed by a record rest pattern and is absent here",
+                        k
+                    ),
+                    span,
+                ));
+            }
+        }
+        if let Some(tail_rv) = next_tail {
+            self.attach_lacks(tail_rv, &lacks, span)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn attach_homogeneous(
         &mut self,
         rv: RowVarId,
@@ -551,7 +646,11 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let state = self.row_vars[rv.0].clone();
         match state {
-            RowVarState::UnboundField { level, homogeneous } => {
+            RowVarState::UnboundField {
+                level,
+                homogeneous,
+                lacks,
+            } => {
                 if let Some(existing) = homogeneous {
                     if self.ty_contains_union(&elem_ty) {
                         self.check_subtype(&existing, &elem_ty, span)?;
@@ -562,6 +661,7 @@ impl Unifier {
                             RowVarState::UnboundField {
                                 level,
                                 homogeneous: Some(elem_ty),
+                                lacks,
                             },
                         );
                     } else {
@@ -573,6 +673,7 @@ impl Unifier {
                         RowVarState::UnboundField {
                             level,
                             homogeneous: Some(elem_ty),
+                            lacks,
                         },
                     );
                 }
@@ -721,6 +822,8 @@ impl Unifier {
                             if let Some(hom2) = self.field_row_homogeneous(v2) {
                                 self.attach_homogeneous(v1, hom2, span)?;
                             }
+                            let lacks2 = self.field_row_lacks(v2);
+                            self.attach_lacks(v1, &lacks2, span)?;
                             self.set_row_var(v2, RowVarState::LinkField(FieldRow::Var(v1)));
                             Ok(())
                         }
@@ -728,6 +831,8 @@ impl Unifier {
                             if let Some(hom1) = self.field_row_homogeneous(v1) {
                                 self.attach_homogeneous(v2, hom1, span)?;
                             }
+                            let lacks1 = self.field_row_lacks(v1);
+                            self.attach_lacks(v2, &lacks1, span)?;
                             self.set_row_var(v1, RowVarState::LinkField(FieldRow::Var(v2)));
                             Ok(())
                         }
@@ -735,6 +840,8 @@ impl Unifier {
                             let min_lvl = self.row_level(v1).min(self.row_level(v2));
                             let hom1 = self.field_row_homogeneous(v1);
                             let hom2 = self.field_row_homogeneous(v2);
+                            let mut merged_lacks = self.field_row_lacks(v1);
+                            merged_lacks.extend(self.field_row_lacks(v2));
                             let merged_hom = match (hom1, hom2) {
                                 (Some(a), Some(b)) => {
                                     self.unify(&a, &b, span)?;
@@ -748,6 +855,7 @@ impl Unifier {
                                 RowVarState::UnboundField {
                                     level: min_lvl,
                                     homogeneous: merged_hom,
+                                    lacks: merged_lacks,
                                 },
                             );
                             self.set_row_var(v1, RowVarState::LinkField(FieldRow::Var(v2)));
@@ -791,7 +899,9 @@ impl Unifier {
                     self.row_vars.push(RowVarState::UnboundField {
                         level: lvl2,
                         homogeneous: None,
+                        lacks: BTreeSet::new(),
                     });
+                    self.enforce_lacks_on_fields(v2, &only1, Some(fresh_id), span)?;
                     self.enforce_homogeneous_on_fields(v2, &only1, Some(fresh_id), span)?;
                     self.set_row_var(
                         v2,
@@ -802,6 +912,7 @@ impl Unifier {
                 if let Some(v1) = tail1 {
                     self.lower_row_var_level(v1, lvl2);
                 }
+                self.enforce_lacks_on_fields(v2, &only1, tail1, span)?;
                 self.enforce_homogeneous_on_fields(v2, &only1, tail1, span)?;
                 self.set_row_var(v2, RowVarState::LinkField(FieldRow::from_fields(only1, tail1)));
                 Ok(())
@@ -831,7 +942,9 @@ impl Unifier {
                     self.row_vars.push(RowVarState::UnboundField {
                         level: lvl1,
                         homogeneous: None,
+                        lacks: BTreeSet::new(),
                     });
+                    self.enforce_lacks_on_fields(v1, &only2, Some(fresh_id), span)?;
                     self.enforce_homogeneous_on_fields(v1, &only2, Some(fresh_id), span)?;
                     self.set_row_var(
                         v1,
@@ -842,6 +955,7 @@ impl Unifier {
                 if let Some(v2) = tail2 {
                     self.lower_row_var_level(v2, lvl1);
                 }
+                self.enforce_lacks_on_fields(v1, &only2, tail2, span)?;
                 self.enforce_homogeneous_on_fields(v1, &only2, tail2, span)?;
                 self.set_row_var(v1, RowVarState::LinkField(FieldRow::from_fields(only2, tail2)));
                 Ok(())
@@ -893,7 +1007,9 @@ impl Unifier {
                     self.row_vars.push(RowVarState::UnboundField {
                         level: lvl1,
                         homogeneous: None,
+                        lacks: BTreeSet::new(),
                     });
+                    self.enforce_lacks_on_fields(v1, &combined, Some(fresh_id), span)?;
                     self.enforce_homogeneous_on_fields(v1, &combined, Some(fresh_id), span)?;
                     self.set_row_var(
                         v1,
@@ -905,7 +1021,10 @@ impl Unifier {
                 self.row_vars.push(RowVarState::UnboundField {
                     level: lvl1.min(lvl2),
                     homogeneous: None,
+                    lacks: BTreeSet::new(),
                 });
+                self.enforce_lacks_on_fields(v1, &only2, Some(fresh_id), span)?;
+                self.enforce_lacks_on_fields(v2, &only1, Some(fresh_id), span)?;
                 self.enforce_homogeneous_on_fields(v1, &only2, Some(fresh_id), span)?;
                 self.enforce_homogeneous_on_fields(v2, &only1, Some(fresh_id), span)?;
                 self.set_row_var(

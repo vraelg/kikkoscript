@@ -1774,39 +1774,62 @@ fn collect_pattern_binders(
     binders: &mut HashSet<String>,
     in_record_block: bool,
 ) {
-    let mut skip_type_ann = false;
-    for (idx, tok) in pat_tokens.iter().enumerate() {
-        if !in_record_block {
-            if matches!(&tok.kind, RawKind::Op(op) if op == ":") {
-                skip_type_ann = true;
-                continue;
-            }
+    if in_record_block {
+        let mut start = 0;
+        let mut entries: Vec<&[RawTree]> = Vec::new();
+        for (idx, tok) in pat_tokens.iter().enumerate() {
             if matches!(&tok.kind, RawKind::Op(op) if op == ",") {
-                skip_type_ann = false;
-                continue;
-            }
-            if skip_type_ann {
-                continue;
+                if idx > start {
+                    entries.push(&pat_tokens[start..idx]);
+                }
+                start = idx + 1;
             }
         }
+        if start < pat_tokens.len() {
+            entries.push(&pat_tokens[start..]);
+        }
+        for entry in entries {
+            if entry.first().is_some_and(|t| matches!(&t.kind, RawKind::Op(op) if op == "..")) {
+                collect_pattern_binders(&entry[1..], binders, false);
+            } else if entry.len() >= 3
+                && matches!(entry[0].kind, RawKind::Iden { .. } | RawKind::Label { .. })
+                && matches!(&entry[1].kind, RawKind::Op(op) if op == ":")
+            {
+                collect_pattern_binders(&entry[2..], binders, false);
+            } else {
+                collect_pattern_binders(entry, binders, false);
+            }
+        }
+        return;
+    }
+
+    let mut skip_type_ann = false;
+    for (idx, tok) in pat_tokens.iter().enumerate() {
+        if matches!(&tok.kind, RawKind::Op(op) if op == ":") {
+            skip_type_ann = true;
+            continue;
+        }
+        if matches!(&tok.kind, RawKind::Op(op) if op == ",") {
+            skip_type_ann = false;
+            continue;
+        }
+        if skip_type_ann {
+            continue;
+        }
         let after_dot = idx > 0 && matches!(&pat_tokens[idx - 1].kind, RawKind::Op(op) if op == ".");
-        let before_colon = in_record_block
-            && pat_tokens
-                .get(idx + 1)
-                .is_some_and(|next| matches!(&next.kind, RawKind::Op(op) if op == ":"));
 
         match &tok.kind {
             RawKind::Iden {
                 name,
                 is_macro_origin: true,
-            } if !after_dot && !before_colon && !is_non_renameable(name) => {
+            } if !after_dot && !is_non_renameable(name) => {
                 binders.insert(name.clone());
             }
             RawKind::Form(inner) | RawKind::List(inner) => {
                 collect_pattern_binders(inner, binders, false);
             }
             RawKind::Block(lines) => {
-                // Record pattern `{ field: binder, punned, .. }`: explicit keys before `:`
+                // Record pattern `{ field: binder, punned, ..rest }`: explicit keys before `:`
                 // are skipped; punned bare identifiers are recorded as binders and later
                 // expanded to `punned: punned#mN` by `apply_hygiene_record_block`.
                 for line in lines {

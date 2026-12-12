@@ -135,6 +135,9 @@ pub(super) enum RowVarState {
         /// Optional homogeneity constraint (set by `record-to-map`): every
         /// field unified into this row must unify with this element type.
         homogeneous: Option<Ty>,
+        /// Rémy lacks constraints (set by `{ k, ..rest }`): none of these
+        /// field names may be unified into this row variable.
+        lacks: BTreeSet<String>,
     },
     /// Rigid skolem field row (used for `impl Trait { field: T, .. }` so method
     /// bodies cannot assume arbitrary fields beyond the declared record shape).
@@ -530,6 +533,28 @@ impl Unifier {
             let fresh_rv = self.fresh_homogeneous_field_row_var(refreshed_elem);
             field_row_map.insert(*rv, fresh_rv);
         }
+        for (rv, lacks) in &ext.lacks_rows {
+            let fresh_rv = *field_row_map
+                .entry(*rv)
+                .or_insert_with(|| self.fresh_field_row_var());
+            if let RowVarState::UnboundField {
+                level,
+                homogeneous,
+                lacks: existing,
+            } = self.row_vars[fresh_rv.0].clone()
+            {
+                let mut merged = existing;
+                merged.extend(lacks.iter().cloned());
+                self.set_row_var(
+                    fresh_rv,
+                    RowVarState::UnboundField {
+                        level,
+                        homogeneous,
+                        lacks: merged,
+                    },
+                );
+            }
+        }
         let instantiated = self.refresh_template_ty(
             &ext.ty,
             &mut ty_map,
@@ -753,6 +778,7 @@ impl Unifier {
         self.row_vars.push(RowVarState::UnboundField {
             level: self.level,
             homogeneous: None,
+            lacks: BTreeSet::new(),
         });
         FieldRow::Var(id)
     }
@@ -762,6 +788,7 @@ impl Unifier {
         self.row_vars.push(RowVarState::UnboundField {
             level: self.level,
             homogeneous: None,
+            lacks: BTreeSet::new(),
         });
         id
     }
@@ -771,6 +798,7 @@ impl Unifier {
         self.row_vars.push(RowVarState::UnboundField {
             level: self.level,
             homogeneous: Some(elem_ty),
+            lacks: BTreeSet::new(),
         });
         id
     }
@@ -946,6 +974,7 @@ impl Unifier {
             ty_vars,
             row_vars: scheme.row_vars.clone(),
             homogeneous_rows,
+            lacks_rows: scheme.lacks_rows.clone(),
             trait_bounds,
             ty,
         }
@@ -1060,7 +1089,12 @@ impl Unifier {
                     self.collect_unbound_vars(v, min_level_exclusive, ty_out, row_out, budget);
                 }
                 if let Some(rv) = tail {
-                    if let RowVarState::UnboundField { level, homogeneous } = &self.row_vars[rv.0] {
+                    if let RowVarState::UnboundField {
+                        level,
+                        homogeneous,
+                        ..
+                    } = &self.row_vars[rv.0]
+                    {
                         if *level > min_level_exclusive && !row_out.contains(&rv) {
                             row_out.push(rv);
                         }
@@ -1103,19 +1137,27 @@ impl Unifier {
         let mut budget = MAX_RESOLVE_NODES;
         self.collect_unbound_vars(ty, self.level, &mut ty_vars, &mut row_vars, &mut budget);
         let mut homogeneous_rows = Vec::new();
+        let mut lacks_rows = Vec::new();
         for &rv in &row_vars {
             if let RowVarState::UnboundField {
-                homogeneous: Some(elem_ty),
+                homogeneous,
+                lacks,
                 ..
             } = &self.row_vars[rv.0]
             {
-                homogeneous_rows.push((rv, self.resolve_ty(elem_ty)));
+                if let Some(elem_ty) = homogeneous {
+                    homogeneous_rows.push((rv, self.resolve_ty(elem_ty)));
+                }
+                if !lacks.is_empty() {
+                    lacks_rows.push((rv, lacks.clone()));
+                }
             }
         }
         Scheme {
             ty_vars,
             row_vars,
             homogeneous_rows,
+            lacks_rows,
             trait_bounds: Vec::new(),
             ty: self.resolve_ty(ty),
         }
@@ -1170,13 +1212,19 @@ impl Unifier {
             RowVarState::UnboundEffect { level } if *level > max_level => {
                 self.set_row_var(id, RowVarState::UnboundEffect { level: max_level });
             }
-            RowVarState::UnboundField { level, homogeneous } if *level > max_level => {
+            RowVarState::UnboundField {
+                level,
+                homogeneous,
+                lacks,
+            } if *level > max_level => {
                 let hom = homogeneous.clone();
+                let lacks = lacks.clone();
                 self.set_row_var(
                     id,
                     RowVarState::UnboundField {
                         level: max_level,
                         homogeneous: hom,
+                        lacks,
                     },
                 );
             }
@@ -1302,18 +1350,26 @@ impl Unifier {
             ));
         }
         let mut homogeneous_rows = Vec::new();
+        let mut lacks_rows = Vec::new();
         for &rv in &row_vars {
             if let RowVarState::UnboundField {
-                homogeneous: Some(elem_ty),
+                homogeneous,
+                lacks,
                 ..
             } = &self.row_vars[rv.0]
             {
-                homogeneous_rows.push((rv, self.resolve_ty_bounded(elem_ty, &mut resolve_budget)));
-                if resolve_budget == 0 {
-                    return Err(Syntax::error(
-                        "Type inference exceeded complexity limit (inferred type too large)",
-                        span,
-                    ));
+                if let Some(elem_ty) = homogeneous {
+                    homogeneous_rows
+                        .push((rv, self.resolve_ty_bounded(elem_ty, &mut resolve_budget)));
+                    if resolve_budget == 0 {
+                        return Err(Syntax::error(
+                            "Type inference exceeded complexity limit (inferred type too large)",
+                            span,
+                        ));
+                    }
+                }
+                if !lacks.is_empty() {
+                    lacks_rows.push((rv, lacks.clone()));
                 }
             }
         }
@@ -1321,6 +1377,7 @@ impl Unifier {
             ty_vars,
             row_vars,
             homogeneous_rows,
+            lacks_rows,
             trait_bounds: Vec::new(),
             ty: resolved_ty,
         })
@@ -1469,12 +1526,35 @@ impl Unifier {
                             span,
                         )
                     })?;
-                if let RowVarState::UnboundField { level, .. } = self.row_vars[fresh_rv.0] {
+                if let RowVarState::UnboundField { level, lacks, .. } =
+                    self.row_vars[fresh_rv.0].clone()
+                {
                     self.set_row_var(
                         fresh_rv,
                         RowVarState::UnboundField {
                             level,
                             homogeneous: Some(inst_elem),
+                            lacks,
+                        },
+                    );
+                }
+            }
+        }
+        for (rv, lacks) in &scheme.lacks_rows {
+            if let Some(&fresh_rv) = row_subst.get(rv) {
+                if let RowVarState::UnboundField {
+                    level,
+                    homogeneous,
+                    lacks: mut existing,
+                } = self.row_vars[fresh_rv.0].clone()
+                {
+                    existing.extend(lacks.iter().cloned());
+                    self.set_row_var(
+                        fresh_rv,
+                        RowVarState::UnboundField {
+                            level,
+                            homogeneous,
+                            lacks: existing,
                         },
                     );
                 }

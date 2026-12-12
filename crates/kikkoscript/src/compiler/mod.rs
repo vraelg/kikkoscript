@@ -107,7 +107,10 @@ fn pat_contains_decimal<S>(pat: &Pattern<S>) -> bool {
             head.iter().any(|x| pat_contains_decimal(&x.item))
                 || rest.as_ref().is_some_and(|r| pat_contains_decimal(&r.item))
         }
-        Pattern::Record(fs) => fs.iter().any(|(_, p)| pat_contains_decimal(&p.item)),
+        Pattern::Record { fields, rest } => {
+            fields.iter().any(|(_, p)| pat_contains_decimal(&p.item))
+                || rest.as_ref().is_some_and(|r| pat_contains_decimal(&r.item))
+        }
     }
 }
 
@@ -487,8 +490,11 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             | crate::construct::tree::Sugar::TypeNot(e) => {
                 ast_contains_trait_or_impl(&e.item)
             }
-            crate::construct::tree::Sugar::OpenRecord(fs) => {
+            crate::construct::tree::Sugar::OpenRecord(fs, rest) => {
                 fs.iter().any(|(_, v)| ast_contains_trait_or_impl(&v.item))
+                    || rest
+                        .as_ref()
+                        .is_some_and(|r| ast_contains_trait_or_impl(&r.item))
             }
             crate::construct::tree::Sugar::Arrow(a, b)
             | crate::construct::tree::Sugar::TypeUnion(a, b)

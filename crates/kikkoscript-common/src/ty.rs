@@ -938,6 +938,9 @@ pub struct Scheme {
     /// Qualified homogeneity predicates `(row_var, elem_ty)` asserting that
     /// every field in `row_var` must unify with `elem_ty` (e.g. `record-to-map`).
     pub homogeneous_rows: Vec<(RowVarId, Ty)>,
+    /// Qualified Rémy lacks predicates `(row_var, absent_keys)` asserting that
+    /// none of `absent_keys` may appear in `row_var` (set by `{ k, ..rest }`).
+    pub lacks_rows: Vec<(RowVarId, BTreeSet<String>)>,
     /// Qualified single-parameter trait bounds `(trait_name, ty_var)` elaborated
     /// to compile-time dictionary parameters (e.g. `Describe a => a -> String`).
     pub trait_bounds: Vec<(String, TyVarId)>,
@@ -950,6 +953,7 @@ impl Scheme {
             ty_vars: Vec::new(),
             row_vars: Vec::new(),
             homogeneous_rows: Vec::new(),
+            lacks_rows: Vec::new(),
             trait_bounds: Vec::new(),
             ty,
         }

@@ -181,6 +181,9 @@ pub enum Builtin {
     /// Internal curried helper backing `err.try-restart <Label> <fallback>` on
     /// handler capability records (pre-bound with invoker + restart checker).
     TryRestart,
+    /// Internal curried helper backing record rest-capture patterns (`{ a, ..rest }`):
+    /// takes `(excluded_key_list, record)` and returns a sub-record omitting those keys.
+    RecordRest,
 }
 
 impl Builtin {
@@ -451,6 +454,7 @@ impl Builtin {
             Builtin::IsFloatArray => "is-f64-array",
             Builtin::IsRegex => "is-regex",
             Builtin::TryRestart => "try-restart",
+            Builtin::RecordRest => "record-rest",
         }
     }
 
@@ -521,7 +525,8 @@ impl Builtin {
             | Builtin::U64Rotl
             | Builtin::U64Rotr
             | Builtin::RegexMatch
-            | Builtin::RegexFindAll => 2,
+            | Builtin::RegexFindAll
+            | Builtin::RecordRest => 2,
 
             // Arity 1
             Builtin::MapEmpty
@@ -926,6 +931,24 @@ impl RecordData {
     /// Returns a sorted iterator over `&String` field names.
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.iter().map(|(k, _)| k)
+    }
+
+    /// Returns a new [`RecordData`] containing every field of `self` whose key
+    /// is not present in `excluded`. Preserves flat [`RecordData::Small`]
+    /// storage whenever the remaining field count fits within
+    /// [`SMALL_RECORD_LIMIT`].
+    pub fn without_keys(&self, excluded: &[&str]) -> RecordData {
+        let mut kept: Vec<(String, Data)> = Vec::with_capacity(self.len());
+        for (k, v) in self.iter() {
+            if !excluded.iter().any(|ex| *ex == k.as_str()) {
+                kept.push((k.clone(), v.clone()));
+            }
+        }
+        if kept.len() <= SMALL_RECORD_LIMIT {
+            RecordData::Small(kept)
+        } else {
+            RecordData::Large(kept.into_iter().collect())
+        }
     }
 
     /// Consumes `self` into a [`BTreeMap<String, Data>`].
