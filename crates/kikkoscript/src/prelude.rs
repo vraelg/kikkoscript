@@ -17,8 +17,8 @@ use crate::{
     },
     compat::*,
     compiler::{
-        build_module_block, compile_ast, compile_ast_checked, typecheck_ast, Desugarer, Expander,
-        Hoister, Lexer, MacroModule, Parser, Reader, Syntax, Unifier,
+        build_module_block_with_options, compile_ast, compile_ast_checked, typecheck_ast, Desugarer,
+        Expander, Hoister, Lexer, MacroModule, Parser, Reader, Syntax, Unifier,
     },
     construct::{
         symbol::SharedSymbol,
@@ -172,12 +172,21 @@ fn parse_prelude_uncached(
     Ok((stmts, macros))
 }
 
-/// Builds the combined AST for `source` with optional standard prelude and
-/// optional top-level host global bindings (`Host::with_fn`, `Host::with_value`,
-/// `Host::with_module`).
+/// Builds the combined AST for `source` with optional standard prelude,
+/// user-macro policy, and top-level host global bindings (`Host::with_fn`,
+/// `Host::with_value`, `Host::with_module`).
 pub(crate) fn build_source_ast_with_options(
     source: Arc<Source>,
     use_prelude: bool,
+    global_names: &[String],
+) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+    build_source_ast_with_full_options(source, use_prelude, true, global_names)
+}
+
+pub(crate) fn build_source_ast_with_full_options(
+    source: Arc<Source>,
+    use_prelude: bool,
+    allow_user_macros: bool,
     global_names: &[String],
 ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
     let user_tokens = Lexer::lex(source)?;
@@ -193,7 +202,8 @@ pub(crate) fn build_source_ast_with_options(
     };
 
     let user_tree = Reader::read(user_tokens)?;
-    let (user_expanded, _) = Expander::expand_with_env(user_tree, &inherited_macros)?;
+    let (user_expanded, _) =
+        Expander::expand_with_options(user_tree, &inherited_macros, false, allow_user_macros)?;
     let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
     let user_span = user_ast.span.clone();
 
@@ -214,10 +224,19 @@ pub(crate) fn build_source_ast_with_options(
 }
 
 /// Builds the combined AST for a multi-file [`Module`] tree with optional
-/// standard prelude and top-level host global bindings.
+/// standard prelude, user-macro policy, and top-level host global bindings.
 pub(crate) fn build_module_ast_with_options(
     module: &Module,
     use_prelude: bool,
+    global_names: &[String],
+) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+    build_module_ast_with_full_options(module, use_prelude, true, global_names)
+}
+
+pub(crate) fn build_module_ast_with_full_options(
+    module: &Module,
+    use_prelude: bool,
+    allow_user_macros: bool,
     global_names: &[String],
 ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
     let needs_concurrency = use_prelude && module_references_std_concurrency(module);
@@ -230,7 +249,8 @@ pub(crate) fn build_module_ast_with_options(
         (Vec::new(), MacroModule::default())
     };
 
-    let (mod_ast, _) = build_module_block(module, &inherited_macros, &mut symbols)?;
+    let (mod_ast, _) =
+        build_module_block_with_options(module, &inherited_macros, &mut symbols, allow_user_macros)?;
     let mod_span = mod_ast.span.clone();
 
     let combined = if use_prelude {

@@ -427,3 +427,173 @@ show 42
     let val = Host::new().with_typecheck(false).run_closure(Closure::wrap(lambda)).unwrap();
     assert_eq!(val, Data::string("int"));
 }
+
+#[test]
+fn v1_fiber_drop_reclaims_unreachable_mut_closure_cycles_without_breaking_escaping_closures() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc as StdArc;
+
+    struct DropSentinel(StdArc<AtomicUsize>);
+    impl Drop for DropSentinel {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // 1. Direct self-referential `mut` closure cycle holding a host `UserData`
+    // sentinel must drop cleanly when the Fiber drops (zero leaked Arc cycles).
+    let drops_direct = StdArc::new(AtomicUsize::new(0));
+    {
+        let src = r#"
+mut f = x -> { _ = sentinel; x }
+f := x -> { _ = sentinel; f x }
+42
+"#;
+        let out: i64 = Host::sandbox(500_000)
+            .with_user_data("sentinel", DropSentinel(StdArc::clone(&drops_direct)))
+            .eval_str_as(src)
+            .unwrap();
+        assert_eq!(out, 42);
+    }
+    assert_eq!(
+        drops_direct.load(Ordering::SeqCst),
+        1,
+        "direct mut closure cycle must be reclaimed deterministically on Fiber drop"
+    );
+
+    // 2. Mutual `mut` closure cycle (`a <-> b`) through a tuple must also reclaim cleanly.
+    let drops_mutual = StdArc::new(AtomicUsize::new(0));
+    {
+        let src = r#"
+mut a = () -> { _ = sentinel; 1 }
+mut b = () -> { _ = sentinel; 2 }
+a := () -> { _ = (sentinel, b); 1 }
+b := () -> { _ = (sentinel, a); 2 }
+99
+"#;
+        let out: i64 = Host::sandbox(500_000)
+            .with_user_data("sentinel", DropSentinel(StdArc::clone(&drops_mutual)))
+            .eval_str_as(src)
+            .unwrap();
+        assert_eq!(out, 99);
+    }
+    assert_eq!(
+        drops_mutual.load(Ordering::SeqCst),
+        1,
+        "mutual mut closure cycle must be reclaimed deterministically on Fiber drop"
+    );
+
+    // 3. An escaping closure returned to the Host MUST preserve its `mut` capture cell
+    // intact after the originating Fiber drops.
+    let mut host = Host::sandbox(500_000);
+    let inc = host
+        .eval_str(
+            r#"
+mut count = 0
+() -> {
+    count := count + 1
+    count
+}
+"#,
+        )
+        .unwrap();
+    assert_eq!(host.call_fn_as::<(), i64>(&inc, ()).unwrap(), 1);
+    assert_eq!(host.call_fn_as::<(), i64>(&inc, ()).unwrap(), 2);
+    assert_eq!(host.call_fn_as::<(), i64>(&inc, ()).unwrap(), 3);
+}
+
+#[test]
+fn v1_tarjan_scc_handles_large_mutually_recursive_scope_fast() {
+    let mut src = String::new();
+    let n = 120usize;
+    for i in 0..n {
+        let next = (i + 1) % n;
+        src.push_str(&format!(
+            "f{i} = k -> if k == 0 then {i} else f{next} (k - 1)\n"
+        ));
+    }
+    src.push_str("f0 10\n");
+    let out: i64 = Host::sandbox(500_000).eval_str_as(&src).unwrap();
+    assert_eq!(out, 10);
+}
+
+#[test]
+fn v1_proportional_builtin_step_charging_halts_large_work_under_tiny_budget() {
+    // Build a 32 KiB string, then run `str-replace` inside a tiny step budget:
+    // proportional step charging (`units / 64`) must stop CPU amplification cleanly.
+    let src = r#"
+s1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+s2 = s1 + s1 + s1 + s1 + s1 + s1 + s1 + s1
+s3 = s2 + s2 + s2 + s2 + s2 + s2 + s2 + s2
+s4 = s3 + s3 + s3 + s3 + s3 + s3 + s3 + s3
+str-replace "a" "b" s4
+"#;
+    let err = Host::sandbox(400).eval_str(src).unwrap_err();
+    match err {
+        HostError::Runtime(trace) => assert_eq!(trace.kind(), "Budget", "got: {}", trace),
+        other => panic!("expected Budget error from proportional step charge, got: {:?}", other),
+    }
+}
+
+#[test]
+fn v1_host_with_macros_false_blocks_user_macros_while_allowing_prelude_macros() {
+    let user_mac = r#"
+macro twice = [e] -> quote { $e + $e }
+twice 21
+"#;
+    let err = Host::sandbox(500_000)
+        .with_macros(false)
+        .eval_str(user_mac)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("with_macros(false)"),
+        "expected host macro-disabled error, got: {}",
+        err
+    );
+
+    // Built-in prelude macros (`when`, `unless`) still work when `use_prelude` is true.
+    let prelude_mac = "mut x = 0\nwhen True { x := 42 }\nx";
+    let out: i64 = Host::sandbox(500_000)
+        .with_macros(false)
+        .eval_str_as(prelude_mac)
+        .unwrap();
+    assert_eq!(out, 42);
+}
+
+#[cfg(unix)]
+#[test]
+fn v1_exec_timeout_kills_slow_subprocess_and_env_allowlist_strips_ambient_vars() {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    // 1. Timeout kills a slow command promptly instead of hanging.
+    let sleep_src = r#"
+effect Exec-Shell
+Exec-Shell "sleep 5"
+"#;
+    let err = Host::sandbox(500_000)
+        .with_exec_timeout(Duration::from_millis(80))
+        .with_shell()
+        .eval_str(sleep_src)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected timeout error, got: {}",
+        err
+    );
+
+    // 2. Explicit clean environment map strips ambient env vars (e.g. HOME/USER/PATH)
+    // and exposes only the explicitly supplied entries.
+    let mut env = BTreeMap::new();
+    env.insert("KK_ONLY_THIS".to_string(), "visible".to_string());
+    let env_src = r#"
+effect Exec
+Exec ["/bin/sh", "-c", "printf '%s|%s' \"$KK_ONLY_THIS\" \"$HOME\""]
+"#;
+    let out: String = Host::sandbox(500_000)
+        .with_exec_env_map(env)
+        .with_exec_allowlist(["/bin/sh"])
+        .eval_str_as(env_src)
+        .unwrap();
+    assert_eq!(out, "visible|");
+}

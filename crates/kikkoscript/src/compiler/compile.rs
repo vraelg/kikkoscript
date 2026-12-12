@@ -1204,38 +1204,58 @@ fn analyze_scope_cycles(body: &Spanned<SST>, scope: &Scope) -> ScopeRecursion {
         };
     }
 
-    let cand_set: HashSet<UniqueSymbol> = candidates.iter().map(|(s, _)| *s).collect();
-    let mut edges: HashMap<UniqueSymbol, Vec<UniqueSymbol>> = HashMap::new();
-    for (sym, sl) in &candidates {
-        let targets: Vec<UniqueSymbol> = sl
-            .scope
-            .nonlocals
-            .items()
-            .iter()
-            .copied()
-            .filter(|n| cand_set.contains(n))
-            .collect();
-        edges.insert(*sym, targets);
+    let n = candidates.len();
+    let mut sym_to_idx: HashMap<UniqueSymbol, usize> = HashMap::new();
+    for (idx, (sym, _)) in candidates.iter().enumerate() {
+        sym_to_idx.insert(*sym, idx);
+    }
+
+    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut has_self_loop: Vec<bool> = vec![false; n];
+    for (u, (_, sl)) in candidates.iter().enumerate() {
+        let mut targets = Vec::new();
+        for nonlocal in sl.scope.nonlocals.items() {
+            if let Some(&v) = sym_to_idx.get(&nonlocal) {
+                if v == u {
+                    has_self_loop[u] = true;
+                }
+                targets.push(v);
+            }
+        }
+        adj.push(targets);
+    }
+
+    // Iterative Tarjan's Strongly Connected Components in O(V + E) time and O(V)
+    // heap space (no recursion, no O(N^4) pairwise reachability blowup).
+    let sccs = tarjan_scc_iterative(n, &adj);
+    let mut in_mutual_cycle = vec![false; n];
+    let mut in_any_cycle = vec![false; n];
+    for comp in sccs {
+        if comp.len() > 1 {
+            for u in comp {
+                in_mutual_cycle[u] = true;
+                in_any_cycle[u] = true;
+            }
+        } else if let Some(&u) = comp.first() {
+            if has_self_loop[u] {
+                in_any_cycle[u] = true;
+            }
+        }
     }
 
     let mut load_self = HashSet::new();
     let mut rec_group_locals = Vec::new();
 
-    for (sym, sl) in &candidates {
-        if !can_reach(*sym, *sym, &edges) {
+    for (u, (sym, sl)) in candidates.iter().enumerate() {
+        if !in_any_cycle[u] {
             continue;
         }
-
-        // Check if `sym` participates in a mutual cycle with any `other != sym`.
-        let in_mutual_cycle = candidates
-            .iter()
-            .any(|(other, _)| *other != *sym && can_reach(*sym, *other, &edges) && can_reach(*other, *sym, &edges));
 
         // Check if a deeper nested closure/module/handle inside `sl.body`
         // captures `sym` (in which case `Opcode::LoadSelf` wouldn't refer to `sym`).
         let captured_by_nested = captures_in_nested_scopes(&sl.body, *sym);
 
-        if !in_mutual_cycle && !captured_by_nested {
+        if !in_mutual_cycle[u] && !captured_by_nested {
             load_self.insert(*sym);
         } else if let Some(local_idx) = scope.local_index(*sym) {
             rec_group_locals.push(local_idx);
@@ -1251,24 +1271,66 @@ fn analyze_scope_cycles(body: &Spanned<SST>, scope: &Scope) -> ScopeRecursion {
     }
 }
 
-fn can_reach(
-    start: UniqueSymbol,
-    goal: UniqueSymbol,
-    edges: &HashMap<UniqueSymbol, Vec<UniqueSymbol>>,
-) -> bool {
-    let mut visited = HashSet::new();
-    let mut stack: Vec<UniqueSymbol> = edges.get(&start).cloned().unwrap_or_default();
-    while let Some(node) = stack.pop() {
-        if node == goal {
-            return true;
+/// Iterative Tarjan's Strongly Connected Components algorithm running in
+/// `O(V + E)` time and `O(V)` heap stack space.
+fn tarjan_scc_iterative(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const UNVISITED: usize = usize::MAX;
+    let mut index_of = vec![UNVISITED; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut next_index = 0usize;
+    let mut sccs = Vec::new();
+
+    for start in 0..n {
+        if index_of[start] != UNVISITED {
+            continue;
         }
-        if visited.insert(node) {
-            if let Some(nexts) = edges.get(&node) {
-                stack.extend(nexts.iter().copied());
+        index_of[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, edge_pos)) = call_stack.last_mut() {
+            let v_node = *v;
+            if *edge_pos < adj[v_node].len() {
+                let w = adj[v_node][*edge_pos];
+                *edge_pos += 1;
+                if index_of[w] == UNVISITED {
+                    index_of[w] = next_index;
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v_node] = lowlink[v_node].min(index_of[w]);
+                }
+            } else {
+                call_stack.pop();
+                if lowlink[v_node] == index_of[v_node] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v_node {
+                            break;
+                        }
+                    }
+                    sccs.push(comp);
+                }
+                if let Some((parent, _)) = call_stack.last() {
+                    let p = *parent;
+                    lowlink[p] = lowlink[p].min(lowlink[v_node]);
+                }
             }
         }
     }
-    false
+
+    sccs
 }
 
 fn count_pattern_writes(pattern: &Pattern<UniqueSymbol>, counts: &mut HashMap<UniqueSymbol, usize>) {

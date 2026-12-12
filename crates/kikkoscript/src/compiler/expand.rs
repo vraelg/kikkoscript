@@ -153,6 +153,9 @@ pub struct Expander {
     remaining_decoded_nodes: usize,
     /// Current structural tree recursion depth.
     tree_depth: usize,
+    /// Whether user-defined `macro` declarations are allowed in this unit
+    /// (controlled by `Host::with_macros(bool)`).
+    allow_user_macros: bool,
 }
 
 impl Expander {
@@ -169,7 +172,7 @@ impl Expander {
         token_tree: Spanned<TokenTree>,
         env: &MacroModule,
     ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
-        Self::expand_with_env_impl(token_tree, env, false)
+        Self::expand_with_env_impl(token_tree, env, false, true)
     }
 
     /// Expands a file module's `token_tree` with automatic module-export
@@ -179,13 +182,25 @@ impl Expander {
         token_tree: Spanned<TokenTree>,
         env: &MacroModule,
     ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
-        Self::expand_with_env_impl(token_tree, env, true)
+        Self::expand_with_env_impl(token_tree, env, true, true)
+    }
+
+    /// Expands `token_tree` with explicit control over module qualification and
+    /// whether user-defined `macro` declarations are permitted (`Host::with_macros`).
+    pub fn expand_with_options(
+        token_tree: Spanned<TokenTree>,
+        env: &MacroModule,
+        as_module: bool,
+        allow_user_macros: bool,
+    ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
+        Self::expand_with_env_impl(token_tree, env, as_module, allow_user_macros)
     }
 
     fn expand_with_env_impl(
         token_tree: Spanned<TokenTree>,
         env: &MacroModule,
         as_module: bool,
+        allow_user_macros: bool,
     ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
         let mut expander = Expander {
             scopes: vec![env.macros.clone()],
@@ -196,6 +211,7 @@ impl Expander {
             remaining_total_steps: MAX_TOTAL_MACRO_STEPS,
             remaining_decoded_nodes: MAX_TOTAL_DECODED_NODES,
             tree_depth: 0,
+            allow_user_macros,
         };
 
         let Spanned { item, span } = token_tree;
@@ -331,6 +347,12 @@ impl Expander {
 
             // `macro <name> = <fn_expr>`
             if matches!(&tokens[0].item, TokenTree::Iden(s) if s == "macro") {
+                if !self.allow_user_macros {
+                    return Err(Syntax::error(
+                        "User-defined `macro` declarations are disabled by host policy (`Host::with_macros(false)`)",
+                        &line_span,
+                    ));
+                }
                 self.register_macro(tokens, &line_span, depth)?;
                 continue;
             }

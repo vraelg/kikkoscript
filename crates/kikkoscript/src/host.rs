@@ -54,7 +54,7 @@ use crate::{
     compat::*,
     compiler::{compile_ast, compile_ast_checked_with_globals, syntax::Syntax},
     kernel::{Random, ReadEnv},
-    prelude::{build_module_ast_with_options, build_source_ast_with_options},
+    prelude::{build_module_ast_with_full_options, build_source_ast_with_full_options},
     vm::{
         fiber::{Fiber, ResumeSignal, Step, DEFAULT_MAX_FRAMES},
         trace::Trace,
@@ -321,13 +321,53 @@ type ConditionHandler<'a> =
     Box<dyn FnMut(&RaisedEffect) -> Option<Result<ResumeSignal, String>> + 'a>;
 type WarningHandler<'a> = Box<dyn FnMut(&RaisedEffect) -> Result<ResumeSignal, String> + 'a>;
 
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Default)]
+enum ExecEnvPolicy {
+    #[default]
+    Inherit,
+    AllowKeys(BTreeSet<String>),
+    ExplicitMap(BTreeMap<String, String>),
+}
+
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Default)]
+struct ExecPolicy {
+    timeout: Option<std::time::Duration>,
+    env: ExecEnvPolicy,
+}
+
+#[cfg(feature = "std")]
+fn apply_exec_env(cmd: &mut std::process::Command, policy: &ExecEnvPolicy) {
+    match policy {
+        ExecEnvPolicy::Inherit => {}
+        ExecEnvPolicy::AllowKeys(keys) => {
+            cmd.env_clear();
+            for key in keys {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+        }
+        ExecEnvPolicy::ExplicitMap(map) => {
+            cmd.env_clear();
+            for (k, v) in map {
+                cmd.env(k, v);
+            }
+        }
+    }
+}
+
 /// Capability-based KikkoScript embedding host and sandbox.
 pub struct Host<'a> {
     use_prelude: bool,
     typecheck: bool,
+    allow_macros: bool,
     max_frames: usize,
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
+    #[cfg(feature = "std")]
+    exec_policy: Arc<std::sync::Mutex<ExecPolicy>>,
     /// Native host functions, values, `UserData`, and `HostModule`s bound in
     /// lexical scope for every compiled script (sorted deterministically).
     globals: BTreeMap<String, Data>,
@@ -356,9 +396,12 @@ impl<'a> Host<'a> {
         Host {
             use_prelude: true,
             typecheck: true,
+            allow_macros: true,
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
             memory_budget: None,
+            #[cfg(feature = "std")]
+            exec_policy: Arc::new(std::sync::Mutex::new(ExecPolicy::default())),
             globals: BTreeMap::new(),
             global_tys: BTreeMap::new(),
             named_effect_handlers: HashMap::new(),
@@ -389,6 +432,15 @@ impl<'a> Host<'a> {
     /// prior to bytecode generation. Enabled by default.
     pub fn with_typecheck(mut self, enabled: bool) -> Self {
         self.typecheck = enabled;
+        self
+    }
+
+    /// Enables or disables user-defined compile-time `macro` declarations in
+    /// guest scripts (built-in prelude macros remain available when prelude is
+    /// enabled). Set `false` for untrusted configuration or rule workloads that
+    /// should never execute compile-time macro code.
+    pub fn with_macros(mut self, enabled: bool) -> Self {
+        self.allow_macros = enabled;
         self
     }
 
@@ -871,6 +923,43 @@ impl<'a> Host<'a> {
         })
     }
 
+    /// Sets a wall-clock timeout applied to subprocesses spawned by
+    /// [`Host::with_shell`] or [`Host::with_exec_allowlist`].
+    #[cfg(feature = "std")]
+    pub fn with_exec_timeout(self, timeout: std::time::Duration) -> Self {
+        let mut guard = self.exec_policy.lock().unwrap_or_else(|e| e.into_inner());
+        guard.timeout = Some(timeout);
+        drop(guard);
+        self
+    }
+
+    /// Clears the subprocess environment (`Command::env_clear`) and forwards
+    /// only the explicitly allowlisted environment variable names from the host
+    /// process when running [`Host::with_shell`] or [`Host::with_exec_allowlist`].
+    #[cfg(feature = "std")]
+    pub fn with_exec_env_allowlist<I, S>(self, allowed_keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let keys: BTreeSet<String> = allowed_keys.into_iter().map(Into::into).collect();
+        let mut guard = self.exec_policy.lock().unwrap_or_else(|e| e.into_inner());
+        guard.env = ExecEnvPolicy::AllowKeys(keys);
+        drop(guard);
+        self
+    }
+
+    /// Clears the subprocess environment (`Command::env_clear`) and supplies an
+    /// explicit synthetic key/value environment map to subprocesses spawned by
+    /// [`Host::with_shell`] or [`Host::with_exec_allowlist`].
+    #[cfg(feature = "std")]
+    pub fn with_exec_env_map(self, env: BTreeMap<String, String>) -> Self {
+        let mut guard = self.exec_policy.lock().unwrap_or_else(|e| e.into_inner());
+        guard.env = ExecEnvPolicy::ExplicitMap(env);
+        drop(guard);
+        self
+    }
+
     /// Grants subprocess shell (`Exec-Shell`, backing `Qx{...}` / `QQx{...}`)
     /// and structured argv (`Exec`) execution capabilities on `std` hosts.
     /// Never enabled by default on `Host::new()` or `Host::sandbox()`.
@@ -878,25 +967,34 @@ impl<'a> Host<'a> {
     pub fn with_shell(self) -> Self {
         use std::process::Command;
 
-        self.on_effect::<ExecShell, String, _>(|ExecShell(cmd)| {
+        let pol_shell = Arc::clone(&self.exec_policy);
+        let pol_exec = Arc::clone(&self.exec_policy);
+
+        self.on_effect::<ExecShell, String, _>(move |ExecShell(cmd)| {
+            let policy = pol_shell.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut c = Command::new("/bin/sh");
             c.arg("-c").arg(&cmd);
-            crate::kernel::run_command_bounded(
+            apply_exec_env(&mut c, &policy.env);
+            crate::kernel::run_command_bounded_with_timeout(
                 &mut c,
                 &format!("Exec-Shell `{}`", cmd),
                 SANDBOX_MAX_READ_BYTES,
+                policy.timeout,
             )
         })
-        .on_effect::<Exec, String, _>(|Exec(argv)| {
+        .on_effect::<Exec, String, _>(move |Exec(argv)| {
             let Some((prog, args)) = argv.split_first() else {
                 return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
             };
+            let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut c = Command::new(prog);
             c.args(args);
-            crate::kernel::run_command_bounded(
+            apply_exec_env(&mut c, &policy.env);
+            crate::kernel::run_command_bounded_with_timeout(
                 &mut c,
                 &format!("Exec `{}`", prog),
                 SANDBOX_MAX_READ_BYTES,
+                policy.timeout,
             )
         })
     }
@@ -912,6 +1010,7 @@ impl<'a> Host<'a> {
         use std::process::Command;
 
         let allow: BTreeSet<String> = allowed_programs.into_iter().map(Into::into).collect();
+        let pol_exec = Arc::clone(&self.exec_policy);
         self.on_effect::<Exec, String, _>(move |Exec(argv)| {
             let Some((prog, args)) = argv.split_first() else {
                 return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
@@ -922,12 +1021,15 @@ impl<'a> Host<'a> {
                     prog
                 ));
             }
+            let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut c = Command::new(prog);
             c.args(args);
-            crate::kernel::run_command_bounded(
+            apply_exec_env(&mut c, &policy.env);
+            crate::kernel::run_command_bounded_with_timeout(
                 &mut c,
                 &format!("Exec `{}`", prog),
                 SANDBOX_MAX_READ_BYTES,
+                policy.timeout,
             )
         })
     }
@@ -1054,7 +1156,8 @@ impl<'a> Host<'a> {
     /// repeatedly via [`Host::run_bytecode`].
     pub fn compile_bytecode(&self, source: Arc<Source>) -> Result<HostBytecode, HostError> {
         let names = self.global_names();
-        let (ast, symbols) = build_source_ast_with_options(source, self.use_prelude, &names)?;
+        let (ast, symbols) =
+            build_source_ast_with_full_options(source, self.use_prelude, self.allow_macros, &names)?;
         let lambda = if self.typecheck {
             compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?.0
         } else {
@@ -1076,7 +1179,8 @@ impl<'a> Host<'a> {
     /// type-checking, and registered global bindings.
     pub fn compile_module(&self, module: &Module) -> Result<Closure, HostError> {
         let names = self.global_names();
-        let (ast, symbols) = build_module_ast_with_options(module, self.use_prelude, &names)?;
+        let (ast, symbols) =
+            build_module_ast_with_full_options(module, self.use_prelude, self.allow_macros, &names)?;
         let lambda = if self.typecheck {
             compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?.0
         } else {

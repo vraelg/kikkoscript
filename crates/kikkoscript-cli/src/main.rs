@@ -38,8 +38,8 @@ fn main() {
         Cli::Check(opts) => check::check(opts.path, opts.json),
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check),
         Cli::Test(package) => test::test(package.path),
-        Cli::Run(package) => run::run(package.path),
-        Cli::Repl => repl::repl(),
+        Cli::Run(opts) => run::run(opts.path, opts.sandbox, opts.allow_shell),
+        Cli::Repl(opts) => repl::repl(opts.sandbox, opts.allow_shell),
         Cli::DebugGrammar(opts) => {
             debug_grammar::debug_grammar(opts.path, opts.grammar_expr, opts.start_rule, opts.input)
         }

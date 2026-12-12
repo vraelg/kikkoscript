@@ -112,8 +112,22 @@ pub(crate) fn run_command_bounded(
     label: &str,
     max_bytes: usize,
 ) -> Result<String, String> {
+    run_command_bounded_with_timeout(cmd, label, max_bytes, None)
+}
+
+/// Like [`run_command_bounded`], additionally enforcing an optional wall-clock
+/// `timeout` (killing the child promptly if it exceeds the deadline).
+#[cfg(feature = "std")]
+pub(crate) fn run_command_bounded_with_timeout(
+    cmd: &mut std::process::Command,
+    label: &str,
+    max_bytes: usize,
+    timeout: Option<std::time::Duration>,
+) -> Result<String, String> {
     use std::io::Read;
     use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -126,10 +140,29 @@ pub(crate) fn run_command_bounded(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let limit = max_bytes as u64;
+    let truncated_flag = AtomicBool::new(false);
+    let mut timed_out = false;
+    let mut exit_status = None;
 
-    // Drain stdout and stderr concurrently so a child writing >64 KiB to stderr
-    // before closing stdout never deadlocks on a full OS pipe buffer.
+    // Drain stdout and stderr concurrently on dedicated scoped reader threads
+    // while the calling thread supervises timeout and truncation kills.
     let (out_res, err_res) = std::thread::scope(|s| {
+        let trunc_out = &truncated_flag;
+        let out_handle = s.spawn(move || -> Result<(Vec<u8>, bool), io::Error> {
+            let mut out_buf = Vec::new();
+            let mut truncated = false;
+            if let Some(p) = stdout_pipe {
+                let mut take = p.take(limit.saturating_add(1));
+                take.read_to_end(&mut out_buf)?;
+                if out_buf.len() as u64 > limit {
+                    truncated = true;
+                    trunc_out.store(true, Ordering::Release);
+                }
+            }
+            Ok((out_buf, truncated))
+        });
+
+        let trunc_err = &truncated_flag;
         let err_handle = s.spawn(move || -> Result<(Vec<u8>, bool), io::Error> {
             let mut err_buf = Vec::new();
             let mut truncated = false;
@@ -138,34 +171,71 @@ pub(crate) fn run_command_bounded(
                 take.read_to_end(&mut err_buf)?;
                 if err_buf.len() as u64 > limit {
                     truncated = true;
+                    trunc_err.store(true, Ordering::Release);
                 }
             }
             Ok((err_buf, truncated))
         });
 
-        let out_res = (|| -> Result<(Vec<u8>, bool), io::Error> {
-            let mut out_buf = Vec::new();
-            let mut truncated = false;
-            if let Some(p) = stdout_pipe {
-                let mut take = p.take(limit.saturating_add(1));
-                take.read_to_end(&mut out_buf)?;
-                if out_buf.len() as u64 > limit {
-                    truncated = true;
+        if let Some(dur) = timeout {
+            let deadline = Instant::now() + dur;
+            loop {
+                if truncated_flag.load(Ordering::Acquire) {
+                    let _ = child.kill();
+                    break;
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exit_status = Some(status);
+                        break;
+                    }
+                    Ok(None) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            timed_out = true;
+                            let _ = child.kill();
+                            break;
+                        }
+                        let rem = deadline.saturating_duration_since(now);
+                        std::thread::sleep(rem.min(Duration::from_millis(5)));
+                    }
+                    Err(_) => break,
                 }
             }
-            Ok((out_buf, truncated))
-        })();
-
-        if matches!(out_res, Ok((_, true))) {
-            let _ = child.kill();
+        } else {
+            // Even without a timeout, wait for exit or kill promptly on truncation.
+            loop {
+                if truncated_flag.load(Ordering::Acquire) {
+                    let _ = child.kill();
+                    break;
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exit_status = Some(status);
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                    Err(_) => break,
+                }
+            }
         }
 
+        let out_res = match out_handle.join() {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::other("stdout reader thread panicked")),
+        };
         let err_res = match err_handle.join() {
             Ok(r) => r,
             Err(_) => Err(io::Error::other("stderr reader thread panicked")),
         };
         (out_res, err_res)
     });
+
+    if timed_out {
+        let _ = child.wait();
+        let ms = timeout.map(|d| d.as_millis()).unwrap_or(0);
+        return Err(format!("{} timed out after {} ms", label, ms));
+    }
 
     let (out_buf, out_trunc) =
         out_res.map_err(|e| format!("{} stdout read error: {}", label, e))?;
@@ -181,9 +251,12 @@ pub(crate) fn run_command_bounded(
         ));
     }
 
-    let status = child
-        .wait()
-        .map_err(|err| format!("{} wait error: {}", label, err))?;
+    let status = match exit_status {
+        Some(st) => st,
+        None => child
+            .wait()
+            .map_err(|err| format!("{} wait error: {}", label, err))?,
+    };
     if status.success() {
         Ok(String::from_utf8_lossy(&out_buf).into_owned())
     } else {

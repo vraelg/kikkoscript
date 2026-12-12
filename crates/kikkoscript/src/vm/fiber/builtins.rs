@@ -526,6 +526,7 @@ impl Fiber {
             },
             Builtin::BytesFromList => match arg {
                 Data::List(items) => {
+                    self.charge_work_steps(items.len())?;
                     self.charge_bytes(items.len())?;
                     let mut out = Vec::with_capacity(items.len());
                     for item in items.iter() {
@@ -555,6 +556,7 @@ impl Fiber {
             },
             Builtin::BytesToList => {
                 let buf = expect_bytes(arg, "bytes-to-list")?;
+                self.charge_work_steps(buf.len())?;
                 self.charge_bytes(buf.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 Ok(BuiltinOutcome::Value(Data::list(
                     buf.iter().map(|&b| Data::Integer(b as i64)).collect(),
@@ -673,12 +675,14 @@ impl Fiber {
                         format!("Cannot XOR byte buffers of length {} and {}", a.len(), b.len()),
                     )));
                 }
+                self.charge_work_steps(a.len())?;
                 self.charge_bytes(a.len())?;
                 let out: Vec<u8> = a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect();
                 Ok(BuiltinOutcome::Value(Data::bytes(out)))
             }
             Builtin::BytesToHex => {
                 let buf = expect_bytes(arg, "bytes-to-hex")?;
+                self.charge_work_steps(buf.len())?;
                 self.charge_bytes(buf.len().saturating_mul(2))?;
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 let mut out = String::with_capacity(buf.len().saturating_mul(2));
@@ -916,6 +920,7 @@ impl Fiber {
             }
             Builtin::F64Sum => {
                 let vals = expect_f64_arr(arg, "f64-sum")?;
+                self.charge_work_steps(vals.len())?;
                 let sum: f64 = vals.iter().copied().sum();
                 Ok(BuiltinOutcome::Value(Data::Float(sum)))
             }
@@ -934,6 +939,7 @@ impl Fiber {
                         ),
                     )));
                 }
+                self.charge_work_steps(a.len())?;
                 let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
                 Ok(BuiltinOutcome::Value(Data::Float(dot)))
             }
@@ -952,6 +958,7 @@ impl Fiber {
                         ),
                     )));
                 }
+                self.charge_work_steps(a.len())?;
                 self.charge_bytes(a.len().saturating_mul(core::mem::size_of::<f64>()))?;
                 let out: Vec<f64> = a.iter().zip(b.iter()).map(|(x, y)| x + y).collect();
                 Ok(BuiltinOutcome::Value(Data::float_array(out)))
@@ -960,6 +967,7 @@ impl Fiber {
                 let (s_data, v_data) = expect_tuple2(arg, "f64-scale")?;
                 let factor = expect_float(s_data, "f64-scale")?;
                 let mut vals = expect_f64_arr(v_data, "f64-scale")?;
+                self.charge_work_steps(vals.len())?;
                 if Arc::strong_count(&vals) > 1 {
                     self.charge_bytes(vals.len().saturating_mul(core::mem::size_of::<f64>()))?;
                 }
@@ -1086,6 +1094,7 @@ impl Fiber {
             },
             Builtin::MapFrom => match arg {
                 Data::List(items) => {
+                    self.charge_work_steps(items.len())?;
                     self.charge_bytes(
                         items
                             .len()
@@ -1144,6 +1153,7 @@ impl Fiber {
                 let mut left = expect_map(l_data, "map-merge")?;
                 let right = expect_map(r_data, "map-merge")?;
                 if !right.is_empty() {
+                    self.charge_work_steps(left.len().saturating_add(right.len()))?;
                     let entry_bytes = core::mem::size_of::<Data>() * 2 + 24;
                     let needed = if left.strong_count() == 1 {
                         right.len().saturating_mul(entry_bytes)
@@ -1177,16 +1187,19 @@ impl Fiber {
             }
             Builtin::MapKeys => {
                 let m = expect_map(arg, "map-keys")?;
+                self.charge_work_steps(m.len())?;
                 self.charge_bytes(m.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 Ok(Data::list(m.keys().cloned().collect()))
             }
             Builtin::MapVals => {
                 let m = expect_map(arg, "map-vals")?;
+                self.charge_work_steps(m.len())?;
                 self.charge_bytes(m.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 Ok(Data::list(m.values().cloned().collect()))
             }
             Builtin::MapEntries => {
                 let m = expect_map(arg, "map-entries")?;
+                self.charge_work_steps(m.len())?;
                 self.charge_bytes(m.len().saturating_mul(core::mem::size_of::<Data>() * 3))?;
                 Ok(Data::list(
                     m.iter()
@@ -1203,6 +1216,7 @@ impl Fiber {
             },
             Builtin::SetFrom => match arg {
                 Data::List(items) => {
+                    self.charge_work_steps(items.len())?;
                     self.charge_bytes(
                         items
                             .len()
@@ -1258,6 +1272,7 @@ impl Fiber {
                 let mut left = expect_set(l_data, "set-union")?;
                 let right = expect_set(r_data, "set-union")?;
                 if !right.is_empty() {
+                    self.charge_work_steps(left.len().saturating_add(right.len()))?;
                     let entry_bytes = core::mem::size_of::<Data>() + 24;
                     let needed = if left.strong_count() == 1 {
                         right.len().saturating_mul(entry_bytes)
@@ -1284,6 +1299,7 @@ impl Fiber {
                 let (l_data, r_data) = expect_tuple2(arg, "set-intersect")?;
                 let left = expect_set(l_data, "set-intersect")?;
                 let right = expect_set(r_data, "set-intersect")?;
+                self.charge_work_steps(left.len().saturating_add(right.len()))?;
                 let cap = left.len().min(right.len());
                 self.charge_bytes(cap.saturating_mul(core::mem::size_of::<Data>() + 24))?;
                 let out: BTreeSet<Data> = left.intersection(&right).cloned().collect();
@@ -1294,6 +1310,7 @@ impl Fiber {
                 let mut left = expect_set(l_data, "set-diff")?;
                 let right = expect_set(r_data, "set-diff")?;
                 if !right.is_empty() && !left.is_empty() {
+                    self.charge_work_steps(left.len().saturating_add(right.len()))?;
                     if left.strong_count() > 1 {
                         self.charge_bytes(
                             left.len()
@@ -1309,17 +1326,20 @@ impl Fiber {
             }
             Builtin::SetToList => {
                 let s = expect_set(arg, "set-to-list")?;
+                self.charge_work_steps(s.len())?;
                 self.charge_bytes(s.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 Ok(Data::list(s.iter().cloned().collect()))
             }
             Builtin::StrLen => {
                 let s = expect_str(arg, "str-len")?;
+                self.charge_work_steps(s.len())?;
                 Ok(Data::Integer(s.chars().count() as i64))
             }
             Builtin::StrSplit => {
                 let (delim_data, s_data) = expect_tuple2(arg, "str-split")?;
                 let delim = expect_str(delim_data, "str-split")?;
                 let s = expect_str(s_data, "str-split")?;
+                self.charge_work_steps(s.len())?;
                 let count = if delim.is_empty() {
                     s.chars().count()
                 } else {
@@ -1370,12 +1390,14 @@ impl Fiber {
                     total_bytes =
                         total_bytes.saturating_add(sep.len().saturating_mul(parts.len() - 1));
                 }
+                self.charge_work_steps(total_bytes)?;
                 self.charge_bytes(total_bytes)?;
                 Ok(Data::string(parts.join(&sep)))
             }
             Builtin::StrTrim => {
                 let s = expect_str(arg, "str-trim")?;
                 let trimmed = s.trim();
+                self.charge_work_steps(s.len())?;
                 self.charge_bytes(trimmed.len())?;
                 Ok(Data::string(trimmed))
             }
@@ -1383,6 +1405,7 @@ impl Fiber {
                 let (sub_data, s_data) = expect_tuple2(arg, "str-contains")?;
                 let sub = expect_str(sub_data, "str-contains")?;
                 let s = expect_str(s_data, "str-contains")?;
+                self.charge_work_steps(s.len())?;
                 Ok(Data::Boolean(s.contains(&sub)))
             }
             Builtin::StrStartsWith => {
@@ -1402,6 +1425,7 @@ impl Fiber {
                 let from = expect_str(from_data, "str-replace")?;
                 let to = expect_str(to_data, "str-replace")?;
                 let s = expect_str(s_data, "str-replace")?;
+                self.charge_work_steps(s.len())?;
                 let matches = if from.is_empty() {
                     s.chars().count().saturating_add(1)
                 } else {
@@ -1411,16 +1435,19 @@ impl Fiber {
                     .len()
                     .saturating_sub(matches.saturating_mul(from.len()))
                     .saturating_add(matches.saturating_mul(to.len()));
+                self.charge_work_steps(out_bytes)?;
                 self.charge_bytes(out_bytes)?;
                 Ok(Data::string(s.replace(&from, &to)))
             }
             Builtin::StrUpper => {
                 let s = expect_str(arg, "str-upper")?;
+                self.charge_work_steps(s.len())?;
                 self.charge_bytes(s.len())?;
                 Ok(Data::string(s.to_uppercase()))
             }
             Builtin::StrLower => {
                 let s = expect_str(arg, "str-lower")?;
+                self.charge_work_steps(s.len())?;
                 self.charge_bytes(s.len())?;
                 Ok(Data::string(s.to_lowercase()))
             }
@@ -1431,6 +1458,7 @@ impl Fiber {
                     "str-scalars"
                 };
                 let s = expect_str(arg, name)?;
+                self.charge_work_steps(s.len())?;
                 let n = s.chars().count();
                 self.charge_bytes(s.len().saturating_add(n.saturating_mul(core::mem::size_of::<Data>())))?;
                 let chars: Vec<Data> = s.chars().map(|c| Data::string(c.to_string())).collect();
@@ -1438,12 +1466,14 @@ impl Fiber {
             }
             Builtin::StrBytes => {
                 let s = expect_str(arg, "str-bytes")?;
+                self.charge_work_steps(s.len())?;
                 self.charge_bytes(s.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 let bytes: Vec<Data> = s.bytes().map(|b| Data::Integer(b as i64)).collect();
                 Ok(Data::list(bytes))
             }
             Builtin::StrGraphemes => {
                 let s = expect_str(arg, "str-graphemes")?;
+                self.charge_work_steps(s.len())?;
                 // Pre-charge input bytes before running UAX #29 segmentation.
                 self.charge_bytes(s.len())?;
                 let clusters = super::grapheme::split_graphemes(&s);
@@ -1702,6 +1732,7 @@ impl Fiber {
             },
             Builtin::ListReverse => match arg {
                 Data::List(mut list) => {
+                    self.charge_work_steps(list.len())?;
                     if list.offset() > 0 || list.strong_count() > 1 {
                         self.charge_bytes(list.len().saturating_mul(core::mem::size_of::<Data>()))?;
                     }

@@ -58,6 +58,23 @@ pub struct DebugGrammarOpts {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOpts {
+    pub path: PathBuf,
+    /// Run inside a resource-bounded sandbox (step/frame/memory caps, no shell, no user macros)
+    pub sandbox: bool,
+    /// Explicitly grant `Exec-Shell` (`Qx`/`QQx`) and `Exec` subprocess execution
+    pub allow_shell: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplOpts {
+    /// Run REPL expressions inside a strict sandbox (no shell)
+    pub sandbox: bool,
+    /// Explicitly grant `Exec-Shell` (`Qx`/`QQx`) and `Exec` subprocess execution
+    pub allow_shell: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cli {
     /// Creates a new KikkoScript package
     New(Package),
@@ -68,9 +85,9 @@ pub enum Cli {
     /// Runs KikkoScript tests & doctests in a `.kk` file, `.md` doc, or package
     Test(Package),
     /// Runs the specified `.kk` file or package
-    Run(Package),
+    Run(RunOpts),
     /// Starts an interactive KikkoScript REPL with condition debugging
-    Repl,
+    Repl(ReplOpts),
     /// Steps interactively through a Raku-style record grammar against input text
     DebugGrammar(DebugGrammarOpts),
     /// Prints CLI help text
@@ -90,8 +107,8 @@ SUBCOMMANDS:
     check [--json] [PATH]                    Statically type-checks a `.kk` file or package
     fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
     test [PATH]                              Runs tests & doctests (`.kk`, `##` docs, `.md`, or package)
-    run [PATH]                               Runs the specified `.kk` file or package
-    repl                                     Starts an interactive REPL with condition debugging
+    run [--sandbox | --allow-shell] [PATH]   Runs the specified `.kk` file or package (shell off by default)
+    repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
     debug-grammar FILE GRAMMAR RULE INPUT    Steps through a record grammar in a color TUI
 
 FLAGS:
@@ -122,19 +139,8 @@ impl Cli {
                 Some(pkg) => Ok(Cli::Test(pkg)),
                 None => Ok(Cli::Help),
             },
-            "run" => match parse_package("run", rest)? {
-                Some(pkg) => Ok(Cli::Run(pkg)),
-                None => Ok(Cli::Help),
-            },
-            "repl" => {
-                if rest.iter().any(|a| a == "-h" || a == "--help") {
-                    return Ok(Cli::Help);
-                }
-                if let Some(extra) = rest.first() {
-                    return Err(format!("Unexpected argument `{}` for `kk repl`", extra));
-                }
-                Ok(Cli::Repl)
-            }
+            "run" => parse_run(rest),
+            "repl" => parse_repl(rest),
             "check" => parse_check(rest),
             "fmt" => parse_fmt(rest),
             "debug-grammar" => {
@@ -207,6 +213,58 @@ fn parse_check(args: &[String]) -> Result<Cli, String> {
     }))
 }
 
+fn parse_run(args: &[String]) -> Result<Cli, String> {
+    let mut sandbox = false;
+    let mut allow_shell = false;
+    let mut path: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "--sandbox" => sandbox = true,
+            "--allow-shell" => allow_shell = true,
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown flag `{}` for `kk run`", s));
+            }
+            p => {
+                if path.is_some() {
+                    return Err(format!("Unexpected extra argument `{}` for `kk run`", p));
+                }
+                path = Some(p.to_string());
+            }
+        }
+    }
+    if sandbox && allow_shell {
+        return Err("Cannot combine `--sandbox` with `--allow-shell` on `kk run`".to_string());
+    }
+    Ok(Cli::Run(RunOpts {
+        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
+        sandbox,
+        allow_shell,
+    }))
+}
+
+fn parse_repl(args: &[String]) -> Result<Cli, String> {
+    let mut sandbox = false;
+    let mut allow_shell = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "--sandbox" => sandbox = true,
+            "--allow-shell" => allow_shell = true,
+            other => {
+                return Err(format!("Unexpected argument `{}` for `kk repl`", other));
+            }
+        }
+    }
+    if sandbox && allow_shell {
+        return Err("Cannot combine `--sandbox` with `--allow-shell` on `kk repl`".to_string());
+    }
+    Ok(Cli::Repl(ReplOpts {
+        sandbox,
+        allow_shell,
+    }))
+}
+
 fn parse_fmt(args: &[String]) -> Result<Cli, String> {
     let mut check = false;
     let mut path: Option<String> = None;
@@ -243,7 +301,37 @@ mod tests {
     fn parses_subcommands_and_flags() {
         assert_eq!(Cli::parse_args(&s(&[])).unwrap(), Cli::Help);
         assert_eq!(Cli::parse_args(&s(&["--version"])).unwrap(), Cli::Version);
-        assert_eq!(Cli::parse_args(&s(&["repl"])).unwrap(), Cli::Repl);
+        assert_eq!(
+            Cli::parse_args(&s(&["repl"])).unwrap(),
+            Cli::Repl(ReplOpts {
+                sandbox: false,
+                allow_shell: false,
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["repl", "--sandbox"])).unwrap(),
+            Cli::Repl(ReplOpts {
+                sandbox: true,
+                allow_shell: false,
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["run", "--sandbox", "app.kk"])).unwrap(),
+            Cli::Run(RunOpts {
+                path: PathBuf::from("app.kk"),
+                sandbox: true,
+                allow_shell: false,
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["run", "--allow-shell", "app.kk"])).unwrap(),
+            Cli::Run(RunOpts {
+                path: PathBuf::from("app.kk"),
+                sandbox: false,
+                allow_shell: true,
+            })
+        );
+        assert!(Cli::parse_args(&s(&["run", "--sandbox", "--allow-shell", "app.kk"])).is_err());
         assert_eq!(
             Cli::parse_args(&s(&["fmt", "--check", "src/main.kk"])).unwrap(),
             Cli::Fmt(FmtOpts {

@@ -1179,6 +1179,19 @@ impl ListSlice {
         Arc::strong_count(&self.data)
     }
 
+    /// Raw pointer identity of the underlying `Arc<Vec<Data>>` allocation.
+    #[inline]
+    pub fn backing_ptr(&self) -> usize {
+        Arc::as_ptr(&self.data) as usize
+    }
+
+    /// Full backing slice (including prefix elements before `offset`) for exact
+    /// cycle-collector reachability accounting.
+    #[inline]
+    pub fn backing_slice(&self) -> &[Data] {
+        self.data.as_slice()
+    }
+
     #[inline]
     pub fn offset(&self) -> usize {
         self.offset
@@ -1563,7 +1576,7 @@ impl Drop for LabelBox {
 /// Iteratively detaches and drops arbitrarily deep nested [`Data`] trees on a
 /// heap worklist so destroying deeply nested structures never overflows the
 /// native Rust stack.
-pub(crate) fn drain_drop_stack(mut stack: Vec<Data>) {
+pub fn drain_drop_stack(mut stack: Vec<Data>) {
     while let Some(mut node) = stack.pop() {
         match &mut node {
             Data::Label(lbl) => {

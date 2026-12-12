@@ -97,12 +97,16 @@ fn is_balanced(input: &str) -> bool {
 /// recovery when an unhandled condition offers live restarts).
 struct ReplSession {
     session: Session,
+    allow_shell: bool,
 }
 
 impl ReplSession {
-    fn new() -> Result<Self, String> {
+    fn new(allow_shell: bool) -> Result<Self, String> {
         let session = Session::with_prelude().map_err(|e| e.to_string())?;
-        Ok(ReplSession { session })
+        Ok(ReplSession {
+            session,
+            allow_shell,
+        })
     }
 
     fn clear(&mut self) -> Result<(), String> {
@@ -132,14 +136,22 @@ impl ReplSession {
     where
         F: FnMut(&RaisedEffect, &Session) -> Option<ResumeSignal>,
     {
+        let allow_shell = self.allow_shell;
         let val = self
             .session
             .eval_source(Source::source(input), |mut eff, snap| {
                 if let Some(res) = kernel::handle_io(&mut eff, out) {
                     return res.map(ResumeSignal::Value);
                 }
-                if let Some(res) = kernel::handle_shell(&mut eff) {
-                    return res.map(ResumeSignal::Value);
+                if allow_shell {
+                    if let Some(res) = kernel::handle_shell(&mut eff) {
+                        return res.map(ResumeSignal::Value);
+                    }
+                } else if eff.name() == "Exec-Shell" || eff.name() == "Exec" {
+                    return Err(format!(
+                        "Subprocess effect `{}` is disabled by default in `kk repl` (start with `kk repl --allow-shell` to grant subprocess execution)",
+                        eff.name()
+                    ));
                 }
                 if eff.is_condition() && !eff.restarts().is_empty() {
                     if let Some(signal) = pick_restart(&eff, snap) {
@@ -196,16 +208,24 @@ fn parse_restart_choice(
     Ok(Some(ResumeSignal::InvokeRestart(name.clone(), arg)))
 }
 
-pub fn repl() -> Result<(), String> {
+pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
+    let mode_note = if sandbox {
+        "sandbox mode (no shell)"
+    } else if allow_shell {
+        "shell enabled"
+    } else {
+        "shell disabled by default"
+    };
     println!(
-        "KikkoScript {} REPL (prelude loaded; commands: :type, :clear, :help, :quit / Ctrl-D)",
-        env!("CARGO_PKG_VERSION")
+        "KikkoScript {} REPL (prelude loaded, {}; commands: :type, :clear, :help, :quit / Ctrl-D)",
+        env!("CARGO_PKG_VERSION"),
+        mode_note
     );
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut reader = stdin.lock();
-    let mut session = ReplSession::new()?;
+    let mut session = ReplSession::new(allow_shell && !sandbox)?;
     let mut buffer = String::new();
 
     loop {
@@ -336,7 +356,7 @@ mod tests {
 
     #[test]
     fn repl_session_persists_definitions_without_replaying_io() {
-        let mut session = ReplSession::new().unwrap();
+        let mut session = ReplSession::new(false).unwrap();
         let mut out = Vec::new();
 
         assert_eq!(session.eval("effect Write", &mut out).unwrap(), None);
@@ -388,7 +408,7 @@ mod tests {
 
     #[test]
     fn repl_interactive_condition_debugger_invokes_restart_with_evaluated_arg() {
-        let mut session = ReplSession::new().unwrap();
+        let mut session = ReplSession::new(false).unwrap();
         let mut out = Vec::new();
 
         // Define a session binding `fallback = 40` and trigger prelude `first []`
@@ -417,7 +437,7 @@ mod tests {
 
     #[test]
     fn repl_type_command_infers_prelude_user_bindings_and_catches_errors() {
-        let mut session = ReplSession::new().unwrap();
+        let mut session = ReplSession::new(false).unwrap();
         let mut out = Vec::new();
 
         assert_eq!(session.type_of("count").unwrap(), "[a] -> Int");

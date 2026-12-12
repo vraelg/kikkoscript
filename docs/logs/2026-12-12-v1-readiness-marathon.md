@@ -1,0 +1,48 @@
+# KikkoScript v1.0 Readiness & Hardening Marathon Log (2026-12-12)
+
+> **Session Goal**: Execute Waves 1–4 of the KikkoScript real-world readiness
+> roadmap alongside all remaining v1.0 security audit items, maintaining all
+> architectural invariants (`#![forbid(unsafe_code)]`, `#![no_std] + alloc` on
+> core crates, zero external runtime dependencies, `size_of::<Data>() <= 24`,
+> zero `mut` in `prelude.kk`, zero exclamation marks in prose/docs/comments,
+> and clean `nix flake check` exit `0`).
+>
+> **Starting Commit**: `ad91584` (`master`).
+
+---
+
+## Phase 0 — Research, Design Audit & Execution Plan (06:16–06:22 UTC)
+
+### Key Architectural Decisions Made Before Coding
+1. **Standard Library Alignment with Isaac Clayton's Passerine Vision**:
+   - Researched Isaac Clayton's Passerine/Aspen design notes: Passerine intentionally stays minimalist like Lua/Scheme/OCaml — a compact VM, lean pure-language prelude, algebraic effects for host capabilities, Rust FFI for heavy libraries, and Aspen (`umibudo`) for external packages.
+   - Decision: Do **not** bloat `prelude.kk` or core `kikkoscript` with `std.csv`, `std.path`, `std.fmt`, or OS/hardware-specific privacy modules (`pledge`, webcam/mic/fingerprint kill-switches, RAM wipe, MAC randomization).
+   - Instead:
+     - Keep core `#![no_std]` capability additions minimal and universal: add `kernel::ClockNow` / `kernel::ClockMonotonic` (`Host::with_clock()` / `Host::with_fixed_clock(...)`), matching `kernel::Random` (`Host::with_seed`).
+     - Ship `std.json` as a lazily-loaded pure-`.kk` module (`crates/kikkoscript/src/std_json.kk`, mirroring `std_concurrency.kk` with zero VM opcodes and zero cost unless referenced), serving as the universal structured-document interchange layer for Kikko and CLI tools.
+     - Demonstrate CSV/Nix config transformation, cooperative TCP/HTTP health checking, and Kikko's two-layer security/privacy architecture (typed declarative policy ADTs + `where` contracts + host-defined `#[derive(Effect)]` capabilities) via real-world programs in `examples/` and `umibudo` packages.
+2. **Fiber-Owned Upvalue Cycle Reclamation (H1 Remainder)**:
+   - Designed a 100% safe-Rust (`#![forbid(unsafe_code)]`, `#![no_std] + alloc`) exact internal-vs-external reference counter + reachability sweep triggered in `Fiber::drop` over weak references to `Upvalue::Strong` cells allocated during that fiber's execution.
+   - Guarantees zero false positives for closures escaping a dropped fiber (including closures inside shared `Arc` containers) while deterministically breaking and reclaiming all unreachable `mut` closure reference cycles.
+3. **Commit Sequence**:
+   - **Commit 1 (Security Wave 3A)**: Upvalue cycle reclamation, Tarjan `O(V + E)` SCC in `hoist.rs`, proportional step charges on `O(N)` builtins, `Host::with_macros(bool)`, subprocess timeout + clean env allowlist, CLI `--sandbox`/`--allow-shell`, and `SECURITY.md`.
+   - **Commit 2 (Security Wave 3B)**: 6-target `fuzz/` `cargo-fuzz` workspace + deterministic offline `fuzz_smoke.rs` suite.
+   - **Commit 3 (Wave 1)**: `kernel::Clock` capabilities, lazy pure-`.kk` `std.json`, and 4 real-world dogfooding examples + tests.
+   - **Commit 4 (Wave 2A)**: Macro-expansion provenance traces in `Syntax` diagnostics + live function redefinition and `:env`/`:reset` in `kk repl` / `Session`.
+   - **Commit 5 (Wave 2B)**: `kk lsp` zero-dep JSON-RPC 2.0 stdio LSP server (`inspect::analyze_document` hover/definition/symbols/diagnostics/formatting) + TextMate and Tree-sitter editor grammars.
+   - **Commit 6 (Waves 2C & 3C)**: `docs/reference.md`, `docs/embedding-rust.md`, zero-dep `benches/vm_bench.rs`, and `docs/benchmarks.md`.
+   - **Commit 7 (Wave 4)**: `umibudo` local-path & commit-pinned git dependency resolver + `Umibudo.lock` (`kk fetch` / `kk lock`), `.github/workflows/ci.yml`, `docs/stability.md`, Epic 0002 update, and final `nix flake check`.
+
+---
+
+## Execution Log
+
+### Commit 1 — Security Wave 3A (Complete)
+- **Fiber Upvalue Cycle Collector (`crates/kikkoscript/src/vm/fiber/mod.rs`)**: Tracked `Weak<Lock<Option<Data>>>` handles on `Fiber::allocated_upvalues` and implemented an exact internal-vs-external reference accounting + transitive reachability sweep in `Drop for Fiber`. Verified zero-leak reclamation of direct self-referential and mutual `mut` closure cycles while preserving escaping `mut` closures returned to `Host`.
+- **Iterative Tarjan SCC (`crates/kikkoscript/src/compiler/compile.rs`)**: Replaced `O(N^4)` pairwise `can_reach` in `analyze_scope_cycles` with iterative `O(V + E)` Tarjan SCC (`tarjan_scc_iterative`). Caught and fixed a `#![no_std]` `BTreeMap` incompatibility (`HashMap::with_capacity` -> `HashMap::new`).
+- **Proportional Builtin Step Charging (`crates/kikkoscript/src/vm/fiber/{mod,builtins}.rs`)**: Added `Fiber::charge_work_steps(units)` (`units / 64`) across string, map, set, list, byte-buffer, and f64-array `O(N)` primitives.
+- **Host & Subprocess Hardening (`compiler/expand.rs`, `prelude.rs`, `kernel/mod.rs`, `host.rs`)**: Added `Host::with_macros(bool)`, `Host::with_exec_timeout(Duration)`, `Host::with_exec_env_allowlist`, and `Host::with_exec_env_map` backed by concurrent supervised pipe draining in `kernel::run_command_bounded_with_timeout`.
+- **Safe-by-Default CLI & Threat Model (`kikkoscript-cli/src/{cli,main,run,repl}.rs`, `SECURITY.md`)**: Disabled `Exec-Shell`/`Exec` by default in `kk run` and `kk repl` (requiring `--allow-shell`), added `--sandbox` mode, and published root `SECURITY.md`.
+- **Verification**: Full workspace `cargo test`, both `--no-default-features` `#![no_std]` checks, and 5 new regression tests in `security_audit_regressions.rs` all passed with `-D warnings`.
+
+### Commit 2 — Security Wave 3B: Continuous `cargo-fuzz` Workspace (`fuzz/`) & Offline Smoke Suite (In Progress)
