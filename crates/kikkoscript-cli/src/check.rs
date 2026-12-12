@@ -73,14 +73,30 @@ fn format_json_err(checker: &str, failure: &CheckFailure) -> String {
                     Some(h) => json_escape(h),
                     None => "null".to_string(),
                 };
+                let mut trace_json = String::from("[");
+                for (tidx, (mname, cs)) in note.span.macro_trace().into_iter().enumerate() {
+                    if tidx > 0 {
+                        trace_json.push(',');
+                    }
+                    let csf = cs.format();
+                    trace_json.push_str(&format!(
+                        "{{\"macro\":{},\"file\":{},\"line\":{},\"col\":{}}}",
+                        json_escape(&mname),
+                        json_escape(&csf.path),
+                        csf.start + 1,
+                        csf.start_col + 1
+                    ));
+                }
+                trace_json.push(']');
                 notes.push_str(&format!(
-                    "{{\"file\":{},\"line\":{},\"col\":{},\"end_line\":{},\"end_col\":{},\"hint\":{}}}",
+                    "{{\"file\":{},\"line\":{},\"col\":{},\"end_line\":{},\"end_col\":{},\"hint\":{},\"macro_trace\":{}}}",
                     json_escape(&f.path),
                     f.start + 1,
                     f.start_col + 1,
                     f.end(),
                     f.end_col + 1,
-                    hint_json
+                    hint_json,
+                    trace_json
                 ));
             }
             notes.push(']');
@@ -147,5 +163,15 @@ mod tests {
         assert!(err_json.starts_with("{\"ok\":false,\"checker\":\"hybrid\",\"error\":{"));
         assert!(err_json.contains("\"notes\":[{\"file\":"));
         assert!(err_json.contains("\"line\":1"));
+        assert!(err_json.contains("\"macro_trace\":[]"));
+
+        let mac_src = Source::source("macro bad = [x] -> quote { $x + \"nope\" }\nbad 1\n");
+        let mac_err = typecheck_with_prelude(mac_src).unwrap_err();
+        let mac_json = format_json_err("hybrid", &CheckFailure::Syntax(mac_err));
+        assert!(
+            mac_json.contains("\"macro_trace\":[{\"macro\":\"bad\""),
+            "expected macro_trace in JSON diagnostic:\n{}",
+            mac_json
+        );
     }
 }

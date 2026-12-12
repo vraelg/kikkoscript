@@ -10,17 +10,37 @@ use core::{
 
 use crate::source::Source;
 
+/// Maximum macro provenance chain depth reported by [`Span::macro_trace`].
+const MAX_MACRO_TRACE_DEPTH: usize = 32;
+
+/// Records a single macro invocation frame that produced a synthesized or
+/// transformed [`Span`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MacroOrigin {
+    pub macro_name: String,
+    pub call_site: Span,
+}
+
 /// A `Span` refers to a section of a source,
 /// much like a `&str`, but with a reference to a `Source`
 /// rather than a `String`. A `Span` is  meant to be paired
 /// with other datastructures, to be used during error
 /// reporting.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct Span {
     source: Arc<Source>,
     offset: usize,
     length: usize,
+    macro_origin: Option<Arc<MacroOrigin>>,
 }
+
+impl PartialEq for Span {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source && self.offset == other.offset && self.length == other.length
+    }
+}
+
+impl Eq for Span {}
 
 impl Span {
     /// Create a new `Span` from an offset with a length.
@@ -32,6 +52,7 @@ impl Span {
             source: Arc::clone(source),
             offset,
             length,
+            macro_origin: None,
         }
     }
 
@@ -42,7 +63,18 @@ impl Span {
             source: Arc::clone(source),
             offset,
             length: 0,
+            macro_origin: None,
         }
+    }
+
+    /// Returns the starting byte offset of this `Span` within its [`Source`].
+    pub fn start(&self) -> usize {
+        self.offset
+    }
+
+    /// Returns a reference to the originating [`Source`].
+    pub fn source(&self) -> &Arc<Source> {
+        &self.source
     }
 
     /// Return the index of the end of the `Span`.
@@ -53,6 +85,59 @@ impl Span {
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.length
+    }
+
+    /// Attaches a macro expansion provenance frame to a copy of this `Span`.
+    pub fn with_macro_origin(&self, macro_name: impl Into<String>, call_site: Span) -> Span {
+        let origin = Arc::new(MacroOrigin {
+            macro_name: macro_name.into(),
+            call_site,
+        });
+        self.with_shared_macro_origin(&origin)
+    }
+
+    /// Attaches a shared [`MacroOrigin`] provenance frame to a copy of this
+    /// `Span`, avoiding duplicate chain links when an inner macro expands
+    /// within an outer macro's call site while preserving nested inner-first
+    /// provenance chains.
+    pub fn with_shared_macro_origin(&self, origin: &Arc<MacroOrigin>) -> Span {
+        let next_origin = match &self.macro_origin {
+            None => Some(Arc::clone(origin)),
+            Some(existing) => {
+                if chain_contains_arc(origin, existing) {
+                    Some(Arc::clone(origin))
+                } else {
+                    Some(append_outer_origin(existing, origin, 0))
+                }
+            }
+        };
+        Span {
+            source: Arc::clone(&self.source),
+            offset: self.offset,
+            length: self.length,
+            macro_origin: next_origin,
+        }
+    }
+
+    /// Returns the innermost macro expansion frame that produced this `Span`,
+    /// if any.
+    pub fn macro_origin(&self) -> Option<&MacroOrigin> {
+        self.macro_origin.as_deref()
+    }
+
+    /// Returns the chain of macro expansion frames `(macro_name, call_site)`
+    /// from innermost expansion to outermost, capped at [`MAX_MACRO_TRACE_DEPTH`].
+    pub fn macro_trace(&self) -> Vec<(String, Span)> {
+        let mut trace = Vec::new();
+        let mut cur = self.macro_origin.as_deref();
+        while let Some(origin) = cur {
+            if trace.len() >= MAX_MACRO_TRACE_DEPTH {
+                break;
+            }
+            trace.push((origin.macro_name.clone(), origin.call_site.clone()));
+            cur = origin.call_site.macro_origin.as_deref();
+        }
+        trace
     }
 
     /// Returns a collision-free identity tuple `(source_ptr, offset, length)`
@@ -86,8 +171,25 @@ impl Span {
         let offset = a.offset.min(b.offset);
         let end = a.end().max(b.end());
         let length = end - offset;
+        let macro_origin = match (&a.macro_origin, &b.macro_origin) {
+            (Some(ao), Some(bo)) => {
+                if chain_depth(bo) > chain_depth(ao) {
+                    Some(Arc::clone(bo))
+                } else {
+                    Some(Arc::clone(ao))
+                }
+            }
+            (Some(ao), None) => Some(Arc::clone(ao)),
+            (None, Some(bo)) => Some(Arc::clone(bo)),
+            (None, None) => None,
+        };
 
-        return Span::new(&a.source, offset, length);
+        Span {
+            source: Arc::clone(&a.source),
+            offset,
+            length,
+            macro_origin,
+        }
     }
 
     /// Combines a set of `Span`s (fold over [`Span::combine`]), returning
@@ -171,6 +273,75 @@ impl Debug for Span {
             .field("end", &self.end())
             .finish()
     }
+}
+
+fn chain_depth(origin: &Arc<MacroOrigin>) -> usize {
+    let mut depth = 0usize;
+    let mut cur = Some(origin);
+    while let Some(o) = cur {
+        depth += 1;
+        if depth >= MAX_MACRO_TRACE_DEPTH {
+            break;
+        }
+        cur = o.call_site.macro_origin.as_ref();
+    }
+    depth
+}
+
+fn chain_contains_arc(head: &Arc<MacroOrigin>, needle: &Arc<MacroOrigin>) -> bool {
+    let mut depth = 0usize;
+    let mut cur = Some(head);
+    while let Some(o) = cur {
+        if Arc::ptr_eq(o, needle) {
+            return true;
+        }
+        depth += 1;
+        if depth >= MAX_MACRO_TRACE_DEPTH {
+            break;
+        }
+        cur = o.call_site.macro_origin.as_ref();
+    }
+    false
+}
+
+fn append_outer_origin(
+    inner: &Arc<MacroOrigin>,
+    outer: &Arc<MacroOrigin>,
+    depth: usize,
+) -> Arc<MacroOrigin> {
+    if depth + 1 >= MAX_MACRO_TRACE_DEPTH {
+        return Arc::clone(inner);
+    }
+    let next_call_site = match &inner.call_site.macro_origin {
+        None => Span {
+            source: Arc::clone(&inner.call_site.source),
+            offset: inner.call_site.offset,
+            length: inner.call_site.length,
+            macro_origin: Some(Arc::clone(outer)),
+        },
+        Some(next) => {
+            if chain_contains_arc(outer, next) {
+                Span {
+                    source: Arc::clone(&inner.call_site.source),
+                    offset: inner.call_site.offset,
+                    length: inner.call_site.length,
+                    macro_origin: Some(Arc::clone(outer)),
+                }
+            } else {
+                let appended = append_outer_origin(next, outer, depth + 1);
+                Span {
+                    source: Arc::clone(&inner.call_site.source),
+                    offset: inner.call_site.offset,
+                    length: inner.call_site.length,
+                    macro_origin: Some(appended),
+                }
+            }
+        }
+    };
+    Arc::new(MacroOrigin {
+        macro_name: inner.macro_name.clone(),
+        call_site: next_call_site,
+    })
 }
 
 // TODO: tests

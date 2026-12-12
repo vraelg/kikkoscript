@@ -41,7 +41,13 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
-    common::{closure::Closure, data::Data, lit::Lit, span::Span, Spanned},
+    common::{
+        closure::Closure,
+        data::Data,
+        lit::Lit,
+        span::{MacroOrigin, Span},
+        Spanned,
+    },
     compat::*,
     compiler::{compile_token_tree, Syntax},
     construct::token::{ResIden, TokenTree, TokenTrees},
@@ -1024,7 +1030,36 @@ impl Expander {
         } else {
             None
         };
-        Ok(apply_hygiene(raw, &binders, expansion_id, false, qualify))
+        let mut hygienic = apply_hygiene(raw, &binders, expansion_id, false, qualify);
+        let origin = Arc::new(MacroOrigin {
+            macro_name: name.to_string(),
+            call_site: call_span.clone(),
+        });
+        stamp_macro_origin(&mut hygienic, &origin);
+        Ok(hygienic)
+    }
+}
+
+/// Recursively stamps `origin` onto every node in an expanded token tree so
+/// downstream parser, hoister, and type-checker diagnostics retain the full
+/// macro-expansion provenance chain.
+fn stamp_macro_origin(node: &mut Spanned<TokenTree>, origin: &Arc<MacroOrigin>) {
+    node.span = node.span.with_shared_macro_origin(origin);
+    match &mut node.item {
+        TokenTree::Block(lines) => {
+            for line in lines {
+                line.span = line.span.with_shared_macro_origin(origin);
+                for tok in &mut line.item {
+                    stamp_macro_origin(tok, origin);
+                }
+            }
+        }
+        TokenTree::List(items) | TokenTree::Form(items) => {
+            for item in items {
+                stamp_macro_origin(item, origin);
+            }
+        }
+        TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Op(_) | TokenTree::Lit(_) => {}
     }
 }
 

@@ -105,6 +105,17 @@ impl fmt::Display for Syntax {
             } else {
                 write!(f, "{}", formatted)?;
             }
+            for (macro_name, call_site) in note.span.macro_trace() {
+                let cs = call_site.format();
+                writeln!(
+                    f,
+                    "note: in expansion of macro `{}` at {}:{}:{}",
+                    macro_name,
+                    cs.path,
+                    cs.start + 1,
+                    cs.start_col + 1,
+                )?;
+            }
         }
         write!(f, "Syntax Error: {}", self.reason)
     }

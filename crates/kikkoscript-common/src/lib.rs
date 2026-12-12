@@ -43,6 +43,6 @@ pub use module::Module;
 pub use rat::Rat;
 pub use regex::{ParseNode, RegexFlags, RegexMatch, RegexProgram, RegexRuntimeError, TraceEvent};
 pub use source::Source;
-pub use span::{Span, Spanned};
+pub use span::{MacroOrigin, Span, Spanned};
 pub use sync::{lock_unpoisoned, Lock, LockGuard};
 pub use ty::{EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind};

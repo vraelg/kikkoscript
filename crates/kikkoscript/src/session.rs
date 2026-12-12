@@ -89,8 +89,19 @@ pub struct Session {
     /// boundary-contract elaboration preserves full polymorphism across calls.
     env_schemes: HashMap<String, Scheme>,
     /// Committed declaration sources kept purely for zero-execution static
-    /// `:type` inference across prompts.
-    type_history: Vec<Arc<Source>>,
+    /// `:type` inference across prompts, paired with the live top-level
+    /// function name when the prompt was a single pure function definition.
+    type_history: Vec<(Option<String>, Arc<Source>)>,
+    /// Names populated by the built-in prelude or lazy `std` modules (excluded
+    /// from [`Session::user_bindings`] unless shadowed by user code).
+    prelude_names: HashSet<String>,
+    /// Ordered pure single-statement top-level user function definitions
+    /// (`f = pat -> ...`) tracked so redefining `f` automatically rebinds
+    /// dependent REPL functions without replaying any side effects.
+    live_fn_defs: Vec<(String, Arc<Source>)>,
+    /// Re-entrancy guard while rebinding dependent functions after a live
+    /// function redefinition.
+    rebind_in_progress: bool,
 }
 
 impl Session {
@@ -121,6 +132,8 @@ impl Session {
                     })
                     .expect("built-in prelude.kk must evaluate cleanly into Session");
                 session.env_schemes = crate::prelude::prelude_binding_schemes();
+                session.prelude_names = session.values.keys().cloned().collect();
+                session.live_fn_defs.clear();
                 Box::new(session)
             });
             return Ok((**cached).clone());
@@ -136,6 +149,8 @@ impl Session {
                     Err(eff.format_unhandled())
                 }
             })?;
+            session.prelude_names = session.values.keys().cloned().collect();
+            session.live_fn_defs.clear();
             Ok(session)
         }
     }
@@ -189,6 +204,9 @@ impl Session {
         self.has_persisted_contracts = false;
         self.env_schemes.clear();
         self.type_history.clear();
+        self.prelude_names.clear();
+        self.live_fn_defs.clear();
+        self.rebind_in_progress = false;
     }
 
     /// Resets this session back to a clean standard prelude environment.
@@ -200,6 +218,22 @@ impl Session {
     /// Returns the persisted top-level runtime bindings.
     pub fn values(&self) -> &BTreeMap<String, Data> {
         &self.values
+    }
+
+    /// Returns sorted user-defined top-level binding names (excluding built-in
+    /// prelude and lazy `std` bindings unless shadowed by user code).
+    pub fn user_bindings(&self) -> Vec<String> {
+        self.values
+            .keys()
+            .filter(|name| !self.prelude_names.contains(*name))
+            .cloned()
+            .collect()
+    }
+
+    /// Returns `true` if `name` is currently bound as a mutable (`mut`) session
+    /// binding.
+    pub fn is_mutable(&self, name: &str) -> bool {
+        self.mutable_names.contains(name)
     }
 
     /// Returns the persisted compile-time macros and module macro exports.
@@ -232,11 +266,30 @@ impl Session {
     /// `expr` in the context of this session’s persisted bindings and macros
     /// **without** executing any runtime code.
     pub fn type_of(&self, expr: &str) -> Result<InferredType, SessionError> {
+        self.typecheck_with_tail(None, Source::source(expr))
+    }
+
+    fn typecheck_with_tail(
+        &self,
+        replace_live_fn: Option<&str>,
+        tail_src: Arc<Source>,
+    ) -> Result<InferredType, SessionError> {
         let mut symbols: HashMap<String, SharedSymbol> = HashMap::new();
         let mut macro_env = MacroModule::default();
         let mut stmts: Vec<Spanned<AST>> = Vec::new();
+        let mut shadow_id = 0usize;
 
-        for hist_src in &self.type_history {
+        for (live_fn_name, hist_src) in &self.type_history {
+            if let Some(fname) = live_fn_name {
+                // Redefining a top-level function in a REPL replaces the prior
+                // function binding rather than closing over it recursively.
+                // Retain a tombstone key so `symbols.len()` stays monotonic and
+                // newly interned SharedSymbols never collide with earlier ones.
+                if let Some(old_sym) = symbols.remove(fname) {
+                    symbols.insert(format!("{}#shadow{}", fname, shadow_id), old_sym);
+                    shadow_id += 1;
+                }
+            }
             let toks = Lexer::lex(Arc::clone(hist_src))?;
             let tree = Reader::read(toks)?;
             let (expanded, new_macs) = Expander::expand_with_env(tree, &macro_env)?;
@@ -248,8 +301,13 @@ impl Session {
             }
         }
 
-        let expr_src = Source::source(expr);
-        let expr_toks = Lexer::lex(expr_src)?;
+        if let Some(fname) = replace_live_fn {
+            if let Some(old_sym) = symbols.remove(fname) {
+                symbols.insert(format!("{}#shadow{}", fname, shadow_id), old_sym);
+            }
+        }
+
+        let expr_toks = Lexer::lex(tail_src)?;
         let req_std = tokens_std_needs(&expr_toks);
         let cur_std = self.loaded_std_needs();
         let combined_std = StdNeeds {
@@ -336,7 +394,8 @@ impl Session {
                     for (ctor, adt_name) in &cached.adt_ctors {
                         self.adt_ctors.insert(ctor.clone(), adt_name.clone());
                     }
-                    self.type_history.push(std_src);
+                    self.prelude_names.insert("std".to_string());
+                    self.type_history.push((None, std_src));
                 }
             }
             #[cfg(not(feature = "std"))]
@@ -350,6 +409,7 @@ impl Session {
                 };
                 let std_tokens = Lexer::lex(Arc::clone(&std_src))?;
                 self.eval_tokens_inner(std_src, std_tokens, None, None, &mut default_handler)?;
+                self.prelude_names.insert("std".to_string());
             }
         }
         self.eval_tokens_inner(source, tokens, limits, float_spans, on_effect)
@@ -379,11 +439,13 @@ impl Session {
         // Purely macro-only or comment-only input: persist macros and finish.
         if raw_stmts.is_empty() {
             if !new_macros.is_empty() {
-                self.type_history.push(source);
+                self.type_history.push((None, source));
             }
             merge_macro_module(&mut self.macros, new_macros);
             return Ok(Data::Unit);
         }
+
+        let single_stmt = raw_stmts.len() == 1;
 
         // Expand any top-level `use <persisted_mod>.{..}` wildcards against the
         // persisted `Data::Record` keys so wildcard imports work across prompts.
@@ -727,12 +789,25 @@ impl Session {
 
         let introduced_bindings =
             !newly_bound.is_empty() || !new_macros.is_empty() || introduced_decls;
+        let pure_live_fn_name = if single_stmt
+            && top_level_lambda_defs.len() == 1
+            && newly_bound.len() == 1
+            && !had_decl_to_persist
+            && new_macros.is_empty()
+            && !newly_bound.values().next().copied().unwrap_or(true)
+        {
+            top_level_lambda_defs.iter().next().cloned()
+        } else {
+            None
+        };
         for (k, v) in updated_map.iter() {
             if !self.constrained_fn_names.contains(k) {
                 self.values.insert(k.clone(), v.clone());
             }
         }
+        let rebound_names: Vec<String> = newly_bound.keys().cloned().collect();
         for (name, is_mut) in newly_bound {
+            self.prelude_names.remove(&name);
             if is_mut {
                 self.mutable_names.insert(name);
             } else {
@@ -741,7 +816,45 @@ impl Session {
         }
         merge_macro_module(&mut self.macros, new_macros);
         if introduced_bindings {
-            self.type_history.push(source);
+            self.type_history
+                .push((pure_live_fn_name.clone(), Arc::clone(&source)));
+        }
+
+        if !self.rebind_in_progress {
+            if let Some(fn_name) = pure_live_fn_name {
+                if let Some(pos) = self.live_fn_defs.iter().position(|(n, _)| n == &fn_name) {
+                    self.live_fn_defs[pos].1 = Arc::clone(&source);
+                    let dependents: Vec<(String, Arc<Source>)> = self
+                        .live_fn_defs
+                        .iter()
+                        .filter(|(n, _)| n != &fn_name)
+                        .map(|(n, s)| (n.clone(), Arc::clone(s)))
+                        .collect();
+                    self.rebind_in_progress = true;
+                    let mut pure_handler = |eff: RaisedEffect, _: &Session| {
+                        if eff.is_warning() {
+                            Ok(ResumeSignal::Value(Data::Unit))
+                        } else {
+                            Err(eff.format_unhandled())
+                        }
+                    };
+                    for (dep_name, dep_src) in dependents {
+                        if self
+                            .typecheck_with_tail(Some(&dep_name), Arc::clone(&dep_src))
+                            .is_ok()
+                        {
+                            let _ =
+                                self.eval_source_entry(dep_src, limits, None, &mut pure_handler);
+                        }
+                    }
+                    self.rebind_in_progress = false;
+                } else {
+                    self.live_fn_defs.push((fn_name, Arc::clone(&source)));
+                }
+            } else if !rebound_names.is_empty() {
+                self.live_fn_defs
+                    .retain(|(n, _)| !rebound_names.iter().any(|r| r == n));
+            }
         }
 
         Ok(result)

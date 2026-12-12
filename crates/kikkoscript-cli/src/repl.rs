@@ -122,6 +122,28 @@ impl ReplSession {
             .map_err(|e| e.to_string())
     }
 
+    fn format_env(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for name in self.session.user_bindings() {
+            let mut_prefix = if self.session.is_mutable(&name) {
+                "mut "
+            } else {
+                ""
+            };
+            let ty_str = match self.session.type_of(&name) {
+                Ok(ty) => ty.to_string(),
+                Err(_) => self
+                    .session
+                    .values()
+                    .get(&name)
+                    .map(|v| v.format_preview(64))
+                    .unwrap_or_else(|| "<unknown>".to_string()),
+            };
+            lines.push(format!("{}{}: {}", mut_prefix, name, ty_str));
+        }
+        lines
+    }
+
     #[cfg(test)]
     fn eval(&mut self, input: &str, out: &mut dyn Write) -> Result<Option<Data>, String> {
         self.eval_interactive(input, out, |_, _| None)
@@ -217,7 +239,7 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
         "shell disabled by default"
     };
     println!(
-        "KikkoScript {} REPL (prelude loaded, {}; commands: :type, :clear, :help, :quit / Ctrl-D)",
+        "KikkoScript {} REPL (prelude loaded, {}; commands: :type, :env, :clear, :reset, :help, :quit / Ctrl-D)",
         env!("CARGO_PKG_VERSION"),
         mode_note
     );
@@ -251,9 +273,20 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
             if trimmed == ":quit" || trimmed == ":q" {
                 break;
             }
-            if trimmed == ":clear" {
+            if trimmed == ":clear" || trimmed == ":reset" {
                 session.clear()?;
                 println!("Cleared session bindings (standard prelude preserved).");
+                continue;
+            }
+            if trimmed == ":env" {
+                let entries = session.format_env();
+                if entries.is_empty() {
+                    println!("No user bindings defined.");
+                } else {
+                    for entry in entries {
+                        println!("  {}", entry);
+                    }
+                }
                 continue;
             }
             if let Some(expr) = trimmed
@@ -269,7 +302,8 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
             if trimmed == ":help" || trimmed == ":h" {
                 println!("Commands:");
                 println!("  :type <expr>  Infer static type and effect row (alias: :t)");
-                println!("  :clear        Reset user bindings (keeps standard prelude)");
+                println!("  :env          List user-defined bindings and their inferred types");
+                println!("  :clear        Reset user bindings (keeps standard prelude; alias: :reset)");
                 println!("  :help         Show this help");
                 println!("  :quit         Exit the REPL");
                 println!("When an unhandled condition offers restarts, enter `<index>` or `<index> <expr>` to recover, or `a` to abort.");
@@ -459,5 +493,33 @@ mod tests {
         assert!(is_balanced("π = 3"));
         assert!(is_balanced("\"héllo #{π}\""));
         assert!(!is_balanced("f = π -> {\n    π + 1"));
+    }
+
+    #[test]
+    fn repl_live_redefinition_rebinds_dependents_without_replaying_io_and_formats_env() {
+        let mut session = ReplSession::new(false).unwrap();
+        let mut out = Vec::new();
+
+        session.eval("effect Write", &mut out).unwrap();
+        session.eval("f = x -> x + 1", &mut out).unwrap();
+        session.eval("g = x -> f x * 2", &mut out).unwrap();
+        session.eval("mut counter = 0", &mut out).unwrap();
+        session.eval("Write \"once\\n\"", &mut out).unwrap();
+        assert_eq!(session.eval("g 5", &mut out).unwrap(), Some(Data::Integer(12)));
+
+        // Redefine `f`; `g` must observe the new `f`, and `Write` must NOT replay.
+        session.eval("f = x -> x + 10", &mut out).unwrap();
+        assert_eq!(session.eval("g 5", &mut out).unwrap(), Some(Data::Integer(30)));
+        assert_eq!(String::from_utf8(out).unwrap(), "once\n");
+
+        let env_lines = session.format_env();
+        assert!(env_lines.iter().any(|l| l == "mut counter: Int"), "{:?}", env_lines);
+        assert!(env_lines.iter().any(|l| l == "f: Int -> Int"), "{:?}", env_lines);
+        assert!(env_lines.iter().any(|l| l == "g: Int -> Int"), "{:?}", env_lines);
+        assert!(
+            !env_lines.iter().any(|l| l.starts_with("count:")),
+            "prelude bindings should not appear in :env: {:?}",
+            env_lines
+        );
     }
 }

@@ -61,4 +61,17 @@
   3. `examples/kikko-privacy-policy.kk` (two-layer Kikko OS privacy/security policy demonstrating typed declarative ADTs + Raku `<xdigit>` MAC-address `where` contracts + host-defined `Pledge`/`Apply-Privacy-Policy` effects + `HostBytecode` + offline `EffectTrace` replay).
 - **Ergonomic Bug Caught & Fixed During Dogfooding (`compiler/unify/{hybrid,infer}.rs`)**: `replicas: Int = match ... { | 'prod' -> tier 'prod' | ... }` previously rejected distinct singleton branch returns (`3` vs `2`) even under an explicit `: Int` annotation because `ty_needs_bidirectional` returned `false` for concrete base types (`Int`, `Bool`, `String`). Extended bidirectional `check_expr` dispatch for explicit `Int`/`Bool`/`String` annotations on control-flow/list expressions; verified against `hybrid_type_system` and `soundness_fuzzer`.
 
-### Commit 4 — Wave 2A: Macro-Expansion Provenance Traces & Live Function Redefinition in `kk repl` (In Progress)
+### Commit 4 — Wave 2A: Macro-Expansion Provenance Traces & Live Function Redefinition in `kk repl` (Complete)
+- **Macro-Expansion Provenance Traces (`kikkoscript-common/src/span.rs`, `compiler/expand.rs`, `compiler/syntax.rs`, `kikkoscript-cli/src/check.rs`)**:
+  - Added `MacroOrigin { macro_name, call_site }` and shared `Option<Arc<MacroOrigin>>` tracking on `Span` (preserving structural `PartialEq`/`Eq` on `(source, offset, length)` and propagating the deepest provenance across `Span::combine`), plus `Span::start`, `Span::source`, `Span::with_macro_origin`, `Span::with_shared_macro_origin`, `Span::macro_origin`, and depth-capped `Span::macro_trace`.
+  - Updated `Expander::invoke_macro` to allocate one shared `Arc<MacroOrigin>` per expansion and recursively stamp every token in `apply_hygiene`'s output so parse, hoist, and HM/Castagna type errors automatically carry the full innermost-to-outermost macro provenance chain.
+  - Updated `Display for Syntax` to append `note: in expansion of macro \`<name>\` at <path>:<line>:<col>` frames and added `"macro_trace":[...]` to `kk check --json` diagnostic notes.
+- **Live Function Redefinition & REPL Ergonomics (`crates/kikkoscript/src/session.rs`, `kikkoscript-cli/src/repl.rs`)**:
+  - Added `Session::user_bindings`, `Session::is_mutable`, and `live_fn_defs` tracking so redefining a pure top-level function (`f = x -> ...`) automatically rebinds dependent functions (`g = x -> f x * 2`, `h = x -> g x + 1`) in definition order without replaying any runtime IO effects.
+  - **Two bugs caught and fixed by `tooling_and_diagnostics.rs`**:
+    1. When `f` changed signature (`Int -> Int` -> `String -> String`), blindly rebinding an incompatible dependent (`g = x -> f x * 2`) poisoned `type_history` for subsequent `:type` queries; fixed by gating each dependent rebind through `typecheck_with_tail`.
+    2. Removing an earlier function name directly from `symbols` in `typecheck_with_tail` shrank `symbols.len()`, causing `Parser` (`SharedSymbol(self.symbols.len())`) to alias a freshly interned symbol onto an existing variable (`captured`). Fixed by moving shadowed names to un-lexable tombstone keys (`name#shadowN`) so `symbols.len()` remains strictly monotonic.
+  - Added `:env` (prints sorted user-defined bindings with `mut` markers and inferred types, excluding prelude/std) and `:reset` (alias for `:clear`) to `kk repl`.
+- **Verification**: `tooling_and_diagnostics` (4 tests), `kikkoscript-cli` (19 tests), `doctests` (zero-exclamation-mark invariant), and both `--no-default-features` `#![no_std]` checks passed with `-D warnings`.
+
+### Commit 5 — Wave 2B: `kk lsp` Zero-Dep LSP Server & Editor Syntax Grammars (In Progress)
