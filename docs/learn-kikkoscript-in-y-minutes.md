@@ -3,12 +3,12 @@
 KikkoScript (`.kk`) is an embeddable, immutable-by-default functional language
 written in `#![forbid(unsafe_code)]`, `#![no_std] + alloc` Rust with zero
 external runtime dependencies. It pairs an **ML** core (type inference, pattern
-matching, algebraic data types) with **Clojure** open immutable data, **Raku**
-exact rationals and grammars, **Scala 3 (Dotty)** opt-in unions, **Nickel**
-boundary contracts, **Common Lisp** conditions & restarts, **Koka** algebraic
-effects, and **Go/Trio**-style structured concurrency.
+matching, curried pipelines, algebraic data types) with **Clojure** open
+immutable data, **Raku** exact rationals and grammars, **Scala 3 (Dotty)**
+opt-in unions, **Nickel** boundary contracts, **Common Lisp** conditions &
+restarts, **Koka** algebraic effects, and **Trio**-style structured concurrency.
 
-Every ```` ```kk ```` block below is live-tested:
+Every ```` ```kk ```` block below is executed as a live doctest:
 
 ```bash
 kk test docs/learn-kikkoscript-in-y-minutes.md
@@ -16,73 +16,33 @@ kk test docs/learn-kikkoscript-in-y-minutes.md
 
 ---
 
-## 1. Coming from Lua (Why Embed `.kk` Instead of `mlua`)
-
-If you embed Lua in a Rust application, most concepts map cleanly — with static
-type inference, immutable data, and capability sandboxing built in:
-
-| Concept | Lua | KikkoScript |
-|---|---|---|
-| Comments | `-- line`, `--[[ block ]]` | `# line`, `## doc-comment` |
-| Bindings | `local x = 1` (mutable by default) | `x = 1` (immutable); `mut x = 1; x := 2` |
-| Indexing | 1-based (`t[1]`) | 0-based (`nth 0 xs`) |
-| Tables vs. Data | One mutable `table` for arrays + maps | Distinct immutable `[a]`, `{ k: v }`, `Map k v`, `Set a` |
-| Nil / Errors | `nil`, `error()`, `pcall()` | `Some`/`None`, `Ok`/`Err`, `raise`/`restart`/`handle` |
-| Embedding Sandbox | `Lua::new()` then strip `os`/`io`/`debug` | `Host::sandbox(steps)` starts sealed; grant effects explicitly |
-| Rust FFI Typing | Runtime `FromLua` checks | Compile-time `Inject::ty()` + `#[derive(Effect)]` checks |
-
-```lua
--- Lua: mutable table, 1-based loop, runtime nil/type errors
-local function active_names(users)
-    local out = {}
-    for i = 1, #users do
-        if users[i].active then out[#out + 1] = users[i].name end
-    end
-    return out
-end
-```
+## 1. Comments, Numbers, Booleans & Strings
 
 ```kk
-# KikkoScript: immutable data, curried pipelines, inferred `{ active: Bool, name: a, .. }`
-active-names = users -> users |> filter (u -> u.active) |> map (u -> u.name)
-assert-eq (active-names [{ name: 'Ada', active: True }, { name: 'Bob', active: False }]) ['Ada']
-```
-
----
-
-## 2. Bindings, Numbers (Raku `Rat`), Strings & Quoting
-
-```kk
-# Comments start with `#` (not Lua's `--`). `##` starts a doc-comment.
-# Values/keys use `kebab-case`; types, labels, and effects use `Title-Kebab`.
-
-# Bindings are immutable by default (no `let` or `local` keyword).
-port = 8080
-mut retries = 0
-retries := retries + 1
-mut (lo, hi) = (10, 20)
-(lo, hi) := (hi, lo)
-assert-eq (retries, lo, hi) (1, 20, 10)
+# Line comments start with `#`. Doc-comments start with `##`.
+# Values and record keys use `kebab-case`; types, labels, and effects use `Title-Kebab`.
 
 # Numbers: 64-bit `Int`, IEEE-754 `Float`, and Raku-inspired exact `Rat`.
 # Decimal literals (`0.1`) default to exact `Rat` and unify with `Float` APIs.
+assert-eq (40 + 2) 42
 assert-eq (0.1 + 0.2) 0.3
 assert-eq (round (sqrt 81.0)) 9
 
-# Unlike Raku (`1/3 + 1/6`), `/` on `Int` is truncating integer division (`0`)
-# so `/` stays unambiguous in infix math. Use `rat n d` or decimal `Rat`:
+# `/` on `Int` is truncating integer division (`0`) so `/` stays unambiguous in
+# infix math. Use `rat n d` or decimal `Rat` for exact rational division:
 assert-eq (1 / 3 + 1 / 6) 0
 assert-eq (rat 1 3 + rat 1 6) 0.5
 assert-eq (1.0 / 3.0 + 1.0 / 6.0) 0.5
 
-# Booleans, short-circuiting infix `and` / `or`, and prelude control macros (`when`, `unless`, `if-not`).
+# Booleans and built-in short-circuiting infix `and` / `or`
 assert-eq (False and (1 / 0 == 0)) False
 assert-eq (True or (1 / 0 == 0)) True
-assert-eq (if-not (is-zero 0) 'no' 'yes') 'yes'
 
-# Strings: `"..."` supports recursive `#{expr}` / `#{= expr =}` interpolation, `\xHH`, `\u{...}`.
+# Strings: `"..."` supports recursive `#{expr}` / `#{= expr =}` interpolation,
+# plus `\xHH` and `\u{...}` escapes.
 # Raku-style `'...'` is verbatim (zero interpolation; only `\'` and `\\` escape).
 host = 'kikko'
+port = 8080
 assert-eq "#{host}:#{port + 1}" 'kikko:8081'
 assert-eq "v=#{= ({ n: 40 }).n + 2 =}" 'v=42'
 assert-eq 'don\'t interpolate #{host} or \n' "don't interpolate \#{host} or \\n"
@@ -99,15 +59,43 @@ assert-eq conf "host = \"kikko\"\n  port = 8080"
 # work uniformly across `Q`, `QQ`, `Qx`, `QQx`, and `Qr`.
 assert-eq Q{={ "raw" {nested} #{verbatim} }=} " \"raw\" {nested} \#{verbatim} "
 
-# Shell quoting (`Qx`, `QQx`) desugars to the `Exec-Shell` effect (sealed in
-# `Host::sandbox`, trivially mockable via `handle`, auto-quoting `#{...}` splices).
-arg = "a'b; echo injected"
-cmd = handle (QQx{ echo #{arg} }) with k { | Exec-Shell s -> k.resume s }
-assert-eq cmd " echo 'a'\\''b; echo injected' "
-
 # Explicit UTF-8 layers (no ambiguous `.len()`): bytes, scalars, UAX #29 graphemes.
 family = "👨‍👩‍👧‍👦"
 assert-eq (count (str-scalars family), count (str-graphemes family)) (7, 1)
+```
+
+---
+
+## 2. Bindings, Immutability, Control Flow & Blocks
+
+Everything is an expression. Bindings are immutable by default (no `let`
+keyword), and local mutation must be opt-in with `mut` and `:=`.
+
+```kk
+# Immutable binding (shadowing creates a new lexical binding)
+greeting = 'hello'
+greeting = "#{greeting}, world"
+assert-eq greeting 'hello, world'
+
+# Explicit local mutability (`mut` + `:=`), including destructuring swaps
+mut retries = 0
+retries := retries + 1
+mut (lo, hi) = (10, 20)
+(lo, hi) := (hi, lo)
+assert-eq (retries, lo, hi) (1, 20, 10)
+
+# ML-style `if ... then ... else ...` plus prelude helpers (`when`, `unless`, `if-not`)
+label = if retries > 0 then 'retried' else 'first-try'
+assert-eq label 'retried'
+assert-eq (if-not (is-zero 0) 'no' 'yes') 'yes'
+
+# Blocks `{ ... }` evaluate statements sequentially and return the final expression
+total = {
+    base = 10
+    bonus = base * 3
+    base + bonus + 2
+}
+assert-eq total 42
 ```
 
 Mutating an immutable binding fails at compile time:
@@ -119,32 +107,23 @@ x := 2
 
 ---
 
-## 3. Open Records, Curried ML Functions & Zero-Noise `|>` Pipelines
+## 3. Functions, ML Currying & Pure `|>` Pipelines
 
-Clojure gives you open maps and `->`/`->>` threading; OCaml, Haskell, and Elm
-give you **ML-style currying** (`a b -> body`) with **data-last** argument
-order so partial application feeds pure `|>` pipelines (`x |> f` === `f x`)
-with zero placeholder clutter. KikkoScript pairs that ML core with **Leijen
-Scoped Labels** for open records and ML-style `if ... then ... else ...`
-conditionals:
+KikkoScript follows **ML-style currying** (`a b -> body`) with **data-last**
+argument order, so partial application feeds pure `|>` pipelines
+(`x |> f` === `f x`) with zero placeholder clutter.
 
 ```kk
-# Open structural records (no struct declaration needed).
-# `{ ..r, k: v }` extends or overrides polymorphically, compiled via static
-# last-use Vaporization (`Opcode::Move`) to mutate in place when uniquely owned.
-with-tls = cfg -> { ..cfg, tls: True, port: 443 }
-with-fw = cfg -> { ..cfg, open: if cfg.tls then [cfg.port] else [80] }
+# Single- and multi-parameter curried lambdas (`a b -> ...`)
+add = a b -> a + b
+add-ten = add 10
+assert-eq (add-ten 32) 42
 
-host = 'kikko.local'
-prod = { host, port: 80, workers: 4 } |> with-tls |> with-fw
-assert-eq (prod.host, prod.workers, prod.open) ('kikko.local', 4, [443])
-
-# Multi-parameter curried lambdas (`a b -> ...`) & first-class partial application.
 linear = m b x -> b + m * x
 scale-ten = linear 10 0
 assert-eq (scale-ten 4) 40
 
-# Immutable lists + pure curried data-last `|>` pipelines (`x |> f` === `f x`).
+# Pure curried data-last `|>` pipelines (`x |> f` === `f x`)
 score = range 1 7
     |> filter is-even
     |> map scale-ten
@@ -159,7 +138,49 @@ slug = '  Hello World  '
     |> str-join '-'
 assert-eq slug 'hello-world'
 
-# Persistent ordered `Map` and `Set`, plus Clojure 1.13-style `select-map`.
+# Open-row inference: `active-names` works on any record with `active: Bool` and `name`
+active-names = users -> users |> filter (u -> u.active) |> map (u -> u.name)
+assert-eq (active-names [{ name: 'Ada', active: True }, { name: 'Bob', active: False }]) ['Ada']
+
+# `do { ... }` is concise sugar for a zero-argument thunk `() -> { ... }`
+lazy-answer = do { 6 * 7 }
+assert-eq (lazy-answer ()) 42
+```
+
+---
+
+## 4. Lists, Tuples, Open Records (`..rest`), Maps & Sets
+
+KikkoScript distinguishes sequential lists `[a]`, fixed tuples `(a, b)`,
+structurally typed open records `{ k: v }`, and persistent ordered `Map k v` /
+`Set a` collections. All collections are immutable; static last-use
+**Vaporization** (`Opcode::Move`) reuses storage in place when uniquely owned.
+
+```kk
+# Lists (O(1) slices) and tuples
+[first-item, ..tail-items] = [10, 20, 30]
+assert-eq (first-item, tail-items, nth 1 tail-items) (10, [20, 30], 30)
+
+# Open structural records (no struct declaration required).
+# `{ ..r, k: v }` extends or overrides fields polymorphically (Leijen Scoped Labels).
+with-tls = cfg -> { ..cfg, tls: True, port: 443 }
+with-fw = cfg -> { ..cfg, open: if cfg.tls then [cfg.port] else [80] }
+
+host = 'kikko.local'
+prod = { host, port: 80, workers: 4 } |> with-tls |> with-fw
+assert-eq (prod.host, prod.workers, prod.open) ('kikko.local', 4, [443])
+
+# Row-polymorphic record rest-capture (`{ field, ..rest }`):
+# strips `secret` statically via Rémy lacks constraints and returns the remaining fields.
+strip-secret = { secret, ..rest } -> rest
+redact = { secret, ..rest } -> { ..rest, secret: 'REDACTED' }
+
+public-cfg = strip-secret { secret: 'tok-99', host: 'db.local', port: 5432 }
+redacted = redact { secret: 12345, host: 'api.local' }
+assert-eq (public-cfg.host, public-cfg.port, record-keys public-cfg) ('db.local', 5432, ['host', 'port'])
+assert-eq (redacted.secret, redacted.host) ('REDACTED', 'api.local')
+
+# Persistent ordered `Map` and `Set`, plus data-driven `select-map`
 schema = {
     required: ['host', 'db'],
     defaults: map-from [('port', '5432')],
@@ -170,13 +191,20 @@ assert-eq (sel.selected |> map-get 'port' |> unwrap-or '') '5432'
 assert-eq sel.missing ['db']
 assert-eq (map-keys sel.excess) ['extra']
 
-# Record <-> Map bridge (statically requires homogeneous values unless union-typed).
+# Record <-> Map bridge (statically requires homogeneous values unless union-typed)
 env-map = record-to-map { host: 'db.local', user: 'admin' }
 assert-eq (map-get 'user' env-map) (Some 'admin')
 ```
 
+Accessing a field stripped by `{ secret, ..rest }` is caught at compile time:
+
+```kk,compile_fail
+strip-secret = { secret, ..rest } -> rest
+(strip-secret { secret: "tok", host: "db" }).secret
+```
+
 Calling `record-to-map` on a heterogeneous record without an explicit union type
-is caught statically:
+is also caught statically:
 
 ```kk,compile_fail
 record-to-map { host: "localhost", port: 5432 }
@@ -184,7 +212,7 @@ record-to-map { host: "localhost", port: 5432 }
 
 ---
 
-## 4. Pattern Matching, Closed ADTs, Modules & Static Traits (ML / Rust)
+## 5. Pattern Matching, Closed ADTs, Modules & Static Traits
 
 Like OCaml, KikkoScript offers both **closed algebraic data types** (`type`,
 checked exhaustively via Maranget's algorithm) and **open nominal tags**
@@ -194,7 +222,7 @@ Polymorphism uses either explicit records of functions or lexically scoped
 into immutable dictionaries — zero runtime dispatch tables):
 
 ```kk
-# Closed recursive ADT + pattern guards
+# Closed recursive ADT + exhaustive `match`
 type Expr =
     | Num Int
     | Add (Expr, Expr)
@@ -238,17 +266,17 @@ name Red
 
 ---
 
-## 5. Opt-In Union Types & Open Data (Rust vs. Scala 3 / Dotty + Clojure)
+## 6. Opt-In Union Types & Occurrence Typing (Hybrid B)
 
 Rust requires wrapping heterogeneous values in a nominal `enum` (`Val::Int(443)`).
 Clojure skips wrappers and puts raw values straight into open maps. KikkoScript
 takes **Scala 3 (Dotty)'s** middle path (**Hybrid B**):
 
 - Unannotated code stays **strict Hindley-Milner** (accidental `if c then 443 else "8080"` fails immediately).
-- Annotating a union `A | B` opts into **untagged set-theoretic unions** (Rich Hickey-style open heterogeneous data without wrapper enums), narrowed safely via flow-sensitive `is-*` occurrence typing and Castagna subtraction.
+- Annotating a union `A | B` opts into **untagged set-theoretic unions** (open heterogeneous data without wrapper enums), narrowed safely via flow-sensitive `is-*` occurrence typing and Castagna subtraction.
 
 ```kk
-# Rich Hickey-style heterogeneous config map with zero nominal wrapper boilerplate
+# Heterogeneous config map with zero nominal wrapper boilerplate
 type Fact-Val = Bool | Int | String | [String]
 
 # Bidirectional checking lifts a heterogeneous record straight into `Map String Fact-Val`
@@ -294,7 +322,7 @@ pick: (Bool -> Int | String) = flag -> if flag then 42 else "oops"
 
 ---
 
-## 6. Boundary Contracts (`where`), `opaque type` & Raku `[&]` Intersections
+## 7. Boundary Contracts (`where`), `opaque type` & `[&]` Intersections
 
 **Nickel** attaches runtime contracts to data schemas; **Raku** defines refined
 subsets (`subset Port of Int where 1..65535`). KikkoScript's `where` contracts
@@ -317,12 +345,13 @@ assert-eq (fmt-port (make 8080)) ':8080'
 # Regex contracts (`where Qr{...}`) + recoverable `Use-Value` restart
 type Zip = String where Qr{ ^ \d ** 5 $ }
 
-recovered = handle {
+recovered = {
+    on-raise err {
+        | Contract-Failed { contract } ->
+            err.restart (Use-Value (if contract == 'Zip' then '00000' else ''))
+    }
     z: Zip = 'not-a-zip'
     z
-} with k {
-    | raise Contract-Failed { contract } ->
-        k.restart (Use-Value (if contract == 'Zip' then '00000' else ''))
 }
 assert-eq recovered '00000'
 ```
@@ -369,16 +398,16 @@ is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0
 
 ---
 
-## 7. Algebraic Effects (`effect`, `handle ... with k`, `handler`, `do`)
+## 8. Algebraic Effects (`effect`, `on-effect`, `handler`, `Qx`)
 
 Algebraic effects are the heart of KikkoScript — they replace ambient IO,
 global mutable state, dependency injection frameworks, and `async` coloring with
 one mechanism: **a typed, resumable exception**.
 
 1. `effect Name` declares a **generative** effect operation (two modules defining `effect Read` get isolated IDs).
-2. Calling `Name payload` suspends the current call stack up to the nearest enclosing `handle <expr> with [k] { ... }` matching `Name`.
-3. Binding `with k` exposes an explicit capability record `{ resume, restart, has-restart, restarts, decline }` (no invisible magic identifiers; omit `k` when aborting directly). Calling **`k.resume value`** jumps right back into the suspended call site with `value`; omitting it aborts cleanly and unwinds inner `defer`s LIFO.
-4. **`handler [k] { ... }`** builds a first-class reusable handler value (`(() -> a / <Handled | e>) -> a / e`) that composes with **`do { ... }`** thunks (`() -> { ... }`), `|>`, and `then-handle`.
+2. Calling `Name payload` suspends the current call stack up to the nearest enclosing `on-effect [k] { ... }` or `handle <expr> with [k] { ... }` matching `Name`.
+3. Binding `k` exposes an explicit capability record `{ resume, restart, try-restart, has-restart, restarts, decline }`. Calling **`k.resume value`** jumps right back into the suspended call site with `value`; omitting it aborts cleanly and unwinds inner `defer`s LIFO.
+4. **`handler [k] { ... }`** builds a first-class reusable handler value (`(() -> a / <Handled | e>) -> a / e`) that composes with `do { ... }` thunks, `|>`, and `then-handle`.
 5. The type checker tracks every unhandled effect in the function's **effect row** (`() -> String / <Ask-Config>` vs. pure `/ {}`). Handling an effect removes it from the row.
 
 ```kk
@@ -402,10 +431,10 @@ assert-eq (build-url |> with-prod-cfg) 'https://api.kikko.dev:443'
 m1 = mod { effect Read; get = () -> Read () }
 m2 = mod { effect Read; get = () -> Read () }
 
-both = handle {
-    handle (m1.get () + m2.get ()) with k { | m1.Read () -> k.resume 10 }
-} with k {
-    | m2.Read () -> k.resume 32
+both = {
+    on-effect k { | m2.Read () -> k.resume 32 }
+    on-effect k { | m1.Read () -> k.resume 10 }
+    m1.get () + m2.get ()
 }
 assert-eq both 42
 
@@ -418,11 +447,20 @@ assert-eq both 42
     a + b
 }
 assert-eq (total, final-state) (40, 31)
+
+# 4. Shell quoting (`Qx`, `QQx`) desugars to the `Exec-Shell` effect — sealed by
+# default in `Host::sandbox`, trivially mockable via `on-effect`, and auto-quoting `#{...}`
+arg = "a'b; echo injected"
+cmd = {
+    on-effect k { | Exec-Shell s -> k.resume s }
+    QQx{ echo #{arg} }
+}
+assert-eq cmd " echo 'a'\\''b; echo injected' "
 ```
 
 ---
 
-## 8. Common Lisp Conditions, Restarts & Top-of-Block Phasers (`on-restart`, `on-raise`, `defer`)
+## 9. Common Lisp Conditions, Restarts & `defer` (`on-restart`, `on-raise`)
 
 Exceptions unwind the stack *before* the caller can inspect the problem.
 Like **Common Lisp** (`restart-case` / `handler-bind`), KikkoScript separates
@@ -431,7 +469,7 @@ low-level **mechanism** (`on-restart { | Name ... }` offers nominal
 tracked individually in the effect row as `<raise Label>` / `<warn Label>`) from
 high-level **policy** (`on-raise [err] { | ... }` at the top of a `{ ... }` block
 chooses `err.restart`, `err.try-restart`, `err.decline ()`, or direct abort,
-with full `if` guard support and zero extra wrapper nesting).
+with full `if` guard support and zero wrapper nesting).
 Like **Go**, `defer` runs cleanups in LIFO order — even when a handler aborts
 or invokes a restart:
 
@@ -487,9 +525,8 @@ assert-eq (caught, log) ('halted', ['inner', 'outer'])
 
 ---
 
-## 9. Structured Concurrency (Go vs. Trio, Zero New VM Opcodes)
+## 10. Structured Concurrency (`std.concurrency`, Zero New VM Opcodes)
 
-Go's `go fn()` lets goroutines outlive their caller and leak silently.
 KikkoScript's `std.concurrency` (inspired by Python's **Trio** nurseries and
 written 100% in pure `.kk` on top of algebraic effects) scopes every task to a
 lexical `scope`:
@@ -502,7 +539,7 @@ lexical `scope`:
 ```kk
 use std.concurrency.{ scope, fork, await, yield, race, make-queue }
 
-# Heterogeneous typed `fork` / `await` (Go requires untyped `go` + manual channels/WaitGroup)
+# Heterogeneous typed `fork` / `await`
 (n, msg) = scope (s -> {
     t-num = fork s do { yield s; 40 + 2 }
     t-str = fork s do { yield s; 'ready' }
@@ -515,7 +552,7 @@ mut cleanup = []
 winner = race (s -> { defer (cleanup := [..cleanup, 'closed']); yield s; yield s; 'slow' }) (s -> { yield s; 'fast' })
 assert-eq (winner, cleanup) ('fast', ['closed'])
 
-# Bounded backpressure queue (like Go's `make(chan int, 2)`) + real deadlock detection
+# Bounded backpressure queue + real deadlock detection
 items = scope (s -> {
     q = make-queue s 2
     _ = fork s do { q.send 10; q.send 20; q.close () }
@@ -530,9 +567,10 @@ assert-eq items [10, 20]
 
 ---
 
-## 10. Hygienic Macros & Raku Grammars (Quick Taste)
+## 11. Hygienic Macros & Raku Grammars
 
-Two more pieces worth knowing exist when you dig deeper:
+Two more facilities are built straight into the language when you need DSLs or
+structured text parsing:
 
 ```kk
 # Hygienic token-tree macros (`lex -> read -> expand -> parse -> typecheck`):
@@ -564,22 +602,22 @@ assert-eq parsed (Some '[net] port=443')
 
 ---
 
-## 11. Embedding in a Rust Crate (Replacing `mlua` + Hooking Conditions)
+## 12. Embedding in Rust & Coming from Lua
 
-With `mlua`, a script error unwinds the Lua stack before your Rust code sees it,
-and FFI types are checked at runtime:
+Once you know the language, embedding `.kk` inside a Rust host crate replaces
+`mlua` with compile-time FFI typing (`Inject::ty()` + `#[derive(Effect)]`),
+sealed capability sandboxes (`Host::sandbox`), and direct Rust hooks into
+KikkoScript's live restart stack (`.on_condition`):
 
-```rust
-// Typical `mlua` flow: dynamic tables, manual sandboxing, stack unwound on error.
-let lua = mlua::Lua::new();
-lua.globals().set("slugify", lua.create_function(|_, s: String| Ok(s.to_lowercase()))?)?;
-let res: mlua::Result<i64> = lua.load(script).eval(); // stack is already gone on Err
-```
-
-With `kikkoscript`, your Rust crate binds statically typed functions and effects,
-runs scripts inside a sealed `Host::sandbox`, and **hooks directly into
-KikkoScript's condition & restart system** via `.on_condition` — deciding policy
-in Rust while the script's stack is still live:
+| Concept | Lua (`mlua`) | KikkoScript (`kikkoscript`) |
+|---|---|---|
+| Comments | `-- line`, `--[[ block ]]` | `# line`, `## doc-comment` |
+| Bindings | `local x = 1` (mutable by default) | `x = 1` (immutable); `mut x = 1; x := 2` |
+| Indexing | 1-based (`t[1]`) | 0-based (`nth 0 xs`) |
+| Tables vs. Data | One mutable `table` for arrays + maps | Distinct immutable `[a]`, `{ k: v }`, `Map k v`, `Set a` |
+| Nil / Errors | `nil`, `error()`, `pcall()` (stack unwound) | `Some`/`None`, `Ok`/`Err`, `raise`/`on-restart`/`on-raise` |
+| Sandbox Model | `Lua::new()` then strip `os`/`io`/`debug` | `Host::sandbox(steps)` starts sealed; grant effects explicitly |
+| Rust FFI Typing | Runtime `FromLua` checks | Compile-time `Inject::ty()` + `#[derive(Effect)]` checks |
 
 ```rust
 use kikkoscript::{Data, Effect, Host, Inject, ResumeSignal};
@@ -623,8 +661,8 @@ pub fn eval_policy(script: &str, strict_prod: bool) -> Result<ServiceSpec, kikko
 }
 ```
 
-The script stays pure, declarative, and completely unaware of whether dev mode
-or prod mode is driving its restarts:
+The embedded script stays pure, declarative, and completely unaware of whether
+dev mode or prod mode is driving its restarts:
 
 ```kk,ignore
 effect Fetch-Secret
@@ -639,11 +677,12 @@ token = Fetch-Secret { key-name: "edge-api" }
 
 `Host` also supports `HostModule` namespaces, deterministic effect recording &
 offline replay (`eval_str_recorded` / `replay_str`), runtime-agnostic async
-effects (`run_closure_async`), and multi-core fan-out (`par_call`).
+effects (`run_closure_async`), and multi-core fan-out (`par_call`). See
+[`docs/embedding-rust.md`](./embedding-rust.md) for the complete host guide.
 
 ---
 
-## 12. KikkoScript vs. Rust (Side-by-Side Reference)
+## 13. KikkoScript vs. Rust (Side-by-Side Reference)
 
 In the spirit of Andreas Rossberg's classic SML vs. OCaml guide — Rust is the
 systems host; KikkoScript is the sandboxed functional guest:
@@ -654,12 +693,12 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Memory & Safety** | Affine ownership, borrow checker, explicit `unsafe` escape hatch | `#![forbid(unsafe_code)]`; immutable CoW `Arc` + static last-use Vaporization (`Opcode::Move`) |
 | **Bindings & Mutability** | `let x = 1;`, `let mut y = 2; y = 3;` | `x = 1`, `mut y = 2`, `y := 3` |
 | **Numbers** | `i8..i128`, `u8..u128`, `f32`, `f64` | 64-bit `Int`, wrapping `u64-*`, `Float`, exact 128-bit `Rat` (`0.1 + 0.2 == 0.3`) |
-| **Type Inference** | Local Hindley-Milner; function signatures require explicit types | Global HM + Leijen open rows + Koka effect rows; all annotations optional |
-| **Records / Structs** | Nominal `struct User { ... }` (closed) | Structural open `{ host: "a", .. }` (polymorphic spread `{ ..r, k: v }`) |
+| **Type Inference** | Local Hindley-Milner; function signatures require explicit types | Global HM + Leijen/Rémy open rows + Koka effect rows; all annotations optional |
+| **Records / Structs** | Nominal `struct User { ... }` (closed) | Structural open `{ host: "a", .. }` with spread `{ ..r, k: v }` and rest-capture `{ k, ..rest }` |
 | **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Closed `type` ADTs + open nominal tags (`Some`/`Ok`) + opt-in untagged `A \| B` unions + `[&]` intersections |
 | **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` + Nickel/Raku `where` boundary contracts (predicates or `Qr{...}`) |
-| **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`restart ... with`/`handle ... with` (row-typed `<raise Label>`) |
-| **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `handle ... with k` / first-class `handler` tracked in effect rows (`/ {}` vs. `/ <Eff>`) |
+| **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`on-restart`/`on-raise` (row-typed `<raise Label>`) |
+| **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in effect rows (`/ {}` vs. `/ <Eff>`) |
 | **Polymorphism** | Multi-param `trait`, associated types, global coherence + orphan rules | First-class records of functions + lexical static single-parameter `trait`/`impl` |
 | **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | First-class `mod { ... }` records + `use`; `opaque type` seals representation across module boundaries |
 | **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + host `par_call` |
@@ -671,8 +710,10 @@ systems host; KikkoScript is the sandboxed functional guest:
 
 ## Where to Go Next
 
+- **Language Reference**: [`docs/reference.md`](./reference.md) (normative grammar, precedence, effects, stdlib)
+- **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `Inject`, `Effect`, replay, async, `par_call`)
+- **Stability Contract**: [`docs/stability.md`](./stability.md) (SemVer, editions, bytecode versioning, MSRV)
 - **Style & Naming**: [`docs/style-guide.md`](./style-guide.md) (kebab-case, Title-Kebab, ML Curried Data-Last)
 - **Type System Spec**: [`docs/bidirectional-types.md`](./bidirectional-types.md) (1-page Hybrid B & Castagna reference)
 - **Standard Prelude**: [`crates/kikkoscript/src/prelude.kk`](../crates/kikkoscript/src/prelude.kk) (zero-`mut`, pure `.kk`)
-- **Binary & Numerical Primitives**: `Bytes`, `F64Array`, and `u64-*` wrapping arithmetic
-- **CLI**: `kk new`, `kk run`, `kk check --json`, `kk test`, `kk fmt`, `kk repl` (live restart debugger), `kk debug-grammar` (TUI grammar stepper)
+- **CLI**: `kk new`, `kk run`, `kk check --json`, `kk test`, `kk fmt`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`
