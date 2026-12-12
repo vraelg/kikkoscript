@@ -124,15 +124,16 @@ a `/ <Effects>` suffix describing what side effects or conditions it may raise:
 
 ```kk
 # Identical functions without vs. with explicit type annotations.
+# `.active` and `.name` are field-accessor sections (shorthand for `u -> u.active`).
 # Unannotated (inferred automatically):
 add = a b -> a + b
-active-names = users -> users |> filter (u -> u.active) |> map (u -> u.name)
+active-names = users -> users |> filter .active |> map .name
 
 # Annotated (identical implementation, now self-documenting and compiler-enforced):
 # `{ active: Bool, name: String, .. }` accepts any record with at least those two fields.
 add-int: (Int -> Int -> Int / {}) = a b -> a + b
 active-names-typed: ([{ active: Bool, name: String, .. }] -> [String] / {}) =
-    users -> users |> filter (u -> u.active) |> map (u -> u.name)
+    users -> users |> filter .active |> map .name
 
 add-ten = add 10
 assert-eq (add-ten 32, add-int 10 32) (42, 42)
@@ -190,15 +191,18 @@ host = 'kikko.local'
 prod = { host, port: 80, workers: 4 } |> with-tls |> with-fw
 assert-eq (prod.host, prod.workers, prod.open) ('kikko.local', 4, [443])
 
-# Row-polymorphic record rest-capture (`{ field, ..rest }`):
-# strips `secret` statically via Rémy lacks constraints and returns the remaining fields.
+# Row-polymorphic record rest-capture (`{ field, ..rest }`) & whole-pattern `@` aliases:
+# `strip-secret` strips `secret` statically via Rémy lacks constraints; `whole @ { ... }`
+# binds both the full value and its destructured fields in one step.
 strip-secret = { secret, ..rest } -> rest
 redact = { secret, ..rest } -> { ..rest, secret: 'REDACTED' }
+cfg @ { host: h, ..without-host } = { host: 'db.local', port: 5432, tls: True }
 
 public-cfg = strip-secret { secret: 'tok-99', host: 'db.local', port: 5432 }
 redacted = redact { secret: 12345, host: 'api.local' }
 assert-eq (public-cfg.host, public-cfg.port, record-keys public-cfg) ('db.local', 5432, ['host', 'port'])
 assert-eq (redacted.secret, redacted.host) ('REDACTED', 'api.local')
+assert-eq (cfg.host, h, without-host.port) ('db.local', 'db.local', 5432)
 
 # Persistent ordered `Map` and `Set`, plus data-driven `select-map`
 schema = {
@@ -266,13 +270,13 @@ assert-eq (eval (Mul (Num 6, Add (Num 3, Num 4)))) 42
 
 # Modules (`mod` / `use`) and static single-parameter traits (`trait` / `impl`)
 fmt = mod {
-    trait Show a = { show: a -> String }
-    impl Show Int = { show = n -> "Int(#{n})" }
-    impl Show String = { show = s -> "Str(#{s})" }
+    trait Show a { show: a -> String }
+    impl Show for Int { show = n -> "Int(#{n})" }
+    impl Show for String { show = s -> "Str(#{s})" }
 }
 use fmt.{ Show, show }
 
-impl Show a => Show [a] = {
+impl Show for [a] where Show a {
     show = xs -> "[" + str-join ', ' (map show xs) + "]"
 }
 

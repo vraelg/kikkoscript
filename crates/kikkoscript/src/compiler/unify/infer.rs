@@ -2713,6 +2713,10 @@ impl Unifier {
                 }
                 self.bind_pattern(inner, &ann_ty, out, allow_open_label)
             }
+            Pattern::As(alias, inner) => {
+                out.push((alias.item, expected.clone()));
+                self.bind_pattern(inner, expected, out, allow_open_label)
+            }
         }
     }
 
@@ -2731,6 +2735,7 @@ impl Unifier {
                     Ok(None)
                 }
             }
+            Pattern::As(_, inner) => self.pattern_union_hint(inner),
             Pattern::Tuple(elems) => {
                 let mut any_union = false;
                 let mut hints = Vec::with_capacity(elems.len());
@@ -2815,7 +2820,9 @@ impl Unifier {
                 }
                 self.attach_pattern_typed_contracts(inner, eff)
             }
-            Pattern::Label(_, inner) => self.attach_pattern_typed_contracts(inner, eff),
+            Pattern::Label(_, inner) | Pattern::As(_, inner) => {
+                self.attach_pattern_typed_contracts(inner, eff)
+            }
             Pattern::Tuple(elems) => {
                 for e in elems {
                     self.attach_pattern_typed_contracts(e, eff)?;
@@ -2906,7 +2913,7 @@ impl Unifier {
             }
         }
         match (&pat.item, te) {
-            (Pattern::Typed(inner, _), _) => {
+            (Pattern::Typed(inner, _), _) | (Pattern::As(_, inner), _) => {
                 self.attach_pattern_type_expr_contracts(inner, te, eff, span)
             }
             (Pattern::Tuple(ps), TypeExpr::Tuple(tes)) if ps.len() == tes.len() => {
@@ -2939,7 +2946,7 @@ fn single_pattern_sym(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
 fn is_unconditional_wildcard(pat: &Pattern<UniqueSymbol>) -> bool {
     match pat {
         Pattern::Wildcard | Pattern::Symbol(_) => true,
-        Pattern::Typed(inner, _) => is_unconditional_wildcard(&inner.item),
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => is_unconditional_wildcard(&inner.item),
         _ => false,
     }
 }

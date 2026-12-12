@@ -101,7 +101,9 @@ fn pat_contains_decimal<S>(pat: &Pattern<S>) -> bool {
     match pat {
         Pattern::Lit(Lit::Decimal(_)) => true,
         Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => false,
-        Pattern::Label(_, inner) | Pattern::Typed(inner, _) => pat_contains_decimal(&inner.item),
+        Pattern::Label(_, inner) | Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+            pat_contains_decimal(&inner.item)
+        }
         Pattern::Tuple(xs) => xs.iter().any(|x| pat_contains_decimal(&x.item)),
         Pattern::List { head, rest } => {
             head.iter().any(|x| pat_contains_decimal(&x.item))
@@ -501,6 +503,7 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             | crate::construct::tree::Sugar::TypeIntersection(a, b)
             | crate::construct::tree::Sugar::TypeConstrained(a, b)
             | crate::construct::tree::Sugar::Is(a, b)
+            | crate::construct::tree::Sugar::At(a, b)
             | crate::construct::tree::Sugar::Comp(a, b)
             | crate::construct::tree::Sugar::Field(a, b) => {
                 ast_contains_trait_or_impl(&a.item) || ast_contains_trait_or_impl(&b.item)

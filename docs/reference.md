@@ -65,10 +65,10 @@ assert-eq total 42
 - **Primitives**: `Unit` (`()`), `Bool` (`True`, `False`), `Int`, `Rat`, `Float`, `String`, `Bytes`, `FloatArray`, `Regex`.
 - **Tuples**: `(a, b, c)`.
 - **Lists**: `[1, 2, 3]` (O(1) reference-counted slices with Perceus FBIP copy-on-write mutation when uniquely owned).
-- **Records**: Open structurally typed key-value maps `{ host: "localhost", port: 8080 }` with punning (`{ host, port }`), functional update (`{ ..cfg, port: 9090 }`), and row-polymorphic rest-capture destructuring (`{ secret, ..rest }`, statically enforcing Rémy lacks constraints so extracted fields cannot be projected from `rest`).
+- **Records**: Open structurally typed key-value maps `{ host: "localhost", port: 8080 }` with punning (`{ host, port }`), functional update (`{ ..cfg, port: 9090 }`), row-polymorphic rest-capture destructuring (`{ secret, ..rest }`, statically enforcing Rémy lacks constraints so extracted fields cannot be projected from `rest`), and prefix field-accessor sections (`.host`, `.db.port`).
 - **Maps and Sets**: `Map k v` (`map-empty`, `map-assoc`, `map-get`) and `Set a` (`set-empty`, `set-conj`, `set-has`).
 - **Nominal Variants and ADTs**: Declared with leading `|` arms (`type Result a e = | Ok a | Err e`) or used structurally as `Title-Kebab` labels (`Some 42`, `None`).
-- **Pattern Matching**: `match expr { | pat [if guard] -> body }`. Exhaustiveness is checked statically via Maranget usefulness matrices.
+- **Pattern Matching & Aliases**: `match expr { | pat [if guard] -> body }`, plus whole-pattern `@` aliases (`cfg @ { host, .. }`, `xs @ [head, ..tail]`) across `=`, `mut`, `:=`, lambdas, and `match` arms. Exhaustiveness is checked statically via Maranget usefulness matrices.
 
 ```kk
 type Shape =
@@ -81,10 +81,13 @@ area = s -> match s {
 }
 
 strip-secret = { secret, ..rest } -> rest
-pub = strip-secret { secret: 'tok', host: 'db.local', port: 5432 }
+whole @ { host, ..pub } = { host: 'db.local', port: 5432 }
+stripped = strip-secret { secret: 'tok', host: 'db.local', port: 5432 }
+ports = [{ port: 80 }, { port: 443 }] |> map .port
 
 assert-eq (area (Rect (3.0, 4.0))) 12.0
-assert-eq (pub.host, pub.port, record-keys pub) ('db.local', 5432, ['host', 'port'])
+assert-eq (whole.host, host, pub.port) ('db.local', 'db.local', 5432)
+assert-eq (stripped.host, stripped.port, record-keys stripped, ports) ('db.local', 5432, ['host', 'port'], [80, 443])
 ```
 
 ## 5. Type System (Hybrid B + Castagna)
@@ -116,11 +119,15 @@ trait Describe a {
     describe: a -> String
 }
 
-impl Describe Int {
+impl Describe for Int {
     describe = n -> "int:#{n}"
 }
 
-assert-eq (describe 7) "int:7"
+impl Describe for [a] where Describe a {
+    describe = xs -> "[" + str-join ', ' (map describe xs) + "]"
+}
+
+assert-eq (describe [7, 8]) "[int:7, int:8]"
 ```
 
 ## 7. Algebraic Effects, Conditions, and Restarts

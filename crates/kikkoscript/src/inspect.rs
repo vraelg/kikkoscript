@@ -384,6 +384,35 @@ fn collect_pattern_defs(
         Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
             collect_pattern_defs(inner, user_source, def_spans, top_level_sink);
         }
+        Pattern::As(alias, inner) => {
+            if let Some((names, schemes, kind, full_range, out)) = top_level_sink {
+                if is_user_span(&alias.span, user_source) {
+                    let sel = span_to_text_range(&alias.span);
+                    def_spans.entry(alias.item).or_insert(sel);
+                    if let Some(name) = names.get(&alias.item) {
+                        out.push(DocumentSymbolInfo {
+                            name: name.clone(),
+                            kind,
+                            detail: schemes.get(&alias.item).map(|s| s.to_string()),
+                            range: full_range,
+                            selection_range: sel,
+                        });
+                    }
+                }
+                collect_pattern_defs(
+                    inner,
+                    user_source,
+                    def_spans,
+                    Some((names, schemes, kind, full_range, out)),
+                );
+            } else {
+                if is_user_span(&alias.span, user_source) {
+                    let sel = span_to_text_range(&alias.span);
+                    def_spans.entry(alias.item).or_insert(sel);
+                }
+                collect_pattern_defs(inner, user_source, def_spans, None);
+            }
+        }
         Pattern::Tuple(items) => {
             if let Some((names, schemes, kind, full_range, out)) = top_level_sink {
                 for item in items {
@@ -826,6 +855,10 @@ fn collect_pattern_hovers(
             push_symbol_hover(*sym, &pat.span, user_source, names, schemes, hovers);
         }
         Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
+            collect_pattern_hovers(inner, user_source, names, schemes, hovers);
+        }
+        Pattern::As(alias, inner) => {
+            push_symbol_hover(alias.item, &alias.span, user_source, names, schemes, hovers);
             collect_pattern_hovers(inner, user_source, names, schemes, hovers);
         }
         Pattern::Tuple(xs) => {

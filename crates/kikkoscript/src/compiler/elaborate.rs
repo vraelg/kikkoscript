@@ -111,6 +111,10 @@ fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>
         Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
             collect_pattern_syms(&inner.item, out);
         }
+        Pattern::As(alias, inner) => {
+            out.push(alias.item);
+            collect_pattern_syms(&inner.item, out);
+        }
         Pattern::Tuple(xs) => {
             for x in xs {
                 collect_pattern_syms(&x.item, out);
@@ -1107,6 +1111,12 @@ fn collect_pattern_locals(
         Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
             collect_pattern_locals(&inner.item, enclosing, allow_enclosing_mut, scope);
         }
+        Pattern::As(alias, inner) => {
+            if !(allow_enclosing_mut && enclosing.contains(&alias.item)) {
+                scope.locals.push(alias.item);
+            }
+            collect_pattern_locals(&inner.item, enclosing, allow_enclosing_mut, scope);
+        }
         Pattern::Tuple(xs) => {
             for x in xs {
                 collect_pattern_locals(&x.item, enclosing, allow_enclosing_mut, scope);
@@ -1144,6 +1154,12 @@ fn collect_pattern_enclosing_refs(
             }
         }
         Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
+            collect_pattern_enclosing_refs(&inner.item, enclosing, refs);
+        }
+        Pattern::As(alias, inner) => {
+            if enclosing.contains(&alias.item) {
+                refs.push(alias.item);
+            }
             collect_pattern_enclosing_refs(&inner.item, enclosing, refs);
         }
         Pattern::Tuple(xs) => {

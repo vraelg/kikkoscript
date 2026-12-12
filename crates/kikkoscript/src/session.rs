@@ -942,6 +942,12 @@ fn collect_pattern_names(
             }
         }
         Pattern::Typed(inner, _) => collect_pattern_names(&inner.item, sym_to_name, is_mut, out),
+        Pattern::As(alias, inner) => {
+            if let Some(name) = sym_to_name.get(&alias.item) {
+                out.insert(name.clone(), is_mut);
+            }
+            collect_pattern_names(&inner.item, sym_to_name, is_mut, out);
+        }
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }

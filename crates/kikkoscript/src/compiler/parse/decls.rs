@@ -428,17 +428,27 @@ impl Parser {
             ));
         }
 
-        // Split optional `Constraints => Trait Target`.
+        // Split optional `Constraints => Trait [for] Target` OR
+        // `Trait [for] Target where Constraints`.
         let fat_arrow_pos = header
             .iter()
             .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "=>"));
-        let (constraints, head_slice) = match fat_arrow_pos {
-            Some(pos) => {
+        let where_pos = header
+            .iter()
+            .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "where"));
+        if fat_arrow_pos.is_some() && where_pos.is_some() {
+            return Err(Syntax::error(
+                "Use either `impl Constraint => Trait for Type { ... }` or `impl Trait for Type where Constraint { ... }`, not both",
+                &header[where_pos.unwrap()].span,
+            ));
+        }
+        let (constraints, head_slice) = match (fat_arrow_pos, where_pos) {
+            (Some(pos), None) => {
                 let lhs_tokens = &header[..pos];
                 let rhs_tokens = &header[pos + 1..];
                 if lhs_tokens.is_empty() || rhs_tokens.is_empty() {
                     return Err(Syntax::error(
-                        "Expected `Constraint => Trait Type` in `impl` header",
+                        "Expected `Constraint => Trait for Type` in `impl` header",
                         &header[pos].span,
                     ));
                 }
@@ -454,7 +464,28 @@ impl Parser {
                     .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
                 (cs, rhs_tokens)
             }
-            None => (Vec::new(), header),
+            (None, Some(pos)) => {
+                let lhs_tokens = &header[..pos];
+                let rhs_tokens = &header[pos + 1..];
+                if lhs_tokens.is_empty() || rhs_tokens.is_empty() {
+                    return Err(Syntax::error(
+                        "Expected `Trait for Type where Constraint` in `impl` header",
+                        &header[pos].span,
+                    ));
+                }
+                let mut rhs_idx = 0;
+                let rhs_ast = self.expr_in_type_mode(rhs_tokens, &mut rhs_idx, Prec::None)?;
+                if rhs_idx < rhs_tokens.len() {
+                    return Err(Syntax::error(
+                        "Unexpected trailing tokens in `impl` constraints after `where`",
+                        &rhs_tokens[rhs_idx].span,
+                    ));
+                }
+                let cs = parse_trait_constraints(rhs_ast)
+                    .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                (cs, lhs_tokens)
+            }
+            _ => (Vec::new(), header),
         };
 
         let trait_tok = &head_slice[0];
@@ -472,11 +503,20 @@ impl Parser {
             }
         };
 
-        let target_tokens = &head_slice[1..];
+        // Accept optional `for` separator: `impl Show for Int { ... }` or `impl Show Int { ... }`.
+        let target_start = if matches!(
+            head_slice.get(1).map(|t| &t.item),
+            Some(TokenTree::Iden(kw)) if kw == "for"
+        ) {
+            2
+        } else {
+            1
+        };
+        let target_tokens = &head_slice[target_start..];
         if target_tokens.is_empty() {
             return Err(Syntax::error(
                 &format!(
-                    "Expected a target type after `impl {}` (e.g. `impl {} Int = {{ ... }}`)",
+                    "Expected a target type after `impl {}` (e.g. `impl {} for Int {{ ... }}`)",
                     trait_name, trait_name
                 ),
                 &trait_span,

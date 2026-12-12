@@ -59,6 +59,10 @@ fn collect_wrapper_param_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueS
             }
         }
         Pattern::Typed(inner, _) => collect_wrapper_param_syms(&inner.item, out),
+        Pattern::As(alias, inner) => {
+            out.push(alias.item);
+            collect_wrapper_param_syms(&inner.item, out);
+        }
         _ => {}
     }
 }

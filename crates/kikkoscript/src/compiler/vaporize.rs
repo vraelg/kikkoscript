@@ -503,6 +503,10 @@ fn kill_pattern_symbols(pat: &Pattern<UniqueSymbol>, live: &mut HashSet<UniqueSy
         Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
             kill_pattern_symbols(&inner.item, live);
         }
+        Pattern::As(alias, inner) => {
+            live.remove(&alias.item);
+            kill_pattern_symbols(&inner.item, live);
+        }
         Pattern::Tuple(xs) => {
             for x in xs {
                 kill_pattern_symbols(&x.item, live);

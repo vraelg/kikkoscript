@@ -296,7 +296,7 @@ where
 fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
     match pat {
         Pattern::Wildcard | Pattern::Symbol(_) => Pat::Wildcard,
-        Pattern::Typed(inner, _) => lower_pattern(&inner.item),
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => lower_pattern(&inner.item),
         Pattern::Lit(lit) => match lit {
             Lit::Unit => Pat::Ctor {
                 ctor: Ctor::Unit,
@@ -379,7 +379,7 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
                 }
                 if let Some(r) = rest {
                     let mut cur = &r.item;
-                    while let Pattern::Typed(inner, _) = cur {
+                    while let Pattern::Typed(inner, _) | Pattern::As(_, inner) = cur {
                         cur = &inner.item;
                     }
                     if let Pattern::Record {

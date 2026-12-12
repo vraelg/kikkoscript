@@ -64,8 +64,12 @@ module.exports = grammar({
 
     impl_declaration: $ => seq(
       'impl',
+      optional(seq($._type_expr, '=>')),
       $.label,
+      optional('for'),
       $._type_expr,
+      optional(seq('where', $._type_expr)),
+      optional('='),
       $.block,
     ),
 
@@ -222,9 +226,12 @@ module.exports = grammar({
 
     field_expression: $ => prec.left(11, seq($._expression, '.', $.identifier)),
 
+    field_section: $ => seq('.', $.identifier, repeat(seq('.', $.identifier))),
+
     _primary_expression: $ => choice(
       $.identifier,
       $.label,
+      $.field_section,
       $.boolean,
       $.number,
       $.string,
@@ -268,6 +275,7 @@ module.exports = grammar({
       $.number,
       $.string,
       $.single_string,
+      prec.right(2, seq($.identifier, '@', $.pattern)),
       seq($.label, optional($.pattern)),
       seq('(', optional(seq($.pattern, repeat(seq(',', $.pattern)))), ')'),
       seq('[', optional(seq($.pattern, repeat(seq(',', $.pattern)), optional(seq('..', $.pattern)))), ']'),

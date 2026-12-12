@@ -766,6 +766,9 @@ pub(super) fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<Unique
                 || rest.as_ref().is_some_and(|r| pattern_has_mut(&r.item, muts))
         }
         Pattern::Typed(inner, _) => pattern_has_mut(&inner.item, muts),
+        Pattern::As(alias, inner) => {
+            muts.contains(&alias.item) || pattern_has_mut(&inner.item, muts)
+        }
         Pattern::Wildcard | Pattern::Lit(_) => false,
     }
 }
@@ -805,6 +808,15 @@ pub(super) fn collect_bound_schemes(
             }
         }
         Pattern::Typed(inner, _) => collect_bound_schemes(inner, unifier, out),
+        Pattern::As(alias, inner) => {
+            if let (Some(name), Some(scheme)) = (
+                unifier.symbol_names.get(&alias.item),
+                unifier.env.get(&alias.item),
+            ) {
+                out.insert(name.clone(), unifier.resolve_scheme(scheme));
+            }
+            collect_bound_schemes(inner, unifier, out);
+        }
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }

@@ -636,11 +636,18 @@ fn needs_space_between(prev: &RawToken<'_>, curr: &RawToken<'_>, prev_was_unary_
         return false;
     }
 
-    // Tight field/module access `.` and `::`.
+    // Tight field/module access `.` and `::`, while preserving leading space before
+    // prefix field-accessor sections (`filter .active`, `= .host`, `map .db.port`).
     if matches!(&prev.token, Token::Op(op) if op == "." || op == "::")
-        || matches!(&curr.token, Token::Op(op) if op == "." || op == "::")
+        || matches!(&curr.token, Token::Op(op) if op == "::")
     {
         return false;
+    }
+    if matches!(&curr.token, Token::Op(op) if op == ".") {
+        if matches!(prev.token, Token::Op(_)) {
+            return true;
+        }
+        return prev.end < curr.start;
     }
 
     // Spread/rest `..` attaches tightly to following identifier, label, group, or `$`.

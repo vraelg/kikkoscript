@@ -54,6 +54,8 @@ pub enum Prec {
     Union,
     /// `&` intersection operator inside type annotations (`String & not "a"`)
     Inter,
+    /// `@` whole-pattern alias (`cfg @ { host, port, .. }`)
+    At,
     /// Implicit function call operator.
     Call,
     /// `.`
@@ -86,7 +88,8 @@ impl Prec {
             Prec::Pow => Prec::Is,
             Prec::Is => Prec::Union,
             Prec::Union => Prec::Inter,
-            Prec::Inter => Prec::Call,
+            Prec::Inter => Prec::At,
+            Prec::At => Prec::Call,
             Prec::Call => Prec::Field,
             Prec::Field => Prec::End,
             Prec::End => panic!("Can not associate further left"),
@@ -728,6 +731,8 @@ impl Parser {
                 let operand = self.expr(trees, trees_idx, neg_prec)?;
                 let span = Span::combine(&op_span, &operand.span);
                 Spanned::new(AST::Base(Base::unary_op(UnaryOp::Neg, operand)), span)
+            } else if !self.in_type_expr && name == "." {
+                self.parse_field_section(trees, trees_idx)?
             } else {
                 return Err(Syntax::error(
                     &format!("Unexpected operator `{}`", name),
@@ -815,6 +820,12 @@ impl Parser {
                     });
                     self.in_type_expr = prev;
                     res
+                }
+                At => self.binop(left, trees, trees_idx, false, At, |l, r| {
+                    AST::Sugar(Sugar::At(Box::new(l), Box::new(r)))
+                }),
+                Field if !self.in_type_expr && is_prefix_dot(&tree.span) => {
+                    self.call(left, trees, trees_idx)
                 }
                 Field => {
                     let dot_span = tree.span.clone();
@@ -1196,6 +1207,7 @@ impl Parser {
             ResOp::Field => Prec::Field,
             ResOp::Compose => Prec::Compose,
             ResOp::Is => Prec::Is,
+            ResOp::At => Prec::At,
 
             ResOp::Add | ResOp::Sub => Prec::AddSub,
             ResOp::Mul | ResOp::Div | ResOp::Rem => Prec::MulDiv,
@@ -1230,12 +1242,102 @@ impl Parser {
             TokenTree::Op(name) if self.in_type_expr && name == "|" => Prec::Union,
             TokenTree::Op(name) if self.in_type_expr && name == "&" => Prec::Inter,
             TokenTree::Op(name) if self.in_type_expr && name == "=>" => Prec::Compose,
+            TokenTree::Op(name) if !self.in_type_expr && name == "." && is_prefix_dot(&tree.span) => {
+                Prec::Call
+            }
             TokenTree::Op(name) => Parser::op_prec(Parser::to_op(name, &tree.span)?),
         };
 
         Ok(result)
     }
 
+    /// Parses a prefix field-accessor section `.field` (or chained `.a.b.c`),
+    /// lowering cleanly to `__rec -> __rec.field` (or `__rec -> __rec.a.b.c`).
+    fn parse_field_section(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let start_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a field identifier after `.` (e.g. `.host` or `.db.port`)",
+                &start_span,
+            ));
+        }
+        let first_tok = &trees[*trees_idx];
+        let first_field = match &first_tok.item {
+            TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected a field identifier after `.`, found {}",
+                        other
+                    ),
+                    &first_tok.span,
+                ))
+            }
+        };
+        let mut end_span = first_tok.span.clone();
+        *trees_idx += 1;
+
+        let param_sym = self.intern_symbol("__field_sec");
+        let mut body = Spanned::new(
+            AST::Base(Base::field(
+                Spanned::new(AST::Base(Base::Symbol(param_sym)), start_span.clone()),
+                first_field,
+            )),
+            Span::combine(&start_span, &end_span),
+        );
+
+        // Chain immediately adjacent `.sub` projections inside the same section (`.db.port`).
+        while *trees_idx + 1 < trees.len()
+            && matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == ".")
+            && !is_prefix_dot(&trees[*trees_idx].span)
+        {
+            *trees_idx += 1; // consume `.`
+            let seg_tok = &trees[*trees_idx];
+            let seg_name = match &seg_tok.item {
+                TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                other => {
+                    return Err(Syntax::error(
+                        &format!("Expected a field identifier after `.`, found {}", other),
+                        &seg_tok.span,
+                    ))
+                }
+            };
+            end_span = seg_tok.span.clone();
+            *trees_idx += 1;
+            let combined = Span::combine(&start_span, &end_span);
+            body = Spanned::new(AST::Base(Base::field(body, seg_name)), combined);
+        }
+
+        let full_span = Span::combine(&start_span, &end_span);
+        let pat = Spanned::new(Pattern::Symbol(param_sym), start_span);
+        Ok(Spanned::new(
+            AST::Lambda(crate::construct::tree::Lambda::new(pat, body)),
+            full_span,
+        ))
+    }
+}
+
+/// Returns `true` when a `.` operator token begins a prefix field-accessor
+/// section (preceded by start-of-source, whitespace, or an opening delimiter/comma)
+/// rather than postfix field projection (`rec.field`, `(f x).field`, `$rec.field`).
+fn is_prefix_dot(dot_span: &Span) -> bool {
+    if dot_span.len() == 0 || dot_span.macro_origin().is_some() {
+        return false;
+    }
+    let start = dot_span.start();
+    if start == 0 {
+        return true;
+    }
+    let bytes = dot_span.source().contents.as_bytes();
+    match bytes.get(start - 1) {
+        None => true,
+        Some(b) => b.is_ascii_whitespace() || matches!(b, b'(' | b'[' | b'{' | b',' | b';'),
+    }
 }
 
 #[cfg(test)]

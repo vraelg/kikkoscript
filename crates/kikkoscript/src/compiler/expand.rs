@@ -2230,6 +2230,21 @@ fn lower_quote_root(arg: &Spanned<TokenTree>, span: &Span) -> Result<Spanned<Tok
     }
 }
 
+fn quote_is_prefix_dot(dot_span: &Span) -> bool {
+    if dot_span.len() == 0 {
+        return false;
+    }
+    let start = dot_span.start();
+    if start == 0 {
+        return true;
+    }
+    let bytes = dot_span.source().contents.as_bytes();
+    match bytes.get(start - 1) {
+        None => true,
+        Some(b) => b.is_ascii_whitespace() || matches!(b, b'(' | b'[' | b'{' | b',' | b';'),
+    }
+}
+
 fn lower_unquote_target(tok: &Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syntax> {
     match &tok.item {
         TokenTree::Iden(_) | TokenTree::Form(_) => Ok(tok.clone()),
@@ -2283,6 +2298,37 @@ fn lower_quote_seq(tokens: &[Spanned<TokenTree>], span: &Span) -> Result<Spanned
             }
             chunks.push(lower_unquote_target(target)?);
             i += 3;
+            continue;
+        }
+
+        // Prefix field-accessor section inside `quote` (e.g. `map .name $xs`, `.db.port`):
+        // wrap in `Form [Op ".", Iden "name", ...]` so postfix `$rec.field` remains
+        // unambiguously field projection after expansion assigns call-site spans.
+        if matches!(&tokens[i].item, TokenTree::Op(op) if op == ".")
+            && quote_is_prefix_dot(&tokens[i].span)
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.item, TokenTree::Iden(_) | TokenTree::Label(_)))
+        {
+            let mut end = i + 2;
+            while end + 1 < tokens.len()
+                && matches!(&tokens[end].item, TokenTree::Op(op) if op == ".")
+                && !quote_is_prefix_dot(&tokens[end].span)
+                && matches!(
+                    tokens[end + 1].item,
+                    TokenTree::Iden(_) | TokenTree::Label(_)
+                )
+            {
+                end += 2;
+            }
+            let sec_span = Span::combine(&tokens[i].span, &tokens[end - 1].span);
+            let mut sec_nodes = Vec::with_capacity(end - i);
+            for tok in &tokens[i..end] {
+                sec_nodes.push(lower_quote_node(tok)?);
+            }
+            let list_expr = make_quoted_list_literal(sec_nodes, &sec_span);
+            cur_items.push(make_tag_app("Form", list_expr, &sec_span));
+            i = end;
             continue;
         }
 

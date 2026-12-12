@@ -2654,7 +2654,7 @@ impl Unifier {
                     }
                     if let Some(r) = rest {
                         let mut cur = &r.item;
-                        while let Pattern::Typed(inner, _) = cur {
+                        while let Pattern::Typed(inner, _) | Pattern::As(_, inner) = cur {
                             cur = &inner.item;
                         }
                         if let Pattern::Record {
@@ -2733,7 +2733,9 @@ impl Unifier {
                     .collect();
                 Some(matched)
             }
-            Pattern::Typed(inner, _) => self.filter_union_for_pattern(remaining, &inner.item),
+            Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+                self.filter_union_for_pattern(remaining, &inner.item)
+            }
             other => pattern_type_pred(other).map(|pred| {
                 let (matched, _) = self.partition_union_by_pred(remaining, pred);
                 matched
@@ -2839,7 +2841,9 @@ impl Unifier {
                     Ty::union(matched.to_vec())
                 }
             }
-            Pattern::Typed(inner, _) => self.synthesize_pattern_target_ty(matched, &inner.item),
+            Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+                self.synthesize_pattern_target_ty(matched, &inner.item)
+            }
             _ => Ty::union(matched.to_vec()),
         }
     }
@@ -3394,7 +3398,9 @@ impl Unifier {
                 }
                 _ => false,
             },
-            Pattern::Typed(inner, _) => self.is_irrefutable_for_ty(&inner.item, &pruned),
+            Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+                self.is_irrefutable_for_ty(&inner.item, &pruned)
+            }
             _ => false,
         }
     }
@@ -3429,7 +3435,7 @@ fn pattern_exact_ty(pat: &Pattern<UniqueSymbol>) -> Option<Ty> {
         Pattern::Lit(Lit::Boolean(b)) => Some(Ty::singleton_bool(*b)),
         Pattern::Lit(Lit::Integer(n)) => Some(Ty::singleton_int(*n)),
         Pattern::Lit(Lit::String(s)) => Some(Ty::singleton_str(s.clone())),
-        Pattern::Typed(inner, _) => pattern_exact_ty(&inner.item),
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => pattern_exact_ty(&inner.item),
         _ => None,
     }
 }
@@ -3451,7 +3457,9 @@ fn pattern_domain_against(pat: &Pattern<UniqueSymbol>, ty: &Ty) -> Option<Ty> {
     }
     match pat {
         Pattern::Wildcard | Pattern::Symbol(_) => Some(ty.clone()),
-        Pattern::Typed(inner, _) => pattern_domain_against(&inner.item, ty),
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+            pattern_domain_against(&inner.item, ty)
+        }
         Pattern::Tuple(elems) => match ty {
             Ty::Tuple(ts) if ts.len() == elems.len() => {
                 let mut slots = Vec::with_capacity(elems.len());
@@ -3482,6 +3490,7 @@ fn pattern_type_pred(pat: &Pattern<UniqueSymbol>) -> Option<TypePred> {
         Pattern::Lit(Lit::String(_)) => Some(TypePred::String),
         Pattern::List { .. } => Some(TypePred::List),
         Pattern::Record { .. } => Some(TypePred::Record),
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => pattern_type_pred(&inner.item),
         _ => None,
     }
 }

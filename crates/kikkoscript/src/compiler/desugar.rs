@@ -347,6 +347,10 @@ impl Desugarer {
                 "Spread `..` is only valid inside list literals and list patterns",
                 span,
             )),
+            Sugar::At(_, _) => Err(Syntax::error(
+                "Pattern alias `@` is only valid in destructuring patterns (e.g. `cfg @ { host, .. }`)",
+                span,
+            )),
             Sugar::Keyword(kw) => Err(Syntax::error(
                 &format!("Unexpected keyword `{:?}` in expression position", kw),
                 span,

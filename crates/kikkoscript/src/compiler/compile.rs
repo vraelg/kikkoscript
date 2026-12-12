@@ -878,6 +878,11 @@ impl Compiler {
                 self.lambda.emit(Opcode::Del);
             }
             Pattern::Typed(inner, _) => self.destructure(*inner, redeclare),
+            Pattern::As(alias, inner) => {
+                self.lambda.emit(Opcode::Copy);
+                self.resolve_assign(alias.item);
+                self.destructure(*inner, redeclare);
+            }
         }
     }
 
@@ -1015,6 +1020,11 @@ impl Compiler {
                 }
             }
             Pattern::Typed(inner, _) => self.destructure_fallible(*inner, fail_jumps),
+            Pattern::As(alias, inner) => {
+                self.lambda.emit(Opcode::Copy);
+                self.resolve_assign(alias.item);
+                self.destructure_fallible(*inner, fail_jumps);
+            }
         }
     }
 
@@ -1414,6 +1424,10 @@ fn count_pattern_writes(pattern: &Pattern<UniqueSymbol>, counts: &mut HashMap<Un
             }
         }
         Pattern::Typed(inner, _) => count_pattern_writes(&inner.item, counts),
+        Pattern::As(alias, inner) => {
+            *counts.entry(alias.item).or_insert(0) += 1;
+            count_pattern_writes(&inner.item, counts);
+        }
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }

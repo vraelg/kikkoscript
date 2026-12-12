@@ -169,6 +169,8 @@ pub enum Pattern<S> {
     },
     /// Optional inline type annotation on a pattern (`x: Int`, `(a: Int, b: Int)`).
     Typed(Box<Spanned<Self>>, Spanned<TypeExpr>),
+    /// Whole-pattern alias binding (`cfg @ { host, port, .. }`, `xs @ [h, ..t]`).
+    As(Spanned<S>, Box<Spanned<Self>>),
 }
 
 impl<S> Pattern<S> {
@@ -405,6 +407,7 @@ pub enum Sugar<T> {
     Form(Vec<T>),
     Keyword(ResIden),
     Spread(Box<T>),        // `..rest` inside list patterns
+    At(Box<T>, Box<T>),    // `name @ pattern` whole-pattern alias
     OpenRecord(Vec<(String, T)>, Option<Box<T>>), // `{ x: Int, .. }` or `{ x, ..rest }`
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
     TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
@@ -647,6 +650,20 @@ impl Pattern<SharedSymbol> {
                 let ty = TypeExpr::try_from_ast(*rhs)?;
                 Pattern::Typed(Box::new(pat), ty)
             }
+            AST::Sugar(Sugar::At(lhs, rhs)) => {
+                let alias_sym = match lhs.item {
+                    AST::Base(Base::Symbol(sym)) => sym,
+                    _ => {
+                        return Err((
+                            "Expected a variable name before `@` in pattern alias (e.g. `cfg @ { host, .. }`)"
+                                .into(),
+                            lhs.span,
+                        ))
+                    }
+                };
+                let inner = Pattern::try_from_spanned_with(*rhs, resolve_name)?;
+                Pattern::As(Spanned::new(alias_sym, lhs.span), Box::new(inner))
+            }
             _ => return Err(("Unexpected construct inside pattern".into(), span)),
         };
 
@@ -773,6 +790,13 @@ impl TypeExpr {
                     fields: out,
                     open: false,
                 }
+            }
+            AST::Sugar(Sugar::At(_, _)) => {
+                return Err((
+                    "Pattern alias `@` is only valid in destructuring patterns, not in type annotations"
+                        .into(),
+                    span,
+                ))
             }
             AST::Sugar(Sugar::OpenRecord(fields, rest)) => {
                 if let Some(r) = rest {

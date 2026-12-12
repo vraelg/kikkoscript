@@ -149,14 +149,14 @@ impl Reader {
                 }
 
                 Token::Op(op) => {
-                    // Prefix quasiquote operators (`$`, `..$`, `$$`) begin a new
-                    // statement line rather than continuing a binary expression
-                    // across a newline.
+                    // Prefix quasiquote operators (`$`, `..$`, `$$`) and leading
+                    // field-accessor sections (`.field`) begin a new statement line
+                    // rather than continuing a binary expression across a newline.
                     if after_sep
                         && !after_op
                         && !after_kw_cont
                         && !line.is_empty()
-                        && matches!(op.as_str(), "$" | "..$" | "$$")
+                        && matches!(op.as_str(), "$" | "..$" | "$$" | ".")
                     {
                         let line_span = Spanned::build(&line).unwrap();
                         lines.push(Spanned::new(line, line_span));

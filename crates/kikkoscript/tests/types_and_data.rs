@@ -3336,3 +3336,240 @@ cleaned = drop-secret { secret: "pw", host: "box", port: 80 }
         analysis.hovers
     );
 }
+
+#[test]
+fn pattern_aliases_field_sections_and_clean_impl_syntax() {
+    let src = r##"
+# 1. Whole-pattern aliases (`name @ pattern`) across `=`, `mut`, `:=`, lambdas, and `match`
+cfg @ { secret, ..pub-cfg } = { secret: 'tok', host: 'db.local', port: 5432 }
+xs @ [head, ..tail] = [10, 20, 30]
+pair @ (p0, p1) = ('a', 'b')
+res @ Ok unwrapped = Ok 42
+
+# Nested record alias + lambda parameter alias
+audit = whole @ { host, port, .. } -> "#{whole.host}:#{port}"
+audit-res = audit cfg
+
+# Hybrid B union match + occurrence narrowing + Maranget exhaustiveness with `@`
+type Event = Int | { tag: String, code: Int } | [Int]
+
+describe-event: (Event -> String) = ev -> match ev {
+    | whole @ { tag, ..rest } -> "#{tag}:#{whole.code}:#{rest.code}"
+    | all @ [h, .._]          -> "list:#{h}:len=#{count all}"
+    | empty @ []              -> "empty:#{count empty}"
+    | n                       -> "int:#{n}"
+}
+
+# `mut` whole-pattern alias + `:=` reassignment
+mut whole-pair @ (lo, hi) = (1, 9)
+whole-pair @ (lo, hi) := (hi, lo)
+
+# 2. Field-accessor sections (`.field` and chained `.a.b`) in pipelines and direct calls
+users = [
+    { name: 'Ada', active: True, db: { host: 'db1', port: 5432 } },
+    { name: 'Bob', active: False, db: { host: 'db2', port: 5433 } },
+    { name: 'Lin', active: True, db: { host: 'db3', port: 5434 } },
+]
+active-names = users |> filter .active |> map .name
+active-ports = users |> filter .active |> map .db.port
+direct-host = .db.host (first users)
+standalone = .port
+standalone-res = standalone { port: 8080, host: 'x' }
+
+# 3. Clean `trait Name a { ... }` + `impl Trait for Type [where Constraint] { ... }` syntax
+fmt = mod {
+    trait Show a {
+        show: a -> String
+    }
+    impl Show for Int {
+        show = n -> "Int(#{n})"
+    }
+    impl Show for String {
+        show = s -> "Str(#{s})"
+    }
+}
+use fmt.{ Show, show }
+
+impl Show for [a] where Show a {
+    show = items -> "[" + str-join ', ' (map show items) + "]"
+}
+
+shown-ints = show [1, 2, 3]
+shown-strs = show ['a', 'b']
+
+(
+    cfg.secret,
+    pub-cfg.host,
+    head,
+    count xs,
+    count tail,
+    pair,
+    p0,
+    p1,
+    res,
+    unwrapped,
+    audit-res,
+    describe-event { tag: 'ok', code: 200 },
+    describe-event [7, 8, 9],
+    describe-event [],
+    describe-event 5,
+    whole-pair,
+    (lo, hi),
+    active-names,
+    active-ports,
+    direct-host,
+    standalone-res,
+    shown-ints,
+    shown-strs,
+)
+"##;
+
+    let (closure, _) = compile_with_prelude_checked(Source::source(src))
+        .expect("pattern aliases, field sections, and clean impl syntax must typecheck");
+    assert!(closure.lambda.verify_detailed().is_ok());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            Data::string("tok"),
+            Data::string("db.local"),
+            Data::Integer(10),
+            Data::Integer(3),
+            Data::Integer(2),
+            Data::tuple(vec![Data::string("a"), Data::string("b")]),
+            Data::string("a"),
+            Data::string("b"),
+            Data::label("Ok", Data::Integer(42)),
+            Data::Integer(42),
+            Data::string("db.local:5432"),
+            Data::string("ok:200:200"),
+            Data::string("list:7:len=3"),
+            Data::string("empty:0"),
+            Data::string("int:5"),
+            Data::tuple(vec![Data::Integer(9), Data::Integer(1)]),
+            Data::tuple(vec![Data::Integer(9), Data::Integer(1)]),
+            Data::list(vec![Data::string("Ada"), Data::string("Lin")]),
+            Data::list(vec![Data::Integer(5432), Data::Integer(5434)]),
+            Data::string("db1"),
+            Data::Integer(8080),
+            Data::string("[Int(1), Int(2), Int(3)]"),
+            Data::string("[Str(a), Str(b)]"),
+        ])
+    );
+
+    // 4. Static safety checks for `@` and `impl`:
+    //    - `pub-cfg` still lacks `secret` while `cfg` keeps `secret`.
+    assert!(
+        compile_with_prelude_checked(Source::source(
+            "cfg @ { secret, ..pub-cfg } = { secret: 'x', host: 'db' }\npub-cfg.secret",
+        ))
+        .is_err(),
+        "stripped rest inside `@` alias must still reject accessing removed field"
+    );
+    //    - `@` outside pattern position is rejected cleanly.
+    let bad_at_expr = compile_with_prelude_checked(Source::source("x = 1\ny = x @ 2\ny"))
+        .expect_err("`@` in expression position must fail")
+        .to_string();
+    assert!(
+        bad_at_expr.contains("destructuring patterns"),
+        "expected pattern-only diagnostic for `@`, got: {}",
+        bad_at_expr
+    );
+    //    - Invalid LHS before `@` is rejected cleanly.
+    let bad_at_lhs = compile_with_prelude_checked(Source::source("1 @ x = 1\nx"))
+        .expect_err("non-variable before `@` must fail")
+        .to_string();
+    assert!(
+        bad_at_lhs.contains("variable name before `@`"),
+        "expected variable-name diagnostic before `@`, got: {}",
+        bad_at_lhs
+    );
+    //    - Refutable pattern under `@` without catch-all still fails Maranget exhaustiveness.
+    assert!(
+        compile_with_prelude_checked(Source::source(
+            "type Bit = | Zero | One\nf = b -> match b { | whole @ Zero -> whole }\nf Zero",
+        ))
+        .is_err(),
+        "`@` must remain transparent to Maranget exhaustiveness"
+    );
+    //    - Mixing both `=>` and `where` in `impl` fails cleanly.
+    assert!(
+        compile_with_prelude_checked(Source::source(
+            "trait T a { f: a -> Int }\nimpl T a => T for [a] where T a { f = _ -> 0 }\n0",
+        ))
+        .is_err(),
+        "mixing both `=>` and `where` in impl header must be rejected"
+    );
+
+    // 5. Hygienic `quote` macros using `$rec.field` (postfix) vs `$fn .field` (prefix section)
+    //    and `whole @ { host, .. }` (never capturing caller's `whole`).
+    let macro_src = r#"
+macro read-host = [rec] -> quote { $rec.host }
+macro map-names = [xs] -> quote {
+    whole @ [first-item, .._] = $xs
+    (count whole, map .name $xs, first-item.name)
+}
+
+whole = "caller-whole"
+cfg = { host: "kikko.dev", port: 443 }
+h = read-host cfg
+names-res = map-names [{ name: "Ada" }, { name: "Lin" }]
+(whole, h, names-res)
+"#;
+    let (m_closure, _) = compile_with_prelude_checked(Source::source(macro_src))
+        .expect("hygienic macros with `$rec.field`, `.name`, and `whole @ ...` must compile");
+    assert_eq!(
+        run(m_closure).unwrap(),
+        Data::tuple(vec![
+            Data::string("caller-whole"),
+            Data::string("kikko.dev"),
+            Data::tuple(vec![
+                Data::Integer(2),
+                Data::list(vec![Data::string("Ada"), Data::string("Lin")]),
+                Data::string("Ada"),
+            ]),
+        ])
+    );
+
+    // 6. Formatter idempotency preserves `filter .active |> map .db.port` and `cfg @ { ... }`.
+    let formatted = format_source(src).expect("format source with @, .field, and impl for");
+    assert!(
+        formatted.contains("filter .active |> map .name"),
+        "formatter must preserve space before prefix `.active` / `.name`, got:\n{}",
+        formatted
+    );
+    assert!(
+        formatted.contains("map .db.port"),
+        "formatter must preserve `.db.port` chained section, got:\n{}",
+        formatted
+    );
+    assert!(
+        formatted.contains("cfg @ { secret, ..pub-cfg }"),
+        "formatter must space `@` cleanly, got:\n{}",
+        formatted
+    );
+    assert_eq!(
+        format_source(&formatted).unwrap(),
+        formatted,
+        "formatting @, .field, and impl-for must be idempotent"
+    );
+
+    // 7. LSP hover reports full inferred record type on `cfg` alias.
+    let analysis = inspect::analyze_document(Source::source(
+        "cfg @ { secret, ..pub-cfg } = { secret: 'tok', host: 'db', port: 5432 }\ncfg",
+    ));
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "LSP analysis on `@` pattern must have zero diagnostics, got: {:?}",
+        analysis.diagnostics
+    );
+    let has_cfg_hover = analysis.hovers.iter().any(|h| {
+        h.contents.contains("cfg")
+            && h.contents.contains("secret")
+            && h.contents.contains("host")
+    });
+    assert!(
+        has_cfg_hover,
+        "LSP hover for `cfg` alias must show full record type including `secret`, got: {:?}",
+        analysis.hovers
+    );
+}

@@ -551,6 +551,13 @@ impl Hoister {
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_pattern(*inner, is_mut, always_fresh)), ty)
             }
+            Pattern::As(alias, inner) => {
+                let bound = self.resolve_bind(alias.item, is_mut, always_fresh);
+                Pattern::As(
+                    Spanned::new(bound, alias.span),
+                    Box::new(self.walk_pattern(*inner, is_mut, always_fresh)),
+                )
+            }
         };
 
         Spanned::new(item, pattern.span)
@@ -628,6 +635,40 @@ impl Hoister {
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_mut_pattern(*inner)?), ty)
             }
+            Pattern::As(alias, inner) => {
+                let shared = alias.item;
+                let name = self
+                    .shared_names
+                    .get(&shared)
+                    .map(|s| s.as_str())
+                    .unwrap_or("variable")
+                    .to_string();
+                let bound = match self.try_resolve(shared) {
+                    Some(unique) if self.mutable_symbols.contains(&unique) => unique,
+                    Some(_) => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot mutate immutable variable `{}`; declare it with `mut {} = ...` or model state with an algebraic effect",
+                                name, name
+                            ),
+                            &alias.span,
+                        ))
+                    }
+                    None => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot mutate undeclared variable `{}`; declare it first with `mut {} = ...`",
+                                name, name
+                            ),
+                            &alias.span,
+                        ))
+                    }
+                };
+                Pattern::As(
+                    Spanned::new(bound, alias.span),
+                    Box::new(self.walk_mut_pattern(*inner)?),
+                )
+            }
         };
 
         Ok(Spanned::new(item, span))
@@ -672,6 +713,13 @@ impl Hoister {
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_match_pattern(*inner)), ty)
             }
+            Pattern::As(alias, inner) => {
+                let bound = self.resolve_bind(alias.item, false, true);
+                Pattern::As(
+                    Spanned::new(bound, alias.span),
+                    Box::new(self.walk_match_pattern(*inner)),
+                )
+            }
         };
 
         Spanned::new(item, pattern.span)
@@ -710,6 +758,12 @@ impl Hoister {
                 }
             }
             Pattern::Typed(inner, _) => self.record_shape(&inner.item, rhs),
+            Pattern::As(alias, inner) => {
+                if let Some(shape) = self.shape_of_sst(rhs) {
+                    self.module_shapes.insert(alias.item, shape);
+                }
+                self.record_shape(&inner.item, rhs);
+            }
             _ => {}
         }
     }
