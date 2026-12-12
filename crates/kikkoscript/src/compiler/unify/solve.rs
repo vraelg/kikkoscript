@@ -931,8 +931,16 @@ impl Unifier {
         let (tags1, tail1) = self.flatten_effect_row(r1);
         let (tags2, tail2) = self.flatten_effect_row(r2);
 
-        let only1: BTreeSet<EffectTag> = tags1.difference(&tags2).cloned().collect();
-        let only2: BTreeSet<EffectTag> = tags2.difference(&tags1).cloned().collect();
+        let only1: BTreeSet<EffectTag> = tags1
+            .iter()
+            .filter(|t| !t.is_subsumed_by(&tags2))
+            .cloned()
+            .collect();
+        let only2: BTreeSet<EffectTag> = tags2
+            .iter()
+            .filter(|t| !t.is_subsumed_by(&tags1))
+            .cloned()
+            .collect();
 
         let eff_err = |missing: &BTreeSet<EffectTag>| -> Syntax {
             let names: Vec<&str> = missing.iter().map(|t| t.name.as_str()).collect();
@@ -1020,7 +1028,7 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         let (tags, _) = self.flatten_effect_row(eff_row);
-        if tags.contains(&tag) {
+        if tag.is_subsumed_by(&tags) {
             return Ok(());
         }
         let tail = self.fresh_effect_row();

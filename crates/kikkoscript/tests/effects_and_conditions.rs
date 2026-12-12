@@ -49,13 +49,13 @@ effect Bump
 effect Yield
 
 # Resuming + fallible payload patterns
-res_ask = handle (Ask 0 + Ask 5) {
-    | Ask 0 -> resume 100
-    | Ask n -> resume (n * 2)
+res_ask = handle (Ask 0 + Ask 5) with k {
+    | Ask 0 -> k.resume 100
+    | Ask n -> k.resume (n * 2)
 }
 
 # Aborting handler (try/catch style)
-res_abort = handle (Fail "boom" + 999) {
+res_abort = handle (Fail "boom" + 999) with {
     | Fail msg -> "caught: " + msg
 }
 
@@ -65,16 +65,16 @@ res_log = handle {
     Write "hello "
     Write "world"
     42
-} {
+} with k {
     | Write msg -> {
         log := [..log, msg]
-        resume ()
+        k.resume ()
     }
 }
 
 # Deep post-processing handler: each `Bump ()` resumes with 10 and adds 1 on return
-res_post = handle (Bump () + Bump ()) {
-    | Bump () -> resume 10 + 1
+res_post = handle (Bump () + Bump ()) with k {
+    | Bump () -> k.resume 10 + 1
 }
 
 # Scoped nominal `EffectId` isolation across modules AND functor instances
@@ -87,11 +87,11 @@ m2 = mod {
     get = () -> Read ()
 }
 res_scoped = handle {
-    handle (m1.get () + m2.get ()) {
-        | m1.Read () -> resume 10
+    handle (m1.get () + m2.get ()) with k {
+        | m1.Read () -> k.resume 10
     }
-} {
-    | m2.Read () -> resume 32
+} with k {
+    | m2.Read () -> k.resume 32
 }
 
 make_cell = () -> mod {
@@ -101,14 +101,14 @@ make_cell = () -> mod {
 c1 = make_cell ()
 c2 = make_cell ()
 res_gen_id = handle {
-    handle (c1.get () * c2.get ()) {
-        | c1.Get () -> resume 6
+    handle (c1.get () * c2.get ()) with k {
+        | c1.Get () -> k.resume 6
     }
-} {
-    | c2.Get () -> resume 7
+} with k {
+    | c2.Get () -> k.resume 7
 }
 
-# First-class generator coroutine by capturing `resume` in a closure.
+# First-class generator coroutine by capturing `k.resume` in a closure.
 gen = () -> {
     Yield 10
     Yield 20
@@ -121,8 +121,8 @@ collect = step -> match step {
 first_step = handle {
     gen ()
     Done ()
-} {
-    | Yield x -> Next (x, () -> resume ())
+} with k {
+    | Yield x -> Next (x, do { k.resume () })
 }
 yielded = collect first_step
 
@@ -165,13 +165,13 @@ val = handle {
         a = Ask ()
         Write "done"
         a + 1
-    } {
-        | Ask () -> resume 41
+    } with k {
+        | Ask () -> k.resume 41
     }
-} {
+} with k {
     | Log msg -> {
         logs := [..logs, msg]
-        resume ()
+        k.resume ()
     }
 }
 (val, logs)
@@ -200,10 +200,10 @@ count = n -> if n == 0 then 0 else {
     count (n - 1)
 }
 mut ticks = 0
-handle count 10000 {
+handle count 10000 with k {
     | Tick () -> {
         ticks := ticks + 1
-        resume ()
+        k.resume ()
     }
 }
 ticks
@@ -215,9 +215,9 @@ ticks
     // 4. Invoking a one-shot continuation twice raises a clean runtime Trace
     let src_double_resume = r#"
 effect Ping
-handle (Ping ()) {
+handle (Ping ()) with k {
     | Ping () -> {
-        r = resume
+        r = k.resume
         r ()
         r ()
     }
@@ -242,9 +242,9 @@ parse-entry = raw -> restart {
         | "30" -> Ok 30
         | other -> raise (Malformed-Entry { raw: other })
     }
-} {
-    | use-value v  -> Ok v
-    | skip-entry _ -> Skipped
+} with {
+    | Use-Value v -> Ok v
+    | Skip-Entry  -> Skipped
 }
 
 parse-all = items -> restart {
@@ -253,46 +253,46 @@ parse-all = items -> restart {
         | [head, ..tail] -> [parse-entry head] + loop tail
     }
     loop items
-} {
-    | abort-batch reason -> [Aborted reason]
+} with {
+    | Abort-Batch reason -> [Aborted reason]
 }
 
 entries = ["10", "bad", "30"]
 
-# Policy 1: substitute a fallback value via parameterized restart
-with-fallback = handle (parse-all entries) {
-    | Malformed-Entry _ -> invoke-restart ("use-value", 0)
+# Policy 1: substitute a fallback value via parameterized nominal restart
+with-fallback = handle (parse-all entries) with k {
+    | raise Malformed-Entry _ -> k.restart (Use-Value 0)
 }
 
-# Policy 2: skip malformed entries via zero-arg restart shorthand
-with-skip = handle (parse-all entries) {
-    | Malformed-Entry _ -> invoke-restart "skip-entry"
+# Policy 2: skip malformed entries via nullary nominal restart
+with-skip = handle (parse-all entries) with k {
+    | raise Malformed-Entry _ -> k.restart Skip-Entry
 }
 
 # Policy 3: abort the entire batch via the outer `parse-all` restart
-with-abort = handle (parse-all entries) {
-    | Malformed-Entry { raw: r } -> invoke-restart ("abort-batch", r)
+with-abort = handle (parse-all entries) with k {
+    | raise Malformed-Entry { raw: r } -> k.restart (Abort-Batch r)
 }
 
 # Policy 4: dynamically inspect active restarts (innermost first)
 mut observed-restarts = []
 mut has-skip = False
 mut has-nope = True
-with-introspect = handle (parse-all entries) {
-    | Malformed-Entry _ -> {
-        observed-restarts := available-restarts
-        has-skip := has-restart "skip-entry"
-        has-nope := has-restart "does-not-exist"
-        if has-restart "use-value" then
-            invoke-restart ("use-value", 99)
+with-introspect = handle (parse-all entries) with k {
+    | raise Malformed-Entry _ -> {
+        observed-restarts := k.restarts
+        has-skip := k.has-restart Skip-Entry
+        has-nope := k.has-restart Does-Not-Exist
+        if k.has-restart Use-Value then
+            k.restart (Use-Value 99)
         else
-            invoke-restart "skip-entry"
+            k.restart Skip-Entry
     }
 }
 
-# Policy 5: handler-case style direct abort (omit resume / invoke-restart)
-with-direct-abort = handle (parse-all entries) {
-    | Malformed-Entry { raw: r } -> Failed r
+# Policy 5: handler-case style direct abort (omit `with k` completely)
+with-direct-abort = handle (parse-all entries) with {
+    | raise Malformed-Entry { raw: r } -> Failed r
 }
 
 (
@@ -323,9 +323,9 @@ with-direct-abort = handle (parse-all entries) {
             ]),
             Data::list(vec![Data::label("Aborted", Data::String("bad".into()))]),
             Data::list(vec![
-                Data::String("use-value".into()),
-                Data::String("skip-entry".into()),
-                Data::String("abort-batch".into()),
+                Data::String("Use-Value".into()),
+                Data::String("Skip-Entry".into()),
+                Data::String("Abort-Batch".into()),
             ]),
             Data::Boolean(true),
             Data::Boolean(false),
@@ -354,33 +354,33 @@ result = handle (
                 base = Ask ()
                 val = raise (Bad-Input { seen: base })
                 base + val
-            } {
-                | use-value v -> v + 100
+            } with {
+                | Use-Value v -> v + 100
             }
-        ) {
-            | Ask () -> resume 7
+        ) with k {
+            | Ask () -> k.resume 7
         }
-    ) {
-        | Bad-Input { seen: s } -> {
+    ) with k {
+        | raise Bad-Input { seen: s } -> {
             audit-log := audit-log + [s]
-            decline ()
+            k.decline ()
         }
     }
-) {
-    | Bad-Input { seen: s } -> invoke-restart ("use-value", s * 2)
+) with k {
+    | raise Bad-Input { seen: s } -> k.restart (Use-Value (s * 2))
 }
 
-# Non-tail `decline ()` also wraps the resumed result cleanly
+# Non-tail `k.decline ()` also wraps the resumed result cleanly
 wrapped = handle (
     handle (
-        restart (raise (Step 5)) {
-            | use-value v -> v
+        restart (raise (Step 5)) with {
+            | Use-Value v -> v
         }
-    ) {
-        | Step _ -> (decline ()) + 1000
+    ) with k {
+        | raise Step _ -> (k.decline ()) + 1000
     }
-) {
-    | Step n -> invoke-restart ("use-value", n * 2)
+) with k {
+    | raise Step n -> k.restart (Use-Value (n * 2))
 }
 
 (audit-log, result, wrapped)
@@ -396,8 +396,8 @@ wrapped = handle (
         ])
     );
 
-    // 2. Advisory `warn`, `| Warning w -> ...`, strict-warnings promotion,
-    //    and `| Condition c -> ...` catch-all isolated from lexical `effect Ask`.
+    // 2. Advisory `warn`, `| warn w -> ...`, strict-warnings promotion,
+    //    and `| raise c -> ...` catch-all isolated from lexical `effect Ask`.
     let src_warnings = r#"
 effect Ask
 
@@ -407,48 +407,48 @@ unhandled-warn = {
     42
 }
 
-# `| Warning w -> ...` intercepts warnings while leaving `raise` untouched
+# `| warn w -> ...` intercepts warnings while leaving `raise` untouched
 mut seen-warnings = []
 warning-filter = handle (
     handle {
         warn (Deprecated { api: "old-fn" })
         raise (Serious 9)
-    } {
-        | Warning w -> {
+    } with k {
+        | warn w -> {
             seen-warnings := seen-warnings + [w]
-            resume ()
+            k.resume ()
         }
     }
-) {
-    | Serious n -> resume (n * 2)
+) with k {
+    | raise Serious n -> k.resume (n * 2)
 }
 
-# Strict warnings mode: promote `Warning` to a serious `raise` condition
+# Strict warnings mode: promote `warn` to a serious `raise` condition
 strict-warnings = handle (
     handle {
         warn (Deprecated { api: "strict-api" })
         999
-    } {
-        | Warning w -> raise w
+    } with {
+        | warn w -> raise w
     }
-) {
-    | Deprecated { api: name } -> name
+) with {
+    | raise Deprecated { api: name } -> name
 }
 
-# `| Condition c -> ...` catches any condition without swallowing `effect Ask`
+# `| raise c -> ...` catches any condition without swallowing `effect Ask`
 catch-all = handle (
     handle {
         a = Ask ()
         b = raise (Custom-Err a)
         a + b
-    } {
-        | Condition c -> match c {
-            | Custom-Err n -> resume (n * 10)
-            | _ -> decline ()
+    } with k {
+        | raise c -> match c {
+            | Custom-Err n -> k.resume (n * 10)
+            | _ -> k.decline ()
         }
     }
-) {
-    | Ask () -> resume 3
+) with k {
+    | Ask () -> k.resume 3
 }
 
 (unhandled-warn, seen-warnings, warning-filter, strict-warnings, catch-all)
@@ -473,20 +473,20 @@ catch-all = handle (
 fn conditions_builtin_vm_recovery_and_rust_host_restarts() {
     // 1. Built-in recoverable VM conditions: Zero-Div (/ and %), Missing-Field, Match-Fail
     let src_builtin = r#"
-div-rec = handle (10 / 0 + 5) {
-    | Zero-Div { dividend: d, op: "/" } -> resume d
+div-rec = handle (10 / 0 + 5) with k {
+    | raise Zero-Div { dividend: d, op: "/" } -> k.resume d
 }
-rem-rec = handle (10 % 0) {
-    | Zero-Div { op: "%" } -> resume 0
+rem-rec = handle (10 % 0) with k {
+    | raise Zero-Div { op: "%" } -> k.resume 0
 }
-fdiv-rec = handle (10.0 / 0.0) {
-    | Zero-Div _ -> resume 1.5
+fdiv-rec = handle (10.0 / 0.0) with k {
+    | raise Zero-Div _ -> k.resume 1.5
 }
-field-rec = handle ({ host: "localhost" }.port) {
-    | Missing-Field { field: "port" } -> resume 8080
+field-rec = handle ({ host: "localhost" }.port) with k {
+    | raise Missing-Field { field: "port" } -> k.resume 8080
 }
-match-rec = handle (match Some 7 { | None -> 0 }) {
-    | Match-Fail { value: Some n } -> resume (n * 100)
+match-rec = handle (match Some 7 { | None -> 0 }) with k {
+    | raise Match-Fail { value: Some n } -> k.resume (n * 100)
 }
 (div-rec, rem-rec, fdiv-rec, field-rec, match-rec)
 "#;
@@ -506,9 +506,9 @@ match-rec = handle (match Some 7 { | None -> 0 }) {
     // 2. Unhandled condition inside `restart` reports descriptive message + available restarts
     let err_unhandled = run(compile(Source::source(
         r#"
-restart (10 / 0) {
-    | use-value v -> v
-    | use-zero _  -> 0
+restart (10 / 0) with {
+    | Use-Value v -> v
+    | Use-Zero    -> 0
 }
 "#,
     ))
@@ -517,8 +517,8 @@ restart (10 / 0) {
     let err_msg = err_unhandled.to_string();
     assert!(
         err_msg.contains("Zero-Div")
-            && err_msg.contains("use-value")
-            && err_msg.contains("use-zero"),
+            && err_msg.contains("Use-Value")
+            && err_msg.contains("Use-Zero"),
         "expected Zero-Div with available restarts, got:\n{}",
         err_msg
     );
@@ -528,11 +528,11 @@ restart (10 / 0) {
 restart {
     restart {
         raise (Config-Missing { key: "port" })
-    } {
-        | use-value v -> v
+    } with {
+        | Use-Value v -> v
     }
-} {
-    | use-default _ -> 3000
+} with {
+    | Use-Default -> 3000
 }
 "#;
     let closure = compile(Source::source(src_host)).unwrap();
@@ -542,7 +542,7 @@ restart {
         Step::Effect(eff) => {
             assert!(eff.is_condition());
             assert!(!eff.is_warning());
-            assert_eq!(eff.restarts(), &["use-value".to_string(), "use-default".to_string()]);
+            assert_eq!(eff.restarts(), &["Use-Value".to_string(), "Use-Default".to_string()]);
         }
         Step::Done(v) => panic!("expected condition, got {:?}", v),
     }
@@ -551,7 +551,7 @@ restart {
     let recovered = std::thread::spawn(move || {
         fiber
             .resume_signal(Some(kikkoscript::ResumeSignal::InvokeRestart(
-                "use-value".into(),
+                "Use-Value".into(),
                 Data::Integer(8443),
             )))
             .unwrap()
@@ -563,8 +563,8 @@ restart {
     // 4. Error guardrails: nonexistent restart & double-consumption after resume
     let err_missing_restart = run(compile(Source::source(
         r#"
-handle (raise (Oops 1)) {
-    | Oops _ -> invoke-restart ("nope", 0)
+handle (raise (Oops 1)) with k {
+    | raise Oops _ -> k.restart (Nope 0)
 }
 "#,
     ))
@@ -572,17 +572,17 @@ handle (raise (Oops 1)) {
     .expect_err("nonexistent restart must return crisp Trace error");
     assert!(
         err_missing_restart.to_string().contains("Restart")
-            && err_missing_restart.to_string().contains("nope"),
+            && err_missing_restart.to_string().contains("Nope"),
         "unexpected error:\n{}",
         err_missing_restart
     );
 
     let err_double_use = run(compile(Source::source(
         r#"
-handle (raise (Oops 1)) {
-    | Oops _ -> {
-        a = resume 10
-        decline ()
+handle (raise (Oops 1)) with k {
+    | raise Oops _ -> {
+        a = k.resume 10
+        k.decline ()
     }
 }
 "#,
@@ -664,9 +664,9 @@ with-state = (init, thunk) -> {
     runner = handle {
         res = thunk ()
         s -> (res, s)
-    } {
-        | Get () -> s -> (resume s) s
-        | Put s2 -> _ -> (resume ()) s2
+    } with k {
+        | Get () -> s -> (k.resume s) s
+        | Put s2 -> _ -> (k.resume ()) s2
     }
     runner init
 }
@@ -1074,7 +1074,7 @@ work = () -> {
 }
 work-res = work ()
 
-# Aborting `handle` arm (never calls `resume`): inner `defer`s MUST still run LIFO.
+# Aborting `handle` arm (never calls `k.resume`): inner `defer`s MUST still run LIFO.
 aborted = handle {
     defer (Write "handle-outer,")
     inner = () -> {
@@ -1083,39 +1083,39 @@ aborted = handle {
         Write "unreachable,"
     }
     inner ()
-} {
-    | Boom msg -> {
+} with {
+    | raise Boom msg -> {
         Write "handler-arm,"
         msg
     }
 }
 
-# `invoke-restart` drops the suspended inner fiber: inner `defer` runs BEFORE
+# `k.restart` drops the suspended inner fiber: inner `defer` runs BEFORE
 # the restart recovery arm executes.
 restarted = handle {
     restart {
         defer (Write "restart-defer,")
         raise (Need-Fix 1)
-    } {
-        | recover v -> {
+    } with {
+        | Recover v -> {
             Write "restart-arm,"
             v + 40
         }
     }
-} {
-    | Need-Fix n -> invoke-restart ("recover", n + 1)
+} with k {
+    | raise Need-Fix n -> k.restart (Recover (n + 1))
 }
 
 # Resuming continuation normally runs `defer` only once at normal exit.
 resumed = handle {
     defer (Write "resumed-defer,")
-    v = handle (raise (Ask-Val ())) {
-        | Ask-Val () -> resume "ok"
+    v = handle (raise (Ask-Val ())) with k {
+        | raise Ask-Val () -> k.resume "ok"
     }
     Write "resumed-after,"
     v
-} {
-    | Condition _ -> "unexpected"
+} with {
+    | raise _ -> "unexpected"
 }
 
 defer (Write "root-defer")
@@ -1248,8 +1248,8 @@ fail-caught = handle (scope (s -> {
         raise (Worker-Crash "db-down")
     })
     ()
-})) {
-    | Worker-Crash msg -> msg
+})) with {
+    | raise Worker-Crash msg -> msg
 }
 
 # 5. `race` returns faster winner and cancels slower loser (firing loser's `defer`s LIFO)
@@ -1339,8 +1339,8 @@ deadlock-caught = handle (scope (s -> {
     t2-box := Some t2
     _ = (await s t1, await s t2)
     "unreachable"
-})) {
-    | Scope-Deadlock _ -> "deadlock-detected"
+})) with {
+    | raise Scope-Deadlock _ -> "deadlock-detected"
 }
 
 (
@@ -1454,8 +1454,8 @@ cancel-before-start = handle (scope (s -> {
     })
     cancel-task s t
     await s t
-})) {
-    | Task-Cancelled () -> "cancelled-before-start"
+})) with {
+    | raise Task-Cancelled () -> "cancelled-before-start"
 }
 
 # (b) Self-cancellation (`cancel-task s self`) aborts immediately and fires `defer`
@@ -1474,8 +1474,8 @@ self-cancel = handle (scope (s -> {
     })
     self-box := Some t
     await s t
-})) {
-    | Task-Cancelled () -> "self-cancelled"
+})) with {
+    | raise Task-Cancelled () -> "self-cancelled"
 }
 
 # (c) Blocked empty `make-queue` with zero producers parks & detects `Scope-Deadlock`
@@ -1484,13 +1484,13 @@ queue-deadlock = handle (scope (s -> {
     t = fork s (() -> q.recv ())
     await s t
     "unreachable"
-})) {
-    | Scope-Deadlock _ -> "queue-deadlock"
+})) with {
+    | raise Scope-Deadlock _ -> "queue-deadlock"
 }
 
 # (d) Dual-cancelled `race` raises `Task-Cancelled ()` cleanly
-dual-cancel-race = handle (race (s -> { raise (Task-Cancelled ()); "a" }) (s -> { raise (Task-Cancelled ()); "b" })) {
-    | Task-Cancelled () -> "both-cancelled"
+dual-cancel-race = handle (race (s -> { raise (Task-Cancelled ()); "a" }) (s -> { raise (Task-Cancelled ()); "b" })) with {
+    | raise Task-Cancelled () -> "both-cancelled"
 }
 
 # (e) `fork` inside `defer` during sibling crash cancellation cleans up cleanly
@@ -1511,8 +1511,8 @@ defer-fork = handle (scope (s -> {
         raise (Boom "err")
     })
     "ok"
-})) {
-    | Boom m -> m
+})) with {
+    | raise Boom m -> m
 }
 
 (
@@ -1794,9 +1794,9 @@ res = handle {
     a = Inner ()
     b = Outer ()
     a + b
-} {
-    | Inner () -> handle (resume 40) {
-        | Outer () -> resume 2
+} with k {
+    | Inner () -> handle (k.resume 40) with k2 {
+        | Outer () -> k2.resume 2
     }
 }
 res
@@ -1817,7 +1817,7 @@ effect Ask
 handle {
     defer (Write "inner-defer,")
     Ask ()
-} {
+} with {
     | Ask () -> {
         Write "handler-boom,"
         1 / 0
@@ -1832,22 +1832,22 @@ handle {
         "handler-boom,inner-defer,"
     );
 
-    // 3. Round 2 (Finding #4): advisory `warn` MUST NOT match `| Condition _ ->`,
+    // 3. Round 2 (Finding #4): advisory `warn` MUST NOT match `| raise _ ->`,
     //    so `try-condition`, `with-default`, and `std.concurrency.scope` let
     //    warnings pass through cleanly without aborting tasks or returning Err.
     let warn_isolation = r#"
 use std.concurrency.{..}
 
-r1 = try-condition (() -> {
+r1 = try-condition (do {
     warn (Deprecated "old-flag")
     42
 })
-r2 = with-default 0 (() -> {
+r2 = with-default 0 (do {
     warn (Deprecated "still-ok")
     7
 })
 r3 = scope (s -> {
-    t = fork s (() -> {
+    t = fork s (do {
         warn (Deprecated "in-task")
         10
     })
@@ -1857,11 +1857,11 @@ r3 = scope (s -> {
 "#;
     let (_, inferred_pure) = compile_with_prelude_checked(Source::source(
         r#"
-r1 = try-condition (() -> {
+r1 = try-condition (do {
     warn (Deprecated "old-flag")
     42
 })
-r2 = with-default 0 (() -> {
+r2 = with-default 0 (do {
     warn (Deprecated "still-ok")
     7
 })
@@ -1870,13 +1870,13 @@ r2 = with-default 0 (() -> {
     ))
     .expect("try-condition and with-default with warn must type-check");
     assert!(
-        inferred_pure.effects.iter().any(|e| e.name == "Warning"),
+        inferred_pure.effects.iter().any(|e| e.is_warning()),
         "unhandled advisory warnings must remain in residual effect row, got: {:?}",
         inferred_pure.effects
     );
     assert!(
-        !inferred_pure.effects.iter().any(|e| e.name == "Condition"),
-        "try-condition / with-default handle Condition without leaking it, got: {:?}",
+        !inferred_pure.effects.iter().any(|e| e.is_condition()),
+        "try-condition / with-default handle conditions without leaking them, got: {:?}",
         inferred_pure.effects
     );
     let mut host = Host::new();
@@ -2183,6 +2183,230 @@ flipped = flip (a b -> a - b) 3 10
         .is_err(),
         "omitting None when matching map-get must still fail exhaustiveness"
     );
+}
+
+#[test]
+fn unified_symmetry_thunks_first_class_handlers_explicit_caps_nominal_restarts_and_row_typed_conditions() {
+    use kikkoscript::{compile_with_prelude_checked, format_source, run, typecheck_with_prelude, Source};
+
+    // 1. End-to-end showcase: `do { ... }` thunks, first-class composable `handler`,
+    //    explicit capability record `k` passed to row-polymorphic helpers, `if` guards
+    //    on `handle`/`handler` arms, zero magic shadowing when `k` is omitted,
+    //    nominal `Title-Kebab` restarts, and row-typed `<raise Label>` / `<warn Label>`.
+    let src = r#"
+effect Ask
+
+# First-class row-polymorphic helper operating directly on capability record `k`
+try-use = (k, fallback) ->
+    if k.has-restart Use-Value then k.restart (Use-Value fallback) else fallback
+
+# First-class polymorphic handlers composed via `|>` and `compose`
+with-ask = v -> handler k {
+    | Ask n if n > 10 -> k.resume (n + v)
+    | Ask _           -> k.resume v
+}
+
+recover-port = fallback -> handler k {
+    | raise Invalid-Port { raw } if raw == "http" -> try-use (k, 80)
+    | raise Invalid-Port _                        -> try-use (k, fallback)
+}
+
+silence-dep = handler k {
+    | warn Deprecated _ -> k.resume ()
+}
+
+parse-port: (String -> Int / <raise Invalid-Port, warn Deprecated>) = raw -> restart {
+    if raw == "8080" then {
+        warn (Deprecated { flag: "plain-8080" })
+        8080
+    } else {
+        raise (Invalid-Port { raw: raw })
+    }
+} with {
+    | Use-Value p -> p
+    | Skip        -> -1
+}
+
+# Composed handler pipeline using `then-handle` and `do { ... }` thunks
+run-stack = with-ask 5
+    |> then-handle (recover-port 443)
+    |> then-handle silence-dep
+
+r1 = do {
+    base = Ask 20
+    p = parse-port "http"
+    base + p
+} |> run-stack
+
+# Reusable composed handler value applied to a second computation
+run-prod = with-ask 10
+    |> then-handle (recover-port 443)
+    |> then-handle silence-dep
+
+r2 = run-prod do {
+    Ask 3 + parse-port "bad"
+}
+
+# Polymorphic reuse of a single `handler` value at TWO different return types (`Int` and `String`)
+r3 = do { Ask 1 + 41 } |> with-ask 0
+r4 = do { to-string (Ask 1) + "-ok" } |> with-ask 7
+
+# Zero magic shadowing: omitting `k` leaves local `resume` and `decline` untouched
+resume = "local-resume"
+decline = "local-decline"
+r5 = handle (raise (Oops 1)) with {
+    | raise Oops -> resume + ":" + decline
+}
+
+# Context-sensitive `do` and `with` remain valid record keys and variable names
+rec = { do: 10, with: 32 }
+r6 = rec.do + rec.with
+
+# Destructuring capability record `k` (aliasing keyword field `restart`) and
+# checking nullary + payloaded nominal restarts
+r7 = handle (restart {
+    raise (Need-Fix 1)
+} with {
+    | Use-Value n -> n
+    | Skip        -> 99
+}) with k {
+    | raise Need-Fix _ -> {
+        { restart: invoke, has-restart, restarts } = k
+        if has-restart Skip and count restarts == 2 then
+            invoke Skip
+        else
+            invoke (Use-Value 0)
+    }
+}
+
+# Multi-line `handle ... with k { ... }` continuation and bare `| raise Label -> ...`
+r8 = handle (first [])
+    with {
+        | raise Empty-List -> 77
+    }
+
+(r1, r2, r3, r4, r5, r6, r7, r8)
+"#;
+
+    let (closure, inferred) = compile_with_prelude_checked(Source::source(src))
+        .expect("unified symmetry program must typecheck cleanly");
+    assert!(
+        inferred.effects.is_empty(),
+        "all effects, conditions, and warnings were discharged; residual: {:?}",
+        inferred.effects
+    );
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            Data::Integer(105),                     // (20 + 5) + 80
+            Data::Integer(453),                     // 10 + 443
+            Data::Integer(41),                      // 0 + 41
+            Data::string("7-ok"),                   // "7-ok"
+            Data::string("local-resume:local-decline"),
+            Data::Integer(42),                      // 10 + 32
+            Data::Integer(99),                      // Skip restart
+            Data::Integer(77),                      // Empty-List bare arm
+        ])
+    );
+
+    // 2. Row-typed condition & warning precision, selective discharge, and subsumption.
+    let two_conds = r#"
+both = flag -> if flag then raise (Invalid-Port "x") else first []
+only-port-handled = flag -> handle (both flag) with {
+    | raise Invalid-Port -> 80
+}
+only-port-handled
+"#;
+    let partial_ty = typecheck_with_prelude(Source::source(two_conds))
+        .expect("selective condition discharge must typecheck");
+    assert_eq!(
+        partial_ty.to_string(),
+        "Bool -> Int / <raise Empty-List>",
+        "handling Invalid-Port must discharge ONLY Invalid-Port, leaving Empty-List"
+    );
+
+    let both_handled = r#"
+both = flag -> if flag then raise (Invalid-Port "x") else first []
+handle (both True) with {
+    | raise Invalid-Port -> 80
+    | raise Empty-List   -> 0
+}
+"#;
+    let pure_ty = typecheck_with_prelude(Source::source(both_handled))
+        .expect("handling both named conditions must yield pure Int");
+    assert_eq!(pure_ty.to_string(), "Int");
+    assert!(pure_ty.effects.is_empty());
+
+    // Guarded arm must NOT discharge `<raise Empty-List>`.
+    let guarded_undischarged = r#"
+f = flag -> handle (first []) with {
+    | raise Empty-List if flag -> 0
+}
+f
+"#;
+    let guarded_ty = typecheck_with_prelude(Source::source(guarded_undischarged)).unwrap();
+    assert_eq!(guarded_ty.to_string(), "Bool -> Int / <raise Empty-List>");
+
+    // Subsumption: `<raise Invalid-Port> <: <Condition>` and `<warn Deprecated> <: <Warning>` succeed.
+    let subsumption_ok = r#"
+f: (Int -> Int / <Condition>) = n -> if n == 0 then raise (Invalid-Port n) else n
+g: (Int -> Int / <Warning>) = n -> { warn (Deprecated n); n }
+(f, g)
+"#;
+    assert!(typecheck_with_prelude(Source::source(subsumption_ok)).is_ok());
+
+    // Reverse subsumption must be rejected statically: `<Condition>` cannot satisfy `<raise Invalid-Port>`,
+    // and raising an undeclared `Other-Err` cannot satisfy `/ <raise Invalid-Port>`.
+    let narrow_rejects_broad = r#"
+broad: (Int -> Int / <Condition>) = n -> raise n
+narrow: (Int -> Int / <raise Invalid-Port>) = n -> broad n
+narrow
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(narrow_rejects_broad)).is_err(),
+        "broad `<Condition>` must NOT satisfy narrow `<raise Invalid-Port>`"
+    );
+
+    let wrong_cond_rejected = r#"
+only-port: (Int -> Int / <raise Invalid-Port>) = n -> raise (Other-Err n)
+only-port
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(wrong_cond_rejected)).is_err(),
+        "raising `Other-Err` must be rejected by `/ <raise Invalid-Port>`"
+    );
+
+    let wrong_warn_rejected = r#"
+only-dep: (Int -> () / <warn Deprecated>) = n -> warn (Other-Warn n)
+only-dep
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(wrong_warn_rejected)).is_err(),
+        "warning `Other-Warn` must be rejected by `/ <warn Deprecated>`"
+    );
+
+    // 3. Static & syntax rejection of removed/invalid legacy patterns.
+    for (desc, bad_src) in [
+        ("missing `with` in `handle`", "handle (first []) { | raise _ -> 0 }"),
+        ("missing `with` in `restart`", "restart 1 { | Use-Value v -> v }"),
+        ("lowercase restart arm name", "restart 1 with { | use-value v -> v }"),
+        ("bare magic `resume` without `with k`", "effect Ask\nhandle (Ask ()) with { | Ask () -> resume 1 }"),
+        ("stringly-typed `k.restart`", "handle (raise (Bad 1)) with k { | raise Bad _ -> k.restart \"Use-Value\" }"),
+        ("stringly-typed `k.has-restart`", "handle (raise (Bad 1)) with k { | raise Bad _ -> if k.has-restart \"Use-Value\" then 1 else 0 }"),
+        ("bare condition label without `raise`", "handle (raise (Bad 1)) with { | Bad _ -> 0 }"),
+    ] {
+        assert!(
+            typecheck_with_prelude(Source::source(bad_src)).is_err(),
+            "expected compile/type error for {}: {}",
+            desc,
+            bad_src
+        );
+    }
+
+    // 4. Formatter idempotency on unified syntax.
+    let fmt_once = format_source(src).expect("format_source must format unified symmetry syntax");
+    let fmt_twice = format_source(&fmt_once).expect("second format_source must succeed");
+    assert_eq!(fmt_once, fmt_twice, "formatter must be idempotent on unified syntax");
 }
 
 

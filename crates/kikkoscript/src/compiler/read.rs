@@ -191,7 +191,7 @@ impl Reader {
 
             let is_cont_head_kw = matches!(
                 &item.item,
-                TokenTree::Iden(s) if matches!(s.as_str(), "then" | "else" | "and" | "or")
+                TokenTree::Iden(s) if matches!(s.as_str(), "then" | "else" | "and" | "or" | "with")
             ) && !matches!(self.peek_token(), Some(Token::Op(op)) if op == ":");
 
             if after_sep && !after_op && !after_kw_cont && !is_cont_head_kw && !line.is_empty() {
@@ -209,7 +209,7 @@ impl Reader {
                 && matches!(
                     &item.item,
                     TokenTree::Iden(s)
-                        if matches!(s.as_str(), "if" | "then" | "else" | "and" | "or")
+                        if matches!(s.as_str(), "if" | "then" | "else" | "and" | "or" | "with")
                 )
                 && !matches!(self.peek_token(), Some(Token::Op(op)) if op == ":");
 

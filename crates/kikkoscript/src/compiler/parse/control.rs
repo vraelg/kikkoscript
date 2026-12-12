@@ -6,8 +6,9 @@ use crate::{
     compat::*,
     compiler::syntax::Syntax,
     construct::{
-        token::TokenTree,
-        tree::{Base, HandleArm, HandleCapabilities, Lambda, MatchArm, Pattern, RestartArm, AST},
+        symbol::SharedSymbol,
+        token::{ResIden, TokenTree},
+        tree::{Base, HandleArm, HandleArmKind, Lambda, MatchArm, Pattern, RestartArm, AST},
     },
 };
 
@@ -296,75 +297,162 @@ impl Parser {
         ))
     }
 
-    /// Parses `handle <expr> { | <EffectExpr> <pattern> -> <body> }`.
-    pub(super) fn parse_handle(
+    /// Parses a zero-argument thunk `do { ... }` as pure sugar for `() -> { ... }`.
+    pub(super) fn parse_do(
         &mut self,
         trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
     ) -> Result<Spanned<AST>, Syntax> {
         let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1; // consume `do`
+        let block_tree = &trees[*trees_idx];
+        let body = self.rule_prefix(block_tree)?;
         *trees_idx += 1;
+        let full_span = Span::combine(&kw_span, &body.span);
+        let unit_pat = Spanned::new(Pattern::Lit(Lit::Unit), kw_span);
+        Ok(Spanned::new(
+            AST::Lambda(Lambda::new(unit_pat, body)),
+            full_span,
+        ))
+    }
 
-        let body_start = *trees_idx;
-        if body_start >= trees.len() {
+    /// Parses a first-class composable handler value `handler [k] { | ... }`,
+    /// desugaring directly to `__thunk -> handle (__thunk ()) with [k] { | ... }`.
+    pub(super) fn parse_handler(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1; // consume `handler`
+
+        let (cap_binding, arms, block_span) = self.parse_with_cap_and_handle_arms(trees, trees_idx, &kw_span, "handler")?;
+        let full_span = Span::combine(&kw_span, &block_span);
+        let thunk_sym = self.intern_symbol("__handler_thunk");
+        let thunk_pat = Spanned::new(Pattern::Symbol(thunk_sym), kw_span.clone());
+        let call_body = Spanned::new(
+            AST::Base(Base::call(
+                Spanned::new(AST::Base(Base::Symbol(thunk_sym)), kw_span.clone()),
+                Spanned::new(AST::Base(Base::Lit(Lit::Unit)), kw_span),
+            )),
+            full_span.clone(),
+        );
+        let handle_ast = Spanned::new(
+            AST::Base(Base::Handle {
+                body: Box::new(call_body),
+                arms,
+                cap_binding,
+            }),
+            full_span.clone(),
+        );
+        Ok(Spanned::new(
+            AST::Lambda(Lambda::new(thunk_pat, handle_ast)),
+            full_span,
+        ))
+    }
+
+    /// Finds the matching top-level `with` separator for a `handle` or `restart`
+    /// head while respecting nested `handle` / `restart` ... `with` pairs.
+    fn find_matching_with(trees: &[Spanned<TokenTree>], start: usize) -> Option<usize> {
+        let mut nest = 0usize;
+        for (idx, tok) in trees.iter().enumerate().skip(start) {
+            if let TokenTree::Iden(s) = &tok.item {
+                if s == "handle" || s == "restart" {
+                    nest += 1;
+                } else if s == "with" {
+                    if nest == 0 {
+                        return Some(idx);
+                    }
+                    nest -= 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// Parses optional explicit capability binder `[k]` followed by `{ | ... }`
+    /// handler arms for `handle ... with [k] { ... }` and `handler [k] { ... }`.
+    fn parse_with_cap_and_handle_arms(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        head_span: &Span,
+        form_name: &str,
+    ) -> Result<
+        (
+            Option<Spanned<SharedSymbol>>,
+            Vec<HandleArm<Spanned<AST>, SharedSymbol>>,
+            Span,
+        ),
+        Syntax,
+    > {
+        if *trees_idx >= trees.len() {
             return Err(Syntax::error(
-                "Expected an expression and `{ ... }` handler block after `handle`",
-                &kw_span,
+                &format!(
+                    "Expected a `{{ ... }}` handler block (or `k {{ ... }}`) in `{}`",
+                    form_name
+                ),
+                head_span,
             ));
         }
 
-        let (body, arms_block_idx) = if matches!(trees[body_start].item, TokenTree::Block(_))
-            && trees
-                .get(body_start + 1)
-                .is_some_and(|next| matches!(next.item, TokenTree::Block(_)))
-        {
-            let lines = match &trees[body_start].item {
-                TokenTree::Block(lines) => lines,
-                _ => unreachable!(),
-            };
-            let body = self.parse_block(lines, &trees[body_start].span)?;
-            (body, body_start + 1)
-        } else {
-            let mut idx = body_start + 1;
-            while idx < trees.len() && !matches!(trees[idx].item, TokenTree::Block(_)) {
-                idx += 1;
-            }
-            if idx >= trees.len() {
+        let cap_binding = if let TokenTree::Iden(cap_name) = &trees[*trees_idx].item {
+            if ResIden::try_new(cap_name).is_some()
+                || matches!(
+                    cap_name.as_str(),
+                    "then" | "else" | "and" | "or" | "with" | "do" | "_"
+                )
+            {
                 return Err(Syntax::error(
-                    "Expected a `{ ... }` handler block after `handle` expression",
-                    &trees[trees.len() - 1].span,
+                    &format!(
+                        "Cannot use keyword `{}` as handler capability name (e.g. `with k {{ ... }}`)",
+                        cap_name
+                    ),
+                    &trees[*trees_idx].span,
                 ));
             }
-            let body = self.expr(&trees[body_start..idx], &mut 0, Prec::None)?;
-            (body, idx)
+            let cap_span = trees[*trees_idx].span.clone();
+            let cap_sym = self.intern_symbol(cap_name);
+            *trees_idx += 1;
+            Some(Spanned::new(cap_sym, cap_span))
+        } else {
+            None
         };
 
-        let block_tree = &trees[arms_block_idx];
+        if *trees_idx >= trees.len() || !matches!(trees[*trees_idx].item, TokenTree::Block(_)) {
+            let err_span = trees
+                .get(*trees_idx)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| head_span.clone());
+            return Err(Syntax::error(
+                &format!(
+                    "Expected a `{{ ... }}` handler arm block in `{}`",
+                    form_name
+                ),
+                &err_span,
+            ));
+        }
+
+        let block_tree = &trees[*trees_idx];
         let block_span = block_tree.span.clone();
         let lines = match &block_tree.item {
             TokenTree::Block(lines) => lines,
             _ => unreachable!(),
         };
-        *trees_idx = arms_block_idx + 1;
+        *trees_idx += 1;
 
+        let arms = self.parse_handle_arms(lines, &block_span)?;
+        Ok((cap_binding, arms, block_span))
+    }
+
+    fn parse_handle_arms(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        block_span: &Span,
+    ) -> Result<Vec<HandleArm<Spanned<AST>, SharedSymbol>>, Syntax> {
         let mut arms = Vec::new();
         for line in lines {
-            let tokens = &line.item;
-            let mut slice_start = 0;
-            let mut arm_slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
-            for (idx, tok) in tokens.iter().enumerate() {
-                if matches!(&tok.item, TokenTree::Op(op) if op == "|") {
-                    if idx > slice_start {
-                        arm_slices.push(&tokens[slice_start..idx]);
-                    }
-                    slice_start = idx + 1;
-                }
-            }
-            if slice_start < tokens.len() {
-                arm_slices.push(&tokens[slice_start..]);
-            }
-
-            for mut slice in arm_slices {
+            for mut slice in split_arms_on_bar(&line.item) {
                 if let Some(last) = slice.last() {
                     if matches!(&last.item, TokenTree::Op(op) if op == ",") {
                         slice = &slice[..slice.len() - 1];
@@ -380,7 +468,7 @@ impl Parser {
                     .ok_or_else(|| {
                         let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                         Syntax::error(
-                            "Expected `Effect pattern -> body` inside `handle` arm",
+                            "Expected `Effect pattern -> body` or `raise pattern -> body` inside handler arm",
                             &span,
                         )
                     })?;
@@ -390,57 +478,113 @@ impl Parser {
                 if lhs.is_empty() || rhs.is_empty() {
                     let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                     return Err(Syntax::error(
-                        "Expected `Effect pattern -> body` inside `handle` arm",
+                        "Expected `Effect pattern -> body` or `raise pattern -> body` inside handler arm",
                         &span,
                     ));
                 }
 
-                // Parse effect path: `Ask`, `m1.Read`, `outer.inner.Ask`
-                let mut eff = match &lhs[0].item {
-                    TokenTree::Label(_) | TokenTree::Iden(_) => self.rule_prefix(&lhs[0])?,
+                // Optional `if <guard>` strictly before `->` (symmetric with `match` guards).
+                let (head_slice, guard) = if let Some(if_idx) = lhs
+                    .iter()
+                    .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if"))
+                {
+                    if if_idx == 0 {
+                        return Err(Syntax::error(
+                            "Expected an effect or `raise`/`warn` pattern before `if` guard in handler arm",
+                            &lhs[0].span,
+                        ));
+                    }
+                    if if_idx + 1 >= lhs.len() {
+                        return Err(Syntax::error(
+                            "Expected a boolean guard expression between `if` and `->` in handler arm",
+                            &lhs[if_idx].span,
+                        ));
+                    }
+                    let g = self.expr(&lhs[if_idx + 1..], &mut 0, Prec::None)?;
+                    (&lhs[..if_idx], Some(g))
+                } else {
+                    (lhs, None)
+                };
+
+                let (kind, pattern) = match &head_slice[0].item {
+                    TokenTree::Iden(kw) if kw == "raise" || kw == "warn" => {
+                        let kind = if kw == "raise" {
+                            HandleArmKind::Raise
+                        } else {
+                            HandleArmKind::Warn
+                        };
+                        let pattern = if head_slice.len() == 1 {
+                            Spanned::new(Pattern::Wildcard, head_slice[0].span.clone())
+                        } else if head_slice.len() == 2 {
+                            if let TokenTree::Label(label_name) = &head_slice[1].item {
+                                Spanned::new(
+                                    Pattern::Label(
+                                        label_name.clone(),
+                                        Box::new(Spanned::new(
+                                            Pattern::Wildcard,
+                                            head_slice[1].span.clone(),
+                                        )),
+                                    ),
+                                    head_slice[1].span.clone(),
+                                )
+                            } else {
+                                let pat_ast = self.expr(&head_slice[1..], &mut 0, Prec::None)?;
+                                self.ast_to_pattern(pat_ast)?
+                            }
+                        } else {
+                            let pat_ast = self.expr(&head_slice[1..], &mut 0, Prec::None)?;
+                            self.ast_to_pattern(pat_ast)?
+                        };
+                        (kind, pattern)
+                    }
+                    TokenTree::Label(_) | TokenTree::Iden(_) => {
+                        // Parse generative effect path: `Ask`, `m1.Read`, `outer.inner.Ask`
+                        let mut eff = self.rule_prefix(&head_slice[0])?;
+                        let mut pat_start = 1;
+                        while pat_start + 1 < head_slice.len()
+                            && matches!(&head_slice[pat_start].item, TokenTree::Op(op) if op == ".")
+                        {
+                            let field_tok = &head_slice[pat_start + 1];
+                            let field_name = match &field_tok.item {
+                                TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                                other => {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Expected a field name after `.` in handler arm, found {}",
+                                            other
+                                        ),
+                                        &field_tok.span,
+                                    ))
+                                }
+                            };
+                            let combined = Span::combine(&eff.span, &field_tok.span);
+                            eff = Spanned::new(AST::Base(Base::field(eff, field_name)), combined);
+                            pat_start += 2;
+                        }
+                        let pattern = if pat_start >= head_slice.len() {
+                            Spanned::new(Pattern::Wildcard, eff.span.clone())
+                        } else {
+                            let pat_ast = self.expr(&head_slice[pat_start..], &mut 0, Prec::None)?;
+                            self.ast_to_pattern(pat_ast)?
+                        };
+                        (HandleArmKind::Effect(eff), pattern)
+                    }
                     other => {
                         return Err(Syntax::error(
                             &format!(
-                                "Expected an effect name or module path in `handle` arm, found {}",
+                                "Expected an effect name, `raise`, or `warn` in handler arm, found {}",
                                 other
                             ),
-                            &lhs[0].span,
+                            &head_slice[0].span,
                         ))
                     }
-                };
-                let mut pat_start = 1;
-                while pat_start + 1 < lhs.len()
-                    && matches!(&lhs[pat_start].item, TokenTree::Op(op) if op == ".")
-                {
-                    let field_tok = &lhs[pat_start + 1];
-                    let field_name = match &field_tok.item {
-                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
-                        other => {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Expected a field name after `.` in `handle` arm, found {}",
-                                    other
-                                ),
-                                &field_tok.span,
-                            ))
-                        }
-                    };
-                    let combined = Span::combine(&eff.span, &field_tok.span);
-                    eff = Spanned::new(AST::Base(Base::field(eff, field_name)), combined);
-                    pat_start += 2;
-                }
-
-                let pattern = if pat_start >= lhs.len() {
-                    Spanned::new(Pattern::Wildcard, eff.span.clone())
-                } else {
-                    let pat_ast = self.expr(&lhs[pat_start..], &mut 0, Prec::None)?;
-                    self.ast_to_pattern(pat_ast)?
                 };
 
                 let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
                 arms.push(HandleArm {
-                    effect: eff,
+                    kind,
                     pattern,
+                    guard,
                     body: arm_body,
                 });
             }
@@ -448,23 +592,71 @@ impl Parser {
 
         if arms.is_empty() {
             return Err(Syntax::error(
-                "`handle` block must contain at least one handler arm",
-                &block_span,
+                "Handler block must contain at least one arm",
+                block_span,
             ));
         }
 
-        let caps = HandleCapabilities {
-            resume: self.intern_symbol("resume"),
-            invoke_restart: self.intern_symbol("invoke-restart"),
-            has_restart: self.intern_symbol("has-restart"),
-            available_restarts: self.intern_symbol("available-restarts"),
-            decline: self.intern_symbol("decline"),
+        Ok(arms)
+    }
+
+    /// Parses `handle <expr> with [k] { | <arm> [if <guard>] -> <body> }`.
+    pub(super) fn parse_handle(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+
+        let body_start = *trees_idx;
+        if body_start >= trees.len() {
+            return Err(Syntax::error(
+                "Expected an expression and `with [k] { ... }` handler block after `handle`",
+                &kw_span,
+            ));
+        }
+
+        let Some(with_idx) = Self::find_matching_with(trees, body_start) else {
+            let err_span = trees
+                .get(body_start)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| kw_span.clone());
+            return Err(Syntax::error(
+                "Expected `with` before handler block (e.g. `handle expr with { | raise _ -> ... }` or `handle expr with k { | Ask x -> k.resume x }`)",
+                &err_span,
+            ));
         };
+        if with_idx == body_start {
+            return Err(Syntax::error(
+                "Expected an expression between `handle` and `with`",
+                &trees[with_idx].span,
+            ));
+        }
+
+        let body = if with_idx == body_start + 1
+            && matches!(trees[body_start].item, TokenTree::Block(_))
+        {
+            let lines = match &trees[body_start].item {
+                TokenTree::Block(lines) => lines,
+                _ => unreachable!(),
+            };
+            self.parse_block(lines, &trees[body_start].span)?
+        } else {
+            self.expr(&trees[body_start..with_idx], &mut 0, Prec::None)?
+        };
+
+        let with_span = trees[with_idx].span.clone();
+        *trees_idx = with_idx + 1; // consume `with`
+
+        let (cap_binding, arms, block_span) =
+            self.parse_with_cap_and_handle_arms(trees, trees_idx, &with_span, "handle")?;
+
         Ok(Spanned::new(
             AST::Base(Base::Handle {
                 body: Box::new(body),
                 arms,
-                caps,
+                cap_binding,
             }),
             Span::combine(&kw_span, &block_span),
         ))
@@ -515,7 +707,7 @@ impl Parser {
         Ok(Spanned::new(AST::Base(Base::Defer(Box::new(expr))), span))
     }
 
-    /// Parses `restart <body> { | <restart-name> <pattern> -> <recovery> }`.
+    /// Parses `restart <body> with { | <Title-Kebab> [<pattern>] -> <recovery> }`.
     pub(super) fn parse_restart(
         &mut self,
         trees: &[Spanned<TokenTree>],
@@ -527,36 +719,53 @@ impl Parser {
         let body_start = *trees_idx;
         if body_start >= trees.len() {
             return Err(Syntax::error(
-                "Expected an expression and `{ ... }` restart block after `restart`",
+                "Expected an expression and `with { ... }` restart block after `restart`",
                 &kw_span,
             ));
         }
 
-        let (body, arms_block_idx) = if matches!(trees[body_start].item, TokenTree::Block(_))
-            && trees
-                .get(body_start + 1)
-                .is_some_and(|next| matches!(next.item, TokenTree::Block(_)))
+        let Some(with_idx) = Self::find_matching_with(trees, body_start) else {
+            let err_span = trees
+                .get(body_start)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| kw_span.clone());
+            return Err(Syntax::error(
+                "Expected `with` before restart block (e.g. `restart expr with { | Use-Value v -> v }`)",
+                &err_span,
+            ));
+        };
+        if with_idx == body_start {
+            return Err(Syntax::error(
+                "Expected an expression between `restart` and `with`",
+                &trees[with_idx].span,
+            ));
+        }
+
+        let body = if with_idx == body_start + 1
+            && matches!(trees[body_start].item, TokenTree::Block(_))
         {
             let lines = match &trees[body_start].item {
                 TokenTree::Block(lines) => lines,
                 _ => unreachable!(),
             };
-            let body = self.parse_block(lines, &trees[body_start].span)?;
-            (body, body_start + 1)
+            self.parse_block(lines, &trees[body_start].span)?
         } else {
-            let mut idx = body_start + 1;
-            while idx < trees.len() && !matches!(trees[idx].item, TokenTree::Block(_)) {
-                idx += 1;
-            }
-            if idx >= trees.len() {
-                return Err(Syntax::error(
-                    "Expected a `{ ... }` restart block after `restart` expression",
-                    &trees[trees.len() - 1].span,
-                ));
-            }
-            let body = self.expr(&trees[body_start..idx], &mut 0, Prec::None)?;
-            (body, idx)
+            self.expr(&trees[body_start..with_idx], &mut 0, Prec::None)?
         };
+
+        let arms_block_idx = with_idx + 1;
+        if arms_block_idx >= trees.len()
+            || !matches!(trees[arms_block_idx].item, TokenTree::Block(_))
+        {
+            let err_span = trees
+                .get(arms_block_idx)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| trees[with_idx].span.clone());
+            return Err(Syntax::error(
+                "Expected a `{ ... }` restart block after `with`",
+                &err_span,
+            ));
+        }
 
         let block_tree = &trees[arms_block_idx];
         let block_span = block_tree.span.clone();
@@ -568,22 +777,7 @@ impl Parser {
 
         let mut arms = Vec::new();
         for line in lines {
-            let tokens = &line.item;
-            let mut slice_start = 0;
-            let mut arm_slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
-            for (idx, tok) in tokens.iter().enumerate() {
-                if matches!(&tok.item, TokenTree::Op(op) if op == "|") {
-                    if idx > slice_start {
-                        arm_slices.push(&tokens[slice_start..idx]);
-                    }
-                    slice_start = idx + 1;
-                }
-            }
-            if slice_start < tokens.len() {
-                arm_slices.push(&tokens[slice_start..]);
-            }
-
-            for mut slice in arm_slices {
+            for mut slice in split_arms_on_bar(&line.item) {
                 if let Some(last) = slice.last() {
                     if matches!(&last.item, TokenTree::Op(op) if op == ",") {
                         slice = &slice[..slice.len() - 1];
@@ -599,7 +793,7 @@ impl Parser {
                     .ok_or_else(|| {
                         let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                         Syntax::error(
-                            "Expected `restart-name pattern -> body` inside `restart` arm",
+                            "Expected `Restart-Label pattern -> body` inside `restart` arm",
                             &span,
                         )
                     })?;
@@ -609,17 +803,17 @@ impl Parser {
                 if lhs.is_empty() || rhs.is_empty() {
                     let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                     return Err(Syntax::error(
-                        "Expected `restart-name pattern -> body` inside `restart` arm",
+                        "Expected `Restart-Label pattern -> body` inside `restart` arm",
                         &span,
                     ));
                 }
 
                 let name = match &lhs[0].item {
-                    TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                    TokenTree::Label(s) => s.clone(),
                     other => {
                         return Err(Syntax::error(
                             &format!(
-                                "Expected a restart name identifier in `restart` arm, found {}",
+                                "Restart names must use capitalized Title-Kebab labels (e.g. `Use-Value`, `Skip`), found {}",
                                 other
                             ),
                             &lhs[0].span,

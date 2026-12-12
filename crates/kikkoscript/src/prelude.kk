@@ -204,8 +204,8 @@ first = coll -> restart (match coll {
         op: "first",
         message: "Cannot take `first` of an empty list",
     })
-}) {
-    | use-value value -> value
+}) with {
+    | Use-Value value -> value
 }
 
 rest = coll -> restart (match coll {
@@ -214,8 +214,8 @@ rest = coll -> restart (match coll {
         op: "rest",
         message: "Cannot take `rest` of an empty list",
     })
-}) {
-    | use-value value -> value
+}) with {
+    | Use-Value value -> value
 }
 
 nth = index coll -> restart ({
@@ -236,8 +236,8 @@ nth = index coll -> restart ({
         })
     else
         go (index, coll)
-}) {
-    | use-value value -> value
+}) with {
+    | Use-Value value -> value
 }
 
 # --- Option & Result Predicates & Helpers ------------------------------------
@@ -288,8 +288,8 @@ unwrap = value -> restart (match value {
         error: reason,
         message: "Called `unwrap` on `Err`",
     })
-}) {
-    | use-value replacement -> replacement
+}) with {
+    | Use-Value replacement -> replacement
 }
 
 map-option = transform opt -> match opt {
@@ -339,29 +339,31 @@ list-sort = coll -> list-sort-by (a b -> a <= b) coll
 
 # --- Condition & Warning Combinators -----------------------------------------
 
-# Runs `thunk ()`; if any condition is signaled, invokes its `use-value`
+# Runs `thunk ()`; if any condition is signaled, invokes its `Use-Value`
 # restart with `fallback` when available, or returns `fallback` directly.
-with-default = fallback thunk -> handle (thunk ()) {
-    | Condition _ -> if has-restart "use-value" then
-        invoke-restart ("use-value", fallback)
-    else
-        fallback
+with-default = fallback -> handler k {
+    | raise _ if k.has-restart Use-Value -> k.restart (Use-Value fallback)
+    | raise _                            -> fallback
 }
 
 # Evaluates `thunk ()` and converts any signaled condition into `Err cond`.
-try-condition = thunk -> handle (Ok (thunk ())) {
-    | Condition cond -> Err cond
+try-condition = thunk -> handle (Ok (thunk ())) with {
+    | raise cond -> Err cond
 }
 
 # Silences advisory warnings without interfering with serious conditions.
-ignore-warnings = thunk -> handle (thunk ()) {
-    | Warning _ -> resume ()
+ignore-warnings = handler k {
+    | warn _ -> k.resume ()
 }
 
 # Promotes every advisory `warn` into a serious `raise` condition.
-strict-warnings = thunk -> handle (thunk ()) {
-    | Warning warning -> raise warning
+strict-warnings = handler {
+    | warn warning -> raise warning
 }
+
+# Composes an inner handler with an outer handler in data-last pipeline order:
+# `inner |> then-handle outer` runs a thunk inside `inner`, wrapped by `outer`.
+then-handle = outer inner thunk -> outer (do { inner thunk })
 
 # Evaluates `thunk ()`, returning `(result, collected-warnings)` purely with
 # zero mutable variables via delimited-continuation state passing.
@@ -369,8 +371,8 @@ collect-warnings = thunk -> {
     runner = handle {
         val = thunk ()
         acc -> (val, acc)
-    } {
-        | Warning warning -> acc -> (resume ()) [..acc, warning]
+    } with k {
+        | warn warning -> acc -> (k.resume ()) [..acc, warning]
     }
     runner []
 }
@@ -390,9 +392,9 @@ run-state = init thunk -> {
     runner = handle {
         result = thunk ()
         state -> (result, state)
-    } {
-        | State-Get ()         -> state -> (resume state) state
-        | State-Put next-state -> _     -> (resume ()) next-state
+    } with k {
+        | State-Get ()         -> state -> (k.resume state) state
+        | State-Put next-state -> _     -> (k.resume ()) next-state
     }
     runner init
 }
@@ -472,10 +474,10 @@ str-repeat = count text -> {
 
 # --- Condition-Powered Testing Assertions ------------------------------------
 
-# Signals `Assertion-Failed` (with a `continue` restart) if `cond` is `False`.
+# Signals `Assertion-Failed` (with a `Continue` restart) if `cond` is `False`.
 assert = cond message -> when (not cond) {
-    restart (raise (Assertion-Failed { message: message })) {
-        | continue _ -> ()
+    restart (raise (Assertion-Failed { message: message })) with {
+        | Continue -> ()
     }
 }
 
@@ -486,8 +488,8 @@ assert-eq = actual expected -> when (actual != expected) {
         actual: actual,
         expected: expected,
         message: "Assertion failed: values are not equal",
-    })) {
-        | continue _ -> ()
+    })) with {
+        | Continue -> ()
     }
 }
 
@@ -497,8 +499,8 @@ assert-raises = thunk message -> {
     caught = handle {
         thunk ()
         False
-    } {
-        | Condition _ -> True
+    } with {
+        | raise _ -> True
     }
     assert caught message
 }

@@ -57,9 +57,11 @@ impl VarKind {
 /// [`EffectRow`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EffectTag {
-    /// Static generative identity matching runtime `EffectId`:
-    /// - `1` = built-in `Condition` (`raise`)
-    /// - `2` = built-in `Warning` (`warn`)
+    /// Static nominal identity matching runtime `EffectId`:
+    /// - `1` = built-in `Condition` (`raise` catch-all supertag)
+    /// - `2` = built-in `Warning` (`warn` catch-all supertag)
+    /// - `3` = specific named structural condition (`raise Label`)
+    /// - `4` = specific named advisory warning (`warn Label`)
     /// - `>= 100` = user `effect Name` declaration
     pub id: u64,
     pub name: String,
@@ -68,6 +70,8 @@ pub struct EffectTag {
 impl EffectTag {
     pub const CONDITION_ID: u64 = 1;
     pub const WARNING_ID: u64 = 2;
+    pub const CONDITION_NAMED_ID: u64 = 3;
+    pub const WARNING_NAMED_ID: u64 = 4;
 
     pub fn condition() -> Self {
         EffectTag {
@@ -83,10 +87,52 @@ impl EffectTag {
         }
     }
 
+    pub fn condition_named(label: impl Into<String>) -> Self {
+        EffectTag {
+            id: Self::CONDITION_NAMED_ID,
+            name: format!("raise {}", label.into()),
+        }
+    }
+
+    pub fn warning_named(label: impl Into<String>) -> Self {
+        EffectTag {
+            id: Self::WARNING_NAMED_ID,
+            name: format!("warn {}", label.into()),
+        }
+    }
+
     pub fn user(id: u64, name: impl Into<String>) -> Self {
         EffectTag {
             id,
             name: name.into(),
+        }
+    }
+
+    pub fn is_condition(&self) -> bool {
+        self.id == Self::CONDITION_ID || self.id == Self::CONDITION_NAMED_ID
+    }
+
+    pub fn is_warning(&self) -> bool {
+        self.id == Self::WARNING_ID || self.id == Self::WARNING_NAMED_ID
+    }
+
+    /// Returns `true` if `self` is already present in `tags` or subsumed by a
+    /// broader supertag (`Condition` subsumes every `raise Label`; `Warning`
+    /// subsumes every `warn Label`).
+    pub fn is_subsumed_by(&self, tags: &BTreeSet<EffectTag>) -> bool {
+        tags.contains(self)
+            || (self.id == Self::CONDITION_NAMED_ID && tags.contains(&Self::condition()))
+            || (self.id == Self::WARNING_NAMED_ID && tags.contains(&Self::warning()))
+    }
+
+    /// Removes redundant named condition/warning tags whenever their broad
+    /// supertag (`Condition` / `Warning`) is already present in `tags`.
+    pub fn normalize_set(tags: &mut BTreeSet<EffectTag>) {
+        if tags.contains(&Self::condition()) {
+            tags.retain(|t| t.id != Self::CONDITION_NAMED_ID);
+        }
+        if tags.contains(&Self::warning()) {
+            tags.retain(|t| t.id != Self::WARNING_NAMED_ID);
         }
     }
 }
@@ -169,8 +215,14 @@ impl EffectRow {
         let mut cur = self;
         loop {
             match cur {
-                EffectRow::Empty => return (tags, None),
-                EffectRow::Var(v) => return (tags, Some(*v)),
+                EffectRow::Empty => {
+                    EffectTag::normalize_set(&mut tags);
+                    return (tags, None);
+                }
+                EffectRow::Var(v) => {
+                    EffectTag::normalize_set(&mut tags);
+                    return (tags, Some(*v));
+                }
                 EffectRow::Extend { tag, tail } => {
                     tags.insert(tag.clone());
                     cur = tail;

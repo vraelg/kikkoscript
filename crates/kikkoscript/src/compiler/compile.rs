@@ -556,53 +556,57 @@ impl Compiler {
         self.lambda.emit_bytes(&mut split_number(body_idx));
 
         // 2. Compile dispatch closure:
-        //    `(raised_eff, payload, resume, invoke-restart, has-restart, available-restarts, decline) -> ...`
+        //    `(raised_eff, payload, cap_record, internal_decline) -> ...`
         let dispatch_captures = self.capture_nonlocals(&handle.dispatch_scope);
         self.enter_scope(handle.dispatch_scope);
         {
             self.lambda.captures = dispatch_captures;
-            let arm_bodies: Vec<Spanned<SST>> = handle.arms.iter().map(|a| a.body.clone()).collect();
-            self.setup_scope_recursion(&Spanned::new(SST::Base(Base::Block(arm_bodies)), span.clone()));
+            let mut arm_exprs: Vec<Spanned<SST>> = Vec::with_capacity(handle.arms.len() * 2);
+            for a in &handle.arms {
+                if let Some(g) = &a.guard {
+                    arm_exprs.push(g.clone());
+                }
+                arm_exprs.push(a.body.clone());
+            }
+            self.setup_scope_recursion(&Spanned::new(SST::Base(Base::Block(arm_exprs)), span.clone()));
             self.move_plan = analyze_handle_dispatch_moves(&handle.arms, &self.scope);
             let locals_count = self.scope.locals.len();
 
-            // Unpack the 7-tuple passed by `Fiber::drive_handled`
-            let unpack_syms = [
-                handle.raised_eff_sym,
-                handle.payload_sym,
-                handle.caps.resume,
-                handle.caps.invoke_restart,
-                handle.caps.has_restart,
-                handle.caps.available_restarts,
-                handle.caps.decline,
-            ];
-            for (idx, sym) in unpack_syms.into_iter().enumerate() {
+            // Unpack the 4-tuple passed by `Fiber::dispatch_yield`
+            self.lambda.emit(Opcode::UnTuple);
+            self.lambda.emit_bytes(&mut split_number(0));
+            self.resolve_assign(handle.raised_eff_sym);
+
+            self.lambda.emit(Opcode::UnTuple);
+            self.lambda.emit_bytes(&mut split_number(1));
+            self.resolve_assign(handle.payload_sym);
+
+            if let Some(cap_sym) = handle.cap_sym {
                 self.lambda.emit(Opcode::UnTuple);
-                self.lambda.emit_bytes(&mut split_number(idx));
-                self.resolve_assign(sym);
+                self.lambda.emit_bytes(&mut split_number(2));
+                self.resolve_assign(cap_sym);
             }
+
+            self.lambda.emit(Opcode::UnTuple);
+            self.lambda.emit_bytes(&mut split_number(3));
+            self.resolve_assign(handle.decline_sym);
+
             self.lambda.emit(Opcode::Del);
 
             for arm in handle.arms {
-                let (eff_mismatch, payload_pattern) = match arm.matcher {
+                let eff_mismatch = match arm.matcher {
                     HandleArmMatch::Effect(eff_expr) => {
                         self.symbol(handle.raised_eff_sym);
                         self.walk(&eff_expr)?;
                         self.lambda.emit(Opcode::Equal);
-                        (
-                            self.lambda.emit_jump(Opcode::JumpIfFalse),
-                            arm.pattern,
-                        )
+                        self.lambda.emit_jump(Opcode::JumpIfFalse)
                     }
-                    HandleArmMatch::AnyCondition => {
+                    HandleArmMatch::Raise => {
                         self.symbol(handle.raised_eff_sym);
                         self.lambda.emit(Opcode::IsCondition);
-                        (
-                            self.lambda.emit_jump(Opcode::JumpIfFalse),
-                            arm.pattern,
-                        )
+                        self.lambda.emit_jump(Opcode::JumpIfFalse)
                     }
-                    HandleArmMatch::AnyWarning => {
+                    HandleArmMatch::Warn => {
                         self.symbol(handle.raised_eff_sym);
                         let warn_idx = self
                             .lambda
@@ -610,25 +614,20 @@ impl Compiler {
                         self.lambda.emit(Opcode::Con);
                         self.lambda.emit_bytes(&mut split_number(warn_idx));
                         self.lambda.emit(Opcode::Equal);
-                        (
-                            self.lambda.emit_jump(Opcode::JumpIfFalse),
-                            arm.pattern,
-                        )
-                    }
-                    HandleArmMatch::ConditionLabel(tag) => {
-                        self.symbol(handle.raised_eff_sym);
-                        self.lambda.emit(Opcode::IsCondition);
-                        let pat_span = arm.pattern.span.clone();
-                        (
-                            self.lambda.emit_jump(Opcode::JumpIfFalse),
-                            Spanned::new(Pattern::Label(tag, Box::new(arm.pattern)), pat_span),
-                        )
+                        self.lambda.emit_jump(Opcode::JumpIfFalse)
                     }
                 };
 
                 self.symbol(handle.payload_sym);
                 let mut pat_fails = Vec::new();
-                self.destructure_fallible(payload_pattern, &mut pat_fails);
+                self.destructure_fallible(arm.pattern, &mut pat_fails);
+
+                let guard_fail = if let Some(guard_expr) = arm.guard {
+                    self.walk(&guard_expr)?;
+                    Some(self.lambda.emit_jump(Opcode::JumpIfFalse))
+                } else {
+                    None
+                };
 
                 // Matched. Evaluate arm body and tail-return directly.
                 self.walk(&arm.body)?;
@@ -639,13 +638,16 @@ impl Compiler {
                 for patch in pat_fails {
                     self.lambda.patch_jump(patch);
                 }
+                if let Some(gf) = guard_fail {
+                    self.lambda.patch_jump(gf);
+                }
             }
 
-            // Fallthrough: no arm matched -> call `decline ()` in tail position,
+            // Fallthrough: no arm matched -> invoke internal `decline ()` in tail position,
             // forwarding the original effect (with all live restarts intact) to
             // enclosing handlers / host and forwarding their ResumeSignal back.
             self.lit(Lit::Unit);
-            self.symbol(handle.caps.decline);
+            self.symbol(handle.decline_sym);
             self.lambda.emit_span(span);
             self.lambda.emit(Opcode::Call);
             self.lambda.emit(Opcode::Return);
@@ -1393,8 +1395,13 @@ fn collect_writes_and_defs<'a>(
             Base::Handle { body, arms, .. } => {
                 collect_writes_and_defs(body, scope, false, write_counts, lambda_defs);
                 for arm in arms {
-                    collect_writes_and_defs(&arm.effect, scope, false, write_counts, lambda_defs);
+                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &arm.kind {
+                        collect_writes_and_defs(eff, scope, false, write_counts, lambda_defs);
+                    }
                     count_pattern_writes(&arm.pattern.item, write_counts);
+                    if let Some(g) = &arm.guard {
+                        collect_writes_and_defs(g, scope, false, write_counts, lambda_defs);
+                    }
                     collect_writes_and_defs(&arm.body, scope, false, write_counts, lambda_defs);
                 }
             }
@@ -1432,6 +1439,9 @@ fn collect_writes_and_defs<'a>(
                     collect_writes_and_defs(eff, scope, false, write_counts, lambda_defs);
                 }
                 count_pattern_writes(&arm.pattern.item, write_counts);
+                if let Some(g) = &arm.guard {
+                    collect_writes_and_defs(g, scope, false, write_counts, lambda_defs);
+                }
                 collect_writes_and_defs(&arm.body, scope, false, write_counts, lambda_defs);
             }
         }
@@ -1533,7 +1543,10 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             Base::Handle { body, arms, .. } => {
                 captures_in_nested_scopes(body, target)
                     || arms.iter().any(|a| {
-                        captures_in_nested_scopes(&a.effect, target)
+                        matches!(&a.kind, crate::construct::tree::HandleArmKind::Effect(eff) if captures_in_nested_scopes(eff, target))
+                            || a.guard
+                                .as_ref()
+                                .is_some_and(|g| captures_in_nested_scopes(g, target))
                             || captures_in_nested_scopes(&a.body, target)
                     })
             }

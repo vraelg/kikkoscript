@@ -344,12 +344,12 @@ fn proptest_effect_handle_discharge_soundness() {
         .run(&strategy, |(payload, arm_pat, is_condition)| {
             let src = if is_condition {
                 format!(
-                    "handle {{\n    raise ({})\n}} {{\n    | Condition {} -> 1\n}}\n",
+                    "handle {{\n    raise ({})\n}} with {{\n    | raise {} -> 1\n}}\n",
                     payload, arm_pat
                 )
             } else {
                 format!(
-                    "effect Ping\nhandle {{\n    Ping ({})\n}} {{\n    | Ping {} -> resume 1\n}}\n",
+                    "effect Ping\nhandle {{\n    Ping ({})\n}} with k {{\n    | Ping {} -> k.resume 1\n}}\n",
                     payload, arm_pat
                 )
             };

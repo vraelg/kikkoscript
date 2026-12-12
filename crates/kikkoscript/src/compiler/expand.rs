@@ -1341,7 +1341,8 @@ fn raw_span_union(nodes: &[RawTree], fallback: &Span) -> Span {
 }
 
 fn is_non_renameable(name: &str) -> bool {
-    matches!(name, "_" | "then" | "else" | "and" | "or") || ResIden::try_new(name).is_some()
+    matches!(name, "_" | "then" | "else" | "and" | "or" | "with" | "do")
+        || ResIden::try_new(name).is_some()
 }
 
 /// Collects every macro-origin identifier that is introduced as a binding
@@ -1375,15 +1376,32 @@ fn collect_binders_in_seq(seq: &[RawTree], binders: &mut HashSet<String>) {
         let is_mod_block = matches!(item.kind, RawKind::Block(_))
             && idx > 0
             && matches!(&seq[idx - 1].kind, RawKind::Iden { name, .. } if name == "mod");
-        // Detect the trailing arm block of `handle <body...> { | eff pat -> ... }` or
-        // `restart <body...> { | name pat -> ... }` so effect paths (`io.Read`) and
-        // restart labels (`retry`) are never mistaken for local pattern binders.
+        // Detect the trailing arm block of `handle <body...> with [k] { ... }`,
+        // `handler [k] { ... }`, or `restart <body...> with { ... }` so effect
+        // paths (`io.Read`) and restart labels (`Use-Value`) are never mistaken
+        // for local pattern binders, while any explicit capability binder `k`
+        // IS hygienically alpha-renamed if macro-origin.
         let is_handle_or_restart_arms = matches!(item.kind, RawKind::Block(_))
             && idx > 0
-            && seq[..idx]
-                .iter()
-                .any(|t| matches!(&t.kind, RawKind::Iden { name, .. } if name == "handle" || name == "restart"))
+            && seq[..idx].iter().any(|t| {
+                matches!(
+                    &t.kind,
+                    RawKind::Iden { name, .. } if matches!(name.as_str(), "handle" | "handler" | "restart")
+                )
+            })
             && matches!(&item.kind, RawKind::Block(lines) if lines.iter().any(|l| find_op(&l.item, "->").is_some()));
+
+        if is_handle_or_restart_arms {
+            if let RawKind::Iden {
+                name,
+                is_macro_origin: true,
+            } = &seq[idx - 1].kind
+            {
+                if !is_non_renameable(name) {
+                    binders.insert(name.clone());
+                }
+            }
+        }
 
         if is_mod_block {
             if let RawKind::Block(lines) = &item.kind {

@@ -328,14 +328,18 @@ impl Unifier {
                 }
 
                 Base::Raise(expr) => {
-                    let _ = self.infer(expr, eff)?;
-                    self.add_effect_tag(eff, EffectTag::condition(), span)?;
+                    let expr_ty = self.infer(expr, eff)?;
+                    for tag in self.infer_signal_tags(expr, &expr_ty, false) {
+                        self.add_effect_tag(eff, tag, span)?;
+                    }
                     Ok(self.fresh_ty_var(VarKind::Any))
                 }
 
                 Base::Warn(expr) => {
-                    let _ = self.infer(expr, eff)?;
-                    self.add_effect_tag(eff, EffectTag::warning(), span)?;
+                    let expr_ty = self.infer(expr, eff)?;
+                    for tag in self.infer_signal_tags(expr, &expr_ty, true) {
+                        self.add_effect_tag(eff, tag, span)?;
+                    }
                     Ok(Ty::Unit)
                 }
 
@@ -1891,40 +1895,6 @@ impl Unifier {
             }));
         }
 
-        // Special validation for `invoke-restart` capability inside `handle`:
-        // accepts either `"name"` (`String`) or `("name", val)` (`(String, a)`).
-        if let SST::Base(Base::Symbol(sym)) = &fun.item {
-            if self.invoke_restart_syms.contains(sym) {
-                let arg_ty = self.infer(arg, eff)?;
-                match self.prune_ty(&arg_ty) {
-                    Ty::String => {}
-                    Ty::Tuple(ref elems) if elems.len() == 2 => {
-                        self.unify(&elems[0], &Ty::String, &arg.span)?;
-                    }
-                    Ty::Var(_) => {}
-                    other => {
-                        return Err(Syntax::error(
-                            &format!(
-                                "`invoke-restart` expects a restart name `String` or `(String, value)` tuple, found `{}`",
-                                self.resolve_ty(&other)
-                            ),
-                            &arg.span,
-                        ))
-                    }
-                }
-                let scheme = self.env[sym].clone();
-                let fn_ty = self.instantiate(&scheme, span)?;
-                let ret_ty = self.fresh_ty_var(VarKind::Any);
-                let expected = Ty::Function {
-                    arg: Box::new(arg_ty),
-                    ret: Box::new(ret_ty.clone()),
-                    effect: eff.clone(),
-                };
-                self.unify(&fn_ty, &expected, span)?;
-                return Ok(ret_ty);
-            }
-        }
-
         let fun_ty = self.infer(fun, eff)?;
         self.infer_call_applied(fun_ty, arg, eff, span)
     }
@@ -2262,6 +2232,53 @@ impl Unifier {
         self.infer_handle_with_expected(sh, None, outer_eff, span)
     }
 
+    /// Extracts static named condition/warning tags (`<raise Label>` /
+    /// `<warn Label>`) when a `raise` or `warn` expression statically constructs
+    /// a nominal label or has a closed structural variant type, falling back to
+    /// the broad `<Condition>` / `<Warning>` supertag for dynamic values.
+    fn infer_signal_tags(
+        &self,
+        expr: &Spanned<SST>,
+        expr_ty: &Ty,
+        is_warn: bool,
+    ) -> Vec<EffectTag> {
+        let make_named = |lbl: &str| {
+            if is_warn {
+                EffectTag::warning_named(lbl)
+            } else {
+                EffectTag::condition_named(lbl)
+            }
+        };
+        let make_broad = || {
+            if is_warn {
+                EffectTag::warning()
+            } else {
+                EffectTag::condition()
+            }
+        };
+
+        let mut cur = expr;
+        while let SST::Base(Base::TypeAscribe(inner, _)) = &cur.item {
+            cur = inner;
+        }
+        match &cur.item {
+            SST::Base(Base::Label(_, tag)) => return vec![make_named(tag)],
+            SST::Base(Base::Call(fun, _)) => {
+                if let SST::Base(Base::Label(_, tag)) = &fun.item {
+                    return vec![make_named(tag)];
+                }
+            }
+            _ => {}
+        }
+        if let Ty::Variant(row) = self.prune_ty(expr_ty) {
+            let (fields, tail) = self.flatten_field_row(&row);
+            if tail.is_none() && !fields.is_empty() {
+                return fields.keys().map(|lbl| make_named(lbl)).collect();
+            }
+        }
+        vec![make_broad()]
+    }
+
     pub(super) fn infer_handle_with_expected(
         &mut self,
         sh: &ScopedHandle<Spanned<SST>>,
@@ -2280,57 +2297,29 @@ impl Unifier {
 
         let mut discharged: BTreeSet<EffectTag> = BTreeSet::new();
 
-        // Bind handler capabilities common across arms.
-        let has_restart_ty = Ty::Function {
-            arg: Box::new(Ty::String),
-            ret: Box::new(Ty::Bool),
-            effect: self.fresh_effect_row(),
-        };
-        let avail_ty = Ty::List(Box::new(Ty::String));
-
-        self.env
-            .insert(sh.caps.has_restart, Scheme::mono(has_restart_ty));
-        self.env
-            .insert(sh.caps.available_restarts, Scheme::mono(avail_ty));
-        self.invoke_restart_syms.insert(sh.caps.invoke_restart);
-
         for arm in &sh.arms {
-            // `invoke-restart` is polymorphic over its argument (`String` or `(String, v)`)
-            // so a single handler arm may invoke both zero-arg and valued restarts.
-            self.level += 1;
-            let inv_arg = self.fresh_ty_var(VarKind::Any);
-            let inv_fn = Ty::Function {
-                arg: Box::new(inv_arg),
-                ret: Box::new(handle_ret.clone()),
-                effect: outer_eff.clone(),
-            };
-            self.level -= 1;
-            let inv_scheme = self.generalize_checked(&inv_fn, span)?;
-            self.env.insert(sh.caps.invoke_restart, inv_scheme);
-
-            let (resume_arg_ty, decline_eff) = match &arm.matcher {
+            let (resume_arg_ty, decline_eff, bound) = match &arm.matcher {
                 HandleArmMatch::Effect(eff_expr) => {
                     let eff_handle_ty = self.infer(eff_expr, outer_eff)?;
                     match self.prune_ty(&eff_handle_ty) {
                         Ty::EffectHandle { tag, arg, ret } => {
                             let mut bound = Vec::new();
                             self.bind_pattern(&arm.pattern, &arg, &mut bound, true)?;
-                            if self.is_irrefutable_for_ty(&arm.pattern.item, &arg) {
+                            if arm.guard.is_none()
+                                && self.is_irrefutable_for_ty(&arm.pattern.item, &arg)
+                            {
                                 discharged.insert(tag.clone());
-                            }
-                            for (sym, ty) in bound {
-                                self.env.insert(sym, Scheme::mono(ty));
                             }
                             let decline_eff = EffectRow::Extend {
                                 tag,
                                 tail: Box::new(self.fresh_effect_row()),
                             };
-                            (*ret, decline_eff)
+                            (*ret, decline_eff, bound)
                         }
                         other => {
                             return Err(Syntax::error(
                                 &format!(
-                                    "Expected an algebraic effect handle in `handle` arm, found `{}`",
+                                    "Expected an algebraic effect handle in `handle` arm, found `{}` (to catch a condition raised with `raise`, write `| raise <pattern> -> ...`)",
                                     self.resolve_ty(&other)
                                 ),
                                 &eff_expr.span,
@@ -2338,76 +2327,127 @@ impl Unifier {
                         }
                     }
                 }
-                HandleArmMatch::AnyCondition => {
-                    if is_unconditional_wildcard(&arm.pattern.item) {
-                        discharged.insert(EffectTag::condition());
-                    }
+                HandleArmMatch::Raise => {
                     let cond_ty = self.fresh_ty_var(VarKind::Any);
                     let mut bound = Vec::new();
                     self.bind_pattern(&arm.pattern, &cond_ty, &mut bound, true)?;
-                    for (sym, ty) in bound {
-                        self.env.insert(sym, Scheme::mono(ty));
-                    }
+                    let decline_tag = match &arm.pattern.item {
+                        Pattern::Label(tag_name, inner) => {
+                            let named = EffectTag::condition_named(tag_name.clone());
+                            if arm.guard.is_none() && is_unconditional_wildcard(&inner.item) {
+                                discharged.insert(named.clone());
+                            }
+                            named
+                        }
+                        other => {
+                            if arm.guard.is_none() && is_unconditional_wildcard(other) {
+                                discharged.insert(EffectTag::condition());
+                            }
+                            EffectTag::condition()
+                        }
+                    };
                     let decline_eff = EffectRow::Extend {
-                        tag: EffectTag::condition(),
+                        tag: decline_tag,
                         tail: Box::new(self.fresh_effect_row()),
                     };
-                    (self.fresh_ty_var(VarKind::Any), decline_eff)
+                    (self.fresh_ty_var(VarKind::Any), decline_eff, bound)
                 }
-                HandleArmMatch::AnyWarning => {
-                    if is_unconditional_wildcard(&arm.pattern.item) {
-                        discharged.insert(EffectTag::warning());
-                    }
+                HandleArmMatch::Warn => {
                     let warn_ty = self.fresh_ty_var(VarKind::Any);
                     let mut bound = Vec::new();
                     self.bind_pattern(&arm.pattern, &warn_ty, &mut bound, true)?;
-                    for (sym, ty) in bound {
-                        self.env.insert(sym, Scheme::mono(ty));
-                    }
+                    let decline_tag = match &arm.pattern.item {
+                        Pattern::Label(tag_name, inner) => {
+                            let named = EffectTag::warning_named(tag_name.clone());
+                            if arm.guard.is_none() && is_unconditional_wildcard(&inner.item) {
+                                discharged.insert(named.clone());
+                            }
+                            named
+                        }
+                        other => {
+                            if arm.guard.is_none() && is_unconditional_wildcard(other) {
+                                discharged.insert(EffectTag::warning());
+                            }
+                            EffectTag::warning()
+                        }
+                    };
                     let decline_eff = EffectRow::Extend {
-                        tag: EffectTag::warning(),
+                        tag: decline_tag,
                         tail: Box::new(self.fresh_effect_row()),
                     };
-                    (Ty::Unit, decline_eff)
+                    (Ty::Unit, decline_eff, bound)
                 }
-                HandleArmMatch::ConditionLabel(_tag_name) => {
-                    let payload_ty = self.fresh_ty_var(VarKind::Any);
-                    let mut bound = Vec::new();
-                    self.bind_pattern(&arm.pattern, &payload_ty, &mut bound, true)?;
-                    for (sym, ty) in bound {
-                        self.env.insert(sym, Scheme::mono(ty));
+            };
+
+            let mut saved = Vec::with_capacity(bound.len() + 1);
+            for (sym, ty) in bound {
+                saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+            }
+
+            if let Some(cap_sym) = sh.cap_sym {
+                let mut cap_fields = BTreeMap::new();
+                cap_fields.insert(
+                    "decline".to_string(),
+                    Ty::Function {
+                        arg: Box::new(Ty::Unit),
+                        ret: Box::new(handle_ret.clone()),
+                        effect: decline_eff,
+                    },
+                );
+                cap_fields.insert(
+                    "has-restart".to_string(),
+                    Ty::Function {
+                        arg: Box::new(Ty::Variant(self.fresh_field_row())),
+                        ret: Box::new(Ty::Bool),
+                        effect: self.fresh_effect_row(),
+                    },
+                );
+                cap_fields.insert(
+                    "restart".to_string(),
+                    Ty::Function {
+                        arg: Box::new(Ty::Variant(self.fresh_field_row())),
+                        ret: Box::new(handle_ret.clone()),
+                        effect: outer_eff.clone(),
+                    },
+                );
+                cap_fields.insert("restarts".to_string(), Ty::List(Box::new(Ty::String)));
+                cap_fields.insert(
+                    "resume".to_string(),
+                    Ty::Function {
+                        arg: Box::new(resume_arg_ty),
+                        ret: Box::new(handle_ret.clone()),
+                        effect: self.fresh_effect_row(),
+                    },
+                );
+                let cap_record = Ty::Record(FieldRow::from_fields(cap_fields, None));
+                saved.push((cap_sym, self.env.insert(cap_sym, Scheme::mono(cap_record))));
+            }
+
+            let arm_res = (|| -> Result<(), Syntax> {
+                if let Some(guard) = &arm.guard {
+                    let g_ty = self.infer(guard, outer_eff)?;
+                    self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                }
+                match expected {
+                    Some(exp) => self.check_expr(&arm.body, exp, outer_eff),
+                    None => {
+                        let arm_ty = self.infer(&arm.body, outer_eff)?;
+                        self.unify(&handle_ret, &arm_ty, &arm.body.span)
                     }
-                    let decline_eff = EffectRow::Extend {
-                        tag: EffectTag::condition(),
-                        tail: Box::new(self.fresh_effect_row()),
-                    };
-                    (self.fresh_ty_var(VarKind::Any), decline_eff)
                 }
-            };
+            })();
 
-            let resume_ty = Ty::Function {
-                arg: Box::new(resume_arg_ty),
-                ret: Box::new(handle_ret.clone()),
-                effect: self.fresh_effect_row(),
-            };
-            let decline_ty = Ty::Function {
-                arg: Box::new(Ty::Unit),
-                ret: Box::new(handle_ret.clone()),
-                effect: decline_eff,
-            };
-
-            self.env.insert(sh.caps.resume, Scheme::mono(resume_ty));
-            self.env.insert(sh.caps.decline, Scheme::mono(decline_ty));
-
-            match expected {
-                Some(exp) => {
-                    self.check_expr(&arm.body, exp, outer_eff)?;
-                }
-                None => {
-                    let arm_ty = self.infer(&arm.body, outer_eff)?;
-                    self.unify(&handle_ret, &arm_ty, &arm.body.span)?;
+            for (sym, prev) in saved.into_iter().rev() {
+                match prev {
+                    Some(old) => {
+                        self.env.insert(sym, old);
+                    }
+                    None => {
+                        self.env.remove(&sym);
+                    }
                 }
             }
+            arm_res?;
         }
 
         // Discharge all fully handled effects from `body_eff` and forward any

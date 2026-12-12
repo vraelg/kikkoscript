@@ -131,7 +131,11 @@ fn sst_contains_decimal(sst: &SST) -> bool {
             Base::BinOp(_, l, r) | Base::Call(l, r) => sst_contains_decimal(&l.item) || sst_contains_decimal(&r.item),
             Base::If(c, t, e) => sst_contains_decimal(&c.item) || sst_contains_decimal(&t.item) || sst_contains_decimal(&e.item),
             Base::Match(s, arms) => sst_contains_decimal(&s.item) || arms.iter().any(|a| pat_contains_decimal(&a.pattern.item) || a.guard.as_ref().is_some_and(|g| sst_contains_decimal(&g.item)) || sst_contains_decimal(&a.body.item)),
-            Base::Handle { body, arms, .. } => sst_contains_decimal(&body.item) || arms.iter().any(|a| sst_contains_decimal(&a.effect.item) || sst_contains_decimal(&a.body.item)),
+            Base::Handle { body, arms, .. } => sst_contains_decimal(&body.item) || arms.iter().any(|a| {
+                matches!(&a.kind, crate::construct::tree::HandleArmKind::Effect(e) if sst_contains_decimal(&e.item))
+                    || a.guard.as_ref().is_some_and(|g| sst_contains_decimal(&g.item))
+                    || sst_contains_decimal(&a.body.item)
+            }),
             Base::Restart { body, arms } => sst_contains_decimal(&body.item) || arms.iter().any(|a| sst_contains_decimal(&a.body.item)),
             Base::Impl(decl) => decl.methods.iter().any(|(_, _, v)| sst_contains_decimal(&v.item)),
         },
@@ -142,6 +146,7 @@ fn sst_contains_decimal(sst: &SST) -> bool {
                 || h.arms.iter().any(|a| {
                     pat_contains_decimal(&a.pattern.item)
                         || matches!(&a.matcher, crate::construct::tree::HandleArmMatch::Effect(e) if sst_contains_decimal(&e.item))
+                        || a.guard.as_ref().is_some_and(|g| sst_contains_decimal(&g.item))
                         || sst_contains_decimal(&a.body.item)
                 })
         }
@@ -211,7 +216,10 @@ pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
             Base::Handle { body, arms, .. } => {
                 sst_contains_trait_or_impl(&body.item)
                     || arms.iter().any(|a| {
-                        sst_contains_trait_or_impl(&a.effect.item)
+                        matches!(&a.kind, crate::construct::tree::HandleArmKind::Effect(e) if sst_contains_trait_or_impl(&e.item))
+                            || a.guard
+                                .as_ref()
+                                .is_some_and(|g| sst_contains_trait_or_impl(&g.item))
                             || sst_contains_trait_or_impl(&a.body.item)
                     })
             }
@@ -226,6 +234,9 @@ pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
             sst_contains_trait_or_impl(&h.body.item)
                 || h.arms.iter().any(|a| {
                     matches!(&a.matcher, crate::construct::tree::HandleArmMatch::Effect(e) if sst_contains_trait_or_impl(&e.item))
+                        || a.guard
+                            .as_ref()
+                            .is_some_and(|g| sst_contains_trait_or_impl(&g.item))
                         || sst_contains_trait_or_impl(&a.body.item)
                 })
         }
@@ -447,7 +458,10 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             Base::Handle { body, arms, .. } => {
                 ast_contains_trait_or_impl(&body.item)
                     || arms.iter().any(|a| {
-                        ast_contains_trait_or_impl(&a.effect.item)
+                        matches!(&a.kind, crate::construct::tree::HandleArmKind::Effect(eff) if ast_contains_trait_or_impl(&eff.item))
+                            || a.guard
+                                .as_ref()
+                                .is_some_and(|g| ast_contains_trait_or_impl(&g.item))
                             || ast_contains_trait_or_impl(&a.body.item)
                     })
             }

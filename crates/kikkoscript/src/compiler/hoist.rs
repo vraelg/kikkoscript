@@ -9,10 +9,9 @@ use crate::{
         scope::Scope,
         symbol::{SharedSymbol, SymbolTable, UniqueSymbol},
         tree::{
-            Base, HandleArm, HandleArmMatch, HandleCapabilities, ImplDecl, Lambda, MatchArm,
-            Pattern, RestartArm, ScopedHandle, ScopedHandleArm, ScopedLambda, ScopedModule,
-            ScopedRestart, TraitDecl, TraitMethodSig, TypeDecl, TypeDeclBody, UseImport, UseItems,
-            CST, SST,
+            Base, HandleArm, HandleArmKind, HandleArmMatch, ImplDecl, Lambda, MatchArm, Pattern,
+            RestartArm, ScopedHandle, ScopedHandleArm, ScopedLambda, ScopedModule, ScopedRestart,
+            TraitDecl, TraitMethodSig, TypeDecl, TypeDeclBody, UseImport, UseItems, CST, SST,
         },
     },
 };
@@ -358,9 +357,11 @@ impl Hoister {
             CST::Base(Base::Warn(expr)) => SST::Base(Base::Warn(Box::new(self.walk(*expr)?))),
             CST::Base(Base::Defer(expr)) => self.hoist_defer(*expr)?,
             CST::Base(Base::Restart { body, arms }) => self.restart_expr(*body, arms)?,
-            CST::Base(Base::Handle { body, arms, caps }) => {
-                self.handle_expr(*body, arms, caps)?
-            }
+            CST::Base(Base::Handle {
+                body,
+                arms,
+                cap_binding,
+            }) => self.handle_expr(*body, arms, cap_binding)?,
         };
 
         return Ok(Spanned::new(sst, tree.span));
@@ -835,17 +836,17 @@ impl Hoister {
         Ok(SST::Base(Base::match_expr(sst_scrutinee, sst_arms)))
     }
 
-    /// Hoists `handle <body> { | <eff> <pat> -> <arm_body> }` into a
+    /// Hoists `handle <body> with [k] { | <arm> [if <guard>] -> <arm_body> }` into a
     /// [`ScopedHandle`] consisting of:
     /// 1. A 0-arg body thunk scope capturing outer bindings accessed in `body`.
-    /// 2. A dispatch closure scope binding `(raised_eff, payload, resume,
-    ///    invoke-restart, has-restart, available-restarts, decline)` and
-    ///    hoisting each handler arm with arm-isolated pattern shadowing.
+    /// 2. A dispatch closure scope binding `(raised_eff, payload, [cap_record],
+    ///    internal_decline)` and hoisting each handler arm with arm-isolated
+    ///    pattern shadowing.
     fn handle_expr(
         &mut self,
         body: Spanned<CST>,
         arms: Vec<HandleArm<Spanned<CST>, SharedSymbol>>,
-        caps: HandleCapabilities<SharedSymbol>,
+        cap_binding: Option<Spanned<SharedSymbol>>,
     ) -> Result<SST, Syntax> {
         // 1. Body thunk scope
         self.enter_scope();
@@ -858,38 +859,29 @@ impl Hoister {
         self.local_scope().locals.push(raised_eff_sym);
         let payload_sym = self.symbol_table.push(SharedSymbol(usize::MAX - 2));
         self.local_scope().locals.push(payload_sym);
-        let scoped_caps = HandleCapabilities {
-            resume: self.resolve_bind(caps.resume, false, true),
-            invoke_restart: self.resolve_bind(caps.invoke_restart, false, true),
-            has_restart: self.resolve_bind(caps.has_restart, false, true),
-            available_restarts: self.resolve_bind(caps.available_restarts, false, true),
-            decline: self.resolve_bind(caps.decline, false, true),
-        };
+        let cap_sym = cap_binding.map(|cap| self.resolve_bind(cap.item, false, true));
+        let decline_sym = self.symbol_table.push(SharedSymbol(usize::MAX - 5));
+        self.local_scope().locals.push(decline_sym);
 
         let mut sst_arms = Vec::with_capacity(arms.len());
         for arm in arms {
-            let matcher = match &arm.effect.item {
-                CST::Base(Base::Label(sym, name))
-                    if !self.unresolved_hoists.contains_key(sym)
-                        && self.try_resolve(*sym).is_none() =>
-                {
-                    if name == "Condition" {
-                        HandleArmMatch::AnyCondition
-                    } else if name == "Warning" {
-                        HandleArmMatch::AnyWarning
-                    } else {
-                        HandleArmMatch::ConditionLabel(name.clone())
-                    }
-                }
-                _ => HandleArmMatch::Effect(self.walk(arm.effect)?),
+            let matcher = match arm.kind {
+                HandleArmKind::Effect(eff) => HandleArmMatch::Effect(self.walk(eff)?),
+                HandleArmKind::Raise => HandleArmMatch::Raise,
+                HandleArmKind::Warn => HandleArmMatch::Warn,
             };
             self.local_scope().enter_arm();
             let pattern = self.walk_match_pattern(arm.pattern);
+            let guard = match arm.guard {
+                Some(g) => Some(self.walk(g)),
+                None => None,
+            };
             let arm_body = self.walk(arm.body);
             self.local_scope().exit_arm();
             sst_arms.push(ScopedHandleArm {
                 matcher,
                 pattern,
+                guard: guard.transpose()?,
                 body: arm_body?,
             });
         }
@@ -902,7 +894,8 @@ impl Hoister {
             dispatch_scope,
             raised_eff_sym,
             payload_sym,
-            caps: scoped_caps,
+            cap_sym,
+            decline_sym,
         }))
     }
 

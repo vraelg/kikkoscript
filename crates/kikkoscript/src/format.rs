@@ -536,7 +536,7 @@ fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
                     | ">"
                     | ">="
             )
-    ) || matches!(&tok.token, Token::Iden(kw) if matches!(kw.as_str(), "then" | "else" | "and" | "or"))
+    ) || matches!(&tok.token, Token::Iden(kw) if matches!(kw.as_str(), "then" | "else" | "and" | "or" | "with"))
 }
 
 fn should_continuation_indent(
@@ -553,8 +553,8 @@ fn should_continuation_indent(
     if matches!(&curr.token, Token::Op(op) if op == "|>") {
         return true;
     }
-    // Multi-line leading `and` / `or` continuations (excluding record keys `and:` / `or:`).
-    if matches!(&curr.token, Token::Iden(kw) if matches!(kw.as_str(), "and" | "or"))
+    // Multi-line leading `and` / `or` / `with` continuations (excluding record keys).
+    if matches!(&curr.token, Token::Iden(kw) if matches!(kw.as_str(), "and" | "or" | "with"))
         && !next.is_some_and(|n| matches!(&n.token, Token::Op(op) if op == ":"))
     {
         return true;
@@ -577,11 +577,14 @@ fn is_prefix_position(prev: Option<&RawToken<'_>>) -> bool {
                     | "else"
                     | "and"
                     | "or"
+                    | "with"
+                    | "do"
                     | "match"
                     | "raise"
                     | "warn"
                     | "defer"
                     | "handle"
+                    | "handler"
                     | "restart"
                     | "mut"
                     | "in"

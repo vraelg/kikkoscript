@@ -271,8 +271,8 @@ m2 = mod {
     effect Read
     get = () -> Read ()
 }
-handle (m1.get () + m2.get ()) {
-    | m1.Read () -> resume 10
+handle (m1.get () + m2.get ()) with k {
+    | m1.Read () -> k.resume 10
 }
 "#;
     let partial = typecheck(Source::source(src_partial_discharge)).unwrap();
@@ -290,11 +290,11 @@ m2 = mod {
     get = () -> Read ()
 }
 handle {
-    handle (m1.get () + m2.get ()) {
-        | m1.Read () -> resume 10
+    handle (m1.get () + m2.get ()) with k {
+        | m1.Read () -> k.resume 10
     }
-} {
-    | m2.Read () -> resume 32
+} with k {
+    | m2.Read () -> k.resume 32
 }
 "#;
     let full = typecheck(Source::source(src_full_discharge)).unwrap();
@@ -313,47 +313,53 @@ map Ask [1, 2, 3]
         ho_eff
     );
 
-    // 3. Conditions, warnings, and restarts in the type/effect system
+    // 3. Row-typed conditions, warnings, and nominal restarts in the type/effect system
     let cond_res = typecheck(Source::source("raise (Bad 1)")).unwrap();
-    assert!(cond_res.effects.iter().any(|t| t.name == "Condition"));
+    assert!(cond_res.effects.iter().any(|t| t.name == "raise Bad" && t.is_condition()));
 
     let warn_res = typecheck(Source::source("warn (Old 1)")).unwrap();
-    assert_eq!(warn_res.to_string(), "() / <Warning>");
+    assert_eq!(warn_res.to_string(), "() / <warn Old>");
 
     // Restart arm return type mismatch caught statically
     assert!(typecheck(Source::source(
-        "restart (1 + 2) { | use-str s -> \"wrong\" }"
+        "restart (1 + 2) with { | Use-Str s -> \"wrong\" }"
     ))
     .is_err());
 
-    // `invoke-restart` accepts both zero-arg String and `(String, val)` in the
-    // SAME handler arm, while rejecting invalid argument types like `Int`
+    // `k.restart` accepts both nullary (`Skip`) and payloaded (`Use-Value 42`)
+    // nominal restarts in the SAME handler arm, while rejecting invalid types
+    // such as `Int` or stringly-typed `"Use-Value"`.
     let ok_restarts = typecheck(Source::source(
         r#"
 handle (
-    restart (raise (Bad 1)) {
-        | use-value v -> v
-        | skip _      -> 0
+    restart (raise (Bad 1)) with {
+        | Use-Value v -> v
+        | Skip        -> 0
     }
-) {
-    | Bad _ -> if has-restart "use-value" then
-        invoke-restart ("use-value", 42)
+) with k {
+    | raise Bad _ -> if k.has-restart Use-Value then
+        k.restart (Use-Value 42)
     else
-        invoke-restart "skip"
+        k.restart Skip
 }
 "#,
     ))
-    .expect("both invoke-restart forms must type-check in one arm");
-    assert_eq!(ok_restarts.scheme.to_string(), "Int");
+    .expect("both nominal restart forms must type-check in one arm");
+    assert_eq!(ok_restarts.to_string(), "Int");
+    assert!(ok_restarts.effects.is_empty());
 
     assert!(typecheck(Source::source(
-        "handle (raise (Bad 1)) { | Bad _ -> invoke-restart 123 }"
+        "handle (raise (Bad 1)) with k { | raise Bad _ -> k.restart 123 }"
+    ))
+    .is_err());
+    assert!(typecheck(Source::source(
+        "handle (raise (Bad 1)) with k { | raise Bad _ -> k.restart \"Use-Value\" }"
     ))
     .is_err());
 
     // 4. ENTIRE `prelude.kk` standard library passes static HM + row + effect checking.
     let prelude_ty =
-        typecheck(prelude_source()).expect("entire pure-KikkoScript prelude.kk must type-check!");
+        typecheck(prelude_source()).expect("entire pure-KikkoScript prelude.kk must type-check");
     assert!(prelude_ty.effects.is_empty());
 
     // Verify exact inferred types of key prelude functions via `Session::type_of`
@@ -369,14 +375,14 @@ handle (
     );
     assert_eq!(
         session.type_of("first").unwrap().to_string(),
-        "[a] -> a / <Condition>"
+        "[a] -> a / <raise Empty-List>"
     );
     assert_eq!(
         session.type_of("run-state").unwrap().to_string(),
         "a -> (() -> b / <State-Get, State-Put | e>) -> (b, a) / e"
     );
     assert_eq!(
-        session.type_of("with-default 0 (() -> first [])").unwrap().to_string(),
+        session.type_of("with-default 0 do { first [] }").unwrap().to_string(),
         "Int"
     );
     assert_eq!(
@@ -499,7 +505,7 @@ from-block = {
     .is_err());
     // Prelude assertion helpers also type-check cleanly
     let assert_ty = typecheck_with_prelude(Source::source("assert-eq 1 1")).unwrap();
-    assert_eq!(assert_ty.to_string(), "() / <Condition>");
+    assert_eq!(assert_ty.to_string(), "() / <raise Assertion-Failed>");
 }
 
 #[test]
@@ -1455,8 +1461,8 @@ quot = rat 3 4 / rat 3 8
 neg-abs = abs (-prod) == prod
 clamped = clamp (rat 0 1) (rat 2 1) (rat 5 2)
 ord-ok = rat 1 3 < rat 1 2 and rat 2 3 >= rat 4 6
-zero-recovered = handle (rat 1 0) {
-    | Zero-Div _ -> rat-from-int 0
+zero-recovered = handle (rat 1 0) with {
+    | raise Zero-Div _ -> rat-from-int 0
 }
 
 # 2. Immutable `Bytes` with binary framing, hex, XOR, UTF-8, and Vaporized `+`
@@ -1600,8 +1606,8 @@ r2 = rat (-1) 4 % rat 1 2
 p1 = rat 2 3 ** rat 3 1
 p2 = rat 2 3 ** rat (-2) 1
 p0 = rat 5 7 ** rat 0 1
-zdiv = handle { rat 0 1 ** rat (-1) 1 } {
-    | Condition (Zero-Div _) -> rat 0 1
+zdiv = handle { rat 0 1 ** rat (-1) 1 } with {
+    | raise Zero-Div _ -> rat 0 1
 }
 (
     r1 == 0.25,
@@ -1785,8 +1791,8 @@ f None
     let partial_eff = typecheck_with_prelude(Source::source(
         r#"
 effect Ask
-f = () -> handle (Ask 1) {
-    | Ask 0 -> resume 42
+f = () -> handle (Ask 1) with k {
+    | Ask 0 -> k.resume 42
 }
 f
 "#,
@@ -1800,8 +1806,8 @@ f
     let full_eff = typecheck_with_prelude(Source::source(
         r#"
 effect Ask
-f = () -> handle (Ask 1) {
-    | Ask _ -> resume 42
+f = () -> handle (Ask 1) with k {
+    | Ask _ -> k.resume 42
 }
 f
 "#,
@@ -1888,8 +1894,8 @@ fnv-prime = 1099511628211
 h = u64-mul (u64-add max-u64 42) fnv-prime
 half-max = u64-div max-u64 2
 rem-max = u64-rem max-u64 10
-div-zero = handle (u64-div 10 0) {
-    | Condition (Zero-Div _) -> 0
+div-zero = handle (u64-div 10 0) with {
+    | raise Zero-Div _ -> 0
 }
 unsigned-ord = u64-lt 1 max-u64 and u64-le half-max max-u64
 logical-shr = u64-shr max-u64 60

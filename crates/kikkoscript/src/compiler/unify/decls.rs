@@ -70,20 +70,28 @@ impl Unifier {
                     Some(eff_spec) => {
                         let mut tags = BTreeSet::new();
                         for name in &eff_spec.tags {
-                            let tag = match name.as_str() {
-                                "Condition" => EffectTag::condition(),
-                                "Warning" => EffectTag::warning(),
-                                other => self.effect_tags_by_name.get(other).cloned().ok_or_else(
-                                    || {
-                                        Syntax::error(
-                                            &format!(
-                                                "Unknown effect `{}` in type annotation (declare `effect {}` first)",
-                                                other, other
-                                            ),
-                                            &te.span,
-                                        )
-                                    },
-                                )?,
+                            let tag = if let Some(label) = name.strip_prefix("raise ") {
+                                EffectTag::condition_named(label)
+                            } else if let Some(label) = name.strip_prefix("warn ") {
+                                EffectTag::warning_named(label)
+                            } else {
+                                match name.as_str() {
+                                    "Condition" => EffectTag::condition(),
+                                    "Warning" => EffectTag::warning(),
+                                    other => self
+                                        .effect_tags_by_name
+                                        .get(other)
+                                        .cloned()
+                                        .ok_or_else(|| {
+                                            Syntax::error(
+                                                &format!(
+                                                    "Unknown effect `{}` in type annotation (declare `effect {}` first)",
+                                                    other, other
+                                                ),
+                                                &te.span,
+                                            )
+                                        })?,
+                                }
                             };
                             tags.insert(tag);
                         }
@@ -864,7 +872,12 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
             Base::Handle { body, arms, .. } => {
                 collect_sst_refs(body, refs);
                 for a in arms {
-                    collect_sst_refs(&a.effect, refs);
+                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &a.kind {
+                        collect_sst_refs(eff, refs);
+                    }
+                    if let Some(g) = &a.guard {
+                        collect_sst_refs(g, refs);
+                    }
                     collect_sst_refs(&a.body, refs);
                 }
             }
@@ -876,6 +889,9 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
             for a in &sh.arms {
                 if let HandleArmMatch::Effect(eff) = &a.matcher {
                     collect_sst_refs(eff, refs);
+                }
+                if let Some(g) = &a.guard {
+                    collect_sst_refs(g, refs);
                 }
                 collect_sst_refs(&a.body, refs);
             }

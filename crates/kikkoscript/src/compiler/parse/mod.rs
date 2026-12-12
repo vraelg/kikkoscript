@@ -257,7 +257,7 @@ impl Parser {
                     &entry[0].item,
                     TokenTree::Iden(s)
                         if s != "_"
-                            && !matches!(s.as_str(), "then" | "else" | "and" | "or")
+                            && !matches!(s.as_str(), "then" | "else" | "and" | "or" | "with" | "do")
                             && ResIden::try_new(s).is_none()
                 )
         };
@@ -549,6 +549,72 @@ impl Parser {
         Ok(acc)
     }
 
+    #[inline(never)]
+    fn parse_iden_prefix(
+        &mut self,
+        iden: &str,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        if self.in_type_expr && iden == "not" && *trees_idx + 1 < trees.len() {
+            let not_span = trees[*trees_idx].span.clone();
+            *trees_idx += 1;
+            let operand = self.expr(trees, trees_idx, Prec::Call)?;
+            let combined = Span::combine(&not_span, &operand.span);
+            Ok(Spanned::new(
+                AST::Sugar(Sugar::TypeNot(Box::new(operand))),
+                combined,
+            ))
+        } else if iden == "opaque"
+            && matches!(
+                trees.get(*trees_idx + 1).map(|t| &t.item),
+                Some(TokenTree::Iden(next)) if next == "type"
+            )
+        {
+            self.parse_type_decl(trees, trees_idx, true)
+        } else if !self.in_type_expr
+            && iden == "do"
+            && matches!(
+                trees.get(*trees_idx + 1).map(|t| &t.item),
+                Some(TokenTree::Block(_))
+            )
+        {
+            self.parse_do(trees, trees_idx)
+        } else if iden == "then"
+            || iden == "else"
+            || (!self.in_type_expr && (iden == "and" || iden == "or"))
+        {
+            Err(Self::prefix_keyword_error(iden, &trees[*trees_idx].span))
+        } else {
+            match ResIden::try_new(iden) {
+                Some(ResIden::Type) => self.parse_type_decl(trees, trees_idx, false),
+                Some(ResIden::Trait) => self.parse_trait(trees, trees_idx),
+                Some(ResIden::Impl) => self.parse_impl(trees, trees_idx),
+                Some(ResIden::Effect) => self.parse_effect(trees, trees_idx),
+                Some(ResIden::Handle) => self.parse_handle(trees, trees_idx),
+                Some(ResIden::Handler) => self.parse_handler(trees, trees_idx),
+                Some(ResIden::Raise) => self.parse_raise(trees, trees_idx, false),
+                Some(ResIden::Warn) => self.parse_raise(trees, trees_idx, true),
+                Some(ResIden::Restart) => self.parse_restart(trees, trees_idx),
+                Some(ResIden::Defer) => self.parse_defer(trees, trees_idx),
+                Some(ResIden::Mut) => self.parse_mut(trees, trees_idx),
+                Some(ResIden::If) => self.parse_if(trees, trees_idx),
+                Some(ResIden::Match) => self.parse_match(trees, trees_idx),
+                Some(ResIden::Mod) => self.parse_mod(trees, trees_idx),
+                Some(ResIden::Use) => self.parse_use(trees, trees_idx),
+                Some(ResIden::Macro) => Err(Syntax::error(
+                    "Unexpected `macro` keyword; declare macros at statement level as `macro name = args -> body`",
+                    &trees[*trees_idx].span,
+                )),
+                _ => {
+                    let prefix = self.rule_prefix(&trees[*trees_idx])?;
+                    *trees_idx += 1;
+                    Ok(prefix)
+                }
+            }
+        }
+    }
+
     pub(super) fn expr_inner(
         &mut self,
         trees: &[Spanned<TokenTree>],
@@ -575,53 +641,7 @@ impl Parser {
                 ));
             }
         } else if let TokenTree::Iden(iden) = &trees[*trees_idx].item {
-            if self.in_type_expr && iden == "not" && *trees_idx + 1 < trees.len() {
-                let not_span = trees[*trees_idx].span.clone();
-                *trees_idx += 1;
-                let operand = self.expr(trees, trees_idx, Prec::Call)?;
-                let combined = Span::combine(&not_span, &operand.span);
-                Spanned::new(AST::Sugar(Sugar::TypeNot(Box::new(operand))), combined)
-            } else if iden == "opaque"
-                && matches!(
-                    trees.get(*trees_idx + 1).map(|t| &t.item),
-                    Some(TokenTree::Iden(next)) if next == "type"
-                )
-            {
-                self.parse_type_decl(trees, trees_idx, true)?
-            } else if iden == "then"
-                || iden == "else"
-                || (!self.in_type_expr && (iden == "and" || iden == "or"))
-            {
-                return Err(Self::prefix_keyword_error(iden, &trees[*trees_idx].span));
-            } else {
-                match ResIden::try_new(iden) {
-                    Some(ResIden::Type) => self.parse_type_decl(trees, trees_idx, false)?,
-                Some(ResIden::Trait) => self.parse_trait(trees, trees_idx)?,
-                Some(ResIden::Impl) => self.parse_impl(trees, trees_idx)?,
-                Some(ResIden::Effect) => self.parse_effect(trees, trees_idx)?,
-                Some(ResIden::Handle) => self.parse_handle(trees, trees_idx)?,
-                Some(ResIden::Raise) => self.parse_raise(trees, trees_idx, false)?,
-                Some(ResIden::Warn) => self.parse_raise(trees, trees_idx, true)?,
-                Some(ResIden::Restart) => self.parse_restart(trees, trees_idx)?,
-                Some(ResIden::Defer) => self.parse_defer(trees, trees_idx)?,
-                Some(ResIden::Mut) => self.parse_mut(trees, trees_idx)?,
-                Some(ResIden::If) => self.parse_if(trees, trees_idx)?,
-                Some(ResIden::Match) => self.parse_match(trees, trees_idx)?,
-                Some(ResIden::Mod) => self.parse_mod(trees, trees_idx)?,
-                Some(ResIden::Use) => self.parse_use(trees, trees_idx)?,
-                Some(ResIden::Macro) => {
-                    return Err(Syntax::error(
-                        "Unexpected `macro` keyword; declare macros at statement level as `macro name = args -> body`",
-                        &trees[*trees_idx].span,
-                    ))
-                }
-                    _ => {
-                        let prefix = self.rule_prefix(&trees[*trees_idx])?;
-                        *trees_idx += 1;
-                        prefix
-                    }
-                }
-            }
+            self.parse_iden_prefix(iden, trees, trees_idx)?
         } else {
             let prefix = self.rule_prefix(&trees[*trees_idx])?;
             *trees_idx += 1;
@@ -917,6 +937,33 @@ impl Parser {
                                 &trees[trees_idx.saturating_sub(1)].span,
                             ));
                         }
+                        TokenTree::Iden(kw) if kw == "raise" || kw == "warn" => {
+                            let kw = kw.clone();
+                            let kw_span = trees[*trees_idx].span.clone();
+                            *trees_idx += 1;
+                            match trees.get(*trees_idx).map(|t| &t.item) {
+                                Some(TokenTree::Label(label)) => {
+                                    tags.push(format!("{} {}", kw, label));
+                                    *trees_idx += 1;
+                                    if *trees_idx < trees.len()
+                                        && matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == ",")
+                                    {
+                                        *trees_idx += 1;
+                                    }
+                                }
+                                other => {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Expected a capitalized label after `{}` in effect row (e.g. `<{} Invalid-Port>`), found {}",
+                                            kw,
+                                            kw,
+                                            other.map(|t| t.to_string()).unwrap_or_else(|| "end of row".to_string())
+                                        ),
+                                        &kw_span,
+                                    ))
+                                }
+                            }
+                        }
                         TokenTree::Iden(var) if tags.is_empty() => {
                             let sym = self.intern_symbol(var);
                             tail = TypeEffectTail::OpenVar(sym);
@@ -970,6 +1017,29 @@ impl Parser {
                 (
                     TypeEffectRow {
                         tags: vec![name],
+                        tail: TypeEffectTail::Closed,
+                    },
+                    sp,
+                )
+            }
+            TokenTree::Iden(kw)
+                if (kw == "raise" || kw == "warn")
+                    && matches!(
+                        trees.get(*trees_idx + 1).map(|t| &t.item),
+                        Some(TokenTree::Label(_))
+                    ) =>
+            {
+                let kw = kw.clone();
+                let label_tok = &trees[*trees_idx + 1];
+                let label = match &label_tok.item {
+                    TokenTree::Label(l) => l.clone(),
+                    _ => unreachable!(),
+                };
+                let sp = Span::combine(&trees[*trees_idx].span, &label_tok.span);
+                *trees_idx += 2;
+                (
+                    TypeEffectRow {
+                        tags: vec![format!("{} {}", kw, label)],
                         tail: TypeEffectTail::Closed,
                     },
                     sp,

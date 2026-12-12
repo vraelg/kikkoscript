@@ -173,13 +173,17 @@ impl Fiber {
                             original_effect,
                         },
                     )))));
+                    let mut cap_fields = BTreeMap::new();
+                    cap_fields.insert("decline".into(), Data::Decliner(cont.clone()));
+                    cap_fields.insert("has-restart".into(), Data::RestartChecker(restarts_arc));
+                    cap_fields.insert("restart".into(), Data::RestartInvoker(cont.clone()));
+                    cap_fields.insert("restarts".into(), available_restarts);
+                    cap_fields.insert("resume".into(), Data::Continuation(cont.clone()));
+                    let cap_record = Data::record(cap_fields);
                     let dispatch_arg = Data::tuple(vec![
                         raised_eff,
                         payload,
-                        Data::Continuation(cont.clone()),
-                        Data::RestartInvoker(cont.clone()),
-                        Data::RestartChecker(restarts_arc),
-                        available_restarts,
+                        cap_record,
                         Data::Decliner(cont.clone()),
                     ]);
                     self.enter_closure(dispatch, dispatch_arg, None)?;
@@ -623,30 +627,12 @@ impl Fiber {
                 }
                 Data::RestartInvoker(handle) => {
                     let (restart_name, restart_arg) = match arg {
-                        Data::String(name) => (name.into_string(), Data::Unit),
-                        Data::Tuple(elems) if elems.len() == 2 => {
-                            let mut elems = elems.into_vec();
-                            let val = elems.pop().unwrap();
-                            let name = match elems.pop().unwrap() {
-                                Data::String(s) => s.into_string(),
-                                other => {
-                                    return Err(Trace::error(
-                                        "Restart",
-                                        &format!(
-                                            "Expected restart name String as first tuple element, found '{}'",
-                                            other.format_preview(256)
-                                        ),
-                                        vec![self.current_span()],
-                                    ))
-                                }
-                            };
-                            (name, val)
-                        }
+                        Data::Label(lbl) => lbl.into_parts(),
                         other => {
                             return Err(Trace::error(
                                 "Restart",
                                 &format!(
-                                    "Expected `invoke-restart (\"name\", value)` or `invoke-restart \"name\"`, found '{}'",
+                                    "Expected a nominal restart label (e.g. `Use-Value 42` or `Skip`), found '{}'",
                                     other.format_preview(256)
                                 ),
                                 vec![self.current_span()],
@@ -693,11 +679,15 @@ impl Fiber {
                 }
                 Data::RestartChecker(names) => {
                     let name = match arg {
-                        Data::String(s) => s,
+                        Data::Label(lbl) => lbl.into_parts().0,
+                        Data::String(s) => s.into_string(),
                         other => {
                             return Err(Trace::error(
                                 "Restart",
-                                &format!("`has-restart` expects a restart name String, found '{}'", other),
+                                &format!(
+                                    "`has-restart` expects a nominal restart label (e.g. `Use-Value`), found '{}'",
+                                    other
+                                ),
                                 vec![self.current_span()],
                             ))
                         }

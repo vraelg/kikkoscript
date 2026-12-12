@@ -59,7 +59,7 @@ and checks `S <: T`):
 | `{ s1; ...; sn }` | Synthesizes `s1 .. s(n-1)`, checks `sn <= T` |
 | `if c then t else f` | Synthesizes `c => Bool`, applies occurrence narrowing, checks `t <= T` and `f <= T` |
 | `match s { arms }` | Synthesizes `s`; checks every arm body `<= T` |
-| `handle b { arms }` / `restart b { arms }` | Checks `b <= T` and every arm body `<= T` (with `resume`/`decline`/`invoke-restart` returning `T`) |
+| `handle b with [k] { arms }` / `restart b with { arms }` | Checks `b <= T` and every arm body `<= T` (with optional `k.resume` / `k.decline` / `k.restart` returning `T`, plus `if` guard checks `<= Bool`) |
 | `p -> b <= A -> R / Ef` | Binds `p : A`, checks `b <= R / Ef` |
 | `[e1, ...] <= [A]` | Checks each `ei <= A` |
 | `l + r <= [A]` | Checks `l <= [A]` and `r <= [A]` |
@@ -82,7 +82,7 @@ and checks `S <: T`):
     in `else`. Testing an impossible predicate (e.g., `is-bool x` on
     `Int | String`) is a static error.
   - `not (is-* x)` swaps the narrowed `then` and `else` sets.
-  - `and (is-* x) c2` narrows `x` inside both `c2` and `then`, while keeping
+  - `is-* x and c2` narrows `x` inside both `c2` and `then`, while keeping
     `else` unnarrowed (sound because `c2` may evaluate to `False`).
 - **Unified Maranget Castagna subtraction in `match`**:
   - Both standard HM `match` and Hybrid B `Ty::Union` `match` share one Maranget
@@ -104,7 +104,7 @@ type Val = Bool | Int | String
 effect Flag
 chosen: Val = handle {
     if Flag () then 42 else "from-body"
-} {
+} with {
     | Flag () -> "from-handler"
 }
 items: [Val] = [1] + ["two"] + [True]
@@ -145,8 +145,8 @@ ok-zip: Zip = "94107"
 fixed-zip = handle {
     bad: Zip = "abc"
     bad
-} {
-    | Contract-Failed { contract } -> invoke-restart ("use-value", contract)
+} with k {
+    | raise Contract-Failed { contract } -> k.restart (Use-Value contract)
 }
 assert-eq (ok-zip, fixed-zip) ("94107", "Zip")
 ```

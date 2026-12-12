@@ -409,10 +409,16 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let (tags1, tail1) = self.flatten_effect_row(e1);
         let (tags2, tail2) = self.flatten_effect_row(e2);
-        let only1: BTreeSet<crate::common::ty::EffectTag> =
-            tags1.difference(&tags2).cloned().collect();
-        let only2: BTreeSet<crate::common::ty::EffectTag> =
-            tags2.difference(&tags1).cloned().collect();
+        let only1: BTreeSet<crate::common::ty::EffectTag> = tags1
+            .iter()
+            .filter(|t| !t.is_subsumed_by(&tags2))
+            .cloned()
+            .collect();
+        let only2: BTreeSet<crate::common::ty::EffectTag> = tags2
+            .iter()
+            .filter(|t| !t.is_subsumed_by(&tags1))
+            .cloned()
+            .collect();
 
         let eff_err = |missing: &BTreeSet<crate::common::ty::EffectTag>| -> Syntax {
             let names: Vec<&str> = missing.iter().map(|t| t.name.as_str()).collect();
@@ -1661,7 +1667,7 @@ impl Unifier {
                     &fun.item,
                     SST::Base(Base::Builtin(Builtin::RecordToMap))
                         | SST::Base(Base::Label(_, _))
-                ) && !matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.invoke_restart_syms.contains(s)) =>
+                ) =>
             {
                 let mut spine: Vec<(&Spanned<SST>, &Span)> = vec![(arg, &expr.span)];
                 let mut head: &Spanned<SST> = fun;
@@ -1670,8 +1676,7 @@ impl Unifier {
                         &inner_fun.item,
                         SST::Base(Base::Builtin(Builtin::RecordToMap))
                             | SST::Base(Base::Label(_, _))
-                    ) || matches!(&inner_fun.item, SST::Base(Base::Symbol(s)) if self.invoke_restart_syms.contains(s))
-                    {
+                    ) {
                         break;
                     }
                     spine.push((inner_arg, &head.span));

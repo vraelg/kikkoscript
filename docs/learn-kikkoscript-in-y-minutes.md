@@ -102,7 +102,7 @@ assert-eq Q{={ "raw" {nested} #{verbatim} }=} " \"raw\" {nested} \#{verbatim} "
 # Shell quoting (`Qx`, `QQx`) desugars to the `Exec-Shell` effect (sealed in
 # `Host::sandbox`, trivially mockable via `handle`, auto-quoting `#{...}` splices).
 arg = "a'b; echo injected"
-cmd = handle (QQx{ echo #{arg} }) { | Exec-Shell s -> resume s }
+cmd = handle (QQx{ echo #{arg} }) with k { | Exec-Shell s -> k.resume s }
 assert-eq cmd " echo 'a'\\''b; echo injected' "
 
 # Explicit UTF-8 layers (no ambiguous `.len()`): bytes, scalars, UAX #29 graphemes.
@@ -299,7 +299,7 @@ pick: (Bool -> Int | String) = flag -> if flag then 42 else "oops"
 **Nickel** attaches runtime contracts to data schemas; **Raku** defines refined
 subsets (`subset Port of Int where 1..65535`). KikkoScript's `where` contracts
 pair with `opaque type` module sealing and lower to recoverable
-`Contract-Failed` conditions (with a `use-value` restart and zero new VM opcodes):
+`Contract-Failed` conditions (with a `Use-Value` restart and zero new VM opcodes):
 
 ```kk
 # Like Raku `subset Port of Int where 1..65535`, sealed inside a module:
@@ -314,15 +314,15 @@ use net.{ make, raw }
 fmt-port: (Port -> String / {}) = p -> ":#{raw p}"
 assert-eq (fmt-port (make 8080)) ':8080'
 
-# Regex contracts (`where Qr{...}`) + recoverable `use-value` restart
+# Regex contracts (`where Qr{...}`) + recoverable `Use-Value` restart
 type Zip = String where Qr{ ^ \d ** 5 $ }
 
 recovered = handle {
     z: Zip = 'not-a-zip'
     z
-} {
-    | Contract-Failed { contract } ->
-        invoke-restart ('use-value', if contract == 'Zip' then '00000' else '')
+} with k {
+    | raise Contract-Failed { contract } ->
+        k.restart (Use-Value (if contract == 'Zip' then '00000' else ''))
 }
 assert-eq recovered '00000'
 ```
@@ -369,53 +369,54 @@ is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0
 
 ---
 
-## 7. Algebraic Effects (`effect`, `handle`, `resume`)
+## 7. Algebraic Effects (`effect`, `handle ... with k`, `handler`, `do`)
 
 Algebraic effects are the heart of KikkoScript — they replace ambient IO,
 global mutable state, dependency injection frameworks, and `async` coloring with
 one mechanism: **a typed, resumable exception**.
 
 1. `effect Name` declares a **generative** effect operation (two modules defining `effect Read` get isolated IDs).
-2. Calling `Name payload` suspends the current call stack up to the nearest enclosing `handle` matching `Name`.
-3. The handler receives the payload and can either call **`resume value`** (jumping right back into the suspended call site with `value` as the return value of `Name payload`) or omit `resume` to abort cleanly (unwinding inner `defer`s LIFO).
-4. The type checker tracks every unhandled effect in the function's **effect row** (`() -> String / <Ask-Config>` vs. pure `/ {}`). Handling an effect removes it from the row.
+2. Calling `Name payload` suspends the current call stack up to the nearest enclosing `handle <expr> with [k] { ... }` matching `Name`.
+3. Binding `with k` exposes an explicit capability record `{ resume, restart, has-restart, restarts, decline }` (no invisible magic identifiers; omit `k` when aborting directly). Calling **`k.resume value`** jumps right back into the suspended call site with `value`; omitting it aborts cleanly and unwinds inner `defer`s LIFO.
+4. **`handler [k] { ... }`** builds a first-class reusable handler value (`(() -> a / <Handled | e>) -> a / e`) that composes with **`do { ... }`** thunks (`() -> { ... }`), `|>`, and `then-handle`.
+5. The type checker tracks every unhandled effect in the function's **effect row** (`() -> String / <Ask-Config>` vs. pure `/ {}`). Handling an effect removes it from the row.
 
 ```kk
-# 1. Dependency injection & capability mocking (no global state, no mocks library)
+# 1. Dependency injection & capability mocking (first-class composable `handler`)
 effect Ask-Config
 
-build-url: (() -> String / <Ask-Config>) = () -> {
+build-url: (() -> String / <Ask-Config>) = do {
     host = Ask-Config 'host'
     port = Ask-Config 'port'
     "https://#{host}:#{port}"
 }
 
-url = handle (build-url ()) {
-    | Ask-Config 'host' -> resume 'api.kikko.dev'
-    | Ask-Config 'port' -> resume '443'
-    | Ask-Config _      -> resume 'unknown'
+with-prod-cfg = handler k {
+    | Ask-Config 'host' -> k.resume 'api.kikko.dev'
+    | Ask-Config 'port' -> k.resume '443'
+    | Ask-Config _      -> k.resume 'unknown'
 }
-assert-eq url 'https://api.kikko.dev:443'
+assert-eq (build-url |> with-prod-cfg) 'https://api.kikko.dev:443'
 
 # 2. Generative isolation: `m1.Read` and `m2.Read` never collide
 m1 = mod { effect Read; get = () -> Read () }
 m2 = mod { effect Read; get = () -> Read () }
 
 both = handle {
-    handle (m1.get () + m2.get ()) { | m1.Read () -> resume 10 }
-} {
-    | m2.Read () -> resume 32
+    handle (m1.get () + m2.get ()) with k { | m1.Read () -> k.resume 10 }
+} with k {
+    | m2.Read () -> k.resume 32
 }
 assert-eq both 42
 
-# 3. Pure state with zero `mut` via prelude's `run-state` (8 lines of `handle`/`resume`)
-(total, final-state) = run-state 10 (() -> {
+# 3. Pure state with zero `mut` via prelude's `run-state` + `do { ... }` thunk
+(total, final-state) = run-state 10 do {
     a = get-state ()
     modify-state (s -> s * 3)
     b = get-state ()
     put-state (b + 1)
     a + b
-})
+}
 assert-eq (total, final-state) (40, 31)
 ```
 
@@ -425,47 +426,51 @@ assert-eq (total, final-state) (40, 31)
 
 Exceptions unwind the stack *before* the caller can inspect the problem.
 Like **Common Lisp** (`restart-case` / `handler-bind`), KikkoScript separates
-low-level **mechanism** (`restart` offers named recovery strategies; `raise`
-and advisory `warn` signal problems) from high-level **policy** (`handle`
-chooses `invoke-restart`, `decline ()`, or abort). Like **Go**, `defer` runs
-cleanups in LIFO order — even when a handler aborts or invokes a restart:
+low-level **mechanism** (`restart <expr> with { | Name ... }` offers nominal
+`Title-Kebab` recovery strategies; `raise` and advisory `warn` signal problems
+tracked individually in the effect row as `<raise Label>` / `<warn Label>`) from
+high-level **policy** (`handle <expr> with [k] { | raise ... }` chooses
+`k.restart`, `k.decline ()`, or direct abort, with full `if` guard support).
+Like **Go**, `defer` runs cleanups in LIFO order — even when a handler aborts
+or invokes a restart:
 
 ```kk
-# Low-level parser offers two recovery mechanisms without picking a policy
-parse-port = raw -> restart (match parse-int raw {
+# Low-level parser offers two nominal recovery mechanisms without picking a policy
+parse-port: (String -> Int / <raise Invalid-Port>) = raw -> restart (match parse-int raw {
     | Ok n  -> n
     | Err _ -> raise (Invalid-Port { raw })
-}) {
-    | use-value fallback -> fallback
-    | skip _             -> -1
+}) with {
+    | Use-Value fallback -> fallback
+    | Skip               -> -1
 }
 
 # Policy 1: patch bad entries in place without unwinding `map`
-defaulted = handle (map parse-port ['80', 'oops', '443']) {
-    | Invalid-Port _ -> invoke-restart ('use-value', 8080)
+defaulted = handle (map parse-port ['80', 'oops', '443']) with k {
+    | raise Invalid-Port _ if k.has-restart Use-Value -> k.restart (Use-Value 8080)
+    | raise Invalid-Port _                            -> []
 }
 assert-eq defaulted [80, 8080, 443]
 
-# Policy 2: skip bad entries, then filter sentinels
-skipped = handle (map parse-port ['80', 'oops', '443']) {
-    | Invalid-Port _ -> invoke-restart 'skip'
+# Policy 2: skip bad entries with a nullary nominal restart, then filter sentinels
+skipped = handle (map parse-port ['80', 'oops', '443']) with k {
+    | raise Invalid-Port _ -> k.restart Skip
 } |> filter (p -> p >= 0)
 assert-eq skipped [80, 443]
 
-# Prelude condition helpers & LIFO `defer` across an aborting handler
-assert-eq (with-default 99 (() -> first [])) 99
+# First-class prelude handler + `do { ... }` thunk + LIFO `defer` on abort
+assert-eq (do { first [] } |> with-default 99) 99
 
 mut log = []
 caught = handle {
     defer (log := [..log, 'outer'])
-    inner = () -> {
+    inner = do {
         defer (log := [..log, 'inner'])
         raise (Stop 'halted')
         'unreachable'
     }
     inner ()
-} {
-    | Stop msg -> msg
+} with {
+    | raise Stop msg -> msg
 }
 assert-eq (caught, log) ('halted', ['inner', 'outer'])
 ```
@@ -489,8 +494,8 @@ use std.concurrency.{ scope, fork, await, yield, race, make-queue }
 
 # Heterogeneous typed `fork` / `await` (Go requires untyped `go` + manual channels/WaitGroup)
 (n, msg) = scope (s -> {
-    t-num = fork s (() -> { yield s; 40 + 2 })
-    t-str = fork s (() -> { yield s; 'ready' })
+    t-num = fork s do { yield s; 40 + 2 }
+    t-str = fork s do { yield s; 'ready' }
     (await s t-num, await s t-str)
 })
 assert-eq (n, msg) (42, 'ready')
@@ -503,11 +508,11 @@ assert-eq (winner, cleanup) ('fast', ['closed'])
 # Bounded backpressure queue (like Go's `make(chan int, 2)`) + real deadlock detection
 items = scope (s -> {
     q = make-queue s 2
-    _ = fork s (() -> { q.send 10; q.send 20; q.close () })
-    reader = fork s (() -> {
+    _ = fork s do { q.send 10; q.send 20; q.close () }
+    reader = fork s do {
         drain = acc -> match q.recv () { | Some v -> drain [..acc, v] | None -> acc }
         drain []
-    })
+    }
     await s reader
 })
 assert-eq items [10, 20]
@@ -521,7 +526,8 @@ Two more pieces worth knowing exist when you dig deeper:
 
 ```kk
 # Hygienic token-tree macros (`lex -> read -> expand -> parse -> typecheck`):
-# `tmp` inside `quote` never captures the caller's `tmp`; `..$args` splices tokens.
+# `tmp` inside `quote` never captures the caller's `tmp`, `..$args` splices tokens,
+# and free helper references inside module macros auto-qualify like Clojure.
 macro add-ten = [expr] -> quote {
     tmp = $expr
     tmp + 10
@@ -590,12 +596,12 @@ pub fn eval_policy(script: &str, strict_prod: bool) -> Result<ServiceSpec, kikko
             Ok(ResumeSignal::Value(Data::Unit))
         })
         // Rust host crate hooks directly into KikkoScript's condition & restart protocol:
-        // when a `where` contract or `first []` raises a condition offering `use-value`,
+        // when a `where` contract or `first []` raises a condition offering `Use-Value`,
         // dev mode patches the port in place without unwinding the script; prod aborts.
         .on_condition(move |eff| {
-            if !strict_prod && eff.restarts().iter().any(|r| r == "use-value") {
+            if !strict_prod && eff.restarts().iter().any(|r| r == "Use-Value") {
                 Some(Ok(ResumeSignal::InvokeRestart(
-                    "use-value".into(),
+                    "Use-Value".into(),
                     Data::Integer(8080),
                 )))
             } else {
@@ -615,7 +621,7 @@ effect Fetch-Secret
 type Port = Int where n -> n >= 1 and n <= 65535
 
 # In dev (`strict_prod = false`), Rust's `.on_condition` catches `Contract-Failed`
-# and invokes `use-value 8080` in place; in prod, this aborts cleanly.
+# and invokes `Use-Value 8080` in place; in prod, this aborts cleanly.
 port: Port = 99999
 token = Fetch-Secret { key-name: "edge-api" }
 { service-name: slugify "Edge-Gateway", listen-port: port, secret-uri: token }
@@ -642,8 +648,8 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Records / Structs** | Nominal `struct User { ... }` (closed) | Structural open `{ host: "a", .. }` (polymorphic spread `{ ..r, k: v }`) |
 | **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Closed `type` ADTs + open nominal tags (`Some`/`Ok`) + opt-in untagged `A \| B` unions + `[&]` intersections |
 | **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` + Nickel/Raku `where` boundary contracts (predicates or `Qr{...}`) |
-| **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`restart`/`handle` (resumable in place) |
-| **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `handle`/`resume` tracked in effect rows (`/ {}` vs. `/ <Eff>`) |
+| **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`restart ... with`/`handle ... with` (row-typed `<raise Label>`) |
+| **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `handle ... with k` / first-class `handler` tracked in effect rows (`/ {}` vs. `/ <Eff>`) |
 | **Polymorphism** | Multi-param `trait`, associated types, global coherence + orphan rules | First-class records of functions + lexical static single-parameter `trait`/`impl` |
 | **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | First-class `mod { ... }` records + `use`; `opaque type` seals representation across module boundaries |
 | **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + host `par_call` |

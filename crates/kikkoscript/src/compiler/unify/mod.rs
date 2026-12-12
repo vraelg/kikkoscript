@@ -164,9 +164,6 @@ pub struct Unifier {
     module_schemes: HashMap<UniqueSymbol, HashMap<String, Scheme>>,
     /// Nested submodule export schemes (`outer.inner`).
     nested_module_schemes: HashMap<UniqueSymbol, HashMap<String, HashMap<String, Scheme>>>,
-    /// Active `invoke-restart` capability symbols inside `handle` arms so calls
-    /// can be validated against `String | (String, a)` while staying polymorphic.
-    invoke_restart_syms: HashSet<UniqueSymbol>,
     /// Symbols explicitly declared mutable with `mut` (never generalized).
     mutable_symbols: HashSet<UniqueSymbol>,
     /// Human-readable source names for diagnostics.
@@ -257,7 +254,6 @@ impl Unifier {
             env: HashMap::new(),
             module_schemes: HashMap::new(),
             nested_module_schemes: HashMap::new(),
-            invoke_restart_syms: HashSet::new(),
             mutable_symbols: meta.mutable_symbols.clone(),
             symbol_names: meta.symbol_names.clone(),
             ann_var_scopes: vec![HashMap::new()],
@@ -940,10 +936,16 @@ impl Unifier {
         let mut cur = row.clone();
         loop {
             match cur {
-                EffectRow::Empty => return (tags, None),
+                EffectRow::Empty => {
+                    EffectTag::normalize_set(&mut tags);
+                    return (tags, None);
+                }
                 EffectRow::Var(id) => match &self.row_vars[id.0] {
                     RowVarState::LinkEffect(next) => cur = next.clone(),
-                    RowVarState::UnboundEffect { .. } => return (tags, Some(id)),
+                    RowVarState::UnboundEffect { .. } => {
+                        EffectTag::normalize_set(&mut tags);
+                        return (tags, Some(id));
+                    }
                     _ => unreachable!("EffectRow variable linked to non-effect row"),
                 },
                 EffectRow::Extend { tag, tail } => {

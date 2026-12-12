@@ -80,13 +80,17 @@ pub fn analyze_handle_dispatch_moves(
             collect_captured_locals(eff, &mut captured);
             number_symbol_sites(eff, &mut site_ids, &mut next_site);
         }
+        if let Some(guard) = &arm.guard {
+            collect_captured_locals(guard, &mut captured);
+            number_symbol_sites(guard, &mut site_ids, &mut next_site);
+        }
         collect_captured_locals(&arm.body, &mut captured);
         number_symbol_sites(&arm.body, &mut site_ids, &mut next_site);
     }
 
     // Only arm bodies execute exclusively once matched (effect match expressions
-    // run before arm dispatch and may be followed by subsequent arms if pattern
-    // matching fails, so we conservatively keep effect match expressions live).
+    // and guards run before arm entry and may fall through to subsequent arms,
+    // so we conservatively keep locals live across guards).
     let mut move_sites = HashSet::new();
     for arm in arms {
         let mut live = HashSet::new();
@@ -242,7 +246,12 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
             Base::Handle { body, arms, .. } => {
                 collect_captured_locals(body, captured);
                 for a in arms {
-                    collect_captured_locals(&a.effect, captured);
+                    if let crate::construct::tree::HandleArmKind::Effect(e) = &a.kind {
+                        collect_captured_locals(e, captured);
+                    }
+                    if let Some(g) = &a.guard {
+                        collect_captured_locals(g, captured);
+                    }
                     collect_captured_locals(&a.body, captured);
                 }
             }

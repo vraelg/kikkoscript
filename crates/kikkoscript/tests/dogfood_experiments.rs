@@ -263,8 +263,8 @@ shell-mock = handle {
     r1 = Qx{ git status --short }
     r2 = QQx{ echo #{evil} }
     (r1, r2)
-} {
-    | Exec-Shell cmd -> resume ("cmd:" + cmd)
+} with k {
+    | Exec-Shell cmd -> k.resume ("cmd:" + cmd)
 }
 
 (tpl, raw-bal, raw-par, raw-ang, raw-custom, interp-bal, interp-custom, custom-interp, shell-mock)
@@ -483,8 +483,8 @@ sample = Q:to/TOML/
     tags = ["nix", "edge", "prod"]
     TOML
 
-parsed = handle (Ok (parse-toml sample)) {
-    | Parse-Error msg -> Err msg
+parsed = handle (Ok (parse-toml sample)) with {
+    | raise Parse-Error msg -> Err msg
 }
 
 match parsed {
@@ -660,8 +660,8 @@ res = handle {{
         | n if n {guard_op} {b} -> r1.tag
         | _ -> "alt"
     }}
-}} {{
-    | Bump d -> resume (d + {b})
+}} with k {{
+    | Bump d -> k.resume (d + {b})
 }}
 (acc, res)
 "#,
@@ -965,8 +965,8 @@ bad-grammar = {
 left-rec-caught = handle {
     _ = grammar-parse bad-grammar "expr" "1+2"
     False
-} {
-    | Condition (Grammar-Left-Recursion _) -> True
+} with {
+    | raise Grammar-Left-Recursion _ -> True
 }
 
 (hit, ci-ok, custom-ok, all-nums, replaced, is-rx-ok, sec-summary, traced-ok, trace-len-ok, left-rec-caught)
@@ -1140,14 +1140,14 @@ effect Ask
 
 handled: Int | String = handle {
     if Ask () then 42 else "from-body"
-} {
+} with {
     | Ask _ -> "from-handler"
 }
 
 restarted: Int | String = restart {
     42
-} {
-    | use-str s -> "recovered"
+} with {
+    | Use-Str s -> "recovered"
 }
 
 base = { host: "localhost", port: 80 }

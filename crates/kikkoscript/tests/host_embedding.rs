@@ -126,8 +126,8 @@ spin 0
     let src_handled_spin = r#"
 effect Never
 spin = n -> spin (n + 1)
-handle (spin 0) {
-    | Never () -> resume ()
+handle (spin 0) with k {
+    | Never () -> k.resume ()
 }
 "#;
     let closure = compile(Source::source(src_handled_spin)).unwrap();
@@ -219,9 +219,9 @@ fn host_sandbox_typed_effects_kebab_records_and_restarts() {
                 Ok(ResumeSignal::Value(Data::Unit))
             })
             .on_condition(|eff| {
-                if eff.restarts().iter().any(|r| r == "use-value") {
+                if eff.restarts().iter().any(|r| r == "Use-Value") {
                     Some(Ok(ResumeSignal::InvokeRestart(
-                        "use-value".into(),
+                        "Use-Value".into(),
                         Data::Integer(777),
                     )))
                 } else {
@@ -586,8 +586,8 @@ env-tag = unwrap-option "dev" (Read-Env "APP_ENV")
 r1 = Random ()
 r2 = Random ()
 warn (Audit-Note { step: 1 })
-recovered = restart (raise (Missing-Rate { key: "usd" })) {
-    | use-value v -> v
+recovered = restart (raise (Missing-Rate { key: "usd" })) with {
+    | Use-Value v -> v
 }
 Write (env-tag + ":" + to-string recovered)
 (env-tag, r1, r2, recovered)
@@ -604,9 +604,9 @@ Write (env-tag + ":" + to-string recovered)
             .with_seed(1337)
             .with_io(&mut out)
             .on_condition(|eff| {
-                if eff.restarts().iter().any(|r| r == "use-value") {
+                if eff.restarts().iter().any(|r| r == "Use-Value") {
                     Some(Ok(ResumeSignal::InvokeRestart(
-                        "use-value".into(),
+                        "Use-Value".into(),
                         Data::Integer(99),
                     )))
                 } else {
@@ -914,9 +914,9 @@ build (500, map-empty ())
     let numeric_guards = r#"
 nan-val = sqrt (-1.0)
 clamped-nan = clamp 0.0 1.0 nan-val
-f-rec = handle { floor nan-val } { | Condition (Invalid-Float _) -> -1 }
-u32-rec = handle { bytes-write-u32-be (-5) } { | Condition (Invalid-Range _) -> bytes-empty () }
-z-rec = handle { f64-zeros (-3) } { | Condition (Invalid-Length _) -> f64-zeros 0 }
+f-rec = handle { floor nan-val } with { | raise Invalid-Float _ -> -1 }
+u32-rec = handle { bytes-write-u32-be (-5) } with { | raise Invalid-Range _ -> bytes-empty () }
+z-rec = handle { f64-zeros (-3) } with { | raise Invalid-Length _ -> f64-zeros 0 }
 (clamped-nan != 0.0, f-rec, bytes-len u32-rec, f64-len z-rec)
 "#;
     assert_eq!(
@@ -1394,8 +1394,8 @@ SyncTag "sync-1"
 b = AsyncFetch "first"
 c = restart {
     raise (Need-Fix "bad-input")
-} {
-    | repair v -> v + bump 5
+} with {
+    | Repair v -> v + bump 5
 }
 d = AsyncFetch "second"
 (a, b, c, d)
@@ -1418,7 +1418,7 @@ d = AsyncFetch "second"
                 .push(format!("{}:{}", seq, eff.name()));
             if eff.is_condition() {
                 Some(Ok(ResumeSignal::InvokeRestart(
-                    "repair".into(),
+                    "Repair".into(),
                     Data::Integer(100),
                 )))
             } else if eff.name() == "AsyncFetch" {
@@ -1778,9 +1778,9 @@ fn learn_x_in_y_minutes_rust_crate_condition_restart_example() {
             .on_effect::<FetchSecret, String, _>(|req| Ok(format!("vault://{}", req.key_name)))
             .on_warning(|_eff| Ok(ResumeSignal::Value(Data::Unit)))
             .on_condition(move |eff| {
-                if !strict_prod && eff.restarts().iter().any(|r| r == "use-value") {
+                if !strict_prod && eff.restarts().iter().any(|r| r == "Use-Value") {
                     Some(Ok(ResumeSignal::InvokeRestart(
-                        "use-value".into(),
+                        "Use-Value".into(),
                         Data::Integer(8080),
                     )))
                 } else {

@@ -181,25 +181,28 @@ pub struct MatchArm<T, S> {
     pub body: T,
 }
 
-/// A single arm inside `handle <expr> { | <effect> <pattern> -> <body> }`.
+/// Which kind of signal a `handle` / `handler` arm intercepts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HandleArmKind<T> {
+    /// Generative algebraic effect arm (`| Ask-Config 'host' [if guard] -> body`).
+    Effect(T),
+    /// Condition arm (`| raise Invalid-Port { raw } [if guard] -> body` or `| raise _ -> body`).
+    Raise,
+    /// Advisory warning arm (`| warn Deprecated msg [if guard] -> body` or `| warn _ -> body`).
+    Warn,
+}
+
+/// A single arm inside `handle <expr> with [k] { | <arm> -> <body> }` or `handler [k] { ... }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandleArm<T, S> {
-    pub effect: T,
+    pub kind: HandleArmKind<T>,
     pub pattern: Spanned<Pattern<S>>,
+    /// Optional boolean guard (`| ... if cond -> body`) with explicit `k` in scope.
+    pub guard: Option<T>,
     pub body: T,
 }
 
-/// Lexically-bound capabilities injected into every `handle` arm body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HandleCapabilities<S> {
-    pub resume: S,
-    pub invoke_restart: S,
-    pub has_restart: S,
-    pub available_restarts: S,
-    pub decline: S,
-}
-
-/// A single recovery arm inside `restart <expr> { | <name> <pattern> -> <body> }`.
+/// A single recovery arm inside `restart <expr> with { | <Title-Kebab> [<pattern>] -> <body> }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RestartArm<T, S> {
     pub name: String,
@@ -335,19 +338,18 @@ pub enum Base<T, S> {
     /// runs LIFO on normal exit, runtime error, or aborted continuation /
     /// restart drop.
     Defer(Box<T>),
-    /// `restart <body> { | <name> <pat> -> <recovery> }` — install named
-    /// recovery strategies on the live stack.
+    /// `restart <body> with { | <Title-Kebab> [<pat>] -> <recovery> }` — install
+    /// named nominal recovery protocols on the live stack.
     Restart {
         body: Box<T>,
         arms: Vec<RestartArm<T, S>>,
     },
-    /// `handle <body> { | <eff> <pat> -> <arm_body> }` carrying the interned
-    /// capability symbols (`resume`, `invoke-restart`, `has-restart`,
-    /// `available-restarts`, `decline`) so `Hoister` binds them lexically.
+    /// `handle <body> with [k] { | <arm> [if <guard>] -> <arm_body> }` — install
+    /// a scoped effect/condition handler with optional explicit capability record `k`.
     Handle {
         body: Box<T>,
         arms: Vec<HandleArm<T, S>>,
-        caps: HandleCapabilities<S>,
+        cap_binding: Option<Spanned<S>>,
     },
 }
 
@@ -1078,32 +1080,30 @@ pub struct ScopedModule<T> {
     pub exports: Vec<(String, UniqueSymbol)>,
 }
 
-/// How a hoisted `handle` arm matches a raised effect or condition.
+/// How a hoisted `handle` arm matches a raised effect, condition, or warning.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HandleArmMatch<T> {
     /// Lexical algebraic effect binding (e.g. `Ask`, `m1.Read`), matched by
     /// generative `EffectId`.
     Effect(T),
-    /// Unbound nominal label (e.g. `Zero-Div`, `Malformed-Entry`), matched
-    /// against the built-in Condition/Warning protocol and unwrapped as
-    /// `Pattern::Label(name, inner)`.
-    ConditionLabel(String),
-    /// Catch-all `Condition` arm matching any condition or warning value.
-    AnyCondition,
-    /// Catch-all `Warning` arm matching only advisory warnings (`warn`).
-    AnyWarning,
+    /// Condition arm (`| raise <pat> [if <guard>] -> <body>`) matching any
+    /// raised condition payload against `pattern`.
+    Raise,
+    /// Advisory warning arm (`| warn <pat> [if <guard>] -> <body>`) matching
+    /// any warning payload against `pattern`.
+    Warn,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopedHandleArm<T> {
     pub matcher: HandleArmMatch<T>,
     pub pattern: Spanned<Pattern<UniqueSymbol>>,
+    pub guard: Option<T>,
     pub body: T,
 }
 
 /// Hoisted `handle` expression lowered into a scoped body thunk and a scoped
-/// `(raised_eff, payload, resume, invoke-restart, has-restart, available-restarts, decline)`
-/// dispatch closure.
+/// `(raised_eff, payload, cap_record, internal_decline)` dispatch closure.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopedHandle<T> {
     pub body: Box<T>,
@@ -1112,7 +1112,10 @@ pub struct ScopedHandle<T> {
     pub dispatch_scope: Scope,
     pub raised_eff_sym: UniqueSymbol,
     pub payload_sym: UniqueSymbol,
-    pub caps: HandleCapabilities<UniqueSymbol>,
+    /// Optional explicit capability record (`k`) bound by `with k`.
+    pub cap_sym: Option<UniqueSymbol>,
+    /// Hidden internal decline function used when no handler arm matches.
+    pub decline_sym: UniqueSymbol,
 }
 
 /// Hoisted `restart` expression lowered into a scoped body thunk and a scoped

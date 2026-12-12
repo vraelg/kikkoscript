@@ -4,7 +4,10 @@ use crate::{
     compiler::syntax::Syntax,
     construct::{
         symbol::SharedSymbol,
-        tree::{Base, BinOp, HandleArm, Lambda, MatchArm, RestartArm, Sugar, TypeExpr, AST, CST},
+        tree::{
+            Base, BinOp, HandleArm, HandleArmKind, Lambda, MatchArm, RestartArm, Sugar, TypeExpr,
+            AST, CST,
+        },
     },
 };
 
@@ -233,19 +236,33 @@ impl Desugarer {
                     })
                     .collect::<Result<Vec<_>, Syntax>>()?,
             },
-            Base::Handle { body, arms, caps } => Base::Handle {
+            Base::Handle {
+                body,
+                arms,
+                cap_binding,
+            } => Base::Handle {
                 body: Box::new(self.walk(*body)?),
                 arms: arms
                     .into_iter()
                     .map(|arm| {
+                        let kind = match arm.kind {
+                            HandleArmKind::Effect(e) => HandleArmKind::Effect(self.walk(e)?),
+                            HandleArmKind::Raise => HandleArmKind::Raise,
+                            HandleArmKind::Warn => HandleArmKind::Warn,
+                        };
+                        let guard = match arm.guard {
+                            Some(g) => Some(self.walk(g)?),
+                            None => None,
+                        };
                         Ok(HandleArm {
-                            effect: self.walk(arm.effect)?,
+                            kind,
                             pattern: arm.pattern,
+                            guard,
                             body: self.walk(arm.body)?,
                         })
                     })
                     .collect::<Result<Vec<_>, Syntax>>()?,
-                caps,
+                cap_binding,
             },
         })
     }

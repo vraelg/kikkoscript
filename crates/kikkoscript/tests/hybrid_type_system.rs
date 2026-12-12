@@ -400,22 +400,22 @@ f Qr{'bar'}
         "single regex pattern arm must NOT mark match over Regex exhaustive"
     );
 
-    // 7. Refutable `| Condition () -> ...` arm MUST NOT discharge `Condition`.
+    // 7. Refutable `| raise () -> ...` arm MUST NOT discharge `raise Div-Zero`.
     let refutable_cond_handle = r#"
 handle {
     raise (Div-Zero 1)
-} {
-    | Condition () -> 0
+} with {
+    | raise () -> 0
 }
 "#;
     let inferred = typecheck_with_prelude(src(refutable_cond_handle))
-        .expect("refutable Condition () handle still typechecks with residual Condition");
+        .expect("refutable `raise ()` handle still typechecks with residual condition");
     assert!(
         inferred
             .effects
             .iter()
-            .any(|e| e.name == "Condition"),
-        "refutable `Condition ()` arm must NOT statically discharge `Condition`, got effects: {:?}",
+            .any(|e| e.is_condition()),
+        "refutable `raise ()` arm must NOT statically discharge condition, got effects: {:?}",
         inferred.effects
     );
 }
@@ -435,10 +435,10 @@ run-pure = (f: (() -> Int / {})) -> f ()
 # Calling pure `/ {}` functions inside effectful blocks succeeds covariantly:
 with-ask = () -> {
     a = Ask ()
-    pure-inc a + pure-alt 0 + run-pure (() -> 10)
+    pure-inc a + pure-alt 0 + run-pure (do { 10 })
 }
-handle (with-ask ()) {
-    | Ask () -> resume 29
+handle (with-ask ()) with k {
+    | Ask () -> k.resume 29
 }
 "#;
     let inferred_pure = typecheck_with_prelude(src(closed_pure_ok))
@@ -462,7 +462,7 @@ bad 1
     let impure_arg_rejected = r#"
 effect Ask
 run-pure = (f: (() -> Int / {})) -> f ()
-run-pure (() -> Ask ())
+run-pure (do { Ask () })
 "#;
     assert!(
         typecheck_with_prelude(src(impure_arg_rejected)).is_err(),
@@ -474,18 +474,18 @@ run-pure (() -> Ask ())
 effect Ask
 effect Write
 
-only-ask = (f: (() -> Int / <Ask>)) -> handle (f ()) {
-    | Ask () -> resume 10
+only-ask = (f: (() -> Int / <Ask>)) -> handle (f ()) with k {
+    | Ask () -> k.resume 10
 }
-open-ask = (f: (() -> Int / <Ask | e>)) -> handle (f ()) {
-    | Ask () -> resume 20
+open-ask = (f: (() -> Int / <Ask | e>)) -> handle (f ()) with k {
+    | Ask () -> k.resume 20
 }
 
 pure-cb: (() -> Int / {}) = () -> 1
 a = only-ask pure-cb
-b = only-ask (() -> Ask ())
-c = handle (open-ask (() -> { Write "hi"; Ask () })) {
-    | Write _ -> resume ()
+b = only-ask (do { Ask () })
+c = handle (open-ask (do { Write "hi"; Ask () })) with k {
+    | Write _ -> k.resume ()
 }
 a + b + c
 "#;
@@ -497,10 +497,10 @@ a + b + c
     let exact_rejects_extra = r#"
 effect Ask
 effect Write
-only-ask = (f: (() -> Int / <Ask>)) -> handle (f ()) {
-    | Ask () -> resume 10
+only-ask = (f: (() -> Int / <Ask>)) -> handle (f ()) with k {
+    | Ask () -> k.resume 10
 }
-only-ask (() -> { Write "extra"; Ask () })
+only-ask (do { Write "extra"; Ask () })
 "#;
     assert!(
         typecheck_with_prelude(src(exact_rejects_extra)).is_err(),
@@ -511,8 +511,8 @@ only-ask (() -> { Write "extra"; Ask () })
     let named_row_var = r#"
 effect Ask
 apply-eff: (((Int -> Int / e), Int) -> Int / e) = (f, x) -> f x
-handle (apply-eff (n -> n + Ask (), 20)) {
-    | Ask () -> resume 22
+handle (apply-eff (n -> n + Ask (), 20)) with k {
+    | Ask () -> k.resume 22
 }
 "#;
     let inferred_named = typecheck_with_prelude(src(named_row_var))
@@ -533,9 +533,9 @@ use-pair = (a: (() -> Int / <Eff-A>), b: (() -> Int / <Eff-B>)) -> {
 }
 
 handle {
-    use-pair (() -> Eff-A (), () -> Eff-B ())
-} {
-    | Eff-A () -> resume 42
+    use-pair (do { Eff-A () }, do { Eff-B () })
+} with k {
+    | Eff-A () -> k.resume 42
 }
 "#;
     let inferred_isolated = typecheck_with_prelude(src(no_monomorphic_pollution))
@@ -553,8 +553,8 @@ handle {
 effect Eff-A
 effect Eff-B
 
-f-a = () -> Eff-A ()
-f-b = () -> Eff-B ()
+f-a = do { Eff-A () }
+f-b = do { Eff-B () }
 
 callbacks = [f-a, f-b]
 handle {
@@ -562,8 +562,8 @@ handle {
         | [first-cb, .._] -> first-cb ()
         | [] -> 0
     }
-} {
-    | Eff-A () -> resume 42
+} with k {
+    | Eff-A () -> k.resume 42
 }
 "#;
     let inferred = typecheck_with_prelude(src(list_element_union))
@@ -591,9 +591,9 @@ use-cb = (cb: Cb-B) -> {
 }
 
 handle {
-    use-cb (() -> Eff-B ())
-} {
-    | Eff-B () -> resume 7
+    use-cb (do { Eff-B () })
+} with k {
+    | Eff-B () -> k.resume 7
 }
 "#;
     let inferred_closed_u = typecheck_with_prelude(src(closed_union_no_conflation))
@@ -618,9 +618,9 @@ use-open = (cb: Open-B) -> {
 }
 
 handle {
-    use-open (() -> Eff-B ())
-} {
-    | Eff-B () -> resume 9
+    use-open (do { Eff-B () })
+} with k {
+    | Eff-B () -> k.resume 9
 }
 "#;
     let inferred_open_u = typecheck_with_prelude(src(open_union_no_conflation))

@@ -377,10 +377,10 @@ mod tests {
             None
         );
         let err = session
-            .eval("restart (10 / 0) { | use-zero _ -> 0 }", &mut out2)
+            .eval("restart (10 / 0) with { | Use-Zero _ -> 0 }", &mut out2)
             .expect_err("unhandled Zero-Div should format cleanly in REPL");
         assert!(
-            err.contains("Zero-Div") && err.contains("use-zero"),
+            err.contains("Zero-Div") && err.contains("Use-Zero"),
             "unexpected REPL condition error:\n{}",
             err
         );
@@ -392,12 +392,12 @@ mod tests {
         let mut out = Vec::new();
 
         // Define a session binding `fallback = 40` and trigger prelude `first []`
-        // (which signals `Empty-List` offering the `use-value` restart).
+        // (which signals `Empty-List` offering the `Use-Value` restart).
         assert_eq!(session.eval("fallback = 40", &mut out).unwrap(), None);
 
         let recovered = session
             .eval_interactive("first [] + 2", &mut out, |eff, snap| {
-                assert_eq!(eff.restarts(), &["use-value".to_string()]);
+                assert_eq!(eff.restarts(), &["Use-Value".to_string()]);
                 // Simulate the user typing `0 fallback` at the `restart>` prompt.
                 parse_restart_choice("0 fallback", eff.restarts(), snap).unwrap()
             })
@@ -423,7 +423,7 @@ mod tests {
         assert_eq!(session.type_of("count").unwrap(), "[a] -> Int");
         assert_eq!(
             session.type_of("first").unwrap(),
-            "[a] -> a / <Condition>"
+            "[a] -> a / <raise Empty-List>"
         );
 
         assert_eq!(session.eval("double = x -> x * 2", &mut out).unwrap(), None);

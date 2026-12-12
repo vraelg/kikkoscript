@@ -1380,15 +1380,15 @@ fn rounds_7_and_8_lexer_reader_hygiene_and_parser_control_heads() {
     );
 
     // 3. Round 8 (#16): macro hygiene on typed bindings (`tmp: Int = ...`) and
-    //    `restart` / `handle` arm heads (`| retry x -> ...`).
+    //    `restart` / `handle` arm heads (`| Retry x -> ...`).
     let macro_hyg = r#"
 macro with-tmp = [expr] -> quote {
     tmp: Int = $expr
     tmp + 1
 }
 macro with-retry = [body] -> quote {
-    restart $body {
-        | retry v -> v
+    restart $body with {
+        | Retry v -> v
     }
 }
 tmp = 100
@@ -1397,8 +1397,8 @@ b = handle {
     with-retry {
         raise (Fail 7)
     }
-} {
-    | Fail n -> invoke-restart ("retry", n * 6)
+} with k {
+    | raise Fail n -> k.restart (Retry (n * 6))
 }
 (tmp, a, b)
 "#;
@@ -1432,9 +1432,9 @@ f = (v: Int | String) -> match v {
     // 5. Round 8 (#18): decimal `1.0` inside `handle` pattern resolves to Float cleanly.
     let dec_handle = r#"
 effect Ask
-handle (Ask 1e0) {
-    | Ask 1.0 -> resume 42
-    | Ask _   -> resume 0
+handle (Ask 1e0) with k {
+    | Ask 1.0 -> k.resume 42
+    | Ask _   -> k.resume 0
 }
 "#;
     assert_eq!(host.eval_str(dec_handle).unwrap(), Data::Integer(42));
@@ -1488,8 +1488,8 @@ r1 = affine 20
 r2 = affine scale
 r3 = aliased-affine 10
 r4 = trip-plus 13
-r5 = handle (ask-biased 15) {
-    | math-mac.Ask-Bias () -> resume 12
+r5 = handle (ask-biased 15) with k {
+    | math-mac.Ask-Bias () -> k.resume 12
 }
 
 (math-mac.inside, r1, r2, r3, r4, r5, tmp, offset)

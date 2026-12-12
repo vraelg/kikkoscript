@@ -33,19 +33,19 @@ std = mod {
         # the same `scope` may return completely different types.
         fork = s thunk -> {
             mut slot = Task-Pending ()
-            tid = s.spawn (() -> {
+            tid = s.spawn (do {
                 handle {
                     res = thunk ()
                     slot := Task-Done res
                     ()
-                } {
-                    | Task-Cancelled () -> {
+                } with k {
+                    | raise Task-Cancelled () -> {
                         slot := Task-Cancelled-State ()
-                        decline ()
+                        k.decline ()
                     }
-                    | Condition err -> {
+                    | raise err -> {
                         slot := Task-Failed err
-                        decline ()
+                        k.decline ()
                     }
                 }
             })
@@ -96,17 +96,17 @@ std = mod {
                 handle {
                     thunk ()
                     Coop-Step-Done
-                } {
-                    | Task-Cancelled () -> Coop-Step-Aborted
-                    | Condition err     -> Coop-Step-Fail err
+                } with {
+                    | raise Task-Cancelled () -> Coop-Step-Aborted
+                    | raise err               -> Coop-Step-Fail err
                 }
-            } {
-                | Coop-Yield ()        -> Coop-Step-Yield (sig -> resume sig)
-                | Coop-Fork child      -> Coop-Step-Fork (child, tid -> resume tid)
-                | Coop-Wait tid        -> Coop-Step-Wait (tid, sig -> resume sig)
-                | Coop-Cancel tid      -> Coop-Step-Cancel (tid, sig -> resume sig)
-                | Coop-Park key        -> Coop-Step-Park (key, sig -> resume sig)
-                | Coop-Wake (key, all) -> Coop-Step-Wake (key, all, () -> resume ())
+            } with k {
+                | Coop-Yield ()        -> Coop-Step-Yield (sig -> k.resume sig)
+                | Coop-Fork child      -> Coop-Step-Fork (child, tid -> k.resume tid)
+                | Coop-Wait tid        -> Coop-Step-Wait (tid, sig -> k.resume sig)
+                | Coop-Cancel tid      -> Coop-Step-Cancel (tid, sig -> k.resume sig)
+                | Coop-Park key        -> Coop-Step-Park (key, sig -> k.resume sig)
+                | Coop-Wake (key, all) -> Coop-Step-Wake (key, all, () -> k.resume ())
             }
 
             mut next-sig = -2
@@ -239,8 +239,8 @@ std = mod {
                     drain-cancel-loop (k ())
                 }
             }
-            drain-cancel = step -> handle (drain-cancel-loop step) {
-                | Task-Cancelled () -> ()
+            drain-cancel = step -> handle (drain-cancel-loop step) with {
+                | raise Task-Cancelled () -> ()
             }
 
             cancel-by-id = target-id -> if set-has target-id done-ids then {
@@ -448,17 +448,17 @@ std = mod {
                         | Some _ -> ()
                     }
                     ()
-                } {
-                    | Task-Cancelled () -> {
+                } with k {
+                    | raise Task-Cancelled () -> {
                         cancelled-count := cancelled-count + 1
                         when (cancelled-count >= 2) {
                             s.wake-all done-sig
                         }
-                        decline ()
+                        k.decline ()
                     }
-                    | Condition _ -> match winner {
+                    | raise _ -> match winner {
                         | Some _ -> ()
-                        | None   -> decline ()
+                        | None   -> k.decline ()
                     }
                 }
             }

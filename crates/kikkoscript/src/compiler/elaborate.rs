@@ -140,8 +140,8 @@ fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>
 /// else
 ///   restart {
 ///     raise (Contract-Failed { contract: "<name>", value: val_sym })
-///   } {
-///     | use-value __fixed -> __fixed
+///   } with {
+///     | Use-Value __fixed -> __fixed
 ///   }
 /// ```
 fn build_contract_check_stmt(
@@ -197,7 +197,7 @@ fn build_contract_check_stmt(
             body: Box::new(raise_body),
             body_scope: Scope::new(),
             arms: vec![RestartArm {
-                name: "use-value".to_string(),
+                name: "Use-Value".to_string(),
                 pattern: Spanned::new(Pattern::Symbol(fixed_sym), span.clone()),
                 body: Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
             }],
@@ -768,18 +768,30 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
                 }),
                 span,
             ),
-            Base::Handle { body, arms, caps } => Spanned::new(
+            Base::Handle {
+                body,
+                arms,
+                cap_binding,
+            } => Spanned::new(
                 SST::Base(Base::Handle {
                     body: Box::new(rewrite_sst(*body, plan, next_sym)),
                     arms: arms
                         .into_iter()
                         .map(|a| crate::construct::tree::HandleArm {
-                            effect: rewrite_sst(a.effect, plan, next_sym),
+                            kind: match a.kind {
+                                crate::construct::tree::HandleArmKind::Effect(e) => {
+                                    crate::construct::tree::HandleArmKind::Effect(rewrite_sst(
+                                        e, plan, next_sym,
+                                    ))
+                                }
+                                other => other,
+                            },
                             pattern: a.pattern,
+                            guard: a.guard.map(|g| rewrite_sst(g, plan, next_sym)),
                             body: rewrite_sst(a.body, plan, next_sym),
                         })
                         .collect(),
-                    caps,
+                    cap_binding,
                 }),
                 span,
             ),
@@ -826,13 +838,15 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
                             other => other,
                         },
                         pattern: a.pattern,
+                        guard: a.guard.map(|g| rewrite_sst(g, plan, next_sym)),
                         body: rewrite_sst(a.body, plan, next_sym),
                     })
                     .collect(),
                 dispatch_scope: sh.dispatch_scope,
                 raised_eff_sym: sh.raised_eff_sym,
                 payload_sym: sh.payload_sym,
-                caps: sh.caps,
+                cap_sym: sh.cap_sym,
+                decline_sym: sh.decline_sym,
             }),
             span,
         ),
@@ -917,7 +931,8 @@ fn sst_references_sym(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             Base::Handle { body, arms, .. } => {
                 sst_references_sym(body, target)
                     || arms.iter().any(|a| {
-                        sst_references_sym(&a.effect, target)
+                        matches!(&a.kind, crate::construct::tree::HandleArmKind::Effect(e) if sst_references_sym(e, target))
+                            || a.guard.as_ref().is_some_and(|g| sst_references_sym(g, target))
                             || sst_references_sym(&a.body, target)
                     })
             }
@@ -928,6 +943,7 @@ fn sst_references_sym(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             sst_references_sym(&sh.body, target)
                 || sh.arms.iter().any(|a| {
                     matches!(&a.matcher, HandleArmMatch::Effect(e) if sst_references_sym(e, target))
+                        || a.guard.as_ref().is_some_and(|g| sst_references_sym(g, target))
                         || sst_references_sym(&a.body, target)
                 })
         }
@@ -1016,7 +1032,12 @@ fn substitute_sym(sst: &mut Spanned<SST>, from: UniqueSymbol, to: UniqueSymbol) 
             Base::Handle { body, arms, .. } => {
                 substitute_sym(body, from, to);
                 for a in arms {
-                    substitute_sym(&mut a.effect, from, to);
+                    if let crate::construct::tree::HandleArmKind::Effect(e) = &mut a.kind {
+                        substitute_sym(e, from, to);
+                    }
+                    if let Some(g) = &mut a.guard {
+                        substitute_sym(g, from, to);
+                    }
                     substitute_sym(&mut a.body, from, to);
                 }
             }
@@ -1028,6 +1049,9 @@ fn substitute_sym(sst: &mut Spanned<SST>, from: UniqueSymbol, to: UniqueSymbol) 
             for a in &mut sh.arms {
                 if let HandleArmMatch::Effect(e) = &mut a.matcher {
                     substitute_sym(e, from, to);
+                }
+                if let Some(g) = &mut a.guard {
+                    substitute_sym(g, from, to);
                 }
                 substitute_sym(&mut a.body, from, to);
             }
@@ -1244,8 +1268,13 @@ fn collect_scope_locals(
             Base::Handle { body, arms, .. } => {
                 collect_scope_locals(body, enclosing, scope);
                 for a in arms {
-                    collect_scope_locals(&a.effect, enclosing, scope);
+                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &a.kind {
+                        collect_scope_locals(eff, enclosing, scope);
+                    }
                     collect_pattern_locals(&a.pattern.item, enclosing, false, scope);
+                    if let Some(g) = &a.guard {
+                        collect_scope_locals(g, enclosing, scope);
+                    }
                     collect_scope_locals(&a.body, enclosing, scope);
                 }
             }
@@ -1339,16 +1368,18 @@ fn recompute_expr_refs(
             let mut dispatch_scope = Scope::new();
             dispatch_scope.locals.push(sh.raised_eff_sym);
             dispatch_scope.locals.push(sh.payload_sym);
-            dispatch_scope.locals.push(sh.caps.resume);
-            dispatch_scope.locals.push(sh.caps.invoke_restart);
-            dispatch_scope.locals.push(sh.caps.has_restart);
-            dispatch_scope.locals.push(sh.caps.available_restarts);
-            dispatch_scope.locals.push(sh.caps.decline);
+            if let Some(cap_sym) = sh.cap_sym {
+                dispatch_scope.locals.push(cap_sym);
+            }
+            dispatch_scope.locals.push(sh.decline_sym);
             for arm in &sh.arms {
                 if let HandleArmMatch::Effect(eff) = &arm.matcher {
                     collect_scope_locals(eff, child_enclosing, &mut dispatch_scope);
                 }
                 collect_pattern_locals(&arm.pattern.item, child_enclosing, false, &mut dispatch_scope);
+                if let Some(g) = &arm.guard {
+                    collect_scope_locals(g, child_enclosing, &mut dispatch_scope);
+                }
                 collect_scope_locals(&arm.body, child_enclosing, &mut dispatch_scope);
             }
             let mut dispatch_enclosing = child_enclosing.clone();
@@ -1359,6 +1390,9 @@ fn recompute_expr_refs(
             for arm in &mut sh.arms {
                 if let HandleArmMatch::Effect(eff) = &mut arm.matcher {
                     recompute_expr_refs(eff, child_enclosing, &dispatch_enclosing, &mut dispatch_refs);
+                }
+                if let Some(g) = &mut arm.guard {
+                    recompute_expr_refs(g, child_enclosing, &dispatch_enclosing, &mut dispatch_refs);
                 }
                 recompute_expr_refs(
                     &mut arm.body,
@@ -1505,7 +1539,12 @@ fn recompute_expr_refs(
             Base::Handle { body, arms, .. } => {
                 recompute_expr_refs(body, enclosing, child_enclosing, refs);
                 for a in arms {
-                    recompute_expr_refs(&mut a.effect, enclosing, child_enclosing, refs);
+                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &mut a.kind {
+                        recompute_expr_refs(eff, enclosing, child_enclosing, refs);
+                    }
+                    if let Some(g) = &mut a.guard {
+                        recompute_expr_refs(g, enclosing, child_enclosing, refs);
+                    }
                     recompute_expr_refs(&mut a.body, enclosing, child_enclosing, refs);
                 }
             }
