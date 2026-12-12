@@ -109,4 +109,4 @@
   - `RUSTFLAGS='-D warnings' cargo check -j 2 -p kikkoscript --no-default-features` -> passed.
   - `RUSTFLAGS='-D warnings' cargo bench --no-run -p kikkoscript` -> passed.
   - `kk test` on `docs/learn-kikkoscript-in-y-minutes.md` (19 passed, 1 ignored), `docs/bidirectional-types.md` (1 passed), and `docs/reference.md` (10 passed) -> all passed.
-  - `timeout 300 nix flake check --max-jobs 1 --cores 2` -> executed after commit to verify clean reproducible Nix build and check suite.
+  - `timeout 300 nix flake check --max-jobs 1 --cores 2` -> exited `0` (`aarch64-linux`, full workspace tests + both `#![no_std]` checks + offline `cargo bench --no-run` + clean binary install).

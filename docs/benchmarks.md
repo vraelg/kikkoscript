@@ -25,7 +25,7 @@ Checked statically at runtime in every benchmark invocation and test suite:
 
 ## Baseline Measurements (Release Profile)
 
-Measured on Linux x86_64 via `cargo bench -p kikkoscript --bench vm_bench` (optimized release profile):
+Measured on Linux aarch64 via `cargo bench -p kikkoscript --bench vm_bench` (optimized release profile):
 
 | Benchmark | Iterations | Time / Iter | Throughput | Notes |
 | --- | ---: | ---: | ---: | --- |
