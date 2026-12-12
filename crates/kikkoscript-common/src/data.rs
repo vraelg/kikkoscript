@@ -178,6 +178,9 @@ pub enum Builtin {
     IsBytes,
     IsFloatArray,
     IsRegex,
+    /// Internal curried helper backing `err.try-restart <Label> <fallback>` on
+    /// handler capability records (pre-bound with invoker + restart checker).
+    TryRestart,
 }
 
 impl Builtin {
@@ -447,6 +450,7 @@ impl Builtin {
             Builtin::IsBytes => "is-bytes",
             Builtin::IsFloatArray => "is-f64-array",
             Builtin::IsRegex => "is-regex",
+            Builtin::TryRestart => "try-restart",
         }
     }
 
@@ -454,6 +458,9 @@ impl Builtin {
     #[inline]
     pub const fn arity(self) -> usize {
         match self {
+            // Arity 4 (internal pre-bound handler capability)
+            Builtin::TryRestart => 4,
+
             // Arity 3 (curried data-last)
             Builtin::MapAssoc
             | Builtin::StrReplace

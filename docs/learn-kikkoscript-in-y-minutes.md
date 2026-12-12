@@ -422,46 +422,58 @@ assert-eq (total, final-state) (40, 31)
 
 ---
 
-## 8. Common Lisp Conditions, Restarts & Go-Style LIFO `defer`
+## 8. Common Lisp Conditions, Restarts & Top-of-Block Phasers (`on-restart`, `on-raise`, `defer`)
 
 Exceptions unwind the stack *before* the caller can inspect the problem.
 Like **Common Lisp** (`restart-case` / `handler-bind`), KikkoScript separates
-low-level **mechanism** (`restart <expr> with { | Name ... }` offers nominal
+low-level **mechanism** (`on-restart { | Name ... }` offers nominal
 `Title-Kebab` recovery strategies; `raise` and advisory `warn` signal problems
 tracked individually in the effect row as `<raise Label>` / `<warn Label>`) from
-high-level **policy** (`handle <expr> with [k] { | raise ... }` chooses
-`k.restart`, `k.decline ()`, or direct abort, with full `if` guard support).
+high-level **policy** (`on-raise [err] { | ... }` at the top of a `{ ... }` block
+chooses `err.restart`, `err.try-restart`, `err.decline ()`, or direct abort,
+with full `if` guard support and zero extra wrapper nesting).
 Like **Go**, `defer` runs cleanups in LIFO order — even when a handler aborts
 or invokes a restart:
 
 ```kk
-# Low-level parser offers two nominal recovery mechanisms without picking a policy
-parse-port: (String -> Int / <raise Invalid-Port>) = raw -> restart (match parse-int raw {
-    | Ok n  -> n
-    | Err _ -> raise (Invalid-Port { raw })
-}) with {
-    | Use-Value fallback -> fallback
-    | Skip               -> -1
+# Low-level parser declares recovery mechanisms flat at the top of its block
+parse-port: (String -> Int / <raise Invalid-Port>) = raw -> {
+    on-restart {
+        | Use-Value fallback -> fallback
+        | Skip               -> -1
+    }
+    match parse-int raw {
+        | Ok n  -> n
+        | Err _ -> raise (Invalid-Port { raw })
+    }
 }
 
 # Policy 1: patch bad entries in place without unwinding `map`
-defaulted = handle (map parse-port ['80', 'oops', '443']) with k {
-    | raise Invalid-Port _ if k.has-restart Use-Value -> k.restart (Use-Value 8080)
-    | raise Invalid-Port _                            -> []
+defaulted = {
+    on-raise err {
+        | Invalid-Port _ -> err.try-restart (Use-Value 8080) []
+    }
+    map parse-port ['80', 'oops', '443']
 }
 assert-eq defaulted [80, 8080, 443]
 
 # Policy 2: skip bad entries with a nullary nominal restart, then filter sentinels
-skipped = handle (map parse-port ['80', 'oops', '443']) with k {
-    | raise Invalid-Port _ -> k.restart Skip
+skipped = {
+    on-raise err {
+        | Invalid-Port _ -> err.restart Skip
+    }
+    map parse-port ['80', 'oops', '443']
 } |> filter (p -> p >= 0)
 assert-eq skipped [80, 443]
 
-# First-class prelude handler + `do { ... }` thunk + LIFO `defer` on abort
+# Prelude handler + `do { ... }` thunk + LIFO `defer` on abort
 assert-eq (do { first [] } |> with-default 99) 99
 
 mut log = []
-caught = handle {
+caught = {
+    on-raise {
+        | Stop msg -> msg
+    }
     defer (log := [..log, 'outer'])
     inner = do {
         defer (log := [..log, 'inner'])
@@ -469,8 +481,6 @@ caught = handle {
         'unreachable'
     }
     inner ()
-} with {
-    | raise Stop msg -> msg
 }
 assert-eq (caught, log) ('halted', ['inner', 'outer'])
 ```

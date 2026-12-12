@@ -589,6 +589,10 @@ fn is_prefix_position(prev: Option<&RawToken<'_>>) -> bool {
                     | "handle"
                     | "handler"
                     | "restart"
+                    | "on-restart"
+                    | "on-raise"
+                    | "on-warn"
+                    | "on-effect"
                     | "mut"
                     | "in"
             ),

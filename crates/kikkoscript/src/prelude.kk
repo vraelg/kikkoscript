@@ -198,27 +198,36 @@ product = nums -> reduce (acc n -> acc * n) 1 nums
 
 # --- Condition-First Partial Accessors (with Named Restarts) -----------------
 
-first = coll -> restart (match coll {
-    | [item, .._] -> item
-    | []          -> raise (Empty-List {
-        op: "first",
-        message: "Cannot take `first` of an empty list",
-    })
-}) with {
-    | Use-Value value -> value
+first = coll -> {
+    on-restart {
+        | Use-Value value -> value
+    }
+    match coll {
+        | [item, .._] -> item
+        | []          -> raise (Empty-List {
+            op: "first",
+            message: "Cannot take `first` of an empty list",
+        })
+    }
 }
 
-rest = coll -> restart (match coll {
-    | [_, ..tail-items] -> tail-items
-    | []                -> raise (Empty-List {
-        op: "rest",
-        message: "Cannot take `rest` of an empty list",
-    })
-}) with {
-    | Use-Value value -> value
+rest = coll -> {
+    on-restart {
+        | Use-Value value -> value
+    }
+    match coll {
+        | [_, ..tail-items] -> tail-items
+        | []                -> raise (Empty-List {
+            op: "rest",
+            message: "Cannot take `rest` of an empty list",
+        })
+    }
 }
 
-nth = index coll -> restart ({
+nth = index coll -> {
+    on-restart {
+        | Use-Value value -> value
+    }
     go = (remaining-idx, remaining) -> match remaining {
         | [] -> raise (Index-Out-Of-Bounds {
             index: index,
@@ -236,8 +245,6 @@ nth = index coll -> restart ({
         })
     else
         go (index, coll)
-}) with {
-    | Use-Value value -> value
 }
 
 # --- Option & Result Predicates & Helpers ------------------------------------
@@ -278,18 +285,21 @@ unwrap-or = fallback value -> match value {
     | _          -> fallback
 }
 
-unwrap = value -> restart (match value {
-    | Some inner -> inner
-    | Ok inner   -> inner
-    | None       -> raise (Unwrap-None {
-        message: "Called `unwrap` on `None`",
-    })
-    | Err reason -> raise (Unwrap-Err {
-        error: reason,
-        message: "Called `unwrap` on `Err`",
-    })
-}) with {
-    | Use-Value replacement -> replacement
+unwrap = value -> {
+    on-restart {
+        | Use-Value replacement -> replacement
+    }
+    match value {
+        | Some inner -> inner
+        | Ok inner   -> inner
+        | None       -> raise (Unwrap-None {
+            message: "Called `unwrap` on `None`",
+        })
+        | Err reason -> raise (Unwrap-Err {
+            error: reason,
+            message: "Called `unwrap` on `Err`",
+        })
+    }
 }
 
 map-option = transform opt -> match opt {
@@ -341,26 +351,35 @@ list-sort = coll -> list-sort-by (a b -> a <= b) coll
 
 # Runs `thunk ()`; if any condition is signaled, invokes its `Use-Value`
 # restart with `fallback` when available, or returns `fallback` directly.
-with-default = fallback -> handler k {
-    | raise _ -> if k.has-restart Use-Value then
-        k.restart (Use-Value fallback)
-    else
-        fallback
+with-default = fallback thunk -> {
+    on-raise err {
+        | _ -> err.try-restart (Use-Value fallback) fallback
+    }
+    thunk ()
 }
 
 # Evaluates `thunk ()` and converts any signaled condition into `Err cond`.
-try-condition = thunk -> handle (Ok (thunk ())) with {
-    | raise cond -> Err cond
+try-condition = thunk -> {
+    on-raise {
+        | cond -> Err cond
+    }
+    Ok (thunk ())
 }
 
 # Silences advisory warnings without interfering with serious conditions.
-ignore-warnings = handler k {
-    | warn _ -> k.resume ()
+ignore-warnings = thunk -> {
+    on-warn w {
+        | _ -> w.resume ()
+    }
+    thunk ()
 }
 
 # Promotes every advisory `warn` into a serious `raise` condition.
-strict-warnings = handler {
-    | warn warning -> raise warning
+strict-warnings = thunk -> {
+    on-warn {
+        | warning -> raise warning
+    }
+    thunk ()
 }
 
 # Composes an inner handler with an outer handler in data-last pipeline order:
@@ -370,11 +389,12 @@ then-handle = outer inner thunk -> outer (do { inner thunk })
 # Evaluates `thunk ()`, returning `(result, collected-warnings)` purely with
 # zero mutable variables via delimited-continuation state passing.
 collect-warnings = thunk -> {
-    runner = handle {
+    runner = {
+        on-warn w {
+            | warning -> acc -> (w.resume ()) [..acc, warning]
+        }
         val = thunk ()
         acc -> (val, acc)
-    } with k {
-        | warn warning -> acc -> (k.resume ()) [..acc, warning]
     }
     runner []
 }
@@ -391,12 +411,13 @@ modify-state = update -> State-Put (update (State-Get ()))
 # Runs a pure stateful computation `run-state init thunk` with zero `mut`
 # bindings, returning `(result, final-state)`.
 run-state = init thunk -> {
-    runner = handle {
+    runner = {
+        on-effect k {
+            | State-Get ()         -> state -> (k.resume state) state
+            | State-Put next-state -> _     -> (k.resume ()) next-state
+        }
         result = thunk ()
         state -> (result, state)
-    } with k {
-        | State-Get ()         -> state -> (k.resume state) state
-        | State-Put next-state -> _     -> (k.resume ()) next-state
     }
     runner init
 }
@@ -478,31 +499,34 @@ str-repeat = count text -> {
 
 # Signals `Assertion-Failed` (with a `Continue` restart) if `cond` is `False`.
 assert = cond message -> when (not cond) {
-    restart (raise (Assertion-Failed { message: message })) with {
+    on-restart {
         | Continue -> ()
     }
+    raise (Assertion-Failed { message: message })
 }
 
 # Signals `Assertion-Failed` with structured `actual` / `expected` fields when
 # `actual != expected`.
 assert-eq = actual expected -> when (actual != expected) {
-    restart (raise (Assertion-Failed {
+    on-restart {
+        | Continue -> ()
+    }
+    raise (Assertion-Failed {
         actual: actual,
         expected: expected,
         message: "Assertion failed: values are not equal",
-    })) with {
-        | Continue -> ()
-    }
+    })
 }
 
 # Asserts that evaluating `thunk ()` signals a condition (useful for testing
 # custom conditions and error paths).
 assert-raises = thunk message -> {
-    caught = handle {
+    caught = {
+        on-raise {
+            | _ -> True
+        }
         thunk ()
         False
-    } with {
-        | raise _ -> True
     }
     assert caught message
 }

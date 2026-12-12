@@ -129,7 +129,7 @@
       "patterns": [
         {
           "name": "keyword.control.kikkoscript",
-          "match": "\\b(?:if|then|else|match|with|handle|handler|restart|raise|warn|defer|while|for|in|do)\\b"
+          "match": "\\b(?:if|then|else|match|with|handle|handler|restart|on-restart|on-raise|on-warn|on-effect|raise|warn|defer|while|for|in|do)\\b"
         },
         {
           "name": "keyword.declaration.kikkoscript",

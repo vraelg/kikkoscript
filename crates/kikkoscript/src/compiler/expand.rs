@@ -1451,27 +1451,47 @@ fn collect_binders_in_seq(seq: &[RawTree], binders: &mut HashSet<String>) {
             && idx > 0
             && matches!(&seq[idx - 1].kind, RawKind::Iden { name, .. } if name == "mod");
         // Detect the trailing arm block of `handle <body...> with [k] { ... }`,
-        // `handler [k] { ... }`, or `restart <body...> with { ... }` so effect
-        // paths (`io.Read`) and restart labels (`Use-Value`) are never mistaken
-        // for local pattern binders, while any explicit capability binder `k`
-        // IS hygienically alpha-renamed if macro-origin.
+        // `handler [k] { ... }`, `restart <body...> with { ... }`, `on-effect`,
+        // or `on-restart` so effect paths (`io.Read`) and restart labels
+        // (`Use-Value`) are never mistaken for local pattern binders, while any
+        // explicit capability binder (`k` / `err`) IS hygienically alpha-renamed
+        // if macro-origin.
         let is_handle_or_restart_arms = matches!(item.kind, RawKind::Block(_))
             && idx > 0
             && seq[..idx].iter().any(|t| {
                 matches!(
                     &t.kind,
-                    RawKind::Iden { name, .. } if matches!(name.as_str(), "handle" | "handler" | "restart")
+                    RawKind::Iden { name, .. }
+                        if matches!(
+                            name.as_str(),
+                            "handle" | "handler" | "restart" | "on-effect" | "on-restart"
+                        )
                 )
             })
             && matches!(&item.kind, RawKind::Block(lines) if lines.iter().any(|l| find_op(&l.item, "->").is_some()));
 
-        if is_handle_or_restart_arms {
+        let is_condition_phaser_arms = matches!(item.kind, RawKind::Block(_))
+            && idx > 0
+            && seq[..idx].iter().any(|t| {
+                matches!(
+                    &t.kind,
+                    RawKind::Iden { name, .. } if matches!(name.as_str(), "on-raise" | "on-warn")
+                )
+            })
+            && matches!(&item.kind, RawKind::Block(lines) if lines.iter().any(|l| find_op(&l.item, "->").is_some()));
+
+        if is_handle_or_restart_arms || is_condition_phaser_arms {
             if let RawKind::Iden {
                 name,
                 is_macro_origin: true,
             } = &seq[idx - 1].kind
             {
-                if !is_non_renameable(name) {
+                if !is_non_renameable(name)
+                    && !matches!(
+                        name.as_str(),
+                        "on-restart" | "on-raise" | "on-warn" | "on-effect"
+                    )
+                {
                     binders.insert(name.clone());
                 }
             }

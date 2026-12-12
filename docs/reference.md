@@ -121,27 +121,32 @@ assert-eq (describe 7) "int:7"
 
 ## 7. Algebraic Effects, Conditions, and Restarts
 
-- **Effects**: Declared with `effect Name : ArgType -> ReturnType` (or `effect Name` for polymorphic host effects). Calling `Name arg` yields to the nearest enclosing `handle ... with [k] { ... }` or to the Rust `Host`.
+- **Effects**: Declared with `effect Name : ArgType -> ReturnType` (or `effect Name` for polymorphic host effects). Calling `Name arg` yields to the nearest enclosing `on-effect` / `handle` block or to the Rust `Host`.
 - **Effect Rows**: Inferred automatically in function signatures (`[a] -> a / <raise Empty-List>`). Pure functions carry an empty effect row.
-- **Conditions (`raise`) and Warnings (`warn`)**:
-  - `raise (Label payload)` signals a recoverable condition; `restart expr with { | Restart-Name arg -> recovery }` installs named restarts without unwinding the stack.
-  - `handle body with k { | raise pat -> ... }` inspects the condition; `k.resume val` resumes the continuation, `k.has-restart Name` checks active restarts, `k.restart (Name arg)` invokes a restart, and `k.decline ()` passes to an outer handler.
-  - `handler [k] { ... }` creates a reusable first-class handler function applied to a thunk (`(_ -> expr) |> my-handler`).
-  - `warn (Label payload)` emits an advisory warning that auto-resumes with `()` if unhandled.
+- **Top-of-Block Declarative Phasers (Canonical Style)**: Placed strictly at the top of an enclosing `{ ... }` block (before regular statements) so the happy path stays flat:
+  - `on-restart { | Restart-Name [pat] -> recovery }` installs named recovery strategies without unwinding the stack.
+  - `on-raise [err] { | pat [if guard] -> ... }` handles signaled `raise` conditions directly without repeating `raise` on every arm.
+  - `on-warn [err] { | pat [if guard] -> ... }` handles advisory `warn` signals (which auto-resume with `()` if unhandled).
+  - `on-effect [k] { | Eff-Name [pat] [if guard] -> ... }` handles custom algebraic effects.
+  - Binding an explicit handle (`err` / `k`) provides `{ resume, restart, try-restart, has-restart, restarts, decline }`. Calling `err.try-restart (Use-Value v) fallback` invokes `Use-Value` if active on the live restart stack, or returns `fallback` without crashing if not active.
+- **Inline Expression Forms**: `handle <expr> with [k] { ... }`, `handler [k] { ... }`, and `restart <expr> with { ... }` remain available when an inline expression form is preferred.
 
 ```kk
-safe-div = (a, b) ->
-    restart (if b == 0 then raise (Zero-Div a) else a / b) with {
+safe-div = (a, b) -> {
+    on-restart {
         | Use-Value v -> v
     }
-
-with-fallback = fallback -> handler k {
-    | raise (Zero-Div _) ->
-        if k.has-restart Use-Value then k.restart (Use-Value fallback)
-        else fallback
+    if b == 0 then raise (Zero-Div a) else a / b
 }
 
-assert-eq ((_ -> safe-div (10, 0)) |> with-fallback 0) 0
+with-fallback = fallback thunk -> {
+    on-raise err {
+        | Zero-Div _ -> err.try-restart (Use-Value fallback) fallback
+    }
+    thunk ()
+}
+
+assert-eq (with-fallback 0 (do { safe-div (10, 0) })) 0
 ```
 
 ## 8. Modules and Imports (`mod` / `use`)

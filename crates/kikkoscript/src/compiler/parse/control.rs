@@ -706,6 +706,431 @@ impl Parser {
         let span = Span::combine(&kw_span, &expr.span);
         Ok(Spanned::new(AST::Base(Base::Defer(Box::new(expr))), span))
     }
+}
+
+/// Top-of-block declarative control phaser (`on-restart`, `on-raise`,
+/// `on-warn`, `on-effect`) lowered inside [`Parser::parse_block`] into nested
+/// [`Base::Restart`] and [`Base::Handle`] AST nodes.
+pub(super) enum BlockPhaser {
+    Restart {
+        kw_name: &'static str,
+        kw_span: Span,
+        arms: Vec<RestartArm<Spanned<AST>, SharedSymbol>>,
+    },
+    Handle {
+        kw_name: &'static str,
+        kw_span: Span,
+        cap_binding: Option<Spanned<SharedSymbol>>,
+        arms: Vec<HandleArm<Spanned<AST>, SharedSymbol>>,
+    },
+}
+
+impl BlockPhaser {
+    pub(super) fn kw_name(&self) -> &'static str {
+        match self {
+            BlockPhaser::Restart { kw_name, .. } | BlockPhaser::Handle { kw_name, .. } => kw_name,
+        }
+    }
+
+    pub(super) fn kw_span(&self) -> &Span {
+        match self {
+            BlockPhaser::Restart { kw_span, .. } | BlockPhaser::Handle { kw_span, .. } => kw_span,
+        }
+    }
+}
+
+impl Parser {
+    /// Returns the phaser keyword if `line` begins with a declarative block
+    /// phaser (`on-restart`, `on-raise`, `on-warn`, or `on-effect`).
+    ///
+    /// Context-sensitive: `{ on-raise: 1 }`, `rec.on-raise`, or assignments
+    /// `on-raise = ...` are not treated as phasers.
+    pub(super) fn block_phaser_keyword(line: &[Spanned<TokenTree>]) -> Option<&'static str> {
+        let TokenTree::Iden(kw) = &line.first()?.item else {
+            return None;
+        };
+        let kw_static: &'static str = match kw.as_str() {
+            "on-restart" => "on-restart",
+            "on-raise" => "on-raise",
+            "on-warn" => "on-warn",
+            "on-effect" => "on-effect",
+            _ => return None,
+        };
+        match line.get(1) {
+            None => Some(kw_static),
+            Some(tok) => match &tok.item {
+                TokenTree::Block(_) => Some(kw_static),
+                TokenTree::Iden(_) if kw_static != "on-restart" => {
+                    if line
+                        .get(2)
+                        .is_some_and(|t| matches!(t.item, TokenTree::Block(_)))
+                    {
+                        Some(kw_static)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Parses one top-of-block declarative phaser statement (`on-restart`,
+    /// `on-raise`, `on-warn`, or `on-effect`).
+    pub(super) fn parse_block_phaser(
+        &mut self,
+        line: &[Spanned<TokenTree>],
+    ) -> Result<BlockPhaser, Syntax> {
+        let kw_span = line[0].span.clone();
+        let kw_name = Self::block_phaser_keyword(line).expect("checked by caller");
+        let mut idx = 1usize;
+
+        match kw_name {
+            "on-restart" => {
+                if idx >= line.len() || !matches!(line[idx].item, TokenTree::Block(_)) {
+                    let err_span = line
+                        .get(idx)
+                        .map(|t| t.span.clone())
+                        .unwrap_or_else(|| kw_span.clone());
+                    return Err(Syntax::error(
+                        "Expected a `{ | Restart-Label ... -> ... }` block after `on-restart`",
+                        &err_span,
+                    ));
+                }
+                let block_span = line[idx].span.clone();
+                let arm_lines = match &line[idx].item {
+                    TokenTree::Block(ls) => ls,
+                    _ => unreachable!(),
+                };
+                idx += 1;
+                if idx < line.len() {
+                    return Err(Syntax::error(
+                        "Place the protected body on the lines following `on-restart { ... }`",
+                        &line[idx].span,
+                    ));
+                }
+                let arms = self.parse_restart_arms(arm_lines, &block_span, "on-restart")?;
+                Ok(BlockPhaser::Restart {
+                    kw_name,
+                    kw_span,
+                    arms,
+                })
+            }
+            "on-raise" | "on-warn" => {
+                let (cap_binding, block_lines, block_span) =
+                    self.parse_phaser_cap_and_block(line, &mut idx, &kw_span, kw_name)?;
+                if idx < line.len() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Place the protected body on the lines following `{} {{ ... }}`",
+                            kw_name
+                        ),
+                        &line[idx].span,
+                    ));
+                }
+                let is_warn = kw_name == "on-warn";
+                let arms =
+                    self.parse_condition_phaser_arms(block_lines, &block_span, is_warn, kw_name)?;
+                Ok(BlockPhaser::Handle {
+                    kw_name,
+                    kw_span,
+                    cap_binding,
+                    arms,
+                })
+            }
+            "on-effect" => {
+                let (cap_binding, block_lines, block_span) =
+                    self.parse_phaser_cap_and_block(line, &mut idx, &kw_span, kw_name)?;
+                if idx < line.len() {
+                    return Err(Syntax::error(
+                        "Place the protected body on the lines following `on-effect { ... }`",
+                        &line[idx].span,
+                    ));
+                }
+                let arms = self.parse_handle_arms(block_lines, &block_span)?;
+                Ok(BlockPhaser::Handle {
+                    kw_name,
+                    kw_span,
+                    cap_binding,
+                    arms,
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn parse_phaser_cap_and_block<'a>(
+        &mut self,
+        trees: &'a [Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        head_span: &Span,
+        form_name: &str,
+    ) -> Result<
+        (
+            Option<Spanned<SharedSymbol>>,
+            &'a [Spanned<Vec<Spanned<TokenTree>>>],
+            Span,
+        ),
+        Syntax,
+    > {
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                &format!(
+                    "Expected a `{{ ... }}` handler block (or `err {{ ... }}`) after `{}`",
+                    form_name
+                ),
+                head_span,
+            ));
+        }
+
+        let cap_binding = if let TokenTree::Iden(cap_name) = &trees[*trees_idx].item {
+            if ResIden::try_new(cap_name).is_some()
+                || matches!(
+                    cap_name.as_str(),
+                    "then" | "else" | "and" | "or" | "with" | "do" | "_"
+                )
+            {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot use keyword `{}` as handler capability name (e.g. `{} err {{ ... }}`)",
+                        cap_name, form_name
+                    ),
+                    &trees[*trees_idx].span,
+                ));
+            }
+            let cap_span = trees[*trees_idx].span.clone();
+            let cap_sym = self.intern_symbol(cap_name);
+            *trees_idx += 1;
+            Some(Spanned::new(cap_sym, cap_span))
+        } else {
+            None
+        };
+
+        if *trees_idx >= trees.len() || !matches!(trees[*trees_idx].item, TokenTree::Block(_)) {
+            let err_span = trees
+                .get(*trees_idx)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| head_span.clone());
+            return Err(Syntax::error(
+                &format!(
+                    "Expected a `{{ ... }}` handler arm block after `{}`",
+                    form_name
+                ),
+                &err_span,
+            ));
+        }
+
+        let block_span = trees[*trees_idx].span.clone();
+        let lines = match &trees[*trees_idx].item {
+            TokenTree::Block(lines) => lines.as_slice(),
+            _ => unreachable!(),
+        };
+        *trees_idx += 1;
+        Ok((cap_binding, lines, block_span))
+    }
+
+    fn parse_condition_phaser_arms(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        block_span: &Span,
+        is_warn: bool,
+        form_name: &str,
+    ) -> Result<Vec<HandleArm<Spanned<AST>, SharedSymbol>>, Syntax> {
+        let redundant_kw = if is_warn { "warn" } else { "raise" };
+        let mut arms = Vec::new();
+        for line in lines {
+            for mut slice in split_arms_on_bar(&line.item) {
+                if let Some(last) = slice.last() {
+                    if matches!(&last.item, TokenTree::Op(op) if op == ",") {
+                        slice = &slice[..slice.len() - 1];
+                    }
+                }
+                if slice.is_empty() {
+                    continue;
+                }
+
+                let arrow_idx = slice
+                    .iter()
+                    .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "->"))
+                    .ok_or_else(|| {
+                        let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
+                        Syntax::error(
+                            &format!("Expected `pattern -> body` inside `{}` arm", form_name),
+                            &span,
+                        )
+                    })?;
+
+                let lhs = &slice[..arrow_idx];
+                let rhs = &slice[arrow_idx + 1..];
+                if lhs.is_empty() || rhs.is_empty() {
+                    let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
+                    return Err(Syntax::error(
+                        &format!("Expected `pattern -> body` inside `{}` arm", form_name),
+                        &span,
+                    ));
+                }
+
+                // Optional `if <guard>` strictly before `->`.
+                let (pat_slice, guard) = if let Some(if_idx) = lhs
+                    .iter()
+                    .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if"))
+                {
+                    if if_idx == 0 {
+                        return Err(Syntax::error(
+                            &format!("Expected a pattern before `if` guard in `{}` arm", form_name),
+                            &lhs[0].span,
+                        ));
+                    }
+                    if if_idx + 1 >= lhs.len() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Expected a boolean guard expression between `if` and `->` in `{}` arm",
+                                form_name
+                            ),
+                            &lhs[if_idx].span,
+                        ));
+                    }
+                    let g = self.expr(&lhs[if_idx + 1..], &mut 0, Prec::None)?;
+                    (&lhs[..if_idx], Some(g))
+                } else {
+                    (lhs, None)
+                };
+
+                if matches!(&pat_slice[0].item, TokenTree::Iden(s) if s == redundant_kw) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Inside `{}`, match the condition pattern directly without repeating `{}` (e.g. `| Empty-List -> ...`)",
+                            form_name, redundant_kw
+                        ),
+                        &pat_slice[0].span,
+                    ));
+                }
+
+                let pattern = if pat_slice.len() == 1 {
+                    if let TokenTree::Label(label_name) = &pat_slice[0].item {
+                        Spanned::new(
+                            Pattern::Label(
+                                label_name.clone(),
+                                Box::new(Spanned::new(Pattern::Wildcard, pat_slice[0].span.clone())),
+                            ),
+                            pat_slice[0].span.clone(),
+                        )
+                    } else {
+                        let pat_ast = self.expr(pat_slice, &mut 0, Prec::None)?;
+                        self.ast_to_pattern(pat_ast)?
+                    }
+                } else {
+                    let pat_ast = self.expr(pat_slice, &mut 0, Prec::None)?;
+                    self.ast_to_pattern(pat_ast)?
+                };
+
+                let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
+                arms.push(HandleArm {
+                    kind: if is_warn {
+                        HandleArmKind::Warn
+                    } else {
+                        HandleArmKind::Raise
+                    },
+                    pattern,
+                    guard,
+                    body: arm_body,
+                });
+            }
+        }
+
+        if arms.is_empty() {
+            return Err(Syntax::error(
+                &format!("`{}` block must contain at least one arm", form_name),
+                block_span,
+            ));
+        }
+
+        Ok(arms)
+    }
+
+    fn parse_restart_arms(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        block_span: &Span,
+        form_name: &str,
+    ) -> Result<Vec<RestartArm<Spanned<AST>, SharedSymbol>>, Syntax> {
+        let mut arms = Vec::new();
+        for line in lines {
+            for mut slice in split_arms_on_bar(&line.item) {
+                if let Some(last) = slice.last() {
+                    if matches!(&last.item, TokenTree::Op(op) if op == ",") {
+                        slice = &slice[..slice.len() - 1];
+                    }
+                }
+                if slice.is_empty() {
+                    continue;
+                }
+
+                let arrow_idx = slice
+                    .iter()
+                    .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "->"))
+                    .ok_or_else(|| {
+                        let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
+                        Syntax::error(
+                            &format!(
+                                "Expected `Restart-Label pattern -> body` inside `{}` arm",
+                                form_name
+                            ),
+                            &span,
+                        )
+                    })?;
+
+                let lhs = &slice[..arrow_idx];
+                let rhs = &slice[arrow_idx + 1..];
+                if lhs.is_empty() || rhs.is_empty() {
+                    let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected `Restart-Label pattern -> body` inside `{}` arm",
+                            form_name
+                        ),
+                        &span,
+                    ));
+                }
+
+                let name = match &lhs[0].item {
+                    TokenTree::Label(s) => s.clone(),
+                    other => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Restart names must use capitalized Title-Kebab labels (e.g. `Use-Value`, `Skip`), found {}",
+                                other
+                            ),
+                            &lhs[0].span,
+                        ))
+                    }
+                };
+
+                let pattern = if lhs.len() == 1 {
+                    Spanned::new(Pattern::Wildcard, lhs[0].span.clone())
+                } else {
+                    let pat_ast = self.expr(&lhs[1..], &mut 0, Prec::None)?;
+                    self.ast_to_pattern(pat_ast)?
+                };
+
+                let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
+                arms.push(RestartArm {
+                    name,
+                    pattern,
+                    body: arm_body,
+                });
+            }
+        }
+
+        if arms.is_empty() {
+            return Err(Syntax::error(
+                &format!("`{}` block must contain at least one recovery arm", form_name),
+                block_span,
+            ));
+        }
+
+        Ok(arms)
+    }
 
     /// Parses `restart <body> with { | <Title-Kebab> [<pattern>] -> <recovery> }`.
     pub(super) fn parse_restart(
@@ -775,74 +1200,7 @@ impl Parser {
         };
         *trees_idx = arms_block_idx + 1;
 
-        let mut arms = Vec::new();
-        for line in lines {
-            for mut slice in split_arms_on_bar(&line.item) {
-                if let Some(last) = slice.last() {
-                    if matches!(&last.item, TokenTree::Op(op) if op == ",") {
-                        slice = &slice[..slice.len() - 1];
-                    }
-                }
-                if slice.is_empty() {
-                    continue;
-                }
-
-                let arrow_idx = slice
-                    .iter()
-                    .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "->"))
-                    .ok_or_else(|| {
-                        let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
-                        Syntax::error(
-                            "Expected `Restart-Label pattern -> body` inside `restart` arm",
-                            &span,
-                        )
-                    })?;
-
-                let lhs = &slice[..arrow_idx];
-                let rhs = &slice[arrow_idx + 1..];
-                if lhs.is_empty() || rhs.is_empty() {
-                    let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
-                    return Err(Syntax::error(
-                        "Expected `Restart-Label pattern -> body` inside `restart` arm",
-                        &span,
-                    ));
-                }
-
-                let name = match &lhs[0].item {
-                    TokenTree::Label(s) => s.clone(),
-                    other => {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Restart names must use capitalized Title-Kebab labels (e.g. `Use-Value`, `Skip`), found {}",
-                                other
-                            ),
-                            &lhs[0].span,
-                        ))
-                    }
-                };
-
-                let pattern = if lhs.len() == 1 {
-                    Spanned::new(Pattern::Wildcard, lhs[0].span.clone())
-                } else {
-                    let pat_ast = self.expr(&lhs[1..], &mut 0, Prec::None)?;
-                    self.ast_to_pattern(pat_ast)?
-                };
-
-                let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
-                arms.push(RestartArm {
-                    name,
-                    pattern,
-                    body: arm_body,
-                });
-            }
-        }
-
-        if arms.is_empty() {
-            return Err(Syntax::error(
-                "`restart` block must contain at least one recovery arm",
-                &block_span,
-            ));
-        }
+        let arms = self.parse_restart_arms(lines, &block_span, "restart")?;
 
         Ok(Spanned::new(
             AST::Base(Base::Restart {

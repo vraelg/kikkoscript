@@ -28,10 +28,17 @@ module.exports = grammar({
       $.effect_declaration,
       $.macro_declaration,
       $.use_statement,
+      $.block_phaser,
       $.mut_declaration,
       $.assignment,
       $.mut_assignment,
       $._expression,
+    ),
+
+    block_phaser: $ => choice(
+      seq('on-restart', '{', repeat($.match_arm), '}'),
+      seq(choice('on-raise', 'on-warn'), optional($.identifier), '{', repeat($.match_arm), '}'),
+      seq('on-effect', optional($.identifier), '{', repeat($.handle_arm), '}'),
     ),
 
     type_declaration: $ => seq(

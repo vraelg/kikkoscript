@@ -175,10 +175,20 @@ impl Fiber {
                     )))));
                     let mut cap_fields = BTreeMap::new();
                     cap_fields.insert("decline".into(), Data::Decliner(cont.clone()));
-                    cap_fields.insert("has-restart".into(), Data::RestartChecker(restarts_arc));
+                    cap_fields.insert("has-restart".into(), Data::RestartChecker(restarts_arc.clone()));
                     cap_fields.insert("restart".into(), Data::RestartInvoker(cont.clone()));
                     cap_fields.insert("restarts".into(), available_restarts);
                     cap_fields.insert("resume".into(), Data::Continuation(cont.clone()));
+                    cap_fields.insert(
+                        "try-restart".into(),
+                        Data::partial_builtin(
+                            crate::common::data::Builtin::TryRestart,
+                            vec![
+                                Data::RestartInvoker(cont.clone()),
+                                Data::RestartChecker(restarts_arc),
+                            ],
+                        ),
+                    );
                     let cap_record = Data::record(cap_fields);
                     let dispatch_arg = Data::tuple(vec![
                         raised_eff,
@@ -542,6 +552,42 @@ impl Fiber {
                     self.next();
                     return Ok(Tick::Continue);
                 }
+                if builtin == crate::common::data::Builtin::TryRestart {
+                    let fallback = args.pop().unwrap();
+                    let label_arg = args.pop().unwrap();
+                    let checker = args.pop().unwrap();
+                    let invoker = args.pop().unwrap();
+                    let (restart_name, restart_arg) = match label_arg {
+                        Data::Label(lbl) => lbl.into_parts(),
+                        other => {
+                            return Err(Trace::error(
+                                "Restart",
+                                &format!(
+                                    "`try-restart` expects a nominal restart label (e.g. `Use-Value 42` or `Skip`), found '{}'",
+                                    other.format_preview(256)
+                                ),
+                                vec![self.current_span()],
+                            ))
+                        }
+                    };
+                    let has_match = match checker {
+                        Data::RestartChecker(names) => names.iter().any(|n| n == &restart_name),
+                        _ => false,
+                    };
+                    if !has_match {
+                        self.stack.push_data(fallback);
+                        self.next();
+                        return Ok(Tick::Continue);
+                    }
+                    let Data::RestartInvoker(handle) = invoker else {
+                        return Err(Trace::error(
+                            "Restart",
+                            "Internal `try-restart` missing restart invoker handle",
+                            vec![self.current_span()],
+                        ));
+                    };
+                    return self.invoke_restart_handle(handle, restart_name, restart_arg);
+                }
                 match self.call_builtin_tick(builtin, Data::tuple(args))? {
                     super::builtins::BuiltinOutcome::Value(res) => {
                         self.stack.push_data(res);
@@ -631,43 +677,7 @@ impl Fiber {
                             ))
                         }
                     };
-
-                    let boxed = lock_unpoisoned(&handle.0).take().ok_or_else(|| {
-                        Trace::error(
-                            "Effect",
-                            "One-shot continuation has already been invoked or declined",
-                            vec![self.current_span()],
-                        )
-                    })?;
-                    let cont = *boxed
-                        .downcast::<Continuation>()
-                        .expect("ContinuationHandle must contain a Continuation");
-
-                    if let Some(exit) = self.frame_exits.last_mut() {
-                        if exit.owned_cont.as_ref() == Some(&handle) {
-                            exit.owned_cont = None;
-                        }
-                    }
-                    self.next();
-
-                    if let Some(locals) = self.tail_resumptive_locals() {
-                        self.stack.discard(locals);
-                        let suspend = self.stack.pop_frame();
-                        self.ip = suspend.ip;
-                        self.closure = suspend.closure;
-                        self.frame_exits.pop();
-                    }
-                    let base_frame = self.stack.frame_depth() - 1;
-                    self.prompts.push(Prompt {
-                        base_frame,
-                        kind: PromptKind::Handler {
-                            dispatch: cont.dispatch,
-                            span: cont.span,
-                            declined: false,
-                        },
-                    });
-                    self.splice_segment(cont.segment)?;
-                    return self.dispatch_restart(restart_name, restart_arg);
+                    return self.invoke_restart_handle(handle, restart_name, restart_arg);
                 }
                 Data::RestartChecker(names) => {
                     let name = match arg {
@@ -845,5 +855,52 @@ impl Fiber {
         }
         self.stack.push_data(val);
         Ok(Tick::Continue)
+    }
+
+    /// Consumes a one-shot handler continuation handle and dispatches directly
+    /// to the innermost live restart matching `restart_name` with `restart_arg`,
+    /// preserving the O(1) tail-resumptive handler frame optimization.
+    fn invoke_restart_handle(
+        &mut self,
+        handle: ContinuationHandle,
+        restart_name: String,
+        restart_arg: Data,
+    ) -> Result<Tick, Trace> {
+        let boxed = lock_unpoisoned(&handle.0).take().ok_or_else(|| {
+            Trace::error(
+                "Effect",
+                "One-shot continuation has already been invoked or declined",
+                vec![self.current_span()],
+            )
+        })?;
+        let cont = *boxed
+            .downcast::<Continuation>()
+            .expect("ContinuationHandle must contain a Continuation");
+
+        if let Some(exit) = self.frame_exits.last_mut() {
+            if exit.owned_cont.as_ref() == Some(&handle) {
+                exit.owned_cont = None;
+            }
+        }
+        self.next();
+
+        if let Some(locals) = self.tail_resumptive_locals() {
+            self.stack.discard(locals);
+            let suspend = self.stack.pop_frame();
+            self.ip = suspend.ip;
+            self.closure = suspend.closure;
+            self.frame_exits.pop();
+        }
+        let base_frame = self.stack.frame_depth() - 1;
+        self.prompts.push(Prompt {
+            base_frame,
+            kind: PromptKind::Handler {
+                dispatch: cont.dispatch,
+                span: cont.span,
+                declined: false,
+            },
+        });
+        self.splice_segment(cont.segment)?;
+        self.dispatch_restart(restart_name, restart_arg)
     }
 }

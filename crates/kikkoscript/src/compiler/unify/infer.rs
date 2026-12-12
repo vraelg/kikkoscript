@@ -1722,6 +1722,11 @@ impl Unifier {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::Bool)
             }
+            Builtin::TryRestart => {
+                let ret = self.fresh_ty_var(VarKind::Any);
+                let label = Ty::Variant(self.fresh_field_row());
+                curried_fn(self, vec![label, ret.clone()], ret, None)
+            }
         }
     }
 
@@ -2424,6 +2429,18 @@ impl Unifier {
                     Ty::Function {
                         arg: Box::new(resume_arg_ty),
                         ret: Box::new(handle_ret.clone()),
+                        effect: self.fresh_effect_row(),
+                    },
+                );
+                cap_fields.insert(
+                    "try-restart".to_string(),
+                    Ty::Function {
+                        arg: Box::new(Ty::Variant(self.fresh_field_row())),
+                        ret: Box::new(Ty::Function {
+                            arg: Box::new(handle_ret.clone()),
+                            ret: Box::new(handle_ret.clone()),
+                            effect: outer_eff.clone(),
+                        }),
                         effect: self.fresh_effect_row(),
                     },
                 );

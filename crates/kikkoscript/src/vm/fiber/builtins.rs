@@ -1811,6 +1811,11 @@ impl Fiber {
             Builtin::IsBytes => Ok(Data::Boolean(matches!(arg, Data::Bytes(_)))),
             Builtin::IsFloatArray => Ok(Data::Boolean(matches!(arg, Data::FloatArray(_)))),
             Builtin::IsRegex => Ok(Data::Boolean(matches!(arg, Data::Regex(_)))),
+            Builtin::TryRestart => Err(Trace::error(
+                "Restart",
+                "`try-restart` may only be invoked via a handler capability record",
+                vec![self.current_span()],
+            )),
             Builtin::Floor
             | Builtin::Ceil
             | Builtin::Round

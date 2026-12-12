@@ -2409,6 +2409,241 @@ only-dep
     assert_eq!(fmt_once, fmt_twice, "formatter must be idempotent on unified syntax");
 }
 
+#[test]
+fn option_3_top_only_phasers_config_loader_try_restart_and_errors() {
+    // 1. Full 3-layer config loader demonstrating `on-restart`, `on-raise`,
+    //    `on-warn`, `on-effect`, `err.try-restart`, record/list matching,
+    //    `if` guards, multiple active restarts on the live stack, and stacked
+    //    top-only phasers inside a single block.
+    let src = r#"
+parse-port = (service, raw-port, env) -> {
+    on-restart {
+        | Use-Port replacement -> replacement
+    }
+    match parse-int raw-port {
+        | Ok n if n >= 1 and n <= 65535 -> n
+        | _ -> raise (Invalid-Port { service, raw: raw-port, env })
+    }
+}
+
+parse-line = (line-no, raw) -> {
+    on-restart {
+        | Skip-Row -> None
+    }
+    match str-split ":" raw {
+        | [name, raw-port, env] if env == "dev" or env == "prod" -> {
+            port = parse-port (name, raw-port, env)
+            Some { name: name, port: port, env: env }
+        }
+        | _ -> {
+            raise (Malformed-Line { line-no: line-no, raw: raw })
+            None
+        }
+    }
+}
+
+load-config = lines -> {
+    go = (idx, remaining, acc) -> match remaining {
+        | [] -> acc
+        | [line, ..rest] -> match parse-line (idx, line) {
+            | Some entry -> go (idx + 1, rest, acc + [entry])
+            | None       -> go (idx + 1, rest, acc)
+        }
+    }
+    go (1, lines, [])
+}
+
+sample-lines = [
+    "api:8080:prod",
+    "worker:99999:dev",
+    "corrupted-garbage",
+    "billing:bad:prod",
+    "metrics:9090:prod",
+]
+
+dev-result = {
+    on-raise err {
+        | Invalid-Port { env: "dev", .. } -> err.restart (Use-Port 3000)
+        | Invalid-Port { env: "prod", .. } -> err.restart Skip-Row
+        | Malformed-Line { line-no, .. } if line-no > 1 -> err.restart Skip-Row
+        | Malformed-Line { line-no, raw } -> Err "invalid header on line #{line-no}: #{raw}"
+    }
+    Ok (load-config sample-lines)
+}
+
+strict-result = {
+    on-raise {
+        | Invalid-Port { service, raw, env } ->
+            Err "strict mode: #{env} service '#{service}' has invalid port '#{raw}'"
+        | Malformed-Line { line-no, raw } ->
+            Err "strict mode: malformed syntax on line #{line-no}: '#{raw}'"
+    }
+    Ok (load-config sample-lines)
+}
+
+# `err.try-restart` returns fallback cleanly when the requested restart
+# (`FUBAR`) is not offered anywhere on the live stack.
+fubar-fallback = {
+    on-raise err {
+        | _ -> err.try-restart FUBAR 777
+    }
+    parse-port ("svc", "nope", "dev")
+}
+
+# Stacked top-only phasers in one block (`on-warn` + `on-raise` + `on-restart`).
+stacked = {
+    on-warn w {
+        | _ -> w.resume ()
+    }
+    on-raise err {
+        | Bad-Input _ -> err.try-restart (Use-Value 42) 0
+    }
+    on-restart {
+        | Use-Value v -> v
+    }
+    warn (Deprecated "old")
+    raise (Bad-Input "x")
+}
+
+# `on-effect` for custom algebraic effects.
+effect Ask-Config
+eff-val = {
+    on-effect k {
+        | Ask-Config key -> k.resume (key + ":ok")
+    }
+    Ask-Config "db"
+}
+
+# Hygienic macro expanding to `on-raise err { ... }` must not capture caller `err`.
+macro safe-or = [fallback, body] -> quote {
+    {
+        on-raise err {
+            | _ -> err.try-restart (Use-Value $fallback) $fallback
+        }
+        $body
+    }
+}
+err = 123
+hygienic-val = safe-or err (first [])
+
+# Context-sensitive keywords remain valid as record field names.
+rec = { on-raise: 1, on-restart: 2 }
+
+dev-ports = match dev-result {
+    | Ok entries -> map (e -> e.port) entries
+    | Err _      -> []
+}
+strict-msg = match strict-result {
+    | Ok _    -> ""
+    | Err msg -> msg
+}
+
+(dev-ports, strict-msg, fubar-fallback, stacked, eff-val, hygienic-val, rec.on-raise + rec.on-restart)
+"#;
+
+    let (closure, _ty) =
+        compile_with_prelude_checked(Source::source(src)).expect("Option 3 program must typecheck");
+    let out = run(closure).expect("Option 3 program must evaluate cleanly");
+    assert_eq!(
+        out,
+        Data::tuple(vec![
+            Data::list(vec![
+                Data::Integer(8080),
+                Data::Integer(3000),
+                Data::Integer(9090),
+            ]),
+            Data::string("strict mode: dev service 'worker' has invalid port '99999'"),
+            Data::Integer(777),
+            Data::Integer(42),
+            Data::string("db:ok"),
+            Data::Integer(123),
+            Data::Integer(3),
+        ])
+    );
+
+    // 2. Invoking an unhandled restart (`FUBAR`) via `err.restart` fails cleanly
+    //    with a descriptive `Restart` trace naming `FUBAR`.
+    let unhandled_fubar = r#"
+{
+    on-raise err {
+        | _ -> err.restart FUBAR
+    }
+    on-restart {
+        | Use-Port replacement -> replacement
+    }
+    raise (Bad-Port 0)
+}
+"#;
+    let (cl_fubar, _) = compile_with_prelude_checked(Source::source(unhandled_fubar))
+        .expect("unhandled restart call still typechecks");
+    let trace_err = run(cl_fubar).expect_err("invoking unregistered restart FUBAR must fail");
+    assert!(
+        trace_err.to_string().contains("No active restart named `FUBAR`"),
+        "unexpected FUBAR error:\n{}",
+        trace_err
+    );
+
+    // 3. Strict top-only placement and invalid usage diagnostics.
+    for (desc, bad_src, expected_substr) in [
+        (
+            "mid-block on-raise",
+            "{\n    x = 1\n    on-raise { | _ -> 0 }\n    x\n}",
+            "must appear at the top of its enclosing",
+        ),
+        (
+            "mid-block on-restart",
+            "{\n    x = 1\n    on-restart { | Use-Value v -> v }\n    x\n}",
+            "must appear at the top of its enclosing",
+        ),
+        (
+            "mid-block on-warn",
+            "{\n    x = 1\n    on-warn w { | _ -> w.resume () }\n    x\n}",
+            "must appear at the top of its enclosing",
+        ),
+        (
+            "mid-block on-effect",
+            "effect Ask\n{\n    x = 1\n    on-effect k { | Ask () -> k.resume 1 }\n    x\n}",
+            "must appear at the top of its enclosing",
+        ),
+        (
+            "empty body after on-raise",
+            "{\n    on-raise { | _ -> 0 }\n}",
+            "Expected at least one body expression",
+        ),
+        (
+            "redundant `raise` inside `on-raise`",
+            "{\n    on-raise { | raise Empty-List -> 0 }\n    first []\n}",
+            "without repeating `raise`",
+        ),
+        (
+            "redundant `warn` inside `on-warn`",
+            "{\n    on-warn w { | warn _ -> w.resume () }\n    warn (Old 1)\n}",
+            "without repeating `warn`",
+        ),
+        (
+            "on-raise in RHS expression position",
+            "x = on-raise { | _ -> 0 }",
+            "must appear at the top of an enclosing",
+        ),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_src))
+            .expect_err(&format!("expected syntax error for {}", desc));
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains(expected_substr),
+            "unexpected diagnostic for {}:\n{}",
+            desc,
+            rendered
+        );
+    }
+
+    // 4. Formatter idempotency on Option 3 source.
+    let fmt1 = format_source(src).expect("format_source must handle Option 3 phasers");
+    let fmt2 = format_source(&fmt1).expect("second format pass must succeed");
+    assert_eq!(fmt1, fmt2, "formatter must be idempotent on Option 3 phasers");
+}
+
+
 
 
 

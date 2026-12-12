@@ -176,11 +176,79 @@ impl Parser {
         lines: &[Spanned<Vec<Spanned<TokenTree>>>],
         span: &Span,
     ) -> Result<Spanned<AST>, Syntax> {
-        let mut expressions = Vec::with_capacity(lines.len());
-        for line in lines {
+        let mut phasers = Vec::new();
+        let mut idx = 0usize;
+        while idx < lines.len() && Self::block_phaser_keyword(&lines[idx].item).is_some() {
+            phasers.push(self.parse_block_phaser(&lines[idx].item)?);
+            idx += 1;
+        }
+
+        let mut expressions = Vec::with_capacity(lines.len().saturating_sub(idx));
+        for line in &lines[idx..] {
+            if let Some(kw) = Self::block_phaser_keyword(&line.item) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Block phaser `{}` must appear at the top of its enclosing `{{ ... }}` block before regular statements",
+                        kw
+                    ),
+                    &line.item[0].span,
+                ));
+            }
             expressions.push(self.expr(&line.item, &mut 0, Prec::None)?);
         }
-        Ok(Spanned::new(AST::Base(Base::Block(expressions)), span.clone()))
+
+        if phasers.is_empty() {
+            return Ok(Spanned::new(AST::Base(Base::Block(expressions)), span.clone()));
+        }
+
+        if expressions.is_empty() {
+            let last = phasers.last().unwrap();
+            return Err(Syntax::error(
+                &format!(
+                    "Expected at least one body expression after top-of-block phaser `{}`",
+                    last.kw_name()
+                ),
+                last.kw_span(),
+            ));
+        }
+
+        let body_span = match (expressions.first(), expressions.last()) {
+            (Some(first), Some(last)) if first.span.same_source(&last.span) => {
+                Span::combine(&first.span, &last.span)
+            }
+            (Some(first), _) => first.span.clone(),
+            _ => span.clone(),
+        };
+        let mut wrapped = Spanned::new(AST::Base(Base::Block(expressions)), body_span);
+
+        for phaser in phasers.into_iter().rev() {
+            let full_span = if phaser.kw_span().same_source(span) {
+                Span::combine(phaser.kw_span(), span)
+            } else {
+                span.clone()
+            };
+            wrapped = match phaser {
+                control::BlockPhaser::Restart { arms, .. } => Spanned::new(
+                    AST::Base(Base::Restart {
+                        body: Box::new(wrapped),
+                        arms,
+                    }),
+                    full_span,
+                ),
+                control::BlockPhaser::Handle {
+                    cap_binding, arms, ..
+                } => Spanned::new(
+                    AST::Base(Base::Handle {
+                        body: Box::new(wrapped),
+                        arms,
+                        cap_binding,
+                    }),
+                    full_span,
+                ),
+            };
+        }
+
+        Ok(wrapped)
     }
 
     /// Checks whether an explicit `{ ... }` block consists solely of
@@ -580,6 +648,16 @@ impl Parser {
             )
         {
             self.parse_do(trees, trees_idx)
+        } else if !self.in_type_expr
+            && Self::block_phaser_keyword(&trees[*trees_idx..]).is_some()
+        {
+            Err(Syntax::error(
+                &format!(
+                    "Block phaser `{}` must appear at the top of an enclosing `{{ ... }}` block",
+                    iden
+                ),
+                &trees[*trees_idx].span,
+            ))
         } else if iden == "then"
             || iden == "else"
             || (!self.in_type_expr && (iden == "and" || iden == "or"))
