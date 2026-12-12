@@ -506,7 +506,10 @@ fn count_leading_closes(src: &str, tokens: &[RawToken<'_>], idx: usize) -> usize
     let mut i = idx;
     while i < tokens.len() && matches!(tokens[i].token, Token::Close(_)) {
         count += 1;
-        if i + 1 < tokens.len() && src[tokens[i].end..tokens[i + 1].start].contains('\n') {
+        if i + 1 < tokens.len()
+            && tokens[i].end <= tokens[i + 1].start
+            && src[tokens[i].end..tokens[i + 1].start].contains('\n')
+        {
             break;
         }
         i += 1;

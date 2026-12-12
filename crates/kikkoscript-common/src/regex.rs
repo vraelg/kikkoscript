@@ -299,6 +299,7 @@ pub struct TraceEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegexRuntimeError {
     StepBudgetExceeded,
+    OutputLimitExceeded(usize),
     MaxDepthExceeded,
     MissingRule(String),
     LeftRecursion(Vec<String>),
@@ -309,6 +310,13 @@ impl fmt::Display for RegexRuntimeError {
         match self {
             RegexRuntimeError::StepBudgetExceeded => {
                 write!(f, "Regex matching exceeded execution step budget")
+            }
+            RegexRuntimeError::OutputLimitExceeded(limit) => {
+                write!(
+                    f,
+                    "Regex output exceeded maximum memory limit ({} bytes)",
+                    limit
+                )
             }
             RegexRuntimeError::MaxDepthExceeded => {
                 write!(f, "Grammar recursion exceeded maximum rule call depth")
@@ -439,13 +447,53 @@ impl RegexProgram {
         replacement: &str,
         step_budget: &mut usize,
     ) -> Result<String, RegexRuntimeError> {
-        let matches = self.find_all(input, step_budget)?;
-        let mut out = String::with_capacity(input.len());
+        self.replace_all_bounded(input, replacement, step_budget, usize::MAX)
+    }
+
+    /// Replaces all non-overlapping matches in `input` with `replacement`,
+    /// failing before allocating past `max_output_bytes`.
+    pub fn replace_all_bounded(
+        &self,
+        input: &str,
+        replacement: &str,
+        step_budget: &mut usize,
+        max_output_bytes: usize,
+    ) -> Result<String, RegexRuntimeError> {
+        let empty = BTreeMap::new();
+        let mut out = String::with_capacity(input.len().min(max_output_bytes).min(4096));
         let mut cursor = 0usize;
-        for m in matches {
-            out.push_str(&input[cursor..m.start]);
-            out.push_str(replacement);
-            cursor = m.end;
+        let mut pos = 0usize;
+        while pos <= input.len() {
+            let mut engine = Matcher::new(input, &empty, self.flags, step_budget, false);
+            if let Some(st) = engine.match_node(&self.root, MatchState::at(pos), 0)? {
+                let end = st.pos;
+                let prefix_len = pos.saturating_sub(cursor);
+                let next_len = out
+                    .len()
+                    .saturating_add(prefix_len)
+                    .saturating_add(replacement.len());
+                if next_len > max_output_bytes {
+                    return Err(RegexRuntimeError::OutputLimitExceeded(max_output_bytes));
+                }
+                out.push_str(&input[cursor..pos]);
+                out.push_str(replacement);
+                cursor = end;
+                if end > pos {
+                    pos = end;
+                } else if pos < input.len() {
+                    pos += input[pos..].chars().next().unwrap().len_utf8();
+                } else {
+                    break;
+                }
+            } else if pos < input.len() {
+                pos += input[pos..].chars().next().unwrap().len_utf8();
+            } else {
+                break;
+            }
+        }
+        let tail_len = input.len().saturating_sub(cursor);
+        if out.len().saturating_add(tail_len) > max_output_bytes {
+            return Err(RegexRuntimeError::OutputLimitExceeded(max_output_bytes));
         }
         out.push_str(&input[cursor..]);
         Ok(out)
@@ -453,13 +501,13 @@ impl RegexProgram {
 }
 
 /// Checks the grammar's static left-call graph for zero-consumption left-recursion
-/// cycles (inspired by `mutsu`'s `regex_left_call_graph.rs`).
+/// cycles iteratively (safe against deep rule chains with zero stack recursion).
 pub fn check_grammar_left_recursion(
     grammar: &BTreeMap<String, Arc<RegexProgram>>,
 ) -> Result<(), RegexRuntimeError> {
     let mut nullable: BTreeSet<String> = BTreeSet::new();
-    // Fixed-point nullability over grammar rules.
-    loop {
+    // Bounded fixed-point nullability over grammar rules.
+    for _ in 0..=grammar.len() {
         let mut changed = false;
         for (name, prog) in grammar {
             if !nullable.contains(name) && node_nullable(&prog.root, &nullable) {
@@ -472,51 +520,53 @@ pub fn check_grammar_left_recursion(
         }
     }
 
-    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, prog) in grammar {
         let mut targets = BTreeSet::new();
         collect_left_calls(&prog.root, &nullable, &mut targets);
-        edges.insert(name.clone(), targets);
+        edges.insert(name.clone(), targets.into_iter().collect());
     }
 
-    // DFS cycle check over the left-call graph.
-    let mut visited = BTreeSet::new();
-    let mut stack = Vec::new();
-    let mut on_stack = BTreeSet::new();
-
-    fn dfs(
-        node: &str,
-        edges: &BTreeMap<String, BTreeSet<String>>,
-        visited: &mut BTreeSet<String>,
-        on_stack: &mut BTreeSet<String>,
-        stack: &mut Vec<String>,
-    ) -> Result<(), RegexRuntimeError> {
-        visited.insert(node.to_string());
-        on_stack.insert(node.to_string());
-        stack.push(node.to_string());
-
-        if let Some(nexts) = edges.get(node) {
-            for next in nexts {
-                if on_stack.contains(next) {
-                    let pos = stack.iter().position(|x| x == next).unwrap_or(0);
-                    let mut cycle = stack[pos..].to_vec();
-                    cycle.push(next.clone());
-                    return Err(RegexRuntimeError::LeftRecursion(cycle));
-                }
-                if !visited.contains(next) && edges.contains_key(next) {
-                    dfs(next, edges, visited, on_stack, stack)?;
-                }
-            }
-        }
-
-        stack.pop();
-        on_stack.remove(node);
-        Ok(())
-    }
+    // Iterative DFS cycle check over the left-call graph.
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut on_stack: BTreeSet<&str> = BTreeSet::new();
+    let mut path: Vec<&str> = Vec::new();
+    let mut frames: Vec<(&str, usize)> = Vec::new();
 
     for rule in grammar.keys() {
-        if !visited.contains(rule) {
-            dfs(rule, &edges, &mut visited, &mut on_stack, &mut stack)?;
+        let start = rule.as_str();
+        if visited.contains(start) {
+            continue;
+        }
+        visited.insert(start);
+        on_stack.insert(start);
+        path.push(start);
+        frames.push((start, 0));
+
+        while let Some((node, next_idx)) = frames.last_mut() {
+            let cur_node = *node;
+            let idx = *next_idx;
+            let nexts = edges.get(cur_node);
+            if let Some(target) = nexts.and_then(|v| v.get(idx)) {
+                *next_idx += 1;
+                let t = target.as_str();
+                if on_stack.contains(t) {
+                    let pos = path.iter().position(|x| *x == t).unwrap_or(0);
+                    let mut cycle: Vec<String> = path[pos..].iter().map(|s| (*s).to_string()).collect();
+                    cycle.push(t.to_string());
+                    return Err(RegexRuntimeError::LeftRecursion(cycle));
+                }
+                if !visited.contains(t) && edges.contains_key(t) {
+                    visited.insert(t);
+                    on_stack.insert(t);
+                    path.push(t);
+                    frames.push((t, 0));
+                }
+            } else {
+                frames.pop();
+                path.pop();
+                on_stack.remove(cur_node);
+            }
         }
     }
     Ok(())
@@ -1027,32 +1077,40 @@ impl<'a> RxParser<'a> {
     }
 
     fn parse_named_capture(&mut self) -> Result<RxNode, String> {
-        self.pos += 2; // "$<"
-        let start = self.pos;
-        while let Some(c) = self.peek() {
-            if c == '>' {
-                break;
+        if self.depth >= MAX_RX_PARSE_DEPTH {
+            return Err("Regex nesting exceeded maximum parser depth".to_string());
+        }
+        self.depth += 1;
+        let res = (|| {
+            self.pos += 2; // "$<"
+            let start = self.pos;
+            while let Some(c) = self.peek() {
+                if c == '>' {
+                    break;
+                }
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    self.bump();
+                } else {
+                    return Err(format!("Invalid character `{}` in `$<name>` capture", c));
+                }
             }
-            if c.is_alphanumeric() || c == '_' || c == '-' {
-                self.bump();
-            } else {
-                return Err(format!("Invalid character `{}` in `$<name>` capture", c));
+            let name = self.src[start..self.pos].to_string();
+            if name.is_empty() {
+                return Err("Empty capture name in `$<>`".to_string());
             }
-        }
-        let name = self.src[start..self.pos].to_string();
-        if name.is_empty() {
-            return Err("Empty capture name in `$<>`".to_string());
-        }
-        if self.bump() != Some('>') {
-            return Err("Expected `>` closing `$<name>` capture".to_string());
-        }
-        self.skip_ws_and_comments();
-        if self.bump() != Some('=') {
-            return Err(format!("Expected `=` after `$<{}>` capture", name));
-        }
-        self.skip_ws_and_comments();
-        let body = self.parse_quantified()?;
-        Ok(RxNode::NamedCapture(name, Box::new(body)))
+            if self.bump() != Some('>') {
+                return Err("Expected `>` closing `$<name>` capture".to_string());
+            }
+            self.skip_ws_and_comments();
+            if self.bump() != Some('=') {
+                return Err(format!("Expected `=` after `$<{}>` capture", name));
+            }
+            self.skip_ws_and_comments();
+            let body = self.parse_quantified()?;
+            Ok(RxNode::NamedCapture(name, Box::new(body)))
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_angle_assertion(&mut self) -> Result<RxNode, String> {
@@ -2395,17 +2453,18 @@ impl<'a> Matcher<'a> {
     }
 
     fn match_builtin(
-        &self,
+        &mut self,
         cls: BuiltinClass,
         mut state: MatchState,
     ) -> Result<Option<MatchState>, RegexRuntimeError> {
+        let input = self.input;
         match cls {
             BuiltinClass::Ws => {
-                let before_word = self.input[..state.pos]
+                let before_word = input[..state.pos]
                     .chars()
                     .next_back()
                     .is_some_and(is_word_char);
-                let after_word = self.input[state.pos..]
+                let after_word = input[state.pos..]
                     .chars()
                     .next()
                     .is_some_and(is_word_char);
@@ -2415,9 +2474,14 @@ impl<'a> Matcher<'a> {
                     return Ok(None);
                 }
                 let mut cur = state.pos;
-                for ch in self.input[cur..].chars() {
+                let mut scanned = 0usize;
+                for ch in input[cur..].chars() {
                     if ch.is_whitespace() {
                         cur += ch.len_utf8();
+                        scanned += 1;
+                        if scanned & 63 == 0 {
+                            self.tick()?;
+                        }
                     } else {
                         break;
                     }
@@ -2426,7 +2490,7 @@ impl<'a> Matcher<'a> {
                 Ok(Some(state))
             }
             BuiltinClass::Ident => {
-                let mut chars = self.input[state.pos..].chars();
+                let mut chars = input[state.pos..].chars();
                 let Some(first) = chars.next() else {
                     return Ok(None);
                 };
@@ -2434,9 +2498,14 @@ impl<'a> Matcher<'a> {
                     return Ok(None);
                 }
                 let mut cur = state.pos + first.len_utf8();
+                let mut scanned = 1usize;
                 for ch in chars {
                     if ch.is_alphanumeric() || ch == '_' {
                         cur += ch.len_utf8();
+                        scanned += 1;
+                        if scanned & 63 == 0 {
+                            self.tick()?;
+                        }
                     } else {
                         break;
                     }
@@ -2445,7 +2514,7 @@ impl<'a> Matcher<'a> {
                 Ok(Some(state))
             }
             other => {
-                let Some(ch) = self.input[state.pos..].chars().next() else {
+                let Some(ch) = input[state.pos..].chars().next() else {
                     return Ok(None);
                 };
                 if other.matches_char(ch) {

@@ -18,6 +18,13 @@ impl Unifier {
     /// sharing lowercase type variables (`a`, `b`) within the current lexical
     /// annotation scope.
     pub(super) fn resolve_type_expr(&mut self, te: &Spanned<TypeExpr>) -> Result<Ty, Syntax> {
+        if self.resolve_type_budget == 0 {
+            return Err(Syntax::error(
+                "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                &te.span,
+            ));
+        }
+        self.resolve_type_budget -= 1;
         match &te.item {
             TypeExpr::Unit => Ok(Ty::Unit),
             TypeExpr::Int => Ok(Ty::Int),

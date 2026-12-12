@@ -158,13 +158,13 @@ impl Effect {
                         if let Some(Data::String(m)) = fields.get("message") {
                             format!("{} ({})", m, tag)
                         } else {
-                            format!("Unhandled condition: {} {}", tag, inner)
+                            format!("Unhandled condition: {} {}", tag, inner.format_preview(256))
                         }
                     } else {
-                        format!("Unhandled condition: {} {}", tag, inner)
+                        format!("Unhandled condition: {} {}", tag, inner.format_preview(256))
                     }
                 }
-                Some(other) => format!("Unhandled condition: {}", other),
+                Some(other) => format!("Unhandled condition: {}", other.format_preview(256)),
                 None => "Unhandled condition".to_string(),
             };
             if !self.restarts.is_empty() {

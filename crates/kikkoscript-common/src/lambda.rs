@@ -163,7 +163,28 @@ impl Lambda {
     /// Returns `Ok(max_stack_height)` when valid, or `Err(reason)` describing
     /// the exact bytecode or stack-height invariant violation.
     pub fn verify_detailed(&self) -> Result<usize, String> {
-        self.verify_frame(true, None)
+        use alloc::collections::BTreeSet;
+        let mut worklist: Vec<(&Lambda, bool, Option<(usize, usize)>)> = vec![(self, true, None)];
+        let mut seen: BTreeSet<(usize, bool, Option<(usize, usize)>)> = BTreeSet::new();
+        let mut root_max = 0usize;
+        let mut is_first = true;
+
+        while let Some((frame, is_root, parent)) = worklist.pop() {
+            let key = (core::ptr::from_ref(frame) as usize, is_root, parent);
+            if !seen.insert(key) {
+                continue;
+            }
+            let (max_h, children) = frame.verify_single_frame(is_root, parent)?;
+            if is_first {
+                root_max = max_h;
+                is_first = false;
+            }
+            let next_parent = Some((frame.decls, frame.captures.len()));
+            for child in children {
+                worklist.push((child, false, next_parent));
+            }
+        }
+        Ok(root_max)
     }
 
     /// Boolean convenience wrapper around [`Lambda::verify_detailed`].
@@ -171,12 +192,20 @@ impl Lambda {
         self.verify_detailed().is_ok()
     }
 
-    fn verify_frame(
-        &self,
+    fn verify_single_frame<'a>(
+        &'a self,
         is_root: bool,
         parent: Option<(usize, usize)>,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, Vec<&'a Lambda>), String> {
         use alloc::collections::{BTreeMap, BTreeSet};
+
+        const MAX_LAMBDA_DECLS: usize = 65_536;
+        if self.decls > MAX_LAMBDA_DECLS {
+            return Err(alloc::format!(
+                "lambda declares {} local slots, exceeding maximum {}",
+                self.decls, MAX_LAMBDA_DECLS
+            ));
+        }
 
         // Validate every capture against the enclosing lambda frame when nested.
         if let Some((parent_decls, parent_caps)) = parent {
@@ -478,9 +507,14 @@ impl Lambda {
             };
 
             match op.opcode {
+                Opcode::NotInit => {
+                    return Err(alloc::format!(
+                        "Opcode::NotInit is reserved for internal frame initialization and not permitted in bytecode at pc {}",
+                        pc
+                    ));
+                }
                 // +1 (requires 0)
                 Opcode::Con
-                | Opcode::NotInit
                 | Opcode::Load
                 | Opcode::Move
                 | Opcode::LoadCap
@@ -677,25 +711,25 @@ impl Lambda {
             }
         }
 
-        // Pass 3: Recursively verify every child Lambda constant (verifying
-        // captures against this frame when referenced by Opcode::Closure).
+        // Pass 3: Collect every child Lambda constant for iterative verification.
         let mut verified_consts: BTreeSet<usize> = BTreeSet::new();
+        let mut child_lambdas: Vec<&'a Lambda> = Vec::new();
         for c_idx in closure_children {
             if verified_consts.insert(c_idx) {
                 if let Some(Data::Lambda(inner)) = self.constants.get(c_idx) {
-                    inner.verify_frame(false, Some((self.decls, self.captures.len())))?;
+                    child_lambdas.push(inner.as_ref());
                 }
             }
         }
         for (c_idx, constant) in self.constants.iter().enumerate() {
             if !verified_consts.contains(&c_idx) {
                 if let Data::Lambda(inner) = constant {
-                    inner.verify_frame(false, Some((self.decls, self.captures.len())))?;
+                    child_lambdas.push(inner.as_ref());
                 }
             }
         }
 
-        Ok(max_height)
+        Ok((max_height, child_lambdas))
     }
 
     /// Recursively counts occurrences of `target` opcode across this `Lambda`

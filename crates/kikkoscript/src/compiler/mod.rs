@@ -88,8 +88,8 @@ pub fn hoist(source: Arc<Source>) -> Result<(Spanned<SST>, Scope), Syntax> {
 
 #[inline(always)]
 pub fn gen(source: Arc<Source>) -> Result<Arc<Lambda>, Syntax> {
-    let (sst, scope) = hoist(source)?;
-    Compiler::compile(sst, scope)
+    let (cst, symbols) = desugar(source)?;
+    compile_cst(cst, symbols)
 }
 
 #[inline(always)]

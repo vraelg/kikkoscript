@@ -37,7 +37,8 @@ impl RecGroup {
     /// Drops any replaced value *after* releasing the lock guard so custom
     /// `Drop` hooks cannot re-enter the same `Lock`.
     pub fn store_stripped(self_arc: &Arc<RecGroup>, slot: usize, mut data: Data) {
-        Self::strip_rec_group(&mut data, self_arc, 0);
+        let mut budget = 16_384usize;
+        Self::strip_rec_group(&mut data, self_arc, 0, &mut budget);
         let old = {
             let mut guard = lock_unpoisoned(&self_arc.slots);
             core::mem::replace(&mut guard[slot], Some(data))
@@ -45,30 +46,36 @@ impl RecGroup {
         drop(old);
     }
 
-    fn strip_rec_group(data: &mut Data, self_arc: &Arc<RecGroup>, depth: usize) {
-        if depth > 64 {
+    fn strip_rec_group(
+        data: &mut Data,
+        self_arc: &Arc<RecGroup>,
+        depth: usize,
+        budget: &mut usize,
+    ) {
+        if depth > 64 || *budget == 0 {
             return;
         }
+        *budget -= 1;
         match data {
             Data::Closure(closure) => {
                 closure.rec_groups.retain(|g| !Arc::ptr_eq(g, self_arc));
             }
             Data::Label(lbl) => {
                 let mut inner = lbl.1.clone();
-                Self::strip_rec_group(&mut inner, self_arc, depth + 1);
+                Self::strip_rec_group(&mut inner, self_arc, depth + 1, budget);
                 *data = Data::label(lbl.0.clone(), inner);
             }
             Data::Tuple(elems) => {
                 let mut v = elems.to_vec();
                 for item in &mut v {
-                    Self::strip_rec_group(item, self_arc, depth + 1);
+                    Self::strip_rec_group(item, self_arc, depth + 1, budget);
                 }
                 *data = Data::tuple(v);
             }
             Data::List(items) => {
                 let mut v = items.to_vec();
                 for item in &mut v {
-                    Self::strip_rec_group(item, self_arc, depth + 1);
+                    Self::strip_rec_group(item, self_arc, depth + 1, budget);
                 }
                 *data = Data::list(v);
             }
@@ -76,10 +83,37 @@ impl RecGroup {
                 let mut map = alloc::collections::BTreeMap::new();
                 for (k, v) in rec.iter() {
                     let mut cloned = v.clone();
-                    Self::strip_rec_group(&mut cloned, self_arc, depth + 1);
+                    Self::strip_rec_group(&mut cloned, self_arc, depth + 1, budget);
                     map.insert(k.clone(), cloned);
                 }
                 *data = Data::record(map);
+            }
+            Data::Map(entries) => {
+                let mut map = alloc::collections::BTreeMap::new();
+                for (k, v) in entries.iter() {
+                    let mut kc = k.clone();
+                    let mut vc = v.clone();
+                    Self::strip_rec_group(&mut kc, self_arc, depth + 1, budget);
+                    Self::strip_rec_group(&mut vc, self_arc, depth + 1, budget);
+                    map.insert(kc, vc);
+                }
+                *data = Data::map(map);
+            }
+            Data::Set(items) => {
+                let mut set = alloc::collections::BTreeSet::new();
+                for item in items.iter() {
+                    let mut ic = item.clone();
+                    Self::strip_rec_group(&mut ic, self_arc, depth + 1, budget);
+                    set.insert(ic);
+                }
+                *data = Data::set(set);
+            }
+            Data::PartialBuiltin(pb) => {
+                let mut args = pb.0.args.clone();
+                for item in &mut args {
+                    Self::strip_rec_group(item, self_arc, depth + 1, budget);
+                }
+                *data = Data::partial_builtin(pb.0.builtin, args);
             }
             _ => {}
         }
@@ -91,34 +125,41 @@ impl RecGroup {
     /// reachable.
     pub fn load_with_owner(self_arc: &Arc<RecGroup>, slot: usize) -> Option<Data> {
         let mut data = lock_unpoisoned(&self_arc.slots)[slot].clone()?;
-        Self::retain_rec_group_in_data(&mut data, self_arc, 0);
+        let mut budget = 16_384usize;
+        Self::retain_rec_group_in_data(&mut data, self_arc, 0, &mut budget);
         Some(data)
     }
 
-    fn retain_rec_group_in_data(data: &mut Data, self_arc: &Arc<RecGroup>, depth: usize) {
-        if depth > 64 {
+    fn retain_rec_group_in_data(
+        data: &mut Data,
+        self_arc: &Arc<RecGroup>,
+        depth: usize,
+        budget: &mut usize,
+    ) {
+        if depth > 64 || *budget == 0 {
             return;
         }
+        *budget -= 1;
         match data {
             Data::Closure(closure) => {
                 closure.retain_rec_group(Arc::clone(self_arc));
             }
             Data::Label(lbl) => {
                 let mut inner = lbl.1.clone();
-                Self::retain_rec_group_in_data(&mut inner, self_arc, depth + 1);
+                Self::retain_rec_group_in_data(&mut inner, self_arc, depth + 1, budget);
                 *data = Data::label(lbl.0.clone(), inner);
             }
             Data::Tuple(elems) => {
                 let mut v = elems.to_vec();
                 for item in &mut v {
-                    Self::retain_rec_group_in_data(item, self_arc, depth + 1);
+                    Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
                 }
                 *data = Data::tuple(v);
             }
             Data::List(items) => {
                 let mut v = items.to_vec();
                 for item in &mut v {
-                    Self::retain_rec_group_in_data(item, self_arc, depth + 1);
+                    Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
                 }
                 *data = Data::list(v);
             }
@@ -126,10 +167,37 @@ impl RecGroup {
                 let mut map = alloc::collections::BTreeMap::new();
                 for (k, v) in rec.iter() {
                     let mut cloned = v.clone();
-                    Self::retain_rec_group_in_data(&mut cloned, self_arc, depth + 1);
+                    Self::retain_rec_group_in_data(&mut cloned, self_arc, depth + 1, budget);
                     map.insert(k.clone(), cloned);
                 }
                 *data = Data::record(map);
+            }
+            Data::Map(entries) => {
+                let mut map = alloc::collections::BTreeMap::new();
+                for (k, v) in entries.iter() {
+                    let mut kc = k.clone();
+                    let mut vc = v.clone();
+                    Self::retain_rec_group_in_data(&mut kc, self_arc, depth + 1, budget);
+                    Self::retain_rec_group_in_data(&mut vc, self_arc, depth + 1, budget);
+                    map.insert(kc, vc);
+                }
+                *data = Data::map(map);
+            }
+            Data::Set(items) => {
+                let mut set = alloc::collections::BTreeSet::new();
+                for item in items.iter() {
+                    let mut ic = item.clone();
+                    Self::retain_rec_group_in_data(&mut ic, self_arc, depth + 1, budget);
+                    set.insert(ic);
+                }
+                *data = Data::set(set);
+            }
+            Data::PartialBuiltin(pb) => {
+                let mut args = pb.0.args.clone();
+                for item in &mut args {
+                    Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
+                }
+                *data = Data::partial_builtin(pb.0.builtin, args);
             }
             _ => {}
         }
@@ -147,14 +215,13 @@ pub enum Upvalue {
 
 impl Upvalue {
     /// Reads the current value from this upvalue, returning `None` if a hoisted
-    /// binding has not yet been initialized.
+    /// binding has not yet been initialized or its [`RecGroup`] was already
+    /// dropped.
     pub fn load(&self) -> Option<Data> {
         match self {
             Upvalue::Strong(cell) => lock_unpoisoned(cell).clone(),
             Upvalue::WeakGroup { group, slot } => {
-                let strong = group
-                    .upgrade()
-                    .expect("RecGroup must remain alive while an owning closure executes");
+                let strong = group.upgrade()?;
                 RecGroup::load_with_owner(&strong, *slot)
             }
         }
@@ -172,10 +239,9 @@ impl Upvalue {
                 drop(old);
             }
             Upvalue::WeakGroup { group, slot } => {
-                let strong = group
-                    .upgrade()
-                    .expect("RecGroup must remain alive while an owning closure executes");
-                RecGroup::store_stripped(&strong, *slot, data);
+                if let Some(strong) = group.upgrade() {
+                    RecGroup::store_stripped(&strong, *slot, data);
+                }
             }
         }
     }

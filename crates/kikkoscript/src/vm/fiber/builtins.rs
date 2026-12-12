@@ -144,7 +144,8 @@ fn extract_grammar_map(
     let Data::Record(rec) = val else {
         return Err(type_err(&format!(
             "`{}` expects a grammar Record of Regex rules, found '{}'",
-            op, val
+            op,
+            val.format_preview(256)
         )));
     };
     let mut map = BTreeMap::new();
@@ -156,7 +157,9 @@ fn extract_grammar_map(
             other => {
                 return Err(type_err(&format!(
                     "`{}` grammar rule `{}` must be a Regex, found '{}'",
-                    op, k, other
+                    op,
+                    k,
+                    other.format_preview(256)
                 )));
             }
         }
@@ -169,6 +172,14 @@ fn regex_err_to_outcome(err: RegexRuntimeError, op: &str, span: &crate::common::
         RegexRuntimeError::StepBudgetExceeded => Err(Trace::error(
             "Budget",
             &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
+            vec![span.clone()],
+        )),
+        RegexRuntimeError::OutputLimitExceeded(limit) => Err(Trace::error(
+            "Resource",
+            &format!(
+                "`{}` output exceeded memory budget limit ({} bytes)",
+                op, limit
+            ),
             vec![span.clone()],
         )),
         RegexRuntimeError::MaxDepthExceeded => Ok(BuiltinOutcome::Condition(simple_condition(
@@ -370,7 +381,7 @@ impl Fiber {
                 let Data::Regex(rx) = rx_data else {
                     return Err(type_err(&format!(
                         "`regex-match` expects a Regex, found '{}'",
-                        rx_data
+                        rx_data.format_preview(256)
                     )));
                 };
                 let text = expect_str(txt_data, "regex-match")?;
@@ -424,7 +435,11 @@ impl Fiber {
                 let rep = expect_str(rep_data, "regex-replace")?;
                 let text = expect_str(txt_data, "regex-replace")?;
                 let mut budget = self.step_budget.unwrap_or(5_000_000);
-                let res = rx.replace_all(&text, &rep, &mut budget);
+                let max_out = self
+                    .memory_budget
+                    .map(|limit| limit.saturating_sub(self.allocated_bytes))
+                    .unwrap_or(64 * 1024 * 1024);
+                let res = rx.replace_all_bounded(&text, &rep, &mut budget, max_out);
                 if let Some(ref mut sb) = self.step_budget {
                     *sb = budget;
                 }
@@ -506,7 +521,7 @@ impl Fiber {
                 Data::Unit => Ok(BuiltinOutcome::Value(Data::bytes(Vec::new()))),
                 other => Err(type_err(&format!(
                     "`bytes-empty` expects `()`, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::BytesFromList => match arg {
@@ -526,7 +541,7 @@ impl Fiber {
                             other => {
                                 return Err(type_err(&format!(
                                     "`bytes-from-list` expects a list of Int, found '{}'",
-                                    other
+                                    other.format_preview(256)
                                 )));
                             }
                         }
@@ -535,7 +550,7 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`bytes-from-list` expects a List, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::BytesToList => {
@@ -575,13 +590,12 @@ impl Fiber {
                 let (idx_data, b_data) = expect_tuple2(arg, "bytes-get")?;
                 let idx = expect_int(idx_data, "bytes-get")?;
                 let buf = expect_bytes(b_data, "bytes-get")?;
-                if idx < 0 || (idx as usize) >= buf.len() {
-                    Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
-                } else {
-                    Ok(BuiltinOutcome::Value(Data::label(
+                match usize::try_from(idx) {
+                    Ok(i) if i < buf.len() => Ok(BuiltinOutcome::Value(Data::label(
                         "Some",
-                        Data::Integer(buf[idx as usize] as i64),
-                    )))
+                        Data::Integer(buf[i] as i64),
+                    ))),
+                    _ => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
                 }
             }
             Builtin::BytesSet => {
@@ -596,7 +610,14 @@ impl Fiber {
                         format!("Byte value {} is outside 0..=255", val),
                     )));
                 }
-                if idx < 0 || (idx as usize) >= buf.len() {
+                let Ok(i) = usize::try_from(idx) else {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Index-Out-Of-Bounds",
+                        "bytes-set",
+                        format!("Byte index {} out of bounds for length {}", idx, buf.len()),
+                    )));
+                };
+                if i >= buf.len() {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
                         "Index-Out-Of-Bounds",
                         "bytes-set",
@@ -606,7 +627,7 @@ impl Fiber {
                 if Arc::strong_count(&buf) > 1 {
                     self.charge_bytes(buf.len())?;
                 }
-                Arc::make_mut(&mut buf)[idx as usize] = val as u8;
+                Arc::make_mut(&mut buf)[i] = val as u8;
                 Ok(BuiltinOutcome::Value(Data::Bytes(buf)))
             }
             Builtin::BytesPush => {
@@ -631,8 +652,10 @@ impl Fiber {
             }
             Builtin::BytesSlice => {
                 let (start_data, end_data, b_data) = expect_tuple3(arg, "bytes-slice")?;
-                let start = expect_int(start_data, "bytes-slice")?.max(0) as usize;
-                let end = expect_int(end_data, "bytes-slice")?.max(0) as usize;
+                let start = usize::try_from(expect_int(start_data, "bytes-slice")?.max(0))
+                    .unwrap_or(usize::MAX);
+                let end = usize::try_from(expect_int(end_data, "bytes-slice")?.max(0))
+                    .unwrap_or(usize::MAX);
                 let buf = expect_bytes(b_data, "bytes-slice")?;
                 let s = start.min(buf.len());
                 let e = end.min(buf.len()).max(s);
@@ -703,15 +726,15 @@ impl Fiber {
                 let (off_data, b_data) = expect_tuple2(arg, "bytes-read-u32-be")?;
                 let off = expect_int(off_data, "bytes-read-u32-be")?;
                 let buf = expect_bytes(b_data, "bytes-read-u32-be")?;
-                if off < 0 || (off as usize).saturating_add(4) > buf.len() {
-                    Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
-                } else {
-                    let o = off as usize;
-                    let v = u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
-                    Ok(BuiltinOutcome::Value(Data::label(
-                        "Some",
-                        Data::Integer(v as i64),
-                    )))
+                match usize::try_from(off) {
+                    Ok(o) if o.saturating_add(4) <= buf.len() => {
+                        let v = u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+                        Ok(BuiltinOutcome::Value(Data::label(
+                            "Some",
+                            Data::Integer(v as i64),
+                        )))
+                    }
+                    _ => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
                 }
             }
             Builtin::BytesWriteU32Be => {
@@ -732,21 +755,21 @@ impl Fiber {
                 let (off_data, b_data) = expect_tuple2(arg, "bytes-read-u64-be")?;
                 let off = expect_int(off_data, "bytes-read-u64-be")?;
                 let buf = expect_bytes(b_data, "bytes-read-u64-be")?;
-                if off < 0 || (off as usize).saturating_add(8) > buf.len() {
-                    Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
-                } else {
-                    let o = off as usize;
-                    let v = i64::from_be_bytes([
-                        buf[o],
-                        buf[o + 1],
-                        buf[o + 2],
-                        buf[o + 3],
-                        buf[o + 4],
-                        buf[o + 5],
-                        buf[o + 6],
-                        buf[o + 7],
-                    ]);
-                    Ok(BuiltinOutcome::Value(Data::label("Some", Data::Integer(v))))
+                match usize::try_from(off) {
+                    Ok(o) if o.saturating_add(8) <= buf.len() => {
+                        let v = i64::from_be_bytes([
+                            buf[o],
+                            buf[o + 1],
+                            buf[o + 2],
+                            buf[o + 3],
+                            buf[o + 4],
+                            buf[o + 5],
+                            buf[o + 6],
+                            buf[o + 7],
+                        ]);
+                        Ok(BuiltinOutcome::Value(Data::label("Some", Data::Integer(v))))
+                    }
+                    _ => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
                 }
             }
             Builtin::BytesWriteU64Be => {
@@ -756,6 +779,7 @@ impl Fiber {
             }
 
             Builtin::F64Zeros => {
+                const MAX_F64_ZEROS: usize = 16 * 1024 * 1024;
                 let raw_len = expect_int(arg, "f64-zeros")?;
                 if raw_len < 0 {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
@@ -764,9 +788,34 @@ impl Fiber {
                         format!("F64Array length {} cannot be negative", raw_len),
                     )));
                 }
-                let len = raw_len as usize;
+                let Ok(len) = usize::try_from(raw_len) else {
+                    return Err(Trace::error(
+                        "Resource",
+                        &format!("F64Array length {} exceeds addressable memory", raw_len),
+                        vec![span.clone()],
+                    ));
+                };
+                if len > MAX_F64_ZEROS {
+                    return Err(Trace::error(
+                        "Resource",
+                        &format!(
+                            "F64Array length {} exceeds maximum single allocation ({} elements)",
+                            len, MAX_F64_ZEROS
+                        ),
+                        vec![span.clone()],
+                    ));
+                }
                 self.charge_bytes(len.saturating_mul(core::mem::size_of::<f64>()))?;
-                Ok(BuiltinOutcome::Value(Data::float_array(vec![0.0; len])))
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(len).is_err() {
+                    return Err(Trace::error(
+                        "Resource",
+                        &format!("Unable to allocate F64Array of length {}", len),
+                        vec![span.clone()],
+                    ));
+                }
+                buf.resize(len, 0.0);
+                Ok(BuiltinOutcome::Value(Data::float_array(buf)))
             }
             Builtin::F64FromList => match arg {
                 Data::List(items) => {
@@ -778,7 +827,7 @@ impl Fiber {
                             other => {
                                 return Err(type_err(&format!(
                                     "`f64-from-list` expects a list of Float, found '{}'",
-                                    other
+                                    other.format_preview(256)
                                 )));
                             }
                         }
@@ -787,7 +836,7 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`f64-from-list` expects a List, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::F64ToList => {
@@ -805,13 +854,12 @@ impl Fiber {
                 let (idx_data, v_data) = expect_tuple2(arg, "f64-get")?;
                 let idx = expect_int(idx_data, "f64-get")?;
                 let vals = expect_f64_arr(v_data, "f64-get")?;
-                if idx < 0 || (idx as usize) >= vals.len() {
-                    Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)))
-                } else {
-                    Ok(BuiltinOutcome::Value(Data::label(
+                match usize::try_from(idx) {
+                    Ok(i) if i < vals.len() => Ok(BuiltinOutcome::Value(Data::label(
                         "Some",
-                        Data::Float(vals[idx as usize]),
-                    )))
+                        Data::Float(vals[i]),
+                    ))),
+                    _ => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
                 }
             }
             Builtin::F64Set => {
@@ -819,7 +867,14 @@ impl Fiber {
                 let idx = expect_int(idx_data, "f64-set")?;
                 let f = expect_float(f_data, "f64-set")?;
                 let mut vals = expect_f64_arr(v_data, "f64-set")?;
-                if idx < 0 || (idx as usize) >= vals.len() {
+                let Ok(i) = usize::try_from(idx) else {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "Index-Out-Of-Bounds",
+                        "f64-set",
+                        format!("F64Array index {} out of bounds for length {}", idx, vals.len()),
+                    )));
+                };
+                if i >= vals.len() {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
                         "Index-Out-Of-Bounds",
                         "f64-set",
@@ -829,7 +884,7 @@ impl Fiber {
                 if Arc::strong_count(&vals) > 1 {
                     self.charge_bytes(vals.len().saturating_mul(core::mem::size_of::<f64>()))?;
                 }
-                Arc::make_mut(&mut vals)[idx as usize] = f;
+                Arc::make_mut(&mut vals)[i] = f;
                 Ok(BuiltinOutcome::Value(Data::FloatArray(vals)))
             }
             Builtin::F64Push => {
@@ -849,8 +904,10 @@ impl Fiber {
             }
             Builtin::F64Slice => {
                 let (start_data, end_data, v_data) = expect_tuple3(arg, "f64-slice")?;
-                let start = expect_int(start_data, "f64-slice")?.max(0) as usize;
-                let end = expect_int(end_data, "f64-slice")?.max(0) as usize;
+                let start = usize::try_from(expect_int(start_data, "f64-slice")?.max(0))
+                    .unwrap_or(usize::MAX);
+                let end = usize::try_from(expect_int(end_data, "f64-slice")?.max(0))
+                    .unwrap_or(usize::MAX);
                 let vals = expect_f64_arr(v_data, "f64-slice")?;
                 let s = start.min(vals.len());
                 let e = end.min(vals.len()).max(s);
@@ -952,7 +1009,8 @@ impl Fiber {
                 Data::Map(m) => Ok(m),
                 other => Err(type_err(&format!(
                     "`{}` expects a Map, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -961,7 +1019,8 @@ impl Fiber {
                 Data::Set(s) => Ok(s),
                 other => Err(type_err(&format!(
                     "`{}` expects a Set, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -970,7 +1029,8 @@ impl Fiber {
                 Data::String(s) => Ok(s.into_string()),
                 other => Err(type_err(&format!(
                     "`{}` expects a String, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -979,7 +1039,8 @@ impl Fiber {
                 Data::Integer(n) => Ok(n),
                 other => Err(type_err(&format!(
                     "`{}` expects an Int, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -993,7 +1054,8 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`{}` expects a 2-tuple, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -1008,7 +1070,8 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`{}` expects a 3-tuple, found '{}'",
-                    op, other
+                    op,
+                    other.format_preview(256)
                 ))),
             }
         };
@@ -1018,7 +1081,7 @@ impl Fiber {
                 Data::Unit => Ok(Data::map(BTreeMap::new())),
                 other => Err(type_err(&format!(
                     "`map-empty` expects `()`, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::MapFrom => match arg {
@@ -1038,7 +1101,7 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`map-from` expects a list of `(key, value)` pairs, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::MapGet => {
@@ -1135,7 +1198,7 @@ impl Fiber {
                 Data::Unit => Ok(Data::set(BTreeSet::new())),
                 other => Err(type_err(&format!(
                     "`set-empty` expects `()`, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::SetFrom => match arg {
@@ -1150,7 +1213,7 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`set-from` expects a List, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::SetConj => {
@@ -1283,7 +1346,7 @@ impl Fiber {
                     other => {
                         return Err(type_err(&format!(
                             "`str-join` expects a List of Strings, found '{}'",
-                            other
+                            other.format_preview(256)
                         )))
                     }
                 };
@@ -1298,7 +1361,7 @@ impl Fiber {
                         other => {
                             return Err(type_err(&format!(
                                 "`str-join` expects a List of Strings, found element '{}'",
-                                other
+                                other.format_preview(256)
                             )))
                         }
                     }
@@ -1393,8 +1456,8 @@ impl Fiber {
                 let end = expect_int(end_data, "str-slice")?;
                 let s = expect_str(s_data, "str-slice")?;
                 let char_len = s.chars().count();
-                let lo = start.max(0) as usize;
-                let hi = end.max(0).min(char_len as i64) as usize;
+                let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
+                let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX).min(char_len);
                 if lo >= hi || lo >= char_len {
                     Ok(Data::string(""))
                 } else {
@@ -1454,7 +1517,7 @@ impl Fiber {
                 }),
                 other => Err(type_err(&format!(
                     "`abs` expects an Int, Float, or Rat, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::Min => {
@@ -1465,7 +1528,8 @@ impl Fiber {
                     (Data::Rat(x), Data::Rat(y)) => Ok(Data::rat((*x).min(*y))),
                     (x, y) => Err(type_err(&format!(
                         "`min` expects matching Int, Float, or Rat pair, found '{}' and '{}'",
-                        x, y
+                        x.format_preview(128),
+                        y.format_preview(128)
                     ))),
                 }
             }
@@ -1477,7 +1541,8 @@ impl Fiber {
                     (Data::Rat(x), Data::Rat(y)) => Ok(Data::rat((*x).max(*y))),
                     (x, y) => Err(type_err(&format!(
                         "`max` expects matching Int, Float, or Rat pair, found '{}' and '{}'",
-                        x, y
+                        x.format_preview(128),
+                        y.format_preview(128)
                     ))),
                 }
             }
@@ -1502,39 +1567,59 @@ impl Fiber {
                     }
                     (x, a, b) => Err(type_err(&format!(
                         "`clamp` expects 3 matching numbers, found '{}', '{}', '{}'",
-                        x, a, b
+                        x.format_preview(96),
+                        a.format_preview(96),
+                        b.format_preview(96)
                     ))),
                 }
             }
             Builtin::Sqrt => match arg {
                 Data::Float(f) => Ok(Data::Float(math::sqrt(f))),
-                other => Err(type_err(&format!("`sqrt` expects a Float, found '{}'", other))),
+                other => Err(type_err(&format!(
+                    "`sqrt` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
             },
             Builtin::Exp => match arg {
                 Data::Float(f) => Ok(Data::Float(math::exp(f))),
-                other => Err(type_err(&format!("`exp` expects a Float, found '{}'", other))),
+                other => Err(type_err(&format!(
+                    "`exp` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
             },
             Builtin::Ln => match arg {
                 Data::Float(f) => Ok(Data::Float(math::ln(f))),
-                other => Err(type_err(&format!("`ln` expects a Float, found '{}'", other))),
+                other => Err(type_err(&format!(
+                    "`ln` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
             },
             Builtin::Sin => match arg {
                 Data::Float(f) => Ok(Data::Float(math::sin(f))),
-                other => Err(type_err(&format!("`sin` expects a Float, found '{}'", other))),
+                other => Err(type_err(&format!(
+                    "`sin` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
             },
             Builtin::Cos => match arg {
                 Data::Float(f) => Ok(Data::Float(math::cos(f))),
-                other => Err(type_err(&format!("`cos` expects a Float, found '{}'", other))),
+                other => Err(type_err(&format!(
+                    "`cos` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
             },
             Builtin::Tan => match arg {
                 Data::Float(f) => Ok(Data::Float(math::tan(f))),
-                other => Err(type_err(&format!("`tan` expects a Float, found '{}'", other))),
+                other => Err(type_err(&format!(
+                    "`tan` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
             },
             Builtin::IntToFloat => match arg {
                 Data::Integer(n) => Ok(Data::Float(n as f64)),
                 other => Err(type_err(&format!(
                     "`int-to-float` expects an Int, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::ParseInt => {
@@ -1587,7 +1672,7 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`record-keys` expects a Record, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::RecordHas => {
@@ -1597,7 +1682,7 @@ impl Fiber {
                     Data::Record(rec) => Ok(Data::Boolean(rec.contains_key(&key))),
                     other => Err(type_err(&format!(
                         "`record-has` expects a Record, found '{}'",
-                        other
+                        other.format_preview(256)
                     ))),
                 }
             }
@@ -1612,7 +1697,7 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`record-to-map` expects a Record, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::ListReverse => match arg {
@@ -1625,7 +1710,7 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`list-reverse` expects a List, found '{}'",
-                    other
+                    other.format_preview(256)
                 ))),
             },
             Builtin::U64Add => {

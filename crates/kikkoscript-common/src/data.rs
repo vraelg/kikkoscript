@@ -1593,6 +1593,27 @@ fn drain_drop_stack(mut stack: Vec<Data>) {
                     stack.extend(core::mem::take(&mut Arc::make_mut(&mut pb.0).args));
                 }
             }
+            Data::Closure(c) => {
+                for up in core::mem::take(&mut c.captures) {
+                    if let crate::closure::Upvalue::Strong(cell) = up {
+                        if Arc::strong_count(&cell) == 1 {
+                            if let Some(inner) = crate::sync::lock_unpoisoned(&cell).take() {
+                                stack.push(inner);
+                            }
+                        }
+                    }
+                }
+                for group in core::mem::take(&mut c.rec_groups) {
+                    if Arc::strong_count(&group) == 1 {
+                        let mut guard = crate::sync::lock_unpoisoned(&group.slots);
+                        for slot in guard.iter_mut() {
+                            if let Some(inner) = slot.take() {
+                                stack.push(inner);
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2014,11 +2035,21 @@ impl Data {
         }
 
         let mut visits = 0usize;
+        let mut seen_pairs: Option<BTreeSet<(u8, usize, usize, usize)>> = None;
         let mut stack = vec![CmpTask::Data(self, other)];
 
+        let mut already_proved_equal =
+            |visits: usize, rank: u8, pa: usize, pb: usize, extra: usize| -> bool {
+                if visits <= 64 {
+                    return false;
+                }
+                let set = seen_pairs.get_or_insert_with(BTreeSet::new);
+                !set.insert((rank, pa, pb, extra))
+            };
+
         while let Some(task) = stack.pop() {
+            visits = visits.saturating_add(1);
             if let Some(limit) = max_nodes {
-                visits += 1;
                 if visits > limit {
                     return Err(());
                 }
@@ -2099,16 +2130,24 @@ impl Data {
                             }
                         }
                         (Data::Label(a), Data::Label(b)) => {
-                            let name_ord = a.0.cmp(&b.0);
-                            if name_ord != Ordering::Equal {
-                                name_ord
-                            } else {
-                                stack.push(CmpTask::Data(&a.1, &b.1));
+                            let pa = core::ptr::from_ref(a.as_ref()) as usize;
+                            let pb = core::ptr::from_ref(b.as_ref()) as usize;
+                            if pa == pb || already_proved_equal(visits, 1, pa, pb, 0) {
                                 Ordering::Equal
+                            } else {
+                                let name_ord = a.0.cmp(&b.0);
+                                if name_ord != Ordering::Equal {
+                                    name_ord
+                                } else {
+                                    stack.push(CmpTask::Data(&a.1, &b.1));
+                                    Ordering::Equal
+                                }
                             }
                         }
                         (Data::Tuple(a), Data::Tuple(b)) => {
-                            if !a.ptr_eq(b) {
+                            let pa = Arc::as_ptr(&a.0) as usize;
+                            let pb = Arc::as_ptr(&b.0) as usize;
+                            if !a.ptr_eq(b) && !already_proved_equal(visits, 2, pa, pb, 0) {
                                 stack.push(CmpTask::Usize(a.len(), b.len()));
                                 for (x, y) in a.iter().zip(b.iter()).rev() {
                                     stack.push(CmpTask::Data(x, y));
@@ -2117,7 +2156,16 @@ impl Data {
                             Ordering::Equal
                         }
                         (Data::List(a), Data::List(b)) => {
-                            if !a.ptr_eq(b) {
+                            let same_slice_seen = a.len() == b.len()
+                                && !a.is_empty()
+                                && already_proved_equal(
+                                    visits,
+                                    3,
+                                    a.as_slice().as_ptr() as usize,
+                                    b.as_slice().as_ptr() as usize,
+                                    a.len(),
+                                );
+                            if !a.ptr_eq(b) && !same_slice_seen {
                                 stack.push(CmpTask::Usize(a.len(), b.len()));
                                 for (x, y) in a.iter().zip(b.iter()).rev() {
                                     stack.push(CmpTask::Data(x, y));
@@ -2126,7 +2174,9 @@ impl Data {
                             Ordering::Equal
                         }
                         (Data::Record(a), Data::Record(b)) => {
-                            if !Arc::ptr_eq(a, b) {
+                            let pa = Arc::as_ptr(a) as usize;
+                            let pb = Arc::as_ptr(b) as usize;
+                            if !Arc::ptr_eq(a, b) && !already_proved_equal(visits, 4, pa, pb, 0) {
                                 let a_entries: Vec<(&String, &Data)> = a.iter().collect();
                                 let b_entries: Vec<(&String, &Data)> = b.iter().collect();
                                 stack.push(CmpTask::Usize(a_entries.len(), b_entries.len()));
@@ -2140,7 +2190,9 @@ impl Data {
                             Ordering::Equal
                         }
                         (Data::Map(a), Data::Map(b)) => {
-                            if !a.ptr_eq(b) {
+                            let pa = Arc::as_ptr(&a.0) as usize;
+                            let pb = Arc::as_ptr(&b.0) as usize;
+                            if !a.ptr_eq(b) && !already_proved_equal(visits, 5, pa, pb, 0) {
                                 let a_entries: Vec<(&Data, &Data)> = a.iter().collect();
                                 let b_entries: Vec<(&Data, &Data)> = b.iter().collect();
                                 stack.push(CmpTask::Usize(a_entries.len(), b_entries.len()));
@@ -2154,7 +2206,9 @@ impl Data {
                             Ordering::Equal
                         }
                         (Data::Set(a), Data::Set(b)) => {
-                            if !a.ptr_eq(b) {
+                            let pa = Arc::as_ptr(&a.0) as usize;
+                            let pb = Arc::as_ptr(&b.0) as usize;
+                            if !a.ptr_eq(b) && !already_proved_equal(visits, 6, pa, pb, 0) {
                                 let a_elems: Vec<&Data> = a.iter().collect();
                                 let b_elems: Vec<&Data> = b.iter().collect();
                                 stack.push(CmpTask::Usize(a_elems.len(), b_elems.len()));
@@ -2169,7 +2223,9 @@ impl Data {
                         }
                         (Data::Builtin(a), Data::Builtin(b)) => a.cmp(b),
                         (Data::PartialBuiltin(a), Data::PartialBuiltin(b)) => {
-                            if a.ptr_eq(b) {
+                            let pa = Arc::as_ptr(&a.0) as usize;
+                            let pb = Arc::as_ptr(&b.0) as usize;
+                            if a.ptr_eq(b) || already_proved_equal(visits, 7, pa, pb, 0) {
                                 Ordering::Equal
                             } else {
                                 let ord = a.0.builtin.cmp(&b.0.builtin);
@@ -2213,6 +2269,25 @@ impl Data {
             }
         }
         Ok(Ordering::Equal)
+    }
+
+    /// Returns a stable `(kind_tag, ptr_addr, len)` identity for heap-allocated
+    /// container variants so traversals (such as host memory accounting) can
+    /// deduplicate shared DAG subgraphs without double-counting or hanging.
+    pub fn heap_identity(&self) -> Option<(u8, usize, usize)> {
+        match self {
+            Data::Label(lbl) => Some((1, core::ptr::from_ref(lbl.as_ref()) as usize, 0)),
+            Data::Tuple(t) => Some((2, Arc::as_ptr(&t.0) as usize, t.len())),
+            Data::List(ls) => Some((3, ls.as_slice().as_ptr() as usize, ls.len())),
+            Data::Record(rec) => Some((4, Arc::as_ptr(rec) as usize, rec.len())),
+            Data::Map(m) => Some((5, Arc::as_ptr(&m.0) as usize, m.len())),
+            Data::Set(s) => Some((6, Arc::as_ptr(&s.0) as usize, s.len())),
+            Data::PartialBuiltin(pb) => Some((7, Arc::as_ptr(&pb.0) as usize, pb.0.args.len())),
+            Data::String(s) => Some((8, s.as_str().as_ptr() as usize, s.len())),
+            Data::Bytes(b) => Some((9, Arc::as_ptr(b) as usize, b.len())),
+            Data::FloatArray(v) => Some((10, Arc::as_ptr(v) as usize, v.len())),
+            _ => None,
+        }
     }
 }
 
@@ -2259,13 +2334,19 @@ impl Display for Data {
 }
 
 impl Debug for Data {
-    /// Displays KikkoScript Data following Rust conventions (iterative depth cap
-    /// prevents native stack overflow when formatting hostile nested values).
+    /// Displays KikkoScript Data following Rust conventions with both a depth
+    /// cap and a cumulative node budget so shared DAGs cannot trigger OOM.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        fn fmt_depth(val: &Data, f: &mut Formatter<'_>, depth: usize) -> Result {
-            if depth > 64 {
+        fn fmt_depth(
+            val: &Data,
+            f: &mut Formatter<'_>,
+            depth: usize,
+            budget: &mut usize,
+        ) -> Result {
+            if depth > 64 || *budget == 0 {
                 return write!(f, "...");
             }
+            *budget -= 1;
             match val {
                 Data::Float(n) => write!(f, "Float({:?})", n),
                 Data::Integer(n) => write!(f, "Integer({:?})", n),
@@ -2284,7 +2365,11 @@ impl Debug for Data {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        fmt_depth(item, f, depth + 1)?;
+                        if *budget == 0 {
+                            write!(f, "...")?;
+                            break;
+                        }
+                        fmt_depth(item, f, depth + 1, budget)?;
                     }
                     write!(f, "])")
                 }
@@ -2296,7 +2381,7 @@ impl Debug for Data {
                 Data::Kind(n) => write!(f, "Kind({:?})", n.as_str()),
                 Data::Label(lbl) => {
                     write!(f, "Label({:?}, ", lbl.0)?;
-                    fmt_depth(&lbl.1, f, depth + 1)?;
+                    fmt_depth(&lbl.1, f, depth + 1, budget)?;
                     write!(f, ")")
                 }
                 Data::Unit => write!(f, "Unit"),
@@ -2306,7 +2391,11 @@ impl Debug for Data {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        fmt_depth(item, f, depth + 1)?;
+                        if *budget == 0 {
+                            write!(f, "...")?;
+                            break;
+                        }
+                        fmt_depth(item, f, depth + 1, budget)?;
                     }
                     write!(f, "])")
                 }
@@ -2316,7 +2405,11 @@ impl Debug for Data {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        fmt_depth(item, f, depth + 1)?;
+                        if *budget == 0 {
+                            write!(f, "...")?;
+                            break;
+                        }
+                        fmt_depth(item, f, depth + 1, budget)?;
                     }
                     write!(f, "])")
                 }
@@ -2326,8 +2419,12 @@ impl Debug for Data {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
+                        if *budget == 0 {
+                            write!(f, "...")?;
+                            break;
+                        }
                         write!(f, "{:?}: ", k)?;
-                        fmt_depth(v, f, depth + 1)?;
+                        fmt_depth(v, f, depth + 1, budget)?;
                     }
                     write!(f, "}})")
                 }
@@ -2337,9 +2434,13 @@ impl Debug for Data {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        fmt_depth(k, f, depth + 1)?;
+                        if *budget == 0 {
+                            write!(f, "...")?;
+                            break;
+                        }
+                        fmt_depth(k, f, depth + 1, budget)?;
                         write!(f, ": ")?;
-                        fmt_depth(v, f, depth + 1)?;
+                        fmt_depth(v, f, depth + 1, budget)?;
                     }
                     write!(f, "}})")
                 }
@@ -2349,7 +2450,11 @@ impl Debug for Data {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        fmt_depth(item, f, depth + 1)?;
+                        if *budget == 0 {
+                            write!(f, "...")?;
+                            break;
+                        }
+                        fmt_depth(item, f, depth + 1, budget)?;
                     }
                     write!(f, "}})")
                 }
@@ -2357,7 +2462,8 @@ impl Debug for Data {
                 Data::HostFn(hf) => write!(f, "{:?}", hf),
             }
         }
-        fmt_depth(self, f, 0)
+        let mut budget = 4096usize;
+        fmt_depth(self, f, 0, &mut budget)
     }
 }
 

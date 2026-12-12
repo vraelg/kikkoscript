@@ -1572,6 +1572,8 @@ fn find_interpolation_close_inner(
                 ) {
                     cur = close_end;
                     continue;
+                } else {
+                    return Err((0, 2));
                 }
             } else {
                 match c {
@@ -1640,6 +1642,8 @@ fn find_interpolation_close_inner(
                     ) {
                         cur = close_end;
                         continue;
+                    } else {
+                        return Err((eq_count, 2 + eq_count));
                     }
                 }
             }

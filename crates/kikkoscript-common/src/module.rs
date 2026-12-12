@@ -80,14 +80,25 @@ impl Module {
     #[cfg(feature = "std")]
     pub fn new_from_dir(entry_path: &Path) -> Result<Module, String> {
         let mut visited = BTreeSet::new();
-        Self::new_from_dir_visited(entry_path, &mut visited)
+        let mut total_dirs = 0usize;
+        Self::new_from_dir_visited(entry_path, &mut visited, &mut total_dirs)
     }
 
     #[cfg(feature = "std")]
     fn new_from_dir_visited(
         entry_path: &Path,
         visited: &mut BTreeSet<PathBuf>,
+        total_dirs: &mut usize,
     ) -> Result<Module, String> {
+        const MAX_MODULE_DIRS: usize = 4_096;
+        *total_dirs += 1;
+        if *total_dirs > MAX_MODULE_DIRS {
+            return Err(format!(
+                "Module directory traversal exceeded maximum limit of {} directories at `{}`",
+                MAX_MODULE_DIRS,
+                entry_path.display()
+            ));
+        }
         let canonical = fs::canonicalize(entry_path).map_err(|_| {
             format!(
                 "The path `{}` could not be read as a directory",
@@ -132,7 +143,7 @@ impl Module {
             // grab the module at the given path
             let module = if path.is_dir() {
                 if path.join(&entry_point_name).exists() {
-                    Module::new_from_dir_visited(&path, visited)?
+                    Module::new_from_dir_visited(&path, visited, total_dirs)?
                 } else {
                     continue;
                 }

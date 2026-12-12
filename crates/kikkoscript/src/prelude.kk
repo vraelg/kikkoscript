@@ -342,8 +342,10 @@ list-sort = coll -> list-sort-by (a b -> a <= b) coll
 # Runs `thunk ()`; if any condition is signaled, invokes its `Use-Value`
 # restart with `fallback` when available, or returns `fallback` directly.
 with-default = fallback -> handler k {
-    | raise _ if k.has-restart Use-Value -> k.restart (Use-Value fallback)
-    | raise _                            -> fallback
+    | raise _ -> if k.has-restart Use-Value then
+        k.restart (Use-Value fallback)
+    else
+        fallback
 }
 
 # Evaluates `thunk ()` and converts any signaled condition into `Err cond`.

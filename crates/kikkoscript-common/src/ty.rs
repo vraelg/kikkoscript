@@ -439,10 +439,11 @@ impl Ty {
     /// and preserves declaration order for function intersection arms so
     /// diagnostics match source order.
     pub fn intersection(members: Vec<Ty>) -> Ty {
-        Self::intersection_depth(members, 0)
+        let mut budget = MAX_SET_DISTRIBUTE_TERMS * 4;
+        Self::intersection_depth(members, 0, &mut budget)
     }
 
-    fn intersection_depth(members: Vec<Ty>, depth: usize) -> Ty {
+    fn intersection_depth(members: Vec<Ty>, depth: usize, budget: &mut usize) -> Ty {
         let mut flat = Vec::new();
         fn push_flat(t: Ty, out: &mut Vec<Ty>) {
             match t {
@@ -468,19 +469,21 @@ impl Ty {
             return Ty::Never;
         }
 
-        // Bounded distributivity over unions: `(A | B) & C` -> `(A & C) | (B & C)`.
+        // Bounded distributivity over unions: `(A | B) & C` -> `(A & C) | (B & C)`,
+        // capped cumulatively across recursion to stop exponential DNF blowup.
         if depth < MAX_SET_OP_DEPTH {
             if let Some(u_idx) = flat.iter().position(|t| matches!(t, Ty::Union(_))) {
                 let union_ty = flat.remove(u_idx);
                 if let Ty::Union(u_members) = union_ty {
-                    if u_members.len() <= MAX_SET_DISTRIBUTE_TERMS {
+                    if u_members.len() <= MAX_SET_DISTRIBUTE_TERMS && u_members.len() <= *budget {
+                        *budget -= u_members.len();
                         let distributed: Vec<Ty> = u_members
                             .into_iter()
                             .map(|branch| {
                                 let mut next = Vec::with_capacity(flat.len() + 1);
                                 next.push(branch);
                                 next.extend(flat.iter().cloned());
-                                Self::intersection_depth(next, depth + 1)
+                                Self::intersection_depth(next, depth + 1, budget)
                             })
                             .collect();
                         return Ty::union(distributed);
@@ -533,7 +536,7 @@ impl Ty {
                                 .into_iter()
                                 .zip(xs.into_iter())
                                 .map(|(x, y)| {
-                                    Self::intersection_depth(alloc::vec![x, y], depth + 1)
+                                    Self::intersection_depth(alloc::vec![x, y], depth + 1, budget)
                                 })
                                 .collect();
                             if combined.iter().any(|t| matches!(t, Ty::Never)) {
@@ -637,12 +640,13 @@ impl Ty {
     }
 
     /// Computes set-theoretic type difference `a \ b` (`a & not b`) with
-    /// De Morgan expansion and bounded recursion depth.
+    /// De Morgan expansion and bounded recursion depth and cumulative term budget.
     pub fn subtract(a: &Ty, b: &Ty) -> Ty {
-        Self::subtract_depth(a, b, 0)
+        let mut budget = MAX_SET_DISTRIBUTE_TERMS * 4;
+        Self::subtract_depth(a, b, 0, &mut budget)
     }
 
-    fn subtract_depth(a: &Ty, b: &Ty, depth: usize) -> Ty {
+    fn subtract_depth(a: &Ty, b: &Ty, depth: usize, budget: &mut usize) -> Ty {
         if matches!(a, Ty::Never) || a == b {
             return Ty::Never;
         }
@@ -655,24 +659,26 @@ impl Ty {
         if concrete_types_disjoint(a, b) {
             return a.clone();
         }
-        if depth >= MAX_SET_OP_DEPTH {
+        if depth >= MAX_SET_OP_DEPTH || *budget == 0 {
             return Ty::intersection_depth(
                 alloc::vec![a.clone(), Ty::Neg(Box::new(b.clone()))],
                 depth,
+                budget,
             );
         }
+        *budget = budget.saturating_sub(1);
         match (a, b) {
             (Ty::Union(ms), _) => {
                 let parts: Vec<Ty> = ms
                     .iter()
-                    .map(|m| Self::subtract_depth(m, b, depth + 1))
+                    .map(|m| Self::subtract_depth(m, b, depth + 1, budget))
                     .collect();
                 Ty::union(parts)
             }
             (_, Ty::Union(ms)) => {
                 let mut cur = a.clone();
                 for m in ms {
-                    cur = Self::subtract_depth(&cur, m, depth + 1);
+                    cur = Self::subtract_depth(&cur, m, depth + 1, budget);
                     if matches!(cur, Ty::Never) {
                         return Ty::Never;
                     }
@@ -683,13 +689,13 @@ impl Ty {
                 // `A \ (B1 & B2) == (A \ B1) | (A \ B2)`.
                 let parts: Vec<Ty> = ms
                     .iter()
-                    .map(|m| Self::subtract_depth(a, m, depth + 1))
+                    .map(|m| Self::subtract_depth(a, m, depth + 1, budget))
                     .collect();
                 Ty::union(parts)
             }
             (_, Ty::Neg(inner)) => {
                 // `A \ (not X) == A & X`.
-                Self::intersection_depth(alloc::vec![a.clone(), (**inner).clone()], depth + 1)
+                Self::intersection_depth(alloc::vec![a.clone(), (**inner).clone()], depth + 1, budget)
             }
             (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
                 // Exact Cartesian product difference for arbitrary-arity tuples:
@@ -697,7 +703,7 @@ impl Ty {
                 let mut slices: Vec<Ty> = Vec::new();
                 let mut prefix: Vec<Ty> = Vec::with_capacity(xs.len());
                 for i in 0..xs.len() {
-                    let diff_i = Self::subtract_depth(&xs[i], &ys[i], depth + 1);
+                    let diff_i = Self::subtract_depth(&xs[i], &ys[i], depth + 1, budget);
                     if !matches!(diff_i, Ty::Never) {
                         let mut tuple_slots = Vec::with_capacity(xs.len());
                         tuple_slots.extend(prefix.iter().cloned());
@@ -710,6 +716,7 @@ impl Ty {
                     let inter_i = Self::intersection_depth(
                         alloc::vec![xs[i].clone(), ys[i].clone()],
                         depth + 1,
+                        budget,
                     );
                     if matches!(inter_i, Ty::Never) {
                         break;
@@ -721,6 +728,7 @@ impl Ty {
             _ => Self::intersection_depth(
                 alloc::vec![a.clone(), Ty::Neg(Box::new(b.clone()))],
                 depth + 1,
+                budget,
             ),
         }
     }

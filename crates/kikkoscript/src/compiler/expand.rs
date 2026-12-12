@@ -60,6 +60,9 @@ const MAX_EXPANSION_DEPTH: usize = 64;
 const MAX_TOTAL_EXPANSIONS: usize = 4_096;
 /// Maximum AST/token nodes decoded from a single macro result (stops DAG amplification).
 const MAX_DECODED_NODES: usize = 100_000;
+/// Maximum cumulative decoded token-tree nodes across all macro invocations
+/// in a single compilation unit.
+const MAX_TOTAL_DECODED_NODES: usize = 250_000;
 /// Maximum structural nesting depth during expansion or macro decoding.
 const MAX_TREE_DEPTH: usize = 128;
 /// Maximum VM call-frame depth permitted while evaluating a single macro call.
@@ -146,6 +149,8 @@ pub struct Expander {
     total_expansions: usize,
     /// Remaining cumulative VM instruction step budget across all macro work.
     remaining_total_steps: usize,
+    /// Remaining cumulative decoded token-tree node budget across all macro work.
+    remaining_decoded_nodes: usize,
     /// Current structural tree recursion depth.
     tree_depth: usize,
 }
@@ -189,6 +194,7 @@ impl Expander {
             next_expansion_id: 1,
             total_expansions: 0,
             remaining_total_steps: MAX_TOTAL_MACRO_STEPS,
+            remaining_decoded_nodes: MAX_TOTAL_DECODED_NODES,
             tree_depth: 0,
         };
 
@@ -897,7 +903,8 @@ impl Expander {
             other => Err(Syntax::error(
                 &format!(
                     "Macro `{}` definition must evaluate to a function, found '{}'",
-                    name, other
+                    name,
+                    other.format_preview(256)
                 ),
                 &rhs_span,
             )),
@@ -965,7 +972,8 @@ impl Expander {
         })?;
         self.remaining_total_steps = self.remaining_total_steps.saturating_sub(used_steps);
 
-        let mut remaining_nodes = MAX_DECODED_NODES;
+        let call_node_cap = self.remaining_decoded_nodes.min(MAX_DECODED_NODES);
+        let mut remaining_nodes = call_node_cap;
         let raw = decode_raw_tree(
             result_data,
             &span_table,
@@ -974,6 +982,8 @@ impl Expander {
             &mut remaining_nodes,
             0,
         )?;
+        let decoded_used = call_node_cap.saturating_sub(remaining_nodes);
+        self.remaining_decoded_nodes = self.remaining_decoded_nodes.saturating_sub(decoded_used);
         let expansion_id = self.next_expansion_id;
         self.next_expansion_id += 1;
 
@@ -1095,7 +1105,7 @@ fn decode_raw_tree(
         Data::Label(lbl) if lbl.0 == "Err" => {
             let msg = match lbl.into_parts().1 {
                 Data::String(s) => s.into_string(),
-                other => format!("{}", other),
+                other => other.format_preview(256),
             };
             Err(Syntax::error(&msg, call_span))
         }
@@ -1137,7 +1147,10 @@ fn decode_raw_tree(
                         Data::List(items) => items,
                         other => {
                             return Err(Syntax::error(
-                                &format!("`Block` expects a List of lines, found '{}'", other),
+                                &format!(
+                                    "`Block` expects a List of lines, found '{}'",
+                                    other.format_preview(256)
+                                ),
                                 call_span,
                             ))
                         }
@@ -1217,7 +1230,7 @@ fn decode_raw_tree(
                         span: call_span.clone(),
                     }),
                     other => Err(Syntax::error(
-                        &format!("`Iden` expects a String, found '{}'", other),
+                        &format!("`Iden` expects a String, found '{}'", other.format_preview(256)),
                         call_span,
                     )),
                 },
@@ -1230,7 +1243,7 @@ fn decode_raw_tree(
                         span: call_span.clone(),
                     }),
                     other => Err(Syntax::error(
-                        &format!("`Label` expects a String, found '{}'", other),
+                        &format!("`Label` expects a String, found '{}'", other.format_preview(256)),
                         call_span,
                     )),
                 },
@@ -1240,7 +1253,7 @@ fn decode_raw_tree(
                         span: call_span.clone(),
                     }),
                     other => Err(Syntax::error(
-                        &format!("`Op` expects a String, found '{}'", other),
+                        &format!("`Op` expects a String, found '{}'", other.format_preview(256)),
                         call_span,
                     )),
                 },
@@ -1260,7 +1273,7 @@ fn decode_raw_tree(
         other => Err(Syntax::error(
             &format!(
                 "Macro must return a TokenTree (Block, List, Form, Iden, Label, Op, Lit, Ok, or Err), found '{}'",
-                other
+                other.format_preview(256)
             ),
             call_span,
         )),
@@ -1279,7 +1292,11 @@ fn decode_raw_list(
         Data::List(items) => items,
         other => {
             return Err(Syntax::error(
-                &format!("`{}` expects a List of TokenTrees, found '{}'", tag, other),
+                &format!(
+                    "`{}` expects a List of TokenTrees, found '{}'",
+                    tag,
+                    other.format_preview(256)
+                ),
                 call_span,
             ))
         }
@@ -1323,7 +1340,7 @@ fn data_to_lit(data: Data, span: &Span) -> Result<Lit, Syntax> {
         other => Err(Syntax::error(
             &format!(
                 "`Lit` expects Integer, Float, Rat, Boolean, String, or (), found '{}'",
-                other
+                other.format_preview(256)
             ),
             span,
         )),

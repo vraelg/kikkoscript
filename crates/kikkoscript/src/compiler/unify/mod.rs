@@ -104,6 +104,9 @@ pub(super) enum TyVarState {
 pub(super) const MAX_UNIFY_STEPS: usize = 200_000;
 /// Hard node-count cap when resolving, generalizing, or instantiating a type.
 const MAX_RESOLVE_NODES: usize = 20_000;
+/// Hard cumulative node-expansion budget for surface `TypeExpr` lowering
+/// (`resolve_type_expr`), stopping exponential type-alias DAGs (`T1 -> (T0, T0, T0, T0)`).
+pub(super) const MAX_TYPE_EXPR_NODES: usize = 50_000;
 /// Maximum nested speculative backtracking depth when checking against explicit
 /// Hybrid B unions (`A | B`), eliminating exponential `O(2^N)` compile-time DoS.
 pub(super) const MAX_HYBRID_BACKTRACK_DEPTH: usize = 12;
@@ -183,6 +186,8 @@ pub struct Unifier {
     ctor_to_adt: HashMap<String, String>,
     /// Guard depth for transparent `type` alias expansion to catch cyclic aliases.
     alias_depth: usize,
+    /// Cumulative node budget for `resolve_type_expr` to prevent exponential alias DAG OOM.
+    resolve_type_budget: usize,
     /// Declared static single-parameter traits keyed by trait name.
     trait_defs: HashMap<String, TraitDef>,
     /// Maps a trait method's `UniqueSymbol` to `(trait_name, method_name)`.
@@ -263,6 +268,7 @@ impl Unifier {
             type_defs: HashMap::new(),
             ctor_to_adt: HashMap::new(),
             alias_depth: 0,
+            resolve_type_budget: MAX_TYPE_EXPR_NODES,
             trait_defs: HashMap::new(),
             trait_method_syms: HashMap::new(),
             impl_defs: Vec::new(),
@@ -1288,6 +1294,29 @@ impl Unifier {
     /// Lowers every unbound variable in `ty` to at most `max_level` (used for
     /// monomorphic `mut` bindings and ML Value Restriction).
     fn clamp_levels(&mut self, ty: &Ty, max_level: usize) {
+        let mut visited_ty = HashSet::new();
+        let mut visited_row = HashSet::new();
+        let mut budget = MAX_RESOLVE_NODES;
+        self.clamp_levels_inner(ty, max_level, &mut visited_ty, &mut visited_row, &mut budget);
+    }
+
+    fn clamp_levels_inner(
+        &mut self,
+        ty: &Ty,
+        max_level: usize,
+        visited_ty: &mut HashSet<TyVarId>,
+        visited_row: &mut HashSet<RowVarId>,
+        budget: &mut usize,
+    ) {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        if let Ty::Var(orig_id) = ty {
+            if !visited_ty.insert(*orig_id) {
+                return;
+            }
+        }
         match self.prune_ty(ty) {
             Ty::Unit
             | Ty::Int
@@ -1300,57 +1329,72 @@ impl Unifier {
             | Ty::Regex
             | Ty::Skolem(_, _) => {}
             Ty::Var(id) => {
+                visited_ty.insert(id);
                 self.lower_ty_var_level(id, max_level);
             }
             Ty::Tuple(elems) => {
                 for e in &elems {
-                    self.clamp_levels(e, max_level);
+                    self.clamp_levels_inner(e, max_level, visited_ty, visited_row, budget);
                 }
             }
-            Ty::List(elem) | Ty::Set(elem) => self.clamp_levels(&elem, max_level),
+            Ty::List(elem) | Ty::Set(elem) => {
+                self.clamp_levels_inner(&elem, max_level, visited_ty, visited_row, budget);
+            }
             Ty::Map(k, v) => {
-                self.clamp_levels(&k, max_level);
-                self.clamp_levels(&v, max_level);
+                self.clamp_levels_inner(&k, max_level, visited_ty, visited_row, budget);
+                self.clamp_levels_inner(&v, max_level, visited_ty, visited_row, budget);
             }
             Ty::Function { arg, ret, effect } => {
-                self.clamp_levels(&arg, max_level);
-                self.clamp_levels(&ret, max_level);
+                self.clamp_levels_inner(&arg, max_level, visited_ty, visited_row, budget);
+                self.clamp_levels_inner(&ret, max_level, visited_ty, visited_row, budget);
                 let (_, tail) = self.flatten_effect_row(&effect);
                 if let Some(rv) = tail {
-                    self.lower_row_var_level(rv, max_level);
+                    if visited_row.insert(rv) {
+                        self.lower_row_var_level(rv, max_level);
+                    }
                 }
             }
             Ty::Record(row) | Ty::Variant(row) => {
                 let (fields, tail) = self.flatten_field_row(&row);
                 for v in fields.values() {
-                    self.clamp_levels(v, max_level);
+                    self.clamp_levels_inner(v, max_level, visited_ty, visited_row, budget);
                 }
                 if let Some(rv) = tail {
-                    self.lower_row_var_level(rv, max_level);
-                    let hom_ty = match &self.row_vars[rv.0] {
-                        RowVarState::UnboundField { homogeneous, .. } => homogeneous.clone(),
-                        _ => None,
-                    };
-                    if let Some(elem_ty) = hom_ty {
-                        self.clamp_levels(&elem_ty, max_level);
+                    if visited_row.insert(rv) {
+                        self.lower_row_var_level(rv, max_level);
+                        let hom_ty = match &self.row_vars[rv.0] {
+                            RowVarState::UnboundField { homogeneous, .. } => homogeneous.clone(),
+                            _ => None,
+                        };
+                        if let Some(elem_ty) = hom_ty {
+                            self.clamp_levels_inner(
+                                &elem_ty,
+                                max_level,
+                                visited_ty,
+                                visited_row,
+                                budget,
+                            );
+                        }
                     }
                 }
             }
             Ty::Named(_, args) => {
                 for a in &args {
-                    self.clamp_levels(a, max_level);
+                    self.clamp_levels_inner(a, max_level, visited_ty, visited_row, budget);
                 }
             }
             Ty::EffectHandle { arg, ret, .. } => {
-                self.clamp_levels(&arg, max_level);
-                self.clamp_levels(&ret, max_level);
+                self.clamp_levels_inner(&arg, max_level, visited_ty, visited_row, budget);
+                self.clamp_levels_inner(&ret, max_level, visited_ty, visited_row, budget);
             }
             Ty::Union(members) | Ty::Intersection(members) => {
                 for m in &members {
-                    self.clamp_levels(m, max_level);
+                    self.clamp_levels_inner(m, max_level, visited_ty, visited_row, budget);
                 }
             }
-            Ty::Neg(inner) => self.clamp_levels(&inner, max_level),
+            Ty::Neg(inner) => {
+                self.clamp_levels_inner(&inner, max_level, visited_ty, visited_row, budget);
+            }
             Ty::Never | Ty::Singleton(_) => {}
         }
     }

@@ -218,18 +218,35 @@ impl Fiber {
 
     /// Charges the approximate heap footprint of a host-injected [`Data`] value
     /// (such as a `ReadFile` response string or `HostFn` return value) against
-    /// this fiber's memory budget.
+    /// this fiber's memory budget. Deduplicates shared `Arc` DAG nodes and fails
+    /// closed with a `Resource` error if inspection exceeds `MAX_HOST_VALUE_NODES`.
     pub fn charge_host_value(&mut self, val: &Data) -> Result<(), Trace> {
-        if self.memory_budget.is_none() {
+        let Some(limit) = self.memory_budget else {
             return Ok(());
-        }
+        };
+        const MAX_HOST_VALUE_NODES: usize = 250_000;
         let mut bytes: usize = 0;
         let mut stack: Vec<&Data> = vec![val];
         let mut visited: usize = 0;
+        let mut seen: Option<BTreeSet<(u8, usize, usize)>> = None;
         while let Some(node) = stack.pop() {
             visited += 1;
-            if visited > 65_536 {
-                break;
+            if visited > MAX_HOST_VALUE_NODES {
+                return Err(Trace::error(
+                    "Resource",
+                    &format!(
+                        "Host value exceeded maximum node inspection limit ({} nodes)",
+                        MAX_HOST_VALUE_NODES
+                    ),
+                    vec![self.current_span()],
+                ));
+            }
+            if visited > 256 {
+                if let Some(id) = node.heap_identity() {
+                    if !seen.get_or_insert_with(BTreeSet::new).insert(id) {
+                        continue;
+                    }
+                }
             }
             match node {
                 Data::String(s) | Data::Kind(s) => bytes = bytes.saturating_add(s.len()),
@@ -289,6 +306,9 @@ impl Fiber {
                     }
                 }
                 _ => {}
+            }
+            if self.allocated_bytes.saturating_add(bytes) > limit {
+                return self.charge_bytes(bytes);
             }
         }
         self.charge_bytes(bytes)
@@ -888,8 +908,11 @@ impl Fiber {
 
     #[inline]
     fn not_init(&mut self) -> Result<(), Trace> {
-        self.stack.push_not_init();
-        self.done()
+        Err(Trace::error(
+            "Bytecode",
+            "Opcode::NotInit cannot be executed directly",
+            vec![self.current_span()],
+        ))
     }
 
     /// Moves the top value on the stack to the heap,
