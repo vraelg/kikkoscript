@@ -13,17 +13,19 @@
 
 use crate::{
     common::{
+        data::Builtin,
         span::Span,
         ty::Scheme,
         Source, Spanned,
     },
     compat::*,
-    compiler::{syntax::Syntax, Lexer, Reader},
+    compiler::{syntax::Syntax, Lexer, Reader, Unifier},
     construct::{
         symbol::UniqueSymbol,
         token::TokenTree,
-        tree::{Base, HandleArmMatch, Pattern, SST},
+        tree::{Base, HandleArmMatch, Pattern, TypeDeclBody, TypeExpr, SST},
     },
+    doctest::extract_kk_doc_blocks,
     prelude::{inspect_user_tree_with_prelude, tokens_std_needs},
 };
 
@@ -87,14 +89,16 @@ pub enum DocumentSymbolKind {
     Macro,
 }
 
-/// A top-level declaration exposed to editor outlines (`documentSymbol`).
+/// A declaration exposed to editor outlines (`documentSymbol`) and `kk doc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentSymbolInfo {
     pub name: String,
     pub kind: DocumentSymbolKind,
     pub detail: Option<String>,
+    pub doc: Option<String>,
     pub range: TextRange,
     pub selection_range: TextRange,
+    pub children: Vec<DocumentSymbolInfo>,
 }
 
 /// Hover documentation bound to a source span.
@@ -132,14 +136,33 @@ pub struct CompletionEntry {
     pub documentation: Option<String>,
 }
 
+/// Callable signature indexed for `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureEntry {
+    pub name: String,
+    pub signature: String,
+    pub documentation: Option<String>,
+}
+
+/// Active signature-help result computed for a cursor position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureHelpResult {
+    pub label: String,
+    pub documentation: Option<String>,
+    pub parameters: Vec<String>,
+    pub active_parameter: usize,
+}
+
 /// Complete static inspection snapshot for a single KikkoScript document.
 #[derive(Debug, Clone, Default)]
 pub struct DocumentAnalysis {
+    pub module_doc: Option<String>,
     pub diagnostics: Vec<DiagnosticInfo>,
     pub symbols: Vec<DocumentSymbolInfo>,
     pub hovers: Vec<HoverEntry>,
     pub definitions: Vec<DefinitionLink>,
     pub completions: Vec<CompletionEntry>,
+    pub signatures: Vec<SignatureEntry>,
     pub document_type: Option<String>,
 }
 
@@ -158,6 +181,34 @@ impl DocumentAnalysis {
             .iter()
             .filter(|d| d.origin.contains_pos(line, col_utf16))
             .min_by_key(|d| d.origin.byte_len())
+    }
+
+    /// Computes active signature help at 0-based `(line, col_utf16)` inside
+    /// `text` for curried applications, pipeline stages, tuple-argument calls,
+    /// built-in primitives, and built-in conditions/restarts.
+    pub fn signature_help_at(
+        &self,
+        text: &str,
+        line: usize,
+        col_utf16: usize,
+    ) -> Option<SignatureHelpResult> {
+        let ctx = extract_call_context_at(text, line, col_utf16)?;
+        let entry = self
+            .signatures
+            .iter()
+            .find(|s| s.name == ctx.callee)?;
+        let (params, active) = compute_signature_params(&entry.signature, &ctx);
+        let label = if entry.signature.starts_with(&entry.name) {
+            entry.signature.clone()
+        } else {
+            format!("{}: {}", entry.name, entry.signature)
+        };
+        Some(SignatureHelpResult {
+            label,
+            documentation: entry.documentation.clone(),
+            parameters: params,
+            active_parameter: active,
+        })
     }
 }
 
@@ -199,16 +250,22 @@ pub fn span_to_text_range(span: &Span) -> TextRange {
 }
 
 /// Analyzes a single KikkoScript [`Source`] document against the standard
-/// prelude, returning diagnostics, document symbols, hover signatures, and
-/// go-to-definition links.
+/// prelude, returning diagnostics, document symbols, `##` doc comments, hover
+/// signatures, go-to-definition links, completions, and signature help index.
 pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
     let mut analysis = DocumentAnalysis::default();
+
+    // Extract `##` doc-comment blocks up front so both module docs and
+    // declaration-attached docs are available even if later phases fail.
+    let (module_doc, doc_by_target_line) = partition_doc_comments(&source.contents);
+    analysis.module_doc = module_doc;
 
     let tokens = match Lexer::lex(Arc::clone(&source)) {
         Ok(toks) => toks,
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
+            analysis.signatures = static_signature_entries();
             return analysis;
         }
     };
@@ -219,18 +276,32 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
+            analysis.signatures = static_signature_entries();
             return analysis;
         }
     };
 
-    // Collect `macro name = ...` symbols before macro expansion strips them.
-    let (macro_symbols, macro_defs) = extract_raw_macro_symbols(&user_tree, &source);
+    // Collect `macro name = ...` symbols and call-site links before macro
+    // expansion strips macro declarations from the AST.
+    let (macro_symbols, macro_defs) =
+        extract_raw_macro_symbols(&user_tree, &source, &doc_by_target_line);
     analysis.symbols.extend(macro_symbols);
-    for (mname, mrange) in &macro_defs {
+    let mut macro_def_map: HashMap<String, (TextRange, Option<String>)> = HashMap::new();
+    for (mname, mrange, mdoc) in &macro_defs {
+        macro_def_map.insert(mname.clone(), (*mrange, mdoc.clone()));
         analysis.hovers.push(HoverEntry {
             range: *mrange,
-            contents: format!("```kk\nmacro {}\n```", mname),
+            contents: format_sig_hover(mname, "macro", mdoc.as_deref()),
         });
+    }
+    if !macro_def_map.is_empty() {
+        collect_raw_macro_refs(
+            &user_tree,
+            &source,
+            &macro_def_map,
+            &mut analysis.hovers,
+            &mut analysis.definitions,
+        );
     }
 
     let pipeline = match inspect_user_tree_with_prelude(user_tree, std_needs) {
@@ -238,6 +309,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
+            analysis.signatures = static_signature_entries();
             return analysis;
         }
     };
@@ -251,26 +323,41 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         }
     }
 
-    let mut def_spans: HashMap<UniqueSymbol, TextRange> = HashMap::new();
+    let mut index = DefIndex {
+        doc_by_target_line,
+        ..DefIndex::default()
+    };
     collect_defs_and_symbols(
         &pipeline.sst,
         true,
+        None,
         &source,
         &pipeline.meta.symbol_names,
         &pipeline.env_schemes,
-        &mut def_spans,
+        &mut index,
         &mut analysis.symbols,
+        &mut analysis.definitions,
     );
+    // Keep document symbols in source order (merging macros and declarations cleanly).
+    analysis
+        .symbols
+        .sort_by_key(|s| (s.range.start_byte, s.selection_range.start_byte));
+
     collect_hovers_and_refs(
         &pipeline.sst,
         &source,
         &pipeline.meta.symbol_names,
         &pipeline.env_schemes,
-        &def_spans,
+        &index,
         &mut analysis.hovers,
         &mut analysis.definitions,
     );
     analysis.completions = build_completion_entries(
+        &analysis.symbols,
+        &pipeline.meta.symbol_names,
+        &pipeline.env_schemes,
+    );
+    analysis.signatures = build_signature_entries(
         &analysis.symbols,
         &pipeline.meta.symbol_names,
         &pipeline.env_schemes,
@@ -479,12 +566,16 @@ pub fn static_completion_entries() -> Vec<CompletionEntry> {
         });
     }
     for &bname in PUBLIC_BUILTIN_NAMES {
-        if let Some(b) = crate::common::data::Builtin::from_name(bname) {
+        if let Some(b) = Builtin::from_name(bname) {
+            let sig = Unifier::builtin_signature(b);
             out.push(CompletionEntry {
                 label: bname.to_string(),
                 kind: CompletionKind::Function,
-                detail: Some(format!("builtin (arity {})", b.arity())),
-                documentation: None,
+                detail: Some(sig.clone()),
+                documentation: Some(format!(
+                    "```kk\n{}: {}\n```\n\nBuilt-in VM primitive.",
+                    bname, sig
+                )),
             });
         }
     }
@@ -503,6 +594,49 @@ pub fn static_completion_entries() -> Vec<CompletionEntry> {
     out
 }
 
+/// Returns static signature entries for built-in VM primitives, conditions, and
+/// standard restarts.
+pub fn static_signature_entries() -> Vec<SignatureEntry> {
+    let mut out = Vec::new();
+    for &(name, _, sig, doc) in BUILTIN_CONDITION_DOCS {
+        out.push(SignatureEntry {
+            name: name.to_string(),
+            signature: sig.to_string(),
+            documentation: Some(doc.to_string()),
+        });
+    }
+    for &bname in PUBLIC_BUILTIN_NAMES {
+        if let Some(b) = Builtin::from_name(bname) {
+            out.push(SignatureEntry {
+                name: bname.to_string(),
+                signature: Unifier::builtin_signature(b),
+                documentation: Some("Built-in VM primitive.".to_string()),
+            });
+        }
+    }
+    out
+}
+
+fn format_sig_hover(name: &str, detail: &str, doc: Option<&str>) -> String {
+    let header = if detail == "macro"
+        || detail.starts_with("type ")
+        || detail.starts_with("opaque type ")
+        || detail.starts_with("trait ")
+    {
+        if detail == "macro" {
+            format!("```kk\nmacro {}\n```", name)
+        } else {
+            format!("```kk\n{}\n```", detail)
+        }
+    } else {
+        format!("```kk\n{}: {}\n```", name, detail)
+    };
+    match doc {
+        Some(d) if !d.is_empty() => format!("{}\n\n{}", header, d),
+        _ => header,
+    }
+}
+
 fn build_completion_entries(
     doc_symbols: &[DocumentSymbolInfo],
     names: &HashMap<UniqueSymbol, String>,
@@ -518,14 +652,16 @@ fn build_completion_entries(
                 DocumentSymbolKind::Type | DocumentSymbolKind::Trait => CompletionKind::Type,
                 _ => CompletionKind::Variable,
             };
+            let documentation = match (&sym.detail, &sym.doc) {
+                (Some(d), doc) => Some(format_sig_hover(&sym.name, d, doc.as_deref())),
+                (None, Some(doc)) => Some(doc.clone()),
+                (None, None) => None,
+            };
             out.push(CompletionEntry {
                 label: sym.name.clone(),
                 kind,
                 detail: sym.detail.clone(),
-                documentation: sym
-                    .detail
-                    .as_ref()
-                    .map(|d| format!("```kk\n{}: {}\n```", sym.name, d)),
+                documentation,
             });
         }
     }
@@ -561,6 +697,83 @@ fn build_completion_entries(
 
     for entry in static_completion_entries() {
         if seen.insert(entry.label.clone()) {
+            out.push(entry);
+        }
+    }
+
+    out
+}
+
+fn push_symbol_signatures(
+    prefix: Option<&str>,
+    syms: &[DocumentSymbolInfo],
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<SignatureEntry>,
+) {
+    for sym in syms {
+        let full_name = match prefix {
+            Some(p) => format!("{}.{}", p, sym.name),
+            None => sym.name.clone(),
+        };
+        if let Some(ref detail) = sym.detail {
+            let is_callable = matches!(
+                sym.kind,
+                DocumentSymbolKind::Function | DocumentSymbolKind::Effect
+            ) || detail.contains("->");
+            if is_callable && seen.insert(full_name.clone()) {
+                out.push(SignatureEntry {
+                    name: full_name.clone(),
+                    signature: detail.clone(),
+                    documentation: sym.doc.clone(),
+                });
+            }
+        }
+        if !sym.children.is_empty() {
+            let child_prefix = if sym.kind == DocumentSymbolKind::Module {
+                Some(full_name.as_str())
+            } else {
+                None
+            };
+            push_symbol_signatures(child_prefix, &sym.children, seen, out);
+        }
+    }
+}
+
+fn build_signature_entries(
+    doc_symbols: &[DocumentSymbolInfo],
+    names: &HashMap<UniqueSymbol, String>,
+    schemes: &HashMap<UniqueSymbol, Scheme>,
+) -> Vec<SignatureEntry> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+
+    push_symbol_signatures(None, doc_symbols, &mut seen, &mut out);
+
+    // Prelude & in-scope callable schemes.
+    let mut named_schemes: Vec<(&String, &Scheme)> = names
+        .iter()
+        .filter_map(|(id, name)| {
+            if name.starts_with("__") || name.contains('#') {
+                None
+            } else {
+                schemes.get(id).map(|s| (name, s))
+            }
+        })
+        .collect();
+    named_schemes.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, scheme) in named_schemes {
+        let sig = scheme.to_string();
+        if sig.contains("->") && seen.insert(name.clone()) {
+            out.push(SignatureEntry {
+                name: name.clone(),
+                signature: sig,
+                documentation: None,
+            });
+        }
+    }
+
+    for entry in static_signature_entries() {
+        if seen.insert(entry.name.clone()) {
             out.push(entry);
         }
     }
@@ -643,10 +856,138 @@ fn syntax_to_diagnostics(err: &Syntax, user_source: &Arc<Source>) -> Vec<Diagnos
     out
 }
 
+/// Splits `##` doc-comment blocks in `contents` into an optional module-level
+/// doc header (leading `##` block separated from declarations by a blank line)
+/// and a map from 0-based declaration start line to its attached doc Markdown.
+fn partition_doc_comments(contents: &str) -> (Option<String>, HashMap<usize, String>) {
+    let blocks = extract_kk_doc_blocks(contents);
+    let lines: Vec<&str> = contents.split('\n').collect();
+    let mut module_doc: Option<String> = None;
+    let mut by_line: HashMap<usize, String> = HashMap::new();
+
+    // First non-empty line in the file (ignoring leading blank lines).
+    let first_non_blank = lines
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .unwrap_or(0);
+
+    for (idx, block) in blocks.into_iter().enumerate() {
+        let md = block.as_markdown();
+        if md.is_empty() {
+            continue;
+        }
+        let next_line_idx = block.end_line + 1;
+        let followed_by_blank_or_eof = lines
+            .get(next_line_idx)
+            .map(|l| l.trim().is_empty())
+            .unwrap_or(true);
+        if idx == 0 && block.start_line == first_non_blank && followed_by_blank_or_eof {
+            module_doc = Some(md);
+        } else if !followed_by_blank_or_eof {
+            by_line.insert(next_line_idx, md);
+        }
+    }
+
+    (module_doc, by_line)
+}
+
+#[derive(Default)]
+struct DefIndex {
+    sym_defs: HashMap<UniqueSymbol, TextRange>,
+    sym_docs: HashMap<UniqueSymbol, String>,
+    type_defs: HashMap<String, (TextRange, String, Option<String>)>,
+    trait_defs: HashMap<String, (TextRange, String, Option<String>)>,
+    module_members: HashMap<(UniqueSymbol, String), (TextRange, Option<String>, Option<String>)>,
+    module_aliases: HashMap<UniqueSymbol, UniqueSymbol>,
+    doc_by_target_line: HashMap<usize, String>,
+}
+
+fn find_ident_subrange(span: &Span, ident: &str) -> TextRange {
+    let contents = &span.source().contents;
+    let start = span.start().min(contents.len());
+    let end = span.end().min(contents.len());
+    if let Some(slice) = contents.get(start..end) {
+        if let Some(off) = slice.find(ident) {
+            let sub = Span::new(span.source(), start + off, ident.len());
+            return span_to_text_range(&sub);
+        }
+    }
+    span_to_text_range(span)
+}
+
+fn compact_source_snippet(span: &Span, max_chars: usize) -> String {
+    let contents = &span.source().contents;
+    let start = span.start().min(contents.len());
+    let end = span.end().min(contents.len());
+    let raw = contents.get(start..end).unwrap_or("").trim();
+    let mut collapsed = String::new();
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+    }
+    if collapsed.chars().count() > max_chars {
+        let mut out: String = collapsed.chars().take(max_chars.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    } else {
+        collapsed
+    }
+}
+
+fn pattern_primary_sym(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
+    match pat {
+        Pattern::Symbol(sym) => Some(*sym),
+        Pattern::Typed(inner, _) | Pattern::Label(_, inner) => pattern_primary_sym(&inner.item),
+        Pattern::As(alias, _) => Some(alias.item),
+        _ => None,
+    }
+}
+
+fn resolve_module_sym(expr: &Spanned<SST>, index: &DefIndex) -> Option<UniqueSymbol> {
+    match &expr.item {
+        SST::Base(Base::Symbol(sym)) => {
+            let canonical = index.module_aliases.get(sym).copied().unwrap_or(*sym);
+            let has_members = index
+                .module_members
+                .keys()
+                .any(|(m, _)| *m == canonical);
+            if has_members {
+                Some(canonical)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_use_import_span(span: &Span, user_source: &Arc<Source>) -> bool {
+    if !is_user_span(span, user_source) {
+        return false;
+    }
+    let contents = &user_source.contents;
+    let start = span.start().min(contents.len());
+    let end = span.end().min(contents.len());
+    let slice = contents.get(start..end).unwrap_or("").trim_start();
+    slice.starts_with("use ") || slice.starts_with("use\t")
+}
+
 fn extract_raw_macro_symbols(
     tree: &Spanned<TokenTree>,
     user_source: &Arc<Source>,
-) -> (Vec<DocumentSymbolInfo>, Vec<(String, TextRange)>) {
+    doc_by_target_line: &HashMap<usize, String>,
+) -> (
+    Vec<DocumentSymbolInfo>,
+    Vec<(String, TextRange, Option<String>)>,
+) {
     let mut symbols = Vec::new();
     let mut defs = Vec::new();
     if let TokenTree::Block(lines) = &tree.item {
@@ -659,14 +1000,17 @@ fn extract_raw_macro_symbols(
                     if Arc::ptr_eq(line.item[1].span.source(), user_source) {
                         let sel = span_to_text_range(&line.item[1].span);
                         let full = span_to_text_range(&line.span);
+                        let doc = doc_by_target_line.get(&full.start_line).cloned();
                         symbols.push(DocumentSymbolInfo {
                             name: name.clone(),
                             kind: DocumentSymbolKind::Macro,
                             detail: Some("macro".to_string()),
+                            doc: doc.clone(),
                             range: full,
                             selection_range: sel,
+                            children: Vec::new(),
                         });
-                        defs.push((name.clone(), sel));
+                        defs.push((name.clone(), sel, doc));
                     }
                 }
             }
@@ -675,144 +1019,189 @@ fn extract_raw_macro_symbols(
     (symbols, defs)
 }
 
+fn collect_raw_macro_refs(
+    tree: &Spanned<TokenTree>,
+    user_source: &Arc<Source>,
+    macro_defs: &HashMap<String, (TextRange, Option<String>)>,
+    hovers: &mut Vec<HoverEntry>,
+    definitions: &mut Vec<DefinitionLink>,
+) {
+    match &tree.item {
+        TokenTree::Block(lines) => {
+            for line in lines {
+                let skip_decl_idx = if line.item.len() >= 3
+                    && matches!(&line.item[0].item, TokenTree::Iden(kw) if kw == "macro")
+                    && matches!(&line.item[2].item, TokenTree::Op(op) if op == "=")
+                {
+                    Some(1usize)
+                } else {
+                    None
+                };
+                for (i, item) in line.item.iter().enumerate() {
+                    if skip_decl_idx == Some(i) {
+                        continue;
+                    }
+                    collect_raw_macro_refs(item, user_source, macro_defs, hovers, definitions);
+                }
+            }
+        }
+        TokenTree::List(items) | TokenTree::Form(items) => {
+            for item in items {
+                collect_raw_macro_refs(item, user_source, macro_defs, hovers, definitions);
+            }
+        }
+        TokenTree::Iden(name) => {
+            if is_user_span(&tree.span, user_source) {
+                if let Some((target, doc)) = macro_defs.get(name) {
+                    let origin = span_to_text_range(&tree.span);
+                    if origin != *target {
+                        definitions.push(DefinitionLink {
+                            origin,
+                            target: *target,
+                        });
+                        hovers.push(HoverEntry {
+                            range: origin,
+                            contents: format_sig_hover(name, "macro", doc.as_deref()),
+                        });
+                    }
+                }
+            }
+        }
+        TokenTree::Label(_) | TokenTree::Op(_) | TokenTree::Lit(_) => {}
+    }
+}
+
+struct SymbolSink<'a> {
+    names: &'a HashMap<UniqueSymbol, String>,
+    schemes: &'a HashMap<UniqueSymbol, Scheme>,
+    kind: DocumentSymbolKind,
+    full_range: TextRange,
+    doc: Option<String>,
+    owner_mod: Option<UniqueSymbol>,
+    children: Vec<DocumentSymbolInfo>,
+    out: &'a mut Vec<DocumentSymbolInfo>,
+}
+
 fn collect_pattern_defs(
     pat: &Spanned<Pattern<UniqueSymbol>>,
     user_source: &Arc<Source>,
-    def_spans: &mut HashMap<UniqueSymbol, TextRange>,
-    top_level_sink: Option<(&HashMap<UniqueSymbol, String>, &HashMap<UniqueSymbol, Scheme>, DocumentSymbolKind, TextRange, &mut Vec<DocumentSymbolInfo>)>,
+    index: &mut DefIndex,
+    mut sink: Option<&mut SymbolSink<'_>>,
 ) {
     match &pat.item {
         Pattern::Symbol(sym) => {
             if is_user_span(&pat.span, user_source) {
                 let sel = span_to_text_range(&pat.span);
-                def_spans.entry(*sym).or_insert(sel);
-                if let Some((names, schemes, kind, full_range, out)) = top_level_sink {
-                    if let Some(name) = names.get(sym) {
-                        out.push(DocumentSymbolInfo {
-                            name: name.clone(),
-                            kind,
-                            detail: schemes.get(sym).map(|s| s.to_string()),
-                            range: full_range,
-                            selection_range: sel,
-                        });
+                let is_reassignment = index
+                    .sym_defs
+                    .get(sym)
+                    .is_some_and(|&existing| existing != sel);
+                index.sym_defs.entry(*sym).or_insert(sel);
+                if !is_reassignment {
+                    if let Some(ref mut s) = sink {
+                        if let Some(ref doc) = s.doc {
+                            index.sym_docs.entry(*sym).or_insert_with(|| doc.clone());
+                        }
+                        if let Some(name) = s.names.get(sym) {
+                            let detail = s.schemes.get(sym).map(|sc| sc.to_string());
+                            if let Some(mod_sym) = s.owner_mod {
+                                index.module_members.insert(
+                                    (mod_sym, name.clone()),
+                                    (sel, detail.clone(), s.doc.clone()),
+                                );
+                            }
+                            s.out.push(DocumentSymbolInfo {
+                                name: name.clone(),
+                                kind: s.kind,
+                                detail,
+                                doc: s.doc.clone(),
+                                range: s.full_range,
+                                selection_range: sel,
+                                children: core::mem::take(&mut s.children),
+                            });
+                        }
                     }
                 }
             }
         }
         Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
-            collect_pattern_defs(inner, user_source, def_spans, top_level_sink);
+            collect_pattern_defs(inner, user_source, index, sink);
         }
         Pattern::As(alias, inner) => {
-            if let Some((names, schemes, kind, full_range, out)) = top_level_sink {
-                if is_user_span(&alias.span, user_source) {
-                    let sel = span_to_text_range(&alias.span);
-                    def_spans.entry(alias.item).or_insert(sel);
-                    if let Some(name) = names.get(&alias.item) {
-                        out.push(DocumentSymbolInfo {
-                            name: name.clone(),
-                            kind,
-                            detail: schemes.get(&alias.item).map(|s| s.to_string()),
-                            range: full_range,
-                            selection_range: sel,
-                        });
+            if is_user_span(&alias.span, user_source) {
+                let sel = span_to_text_range(&alias.span);
+                let is_reassignment = index
+                    .sym_defs
+                    .get(&alias.item)
+                    .is_some_and(|&existing| existing != sel);
+                index.sym_defs.entry(alias.item).or_insert(sel);
+                if !is_reassignment {
+                    if let Some(ref mut s) = sink {
+                        if let Some(ref doc) = s.doc {
+                            index
+                                .sym_docs
+                                .entry(alias.item)
+                                .or_insert_with(|| doc.clone());
+                        }
+                        if let Some(name) = s.names.get(&alias.item) {
+                            let detail = s.schemes.get(&alias.item).map(|sc| sc.to_string());
+                            if let Some(mod_sym) = s.owner_mod {
+                                index.module_members.insert(
+                                    (mod_sym, name.clone()),
+                                    (sel, detail.clone(), s.doc.clone()),
+                                );
+                            }
+                            s.out.push(DocumentSymbolInfo {
+                                name: name.clone(),
+                                kind: s.kind,
+                                detail,
+                                doc: s.doc.clone(),
+                                range: s.full_range,
+                                selection_range: sel,
+                                children: core::mem::take(&mut s.children),
+                            });
+                        }
                     }
                 }
-                collect_pattern_defs(
-                    inner,
-                    user_source,
-                    def_spans,
-                    Some((names, schemes, kind, full_range, out)),
-                );
-            } else {
-                if is_user_span(&alias.span, user_source) {
-                    let sel = span_to_text_range(&alias.span);
-                    def_spans.entry(alias.item).or_insert(sel);
-                }
-                collect_pattern_defs(inner, user_source, def_spans, None);
             }
+            collect_pattern_defs(inner, user_source, index, sink);
         }
         Pattern::Tuple(items) => {
-            if let Some((names, schemes, kind, full_range, out)) = top_level_sink {
-                for item in items {
-                    collect_pattern_defs(
-                        item,
-                        user_source,
-                        def_spans,
-                        Some((names, schemes, kind, full_range, out)),
-                    );
-                }
-            } else {
-                for item in items {
-                    collect_pattern_defs(item, user_source, def_spans, None);
-                }
+            for item in items {
+                collect_pattern_defs(item, user_source, index, sink.as_deref_mut());
             }
         }
         Pattern::List { head, rest } => {
-            if let Some((names, schemes, kind, full_range, out)) = top_level_sink {
-                for item in head {
-                    collect_pattern_defs(
-                        item,
-                        user_source,
-                        def_spans,
-                        Some((names, schemes, kind, full_range, out)),
-                    );
-                }
-                if let Some(r) = rest {
-                    collect_pattern_defs(
-                        r,
-                        user_source,
-                        def_spans,
-                        Some((names, schemes, kind, full_range, out)),
-                    );
-                }
-            } else {
-                for item in head {
-                    collect_pattern_defs(item, user_source, def_spans, None);
-                }
-                if let Some(r) = rest {
-                    collect_pattern_defs(r, user_source, def_spans, None);
-                }
+            for item in head {
+                collect_pattern_defs(item, user_source, index, sink.as_deref_mut());
+            }
+            if let Some(r) = rest {
+                collect_pattern_defs(r, user_source, index, sink);
             }
         }
         Pattern::Record { fields, rest } => {
-            if let Some((names, schemes, kind, full_range, out)) = top_level_sink {
-                for (_, p) in fields {
-                    collect_pattern_defs(
-                        p,
-                        user_source,
-                        def_spans,
-                        Some((names, schemes, kind, full_range, out)),
-                    );
-                }
-                if let Some(r) = rest {
-                    collect_pattern_defs(
-                        r,
-                        user_source,
-                        def_spans,
-                        Some((names, schemes, kind, full_range, out)),
-                    );
-                }
-            } else {
-                for (_, p) in fields {
-                    collect_pattern_defs(p, user_source, def_spans, None);
-                }
-                if let Some(r) = rest {
-                    collect_pattern_defs(r, user_source, def_spans, None);
-                }
+            for (_, p) in fields {
+                collect_pattern_defs(p, user_source, index, sink.as_deref_mut());
+            }
+            if let Some(r) = rest {
+                collect_pattern_defs(r, user_source, index, sink);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_defs_and_symbols(
     node: &Spanned<SST>,
     is_top_level: bool,
+    owner_mod: Option<UniqueSymbol>,
     user_source: &Arc<Source>,
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
-    def_spans: &mut HashMap<UniqueSymbol, TextRange>,
+    index: &mut DefIndex,
     symbols: &mut Vec<DocumentSymbolInfo>,
+    definitions: &mut Vec<DefinitionLink>,
 ) {
     match &node.item {
         SST::Base(base) => match base {
@@ -821,96 +1210,266 @@ fn collect_defs_and_symbols(
                     collect_defs_and_symbols(
                         stmt,
                         is_top_level,
+                        owner_mod,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         symbols,
+                        definitions,
                     );
                 }
             }
             Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
+                // `use mod.{ a, b }` lowers to `Assign(Record { ... }, Symbol(mod_sym))`.
+                // Link imported names directly to their definitions inside the module
+                // without creating duplicate outline entries.
+                if is_use_import_span(&node.span, user_source) {
+                    if let Some(mod_sym) = resolve_module_sym(rhs, index) {
+                        if let Pattern::Record { fields, .. } = &pat.item {
+                            for (field_name, fpat) in fields {
+                                if let Some((target, _, member_doc)) =
+                                    index.module_members.get(&(mod_sym, field_name.clone())).cloned()
+                                {
+                                    if is_user_span(&fpat.span, user_source) {
+                                        definitions.push(DefinitionLink {
+                                            origin: span_to_text_range(&fpat.span),
+                                            target,
+                                        });
+                                    }
+                                    if let Some(local_sym) = pattern_primary_sym(&fpat.item) {
+                                        index.sym_defs.insert(local_sym, target);
+                                        if let Some(d) = member_doc {
+                                            index.sym_docs.insert(local_sym, d);
+                                        }
+                                    }
+                                } else {
+                                    collect_pattern_defs(fpat, user_source, index, None);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    collect_pattern_defs(pat, user_source, index, None);
+                    return;
+                }
+
+                // Track module aliasing (`m2 = m1`) so `m2.member` also jumps to `m1`.
+                if let (Some(lhs_sym), Some(rhs_mod)) = (
+                    pattern_primary_sym(&pat.item),
+                    resolve_module_sym(rhs, index),
+                ) {
+                    index.module_aliases.insert(lhs_sym, rhs_mod);
+                }
+
                 let kind = match &rhs.item {
                     SST::ScopedLambda(_) => DocumentSymbolKind::Function,
                     SST::ScopedModule(_) => DocumentSymbolKind::Module,
                     _ => DocumentSymbolKind::Variable,
                 };
+
+                // Collect nested `mod { ... }` member symbols before emitting the parent.
+                let mut mod_children = Vec::new();
+                if let SST::ScopedModule(sm) = &rhs.item {
+                    let mod_sym = pattern_primary_sym(&pat.item);
+                    collect_defs_and_symbols(
+                        &sm.body,
+                        true,
+                        mod_sym,
+                        user_source,
+                        names,
+                        schemes,
+                        index,
+                        &mut mod_children,
+                        definitions,
+                    );
+                }
+
                 if is_top_level && is_user_span(&node.span, user_source) {
                     let full_range = span_to_text_range(&node.span);
-                    collect_pattern_defs(
-                        pat,
-                        user_source,
-                        def_spans,
-                        Some((names, schemes, kind, full_range, symbols)),
-                    );
+                    let doc = index.doc_by_target_line.get(&full_range.start_line).cloned();
+                    let mut sink = SymbolSink {
+                        names,
+                        schemes,
+                        kind,
+                        full_range,
+                        doc,
+                        owner_mod,
+                        children: mod_children,
+                        out: symbols,
+                    };
+                    collect_pattern_defs(pat, user_source, index, Some(&mut sink));
                 } else {
-                    collect_pattern_defs(pat, user_source, def_spans, None);
+                    collect_pattern_defs(pat, user_source, index, None);
                 }
-                collect_defs_and_symbols(rhs, false, user_source, names, schemes, def_spans, symbols);
+
+                if !matches!(&rhs.item, SST::ScopedModule(_)) {
+                    collect_defs_and_symbols(
+                        rhs,
+                        false,
+                        None,
+                        user_source,
+                        names,
+                        schemes,
+                        index,
+                        symbols,
+                        definitions,
+                    );
+                }
             }
             Base::MutAssign(_, rhs) => {
-                collect_defs_and_symbols(rhs, false, user_source, names, schemes, def_spans, symbols);
+                collect_defs_and_symbols(
+                    rhs,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
             }
             Base::Effect(sym, name) => {
                 if is_user_span(&node.span, user_source) {
                     let range = span_to_text_range(&node.span);
-                    def_spans.entry(*sym).or_insert(range);
+                    let sel = find_ident_subrange(&node.span, name);
+                    let doc = index.doc_by_target_line.get(&range.start_line).cloned();
+                    index.sym_defs.entry(*sym).or_insert(sel);
+                    if let Some(ref d) = doc {
+                        index.sym_docs.entry(*sym).or_insert_with(|| d.clone());
+                    }
+                    let detail = schemes.get(sym).map(|s| s.to_string());
+                    if let Some(mod_sym) = owner_mod {
+                        index
+                            .module_members
+                            .insert((mod_sym, name.clone()), (sel, detail.clone(), doc.clone()));
+                    }
                     if is_top_level {
                         symbols.push(DocumentSymbolInfo {
                             name: name.clone(),
                             kind: DocumentSymbolKind::Effect,
-                            detail: schemes.get(sym).map(|s| s.to_string()),
+                            detail,
+                            doc,
                             range,
-                            selection_range: range,
+                            selection_range: sel,
+                            children: Vec::new(),
                         });
                     }
                 }
             }
             Base::TypeDecl(td) => {
-                if is_top_level && is_user_span(&node.span, user_source) {
+                if is_user_span(&node.span, user_source) {
                     let range = span_to_text_range(&node.span);
-                    let detail = if td.is_opaque {
-                        format!("opaque type {}", td.name)
+                    let sel = find_ident_subrange(&node.span, &td.name);
+                    let doc = index.doc_by_target_line.get(&range.start_line).cloned();
+                    let snippet = compact_source_snippet(&node.span, 140);
+                    let detail = if snippet.is_empty() {
+                        if td.is_opaque {
+                            format!("opaque type {}", td.name)
+                        } else {
+                            format!("type {}", td.name)
+                        }
                     } else {
-                        format!("type {}", td.name)
+                        snippet
                     };
-                    symbols.push(DocumentSymbolInfo {
-                        name: td.name.clone(),
-                        kind: DocumentSymbolKind::Type,
-                        detail: Some(detail),
-                        range,
-                        selection_range: range,
-                    });
+                    index
+                        .type_defs
+                        .entry(td.name.clone())
+                        .or_insert((sel, detail.clone(), doc.clone()));
+                    if let Some(mod_sym) = owner_mod {
+                        index.module_members.insert(
+                            (mod_sym, td.name.clone()),
+                            (sel, Some(detail.clone()), doc.clone()),
+                        );
+                    }
+                    if is_top_level {
+                        symbols.push(DocumentSymbolInfo {
+                            name: td.name.clone(),
+                            kind: DocumentSymbolKind::Type,
+                            detail: Some(detail),
+                            doc,
+                            range,
+                            selection_range: sel,
+                            children: Vec::new(),
+                        });
+                    }
                 }
-                if let crate::construct::tree::TypeDeclBody::Contract { predicate, .. } = &td.body {
+                if let TypeDeclBody::Contract { predicate, .. } = &td.body {
                     collect_defs_and_symbols(
                         predicate,
                         false,
+                        None,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         symbols,
+                        definitions,
                     );
                 }
             }
             Base::Trait(tr) => {
                 if is_user_span(&node.span, user_source) {
                     let range = span_to_text_range(&node.span);
+                    let sel = find_ident_subrange(&node.span, &tr.name);
+                    let doc = index.doc_by_target_line.get(&range.start_line).cloned();
+                    let snippet = compact_source_snippet(&node.span, 140);
+                    let detail = if snippet.is_empty() {
+                        format!("trait {} {}", tr.name, tr.param_name)
+                    } else {
+                        snippet
+                    };
+                    let mut method_children = Vec::new();
+                    for m in &tr.methods {
+                        if is_user_span(&m.sym.span, user_source) {
+                            let mrange = span_to_text_range(&m.sym.span);
+                            let mdoc = index.doc_by_target_line.get(&mrange.start_line).cloned();
+                            index.sym_defs.entry(m.sym.item).or_insert(mrange);
+                            if let Some(ref d) = mdoc {
+                                index.sym_docs.entry(m.sym.item).or_insert_with(|| d.clone());
+                            }
+                            let mdetail = schemes
+                                .get(&m.sym.item)
+                                .map(|s| s.to_string())
+                                .or_else(|| Some(compact_source_snippet(&m.ty.span, 100)));
+                            if let Some(mod_sym) = owner_mod {
+                                index.module_members.insert(
+                                    (mod_sym, m.name.clone()),
+                                    (mrange, mdetail.clone(), mdoc.clone()),
+                                );
+                            }
+                            method_children.push(DocumentSymbolInfo {
+                                name: m.name.clone(),
+                                kind: DocumentSymbolKind::Function,
+                                detail: mdetail,
+                                doc: mdoc,
+                                range: mrange,
+                                selection_range: mrange,
+                                children: Vec::new(),
+                            });
+                        }
+                    }
+                    index
+                        .trait_defs
+                        .entry(tr.name.clone())
+                        .or_insert((sel, detail.clone(), doc.clone()));
+                    if let Some(mod_sym) = owner_mod {
+                        index.module_members.insert(
+                            (mod_sym, tr.name.clone()),
+                            (sel, Some(detail.clone()), doc.clone()),
+                        );
+                    }
                     if is_top_level {
                         symbols.push(DocumentSymbolInfo {
                             name: tr.name.clone(),
                             kind: DocumentSymbolKind::Trait,
-                            detail: Some(format!("trait {}", tr.name)),
+                            detail: Some(detail),
+                            doc,
                             range,
-                            selection_range: range,
+                            selection_range: sel,
+                            children: method_children,
                         });
-                    }
-                    for m in &tr.methods {
-                        if is_user_span(&m.sym.span, user_source) {
-                            let mrange = span_to_text_range(&m.sym.span);
-                            def_spans.entry(m.sym.item).or_insert(mrange);
-                        }
                     }
                 }
             }
@@ -919,28 +1478,70 @@ fn collect_defs_and_symbols(
                     collect_defs_and_symbols(
                         body,
                         false,
+                        None,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         symbols,
+                        definitions,
                     );
                 }
             }
             Base::Tuple(xs) | Base::List(xs) => {
                 for x in xs {
-                    collect_defs_and_symbols(x, false, user_source, names, schemes, def_spans, symbols);
+                    collect_defs_and_symbols(
+                        x,
+                        false,
+                        None,
+                        user_source,
+                        names,
+                        schemes,
+                        index,
+                        symbols,
+                        definitions,
+                    );
                 }
             }
             Base::Record(fs) => {
                 for (_, v) in fs {
-                    collect_defs_and_symbols(v, false, user_source, names, schemes, def_spans, symbols);
+                    collect_defs_and_symbols(
+                        v,
+                        false,
+                        None,
+                        user_source,
+                        names,
+                        schemes,
+                        index,
+                        symbols,
+                        definitions,
+                    );
                 }
             }
             Base::RecordUpdate(b, fs) => {
-                collect_defs_and_symbols(b, false, user_source, names, schemes, def_spans, symbols);
+                collect_defs_and_symbols(
+                    b,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
                 for (_, v) in fs {
-                    collect_defs_and_symbols(v, false, user_source, names, schemes, def_spans, symbols);
+                    collect_defs_and_symbols(
+                        v,
+                        false,
+                        None,
+                        user_source,
+                        names,
+                        schemes,
+                        index,
+                        symbols,
+                        definitions,
+                    );
                 }
             }
             Base::Field(r, _)
@@ -950,79 +1551,179 @@ fn collect_defs_and_symbols(
             | Base::Warn(r)
             | Base::Defer(r)
             | Base::TypeAscribe(r, _) => {
-                collect_defs_and_symbols(r, false, user_source, names, schemes, def_spans, symbols);
+                collect_defs_and_symbols(
+                    r,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
             }
             Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                collect_defs_and_symbols(l, false, user_source, names, schemes, def_spans, symbols);
-                collect_defs_and_symbols(r, false, user_source, names, schemes, def_spans, symbols);
+                collect_defs_and_symbols(
+                    l,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
+                collect_defs_and_symbols(
+                    r,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
             }
             Base::If(c, t, e) => {
-                collect_defs_and_symbols(c, false, user_source, names, schemes, def_spans, symbols);
-                collect_defs_and_symbols(t, false, user_source, names, schemes, def_spans, symbols);
-                collect_defs_and_symbols(e, false, user_source, names, schemes, def_spans, symbols);
+                collect_defs_and_symbols(
+                    c,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
+                collect_defs_and_symbols(
+                    t,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
+                collect_defs_and_symbols(
+                    e,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
             }
             Base::Match(s, arms) => {
-                collect_defs_and_symbols(s, false, user_source, names, schemes, def_spans, symbols);
+                collect_defs_and_symbols(
+                    s,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
                 for arm in arms {
-                    collect_pattern_defs(&arm.pattern, user_source, def_spans, None);
+                    collect_pattern_defs(&arm.pattern, user_source, index, None);
                     if let Some(g) = &arm.guard {
                         collect_defs_and_symbols(
                             g,
                             false,
+                            None,
                             user_source,
                             names,
                             schemes,
-                            def_spans,
+                            index,
                             symbols,
+                            definitions,
                         );
                     }
                     collect_defs_and_symbols(
                         &arm.body,
                         false,
+                        None,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         symbols,
+                        definitions,
                     );
                 }
             }
             Base::Handle { body, arms, .. } => {
-                collect_defs_and_symbols(body, false, user_source, names, schemes, def_spans, symbols);
+                collect_defs_and_symbols(
+                    body,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
                 for arm in arms {
                     if let Some(g) = &arm.guard {
                         collect_defs_and_symbols(
                             g,
                             false,
+                            None,
                             user_source,
                             names,
                             schemes,
-                            def_spans,
+                            index,
                             symbols,
+                            definitions,
                         );
                     }
                     collect_defs_and_symbols(
                         &arm.body,
                         false,
+                        None,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         symbols,
+                        definitions,
                     );
                 }
             }
             Base::Restart { body, arms } => {
-                collect_defs_and_symbols(body, false, user_source, names, schemes, def_spans, symbols);
+                collect_defs_and_symbols(
+                    body,
+                    false,
+                    None,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    symbols,
+                    definitions,
+                );
                 for arm in arms {
                     collect_defs_and_symbols(
                         &arm.body,
                         false,
+                        None,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         symbols,
+                        definitions,
                     );
                 }
             }
@@ -1034,70 +1735,91 @@ fn collect_defs_and_symbols(
             | Base::Use(_) => {}
         },
         SST::ScopedLambda(sl) => {
-            collect_pattern_defs(&sl.arg, user_source, def_spans, None);
+            collect_pattern_defs(&sl.arg, user_source, index, None);
             collect_defs_and_symbols(
                 &sl.body,
                 false,
+                None,
                 user_source,
                 names,
                 schemes,
-                def_spans,
+                index,
                 symbols,
+                definitions,
             );
         }
         SST::ScopedModule(sm) => {
             collect_defs_and_symbols(
                 &sm.body,
                 false,
+                None,
                 user_source,
                 names,
                 schemes,
-                def_spans,
+                index,
                 symbols,
+                definitions,
             );
         }
         SST::ScopedHandle(sh) => {
+            if let Some(cap_sym) = sh.cap_sym {
+                if is_user_span(&node.span, user_source) {
+                    let cap_name = names.get(&cap_sym).map(String::as_str).unwrap_or("");
+                    if !cap_name.is_empty() {
+                        let range = find_ident_subrange(&node.span, cap_name);
+                        index.sym_defs.entry(cap_sym).or_insert(range);
+                    }
+                }
+            }
             collect_defs_and_symbols(
                 &sh.body,
                 false,
+                None,
                 user_source,
                 names,
                 schemes,
-                def_spans,
+                index,
                 symbols,
+                definitions,
             );
             for arm in &sh.arms {
                 if let HandleArmMatch::Effect(eff_expr) = &arm.matcher {
                     collect_defs_and_symbols(
                         eff_expr,
                         false,
+                        None,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         symbols,
+                        definitions,
                     );
                 }
-                collect_pattern_defs(&arm.pattern, user_source, def_spans, None);
+                collect_pattern_defs(&arm.pattern, user_source, index, None);
                 if let Some(g) = &arm.guard {
                     collect_defs_and_symbols(
                         g,
                         false,
+                        None,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         symbols,
+                        definitions,
                     );
                 }
                 collect_defs_and_symbols(
                     &arm.body,
                     false,
+                    None,
                     user_source,
                     names,
                     schemes,
-                    def_spans,
+                    index,
                     symbols,
+                    definitions,
                 );
             }
         }
@@ -1105,22 +1827,26 @@ fn collect_defs_and_symbols(
             collect_defs_and_symbols(
                 &sr.body,
                 false,
+                None,
                 user_source,
                 names,
                 schemes,
-                def_spans,
+                index,
                 symbols,
+                definitions,
             );
             for arm in &sr.arms {
-                collect_pattern_defs(&arm.pattern, user_source, def_spans, None);
+                collect_pattern_defs(&arm.pattern, user_source, index, None);
                 collect_defs_and_symbols(
                     &arm.body,
                     false,
+                    None,
                     user_source,
                     names,
                     schemes,
-                    def_spans,
+                    index,
                     symbols,
+                    definitions,
                 );
             }
         }
@@ -1128,11 +1854,13 @@ fn collect_defs_and_symbols(
             collect_defs_and_symbols(
                 &sd.body,
                 false,
+                None,
                 user_source,
                 names,
                 schemes,
-                def_spans,
+                index,
                 symbols,
+                definitions,
             );
         }
     }
@@ -1144,36 +1872,132 @@ fn push_symbol_hover(
     user_source: &Arc<Source>,
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
+    index: &DefIndex,
     hovers: &mut Vec<HoverEntry>,
 ) {
     if !is_user_span(span, user_source) {
         return;
     }
     if let Some(scheme) = schemes.get(&sym) {
-        let name = names
-            .get(&sym)
-            .map(String::as_str)
-            .unwrap_or("_");
+        let name = names.get(&sym).map(String::as_str).unwrap_or("_");
+        let doc = index.sym_docs.get(&sym).map(String::as_str);
         hovers.push(HoverEntry {
             range: span_to_text_range(span),
-            contents: format!("```kk\n{}: {}\n```", name, scheme),
+            contents: format_sig_hover(name, &scheme.to_string(), doc),
         });
     }
 }
 
+fn collect_type_expr_refs(
+    te: &Spanned<TypeExpr>,
+    user_source: &Arc<Source>,
+    index: &DefIndex,
+    hovers: &mut Vec<HoverEntry>,
+    definitions: &mut Vec<DefinitionLink>,
+) {
+    match &te.item {
+        TypeExpr::Named(name, args) => {
+            if is_user_span(&te.span, user_source) {
+                if let Some((target, summary, doc)) = index.type_defs.get(name) {
+                    let origin = find_ident_subrange(&te.span, name);
+                    definitions.push(DefinitionLink {
+                        origin,
+                        target: *target,
+                    });
+                    hovers.push(HoverEntry {
+                        range: origin,
+                        contents: format_sig_hover(name, summary, doc.as_deref()),
+                    });
+                }
+            }
+            for arg in args {
+                collect_type_expr_refs(arg, user_source, index, hovers, definitions);
+            }
+        }
+        TypeExpr::Tuple(xs) | TypeExpr::Union(xs) | TypeExpr::Intersection(xs) => {
+            for x in xs {
+                collect_type_expr_refs(x, user_source, index, hovers, definitions);
+            }
+        }
+        TypeExpr::List(inner) | TypeExpr::Neg(inner) => {
+            collect_type_expr_refs(inner, user_source, index, hovers, definitions);
+        }
+        TypeExpr::Record { fields, .. } => {
+            for (_, fty) in fields {
+                collect_type_expr_refs(fty, user_source, index, hovers, definitions);
+            }
+        }
+        TypeExpr::Function { arg, ret, .. } => {
+            collect_type_expr_refs(arg, user_source, index, hovers, definitions);
+            collect_type_expr_refs(ret, user_source, index, hovers, definitions);
+        }
+        TypeExpr::Constrained { constraints, ty } => {
+            for c in constraints {
+                if is_user_span(&c.span, user_source) {
+                    if let Some((target, summary, doc)) = index.trait_defs.get(&c.trait_name) {
+                        let origin = find_ident_subrange(&c.span, &c.trait_name);
+                        definitions.push(DefinitionLink {
+                            origin,
+                            target: *target,
+                        });
+                        hovers.push(HoverEntry {
+                            range: origin,
+                            contents: format_sig_hover(&c.trait_name, summary, doc.as_deref()),
+                        });
+                    }
+                }
+            }
+            collect_type_expr_refs(ty, user_source, index, hovers, definitions);
+        }
+        TypeExpr::Unit
+        | TypeExpr::Int
+        | TypeExpr::Float
+        | TypeExpr::Bool
+        | TypeExpr::String
+        | TypeExpr::Wildcard
+        | TypeExpr::Var(_)
+        | TypeExpr::Never
+        | TypeExpr::LitBool(_)
+        | TypeExpr::LitInt(_)
+        | TypeExpr::LitString(_) => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_pattern_hovers(
     pat: &Spanned<Pattern<UniqueSymbol>>,
+    is_mut_target: bool,
     user_source: &Arc<Source>,
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
+    index: &DefIndex,
     hovers: &mut Vec<HoverEntry>,
+    definitions: &mut Vec<DefinitionLink>,
 ) {
     match &pat.item {
         Pattern::Symbol(sym) => {
-            push_symbol_hover(*sym, &pat.span, user_source, names, schemes, hovers);
+            push_symbol_hover(*sym, &pat.span, user_source, names, schemes, index, hovers);
+            if is_user_span(&pat.span, user_source) {
+                let origin = span_to_text_range(&pat.span);
+                if let Some(&target) = index.sym_defs.get(sym) {
+                    if is_mut_target || target != origin {
+                        definitions.push(DefinitionLink { origin, target });
+                    }
+                }
+            }
         }
-        Pattern::Typed(inner, _) => {
-            collect_pattern_hovers(inner, user_source, names, schemes, hovers);
+        Pattern::Typed(inner, ty_expr) => {
+            collect_pattern_hovers(
+                inner,
+                is_mut_target,
+                user_source,
+                names,
+                schemes,
+                index,
+                hovers,
+                definitions,
+            );
+            collect_type_expr_refs(ty_expr, user_source, index, hovers, definitions);
         }
         Pattern::Label(label_name, inner) => {
             if is_user_span(&pat.span, user_source) {
@@ -1186,31 +2010,110 @@ fn collect_pattern_hovers(
                     });
                 }
             }
-            collect_pattern_hovers(inner, user_source, names, schemes, hovers);
+            collect_pattern_hovers(
+                inner,
+                is_mut_target,
+                user_source,
+                names,
+                schemes,
+                index,
+                hovers,
+                definitions,
+            );
         }
         Pattern::As(alias, inner) => {
-            push_symbol_hover(alias.item, &alias.span, user_source, names, schemes, hovers);
-            collect_pattern_hovers(inner, user_source, names, schemes, hovers);
+            push_symbol_hover(
+                alias.item,
+                &alias.span,
+                user_source,
+                names,
+                schemes,
+                index,
+                hovers,
+            );
+            if is_user_span(&alias.span, user_source) {
+                let origin = span_to_text_range(&alias.span);
+                if let Some(&target) = index.sym_defs.get(&alias.item) {
+                    if is_mut_target || target != origin {
+                        definitions.push(DefinitionLink { origin, target });
+                    }
+                }
+            }
+            collect_pattern_hovers(
+                inner,
+                is_mut_target,
+                user_source,
+                names,
+                schemes,
+                index,
+                hovers,
+                definitions,
+            );
         }
         Pattern::Tuple(xs) => {
             for x in xs {
-                collect_pattern_hovers(x, user_source, names, schemes, hovers);
+                collect_pattern_hovers(
+                    x,
+                    is_mut_target,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    hovers,
+                    definitions,
+                );
             }
         }
         Pattern::List { head, rest } => {
             for x in head {
-                collect_pattern_hovers(x, user_source, names, schemes, hovers);
+                collect_pattern_hovers(
+                    x,
+                    is_mut_target,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    hovers,
+                    definitions,
+                );
             }
             if let Some(r) = rest {
-                collect_pattern_hovers(r, user_source, names, schemes, hovers);
+                collect_pattern_hovers(
+                    r,
+                    is_mut_target,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    hovers,
+                    definitions,
+                );
             }
         }
         Pattern::Record { fields, rest } => {
             for (_, p) in fields {
-                collect_pattern_hovers(p, user_source, names, schemes, hovers);
+                collect_pattern_hovers(
+                    p,
+                    is_mut_target,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    hovers,
+                    definitions,
+                );
             }
             if let Some(r) = rest {
-                collect_pattern_hovers(r, user_source, names, schemes, hovers);
+                collect_pattern_hovers(
+                    r,
+                    is_mut_target,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    hovers,
+                    definitions,
+                );
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}
@@ -1222,16 +2125,16 @@ fn collect_hovers_and_refs(
     user_source: &Arc<Source>,
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
-    def_spans: &HashMap<UniqueSymbol, TextRange>,
+    index: &DefIndex,
     hovers: &mut Vec<HoverEntry>,
     definitions: &mut Vec<DefinitionLink>,
 ) {
     match &node.item {
         SST::Base(base) => match base {
             Base::Symbol(sym) => {
-                push_symbol_hover(*sym, &node.span, user_source, names, schemes, hovers);
+                push_symbol_hover(*sym, &node.span, user_source, names, schemes, index, hovers);
                 if is_user_span(&node.span, user_source) {
-                    if let Some(&target) = def_spans.get(sym) {
+                    if let Some(&target) = index.sym_defs.get(sym) {
                         definitions.push(DefinitionLink {
                             origin: span_to_text_range(&node.span),
                             target,
@@ -1240,33 +2143,63 @@ fn collect_hovers_and_refs(
                 }
             }
             Base::Effect(sym, _) => {
-                push_symbol_hover(*sym, &node.span, user_source, names, schemes, hovers);
+                push_symbol_hover(*sym, &node.span, user_source, names, schemes, index, hovers);
             }
             Base::TypeDecl(td) => {
                 if is_user_span(&node.span, user_source) {
-                    let kw = if td.is_opaque { "opaque type" } else { "type" };
+                    let (summary, doc) = index
+                        .type_defs
+                        .get(&td.name)
+                        .map(|(_, s, d)| (s.as_str(), d.as_deref()))
+                        .unwrap_or((td.name.as_str(), None));
                     hovers.push(HoverEntry {
                         range: span_to_text_range(&node.span),
-                        contents: format!("```kk\n{} {}\n```", kw, td.name),
+                        contents: format_sig_hover(&td.name, summary, doc),
                     });
                 }
-                if let crate::construct::tree::TypeDeclBody::Contract { predicate, .. } = &td.body {
-                    collect_hovers_and_refs(
-                        predicate,
-                        user_source,
-                        names,
-                        schemes,
-                        def_spans,
-                        hovers,
-                        definitions,
-                    );
+                match &td.body {
+                    TypeDeclBody::Alias(te) => {
+                        collect_type_expr_refs(te, user_source, index, hovers, definitions);
+                    }
+                    TypeDeclBody::Adt(variants) => {
+                        for v in variants {
+                            if let Some(ref payload) = v.payload {
+                                collect_type_expr_refs(
+                                    payload,
+                                    user_source,
+                                    index,
+                                    hovers,
+                                    definitions,
+                                );
+                            }
+                        }
+                    }
+                    TypeDeclBody::Contract {
+                        base, predicate, ..
+                    } => {
+                        collect_type_expr_refs(base, user_source, index, hovers, definitions);
+                        collect_hovers_and_refs(
+                            predicate,
+                            user_source,
+                            names,
+                            schemes,
+                            index,
+                            hovers,
+                            definitions,
+                        );
+                    }
                 }
             }
             Base::Trait(tr) => {
                 if is_user_span(&node.span, user_source) {
+                    let (summary, doc) = index
+                        .trait_defs
+                        .get(&tr.name)
+                        .map(|(_, s, d)| (s.as_str(), d.as_deref()))
+                        .unwrap_or((tr.name.as_str(), None));
                     hovers.push(HoverEntry {
                         range: span_to_text_range(&node.span),
-                        contents: format!("```kk\ntrait {}\n```", tr.name),
+                        contents: format_sig_hover(&tr.name, summary, doc),
                     });
                     for m in &tr.methods {
                         push_symbol_hover(
@@ -1275,27 +2208,80 @@ fn collect_hovers_and_refs(
                             user_source,
                             names,
                             schemes,
+                            index,
                             hovers,
                         );
+                        collect_type_expr_refs(&m.ty, user_source, index, hovers, definitions);
                     }
                 }
             }
             Base::Impl(imp) => {
+                if is_user_span(&imp.trait_span, user_source) {
+                    if let Some((target, summary, doc)) = index.trait_defs.get(&imp.trait_name) {
+                        let origin = find_ident_subrange(&imp.trait_span, &imp.trait_name);
+                        definitions.push(DefinitionLink {
+                            origin,
+                            target: *target,
+                        });
+                        hovers.push(HoverEntry {
+                            range: origin,
+                            contents: format_sig_hover(&imp.trait_name, summary, doc.as_deref()),
+                        });
+                    }
+                }
+                for c in &imp.constraints {
+                    if is_user_span(&c.span, user_source) {
+                        if let Some((target, summary, doc)) = index.trait_defs.get(&c.trait_name) {
+                            let origin = find_ident_subrange(&c.span, &c.trait_name);
+                            definitions.push(DefinitionLink {
+                                origin,
+                                target: *target,
+                            });
+                            hovers.push(HoverEntry {
+                                range: origin,
+                                contents: format_sig_hover(&c.trait_name, summary, doc.as_deref()),
+                            });
+                        }
+                    }
+                }
+                collect_type_expr_refs(&imp.target, user_source, index, hovers, definitions);
                 for (_, _, body) in &imp.methods {
                     collect_hovers_and_refs(
                         body,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         hovers,
                         definitions,
                     );
                 }
             }
-            Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) | Base::MutAssign(pat, rhs) => {
-                collect_pattern_hovers(pat, user_source, names, schemes, hovers);
-                collect_hovers_and_refs(rhs, user_source, names, schemes, def_spans, hovers, definitions);
+            Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
+                collect_pattern_hovers(
+                    pat,
+                    false,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    hovers,
+                    definitions,
+                );
+                collect_hovers_and_refs(rhs, user_source, names, schemes, index, hovers, definitions);
+            }
+            Base::MutAssign(pat, rhs) => {
+                collect_pattern_hovers(
+                    pat,
+                    true,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    hovers,
+                    definitions,
+                );
+                collect_hovers_and_refs(rhs, user_source, names, schemes, index, hovers, definitions);
             }
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 for x in xs {
@@ -1304,7 +2290,7 @@ fn collect_hovers_and_refs(
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         hovers,
                         definitions,
                     );
@@ -1317,55 +2303,97 @@ fn collect_hovers_and_refs(
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         hovers,
                         definitions,
                     );
                 }
             }
             Base::RecordUpdate(b, fs) => {
-                collect_hovers_and_refs(b, user_source, names, schemes, def_spans, hovers, definitions);
+                collect_hovers_and_refs(b, user_source, names, schemes, index, hovers, definitions);
                 for (_, v) in fs {
                     collect_hovers_and_refs(
                         v,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         hovers,
                         definitions,
                     );
                 }
             }
-            Base::Field(r, _)
-            | Base::UnaryOp(_, r)
+            Base::Field(r, field_name) => {
+                collect_hovers_and_refs(r, user_source, names, schemes, index, hovers, definitions);
+                if is_user_span(&node.span, user_source) {
+                    if let Some(mod_sym) = resolve_module_sym(r, index) {
+                        if let Some((target, detail, doc)) =
+                            index.module_members.get(&(mod_sym, field_name.clone()))
+                        {
+                            let tail_start = r.span.end().min(node.span.end());
+                            let tail_len = node.span.end().saturating_sub(tail_start);
+                            let tail_span = Span::new(node.span.source(), tail_start, tail_len);
+                            let origin = find_ident_subrange(&tail_span, field_name);
+                            definitions.push(DefinitionLink {
+                                origin,
+                                target: *target,
+                            });
+                            if let Some(ref d) = detail {
+                                let mod_name =
+                                    names.get(&mod_sym).map(String::as_str).unwrap_or("mod");
+                                hovers.push(HoverEntry {
+                                    range: origin,
+                                    contents: format_sig_hover(
+                                        &format!("{}.{}", mod_name, field_name),
+                                        d,
+                                        doc.as_deref(),
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Base::TypeAscribe(r, ty_expr) => {
+                collect_hovers_and_refs(r, user_source, names, schemes, index, hovers, definitions);
+                collect_type_expr_refs(ty_expr, user_source, index, hovers, definitions);
+            }
+            Base::UnaryOp(_, r)
             | Base::Module(r)
             | Base::Raise(r)
             | Base::Warn(r)
-            | Base::Defer(r)
-            | Base::TypeAscribe(r, _) => {
-                collect_hovers_and_refs(r, user_source, names, schemes, def_spans, hovers, definitions);
+            | Base::Defer(r) => {
+                collect_hovers_and_refs(r, user_source, names, schemes, index, hovers, definitions);
             }
             Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                collect_hovers_and_refs(l, user_source, names, schemes, def_spans, hovers, definitions);
-                collect_hovers_and_refs(r, user_source, names, schemes, def_spans, hovers, definitions);
+                collect_hovers_and_refs(l, user_source, names, schemes, index, hovers, definitions);
+                collect_hovers_and_refs(r, user_source, names, schemes, index, hovers, definitions);
             }
             Base::If(c, t, e) => {
-                collect_hovers_and_refs(c, user_source, names, schemes, def_spans, hovers, definitions);
-                collect_hovers_and_refs(t, user_source, names, schemes, def_spans, hovers, definitions);
-                collect_hovers_and_refs(e, user_source, names, schemes, def_spans, hovers, definitions);
+                collect_hovers_and_refs(c, user_source, names, schemes, index, hovers, definitions);
+                collect_hovers_and_refs(t, user_source, names, schemes, index, hovers, definitions);
+                collect_hovers_and_refs(e, user_source, names, schemes, index, hovers, definitions);
             }
             Base::Match(s, arms) => {
-                collect_hovers_and_refs(s, user_source, names, schemes, def_spans, hovers, definitions);
+                collect_hovers_and_refs(s, user_source, names, schemes, index, hovers, definitions);
                 for arm in arms {
-                    collect_pattern_hovers(&arm.pattern, user_source, names, schemes, hovers);
+                    collect_pattern_hovers(
+                        &arm.pattern,
+                        false,
+                        user_source,
+                        names,
+                        schemes,
+                        index,
+                        hovers,
+                        definitions,
+                    );
                     if let Some(g) = &arm.guard {
                         collect_hovers_and_refs(
                             g,
                             user_source,
                             names,
                             schemes,
-                            def_spans,
+                            index,
                             hovers,
                             definitions,
                         );
@@ -1375,7 +2403,7 @@ fn collect_hovers_and_refs(
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         hovers,
                         definitions,
                     );
@@ -1387,7 +2415,7 @@ fn collect_hovers_and_refs(
                     user_source,
                     names,
                     schemes,
-                    def_spans,
+                    index,
                     hovers,
                     definitions,
                 );
@@ -1398,7 +2426,7 @@ fn collect_hovers_and_refs(
                             user_source,
                             names,
                             schemes,
-                            def_spans,
+                            index,
                             hovers,
                             definitions,
                         );
@@ -1408,7 +2436,7 @@ fn collect_hovers_and_refs(
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         hovers,
                         definitions,
                     );
@@ -1420,7 +2448,7 @@ fn collect_hovers_and_refs(
                     user_source,
                     names,
                     schemes,
-                    def_spans,
+                    index,
                     hovers,
                     definitions,
                 );
@@ -1430,7 +2458,7 @@ fn collect_hovers_and_refs(
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         hovers,
                         definitions,
                     );
@@ -1438,12 +2466,13 @@ fn collect_hovers_and_refs(
             }
             Base::Builtin(b) => {
                 if is_user_span(&node.span, user_source) {
+                    let sig = Unifier::builtin_signature(*b);
                     hovers.push(HoverEntry {
                         range: span_to_text_range(&node.span),
                         contents: format!(
-                            "```kk\n{}\n```\n\nBuilt-in VM primitive (arity {}).",
+                            "```kk\n{}: {}\n```\n\nBuilt-in VM primitive.",
                             b.name(),
-                            b.arity()
+                            sig
                         ),
                     });
                 }
@@ -1461,13 +2490,22 @@ fn collect_hovers_and_refs(
             Base::Lit(_) | Base::Wildcard | Base::Use(_) => {}
         },
         SST::ScopedLambda(sl) => {
-            collect_pattern_hovers(&sl.arg, user_source, names, schemes, hovers);
+            collect_pattern_hovers(
+                &sl.arg,
+                false,
+                user_source,
+                names,
+                schemes,
+                index,
+                hovers,
+                definitions,
+            );
             collect_hovers_and_refs(
                 &sl.body,
                 user_source,
                 names,
                 schemes,
-                def_spans,
+                index,
                 hovers,
                 definitions,
             );
@@ -1478,7 +2516,7 @@ fn collect_hovers_and_refs(
                 user_source,
                 names,
                 schemes,
-                def_spans,
+                index,
                 hovers,
                 definitions,
             );
@@ -1489,7 +2527,7 @@ fn collect_hovers_and_refs(
                 user_source,
                 names,
                 schemes,
-                def_spans,
+                index,
                 hovers,
                 definitions,
             );
@@ -1500,19 +2538,28 @@ fn collect_hovers_and_refs(
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         hovers,
                         definitions,
                     );
                 }
-                collect_pattern_hovers(&arm.pattern, user_source, names, schemes, hovers);
+                collect_pattern_hovers(
+                    &arm.pattern,
+                    false,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    hovers,
+                    definitions,
+                );
                 if let Some(g) = &arm.guard {
                     collect_hovers_and_refs(
                         g,
                         user_source,
                         names,
                         schemes,
-                        def_spans,
+                        index,
                         hovers,
                         definitions,
                     );
@@ -1522,7 +2569,7 @@ fn collect_hovers_and_refs(
                     user_source,
                     names,
                     schemes,
-                    def_spans,
+                    index,
                     hovers,
                     definitions,
                 );
@@ -1534,18 +2581,27 @@ fn collect_hovers_and_refs(
                 user_source,
                 names,
                 schemes,
-                def_spans,
+                index,
                 hovers,
                 definitions,
             );
             for arm in &sr.arms {
-                collect_pattern_hovers(&arm.pattern, user_source, names, schemes, hovers);
+                collect_pattern_hovers(
+                    &arm.pattern,
+                    false,
+                    user_source,
+                    names,
+                    schemes,
+                    index,
+                    hovers,
+                    definitions,
+                );
                 collect_hovers_and_refs(
                     &arm.body,
                     user_source,
                     names,
                     schemes,
-                    def_spans,
+                    index,
                     hovers,
                     definitions,
                 );
@@ -1557,10 +2613,435 @@ fn collect_hovers_and_refs(
                 user_source,
                 names,
                 schemes,
-                def_spans,
+                index,
                 hovers,
                 definitions,
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signature Help (`textDocument/signatureHelp`) helpers
+// ---------------------------------------------------------------------------
+
+struct CallContext {
+    callee: String,
+    arg_index: usize,
+    in_tuple_call: bool,
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '-' || ch == '_' || ch == '.'
+}
+
+fn extract_call_context_at(text: &str, target_line: usize, target_col_utf16: usize) -> Option<CallContext> {
+    let line_str = text.split('\n').nth(target_line)?;
+    let mut byte_idx = 0usize;
+    let mut col = 0usize;
+    for (idx, ch) in line_str.char_indices() {
+        if col >= target_col_utf16 {
+            byte_idx = idx;
+            break;
+        }
+        col += ch.len_utf16();
+        byte_idx = idx + ch.len_utf8();
+    }
+    let before = &line_str[..byte_idx];
+
+    // Walk left-to-right to track open delimiters and top-level call segments.
+    let mut paren_stack: Vec<(usize, usize)> = Vec::new(); // (byte_pos_of_open_paren, comma_count)
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    let chars: Vec<(usize, char)> = before.char_indices().collect();
+    for &(idx, ch) in &chars {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '(' => paren_stack.push((idx, 0)),
+            ')' => {
+                paren_stack.pop();
+            }
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ',' if bracket_depth == 0 && brace_depth == 0 => {
+                if let Some(top) = paren_stack.last_mut() {
+                    top.1 += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Check if cursor is inside an unclosed `callee (a, |)` tuple call first.
+    if let Some(&(open_pos, comma_count)) = paren_stack.last() {
+        let inner = &before[open_pos + 1..];
+        let pre = before[..open_pos].trim_end();
+        let ident_start = pre
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| is_ident_char(c))
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(pre.len());
+        let pre_ident = &pre[ident_start..];
+        if !pre_ident.is_empty()
+            && !is_non_callee_keyword(pre_ident)
+            && (comma_count > 0 || inner.trim().is_empty())
+        {
+            // Verify there is not an inner space-separated call after the last comma.
+            let after_comma = inner.rsplit(',').next().unwrap_or(inner);
+            if let Some(inner_ctx) = parse_flat_call_segment(after_comma) {
+                return Some(inner_ctx);
+            }
+            return Some(CallContext {
+                callee: pre_ident.to_string(),
+                arg_index: comma_count,
+                in_tuple_call: true,
+            });
+        }
+        // Otherwise treat the slice inside `(` (after last `,`) as a flat call segment.
+        let after_comma = inner.rsplit(',').next().unwrap_or(inner);
+        return parse_flat_call_segment(after_comma);
+    }
+
+    parse_flat_call_segment(before)
+}
+
+fn is_non_callee_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "if" | "then"
+            | "else"
+            | "match"
+            | "type"
+            | "opaque"
+            | "trait"
+            | "impl"
+            | "for"
+            | "where"
+            | "effect"
+            | "on-restart"
+            | "on-raise"
+            | "on-warn"
+            | "on-effect"
+            | "handle"
+            | "handler"
+            | "restart"
+            | "with"
+            | "defer"
+            | "do"
+            | "mod"
+            | "use"
+            | "mut"
+            | "macro"
+            | "quote"
+            | "and"
+            | "or"
+    )
+}
+
+/// Splits a flat (delimiter-balanced) call segment on the current line into
+/// `(callee, arg_index)` for ML curried whitespace application (`map inc |`,
+/// `xs |> filter is-odd |`, `net.make |`).
+fn parse_flat_call_segment(segment: &str) -> Option<CallContext> {
+    // Isolate the rightmost expression clause after statement/operator boundaries.
+    let mut start = 0usize;
+    let bytes = segment.as_bytes();
+    let mut depth_p = 0usize;
+    let mut depth_b = 0usize;
+    let mut depth_c = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let ch = segment[i..].chars().next().unwrap();
+        let cl = ch.len_utf8();
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            i += cl;
+            continue;
+        }
+        if in_single {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_single = false;
+            }
+            i += cl;
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '(' => depth_p += 1,
+            ')' => depth_p = depth_p.saturating_sub(1),
+            '[' => depth_b += 1,
+            ']' => depth_b = depth_b.saturating_sub(1),
+            '{' => depth_c += 1,
+            '}' => depth_c = depth_c.saturating_sub(1),
+            _ if depth_p == 0 && depth_b == 0 && depth_c == 0 => {
+                if segment[i..].starts_with("|>")
+                    || segment[i..].starts_with("->")
+                    || segment[i..].starts_with(":=")
+                    || segment[i..].starts_with("==")
+                    || segment[i..].starts_with("!=")
+                    || segment[i..].starts_with("<=")
+                    || segment[i..].starts_with(">=")
+                {
+                    start = i + 2;
+                    i += 2;
+                    continue;
+                }
+                if matches!(ch, '=' | ';' | ',' | '|' | '+' | '*' | '/') {
+                    start = i + cl;
+                }
+            }
+            _ => {}
+        }
+        i += cl;
+    }
+
+    let clause = &segment[start..];
+    let trailing_ws = clause
+        .chars()
+        .last()
+        .map(|c| c.is_whitespace())
+        .unwrap_or(false);
+
+    // Split top-level whitespace-delimited argument atoms inside `clause`.
+    let mut parts: Vec<&str> = Vec::new();
+    let mut tok_start: Option<usize> = None;
+    depth_p = 0;
+    depth_b = 0;
+    depth_c = 0;
+    in_double = false;
+    in_single = false;
+    escaped = false;
+    for (idx, ch) in clause.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if depth_p == 0 && depth_b == 0 && depth_c == 0 && ch.is_whitespace() {
+            if let Some(s) = tok_start.take() {
+                parts.push(&clause[s..idx]);
+            }
+            continue;
+        }
+        if tok_start.is_none() {
+            tok_start = Some(idx);
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '(' => depth_p += 1,
+            ')' => depth_p = depth_p.saturating_sub(1),
+            '[' => depth_b += 1,
+            ']' => depth_b = depth_b.saturating_sub(1),
+            '{' => depth_c += 1,
+            '}' => depth_c = depth_c.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if let Some(s) = tok_start {
+        parts.push(&clause[s..]);
+    }
+
+    // Strip leading control keywords like `if`, `then`, `else`, `raise`, `warn`, `defer`.
+    let mut head_idx = 0usize;
+    while head_idx < parts.len() && is_non_callee_keyword(parts[head_idx]) {
+        head_idx += 1;
+    }
+    if head_idx < parts.len() && matches!(parts[head_idx], "raise" | "warn") {
+        head_idx += 1;
+    }
+    let active_parts = &parts[head_idx..];
+    if active_parts.is_empty() {
+        return None;
+    }
+    let callee = active_parts[0];
+    if !callee.chars().all(is_ident_char) || callee.starts_with('.') {
+        return None;
+    }
+
+    // Require at least one argument started OR trailing whitespace right after callee.
+    let arg_count = active_parts.len().saturating_sub(1);
+    if arg_count == 0 && !trailing_ws {
+        return None;
+    }
+    let arg_index = if trailing_ws {
+        arg_count
+    } else {
+        arg_count.saturating_sub(1)
+    };
+    Some(CallContext {
+        callee: callee.to_string(),
+        arg_index,
+        in_tuple_call: false,
+    })
+}
+
+fn compute_signature_params(signature: &str, ctx: &CallContext) -> (Vec<String>, usize) {
+    // Strip leading trait constraint `Constraint => ` when present.
+    let body = split_after_top_level_fat_arrow(signature).unwrap_or(signature);
+    let curried = split_curried_params(body);
+
+    if !curried.is_empty() {
+        if ctx.in_tuple_call && curried.len() == 1 {
+            if let Some(tuple_elems) = split_top_level_tuple(&curried[0]) {
+                let active = ctx.arg_index.min(tuple_elems.len().saturating_sub(1));
+                return (tuple_elems, active);
+            }
+        }
+        let active = ctx.arg_index.min(curried.len().saturating_sub(1));
+        return (curried, active);
+    }
+
+    // Condition / restart payload form (e.g. `Use-Value replacement` or `Contract-Failed { ... }`).
+    let mut rest = signature.trim();
+    if let Some((_, payload)) = rest.split_once(' ') {
+        rest = payload.trim();
+        if !rest.is_empty() {
+            return (vec![rest.to_string()], 0);
+        }
+    }
+    (Vec::new(), 0)
+}
+
+fn split_after_top_level_fat_arrow(sig: &str) -> Option<&str> {
+    let bytes = sig.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 && bytes[i + 1] == b'>' => {
+                return Some(sig[i + 2..].trim());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts parameter segments of a curried arrow chain `P0 -> P1 -> Ret / <Eff>`
+/// (everything before each top-level `->`).
+fn split_curried_params(sig: &str) -> Vec<String> {
+    let bytes = sig.as_bytes();
+    let mut params = Vec::new();
+    let mut depth_p = 0usize;
+    let mut depth_b = 0usize;
+    let mut depth_c = 0usize;
+    let mut depth_a = 0usize;
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if depth_p == 0 && depth_b == 0 && depth_c == 0 && depth_a == 0 && b == b'-' && bytes[i + 1] == b'>'
+        {
+            let part = sig[seg_start..i].trim();
+            if !part.is_empty() {
+                params.push(part.to_string());
+            }
+            i += 2;
+            seg_start = i;
+            continue;
+        }
+        match b {
+            b'(' => depth_p += 1,
+            b')' => depth_p = depth_p.saturating_sub(1),
+            b'[' => depth_b += 1,
+            b']' => depth_b = depth_b.saturating_sub(1),
+            b'{' => depth_c += 1,
+            b'}' => depth_c = depth_c.saturating_sub(1),
+            b'<' => depth_a += 1,
+            b'>' => depth_a = depth_a.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    params
+}
+
+fn split_top_level_tuple(param: &str) -> Option<Vec<String>> {
+    let trimmed = param.trim();
+    if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(inner[start..idx].trim().to_string());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner[start..].trim().to_string());
+    if parts.len() >= 2 {
+        Some(parts)
+    } else {
+        None
     }
 }

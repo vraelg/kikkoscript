@@ -769,4 +769,4 @@ systems host; KikkoScript is the sandboxed functional guest:
 - **Style & Naming**: [`docs/style-guide.md`](./style-guide.md) (kebab-case, Title-Kebab, ML Curried Data-Last)
 - **Type System Spec**: [`docs/bidirectional-types.md`](./bidirectional-types.md) (1-page Hybrid B & Castagna reference)
 - **Standard Prelude**: [`crates/kikkoscript/src/prelude.kk`](../crates/kikkoscript/src/prelude.kk) (zero-`mut`, pure `.kk`)
-- **CLI**: `kk new`, `kk run`, `kk check --json`, `kk test`, `kk fmt`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`
+- **CLI**: `kk new`, `kk run`, `kk check --json`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`

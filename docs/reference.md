@@ -4,7 +4,7 @@ This manual is the concise, normative reference for KikkoScript syntax, static s
 
 ## 1. Lexical Structure
 
-- **Comments**: Line comments begin with `#`. Doc comments begin with `##` and may contain fenced `kk` doctests executed by `kk test`.
+- **Comments**: Line comments begin with `#`. Doc comments begin with `##`, may contain fenced `kk` doctests executed by `kk test`, and are extracted alongside inferred/annotated signatures into Markdown by `kk doc` (and displayed in `kk lsp` hovers and signature help).
 - **Identifiers**: Lowercase or Unicode kebab-case (`parse-json`, `user-id`, `π`). Internal hyphens are part of an identifier when bordered by identifier characters (`a-b` is one identifier; `a - b` is subtraction).
 - **Nominal Labels & Type Names**: `Title-Kebab` identifiers beginning with an uppercase letter (`Ok`, `Err`, `Use-Value`, `Empty-List`, `Int`, `String`).
 - **Numbers**:

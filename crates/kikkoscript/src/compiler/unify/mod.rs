@@ -294,6 +294,17 @@ impl Unifier {
         }
     }
 
+    /// Formats the canonical polymorphic Hindley-Milner signature of a built-in
+    /// VM primitive (used by LSP hovers, completions, and signature help).
+    pub(crate) fn builtin_signature(builtin: crate::common::data::Builtin) -> String {
+        let meta = HoistMeta::default();
+        let mut unifier = Unifier::new(&meta);
+        unifier.level += 1;
+        let ty = unifier.infer_builtin(builtin);
+        unifier.level -= 1;
+        unifier.generalize_unbounded(&ty).to_string()
+    }
+
     /// Infers and verifies the static type and residual effect row of a hoisted
     /// [`SST`] program using KikkoScript's canonical Hybrid B type system
     /// (strict Hindley-Milner + Leijen Scoped Labels + Koka Effect Rows +

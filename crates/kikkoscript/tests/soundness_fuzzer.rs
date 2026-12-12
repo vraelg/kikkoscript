@@ -16,7 +16,9 @@
 //! `typecheck_with_prelude` MUST compile cleanly and evaluate across ALL runtime
 //! inhabitants without EVER hitting `Match-Failure` or a runtime type error.
 
-use kikkoscript::{compile_with_prelude, run, typecheck_with_prelude, Data, Host, Source};
+use kikkoscript::{
+    compile_with_prelude, format_source, run, typecheck_with_prelude, Data, Host, Source,
+};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 
@@ -1022,4 +1024,169 @@ recovered = {
             Ok(())
         })
         .expect("mut destructuring + concurrency + effects QuickCheck fuzzer must pass");
+}
+
+#[test]
+fn proptest_pattern_aliases_field_sections_and_impl_for_soundness() {
+    let item_strat = (
+        any::<bool>(),
+        -50i64..=50i64,
+        -50i64..=50i64,
+        0usize..=2usize,
+    );
+    let strat = (
+        proptest::collection::vec(item_strat, 1..=6),
+        -20i64..=20i64,
+        -20i64..=20i64,
+        any::<bool>(),
+    );
+
+    let mut runner = TestRunner::new(Config {
+        failure_persistence: None,
+        ..Config::with_cases(64)
+    });
+
+    runner
+        .run(&strat, |(items, lo0, hi0, use_constrained_list)| {
+            let mut rec_lits = Vec::with_capacity(items.len());
+            let mut expected_active_scores = Vec::new();
+            let mut expected_weighted_sum = 0i64;
+            for (idx, &(active, score, bonus, tag_kind)) in items.iter().enumerate() {
+                let tag = match tag_kind {
+                    0 => "'alpha'",
+                    1 => "'beta'",
+                    _ => "'gamma'",
+                };
+                rec_lits.push(format!(
+                    "{{ active: {}, tag: {}, meta: {{ score: {}, pair: ({}, {}) }}, idx: {} }}",
+                    if active { "True" } else { "False" },
+                    tag,
+                    score,
+                    score,
+                    bonus,
+                    idx
+                ));
+                if active {
+                    expected_active_scores.push(score);
+                    expected_weighted_sum += score + bonus + score;
+                }
+            }
+
+            let list_expr = format!("[{}]", rec_lits.join(", "));
+            let trait_check = if use_constrained_list {
+                "tag-of [lo0, hi0]"
+            } else {
+                "tag-of (Box lo0)"
+            };
+            let expected_trait_str = if use_constrained_list {
+                format!("[I:{},I:{}]", lo0, hi0)
+            } else {
+                format!("Box(I:{})", lo0)
+            };
+
+            let src = format!(
+                r#"
+macro read-score = [rec] -> quote {{ $rec.meta.score }}
+macro pick-scores = [xs] -> quote {{ map .meta.score $xs }}
+
+trait Tag a = {{ tag-of: a -> String }}
+type Box a = | Box a
+
+impl Tag for Int {{
+    tag-of = n -> "I:" + to-string n
+}}
+
+impl Tag for Box a where Tag a {{
+    tag-of = b -> match b {{
+        | Box inner -> "Box(" + tag-of inner + ")"
+    }}
+}}
+
+impl Tag for [a] where Tag a {{
+    tag-of = xs -> "[" + str-join "," (map tag-of xs) + "]"
+}}
+
+items = {list_expr}
+
+# Prefix `.field` and chained `.a.b` sections
+active-items = items |> filter .active
+scores-via-sec = active-items |> map .meta.score
+scores-via-lam = active-items |> map (r -> r.meta.score)
+scores-via-mac = pick-scores active-items
+
+# Whole-pattern `@` aliases across record, nested tuple, list, lambda, match, and mut
+describe = whole @ {{ meta: m @ {{ score, pair: p @ (s0, b0) }}, ..rest }} ->
+    score + b0 + whole.meta.score + (if m.score == s0 and p == (s0, b0) and rest.idx >= 0 then 0 else 9999)
+
+weighted = active-items |> map describe |> sum
+
+first-score = match items {{
+    | all @ [head @ {{ meta: {{ score }}, .. }}, .._] -> {{
+        m-score = read-score head
+        if count all == count items and m-score == score then score else -9999
+    }}
+    | [] -> 0
+}}
+
+lo0 = {lo0}
+hi0 = {hi0}
+mut span-pair @ (lo, hi) = (lo0, hi0)
+(lo, hi) := (hi, lo)
+swapped-ok = lo == hi0 and hi == lo0 and span-pair == (lo0, hi0)
+
+trait-out = {trait_check}
+
+(scores-via-sec == scores-via-lam and scores-via-sec == scores-via-mac, scores-via-sec, weighted, first-score, swapped-ok, trait-out)
+"#,
+                list_expr = list_expr,
+                lo0 = lo0,
+                hi0 = hi0,
+                trait_check = trait_check,
+            );
+
+            // 1. Static type-check + bytecode verification + runtime evaluation
+            typecheck_with_prelude(Source::source(&src)).map_err(|e| {
+                proptest::test_runner::TestCaseError::fail(format!(
+                    "typecheck failed: {}\nsrc:\n{}",
+                    e, src
+                ))
+            })?;
+            let got = run_soundness_case(&src).map_err(|e| {
+                proptest::test_runner::TestCaseError::fail(e)
+            })?;
+
+            let expected = Data::tuple(vec![
+                Data::Boolean(true),
+                Data::list(expected_active_scores.into_iter().map(Data::Integer).collect()),
+                Data::Integer(expected_weighted_sum),
+                Data::Integer(items[0].1),
+                Data::Boolean(true),
+                Data::string(expected_trait_str),
+            ]);
+            prop_assert_eq!(got.clone(), expected);
+
+            // 2. Formatter idempotency & semantic preservation
+            let fmt1 = format_source(&src).map_err(|e| {
+                proptest::test_runner::TestCaseError::fail(format!(
+                    "format_source failed: {}\nsrc:\n{}",
+                    e, src
+                ))
+            })?;
+            let fmt2 = format_source(&fmt1).map_err(|e| {
+                proptest::test_runner::TestCaseError::fail(format!(
+                    "second format_source failed: {}\nfmt1:\n{}",
+                    e, fmt1
+                ))
+            })?;
+            prop_assert_eq!(fmt1.as_str(), fmt2.as_str());
+            let got_fmt = run_soundness_case(&fmt1).map_err(|e| {
+                proptest::test_runner::TestCaseError::fail(format!(
+                    "formatted program diverged: {}",
+                    e
+                ))
+            })?;
+            prop_assert_eq!(got_fmt, got);
+            Ok(())
+        })
+        .expect("@ aliases, .field sections, and impl-for QuickCheck fuzzer must pass");
 }

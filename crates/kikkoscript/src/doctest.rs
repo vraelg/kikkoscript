@@ -229,23 +229,44 @@ pub fn extract_markdown_doctests(markdown: &str) -> Vec<DocTest> {
     extract_from_numbered_lines(&numbered)
 }
 
-/// Extracts all fenced ```` ```kk ```` documentation tests from contiguous
-/// `##` doc-comment blocks inside a `.kk` source file, skipping any `##` lines
-/// appearing inside multi-line strings, Raku quotes (`Q{...}`, `Q{={...}=}`,
-/// `QQ{...}`, `Qx{...}`, `QQx{...}`, `Q(...)`, `Q<...>`), or heredocs
-/// (`Q:to/DELIM/`, `QQ:to/DELIM/`) via the shared lexer quote scanner.
-pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
+/// A contiguous block of `##` doc-comment lines extracted from a `.kk` source
+/// file (skipping any `##` appearing inside multi-line strings, Raku quotes,
+/// or heredocs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocCommentBlock {
+    /// 0-based first line of the `##` block.
+    pub start_line: usize,
+    /// 0-based last line (inclusive) of the `##` block.
+    pub end_line: usize,
+    /// Markdown lines with leading `##` and at most one following space stripped.
+    pub lines: Vec<String>,
+}
+
+impl DocCommentBlock {
+    /// Joins the stripped doc lines into trimmed Markdown prose.
+    pub fn as_markdown(&self) -> String {
+        self.lines.join("\n").trim().to_string()
+    }
+}
+
+/// Extracts every contiguous `##` doc-comment block inside a `.kk` source file,
+/// skipping any `##` lines appearing inside multi-line strings, Raku quotes
+/// (`Q{...}`, `Q{={...}=}`, `QQ{...}`, `Qx{...}`, `QQx{...}`, `Q(...)`,
+/// `Q<...>`), or heredocs (`Q:to/DELIM/`, `QQ:to/DELIM/`) via the shared lexer
+/// quote scanner.
+pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
     use crate::compiler::lex::{
         find_interpolation_close, scan_raku_quote_span, scan_single_quoted_string_end,
     };
 
     let mut out = Vec::new();
-    let mut block: Vec<(usize, &str)> = Vec::new();
+    let mut block_start: Option<usize> = None;
+    let mut block_lines: Vec<String> = Vec::new();
     let bytes = source.as_bytes();
-    let mut line_no = 1usize;
+    let mut line_no = 0usize; // 0-based line index
     let mut pos = 0usize;
     // Persist string state across lines so `##` lines inside multi-line `"..."`
-    // literals are never misread as doc-comment tests.
+    // literals are never misread as doc comments.
     let mut in_str = false;
     let mut escaped = false;
 
@@ -263,15 +284,22 @@ pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
         if !in_str && trimmed.starts_with("##") && !trimmed.starts_with("###") {
             let after = &trimmed[2..];
             let stripped = after.strip_prefix(' ').unwrap_or(after);
-            block.push((line_no, stripped));
+            if block_start.is_none() {
+                block_start = Some(line_no);
+            }
+            block_lines.push(stripped.to_string());
             pos = next_pos;
             line_no += 1;
             continue;
         }
 
-        if !block.is_empty() {
-            out.extend(extract_from_numbered_lines(&block));
-            block.clear();
+        if let Some(start_line) = block_start.take() {
+            let end_line = start_line + block_lines.len().saturating_sub(1);
+            out.push(DocCommentBlock {
+                start_line,
+                end_line,
+                lines: core::mem::take(&mut block_lines),
+            });
         }
 
         // Scan the code line for comments, normal strings, and multi-line Raku
@@ -371,10 +399,31 @@ pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
         }
     }
 
-    if !block.is_empty() {
-        out.extend(extract_from_numbered_lines(&block));
+    if let Some(start_line) = block_start {
+        let end_line = start_line + block_lines.len().saturating_sub(1);
+        out.push(DocCommentBlock {
+            start_line,
+            end_line,
+            lines: block_lines,
+        });
     }
 
+    out
+}
+
+/// Extracts all fenced ```` ```kk ```` documentation tests from contiguous
+/// `##` doc-comment blocks inside a `.kk` source file.
+pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
+    let mut out = Vec::new();
+    for block in extract_kk_doc_blocks(source) {
+        let numbered: Vec<(usize, &str)> = block
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| (block.start_line + 1 + i, line.as_str()))
+            .collect();
+        out.extend(extract_from_numbered_lines(&numbered));
+    }
     out
 }
 

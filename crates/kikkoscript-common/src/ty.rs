@@ -1227,8 +1227,8 @@ impl PrettyPrinter {
             }
             Ty::Function { arg, ret, effect } => {
                 let arg_s = self.fmt_ty(arg, true);
-                let ret_s = self.fmt_ty(ret, false);
                 let eff_s = self.fmt_eff_row(effect);
+                let ret_s = self.fmt_ty(ret, eff_s.is_some());
                 let inner = if let Some(eff) = eff_s {
                     format!("{} -> {} / {}", arg_s, ret_s, eff)
                 } else {

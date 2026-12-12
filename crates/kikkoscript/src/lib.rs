@@ -81,6 +81,7 @@ pub use kikkoscript_common as common;
 pub(crate) mod compat;
 pub mod compiler;
 pub mod construct;
+pub mod docgen;
 pub mod doctest;
 pub mod format;
 pub mod host;
@@ -129,9 +130,13 @@ pub use host::{
     EffectEvent, EffectTrace, Host, HostBytecode, HostError, HostModule, SANDBOX_MAX_FRAMES,
     SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
 };
+pub use docgen::{
+    extract_module_doc, render_module_markdown, render_package_markdown, ModuleDoc,
+};
 pub use inspect::{
-    analyze_document, DefinitionLink, DiagnosticInfo, DocumentAnalysis, DocumentSymbolInfo,
-    DocumentSymbolKind, HoverEntry, MacroTraceFrame, TextRange,
+    analyze_document, CompletionEntry, CompletionKind, DefinitionLink, DiagnosticInfo,
+    DocumentAnalysis, DocumentSymbolInfo, DocumentSymbolKind, HoverEntry, MacroTraceFrame,
+    SignatureEntry, SignatureHelpResult, TextRange,
 };
 pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{

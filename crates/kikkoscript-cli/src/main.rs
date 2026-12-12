@@ -9,6 +9,7 @@ pub mod status;
 // command implementations
 pub mod check;
 pub mod debug_grammar;
+pub mod doc;
 pub mod fmt;
 pub mod lsp;
 pub mod new;
@@ -41,6 +42,7 @@ fn main() {
         Cli::Lock(package) => deps::lock(package.path),
         Cli::Check(opts) => check::check(opts.path, opts.json),
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check),
+        Cli::Doc(opts) => doc::doc(opts.path, opts.output),
         Cli::Test(package) => test::test(package.path),
         Cli::Run(opts) => run::run(opts.path, opts.sandbox, opts.allow_shell),
         Cli::Repl(opts) => repl::repl(opts.sandbox, opts.allow_shell),

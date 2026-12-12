@@ -50,6 +50,13 @@ pub struct FmtOpts {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocOpts {
+    pub path: PathBuf,
+    /// Optional output Markdown file path (prints to stdout when omitted)
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugGrammarOpts {
     pub path: PathBuf,
     pub grammar_expr: String,
@@ -86,6 +93,8 @@ pub enum Cli {
     Check(CheckOpts),
     /// Formats `.kk` source files in canonical KikkoScript style
     Fmt(FmtOpts),
+    /// Extracts `##` doc comments and signatures into Markdown documentation
+    Doc(DocOpts),
     /// Runs KikkoScript tests & doctests in a `.kk` file, `.md` doc, or package
     Test(Package),
     /// Runs the specified `.kk` file or package
@@ -114,6 +123,7 @@ SUBCOMMANDS:
     lock [PATH]                              Resolves dependencies and writes Umibudo.lock
     check [--json] [PATH]                    Statically type-checks a `.kk` file or package
     fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
+    doc [--output FILE] [PATH]               Generates Markdown docs from `##` comments & signatures
     test [PATH]                              Runs tests & doctests (`.kk`, `##` docs, `.md`, or package)
     run [--sandbox | --allow-shell] [PATH]   Runs the specified `.kk` file or package (shell off by default)
     repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
@@ -169,6 +179,7 @@ impl Cli {
             }
             "check" => parse_check(rest),
             "fmt" => parse_fmt(rest),
+            "doc" => parse_doc(rest),
             "debug-grammar" => {
                 if rest.iter().any(|a| a == "-h" || a == "--help") {
                     return Ok(Cli::Help);
@@ -315,6 +326,46 @@ fn parse_fmt(args: &[String]) -> Result<Cli, String> {
     }))
 }
 
+fn parse_doc(args: &[String]) -> Result<Cli, String> {
+    let mut output: Option<PathBuf> = None;
+    let mut path: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "-o" | "--output" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("Expected a file path after `--output` for `kk doc`".to_string());
+                };
+                output = Some(PathBuf::from(next));
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--output=") => {
+                let val = &s["--output=".len()..];
+                if val.is_empty() {
+                    return Err("Expected a non-empty file path after `--output=`".to_string());
+                }
+                output = Some(PathBuf::from(val));
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown flag `{}` for `kk doc`", s));
+            }
+            p => {
+                if path.is_some() {
+                    return Err(format!("Unexpected extra argument `{}` for `kk doc`", p));
+                }
+                path = Some(p.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok(Cli::Doc(DocOpts {
+        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
+        output,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +431,21 @@ mod tests {
                 path: PathBuf::from("src/main.kk"),
             })
         );
+        assert_eq!(
+            Cli::parse_args(&s(&["doc", "--output", "docs/api.md", "src/net.kk"])).unwrap(),
+            Cli::Doc(DocOpts {
+                path: PathBuf::from("src/net.kk"),
+                output: Some(PathBuf::from("docs/api.md")),
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["doc", "src/net.kk"])).unwrap(),
+            Cli::Doc(DocOpts {
+                path: PathBuf::from("src/net.kk"),
+                output: None,
+            })
+        );
+        assert!(Cli::parse_args(&s(&["doc", "--output"])).is_err());
         assert_eq!(
             Cli::parse_args(&s(&["check", "--json", "app.kk"])).unwrap(),
             Cli::Check(CheckOpts {

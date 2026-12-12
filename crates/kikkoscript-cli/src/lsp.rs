@@ -3,12 +3,17 @@
 //! Capabilities:
 //! - Live diagnostics on `didOpen` / `didChange` / `didClose` (including
 //!   macro-expansion provenance frames)
-//! - `textDocument/hover` showing inferred Hindley-Milner / Castagna types and
-//!   Koka effect rows
-//! - `textDocument/definition` jumping from identifier references to their
-//!   hoisted declaration spans
-//! - `textDocument/documentSymbol` listing functions, variables, modules,
-//!   types, traits, effects, and macros
+//! - `textDocument/hover` showing inferred Hindley-Milner / Castagna types,
+//!   Koka effect rows, built-in condition docs, and attached `##` doc comments
+//! - `textDocument/definition` jumping from references, `mod.member` fields,
+//!   `use` imports, `:=` targets, `type`/`trait` names, and macros to their
+//!   declarations
+//! - `textDocument/signatureHelp` displaying curried/tuple parameter signatures
+//!   with active parameter highlighting
+//! - `textDocument/documentSymbol` listing functions, variables, modules (with
+//!   nested members), types, traits (with methods), effects, and macros
+//! - `textDocument/completion` suggesting local symbols, prelude functions,
+//!   built-in primitives, conditions, restarts, and keywords
 //! - `textDocument/formatting` via `kikkoscript::format_source`
 
 use std::{
@@ -19,7 +24,8 @@ use std::{
 use kikkoscript::{
     analyze_document, format_source,
     inspect::{
-        byte_to_utf16_line_col, CompletionKind, DocumentAnalysis, DocumentSymbolKind, TextRange,
+        byte_to_utf16_line_col, CompletionKind, DocumentAnalysis, DocumentSymbolInfo,
+        DocumentSymbolKind, TextRange,
     },
     Source,
 };
@@ -117,6 +123,17 @@ impl LspServer {
                                             ]),
                                         )]),
                                     ),
+                                    (
+                                        "signatureHelpProvider",
+                                        json_obj(vec![(
+                                            "triggerCharacters",
+                                            Json::Array(vec![
+                                                Json::Str(" ".to_string()),
+                                                Json::Str("(".to_string()),
+                                                Json::Str(",".to_string()),
+                                            ]),
+                                        )]),
+                                    ),
                                 ]),
                             ),
                         ]);
@@ -176,6 +193,12 @@ impl LspServer {
                 "textDocument/completion" => {
                     if let Some(req_id) = id {
                         let res = self.handle_completion(params);
+                        send_response(writer, req_id, res)?;
+                    }
+                }
+                "textDocument/signatureHelp" => {
+                    if let Some(req_id) = id {
+                        let res = self.handle_signature_help(params);
                         send_response(writer, req_id, res)?;
                     }
                 }
@@ -253,24 +276,46 @@ impl LspServer {
         let Some(doc) = self.docs.get(&uri) else {
             return Json::Array(Vec::new());
         };
-        let items = doc
-            .analysis
-            .symbols
-            .iter()
-            .map(|sym| {
-                let mut fields = vec![
-                    ("name", Json::Str(sym.name.clone())),
-                    ("kind", Json::Int(lsp_symbol_kind(sym.kind))),
-                    ("range", range_to_json(sym.range)),
-                    ("selectionRange", range_to_json(sym.selection_range)),
-                ];
-                if let Some(ref detail) = sym.detail {
-                    fields.push(("detail", Json::Str(detail.clone())));
-                }
-                json_obj(fields)
-            })
-            .collect();
+        let items = doc.analysis.symbols.iter().map(symbol_to_json).collect();
         Json::Array(items)
+    }
+
+    fn handle_signature_help(&self, params: Option<&Json>) -> Json {
+        let Some((uri, line, col)) = extract_text_doc_pos(params) else {
+            return Json::Null;
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return Json::Null;
+        };
+        let Some(help) = doc.analysis.signature_help_at(&doc.text, line, col) else {
+            return Json::Null;
+        };
+        let mut sig_fields = vec![
+            ("label", Json::Str(help.label)),
+            (
+                "parameters",
+                Json::Array(
+                    help.parameters
+                        .into_iter()
+                        .map(|p| json_obj(vec![("label", Json::Str(p))]))
+                        .collect(),
+                ),
+            ),
+        ];
+        if let Some(doc_md) = help.documentation {
+            sig_fields.push((
+                "documentation",
+                json_obj(vec![
+                    ("kind", Json::Str("markdown".to_string())),
+                    ("value", Json::Str(doc_md)),
+                ]),
+            ));
+        }
+        json_obj(vec![
+            ("signatures", Json::Array(vec![json_obj(sig_fields)])),
+            ("activeSignature", Json::Int(0)),
+            ("activeParameter", Json::Int(help.active_parameter as i64)),
+        ])
     }
 
     fn handle_completion(&self, params: Option<&Json>) -> Json {
@@ -341,6 +386,25 @@ impl LspServer {
             ("newText", Json::Str(formatted)),
         ])])
     }
+}
+
+fn symbol_to_json(sym: &DocumentSymbolInfo) -> Json {
+    let mut fields = vec![
+        ("name", Json::Str(sym.name.clone())),
+        ("kind", Json::Int(lsp_symbol_kind(sym.kind))),
+        ("range", range_to_json(sym.range)),
+        ("selectionRange", range_to_json(sym.selection_range)),
+    ];
+    if let Some(ref detail) = sym.detail {
+        fields.push(("detail", Json::Str(detail.clone())));
+    }
+    if !sym.children.is_empty() {
+        fields.push((
+            "children",
+            Json::Array(sym.children.iter().map(symbol_to_json).collect()),
+        ));
+    }
+    json_obj(fields)
 }
 
 fn lsp_symbol_kind(kind: DocumentSymbolKind) -> i64 {
@@ -1219,6 +1283,213 @@ mod tests {
                 .any(|it| it.get("label").and_then(Json::as_str) == Some("recovered")),
             "expected `recovered` completion, got: {:?}",
             comp_rec
+        );
+    }
+
+    #[test]
+    fn lsp_expanded_definitions_signature_help_and_doc_hovers() {
+        let doc = concat!(
+            "## Renderable trait.\n",                                       // line 0
+            "trait Show a = { show: a -> String }\n",                       // line 1
+            "## Validated TCP port.\n",                                     // line 2
+            "type Port = Int where n -> n >= 1 and n <= 65535\n",           // line 3
+            "impl Show for Port {\n",                                       // line 4
+            "    show = p -> to-string p\n",                                // line 5
+            "}\n",                                                          // line 6
+            "net = mod {\n",                                                // line 7
+            "    ## Builds a port.\n",                                      // line 8
+            "    make: (Int -> Port / <Condition>) = n -> n\n",             // line 9
+            "}\n",                                                          // line 10
+            "use net.{ make }\n",                                           // line 11
+            "pair-add = (a, b) -> a + b\n",                                 // line 12
+            "p1 = net.make 8080\n",                                         // line 13
+            "p2 = make 443\n",                                              // line 14
+            "mut counter = 0\n",                                            // line 15
+            "counter := counter + 1\n",                                     // line 16
+            "whole @ { host, .. } = { host: 'db', port: 5432 }\n",          // line 17
+            "seen = whole.host\n",                                          // line 18
+            "total = reduce (acc x -> acc + x) 0 [1, 2, 3]\n",              // line 19
+            "sum2 = pair-add (10, 20)\n",                                   // line 20
+        );
+        let escaped_doc = doc
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('"', "\\\"");
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///ergo.kk","languageId":"kikkoscript","version":1,"text":"{}"}}}}}}"#,
+            escaped_doc
+        )));
+        // id 2: definition on `make` in `p1 = net.make 8080` (line 13, col 11) -> line 9
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":13,"character":11}}}"#,
+        ));
+        // id 3: definition on `make` in `p2 = make 443` (line 14, col 7) -> line 9 (via `use`)
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":14,"character":7}}}"#,
+        ));
+        // id 4: definition on `Show` in `impl Show for Port` (line 4, col 6) -> line 1
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":4,"character":6}}}"#,
+        ));
+        // id 5: definition on `Port` in `impl Show for Port` (line 4, col 15) -> line 3
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":4,"character":15}}}"#,
+        ));
+        // id 6: definition on LHS `counter` in `counter := counter + 1` (line 16, col 2) -> line 15
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":16,"character":2}}}"#,
+        ));
+        // id 7: definition on `whole` in `seen = whole.host` (line 18, col 9) -> line 17
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":18,"character":9}}}"#,
+        ));
+        // id 8: hover on `make` in `p1 = net.make 8080` (line 13, col 11) -> includes `##` doc
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":8,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":13,"character":11}}}"#,
+        ));
+        // id 9: signatureHelp on `total = reduce (acc x -> acc + x) 0 [1, 2, 3]` at `0` (line 19, col 35) -> activeParameter 1
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":9,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":19,"character":35}}}"#,
+        ));
+        // id 10: signatureHelp on `p1 = net.make 8080` at `8080` (line 13, col 16) -> net.make + doc
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":13,"character":16}}}"#,
+        ));
+        // id 11: signatureHelp on `sum2 = pair-add (10, 20)` at `20` (line 20, col 22) -> tuple activeParameter 1
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":20,"character":22}}}"#,
+        ));
+        // id 12: documentSymbol includes nested `children` under `net`
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":12,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///ergo.kk"}}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":13,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+
+        let msgs = decode_all_messages(&output);
+        // 0: initialize advertises signatureHelpProvider
+        assert!(msgs[0]
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("signatureHelpProvider"))
+            .is_some());
+
+        // 1: publishDiagnostics reports zero errors on valid document
+        let diags = msgs[1]
+            .get("params")
+            .and_then(|p| p.get("diagnostics"))
+            .and_then(Json::as_array)
+            .expect("diagnostics array");
+        assert!(diags.is_empty(), "expected zero diagnostics, got {:?}", diags);
+
+        let def_line = |msg: &Json| -> usize {
+            msg.get("result")
+                .and_then(|r| r.get("range"))
+                .and_then(|r| r.get("start"))
+                .and_then(|s| s.get("line"))
+                .and_then(Json::as_usize)
+                .unwrap_or_else(|| panic!("expected definition target line, got {:?}", msg))
+        };
+        assert_eq!(def_line(&msgs[2]), 9, "net.make should jump to line 9");
+        assert_eq!(def_line(&msgs[3]), 9, "imported `make` should jump to line 9");
+        assert_eq!(def_line(&msgs[4]), 1, "impl trait `Show` should jump to line 1");
+        assert_eq!(def_line(&msgs[5]), 3, "impl target `Port` should jump to line 3");
+        assert_eq!(def_line(&msgs[6]), 15, "`:=` LHS `counter` should jump to line 15");
+        assert_eq!(def_line(&msgs[7]), 17, "`@` alias `whole` should jump to line 17");
+
+        // 8: hover on `net.make` includes attached `##` doc comment
+        let hover_val = msgs[8]
+            .get("result")
+            .and_then(|r| r.get("contents"))
+            .and_then(|c| c.get("value"))
+            .and_then(Json::as_str)
+            .expect("hover value for net.make");
+        assert!(
+            hover_val.contains("Builds a port.") && hover_val.contains("net.make"),
+            "unexpected net.make hover:\n{}",
+            hover_val
+        );
+
+        // 9: signatureHelp on `reduce`
+        assert_eq!(
+            msgs[9]
+                .get("result")
+                .and_then(|r| r.get("activeParameter"))
+                .and_then(Json::as_usize),
+            Some(1),
+            "expected activeParameter 1 for reduce init arg, got {:?}",
+            msgs[9]
+        );
+        let reduce_label = msgs[9]
+            .get("result")
+            .and_then(|r| r.get("signatures"))
+            .and_then(Json::as_array)
+            .and_then(|a| a.first())
+            .and_then(|s| s.get("label"))
+            .and_then(Json::as_str)
+            .unwrap_or("");
+        assert!(reduce_label.starts_with("reduce:"), "got {}", reduce_label);
+
+        // 10: signatureHelp on `net.make` includes doc comment
+        let net_sig_doc = msgs[10]
+            .get("result")
+            .and_then(|r| r.get("signatures"))
+            .and_then(Json::as_array)
+            .and_then(|a| a.first())
+            .and_then(|s| s.get("documentation"))
+            .and_then(|d| d.get("value"))
+            .and_then(Json::as_str)
+            .unwrap_or("");
+        assert!(
+            net_sig_doc.contains("Builds a port."),
+            "expected net.make signatureHelp doc, got {:?}",
+            msgs[10]
+        );
+
+        // 11: signatureHelp on tuple call `pair-add (10, 20)`
+        assert_eq!(
+            msgs[11]
+                .get("result")
+                .and_then(|r| r.get("activeParameter"))
+                .and_then(Json::as_usize),
+            Some(1),
+            "expected activeParameter 1 for tuple arg 2, got {:?}",
+            msgs[11]
+        );
+
+        // 12: hierarchical documentSymbol children for `net`
+        let syms = msgs[12]
+            .get("result")
+            .and_then(Json::as_array)
+            .expect("document symbols");
+        let net_sym = syms
+            .iter()
+            .find(|s| s.get("name").and_then(Json::as_str) == Some("net"))
+            .expect("net module symbol");
+        let children = net_sym
+            .get("children")
+            .and_then(Json::as_array)
+            .expect("net children");
+        assert!(
+            children
+                .iter()
+                .any(|c| c.get("name").and_then(Json::as_str) == Some("make")),
+            "expected `make` child under `net`, got {:?}",
+            children
         );
     }
 }
