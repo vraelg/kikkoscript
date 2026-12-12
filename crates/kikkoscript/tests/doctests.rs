@@ -44,6 +44,21 @@ fn learn_kikkoscript_in_y_minutes_doctests_all_pass() {
             res
         );
     }
+
+    let ref_md = include_str!("../../../docs/reference.md");
+    let ref_results = run_markdown_doctests("docs/reference.md", ref_md);
+    assert!(
+        ref_results.len() >= 8,
+        "docs/reference.md must include at least 8 live doctests, found {}",
+        ref_results.len()
+    );
+    for res in &ref_results {
+        assert!(
+            res.is_passed(),
+            "docs/reference.md doctest failed: {:?}",
+            res
+        );
+    }
 }
 
 /// Returns `true` if `text` contains a natural-language exclamation mark
@@ -186,6 +201,12 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
     for rel in [
         "docs/audits/16-round-rockstar-and-friends-audit.md",
         "docs/epics/0002-hardening-types-and-structured-concurrency.md",
+        "docs/reference.md",
+        "docs/embedding-rust.md",
+        "docs/benchmarks.md",
+        "docs/stability.md",
+        "editors/README.md",
+        "SECURITY.md",
     ] {
         if let Ok(text) = fs::read_to_string(workspace_root.join(rel)) {
             check_markdown_no_exclamations(rel, &text, &mut violations);

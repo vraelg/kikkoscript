@@ -1,0 +1,204 @@
+# KikkoScript Language Reference
+
+This manual is the concise, normative reference for KikkoScript syntax, static semantics, effects, macros, and core libraries. Every `kk` fenced block in this document is executed as a live doctest via `kk test docs/reference.md`.
+
+## 1. Lexical Structure
+
+- **Comments**: Line comments begin with `#`. Doc comments begin with `##` and may contain fenced `kk` doctests executed by `kk test`.
+- **Identifiers**: Lowercase or Unicode kebab-case (`parse-json`, `user-id`, `π`). Internal hyphens are part of an identifier when bordered by identifier characters (`a-b` is one identifier; `a - b` is subtraction).
+- **Nominal Labels & Type Names**: `Title-Kebab` identifiers beginning with an uppercase letter (`Ok`, `Err`, `Use-Value`, `Empty-List`, `Int`, `String`).
+- **Numbers**:
+  - Signed 64-bit integers (`42`, `1_000_000`, `0xff`, `0b1010`, `0o755`)
+  - Exact decimal rationals (`0.1`, `19.99`, `1/3` via exact arithmetic; default to `Rat`, or lower to IEEE-754 `Float` when constrained by a `Float` annotation or `Float` operand)
+  - Explicit IEEE-754 floats (`1.5e2`, `to-float 3`)
+- **Strings & Raku Quotes**:
+  - Double-quoted strings `"hello #{name}"` support backslash escapes (`\n`, `\r`, `\t`, `\\`, `\"`, `\u{...}`) and `#{expr}` or `#{= expr =}` interpolation.
+  - Single-quoted strings `'raw text'` disable interpolation (`\'` and `\\` escapes only).
+  - Raku quoting forms: `Q{...}` (raw balanced), `QQ{...}` (interpolated balanced), `Q:to/END/` and `QQ:to/END/` (de-indented heredocs), `Qr{...}` (Raku S05 regex literals), `Qx{...}` and `QQx{...}` (capability-gated shell execution via `Exec-Shell`).
+
+```kk
+assert-eq (0.1 + 0.2 == 0.3) True
+assert-eq "val=#{1 + 2}" "val=3"
+assert-eq 'literal #{1 + 2}' "literal \#{1 + 2}"
+```
+
+## 2. Operator Precedence and Associativity
+
+Listed from **lowest** to **highest** precedence (matching the Pratt parser in `compiler/parse/mod.rs`):
+
+| Level | Operators | Associativity | Notes |
+| --- | --- | --- | --- |
+| 1 | `=`, `:=` | Right | Immutable binding (`=`) and explicit mutation (`:=`) |
+| 2 | `,` | Right | Tuple construction |
+| 3 | `or` | Left | Short-circuiting logical disjunction |
+| 4 | `and` | Left | Short-circuiting logical conjunction |
+| 5 | `\|>` | Left | Pipeline application (`x \|> f` desugars to `f x`) |
+| 6 | `->` | Right | Function abstraction (`x -> body`) |
+| 7 | `==`, `!=`, `<`, `<=`, `>`, `>=` | Left | Comparisons (with chained relational support) |
+| 8 | `+`, `-` | Left | Addition / string concatenation, subtraction |
+| 9 | `*`, `/`, `%` | Left | Multiplication, division, remainder |
+| 10 | `**` | Right | Exponentiation |
+| 11 | `:` | Right | Type ascription (`expr : Type`) |
+| 12 | `\|` (type exprs) | Left | Hybrid B union type (`Int \| String`) |
+| 13 | `&` (type exprs) | Left | Castagna intersection / negation (`String & not ""`) |
+| 14 | juxtaposition | Left | Function application (`f x y` parses as `(f x) y`) |
+| 15 | `.` | Left | Record / module field projection (`rec.field`) |
+
+## 3. Bindings, Mutability, and Evaluation Order
+
+- Evaluation is **strict (call-by-value)** and **left-to-right**.
+- Bindings are immutable by default (`x = 10`). Shadowing creates a new lexical binding (`x = x + 1`).
+- Explicit local mutability requires `mut` at declaration and `:=` at mutation:
+
+```kk
+mut total = 0
+total := total + 10
+total := total + 32
+assert-eq total 42
+```
+
+- Blocks `{ stmt1; stmt2; expr }` (newline-delimited) evaluate statements sequentially and yield the value of the final expression.
+- `defer expr` schedules `expr` to run in LIFO order when the enclosing block exits normally or aborts through an unhandled condition or effect.
+
+## 4. Data Types and Structural Patterns
+
+- **Primitives**: `Unit` (`()`), `Bool` (`True`, `False`), `Int`, `Rat`, `Float`, `String`, `Bytes`, `FloatArray`, `Regex`.
+- **Tuples**: `(a, b, c)`.
+- **Lists**: `[1, 2, 3]` (O(1) reference-counted slices with Perceus FBIP copy-on-write mutation when uniquely owned).
+- **Records**: Open structurally typed key-value maps `{ host: "localhost", port: 8080 }` with punning (`{ host, port }`) and functional update (`{ ..cfg, port: 9090 }`).
+- **Maps and Sets**: `Map k v` (`map-empty`, `map-assoc`, `map-get`) and `Set a` (`set-empty`, `set-conj`, `set-has`).
+- **Nominal Variants and ADTs**: Declared with leading `|` arms (`type Result a e = | Ok a | Err e`) or used structurally as `Title-Kebab` labels (`Some 42`, `None`).
+- **Pattern Matching**: `match expr { | pat [if guard] -> body }`. Exhaustiveness is checked statically via Maranget usefulness matrices.
+
+```kk
+type Shape =
+    | Circle Float
+    | Rect (Float, Float)
+
+area = s -> match s {
+    | Circle r -> 3.14159 * r * r
+    | Rect (w, h) -> w * h
+}
+
+assert-eq (area (Rect (3.0, 4.0))) 12.0
+```
+
+## 5. Type System (Hybrid B + Castagna)
+
+KikkoScript combines strict Hindley-Milner inference with Rémy row polymorphism, opt-in Dotty-style Hybrid B unions (`A | B`), singleton literal types (`'prod'`, `0`, `True`), Castagna function intersections (`(A -> B) & (C -> D)`), and flow-sensitive occurrence typing inside `if` and `match` branches.
+
+- Unannotated branches unify strictly (`if cond then 1 else "a"` is a compile-time error).
+- Annotated union/base return types widen cleanly (`x: Int | String = if cond then 1 else "a"`).
+- Type aliases, nominal ADTs, opaque types (`opaque type Token = String`), and `where` boundary contracts (`type Port = Int where p -> p >= 1 and p <= 65535`) enforce invariants across module boundaries.
+
+```kk
+type Port = Int where p -> p >= 1 and p <= 65535
+
+tier-port: ('dev' -> 8080) & ('prod' -> 443) = env -> match env {
+    | 'dev' -> 8080
+    | 'prod' -> 443
+}
+
+p: Port = tier-port 'prod'
+assert-eq p 443
+```
+
+## 6. Static Traits (`trait` / `impl`)
+
+Single-parameter static traits elaborate at compile time into pure records of functions (dictionary passing) with zero runtime reflection:
+
+```kk
+trait Describe a {
+    describe: a -> String
+}
+
+impl Describe Int {
+    describe = n -> "int:#{n}"
+}
+
+assert-eq (describe 7) "int:7"
+```
+
+## 7. Algebraic Effects, Conditions, and Restarts
+
+- **Effects**: Declared with `effect Name : ArgType -> ReturnType` (or `effect Name` for polymorphic host effects). Calling `Name arg` yields to the nearest enclosing `handle ... with [k] { ... }` or to the Rust `Host`.
+- **Effect Rows**: Inferred automatically in function signatures (`[a] -> a / <raise Empty-List>`). Pure functions carry an empty effect row.
+- **Conditions (`raise`) and Warnings (`warn`)**:
+  - `raise (Label payload)` signals a recoverable condition; `restart expr with { | Restart-Name arg -> recovery }` installs named restarts without unwinding the stack.
+  - `handle body with k { | raise pat -> ... }` inspects the condition; `k.resume val` resumes the continuation, `k.has-restart Name` checks active restarts, `k.restart (Name arg)` invokes a restart, and `k.decline ()` passes to an outer handler.
+  - `handler [k] { ... }` creates a reusable first-class handler function applied to a thunk (`(_ -> expr) |> my-handler`).
+  - `warn (Label payload)` emits an advisory warning that auto-resumes with `()` if unhandled.
+
+```kk
+safe-div = (a, b) ->
+    restart (if b == 0 then raise (Zero-Div a) else a / b) with {
+        | Use-Value v -> v
+    }
+
+with-fallback = fallback -> handler k {
+    | raise (Zero-Div _) ->
+        if k.has-restart Use-Value then k.restart (Use-Value fallback)
+        else fallback
+}
+
+assert-eq ((_ -> safe-div (10, 0)) |> with-fallback 0) 0
+```
+
+## 8. Modules and Imports (`mod` / `use`)
+
+- `mod { ... }` evaluates to a first-class immutable record of its top-level bindings (plus compile-time macro exports).
+- `use path.item`, `use path.{ a, b: alias }`, and `use path.{..}` import runtime bindings and compile-time macros from sibling files, packages, or local `mod` blocks.
+
+```kk
+math = mod {
+    square = x -> x * x
+    cube = x -> x * x * x
+}
+use math.{ square, cube: c }
+assert-eq (square 3 + c 2) 17
+```
+
+## 9. Hygienic Macros and Quasiquotation (`macro` / `quote`)
+
+- `macro name = args -> body` executes a pure compile-time KikkoScript function over token trees (`Block`, `List`, `Form`, `Iden`, `Label`, `Op`, `Lit`).
+- `quote { ... }` builds hygienic token trees with `$var`, `$(expr)`, and `..$list` splicing.
+- Macro-introduced binders are automatically alpha-renamed to prevent variable capture; caller arguments retain their original spans, and every expanded token carries a `MacroOrigin` provenance frame for diagnostics.
+
+```kk
+macro swap-pair = [a, b] -> quote { ($b, $a) }
+assert-eq (swap-pair 1 2) (2, 1)
+```
+
+## 10. Raku S05 Regexes and Record Grammars
+
+- Regex literals `Qr{ ... }` (with `:i`, `:s`, `:m` adverbs) support character classes (`<alpha>`, `<digit>`, `<xdigit>`, `<[a..z0..9.-]>`), named subrule calls `<rule>`, quantifiers (`+`, `*`, `?`, `** n..m`), alternation (`|`, `||`), and backtracking control (`:`).
+- Record grammars are plain records of `Qr{...}` rules matched via `grammar-parse` and debugged interactively via `kk debug-grammar`.
+
+```kk
+kv = {
+    top: Qr{ ^ <key> '=' <val> $ },
+    key: Qr{ <[a..z_-]>+ },
+    val: Qr{ <digit>+ }
+}
+parsed = grammar-parse kv "top" "port=8080"
+ok = match parsed {
+    | Some m -> m.text == "port=8080"
+    | None -> False
+}
+assert-eq ok True
+```
+
+## 11. Built-In Prelude and Lazy `std` Modules
+
+- **Always loaded**: `prelude.kk` provides core list/map/set/string/math combinators, `first`, `last`, `map`, `filter`, `fold`, `range`, `assert-eq`, `when`, `unless`, and condition/restart helpers (with zero `mut` bindings).
+- **Lazily loaded on reference**:
+  - `std.concurrency`: cooperative structured concurrency (`scope`, `fork`, `await`, `cancel-task`, `race`, `yield`) and bounded queues (`make-queue` returning `{ send, recv, close }`).
+  - `std.json`: RFC 8259 JSON parser (`parse`), serializers (`stringify`, `stringify-pretty`), and typed accessors (`as-string`, `as-int`, `get-field`, `get-index`).
+
+```kk
+encoded = match std.json.parse "{\"ok\":true,\"items\":[1,2,3]}" {
+    | Ok doc -> std.json.stringify doc
+    | Err msg -> msg
+}
+assert-eq encoded "{\"items\":[1,2,3],\"ok\":true}"
+```

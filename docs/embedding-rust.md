@@ -1,0 +1,147 @@
+# Embedding KikkoScript in Rust
+
+KikkoScript is designed as a `#![forbid(unsafe_code)]`, `#![no_std] + alloc` scripting engine with zero external runtime dependencies. Every host interaction passes through typed Rust traits (`Inject`, `Effect`) and capability builders on [`Host`](../crates/kikkoscript/src/host.rs).
+
+## 1. Quick Start: Default-Deny Sandbox
+
+`Host::sandbox(step_budget)` starts with zero ambient OS capabilities (no filesystem, no network, no subprocesses, no environment variables, no wall clock, and user compile-time macros disabled), plus hard instruction, call-frame, and heap-memory budgets:
+
+```rust
+use kikkoscript::{Host, HostError};
+
+fn run_untrusted(script: &str) -> Result<i64, HostError> {
+    let mut host = Host::sandbox(200_000);
+    host.eval_str_as::<i64>(script)
+}
+```
+
+Customize budgets and compiler gates explicitly:
+- `Host::with_typecheck(true)` (default `true`): run static Hindley-Milner + Castagna + effect-row checking before bytecode execution.
+- `Host::with_macros(false)`: disable user `macro` declarations while keeping prelude macros (`when`, `unless`) active.
+- `Host::with_step_budget(n)`, `Host::with_max_frames(n)`, `Host::with_memory_budget(bytes)`: enforce deterministic resource bounds.
+
+## 2. Typed Rust/KikkoScript Values (`#[derive(Inject)]`)
+
+`Inject` maps between Rust types and KikkoScript `Data` with automatic static type signatures for the type-checker:
+
+```rust
+use kikkoscript::{Host, Inject};
+
+#[derive(Debug, Clone, PartialEq, Inject)]
+struct ServiceConfig {
+    host: String,
+    port: i64,
+    tls: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Inject)]
+enum RouteAction {
+    Allow,
+    Redirect(String),
+    Deny { code: i64, reason: String },
+}
+```
+
+Use `eval_str_as::<T>`, `eval_file_as::<T>`, `call_fn_as::<A, R>`, and `call_method_as::<A, R>` to decode KikkoScript results directly into typed Rust structs and enums.
+
+## 3. Exposing Rust Functions and Modules (`HostModule`)
+
+Register typed Rust functions, values, opaque `UserData` handles, or namespaced modules before compiling scripts:
+
+```rust
+use kikkoscript::{Host, HostModule};
+
+let crypto = HostModule::new("crypto")
+    .with_fn("xor-checksum", |s: String| -> i64 {
+        s.bytes().fold(0i64, |acc, b| acc ^ (b as i64))
+    })
+    .with_value("version", 1i64);
+
+let mut host = Host::sandbox(100_000).with_module(crypto);
+let sum: i64 = host.eval_str_as("crypto.xor-checksum \"kikko\"").unwrap();
+```
+
+For polymorphic or low-level host primitives, use `with_raw_fn` (accepts and returns `Data`). For opaque Rust handles that scripts can pass around without inspecting internals, use `with_user_data` (`Arc<T>` wrapped in `Data::UserData`).
+
+## 4. Capability-Gated Effects (`#[derive(Effect)]`)
+
+Instead of ambient globals, define typed algebraic effects in Rust and handle them on `Host`:
+
+```rust
+use kikkoscript::{Effect, Host};
+
+#[derive(Debug, Effect)]
+#[effect(name = "Pledge")]
+struct Pledge(Vec<String>);
+
+let mut applied: Vec<Vec<String>> = Vec::new();
+let mut host = Host::sandbox(100_000).on_effect::<Pledge, bool, _>(|Pledge(promises)| {
+    applied.push(promises);
+    Ok(true)
+});
+
+let ok: bool = host
+    .eval_str_as("effect Pledge : [String] -> Bool\nPledge [\"stdio\", \"rpath\"]")
+    .unwrap();
+```
+
+Use `on_effect_signal` when a Rust host handler needs to inspect active restarts or invoke a script restart via `ResumeSignal::InvokeRestart(name, arg)`. Use `on_condition` and `on_warning` for global condition/warning observers.
+
+## 5. Built-In Capability Builders
+
+Every built-in kernel capability is opt-in and scoped:
+
+| Builder | Granted Effect(s) | Safety Boundary |
+| --- | --- | --- |
+| `with_io(&mut writer)` | `Write` | Redirects script output to any `std::io::Write` sink |
+| `with_seed(u64)` | `Random-Int`, `Random-Float` | Deterministic SplitMix64 PRNG per host |
+| `with_clock()` | `Clock-Now`, `Clock-Monotonic` | Wall-clock UTC epoch ms and monotonic ms |
+| `with_fixed_clock(epoch_ms, mono_ms)` | `Clock-Now`, `Clock-Monotonic` | Deterministic offline clock for tests and replay |
+| `with_env_map(BTreeMap)` | `Env-Get` | Explicit synthetic environment map (never reads process env) |
+| `with_read_root(dir)` / `with_read_root_max_bytes(dir, cap)` | `Read-File` | Canonicalized sandbox root rejecting symlink/traversal escapes and oversized reads |
+| `with_tcp_allowlist(["host:port"])` | `Tcp-Connect`, `Tcp-Write`, `Tcp-Read`, `Tcp-Close` | Exact allowlisted endpoints with non-blocking cooperative polling |
+| `with_exec_allowlist(["git"])` | `Exec` | Direct argv execution without a shell; rejects unlisted binaries |
+| `with_shell()` | `Exec-Shell`, `Exec` | Explicitly enables `Qx{...}` / `QQx{...}` shell execution |
+| `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline with concurrent bounded pipe draining |
+| `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Scrubs inherited host environment variables down to an explicit allowlist |
+
+## 6. Precompiled Bytecode (`HostBytecode`), Parallel Calls (`par_call`), and Replay (`EffectTrace`)
+
+Compile once and execute repeatedly across many inputs or threads with zero recompilation:
+
+```rust
+use kikkoscript::{Host, Source};
+
+let mut host = Host::sandbox(200_000);
+let compiled = host.compile_bytecode(Source::source("x -> x * 2")).unwrap();
+let func = host.run_bytecode(compiled).unwrap();
+
+// Parallel fan-out across worker threads for pure functions:
+let inputs = vec![1i64, 2, 3, 4];
+let outputs: Vec<i64> = host.par_call(&func, inputs).unwrap();
+```
+
+Record every host effect yielded during execution into an `EffectTrace` and deterministically replay the script offline without touching real IO, network, or clocks:
+
+```rust
+use kikkoscript::{Host, Source};
+
+let src = Source::source("effect Clock-Now : () -> Int\nClock-Now ()");
+let mut live = Host::sandbox(50_000).with_fixed_clock(1_700_000_000_000, 10);
+let (val, trace) = live.eval_source_recorded(src.clone()).unwrap();
+
+let offline = Host::sandbox(50_000);
+let replayed = offline.replay_source(src, &trace).unwrap();
+assert_eq!(val, replayed);
+```
+
+## 7. `#![no_std] + alloc` Embedding
+
+Disable default features in `Cargo.toml` for bare-metal, kernel, or `wasm32-unknown-unknown` targets:
+
+```toml
+[dependencies]
+kikkoscript = { version = "0.1", default-features = false }
+```
+
+In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `with_seed`, `with_fixed_clock`, `with_env_map`, `on_effect`, `EffectTrace` replay, and `inspect::analyze_document` remain available using only `core` and `alloc`.
