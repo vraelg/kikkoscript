@@ -762,6 +762,7 @@ systems host; KikkoScript is the sandboxed functional guest:
 
 ## Where to Go Next
 
+- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and `std` module)
 - **Language Reference**: [`docs/reference.md`](./reference.md) (normative grammar, precedence, effects, stdlib)
 - **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `Inject`, `Effect`, replay, async, `par_call`)
 - **Stability Contract**: [`docs/stability.md`](./stability.md) (SemVer, editions, bytecode versioning, MSRV)

@@ -112,6 +112,26 @@ pub struct DefinitionLink {
     pub target: TextRange,
 }
 
+/// Classification of a completion candidate returned by static inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    Function,
+    Variable,
+    Type,
+    Condition,
+    Restart,
+    Keyword,
+}
+
+/// A single IDE completion suggestion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionEntry {
+    pub label: String,
+    pub kind: CompletionKind,
+    pub detail: Option<String>,
+    pub documentation: Option<String>,
+}
+
 /// Complete static inspection snapshot for a single KikkoScript document.
 #[derive(Debug, Clone, Default)]
 pub struct DocumentAnalysis {
@@ -119,6 +139,7 @@ pub struct DocumentAnalysis {
     pub symbols: Vec<DocumentSymbolInfo>,
     pub hovers: Vec<HoverEntry>,
     pub definitions: Vec<DefinitionLink>,
+    pub completions: Vec<CompletionEntry>,
     pub document_type: Option<String>,
 }
 
@@ -187,6 +208,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         Ok(toks) => toks,
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
+            analysis.completions = static_completion_entries();
             return analysis;
         }
     };
@@ -196,6 +218,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         Ok(tree) => tree,
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
+            analysis.completions = static_completion_entries();
             return analysis;
         }
     };
@@ -214,6 +237,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         Ok(out) => out,
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
+            analysis.completions = static_completion_entries();
             return analysis;
         }
     };
@@ -246,8 +270,302 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         &mut analysis.hovers,
         &mut analysis.definitions,
     );
+    analysis.completions = build_completion_entries(
+        &analysis.symbols,
+        &pipeline.meta.symbol_names,
+        &pipeline.env_schemes,
+    );
 
     analysis
+}
+
+/// Built-in conditions and standard restarts cataloged for LSP hover and
+/// completion. Entries are `(name, kind, payload_sig, doc_summary)`.
+const BUILTIN_CONDITION_DOCS: &[(&str, CompletionKind, &str, &str)] = &[
+    (
+        "Contract-Failed",
+        CompletionKind::Condition,
+        "Contract-Failed { contract: String, value: a }",
+        "Raised when a `where` boundary contract fails. Offers restart `Use-Value`.",
+    ),
+    (
+        "Empty-List",
+        CompletionKind::Condition,
+        "Empty-List { op: String, message: String }",
+        "Raised by `first` or `rest` on an empty list `[]`. Offers restart `Use-Value`.",
+    ),
+    (
+        "Index-Out-Of-Bounds",
+        CompletionKind::Condition,
+        "Index-Out-Of-Bounds { op: String, index: Int, message: String }",
+        "Raised by `nth`, `bytes-set`, or `f64-set` when an index is out of bounds. `nth` offers restart `Use-Value`.",
+    ),
+    (
+        "Unwrap-None",
+        CompletionKind::Condition,
+        "Unwrap-None { op: String, message: String }",
+        "Raised by `unwrap None`. Offers restart `Use-Value`.",
+    ),
+    (
+        "Unwrap-Err",
+        CompletionKind::Condition,
+        "Unwrap-Err { op: String, reason: e, message: String }",
+        "Raised by `unwrap (Err reason)`. Offers restart `Use-Value`.",
+    ),
+    (
+        "Assertion-Failed",
+        CompletionKind::Condition,
+        "Assertion-Failed { message: String, ... }",
+        "Raised by `assert`, `assert-eq`, or `assert-raises` on test failure.",
+    ),
+    (
+        "Zero-Div",
+        CompletionKind::Condition,
+        "Zero-Div { op: String, message: String }",
+        "Raised on division or remainder by zero, or `rat n 0`.",
+    ),
+    (
+        "Arithmetic-Overflow",
+        CompletionKind::Condition,
+        "Arithmetic-Overflow { op: String, message: String }",
+        "Raised when exact `Rat` numerator or denominator exceeds signed 64-bit `Int` range.",
+    ),
+    (
+        "Invalid-Float",
+        CompletionKind::Condition,
+        "Invalid-Float { op: String, message: String }",
+        "Raised by `floor`, `ceil`, `round`, or `float-to-int` on NaN, Infinity, or out-of-range floats.",
+    ),
+    (
+        "Invalid-Byte",
+        CompletionKind::Condition,
+        "Invalid-Byte { op: String, message: String }",
+        "Raised by `bytes-from-list`, `bytes-set`, or `bytes-push` for integers outside `0..=255`.",
+    ),
+    (
+        "Invalid-Range",
+        CompletionKind::Condition,
+        "Invalid-Range { op: String, message: String }",
+        "Raised by `bytes-write-u32-be` when an integer is outside `0..=4294967295`.",
+    ),
+    (
+        "Invalid-Length",
+        CompletionKind::Condition,
+        "Invalid-Length { op: String, message: String }",
+        "Raised by `f64-zeros` on negative or oversized length.",
+    ),
+    (
+        "Length-Mismatch",
+        CompletionKind::Condition,
+        "Length-Mismatch { op: String, message: String }",
+        "Raised by `bytes-xor`, `f64-dot`, or `f64-add` when operand lengths differ.",
+    ),
+    (
+        "Match-Fail",
+        CompletionKind::Condition,
+        "Match-Fail { message: String }",
+        "Raised when a refutable pattern match fails at runtime.",
+    ),
+    (
+        "Missing-Field",
+        CompletionKind::Condition,
+        "Missing-Field { field: String, message: String }",
+        "Raised when a record projection encounters a missing field at runtime.",
+    ),
+    (
+        "Grammar-Error",
+        CompletionKind::Condition,
+        "Grammar-Error { op: String, message: String }",
+        "Raised by `grammar-parse*` on a missing rule name or exceeded rule recursion depth.",
+    ),
+    (
+        "Grammar-Left-Recursion",
+        CompletionKind::Condition,
+        "Grammar-Left-Recursion { op: String, message: String }",
+        "Raised by `grammar-parse*` when a record grammar contains a left-recursive rule cycle.",
+    ),
+    (
+        "Scope-Deadlock",
+        CompletionKind::Condition,
+        "Scope-Deadlock { message: String }",
+        "Raised by `std.concurrency.scope` when all runnable tasks are blocked on mutual `await` or empty queues.",
+    ),
+    (
+        "Scope-Aborted",
+        CompletionKind::Condition,
+        "Scope-Aborted { message: String }",
+        "Raised inside `std.concurrency.scope` when a sibling task aborts.",
+    ),
+    (
+        "Scope-Error",
+        CompletionKind::Condition,
+        "Scope-Error { message: String }",
+        "Raised by `std.concurrency` on invalid task handle or scope misuse.",
+    ),
+    (
+        "Task-Cancelled",
+        CompletionKind::Condition,
+        "Task-Cancelled ()",
+        "Raised when awaiting a cancelled task or when all branches of `race` are cancelled.",
+    ),
+    (
+        "Queue-Closed",
+        CompletionKind::Condition,
+        "Queue-Closed { message: String }",
+        "Raised when calling `q.send` on a closed `std.concurrency.make-queue`.",
+    ),
+    (
+        "Use-Value",
+        CompletionKind::Restart,
+        "Use-Value replacement",
+        "Standard nominal restart offered by `where` contracts, `first`, `rest`, `nth`, and `unwrap` to substitute a recovery value without unwinding.",
+    ),
+    (
+        "Skip",
+        CompletionKind::Restart,
+        "Skip",
+        "Standard nullary nominal restart convention to skip a failing item and continue.",
+    ),
+];
+
+/// Returns formatted Markdown hover documentation for a built-in condition or
+/// standard restart label (`Contract-Failed`, `Empty-List`, `Use-Value`, etc.).
+pub fn builtin_condition_hover(name: &str) -> Option<String> {
+    BUILTIN_CONDITION_DOCS.iter().find_map(|(n, kind, sig, doc)| {
+        if *n == name {
+            let tag = match kind {
+                CompletionKind::Restart => "standard restart",
+                _ => "built-in condition",
+            };
+            Some(format!("```kk\n{}\n```\n\n*{}*: {}", sig, tag, doc))
+        } else {
+            None
+        }
+    })
+}
+
+const PUBLIC_BUILTIN_NAMES: &[&str] = &[
+    "map-empty", "map-from", "map-get", "map-assoc", "map-dissoc", "map-merge", "map-has",
+    "map-count", "map-keys", "map-vals", "map-entries", "set-empty", "set-from", "set-conj",
+    "set-disj", "set-has", "set-count", "set-union", "set-intersect", "set-diff", "set-to-list",
+    "str-len", "str-split", "str-join", "str-trim", "str-contains", "str-starts-with",
+    "str-ends-with", "str-replace", "str-upper", "str-lower", "str-chars", "str-bytes",
+    "str-scalars", "str-graphemes", "str-slice", "to-string", "abs", "min", "max", "clamp",
+    "floor", "ceil", "round", "sqrt", "exp", "ln", "sin", "cos", "tan", "int-to-float",
+    "float-to-int", "parse-int", "parse-float", "bit-and", "bit-or", "bit-xor", "bit-not",
+    "bit-shl", "bit-shr", "record-keys", "record-has", "record-to-map", "rat", "rat-from-int",
+    "rat-num", "rat-den", "rat-to-float", "bytes-empty", "bytes-from-list", "bytes-to-list",
+    "bytes-from-str", "bytes-to-str", "bytes-len", "bytes-get", "bytes-set", "bytes-push",
+    "bytes-slice", "bytes-xor", "bytes-to-hex", "bytes-from-hex", "bytes-read-u32-be",
+    "bytes-write-u32-be", "bytes-read-u64-be", "bytes-write-u64-be", "f64-zeros", "f64-from-list",
+    "f64-to-list", "f64-len", "f64-get", "f64-set", "f64-push", "f64-slice", "f64-sum", "f64-dot",
+    "f64-add", "f64-scale", "list-reverse", "u64-add", "u64-sub", "u64-mul", "u64-div", "u64-rem",
+    "u64-lt", "u64-le", "u64-shr", "u64-rotl", "u64-rotr", "u64-to-string", "regex-match",
+    "regex-find-all", "regex-replace", "grammar-parse", "grammar-parse-tree", "grammar-trace",
+    "is-unit", "is-int", "is-float", "is-rat", "is-bool", "is-string", "is-list", "is-record",
+    "is-map", "is-set", "is-bytes", "is-f64-array", "is-regex",
+];
+
+/// Returns static completion candidates for built-in conditions, restarts,
+/// keywords, and VM primitives (used even when a document fails to parse).
+pub fn static_completion_entries() -> Vec<CompletionEntry> {
+    let mut out = Vec::new();
+    for &(name, kind, sig, doc) in BUILTIN_CONDITION_DOCS {
+        out.push(CompletionEntry {
+            label: name.to_string(),
+            kind,
+            detail: Some(sig.to_string()),
+            documentation: Some(format!("```kk\n{}\n```\n\n{}", sig, doc)),
+        });
+    }
+    for &bname in PUBLIC_BUILTIN_NAMES {
+        if let Some(b) = crate::common::data::Builtin::from_name(bname) {
+            out.push(CompletionEntry {
+                label: bname.to_string(),
+                kind: CompletionKind::Function,
+                detail: Some(format!("builtin (arity {})", b.arity())),
+                documentation: None,
+            });
+        }
+    }
+    for kw in [
+        "if", "then", "else", "match", "type", "opaque", "trait", "impl", "for", "where",
+        "effect", "on-restart", "on-raise", "on-warn", "on-effect", "handle", "handler",
+        "restart", "raise", "warn", "defer", "do", "mod", "use", "mut", "macro", "quote",
+    ] {
+        out.push(CompletionEntry {
+            label: kw.to_string(),
+            kind: CompletionKind::Keyword,
+            detail: Some("keyword".to_string()),
+            documentation: None,
+        });
+    }
+    out
+}
+
+fn build_completion_entries(
+    doc_symbols: &[DocumentSymbolInfo],
+    names: &HashMap<UniqueSymbol, String>,
+    schemes: &HashMap<UniqueSymbol, Scheme>,
+) -> Vec<CompletionEntry> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+
+    for sym in doc_symbols {
+        if seen.insert(sym.name.clone()) {
+            let kind = match sym.kind {
+                DocumentSymbolKind::Function | DocumentSymbolKind::Macro => CompletionKind::Function,
+                DocumentSymbolKind::Type | DocumentSymbolKind::Trait => CompletionKind::Type,
+                _ => CompletionKind::Variable,
+            };
+            out.push(CompletionEntry {
+                label: sym.name.clone(),
+                kind,
+                detail: sym.detail.clone(),
+                documentation: sym
+                    .detail
+                    .as_ref()
+                    .map(|d| format!("```kk\n{}: {}\n```", sym.name, d)),
+            });
+        }
+    }
+
+    // Prelude & in-scope inferred bindings.
+    let mut named_schemes: Vec<(&String, &Scheme)> = names
+        .iter()
+        .filter_map(|(id, name)| {
+            if name.starts_with("__") || name.contains('#') {
+                None
+            } else {
+                schemes.get(id).map(|s| (name, s))
+            }
+        })
+        .collect();
+    named_schemes.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, scheme) in named_schemes {
+        if seen.insert(name.clone()) {
+            let ty_str = scheme.to_string();
+            let kind = if ty_str.contains("->") {
+                CompletionKind::Function
+            } else {
+                CompletionKind::Variable
+            };
+            out.push(CompletionEntry {
+                label: name.clone(),
+                kind,
+                detail: Some(ty_str.clone()),
+                documentation: Some(format!("```kk\n{}: {}\n```", name, ty_str)),
+            });
+        }
+    }
+
+    for entry in static_completion_entries() {
+        if seen.insert(entry.label.clone()) {
+            out.push(entry);
+        }
+    }
+
+    out
 }
 
 fn is_user_span(span: &Span, user_source: &Arc<Source>) -> bool {
@@ -854,7 +1172,20 @@ fn collect_pattern_hovers(
         Pattern::Symbol(sym) => {
             push_symbol_hover(*sym, &pat.span, user_source, names, schemes, hovers);
         }
-        Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
+        Pattern::Typed(inner, _) => {
+            collect_pattern_hovers(inner, user_source, names, schemes, hovers);
+        }
+        Pattern::Label(label_name, inner) => {
+            if is_user_span(&pat.span, user_source) {
+                if let Some(doc) = builtin_condition_hover(label_name) {
+                    let label_len = label_name.len().min(pat.span.len());
+                    let label_span = Span::new(pat.span.source(), pat.span.start(), label_len);
+                    hovers.push(HoverEntry {
+                        range: span_to_text_range(&label_span),
+                        contents: doc,
+                    });
+                }
+            }
             collect_pattern_hovers(inner, user_source, names, schemes, hovers);
         }
         Pattern::As(alias, inner) => {
@@ -1105,11 +1436,29 @@ fn collect_hovers_and_refs(
                     );
                 }
             }
-            Base::Lit(_)
-            | Base::Wildcard
-            | Base::Builtin(_)
-            | Base::Label(_, _)
-            | Base::Use(_) => {}
+            Base::Builtin(b) => {
+                if is_user_span(&node.span, user_source) {
+                    hovers.push(HoverEntry {
+                        range: span_to_text_range(&node.span),
+                        contents: format!(
+                            "```kk\n{}\n```\n\nBuilt-in VM primitive (arity {}).",
+                            b.name(),
+                            b.arity()
+                        ),
+                    });
+                }
+            }
+            Base::Label(_, label_name) => {
+                if is_user_span(&node.span, user_source) {
+                    if let Some(doc) = builtin_condition_hover(label_name) {
+                        hovers.push(HoverEntry {
+                            range: span_to_text_range(&node.span),
+                            contents: doc,
+                        });
+                    }
+                }
+            }
+            Base::Lit(_) | Base::Wildcard | Base::Use(_) => {}
         },
         SST::ScopedLambda(sl) => {
             collect_pattern_hovers(&sl.arg, user_source, names, schemes, hovers);

@@ -1,6 +1,6 @@
 # KikkoScript Language Reference
 
-This manual is the concise, normative reference for KikkoScript syntax, static semantics, effects, macros, and core libraries. Every `kk` fenced block in this document is executed as a live doctest via `kk test docs/reference.md`.
+This manual is the concise, normative reference for KikkoScript syntax, static semantics, effects, macros, and core libraries. Every `kk` fenced block in this document is executed as a live doctest via `kk test docs/reference.md`. For the complete catalog of built-ins, prelude functions, `std` modules, and built-in conditions/restarts, see [`docs/api.md`](./api.md).
 
 ## 1. Lexical Structure
 

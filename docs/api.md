@@ -1,0 +1,211 @@
+# KikkoScript Standard API & Conditions Reference
+
+This reference catalogs every built-in VM primitive, always-loaded `prelude.kk`
+combinator, built-in condition and standard restart, and lazy `std` module
+export. Every ```` ```kk ```` block below is live-tested with:
+
+```bash
+kk test docs/api.md
+```
+
+---
+
+## 1. Built-In Conditions & Standard Restarts
+
+Built-in conditions are signaled with `raise` and tracked in function effect
+rows (`<raise Empty-List>`, `<Condition>`). Handle them flat at the top of any
+`{ ... }` block via `on-raise [err] { ... }`, and hover or autocomplete them
+directly via `kk lsp`.
+
+| Label | Payload Shape | Raised By | Offered Restarts |
+|---|---|---|---|
+| `Contract-Failed` | `{ contract: String, value: a }` | Any `where` boundary contract failure | `Use-Value` |
+| `Empty-List` | `{ op: String, message: String }` | `first []`, `rest []` | `Use-Value` |
+| `Index-Out-Of-Bounds` | `{ op: String, index: Int, message: String }` | `nth`, `bytes-set`, `f64-set` | `Use-Value` (`nth`) |
+| `Unwrap-None` | `{ op: String, message: String }` | `unwrap None` | `Use-Value` |
+| `Unwrap-Err` | `{ op: String, reason: e, message: String }` | `unwrap (Err reason)` | `Use-Value` |
+| `Assertion-Failed` | `{ message: String, ... }` | `assert`, `assert-eq`, `assert-raises` | — |
+| `Zero-Div` | `{ op: String, message: String }` | `/ 0`, `% 0`, `rat n 0`, `u64-div`/`u64-rem` by `0` | — |
+| `Arithmetic-Overflow` | `{ op: String, message: String }` | `rat-num`, `rat-den` outside signed 64-bit `Int` | — |
+| `Invalid-Float` | `{ op: String, message: String }` | `floor`, `ceil`, `round`, `float-to-int` on NaN/Inf/out-of-range | — |
+| `Invalid-Byte` | `{ op: String, message: String }` | `bytes-from-list`, `bytes-set`, `bytes-push` outside `0..=255` | — |
+| `Invalid-Range` | `{ op: String, message: String }` | `bytes-write-u32-be` outside `0..=4294967295` | — |
+| `Invalid-Length` | `{ op: String, message: String }` | `f64-zeros` on negative or oversized length | — |
+| `Length-Mismatch` | `{ op: String, message: String }` | `bytes-xor`, `f64-dot`, `f64-add` on unequal lengths | — |
+| `Match-Fail` | `{ message: String }` | Refutable pattern mismatch at runtime | — |
+| `Missing-Field` | `{ field: String, message: String }` | Dynamic record field miss | — |
+| `Grammar-Error` | `{ op: String, message: String }` | `grammar-parse*` missing rule or recursion limit | — |
+| `Grammar-Left-Recursion` | `{ op: String, message: String }` | `grammar-parse*` left-recursive rule cycle | — |
+| `Scope-Deadlock` | `{ message: String }` | `std.concurrency.scope` circular `await` or empty-queue stall | — |
+| `Scope-Aborted` | `{ message: String }` | `std.concurrency.scope` sibling abort propagation | — |
+| `Scope-Error` | `{ message: String }` | `std.concurrency` invalid task handle or scope misuse | — |
+| `Task-Cancelled` | `()` | Awaiting a cancelled task or dual-cancelled `race` | — |
+| `Queue-Closed` | `{ message: String }` | `q.send` on a closed bounded queue | — |
+
+**Standard Restart Conventions**:
+- `Use-Value replacement` — substitutes `replacement` at the signaling site without unwinding.
+- `Skip` — nullary convention for skipping a bad element in batch parsers.
+
+```kk
+type Port = Int where n -> n >= 1 and n <= 65535
+
+recovered = {
+    on-raise err {
+        | Contract-Failed { contract } ->
+            err.try-restart (Use-Value (if contract == 'Port' then 8080 else 1)) 0
+    }
+    p: Port = 99999
+    p
+}
+assert-eq recovered 8080
+assert-eq (do { first [] } |> with-default 42) 42
+```
+
+---
+
+## 2. Core Combinators & Control Macros (`prelude.kk`)
+
+- **Control macros**: `when cond body`, `unless cond body`, `if-not cond then-expr else-expr`.
+- **Function combinators**: `identity x`, `constantly v _`, `flip f a b`, `not b`, `complement pred x`, `compose f g x`.
+- **Small numeric helpers**: `inc n`, `dec n`, `is-even n`, `is-odd n`.
+
+```kk
+assert-eq (compose inc (n -> n * 2) 20) 41
+assert-eq (flip (a b -> a - b) 3 10) 7
+assert-eq (if-not (is-even 3) 'odd' 'even') 'odd'
+```
+
+---
+
+## 3. Lists & Sequences (`prelude.kk` + Built-Ins)
+
+All multi-argument list functions follow **ML curried data-last** order so they
+plug straight into `|>` pipelines:
+
+| Function | Signature / Role |
+|---|---|
+| `is-empty` | `[a] -> Bool` |
+| `count` | `[a] -> Int` |
+| `reverse` / `list-reverse` | `[a] -> [a]` (O(N)) |
+| `first` | `[a] -> a / <raise Empty-List>` (offers `Use-Value`) |
+| `rest` | `[a] -> [a] / <raise Empty-List>` (offers `Use-Value`) |
+| `nth` | `Int -> [a] -> a / <raise Index-Out-Of-Bounds>` (offers `Use-Value`) |
+| `map` | `(a -> b / e) -> [a] -> [b] / e` |
+| `filter` / `remove` | `(a -> Bool / e) -> [a] -> [a] / e` |
+| `keep` | `(a -> Option b / e) -> [a] -> [b] / e` |
+| `flat-map` | `(a -> [b] / e) -> [a] -> [b] / e` |
+| `concat` | `[[a]] -> [a]` |
+| `interpose` | `a -> [a] -> [a]` |
+| `reduce` / `reduce-right` | `(acc -> a -> acc / e) -> acc -> [a] -> acc / e` |
+| `any` / `all` | `(a -> Bool / e) -> [a] -> Bool / e` |
+| `find` | `(a -> Bool / e) -> [a] -> Option a / e` |
+| `take` / `drop` | `Int -> [a] -> [a]` |
+| `range` | `Int -> Int -> [Int]` (`start` inclusive, `end` exclusive) |
+| `zip` | `[a] -> [b] -> [(a, b)]` |
+| `sum` / `product` | `[Int] -> Int` |
+| `list-sort` / `list-sort-by` | Stable merge sort (`[a] -> [a]` / `(a -> a -> Bool) -> [a] -> [a]`) |
+
+```kk
+xs = range 1 6 |> filter is-odd |> map (n -> n * 10)
+assert-eq (xs, sum xs, list-sort [3, 1, 2]) ([10, 30, 50], 90, [1, 2, 3])
+```
+
+---
+
+## 4. `Option` & `Result` Helpers (`prelude.kk`)
+
+- **Predicates**: `is-some`, `is-none`, `is-ok`, `is-err`.
+- **Unwrapping**: `unwrap-option fallback opt`, `unwrap-ok fallback res`, `unwrap-or fallback val`, `unwrap val` (raises `Unwrap-None` / `Unwrap-Err` offering `Use-Value`).
+- **Mapping & chaining**: `map-option f opt`, `option-and-then f opt`, `map-ok f res`, `result-and-then f res`.
+
+```kk
+res = Some 20
+    |> map-option (n -> n + 1)
+    |> option-and-then (n -> Some (n * 2))
+    |> unwrap-option 0
+assert-eq res 42
+```
+
+---
+
+## 5. Records, Persistent `Map`, `Set` & Data Selectors
+
+- **Records**: `record-keys rec`, `record-has key rec`, `record-to-map rec`.
+- **Persistent `Map k v`**: `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `map-dissoc key m`, `map-merge left right`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `map-select-keys keys m`.
+- **Clojure 1.13-style runtime map selection**: `select-map schema m`, `select-all-map schema m`.
+- **Persistent `Set a`**: `set-empty ()`, `set-from xs`, `set-conj x s`, `set-disj x s`, `set-has x s`, `set-count s`, `set-union a b`, `set-intersect a b`, `set-diff a b`, `set-to-list s`, `set-is-subset superset candidate`.
+
+```kk
+m = map-from [('a', 1), ('b', 2)] |> map-assoc 'c' 3 |> map-map (v -> v * 10)
+s = set-union (set-from [1, 2]) (set-from [2, 3])
+assert-eq (map-get-or 'c' 0 m, set-count s) (30, 3)
+```
+
+---
+
+## 6. Strings, UTF-8 Layers, Regexes & Grammars
+
+- **Strings**: `str-len`, `str-is-empty`, `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`, `to-string v`.
+- **Explicit UTF-8 layers**: `str-bytes s` (`[Int]`), `str-chars s` / `str-scalars s` (`[String]`), `str-graphemes s` (UAX #29 extended grapheme clusters `[String]`).
+- **Regex & Grammars**: `regex-match rx s`, `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-with g rule actions fallback s`, `grammar-trace g rule s`.
+
+```kk
+assert-eq ('  a,b,c  ' |> str-trim |> str-split ',' |> str-join '-') 'a-b-c'
+assert-eq (count (str-graphemes "👨‍👩‍👧‍👦")) 1
+```
+
+---
+
+## 7. Numbers, Exact `Rat`, `u64`, `Bytes`, `FloatArray` & Type Predicates
+
+- **Math & conversions**: `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `round`, `sqrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `int-to-float`, `float-to-int`, `parse-int`, `parse-float`.
+- **Bitwise**: `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `bit-shl`, `bit-shr`.
+- **Exact `Rat`**: `rat num den`, `rat-from-int n`, `rat-num r`, `rat-den r`, `rat-to-float r`.
+- **Wrapping `u64`**: `u64-add`, `u64-sub`, `u64-mul`, `u64-div`, `u64-rem`, `u64-lt`, `u64-le`, `u64-shr`, `u64-rotl`, `u64-rotr`, `u64-to-string`.
+- **Immutable `Bytes`**: `bytes-empty`, `bytes-from-list`, `bytes-to-list`, `bytes-from-str`, `bytes-to-str`, `bytes-len`, `bytes-get`, `bytes-set`, `bytes-push`, `bytes-slice`, `bytes-xor`, `bytes-to-hex`, `bytes-from-hex`, `bytes-read-u32-be`, `bytes-write-u32-be`, `bytes-read-u64-be`, `bytes-write-u64-be`.
+- **Dense `FloatArray`**: `f64-zeros`, `f64-from-list`, `f64-to-list`, `f64-len`, `f64-get`, `f64-set`, `f64-push`, `f64-slice`, `f64-sum`, `f64-dot`, `f64-add`, `f64-scale`.
+- **Runtime type predicates (flow-sensitive in `if` & `match` guards)**: `is-unit`, `is-int`, `is-float`, `is-rat`, `is-bool`, `is-string`, `is-list`, `is-record`, `is-map`, `is-set`, `is-bytes`, `is-f64-array`, `is-regex`.
+
+```kk
+assert-eq (rat 1 3 + rat 1 6) 0.5
+assert-eq (bytes-from-str 'hi' |> bytes-to-hex) '6869'
+assert-eq (f64-dot (f64-from-list [1.0, 2.0]) (f64-from-list [3.0, 4.0])) 11.0
+```
+
+---
+
+## 8. Effects, Conditions, State & Testing (`prelude.kk`)
+
+- **Composable handlers**: `with-default fallback thunk`, `try-condition thunk` (returns `Ok v` or `Err cond`), `ignore-warnings thunk`, `strict-warnings thunk`, `collect-warnings thunk` (returns `(val, warnings)`), `then-handle outer inner thunk`.
+- **Pure state effect**: `run-state init thunk` (returns `(val, final-state)`), `get-state ()`, `put-state v`, `modify-state f`.
+- **Assertions**: `assert cond msg`, `assert-eq actual expected`, `assert-raises thunk msg`.
+
+```kk
+(val, st) = run-state 5 do {
+    modify-state (n -> n * 4)
+    get-state ()
+}
+assert-eq (val, st) (20, 20)
+```
+
+---
+
+## 9. Lazy `std` Modules
+
+Loaded automatically on first reference with zero startup cost when unused:
+
+- **`std.concurrency`**:
+  - `scope (s -> ...)` — lexical Trio-style nursery; waits for all children and propagates cancellation.
+  - `fork s thunk`, `await s task`, `cancel-task s task`, `yield s`.
+  - `race branch-a branch-b` — runs both concurrently, cancels the loser (firing LIFO `defer`s), returns winner.
+  - `make-queue s capacity` — bounded backpressure channel returning `{ send, recv, close }`.
+- **`std.json`**:
+  - `parse input` — RFC 8259 JSON parser (`Result Json-Val String`, depth cap 64).
+  - `stringify doc`, `stringify-pretty doc` — deterministic JSON serializers.
+  - `get-field key doc`, `get-index idx doc`, `as-string doc`, `as-int doc` — typed `Option` accessors.
+
+```kk
+use std.json.{ parse, stringify, get-field }
+doc = unwrap (parse '{"ok":true,"n":7}')
+assert-eq (stringify doc, get-field 'n' doc) ('{"n":7,"ok":true}', Some (Json-Num 7.0))
+```

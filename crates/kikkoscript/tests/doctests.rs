@@ -59,6 +59,21 @@ fn learn_kikkoscript_in_y_minutes_doctests_all_pass() {
             res
         );
     }
+
+    let api_md = include_str!("../../../docs/api.md");
+    let api_results = run_markdown_doctests("docs/api.md", api_md);
+    assert!(
+        api_results.len() >= 8,
+        "docs/api.md must include at least 8 live doctests, found {}",
+        api_results.len()
+    );
+    for res in &api_results {
+        assert!(
+            res.is_passed(),
+            "docs/api.md doctest failed: {:?}",
+            res
+        );
+    }
 }
 
 /// Returns `true` if `text` contains a natural-language exclamation mark

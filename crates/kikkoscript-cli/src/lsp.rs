@@ -18,7 +18,9 @@ use std::{
 
 use kikkoscript::{
     analyze_document, format_source,
-    inspect::{byte_to_utf16_line_col, DocumentAnalysis, DocumentSymbolKind, TextRange},
+    inspect::{
+        byte_to_utf16_line_col, CompletionKind, DocumentAnalysis, DocumentSymbolKind, TextRange,
+    },
     Source,
 };
 
@@ -105,6 +107,16 @@ impl LspServer {
                                     ("definitionProvider", Json::Bool(true)),
                                     ("documentSymbolProvider", Json::Bool(true)),
                                     ("documentFormattingProvider", Json::Bool(true)),
+                                    (
+                                        "completionProvider",
+                                        json_obj(vec![(
+                                            "triggerCharacters",
+                                            Json::Array(vec![
+                                                Json::Str("-".to_string()),
+                                                Json::Str(".".to_string()),
+                                            ]),
+                                        )]),
+                                    ),
                                 ]),
                             ),
                         ]);
@@ -158,6 +170,12 @@ impl LspServer {
                 "textDocument/formatting" => {
                     if let Some(req_id) = id {
                         let res = self.handle_formatting(params);
+                        send_response(writer, req_id, res)?;
+                    }
+                }
+                "textDocument/completion" => {
+                    if let Some(req_id) = id {
+                        let res = self.handle_completion(params);
                         send_response(writer, req_id, res)?;
                     }
                 }
@@ -255,6 +273,47 @@ impl LspServer {
         Json::Array(items)
     }
 
+    fn handle_completion(&self, params: Option<&Json>) -> Json {
+        let Some((uri, line, col)) = extract_text_doc_pos(params) else {
+            return Json::Array(Vec::new());
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return Json::Array(Vec::new());
+        };
+        let prefix = word_prefix_at(&doc.text, line, col);
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let items: Vec<Json> = doc
+            .analysis
+            .completions
+            .iter()
+            .filter(|item| {
+                prefix.is_empty()
+                    || item.label.starts_with(&prefix)
+                    || item.label.to_ascii_lowercase().starts_with(&prefix_lower)
+            })
+            .map(|item| {
+                let mut fields = vec![
+                    ("label", Json::Str(item.label.clone())),
+                    ("kind", Json::Int(lsp_completion_kind(item.kind))),
+                ];
+                if let Some(ref detail) = item.detail {
+                    fields.push(("detail", Json::Str(detail.clone())));
+                }
+                if let Some(ref doc_md) = item.documentation {
+                    fields.push((
+                        "documentation",
+                        json_obj(vec![
+                            ("kind", Json::Str("markdown".to_string())),
+                            ("value", Json::Str(doc_md.clone())),
+                        ]),
+                    ));
+                }
+                json_obj(fields)
+            })
+            .collect();
+        Json::Array(items)
+    }
+
     fn handle_formatting(&self, params: Option<&Json>) -> Json {
         let Some(uri) = extract_doc_uri(params) else {
             return Json::Array(Vec::new());
@@ -294,6 +353,44 @@ fn lsp_symbol_kind(kind: DocumentSymbolKind) -> i64 {
         DocumentSymbolKind::Effect => 24,
         DocumentSymbolKind::Macro => 14,
     }
+}
+
+fn lsp_completion_kind(kind: CompletionKind) -> i64 {
+    match kind {
+        CompletionKind::Function => 3,
+        CompletionKind::Variable => 6,
+        CompletionKind::Type => 7,
+        CompletionKind::Condition => 23,
+        CompletionKind::Restart => 20,
+        CompletionKind::Keyword => 14,
+    }
+}
+
+/// Extracts the kebab-case / Title-Kebab identifier prefix immediately preceding
+/// 0-based `(line, col_utf16)` in `text`.
+fn word_prefix_at(text: &str, target_line: usize, target_col_utf16: usize) -> String {
+    let Some(line_str) = text.split('\n').nth(target_line) else {
+        return String::new();
+    };
+    let mut byte_idx = 0usize;
+    let mut col = 0usize;
+    for (idx, ch) in line_str.char_indices() {
+        if col >= target_col_utf16 {
+            byte_idx = idx;
+            break;
+        }
+        col += ch.len_utf16();
+        byte_idx = idx + ch.len_utf8();
+    }
+    let before = &line_str[..byte_idx];
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|&(_, ch)| ch.is_alphanumeric() || ch == '-' || ch == '_')
+        .last()
+        .map(|(idx, _)| idx)
+        .unwrap_or(before.len());
+    before[start..].to_string()
 }
 
 fn uri_to_display_path(uri: &str) -> String {
@@ -1013,5 +1110,115 @@ mod tests {
             .and_then(Json::as_str)
             .expect("newText");
         assert!(new_text.contains("x = 1 + 2"), "got:\n{}", new_text);
+    }
+
+    #[test]
+    fn lsp_condition_hover_and_completion_for_contract_failed_and_builtins() {
+        let doc = "type Zip = String where Qr{ ^ \\d ** 5 $ }\nrecovered = {\n    on-raise err {\n        | Contract-Failed { contract } -> err.restart (Use-Value '00000')\n    }\n    z: Zip = 'bad'\n    z\n}\n";
+        let escaped_doc = doc
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('"', "\\\"");
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///contract.kk","languageId":"kikkoscript","version":1,"text":"{}"}}}}}}"#,
+            escaped_doc
+        )));
+        // Hover over `Contract-Failed` on line 3, col 12.
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":12}}}"#,
+        ));
+        // Hover over `Use-Value` on line 3, col 58.
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":58}}}"#,
+        ));
+        // Completion at `Contract-` (line 3, col 19) -> suggests `Contract-Failed`.
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":19}}}"#,
+        ));
+        // Completion on `recovered` prefix (line 1, col 4) -> suggests user symbol `recovered`.
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":1,"character":4}}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":6,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+
+        let msgs = decode_all_messages(&output);
+        // 0: initialize advertises completionProvider
+        assert!(msgs[0]
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("completionProvider"))
+            .is_some());
+
+        // 2: hover on `Contract-Failed`
+        let cf_hover = msgs[2]
+            .get("result")
+            .and_then(|r| r.get("contents"))
+            .and_then(|c| c.get("value"))
+            .and_then(Json::as_str)
+            .expect("hover value for Contract-Failed");
+        assert!(
+            cf_hover.contains("Contract-Failed") && cf_hover.contains("Use-Value"),
+            "unexpected Contract-Failed hover:\n{}",
+            cf_hover
+        );
+
+        // 3: hover on `Use-Value`
+        let uv_hover = msgs[3]
+            .get("result")
+            .and_then(|r| r.get("contents"))
+            .and_then(|c| c.get("value"))
+            .and_then(Json::as_str)
+            .expect("hover value for Use-Value");
+        assert!(
+            uv_hover.contains("Use-Value") && uv_hover.contains("restart"),
+            "unexpected Use-Value hover:\n{}",
+            uv_hover
+        );
+
+        // 4: completion on `Contract-` includes `Contract-Failed` with docs
+        let comp_cf = msgs[4]
+            .get("result")
+            .and_then(Json::as_array)
+            .expect("completion array");
+        assert!(
+            comp_cf.iter().any(|it| {
+                it.get("label").and_then(Json::as_str) == Some("Contract-Failed")
+                    && it
+                        .get("documentation")
+                        .and_then(|d| d.get("value"))
+                        .and_then(Json::as_str)
+                        .is_some_and(|v| v.contains("where"))
+            }),
+            "expected Contract-Failed completion with markdown docs, got: {:?}",
+            comp_cf
+        );
+
+        // 5: completion on `reco` includes document symbol `recovered`
+        let comp_rec = msgs[5]
+            .get("result")
+            .and_then(Json::as_array)
+            .expect("completion array");
+        assert!(
+            comp_rec
+                .iter()
+                .any(|it| it.get("label").and_then(Json::as_str) == Some("recovered")),
+            "expected `recovered` completion, got: {:?}",
+            comp_rec
+        );
     }
 }
