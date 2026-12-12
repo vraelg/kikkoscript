@@ -914,14 +914,101 @@ impl Lambda {
             .unwrap_or_else(|| Span::point(&crate::source::Source::source(""), 0))
     }
 
-    // /// Adds a ffi function to the ffi table,
-    // /// without checking for duplicates.
-    // /// The `Compiler` ensures that functions are valid
-    // /// and not duplicated during codegen.
-    // pub fn add_ffi(&mut self, function: FFIFunction) -> usize {
-    //     self.ffi.push(function);
-    //     self.ffi.len() - 1
-    // }
+    /// Returns a boolean mask of length `self.captures.len()` where entry `i`
+    /// is `true` iff this lambda or any nested child lambda in `self.constants`
+    /// mutates capture `i` via `Opcode::SaveCap` (transitively through
+    /// `Captured::Nonlocal`). Fails closed (`true`) on invalid bytecode or
+    /// excessive nesting depth.
+    pub fn mutated_captures(&self) -> Vec<bool> {
+        self.mutated_captures_bounded(0)
+    }
+
+    fn mutated_captures_bounded(&self, depth: usize) -> Vec<bool> {
+        if depth > 64 {
+            return vec![true; self.captures.len()];
+        }
+        let mut mutated = vec![false; self.captures.len()];
+        let mut index = 0usize;
+        while index < self.code.len() {
+            let Some(opcode) = Opcode::from_byte_safe(self.code[index]) else {
+                return vec![true; self.captures.len()];
+            };
+            index += 1;
+            if matches!(
+                opcode,
+                Opcode::Jump
+                    | Opcode::JumpIfFalse
+                    | Opcode::TryUnData
+                    | Opcode::TryUnLabel
+                    | Opcode::TryRecordField
+            ) {
+                if index + 4 > self.code.len() {
+                    return vec![true; self.captures.len()];
+                }
+                index += 4;
+                continue;
+            }
+            if opcode == Opcode::TryTupleLen {
+                if index + 8 > self.code.len() {
+                    return vec![true; self.captures.len()];
+                }
+                index += 8;
+                continue;
+            }
+            if opcode == Opcode::TryListLen {
+                if index + 9 > self.code.len() {
+                    return vec![true; self.captures.len()];
+                }
+                index += 9;
+                continue;
+            }
+            if opcode == Opcode::InitRecGroup {
+                let Some((count_args, consumed)) = self.args_safe(index, &[usize::MAX]) else {
+                    return vec![true; self.captures.len()];
+                };
+                index += consumed;
+                let count = count_args[0];
+                if count > self.code.len().saturating_sub(index) {
+                    return vec![true; self.captures.len()];
+                }
+                for _ in 0..count {
+                    let Some((_, c)) = self.args_safe(index, &[self.decls]) else {
+                        return vec![true; self.captures.len()];
+                    };
+                    index += c;
+                }
+                continue;
+            }
+            let bounds = self.bounds(opcode);
+            let Some((args, consumed)) = self.args_safe(index, &bounds) else {
+                return vec![true; self.captures.len()];
+            };
+            if opcode == Opcode::SaveCap {
+                if let Some(&cap_idx) = args.first() {
+                    if let Some(slot) = mutated.get_mut(cap_idx) {
+                        *slot = true;
+                    }
+                }
+            }
+            index += consumed;
+        }
+        for constant in &self.constants {
+            if let Data::Lambda(child) = constant {
+                let child_mut = child.mutated_captures_bounded(depth + 1);
+                for (child_idx, is_mut) in child_mut.into_iter().enumerate() {
+                    if is_mut {
+                        if let Some(Captured::Nonlocal(parent_idx)) = child.captures.get(child_idx)
+                        {
+                            if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mutated
+    }
 }
 
 impl fmt::Display for Lambda {

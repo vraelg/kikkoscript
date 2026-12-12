@@ -1375,6 +1375,13 @@ impl<'a> Host<'a> {
                 });
             }
         }
+        if data_has_shared_mut_capture(func) {
+            return Err(HostError::Runtime(Trace::error(
+                "Concurrency",
+                "Cannot execute a closure that mutates a captured outer `mut` variable in parallel via `Host::par_call` (use call-local `mut` or pure functions instead)",
+                vec![],
+            )));
+        }
         let max_frames = self.max_frames;
         let step_budget = self.step_budget;
         let memory_budget = self.memory_budget;
@@ -1882,6 +1889,98 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8)
         }
     }
+}
+
+/// Returns `true` if `root` is or transitively references any `Closure` that
+/// executes `Opcode::SaveCap` against a captured outer `mut` variable.
+/// Fails closed (`true`) if the traversal budget is exceeded.
+#[cfg(feature = "std")]
+fn data_has_shared_mut_capture(root: &Data) -> bool {
+    use crate::common::{
+        closure::Upvalue,
+        sync::lock_unpoisoned,
+    };
+
+    const MAX_VISITS: usize = 65_536;
+    let mut visited_cells: HashSet<usize> = HashSet::new();
+    let mut visited_groups: HashSet<(usize, usize)> = HashSet::new();
+    let mut work: Vec<Data> = vec![root.clone()];
+    let mut visits = 0usize;
+
+    while let Some(item) = work.pop() {
+        visits += 1;
+        if visits > MAX_VISITS {
+            return true;
+        }
+        match item {
+            Data::Closure(c) => {
+                if c.lambda.mutated_captures().into_iter().any(|m| m) {
+                    return true;
+                }
+                for up in &c.captures {
+                    match up {
+                        Upvalue::Strong(cell) => {
+                            let ptr = Arc::as_ptr(cell) as usize;
+                            if visited_cells.insert(ptr) {
+                                if let Some(val) = lock_unpoisoned(cell).clone() {
+                                    work.push(val);
+                                }
+                            }
+                        }
+                        Upvalue::WeakGroup { group, slot } => {
+                            if let Some(strong) = group.upgrade() {
+                                let ptr = Arc::as_ptr(&strong) as usize;
+                                if visited_groups.insert((ptr, *slot)) {
+                                    let val_opt = lock_unpoisoned(&strong.slots)
+                                        .get(*slot)
+                                        .and_then(|o| o.clone());
+                                    if let Some(val) = val_opt {
+                                        work.push(val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Data::List(xs) => {
+                for x in xs.iter() {
+                    work.push(x.clone());
+                }
+            }
+            Data::Tuple(xs) => {
+                for x in xs.iter() {
+                    work.push(x.clone());
+                }
+            }
+            Data::Record(rec) => {
+                for (_, v) in rec.iter() {
+                    work.push(v.clone());
+                }
+            }
+            Data::Map(m) => {
+                for (k, v) in m.iter() {
+                    work.push(k.clone());
+                    work.push(v.clone());
+                }
+            }
+            Data::Set(s) => {
+                for x in s.iter() {
+                    work.push(x.clone());
+                }
+            }
+            Data::Label(lbl) => {
+                work.push(lbl.1.clone());
+            }
+            Data::PartialBuiltin(pb) => {
+                for arg in &pb.0.args {
+                    work.push(arg.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Validates that a resolved `SocketAddr` IP is permitted for `requested_host`:

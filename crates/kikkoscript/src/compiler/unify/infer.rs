@@ -1101,6 +1101,12 @@ impl Unifier {
                     } else {
                         self.unify(&existing.ty, &ty, &pat.span)?;
                     }
+                    if let Some(checks) = self.mut_sym_contracts.get(&sym).cloned() {
+                        if !checks.is_empty() {
+                            self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
+                            self.push_param_contract_checks(sym, &checks);
+                        }
+                    }
                 } else {
                     self.env.insert(sym, Scheme::mono(ty));
                 }
@@ -2797,6 +2803,14 @@ impl Unifier {
                     if let Some(sym) = single_pattern_sym(&inner.item) {
                         self.add_effect_tag(eff, EffectTag::condition(), &ty_expr.span)?;
                         self.push_param_contract_checks(sym, &checks);
+                        if self.mutable_symbols.contains(&sym) {
+                            let entry = self.mut_sym_contracts.entry(sym).or_default();
+                            for c in &checks {
+                                if !entry.iter().any(|(n, _)| n == &c.0) {
+                                    entry.push(c.clone());
+                                }
+                            }
+                        }
                     }
                 }
                 self.attach_pattern_typed_contracts(inner, eff)

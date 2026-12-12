@@ -2643,6 +2643,269 @@ strict-msg = match strict-result {
     assert_eq!(fmt1, fmt2, "formatter must be idempotent on Option 3 phasers");
 }
 
+#[test]
+fn mut_concurrency_parallelism_contracts_and_reassignment_matrix() {
+    // 1. Local `mut` across cooperative `std.concurrency` (`scope`, `fork`, `yield`,
+    //    `await`, `cancel-task`, `race`, `make-queue`), destructuring swaps,
+    //    `on-restart` / `on-raise`, `defer`, and compound `where` contracts.
+    let src = r#"
+use std.concurrency.{ scope, fork, await, yield, cancel-task, race, make-queue }
+
+# (a) Shared outer `mut` interleaved across `fork` + `yield` (deterministic round-robin)
+mut shared-total = 0
+mut (lo, hi) = (1, 100)
+(t1-local, t2-local) = scope (s -> {
+    t1 = fork s do {
+        mut local-a = 10
+        shared-total := shared-total + 1
+        (lo, hi) := (hi, lo)
+        yield s
+        local-a := local-a + 5
+        shared-total := shared-total + 2
+        yield s
+        local-a
+    }
+    t2 = fork s do {
+        mut local-b = 20
+        shared-total := shared-total + 10
+        yield s
+        local-b := local-b * 2
+        (lo, hi) := (hi, lo)
+        shared-total := shared-total + 20
+        local-b
+    }
+    (await s t1, await s t2)
+})
+
+# (b) Nested `scope` + cancellation fires `defer` updating outer `mut` log cleanly
+mut cancel-events = []
+mut final-inner-count = 0
+nested-res = scope (outer -> {
+    mut inner-count = 0
+    bg = fork outer do {
+        inner-count := inner-count + 1
+        yield outer
+        inner-count := inner-count + 1
+        final-inner-count := inner-count
+    }
+    w = fork outer do {
+        defer (cancel-events := [..cancel-events, "worker-defer"])
+        yield outer
+        yield outer
+        yield outer
+        999
+    }
+    yield outer
+    cancel-task outer w
+    inner-val = scope (inner -> {
+        q = make-queue inner 2
+        _ = fork inner do {
+            mut i = 1
+            q.send i
+            i := i + 1
+            q.send i
+            q.close ()
+        }
+        r = fork inner do {
+            mut acc = 0
+            loop = () -> match q.recv () {
+                | Some v -> { acc := acc + v; loop () }
+                | None -> acc
+            }
+            loop ()
+        }
+        await inner r + inner-count
+    })
+    _ = await outer bg
+    (inner-val, inner-count)
+})
+
+# (c) `mut` + `on-restart` / `on-raise` / `defer`: pre-raise mutations stick and `Use-Value` recovers
+mut steps = []
+restart-res = {
+    on-raise err {
+        | Bad-Step n -> {
+            steps := [..steps, "handler"]
+            err.try-restart (Use-Value (n * 10)) (-1)
+        }
+    }
+    run-step = x -> {
+        on-restart {
+            | Use-Value v -> {
+                steps := [..steps, "restarted"]
+                v
+            }
+        }
+        steps := [..steps, "before-raise"]
+        if x < 0 then raise (Bad-Step x) else x
+    }
+    run-step (-4)
+}
+
+# (d) Compound `mut` destructuring with `where` boundary contracts (both single-declared
+#     reassigned via tuple AND tuple-declared reassigned via scalar).
+type Port = Int where p -> p >= 1 and p <= 65535
+mut p-single: Port = 80
+mut tag = "http"
+tuple-contract-res = {
+    on-raise err {
+        | Contract-Failed { contract } ->
+            err.try-restart (Use-Value (if contract == "Port" then 443 else 1)) (0, "")
+    }
+    (p-single, tag) := (99999, "https")
+    (p-single, tag)
+}
+
+mut (p-a: Port, p-b: Port) = (80, 443)
+scalar-contract-res = {
+    on-raise err {
+        | Contract-Failed _ -> err.try-restart (Use-Value 8080) (0, 0)
+    }
+    p-a := 0
+    (p-a, p-b)
+}
+
+# (e) Record rest-capture `mut` declaration & reassignment
+mut { head-key, ..rest-rec } = { head-key: 1, x: 2, y: 3 }
+{ head-key, ..rest-rec } := { head-key: 10, x: 20, y: 30 }
+
+(
+    shared-total,
+    (lo, hi),
+    (t1-local, t2-local),
+    nested-res,
+    cancel-events,
+    restart-res,
+    steps,
+    tuple-contract-res,
+    scalar-contract-res,
+    head-key,
+    rest-rec.x + rest-rec.y,
+)
+"#;
+    let mut host = Host::sandbox(500_000);
+    let val = host
+        .eval_str(src)
+        .expect("mut + concurrency + contracts matrix must pass");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::Integer(33),
+            Data::tuple(vec![Data::Integer(1), Data::Integer(100)]),
+            Data::tuple(vec![Data::Integer(15), Data::Integer(40)]),
+            Data::tuple(vec![Data::Integer(4), Data::Integer(2)]),
+            Data::list(vec![Data::string("worker-defer")]),
+            Data::Integer(-40),
+            Data::list(vec![
+                Data::string("before-raise"),
+                Data::string("handler"),
+                Data::string("restarted"),
+            ]),
+            Data::tuple(vec![Data::Integer(443), Data::string("https")]),
+            Data::tuple(vec![Data::Integer(8080), Data::Integer(443)]),
+            Data::Integer(10),
+            Data::Integer(50),
+        ])
+    );
+
+    // 2. Pure `/ {}` function mutating a tuple-declared `where` contract variable
+    //    MUST be rejected statically (contract re-check carries `<Condition>`).
+    let pure_bypass = typecheck_with_prelude(Source::source(
+        r#"
+type Port = Int where p -> p >= 1 and p <= 65535
+mut (p: Port, q: Port) = (80, 443)
+bad: (() -> Unit / {}) = do { p := 0 }
+bad
+"#,
+    ));
+    assert!(
+        pure_bypass.is_err(),
+        "pure function reassigning contract-bound mut tuple variable must be rejected statically"
+    );
+
+    let pure_tuple_bypass = typecheck_with_prelude(Source::source(
+        r#"
+type Port = Int where p -> p >= 1 and p <= 65535
+mut p: Port = 80
+mut q = 1
+bad: (() -> Unit / {}) = do { (p, q) := (0, 2) }
+bad
+"#,
+    ));
+    assert!(
+        pure_tuple_bypass.is_err(),
+        "pure function reassigning contract-bound mut via tuple destructuring must be rejected statically"
+    );
+
+    // 3. Multi-threaded `Host::par_call` isolation:
+    //    - Rejects direct, transitive, record-nested, and PartialBuiltin shared outer `mut` captures
+    //      so OS worker threads can NEVER race on shared `Upvalue` cells.
+    //    - Permits immutable outer captures AND call-local `mut` variables (including inner closures
+    //      capturing call-local `mut`), verifying deterministic parallel execution across 128 items.
+    let mut par_host = Host::sandbox(200_000);
+    let inputs: Vec<i64> = (1..=128).collect();
+
+    for (label, fn_src) in [
+        (
+            "direct outer mut capture",
+            "mut hits = 0\nx -> { hits := hits + 1; x + hits }",
+        ),
+        (
+            "transitive helper closure capturing outer mut",
+            "mut hits = 0\nbump = do { hits := hits + 1 }\nx -> { bump (); x }",
+        ),
+        (
+            "record-nested closure capturing outer mut",
+            "mut hits = 0\nops = { inc: do { hits := hits + 1 } }\nx -> { ops.inc (); x }",
+        ),
+        (
+            "nested lambda mutating outer mut via nonlocal chain",
+            "mut hits = 0\nx -> {\n    step = do { hits := hits + 1 }\n    step ()\n    x\n}",
+        ),
+        (
+            "PartialBuiltin holding mutable closure",
+            "mut hits = 0\nf = x -> { hits := hits + 1; x + hits }\nmap f",
+        ),
+    ] {
+        let closure = par_host
+            .eval_str(fn_src)
+            .expect("mutable closure must compile and evaluate");
+        let err = par_host
+            .par_call::<i64, i64>(&closure, vec![1, 2, 3, 4])
+            .expect_err(&format!("par_call must reject {}", label))
+            .to_string();
+        assert!(
+            err.contains("Concurrency") && err.contains("mut"),
+            "expected clear Concurrency diagnostic for {}, got: {}",
+            label,
+            err
+        );
+    }
+
+    // Allowed: immutable outer capture + call-local `mut` (even captured by a call-local closure).
+    let safe_worker = par_host
+        .eval_str(
+            r#"
+factor = 3
+x -> {
+    mut acc = 0
+    bump = d -> { acc := acc + d }
+    bump x
+    bump (x * factor)
+    mut (a, b) = (acc, 1)
+    (a, b) := (b, a)
+    b + a
+}
+"#,
+        )
+        .expect("safe parallel worker with call-local mut must compile");
+    let par_out: Vec<i64> = par_host
+        .par_call(&safe_worker, inputs.clone())
+        .expect("par_call must allow immutable outer capture + thread-local mut");
+    let expected: Vec<i64> = inputs.iter().map(|&x| x * 4 + 1).collect();
+    assert_eq!(par_out, expected);
+}
+
 
 
 
