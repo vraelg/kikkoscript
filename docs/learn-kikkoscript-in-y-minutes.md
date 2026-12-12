@@ -87,7 +87,7 @@ assert-eq (retries, lo, hi) (1, 20, 10)
 # ML-style `if ... then ... else ...` plus prelude helpers (`when`, `unless`, `if-not`)
 label = if retries > 0 then 'retried' else 'first-try'
 assert-eq label 'retried'
-assert-eq (if-not (is-zero 0) 'no' 'yes') 'yes'
+assert-eq (if-not (retries == 0) 'has-retries' 'none') 'has-retries'
 
 # Blocks `{ ... }` evaluate statements sequentially and return the final expression
 total = {
@@ -107,18 +107,39 @@ x := 2
 
 ---
 
-## 3. Functions, ML Currying & Pure `|>` Pipelines
+## 3. Functions, Type Annotations, ML Currying & Pure `|>` Pipelines
 
 KikkoScript follows **ML-style currying** (`a b -> body`) with **data-last**
 argument order, so partial application feeds pure `|>` pipelines
 (`x |> f` === `f x`) with zero placeholder clutter.
 
-```kk
-# Single- and multi-parameter curried lambdas (`a b -> ...`)
-add = a b -> a + b
-add-ten = add 10
-assert-eq (add-ten 32) 42
+Type annotations are **always optional** — the compiler infers full types and
+side effects automatically — but writing them on public helpers turns a
+signature into compiler-checked documentation. A function type can also include
+a `/ <Effects>` suffix describing what side effects or conditions it may raise:
 
+- `A -> B` — takes `A` and returns `B` (effects inferred).
+- `A -> B / {}` — takes `A`, returns `B`, and is **strictly pure** (zero effects).
+- `A -> B / <Eff>` — takes `A`, returns `B`, and may perform `<Eff>`.
+
+```kk
+# Identical functions without vs. with explicit type annotations.
+# Unannotated (inferred automatically):
+add = a b -> a + b
+active-names = users -> users |> filter (u -> u.active) |> map (u -> u.name)
+
+# Annotated (identical implementation, now self-documenting and compiler-enforced):
+# `{ active: Bool, name: String, .. }` accepts any record with at least those two fields.
+add-int: (Int -> Int -> Int / {}) = a b -> a + b
+active-names-typed: ([{ active: Bool, name: String, .. }] -> [String] / {}) =
+    users -> users |> filter (u -> u.active) |> map (u -> u.name)
+
+add-ten = add 10
+assert-eq (add-ten 32, add-int 10 32) (42, 42)
+assert-eq (active-names [{ name: 'Ada', active: True }, { name: 'Bob', active: False }]) ['Ada']
+assert-eq (active-names-typed [{ name: 'Ada', active: True, role: 'admin' }]) ['Ada']
+
+# Multi-parameter currying & partial application
 linear = m b x -> b + m * x
 scale-ten = linear 10 0
 assert-eq (scale-ten 4) 40
@@ -138,10 +159,6 @@ slug = '  Hello World  '
     |> str-join '-'
 assert-eq slug 'hello-world'
 
-# Open-row inference: `active-names` works on any record with `active: Bool` and `name`
-active-names = users -> users |> filter (u -> u.active) |> map (u -> u.name)
-assert-eq (active-names [{ name: 'Ada', active: True }, { name: 'Bob', active: False }]) ['Ada']
-
 # `do { ... }` is concise sugar for a zero-argument thunk `() -> { ... }`
 lazy-answer = do { 6 * 7 }
 assert-eq (lazy-answer ()) 42
@@ -151,10 +168,13 @@ assert-eq (lazy-answer ()) 42
 
 ## 4. Lists, Tuples, Open Records (`..rest`), Maps & Sets
 
-KikkoScript distinguishes sequential lists `[a]`, fixed tuples `(a, b)`,
-structurally typed open records `{ k: v }`, and persistent ordered `Map k v` /
-`Set a` collections. All collections are immutable; static last-use
-**Vaporization** (`Opcode::Move`) reuses storage in place when uniquely owned.
+KikkoScript gives each data shape its own type: ordered lists (`[1, 2, 3]`),
+fixed-size tuples (`(1, 'a')`), open records with named fields
+(`{ host: 'db', port: 5432 }`), key-value maps (`Map`), and unique sets (`Set`).
+Every collection is immutable — updating one returns a new value and never
+silently mutates someone else's copy. When the compiler proves nobody else will
+read the old copy again, it automatically reuses the memory in place, so
+immutable code stays fast without extra copies.
 
 ```kk
 # Lists (O(1) slices) and tuples
@@ -196,18 +216,27 @@ env-map = record-to-map { host: 'db.local', user: 'admin' }
 assert-eq (map-get 'user' env-map) (Some 'admin')
 ```
 
-Accessing a field stripped by `{ secret, ..rest }` is caught at compile time:
+Because `{ secret, ..rest }` records statically that `rest` no longer has a
+`secret` field, accidentally trying to read `.secret` from the returned record
+is caught at compile time instead of crashing at runtime (to keep the field
+under a safe value, return `{ ..rest, secret: 'REDACTED' }` as shown above):
 
 ```kk,compile_fail
 strip-secret = { secret, ..rest } -> rest
-(strip-secret { secret: "tok", host: "db" }).secret
+public-cfg = strip-secret { secret: 'tok', host: 'db.local' }
+# Compile error: `public-cfg` has type `{ host: String }` and is missing field `secret`
+public-cfg.secret
 ```
 
-Calling `record-to-map` on a heterogeneous record without an explicit union type
-is also caught statically:
+Similarly, a `Map String v` requires all values to share one type `v`. Calling
+`record-to-map` on a record mixing `String` and `Int` fails at compile time
+unless you opt into an explicit union value type like `Map String (Int | String)`
+(covered in Section 6):
 
 ```kk,compile_fail
-record-to-map { host: "localhost", port: 5432 }
+# Compile error: `host` is `String` while `port` is `Int`, so `Map String v` cannot unify `v`
+bad-map = record-to-map { host: 'localhost', port: 5432 }
+bad-map
 ```
 
 ---
@@ -332,9 +361,13 @@ pair with `opaque type` module sealing and lower to recoverable
 ```kk
 # Like Raku `subset Port of Int where 1..65535`, sealed inside a module:
 # validated once at `make`, so external consumers stay pure `/ {}`.
+# Remember `Arg -> Ret / <Effects>` declares both the return type and allowed effects.
 net = mod {
     opaque type Port = Int where n -> n >= 1 and n <= 65535
+    # Takes an Int, validates the `where` range contract to produce a sealed Port,
+    # and may raise `<Condition>` (`Contract-Failed`) if `n` is out of range.
     make: (Int -> Port / <Condition>) = n -> n
+    # Takes an already-validated Port and unwraps its Int; `/ {}` guarantees zero effects.
     raw: (Port -> Int / {}) = p -> p + 0
 }
 use net.{ make, raw }
@@ -366,34 +399,45 @@ ids = mod {
 User-Id 99
 ```
 
-For precise dispatch tables (reminiscent of Raku `multi` subs), explicit
-signatures also support singleton literals, `not A` negation, and Raku-style
-`[&]` intersection reductions — about as far off the beaten path as you will
-ever need to go:
+For precise lookup tables (similar to Raku `multi sub` literal overloads),
+explicit signatures also support singleton literals, `not A` negation, and
+Raku-style `[&]` intersection reductions — every branch in the `[&]` type maps
+1-to-1 to a branch in `match`:
 
 ```kk
-is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
-    match s {
-        | 'a'           -> True
-        | n if is-int n -> n != 0
-        | _             -> False
-    }
+default-port: (
+    [&]
+    ('http' -> 80)
+    ('https' -> 443)
+    ('ssh' -> 22)
+    ((String & not 'http' & not 'https' & not 'ssh') -> 8080)
+) = scheme -> match scheme {
+    | 'http'  -> 80
+    | 'https' -> 443
+    | 'ssh'   -> 22
+    | _       -> 8080
+}
 
-t: True  = is-a 'a'
-f: False = is-a 0
-nz: True = is-a 42
-assert-eq (t, f, nz) (True, False, True)
+p-http: 80    = default-port 'http'
+p-https: 443  = default-port 'https'
+p-other: 8080 = default-port 'grpc'
+assert-eq (p-http, p-https, p-other) (80, 443, 8080)
 ```
 
-Violating any intersection arm (e.g., letting `Int & not 0` fall through to
-`| _ -> False`) is rejected statically with multi-span diagnostics:
+Dropping an arm so `'https'` silently falls through to `_ -> 8080` violates the
+`('https' -> 443)` contract and is rejected at compile time with multi-span
+diagnostics:
 
 ```kk,compile_fail
-is-a: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
-    match s {
-        | "a" -> True
-        | _   -> False
-    }
+default-port: (
+    [&]
+    ('http' -> 80)
+    ('https' -> 443)
+    ((String & not 'http' & not 'https') -> 8080)
+) = scheme -> match scheme {
+    | 'http' -> 80
+    | _      -> 8080
+}
 ```
 
 ---
@@ -411,7 +455,9 @@ one mechanism: **a typed, resumable exception**.
 5. The type checker tracks every unhandled effect in the function's **effect row** (`() -> String / <Ask-Config>` vs. pure `/ {}`). Handling an effect removes it from the row.
 
 ```kk
-# 1. Dependency injection & capability mocking (first-class composable `handler`)
+# 1. Dependency injection & capability mocking:
+# Use `on-effect k { ... }` at the top of a block for one-off handling, or
+# `handler k { ... }` when you want a reusable first-class handler value for `|>`.
 effect Ask-Config
 
 build-url: (() -> String / <Ask-Config>) = do {
@@ -474,7 +520,9 @@ Like **Go**, `defer` runs cleanups in LIFO order — even when a handler aborts
 or invokes a restart:
 
 ```kk
-# Low-level parser declares recovery mechanisms flat at the top of its block
+# Low-level parser declares recovery mechanisms flat at the top of its block.
+# Multiple conditions list in the row as `/ <raise Empty-Input, raise Invalid-Port>`,
+# or `/ <raise Invalid-Port | e>` when polymorphic over additional outer effects.
 parse-port: (String -> Int / <raise Invalid-Port>) = raw -> {
     on-restart {
         | Use-Value fallback -> fallback
