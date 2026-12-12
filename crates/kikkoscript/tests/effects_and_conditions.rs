@@ -915,7 +915,7 @@ odds = remove is-even nums
 kept = keep (n -> if is-even n then Some (inc n) else None) nums
 flattened = concat [[1, 2], [3], [4, 5]]
 spaced = interpose 0 [1, 2, 3]
-branched = if-not (is-zero 0) "no" "yes"
+branched = if-not (0 == 0) "no" "yes"
 
 (
     add-ten 5,
@@ -930,7 +930,7 @@ branched = if-not (is-zero 0) "no" "yes"
     flattened,
     spaced,
     all is-odd odds,
-    any is-zero spaced,
+    any (n -> n == 0) spaced,
     sum nums,
     product nums,
     flat-map (n -> [n, dec n]) [2, 3],

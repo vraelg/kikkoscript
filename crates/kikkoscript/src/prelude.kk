@@ -37,8 +37,6 @@ inc = n -> n + 1
 
 dec = n -> n - 1
 
-is-zero = n -> n == 0
-
 is-even = n -> n % 2 == 0
 
 is-odd = n -> n % 2 != 0
