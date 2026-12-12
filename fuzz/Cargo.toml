@@ -1,0 +1,55 @@
+[package]
+name = "kikkoscript-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kikkoscript = { path = "../crates/kikkoscript" }
+kikkoscript-common = { path = "../crates/kikkoscript-common" }
+
+[[bin]]
+name = "fuzz_lex_read"
+path = "fuzz_targets/fuzz_lex_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_parse_expand"
+path = "fuzz_targets/fuzz_parse_expand.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_typecheck"
+path = "fuzz_targets/fuzz_typecheck.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bytecode_verify_vm"
+path = "fuzz_targets/fuzz_bytecode_verify_vm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_regex_grammar"
+path = "fuzz_targets/fuzz_regex_grammar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_format_idempotent"
+path = "fuzz_targets/fuzz_format_idempotent.rs"
+test = false
+doc = false
+bench = false

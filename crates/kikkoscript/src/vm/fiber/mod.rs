@@ -661,7 +661,7 @@ impl Fiber {
                 continue;
             }
 
-            let value = if self.stack.has_value_above_frame() {
+            let value = if self.stack.has_value_above_locals(self.closure.lambda.decls) {
                 self.stack.pop_data()
             } else {
                 Data::Unit

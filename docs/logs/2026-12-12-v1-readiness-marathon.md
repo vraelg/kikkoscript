@@ -45,4 +45,11 @@
 - **Safe-by-Default CLI & Threat Model (`kikkoscript-cli/src/{cli,main,run,repl}.rs`, `SECURITY.md`)**: Disabled `Exec-Shell`/`Exec` by default in `kk run` and `kk repl` (requiring `--allow-shell`), added `--sandbox` mode, and published root `SECURITY.md`.
 - **Verification**: Full workspace `cargo test`, both `--no-default-features` `#![no_std]` checks, and 5 new regression tests in `security_audit_regressions.rs` all passed with `-D warnings`.
 
-### Commit 2 — Security Wave 3B: Continuous `cargo-fuzz` Workspace (`fuzz/`) & Offline Smoke Suite (In Progress)
+### Commit 2 — Security Wave 3B: Continuous `cargo-fuzz` Workspace (`fuzz/`) & Offline Smoke Suite (Complete)
+- Created standalone `fuzz/` workspace (excluded from main workspace in root `Cargo.toml`) with 6 `#![forbid(unsafe_code)]` `libfuzzer-sys` targets: `fuzz_lex_read`, `fuzz_parse_expand`, `fuzz_typecheck`, `fuzz_bytecode_verify_vm`, `fuzz_regex_grammar`, and `fuzz_format_idempotent`, plus `fuzz/README.md`.
+- Added offline deterministic `proptest` mirror in `crates/kikkoscript/tests/fuzz_smoke.rs` exercising all 6 fuzz invariants plus systematic verified-bytecode VM fuzzing inside every `cargo test` and `nix flake check`.
+- **Two real bugs immediately caught and fixed by `fuzz_smoke.rs`**:
+  1. `fuzz_smoke_4_bytecode_verifier_and_vm_never_panic` found minimal counterexample `decls = 1, ops = []` where `Fiber::drive_loop` checked `has_value_above_frame()` instead of `has_value_above_locals(decls)` at EOF, popping an uninitialized local slot and panicking at `vm/slot.rs:55`. Fixed via `Stack::has_value_above_locals`.
+  2. `fuzz_smoke_6_formatter_is_crash_free_and_idempotent` found minimal counterexample `": : |"` where `format_source` glued adjacent operator tokens (`:` + `:`) into `::`, changing the re-lexed token stream on pass 2. Fixed in `format.rs::needs_space_between` by preserving separation between adjacent operator tokens.
+
+### Commit 3 — Wave 1: Minimalist Isaac-Clayton Stdlib (`kernel::Clock` + Lazy `std.json`) & Real-World Dogfooding Examples (In Progress)

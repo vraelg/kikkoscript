@@ -211,10 +211,11 @@ impl Stack {
         }
     }
 
-    /// Returns whether the stack currently holds a value above the active frame.
+    /// Returns whether the stack currently holds a value above the active frame's
+    /// `decls` local variable slots.
     #[inline]
-    pub fn has_value_above_frame(&self) -> bool {
-        self.stack.len() > self.frame_index() + 1
+    pub fn has_value_above_locals(&self, decls: usize) -> bool {
+        self.stack.len() > self.frame_index() + 1 + decls
     }
 
     /// Returns a copy of the `Slot` of a local variable on the stack.

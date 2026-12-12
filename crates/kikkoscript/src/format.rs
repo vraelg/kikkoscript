@@ -598,6 +598,15 @@ fn is_prefix_position(prev: Option<&RawToken<'_>>) -> bool {
 }
 
 fn needs_space_between(prev: &RawToken<'_>, curr: &RawToken<'_>, prev_was_unary_minus: bool) -> bool {
+    // Never glue two adjacent operator tokens together (except `,`), because
+    // concatenating `: :`, `- >`, `. .`, or `$ $` would re-lex as a single
+    // merged operator (`::`, `->`, `..`, `$$`) and break formatter idempotency.
+    if matches!(&prev.token, Token::Op(_))
+        && matches!(&curr.token, Token::Op(op) if op != ",")
+    {
+        return true;
+    }
+
     // Tight unary `-` (`-1`, `-x`, `(-42)`).
     if prev_was_unary_minus {
         return false;

@@ -1,0 +1,244 @@
+//! Offline deterministic mirror of the 6 `fuzz/` `cargo-fuzz` targets.
+//!
+//! Runs inside every `cargo test --workspace` and `nix flake check` using
+//! `proptest` so lexer, reader, expander, parser, type-checker, bytecode
+//! verifier + VM, regex/grammar engine, and formatter invariants are
+//! continuously fuzzed offline.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use kikkoscript::{
+    common::{
+        closure::Closure,
+        data::Data,
+        lambda::Lambda,
+        opcode::Opcode,
+        regex::{parse_grammar, RegexFlags, RegexProgram},
+        source::Source,
+    },
+    compiler::{Desugarer, Expander, Hoister, Lexer, Parser, Reader},
+    format_source,
+    host::Host,
+    vm::fiber::Fiber,
+};
+use proptest::prelude::*;
+
+fn kk_token_strategy() -> impl Strategy<Value = String> {
+    let atoms = prop_oneof![
+        Just("x".to_string()),
+        Just("y".to_string()),
+        Just("1".to_string()),
+        Just("0.5".to_string()),
+        Just("True".to_string()),
+        Just("'a'".to_string()),
+        Just("\"hi #{x}\"".to_string()),
+        Just("Qr{<digit>+}".to_string()),
+        Just("QQ(hi)".to_string()),
+        Just("(".to_string()),
+        Just(")".to_string()),
+        Just("{".to_string()),
+        Just("}".to_string()),
+        Just("[".to_string()),
+        Just("]".to_string()),
+        Just("->".to_string()),
+        Just("|>".to_string()),
+        Just("=".to_string()),
+        Just(":".to_string()),
+        Just("|".to_string()),
+        Just("&".to_string()),
+        Just("+".to_string()),
+        Just("-".to_string()),
+        Just("if".to_string()),
+        Just("then".to_string()),
+        Just("else".to_string()),
+        Just("match".to_string()),
+        Just("handle".to_string()),
+        Just("with".to_string()),
+        Just("restart".to_string()),
+        Just("handler".to_string()),
+        Just("do".to_string()),
+        Just("type".to_string()),
+        Just("opaque".to_string()),
+        Just("where".to_string()),
+        Just("mod".to_string()),
+        Just("use".to_string()),
+        Just("raise".to_string()),
+        Just("warn".to_string()),
+        Just("Some".to_string()),
+        Just("\n".to_string()),
+        Just(" ".to_string()),
+    ];
+    prop::collection::vec(atoms, 1..40).prop_map(|parts| parts.join(" "))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn fuzz_smoke_1_lex_read_never_panics(input in "\\PC{0,160}") {
+        if let Ok(tokens) = Lexer::lex(Source::source(&input)) {
+            let _ = Reader::read(tokens);
+        }
+    }
+
+    #[test]
+    fn fuzz_smoke_2_parse_expand_hoist_never_panics(src in kk_token_strategy()) {
+        if let Ok(tokens) = Lexer::lex(Source::source(&src)) {
+            if let Ok(tree) = Reader::read(tokens) {
+                if let Ok(expanded) = Expander::expand(tree) {
+                    if let Ok((ast, symbols)) = Parser::parse(expanded) {
+                        if let Ok(cst) = Desugarer::desugar(ast) {
+                            let _ = Hoister::hoist(cst, symbols);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_smoke_3_typecheck_and_sandbox_eval_never_panic(src in kk_token_strategy()) {
+        let mut host = Host::sandbox(5_000)
+            .with_memory_budget(512 * 1024)
+            .with_macros(false);
+        let _ = host.eval_str(&src);
+    }
+
+    #[test]
+    fn fuzz_smoke_4_bytecode_verifier_and_vm_never_panic(
+        decls in 0usize..8,
+        ops in prop::collection::vec(0u8..80, 0..64),
+    ) {
+        let mut lambda = Lambda::empty();
+        lambda.decls = decls;
+        lambda.code = ops;
+        lambda.constants = vec![
+            Data::Unit,
+            Data::Boolean(true),
+            Data::Boolean(false),
+            Data::Integer(0),
+            Data::Integer(1),
+            Data::Integer(-1),
+            Data::Float(1.5),
+            Data::string("x"),
+            Data::kind("Tag"),
+            Data::list(vec![Data::Integer(1), Data::Integer(2)]),
+            Data::tuple(vec![Data::Integer(1), Data::Integer(2)]),
+        ];
+        if lambda.verify_detailed().is_ok() {
+            let mut fiber = Fiber::init(Closure::wrap(Arc::new(lambda)))
+                .with_max_frames(32)
+                .with_step_budget(5_000)
+                .with_memory_budget(256 * 1024);
+            let _ = fiber.eval();
+        }
+    }
+
+    #[test]
+    fn fuzz_smoke_5_regex_and_grammar_never_panic_or_hang(
+        pat in "[a-z0-9()\\[\\]{}<>*+?|^$\\\\:=., -]{0,48}",
+        text in "[a-z0-9 _-]{0,48}",
+    ) {
+        if let Ok(rx) = RegexProgram::compile(&pat, RegexFlags::default()) {
+            let mut b1 = 10_000usize;
+            let _ = rx.find_first(&text, &mut b1);
+            let mut b2 = 10_000usize;
+            let _ = rx.find_all(&text, &mut b2);
+            let mut b3 = 10_000usize;
+            let _ = rx.replace_all_bounded(&text, "$0!", &mut b3, 16 * 1024);
+
+            let mut g = BTreeMap::new();
+            g.insert("top".to_string(), Arc::new(rx));
+            let mut b4 = 10_000usize;
+            let _ = parse_grammar(&g, "top", &text, &mut b4, true);
+        }
+    }
+
+    #[test]
+    fn fuzz_smoke_6_formatter_is_crash_free_and_idempotent(src in kk_token_strategy()) {
+        if let Ok(formatted) = format_source(&src) {
+            let second = format_source(&formatted)
+                .expect("formatted output must remain valid for a second format pass");
+            prop_assert_eq!(formatted, second);
+        }
+    }
+}
+
+#[test]
+fn fuzz_smoke_structured_verified_bytecode_sequences_never_panic_vm() {
+    // Systematically synthesize short valid-height bytecode sequences that
+    // pass `Lambda::verify_detailed` and exercise diverse operand types at
+    // runtime so verifier-VM mismatches surface immediately.
+    let constants = vec![
+        Data::Unit,
+        Data::Boolean(true),
+        Data::Integer(0),
+        Data::Integer(7),
+        Data::Float(2.5),
+        Data::string("hi"),
+        Data::kind("Tag"),
+        Data::tuple(vec![Data::Integer(1), Data::Integer(2)]),
+        Data::list(vec![Data::Integer(1), Data::Integer(2)]),
+        Data::record(BTreeMap::from([("x".to_string(), Data::Integer(3))])),
+    ];
+    let unary_ops = [
+        Opcode::Neg,
+        Opcode::IsCondition,
+        Opcode::Del,
+        Opcode::Copy,
+    ];
+    let binary_ops = [
+        Opcode::Add,
+        Opcode::Sub,
+        Opcode::Mul,
+        Opcode::Div,
+        Opcode::Rem,
+        Opcode::Pow,
+        Opcode::Equal,
+        Opcode::NotEqual,
+        Opcode::Less,
+        Opcode::Greater,
+        Opcode::LessEqual,
+        Opcode::GreaterEqual,
+        Opcode::Label,
+        Opcode::UnData,
+        Opcode::UnLabel,
+        Opcode::Call,
+    ];
+
+    for (ci, _) in constants.iter().enumerate() {
+        for &op in &unary_ops {
+            let mut lam = Lambda::empty();
+            lam.constants = constants.clone();
+            lam.emit(Opcode::Con);
+            lam.emit_bytes(&mut vec![ci as u8]);
+            lam.emit(op);
+            if op == Opcode::Copy {
+                lam.emit(Opcode::Del);
+            }
+            if lam.verify_detailed().is_ok() {
+                let mut f = Fiber::init(Closure::wrap(Arc::new(lam)))
+                    .with_step_budget(1_000)
+                    .with_memory_budget(64 * 1024);
+                let _ = f.eval();
+            }
+        }
+        for (cj, _) in constants.iter().enumerate() {
+            for &op in &binary_ops {
+                let mut lam = Lambda::empty();
+                lam.constants = constants.clone();
+                lam.emit(Opcode::Con);
+                lam.emit_bytes(&mut vec![ci as u8]);
+                lam.emit(Opcode::Con);
+                lam.emit_bytes(&mut vec![cj as u8]);
+                lam.emit(op);
+                if lam.verify_detailed().is_ok() {
+                    let mut f = Fiber::init(Closure::wrap(Arc::new(lam)))
+                        .with_step_budget(1_000)
+                        .with_memory_budget(64 * 1024);
+                    let _ = f.eval();
+                }
+            }
+        }
+    }
+}
