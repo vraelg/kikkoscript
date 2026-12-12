@@ -30,9 +30,11 @@
             fileset = fs.unions [
               ./Cargo.toml
               ./Cargo.lock
+              ./SECURITY.md
               ./crates
-              ./docs/learn-kikkoscript-in-y-minutes.md
-              ./docs/bidirectional-types.md
+              ./docs
+              ./editors
+              ./examples
             ];
           };
 
@@ -45,12 +47,15 @@
               lockFile = ./Cargo.lock;
             };
 
+            nativeCheckInputs = [ pkgs.git ];
+
             cargoBuildFlags = [ "-p" "kikkoscript-cli" ];
             cargoTestFlags = [ "--workspace" ];
 
             postCheck = ''
               RUSTFLAGS="-D warnings" cargo check --offline -p kikkoscript-common --no-default-features
               RUSTFLAGS="-D warnings" cargo check --offline -p kikkoscript --no-default-features
+              RUSTFLAGS="-D warnings" cargo bench --offline --no-run -p kikkoscript
             '';
 
             meta = {

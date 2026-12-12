@@ -18,6 +18,7 @@ use crate::source::Source;
 pub struct Module {
     source: Arc<Source>,
     children: Vec<Module>,
+    name_override: Option<String>,
 }
 
 pub const ENTRY_POINT: &str = "main";
@@ -27,7 +28,19 @@ impl Module {
     /// Constructs a `Module` directly from an in-memory [`Source`] and child
     /// modules (useful for embedded hosts and virtual module trees).
     pub fn from_parts(source: Arc<Source>, children: Vec<Module>) -> Module {
-        Module { source, children }
+        Module {
+            source,
+            children,
+            name_override: None,
+        }
+    }
+
+    /// Assigns an explicit import name to this module (used when mounting
+    /// external package dependencies as named child modules while preserving
+    /// their real filesystem source paths in diagnostics).
+    pub fn with_name(mut self, name: impl Into<String>) -> Module {
+        self.name_override = Some(name.into());
+        self
     }
 
     pub fn source(&self) -> &Arc<Source> {
@@ -38,10 +51,14 @@ impl Module {
         &self.children
     }
 
-    /// Derives this module's identifier from its source path:
+    /// Derives this module's identifier from its explicit override or source path:
+    /// - An explicit [`Module::with_name`] override takes precedence.
     /// - A directory entrypoint `<dir>/main.kk` is named `<dir>`.
     /// - A file module `<name>.kk` is named `<name>`.
     pub fn name(&self) -> Option<String> {
+        if let Some(ref explicit) = self.name_override {
+            return Some(explicit.clone());
+        }
         #[cfg(feature = "std")]
         {
             let stem = self.source.path.file_stem()?.to_str()?;
@@ -166,6 +183,7 @@ impl Module {
                     Module {
                         source,
                         children: Vec::new(),
+                        name_override: None,
                     }
                 }
             } else {
@@ -199,7 +217,11 @@ impl Module {
                 }
             }
         }
-        Ok(Module { source, children })
+        Ok(Module {
+            source,
+            children,
+            name_override: None,
+        })
     }
 }
 

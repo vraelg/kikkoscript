@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 
 use kikkoscript::{
-    compiler::syntax::Syntax, typecheck_module_with_prelude, typecheck_with_prelude, Module,
-    Source,
+    compiler::syntax::Syntax, typecheck_module_with_prelude, typecheck_with_prelude, Source,
 };
 
-use crate::{manifest::Manifest, SOURCE};
+use crate::{deps, manifest::Manifest};
 
 enum CheckFailure {
     Syntax(Syntax),
@@ -19,8 +18,8 @@ fn run_check(path: &PathBuf) -> Result<String, CheckFailure> {
         })?;
         typecheck_with_prelude(source).map_err(CheckFailure::Syntax)?
     } else {
-        let (_manifest, root) = Manifest::package(path).map_err(CheckFailure::Io)?;
-        let module = Module::new_from_dir(&root.join(SOURCE)).map_err(CheckFailure::Io)?;
+        let (manifest, root) = Manifest::package(path).map_err(CheckFailure::Io)?;
+        let module = deps::load_package_module(root, &manifest, true).map_err(CheckFailure::Io)?;
         typecheck_module_with_prelude(&module).map_err(CheckFailure::Syntax)?
     };
     Ok(inferred.to_string())

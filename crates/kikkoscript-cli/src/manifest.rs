@@ -2,12 +2,26 @@ use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 use crate::MANIFEST;
 
+/// A single `[dependencies]` entry declared in `Umibudo.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencySpec {
+    /// Local path dependency relative to the package directory:
+    /// `math-lib = { path = "../math-lib" }`
+    Path { path: String },
+    /// Commit-pinned Git repository dependency (exact 40-hex commit SHA
+    /// required for Nix-flake reproducibility):
+    /// `util = { git = "https://example.org/util.git", rev = "0123..." }`
+    Git { git: String, rev: String },
+    /// Unsupported bare registry/version specification (rejected by `validate`).
+    Unsupported(String),
+}
+
 /// Parsed `Umibudo.toml` package manifest using a zero-dependency TOML-subset
 /// parser (no `serde` or `toml` crate needed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub package: Package,
-    pub dependencies: BTreeMap<String, String>,
+    pub dependencies: BTreeMap<String, DependencySpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,8 +78,23 @@ impl Manifest {
         }
         if !self.dependencies.is_empty() {
             out.push_str("\n[dependencies]\n");
-            for (k, v) in &self.dependencies {
-                out.push_str(&format!("{} = {}\n", k, toml_quote(v)));
+            for (k, spec) in &self.dependencies {
+                match spec {
+                    DependencySpec::Path { path } => {
+                        out.push_str(&format!("{} = {{ path = {} }}\n", k, toml_quote(path)));
+                    }
+                    DependencySpec::Git { git, rev } => {
+                        out.push_str(&format!(
+                            "{} = {{ git = {}, rev = {} }}\n",
+                            k,
+                            toml_quote(git),
+                            toml_quote(rev)
+                        ));
+                    }
+                    DependencySpec::Unsupported(raw) => {
+                        out.push_str(&format!("{} = {}\n", k, toml_quote(raw)));
+                    }
+                }
             }
         }
         out
@@ -98,9 +127,9 @@ impl Manifest {
         Ok((manifest, path))
     }
 
-    /// Validates required package fields and explicitly rejects external
-    /// `[dependencies]` entries until a package registry resolver exists rather
-    /// than silently ignoring them.
+    /// Validates required package fields and ensures every `[dependencies]`
+    /// entry uses either a local `path` or an exact 40-hex commit-pinned `git`
+    /// `rev` (rejecting floating refs and unsupported registry version strings).
     pub fn validate(&self) -> Result<(), String> {
         if self.package.name.trim().is_empty() {
             return Err("Package `name` in manifest cannot be empty".to_string());
@@ -108,13 +137,43 @@ impl Manifest {
         if self.package.version.trim().is_empty() {
             return Err("Package `version` in manifest cannot be empty".to_string());
         }
-        if !self.dependencies.is_empty() {
-            let names: Vec<&str> = self.dependencies.keys().map(String::as_str).collect();
-            return Err(format!(
-                "Package `{}` declares external dependencies ({}), which Umibudo does not resolve yet",
-                self.package.name,
-                names.join(", ")
-            ));
+        for (dep_name, spec) in &self.dependencies {
+            if !is_valid_dep_name(dep_name) {
+                return Err(format!(
+                    "Invalid dependency name `{}` in `{}`: expected a lowercase kebab-case identifier",
+                    dep_name, self.package.name
+                ));
+            }
+            match spec {
+                DependencySpec::Path { path } => {
+                    if path.trim().is_empty() {
+                        return Err(format!(
+                            "Dependency `{}` has an empty `path` in manifest",
+                            dep_name
+                        ));
+                    }
+                }
+                DependencySpec::Git { git, rev } => {
+                    if git.trim().is_empty() || git.starts_with('-') {
+                        return Err(format!(
+                            "Dependency `{}` has an invalid `git` URL `{}`",
+                            dep_name, git
+                        ));
+                    }
+                    if !is_valid_git_rev(rev) {
+                        return Err(format!(
+                            "Dependency `{}` must pin an exact 40-character hexadecimal git commit SHA in `rev` (got `{}`)",
+                            dep_name, rev
+                        ));
+                    }
+                }
+                DependencySpec::Unsupported(raw) => {
+                    return Err(format!(
+                        "Dependency `{}` uses unsupported registry spec `{}`; Umibudo supports `{{ path = \"...\" }}` or commit-pinned `{{ git = \"...\", rev = \"<40-hex-sha>\" }}`",
+                        dep_name, raw
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -136,7 +195,7 @@ impl Manifest {
         let mut license: Option<String> = None;
         let mut repository: Option<String> = None;
         let mut documentation: Option<String> = None;
-        let mut dependencies: BTreeMap<String, String> = BTreeMap::new();
+        let mut dependencies: BTreeMap<String, DependencySpec> = BTreeMap::new();
 
         for (idx, raw_line) in source.lines().enumerate() {
             let line_no = idx + 1;
@@ -203,11 +262,7 @@ impl Manifest {
                     }
                 },
                 Section::Dependencies => {
-                    let spec = if val.starts_with('"') || val.starts_with('\'') {
-                        parse_toml_string(val, line_no)?
-                    } else {
-                        val.to_string()
-                    };
+                    let spec = parse_dependency_spec(key, val, line_no)?;
                     dependencies.insert(key.to_string(), spec);
                 }
             }
@@ -388,15 +443,148 @@ fn parse_toml_string_array(val: &str, line_no: usize) -> Result<Vec<String>, Str
     Ok(items)
 }
 
+pub fn is_valid_dep_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+pub fn is_valid_git_rev(rev: &str) -> bool {
+    rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_dependency_spec(name: &str, val: &str, line_no: usize) -> Result<DependencySpec, String> {
+    if val.starts_with('"') || val.starts_with('\'') {
+        let raw = parse_toml_string(val, line_no)?;
+        return Ok(DependencySpec::Unsupported(raw));
+    }
+    if !(val.starts_with('{') && val.ends_with('}')) {
+        return Ok(DependencySpec::Unsupported(val.to_string()));
+    }
+    let inner = val[1..val.len() - 1].trim();
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut parts: Vec<String> = Vec::new();
+    for ch in inner.chars() {
+        if in_double {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            cur.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if ch == '"' {
+            in_double = true;
+            cur.push(ch);
+        } else if ch == '\'' {
+            in_single = true;
+            cur.push(ch);
+        } else if ch == ',' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+
+    for part in parts {
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(format!(
+                "Could not parse dependency `{}` on line {}: expected `key = \"value\"` inside inline table",
+                name, line_no
+            ));
+        };
+        let key = k.trim();
+        let sval = parse_toml_string(v.trim(), line_no)?;
+        if fields.insert(key.to_string(), sval).is_some() {
+            return Err(format!(
+                "Duplicate key `{}` in dependency `{}` on line {}",
+                key, name, line_no
+            ));
+        }
+    }
+
+    for key in fields.keys() {
+        if matches!(key.as_str(), "branch" | "tag") {
+            return Err(format!(
+                "Dependency `{}` on line {} uses floating git ref `{}`; Umibudo requires an exact 40-character commit SHA `rev` for reproducibility",
+                name, line_no, key
+            ));
+        }
+        if !matches!(key.as_str(), "path" | "git" | "rev") {
+            return Err(format!(
+                "Unknown dependency key `{}` in `{}` on line {}",
+                key, name, line_no
+            ));
+        }
+    }
+
+    let path = fields.remove("path");
+    let git = fields.remove("git");
+    let rev = fields.remove("rev");
+
+    match (path, git, rev) {
+        (Some(p), None, None) => Ok(DependencySpec::Path { path: p }),
+        (None, Some(g), Some(r)) => Ok(DependencySpec::Git { git: g, rev: r }),
+        (None, Some(_), None) => Err(format!(
+            "Git dependency `{}` on line {} is missing required 40-character commit SHA `rev`",
+            name, line_no
+        )),
+        (Some(_), Some(_), _) => Err(format!(
+            "Dependency `{}` on line {} cannot specify both `path` and `git`",
+            name, line_no
+        )),
+        _ => Err(format!(
+            "Dependency `{}` on line {} must specify either `path` or `git` + `rev`",
+            name, line_no
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Manifest;
+    use super::{DependencySpec, Manifest};
 
     #[test]
     fn round_trip_zero_dep_manifest_parser() {
         let mut m = Manifest::new("hello-kk".to_string());
         m.package.authors = vec!["Gavriel Aela <aela@tuta.com>".to_string()];
         m.package.license = Some("MIT".to_string());
+        m.dependencies.insert(
+            "local-math".to_string(),
+            DependencySpec::Path {
+                path: "../local-math".to_string(),
+            },
+        );
+        m.dependencies.insert(
+            "pinned-util".to_string(),
+            DependencySpec::Git {
+                git: "https://example.org/util.git".to_string(),
+                rev: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            },
+        );
         let rendered = m.to_toml_string();
         let parsed = Manifest::parse(&rendered).expect("manifest should round-trip");
         assert_eq!(parsed, m);
@@ -416,6 +604,42 @@ foo = "1.0"
         let parsed = Manifest::parse(src).expect("should parse");
         let err = parsed.validate().unwrap_err();
         assert!(err.contains("foo"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_floating_or_unpinned_git_dependencies() {
+        let missing_rev = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+util = { git = "https://example.org/util.git" }
+"#;
+        assert!(Manifest::parse(missing_rev).is_err());
+
+        let branch_ref = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+util = { git = "https://example.org/util.git", branch = "main" }
+"#;
+        let err = Manifest::parse(branch_ref).unwrap_err();
+        assert!(err.contains("floating git ref"), "unexpected error: {err}");
+
+        let short_rev = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[dependencies]
+util = { git = "https://example.org/util.git", rev = "deadbeef" }
+"#;
+        let parsed = Manifest::parse(short_rev).unwrap();
+        let err = parsed.validate().unwrap_err();
+        assert!(err.contains("40-character"), "unexpected error: {err}");
     }
 
     #[test]

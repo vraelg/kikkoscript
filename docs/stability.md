@@ -1,0 +1,56 @@
+# KikkoScript Language, Prelude, and Rust FFI Stability Contract
+
+This document specifies what KikkoScript freezes at `v1.0.0`, how evolution works after `v1.0`, and the release checklist governing the path from `v0.1` through `v1.0.0`.
+
+## 1. Surface Grammar Freeze and Editions
+
+- **Core Grammar Integrity Invariant**: KikkoScript maintains a single minimal surface grammar across all `1.x` releases. Any valid `1.0` program remains syntactically valid and preserves its runtime semantics across all `1.x` minor releases.
+- **Edition Mechanism**: Breaking surface-syntax changes (new reserved keywords or precedence adjustments) are prohibited inside `1.x` and may only be introduced behind an explicit `[package] edition = "<year>"` opt-in in `Umibudo.toml` (and matching `Host::with_edition(...)` option), with earlier editions continuing to compile cleanly on newer `1.x` toolchains.
+- **Canonical Formatter (`kk fmt`)**: `kikkoscript::format_source` is guaranteed to be crash-free and idempotent (`format(format(s)) == format(s)`).
+
+## 2. Type System, Effects, and Runtime Semantics
+
+Frozen across `1.x`:
+- **Hybrid B + Castagna Static Type System**: Strict Hindley-Milner inference, Leijen Scoped Labels open/closed records, opt-in `A | B` unions, `A & B` function intersections, `not A` negation, singleton literals, flow-sensitive occurrence typing, Maranget pattern exhaustiveness, static single-parameter `trait` / `impl` dictionary elaboration, `opaque type` module sealing, and `where` boundary contracts.
+- **Koka Effect Rows and Conditions**: Closed (`/ {}`, `/ <Eff>`) and open (`/ <Eff | e>`) effect rows, `effect`, `handle ... with [k] { ... }`, `handler [k] { ... }`, `restart ... with { ... }`, `raise`, `warn`, `defer`, and nominal `Title-Kebab` restarts (`k.restart`, `k.has-restart`, `k.resume`, `k.decline`).
+- **Evaluation Model**: Strict left-to-right call-by-value, immutable-by-default bindings with explicit `mut` / `:=`, hygienic token-tree `macro` / `quote`, and deterministic `Fiber` drop reclamation of `mut` upvalue cycles.
+- **Memory Layout Invariants**: `size_of::<Data>() <= 24` bytes and `size_of::<Slot>() <= 32` bytes (enforced by tests and benchmarks).
+
+## 3. Standard Prelude and Lazy `std` Modules
+
+Following Isaac Clayton's Passerine minimalism, KikkoScript keeps its core standard library intentionally lean:
+- **`prelude.kk`**: Frozen signatures and zero-`mut` purity across `1.x`. Additive functions may appear in minor `1.x` releases, subject to shadowing immunity in user modules; existing names and curried data-last parameter orders will not change incompatibly.
+- **Lazy `std` modules (`std.concurrency`, `std.json`)**: Loaded on demand when referenced. Existing exports and return shapes (`Ok`/`Err`, `Some`/`None`) remain backwards-compatible across `1.x`.
+- **Higher-level libraries**: Domain packages (HTTP, CSV, SQL, OS/hardware policy schemas) live outside core `kikkoscript` as Rust `HostModule` / `#[derive(Effect)]` adapters or commit-pinned `umibudo` packages.
+
+## 4. Rust FFI and SemVer Policy
+
+`kikkoscript` and `kikkoscript-common` follow strict Rust Cargo Semantic Versioning (`MAJOR.MINOR.PATCH`):
+- **Public Stable API Surface**: `Host`, `HostModule`, `HostBytecode`, `HostError`, `EffectTrace`, `EffectEvent`, `Inject`, `#[derive(Inject)]`, `Effect`, `#[derive(Effect)]`, `Session`, `SessionError`, `Module`, `Source`, `Span`, `MacroOrigin`, `Data`, `Fiber`, `Step`, `ResumeSignal`, `kernel` effect structs/handlers, `inspect::analyze_document`, `format_source`, `compile_with_prelude`, `typecheck_with_prelude`.
+- **Default-Deny Security Invariant**: `Host::sandbox`, `kk run`, and `kk repl` remain default-deny for ambient OS capabilities (`Exec-Shell`, `Exec`, filesystem, network, env, clock). Security fixes that tighten validation of malformed or abusive inputs (e.g. path traversal, SSRF, budget bypasses) may ship in patch releases.
+- **Zero-Unsafe & `#![no_std]` Commitment**: `#![forbid(unsafe_code)]`, `#![no_std] + alloc` compilation (`--no-default-features`), and zero external runtime dependencies in `kikkoscript-common` and `kikkoscript` are permanent CI-enforced release gates.
+
+## 5. Bytecode (`Lambda` / `Opcode`) Stability
+
+- In-memory `HostBytecode` is versioned to the exact `kikkoscript` crate version that produced it.
+- Individual `Opcode` discriminant encodings are **internal** to a given release and may evolve across minor releases to support new optimizations while preserving source-level compatibility. If a serialized on-disk bytecode format is introduced in a future `1.x` minor release, it will carry an explicit magic header and format version tag and undergo full `Lambda::verify_detailed` CFG verification on load.
+
+## 6. Minimum Supported Rust Version (MSRV)
+
+- **MSRV Policy**: KikkoScript tracks stable Rust (`edition = "2021"`). MSRV bumps are treated as **minor** version changes (never patch releases) and are announced in release notes.
+- **CI Platforms**: Every commit is gated on Linux (`x86_64`, `aarch64`), macOS, Windows, `wasm32-unknown-unknown` (`--no-default-features`), `#![no_std]`, deterministic fuzz smoke suites, and reproducible `nix flake check` builds.
+
+## 7. Release Playbook (`v0.1` -> `v1.0.0`)
+
+1. **`v0.1.0` (Public Preview)**:
+   - Complete Hybrid B + Castagna type-checker, hygienic macros with provenance traces, zero-dep `kk lsp`, `umibudo` path/commit-pinned git resolver + `Umibudo.lock`, Reference Manual, Rust Embedder's Guide, `SECURITY.md`, and `fuzz/` harness.
+   - Solicit early-adopter feedback from Kikko OS policy/config integration and standalone CLI users.
+2. **`v0.9.0` (Feature Freeze & Beta)**:
+   - Freeze surface grammar, prelude vocabulary, and Rust `Host` / `Inject` / `Effect` traits.
+   - Run all 6 `fuzz/` targets to `>= 10^8` corpus executions with zero panics or OOMs.
+   - Dry-run `cargo publish --dry-run` across `kikkoscript-derive`, `kikkoscript-common`, `kikkoscript`, and `kikkoscript-cli`.
+3. **`v1.0.0-rc1` (Release Candidate Bake)**:
+   - Minimum 4-week soak window with zero unresolved soundness, security, or cycle-reclamation bugs.
+   - Publish signed reproducible `kk` release binaries and verify cross-platform CI matrix green.
+4. **`v1.0.0` (General Availability)**:
+   - Tag signed release, publish crates to crates.io, and enforce full `1.x` stability contract above.

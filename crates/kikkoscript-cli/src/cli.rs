@@ -78,6 +78,10 @@ pub struct ReplOpts {
 pub enum Cli {
     /// Creates a new KikkoScript package
     New(Package),
+    /// Fetches pinned Git/path dependencies into `.umibudo/deps/` and writes `Umibudo.lock`
+    Fetch(Package),
+    /// Resolves dependencies and writes deterministic `Umibudo.lock`
+    Lock(Package),
     /// Statically type-checks a `.kk` file or package
     Check(CheckOpts),
     /// Formats `.kk` source files in canonical KikkoScript style
@@ -106,6 +110,8 @@ USAGE:
 
 SUBCOMMANDS:
     new [PATH]                               Creates a new KikkoScript package
+    fetch [PATH]                             Fetches pinned dependencies and updates Umibudo.lock
+    lock [PATH]                              Resolves dependencies and writes Umibudo.lock
     check [--json] [PATH]                    Statically type-checks a `.kk` file or package
     fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
     test [PATH]                              Runs tests & doctests (`.kk`, `##` docs, `.md`, or package)
@@ -136,6 +142,14 @@ impl Cli {
             "-V" | "--version" => Ok(Cli::Version),
             "new" => match parse_package("new", rest)? {
                 Some(pkg) => Ok(Cli::New(pkg)),
+                None => Ok(Cli::Help),
+            },
+            "fetch" => match parse_package("fetch", rest)? {
+                Some(pkg) => Ok(Cli::Fetch(pkg)),
+                None => Ok(Cli::Help),
+            },
+            "lock" => match parse_package("lock", rest)? {
+                Some(pkg) => Ok(Cli::Lock(pkg)),
                 None => Ok(Cli::Help),
             },
             "test" => match parse_package("test", rest)? {
@@ -330,6 +344,18 @@ mod tests {
         assert_eq!(Cli::parse_args(&s(&["lsp"])).unwrap(), Cli::Lsp);
         assert_eq!(Cli::parse_args(&s(&["lsp", "--help"])).unwrap(), Cli::Help);
         assert!(Cli::parse_args(&s(&["lsp", "--unknown"])).is_err());
+        assert_eq!(
+            Cli::parse_args(&s(&["fetch", "pkg"])).unwrap(),
+            Cli::Fetch(Package {
+                path: PathBuf::from("pkg"),
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["lock", "pkg"])).unwrap(),
+            Cli::Lock(Package {
+                path: PathBuf::from("pkg"),
+            })
+        );
         assert_eq!(
             Cli::parse_args(&s(&["run", "--sandbox", "app.kk"])).unwrap(),
             Cli::Run(RunOpts {

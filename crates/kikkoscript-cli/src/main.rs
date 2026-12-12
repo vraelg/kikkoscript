@@ -2,6 +2,7 @@
 
 // argument parser and configuation
 pub mod cli;
+pub mod deps;
 pub mod manifest;
 pub mod status;
 
@@ -36,6 +37,8 @@ fn main() {
 
     let result = match subcommand {
         Cli::New(package) => new::new(package.path),
+        Cli::Fetch(package) => deps::fetch(package.path),
+        Cli::Lock(package) => deps::lock(package.path),
         Cli::Check(opts) => check::check(opts.path, opts.json),
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check),
         Cli::Test(package) => test::test(package.path),

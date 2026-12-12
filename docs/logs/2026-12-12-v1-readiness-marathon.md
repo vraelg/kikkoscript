@@ -25,13 +25,13 @@
    - Designed a 100% safe-Rust (`#![forbid(unsafe_code)]`, `#![no_std] + alloc`) exact internal-vs-external reference counter + reachability sweep triggered in `Fiber::drop` over weak references to `Upvalue::Strong` cells allocated during that fiber's execution.
    - Guarantees zero false positives for closures escaping a dropped fiber (including closures inside shared `Arc` containers) while deterministically breaking and reclaiming all unreachable `mut` closure reference cycles.
 3. **Commit Sequence**:
-   - **Commit 1 (Security Wave 3A)**: Upvalue cycle reclamation, Tarjan `O(V + E)` SCC in `hoist.rs`, proportional step charges on `O(N)` builtins, `Host::with_macros(bool)`, subprocess timeout + clean env allowlist, CLI `--sandbox`/`--allow-shell`, and `SECURITY.md`.
-   - **Commit 2 (Security Wave 3B)**: 6-target `fuzz/` `cargo-fuzz` workspace + deterministic offline `fuzz_smoke.rs` suite.
-   - **Commit 3 (Wave 1)**: `kernel::Clock` capabilities, lazy pure-`.kk` `std.json`, and 4 real-world dogfooding examples + tests.
-   - **Commit 4 (Wave 2A)**: Macro-expansion provenance traces in `Syntax` diagnostics + live function redefinition and `:env`/`:reset` in `kk repl` / `Session`.
-   - **Commit 5 (Wave 2B)**: `kk lsp` zero-dep JSON-RPC 2.0 stdio LSP server (`inspect::analyze_document` hover/definition/symbols/diagnostics/formatting) + TextMate and Tree-sitter editor grammars.
-   - **Commit 6 (Waves 2C & 3C)**: `docs/reference.md`, `docs/embedding-rust.md`, zero-dep `benches/vm_bench.rs`, and `docs/benchmarks.md`.
-   - **Commit 7 (Wave 4)**: `umibudo` local-path & commit-pinned git dependency resolver + `Umibudo.lock` (`kk fetch` / `kk lock`), `.github/workflows/ci.yml`, `docs/stability.md`, Epic 0002 update, and final `nix flake check`.
+   - **Commit 1 (Security Wave 3A, `1439b38`)**: Upvalue cycle reclamation, Tarjan `O(V + E)` SCC in `compile.rs`, proportional step charges on `O(N)` builtins, `Host::with_macros(bool)`, subprocess timeout + clean env allowlist, CLI `--sandbox`/`--allow-shell`, and `SECURITY.md`.
+   - **Commit 2 (Security Wave 3B, `646adc0`)**: 6-target `fuzz/` `cargo-fuzz` workspace + deterministic offline `fuzz_smoke.rs` suite.
+   - **Commit 3 (Wave 1, `b572aaa`)**: `kernel::Clock` capabilities, lazy pure-`.kk` `std.json`, and 3 real-world dogfooding examples + tests.
+   - **Commit 4 (Wave 2A, `39e51d4`)**: Macro-expansion provenance traces in `Syntax` diagnostics + live function redefinition and `:env`/`:reset` in `kk repl` / `Session`.
+   - **Commit 5 (Wave 2B, `3ea2993`)**: `kk lsp` zero-dep JSON-RPC 2.0 stdio LSP server (`inspect::analyze_document` hover/definition/symbols/diagnostics/formatting) + TextMate and Tree-sitter editor grammars.
+   - **Commit 6 (Waves 2C & 3C, `996075d`)**: `docs/reference.md`, `docs/embedding-rust.md`, zero-dep `benches/vm_bench.rs`, and `docs/benchmarks.md`.
+   - **Commit 7 (Wave 4)**: `umibudo` local-path & commit-pinned git dependency resolver + `Umibudo.lock` (`kk fetch` / `kk lock`), `.github/workflows/ci.yml`, `docs/stability.md`, Epic 0002 update, `flake.nix` update, and final `nix flake check`.
 
 ---
 
@@ -91,4 +91,22 @@
 - **Zero-Dependency Benchmark Suite (`crates/kikkoscript/benches/vm_bench.rs`, `docs/benchmarks.md`)**: Added `[[bench]] name = "vm_bench" harness = false` measuring startup, recursive/TCO VM throughput, Perceus FBIP CoW `List`/`Map` reuse, `std.json`, Raku S05 grammars, `std.concurrency` bounded queues, and `Data`/`Slot` byte sizes (`24` / `24`). Executed in release mode and recorded measured baselines in `docs/benchmarks.md` (`prelude_warm_typecheck`: `201.0 us`, `vm_tco_sum_50k`: `10.9 ms`, `fbip_cow_list_push_5k_unique`: `2.94 ms`, `raku_grammar_parse_200x`: `1.99 ms`, `std_concurrency_queue_200_msgs`: `3.55 ms`).
 - **Verification**: `doctests` (including all 9 new `docs/reference.md` doctests and zero-exclamation-mark invariant across all new docs), release `cargo bench --bench vm_bench`, and both `--no-default-features` `#![no_std]` checks passed with `-D warnings`.
 
-### Commit 7 — Wave 4: `umibudo` Dependency Resolver & Lockfile, CI Matrix, Stability Contract & Final Verification (In Progress)
+### Commit 7 — Wave 4: `umibudo` Dependency Resolver & Lockfile, CI Matrix, Stability Contract & Final Verification (Complete)
+- **Umibudo Dependency Resolver & Deterministic `Umibudo.lock` (`kikkoscript-common/src/module.rs`, `kikkoscript-cli/src/{manifest,deps,cli,main,run,check}.rs`)**:
+  - Added `Module::with_name` on `kikkoscript_common::Module` so external package dependencies mount cleanly under their declared kebab-case import name (`use math-lib.triple`) while preserving real filesystem source paths in diagnostics.
+  - Extended `Manifest` (`Umibudo.toml`) with `DependencySpec::Path { path }` and `DependencySpec::Git { git, rev }`, enforcing exact 40-character hexadecimal commit SHA pinning (explicitly rejecting floating `branch`/`tag` refs, short SHAs, and option-injecting URLs starting with `-`).
+  - Added `crates/kikkoscript-cli/src/deps.rs` with zero-dependency FIPS 180-4 SHA-256 package tree hashing (tested against standard FIPS test vectors), cycle detection, `.umibudo/deps/<name>-<rev12>/` checkout caching, tamper-detecting `Umibudo.lock` serialization/verification, and `kk fetch` / `kk lock` subcommands integrated into `kk run` (sandbox offline-only), `kk check`, and `kk test`.
+  - Verified end-to-end with unit tests covering local path deps + tamper detection AND real temporary `git init` repos pinned to a 40-hex commit SHA.
+- **Cross-Platform CI & Nix Flake Hardening (`.github/workflows/ci.yml`, `flake.nix`)**:
+  - Added GitHub Actions matrix covering Linux (`x86_64`, `aarch64`), macOS, Windows, `wasm32-unknown-unknown` (`--no-default-features`), `#![no_std]` core crates, `fuzz_smoke` + `soundness_fuzzer`, `cargo bench --no-run`, and `nix flake check`.
+  - Updated `flake.nix` `fileset` to include `./SECURITY.md`, `./docs`, `./editors`, and `./examples`, added `nativeCheckInputs = [ pkgs.git ]`, and added `cargo bench --offline --no-run -p kikkoscript` to `postCheck`.
+- **Stability Contract & Roadmap Closure (`docs/stability.md`, `docs/epics/0002-hardening-types-and-structured-concurrency.md`)**:
+  - Authored `docs/stability.md` specifying the `1.x` surface grammar freeze and edition mechanism, prelude/lazy-`std` guarantees, Rust FFI SemVer policy, internal bytecode versioning policy, MSRV commitment, and `v0.1` -> `v0.9` -> `v1.0-rc1` -> `v1.0.0` release playbook.
+  - Updated Epic 0002 Track A and Track B milestones to reflect completion of Waves 1–4 and all security audit items.
+- **Final Verification Gate**:
+  - `RUSTFLAGS='-D warnings' cargo test -j 2 --workspace -- --test-threads=1` -> passed (0 failures, 0 warnings).
+  - `RUSTFLAGS='-D warnings' cargo check -j 2 -p kikkoscript-common --no-default-features` -> passed.
+  - `RUSTFLAGS='-D warnings' cargo check -j 2 -p kikkoscript --no-default-features` -> passed.
+  - `RUSTFLAGS='-D warnings' cargo bench --no-run -p kikkoscript` -> passed.
+  - `kk test` on `docs/learn-kikkoscript-in-y-minutes.md` (19 passed, 1 ignored), `docs/bidirectional-types.md` (1 passed), and `docs/reference.md` (10 passed) -> all passed.
+  - `timeout 300 nix flake check --max-jobs 1 --cores 2` -> executed after commit to verify clean reproducible Nix build and check suite.
