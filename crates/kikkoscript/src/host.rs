@@ -53,7 +53,7 @@ use crate::{
     },
     compat::*,
     compiler::{compile_ast, compile_ast_checked_with_globals, syntax::Syntax},
-    kernel::{Random, ReadEnv},
+    kernel::{ClockMonotonic, ClockNow, Random, ReadEnv},
     prelude::{build_module_ast_with_full_options, build_source_ast_with_full_options},
     vm::{
         fiber::{Fiber, ResumeSignal, Step, DEFAULT_MAX_FRAMES},
@@ -567,6 +567,34 @@ impl<'a> Host<'a> {
             z ^= z >> 31;
             Ok((z & (i64::MAX as u64)) as i64)
         })
+    }
+
+    /// Grants capability-gated wall-clock (`Clock-Now`) and monotonic elapsed
+    /// (`Clock-Monotonic`) time effects backed by `std::time` (milliseconds).
+    /// Never enabled by default on `Host::new()` or `Host::sandbox()`.
+    #[cfg(feature = "std")]
+    pub fn with_clock(self) -> Self {
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+        let start = Instant::now();
+        self.on_effect::<ClockNow, i64, _>(move |ClockNow(())| {
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            Ok(ms)
+        })
+        .on_effect::<ClockMonotonic, i64, _>(move |ClockMonotonic(())| {
+            let ms = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
+            Ok(ms)
+        })
+    }
+
+    /// Grants deterministic, replayable `Clock-Now` and `Clock-Monotonic`
+    /// capabilities returning fixed millisecond timestamps (works in `#![no_std]`).
+    pub fn with_fixed_clock(self, epoch_ms: i64, mono_ms: i64) -> Self {
+        self.on_effect::<ClockNow, i64, _>(move |ClockNow(())| Ok(epoch_ms))
+            .on_effect::<ClockMonotonic, i64, _>(move |ClockMonotonic(())| Ok(mono_ms))
     }
 
     /// Grants sandboxed, read-only `Read-Env` lookups backed strictly by the

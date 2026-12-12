@@ -1,0 +1,228 @@
+//! End-to-end dogfooding tests for Wave 1:
+//! - Lazy pure-`.kk` `std.json` parsing, round-tripping, error handling, and depth cap
+//! - Capability-gated `kernel::ClockNow` / `ClockMonotonic` (`with_clock` & `with_fixed_clock`)
+//! - All 3 real-world `.kk` programs in `examples/`
+//! - Rust-embedded Kikko policy engine with `#[derive(Inject)]`, `#[derive(Effect)]`,
+//!   `HostBytecode` caching, and deterministic `EffectTrace` offline replay.
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    sync::Arc,
+    thread,
+};
+
+use kikkoscript::{
+    common::data::Data,
+    host::Host,
+    Source,
+};
+use kikkoscript_derive::{Effect, Inject};
+
+#[test]
+fn std_json_parses_escapes_nested_structures_pretty_prints_and_caps_depth() {
+    let src = r#"
+use std.json.{parse, stringify, stringify-pretty, get-field, as-string, as-num, as-bool}
+
+raw = "{\"name\":\"Kikko\\nScript\",\"ok\":true,\"count\":42,\"tags\":[\"ml\",\"effects\"],\"empty\":null}"
+doc = match parse raw {
+    | Ok j  -> j
+    | Err e -> raise (Parse-Fail e)
+}
+
+name = match get-field "name" doc |> option-and-then as-string {
+    | Some s -> s
+    | None   -> ""
+}
+ok = match get-field "ok" doc |> option-and-then as-bool {
+    | Some b -> b
+    | None   -> False
+}
+n = match get-field "count" doc |> option-and-then as-num {
+    | Some x -> x
+    | None   -> 0.0
+}
+roundtrip = match parse (stringify-pretty doc) {
+    | Ok j2 -> stringify j2 == stringify doc
+    | Err _ -> False
+}
+(name, ok, n, roundtrip)
+"#;
+    let out: (String, bool, f64, bool) = Host::sandbox(1_000_000).eval_str_as(src).unwrap();
+    assert_eq!(out, ("Kikko\nScript".to_string(), true, 42.0, true));
+
+    // Reject trailing tokens and excessive nesting depth (> 64).
+    let trailing: Result<String, String> = Host::sandbox(500_000)
+        .eval_str_as(
+            r#"
+match std.json.parse "123 extra" {
+    | Ok _  -> Ok "bad"
+    | Err e -> Err e
+}
+"#,
+        )
+        .unwrap();
+    assert!(trailing.unwrap_err().contains("Trailing"));
+
+    let deep_json = "[".repeat(70) + &"]".repeat(70);
+    let deep_res: Result<String, String> = Host::sandbox(1_000_000)
+        .with_value("deep", deep_json)
+        .eval_str_as(
+            r#"
+match std.json.parse deep {
+    | Ok _  -> Ok "bad"
+    | Err e -> Err e
+}
+"#,
+        )
+        .unwrap();
+    assert!(deep_res.unwrap_err().contains("depth limit"));
+}
+
+#[test]
+fn clock_capabilities_are_opt_in_and_support_deterministic_fixed_replay() {
+    let src = r#"
+effect Clock-Now
+effect Clock-Monotonic
+(Clock-Now (), Clock-Monotonic ())
+"#;
+    // Denied by default on sandbox.
+    assert!(Host::sandbox(100_000).eval_str(src).is_err());
+
+    // Deterministic fixed clock works and records/replays cleanly.
+    let (val, trace) = Host::sandbox(100_000)
+        .with_fixed_clock(1_700_000_000_000, 42)
+        .eval_str_recorded(src)
+        .unwrap();
+    assert_eq!(
+        val,
+        Data::tuple(vec![Data::Integer(1_700_000_000_000), Data::Integer(42)])
+    );
+    let replayed = Host::sandbox(100_000).replay_str(src, &trace).unwrap();
+    assert_eq!(replayed, val);
+
+    // Real wall/monotonic clock returns non-negative epoch & elapsed ms.
+    let (now_ms, mono_ms): (i64, i64) = Host::sandbox(100_000)
+        .with_clock()
+        .eval_str_as(src)
+        .unwrap();
+    assert!(now_ms > 1_600_000_000_000);
+    assert!(mono_ms >= 0);
+}
+
+#[test]
+fn example_1_config_transformer_runs_end_to_end() {
+    #[derive(Inject, Debug, PartialEq)]
+    struct Transformed {
+        json: String,
+        nix: String,
+        #[inject(rename = "service-count")]
+        service_count: i64,
+        replicas: i64,
+    }
+
+    let src = include_str!("../../../examples/config-transformer.kk");
+    let out: Transformed = Host::sandbox(2_000_000).eval_str_as(src).unwrap();
+    assert_eq!(out.service_count, 2);
+    assert_eq!(out.replicas, 3);
+    assert!(out.json.contains("\"env\": \"prod\""));
+    assert!(out.json.contains("\"api.internal\""));
+    assert!(out.nix.contains("replicas = 3;"));
+    assert!(out.nix.contains("\"metrics\""));
+}
+
+#[test]
+fn example_2_tcp_health_cli_checks_concurrent_endpoints_with_clock_and_json() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port() as i64;
+
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let _ = write!(stream, "PONG {}", line.trim());
+            let _ = stream.flush();
+        }
+    });
+
+    let src = include_str!("../../../examples/tcp-health-cli.kk");
+    let mut host = Host::sandbox(2_000_000)
+        .with_tcp_allowlist(["127.0.0.1"])
+        .with_clock();
+    let check_fn = host.eval_str(src).unwrap();
+
+    #[derive(Inject)]
+    struct Target {
+        name: String,
+        host: String,
+        port: i64,
+    }
+
+    let targets = vec![
+        Target {
+            name: "alpha".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+        },
+        Target {
+            name: "beta".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+        },
+    ];
+    let report: String = host.call_fn_as(&check_fn, targets).unwrap();
+    server.join().unwrap();
+
+    assert!(report.contains("\"name\":\"alpha\""), "report: {}", report);
+    assert!(report.contains("\"name\":\"beta\""), "report: {}", report);
+    assert!(report.contains("\"ok\":true"), "report: {}", report);
+    assert!(report.contains("PONG PING alpha"), "report: {}", report);
+}
+
+#[test]
+fn example_3_kikko_privacy_policy_enforces_contracts_effects_bytecode_and_replay() {
+    #[derive(Effect, Debug, Clone, PartialEq)]
+    struct Pledge(Vec<String>);
+
+    #[derive(Effect, Debug, Clone, PartialEq)]
+    #[effect(name = "Apply-Privacy-Policy")]
+    struct ApplyPrivacyPolicy(String);
+
+    let src = include_str!("../../../examples/kikko-privacy-policy.kk");
+    let mut pledged: Vec<Vec<String>> = Vec::new();
+    let mut applied: Vec<String> = Vec::new();
+
+    // Compile once into reusable HostBytecode, execute with host-defined effects,
+    // record EffectTrace, and replay offline with zero host capabilities.
+    let mut host = Host::sandbox(2_000_000)
+        .on_effect::<Pledge, (), _>(|Pledge(promises)| {
+            pledged.push(promises);
+            Ok(())
+        })
+        .on_effect::<ApplyPrivacyPolicy, (), _>(|ApplyPrivacyPolicy(doc)| {
+            applied.push(doc);
+            Ok(())
+        });
+
+    let bytecode = host.compile_bytecode(Source::source(src)).unwrap();
+    let (rendered_data, trace) = host.run_closure_recorded(
+        kikkoscript::common::closure::Closure::wrap(Arc::clone(bytecode.lambda())),
+    ).unwrap();
+    drop(host);
+    let rendered = match &rendered_data {
+        Data::String(s) => s.as_str().to_string(),
+        other => panic!("expected String policy JSON, got {:?}", other),
+    };
+
+    assert_eq!(pledged, vec![vec!["stdio".to_string(), "rpath".to_string()]]);
+    assert_eq!(applied.len(), 1);
+    assert!(rendered.contains("\"profile\": \"travel-hardened\""));
+    assert!(rendered.contains("\"ram_wipe\": \"zero-on-shutdown\""));
+    assert!(rendered.contains("\"address\": \"02:ab:cd:ef:12:34\""));
+
+    // Replay offline on a bare zero-capability sandbox host.
+    let replayed = Host::sandbox(2_000_000).replay_str(src, &trace).unwrap();
+    assert_eq!(replayed, rendered_data);
+}

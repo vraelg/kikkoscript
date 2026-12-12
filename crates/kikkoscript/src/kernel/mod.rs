@@ -53,6 +53,21 @@ pub struct ReadFile(pub String);
 #[derive(Effect, Debug, Clone, PartialEq)]
 pub struct Random(pub ());
 
+/// Capability-gated wall-clock epoch time effect (`effect Clock-Now`; invoked as
+/// `Clock-Now ()` -> `Int` milliseconds since Unix epoch). Configured via
+/// `Host::with_clock` or deterministic `Host::with_fixed_clock`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Clock-Now")]
+pub struct ClockNow(pub ());
+
+/// Capability-gated monotonic elapsed clock effect (`effect Clock-Monotonic`;
+/// invoked as `Clock-Monotonic ()` -> `Int` monotonic milliseconds since host
+/// clock initialization). Configured via `Host::with_clock` or
+/// `Host::with_fixed_clock`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Clock-Monotonic")]
+pub struct ClockMonotonic(pub ());
+
 /// Capability-gated non-blocking TCP connect effect (`effect Tcp-Open`).
 /// Configured via `Host::with_tcp_allowlist`.
 #[derive(Effect, Debug, Clone, PartialEq)]

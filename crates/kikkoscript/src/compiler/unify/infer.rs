@@ -820,9 +820,17 @@ impl Unifier {
                 None
             };
 
-            let bidirectional_union = ann_ty
-                .as_ref()
-                .is_some_and(|t| self.ty_needs_bidirectional(t));
+            let bidirectional_union = ann_ty.as_ref().is_some_and(|t| {
+                self.ty_needs_bidirectional(t)
+                    || (matches!(self.prune_ty(t), Ty::Int | Ty::Bool | Ty::String)
+                        && matches!(
+                            &expr.item,
+                            SST::Base(
+                                Base::Block(_) | Base::If(..) | Base::Match(..) | Base::List(_)
+                            ) | SST::ScopedHandle(_)
+                                | SST::ScopedRestart(_)
+                        ))
+            });
 
             // Track static module polymorphic export schemes and trait exports when `m = mod { ... }`.
             let infer_rhs_res: Result<_, Syntax> = if bidirectional_union {

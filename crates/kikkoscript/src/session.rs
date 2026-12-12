@@ -28,7 +28,7 @@ use crate::{
         symbol::SharedSymbol,
         tree::{Base, Pattern, TypeDeclBody, UseItems, AST},
     },
-    prelude::{prelude_source, std_concurrency_source, tokens_reference_std_concurrency},
+    prelude::{build_combined_std_source, prelude_source, tokens_std_needs, StdNeeds},
     vm::{
         fiber::{Fiber, ResumeSignal, Step},
         trace::Trace,
@@ -141,23 +141,40 @@ impl Session {
     }
 
     #[cfg(feature = "std")]
-    fn cached_std_concurrency_session() -> &'static Session {
+    fn cached_std_session(needs: StdNeeds) -> &'static Session {
         use std::sync::OnceLock;
-        static STD_CONC_SESSION: OnceLock<Box<Session>> = OnceLock::new();
-        STD_CONC_SESSION.get_or_init(|| {
+        static STD_SESSIONS: [OnceLock<Box<Session>>; 4] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+        ];
+        STD_SESSIONS[needs.cache_slot()].get_or_init(|| {
             let mut session = Session::with_prelude()
                 .expect("built-in prelude.kk must evaluate cleanly into Session");
-            session
-                .eval_source(std_concurrency_source(), |eff, _| {
-                    if eff.is_warning() {
-                        Ok(ResumeSignal::Value(Data::Unit))
-                    } else {
-                        Err(eff.format_unhandled())
-                    }
-                })
-                .expect("built-in std_concurrency.kk must evaluate cleanly into Session");
+            if needs.any() {
+                session
+                    .eval_source(build_combined_std_source(needs), |eff, _| {
+                        if eff.is_warning() {
+                            Ok(ResumeSignal::Value(Data::Unit))
+                        } else {
+                            Err(eff.format_unhandled())
+                        }
+                    })
+                    .expect("built-in std module must evaluate cleanly into Session");
+            }
             Box::new(session)
         })
+    }
+
+    fn loaded_std_needs(&self) -> StdNeeds {
+        match self.values.get("std") {
+            Some(Data::Record(rec)) => StdNeeds {
+                concurrency: rec.contains_key("concurrency"),
+                json: rec.contains_key("json"),
+            },
+            _ => StdNeeds::default(),
+        }
     }
 
     /// Clears all persisted values, mutable bindings, and macros.
@@ -233,8 +250,14 @@ impl Session {
 
         let expr_src = Source::source(expr);
         let expr_toks = Lexer::lex(expr_src)?;
-        if tokens_reference_std_concurrency(&expr_toks) && !self.values.contains_key("std") {
-            let std_toks = Lexer::lex(std_concurrency_source())?;
+        let req_std = tokens_std_needs(&expr_toks);
+        let cur_std = self.loaded_std_needs();
+        let combined_std = StdNeeds {
+            concurrency: req_std.concurrency || cur_std.concurrency,
+            json: req_std.json || cur_std.json,
+        };
+        if combined_std != cur_std && combined_std.any() {
+            let std_toks = Lexer::lex(build_combined_std_source(combined_std))?;
             let std_tree = Reader::read(std_toks)?;
             let (std_expanded, _) = Expander::expand_with_env(std_tree, &macro_env)?;
             let std_parsed = Parser::parse_with_symbols(std_expanded, &mut symbols)?;
@@ -292,13 +315,28 @@ impl Session {
         on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     ) -> Result<Data, SessionError> {
         let tokens = Lexer::lex(Arc::clone(&source))?;
-        if tokens_reference_std_concurrency(&tokens) && !self.values.contains_key("std") {
+        let req_std = tokens_std_needs(&tokens);
+        let cur_std = self.loaded_std_needs();
+        let target_std = StdNeeds {
+            concurrency: req_std.concurrency || cur_std.concurrency,
+            json: req_std.json || cur_std.json,
+        };
+        if target_std != cur_std && target_std.any() {
+            let std_src = build_combined_std_source(target_std);
             #[cfg(feature = "std")]
             {
-                let conc = Self::cached_std_concurrency_session();
-                if let Some(std_val) = conc.values.get("std") {
+                let cached = Self::cached_std_session(target_std);
+                if let Some(std_val) = cached.values.get("std") {
                     self.values.insert("std".to_string(), std_val.clone());
-                    self.type_history.push(std_concurrency_source());
+                    for decl in &cached.decl_sources {
+                        if !self.decl_sources.iter().any(|d| d.contents == decl.contents) {
+                            self.decl_sources.push(Arc::clone(decl));
+                        }
+                    }
+                    for (ctor, adt_name) in &cached.adt_ctors {
+                        self.adt_ctors.insert(ctor.clone(), adt_name.clone());
+                    }
+                    self.type_history.push(std_src);
                 }
             }
             #[cfg(not(feature = "std"))]
@@ -310,14 +348,8 @@ impl Session {
                         Err(eff.format_unhandled())
                     }
                 };
-                let conc_tokens = Lexer::lex(std_concurrency_source())?;
-                self.eval_tokens_inner(
-                    std_concurrency_source(),
-                    conc_tokens,
-                    None,
-                    None,
-                    &mut default_handler,
-                )?;
+                let std_tokens = Lexer::lex(Arc::clone(&std_src))?;
+                self.eval_tokens_inner(std_src, std_tokens, None, None, &mut default_handler)?;
             }
         }
         self.eval_tokens_inner(source, tokens, limits, float_spans, on_effect)

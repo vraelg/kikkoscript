@@ -34,6 +34,10 @@ pub const PRELUDE_SOURCE: &str = include_str!("prelude.kk");
 /// (`std.concurrency`), lazily loaded when a script references `std.concurrency`.
 pub const STD_CONCURRENCY_SOURCE: &str = include_str!("std_concurrency.kk");
 
+/// Source code of KikkoScript's built-in pure-KikkoScript JSON module
+/// (`std.json`), lazily loaded when a script references `std.json`.
+pub const STD_JSON_SOURCE: &str = include_str!("std_json.kk");
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
     Source::named(PRELUDE_SOURCE, "<prelude>")
@@ -45,14 +49,38 @@ pub fn std_concurrency_source() -> Arc<Source> {
     Source::named(STD_CONCURRENCY_SOURCE, "<std.concurrency>")
 }
 
-/// Returns `true` if `tokens` references `std.concurrency` (e.g.
-/// `use std.concurrency.{..}` or `std.concurrency.scope`).
-pub(crate) fn tokens_reference_std_concurrency(tokens: &Spanned<Tokens>) -> bool {
+/// Returns a [`Source`] pointing to `<std.json>` containing
+/// [`STD_JSON_SOURCE`].
+pub fn std_json_source() -> Arc<Source> {
+    Source::named(STD_JSON_SOURCE, "<std.json>")
+}
+
+/// Lazily selected built-in `std.*` submodules referenced by a script or module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct StdNeeds {
+    pub concurrency: bool,
+    pub json: bool,
+}
+
+impl StdNeeds {
+    pub(crate) fn any(self) -> bool {
+        self.concurrency || self.json
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn cache_slot(self) -> usize {
+        (usize::from(self.concurrency)) | (usize::from(self.json) << 1)
+    }
+}
+
+/// Returns `true` if `tokens` references `std.<submod>` (e.g.
+/// `use std.concurrency.{..}` or `std.json.parse`).
+fn tokens_reference_std_submod(tokens: &Spanned<Tokens>, submod: &str) -> bool {
     let toks = &tokens.item;
     for win in toks.windows(3) {
         if matches!(&win[0].item, Token::Iden(a) if a == "std")
             && matches!(&win[1].item, Token::Op(op) if op == ".")
-            && matches!(&win[2].item, Token::Iden(b) if b == "concurrency")
+            && matches!(&win[2].item, Token::Iden(b) if b == submod)
         {
             return true;
         }
@@ -60,21 +88,76 @@ pub(crate) fn tokens_reference_std_concurrency(tokens: &Spanned<Tokens>) -> bool
     false
 }
 
-fn module_references_std_concurrency(module: &Module) -> bool {
-    if module.source().contents.contains("std.concurrency") {
-        return true;
+pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
+    StdNeeds {
+        concurrency: tokens_reference_std_submod(tokens, "concurrency"),
+        json: tokens_reference_std_submod(tokens, "json"),
     }
-    module
-        .children()
-        .iter()
-        .any(module_references_std_concurrency)
 }
 
-/// Parses and caches `prelude.kk` together with `std_concurrency.kk` so
-/// scripts referencing `std.concurrency` pay zero repeated parse/expand cost.
-pub(crate) fn parse_prelude_with_std_concurrency(
+fn module_std_needs(module: &Module) -> StdNeeds {
+    let mut needs = StdNeeds {
+        concurrency: module.source().contents.contains("std.concurrency"),
+        json: module.source().contents.contains("std.json"),
+    };
+    for child in module.children() {
+        let c = module_std_needs(child);
+        needs.concurrency |= c.concurrency;
+        needs.json |= c.json;
+    }
+    needs
+}
+
+/// Splits a `std_*.kk` source into `(top_level_prefix, inner_std_mod_body)` so
+/// multiple lazily requested `std.*` submodules combine cleanly inside a single
+/// `std = mod { ... }` record with full `nested_module_schemes` support.
+fn split_std_mod_source(src: &str) -> (&str, &str) {
+    let marker = "std = mod {";
+    let start = src
+        .find(marker)
+        .expect("built-in std module must declare `std = mod { ... }`");
+    let prefix = &src[..start];
+    let after_open = &src[start + marker.len()..];
+    let end = after_open
+        .rfind('}')
+        .expect("built-in std module must close `std = mod { ... }`");
+    (prefix, &after_open[..end])
+}
+
+pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
+    if needs.concurrency && !needs.json {
+        return std_concurrency_source();
+    }
+    if needs.json && !needs.concurrency {
+        return std_json_source();
+    }
+    let (conc_pre, conc_body) = split_std_mod_source(STD_CONCURRENCY_SOURCE);
+    let (json_pre, json_body) = split_std_mod_source(STD_JSON_SOURCE);
+    let mut combined = String::with_capacity(
+        STD_CONCURRENCY_SOURCE.len() + STD_JSON_SOURCE.len() + 64,
+    );
+    combined.push_str(conc_pre);
+    combined.push('\n');
+    combined.push_str(json_pre);
+    combined.push_str("\nstd = mod {\n");
+    combined.push_str(conc_body);
+    combined.push('\n');
+    combined.push_str(json_body);
+    combined.push_str("\n}\n");
+    Source::named(&combined, "<std>")
+}
+
+/// Parses and caches `prelude.kk` together with any requested lazy `std.*`
+/// submodules so scripts referencing `std.concurrency` and/or `std.json` pay
+/// zero repeated parse/expand cost.
+pub(crate) fn parse_prelude_with_std(
+    needs: StdNeeds,
     symbols: &mut HashMap<String, SharedSymbol>,
 ) -> Result<(Vec<Spanned<AST>>, MacroModule), Syntax> {
+    if !needs.any() {
+        return parse_prelude(symbols);
+    }
+
     #[cfg(feature = "std")]
     if symbols.is_empty() {
         use std::sync::OnceLock;
@@ -83,22 +166,28 @@ pub(crate) fn parse_prelude_with_std_concurrency(
             macros: MacroModule,
             symbols: HashMap<String, SharedSymbol>,
         }
-        static CACHE: OnceLock<CachedPreludeWithStd> = OnceLock::new();
-        let cached = CACHE.get_or_init(|| {
+        static CACHES: [OnceLock<CachedPreludeWithStd>; 4] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+        ];
+        let cached = CACHES[needs.cache_slot()].get_or_init(|| {
             let mut syms = HashMap::new();
             let (mut stmts, macros) = parse_prelude(&mut syms)
                 .expect("built-in prelude.kk must always lex, expand, and parse cleanly");
-            let conc_tokens = Lexer::lex(std_concurrency_source())
-                .expect("built-in std_concurrency.kk must lex cleanly");
-            let conc_tree = Reader::read(conc_tokens)
-                .expect("built-in std_concurrency.kk must read cleanly");
-            let (conc_expanded, _) = Expander::expand_with_env(conc_tree, &macros)
-                .expect("built-in std_concurrency.kk must expand cleanly");
-            let conc_parsed = Parser::parse_with_symbols(conc_expanded, &mut syms)
-                .expect("built-in std_concurrency.kk must parse cleanly");
-            match conc_parsed.item {
+            let std_src = build_combined_std_source(needs);
+            let std_tokens =
+                Lexer::lex(std_src).expect("built-in std module must lex cleanly");
+            let std_tree =
+                Reader::read(std_tokens).expect("built-in std module must read cleanly");
+            let (std_expanded, _) = Expander::expand_with_env(std_tree, &macros)
+                .expect("built-in std module must expand cleanly");
+            let std_parsed = Parser::parse_with_symbols(std_expanded, &mut syms)
+                .expect("built-in std module must parse cleanly");
+            match std_parsed.item {
                 AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
-                other => stmts.push(Spanned::new(other, conc_parsed.span)),
+                other => stmts.push(Spanned::new(other, std_parsed.span)),
             }
             CachedPreludeWithStd {
                 stmts,
@@ -111,13 +200,14 @@ pub(crate) fn parse_prelude_with_std_concurrency(
     }
 
     let (mut stmts, macros) = parse_prelude(symbols)?;
-    let conc_tokens = Lexer::lex(std_concurrency_source())?;
-    let conc_tree = Reader::read(conc_tokens)?;
-    let (conc_expanded, _) = Expander::expand_with_env(conc_tree, &macros)?;
-    let conc_parsed = Parser::parse_with_symbols(conc_expanded, symbols)?;
-    match conc_parsed.item {
+    let std_src = build_combined_std_source(needs);
+    let std_tokens = Lexer::lex(std_src)?;
+    let std_tree = Reader::read(std_tokens)?;
+    let (std_expanded, _) = Expander::expand_with_env(std_tree, &macros)?;
+    let std_parsed = Parser::parse_with_symbols(std_expanded, symbols)?;
+    match std_parsed.item {
         AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
-        other => stmts.push(Spanned::new(other, conc_parsed.span)),
+        other => stmts.push(Spanned::new(other, std_parsed.span)),
     }
     Ok((stmts, macros))
 }
@@ -190,13 +280,15 @@ pub(crate) fn build_source_ast_with_full_options(
     global_names: &[String],
 ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
     let user_tokens = Lexer::lex(source)?;
-    let needs_concurrency = use_prelude && tokens_reference_std_concurrency(&user_tokens);
+    let std_needs = if use_prelude {
+        tokens_std_needs(&user_tokens)
+    } else {
+        StdNeeds::default()
+    };
 
     let mut symbols = HashMap::new();
-    let (mut stmts, inherited_macros) = if needs_concurrency {
-        parse_prelude_with_std_concurrency(&mut symbols)?
-    } else if use_prelude {
-        parse_prelude(&mut symbols)?
+    let (mut stmts, inherited_macros) = if use_prelude {
+        parse_prelude_with_std(std_needs, &mut symbols)?
     } else {
         (Vec::new(), MacroModule::default())
     };
@@ -239,12 +331,14 @@ pub(crate) fn build_module_ast_with_full_options(
     allow_user_macros: bool,
     global_names: &[String],
 ) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
-    let needs_concurrency = use_prelude && module_references_std_concurrency(module);
+    let std_needs = if use_prelude {
+        module_std_needs(module)
+    } else {
+        StdNeeds::default()
+    };
     let mut symbols = HashMap::new();
-    let (mut stmts, inherited_macros) = if needs_concurrency {
-        parse_prelude_with_std_concurrency(&mut symbols)?
-    } else if use_prelude {
-        parse_prelude(&mut symbols)?
+    let (mut stmts, inherited_macros) = if use_prelude {
+        parse_prelude_with_std(std_needs, &mut symbols)?
     } else {
         (Vec::new(), MacroModule::default())
     };
@@ -333,14 +427,10 @@ struct PreludeTypeBaseline {
 
 #[cfg(feature = "std")]
 #[inline(never)]
-fn build_prelude_type_baseline(with_std_concurrency: bool) -> Box<PreludeTypeBaseline> {
+fn build_prelude_type_baseline(needs: StdNeeds) -> Box<PreludeTypeBaseline> {
     let mut symbols = HashMap::new();
-    let (stmts, macros) = if with_std_concurrency {
-        parse_prelude_with_std_concurrency(&mut symbols)
-            .expect("built-in prelude + std.concurrency must parse cleanly")
-    } else {
-        parse_prelude(&mut symbols).expect("built-in prelude must parse cleanly")
-    };
+    let (stmts, macros) = parse_prelude_with_std(needs, &mut symbols)
+        .expect("built-in prelude + requested std modules must parse cleanly");
     let span = stmts
         .last()
         .map(|s| s.span.clone())
@@ -362,15 +452,15 @@ fn build_prelude_type_baseline(with_std_concurrency: bool) -> Box<PreludeTypeBas
 }
 
 #[cfg(feature = "std")]
-fn cached_prelude_type_baseline(with_std_concurrency: bool) -> &'static PreludeTypeBaseline {
+fn cached_prelude_type_baseline(needs: StdNeeds) -> &'static PreludeTypeBaseline {
     use std::sync::OnceLock;
-    if with_std_concurrency {
-        static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
-        CACHE.get_or_init(|| build_prelude_type_baseline(true))
-    } else {
-        static CACHE: OnceLock<Box<PreludeTypeBaseline>> = OnceLock::new();
-        CACHE.get_or_init(|| build_prelude_type_baseline(false))
-    }
+    static CACHES: [OnceLock<Box<PreludeTypeBaseline>>; 4] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    CACHES[needs.cache_slot()].get_or_init(|| build_prelude_type_baseline(needs))
 }
 
 /// Infers the exact polymorphic [`Scheme`](crate::common::ty::Scheme) of every
@@ -405,8 +495,8 @@ pub(crate) fn typecheck_with_prelude_and_floats(
     #[cfg(feature = "std")]
     {
         let user_tokens = Lexer::lex(source)?;
-        let needs_concurrency = tokens_reference_std_concurrency(&user_tokens);
-        let base = cached_prelude_type_baseline(needs_concurrency);
+        let std_needs = tokens_std_needs(&user_tokens);
+        let base = cached_prelude_type_baseline(std_needs);
 
         let user_tree = Reader::read(user_tokens)?;
         let (user_expanded, _) = Expander::expand_with_env(user_tree, &base.macros)?;

@@ -52,4 +52,13 @@
   1. `fuzz_smoke_4_bytecode_verifier_and_vm_never_panic` found minimal counterexample `decls = 1, ops = []` where `Fiber::drive_loop` checked `has_value_above_frame()` instead of `has_value_above_locals(decls)` at EOF, popping an uninitialized local slot and panicking at `vm/slot.rs:55`. Fixed via `Stack::has_value_above_locals`.
   2. `fuzz_smoke_6_formatter_is_crash_free_and_idempotent` found minimal counterexample `": : |"` where `format_source` glued adjacent operator tokens (`:` + `:`) into `::`, changing the re-lexed token stream on pass 2. Fixed in `format.rs::needs_space_between` by preserving separation between adjacent operator tokens.
 
-### Commit 3 — Wave 1: Minimalist Isaac-Clayton Stdlib (`kernel::Clock` + Lazy `std.json`) & Real-World Dogfooding Examples (In Progress)
+### Commit 3 — Wave 1: Minimalist Isaac-Clayton Stdlib (`kernel::Clock` + Lazy `std.json`) & Real-World Dogfooding Examples (Complete)
+- **Capability-Gated Clock (`kernel/mod.rs`, `host.rs`)**: Added `#![no_std]` `ClockNow` (`Clock-Now`) and `ClockMonotonic` (`Clock-Monotonic`) algebraic effects with `Host::with_clock()` (std wall/monotonic ms) and `Host::with_fixed_clock(epoch_ms, mono_ms)` (deterministic offline replay).
+- **Lazy Pure-`.kk` `std.json` (`crates/kikkoscript/src/std_json.kk`, `prelude.rs`, `session.rs`)**: Added RFC 8259 JSON parser, compact/pretty serializers, and typed accessors (`Json` ADT, zero `mut`, depth cap 64, O(N) `ListSlice` scanning), lazily loaded and cached only when referenced and cleanly composed with `std.concurrency` inside a single `std = mod { ... }` record.
+- **Real-World Dogfooding Examples (`examples/`, `tests/examples_dogfood.rs`)**:
+  1. `examples/config-transformer.kk` (CSV + JSON + Nix config transformer with `where` contracts and Castagna `[&]` tier dispatch).
+  2. `examples/tcp-health-cli.kk` (cooperative multi-endpoint TCP health checker combining `std.concurrency`, non-blocking TCP sockets, `Clock-Monotonic`, and `std.json`).
+  3. `examples/kikko-privacy-policy.kk` (two-layer Kikko OS privacy/security policy demonstrating typed declarative ADTs + Raku `<xdigit>` MAC-address `where` contracts + host-defined `Pledge`/`Apply-Privacy-Policy` effects + `HostBytecode` + offline `EffectTrace` replay).
+- **Ergonomic Bug Caught & Fixed During Dogfooding (`compiler/unify/{hybrid,infer}.rs`)**: `replicas: Int = match ... { | 'prod' -> tier 'prod' | ... }` previously rejected distinct singleton branch returns (`3` vs `2`) even under an explicit `: Int` annotation because `ty_needs_bidirectional` returned `false` for concrete base types (`Int`, `Bool`, `String`). Extended bidirectional `check_expr` dispatch for explicit `Int`/`Bool`/`String` annotations on control-flow/list expressions; verified against `hybrid_type_system` and `soundness_fuzzer`.
+
+### Commit 4 — Wave 2A: Macro-Expansion Provenance Traces & Live Function Redefinition in `kk repl` (In Progress)

@@ -1270,7 +1270,14 @@ impl Unifier {
                 return self.check_expr(expr, &unsealed, eff);
             }
         }
-        if !self.ty_needs_bidirectional(&exp) {
+        let allow_singleton_base_check = matches!(exp, Ty::Int | Ty::Bool | Ty::String)
+            && matches!(
+                &expr.item,
+                SST::Base(Base::Block(_) | Base::If(..) | Base::Match(..) | Base::List(_))
+                    | SST::ScopedHandle(_)
+                    | SST::ScopedRestart(_)
+            );
+        if !self.ty_needs_bidirectional(&exp) && !allow_singleton_base_check {
             let actual = self.infer(expr, eff)?;
             return self.check_subtype(&actual, &exp, &expr.span);
         }
