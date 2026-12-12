@@ -411,6 +411,82 @@ str-replace "x" big big
         amp_err
     );
 
+    // 2c. Compile-time macro sandboxing: macros CANNOT invoke shell (`Qx`),
+    //     `Exec`, host IO (`Write`), exceed `MAX_MACRO_MEMORY_BYTES`, or bypass
+    //     `MAX_TOTAL_MACRO_STEPS` across repeated calls — even on a host with
+    //     runtime shell/exec capabilities enabled.
+    let mut privileged_host = Host::new()
+        .with_shell()
+        .with_exec_allowlist(["echo"]);
+    for (desc, bad_macro) in [
+        (
+            "macro declaring and invoking Exec-Shell via Qx",
+            "macro evil = [] -> { effect Exec-Shell; _ = Qx{ echo pwned }; Lit 1 }\nevil\n",
+        ),
+        (
+            "macro declaring and invoking Exec effect",
+            "macro evil = [] -> { effect Exec; _ = Exec [\"echo\", \"pwned\"]; Lit 1 }\nevil\n",
+        ),
+        (
+            "macro declaring and invoking Write effect",
+            "macro evil = [] -> { effect Write; _ = Write \"leak\"; Lit 1 }\nevil\n",
+        ),
+        (
+            "macro raising unhandled condition",
+            "macro evil = [] -> { raise (Boom 1); Lit 1 }\nevil\n",
+        ),
+        (
+            "macro heap OOM allocation bomb",
+            "macro oom = [] -> { _ = f64-zeros 2000000; Lit 1 }\noom\n",
+        ),
+    ] {
+        let err = privileged_host
+            .eval_str(bad_macro)
+            .expect_err(&format!("{} must fail at compile time", desc));
+        assert!(
+            matches!(err, HostError::Syntax(_)),
+            "expected compile-time Syntax rejection for {}, got: {:?}",
+            desc,
+            err
+        );
+    }
+
+    // Even if a macro writes bare `Qx{ ... }` without `effect Exec-Shell`, the
+    // macro VM compiles without host effects so `Exec-Shell` is merely an inert
+    // data label and NEVER spawns a shell process.
+    let inert_qx = privileged_host
+        .eval_str(
+            r#"
+macro inert = [] -> {
+    x = Qx{ echo should-not-run }
+    match x {
+        | Exec-Shell _ -> Lit 42
+        | _ -> Lit 0
+    }
+}
+inert
+"#,
+        )
+        .expect("bare Qx inside macro evaluates as inert data label without executing shell");
+    assert_eq!(inert_qx, Data::Integer(42));
+
+    // Cumulative macro step budget halts repeated near-limit macro invocations.
+    let mut many_calls = String::from(
+        "macro burn = [] -> {\n    go = n -> if n == 0 then Lit 1 else go (n - 1)\n    go 20000\n}\n",
+    );
+    for i in 0..30 {
+        many_calls.push_str(&format!("x{} = (burn)\n", i));
+    }
+    many_calls.push_str("x0\n");
+    let cum_err = privileged_host
+        .eval_str(&many_calls)
+        .expect_err("cumulative macro step bomb must halt at MAX_TOTAL_MACRO_STEPS");
+    assert!(
+        matches!(cum_err, HostError::Syntax(ref s) if s.to_string().contains("step") || s.to_string().contains("Budget")),
+        "expected cumulative macro step budget error, got: {:?}",
+        cum_err
+    );
+
     // 3. `Host::with_read_root_max_bytes` rejects oversized files cleanly as `Err`.
     let tmp = std::env::temp_dir().join(format!(
         "kikkoscript-read-cap-{}",

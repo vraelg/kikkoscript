@@ -182,6 +182,11 @@ impl Fiber {
         self
     }
 
+    /// Returns the remaining instruction step budget, if one was configured.
+    pub fn remaining_step_budget(&self) -> Option<usize> {
+        self.step_budget
+    }
+
     /// Configures an optional cumulative heap allocation budget (in bytes) for
     /// this [`Fiber`]. Guards against exponential string/list/map OOM bombs
     /// that can allocate gigabytes within a tiny instruction step budget.
@@ -331,11 +336,34 @@ impl Fiber {
         step_budget: usize,
         memory_budget: usize,
     ) -> Result<Data, Trace> {
-        Fiber::init_call(callee, arg, call_span)
+        Self::call_closure_bounded_with_steps(
+            callee,
+            arg,
+            call_span,
+            max_frames,
+            step_budget,
+            memory_budget,
+        )
+        .map(|(val, _)| val)
+    }
+
+    /// Invokes `callee` with `arg` under strict frame, step, and memory caps,
+    /// returning both the result value and the number of VM steps consumed.
+    pub fn call_closure_bounded_with_steps(
+        callee: Closure,
+        arg: Data,
+        call_span: Span,
+        max_frames: usize,
+        step_budget: usize,
+        memory_budget: usize,
+    ) -> Result<(Data, usize), Trace> {
+        let mut fiber = Fiber::init_call(callee, arg, call_span)
             .with_max_frames(max_frames)
             .with_step_budget(step_budget)
-            .with_memory_budget(memory_budget)
-            .eval()
+            .with_memory_budget(memory_budget);
+        let val = fiber.eval()?;
+        let used = step_budget.saturating_sub(fiber.remaining_step_budget().unwrap_or(0));
+        Ok((val, used))
     }
 
     /// Advances to the next instruction.

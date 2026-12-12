@@ -1440,4 +1440,104 @@ handle (Ask 1e0) {
     assert_eq!(host.eval_str(dec_handle).unwrap(), Data::Integer(42));
 }
 
+#[test]
+fn quote_automatic_module_qualification_and_hygiene() {
+    use kikkoscript::{compile_module_with_prelude_checked, compile_with_prelude_checked, run};
+
+    // 1. Inline module, nested module, aliased module, caller shadowing immunity,
+    //    same-module self-invocation, and module-scoped `effect` auto-qualification.
+    let src = r#"
+math-mac = mod {
+    scale = n -> n * 2
+    offset = 1
+    effect Ask-Bias
+
+    macro affine = [e] -> quote {
+        tmp = scale ($e)
+        tmp + offset
+    }
+
+    macro ask-biased = [e] -> quote {
+        scale ($e) + Ask-Bias ()
+    }
+
+    # Same-module invocation stays unqualified (`scale` / `offset` directly in scope)
+    inside = affine 5
+}
+
+outer = mod {
+    inner = mod {
+        triple = x -> x * 3
+        macro trip-plus = [x] -> quote { triple ($x) + 1 }
+    }
+}
+
+use math-mac.{affine, ask-biased}
+use outer.inner.{trip-plus}
+
+alias = math-mac
+use alias.{affine: aliased-affine}
+
+# Caller defines conflicting `scale`, `offset`, and `tmp` — macro MUST still call
+# `math-mac.scale` and `math-mac.offset`, while caller's `$e` evaluates caller's `scale`
+scale = 20
+offset = 999
+tmp = 777
+
+r1 = affine 20
+r2 = affine scale
+r3 = aliased-affine 10
+r4 = trip-plus 13
+r5 = handle (ask-biased 15) {
+    | math-mac.Ask-Bias () -> resume 12
+}
+
+(math-mac.inside, r1, r2, r3, r4, r5, tmp, offset)
+"#;
+    let (closure, ty) = compile_with_prelude_checked(Source::source(src))
+        .expect("module-qualified quote macros must type-check cleanly");
+    assert_eq!(ty.to_string(), "(Int, Int, Int, Int, Int, Int, Int, Int)");
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            Data::Integer(11),  // math-mac.inside: 5 * 2 + 1
+            Data::Integer(41),  // affine 20: 20 * 2 + 1
+            Data::Integer(41),  // affine scale (caller scale=20): 20 * 2 + 1
+            Data::Integer(21),  // aliased-affine 10: 10 * 2 + 1
+            Data::Integer(40),  // trip-plus 13: 13 * 3 + 1
+            Data::Integer(42),  // ask-biased 15 + Ask-Bias (12): 30 + 12
+            Data::Integer(777), // caller tmp untouched
+            Data::Integer(999), // caller offset untouched
+        ])
+    );
+
+    // 2. Multi-file module tree: `src/utils.kk` defines helper + macro; `src/main.kk`
+    //    imports ONLY the macro and never imports the helper.
+    let utils_mod = Module::from_parts(
+        Source::new(
+            r#"
+double-it = x -> x * 2
+macro wrap-double = [v] -> quote { double-it ($v) + 2 }
+"#,
+            &PathBuf::from("src/utils.kk"),
+        ),
+        vec![],
+    );
+    let main_mod = Module::from_parts(
+        Source::new(
+            r#"
+use utils.{wrap-double}
+double-it = 20
+wrap-double double-it
+"#,
+            &PathBuf::from("src/main.kk"),
+        ),
+        vec![utils_mod],
+    );
+    let (pkg_cl, pkg_ty) = compile_module_with_prelude_checked(&main_mod)
+        .expect("cross-file auto-qualified macro must compile and type-check");
+    assert_eq!(pkg_ty.to_string(), "Int");
+    assert_eq!(run(pkg_cl).unwrap(), Data::Integer(42));
+}
+
 

@@ -38,6 +38,8 @@
 //! `name` in a defining macro `defconst answer 42`) bind intentionally in the
 //! caller's scope.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::{
     common::{closure::Closure, data::Data, lit::Lit, span::Span, Spanned},
     compat::*,
@@ -46,9 +48,15 @@ use crate::{
     vm::fiber::Fiber,
 };
 
+static NEXT_MACRO_MODULE_ID: AtomicUsize = AtomicUsize::new(1);
+
+fn fresh_module_id() -> usize {
+    NEXT_MACRO_MODULE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Maximum nested macro expansion depth before failing with a compile error.
 const MAX_EXPANSION_DEPTH: usize = 64;
-/// Maximum total macro invocations per compilation unit (stops macro-bomb loops).
+/// Maximum total macro definitions and invocations per compilation unit.
 const MAX_TOTAL_EXPANSIONS: usize = 4_096;
 /// Maximum AST/token nodes decoded from a single macro result (stops DAG amplification).
 const MAX_DECODED_NODES: usize = 100_000;
@@ -59,19 +67,22 @@ const MAX_MACRO_FRAMES: usize = 256;
 /// Maximum VM instruction steps permitted per macro invocation (prevents
 /// compile-time infinite-loop DoS in `Host::sandbox`).
 const MAX_MACRO_STEPS: usize = 250_000;
+/// Maximum cumulative VM instruction steps across all macro definitions and
+/// invocations within a single compilation unit.
+const MAX_TOTAL_MACRO_STEPS: usize = 2_000_000;
 /// Maximum cumulative heap allocation bytes permitted per macro invocation.
 const MAX_MACRO_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Intermediate expanded token tree carrying provenance (`is_macro_origin`) on
-/// every identifier so hygiene can distinguish caller-supplied identifiers from
-/// macro-synthesized temporaries even when both share the same spelling.
+/// every identifier and label so hygiene can distinguish caller-supplied tokens
+/// from macro-synthesized temporaries and module-qualified helper references.
 #[derive(Debug, Clone)]
 enum RawKind {
     Block(Vec<Spanned<Vec<RawTree>>>),
     List(Vec<RawTree>),
     Form(Vec<RawTree>),
     Iden { name: String, is_macro_origin: bool },
-    Label(String),
+    Label { name: String, is_macro_origin: bool },
     Op(String),
     Lit(Lit),
 }
@@ -82,12 +93,27 @@ struct RawTree {
     span: Span,
 }
 
+/// A compiled compile-time macro together with its defining-module metadata for
+/// Clojure-style automatic module qualification of free helper references.
+#[derive(Debug, Clone)]
+pub struct MacroEntry {
+    pub closure: Closure,
+    /// Runtime bindings (`name = ...`, `mut`, `effect`, `trait` methods, `use`)
+    /// exported by the macro's defining module.
+    pub def_module_exports: Arc<HashSet<String>>,
+    /// Unique identifier of the defining module (`0` for non-module top-level).
+    pub def_module_id: usize,
+    /// Dotted module path visible at the call site (e.g. `["math"]` or
+    /// `["outer", "inner"]`), populated when imported via `use`.
+    pub qualify_path: Vec<String>,
+}
+
 /// Compile-time macro exports produced by a `mod { ... }` block, a file module
 /// (`foo.kk` / `bar/main.kk`), or a prelude/REPL environment.
 #[derive(Debug, Clone, Default)]
 pub struct MacroModule {
     /// Macros directly declared at top level (`macro name = ...`).
-    pub macros: HashMap<String, Closure>,
+    pub macros: HashMap<String, MacroEntry>,
     /// Nested submodules exporting macros (`m = mod { ... }` or child `.kk` files).
     pub submodules: HashMap<String, MacroModule>,
 }
@@ -108,13 +134,18 @@ impl MacroModule {
 
 pub struct Expander {
     /// Stack of lexically scoped macro definitions (`macro name = fn`).
-    scopes: Vec<HashMap<String, Closure>>,
+    scopes: Vec<HashMap<String, MacroEntry>>,
     /// Stack of lexically scoped module macro tables (`m = mod { ... }` / siblings).
     module_scopes: Vec<HashMap<String, MacroModule>>,
+    /// Active defining-module stack `(module_id, runtime_exports)` for automatic
+    /// module qualification of free macro-origin references inside `quote`.
+    module_stack: Vec<(usize, Arc<HashSet<String>>)>,
     /// Monotonic counter tagging each macro expansion for hygienic renaming.
     next_expansion_id: usize,
-    /// Cumulative number of macro invocations executed in this compilation.
+    /// Cumulative number of macro definitions and invocations in this compilation.
     total_expansions: usize,
+    /// Remaining cumulative VM instruction step budget across all macro work.
+    remaining_total_steps: usize,
     /// Current structural tree recursion depth.
     tree_depth: usize,
 }
@@ -133,18 +164,47 @@ impl Expander {
         token_tree: Spanned<TokenTree>,
         env: &MacroModule,
     ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
+        Self::expand_with_env_impl(token_tree, env, false)
+    }
+
+    /// Expands a file module's `token_tree` with automatic module-export
+    /// tracking so macros exported from the file module auto-qualify references
+    /// to sibling helpers when invoked in importing modules.
+    pub fn expand_module_with_env(
+        token_tree: Spanned<TokenTree>,
+        env: &MacroModule,
+    ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
+        Self::expand_with_env_impl(token_tree, env, true)
+    }
+
+    fn expand_with_env_impl(
+        token_tree: Spanned<TokenTree>,
+        env: &MacroModule,
+        as_module: bool,
+    ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
         let mut expander = Expander {
             scopes: vec![env.macros.clone()],
             module_scopes: vec![env.submodules.clone()],
+            module_stack: Vec::new(),
             next_expansion_id: 1,
             total_expansions: 0,
+            remaining_total_steps: MAX_TOTAL_MACRO_STEPS,
             tree_depth: 0,
         };
 
         let Spanned { item, span } = token_tree;
         match item {
             TokenTree::Block(lines) => {
-                let (expanded, exported) = expander.expand_scoped_block(lines, span, 0)?;
+                let (expanded, exported) = if as_module {
+                    let mod_id = fresh_module_id();
+                    let exports = Arc::new(collect_module_runtime_exports(&lines));
+                    expander.module_stack.push((mod_id, exports));
+                    let res = expander.expand_scoped_block(lines, span, 0);
+                    expander.module_stack.pop();
+                    res?
+                } else {
+                    expander.expand_scoped_block(lines, span, 0)?
+                };
                 Ok((expanded, exported))
             }
             other => {
@@ -154,10 +214,10 @@ impl Expander {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<Closure> {
+    fn lookup(&self, name: &str) -> Option<MacroEntry> {
         for scope in self.scopes.iter().rev() {
-            if let Some(closure) = scope.get(name) {
-                return Some(closure.clone());
+            if let Some(entry) = scope.get(name) {
+                return Some(entry.clone());
             }
         }
         None
@@ -172,11 +232,11 @@ impl Expander {
         None
     }
 
-    fn define(&mut self, name: String, closure: Closure) {
+    fn define(&mut self, name: String, entry: MacroEntry) {
         self.scopes
             .last_mut()
             .expect("expander always has at least one macro scope")
-            .insert(name, closure);
+            .insert(name, entry);
     }
 
     fn define_module(&mut self, name: String, module: MacroModule) {
@@ -295,8 +355,13 @@ impl Expander {
                         TokenTree::Block(ls) => ls,
                         _ => unreachable!(),
                     };
-                    let (expanded_block, exported) =
-                        self.expand_scoped_block(inner_lines, block_tok.span, depth)?;
+                    let mod_id = fresh_module_id();
+                    let exports = Arc::new(collect_module_runtime_exports(&inner_lines));
+                    self.module_stack.push((mod_id, exports));
+                    let expanded_res =
+                        self.expand_scoped_block(inner_lines, block_tok.span, depth);
+                    self.module_stack.pop();
+                    let (expanded_block, exported) = expanded_res?;
                     if !exported.is_empty() {
                         self.define_module(mod_name, exported);
                     }
@@ -308,14 +373,13 @@ impl Expander {
                 }
             }
 
-            // `<alias> = <known_mod>`: propagate compile-time module macro exports across aliases.
-            if tokens.len() == 3
+            // `<alias> = <known_mod>[.<sub1>...]` — propagate compile-time module
+            // macro exports across aliases (`alias = m` or `alias = outer.inner`).
+            if tokens.len() >= 3
                 && matches!(&tokens[1].item, TokenTree::Op(op) if op == "=")
             {
-                if let (TokenTree::Iden(alias), TokenTree::Iden(src)) =
-                    (&tokens[0].item, &tokens[2].item)
-                {
-                    if let Some(m) = self.lookup_module(src) {
+                if let TokenTree::Iden(alias) = &tokens[0].item {
+                    if let Some(m) = self.resolve_module_path_expr(&tokens[2..]) {
                         self.define_module(alias.clone(), m);
                     }
                 }
@@ -352,6 +416,31 @@ impl Expander {
         }
 
         Ok(Spanned::new(TokenTree::Block(out_lines), block_span))
+    }
+
+    /// Resolves a dotted module expression (`m` or `outer.inner`) against the
+    /// active compile-time `module_scopes` table.
+    fn resolve_module_path_expr(&self, expr: &[Spanned<TokenTree>]) -> Option<MacroModule> {
+        let root_name = match &expr.first()?.item {
+            TokenTree::Iden(s) | TokenTree::Label(s) => s,
+            _ => return None,
+        };
+        let root = self.lookup_module(root_name)?;
+        let mut path = Vec::new();
+        let mut idx = 1;
+        while idx < expr.len() {
+            if idx + 1 >= expr.len()
+                || !matches!(&expr[idx].item, TokenTree::Op(op) if op == ".")
+            {
+                return None;
+            }
+            match &expr[idx + 1].item {
+                TokenTree::Iden(s) | TokenTree::Label(s) => path.push(s.clone()),
+                _ => return None,
+            }
+            idx += 2;
+        }
+        root.lookup_path(&path).cloned()
     }
 
     /// Processes a `use <root>[.<seg>]*.(<item> | { ... })` line during macro
@@ -431,13 +520,20 @@ impl Expander {
                 }
             }
 
+            let mut qualify_path = Vec::with_capacity(1 + path.len());
+            qualify_path.push(root_name.clone());
+            qualify_path.extend(path.iter().cloned());
+
             // Wildcard `use m.{..}`: import all compile-time macros & submodules,
             // and keep the `use` line so `Hoister` imports all runtime exports too.
             if entries.len() == 1
                 && entries[0].len() == 1
                 && matches!(&entries[0][0].item, TokenTree::Op(op) if op == "..")
             {
-                for (k, v) in target_mod.macros {
+                for (k, mut v) in target_mod.macros {
+                    if v.qualify_path.is_empty() {
+                        v.qualify_path = qualify_path.clone();
+                    }
                     self.define(k, v);
                 }
                 for (k, sub) in target_mod.submodules {
@@ -471,7 +567,11 @@ impl Expander {
 
                 if let Some((orig, local)) = parsed_entry {
                     if let Some(mac) = target_mod.macros.get(&orig) {
-                        self.define(local, mac.clone());
+                        let mut imported = mac.clone();
+                        if imported.qualify_path.is_empty() {
+                            imported.qualify_path = qualify_path.clone();
+                        }
+                        self.define(local, imported);
                         imported_any_macro = true;
                         continue;
                     }
@@ -505,7 +605,14 @@ impl Expander {
                 return Ok(Some(tokens));
             };
             if let Some(mac) = target_mod.macros.get(&leaf) {
-                self.define(leaf, mac.clone());
+                let mut imported = mac.clone();
+                if imported.qualify_path.is_empty() {
+                    let mut qualify_path = Vec::with_capacity(1 + path.len());
+                    qualify_path.push(root_name);
+                    qualify_path.extend(path);
+                    imported.qualify_path = qualify_path;
+                }
+                self.define(leaf, imported);
                 return Ok(None);
             }
             if let Some(sub) = target_mod.submodules.get(&leaf) {
@@ -734,22 +841,57 @@ impl Expander {
         );
         let expanded_rhs = self.walk(rhs_block, depth)?;
 
+        self.total_expansions += 1;
+        if self.total_expansions > MAX_TOTAL_EXPANSIONS {
+            return Err(Syntax::error(
+                &format!(
+                    "Macro expansion limit ({}) exceeded while defining `{}`",
+                    MAX_TOTAL_EXPANSIONS, name
+                ),
+                line_span,
+            ));
+        }
+        let step_budget = self.remaining_total_steps.min(MAX_MACRO_STEPS);
+        if step_budget == 0 {
+            return Err(Syntax::error(
+                &format!(
+                    "Cumulative macro step budget ({}) exceeded while defining `{}`",
+                    MAX_TOTAL_MACRO_STEPS, name
+                ),
+                line_span,
+            ));
+        }
+
         let lambda = compile_token_tree(expanded_rhs)?;
-        let evaluated = Fiber::init(Closure::wrap(lambda))
+        let mut fiber = Fiber::init(Closure::wrap(lambda))
             .with_max_frames(MAX_MACRO_FRAMES)
-            .with_step_budget(MAX_MACRO_STEPS)
-            .with_memory_budget(MAX_MACRO_MEMORY_BYTES)
-            .eval()
-            .map_err(|trace| {
-                Syntax::error(
-                    &format!("Error while evaluating macro `{}` definition:\n{}", name, trace),
-                    &rhs_span,
-                )
-            })?;
+            .with_step_budget(step_budget)
+            .with_memory_budget(MAX_MACRO_MEMORY_BYTES);
+        let evaluated = fiber.eval().map_err(|trace| {
+            Syntax::error(
+                &format!("Error while evaluating macro `{}` definition:\n{}", name, trace),
+                &rhs_span,
+            )
+        })?;
+        let used_steps = step_budget.saturating_sub(fiber.remaining_step_budget().unwrap_or(0));
+        self.remaining_total_steps = self.remaining_total_steps.saturating_sub(used_steps);
 
         match evaluated {
             Data::Closure(closure) => {
-                self.define(name, *closure);
+                let (def_module_id, def_module_exports) = self
+                    .module_stack
+                    .last()
+                    .map(|(id, ex)| (*id, Arc::clone(ex)))
+                    .unwrap_or_else(|| (0, Arc::new(HashSet::new())));
+                self.define(
+                    name,
+                    MacroEntry {
+                        closure: *closure,
+                        def_module_exports,
+                        def_module_id,
+                        qualify_path: Vec::new(),
+                    },
+                );
                 Ok(())
             }
             other => Err(Syntax::error(
@@ -765,7 +907,7 @@ impl Expander {
     fn invoke_macro(
         &mut self,
         name: &str,
-        macro_fn: Closure,
+        macro_entry: MacroEntry,
         args: &[Spanned<TokenTree>],
         call_span: &Span,
         depth: usize,
@@ -789,6 +931,16 @@ impl Expander {
                 call_span,
             ));
         }
+        let step_budget = self.remaining_total_steps.min(MAX_MACRO_STEPS);
+        if step_budget == 0 {
+            return Err(Syntax::error(
+                &format!(
+                    "Cumulative macro step budget ({}) exceeded while expanding `{}`",
+                    MAX_TOTAL_MACRO_STEPS, name
+                ),
+                call_span,
+            ));
+        }
 
         let mut span_table: Vec<Span> = Vec::new();
         let encoded_args = Data::list(
@@ -797,12 +949,12 @@ impl Expander {
                 .collect(),
         );
 
-        let result_data = Fiber::call_closure_bounded(
-            macro_fn,
+        let (result_data, used_steps) = Fiber::call_closure_bounded_with_steps(
+            macro_entry.closure,
             encoded_args,
             call_span.clone(),
             MAX_MACRO_FRAMES,
-            MAX_MACRO_STEPS,
+            step_budget,
             MAX_MACRO_MEMORY_BYTES,
         )
         .map_err(|trace| {
@@ -811,6 +963,7 @@ impl Expander {
                 call_span,
             )
         })?;
+        self.remaining_total_steps = self.remaining_total_steps.saturating_sub(used_steps);
 
         let mut remaining_nodes = MAX_DECODED_NODES;
         let raw = decode_raw_tree(
@@ -826,7 +979,20 @@ impl Expander {
 
         let mut binders = HashSet::new();
         collect_macro_binders(&raw, &mut binders);
-        Ok(apply_hygiene(raw, &binders, expansion_id, false))
+
+        let current_mod_id = self.module_stack.last().map(|(id, _)| *id).unwrap_or(0);
+        let qualify = if !macro_entry.qualify_path.is_empty()
+            && !macro_entry.def_module_exports.is_empty()
+            && macro_entry.def_module_id != current_mod_id
+        {
+            Some((
+                macro_entry.qualify_path.as_slice(),
+                macro_entry.def_module_exports.as_ref(),
+            ))
+        } else {
+            None
+        };
+        Ok(apply_hygiene(raw, &binders, expansion_id, false, qualify))
     }
 }
 
@@ -1057,7 +1223,10 @@ fn decode_raw_tree(
                 },
                 "Label" => match inner {
                     Data::String(name) => Ok(RawTree {
-                        kind: RawKind::Label(name.into_string()),
+                        kind: RawKind::Label {
+                            name: name.into_string(),
+                            is_macro_origin: !is_caller_origin,
+                        },
                         span: call_span.clone(),
                     }),
                     other => Err(Syntax::error(
@@ -1192,7 +1361,10 @@ fn collect_macro_binders(tree: &RawTree, binders: &mut HashSet<String>) {
         RawKind::Form(items) => {
             collect_binders_in_seq(items, binders);
         }
-        RawKind::Iden { .. } | RawKind::Label(_) | RawKind::Op(_) | RawKind::Lit(_) => {}
+        RawKind::Iden { .. }
+        | RawKind::Label { .. }
+        | RawKind::Op(_)
+        | RawKind::Lit(_) => {}
     }
 }
 
@@ -1294,11 +1466,195 @@ fn find_op(seq: &[RawTree], target: &str) -> Option<usize> {
         .position(|tok| matches!(&tok.kind, RawKind::Op(op) if op == target))
 }
 
+/// Collects top-level runtime exports (`name = ...`, `mut name = ...`,
+/// `effect Name`, `trait` method names, and `use` bindings) declared in a
+/// module block so macros defined in the module can automatically qualify
+/// free helper references when expanded in importing scopes.
+fn collect_module_runtime_exports(lines: &[Spanned<TokenTrees>]) -> HashSet<String> {
+    let mut exports = HashSet::new();
+    for line in lines {
+        let toks = &line.item;
+        if toks.is_empty() {
+            continue;
+        }
+        match &toks[0].item {
+            TokenTree::Iden(kw) if matches!(kw.as_str(), "macro" | "type" | "opaque" | "impl") => {
+                continue;
+            }
+            TokenTree::Iden(kw) if kw == "effect" => {
+                if let Some(TokenTree::Label(eff_name)) = toks.get(1).map(|t| &t.item) {
+                    exports.insert(eff_name.clone());
+                }
+                continue;
+            }
+            TokenTree::Iden(kw) if kw == "trait" => {
+                if let Some(TokenTree::Block(method_lines)) = toks.last().map(|t| &t.item) {
+                    for mline in method_lines {
+                        if mline.item.len() >= 2
+                            && matches!(&mline.item[1].item, TokenTree::Op(op) if op == ":")
+                        {
+                            if let TokenTree::Iden(mname) = &mline.item[0].item {
+                                exports.insert(mname.clone());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            TokenTree::Iden(kw) if kw == "use" => {
+                if let Some(TokenTree::Block(use_lines)) = toks.last().map(|t| &t.item) {
+                    for uline in use_lines {
+                        let mut start = 0;
+                        let mut parts: Vec<&[Spanned<TokenTree>]> = Vec::new();
+                        for (i, t) in uline.item.iter().enumerate() {
+                            if matches!(&t.item, TokenTree::Op(op) if op == ",") {
+                                if i > start {
+                                    parts.push(&uline.item[start..i]);
+                                }
+                                start = i + 1;
+                            }
+                        }
+                        if start < uline.item.len() {
+                            parts.push(&uline.item[start..]);
+                        }
+                        for entry in parts {
+                            match entry {
+                                [tok] => match &tok.item {
+                                    TokenTree::Iden(s) | TokenTree::Label(s) => {
+                                        exports.insert(s.clone());
+                                    }
+                                    _ => {}
+                                },
+                                [_, colon, alias]
+                                    if matches!(&colon.item, TokenTree::Op(op) if op == ":") =>
+                                {
+                                    match &alias.item {
+                                        TokenTree::Iden(a) | TokenTree::Label(a) => {
+                                            exports.insert(a.clone());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if let Some(last) = toks.last() {
+                    match &last.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => {
+                            exports.insert(s.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let start = if matches!(&toks[0].item, TokenTree::Iden(kw) if kw == "mut") {
+            1
+        } else {
+            0
+        };
+        if let Some(eq_rel) = toks[start..]
+            .iter()
+            .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "="))
+        {
+            collect_surface_pat_names(&toks[start..start + eq_rel], &mut exports);
+        }
+    }
+    exports
+}
+
+fn collect_surface_pat_names(pat: &[Spanned<TokenTree>], out: &mut HashSet<String>) {
+    let mut skip_type = false;
+    for tok in pat {
+        if matches!(&tok.item, TokenTree::Op(op) if op == ":") {
+            skip_type = true;
+            continue;
+        }
+        if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+            skip_type = false;
+            continue;
+        }
+        if skip_type {
+            continue;
+        }
+        match &tok.item {
+            TokenTree::Iden(name) if !is_non_renameable(name) => {
+                out.insert(name.clone());
+            }
+            TokenTree::Form(inner) | TokenTree::List(inner) => {
+                collect_surface_pat_names(inner, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn is_record_update_lines(lines: &[Spanned<Vec<RawTree>>]) -> bool {
     lines
         .first()
         .and_then(|l| l.item.first())
         .is_some_and(|t| matches!(&t.kind, RawKind::Op(op) if op == ".."))
+}
+
+fn is_record_literal_lines(lines: &[Spanned<Vec<RawTree>>]) -> bool {
+    if lines.is_empty() {
+        return false;
+    }
+    let mut saw_explicit = false;
+    for line in lines {
+        let mut start = 0;
+        let mut entries: Vec<&[RawTree]> = Vec::new();
+        for (idx, tok) in line.item.iter().enumerate() {
+            if matches!(&tok.kind, RawKind::Op(op) if op == ",") {
+                if idx > start {
+                    entries.push(&line.item[start..idx]);
+                }
+                start = idx + 1;
+            }
+        }
+        if start < line.item.len() {
+            entries.push(&line.item[start..]);
+        }
+        for entry in entries {
+            let explicit = entry.len() >= 3
+                && matches!(entry[0].kind, RawKind::Iden { .. } | RawKind::Label { .. })
+                && matches!(&entry[1].kind, RawKind::Op(op) if op == ":")
+                && !entry[2..]
+                    .iter()
+                    .any(|t| matches!(&t.kind, RawKind::Op(op) if op == "=" || op == ":="));
+            let punned = entry.len() == 1
+                && matches!(&entry[0].kind, RawKind::Iden { name, .. } if !is_non_renameable(name));
+            if explicit {
+                saw_explicit = true;
+            } else if !punned {
+                return false;
+            }
+        }
+    }
+    saw_explicit
+}
+
+fn build_qualified_tokens(
+    path: &[String],
+    leaf: String,
+    is_label: bool,
+    span: &Span,
+) -> Vec<Spanned<TokenTree>> {
+    let mut toks = Vec::with_capacity(path.len() * 2 + 1);
+    for seg in path {
+        toks.push(Spanned::new(TokenTree::Iden(seg.clone()), span.clone()));
+        toks.push(Spanned::new(TokenTree::Op(".".to_string()), span.clone()));
+    }
+    let leaf_tok = if is_label {
+        TokenTree::Label(leaf)
+    } else {
+        TokenTree::Iden(leaf)
+    };
+    toks.push(Spanned::new(leaf_tok, span.clone()));
+    toks
 }
 
 fn collect_pattern_binders(
@@ -1351,22 +1707,26 @@ fn collect_pattern_binders(
 }
 
 /// Applies hygienic renaming to macro-origin occurrences of identifiers in
-/// `binders` and converts the [`RawTree`] back into a [`Spanned<TokenTree>`].
+/// `binders`, automatically qualifies free module-export references when
+/// `qualify` is present, and converts the [`RawTree`] back into a
+/// [`Spanned<TokenTree>`].
 fn apply_hygiene(
     tree: RawTree,
     binders: &HashSet<String>,
     expansion_id: usize,
     in_pattern: bool,
+    qualify: Option<(&[String], &HashSet<String>)>,
 ) -> Spanned<TokenTree> {
     let span = tree.span;
     let item = match tree.kind {
         RawKind::Block(lines) => {
-            if in_pattern || is_record_update_lines(&lines) {
+            if in_pattern || is_record_update_lines(&lines) || is_record_literal_lines(&lines) {
                 TokenTree::Block(apply_hygiene_record_block(
                     lines,
                     binders,
                     expansion_id,
                     in_pattern,
+                    qualify,
                 ))
             } else {
                 let new_lines = lines
@@ -1374,7 +1734,7 @@ fn apply_hygiene(
                     .map(|line| {
                         let lspan = line.span;
                         Spanned::new(
-                            apply_hygiene_seq(line.item, binders, expansion_id, false),
+                            apply_hygiene_seq(line.item, binders, expansion_id, false, qualify),
                             lspan,
                         )
                     })
@@ -1382,39 +1742,67 @@ fn apply_hygiene(
                 TokenTree::Block(new_lines)
             }
         }
-        RawKind::List(items) => {
-            TokenTree::List(apply_hygiene_seq(items, binders, expansion_id, in_pattern))
-        }
-        RawKind::Form(items) => {
-            TokenTree::Form(apply_hygiene_seq(items, binders, expansion_id, in_pattern))
-        }
+        RawKind::List(items) => TokenTree::List(apply_hygiene_seq(
+            items,
+            binders,
+            expansion_id,
+            in_pattern,
+            qualify,
+        )),
+        RawKind::Form(items) => TokenTree::Form(apply_hygiene_seq(
+            items,
+            binders,
+            expansion_id,
+            in_pattern,
+            qualify,
+        )),
         RawKind::Iden {
             name,
             is_macro_origin,
         } => {
-            let final_name = if is_macro_origin && binders.contains(&name) {
-                format!("{}#m{}", name, expansion_id)
+            if is_macro_origin && binders.contains(&name) {
+                TokenTree::Iden(format!("{}#m{}", name, expansion_id))
+            } else if is_macro_origin
+                && !in_pattern
+                && qualify.is_some_and(|(_, exports)| exports.contains(&name))
+            {
+                let (path, _) = qualify.unwrap();
+                TokenTree::Form(build_qualified_tokens(path, name, false, &span))
             } else {
-                name
-            };
-            TokenTree::Iden(final_name)
+                TokenTree::Iden(name)
+            }
         }
-        RawKind::Label(name) => TokenTree::Label(name),
+        RawKind::Label {
+            name,
+            is_macro_origin,
+        } => {
+            if is_macro_origin
+                && !in_pattern
+                && qualify.is_some_and(|(_, exports)| exports.contains(&name))
+            {
+                let (path, _) = qualify.unwrap();
+                TokenTree::Form(build_qualified_tokens(path, name, true, &span))
+            } else {
+                TokenTree::Label(name)
+            }
+        }
         RawKind::Op(op) => TokenTree::Op(op),
         RawKind::Lit(lit) => TokenTree::Lit(lit),
     };
     Spanned::new(item, span)
 }
 
-/// Hygienically renames a record pattern (`{ target, a: b }`) or record update
-/// (`{ ..base, target }`) block: bare punned macro-origin identifiers `target`
-/// expand into `target: target#mN` so the structural field name `"target"` is
-/// preserved while the local binding / value reference is hygienically renamed.
+/// Hygienically renames a record pattern (`{ target, a: b }`), record literal
+/// (`{ key: val, helper }`), or record update (`{ ..base, target }`) block:
+/// explicit keys before `:` are preserved verbatim, while bare punned
+/// macro-origin identifiers expand into `name: name#mN` (for local binders) or
+/// `name: mod.name` (for qualified module helpers).
 fn apply_hygiene_record_block(
     lines: Vec<Spanned<Vec<RawTree>>>,
     binders: &HashSet<String>,
     expansion_id: usize,
     in_pattern: bool,
+    qualify: Option<(&[String], &HashSet<String>)>,
 ) -> Vec<Spanned<Vec<Spanned<TokenTree>>>> {
     lines
         .into_iter()
@@ -1456,9 +1844,48 @@ fn apply_hygiene_record_block(
                             ));
                             continue;
                         }
+                        if !in_pattern
+                            && qualify.is_some_and(|(_, exports)| exports.contains(name))
+                        {
+                            let (path, _) = qualify.unwrap();
+                            let sp = entry[0].span.clone();
+                            out.push(Spanned::new(TokenTree::Iden(name.clone()), sp.clone()));
+                            out.push(Spanned::new(TokenTree::Op(":".to_string()), sp.clone()));
+                            out.extend(build_qualified_tokens(path, name.clone(), false, &sp));
+                            continue;
+                        }
                     }
                 }
-                out.extend(apply_hygiene_seq(entry, binders, expansion_id, in_pattern));
+                if entry.len() >= 3
+                    && matches!(entry[0].kind, RawKind::Iden { .. } | RawKind::Label { .. })
+                    && matches!(&entry[1].kind, RawKind::Op(op) if op == ":")
+                {
+                    let mut iter = entry.into_iter();
+                    let key_tok = iter.next().unwrap();
+                    let colon_tok = iter.next().unwrap();
+                    let key_tt = match key_tok.kind {
+                        RawKind::Iden { name, .. } => TokenTree::Iden(name),
+                        RawKind::Label { name, .. } => TokenTree::Label(name),
+                        _ => unreachable!(),
+                    };
+                    out.push(Spanned::new(key_tt, key_tok.span));
+                    out.push(Spanned::new(TokenTree::Op(":".to_string()), colon_tok.span));
+                    out.extend(apply_hygiene_seq(
+                        iter.collect(),
+                        binders,
+                        expansion_id,
+                        in_pattern,
+                        qualify,
+                    ));
+                    continue;
+                }
+                out.extend(apply_hygiene_seq(
+                    entry,
+                    binders,
+                    expansion_id,
+                    in_pattern,
+                    qualify,
+                ));
             }
             Spanned::new(out, lspan)
         })
@@ -1470,6 +1897,7 @@ fn apply_hygiene_seq(
     binders: &HashSet<String>,
     expansion_id: usize,
     in_pattern: bool,
+    qualify: Option<(&[String], &HashSet<String>)>,
 ) -> Vec<Spanned<TokenTree>> {
     // Identify pattern prefix ranges within statement / lambda / match-arm sequences
     // so record patterns `{ target }` inside `pat = expr`, `pat -> body`, and
@@ -1497,34 +1925,56 @@ fn apply_hygiene_seq(
                 let start = eq_pos.map(|p| p + 1).unwrap_or(0);
                 idx >= start && idx < pe
             });
-        let renamed = match item.kind {
+        match item.kind {
             RawKind::Iden {
                 name,
                 is_macro_origin,
             } => {
-                // Never rename field names after `.`. Record keys inside
-                // `{ key: val }` are preserved by `apply_hygiene_record_block`;
-                // outside record blocks, typed binders (`tmp: Int = 1`) and
-                // ascribed variables (`x: Int`) rename cleanly.
-                let final_name = if is_macro_origin && !prev_was_dot && binders.contains(&name) {
-                    format!("{}#m{}", name, expansion_id)
+                if is_macro_origin && !prev_was_dot && binders.contains(&name) {
+                    out.push(Spanned::new(
+                        TokenTree::Iden(format!("{}#m{}", name, expansion_id)),
+                        item.span,
+                    ));
+                } else if is_macro_origin
+                    && !prev_was_dot
+                    && !elem_in_pattern
+                    && qualify.is_some_and(|(_, exports)| exports.contains(&name))
+                {
+                    let (path, _) = qualify.unwrap();
+                    out.extend(build_qualified_tokens(path, name, false, &item.span));
                 } else {
-                    name
-                };
-                Spanned::new(TokenTree::Iden(final_name), item.span)
+                    out.push(Spanned::new(TokenTree::Iden(name), item.span));
+                }
             }
-            other => apply_hygiene(
-                RawTree {
-                    kind: other,
-                    span: item.span,
-                },
-                binders,
-                expansion_id,
-                elem_in_pattern,
-            ),
-        };
+            RawKind::Label {
+                name,
+                is_macro_origin,
+            } => {
+                if is_macro_origin
+                    && !prev_was_dot
+                    && !elem_in_pattern
+                    && qualify.is_some_and(|(_, exports)| exports.contains(&name))
+                {
+                    let (path, _) = qualify.unwrap();
+                    out.extend(build_qualified_tokens(path, name, true, &item.span));
+                } else {
+                    out.push(Spanned::new(TokenTree::Label(name), item.span));
+                }
+            }
+            other => {
+                out.push(apply_hygiene(
+                    RawTree {
+                        kind: other,
+                        span: item.span,
+                    },
+                    binders,
+                    expansion_id,
+                    elem_in_pattern,
+                    qualify,
+                ));
+            }
+        }
         prev_was_dot = is_dot;
-        out.push(renamed);
     }
 
     out

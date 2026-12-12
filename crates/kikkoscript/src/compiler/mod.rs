@@ -638,11 +638,24 @@ pub(crate) fn build_module_block(
     inherited_macros: &MacroModule,
     symbols: &mut HashMap<String, SharedSymbol>,
 ) -> Result<(Spanned<AST>, MacroModule), Syntax> {
+    build_module_block_inner(module, inherited_macros, symbols, false)
+}
+
+fn build_module_block_inner(
+    module: &Module,
+    inherited_macros: &MacroModule,
+    symbols: &mut HashMap<String, SharedSymbol>,
+    as_module: bool,
+) -> Result<(Spanned<AST>, MacroModule), Syntax> {
     let tokens = Lexer::lex(Arc::clone(module.source()))?;
     let root_tree = Reader::read(tokens)?;
 
     if module.children().is_empty() {
-        let (expanded, exported_macros) = Expander::expand_with_env(root_tree, inherited_macros)?;
+        let (expanded, exported_macros) = if as_module {
+            Expander::expand_module_with_env(root_tree, inherited_macros)?
+        } else {
+            Expander::expand_with_env(root_tree, inherited_macros)?
+        };
         let parsed = Parser::parse_with_symbols(expanded, symbols)?;
         return Ok((parsed, exported_macros));
     }
@@ -742,7 +755,8 @@ pub(crate) fn build_module_block(
 
     for name in ordered {
         let child = child_refs[&name];
-        let (child_ast, child_macros) = build_module_block(child, &sibling_env, symbols)?;
+        let (child_ast, child_macros) =
+            build_module_block_inner(child, &sibling_env, symbols, true)?;
         if !child_macros.is_empty() {
             sibling_env
                 .submodules
@@ -756,7 +770,11 @@ pub(crate) fn build_module_block(
         stmts.push(Spanned::new(AST::Base(Base::assign(pat, mod_expr)), span));
     }
 
-    let (expanded_root, mut root_macros) = Expander::expand_with_env(root_tree, &sibling_env)?;
+    let (expanded_root, mut root_macros) = if as_module {
+        Expander::expand_module_with_env(root_tree, &sibling_env)?
+    } else {
+        Expander::expand_with_env(root_tree, &sibling_env)?
+    };
     for (sub_name, sub_macros) in own_submodules {
         root_macros.submodules.entry(sub_name).or_insert(sub_macros);
     }
