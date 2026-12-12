@@ -74,4 +74,15 @@
   - Added `:env` (prints sorted user-defined bindings with `mut` markers and inferred types, excluding prelude/std) and `:reset` (alias for `:clear`) to `kk repl`.
 - **Verification**: `tooling_and_diagnostics` (4 tests), `kikkoscript-cli` (19 tests), `doctests` (zero-exclamation-mark invariant), and both `--no-default-features` `#![no_std]` checks passed with `-D warnings`.
 
-### Commit 5 — Wave 2B: `kk lsp` Zero-Dep LSP Server & Editor Syntax Grammars (In Progress)
+### Commit 5 — Wave 2B: `kk lsp` Zero-Dep LSP Server & Editor Syntax Grammars (Complete)
+- **Compiler Document Inspection API (`crates/kikkoscript/src/inspect.rs`, `prelude.rs`, `compiler/unify/mod.rs`, `lib.rs`)**:
+  - Added `#![no_std] + alloc` `kikkoscript::inspect::analyze_document(Arc<Source>) -> DocumentAnalysis` backed by the cached post-prelude `Hoister` + `Unifier` baseline under `feature = "std"` and `Unifier::check_for_inspect` under `no_std`.
+  - Extracts LSP 0-based UTF-16 `TextRange` diagnostics (including nested `MacroTraceFrame` stacks), top-level `DocumentSymbolInfo` entries (`Function`, `Variable`, `Module`, `Type`, `Trait`, `Effect`, and pre-expansion `Macro`), inferred type/effect hover signatures (`HoverEntry`) across user definitions, local parameters, and prelude calls, and hoisted `UniqueSymbol` go-to-definition links (`DefinitionLink`) — preserving partial hover and outline results even when a later statement has a type error.
+- **Zero-Dependency JSON-RPC 2.0 LSP Server (`crates/kikkoscript-cli/src/lsp.rs`, `cli.rs`, `main.rs`)**:
+  - Added `kk lsp` over stdio with a self-contained RFC 8259 JSON parser/serializer (depth-capped at 64, payload-capped at 16 MiB) implementing `initialize`, `initialized`, `shutdown`, `exit`, `textDocument/didOpen`, `textDocument/didChange`, `textDocument/didClose`, `textDocument/publishDiagnostics`, `textDocument/hover`, `textDocument/definition`, `textDocument/documentSymbol`, and `textDocument/formatting` (`kikkoscript::format_source`).
+  - Verified end-to-end over in-memory JSON-RPC streams in `lsp::tests::lsp_end_to_end_initialize_diagnostics_hover_definition_symbols_and_format`.
+- **Editor Grammars (`editors/`)**:
+  - Added TextMate grammar `editors/vscode/syntaxes/kikkoscript.tmLanguage.json` and `editors/vscode/language-configuration.json` (validated as strict JSON), Tree-sitter grammar `editors/tree-sitter-kikkoscript/grammar.js`, and Neovim/Helix/VS Code setup guide `editors/README.md`.
+- **Verification**: `tooling_and_diagnostics` (5 tests), `kikkoscript-cli` (20 tests), `doctests` (zero-exclamation-mark invariant), and both `--no-default-features` `#![no_std]` checks passed with `-D warnings`.
+
+### Commit 6 — Waves 2C & 3C: Language Reference Manual, Rust Embedder's Guide & Zero-Dep Benchmark Suite (In Progress)

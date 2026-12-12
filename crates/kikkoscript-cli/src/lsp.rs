@@ -1,0 +1,1017 @@
+//! Zero-dependency JSON-RPC 2.0 Language Server Protocol (`kk lsp`) over stdio.
+//!
+//! Capabilities:
+//! - Live diagnostics on `didOpen` / `didChange` / `didClose` (including
+//!   macro-expansion provenance frames)
+//! - `textDocument/hover` showing inferred Hindley-Milner / Castagna types and
+//!   Koka effect rows
+//! - `textDocument/definition` jumping from identifier references to their
+//!   hoisted declaration spans
+//! - `textDocument/documentSymbol` listing functions, variables, modules,
+//!   types, traits, effects, and macros
+//! - `textDocument/formatting` via `kikkoscript::format_source`
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{self, BufRead, BufReader, Write},
+};
+
+use kikkoscript::{
+    analyze_document, format_source,
+    inspect::{byte_to_utf16_line_col, DocumentAnalysis, DocumentSymbolKind, TextRange},
+    Source,
+};
+
+/// Maximum incoming LSP message payload size (16 MiB).
+const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum JSON nesting depth accepted by the built-in RFC 8259 parser.
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Entrypoint for `kk lsp` communicating over standard input/output.
+pub fn lsp() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    let mut server = LspServer::new();
+    let clean_exit = server.run(&mut reader, &mut writer)?;
+    if clean_exit {
+        Ok(())
+    } else {
+        Err("LSP client exited before sending `shutdown`".to_string())
+    }
+}
+
+struct OpenDocument {
+    text: String,
+    analysis: DocumentAnalysis,
+}
+
+/// Stateful single-threaded LSP server driving document inspection.
+pub struct LspServer {
+    docs: HashMap<String, OpenDocument>,
+    shutdown_requested: bool,
+}
+
+impl LspServer {
+    pub fn new() -> Self {
+        LspServer {
+            docs: HashMap::new(),
+            shutdown_requested: false,
+        }
+    }
+
+    /// Runs the JSON-RPC stdio message loop until `exit` or EOF.
+    /// Returns `Ok(true)` on clean exit (after `shutdown` or EOF), `Ok(false)`
+    /// if `exit` arrived before `shutdown`.
+    pub fn run<R: BufRead, W: Write>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<bool, String> {
+        loop {
+            let Some(msg) = read_lsp_message(reader)? else {
+                return Ok(true);
+            };
+            let Json::Object(obj) = msg else {
+                continue;
+            };
+            let id = obj.get("id").cloned();
+            let method = obj
+                .get("method")
+                .and_then(|m| match m {
+                    Json::Str(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("");
+            let params = obj.get("params");
+
+            match method {
+                "initialize" => {
+                    if let Some(req_id) = id {
+                        let result = json_obj(vec![
+                            (
+                                "serverInfo",
+                                json_obj(vec![
+                                    ("name", Json::Str("kk-lsp".to_string())),
+                                    ("version", Json::Str(env!("CARGO_PKG_VERSION").to_string())),
+                                ]),
+                            ),
+                            (
+                                "capabilities",
+                                json_obj(vec![
+                                    ("textDocumentSync", Json::Int(1)),
+                                    ("hoverProvider", Json::Bool(true)),
+                                    ("definitionProvider", Json::Bool(true)),
+                                    ("documentSymbolProvider", Json::Bool(true)),
+                                    ("documentFormattingProvider", Json::Bool(true)),
+                                ]),
+                            ),
+                        ]);
+                        send_response(writer, req_id, result)?;
+                    }
+                }
+                "initialized" => {}
+                "shutdown" => {
+                    self.shutdown_requested = true;
+                    if let Some(req_id) = id {
+                        send_response(writer, req_id, Json::Null)?;
+                    }
+                }
+                "exit" => {
+                    return Ok(self.shutdown_requested);
+                }
+                "textDocument/didOpen" => {
+                    if let Some((uri, text)) = extract_did_open(params) {
+                        self.update_document(&uri, text, writer)?;
+                    }
+                }
+                "textDocument/didChange" => {
+                    if let Some((uri, text)) = extract_did_change(params) {
+                        self.update_document(&uri, text, writer)?;
+                    }
+                }
+                "textDocument/didClose" => {
+                    if let Some(uri) = extract_doc_uri(params) {
+                        self.docs.remove(&uri);
+                        publish_diagnostics(writer, &uri, &[])?;
+                    }
+                }
+                "textDocument/hover" => {
+                    if let Some(req_id) = id {
+                        let res = self.handle_hover(params);
+                        send_response(writer, req_id, res)?;
+                    }
+                }
+                "textDocument/definition" => {
+                    if let Some(req_id) = id {
+                        let res = self.handle_definition(params);
+                        send_response(writer, req_id, res)?;
+                    }
+                }
+                "textDocument/documentSymbol" => {
+                    if let Some(req_id) = id {
+                        let res = self.handle_document_symbol(params);
+                        send_response(writer, req_id, res)?;
+                    }
+                }
+                "textDocument/formatting" => {
+                    if let Some(req_id) = id {
+                        let res = self.handle_formatting(params);
+                        send_response(writer, req_id, res)?;
+                    }
+                }
+                _ => {
+                    if let Some(req_id) = id {
+                        send_error(
+                            writer,
+                            req_id,
+                            -32601,
+                            &format!("Method not found: {}", method),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_document<W: Write>(
+        &mut self,
+        uri: &str,
+        text: String,
+        writer: &mut W,
+    ) -> Result<(), String> {
+        let display_path = uri_to_display_path(uri);
+        let source = Source::named(&text, &display_path);
+        let analysis = analyze_document(source);
+        publish_diagnostics(writer, uri, &analysis.diagnostics)?;
+        self.docs
+            .insert(uri.to_string(), OpenDocument { text, analysis });
+        Ok(())
+    }
+
+    fn handle_hover(&self, params: Option<&Json>) -> Json {
+        let Some((uri, line, col)) = extract_text_doc_pos(params) else {
+            return Json::Null;
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return Json::Null;
+        };
+        let Some(entry) = doc.analysis.hover_at(line, col) else {
+            return Json::Null;
+        };
+        json_obj(vec![
+            (
+                "contents",
+                json_obj(vec![
+                    ("kind", Json::Str("markdown".to_string())),
+                    ("value", Json::Str(entry.contents.clone())),
+                ]),
+            ),
+            ("range", range_to_json(entry.range)),
+        ])
+    }
+
+    fn handle_definition(&self, params: Option<&Json>) -> Json {
+        let Some((uri, line, col)) = extract_text_doc_pos(params) else {
+            return Json::Null;
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return Json::Null;
+        };
+        let Some(link) = doc.analysis.definition_at(line, col) else {
+            return Json::Null;
+        };
+        json_obj(vec![
+            ("uri", Json::Str(uri)),
+            ("range", range_to_json(link.target)),
+        ])
+    }
+
+    fn handle_document_symbol(&self, params: Option<&Json>) -> Json {
+        let Some(uri) = extract_doc_uri(params) else {
+            return Json::Array(Vec::new());
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return Json::Array(Vec::new());
+        };
+        let items = doc
+            .analysis
+            .symbols
+            .iter()
+            .map(|sym| {
+                let mut fields = vec![
+                    ("name", Json::Str(sym.name.clone())),
+                    ("kind", Json::Int(lsp_symbol_kind(sym.kind))),
+                    ("range", range_to_json(sym.range)),
+                    ("selectionRange", range_to_json(sym.selection_range)),
+                ];
+                if let Some(ref detail) = sym.detail {
+                    fields.push(("detail", Json::Str(detail.clone())));
+                }
+                json_obj(fields)
+            })
+            .collect();
+        Json::Array(items)
+    }
+
+    fn handle_formatting(&self, params: Option<&Json>) -> Json {
+        let Some(uri) = extract_doc_uri(params) else {
+            return Json::Array(Vec::new());
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return Json::Array(Vec::new());
+        };
+        let Ok(formatted) = format_source(&doc.text) else {
+            return Json::Array(Vec::new());
+        };
+        if formatted == doc.text {
+            return Json::Array(Vec::new());
+        }
+        let (end_line, end_col) = byte_to_utf16_line_col(&doc.text, doc.text.len());
+        let full_range = TextRange {
+            start_line: 0,
+            start_col: 0,
+            end_line,
+            end_col,
+            start_byte: 0,
+            end_byte: doc.text.len(),
+        };
+        Json::Array(vec![json_obj(vec![
+            ("range", range_to_json(full_range)),
+            ("newText", Json::Str(formatted)),
+        ])])
+    }
+}
+
+fn lsp_symbol_kind(kind: DocumentSymbolKind) -> i64 {
+    match kind {
+        DocumentSymbolKind::Function => 12,
+        DocumentSymbolKind::Variable => 13,
+        DocumentSymbolKind::Module => 2,
+        DocumentSymbolKind::Type => 10,
+        DocumentSymbolKind::Trait => 11,
+        DocumentSymbolKind::Effect => 24,
+        DocumentSymbolKind::Macro => 14,
+    }
+}
+
+fn uri_to_display_path(uri: &str) -> String {
+    if let Some(rest) = uri.strip_prefix("file://") {
+        percent_decode(rest)
+    } else {
+        uri.to_string()
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn range_to_json(r: TextRange) -> Json {
+    json_obj(vec![
+        (
+            "start",
+            json_obj(vec![
+                ("line", Json::Int(r.start_line as i64)),
+                ("character", Json::Int(r.start_col as i64)),
+            ]),
+        ),
+        (
+            "end",
+            json_obj(vec![
+                ("line", Json::Int(r.end_line as i64)),
+                ("character", Json::Int(r.end_col as i64)),
+            ]),
+        ),
+    ])
+}
+
+fn publish_diagnostics<W: Write>(
+    writer: &mut W,
+    uri: &str,
+    diags: &[kikkoscript::inspect::DiagnosticInfo],
+) -> Result<(), String> {
+    let items: Vec<Json> = diags
+        .iter()
+        .map(|d| {
+            json_obj(vec![
+                ("range", range_to_json(d.range)),
+                ("severity", Json::Int(1)),
+                ("source", Json::Str("kikkoscript".to_string())),
+                ("message", Json::Str(d.message.clone())),
+            ])
+        })
+        .collect();
+    let msg = json_obj(vec![
+        ("jsonrpc", Json::Str("2.0".to_string())),
+        (
+            "method",
+            Json::Str("textDocument/publishDiagnostics".to_string()),
+        ),
+        (
+            "params",
+            json_obj(vec![
+                ("uri", Json::Str(uri.to_string())),
+                ("diagnostics", Json::Array(items)),
+            ]),
+        ),
+    ]);
+    write_lsp_message(writer, &msg)
+}
+
+fn send_response<W: Write>(writer: &mut W, id: Json, result: Json) -> Result<(), String> {
+    let msg = json_obj(vec![
+        ("jsonrpc", Json::Str("2.0".to_string())),
+        ("id", id),
+        ("result", result),
+    ]);
+    write_lsp_message(writer, &msg)
+}
+
+fn send_error<W: Write>(
+    writer: &mut W,
+    id: Json,
+    code: i64,
+    message: &str,
+) -> Result<(), String> {
+    let msg = json_obj(vec![
+        ("jsonrpc", Json::Str("2.0".to_string())),
+        ("id", id),
+        (
+            "error",
+            json_obj(vec![
+                ("code", Json::Int(code)),
+                ("message", Json::Str(message.to_string())),
+            ]),
+        ),
+    ]);
+    write_lsp_message(writer, &msg)
+}
+
+fn extract_did_open(params: Option<&Json>) -> Option<(String, String)> {
+    let td = params?.get("textDocument")?;
+    let uri = td.get("uri")?.as_str()?.to_string();
+    let text = td.get("text")?.as_str()?.to_string();
+    Some((uri, text))
+}
+
+fn extract_did_change(params: Option<&Json>) -> Option<(String, String)> {
+    let uri = params?.get("textDocument")?.get("uri")?.as_str()?.to_string();
+    let changes = params?.get("contentChanges")?.as_array()?;
+    let last = changes.last()?;
+    let text = last.get("text")?.as_str()?.to_string();
+    Some((uri, text))
+}
+
+fn extract_doc_uri(params: Option<&Json>) -> Option<String> {
+    Some(
+        params?
+            .get("textDocument")?
+            .get("uri")?
+            .as_str()?
+            .to_string(),
+    )
+}
+
+fn extract_text_doc_pos(params: Option<&Json>) -> Option<(String, usize, usize)> {
+    let uri = extract_doc_uri(params)?;
+    let pos = params?.get("position")?;
+    let line = pos.get("line")?.as_usize()?;
+    let col = pos.get("character")?.as_usize()?;
+    Some((uri, line, col))
+}
+
+// -----------------------------------------------------------------------------
+// LSP stdio framing
+// -----------------------------------------------------------------------------
+
+fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Json>, String> {
+    let mut content_length: Option<usize> = None;
+    let mut saw_any_header = false;
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("Failed reading LSP header: {}", e))?;
+        if n == 0 {
+            if !saw_any_header {
+                return Ok(None);
+            }
+            return Err("Unexpected EOF while reading LSP headers".to_string());
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            break;
+        }
+        saw_any_header = true;
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("Content-Length") {
+                let len: usize = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("Invalid Content-Length header `{}`", v.trim()))?;
+                if len > MAX_LSP_MESSAGE_BYTES {
+                    return Err(format!(
+                        "LSP payload ({} bytes) exceeds {} byte limit",
+                        len, MAX_LSP_MESSAGE_BYTES
+                    ));
+                }
+                content_length = Some(len);
+            }
+        }
+    }
+
+    let len = content_length
+        .ok_or_else(|| "Missing Content-Length header in LSP message".to_string())?;
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|e| format!("Failed reading LSP message body: {}", e))?;
+    let body = String::from_utf8(buf).map_err(|_| "Invalid UTF-8 in LSP message".to_string())?;
+    let val = parse_json(&body)?;
+    Ok(Some(val))
+}
+
+fn write_lsp_message<W: Write>(writer: &mut W, val: &Json) -> Result<(), String> {
+    let body = val.to_string_compact();
+    write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)
+        .map_err(|e| format!("Failed writing LSP message: {}", e))?;
+    writer
+        .flush()
+        .map_err(|e| format!("Failed flushing LSP output: {}", e))?;
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Minimal zero-dependency RFC 8259 JSON parser & serializer
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Array(Vec<Json>),
+    Object(BTreeMap<String, Json>),
+}
+
+fn json_obj(entries: Vec<(&str, Json)>) -> Json {
+    let mut map = BTreeMap::new();
+    for (k, v) in entries {
+        map.insert(k.to_string(), v);
+    }
+    Json::Object(map)
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(map) => map.get(key),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[Json]> {
+        match self {
+            Json::Array(xs) => Some(xs.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_usize(&self) -> Option<usize> {
+        match self {
+            Json::Int(n) if *n >= 0 => Some(*n as usize),
+            _ => None,
+        }
+    }
+
+    fn to_string_compact(&self) -> String {
+        let mut out = String::new();
+        self.write_compact(&mut out);
+        out
+    }
+
+    fn write_compact(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(true) => out.push_str("true"),
+            Json::Bool(false) => out.push_str("false"),
+            Json::Int(n) => out.push_str(&n.to_string()),
+            Json::Float(f) => {
+                if f.is_finite() {
+                    out.push_str(&f.to_string());
+                } else {
+                    out.push_str("null");
+                }
+            }
+            Json::Str(s) => write_json_str(s, out),
+            Json::Array(xs) => {
+                out.push('[');
+                for (i, item) in xs.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_compact(out);
+                }
+                out.push(']');
+            }
+            Json::Object(map) => {
+                out.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json_str(k, out);
+                    out.push(':');
+                    v.write_compact(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct JsonParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+fn parse_json(input: &str) -> Result<Json, String> {
+    let mut p = JsonParser {
+        src: input.as_bytes(),
+        pos: 0,
+    };
+    p.skip_ws();
+    let val = p.parse_value(0)?;
+    p.skip_ws();
+    if p.pos != p.src.len() {
+        return Err(format!("Trailing characters in JSON at byte {}", p.pos));
+    }
+    Ok(val)
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len()
+            && matches!(self.src[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => self.expect_lit(b"null").map(|_| Json::Null),
+            Some(b't') => self.expect_lit(b"true").map(|_| Json::Bool(true)),
+            Some(b'f') => self.expect_lit(b"false").map(|_| Json::Bool(false)),
+            Some(b'"') => self.parse_string().map(Json::Str),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(b) => Err(format!("Unexpected byte 0x{:02x} in JSON", b)),
+            None => Err("Unexpected end of JSON input".to_string()),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.src[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("Invalid JSON token at byte {}", self.pos))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err("Expected '\"'".to_string());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .src
+                    .get(self.pos)
+                    .ok_or_else(|| "Unterminated JSON escape".to_string())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.src[self.pos..].starts_with(b"\\u") {
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let combined = 0x10000
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    if let Some(ch) = char::from_u32(combined) {
+                                        out.push(ch);
+                                        continue;
+                                    }
+                                }
+                            }
+                            return Err("Invalid UTF-16 surrogate pair in JSON string".to_string());
+                        }
+                        let ch = char::from_u32(code as u32)
+                            .ok_or_else(|| "Invalid Unicode scalar in JSON string".to_string())?;
+                        out.push(ch);
+                    }
+                    other => return Err(format!("Unknown JSON escape \\{}", other as char)),
+                }
+            } else {
+                let rest = core::str::from_utf8(&self.src[self.pos..])
+                    .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
+                let ch = rest.chars().next().unwrap();
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("Unterminated JSON string".to_string())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.src.len() {
+            return Err("Incomplete \\uXXXX escape in JSON".to_string());
+        }
+        let mut v = 0u16;
+        for _ in 0..4 {
+            let d = hex_val(self.src[self.pos])
+                .ok_or_else(|| "Invalid hex digit in \\uXXXX escape".to_string())?;
+            v = (v << 4) | (d as u16);
+            self.pos += 1;
+        }
+        Ok(v)
+    }
+
+    fn parse_number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let mut is_float = false;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let s = core::str::from_utf8(&self.src[start..self.pos])
+            .map_err(|_| "Invalid UTF-8 in JSON number".to_string())?;
+        if is_float {
+            let f: f64 = s
+                .parse()
+                .map_err(|_| format!("Invalid JSON float `{}`", s))?;
+            Ok(Json::Float(f))
+        } else {
+            let n: i64 = s
+                .parse()
+                .map_err(|_| format!("Invalid JSON integer `{}`", s))?;
+            Ok(Json::Int(n))
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<Json, String> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Json::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Json::Array(items));
+                }
+                _ => return Err("Expected ',' or ']' in JSON array".to_string()),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<Json, String> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Json::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("Expected ':' in JSON object".to_string());
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(Json::Object(map));
+                }
+                _ => return Err("Expected ',' or '}' in JSON object".to_string()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn frame(body: &str) -> String {
+        format!("Content-Length: {}\r\n\r\n{}", body.len(), body)
+    }
+
+    fn decode_all_messages(raw: &[u8]) -> Vec<Json> {
+        let mut cursor = Cursor::new(raw);
+        let mut out = Vec::new();
+        while let Some(msg) = read_lsp_message(&mut cursor).unwrap() {
+            out.push(msg);
+        }
+        out
+    }
+
+    #[test]
+    fn lsp_end_to_end_initialize_diagnostics_hover_definition_symbols_and_format() {
+        let uri = "file:///workspace/demo.kk";
+        let doc_text = "double = x -> x * 2\nanswer = double 21\nanswer\n";
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri,
+            Json::Str(doc_text.to_string()).to_string_compact()
+        )));
+        // Hover over `double` on line 1, col 10 (`answer = double 21`)
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":1,"character":10}}}}}}"#,
+            uri
+        )));
+        // Go-to-definition from `double` on line 1, col 10 -> line 0, col 0
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":1,"character":10}}}}}}"#,
+            uri
+        )));
+        // Document symbols
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":"{}"}}}}}}"#,
+            uri
+        )));
+        // Change document to unformatted + type-broken code
+        let broken = "x=1+2\nbad = 1 + \"oops\"\n";
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":2}},"contentChanges":[{{"text":{}}}]}}}}"#,
+            uri,
+            Json::Str(broken.to_string()).to_string_compact()
+        )));
+        // Format document (even with type error, syntax is valid so formatter runs)
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/formatting","params":{{"textDocument":{{"uri":"{}"}}}}}}"#,
+            uri
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":6,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        let clean = server.run(&mut reader, &mut output).unwrap();
+        assert!(clean, "LSP server must exit cleanly after shutdown + exit");
+
+        let msgs = decode_all_messages(&output);
+        // 1: initialize response
+        assert_eq!(msgs[0].get("id"), Some(&Json::Int(1)));
+        assert_eq!(
+            msgs[0]
+                .get("result")
+                .and_then(|r| r.get("capabilities"))
+                .and_then(|c| c.get("hoverProvider")),
+            Some(&Json::Bool(true))
+        );
+
+        // 2: didOpen publishDiagnostics (empty -> clean file)
+        assert_eq!(
+            msgs[1].get("method").and_then(Json::as_str),
+            Some("textDocument/publishDiagnostics")
+        );
+        assert_eq!(
+            msgs[1]
+                .get("params")
+                .and_then(|p| p.get("diagnostics"))
+                .and_then(Json::as_array)
+                .map(|a| a.len()),
+            Some(0)
+        );
+
+        // 3: hover on `double` shows `Int -> Int`
+        let hover_val = msgs[2]
+            .get("result")
+            .and_then(|r| r.get("contents"))
+            .and_then(|c| c.get("value"))
+            .and_then(Json::as_str)
+            .expect("hover value");
+        assert!(
+            hover_val.contains("double: Int -> Int"),
+            "unexpected hover:\n{}",
+            hover_val
+        );
+
+        // 4: definition jumps to line 0, col 0
+        let def_line = msgs[3]
+            .get("result")
+            .and_then(|r| r.get("range"))
+            .and_then(|r| r.get("start"))
+            .and_then(|s| s.get("line"))
+            .and_then(Json::as_usize);
+        assert_eq!(def_line, Some(0));
+
+        // 5: document symbols contain `double` and `answer`
+        let syms = msgs[4]
+            .get("result")
+            .and_then(Json::as_array)
+            .expect("symbols array");
+        let sym_names: Vec<&str> = syms
+            .iter()
+            .filter_map(|s| s.get("name").and_then(Json::as_str))
+            .collect();
+        assert!(sym_names.contains(&"double"), "{:?}", sym_names);
+        assert!(sym_names.contains(&"answer"), "{:?}", sym_names);
+
+        // 6: didChange publishDiagnostics reports the type error on line 1
+        let diags = msgs[5]
+            .get("params")
+            .and_then(|p| p.get("diagnostics"))
+            .and_then(Json::as_array)
+            .expect("diagnostics array");
+        assert!(!diags.is_empty(), "expected type error diagnostic");
+        assert_eq!(
+            diags[0]
+                .get("range")
+                .and_then(|r| r.get("start"))
+                .and_then(|s| s.get("line"))
+                .and_then(Json::as_usize),
+            Some(1)
+        );
+
+        // 7: formatting returns a TextEdit normalizing `x=1+2` -> `x = 1 + 2`
+        let edits = msgs[6]
+            .get("result")
+            .and_then(Json::as_array)
+            .expect("formatting edits");
+        assert_eq!(edits.len(), 1);
+        let new_text = edits[0]
+            .get("newText")
+            .and_then(Json::as_str)
+            .expect("newText");
+        assert!(new_text.contains("x = 1 + 2"), "got:\n{}", new_text);
+    }
+}

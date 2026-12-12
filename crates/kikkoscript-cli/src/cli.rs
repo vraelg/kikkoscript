@@ -88,6 +88,8 @@ pub enum Cli {
     Run(RunOpts),
     /// Starts an interactive KikkoScript REPL with condition debugging
     Repl(ReplOpts),
+    /// Starts the zero-dependency JSON-RPC 2.0 Language Server Protocol server on stdio
+    Lsp,
     /// Steps interactively through a Raku-style record grammar against input text
     DebugGrammar(DebugGrammarOpts),
     /// Prints CLI help text
@@ -109,6 +111,7 @@ SUBCOMMANDS:
     test [PATH]                              Runs tests & doctests (`.kk`, `##` docs, `.md`, or package)
     run [--sandbox | --allow-shell] [PATH]   Runs the specified `.kk` file or package (shell off by default)
     repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
+    lsp                                      Starts the Language Server Protocol server on stdio
     debug-grammar FILE GRAMMAR RULE INPUT    Steps through a record grammar in a color TUI
 
 FLAGS:
@@ -141,6 +144,15 @@ impl Cli {
             },
             "run" => parse_run(rest),
             "repl" => parse_repl(rest),
+            "lsp" => {
+                if rest.iter().any(|a| a == "-h" || a == "--help") {
+                    Ok(Cli::Help)
+                } else if rest.is_empty() {
+                    Ok(Cli::Lsp)
+                } else {
+                    Err(format!("Unexpected argument `{}` for `kk lsp`", rest[0]))
+                }
+            }
             "check" => parse_check(rest),
             "fmt" => parse_fmt(rest),
             "debug-grammar" => {
@@ -315,6 +327,9 @@ mod tests {
                 allow_shell: false,
             })
         );
+        assert_eq!(Cli::parse_args(&s(&["lsp"])).unwrap(), Cli::Lsp);
+        assert_eq!(Cli::parse_args(&s(&["lsp", "--help"])).unwrap(), Cli::Help);
+        assert!(Cli::parse_args(&s(&["lsp", "--unknown"])).is_err());
         assert_eq!(
             Cli::parse_args(&s(&["run", "--sandbox", "app.kk"])).unwrap(),
             Cli::Run(RunOpts {

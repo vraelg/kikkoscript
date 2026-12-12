@@ -474,6 +474,41 @@ impl Unifier {
         Ok((InferredType { scheme, effects }, float_spans))
     }
 
+    /// Resolves every binding currently in `self.env` to a clean, display-ready
+    /// [`Scheme`] for editor hover and symbol inspection.
+    pub(crate) fn resolved_env(&self) -> HashMap<UniqueSymbol, Scheme> {
+        self.env
+            .iter()
+            .map(|(&sym, sch)| (sym, self.resolve_scheme(sch)))
+            .collect()
+    }
+
+    /// Type-checks `sst` from a fresh [`Unifier`] and returns both the final
+    /// result (or error) and every resolved symbol scheme inferred up to that
+    /// point (used by `#![no_std]` document inspection).
+    #[cfg(not(feature = "std"))]
+    pub(crate) fn check_for_inspect(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+    ) -> (Result<InferredType, Syntax>, HashMap<UniqueSymbol, Scheme>) {
+        let mut unifier = Unifier::new(meta);
+        let root_eff = unifier.fresh_effect_row();
+        unifier.level += 1;
+        let res = unifier.infer(sst, &root_eff);
+        unifier.level -= 1;
+        let inferred = res.and_then(|ty| {
+            let scheme = unifier.generalize_checked(&ty, &sst.span)?;
+            unifier.default_fractional_vars_above(0);
+            let top_wanted = unifier.wanted_stack.pop().unwrap_or_default();
+            let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], None, true)?;
+            let resolved_eff = unifier.resolve_effect_row(&root_eff);
+            let (effects, _) = resolved_eff.flatten();
+            Ok(InferredType { scheme, effects })
+        });
+        let env = unifier.resolved_env();
+        (inferred, env)
+    }
+
     /// Imports a standalone [`Scheme`] created by another [`Unifier`] instance,
     /// allocating fresh local type/row variables (preserving [`VarKind`] and
     /// homogeneous row constraints) and re-generalizing cleanly.

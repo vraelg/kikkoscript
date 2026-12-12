@@ -104,3 +104,81 @@ fn session_live_redefinition_updates_dependent_functions_and_types() {
     let user_names = sess.user_bindings();
     assert_eq!(user_names, vec!["captured", "f", "g", "h", "wrap"]);
 }
+
+#[test]
+fn inspect_analyze_document_extracts_symbols_hover_definitions_and_macro_diagnostics() {
+    let src = Source::named(
+        r#"type Color = | Red | Green | Blue
+effect Log
+macro id-mac = [x] -> x
+double = x -> x * 2
+res = double 21
+use-first = xs -> first xs
+res
+"#,
+        "sample.kk",
+    );
+    let analysis = kikkoscript::analyze_document(src);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        analysis.diagnostics
+    );
+    assert_eq!(analysis.document_type.as_deref(), Some("Int"));
+
+    let sym_names: Vec<&str> = analysis.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert!(sym_names.contains(&"Color"), "{:?}", sym_names);
+    assert!(sym_names.contains(&"Log"), "{:?}", sym_names);
+    assert!(sym_names.contains(&"id-mac"), "{:?}", sym_names);
+    assert!(sym_names.contains(&"double"), "{:?}", sym_names);
+    assert!(sym_names.contains(&"res"), "{:?}", sym_names);
+
+    // Line 4 (`res = double 21`): hover over `double` (col 6..12) and jump to line 3.
+    let hover = analysis.hover_at(4, 8).expect("hover on double reference");
+    assert!(
+        hover.contents.contains("double: Int -> Int"),
+        "unexpected hover: {}",
+        hover.contents
+    );
+    let def = analysis
+        .definition_at(4, 8)
+        .expect("definition link for double");
+    assert_eq!(def.target.start_line, 3);
+    assert_eq!(def.target.start_col, 0);
+
+    // Line 5 (`use-first = xs -> first xs`): hover over prelude `first` shows effect row.
+    let first_hover = analysis
+        .hover_at(5, 19)
+        .expect("hover on prelude `first` reference");
+    assert!(
+        first_hover.contents.contains("Empty-List"),
+        "expected effect row on prelude hover: {}",
+        first_hover.contents
+    );
+
+    // Error inside a macro produces a structured diagnostic with macro provenance.
+    let broken = Source::named(
+        "macro bad = [x] -> quote { $x + \"no\" }\nvalid = 42\nbad valid\n",
+        "broken.kk",
+    );
+    let broken_analysis = kikkoscript::analyze_document(broken);
+    assert!(!broken_analysis.diagnostics.is_empty());
+    assert!(
+        broken_analysis.diagnostics[0]
+            .macro_trace
+            .iter()
+            .any(|f| f.macro_name == "bad"),
+        "expected macro trace in inspect diagnostic: {:?}",
+        broken_analysis.diagnostics
+    );
+    // Partial hover on `valid` on line 1 still works despite line 2 type error.
+    let partial_hover = broken_analysis
+        .hover_at(1, 2)
+        .expect("partial hover on valid binding");
+    assert!(
+        partial_hover.contents.contains("valid: Int"),
+        "unexpected partial hover: {}",
+        partial_hover.contents
+    );
+}
+

@@ -522,6 +522,70 @@ pub(crate) fn typecheck_with_prelude_and_floats(
     }
 }
 
+/// Result of running the prelude-backed front-end pipeline for IDE/LSP
+/// inspection, preserving partial `SST` and symbol schemes even when static
+/// type-checking fails on a later statement.
+pub(crate) struct InspectPipelineOutput {
+    pub sst: Spanned<crate::construct::tree::SST>,
+    pub meta: crate::compiler::HoistMeta,
+    pub env_schemes: HashMap<crate::construct::symbol::UniqueSymbol, crate::common::ty::Scheme>,
+    pub result: Result<InferredType, Syntax>,
+}
+
+/// Runs macro expansion, parsing, desugaring, hoisting, and type-checking on
+/// already-read `user_tree` against the cached prelude baseline.
+pub(crate) fn inspect_user_tree_with_prelude(
+    user_tree: Spanned<crate::construct::token::TokenTree>,
+    std_needs: StdNeeds,
+) -> Result<InspectPipelineOutput, Syntax> {
+    #[cfg(feature = "std")]
+    {
+        let base = cached_prelude_type_baseline(std_needs);
+        let (user_expanded, _) = Expander::expand_with_env(user_tree, &base.macros)?;
+        let mut symbols = base.symbols.clone();
+        let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
+        let user_cst = Desugarer::desugar(user_ast)?;
+
+        let mut hoister = base.hoister.clone();
+        let (user_sst, user_meta) = hoister.hoist_suffix(user_cst, symbols)?;
+
+        let mut unifier = base.unifier.clone();
+        let res = unifier
+            .check_suffix(&user_sst, &user_meta, &base.root_eff)
+            .map(|(inferred, _)| inferred);
+        let env_schemes = unifier.resolved_env();
+        Ok(InspectPipelineOutput {
+            sst: user_sst,
+            meta: user_meta,
+            env_schemes,
+            result: res,
+        })
+    }
+
+    #[cfg(not(feature = "std"))]
+    {
+        let mut symbols = HashMap::new();
+        let (mut stmts, inherited_macros) = parse_prelude_with_std(std_needs, &mut symbols)?;
+        let (user_expanded, _) = Expander::expand_with_env(user_tree, &inherited_macros)?;
+        let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
+        let user_span = user_ast.span.clone();
+        match user_ast.item {
+            AST::Base(Base::Block(mut user_stmts)) => stmts.append(&mut user_stmts),
+            other => stmts.push(Spanned::new(other, user_ast.span)),
+        }
+        let combined = Spanned::new(AST::Base(Base::Block(stmts)), user_span);
+        let cst = Desugarer::desugar(combined)?;
+        let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
+        let (result, env_schemes) = Unifier::check_for_inspect(&sst, &meta);
+        Ok(InspectPipelineOutput {
+            sst,
+            meta,
+            env_schemes,
+            result,
+        })
+    }
+}
+
 /// Statically type-checks `source` with the standard prelude in scope.
 pub fn typecheck_with_prelude(source: Arc<Source>) -> Result<InferredType, Syntax> {
     Ok(typecheck_with_prelude_and_floats(source)?.0)

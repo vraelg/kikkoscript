@@ -84,6 +84,7 @@ pub mod construct;
 pub mod doctest;
 pub mod format;
 pub mod host;
+pub mod inspect;
 pub mod kernel;
 pub mod prelude;
 pub mod session;
@@ -127,6 +128,10 @@ pub use format::{escape_kk_string, format_kk_string_literal, format_source};
 pub use host::{
     EffectEvent, EffectTrace, Host, HostBytecode, HostError, HostModule, SANDBOX_MAX_FRAMES,
     SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
+};
+pub use inspect::{
+    analyze_document, DefinitionLink, DiagnosticInfo, DocumentAnalysis, DocumentSymbolInfo,
+    DocumentSymbolKind, HoverEntry, MacroTraceFrame, TextRange,
 };
 pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{

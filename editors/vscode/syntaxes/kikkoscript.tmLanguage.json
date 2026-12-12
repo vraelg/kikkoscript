@@ -1,0 +1,161 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "KikkoScript",
+  "scopeName": "source.kikkoscript",
+  "fileTypes": ["kk"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#raku-quotes" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#booleans" },
+    { "include": "#labels-and-types" },
+    { "include": "#operators" },
+    { "include": "#identifiers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.kikkoscript",
+          "match": "##.*$"
+        },
+        {
+          "name": "comment.line.number-sign.kikkoscript",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "raku-quotes": {
+      "patterns": [
+        {
+          "name": "string.quoted.other.heredoc.kikkoscript",
+          "begin": "\\b(QQ?:to)/([A-Za-z_][A-Za-z0-9_-]*)/",
+          "beginCaptures": {
+            "1": { "name": "keyword.other.quote.kikkoscript" },
+            "2": { "name": "punctuation.definition.string.begin.kikkoscript" }
+          },
+          "end": "^\\s*\\2\\s*$",
+          "patterns": [
+            { "include": "#interpolation" }
+          ]
+        },
+        {
+          "name": "string.regexp.kikkoscript",
+          "begin": "\\b(Qr(?::[a-z]+)*)\\{",
+          "beginCaptures": {
+            "1": { "name": "keyword.other.regex.kikkoscript" }
+          },
+          "end": "\\}",
+          "patterns": [
+            { "name": "constant.character.escape.kikkoscript", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "string.quoted.other.raku.kikkoscript",
+          "begin": "\\b(QQx|Qx|QQ|Q)(?::[a-z]+)*\\{",
+          "beginCaptures": {
+            "1": { "name": "keyword.other.quote.kikkoscript" }
+          },
+          "end": "\\}",
+          "patterns": [
+            { "include": "#interpolation" },
+            { "name": "constant.character.escape.kikkoscript", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.kikkoscript",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.kikkoscript", "match": "\\\\(?:[nrt\\\\\"']|u\\{[0-9A-Fa-f]+\\})" },
+            { "include": "#interpolation" }
+          ]
+        },
+        {
+          "name": "string.quoted.single.kikkoscript",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            { "name": "constant.character.escape.kikkoscript", "match": "\\\\[\\\\']" }
+          ]
+        }
+      ]
+    },
+    "interpolation": {
+      "name": "meta.embedded.expression.kikkoscript",
+      "begin": "#\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.embedded.begin.kikkoscript" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.embedded.end.kikkoscript" }
+      },
+      "patterns": [
+        { "include": "$self" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.kikkoscript",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.kikkoscript",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.kikkoscript",
+          "match": "\\b0[oO][0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.kikkoscript",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.kikkoscript",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.kikkoscript",
+          "match": "\\b(?:if|then|else|match|with|handle|handler|restart|raise|warn|defer|while|for|in|do)\\b"
+        },
+        {
+          "name": "keyword.declaration.kikkoscript",
+          "match": "\\b(?:mod|use|type|opaque|trait|impl|where|effect|macro|quote|mut)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.kikkoscript",
+          "match": "\\b(?:and|or|not)\\b"
+        }
+      ]
+    },
+    "booleans": {
+      "name": "constant.language.boolean.kikkoscript",
+      "match": "\\b(?:True|False)\\b"
+    },
+    "labels-and-types": {
+      "name": "entity.name.type.kikkoscript",
+      "match": "\\b[A-Z][A-Za-z0-9_-]*\\b"
+    },
+    "operators": {
+      "name": "keyword.operator.kikkoscript",
+      "match": "(?:\\|>|->|=>|:=|==|!=|<=|>=|\\.\\.|::|[+\\-*/%&|^~<>:=])"
+    },
+    "identifiers": {
+      "name": "variable.other.kikkoscript",
+      "match": "\\b[a-z_][a-zA-Z0-9_-]*\\b"
+    }
+  }
+}

@@ -9,6 +9,7 @@ pub mod status;
 pub mod check;
 pub mod debug_grammar;
 pub mod fmt;
+pub mod lsp;
 pub mod new;
 pub mod repl;
 pub mod run;
@@ -40,6 +41,7 @@ fn main() {
         Cli::Test(package) => test::test(package.path),
         Cli::Run(opts) => run::run(opts.path, opts.sandbox, opts.allow_shell),
         Cli::Repl(opts) => repl::repl(opts.sandbox, opts.allow_shell),
+        Cli::Lsp => lsp::lsp(),
         Cli::DebugGrammar(opts) => {
             debug_grammar::debug_grammar(opts.path, opts.grammar_expr, opts.start_rule, opts.input)
         }
