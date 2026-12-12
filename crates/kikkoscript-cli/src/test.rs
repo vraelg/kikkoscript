@@ -210,6 +210,20 @@ fn collect_files_with_ext(
     suffix_filter: Option<&[&str]>,
     out: &mut Vec<PathBuf>,
 ) {
+    collect_files_with_ext_depth(dir, ext, suffix_filter, out, 0);
+}
+
+fn collect_files_with_ext_depth(
+    dir: &Path,
+    ext: &str,
+    suffix_filter: Option<&[&str]>,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+) {
+    const MAX_TEST_DIR_DEPTH: usize = 64;
+    if depth > MAX_TEST_DIR_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -217,14 +231,20 @@ fn collect_files_with_ext(
     paths.sort();
 
     for path in paths {
-        if path.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if matches!(name, ".git" | "target" | "result" | "node_modules") {
                     continue;
                 }
             }
-            collect_files_with_ext(&path, ext, suffix_filter, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            collect_files_with_ext_depth(&path, ext, suffix_filter, out, depth + 1);
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
             let matches_filter = match suffix_filter {
                 None => true,
                 Some(suffixes) => path

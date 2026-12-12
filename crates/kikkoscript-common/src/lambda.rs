@@ -163,8 +163,27 @@ impl Lambda {
     /// Returns `Ok(max_stack_height)` when valid, or `Err(reason)` describing
     /// the exact bytecode or stack-height invariant violation.
     pub fn verify_detailed(&self) -> Result<usize, String> {
+        self.verify_graph(true)
+    }
+
+    /// Verifies a standalone callable [`Closure`](crate::closure::Closure)'s
+    /// bytecode (entry stack height 1 for its argument, matching captured
+    /// upvalue count `captures_len`, plus all nested child lambdas).
+    pub fn verify_callable_detailed(&self, captures_len: usize) -> Result<usize, String> {
+        if self.captures.len() != captures_len {
+            return Err(alloc::format!(
+                "closure expects {} capture(s), but runtime closure holds {}",
+                self.captures.len(),
+                captures_len
+            ));
+        }
+        self.verify_graph(false)
+    }
+
+    fn verify_graph(&self, root_is_script: bool) -> Result<usize, String> {
         use alloc::collections::BTreeSet;
-        let mut worklist: Vec<(&Lambda, bool, Option<(usize, usize)>)> = vec![(self, true, None)];
+        let mut worklist: Vec<(&Lambda, bool, Option<(usize, usize)>)> =
+            vec![(self, root_is_script, None)];
         let mut seen: BTreeSet<(usize, bool, Option<(usize, usize)>)> = BTreeSet::new();
         let mut root_max = 0usize;
         let mut is_first = true;
@@ -229,7 +248,7 @@ impl Lambda {
                     }
                 }
             }
-        } else if !self.captures.is_empty() {
+        } else if is_root && !self.captures.is_empty() {
             return Err(alloc::format!(
                 "root lambda cannot declare {} capture(s)",
                 self.captures.len()

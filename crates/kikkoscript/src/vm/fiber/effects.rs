@@ -533,15 +533,7 @@ impl Fiber {
                 }
             }
             Data::PartialBuiltin(pb) => {
-                let builtin = pb.0.builtin;
-                let (mut args, cloned) = match Arc::try_unwrap(pb.0) {
-                    Ok(inner) => (inner.args, false),
-                    Err(shared) => {
-                        let mut v = Vec::with_capacity(builtin.arity());
-                        v.extend(shared.args.iter().cloned());
-                        (v, true)
-                    }
-                };
+                let (builtin, mut args, cloned) = pb.into_parts();
                 args.push(arg);
                 if args.len() < builtin.arity() {
                     let charge_elems = if cloned { args.len() } else { 1 };

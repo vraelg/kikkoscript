@@ -269,7 +269,8 @@ impl fmt::Display for HostError {
             HostError::TypeMismatch { expected, actual } => write!(
                 f,
                 "Host type mismatch: expected Rust `{}` but script evaluated to `{}`",
-                expected, actual
+                expected,
+                actual.format_preview(256)
             ),
             HostError::ReplayDivergence(msg) => write!(f, "Effect replay divergence: {}", msg),
             HostError::GlobalMismatch { expected, actual } => write!(
@@ -500,6 +501,10 @@ impl<'a> Host<'a> {
 
     /// Grants a deterministic seedable `Random` host capability (`effect Random`;
     /// calling `Random ()` yields repeatable non-negative `Int`s via SplitMix64).
+    ///
+    /// Security note: SplitMix64 is deterministic and **not** cryptographically
+    /// secure. Never use `Random` backed by `with_seed` for session tokens,
+    /// nonces, secret keys, or security-sensitive identifiers.
     pub fn with_seed(self, seed: u64) -> Self {
         let mut state = seed;
         self.on_effect::<Random, i64, _>(move |Random(())| {
@@ -559,6 +564,19 @@ impl<'a> Host<'a> {
             if !canonical_target.starts_with(&canonical_root) {
                 return Ok(Err(format!(
                     "Access denied: '{}' escapes sandbox root",
+                    rel
+                )));
+            }
+            // Pre-check file type BEFORE calling `File::open` so opening a FIFO
+            // (named pipe) or blocking character device inside the read root
+            // fails immediately instead of hanging in `open(2)`.
+            let pre_meta = match fs::symlink_metadata(&canonical_target) {
+                Ok(m) => m,
+                Err(err) => return Ok(Err(format!("Unable to inspect '{}': {}", rel, err))),
+            };
+            if !pre_meta.file_type().is_file() {
+                return Ok(Err(format!(
+                    "Access denied: '{}' is not a regular file",
                     rel
                 )));
             }
@@ -740,7 +758,7 @@ impl<'a> Host<'a> {
         let allow: Arc<BTreeSet<String>> = Arc::new(
             allowed_hosts
                 .into_iter()
-                .map(|h| h.into().to_ascii_lowercase())
+                .map(|h| h.into().trim().to_ascii_lowercase())
                 .collect(),
         );
         let active_sockets: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
@@ -769,14 +787,25 @@ impl<'a> Host<'a> {
                         MAX_SOCKETS
                     )));
                 };
-                let addr = match (norm.as_str(), port as u16)
+                let addrs: Vec<std::net::SocketAddr> = match (norm.as_str(), port as u16)
                     .to_socket_addrs()
-                    .ok()
-                    .and_then(|mut it| it.next())
                 {
-                    Some(a) => a,
-                    None => return Ok(Err(format!("Could not resolve '{}:{}'", host, port))),
+                    Ok(it) => it.collect(),
+                    Err(_) => return Ok(Err(format!("Could not resolve '{}:{}'", host, port))),
                 };
+                if addrs.is_empty() {
+                    return Ok(Err(format!("Could not resolve '{}:{}'", host, port)));
+                }
+                for candidate in &addrs {
+                    if !tcp_resolved_ip_permitted(&norm, candidate.ip()) {
+                        return Ok(Err(format!(
+                            "TCP access denied: host '{}' resolved to restricted non-global IP '{}'",
+                            host,
+                            candidate.ip()
+                        )));
+                    }
+                }
+                let addr = addrs[0];
                 let stream = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
                     Ok(s) => s,
                     Err(err) => return Ok(Err(format!("TCP connect failed: {}", err))),
@@ -977,13 +1006,23 @@ impl<'a> Host<'a> {
     }
 
     fn build_fiber(&self, closure: Closure, pass_globals: bool) -> Result<Fiber, HostError> {
+        if let Err(msg) = closure.lambda.verify_detailed() {
+            return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
+        }
         let mut fiber = if pass_globals {
             if let Some(arg) = self.globals_arg() {
                 // Top-level compiled wrapper evaluates to `Data::Closure(fn)`
                 // taking `globals_arg`; evaluate those 2 constant/closure ops
-                // and invoke the resulting closure with the host globals.
+                // under the same sandbox guardrails before invoking the wrapper.
                 let span = closure.lambda.index_span(0);
-                let wrapper_fn = match Fiber::init(closure).eval()? {
+                let mut boot = Fiber::init(closure).with_max_frames(self.max_frames);
+                if let Some(budget) = self.step_budget {
+                    boot = boot.with_step_budget(budget);
+                }
+                if let Some(mem_budget) = self.memory_budget {
+                    boot = boot.with_memory_budget(mem_budget);
+                }
+                let wrapper_fn = match boot.eval()? {
                     Data::Closure(c) => *c,
                     other => {
                         return Err(HostError::TypeMismatch {
@@ -1190,7 +1229,12 @@ impl<'a> Host<'a> {
             return Ok(Vec::new());
         }
         match func {
-            Data::Closure(_) | Data::HostFn(_) | Data::Builtin(_) | Data::PartialBuiltin(_) => {}
+            Data::Closure(c) => {
+                if let Err(msg) = c.lambda.verify_callable_detailed(c.captures.len()) {
+                    return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
+                }
+            }
+            Data::HostFn(_) | Data::Builtin(_) | Data::PartialBuiltin(_) => {}
             Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {}
             other => {
                 return Err(HostError::TypeMismatch {
@@ -1665,4 +1709,97 @@ fn deserialize_as<T: Inject>(data: Data) -> Result<T, HostError> {
         expected: type_name::<T>(),
         actual: preview,
     })
+}
+
+/// Returns `true` when `ip` belongs to a loopback, private, link-local (cloud
+/// metadata), CGNAT, unspecified, multicast, broadcast, documentation,
+/// benchmarking, reserved, or IPv4-mapped non-global range.
+#[cfg(feature = "std")]
+fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            // Deprecated IPv4-compatible `::a.b.c.d` and NAT64 well-known prefix `64:ff9b::/96`.
+            if seg[0..6] == [0; 6] || (seg[0] == 0x0064 && seg[1] == 0xff9b) {
+                return true;
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        }
+    }
+}
+
+/// Validates that a resolved `SocketAddr` IP is permitted for `requested_host`:
+/// literal IPs must match the allowlisted literal; `"localhost"` may resolve
+/// only to loopback; domain names may resolve only to globally routable IPs
+/// (blocking DNS-rebinding SSRF to loopback, RFC1918, and cloud metadata IPs).
+#[cfg(feature = "std")]
+pub(crate) fn tcp_resolved_ip_permitted(requested_host: &str, ip: std::net::IpAddr) -> bool {
+    let bare = requested_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(requested_host);
+    if let Ok(lit) = bare.parse::<std::net::IpAddr>() {
+        return lit == ip;
+    }
+    if bare == "localhost" {
+        return ip.is_loopback();
+    }
+    !is_non_global_ip(ip)
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tcp_ssrf_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn tcp_resolved_ip_blocks_dns_rebinding_ssrf_and_permits_explicit_literals() {
+        let parse = |s: &str| s.parse::<IpAddr>().unwrap();
+        // Domain names must never connect to loopback, RFC1918, IMDS, CGNAT, ULA, or mapped IPv4.
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("127.0.0.1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("169.254.169.254")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("10.0.0.1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("172.16.0.1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("192.168.1.1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("100.64.0.1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("0.0.0.0")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("::1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("fe80::1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("fc00::1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("::ffff:127.0.0.1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("::ffff:169.254.169.254")));
+        // Global IPs are permitted for allowlisted domains.
+        assert!(tcp_resolved_ip_permitted("api.example", parse("93.184.216.34")));
+        assert!(tcp_resolved_ip_permitted("api.example", parse("2606:2800:220:1::1")));
+        // Explicit literal IPs and localhost are permitted only for their exact targets.
+        assert!(tcp_resolved_ip_permitted("127.0.0.1", parse("127.0.0.1")));
+        assert!(!tcp_resolved_ip_permitted("127.0.0.1", parse("169.254.169.254")));
+        assert!(tcp_resolved_ip_permitted("localhost", parse("127.0.0.1")));
+        assert!(tcp_resolved_ip_permitted("localhost", parse("::1")));
+        assert!(!tcp_resolved_ip_permitted("localhost", parse("169.254.169.254")));
+    }
 }

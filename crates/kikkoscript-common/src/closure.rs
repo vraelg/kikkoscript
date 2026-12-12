@@ -339,6 +339,34 @@ impl Closure {
     }
 }
 
+impl Drop for Closure {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        for up in core::mem::take(&mut self.captures) {
+            if let Upvalue::Strong(cell) = up {
+                if Arc::strong_count(&cell) == 1 {
+                    if let Some(inner) = lock_unpoisoned(&cell).take() {
+                        pending.push(inner);
+                    }
+                }
+            }
+        }
+        for group in core::mem::take(&mut self.rec_groups) {
+            if Arc::strong_count(&group) == 1 {
+                let mut guard = lock_unpoisoned(&group.slots);
+                for slot in guard.iter_mut() {
+                    if let Some(inner) = slot.take() {
+                        pending.push(inner);
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() {
+            crate::data::drain_drop_stack(pending);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

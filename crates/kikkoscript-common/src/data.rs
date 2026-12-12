@@ -612,6 +612,29 @@ impl PartialBuiltin {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+
+    /// Consumes this [`PartialBuiltin`], moving its argument buffer out in O(1)
+    /// without cloning whenever uniquely owned (`cloned == false`).
+    pub fn into_parts(mut self) -> (Builtin, Vec<Data>, bool) {
+        let builtin = self.0.builtin;
+        if Arc::strong_count(&self.0) == 1 {
+            let args = core::mem::take(&mut Arc::make_mut(&mut self.0).args);
+            (builtin, args, false)
+        } else {
+            let mut v = Vec::with_capacity(builtin.arity());
+            v.extend(self.0.args.iter().cloned());
+            (builtin, v, true)
+        }
+    }
+}
+
+impl Drop for PartialBuiltin {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) == 1 && !self.0.args.is_empty() {
+            let args = core::mem::take(&mut Arc::make_mut(&mut self.0).args);
+            drain_drop_stack(args);
+        }
+    }
 }
 
 /// Opaque, pointer-identity handle to a one-shot delimited continuation
@@ -1540,7 +1563,7 @@ impl Drop for LabelBox {
 /// Iteratively detaches and drops arbitrarily deep nested [`Data`] trees on a
 /// heap worklist so destroying deeply nested structures never overflows the
 /// native Rust stack.
-fn drain_drop_stack(mut stack: Vec<Data>) {
+pub(crate) fn drain_drop_stack(mut stack: Vec<Data>) {
     while let Some(mut node) = stack.pop() {
         match &mut node {
             Data::Label(lbl) => {

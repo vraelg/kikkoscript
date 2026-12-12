@@ -47,8 +47,9 @@ pub struct ReadEnv(pub String);
 #[effect(name = "Read-File")]
 pub struct ReadFile(pub String);
 
-/// Deterministic seedable PRNG host capability (`effect Random`; invoked as
-/// `Random ()` -> `Int`). Configured via `Host::with_seed`.
+/// Deterministic, non-cryptographic seedable PRNG host capability (`effect Random`;
+/// invoked as `Random ()` -> `Int`). Configured via `Host::with_seed` (SplitMix64;
+/// never use for secrets, tokens, or nonces).
 #[derive(Effect, Debug, Clone, PartialEq)]
 pub struct Random(pub ());
 
@@ -102,8 +103,9 @@ pub struct Exec(pub alloc::vec::Vec<String>);
 #[cfg(feature = "std")]
 pub const MAX_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Runs `cmd` with piped stdout/stderr capped at `max_bytes` each so runaway
-/// subprocesses cannot exhaust host memory.
+/// Runs `cmd` with piped stdout/stderr drained concurrently (avoiding POSIX
+/// pipe-buffer deadlocks when a child fills stderr before closing stdout) and
+/// capped at `max_bytes` each so runaway subprocesses cannot exhaust host memory.
 #[cfg(feature = "std")]
 pub(crate) fn run_command_bounded(
     cmd: &mut std::process::Command,
@@ -125,33 +127,52 @@ pub(crate) fn run_command_bounded(
     let stderr_pipe = child.stderr.take();
     let limit = max_bytes as u64;
 
-    let read_capped = |pipe: Option<std::process::ChildStdout>,
-                       err_pipe: Option<std::process::ChildStderr>|
-     -> Result<(Vec<u8>, Vec<u8>, bool), String> {
-        let mut out_buf = Vec::new();
-        let mut err_buf = Vec::new();
-        let mut truncated = false;
-        if let Some(p) = pipe {
-            let mut take = p.take(limit.saturating_add(1));
-            take.read_to_end(&mut out_buf)
-                .map_err(|e| format!("{} stdout read error: {}", label, e))?;
-            if out_buf.len() as u64 > limit {
-                truncated = true;
+    // Drain stdout and stderr concurrently so a child writing >64 KiB to stderr
+    // before closing stdout never deadlocks on a full OS pipe buffer.
+    let (out_res, err_res) = std::thread::scope(|s| {
+        let err_handle = s.spawn(move || -> Result<(Vec<u8>, bool), io::Error> {
+            let mut err_buf = Vec::new();
+            let mut truncated = false;
+            if let Some(p) = stderr_pipe {
+                let mut take = p.take(limit.saturating_add(1));
+                take.read_to_end(&mut err_buf)?;
+                if err_buf.len() as u64 > limit {
+                    truncated = true;
+                }
             }
-        }
-        if let Some(p) = err_pipe {
-            let mut take = p.take(limit.saturating_add(1));
-            take.read_to_end(&mut err_buf)
-                .map_err(|e| format!("{} stderr read error: {}", label, e))?;
-            if err_buf.len() as u64 > limit {
-                truncated = true;
-            }
-        }
-        Ok((out_buf, err_buf, truncated))
-    };
+            Ok((err_buf, truncated))
+        });
 
-    let (out_buf, err_buf, truncated) = read_capped(stdout_pipe, stderr_pipe)?;
-    if truncated {
+        let out_res = (|| -> Result<(Vec<u8>, bool), io::Error> {
+            let mut out_buf = Vec::new();
+            let mut truncated = false;
+            if let Some(p) = stdout_pipe {
+                let mut take = p.take(limit.saturating_add(1));
+                take.read_to_end(&mut out_buf)?;
+                if out_buf.len() as u64 > limit {
+                    truncated = true;
+                }
+            }
+            Ok((out_buf, truncated))
+        })();
+
+        if matches!(out_res, Ok((_, true))) {
+            let _ = child.kill();
+        }
+
+        let err_res = match err_handle.join() {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::other("stderr reader thread panicked")),
+        };
+        (out_res, err_res)
+    });
+
+    let (out_buf, out_trunc) =
+        out_res.map_err(|e| format!("{} stdout read error: {}", label, e))?;
+    let (err_buf, err_trunc) =
+        err_res.map_err(|e| format!("{} stderr read error: {}", label, e))?;
+
+    if out_trunc || err_trunc {
         let _ = child.kill();
         let _ = child.wait();
         return Err(format!(
@@ -213,15 +234,26 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
 #[cfg(feature = "std")]
 pub fn handle_io(effect: &mut RaisedEffect, writer: &mut dyn io::Write) -> Option<Result<Data, String>> {
     if let Some(Write(data)) = effect.matches::<Write>() {
-        return Some(
-            write!(writer, "{}", data)
+        return Some(match data.format_bounded(MAX_EXEC_OUTPUT_BYTES) {
+            Ok(rendered) => writer
+                .write_all(rendered.as_bytes())
                 .map(|()| Data::Unit)
                 .map_err(|e| format!("Write effect IO error: {}", e)),
-        );
+            Err(()) => Err(format!(
+                "Write effect output exceeded maximum limit of {} bytes",
+                MAX_EXEC_OUTPUT_BYTES
+            )),
+        });
     }
 
     if let Some(Show(data)) = effect.matches::<Show>() {
-        return Some(Ok(Data::string(format!("{}", data))));
+        return Some(match data.format_bounded(MAX_EXEC_OUTPUT_BYTES) {
+            Ok(rendered) => Ok(Data::string(rendered)),
+            Err(()) => Err(format!(
+                "Show effect output exceeded maximum limit of {} bytes",
+                MAX_EXEC_OUTPUT_BYTES
+            )),
+        });
     }
 
     if let Some(Choice { cond, then, other }) = effect.matches::<Choice>() {

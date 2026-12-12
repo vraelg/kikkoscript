@@ -34,6 +34,29 @@ pub struct DebugEvent {
     pub captures: BTreeMap<String, String>,
 }
 
+/// Escapes C0/C1 terminal control characters (including ANSI CSI/OSC `ESC`)
+/// before rendering untrusted grammar input or rule metadata to a TTY.
+fn sanitize_terminal_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xFF {
+                    out.push_str(&format!("\\x{:02X}", code));
+                } else {
+                    out.push_str(&format!("\\u{{{:X}}}", code));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Renders one `@jnthn`-style dual-color frame showing the rule call depth,
 /// call-stack breadcrumb, event kind (`enter` / `match` / `fail` / `ltm` /
 /// `backtrack`), active captures, and colorized input cursor view.
@@ -44,37 +67,39 @@ pub fn render_debug_frame_with_stack(
     total: usize,
     call_stack: &[String],
 ) -> String {
-    let indent = "  ".repeat(ev.depth);
+    let indent = "  ".repeat(ev.depth.min(64));
+    let safe_rule = sanitize_terminal_text(&ev.rule);
+    let safe_detail = sanitize_terminal_text(&ev.detail);
     let badge = match ev.kind.as_str() {
-        "enter" => format!("-> {}", ev.rule).yellow().bold().to_string(),
-        "match" => format!("OK {} [{}..{}]", ev.rule, ev.offset, ev.end)
+        "enter" => format!("-> {}", safe_rule).yellow().bold().to_string(),
+        "match" => format!("OK {} [{}..{}]", safe_rule, ev.offset, ev.end)
             .green()
             .bold()
             .to_string(),
         "fail" => {
-            if ev.detail.is_empty() {
-                format!("FAIL {} @ {}..{}", ev.rule, ev.offset, ev.end)
+            if safe_detail.is_empty() {
+                format!("FAIL {} @ {}..{}", safe_rule, ev.offset, ev.end)
                     .red()
                     .bold()
                     .to_string()
             } else {
                 format!(
                     "FAIL {} @ {}..{} ({})",
-                    ev.rule, ev.offset, ev.end, ev.detail
+                    safe_rule, ev.offset, ev.end, safe_detail
                 )
                 .red()
                 .bold()
                 .to_string()
             }
         }
-        "ltm" => format!("LTM {} ({})", ev.rule, ev.detail)
+        "ltm" => format!("LTM {} ({})", safe_rule, safe_detail)
             .cyan()
             .bold()
             .to_string(),
-        "backtrack" => format!("BACKTRACK {} ({})", ev.rule, ev.detail)
+        "backtrack" => format!("BACKTRACK {} ({})", safe_rule, safe_detail)
             .red()
             .to_string(),
-        other => format!("{} {}", other, ev.rule),
+        other => format!("{} {}", sanitize_terminal_text(other), safe_rule),
     };
 
     let cursor_off = if ev.kind == "fail" && ev.end > ev.offset {
@@ -88,14 +113,14 @@ pub fn render_debug_frame_with_stack(
     } else {
         clamp_char_boundary(input, ev.end.max(safe_off))
     };
-    let matched_prefix = &input[..safe_off];
+    let matched_prefix = sanitize_terminal_text(&input[..safe_off]);
     let active_span = if safe_end > safe_off {
-        &input[safe_off..safe_end]
+        sanitize_terminal_text(&input[safe_off..safe_end])
     } else if safe_off < input.len() {
         let next_len = input[safe_off..].chars().next().unwrap().len_utf8();
-        &input[safe_off..safe_off + next_len]
+        sanitize_terminal_text(&input[safe_off..safe_off + next_len])
     } else {
-        "<EOF>"
+        String::from("<EOF>")
     };
     let rest_start = if safe_end > safe_off {
         safe_end
@@ -104,7 +129,7 @@ pub fn render_debug_frame_with_stack(
     } else {
         input.len()
     };
-    let remainder = &input[rest_start..];
+    let remainder = sanitize_terminal_text(&input[rest_start..]);
 
     let cursor_line = format!(
         "{}{}{}",
@@ -121,14 +146,21 @@ pub fn render_debug_frame_with_stack(
 
     let mut out = format!("[{}/{}] {}{}\n", step_idx + 1, total, indent, badge);
     if !call_stack.is_empty() {
-        out.push_str(&format!("  stack:    {}\n", call_stack.join(" > ").dimmed()));
+        let safe_stack: Vec<String> = call_stack.iter().map(|s| sanitize_terminal_text(s)).collect();
+        out.push_str(&format!("  stack:    {}\n", safe_stack.join(" > ").dimmed()));
     }
     out.push_str(&format!("  input:    {}\n", cursor_line));
     if !ev.captures.is_empty() {
         let caps: Vec<String> = ev
             .captures
             .iter()
-            .map(|(k, v)| format!("$<{}>=\"{}\"", k, escape_kk_string(v)))
+            .map(|(k, v)| {
+                format!(
+                    "$<{}>=\"{}\"",
+                    sanitize_terminal_text(k),
+                    escape_kk_string(v)
+                )
+            })
             .collect();
         out.push_str(&format!("  captures: {}\n", caps.join(", ").cyan()));
     }
@@ -160,15 +192,17 @@ pub fn render_failure_diagnosis(input: &str, events: &[DebugEvent]) -> String {
         .map(|off| safe_pos + off)
         .unwrap_or(input.len());
     let col_chars = input[line_start..safe_pos].chars().count();
-    let line_text = &input[line_start..line_end];
+    let line_text = sanitize_terminal_text(&input[line_start..line_end]);
 
     let mut failed_rules: Vec<String> = Vec::new();
     for ev in events {
         if ev.kind == "fail" && ev.end.max(ev.offset) == deepest {
-            let entry = if ev.detail.is_empty() {
-                format!("`{}`", ev.rule)
+            let safe_rule = sanitize_terminal_text(&ev.rule);
+            let safe_detail = sanitize_terminal_text(&ev.detail);
+            let entry = if safe_detail.is_empty() {
+                format!("`{}`", safe_rule)
             } else {
-                format!("`{}` ({})", ev.rule, ev.detail)
+                format!("`{}` ({})", safe_rule, safe_detail)
             };
             if !failed_rules.contains(&entry) {
                 failed_rules.push(entry);
