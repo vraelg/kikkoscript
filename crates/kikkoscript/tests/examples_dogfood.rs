@@ -142,7 +142,8 @@ fn example_2_tcp_health_cli_checks_concurrent_endpoints_with_clock_and_json() {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             let _ = reader.read_line(&mut line);
-            let _ = write!(stream, "PONG {}", line.trim());
+            let reply = format!("PONG {}\n", line.trim());
+            let _ = stream.write_all(reply.as_bytes());
             let _ = stream.flush();
         }
     });

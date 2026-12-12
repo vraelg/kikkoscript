@@ -15,15 +15,20 @@ effect Tcp-Try-Read
 effect Tcp-Close
 effect Clock-Monotonic
 
-read-response = s sock attempts ->
-    if attempts <= 0 then "timeout"
+read-response = s sock acc attempts ->
+    if attempts <= 0 then
+        if str-len acc > 0 then acc else "timeout"
     else match Tcp-Try-Read { handle: sock, max-bytes: 512 } {
-        | Tcp-Data chunk  -> chunk
-        | Tcp-Eof         -> ""
+        | Tcp-Data chunk  -> {
+            next = acc + chunk
+            if str-contains "\n" next then next
+            else read-response s sock next (attempts - 1)
+        }
+        | Tcp-Eof         -> acc
         | Tcp-Err msg     -> "err:" + msg
         | Tcp-Would-Block -> {
             yield s
-            read-response s sock (attempts - 1)
+            read-response s sock acc (attempts - 1)
         }
     }
 
@@ -39,7 +44,7 @@ probe-endpoint = s target -> {
         | Ok sock -> {
             defer { Tcp-Close sock }
             _ = Tcp-Write { handle: sock, data: "PING " + target.name + "\n" }
-            body = read-response s sock 32
+            body = read-response s sock "" 64
             {
                 name: target.name,
                 ok: str-contains "PONG" body,
