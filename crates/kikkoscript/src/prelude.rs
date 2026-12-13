@@ -502,7 +502,6 @@ fn cached_prelude_type_baseline(needs: StdNeeds) -> &'static PreludeTypeBaseline
 
 /// Infers the exact polymorphic [`Scheme`](crate::common::ty::Scheme) of every
 /// top-level binding defined in `prelude.kk` for `Session` wrapper checking.
-#[cfg(feature = "std")]
 pub(crate) fn prelude_binding_schemes() -> HashMap<String, crate::common::ty::Scheme> {
     let mut symbols = HashMap::new();
     let (stmts, _) = parse_prelude(&mut symbols).expect("built-in prelude must parse cleanly");

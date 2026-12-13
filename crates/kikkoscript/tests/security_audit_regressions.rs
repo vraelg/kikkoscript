@@ -1192,3 +1192,419 @@ handle { Par-Map 41 } with k { | Par-Map x -> k.resume (x + 1) }
         .expect("user-declared effect Par-Map must not collide with std.par");
     assert_eq!(user_par_map, Data::Integer(42));
 }
+
+#[test]
+fn hardening_redteam_round_3_all_p0_p1_p2_regressions() {
+    use kikkoscript::{
+        common::effect::EffectType,
+        session::Session,
+    };
+    use std::task::{Context, Poll, Waker};
+
+    struct NoopWake;
+    impl std::task::Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+    fn drive_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = Box::pin(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("expected immediately ready future"),
+        }
+    }
+
+    // R3-1 (P0): Failed Par-Map debits consumed steps back to parent, preventing
+    // O(B^2) amplification through defer chains.
+    let mut amp_host = Host::sandbox(20_000).with_par();
+    let amp_err = amp_host
+        .eval_str(
+            r#"
+use std.par.{ par-map }
+spin = n -> if n <= 0 then (1 / 0) else spin (n - 1)
+loop-d = n -> if n > 0 then { defer (loop-d (n - 1)); _ = par-map (_ -> spin 400) [1]; () } else ()
+loop-d 500
+"#,
+        )
+        .expect_err("defer-chained failing par-map must hit Budget quickly");
+    match amp_err {
+        HostError::Runtime(t) => assert_eq!(t.kind(), "Budget", "got: {}", t),
+        other => panic!("expected Budget runtime trace, got: {:?}", other),
+    }
+
+    // R3-2 (P0): `eval_str_async` shares parent budgets with Par-Map, debits back
+    // to parent, and suppresses untrusted parent defer on parallel Budget exhaustion.
+    let mut async_defer_log: Vec<u8> = Vec::new();
+    let async_err = {
+        let mut h = Host::sandbox(12_000).with_par().with_io(&mut async_defer_log);
+        drive_ready(h.eval_str_async(
+            r#"
+use std.par.{ par-map }
+effect Write
+spin = n -> if n <= 0 then 0 else spin (n - 1)
+defer (Write "must-not-run")
+par-map (_ -> spin 5000) [1, 2, 3, 4]
+"#,
+            |_| async { None },
+        ))
+    }
+    .expect_err("async Par-Map must enforce shared parent step budget");
+    match async_err {
+        HostError::Runtime(t) => assert_eq!(t.kind(), "Budget", "got: {}", t),
+        other => panic!("expected Budget trace in async Par-Map, got: {:?}", other),
+    }
+    assert!(
+        async_defer_log.is_empty(),
+        "untrusted defer must NOT run after async Par-Map Budget exhaustion, got: {:?}",
+        String::from_utf8_lossy(&async_defer_log)
+    );
+
+    // R3-3 (P1): Guest-controlled error text cannot spoof uncatchable Budget/Resource
+    // via `__KK_BUDGET__:` / `__KK_RESOURCE__:` prefixes.
+    struct GuestFail(String);
+    impl kikkoscript::common::inject::Inject for GuestFail {
+        fn serialize(val: Self) -> Data {
+            Data::string(val.0)
+        }
+        fn deserialize(data: Data) -> Option<Self> {
+            match data {
+                Data::String(s) => Some(GuestFail(s.to_string())),
+                _ => None,
+            }
+        }
+        fn ty() -> Ty {
+            Ty::String
+        }
+    }
+    impl EffectType for GuestFail {
+        const NAME: &'static str = "Guest-Fail";
+    }
+    let mut spoof_log: Vec<u8> = Vec::new();
+    let spoof_err = {
+        let mut h = Host::sandbox(100_000)
+            .with_io(&mut spoof_log)
+            .on_effect::<GuestFail, (), _>(|GuestFail(msg)| Err(msg));
+        h.eval_str(
+            r#"
+effect Guest-Fail
+effect Write
+defer (Write "ran-defer")
+Guest-Fail "__KK_BUDGET__:spoofed"
+"#,
+        )
+    }
+    .expect_err("Guest-Fail must abort");
+    match spoof_err {
+        HostError::Runtime(t) => assert_eq!(t.kind(), "Effect", "must stay Effect, got: {}", t),
+        other => panic!("expected Effect trace, got: {:?}", other),
+    }
+    assert_eq!(String::from_utf8(spoof_log).unwrap(), "ran-defer");
+
+    // R3-4 (P1): Inside Par-Map, regex/grammar and O(N) work exceeding a single
+    // 2,048-step quantum succeed under an adequate shared budget.
+    let par_work_res = Host::sandbox(1_000_000)
+        .with_par()
+        .eval_str(
+            r#"
+use std.par.{ par-map }
+g = { TOP: Qr:rule:a{ <item>+ }, item: Qr:token:a{ \w+ ','? } }
+big = str-join "," (map to-string (range 0 120))
+res = par-map (txt -> match grammar-parse-result g "TOP" txt { | Ok _ -> True | Err _ -> False }) [big, big]
+res
+"#,
+        )
+        .expect("Par-Map workers must claim beyond 2,048-step quantum for grammar ops");
+    assert_eq!(
+        par_work_res,
+        Data::list(vec![Data::Boolean(true), Data::Boolean(true)])
+    );
+
+    // R3-5 (P1): Pure Par-Map over > 65,535 primitive elements succeeds without false
+    // Concurrency rejection.
+    let mut big_par_host = Host::sandbox(50_000_000);
+    let inc_fn = big_par_host.eval_str("x -> x + 1").unwrap();
+    let big_out: Vec<i64> = big_par_host
+        .par_call_with_threads(&inc_fn, (0..70_000i64).collect(), 2)
+        .expect("70,000 pure integers must not trigger MAX_VISITS false positive");
+    assert_eq!(big_out.len(), 70_000);
+    assert_eq!(big_out[69_999], 70_000);
+
+    // R3-6 (P2): Bare Data::Label in par_call obeys step & memory budgets.
+    let lbl_host = Host::sandbox(5);
+    let lbl_fn = Data::label("Wrap", Data::Unit);
+    let lbl_err = lbl_host
+        .par_call::<i64, Data>(&lbl_fn, (0..20i64).collect())
+        .expect_err("Data::Label in par_call must enforce step budget");
+    match lbl_err {
+        HostError::Runtime(t) => assert_eq!(t.kind(), "Budget", "got: {}", t),
+        other => panic!("expected Budget trace for Label par_call, got: {:?}", other),
+    }
+
+    // R3-7 (P2): Replay succeeds when effect payload contains Data::Effect OR a
+    // closure capturing a mut cell that is mutated AFTER the effect is raised.
+    struct LogAny(Data);
+    impl kikkoscript::common::inject::Inject for LogAny {
+        fn serialize(val: Self) -> Data {
+            val.0
+        }
+        fn deserialize(data: Data) -> Option<Self> {
+            Some(LogAny(data))
+        }
+        fn ty() -> Ty {
+            Ty::Var(kikkoscript::common::ty::TyVarId(0))
+        }
+    }
+    impl EffectType for LogAny {
+        const NAME: &'static str = "Log-Any";
+    }
+    let replay_src = r#"
+effect Log-Any
+effect Local-Tag
+mut x = 10
+f = () -> x
+_ = Log-Any (Local-Tag, f)
+x := 99
+x
+"#;
+    let (rec_val, rec_trace) = Host::sandbox(200_000)
+        .on_effect::<LogAny, (), _>(|_| Ok(()))
+        .eval_str_recorded(replay_src)
+        .expect("recording effect with Data::Effect and mut-capturing closure must succeed");
+    let rep_val = Host::sandbox(200_000)
+        .replay_str(replay_src, &rec_trace)
+        .expect("replaying Data::Effect and post-mutated closure payload must not diverge");
+    assert_eq!(rec_val, Data::Integer(99));
+    assert_eq!(rep_val, Data::Integer(99));
+
+    // R3-8 (P1): Nested aborted handlers run innermost deferred cleanups.
+    let mut nested_log: Vec<u8> = Vec::new();
+    let nested_val = {
+        let mut h = Host::new().with_io(&mut nested_log);
+        h.eval_str(
+            r#"
+effect Write
+effect Outer
+effect Inner
+handle {
+    handle {
+        defer (Write "innermost,")
+        Inner ()
+        "done"
+    } with k1 {
+        | Inner () -> {
+            defer (Write "mid,")
+            Outer ()
+            k1.resume ()
+        }
+    }
+} with k2 {
+    | Outer () -> "aborted"
+}
+"#,
+        )
+    }
+    .expect("nested aborted handler must succeed");
+    assert_eq!(nested_val, Data::string("aborted"));
+    assert_eq!(String::from_utf8(nested_log).unwrap(), "mid,innermost,");
+
+    // R3-9 (P1): `dispatch_restart` runs aborted handler continuation defer even when
+    // the handler's own defer captured `k`.
+    let mut restart_k_log: Vec<u8> = Vec::new();
+    let restart_k_val = {
+        let mut h = Host::new().with_io(&mut restart_k_log);
+        h.eval_str(
+            r#"
+effect Write
+handle {
+    restart {
+        handle {
+            defer (Write "body,")
+            raise "in"
+        } with k {
+            | raise "in" -> {
+                defer {
+                    _ = k.restarts
+                    Write "h,"
+                }
+                raise "out"
+            }
+        }
+    } with {
+        | Rec () -> "ok"
+    }
+} with k2 {
+    | raise "out" -> k2.restart Rec
+}
+"#,
+        )
+    }
+    .expect("restart with handler defer capturing k must succeed");
+    assert_eq!(restart_k_val, Data::string("ok"));
+    assert_eq!(String::from_utf8(restart_k_log).unwrap(), "h,body,");
+
+    // R3-10 (P2): Strict LIFO ordering when two nested handlers both capture `k`
+    // in their defers during error unwinding.
+    let mut lifo2_log: Vec<u8> = Vec::new();
+    let lifo2_err = {
+        let mut h = Host::new().with_io(&mut lifo2_log);
+        h.eval_str(
+            r#"
+effect Write
+handle {
+    defer (Write "outer-body,")
+    raise "e1"
+} with k1 {
+    | raise "e1" -> {
+        defer {
+            _ = k1.restarts
+            Write "outer-h,"
+        }
+        handle {
+            defer (Write "inner-body,")
+            raise "e2"
+        } with k2 {
+            | raise "e2" -> {
+                defer {
+                    _ = k2.restarts
+                    Write "inner-h,"
+                }
+                raise "fatal"
+            }
+        }
+    }
+}
+"#,
+        )
+    }
+    .expect_err("fatal raise must abort");
+    assert!(lifo2_err.to_string().contains("fatal"));
+    assert_eq!(
+        String::from_utf8(lifo2_log).unwrap(),
+        "inner-h,inner-body,outer-h,outer-body,"
+    );
+
+    // R3-11 (P0): Rigid Skolem escape via homogeneous record row (`record-to-map`)
+    // must be rejected statically.
+    let hom_skolem_err = typecheck_with_prelude(Source::source(
+        r#"
+use std.par.{ par-map }
+leak = r -> {
+    _ = { ..r, a: 1 }
+    _ = handle (par-map (x -> x + 1) [1, 2]) with k {
+        | Par-Map (f, xs) -> {
+            m = record-to-map r
+            _ = map-assoc "k" xs m
+            k.resume (map f xs)
+        }
+    }
+    r
+}
+"#,
+    ))
+    .expect_err("Skolem escape through homogeneous record row must be rejected");
+    assert!(
+        hom_skolem_err.to_string().contains("escape")
+            || hom_skolem_err.to_string().contains("Skolem")
+            || hom_skolem_err.to_string().contains("abstract"),
+        "expected Skolem escape error, got: {}",
+        hom_skolem_err
+    );
+
+    // R3-12 (P0): Bidirectional `record-to-map` on in-module unsealed opaque record
+    // alias must check every field against `v_exp`.
+    let opaque_map_err = typecheck_with_prelude(Source::source(
+        r#"
+opaque type BadRec = { a: Int, b: String }
+r: BadRec = { a: 1, b: "oops" }
+m: Map String (Int | Bool) = record-to-map r
+m
+"#,
+    ))
+    .expect_err("unsealed opaque record alias must not bypass bidirectional record-to-map");
+    assert!(
+        opaque_map_err.to_string().contains("String")
+            || opaque_map_err.to_string().contains("Mismatch")
+            || opaque_map_err.to_string().contains("subtype"),
+        "expected type error for String vs Int | Bool, got: {}",
+        opaque_map_err
+    );
+
+    // R3-13 (P1): User-declared `effect Par-Map` must NOT trigger `Host::with_par()`
+    // or violate static return-type soundness.
+    let hijack_err = Host::new()
+        .with_par()
+        .with_strict_effects(true)
+        .eval_str(
+            r#"
+effect Par-Map
+x: Int = Par-Map (n -> n + 1, [1, 2])
+x
+"#,
+        )
+        .expect_err("user-declared effect Par-Map must not be handled by Host::with_par()");
+    assert!(
+        hijack_err.to_string().contains("Unhandled effect `Par-Map`"),
+        "expected unhandled effect error, got: {}",
+        hijack_err
+    );
+
+    // R3-14 (P0/P1/P2): Session lazy std.* load must NOT clobber user-shadowed
+    // prelude bindings, must NOT leak Par-Map into user_bindings, and must roll
+    // back cleanly if the triggering prompt fails.
+    let mut sess = Session::with_prelude().unwrap();
+    sess.eval_str("id = 42").unwrap();
+    let failed = sess.eval_str("use std.concurrency.{ scope }\n1 / 0");
+    assert!(failed.is_err());
+    assert!(
+        !sess.user_bindings().iter().any(|k| k == "std"),
+        "failed prompt must roll back std"
+    );
+    let after_json = sess
+        .eval_str("use std.json.{ parse }\n(id, parse \"7\")")
+        .expect("loading std.json must preserve user-shadowed id = 42");
+    assert_eq!(
+        after_json,
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::label("Ok", Data::label("Json-Num", Data::Float(7.0))),
+        ])
+    );
+    sess.eval_str("use std.par.{ par-map }\npar-map").unwrap();
+    let user_keys = sess.user_bindings();
+    assert!(
+        user_keys.iter().any(|k| k == "id"),
+        "user-shadowed id must remain in user_bindings, got: {:?}",
+        user_keys
+    );
+    assert!(
+        !user_keys.iter().any(|k| k == "Par-Map"),
+        "Par-Map must not leak into user_bindings, got: {:?}",
+        user_keys
+    );
+
+    // R3-15 (P0): Deep flat `::` / `:::` cuts and flat `Quant` sequences inside
+    // `AltLongest` (`|`) must never overflow the Rust stack.
+    let many_cuts = ":: ".repeat(5_000) + "'x'";
+    let cut_rx = RegexProgram::compile(&many_cuts, kikkoscript::common::regex::RegexFlags::default())
+        .expect("5,000 flat cuts compile");
+    let mut cut_budget = 200_000;
+    let cut_res = cut_rx.find_first_bounded("x", &mut cut_budget, 1024 * 1024);
+    assert!(
+        cut_res.is_ok(),
+        "flat :: chain must run in O(1) Rust stack, got: {:?}",
+        cut_res
+    );
+
+    let many_quants = "'a'? ".repeat(5_000) + "| 'b'";
+    let quant_rx =
+        RegexProgram::compile(&many_quants, kikkoscript::common::regex::RegexFlags::default())
+            .expect("5,000 flat quants compile");
+    let mut quant_budget = 200_000;
+    let quant_res = quant_rx.find_first_bounded("a", &mut quant_budget, 1024 * 1024);
+    assert!(
+        quant_res.is_err(),
+        "5,000 nested CPS quants inside AltLongest must return clean MaxDepth/Budget error, got: {:?}",
+        quant_res
+    );
+}

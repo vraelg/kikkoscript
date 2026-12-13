@@ -418,12 +418,17 @@ struct ParPolicy {
     max_frames: usize,
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
-    /// Live parent fiber remaining budgets published by `run_fiber_inner` right
-    /// before invoking `Par-Map`, and debited back upon return.
+    /// Live parent fiber remaining budgets published by `run_fiber_inner` /
+    /// `run_closure_async` right before invoking `Par-Map`, and debited back
+    /// unconditionally upon return (on both success and error).
     active_step_budget: Option<Option<usize>>,
     active_memory_budget: Option<Option<usize>>,
     consumed_steps: usize,
     consumed_bytes: usize,
+    /// Out-of-band failure kind (`"Budget"` or `"Resource"`) recorded ONLY by
+    /// `Host::with_par` so untrusted scripts can never spoof uncatchable
+    /// budget/resource errors via host handler error strings.
+    failure_kind: Option<&'static str>,
 }
 
 #[cfg(feature = "std")]
@@ -438,6 +443,7 @@ impl Default for ParPolicy {
             active_memory_budget: None,
             consumed_steps: 0,
             consumed_bytes: 0,
+            failure_kind: None,
         }
     }
 }
@@ -1601,44 +1607,57 @@ impl<'a> Host<'a> {
     /// enforce this host's `max_frames`, `step_budget`, and `memory_budget` on
     /// every item.
     #[cfg(feature = "std")]
-    pub fn with_par(self) -> Self {
+    pub fn with_par(mut self) -> Self {
         let policy = Arc::clone(&self.par_policy);
-        self.on_effect::<ParMap, Vec<Data>, _>(move |ParMap((func, items))| {
-            let snap = policy
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_else(|e| e.into_inner().clone());
-            let max_threads = snap.max_threads.unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-            });
-            let eff_steps = snap.active_step_budget.unwrap_or(snap.step_budget);
-            let eff_mem = snap.active_memory_budget.unwrap_or(snap.memory_budget);
-            match run_par_call_with_usage::<Data, Data>(
-                &func,
-                items,
-                max_threads,
-                snap.max_frames,
-                eff_steps,
-                eff_mem,
-            ) {
-                Ok((out, used_steps, used_bytes)) => {
-                    if let Ok(mut guard) = policy.lock() {
-                        guard.consumed_steps = guard.consumed_steps.saturating_add(used_steps);
-                        guard.consumed_bytes = guard.consumed_bytes.saturating_add(used_bytes);
-                    }
-                    Ok(out)
+        // Gate strictly on `PAR_MAP_EFFECT_ID` so user-declared `effect Par-Map`
+        // can never hijack `Host::with_par()` or violate static return-type soundness.
+        self.named_effect_handlers.insert(
+            ParMap::NAME,
+            Box::new(move |effect| {
+                if effect.id() != crate::common::effect::PAR_MAP_EFFECT_ID {
+                    return None;
                 }
-                Err(HostError::Runtime(trace)) if trace.kind() == "Budget" => {
-                    Err(format!("__KK_BUDGET__:{}", trace))
+                let ParMap((func, items)) = effect.matches::<ParMap>()?;
+                let snap = policy
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
+                let max_threads = snap.max_threads.unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                });
+                let eff_steps = snap.active_step_budget.unwrap_or(snap.step_budget);
+                let eff_mem = snap.active_memory_budget.unwrap_or(snap.memory_budget);
+                let (res, used_steps, used_bytes) = run_par_call_with_usage::<Data, Data>(
+                    &func,
+                    items,
+                    max_threads,
+                    snap.max_frames,
+                    eff_steps,
+                    eff_mem,
+                );
+                if let Ok(mut guard) = policy.lock() {
+                    guard.consumed_steps = guard.consumed_steps.saturating_add(used_steps);
+                    guard.consumed_bytes = guard.consumed_bytes.saturating_add(used_bytes);
+                    guard.failure_kind = match &res {
+                        Err(HostError::Runtime(trace)) if trace.kind() == "Budget" => {
+                            Some("Budget")
+                        }
+                        Err(HostError::Runtime(trace)) if trace.kind() == "Resource" => {
+                            Some("Resource")
+                        }
+                        _ => None,
+                    };
                 }
-                Err(HostError::Runtime(trace)) if trace.kind() == "Resource" => {
-                    Err(format!("__KK_RESOURCE__:{}", trace))
-                }
-                Err(e) => Err(e.to_string()),
-            }
-        })
+                Some(match res {
+                    Ok(out) => Ok(ResumeSignal::Value(Vec::<Data>::serialize(out))),
+                    Err(HostError::Runtime(trace)) => Err(trace.to_string()),
+                    Err(e) => Err(e.to_string()),
+                })
+            }),
+        );
+        self
     }
 
     /// True multi-core CPU fan-out (`std` only): invokes a pure KikkoScript
@@ -1739,14 +1758,15 @@ impl<'a> Host<'a> {
                             effect.name().to_string(),
                             effect.is_condition(),
                             effect.is_warning(),
-                            effect.data().cloned().unwrap_or(Data::Unit),
+                            effect
+                                .data()
+                                .map(freeze_replay_data)
+                                .unwrap_or(Data::Unit),
                         )
                     });
 
                     #[cfg(feature = "std")]
-                    let is_par_map = !effect.is_condition()
-                        && !effect.is_warning()
-                        && effect.name() == "Par-Map";
+                    let is_par_map = effect.id() == crate::common::effect::PAR_MAP_EFFECT_ID;
                     #[cfg(feature = "std")]
                     if is_par_map {
                         if let Ok(mut p) = par_policy.lock() {
@@ -1754,6 +1774,7 @@ impl<'a> Host<'a> {
                             p.active_memory_budget = Some(fiber.remaining_memory_budget());
                             p.consumed_steps = 0;
                             p.consumed_bytes = 0;
+                            p.failure_kind = None;
                         }
                     }
 
@@ -1789,18 +1810,24 @@ impl<'a> Host<'a> {
                     };
 
                     #[cfg(feature = "std")]
-                    if is_par_map {
-                        let (used_steps, used_bytes) = if let Ok(mut p) = par_policy.lock() {
+                    let par_failure_kind: Option<&'static str> = if is_par_map {
+                        let (used_steps, used_bytes, kind) = if let Ok(mut p) = par_policy.lock() {
                             p.active_step_budget = None;
                             p.active_memory_budget = None;
                             let s = core::mem::take(&mut p.consumed_steps);
                             let b = core::mem::take(&mut p.consumed_bytes);
-                            (s, b)
+                            let k = p.failure_kind.take();
+                            (s, b, k)
                         } else {
-                            (0, 0)
+                            (0, 0, None)
                         };
                         fiber.debit_parent_budgets(used_steps, used_bytes);
-                    }
+                        kind
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "std"))]
+                    let par_failure_kind: Option<&'static str> = None;
 
                     if let (
                         Some(trace),
@@ -1826,19 +1853,16 @@ impl<'a> Host<'a> {
                                 .closure
                                 .lambda
                                 .index_span(fiber.ip.saturating_sub(1))];
-                            let (kind, body) =
-                                if let Some(rest) = msg.strip_prefix("__KK_BUDGET__:") {
-                                    ("Budget", rest)
-                                } else if let Some(rest) = msg.strip_prefix("__KK_RESOURCE__:") {
-                                    ("Resource", rest)
-                                } else if effect.is_warning() {
-                                    ("Warning", msg.as_str())
-                                } else if effect.is_condition() {
-                                    ("Condition", msg.as_str())
-                                } else {
-                                    ("Effect", msg.as_str())
-                                };
-                            let trace = Trace::error(kind, body, spans);
+                            let kind = if let Some(par_kind) = par_failure_kind {
+                                par_kind
+                            } else if effect.is_warning() {
+                                "Warning"
+                            } else if effect.is_condition() {
+                                "Condition"
+                            } else {
+                                "Effect"
+                            };
+                            let trace = Trace::error(kind, &msg, spans);
                             step = fiber.abort_with_defers(trace)?;
                         }
                         None => {
@@ -1883,7 +1907,43 @@ impl<'a> Host<'a> {
             match step {
                 Step::Done(val) => return Ok(val),
                 Step::Effect(mut effect) => {
-                    let outcome = match self.dispatch_sync_effect(&mut effect, false) {
+                    #[cfg(feature = "std")]
+                    let is_par_map = effect.id() == crate::common::effect::PAR_MAP_EFFECT_ID;
+                    #[cfg(feature = "std")]
+                    if is_par_map {
+                        if let Ok(mut p) = self.par_policy.lock() {
+                            p.active_step_budget = Some(fiber.remaining_step_budget());
+                            p.active_memory_budget = Some(fiber.remaining_memory_budget());
+                            p.consumed_steps = 0;
+                            p.consumed_bytes = 0;
+                            p.failure_kind = None;
+                        }
+                    }
+
+                    let sync_outcome = self.dispatch_sync_effect(&mut effect, false);
+
+                    #[cfg(feature = "std")]
+                    let par_failure_kind: Option<&'static str> = if is_par_map {
+                        let (used_steps, used_bytes, kind) =
+                            if let Ok(mut p) = self.par_policy.lock() {
+                                p.active_step_budget = None;
+                                p.active_memory_budget = None;
+                                let s = core::mem::take(&mut p.consumed_steps);
+                                let b = core::mem::take(&mut p.consumed_bytes);
+                                let k = p.failure_kind.take();
+                                (s, b, k)
+                            } else {
+                                (0, 0, None)
+                            };
+                        fiber.debit_parent_budgets(used_steps, used_bytes);
+                        kind
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "std"))]
+                    let par_failure_kind: Option<&'static str> = None;
+
+                    let outcome = match sync_outcome {
                         Some(res) => Some(res),
                         None => async_handler(effect.clone()).await,
                     };
@@ -1892,7 +1952,9 @@ impl<'a> Host<'a> {
                             step = fiber.resume_signal(Some(signal))?;
                         }
                         Some(Err(msg)) => {
-                            let kind = if effect.is_warning() {
+                            let kind = if let Some(par_kind) = par_failure_kind {
+                                par_kind
+                            } else if effect.is_warning() {
                                 "Warning"
                             } else if effect.is_condition() {
                                 "Condition"
@@ -2193,24 +2255,226 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Fast check whether a `Data` value transitively contains any `Data::Closure`
+/// holding an `Upvalue::Strong` cell (used by `freeze_replay_data` so pure
+/// payloads incur zero deep-copy overhead during trace recording).
+fn data_has_strong_upvalue(root: &Data) -> bool {
+    use crate::common::closure::Upvalue;
+    let mut visited: HashSet<(u8, usize, usize)> = HashSet::new();
+    let mut stack: Vec<&Data> = vec![root];
+    let mut visits = 0usize;
+    while let Some(d) = stack.pop() {
+        if let Some(id) = d.heap_identity() {
+            if !visited.insert(id) {
+                continue;
+            }
+        }
+        visits += 1;
+        if visits > 100_000 {
+            return false;
+        }
+        match d {
+            Data::Closure(c) => {
+                if c.captures
+                    .iter()
+                    .any(|u| matches!(u, Upvalue::Strong(_)))
+                {
+                    return true;
+                }
+            }
+            Data::List(xs) => {
+                for x in xs.iter() {
+                    if !is_primitive_scalar(x) {
+                        stack.push(x);
+                    }
+                }
+            }
+            Data::Tuple(xs) => {
+                for x in xs.iter() {
+                    if !is_primitive_scalar(x) {
+                        stack.push(x);
+                    }
+                }
+            }
+            Data::Record(r) => {
+                for (_, v) in r.iter() {
+                    if !is_primitive_scalar(v) {
+                        stack.push(v);
+                    }
+                }
+            }
+            Data::Map(m) => {
+                for (k, v) in m.iter() {
+                    if !is_primitive_scalar(k) {
+                        stack.push(k);
+                    }
+                    if !is_primitive_scalar(v) {
+                        stack.push(v);
+                    }
+                }
+            }
+            Data::Set(s) => {
+                for x in s.iter() {
+                    if !is_primitive_scalar(x) {
+                        stack.push(x);
+                    }
+                }
+            }
+            Data::Label(l) => {
+                if !is_primitive_scalar(&l.1) {
+                    stack.push(&l.1);
+                }
+            }
+            Data::PartialBuiltin(pb) => {
+                for x in &pb.0.args {
+                    if !is_primitive_scalar(x) {
+                        stack.push(x);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_primitive_scalar(d: &Data) -> bool {
+    matches!(
+        d,
+        Data::Integer(_)
+            | Data::Float(_)
+            | Data::Boolean(_)
+            | Data::Unit
+            | Data::String(_)
+            | Data::Bytes(_)
+            | Data::Rat(_)
+            | Data::FloatArray(_)
+            | Data::Builtin(_)
+            | Data::Regex(_)
+            | Data::Effect(_)
+            | Data::Kind(_)
+            | Data::RestartChecker(_)
+            | Data::UserData(_)
+            | Data::HostFn(_)
+    )
+}
+
+/// Snapshots any `Data::Closure` `Upvalue::Strong` cells inside an effect
+/// payload when recording an [`EffectTrace`] so later `mut` mutations in the
+/// script never corrupt previously recorded `EffectEvent.payload` snapshots.
+fn freeze_replay_data(root: &Data) -> Data {
+    if !data_has_strong_upvalue(root) {
+        return root.clone();
+    }
+    use crate::common::{
+        closure::Upvalue,
+        sync::{lock_unpoisoned, Lock},
+    };
+    fn freeze_inner(
+        d: &Data,
+        cells: &mut HashMap<usize, Arc<Lock<Option<Data>>>>,
+        depth: usize,
+    ) -> Data {
+        if depth > 64 || is_primitive_scalar(d) {
+            return d.clone();
+        }
+        match d {
+            Data::Closure(c) => {
+                let mut new_caps = Vec::with_capacity(c.captures.len());
+                for up in &c.captures {
+                    match up {
+                        Upvalue::Strong(cell) => {
+                            let ptr = Arc::as_ptr(cell) as usize;
+                            if let Some(existing) = cells.get(&ptr) {
+                                new_caps.push(Upvalue::Strong(Arc::clone(existing)));
+                            } else {
+                                let frozen_cell: Arc<Lock<Option<Data>>> =
+                                    Arc::new(Lock::new(None));
+                                cells.insert(ptr, Arc::clone(&frozen_cell));
+                                let current = lock_unpoisoned(cell).clone();
+                                let snapped = current
+                                    .map(|inner| freeze_inner(&inner, cells, depth + 1));
+                                *lock_unpoisoned(&frozen_cell) = snapped;
+                                new_caps.push(Upvalue::Strong(frozen_cell));
+                            }
+                        }
+                        other => new_caps.push(other.clone()),
+                    }
+                }
+                Data::Closure(Box::new(Closure {
+                    lambda: Arc::clone(&c.lambda),
+                    captures: new_caps,
+                    rec_groups: c.rec_groups.clone(),
+                }))
+            }
+            Data::List(xs) => Data::list(
+                xs.iter()
+                    .map(|x| freeze_inner(x, cells, depth + 1))
+                    .collect(),
+            ),
+            Data::Tuple(xs) => Data::tuple(
+                xs.iter()
+                    .map(|x| freeze_inner(x, cells, depth + 1))
+                    .collect(),
+            ),
+            Data::Record(r) => Data::record(
+                r.iter()
+                    .map(|(k, v)| (k.clone(), freeze_inner(v, cells, depth + 1)))
+                    .collect(),
+            ),
+            Data::Label(l) => {
+                Data::label(l.0.clone(), freeze_inner(&l.1, cells, depth + 1))
+            }
+            Data::PartialBuiltin(pb) => Data::partial_builtin(
+                pb.0.builtin,
+                pb.0.args
+                    .iter()
+                    .map(|x| freeze_inner(x, cells, depth + 1))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let mut cells = HashMap::new();
+    freeze_inner(root, &mut cells, 0)
+}
+
 /// Structural equality helper for [`EffectTrace`] replay that compares
 /// `Data::Closure` payloads by bytecode (`Lambda`) and dereferenced upvalue
-/// contents instead of raw heap `Arc::as_ptr` addresses (enabling deterministic
-/// replay of effects carrying closures such as `std.par`'s `Par-Map`).
+/// contents (and `Data::Effect` values by name / reserved id) instead of raw
+/// heap `Arc::as_ptr` addresses or fresh generative `EffectId`s.
 fn replay_data_eq(left: &Data, right: &Data) -> bool {
     use crate::common::{closure::Upvalue, sync::lock_unpoisoned};
 
-    const MAX_VISITS: usize = 100_000;
-    let mut visited: HashSet<(usize, usize)> = HashSet::new();
+    const MAX_VISITS: usize = 500_000;
+    let mut visited_cells: HashSet<(usize, usize)> = HashSet::new();
+    let mut visited_heaps: HashSet<((u8, usize, usize), (u8, usize, usize))> = HashSet::new();
     let mut stack: Vec<(Data, Data)> = vec![(left.clone(), right.clone())];
     let mut visits = 0usize;
 
     while let Some((a, b)) = stack.pop() {
+        if let (Some(ida), Some(idb)) = (a.heap_identity(), b.heap_identity()) {
+            if ida == idb || !visited_heaps.insert((ida, idb)) {
+                continue;
+            }
+        }
         visits += 1;
         if visits > MAX_VISITS {
             return false;
         }
         match (a, b) {
+            (Data::Effect(ea), Data::Effect(eb)) => {
+                // Generative user EffectIds (>= 100) differ across runs; match
+                // reserved ids strictly and generative effects by effect name.
+                if ea.0 .0 < 100 || eb.0 .0 < 100 {
+                    if ea.0 != eb.0 || ea.1 != eb.1 {
+                        return false;
+                    }
+                } else if ea.1 != eb.1 {
+                    return false;
+                }
+            }
             (Data::Closure(ca), Data::Closure(cb)) => {
                 if ca.lambda != cb.lambda || ca.captures.len() != cb.captures.len() {
                     return false;
@@ -2220,7 +2484,7 @@ fn replay_data_eq(left: &Data, right: &Data) -> bool {
                         (Upvalue::Strong(xa), Upvalue::Strong(xb)) => {
                             let pa = Arc::as_ptr(xa) as usize;
                             let pb = Arc::as_ptr(xb) as usize;
-                            if pa == pb || !visited.insert((pa, pb)) {
+                            if pa == pb || !visited_cells.insert((pa, pb)) {
                                 continue;
                             }
                             let va = lock_unpoisoned(xa).clone();
@@ -2248,7 +2512,7 @@ fn replay_data_eq(left: &Data, right: &Data) -> bool {
                                 (Some(a_grp), Some(b_grp)) => {
                                     let pa = Arc::as_ptr(&a_grp) as usize ^ (*sa << 1);
                                     let pb = Arc::as_ptr(&b_grp) as usize ^ (*sb << 1);
-                                    if pa == pb || !visited.insert((pa, pb)) {
+                                    if pa == pb || !visited_cells.insert((pa, pb)) {
                                         continue;
                                     }
                                     let va = lock_unpoisoned(&a_grp.slots)
@@ -2276,7 +2540,18 @@ fn replay_data_eq(left: &Data, right: &Data) -> bool {
                     return false;
                 }
                 for (xa, xb) in la.iter().zip(lb.iter()) {
-                    stack.push((xa.clone(), xb.clone()));
+                    if is_primitive_scalar(xa) && is_primitive_scalar(xb) {
+                        if !matches!((xa, xb), (Data::Effect(_), Data::Effect(_))) && xa != xb {
+                            return false;
+                        }
+                        if let (Data::Effect(ea), Data::Effect(eb)) = (xa, xb) {
+                            if ea.1 != eb.1 || ((ea.0 .0 < 100 || eb.0 .0 < 100) && ea.0 != eb.0) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        stack.push((xa.clone(), xb.clone()));
+                    }
                 }
             }
             (Data::Tuple(ta), Data::Tuple(tb)) => {
@@ -2284,7 +2559,15 @@ fn replay_data_eq(left: &Data, right: &Data) -> bool {
                     return false;
                 }
                 for (xa, xb) in ta.iter().zip(tb.iter()) {
-                    stack.push((xa.clone(), xb.clone()));
+                    if is_primitive_scalar(xa) && is_primitive_scalar(xb)
+                        && !matches!(xa, Data::Effect(_))
+                    {
+                        if xa != xb {
+                            return false;
+                        }
+                    } else {
+                        stack.push((xa.clone(), xb.clone()));
+                    }
                 }
             }
             (Data::Record(ra), Data::Record(rb)) => {
@@ -2302,17 +2585,58 @@ fn replay_data_eq(left: &Data, right: &Data) -> bool {
                 if ma.len() != mb.len() {
                     return false;
                 }
-                for ((ka, va), (kb, vb)) in ma.iter().zip(mb.iter()) {
-                    stack.push((ka.clone(), kb.clone()));
-                    stack.push((va.clone(), vb.clone()));
+                let positional_ok = ma
+                    .iter()
+                    .zip(mb.iter())
+                    .all(|((ka, va), (kb, vb))| replay_data_eq(ka, kb) && replay_data_eq(va, vb));
+                if !positional_ok {
+                    // Fallback for maps whose keys include `Closure`s whose
+                    // `Upvalue::cmp` heap-address order changed between runs.
+                    if ma.len() > 256 {
+                        return false;
+                    }
+                    let mut matched = vec![false; mb.len()];
+                    for (ka, va) in ma.iter() {
+                        let mut found = false;
+                        for (idx, (kb, vb)) in mb.iter().enumerate() {
+                            if !matched[idx] && replay_data_eq(ka, kb) && replay_data_eq(va, vb) {
+                                matched[idx] = true;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            return false;
+                        }
+                    }
                 }
             }
             (Data::Set(sa), Data::Set(sb)) => {
                 if sa.len() != sb.len() {
                     return false;
                 }
-                for (xa, xb) in sa.iter().zip(sb.iter()) {
-                    stack.push((xa.clone(), xb.clone()));
+                let positional_ok = sa
+                    .iter()
+                    .zip(sb.iter())
+                    .all(|(xa, xb)| replay_data_eq(xa, xb));
+                if !positional_ok {
+                    if sa.len() > 256 {
+                        return false;
+                    }
+                    let mut matched = vec![false; sb.len()];
+                    for xa in sa.iter() {
+                        let mut found = false;
+                        for (idx, xb) in sb.iter().enumerate() {
+                            if !matched[idx] && replay_data_eq(xa, xb) {
+                                matched[idx] = true;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            return false;
+                        }
+                    }
                 }
             }
             (Data::Label(la), Data::Label(lb)) => {
@@ -2342,25 +2666,47 @@ fn replay_data_eq(left: &Data, right: &Data) -> bool {
 /// Returns `true` if `func` or any item in `items` transitively references a
 /// `Closure` executing `Opcode::SaveCap` against a captured outer `mut` cell,
 /// or any live continuation/handler handle (`Continuation`/`Decliner`/`RestartInvoker`).
-/// Fails closed (`true`) if the traversal budget is exceeded.
+/// Deduplicates compound heap nodes by `heap_identity` and skips primitive
+/// scalars inline so large pure inputs (e.g. 100,000+ integers) and shared DAGs
+/// pass cleanly while pathological graphs still fail closed.
 #[cfg(feature = "std")]
 fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
-    use crate::common::{
-        closure::Upvalue,
-        sync::lock_unpoisoned,
-    };
+    use crate::common::{closure::Upvalue, sync::lock_unpoisoned};
 
-    const MAX_VISITS: usize = 65_536;
+    const MAX_VISITS: usize = 250_000;
+    let mut visited_heaps: HashSet<(u8, usize, usize)> = HashSet::new();
     let mut visited_cells: HashSet<usize> = HashSet::new();
     let mut visited_groups: HashSet<(usize, usize)> = HashSet::new();
-    let mut work: Vec<Data> = Vec::with_capacity(items.len() + 1);
-    work.push(func.clone());
-    for it in items {
-        work.push(it.clone());
-    }
     let mut visits = 0usize;
 
-    while let Some(item) = work.pop() {
+    enum WorkItem<'a> {
+        Borrowed(&'a Data),
+        Owned(Data),
+    }
+
+    let mut work: Vec<WorkItem<'_>> = Vec::new();
+    if !is_primitive_scalar(func) {
+        work.push(WorkItem::Borrowed(func));
+    }
+    for it in items {
+        if !is_primitive_scalar(it) {
+            work.push(WorkItem::Borrowed(it));
+        }
+    }
+
+    while let Some(wi) = work.pop() {
+        let item: &Data = match &wi {
+            WorkItem::Borrowed(d) => d,
+            WorkItem::Owned(d) => d,
+        };
+        if is_primitive_scalar(item) {
+            continue;
+        }
+        if let Some(id) = item.heap_identity() {
+            if !visited_heaps.insert(id) {
+                continue;
+            }
+        }
         visits += 1;
         if visits > MAX_VISITS {
             return true;
@@ -2379,7 +2725,9 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
                             let ptr = Arc::as_ptr(cell) as usize;
                             if visited_cells.insert(ptr) {
                                 if let Some(val) = lock_unpoisoned(cell).clone() {
-                                    work.push(val);
+                                    if !is_primitive_scalar(&val) {
+                                        work.push(WorkItem::Owned(val));
+                                    }
                                 }
                             }
                         }
@@ -2391,7 +2739,9 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
                                         .get(*slot)
                                         .and_then(|o| o.clone());
                                     if let Some(val) = val_opt {
-                                        work.push(val);
+                                        if !is_primitive_scalar(&val) {
+                                            work.push(WorkItem::Owned(val));
+                                        }
                                     }
                                 }
                             }
@@ -2401,36 +2751,52 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
             }
             Data::List(xs) => {
                 for x in xs.iter() {
-                    work.push(x.clone());
+                    if !is_primitive_scalar(x) {
+                        work.push(WorkItem::Owned(x.clone()));
+                    }
                 }
             }
             Data::Tuple(xs) => {
                 for x in xs.iter() {
-                    work.push(x.clone());
+                    if !is_primitive_scalar(x) {
+                        work.push(WorkItem::Owned(x.clone()));
+                    }
                 }
             }
             Data::Record(rec) => {
                 for (_, v) in rec.iter() {
-                    work.push(v.clone());
+                    if !is_primitive_scalar(v) {
+                        work.push(WorkItem::Owned(v.clone()));
+                    }
                 }
             }
             Data::Map(m) => {
                 for (k, v) in m.iter() {
-                    work.push(k.clone());
-                    work.push(v.clone());
+                    if !is_primitive_scalar(k) {
+                        work.push(WorkItem::Owned(k.clone()));
+                    }
+                    if !is_primitive_scalar(v) {
+                        work.push(WorkItem::Owned(v.clone()));
+                    }
                 }
             }
             Data::Set(s) => {
                 for x in s.iter() {
-                    work.push(x.clone());
+                    if !is_primitive_scalar(x) {
+                        work.push(WorkItem::Owned(x.clone()));
+                    }
                 }
             }
             Data::Label(lbl) => {
-                work.push(lbl.1.clone());
+                if !is_primitive_scalar(&lbl.1) {
+                    work.push(WorkItem::Owned(lbl.1.clone()));
+                }
             }
             Data::PartialBuiltin(pb) => {
                 for arg in &pb.0.args {
-                    work.push(arg.clone());
+                    if !is_primitive_scalar(arg) {
+                        work.push(WorkItem::Owned(arg.clone()));
+                    }
                 }
             }
             _ => {}
@@ -2439,31 +2805,52 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
     false
 }
 
-/// Estimates heap footprint of a `Data::HostFn` return value against a shared
-/// atomic memory budget before retaining it in parallel worker output vectors.
+/// Estimates heap footprint of a parallel worker return value against a shared
+/// atomic memory budget before retaining it in output vectors, deduplicating
+/// shared DAG subgraphs via `heap_identity`.
 #[cfg(feature = "std")]
 fn charge_shared_data_bytes(
     val: &Data,
     shared_mem: &std::sync::atomic::AtomicUsize,
 ) -> Result<(), HostError> {
     use std::sync::atomic::Ordering;
+    let mut visited: HashSet<(u8, usize, usize)> = HashSet::new();
     let mut bytes = 0usize;
     let mut visits = 0usize;
     let mut stack = vec![val];
     while let Some(d) = stack.pop() {
+        bytes = bytes.saturating_add(core::mem::size_of::<Data>());
+        if let Some(id) = d.heap_identity() {
+            if !visited.insert(id) {
+                continue;
+            }
+        }
         visits += 1;
         if visits > 250_000 {
             return Err(HostError::Runtime(Trace::error(
                 "Resource",
-                "Parallel HostFn output exceeded value node budget",
+                "Parallel output exceeded value node budget",
                 vec![],
             )));
         }
-        bytes = bytes.saturating_add(core::mem::size_of::<Data>());
         match d {
             Data::String(s) => bytes = bytes.saturating_add(s.len()),
             Data::Bytes(b) => bytes = bytes.saturating_add(b.len()),
             Data::FloatArray(f) => bytes = bytes.saturating_add(f.len().saturating_mul(8)),
+            Data::Regex(rx) => bytes = bytes.saturating_add(rx.source.len()),
+            Data::Kind(k) => bytes = bytes.saturating_add(k.len()),
+            Data::Closure(c) => {
+                bytes = bytes.saturating_add(
+                    c.captures
+                        .len()
+                        .saturating_mul(core::mem::size_of::<crate::common::closure::Upvalue>()),
+                );
+            }
+            Data::PartialBuiltin(pb) => {
+                for arg in &pb.0.args {
+                    stack.push(arg);
+                }
+            }
             Data::List(xs) => {
                 for x in xs.iter() {
                     stack.push(x);
@@ -2501,7 +2888,7 @@ fn charge_shared_data_bytes(
     if bytes == 0 {
         return Ok(());
     }
-    let mut cur = shared_mem.load(Ordering::Relaxed);
+    let mut cur = shared_mem.load(Ordering::Acquire);
     loop {
         if bytes > cur {
             return Err(HostError::Runtime(Trace::error(
@@ -2516,8 +2903,8 @@ fn charge_shared_data_bytes(
         match shared_mem.compare_exchange_weak(
             cur,
             cur - bytes,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
+            Ordering::AcqRel,
+            Ordering::Acquire,
         ) {
             Ok(_) => return Ok(()),
             Err(actual) => cur = actual,
@@ -2555,9 +2942,9 @@ fn run_par_call_impl<A: Inject + Send, R: Inject + Send>(
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
 ) -> Result<Vec<R>, HostError> {
-    let (out, _, _) =
-        run_par_call_with_usage(func, inputs, max_threads, max_frames, step_budget, memory_budget)?;
-    Ok(out)
+    let (res, _, _) =
+        run_par_call_with_usage(func, inputs, max_threads, max_frames, step_budget, memory_budget);
+    res
 }
 
 #[cfg(feature = "std")]
@@ -2568,40 +2955,69 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
     max_frames: usize,
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
-) -> Result<(Vec<R>, usize, usize), HostError> {
+) -> (Result<Vec<R>, HostError>, usize, usize) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     if inputs.is_empty() {
-        return Ok((Vec::new(), 0, 0));
+        return (Ok(Vec::new()), 0, 0);
     }
     match func {
         Data::Closure(c) => {
             if let Err(msg) = c.lambda.verify_callable_detailed(c.captures.len()) {
-                return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
+                return (Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![]))), 0, 0);
             }
         }
         Data::HostFn(_) | Data::Builtin(_) | Data::PartialBuiltin(_) => {}
         Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {}
         other => {
-            return Err(HostError::TypeMismatch {
-                expected: "Function (Closure, HostFn, Builtin, or bare Label)",
-                actual: other.clone(),
-            });
+            return (
+                Err(HostError::TypeMismatch {
+                    expected: "Function (Closure, HostFn, Builtin, or bare Label)",
+                    actual: other.clone(),
+                }),
+                0,
+                0,
+            );
         }
     }
 
     let serialized: Vec<Data> = inputs.into_iter().map(A::serialize).collect();
     if data_has_shared_mut_or_continuation(func, &serialized) {
-        return Err(HostError::Runtime(Trace::error(
-            "Concurrency",
-            "Cannot execute a closure or input that mutates a captured outer `mut` variable or captures a live continuation in parallel (use call-local `mut` or pure functions instead)",
-            vec![],
-        )));
+        return (
+            Err(HostError::Runtime(Trace::error(
+                "Concurrency",
+                "Cannot execute a closure or input that mutates a captured outer `mut` variable or captures a live continuation in parallel (use call-local `mut` or pure functions instead)",
+                vec![],
+            ))),
+            0,
+            0,
+        );
     }
 
     let shared_steps = step_budget.map(|b| Arc::new(AtomicUsize::new(b)));
     let shared_mem = memory_budget.map(|b| Arc::new(AtomicUsize::new(b)));
     let cancel = Arc::new(AtomicBool::new(false));
+
+    let debit_one_step = |s_steps: Option<&Arc<AtomicUsize>>, cancel_flag: &Arc<AtomicBool>, what: &str| -> Result<(), HostError> {
+        if let Some(ss) = s_steps {
+            let mut cur = ss.load(Ordering::Acquire);
+            loop {
+                if cur == 0 {
+                    cancel_flag.store(true, Ordering::Release);
+                    return Err(HostError::Runtime(Trace::error(
+                        "Budget",
+                        &format!("Parallel {} exceeded shared instruction step budget", what),
+                        vec![],
+                    )));
+                }
+                match ss.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Ok(()),
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        Ok(())
+    };
 
     let run_chunk = |func_clone: &Data,
                      chunk: Vec<Data>,
@@ -2611,7 +3027,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
      -> Result<Vec<R>, HostError> {
         let mut local_out = Vec::with_capacity(chunk.len());
         for arg in chunk {
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Acquire) {
                 return Err(HostError::Runtime(Trace::error(
                     "Parallel",
                     "Parallel worker cancelled after sibling worker error",
@@ -2626,10 +3042,10 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                     if let Some(sm) = s_mem {
                         fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
                     }
-                    match fiber.eval_shared_budget(s_steps.map(Arc::as_ref), cancel_flag) {
+                    match fiber.eval_shared_budget(s_steps.cloned(), Arc::clone(cancel_flag)) {
                         Ok(v) => v,
                         Err(t) => {
-                            cancel_flag.store(true, Ordering::Relaxed);
+                            cancel_flag.store(true, Ordering::Release);
                             return Err(HostError::Runtime(t));
                         }
                     }
@@ -2641,39 +3057,18 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                     if let Some(sm) = s_mem {
                         fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
                     }
-                    match fiber.eval_shared_budget(s_steps.map(Arc::as_ref), cancel_flag) {
+                    match fiber.eval_shared_budget(s_steps.cloned(), Arc::clone(cancel_flag)) {
                         Ok(v) => v,
                         Err(t) => {
-                            cancel_flag.store(true, Ordering::Relaxed);
+                            cancel_flag.store(true, Ordering::Release);
                             return Err(HostError::Runtime(t));
                         }
                     }
                 }
                 Data::HostFn(hf) => {
-                    if let Some(ss) = s_steps {
-                        let mut cur = ss.load(Ordering::Relaxed);
-                        loop {
-                            if cur == 0 {
-                                cancel_flag.store(true, Ordering::Relaxed);
-                                return Err(HostError::Runtime(Trace::error(
-                                    "Budget",
-                                    "Parallel HostFn exceeded shared instruction step budget",
-                                    vec![],
-                                )));
-                            }
-                            match ss.compare_exchange_weak(
-                                cur,
-                                cur - 1,
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            ) {
-                                Ok(_) => break,
-                                Err(actual) => cur = actual,
-                            }
-                        }
-                    }
+                    debit_one_step(s_steps, cancel_flag, "HostFn")?;
                     let res = hf.invoke(arg).map_err(|msg| {
-                        cancel_flag.store(true, Ordering::Relaxed);
+                        cancel_flag.store(true, Ordering::Release);
                         HostError::Runtime(Trace::error(
                             "HostFn",
                             &msg,
@@ -2682,14 +3077,22 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                     })?;
                     if let Some(sm) = s_mem {
                         if let Err(e) = charge_shared_data_bytes(&res, sm) {
-                            cancel_flag.store(true, Ordering::Relaxed);
+                            cancel_flag.store(true, Ordering::Release);
                             return Err(e);
                         }
                     }
                     res
                 }
                 Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
-                    Data::label(lbl.0.clone(), arg)
+                    debit_one_step(s_steps, cancel_flag, "Label")?;
+                    let res = Data::label(lbl.0.clone(), arg);
+                    if let Some(sm) = s_mem {
+                        if let Err(e) = charge_shared_data_bytes(&res, sm) {
+                            cancel_flag.store(true, Ordering::Release);
+                            return Err(e);
+                        }
+                    }
+                    res
                 }
                 _ => unreachable!(),
             };
@@ -2700,14 +3103,14 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
 
     // Cap OS worker count to <= 256 and execute inline when workers == 1 (zero spawn cost).
     let workers = max_threads.clamp(1, 256).min(serialized.len());
-    let out = if workers == 1 {
+    let res: Result<Vec<R>, HostError> = if workers == 1 {
         run_chunk(
             func,
             serialized,
             shared_steps.as_ref(),
             shared_mem.as_ref(),
             &cancel,
-        )?
+        )
     } else {
         let chunk_size = serialized.len().div_ceil(workers);
         let mut chunks: Vec<Vec<Data>> = Vec::with_capacity(workers);
@@ -2794,7 +3197,10 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                             &e,
                             HostError::Runtime(t) if t.kind() == "Parallel" && t.to_string().contains("cancelled")
                         );
-                        if first_err.is_none() || (!is_cancel && matches!(&first_err, Some(HostError::Runtime(t)) if t.kind() == "Parallel")) {
+                        if first_err.is_none()
+                            || (!is_cancel
+                                && matches!(&first_err, Some(HostError::Runtime(t)) if t.kind() == "Parallel"))
+                        {
                             first_err = Some(e);
                         }
                     }
@@ -2804,18 +3210,20 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                 return Err(err);
             }
             Ok(out)
-        })?
+        })
     };
 
+    // Always report consumed steps & bytes (on BOTH Ok and Err) so failing
+    // `Par-Map` invocations inside `defer` chains cannot amplify budgets.
     let consumed_steps = match (step_budget, shared_steps.as_ref()) {
-        (Some(init), Some(rem)) => init.saturating_sub(rem.load(Ordering::Relaxed)),
+        (Some(init), Some(rem)) => init.saturating_sub(rem.load(Ordering::Acquire)),
         _ => 0,
     };
     let consumed_bytes = match (memory_budget, shared_mem.as_ref()) {
-        (Some(init), Some(rem)) => init.saturating_sub(rem.load(Ordering::Relaxed)),
+        (Some(init), Some(rem)) => init.saturating_sub(rem.load(Ordering::Acquire)),
         _ => 0,
     };
-    Ok((out, consumed_steps, consumed_bytes))
+    (res, consumed_steps, consumed_bytes)
 }
 
 #[cfg(all(test, feature = "std"))]

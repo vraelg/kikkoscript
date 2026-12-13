@@ -149,6 +149,7 @@ impl Session {
                     Err(eff.format_unhandled())
                 }
             })?;
+            session.env_schemes = crate::prelude::prelude_binding_schemes();
             session.prelude_names = session.values.keys().cloned().collect();
             session.live_fn_defs.clear();
             Ok(session)
@@ -411,50 +412,58 @@ impl Session {
             json: req_std.json && !cur_std.json,
             par: req_std.par && !cur_std.par,
         };
+        let rollback_snapshot = if added_std.any() {
+            Some(self.clone())
+        } else {
+            None
+        };
         if added_std.any() {
             let target_std = StdNeeds {
                 concurrency: req_std.concurrency || cur_std.concurrency,
                 json: req_std.json || cur_std.json,
                 par: req_std.par || cur_std.par,
             };
+            let singles = [
+                (
+                    added_std.concurrency,
+                    StdNeeds {
+                        concurrency: true,
+                        json: false,
+                        par: false,
+                    },
+                ),
+                (
+                    added_std.json,
+                    StdNeeds {
+                        concurrency: false,
+                        json: true,
+                        par: false,
+                    },
+                ),
+                (
+                    added_std.par,
+                    StdNeeds {
+                        concurrency: false,
+                        json: false,
+                        par: true,
+                    },
+                ),
+            ];
+            let mut merged_std_fields: BTreeMap<String, Data> = match self.values.get("std") {
+                Some(Data::Record(rec)) => {
+                    rec.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                }
+                _ => BTreeMap::new(),
+            };
             #[cfg(feature = "std")]
             {
-                // Load ONLY newly requested submodules individually and merge them
-                // into `self.values["std"]` so already-loaded submodules keep their
-                // exact generative `EffectId`s (e.g. `Par-Map`), and copy any
-                // top-level std bindings such as `Par-Map` into `self.values`.
-                let singles = [
-                    (
-                        added_std.concurrency,
-                        StdNeeds {
-                            concurrency: true,
-                            json: false,
-                            par: false,
-                        },
-                    ),
-                    (
-                        added_std.json,
-                        StdNeeds {
-                            concurrency: false,
-                            json: true,
-                            par: false,
-                        },
-                    ),
-                    (
-                        added_std.par,
-                        StdNeeds {
-                            concurrency: false,
-                            json: false,
-                            par: true,
-                        },
-                    ),
-                ];
-                let mut merged_std_fields: BTreeMap<String, Data> = match self.values.get("std") {
-                    Some(Data::Record(rec)) => {
-                        rec.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                    }
-                    _ => BTreeMap::new(),
-                };
+                // Diff each single-submodule snapshot against the pure baseline
+                // prelude snapshot so user-shadowed prelude names (or bare
+                // `Session::new()` sessions) are never overwritten by prelude
+                // bindings while new std top-level items (e.g. `Par-Map`) and
+                // `std.*` subfields are merged cleanly without touching existing
+                // submodules' generative `EffectId`s.
+                let base_prelude = Self::cached_std_session(StdNeeds::default());
                 for (needed, single_need) in singles {
                     if !needed {
                         continue;
@@ -466,45 +475,31 @@ impl Session {
                         }
                     }
                     for (k, v) in &cached.values {
-                        if k != "std" && !self.prelude_names.contains(k) {
+                        if k != "std"
+                            && !base_prelude.values.contains_key(k)
+                            && !self.values.contains_key(k)
+                        {
                             self.values.insert(k.clone(), v.clone());
                             self.prelude_names.insert(k.clone());
                         }
                     }
                     for decl in &cached.decl_sources {
-                        if !self.decl_sources.iter().any(|d| d.contents == decl.contents) {
+                        let is_base = base_prelude
+                            .decl_sources
+                            .iter()
+                            .any(|b| b.contents == decl.contents);
+                        if !is_base
+                            && !self.decl_sources.iter().any(|d| d.contents == decl.contents)
+                        {
                             self.decl_sources.push(Arc::clone(decl));
                         }
                     }
                     for (ctor, adt_name) in &cached.adt_ctors {
-                        self.adt_ctors.insert(ctor.clone(), adt_name.clone());
+                        if !base_prelude.adt_ctors.contains_key(ctor) {
+                            self.adt_ctors.insert(ctor.clone(), adt_name.clone());
+                        }
                     }
                 }
-                self.values
-                    .insert("std".to_string(), Data::record(merged_std_fields));
-                self.prelude_names.insert("std".to_string());
-                // Replace any prior `<std*>` type_history entry IN PLACE with the unified
-                // combined std source so `effect Par-Map` / `type Json` are never duplicated
-                // and stay ahead of all earlier user prompts that referenced `std`.
-                let insert_idx = self
-                    .type_history
-                    .iter()
-                    .position(|(_, src)| {
-                        matches!(
-                            src.path_display().as_str(),
-                            "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
-                        )
-                    })
-                    .unwrap_or(self.type_history.len());
-                self.type_history.retain(|(_, src)| {
-                    !matches!(
-                        src.path_display().as_str(),
-                        "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
-                    )
-                });
-                let clamped = insert_idx.min(self.type_history.len());
-                self.type_history
-                    .insert(clamped, (None, build_combined_std_source(target_std)));
             }
             #[cfg(not(feature = "std"))]
             {
@@ -515,76 +510,89 @@ impl Session {
                         Err(eff.format_unhandled())
                     }
                 };
-                let singles = [
-                    (
-                        added_std.concurrency,
-                        StdNeeds {
-                            concurrency: true,
-                            json: false,
-                            par: false,
-                        },
-                    ),
-                    (
-                        added_std.json,
-                        StdNeeds {
-                            concurrency: false,
-                            json: true,
-                            par: false,
-                        },
-                    ),
-                    (
-                        added_std.par,
-                        StdNeeds {
-                            concurrency: false,
-                            json: false,
-                            par: true,
-                        },
-                    ),
-                ];
-                let mut merged_std_fields: BTreeMap<String, Data> = match self.values.get("std") {
-                    Some(Data::Record(rec)) => {
-                        rec.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                    }
-                    _ => BTreeMap::new(),
-                };
+                // Evaluate newly requested std submodules inside an isolated
+                // fresh prelude session so user-shadowed prelude helpers never
+                // break stdlib compilation or leak into `user_bindings()`.
+                let base_prelude = Session::with_prelude()?;
                 for (needed, single_need) in singles {
                     if !needed {
                         continue;
                     }
+                    let mut isolated = base_prelude.clone();
                     let std_src = build_combined_std_source(single_need);
                     let std_tokens = Lexer::lex(Arc::clone(&std_src))?;
-                    self.eval_tokens_inner(std_src, std_tokens, None, None, &mut default_handler)?;
-                    if let Some(Data::Record(std_rec)) = self.values.get("std") {
+                    isolated.eval_tokens_inner(
+                        std_src,
+                        std_tokens,
+                        None,
+                        None,
+                        &mut default_handler,
+                    )?;
+                    if let Some(Data::Record(std_rec)) = isolated.values.get("std") {
                         for (sub_k, sub_v) in std_rec.iter() {
                             merged_std_fields.insert(sub_k.clone(), sub_v.clone());
                         }
                     }
+                    for (k, v) in &isolated.values {
+                        if k != "std"
+                            && !base_prelude.values.contains_key(k)
+                            && !self.values.contains_key(k)
+                        {
+                            self.values.insert(k.clone(), v.clone());
+                            self.prelude_names.insert(k.clone());
+                        }
+                    }
+                    for decl in &isolated.decl_sources {
+                        let is_base = base_prelude
+                            .decl_sources
+                            .iter()
+                            .any(|b| b.contents == decl.contents);
+                        if !is_base
+                            && !self.decl_sources.iter().any(|d| d.contents == decl.contents)
+                        {
+                            self.decl_sources.push(Arc::clone(decl));
+                        }
+                    }
+                    for (ctor, adt_name) in &isolated.adt_ctors {
+                        if !base_prelude.adt_ctors.contains_key(ctor) {
+                            self.adt_ctors.insert(ctor.clone(), adt_name.clone());
+                        }
+                    }
                 }
-                self.values
-                    .insert("std".to_string(), Data::record(merged_std_fields));
-                self.prelude_names.insert("std".to_string());
-                let insert_idx = self
-                    .type_history
-                    .iter()
-                    .position(|(_, src)| {
-                        matches!(
-                            src.path_display().as_str(),
-                            "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
-                        )
-                    })
-                    .unwrap_or(self.type_history.len());
-                self.type_history.retain(|(_, src)| {
-                    !matches!(
+            }
+            self.values
+                .insert("std".to_string(), Data::record(merged_std_fields));
+            self.prelude_names.insert("std".to_string());
+            // Replace any prior `<std*>` type_history entry IN PLACE with the unified
+            // combined std source so `effect Par-Map` / `type Json` are never duplicated
+            // and stay ahead of all earlier user prompts that referenced `std`.
+            let insert_idx = self
+                .type_history
+                .iter()
+                .position(|(_, src)| {
+                    matches!(
                         src.path_display().as_str(),
                         "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
                     )
-                });
-                let clamped = insert_idx.min(self.type_history.len());
-                self.type_history
-                    .insert(clamped, (None, build_combined_std_source(target_std)));
+                })
+                .unwrap_or(self.type_history.len());
+            self.type_history.retain(|(_, src)| {
+                !matches!(
+                    src.path_display().as_str(),
+                    "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
+                )
+            });
+            let clamped = insert_idx.min(self.type_history.len());
+            self.type_history
+                .insert(clamped, (None, build_combined_std_source(target_std)));
+        }
+        let res = self.eval_tokens_inner(source, tokens, limits, float_spans, on_effect);
+        if res.is_err() {
+            if let Some(prev) = rollback_snapshot {
+                *self = prev;
             }
         }
-        self.eval_tokens_inner(source, tokens, limits, float_spans, on_effect)
+        res
     }
 
     #[inline(never)]

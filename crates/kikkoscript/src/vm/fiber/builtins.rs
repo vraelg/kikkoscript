@@ -599,15 +599,11 @@ impl Fiber {
                     )));
                 };
                 let text = expect_str(txt_data, "regex-match")?;
-                let mut budget = self.step_budget.unwrap_or(5_000_000);
-                let max_out = self
-                    .memory_budget
-                    .map(|limit| limit.saturating_sub(self.allocated_bytes))
-                    .unwrap_or(64 * 1024 * 1024);
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 let res = rx.find_first_bounded(&text, &mut budget, max_out);
-                if let Some(ref mut sb) = self.step_budget {
-                    *sb = budget;
-                }
+                self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(Some(m)) => {
                         let out = Data::label("Some", regex_match_to_data(m));
@@ -627,15 +623,11 @@ impl Fiber {
                     )));
                 };
                 let text = expect_str(txt_data, "regex-find-all")?;
-                let mut budget = self.step_budget.unwrap_or(5_000_000);
-                let max_out = self
-                    .memory_budget
-                    .map(|limit| limit.saturating_sub(self.allocated_bytes))
-                    .unwrap_or(64 * 1024 * 1024);
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 let res = rx.find_all_bounded(&text, &mut budget, max_out);
-                if let Some(ref mut sb) = self.step_budget {
-                    *sb = budget;
-                }
+                self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(ms) => {
                         let items: Vec<Data> = ms.into_iter().map(regex_match_to_data).collect();
@@ -656,15 +648,11 @@ impl Fiber {
                 };
                 let rep = expect_str(rep_data, "regex-replace")?;
                 let text = expect_str(txt_data, "regex-replace")?;
-                let mut budget = self.step_budget.unwrap_or(5_000_000);
-                let max_out = self
-                    .memory_budget
-                    .map(|limit| limit.saturating_sub(self.allocated_bytes))
-                    .unwrap_or(64 * 1024 * 1024);
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 let res = rx.replace_all_bounded(&text, &rep, &mut budget, max_out);
-                if let Some(ref mut sb) = self.step_budget {
-                    *sb = budget;
-                }
+                self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(out) => {
                         self.charge_bytes(out.len())?;
@@ -678,11 +666,9 @@ impl Fiber {
                 let grammar = extract_grammar_map(g_data, "grammar-parse", &type_err)?;
                 let start_rule = expect_str(start_data, "grammar-parse")?;
                 let text = expect_str(txt_data, "grammar-parse")?;
-                let mut budget = self.step_budget.unwrap_or(5_000_000);
-                let max_out = self
-                    .memory_budget
-                    .map(|limit| limit.saturating_sub(self.allocated_bytes))
-                    .unwrap_or(64 * 1024 * 1024);
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 let opts = GrammarOptions {
                     max_depth: DEFAULT_MAX_RULE_DEPTH,
                     max_steps: budget,
@@ -691,9 +677,7 @@ impl Fiber {
                 };
                 let (res, _) =
                     parse_grammar_spans(&grammar, &start_rule, &text, opts, &mut budget, false);
-                if let Some(ref mut sb) = self.step_budget {
-                    *sb = budget;
-                }
+                self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(node) => {
                         let summary =
@@ -744,11 +728,9 @@ impl Fiber {
                 let grammar = extract_grammar_map(g_data, "grammar-parse-tree", &type_err)?;
                 let start_rule = expect_str(start_data, "grammar-parse-tree")?;
                 let text = expect_str(txt_data, "grammar-parse-tree")?;
-                let mut budget = self.step_budget.unwrap_or(5_000_000);
-                let max_out = self
-                    .memory_budget
-                    .map(|limit| limit.saturating_sub(self.allocated_bytes))
-                    .unwrap_or(64 * 1024 * 1024);
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 let opts = GrammarOptions {
                     max_depth: DEFAULT_MAX_RULE_DEPTH,
                     max_steps: budget,
@@ -757,9 +739,7 @@ impl Fiber {
                 };
                 let (res, _) =
                     parse_grammar_spans(&grammar, &start_rule, &text, opts, &mut budget, false);
-                if let Some(ref mut sb) = self.step_budget {
-                    *sb = budget;
-                }
+                self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(node) => {
                         let adt = span_node_to_parse_adt_data(
@@ -816,21 +796,16 @@ impl Fiber {
                 let grammar = extract_grammar_map(g_data, op, &type_err)?;
                 let start_rule = expect_str(start_data, op)?;
                 let text = expect_str(txt_data, op)?;
-                let outer_cap = self.step_budget;
-                let mut budget = outer_cap.unwrap_or(5_000_000);
-                let max_out = self
-                    .memory_budget
-                    .map(|limit| limit.saturating_sub(self.allocated_bytes))
-                    .unwrap_or(64 * 1024 * 1024);
+                let (outer_cap, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 let opts = GrammarOptions {
                     max_alloc_bytes: max_out,
                     ..GrammarOptions::default()
                 };
                 let (res, _) =
                     parse_grammar_spans(&grammar, &start_rule, &text, opts, &mut budget, false);
-                if let Some(ref mut sb) = self.step_budget {
-                    *sb = budget;
-                }
+                self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(node) => {
                         let inner = if builtin == Builtin::GrammarParseSpans {
@@ -843,7 +818,7 @@ impl Fiber {
                         Ok(BuiltinOutcome::Value(out))
                     }
                     Err(err) => {
-                        if err.kind == "Step-Budget" && outer_cap.is_some() && budget == 0 {
+                        if err.kind == "Step-Budget" && outer_cap && budget == 0 {
                             return Err(Trace::error(
                                 "Budget",
                                 &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
@@ -873,18 +848,13 @@ impl Fiber {
                 let grammar = extract_grammar_map(g_data, op, &type_err)?;
                 let start_rule = expect_str(start_data, op)?;
                 let text = expect_str(txt_data, op)?;
-                let outer_cap = self.step_budget;
-                let mut budget = outer_cap.unwrap_or(5_000_000);
-                let max_out = self
-                    .memory_budget
-                    .map(|limit| limit.saturating_sub(self.allocated_bytes))
-                    .unwrap_or(64 * 1024 * 1024);
+                let (outer_cap, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 opts.max_alloc_bytes = max_out;
                 let (res, _) =
                     parse_grammar_spans(&grammar, &start_rule, &text, opts, &mut budget, false);
-                if let Some(ref mut sb) = self.step_budget {
-                    *sb = budget;
-                }
+                self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(node) => {
                         let inner = if builtin == Builtin::GrammarParseSpansOpts {
@@ -897,7 +867,7 @@ impl Fiber {
                         Ok(BuiltinOutcome::Value(out))
                     }
                     Err(err) => {
-                        if err.kind == "Step-Budget" && outer_cap.is_some() && budget == 0 {
+                        if err.kind == "Step-Budget" && outer_cap && budget == 0 {
                             return Err(Trace::error(
                                 "Budget",
                                 &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
@@ -925,11 +895,9 @@ impl Fiber {
                 let grammar = extract_grammar_map(g_data, "grammar-trace", &type_err)?;
                 let start_rule = expect_str(start_data, "grammar-trace")?;
                 let text = expect_str(txt_data, "grammar-trace")?;
-                let mut budget = self.step_budget.unwrap_or(5_000_000);
-                let max_out = self
-                    .memory_budget
-                    .map(|limit| limit.saturating_sub(self.allocated_bytes))
-                    .unwrap_or(64 * 1024 * 1024);
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 let opts = GrammarOptions {
                     max_depth: DEFAULT_MAX_RULE_DEPTH,
                     max_steps: budget,
@@ -938,9 +906,7 @@ impl Fiber {
                 };
                 let (res, events) =
                     parse_grammar_spans(&grammar, &start_rule, &text, opts, &mut budget, true);
-                if let Some(ref mut sb) = self.step_budget {
-                    *sb = budget;
-                }
+                self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(n) => {
                         let summary =
@@ -2001,10 +1967,7 @@ impl Fiber {
                 other => {
                     // Format with a hard byte bound BEFORE allocating unbounded
                     // output so shared DAG bombs cannot OOM the host.
-                    let max_bytes = self
-                        .memory_budget
-                        .map(|limit| limit.saturating_sub(self.allocated_bytes))
-                        .unwrap_or(16 * 1024 * 1024);
+                    let max_bytes = self.remaining_memory_budget().unwrap_or(16 * 1024 * 1024);
                     match other.format_bounded(max_bytes) {
                         Ok(rendered) => {
                             self.charge_bytes(rendered.len())?;

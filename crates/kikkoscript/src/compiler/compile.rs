@@ -28,7 +28,7 @@ use core::mem;
 // TODO: hoist and resolve types
 use crate::{
     common::{
-        effect::WARNING_EFFECT_ID,
+        effect::{PAR_MAP_EFFECT_ID, WARNING_EFFECT_ID},
         lambda::{Captured, Lambda},
         lit::Lit,
         number::split_number,
@@ -254,10 +254,20 @@ impl Compiler {
                 Ok(())
             }
             SST::Base(Base::Effect(symbol, name)) => {
-                let index = self.lambda.index_data(Data::string(name));
-                self.lambda.emit(Opcode::Con);
-                self.lambda.emit_bytes(&mut split_number(index));
-                self.lambda.emit(Opcode::Effect);
+                if name == "Par-Map"
+                    && matches!(sst.span.source().path_display().as_str(), "<std.par>" | "<std>")
+                {
+                    let index = self
+                        .lambda
+                        .index_data(Data::effect(PAR_MAP_EFFECT_ID, name));
+                    self.lambda.emit(Opcode::Con);
+                    self.lambda.emit_bytes(&mut split_number(index));
+                } else {
+                    let index = self.lambda.index_data(Data::string(name));
+                    self.lambda.emit(Opcode::Con);
+                    self.lambda.emit_bytes(&mut split_number(index));
+                    self.lambda.emit(Opcode::Effect);
+                }
                 self.resolve_assign(symbol);
                 self.lit(Lit::Unit);
                 Ok(())

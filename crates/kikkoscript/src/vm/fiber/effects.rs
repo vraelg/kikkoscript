@@ -294,9 +294,10 @@ impl Fiber {
         self.ip = caller_suspend.ip;
 
         // Drain all `defer` cleanups strictly above `base_frame` in exact
-        // innermost-first order.
+        // innermost-first order (keeping `AbortedCont` handles inline in exact
+        // LIFO position so handler `defer`s capturing `k` drop `k` before the
+        // aborted continuation segment is checked).
         let mut exec_order = Vec::new();
-        let mut aborted_conts = Vec::new();
         let split_exit_idx = self
             .frame_exits
             .partition_point(|e| e.frame_depth <= base_frame);
@@ -305,18 +306,7 @@ impl Fiber {
             &mut aborted_exits,
             &mut aborted_prompts,
             &mut exec_order,
-            &mut aborted_conts,
         );
-        for handle in aborted_conts {
-            if Arc::strong_count(&handle.0) == 1 {
-                if let Some(boxed) = lock_unpoisoned(&handle.0).take() {
-                    let cont = *boxed
-                        .downcast::<Continuation>()
-                        .expect("ContinuationHandle must contain a Continuation");
-                    Self::drain_segment_defers(cont.segment, &mut exec_order);
-                }
-            }
-        }
 
         let dispatch_arg = Data::tuple(vec![Data::string(name), arg]);
         if exec_order.is_empty() {
@@ -846,29 +836,14 @@ impl Fiber {
             .last()
             .is_some_and(|e| e.frame_depth == cur_frame)
         {
-            let mut exit = self.frame_exits.pop().unwrap();
+            let exit = self.frame_exits.pop().unwrap();
             let mut exec_order = Vec::new();
-            let deferred_cont = if !exit.defers.is_empty() && exit.owned_cont.is_some() {
-                // Run the handler arm's own `defer`s FIRST so any `k` they captured
-                // is dropped before checking whether the continuation was aborted.
-                let h = exit.owned_cont.take();
-                while let Some(item) = exit.defers.pop() {
-                    exec_order.push(item);
-                }
-                h
-            } else {
-                Self::drain_frame_exit_defers(exit, &mut exec_order, None);
-                None
-            };
+            Self::drain_frame_exit_defers(exit, &mut exec_order);
             if !exec_order.is_empty() {
                 exec_order.reverse();
                 return self.start_cleanup_queue(
                     exec_order,
-                    CleanupFinish::FinishReturn {
-                        val,
-                        locals: 0,
-                        aborted_cont: deferred_cont,
-                    },
+                    CleanupFinish::FinishReturn { val, locals: 0 },
                 );
             }
         }
@@ -893,35 +868,38 @@ impl Fiber {
                 .last()
                 .is_some_and(|p| p.base_frame == restored_frame)
             {
-                match self.prompts.last_mut().unwrap().kind {
-                    PromptKind::Handler { .. } | PromptKind::Restart { .. } => {
-                        self.prompts.pop();
-                    }
-                    PromptKind::Cleanup {
-                        ref mut remaining, ..
-                    } => {
-                        if !remaining.is_empty() {
-                            if self.stack.frame_depth() >= self.max_frames {
-                                return Err(Trace::error(
-                                    "StackOverflow",
-                                    &format!(
-                                        "Maximum call stack depth ({}) exceeded while entering defer cleanup",
-                                        self.max_frames
-                                    ),
-                                    vec![self.current_span()],
-                                ));
-                            }
-                            let (next_closure, _span) = remaining.pop().unwrap();
-                            self.enter_closure(next_closure, Data::Unit, None)?;
-                            return Ok(Tick::Continue);
-                        }
-                        let prompt = self.prompts.pop().unwrap();
-                        let PromptKind::Cleanup { finish, .. } = prompt.kind else {
-                            unreachable!()
-                        };
-                        return self.complete_cleanup_finish(finish);
-                    }
+                let is_cleanup = matches!(
+                    self.prompts.last().unwrap().kind,
+                    PromptKind::Cleanup { .. }
+                );
+                if !is_cleanup {
+                    self.prompts.pop();
+                    continue;
                 }
+                let frame_depth = self.stack.frame_depth();
+                let max_frames = self.max_frames;
+                let span_closure = &self.closure;
+                let span_ip = self.ip;
+                let next_cleanup = {
+                    let PromptKind::Cleanup {
+                        ref mut remaining, ..
+                    } = self.prompts.last_mut().unwrap().kind
+                    else {
+                        unreachable!()
+                    };
+                    Self::pop_next_cleanup(remaining, frame_depth, max_frames, || {
+                        span_closure.lambda.index_span(span_ip.saturating_sub(1))
+                    })?
+                };
+                if let Some(next_closure) = next_cleanup {
+                    self.enter_closure(next_closure, Data::Unit, None)?;
+                    return Ok(Tick::Continue);
+                }
+                let prompt = self.prompts.pop().unwrap();
+                let PromptKind::Cleanup { finish, .. } = prompt.kind else {
+                    unreachable!()
+                };
+                return self.complete_cleanup_finish(finish);
             }
         }
         self.stack.push_data(val);

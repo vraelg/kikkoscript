@@ -1709,7 +1709,15 @@ impl Unifier {
                     }
                     _ => {
                         let open_row = self.fresh_field_row();
-                        self.unify(&rec_ty, &Ty::Record(open_row), &arg.span)
+                        self.unify(&rec_ty, &Ty::Record(open_row.clone()), &arg.span)?;
+                        let (fields, tail) = self.flatten_field_row(&open_row);
+                        for field_ty in fields.values() {
+                            self.check_subtype(field_ty, v_exp, &arg.span)?;
+                        }
+                        if let Some(tail_rv) = tail {
+                            self.attach_homogeneous(tail_rv, (**v_exp).clone(), &arg.span)?;
+                        }
+                        Ok(())
                     }
                 }
             }

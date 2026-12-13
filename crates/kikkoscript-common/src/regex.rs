@@ -3936,12 +3936,16 @@ impl<'a> Matcher<'a> {
                     body_backtracks,
                     sep_backtracks,
                 } => {
+                    if self.cps_depth >= MAX_CPS_DEPTH {
+                        return Err(RegexRuntimeError::MaxDepthExceeded);
+                    }
                     let is_fixed_lit = matches!(body.as_ref(), RxNode::Literal(_))
                         && sep.is_none()
                         && *max == Some(*min);
                     let mut best: Option<(usize, LtmScore)> = None;
                     let m = self.mark();
-                    let _ = self.match_quant_with_k(
+                    self.cps_depth += 1;
+                    let quant_res = self.match_quant_with_k(
                         body,
                         *min,
                         *max,
@@ -3973,7 +3977,9 @@ impl<'a> Matcher<'a> {
                             }
                             Ok(MatchSignal::Fail)
                         },
-                    )?;
+                    );
+                    self.cps_depth -= 1;
+                    let _ = quant_res?;
                     self.rewind(m);
                     return Ok(best);
                 }
@@ -4000,83 +4006,39 @@ impl<'a> Matcher<'a> {
         depth: usize,
         k: &mut dyn FnMut(&mut Self, usize) -> Result<MatchSignal, RegexRuntimeError>,
     ) -> Result<MatchSignal, RegexRuntimeError> {
-        // Iterate linearly over deterministic non-commit prefix items with O(1)
+        // Iterate linearly over deterministic items AND `::`/`:::` cuts with O(1)
         // Rust stack so arbitrarily long flat `Seq`s never stack-overflow.
         let mut idx = start_idx;
         let mut pos = start_pos;
         let prefix_mark = self.mark();
+        // Stack of active cuts: (is_rule_cut, cut_pos, saved_pos, saved_rule, saved_expected).
+        // Empty Vec allocates nothing on the hot path.
+        let mut commits: Vec<(bool, usize, usize, String, Vec<String>)> = Vec::new();
+        let mut sig = MatchSignal::Matched(pos);
+        let mut finished_loop = true;
+
         while idx < items.len() {
             match &items[idx] {
-                RxNode::Commit => {
-                    // Scope post-cut failure tracking starting at `pos` so
-                    // `record_committed_failure` captures only post-cut errors
-                    // (never an unrelated earlier uncommitted alternative).
+                RxNode::Commit | RxNode::CommitRule => {
+                    self.tick()?;
+                    let is_rule_cut = matches!(items[idx], RxNode::CommitRule);
+                    if let Some(last) = commits.last_mut() {
+                        if last.1 == pos {
+                            // Consecutive cuts at the exact same position collapse cleanly
+                            // (rule cut dominates alt cut) without growing `commits`.
+                            last.0 |= is_rule_cut;
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                    self.charge_alloc(64)?;
                     let saved_pos = self.furthest_pos;
                     let saved_rule = core::mem::take(&mut self.furthest_rule);
                     let saved_expected = core::mem::take(&mut self.furthest_expected);
+                    commits.push((is_rule_cut, pos, saved_pos, saved_rule, saved_expected));
                     self.furthest_pos = pos;
                     self.furthest_rule = self.current_rule.clone();
-                    let sig = self.match_seq_with_k(items, idx + 1, pos, depth, k)?;
-                    let post_pos = self.furthest_pos;
-                    let post_rule = core::mem::replace(&mut self.furthest_rule, saved_rule);
-                    let post_expected =
-                        core::mem::replace(&mut self.furthest_expected, saved_expected);
-                    self.furthest_pos = saved_pos;
-                    if post_pos > self.furthest_pos && !post_expected.is_empty() {
-                        self.furthest_pos = post_pos;
-                        self.furthest_rule = post_rule.clone();
-                        self.furthest_expected = post_expected.clone();
-                    } else if post_pos == self.furthest_pos {
-                        for item in &post_expected {
-                            if self.furthest_expected.len() < 12
-                                && !self.furthest_expected.contains(item)
-                            {
-                                self.furthest_expected.push(item.clone());
-                            }
-                        }
-                    }
-                    return match sig {
-                        MatchSignal::Fail => {
-                            self.record_committed_cand(post_pos, post_rule, post_expected);
-                            self.rewind(prefix_mark);
-                            Ok(MatchSignal::CutAlt)
-                        }
-                        MatchSignal::Matched(end) => Ok(MatchSignal::Matched(end)),
-                        other => {
-                            self.rewind(prefix_mark);
-                            Ok(other)
-                        }
-                    };
-                }
-                RxNode::CommitRule => {
-                    let saved_pos = self.furthest_pos;
-                    let saved_rule = core::mem::take(&mut self.furthest_rule);
-                    let saved_expected = core::mem::take(&mut self.furthest_expected);
-                    self.furthest_pos = pos;
-                    self.furthest_rule = self.current_rule.clone();
-                    let sig = self.match_seq_with_k(items, idx + 1, pos, depth, k)?;
-                    let post_pos = self.furthest_pos;
-                    let post_rule = core::mem::replace(&mut self.furthest_rule, saved_rule);
-                    let post_expected =
-                        core::mem::replace(&mut self.furthest_expected, saved_expected);
-                    self.furthest_pos = saved_pos;
-                    if post_pos > self.furthest_pos && !post_expected.is_empty() {
-                        self.furthest_pos = post_pos;
-                        self.furthest_rule = post_rule.clone();
-                        self.furthest_expected = post_expected.clone();
-                    }
-                    return match sig {
-                        MatchSignal::Fail | MatchSignal::CutAlt => {
-                            self.record_committed_cand(post_pos, post_rule, post_expected);
-                            self.rewind(prefix_mark);
-                            Ok(MatchSignal::CutRule)
-                        }
-                        MatchSignal::Matched(end) => Ok(MatchSignal::Matched(end)),
-                        other => {
-                            self.rewind(prefix_mark);
-                            Ok(other)
-                        }
-                    };
+                    idx += 1;
                 }
                 item if !node_has_internal_backtracking(item) => {
                     match self.match_node(item, pos, depth)? {
@@ -4085,27 +4047,57 @@ impl<'a> Matcher<'a> {
                             idx += 1;
                         }
                         other => {
-                            self.rewind(prefix_mark);
-                            return Ok(other);
+                            sig = other;
+                            finished_loop = false;
+                            break;
                         }
                     }
                 }
                 item => {
-                    let sig = self.match_with_k(item, pos, depth, &mut |eng, mid| {
+                    sig = self.match_with_k(item, pos, depth, &mut |eng, mid| {
                         eng.match_seq_with_k(items, idx + 1, mid, depth, k)
                     })?;
-                    if !matches!(sig, MatchSignal::Matched(_)) {
-                        self.rewind(prefix_mark);
-                    }
-                    return Ok(sig);
+                    finished_loop = false;
+                    break;
                 }
             }
         }
-        let res = k(self, pos)?;
-        if !matches!(res, MatchSignal::Matched(_)) {
+
+        if finished_loop {
+            sig = k(self, pos)?;
+        }
+
+        while let Some((is_rule_cut, _cut_pos, saved_pos, saved_rule, saved_expected)) = commits.pop() {
+            let post_pos = self.furthest_pos;
+            let post_rule = core::mem::replace(&mut self.furthest_rule, saved_rule);
+            let post_expected = core::mem::replace(&mut self.furthest_expected, saved_expected);
+            self.furthest_pos = saved_pos;
+            if post_pos > self.furthest_pos && !post_expected.is_empty() {
+                self.furthest_pos = post_pos;
+                self.furthest_rule = post_rule.clone();
+                self.furthest_expected = post_expected.clone();
+            } else if !is_rule_cut && post_pos == self.furthest_pos {
+                for item in &post_expected {
+                    if self.furthest_expected.len() < 12 && !self.furthest_expected.contains(item) {
+                        self.furthest_expected.push(item.clone());
+                    }
+                }
+            }
+            if is_rule_cut {
+                if matches!(sig, MatchSignal::Fail | MatchSignal::CutAlt) {
+                    self.record_committed_cand(post_pos, post_rule, post_expected);
+                    sig = MatchSignal::CutRule;
+                }
+            } else if matches!(sig, MatchSignal::Fail) {
+                self.record_committed_cand(post_pos, post_rule, post_expected);
+                sig = MatchSignal::CutAlt;
+            }
+        }
+
+        if !matches!(sig, MatchSignal::Matched(_)) {
             self.rewind(prefix_mark);
         }
-        Ok(res)
+        Ok(sig)
     }
 
     #[allow(clippy::too_many_arguments)]

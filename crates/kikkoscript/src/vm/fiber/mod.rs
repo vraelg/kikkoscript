@@ -75,30 +75,27 @@ struct FrameExit {
 }
 
 #[derive(Debug)]
+enum CleanupItem {
+    /// A registered `defer` closure to execute.
+    Defer(Closure, Span),
+    /// A handler's suspended continuation segment; expanded lazily in-place
+    /// AFTER the handler's own `defer` closures have run and dropped any
+    /// captured `k` references, preserving exact LIFO order across nested
+    /// handlers and restarts.
+    AbortedCont(ContinuationHandle),
+}
+
+#[derive(Debug)]
 enum CleanupFinish {
     /// Finished frame cleanups during `Opcode::Return`; discard `locals`, pop
     /// the exiting frame, and deliver `val` to the restored caller frame.
-    /// If `aborted_cont` is `Some`, check it AFTER the handler frame's own
-    /// `defer` closures have run and dropped any captured `k` references.
-    FinishReturn {
-        val: Data,
-        locals: usize,
-        aborted_cont: Option<ContinuationHandle>,
-    },
+    FinishReturn { val: Data, locals: usize },
     /// Finished root-frame cleanups right before top-level completion.
     CompleteRoot(Data),
     /// Finished aborted inner-segment cleanups before entering a `restart` arm.
-    EnterRestart {
-        dispatch: Closure,
-        arg: Data,
-    },
-    /// Finished all pending cleanups during error unwinding; if any deferred
-    /// `aborted_conts` dropped to `strong_count == 1` after the handler's own
-    /// `defer`s finished, drain and execute them before returning `trace`.
-    PropagateError {
-        trace: Trace,
-        aborted_conts: Vec<ContinuationHandle>,
-    },
+    EnterRestart { dispatch: Closure, arg: Data },
+    /// Finished all pending cleanups during error unwinding.
+    PropagateError(Trace),
 }
 
 /// Unified stack-delimiting prompt installed directly on a single [`Fiber`]'s
@@ -126,8 +123,8 @@ enum PromptKind {
         dispatch: Closure,
     },
     Cleanup {
-        /// Remaining `defer` cleanups in pop order (next to run is at `.last()`).
-        remaining: Vec<(Closure, Span)>,
+        /// Remaining cleanups in pop order (next to execute is at `.last()`).
+        remaining: Vec<CleanupItem>,
         finish: CleanupFinish,
     },
 }
@@ -168,10 +165,50 @@ pub struct Fiber {
     /// fiber's memory budget by `N`.
     #[cfg(feature = "std")]
     shared_mem_budget: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Optional shared atomic remaining step budget used during
+    /// [`Fiber::eval_shared_budget`] so `charge_work_steps` and regex/grammar
+    /// builtins can claim steps beyond a single 2,048-step quantum.
+    #[cfg(feature = "std")]
+    shared_step_budget: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Optional shared cancellation flag set when a sibling parallel worker fails.
+    #[cfg(feature = "std")]
+    shared_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Weak handles to every `Upvalue::Strong` cell allocated by this fiber so
     /// [`Drop`] can deterministically break and reclaim isolated `mut` closure
     /// `Arc` reference cycles without touching cells that escaped to the host.
     allocated_upvalues: Vec<Weak<Lock<Option<Data>>>>,
+}
+
+#[cfg(feature = "std")]
+fn claim_atomic_steps(budget: &std::sync::atomic::AtomicUsize, want: usize) -> usize {
+    use std::sync::atomic::Ordering;
+    let mut cur = budget.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        let take = cur.min(want);
+        match budget.compare_exchange_weak(cur, cur - take, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return take,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+fn debit_atomic_steps_saturating(budget: &std::sync::atomic::AtomicUsize, amount: usize) {
+    use std::sync::atomic::Ordering;
+    if amount == 0 {
+        return;
+    }
+    let mut cur = budget.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(amount);
+        match budget.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 // Core interpreter loop, initialization, and helper functions.
@@ -192,6 +229,10 @@ impl Fiber {
             allocated_bytes: 0,
             #[cfg(feature = "std")]
             shared_mem_budget: None,
+            #[cfg(feature = "std")]
+            shared_step_budget: None,
+            #[cfg(feature = "std")]
+            shared_cancel: None,
             allocated_upvalues: Vec::new(),
         };
         fiber.stack.declare(fiber.closure.lambda.decls);
@@ -215,6 +256,14 @@ impl Fiber {
             return Ok(());
         }
         if let Some(ref mut remaining) = self.step_budget {
+            if *remaining < cost {
+                #[cfg(feature = "std")]
+                if let Some(ref shared) = self.shared_step_budget {
+                    let need = (cost - *remaining).max(2048);
+                    let claimed = claim_atomic_steps(shared, need);
+                    *remaining = remaining.saturating_add(claimed);
+                }
+            }
             if *remaining < cost {
                 *remaining = 0;
                 return Err(Trace::error(
@@ -243,11 +292,54 @@ impl Fiber {
 
     /// Returns the remaining instruction step budget, if one was configured.
     pub fn remaining_step_budget(&self) -> Option<usize> {
+        #[cfg(feature = "std")]
+        if let Some(ref shared) = self.shared_step_budget {
+            return Some(
+                self.step_budget
+                    .unwrap_or(0)
+                    .saturating_add(shared.load(std::sync::atomic::Ordering::Acquire)),
+            );
+        }
         self.step_budget
+    }
+
+    /// Returns `(has_outer_cap, step_budget)` for a bounded builtin matcher
+    /// (`regex-*` / `grammar-*`), pooling local quantum + shared parallel steps.
+    #[inline]
+    pub(super) fn take_op_step_budget(&self, default: usize) -> (bool, usize) {
+        match self.remaining_step_budget() {
+            Some(rem) => (true, rem),
+            None => (false, default),
+        }
+    }
+
+    /// Commits steps spent by a bounded builtin matcher (`initial - after`)
+    /// back to local and (when active) shared parallel step budgets.
+    #[inline]
+    pub(super) fn commit_op_step_budget(&mut self, initial: usize, after: usize) {
+        let spent = initial.saturating_sub(after);
+        if let Some(ref mut local) = self.step_budget {
+            if *local >= spent {
+                *local -= spent;
+            } else {
+                let overflow = spent - *local;
+                *local = 0;
+                #[cfg(feature = "std")]
+                if let Some(ref shared) = self.shared_step_budget {
+                    debit_atomic_steps_saturating(shared, overflow);
+                }
+                #[cfg(not(feature = "std"))]
+                let _ = overflow;
+            }
+        }
     }
 
     /// Returns the remaining heap allocation budget in bytes, if one was configured.
     pub fn remaining_memory_budget(&self) -> Option<usize> {
+        #[cfg(feature = "std")]
+        if let Some(ref shared) = self.shared_mem_budget {
+            return Some(shared.load(std::sync::atomic::Ordering::Acquire));
+        }
         self.memory_budget
             .map(|limit| limit.saturating_sub(self.allocated_bytes))
     }
@@ -678,12 +770,41 @@ impl Fiber {
     /// which case untrusted user `defer` bodies must NOT run.
     #[inline]
     fn is_budget_exhausted(&self, trace: &Trace) -> bool {
-        matches!(trace.kind(), "Budget" | "Resource")
-            || self.step_budget == Some(0)
-            || self
-                .memory_budget
-                .map(|limit| self.allocated_bytes >= limit)
-                .unwrap_or(false)
+        if matches!(trace.kind(), "Budget" | "Resource") {
+            return true;
+        }
+        #[cfg(feature = "std")]
+        if self
+            .shared_cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return true;
+        }
+        let steps_exhausted = if self.step_budget == Some(0) {
+            #[cfg(feature = "std")]
+            {
+                self.shared_step_budget
+                    .as_ref()
+                    .is_none_or(|s| s.load(std::sync::atomic::Ordering::Acquire) == 0)
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                true
+            }
+        } else {
+            false
+        };
+        if steps_exhausted {
+            return true;
+        }
+        #[cfg(feature = "std")]
+        if let Some(ref shared_mem) = self.shared_mem_budget {
+            return shared_mem.load(std::sync::atomic::Ordering::Acquire) == 0;
+        }
+        self.memory_budget
+            .map(|limit| self.allocated_bytes >= limit)
+            .unwrap_or(false)
     }
 
     /// Flat, 100% iterative single-stack interpreter loop executing bytecode,
@@ -750,7 +871,7 @@ impl Fiber {
 
             let mut exec_order = Vec::new();
             while let Some(exit) = self.frame_exits.pop() {
-                Self::drain_frame_exit_defers(exit, &mut exec_order, None);
+                Self::drain_frame_exit_defers(exit, &mut exec_order);
             }
             if exec_order.is_empty() {
                 return Ok(Step::Done(value));
@@ -780,20 +901,13 @@ impl Fiber {
         // suspended-continuation `defer` cleanups run reliably.
         let unwound = self.unwind_trace(trace);
         let mut exec_order = Vec::new();
-        let mut aborted_conts = Vec::new();
-        self.drain_all_defers(&mut exec_order, &mut aborted_conts);
+        self.drain_all_defers(&mut exec_order);
         self.frame_exits.clear();
-        if skip_defers || (exec_order.is_empty() && aborted_conts.is_empty()) {
+        if skip_defers || exec_order.is_empty() {
             return Err(unwound);
         }
         exec_order.reverse();
-        match self.start_cleanup_queue(
-            exec_order,
-            CleanupFinish::PropagateError {
-                trace: unwound,
-                aborted_conts,
-            },
-        ) {
+        match self.start_cleanup_queue(exec_order, CleanupFinish::PropagateError(unwound)) {
             Ok(Tick::Continue) => Ok(None),
             Ok(Tick::Yield(effect)) => {
                 self.awaiting_effect = true;
@@ -817,8 +931,7 @@ impl Fiber {
     fn drain_exits_and_prompts(
         exits: &mut Vec<FrameExit>,
         prompts: &mut Vec<Prompt>,
-        exec_order: &mut Vec<(Closure, Span)>,
-        aborted_conts: &mut Vec<ContinuationHandle>,
+        exec_order: &mut Vec<CleanupItem>,
     ) {
         while let Some(exit) = exits.pop() {
             let cur_frame = exit.frame_depth;
@@ -831,49 +944,19 @@ impl Fiber {
                 .is_some_and(|p| p.base_frame >= cur_frame)
             {
                 if let Some(prompt) = prompts.pop() {
-                    if let PromptKind::Cleanup {
-                        mut remaining,
-                        finish,
-                    } = prompt.kind
-                    {
+                    if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
                         while let Some(item) = remaining.pop() {
                             exec_order.push(item);
-                        }
-                        match finish {
-                            CleanupFinish::FinishReturn {
-                                aborted_cont: Some(h),
-                                ..
-                            } => aborted_conts.push(h),
-                            CleanupFinish::PropagateError {
-                                aborted_conts: more,
-                                ..
-                            } => aborted_conts.extend(more),
-                            _ => {}
                         }
                     }
                 }
             }
-            Self::drain_frame_exit_defers(exit, exec_order, Some(aborted_conts));
+            Self::drain_frame_exit_defers(exit, exec_order);
         }
         while let Some(prompt) = prompts.pop() {
-            if let PromptKind::Cleanup {
-                mut remaining,
-                finish,
-            } = prompt.kind
-            {
+            if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
                 while let Some(item) = remaining.pop() {
                     exec_order.push(item);
-                }
-                match finish {
-                    CleanupFinish::FinishReturn {
-                        aborted_cont: Some(h),
-                        ..
-                    } => aborted_conts.push(h),
-                    CleanupFinish::PropagateError {
-                        aborted_conts: more,
-                        ..
-                    } => aborted_conts.extend(more),
-                    _ => {}
                 }
             }
         }
@@ -882,101 +965,118 @@ impl Fiber {
     /// Collects every pending `defer` cleanup from `self` (live frames,
     /// unconsumed handler segments, and any queued `Cleanup` prompts) in exact
     /// innermost-first execution order.
-    fn drain_all_defers(
-        &mut self,
-        exec_order: &mut Vec<(Closure, Span)>,
-        aborted_conts: &mut Vec<ContinuationHandle>,
-    ) {
-        Self::drain_exits_and_prompts(
-            &mut self.frame_exits,
-            &mut self.prompts,
-            exec_order,
-            aborted_conts,
-        );
+    fn drain_all_defers(&mut self, exec_order: &mut Vec<CleanupItem>) {
+        Self::drain_exits_and_prompts(&mut self.frame_exits, &mut self.prompts, exec_order);
     }
 
     /// Collects every pending `defer` cleanup from an aborted [`StackSegment`]
     /// in exact innermost-first execution order.
-    fn drain_segment_defers(mut seg: StackSegment, exec_order: &mut Vec<(Closure, Span)>) {
-        let mut nested_conts = Vec::new();
-        Self::drain_exits_and_prompts(
-            &mut seg.frame_exits,
-            &mut seg.prompts,
-            exec_order,
-            &mut nested_conts,
-        );
-        for handle in nested_conts {
-            if Arc::strong_count(&handle.0) == 1 {
-                if let Some(boxed) = lock_unpoisoned(&handle.0).take() {
-                    let cont = *boxed
-                        .downcast::<Continuation>()
-                        .expect("ContinuationHandle must contain a Continuation");
-                    Self::drain_segment_defers(cont.segment, exec_order);
-                }
-            }
+    fn drain_segment_defers(mut seg: StackSegment, exec_order: &mut Vec<CleanupItem>) {
+        // Clear suspended frame locals and frame headers BEFORE draining exits
+        // so inner handler frames inside `seg` release their `ContinuationHandle`
+        // clones (and `seg.closure` drops on return) before any `AbortedCont`
+        // item inside `exec_order` is checked for `strong_count == 1`.
+        seg.slots.clear();
+        seg.frames.clear();
+        Self::drain_exits_and_prompts(&mut seg.frame_exits, &mut seg.prompts, exec_order);
+    }
+
+    /// Drains a single frame's `defer` cleanups followed immediately by its
+    /// unconsumed handler continuation handle (if any) in exact LIFO order.
+    ///
+    /// Deferring the `AbortedCont` expansion until AFTER the frame's own
+    /// `defer` closures have run and dropped guarantees both:
+    /// 1. Handler `defer`s capturing `k` release `k` before `strong_count == 1`
+    ///    is tested, and
+    /// 2. Nested handlers unwind in exact LIFO order (`inner_handler` ->
+    ///    `inner_body` -> `outer_handler` -> `outer_body`).
+    fn drain_frame_exit_defers(mut exit: FrameExit, exec_order: &mut Vec<CleanupItem>) {
+        while let Some((cl, sp)) = exit.defers.pop() {
+            exec_order.push(CleanupItem::Defer(cl, sp));
+        }
+        if let Some(handle) = exit.owned_cont.take() {
+            exec_order.push(CleanupItem::AbortedCont(handle));
         }
     }
 
-    /// Drains a single frame's `defer` cleanups and any unconsumed aborted
-    /// handler continuation's inner `defer`s in innermost-first execution order.
-    fn drain_frame_exit_defers(
-        mut exit: FrameExit,
-        exec_order: &mut Vec<(Closure, Span)>,
-        deferred_conts: Option<&mut Vec<ContinuationHandle>>,
-    ) {
-        if let Some(handle) = exit.owned_cont.take() {
-            // Only abort if no returned closure (such as `run-state` or a
-            // generator coroutine) still holds a live `resume` reference.
-            if Arc::strong_count(&handle.0) == 1 {
-                if let Some(boxed) = lock_unpoisoned(&handle.0).take() {
-                    let cont = *boxed
-                        .downcast::<Continuation>()
-                        .expect("ContinuationHandle must contain a Continuation");
-                    Self::drain_segment_defers(cont.segment, exec_order);
+    /// Pops the next runnable `defer` closure from a pop-ordered cleanup queue,
+    /// lazily expanding any unconsumed `AbortedCont` segments in place while
+    /// preserving exact LIFO order and guarding `max_frames` before removal.
+    fn pop_next_cleanup(
+        queue: &mut Vec<CleanupItem>,
+        frame_depth: usize,
+        max_frames: usize,
+        span: impl FnOnce() -> Span,
+    ) -> Result<Option<Closure>, Trace> {
+        while let Some(item) = queue.pop() {
+            match item {
+                CleanupItem::Defer(cl, sp) => {
+                    if frame_depth >= max_frames {
+                        queue.push(CleanupItem::Defer(cl, sp));
+                        return Err(Trace::error(
+                            "StackOverflow",
+                            &format!(
+                                "Maximum call stack depth ({}) exceeded while entering defer cleanup",
+                                max_frames
+                            ),
+                            vec![span()],
+                        ));
+                    }
+                    return Ok(Some(cl));
                 }
-            } else if let Some(list) = deferred_conts {
-                // Keep handle so if `exit.defers` held the only extra clones of
-                // `k`, we can still drain `cont.segment` once those defers finish.
-                list.push(handle);
+                CleanupItem::AbortedCont(handle) => {
+                    // Only abort if no returned closure (such as `run-state` or a
+                    // generator coroutine) still holds a live `resume` reference.
+                    if Arc::strong_count(&handle.0) == 1 {
+                        if let Some(boxed) = lock_unpoisoned(&handle.0).take() {
+                            let cont = *boxed
+                                .downcast::<Continuation>()
+                                .expect("ContinuationHandle must contain a Continuation");
+                            let mut seg_exec = Vec::new();
+                            Self::drain_segment_defers(cont.segment, &mut seg_exec);
+                            for seg_item in seg_exec.into_iter().rev() {
+                                queue.push(seg_item);
+                            }
+                        }
+                    }
+                }
             }
         }
-        while let Some(item) = exit.defers.pop() {
-            exec_order.push(item);
-        }
+        Ok(None)
     }
 
     /// Starts executing a LIFO queue (`queue.pop()` = next) of `defer` cleanup
-    /// closures directly on this [`Fiber`]'s stack via a [`PromptKind::Cleanup`]
+    /// items directly on this [`Fiber`]'s stack via a [`PromptKind::Cleanup`]
     /// delimiter, running `finish` once the last cleanup returns.
     fn start_cleanup_queue(
         &mut self,
-        mut queue: Vec<(Closure, Span)>,
+        mut queue: Vec<CleanupItem>,
         finish: CleanupFinish,
     ) -> Result<Tick, Trace> {
-        if queue.is_empty() {
+        let frame_depth = self.stack.frame_depth();
+        let max_frames = self.max_frames;
+        let next = match Self::pop_next_cleanup(&mut queue, frame_depth, max_frames, || {
+            self.current_span()
+        }) {
+            Ok(opt) => opt,
+            Err(overflow) => {
+                // Preserve the entire remaining queue in `self.prompts` so
+                // StackOverflow unwinding executes every pending cleanup LIFO.
+                let base_frame = frame_depth - 1;
+                self.prompts.push(Prompt {
+                    base_frame,
+                    kind: PromptKind::Cleanup {
+                        remaining: queue,
+                        finish,
+                    },
+                });
+                return Err(overflow);
+            }
+        };
+        let Some(first_closure) = next else {
             return self.complete_cleanup_finish(finish);
-        }
-        let base_frame = self.stack.frame_depth() - 1;
-        // Check `max_frames` BEFORE popping `first_closure` so a StackOverflow
-        // preserves the entire queue intact in `self.prompts` for unwinding.
-        if self.stack.frame_depth() >= self.max_frames {
-            self.prompts.push(Prompt {
-                base_frame,
-                kind: PromptKind::Cleanup {
-                    remaining: queue,
-                    finish,
-                },
-            });
-            return Err(Trace::error(
-                "StackOverflow",
-                &format!(
-                    "Maximum call stack depth ({}) exceeded while entering defer cleanup",
-                    self.max_frames
-                ),
-                vec![self.current_span()],
-            ));
-        }
-        let (first_closure, _span) = queue.pop().unwrap();
+        };
+        let base_frame = frame_depth - 1;
         self.prompts.push(Prompt {
             base_frame,
             kind: PromptKind::Cleanup {
@@ -990,35 +1090,7 @@ impl Fiber {
 
     fn complete_cleanup_finish(&mut self, finish: CleanupFinish) -> Result<Tick, Trace> {
         match finish {
-            CleanupFinish::FinishReturn {
-                val,
-                locals,
-                aborted_cont,
-            } => {
-                if let Some(handle) = aborted_cont {
-                    // Handler arm's own `defer` closures have now finished and
-                    // dropped any captured `k` refs; check if continuation was aborted.
-                    if Arc::strong_count(&handle.0) == 1 {
-                        if let Some(boxed) = lock_unpoisoned(&handle.0).take() {
-                            let cont = *boxed
-                                .downcast::<Continuation>()
-                                .expect("ContinuationHandle must contain a Continuation");
-                            let mut seg_exec = Vec::new();
-                            Self::drain_segment_defers(cont.segment, &mut seg_exec);
-                            if !seg_exec.is_empty() {
-                                seg_exec.reverse();
-                                return self.start_cleanup_queue(
-                                    seg_exec,
-                                    CleanupFinish::FinishReturn {
-                                        val,
-                                        locals,
-                                        aborted_cont: None,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
+            CleanupFinish::FinishReturn { val, locals } => {
                 self.stack.discard(locals);
                 let suspend = self.stack.pop_frame();
                 self.ip = suspend.ip;
@@ -1030,33 +1102,7 @@ impl Fiber {
                 self.enter_closure(dispatch, arg, None)?;
                 Ok(Tick::Continue)
             }
-            CleanupFinish::PropagateError {
-                trace,
-                aborted_conts,
-            } => {
-                let mut seg_exec = Vec::new();
-                for handle in aborted_conts {
-                    if Arc::strong_count(&handle.0) == 1 {
-                        if let Some(boxed) = lock_unpoisoned(&handle.0).take() {
-                            let cont = *boxed
-                                .downcast::<Continuation>()
-                                .expect("ContinuationHandle must contain a Continuation");
-                            Self::drain_segment_defers(cont.segment, &mut seg_exec);
-                        }
-                    }
-                }
-                if !seg_exec.is_empty() {
-                    seg_exec.reverse();
-                    return self.start_cleanup_queue(
-                        seg_exec,
-                        CleanupFinish::PropagateError {
-                            trace,
-                            aborted_conts: Vec::new(),
-                        },
-                    );
-                }
-                Err(trace)
-            }
+            CleanupFinish::PropagateError(trace) => Err(trace),
         }
     }
 
@@ -1085,49 +1131,39 @@ impl Fiber {
     }
 
     /// Runs a pure worker fiber while cooperatively debiting `shared_steps`
-    /// in quanta of 2,048 instructions, respecting `shared_mem` (when attached
-    /// via [`Fiber::with_shared_memory_budget`]), and halting promptly when
-    /// `cancel` is signalled by a sibling worker error.
+    /// in quanta of 2,048 instructions (and refilling seamlessly during
+    /// `charge_work_steps` and regex/grammar builtins), respecting `shared_mem`
+    /// (when attached via [`Fiber::with_shared_memory_budget`]), and halting
+    /// promptly when `cancel` is signalled by a sibling worker error.
     #[cfg(feature = "std")]
     pub(crate) fn eval_shared_budget(
         mut self,
-        shared_steps: Option<&std::sync::atomic::AtomicUsize>,
-        cancel: &std::sync::atomic::AtomicBool,
+        shared_steps: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Data, Trace> {
         use std::sync::atomic::Ordering;
         const STEP_QUANTUM: usize = 2048;
 
-        let claim_steps = |budget: &std::sync::atomic::AtomicUsize, want: usize| -> usize {
-            let mut cur = budget.load(Ordering::Relaxed);
-            loop {
-                if cur == 0 {
-                    return 0;
-                }
-                let take = cur.min(want);
-                match budget.compare_exchange_weak(
-                    cur,
-                    cur - take,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return take,
-                    Err(actual) => cur = actual,
-                }
-            }
-        };
+        self.shared_step_budget = shared_steps.clone();
+        self.shared_cancel = Some(Arc::clone(&cancel));
+        if shared_steps.is_some() && self.step_budget.is_none() {
+            self.step_budget = Some(0);
+        }
 
-        let refund_steps = |fiber: &mut Fiber, budget: Option<&std::sync::atomic::AtomicUsize>| {
-            if let (Some(ss), Some(rem)) = (budget, fiber.step_budget.take()) {
+        let refund_steps = |fiber: &mut Fiber| {
+            if let (Some(ss), Some(rem)) = (fiber.shared_step_budget.as_ref(), fiber.step_budget.take()) {
                 if rem > 0 {
-                    ss.fetch_add(rem, Ordering::Relaxed);
+                    ss.fetch_add(rem, Ordering::AcqRel);
                 }
             }
+            fiber.shared_step_budget = None;
+            fiber.shared_cancel = None;
         };
 
         let mut pending_error: Option<Trace> = None;
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                refund_steps(&mut self, shared_steps);
+            if cancel.load(Ordering::Acquire) {
+                refund_steps(&mut self);
                 return Err(Trace::error(
                     "Parallel",
                     "Parallel worker cancelled after sibling worker error",
@@ -1135,35 +1171,47 @@ impl Fiber {
                 ));
             }
             if let Some(trace) = pending_error.take() {
+                // If the error occurred on the final step of a local quantum,
+                // refill before `prepare_error_with_defers` so worker `defer`
+                // cleanups still execute whenever shared steps remain.
+                if !matches!(trace.kind(), "Budget" | "Resource") && self.step_budget == Some(0) {
+                    if let Some(ref ss) = shared_steps {
+                        let claimed = claim_atomic_steps(ss, STEP_QUANTUM);
+                        if claimed > 0 {
+                            self.step_budget = Some(claimed);
+                        }
+                    }
+                }
                 match self.prepare_error_with_defers(trace) {
                     Ok(Some(Step::Done(val))) => {
-                        refund_steps(&mut self, shared_steps);
+                        refund_steps(&mut self);
                         return Ok(val);
                     }
                     Ok(Some(Step::Effect(eff))) => {
                         let t = self.build_unhandled_effect_trace(&eff);
-                        refund_steps(&mut self, shared_steps);
+                        refund_steps(&mut self);
                         return Err(t);
                     }
                     Ok(None) => {}
                     Err(unwound) => {
-                        refund_steps(&mut self, shared_steps);
+                        refund_steps(&mut self);
                         return Err(unwound);
                     }
                 }
             }
 
             // Claim a quantum of steps if a shared budget is configured.
-            if let Some(ss) = shared_steps {
+            if let Some(ref ss) = shared_steps {
                 let current_rem = self.step_budget.unwrap_or(0);
                 if current_rem == 0 {
-                    let claimed = claim_steps(ss, STEP_QUANTUM);
+                    let claimed = claim_atomic_steps(ss, STEP_QUANTUM);
                     if claimed == 0 {
                         let err = Trace::error(
                             "Budget",
                             "Parallel execution exceeded shared Fiber instruction step budget",
                             vec![self.current_span()],
                         );
+                        refund_steps(&mut self);
                         return Err(err);
                     }
                     self.step_budget = Some(claimed);
@@ -1188,7 +1236,9 @@ impl Fiber {
                             Ok(Tick::Continue) => {}
                             Ok(Tick::Yield(escaped)) => {
                                 if escaped.is_warning() {
-                                    // Warnings auto-resume with `()` in pure workers.
+                                    // Warnings auto-resume with `()` in pure workers;
+                                    // re-arm any declined inner prompts before resuming.
+                                    self.rearm_declined_prompts();
                                     self.stack.push_data(Data::Unit);
                                 } else {
                                     step_error = Some(self.build_unhandled_effect_trace(&escaped));
@@ -1196,7 +1246,7 @@ impl Fiber {
                                 }
                             }
                             Ok(Tick::Done(val)) => {
-                                refund_steps(&mut self, shared_steps);
+                                refund_steps(&mut self);
                                 return Ok(val);
                             }
                             Err(trace) => {
@@ -1206,7 +1256,7 @@ impl Fiber {
                         }
                     }
                     Ok(Tick::Done(val)) => {
-                        refund_steps(&mut self, shared_steps);
+                        refund_steps(&mut self);
                         return Ok(val);
                     }
                     Err(trace) => {
@@ -1232,26 +1282,26 @@ impl Fiber {
             };
             let mut exec_order = Vec::new();
             while let Some(exit) = self.frame_exits.pop() {
-                Self::drain_frame_exit_defers(exit, &mut exec_order, None);
+                Self::drain_frame_exit_defers(exit, &mut exec_order);
             }
             if exec_order.is_empty() {
-                refund_steps(&mut self, shared_steps);
+                refund_steps(&mut self);
                 return Ok(value);
             }
             exec_order.reverse();
             match self.start_cleanup_queue(exec_order, CleanupFinish::CompleteRoot(value)) {
                 Ok(Tick::Continue) => continue,
                 Ok(Tick::Done(val)) => {
-                    refund_steps(&mut self, shared_steps);
+                    refund_steps(&mut self);
                     return Ok(val);
                 }
                 Ok(Tick::Yield(eff)) => {
                     let t = self.build_unhandled_effect_trace(&eff);
-                    refund_steps(&mut self, shared_steps);
+                    refund_steps(&mut self);
                     return Err(t);
                 }
                 Err(trace) => {
-                    refund_steps(&mut self, shared_steps);
+                    refund_steps(&mut self);
                     return Err(trace);
                 }
             }
@@ -1289,18 +1339,14 @@ impl Fiber {
                     Some(Err(msg)) => {
                         let spans =
                             vec![self.closure.lambda.index_span(self.ip.saturating_sub(1))];
-                        let (kind, body) = if let Some(rest) = msg.strip_prefix("__KK_BUDGET__:") {
-                            ("Budget", rest)
-                        } else if let Some(rest) = msg.strip_prefix("__KK_RESOURCE__:") {
-                            ("Resource", rest)
-                        } else if effect.is_warning() {
-                            ("Warning", msg.as_str())
+                        let kind = if effect.is_warning() {
+                            "Warning"
                         } else if effect.is_condition() {
-                            ("Condition", msg.as_str())
+                            "Condition"
                         } else {
-                            ("Effect", msg.as_str())
+                            "Effect"
                         };
-                        let trace = Trace::error(kind, body, spans);
+                        let trace = Trace::error(kind, &msg, spans);
                         step = self.abort_with_defers(trace)?;
                     }
                     None => {

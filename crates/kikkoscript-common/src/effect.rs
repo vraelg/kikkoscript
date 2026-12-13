@@ -15,6 +15,10 @@ pub const CONDITION_EFFECT_ID: EffectId = EffectId(1);
 /// warnings resume automatically with `()` at the top level.
 pub const WARNING_EFFECT_ID: EffectId = EffectId(2);
 
+/// Reserved [`EffectId`] for the standard library's `std.par` `Par-Map` effect,
+/// distinguishing it from any user-declared `effect Par-Map`.
+pub const PAR_MAP_EFFECT_ID: EffectId = EffectId(3);
+
 static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(100);
 
 /// Generative nominal identity allocated whenever an `effect Name` declaration

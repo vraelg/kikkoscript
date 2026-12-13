@@ -678,6 +678,7 @@ impl Unifier {
                 homogeneous,
                 lacks,
             } => {
+                self.occurs_row_in_ty(rv, level, &elem_ty, span)?;
                 if let Some(existing) = homogeneous {
                     if self.ty_contains_union(&elem_ty) {
                         self.check_subtype(&existing, &elem_ty, span)?;
@@ -877,6 +878,9 @@ impl Unifier {
                                 (Some(a), None) | (None, Some(a)) => Some(a),
                                 (None, None) => None,
                             };
+                            if let Some(ref hom) = merged_hom {
+                                self.occurs_row_in_ty(v2, min_lvl, hom, span)?;
+                            }
                             self.set_row_var(
                                 v2,
                                 RowVarState::UnboundField {
@@ -938,6 +942,9 @@ impl Unifier {
                 }
                 if let Some(v1) = tail1 {
                     self.lower_row_var_level(v1, lvl2);
+                    if let Some(hom) = self.field_row_homogeneous(v1) {
+                        self.occurs_row_in_ty(v2, lvl2, &hom, span)?;
+                    }
                 }
                 self.enforce_lacks_on_fields(v2, &only1, tail1, span)?;
                 self.enforce_homogeneous_on_fields(v2, &only1, tail1, span)?;
@@ -981,6 +988,9 @@ impl Unifier {
                 }
                 if let Some(v2) = tail2 {
                     self.lower_row_var_level(v2, lvl1);
+                    if let Some(hom) = self.field_row_homogeneous(v2) {
+                        self.occurs_row_in_ty(v1, lvl1, &hom, span)?;
+                    }
                 }
                 self.enforce_lacks_on_fields(v1, &only2, tail2, span)?;
                 self.enforce_homogeneous_on_fields(v1, &only2, tail2, span)?;
