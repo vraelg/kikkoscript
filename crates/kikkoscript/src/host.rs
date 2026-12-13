@@ -362,6 +362,8 @@ fn apply_exec_env(cmd: &mut std::process::Command, policy: &ExecEnvPolicy) {
 pub struct Host<'a> {
     use_prelude: bool,
     typecheck: bool,
+    strict_effects: bool,
+    io_registered: bool,
     allow_macros: bool,
     max_frames: usize,
     step_budget: Option<usize>,
@@ -396,6 +398,8 @@ impl<'a> Host<'a> {
         Host {
             use_prelude: true,
             typecheck: true,
+            strict_effects: false,
+            io_registered: false,
             allow_macros: true,
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
@@ -433,6 +437,60 @@ impl<'a> Host<'a> {
     pub fn with_typecheck(mut self, enabled: bool) -> Self {
         self.typecheck = enabled;
         self
+    }
+
+    /// When enabled, rejects scripts at compile time if they leave any
+    /// algebraic `effect` unhandled at top level that is not registered on this
+    /// [`Host`] (via `with_io`, `with_clock`, `on_effect`, etc.).
+    pub fn with_strict_effects(mut self, enabled: bool) -> Self {
+        self.strict_effects = enabled;
+        self
+    }
+
+    /// Returns the set of algebraic effect names currently registered on this
+    /// [`Host`].
+    pub fn registered_effect_names(&self) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = self
+            .named_effect_handlers
+            .keys()
+            .map(|k| (*k).to_string())
+            .collect();
+        if self.io_registered {
+            out.insert("Show".to_string());
+            out.insert("Write".to_string());
+        }
+        out
+    }
+
+    fn verify_strict_effects(
+        &self,
+        inferred: &crate::common::ty::InferredType,
+        source: &Arc<Source>,
+    ) -> Result<(), HostError> {
+        if !self.strict_effects {
+            return Ok(());
+        }
+        let registered = self.registered_effect_names();
+        let mut missing: Vec<&str> = Vec::new();
+        for tag in &inferred.effects {
+            if tag.is_condition() || tag.is_warning() {
+                continue;
+            }
+            if !registered.contains(&tag.name) {
+                missing.push(tag.name.as_str());
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(HostError::Syntax(Syntax::error(
+                &format!(
+                    "Unhandled top-level effect(s) not registered on Host: {}",
+                    missing.join(", ")
+                ),
+                &Span::point(source, 0),
+            )))
+        }
     }
 
     /// Enables or disables user-defined compile-time `macro` declarations in
@@ -540,6 +598,7 @@ impl<'a> Host<'a> {
     /// routing `Write` payloads into `writer`.
     #[cfg(feature = "std")]
     pub fn with_io(mut self, writer: &'a mut dyn io::Write) -> Self {
+        self.io_registered = true;
         self.fallback_effect_handlers.push(Box::new(move |effect| {
             // Leave warnings to `warning_handler` so host warning hooks work
             // even when `with_io` is installed.
@@ -1184,10 +1243,16 @@ impl<'a> Host<'a> {
     /// repeatedly via [`Host::run_bytecode`].
     pub fn compile_bytecode(&self, source: Arc<Source>) -> Result<HostBytecode, HostError> {
         let names = self.global_names();
-        let (ast, symbols) =
-            build_source_ast_with_full_options(source, self.use_prelude, self.allow_macros, &names)?;
+        let (ast, symbols) = build_source_ast_with_full_options(
+            Arc::clone(&source),
+            self.use_prelude,
+            self.allow_macros,
+            &names,
+        )?;
         let lambda = if self.typecheck {
-            compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?.0
+            let (lam, inferred) = compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?;
+            self.verify_strict_effects(&inferred, &source)?;
+            lam
         } else {
             compile_ast(ast, symbols)?
         };
@@ -1195,6 +1260,30 @@ impl<'a> Host<'a> {
             lambda,
             expected_globals: names,
         })
+    }
+
+    /// Statically type-checks a [`Source`] against this host's prelude,
+    /// registered global types, and strict-effect policy without executing it.
+    pub fn check_source(
+        &self,
+        source: Arc<Source>,
+    ) -> Result<crate::common::ty::InferredType, HostError> {
+        let names = self.global_names();
+        let (ast, symbols) = build_source_ast_with_full_options(
+            Arc::clone(&source),
+            self.use_prelude,
+            self.allow_macros,
+            &names,
+        )?;
+        let (_, inferred) = compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?;
+        self.verify_strict_effects(&inferred, &source)?;
+        Ok(inferred)
+    }
+
+    /// Statically type-checks an inline KikkoScript snippet against this host's
+    /// registered global types and strict-effect policy without executing it.
+    pub fn check_str(&self, code: &str) -> Result<crate::common::ty::InferredType, HostError> {
+        self.check_source(Source::source(code))
     }
 
     /// Compiles a single [`Source`] according to this host's prelude,
@@ -1210,7 +1299,9 @@ impl<'a> Host<'a> {
         let (ast, symbols) =
             build_module_ast_with_full_options(module, self.use_prelude, self.allow_macros, &names)?;
         let lambda = if self.typecheck {
-            compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?.0
+            let (lam, inferred) = compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?;
+            self.verify_strict_effects(&inferred, module.source())?;
+            lam
         } else {
             compile_ast(ast, symbols)?
         };

@@ -11,17 +11,37 @@ enum CheckFailure {
     Io(String),
 }
 
-fn run_check(path: &PathBuf) -> Result<String, CheckFailure> {
-    let inferred = if path.is_file() {
+fn run_check(path: &PathBuf, strict_effects: bool) -> Result<String, CheckFailure> {
+    let (inferred, source_for_err) = if path.is_file() {
         let source = Source::path(path).map_err(|_| {
             CheckFailure::Io(format!("Could not find source file '{}'", path.display()))
         })?;
-        typecheck_with_prelude(source).map_err(CheckFailure::Syntax)?
+        let inf = typecheck_with_prelude(std::sync::Arc::clone(&source))
+            .map_err(CheckFailure::Syntax)?;
+        (inf, source)
     } else {
         let (manifest, root) = Manifest::package(path).map_err(CheckFailure::Io)?;
         let module = deps::load_package_module(root, &manifest, true).map_err(CheckFailure::Io)?;
-        typecheck_module_with_prelude(&module).map_err(CheckFailure::Syntax)?
+        let inf = typecheck_module_with_prelude(&module).map_err(CheckFailure::Syntax)?;
+        (inf, std::sync::Arc::clone(module.source()))
     };
+    if strict_effects {
+        let unhandled: Vec<&str> = inferred
+            .effects
+            .iter()
+            .filter(|t| !t.is_condition() && !t.is_warning())
+            .map(|t| t.name.as_str())
+            .collect();
+        if !unhandled.is_empty() {
+            return Err(CheckFailure::Syntax(Syntax::error(
+                &format!(
+                    "Strict effects check failed: unhandled top-level effect(s): {}",
+                    unhandled.join(", ")
+                ),
+                &kikkoscript::common::span::Span::point(&source_for_err, 0),
+            )));
+        }
+    }
     Ok(inferred.to_string())
 }
 
@@ -114,9 +134,9 @@ fn format_json_err(checker: &str, failure: &CheckFailure) -> String {
 /// prints its inferred type.
 /// When `json` is `true`, prints structured JSON diagnostics to stdout and
 /// returns `Err(String::new())` on failure so `main` exits non-zero silently.
-pub fn check(path: PathBuf, json: bool) -> Result<(), String> {
+pub fn check(path: PathBuf, json: bool, strict_effects: bool) -> Result<(), String> {
     let checker = "hybrid";
-    match run_check(&path) {
+    match run_check(&path, strict_effects) {
         Ok(rendered) => {
             if json {
                 println!("{}", format_json_ok(checker, &rendered));
@@ -172,5 +192,25 @@ mod tests {
             "expected macro_trace in JSON diagnostic:\n{}",
             mac_json
         );
+    }
+
+    #[test]
+    fn strict_effects_flag_rejects_unhandled_top_level_effects() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kk_strict_eff_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let eff_file = dir.join("eff.kk");
+        std::fs::write(&eff_file, "effect Unhandled-Io\nUnhandled-Io ()\n").unwrap();
+        let pure_file = dir.join("pure.kk");
+        std::fs::write(&pure_file, "f: Int -> Int = x -> x + 1\nf 41\n").unwrap();
+
+        assert!(run_check(&eff_file, false).is_ok());
+        assert!(run_check(&eff_file, true).is_err());
+        assert!(run_check(&pure_file, true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

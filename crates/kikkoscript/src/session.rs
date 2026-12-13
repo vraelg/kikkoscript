@@ -489,6 +489,9 @@ impl Session {
                 AST::Base(Base::Effect(_, name)) => {
                     newly_bound.insert(name.clone(), false);
                 }
+                AST::Base(Base::EffectAlias(_, _)) => {
+                    introduced_decls = true;
+                }
                 AST::Base(Base::Trait(decl)) => {
                     introduced_decls = true;
                     prompt_has_traits = true;
@@ -653,6 +656,7 @@ impl Session {
                     | Base::DeclareMut(_, _)
                     | Base::MutAssign(_, _)
                     | Base::Effect(_, _)
+                    | Base::EffectAlias(_, _)
                     | Base::TypeDecl(_)
                     | Base::Trait(_)
                     | Base::Impl(_)

@@ -40,6 +40,8 @@ pub struct CheckOpts {
     pub path: PathBuf,
     /// Emit machine-readable JSON diagnostics to stdout instead of human text
     pub json: bool,
+    /// Reject any unhandled top-level algebraic effect at check time
+    pub strict_effects: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +123,7 @@ SUBCOMMANDS:
     new [PATH]                               Creates a new KikkoScript package
     fetch [PATH]                             Fetches pinned dependencies and updates Umibudo.lock
     lock [PATH]                              Resolves dependencies and writes Umibudo.lock
-    check [--json] [PATH]                    Statically type-checks a `.kk` file or package
+    check [--json] [--strict-effects] [PATH] Statically type-checks a `.kk` file or package
     fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
     doc [--output FILE] [PATH]               Generates Markdown docs from `##` comments & signatures
     test [PATH]                              Runs tests & doctests (`.kk`, `##` docs, `.md`, or package)
@@ -228,11 +230,13 @@ fn parse_package(cmd: &str, args: &[String]) -> Result<Option<Package>, String> 
 
 fn parse_check(args: &[String]) -> Result<Cli, String> {
     let mut json = false;
+    let mut strict_effects = false;
     let mut path: Option<String> = None;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Cli::Help),
             "--json" => json = true,
+            "--strict-effects" => strict_effects = true,
             s if s.starts_with('-') => {
                 return Err(format!("Unknown flag `{}` for `kk check`", s));
             }
@@ -247,6 +251,7 @@ fn parse_check(args: &[String]) -> Result<Cli, String> {
     Ok(Cli::Check(CheckOpts {
         path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
         json,
+        strict_effects,
     }))
 }
 
@@ -447,10 +452,11 @@ mod tests {
         );
         assert!(Cli::parse_args(&s(&["doc", "--output"])).is_err());
         assert_eq!(
-            Cli::parse_args(&s(&["check", "--json", "app.kk"])).unwrap(),
+            Cli::parse_args(&s(&["check", "--json", "--strict-effects", "app.kk"])).unwrap(),
             Cli::Check(CheckOpts {
                 path: PathBuf::from("app.kk"),
                 json: true,
+                strict_effects: true,
             })
         );
         assert_eq!(
@@ -458,6 +464,7 @@ mod tests {
             Cli::Check(CheckOpts {
                 path: PathBuf::from("app.kk"),
                 json: false,
+                strict_effects: false,
             })
         );
         assert_eq!(Cli::parse_args(&s(&["new", "--help"])).unwrap(), Cli::Help);

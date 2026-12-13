@@ -89,18 +89,18 @@ plug straight into `|>` pipelines:
 | `is-empty` | `[a] -> Bool` |
 | `count` | `[a] -> Int` |
 | `reverse` / `list-reverse` | `[a] -> [a]` (O(N)) |
-| `first` | `[a] -> a / <raise Empty-List>` (offers `Use-Value`) |
-| `rest` | `[a] -> [a] / <raise Empty-List>` (offers `Use-Value`) |
-| `nth` | `Int -> [a] -> a / <raise Index-Out-Of-Bounds>` (offers `Use-Value`) |
-| `map` | `(a -> b / e) -> [a] -> [b] / e` |
-| `filter` / `remove` | `(a -> Bool / e) -> [a] -> [a] / e` |
-| `keep` | `(a -> Option b / e) -> [a] -> [b] / e` |
-| `flat-map` | `(a -> [b] / e) -> [a] -> [b] / e` |
+| `first` | `[a] -> a can raise Empty-List` (offers `Use-Value`) |
+| `rest` | `[a] -> [a] can raise Empty-List` (offers `Use-Value`) |
+| `nth` | `Int -> [a] -> a can raise Index-Out-Of-Bounds` (offers `Use-Value`) |
+| `map` | `(a -> b can e) -> [a] -> [b] can e` |
+| `filter` / `remove` | `(a -> Bool can e) -> [a] -> [a] can e` |
+| `keep` | `(a -> Option b can e) -> [a] -> [b] can e` |
+| `flat-map` | `(a -> [b] can e) -> [a] -> [b] can e` |
 | `concat` | `[[a]] -> [a]` |
 | `interpose` | `a -> [a] -> [a]` |
-| `reduce` / `reduce-right` | `(acc -> a -> acc / e) -> acc -> [a] -> acc / e` |
-| `any` / `all` | `(a -> Bool / e) -> [a] -> Bool / e` |
-| `find` | `(a -> Bool / e) -> [a] -> Option a / e` |
+| `reduce` / `reduce-right` | `(acc -> a -> acc can e) -> acc -> [a] -> acc can e` |
+| `any` / `all` | `(a -> Bool can e) -> [a] -> Bool can e` |
+| `find` | `(a -> Bool can e) -> [a] -> Option a can e` |
 | `take` / `drop` | `Int -> [a] -> [a]` |
 | `range` | `Int -> Int -> [Int]` (`start` inclusive, `end` exclusive) |
 | `zip` | `[a] -> [b] -> [(a, b)]` |

@@ -40,7 +40,7 @@ fn main() {
         Cli::New(package) => new::new(package.path),
         Cli::Fetch(package) => deps::fetch(package.path),
         Cli::Lock(package) => deps::lock(package.path),
-        Cli::Check(opts) => check::check(opts.path, opts.json),
+        Cli::Check(opts) => check::check(opts.path, opts.json, opts.strict_effects),
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check),
         Cli::Doc(opts) => doc::doc(opts.path, opts.output),
         Cli::Test(package) => test::test(package.path),

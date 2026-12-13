@@ -346,6 +346,7 @@ impl Hoister {
                 let unique = self.resolve_bind(symbol, false, false);
                 SST::Base(Base::Effect(unique, name))
             }
+            CST::Base(Base::EffectAlias(name, row)) => SST::Base(Base::EffectAlias(name, row)),
             CST::Base(Base::Builtin(b)) => SST::Base(Base::Builtin(b)),
             CST::Base(Base::TypeDecl(td)) => self.hoist_type_decl(*td)?,
             CST::Base(Base::Trait(decl)) => self.hoist_trait(*decl),

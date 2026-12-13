@@ -973,7 +973,11 @@ impl Display for InferredType {
         write!(f, "{}", self.scheme)?;
         if !self.effects.is_empty() {
             let names = format_effect_tag_names(&self.effects);
-            write!(f, " / <{}>", names.join(", "))?;
+            if names.len() == 1 {
+                write!(f, " can {}", names[0])?;
+            } else {
+                write!(f, " can ({})", names.join(", "))?;
+            }
         }
         Ok(())
     }
@@ -1230,7 +1234,7 @@ impl PrettyPrinter {
                 let eff_s = self.fmt_eff_row(effect);
                 let ret_s = self.fmt_ty(ret, eff_s.is_some());
                 let inner = if let Some(eff) = eff_s {
-                    format!("{} -> {} / {}", arg_s, ret_s, eff)
+                    format!("{} -> {} can {}", arg_s, ret_s, eff)
                 } else {
                     format!("{} -> {}", arg_s, ret_s)
                 };
@@ -1343,10 +1347,11 @@ impl PrettyPrinter {
     fn fmt_eff_row(&mut self, row: &EffectRow) -> Option<String> {
         let (tags, tail) = row.flatten();
         match (tags.is_empty(), tail) {
-            (true, None) => Some("{}".to_string()),
+            // Pure closed functions omit `can` completely (`Port -> Int`).
+            (true, None) => None,
             (true, Some(v)) => {
                 // Elide unconstrained single-occurrence effect variables on pure
-                // functions (Koka convention: `Int -> Int` instead of `Int -> Int / e`).
+                // functions (`Int -> Int` instead of `Int -> Int can e`).
                 if self.eff_var_counts.get(&v).copied().unwrap_or(0) <= 1 {
                     None
                 } else {
@@ -1355,15 +1360,23 @@ impl PrettyPrinter {
             }
             (false, None) => {
                 let names = format_effect_tag_names(&tags);
-                Some(format!("<{}>", names.join(", ")))
+                if names.len() == 1 {
+                    Some(names[0].clone())
+                } else {
+                    Some(format!("({})", names.join(", ")))
+                }
             }
             (false, Some(v)) => {
                 let names = format_effect_tag_names(&tags);
                 if self.eff_var_counts.get(&v).copied().unwrap_or(0) <= 1 {
-                    Some(format!("<{}>", names.join(", ")))
+                    if names.len() == 1 {
+                        Some(names[0].clone())
+                    } else {
+                        Some(format!("({})", names.join(", ")))
+                    }
                 } else {
                     let tail_name = self.name_eff_var(v);
-                    Some(format!("<{} | {}>", names.join(", "), tail_name))
+                    Some(format!("({}, ..{})", names.join(", "), tail_name))
                 }
             }
         }

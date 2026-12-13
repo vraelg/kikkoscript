@@ -120,7 +120,7 @@ fn sst_contains_decimal(sst: &SST) -> bool {
     match sst {
         SST::Base(base) => match base {
             Base::Lit(Lit::Decimal(_)) => true,
-            Base::Lit(_) | Base::Wildcard | Base::Symbol(_) | Base::Builtin(_) | Base::Effect(_, _) | Base::Trait(_) => false,
+            Base::Lit(_) | Base::Wildcard | Base::Symbol(_) | Base::Builtin(_) | Base::Effect(_, _) | Base::EffectAlias(_, _) | Base::Trait(_) => false,
             Base::TypeDecl(td) => match &td.body {
                 crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
                     sst_contains_decimal(&predicate.item)
@@ -181,6 +181,7 @@ pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
             | Base::Symbol(_)
             | Base::Builtin(_)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Label(_, _)
             | Base::Use(_) => false,
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
@@ -479,6 +480,7 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             | Base::Symbol(_)
             | Base::Label(_, _)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Use(_) => false,
         },

@@ -814,10 +814,34 @@ impl Parser {
                 }),
                 Is => {
                     let prev = self.in_type_expr;
+                    let has_assign_ahead = !prev
+                        && trees[*trees_idx + 1..]
+                            .iter()
+                            .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "="));
                     self.in_type_expr = true;
-                    let res = self.binop(left, trees, trees_idx, true, Is, |l, r| {
-                        AST::Sugar(Sugar::is(l, r))
-                    });
+                    let res = if prev || has_assign_ahead {
+                        // Top-level binding annotation (`raw: Port -> Int = ...`,
+                        // `make: Int -> Port can Condition = ...`) or record type
+                        // field (`{ f: Int -> Int, g: Bool }`): allow `=>`, `->`,
+                        // `can`, `|`, `&` directly without mandatory outer parens.
+                        *trees_idx += 1;
+                        if *trees_idx >= trees.len() {
+                            Err(Syntax::error(
+                                "Expected a type expression after `:`",
+                                &tree.span,
+                            ))
+                        } else {
+                            let right = self.expr(trees, trees_idx, Prec::Pair.left());
+                            right.map(|r| {
+                                let combined = Span::combine(&left.span, &r.span);
+                                Spanned::new(AST::Sugar(Sugar::is(left, r)), combined)
+                            })
+                        }
+                    } else {
+                        self.binop(left, trees, trees_idx, true, Is, |l, r| {
+                            AST::Sugar(Sugar::is(l, r))
+                        })
+                    };
                     self.in_type_expr = prev;
                     res
                 }
@@ -909,6 +933,10 @@ impl Parser {
                     AST::Base(Base::binop(BinOp::GreaterEqual, l, r))
                 }),
             },
+
+            TokenTree::Iden(name) if self.in_type_expr && name == "can" => {
+                self.parse_can_effect_row(left, trees, trees_idx)
+            }
 
             TokenTree::Iden(name) if !self.in_type_expr && (name == "and" || name == "or") => {
                 let is_and = name == "and";
@@ -1191,6 +1219,336 @@ impl Parser {
         ))
     }
 
+    /// Parses a Design 3 effect clause following `can` in type position:
+    /// - `can Condition` / `can Ask-Config` / `can Net-IO`
+    /// - `can raise Invalid-Port` / `can raise (Invalid-Port, Empty-Input)`
+    /// - `can warn Slow-Lookup` / `can warn (A, B)`
+    /// - `can e` / `can ..` / `can ..e`
+    /// - `can ()` / `can {}` (explicit pure)
+    /// - `can (Ask-Config, raise Invalid-Port, ..e)`
+    fn parse_can_effect_row(
+        &mut self,
+        left: Spanned<AST>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let can_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        let (row, eff_span) = self.parse_can_effect_spec(trees, trees_idx, &can_span, true)?;
+        let combined = Span::combine(&left.span, &eff_span);
+        let eff_ast = Spanned::new(AST::Sugar(Sugar::EffectRow(row)), eff_span);
+        Ok(Spanned::new(
+            AST::Base(Base::binop(BinOp::Div, left, eff_ast)),
+            combined,
+        ))
+    }
+
+    /// Shared parser for Design 3 effect specifications used by both `can <spec>`
+    /// and structural effect aliases `effect Net-IO = <spec>`.
+    pub(super) fn parse_can_effect_spec(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        intro_span: &Span,
+        allow_open: bool,
+    ) -> Result<(TypeEffectRow, Span), Syntax> {
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected an effect specification (e.g. `Condition`, `raise Invalid-Port`, `(Ask-Config, ..e)`, or `e`)",
+                intro_span,
+            ));
+        }
+
+        let start_span = trees[*trees_idx].span.clone();
+        match &trees[*trees_idx].item {
+            TokenTree::Lit(Lit::Unit) => {
+                let sp = trees[*trees_idx].span.clone();
+                *trees_idx += 1;
+                Ok((
+                    TypeEffectRow {
+                        tags: Vec::new(),
+                        tail: TypeEffectTail::Closed,
+                    },
+                    sp,
+                ))
+            }
+            TokenTree::Block(lines) if lines.is_empty() => {
+                let sp = trees[*trees_idx].span.clone();
+                *trees_idx += 1;
+                Ok((
+                    TypeEffectRow {
+                        tags: Vec::new(),
+                        tail: TypeEffectTail::Closed,
+                    },
+                    sp,
+                ))
+            }
+            TokenTree::Op(op) if op == ".." => {
+                if !allow_open {
+                    return Err(Syntax::error(
+                        "Effect alias cannot contain an open `..` tail; list concrete effects instead",
+                        &trees[*trees_idx].span,
+                    ));
+                }
+                *trees_idx += 1;
+                if let Some(TokenTree::Iden(var)) = trees.get(*trees_idx).map(|t| &t.item) {
+                    let var_span = trees[*trees_idx].span.clone();
+                    let sym = self.intern_symbol(var);
+                    *trees_idx += 1;
+                    Ok((
+                        TypeEffectRow {
+                            tags: Vec::new(),
+                            tail: TypeEffectTail::OpenVar(sym),
+                        },
+                        Span::combine(&start_span, &var_span),
+                    ))
+                } else {
+                    Ok((
+                        TypeEffectRow {
+                            tags: Vec::new(),
+                            tail: TypeEffectTail::OpenAnon,
+                        },
+                        start_span,
+                    ))
+                }
+            }
+            TokenTree::Label(name) => {
+                let name = name.clone();
+                *trees_idx += 1;
+                Ok((
+                    TypeEffectRow {
+                        tags: vec![name],
+                        tail: TypeEffectTail::Closed,
+                    },
+                    start_span,
+                ))
+            }
+            TokenTree::Iden(kw) if kw == "raise" || kw == "warn" => {
+                let kw = kw.clone();
+                let mut tags = Vec::new();
+                let end_span = self.parse_raise_or_warn_tags(&kw, trees, trees_idx, &mut tags)?;
+                Ok((
+                    TypeEffectRow {
+                        tags,
+                        tail: TypeEffectTail::Closed,
+                    },
+                    Span::combine(&start_span, &end_span),
+                ))
+            }
+            TokenTree::Iden(var) => {
+                if !allow_open {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a capitalized effect name in effect alias, found `{}`",
+                            var
+                        ),
+                        &start_span,
+                    ));
+                }
+                let sym = self.intern_symbol(var);
+                *trees_idx += 1;
+                Ok((
+                    TypeEffectRow {
+                        tags: Vec::new(),
+                        tail: TypeEffectTail::OpenVar(sym),
+                    },
+                    start_span,
+                ))
+            }
+            TokenTree::Form(items) => {
+                let form_span = start_span.clone();
+                *trees_idx += 1;
+                if items.is_empty() {
+                    return Ok((
+                        TypeEffectRow {
+                            tags: Vec::new(),
+                            tail: TypeEffectTail::Closed,
+                        },
+                        form_span,
+                    ));
+                }
+                let mut tags = Vec::new();
+                let mut tail = TypeEffectTail::Closed;
+                let mut i = 0usize;
+                while i < items.len() {
+                    if !matches!(tail, TypeEffectTail::Closed) {
+                        return Err(Syntax::error(
+                            "Open row tail (`..` or `..e`) must appear last inside `can (...)`",
+                            &items[i].span,
+                        ));
+                    }
+                    match &items[i].item {
+                        TokenTree::Op(op) if op == ".." => {
+                            if !allow_open {
+                                return Err(Syntax::error(
+                                    "Effect alias cannot contain an open `..` tail; list concrete effects instead",
+                                    &items[i].span,
+                                ));
+                            }
+                            i += 1;
+                            if let Some(TokenTree::Iden(var)) = items.get(i).map(|t| &t.item) {
+                                let sym = self.intern_symbol(var);
+                                tail = TypeEffectTail::OpenVar(sym);
+                                i += 1;
+                            } else {
+                                tail = TypeEffectTail::OpenAnon;
+                            }
+                        }
+                        TokenTree::Op(op) if op == "|" => {
+                            if !allow_open {
+                                return Err(Syntax::error(
+                                    "Effect alias cannot contain an open row tail",
+                                    &items[i].span,
+                                ));
+                            }
+                            i += 1;
+                            match items.get(i).map(|t| &t.item) {
+                                Some(TokenTree::Iden(var)) => {
+                                    let sym = self.intern_symbol(var);
+                                    tail = TypeEffectTail::OpenVar(sym);
+                                    i += 1;
+                                }
+                                Some(TokenTree::Op(op)) if op == ".." => {
+                                    tail = TypeEffectTail::OpenAnon;
+                                    i += 1;
+                                }
+                                _ => {
+                                    return Err(Syntax::error(
+                                        "Expected effect row variable or `..` after `|`",
+                                        &items[i.saturating_sub(1)].span,
+                                    ))
+                                }
+                            }
+                        }
+                        TokenTree::Iden(kw) if kw == "raise" || kw == "warn" => {
+                            let kw = kw.clone();
+                            let _ = self.parse_raise_or_warn_tags(&kw, items, &mut i, &mut tags)?;
+                        }
+                        TokenTree::Label(name) => {
+                            tags.push(name.clone());
+                            i += 1;
+                        }
+                        TokenTree::Iden(var) if tags.is_empty() && items.len() == 1 => {
+                            if !allow_open {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Expected a capitalized effect name in effect alias, found `{}`",
+                                        var
+                                    ),
+                                    &items[i].span,
+                                ));
+                            }
+                            let sym = self.intern_symbol(var);
+                            tail = TypeEffectTail::OpenVar(sym);
+                            i += 1;
+                        }
+                        other => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected a capitalized effect name, `raise Label`, `warn Label`, or `..e` inside `can (...)`, found {}",
+                                    other
+                                ),
+                                &items[i].span,
+                            ))
+                        }
+                    }
+                    if i < items.len() {
+                        if matches!(&items[i].item, TokenTree::Op(op) if op == ",") {
+                            i += 1;
+                        } else if !matches!(&items[i].item, TokenTree::Op(op) if op == "|") {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected `,` between items in effect list, found {}",
+                                    items[i].item
+                                ),
+                                &items[i].span,
+                            ));
+                        }
+                    }
+                }
+                Ok((TypeEffectRow { tags, tail }, form_span))
+            }
+            other => Err(Syntax::error(
+                &format!(
+                    "Expected an effect specification (`Condition`, `raise Invalid-Port`, `(Ask-Config, ..e)`, `e`, or `..`), found {}",
+                    other
+                ),
+                &start_span,
+            )),
+        }
+    }
+
+    fn parse_raise_or_warn_tags(
+        &mut self,
+        kw: &str,
+        trees: &[Spanned<TokenTree>],
+        idx: &mut usize,
+        tags: &mut Vec<String>,
+    ) -> Result<Span, Syntax> {
+        let kw_span = trees[*idx].span.clone();
+        *idx += 1;
+        match trees.get(*idx) {
+            Some(tok) => match &tok.item {
+                TokenTree::Label(label) => {
+                    tags.push(format!("{} {}", kw, label));
+                    let sp = tok.span.clone();
+                    *idx += 1;
+                    Ok(sp)
+                }
+                TokenTree::Form(inner) if !inner.is_empty() => {
+                    let sp = tok.span.clone();
+                    *idx += 1;
+                    let mut j = 0usize;
+                    while j < inner.len() {
+                        match &inner[j].item {
+                            TokenTree::Label(label) => {
+                                tags.push(format!("{} {}", kw, label));
+                                j += 1;
+                            }
+                            other => {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Expected a capitalized label inside `{} (...)`, found {}",
+                                        kw, other
+                                    ),
+                                    &inner[j].span,
+                                ))
+                            }
+                        }
+                        if j < inner.len() {
+                            if matches!(&inner[j].item, TokenTree::Op(op) if op == ",") {
+                                j += 1;
+                            } else {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Expected `,` between labels inside `{} (...)`, found {}",
+                                        kw, inner[j].item
+                                    ),
+                                    &inner[j].span,
+                                ));
+                            }
+                        }
+                    }
+                    Ok(sp)
+                }
+                other => Err(Syntax::error(
+                    &format!(
+                        "Expected a capitalized label or `(Label1, Label2)` after `{}`, found {}",
+                        kw, other
+                    ),
+                    &tok.span,
+                )),
+            },
+            None => Err(Syntax::error(
+                &format!(
+                    "Expected a capitalized label after `{}` (e.g. `{} Invalid-Port`)",
+                    kw, kw
+                ),
+                &kw_span,
+            )),
+        }
+    }
+
     /// Finds the corresponding [`ResOp`] for a string.
     /// Raises a syntax error if the operator string is
     /// invalid.
@@ -1226,7 +1584,8 @@ impl Parser {
     /// being parsed.
     fn prec(&mut self, tree: &Spanned<TokenTree>) -> Result<Prec, Syntax> {
         let result = match &tree.item {
-            // Infix keyword operators (`and`, `or`)
+            // Infix keyword operators (`and`, `or`, type-mode `can`)
+            TokenTree::Iden(name) if self.in_type_expr && name == "can" => Prec::MulDiv,
             TokenTree::Iden(name) if !self.in_type_expr && name == "or" => Prec::Or,
             TokenTree::Iden(name) if !self.in_type_expr && name == "and" => Prec::And,
 

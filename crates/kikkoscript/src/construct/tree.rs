@@ -324,6 +324,9 @@ pub enum Base<T, S> {
     If(Box<T>, Box<T>, Box<T>), // cond, then, else
     Match(Box<T>, Vec<MatchArm<T, S>>),
     Effect(S, String),
+    /// Structural effect group / alias (`effect Net-IO = (Tcp-Open, Tcp-Write)`),
+    /// expanded statically at type resolution time with zero runtime cost.
+    EffectAlias(String, TypeEffectRow),
     /// First-class built-in pure VM primitive (e.g. `map-assoc`, `set-union`).
     Builtin(Builtin),
     /// Named algebraic data type, type alias, opaque type, or boundary contract declaration.
@@ -924,7 +927,7 @@ impl TypeExpr {
                     },
                     _ => {
                         return Err((
-                            "Effect row `/ Effect` may only annotate a function type (e.g. `(() -> Int) / Condition`)"
+                            "Effect clause `can ...` may only annotate a function type (e.g. `Int -> Port can Condition`)"
                                 .into(),
                             span,
                         ))

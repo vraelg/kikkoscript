@@ -477,7 +477,7 @@ mod tests {
         assert_eq!(session.type_of("count").unwrap(), "[a] -> Int");
         assert_eq!(
             session.type_of("first").unwrap(),
-            "[a] -> a / <raise Empty-List>"
+            "[a] -> a can raise Empty-List"
         );
 
         assert_eq!(session.eval("double = x -> x * 2", &mut out).unwrap(), None);

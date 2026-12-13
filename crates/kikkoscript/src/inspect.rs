@@ -581,7 +581,7 @@ pub fn static_completion_entries() -> Vec<CompletionEntry> {
     }
     for kw in [
         "if", "then", "else", "match", "type", "opaque", "trait", "impl", "for", "where",
-        "effect", "on-restart", "on-raise", "on-warn", "on-effect", "handle", "handler",
+        "effect", "can", "on-restart", "on-raise", "on-warn", "on-effect", "handle", "handler",
         "restart", "raise", "warn", "defer", "do", "mod", "use", "mut", "macro", "quote",
     ] {
         out.push(CompletionEntry {
@@ -1365,6 +1365,30 @@ fn collect_defs_and_symbols(
                         index.sym_docs.entry(*sym).or_insert_with(|| d.clone());
                     }
                     let detail = schemes.get(sym).map(format_user_scheme);
+                    if let Some(mod_sym) = owner_mod {
+                        index
+                            .module_members
+                            .insert((mod_sym, name.clone()), (sel, detail.clone(), doc.clone()));
+                    }
+                    if is_top_level {
+                        symbols.push(DocumentSymbolInfo {
+                            name: name.clone(),
+                            kind: DocumentSymbolKind::Effect,
+                            detail,
+                            doc,
+                            range,
+                            selection_range: sel,
+                            children: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Base::EffectAlias(name, _) => {
+                if is_user_span(&node.span, user_source) {
+                    let range = span_to_text_range(&node.span);
+                    let sel = find_ident_subrange(&node.span, name);
+                    let doc = index.doc_by_target_line.get(&range.start_line).cloned();
+                    let detail = Some(compact_source_snippet(&node.span, 140));
                     if let Some(mod_sym) = owner_mod {
                         index
                             .module_members
@@ -2169,6 +2193,17 @@ fn collect_hovers_and_refs(
             }
             Base::Effect(sym, _) => {
                 push_symbol_hover(*sym, &node.span, user_source, names, schemes, index, hovers);
+            }
+            Base::EffectAlias(name, _) => {
+                if is_user_span(&node.span, user_source) {
+                    let range = span_to_text_range(&node.span);
+                    let doc = index.doc_by_target_line.get(&range.start_line).map(String::as_str);
+                    let snippet = compact_source_snippet(&node.span, 140);
+                    hovers.push(HoverEntry {
+                        range,
+                        contents: format_sig_hover(name, &snippet, doc),
+                    });
+                }
             }
             Base::TypeDecl(td) => {
                 if is_user_span(&node.span, user_source) {

@@ -270,7 +270,7 @@ impl Compiler {
             }
             // Type declarations and ascriptions are statically verified in `Unifier`
             // and erased here with zero runtime overhead.
-            SST::Base(Base::TypeDecl(_)) => {
+            SST::Base(Base::TypeDecl(_) | Base::EffectAlias(_, _)) => {
                 self.lit(Lit::Unit);
                 Ok(())
             }
@@ -1461,6 +1461,7 @@ fn collect_writes_and_defs<'a>(
             Base::Effect(sym, _) => {
                 *write_counts.entry(*sym).or_insert(0) += 1;
             }
+            Base::EffectAlias(_, _) => {}
             Base::Trait(decl) => {
                 *write_counts.entry(decl.sym.item).or_insert(0) += 1;
                 for m in &decl.methods {
@@ -1616,6 +1617,7 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::Label(_, _)
             | Base::Lit(_)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => false,

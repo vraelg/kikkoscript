@@ -300,7 +300,7 @@ impl Unifier {
                     Ok(field_ty)
                 }
 
-                Base::Block(stmts) => self.infer_block(stmts, eff),
+                Base::Block(stmts) => self.infer_block(stmts, eff, span),
 
                 Base::Assign(pat, expr) => {
                     self.infer_assign(pat, expr, eff)?;
@@ -313,10 +313,13 @@ impl Unifier {
 
                 Base::Effect(sym, name) => {
                     // May already be pre-registered by `infer_block` so `type`
-                    // aliases referencing `/ Eff` resolve against the exact
+                    // aliases referencing `can Eff` resolve against the exact
                     // same generative `EffectTag`.
                     if !self.env.contains_key(sym) {
                         let tag = self.fresh_effect_tag(name.clone());
+                        if let Some(scope) = self.effect_scope_stack.last_mut() {
+                            scope.push(tag.clone());
+                        }
                         self.effect_tags_by_name.insert(name.clone(), tag.clone());
                         let arg = self.fresh_ty_var(VarKind::Any);
                         let ret = self.fresh_ty_var(VarKind::Any);
@@ -327,6 +330,11 @@ impl Unifier {
                         };
                         self.env.insert(*sym, Scheme::mono(eff_ty));
                     }
+                    Ok(Ty::Unit)
+                }
+
+                Base::EffectAlias(name, row) => {
+                    self.register_effect_alias(name, row, span)?;
                     Ok(Ty::Unit)
                 }
 
@@ -466,18 +474,60 @@ impl Unifier {
         }
     }
 
-    pub(super) fn infer_block(&mut self, stmts: &[Spanned<SST>], eff: &EffectRow) -> Result<Ty, Syntax> {
+    pub(super) fn infer_block(
+        &mut self,
+        stmts: &[Spanned<SST>],
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        if stmts.is_empty() {
+            return Ok(Ty::Unit);
+        }
+        let is_root = core::mem::replace(&mut self.in_root_block, false);
+        let pre_mut_syms: Vec<UniqueSymbol> = if !is_root && !self.mutable_symbols.is_empty() {
+            self.mutable_symbols
+                .iter()
+                .filter(|s| self.env.contains_key(s))
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !is_root {
+            self.effect_scope_stack.push(Vec::new());
+        }
+        let res = self.infer_block_inner(stmts, eff);
+        let local_tags = if !is_root {
+            self.effect_scope_stack.pop().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let last_ty = res?;
+        if !is_root {
+            self.check_no_escaping_local_effects(local_tags, &last_ty, eff, &pre_mut_syms, span)?;
+        }
+        Ok(last_ty)
+    }
+
+    pub(super) fn infer_block_inner(
+        &mut self,
+        stmts: &[Spanned<SST>],
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
         if stmts.is_empty() {
             return Ok(Ty::Unit);
         }
 
         // Pre-register `effect` declarations in this block BEFORE validating
-        // `type` declarations so type aliases such as `type Cb = () -> Int / Ask`
-        // resolve against the exact same generative `EffectTag`.
+        // `effect Alias = (...)` and `type` declarations so aliases resolve
+        // against the exact same generative `EffectTag`.
         for stmt in stmts {
             if let SST::Base(Base::Effect(sym, name)) = &stmt.item {
                 if !self.env.contains_key(sym) {
                     let tag = self.fresh_effect_tag(name.clone());
+                    if let Some(scope) = self.effect_scope_stack.last_mut() {
+                        scope.push(tag.clone());
+                    }
                     self.effect_tags_by_name.insert(name.clone(), tag.clone());
                     let arg = self.fresh_ty_var(VarKind::Any);
                     let ret = self.fresh_ty_var(VarKind::Any);
@@ -488,6 +538,11 @@ impl Unifier {
                     };
                     self.env.insert(*sym, Scheme::mono(eff_ty));
                 }
+            }
+        }
+        for stmt in stmts {
+            if let SST::Base(Base::EffectAlias(name, row)) = &stmt.item {
+                self.register_effect_alias(name, row, &stmt.span)?;
             }
         }
 
@@ -1133,7 +1188,9 @@ impl Unifier {
             self.pop_ann_scope();
             return Err(err);
         }
+        let prev_root = core::mem::replace(&mut self.in_root_block, false);
         let ret_ty = self.infer(&sl.body, &body_eff);
+        self.in_root_block = prev_root;
         self.pop_ann_scope();
         let ret_ty = ret_ty?;
 
@@ -1818,7 +1875,9 @@ impl Unifier {
         let prev_type_defs = self.type_defs.clone();
         let prev_ctor_to_adt = self.ctor_to_adt.clone();
         self.wanted_stack.push(Vec::new());
+        let prev_root = core::mem::replace(&mut self.in_root_block, true);
         let body_res = self.infer(&sm.body, eff);
+        self.in_root_block = prev_root;
         let mod_wanted = self.wanted_stack.pop().unwrap_or_default();
         if let Err(err) = body_res {
             self.trait_defs = prev_traits;

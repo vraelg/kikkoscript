@@ -2321,7 +2321,7 @@ only-port-handled
         .expect("selective condition discharge must typecheck");
     assert_eq!(
         partial_ty.to_string(),
-        "Bool -> Int / <raise Empty-List>",
+        "Bool -> Int can raise Empty-List",
         "handling Invalid-Port must discharge ONLY Invalid-Port, leaving Empty-List"
     );
 
@@ -2345,7 +2345,7 @@ f = flag -> handle (first []) with {
 f
 "#;
     let guarded_ty = typecheck_with_prelude(Source::source(guarded_undischarged)).unwrap();
-    assert_eq!(guarded_ty.to_string(), "Bool -> Int / <raise Empty-List>");
+    assert_eq!(guarded_ty.to_string(), "Bool -> Int can raise Empty-List");
 
     // Subsumption: `<raise Invalid-Port> <: <Condition>` and `<warn Deprecated> <: <Warning>` succeed.
     let subsumption_ok = r#"
@@ -2994,6 +2994,240 @@ x -> {
             .expect("pure parallel stress wave must succeed");
         assert_eq!(got, expected, "wave {} diverged", wave);
     }
+}
+
+#[test]
+fn design_3_can_effect_rows_structural_aliases_local_escape_and_strict_host() {
+    use kikkoscript::{
+        format_source, inspect::analyze_document, typecheck, typecheck_with_prelude, Host,
+    };
+
+    // 1. Canonical Design 3 signatures (pure by default, paren-free, `can ...`)
+    let design3_src = r#"
+effect Ask-Config
+effect Tcp-Open
+effect Tcp-Write
+effect Tcp-Close
+effect Clock-Now
+
+effect Net-IO = (Tcp-Open, Tcp-Write, Tcp-Close)
+effect App-IO = (Net-IO, Clock-Now, raise Invalid-Port)
+
+net = mod {
+    opaque type Port = Int where n -> n >= 1 and n <= 65535
+    make: Int -> Port can Condition = n -> n
+    raw: Port -> Int = p -> p + 0
+}
+use net.{ make, raw }
+
+parse-port: String -> Int can raise Invalid-Port = raw-str -> {
+    on-restart {
+        | Use-Value fallback -> fallback
+        | Skip               -> -1
+    }
+    match parse-int raw-str {
+        | Ok n  -> n
+        | Err _ -> raise (Invalid-Port { raw: raw-str })
+    }
+}
+
+parse-strict: String -> Int can raise (Empty-Input, Invalid-Port) = raw-str ->
+    if raw-str == '' then raise (Empty-Input ()) else parse-port raw-str
+
+fetch-port: String -> Port can (Ask-Config, raise Invalid-Port, Condition, ..e) = key -> {
+    raw-str = Ask-Config key
+    n = parse-port raw-str
+    make n
+}
+
+my-map: (a -> b can e) -> [a] -> [b] can e = f xs -> {
+    go = (acc, rem) -> match rem {
+        | []        -> acc
+        | [x, ..ts] -> go ([..acc, f x], ts)
+    }
+    go ([], xs)
+}
+
+open-any: Int -> Int can .. = x -> {
+    _ = Ask-Config 'ping'
+    x + 1
+}
+
+explicit-pure: Int -> Int can () = x -> x * 2
+
+probe: String -> Int can App-IO = host -> {
+    _ = Clock-Now ()
+    sock = Tcp-Open host
+    _ = Tcp-Write sock
+    _ = Tcp-Close sock
+    if host == '' then raise (Invalid-Port host) else 200
+}
+
+# Partial discharge on an alias: handling Clock-Now and Invalid-Port leaves ONLY Net-IO tags.
+net-only = host -> {
+    on-effect k { | Clock-Now () -> k.resume 0 }
+    on-raise { | Invalid-Port _ -> 400 }
+    probe host
+}
+
+val = {
+    on-effect k { | Ask-Config _ -> k.resume '8080' }
+    p = fetch-port 'http'
+    (raw p, my-map (x -> x + 1) [1, 2], explicit-pure 21, open-any 4)
+}
+
+assert-eq val (8080, [2, 3], 42, 5)
+net-only
+"#;
+    let inferred = typecheck_with_prelude(Source::source(design3_src))
+        .expect("Design 3 syntax and structural effect aliases must typecheck");
+    let rendered = inferred.to_string();
+    assert!(
+        rendered.starts_with("String -> Int can (")
+            && rendered.contains("Tcp-Close")
+            && rendered.contains("Tcp-Open")
+            && rendered.contains("Tcp-Write")
+            && !rendered.contains("Clock-Now")
+            && !rendered.contains("Invalid-Port"),
+        "expected partial discharge of App-IO to leave only Net-IO tags, got: {}",
+        rendered
+    );
+
+    // Formatter must handle Design 3 and effect aliases idempotently.
+    let fmt1 = format_source(design3_src).expect("formatter must accept Design 3 syntax");
+    let fmt2 = format_source(&fmt1).expect("second format pass must succeed");
+    assert_eq!(fmt1, fmt2, "Design 3 formatting must be idempotent");
+
+    // Document inspector / LSP must index `effect Net-IO = (...)`.
+    let analysis = analyze_document(Source::source(design3_src));
+    assert!(
+        analysis.symbols.iter().any(|s| {
+            s.name == "Net-IO"
+                && s.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("effect Net-IO"))
+        }),
+        "expected Net-IO effect alias in document symbols: {:?}",
+        analysis.symbols
+    );
+
+    // 2. Purity-by-default rejection: unannotated arrow `Int -> Int` rejects effects.
+    assert!(
+        typecheck(Source::source(
+            "effect Ask\nbad: Int -> Int = x -> { _ = Ask x; x }\nbad"
+        ))
+        .is_err(),
+        "annotated pure arrow Int -> Int must reject effectful body"
+    );
+
+    // 3. Higher-order effect soundness:
+    //    (a) Dropping a callback's concrete effect into a pure return is rejected statically.
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "effect Ask-Config\nbad-drop: (a -> b can Ask-Config) -> [a] -> [b] = f xs -> map f xs\nbad-drop"
+        ))
+        .is_err(),
+        "higher-order map claiming pure return for Ask-Config callback must be rejected"
+    );
+    //    (b) Wildcard `can _` infers/unifies with `e`, preserving callback effects soundly.
+    let wild_ty = typecheck_with_prelude(Source::source(
+        "effect Ask-Config\nw-map: (a -> b can _) -> [a] -> [b] can e = f xs -> map f xs\nw-map Ask-Config ['a']",
+    ))
+    .expect("wildcard `can _` must unify cleanly with `e`");
+    assert!(
+        wild_ty.effects.iter().any(|t| t.name == "Ask-Config"),
+        "wildcard `can _` must preserve Ask-Config in caller effect row, got: {}",
+        wild_ty
+    );
+
+    // 4. Cyclic effect alias must be rejected statically.
+    assert!(
+        typecheck(Source::source("effect Tcp-Open\neffect Loop = (Loop, Tcp-Open)\n()")).is_err(),
+        "cyclic effect alias must be rejected"
+    );
+
+    // 5. Closure-private generative effect escape rejection (closing uncatchable abort loophole).
+    assert!(
+        typecheck(Source::source(
+            "boom = { effect Secret-Abort\n () -> Secret-Abort () }\nboom"
+        ))
+        .is_err(),
+        "escaping closure carrying local generative effect without its handle must be rejected"
+    );
+    assert!(
+        typecheck(Source::source(
+            "boom = () -> { effect Secret-Abort\n Secret-Abort () }\nboom"
+        ))
+        .is_err(),
+        "direct unhandled local generative effect escaping block must be rejected"
+    );
+    assert!(
+        typecheck(Source::source(
+            "mut f = () -> 0\n{ effect Secret-Abort\n f := () -> Secret-Abort () }\nf"
+        ))
+        .is_err(),
+        "local generative effect smuggled out via outer mut binding must be rejected"
+    );
+    assert!(
+        typecheck(Source::source(
+            "boom = { m = mod { effect Secret\n fire = () -> Secret () }\n m.fire }\nboom"
+        ))
+        .is_err(),
+        "local generative effect dropped from local module export must be rejected"
+    );
+    // Permitted: handle escapes alongside closure, or effect is handled locally.
+    assert!(
+        typecheck(Source::source(
+            "make-eff = () -> { effect E\n (E, () -> E ()) }\nmake-eff"
+        ))
+        .is_ok(),
+        "returning local effect handle alongside closure must be allowed"
+    );
+    assert!(
+        typecheck(Source::source(
+            "ok = { effect E\n handle (E ()) with k { | E () -> k.resume 42 } }\nok"
+        ))
+        .is_ok(),
+        "locally handled generative effect must be allowed"
+    );
+
+    // 6. Strict scoped effects on `Host::with_strict_effects(true)`.
+    let strict_sandbox = Host::sandbox(100_000).with_strict_effects(true);
+    assert!(
+        strict_sandbox.check_str("1 + 2").is_ok(),
+        "pure script must pass strict effects check"
+    );
+    assert!(
+        strict_sandbox
+            .check_str("effect Ask\nAsk 1")
+            .is_err(),
+        "unregistered top-level effect must fail strict effects check before running"
+    );
+    assert!(
+        strict_sandbox
+            .check_str("effect Ask\nhandle (Ask 1) with k { | Ask n -> k.resume (n + 1) }")
+            .is_ok(),
+        "locally handled effect must pass strict effects check"
+    );
+    assert!(
+        strict_sandbox
+            .check_str("warn (Audit-Note 'ok')\n42")
+            .is_ok(),
+        "advisory warning must pass strict effects check"
+    );
+    let mut strict_clock = Host::sandbox(100_000)
+        .with_fixed_clock(1000, 2000)
+        .with_strict_effects(true);
+    let checked = strict_clock
+        .check_str("effect Clock-Monotonic\nClock-Monotonic ()")
+        .expect("registered Clock-Monotonic must pass strict effects check");
+    assert!(checked.effects.iter().any(|t| t.name == "Clock-Monotonic"));
+    assert_eq!(
+        strict_clock
+            .eval_str("effect Clock-Monotonic\nClock-Monotonic ()")
+            .unwrap(),
+        Data::Integer(2000)
+    );
 }
 
 

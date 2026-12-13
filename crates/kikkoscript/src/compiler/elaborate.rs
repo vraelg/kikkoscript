@@ -806,6 +806,7 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
             other @ (Base::Wildcard
             | Base::Lit(_)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Use(_)) => Spanned::new(SST::Base(other), span),
         },
@@ -888,6 +889,7 @@ fn sst_references_sym(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::Lit(_)
             | Base::Label(_, _)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => false,
@@ -973,6 +975,7 @@ fn substitute_sym(sst: &mut Spanned<SST>, from: UniqueSymbol, to: UniqueSymbol) 
             | Base::Lit(_)
             | Base::Label(_, _)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => {}
@@ -1221,6 +1224,7 @@ fn collect_scope_locals(
             Base::Effect(sym, _) => {
                 scope.locals.push(*sym);
             }
+            Base::EffectAlias(_, _) => {}
             Base::Trait(decl) => {
                 scope.locals.push(decl.sym.item);
                 for m in &decl.methods {
@@ -1495,6 +1499,7 @@ fn recompute_expr_refs(
             | Base::Lit(_)
             | Base::Label(_, _)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => {}

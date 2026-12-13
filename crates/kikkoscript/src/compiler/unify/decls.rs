@@ -73,35 +73,12 @@ impl Unifier {
                 let arg_ty = self.resolve_type_expr(arg)?;
                 let ret_ty = self.resolve_type_expr(ret)?;
                 let eff_row = match effects {
-                    None => self.fresh_effect_row(),
+                    // Design 3: annotated function arrows `A -> B` with no `can`
+                    // clause are strictly pure (`EffectRow::Empty`). Unannotated
+                    // functions remain freely inferred and effect-polymorphic.
+                    None => EffectRow::Empty,
                     Some(eff_spec) => {
-                        let mut tags = BTreeSet::new();
-                        for name in &eff_spec.tags {
-                            let tag = if let Some(label) = name.strip_prefix("raise ") {
-                                EffectTag::condition_named(label)
-                            } else if let Some(label) = name.strip_prefix("warn ") {
-                                EffectTag::warning_named(label)
-                            } else {
-                                match name.as_str() {
-                                    "Condition" => EffectTag::condition(),
-                                    "Warning" => EffectTag::warning(),
-                                    other => self
-                                        .effect_tags_by_name
-                                        .get(other)
-                                        .cloned()
-                                        .ok_or_else(|| {
-                                            Syntax::error(
-                                                &format!(
-                                                    "Unknown effect `{}` in type annotation (declare `effect {}` first)",
-                                                    other, other
-                                                ),
-                                                &te.span,
-                                            )
-                                        })?,
-                                }
-                            };
-                            tags.insert(tag);
-                        }
+                        let tags = self.resolve_effect_tag_names(&eff_spec.tags, &te.span)?;
                         let tail = match eff_spec.tail {
                             TypeEffectTail::Closed => None,
                             TypeEffectTail::OpenAnon => Some(self.fresh_effect_row_var()),
@@ -557,6 +534,168 @@ impl Unifier {
         res
     }
 
+    pub(super) fn resolve_effect_tag_names(
+        &self,
+        names: &[String],
+        span: &Span,
+    ) -> Result<BTreeSet<EffectTag>, Syntax> {
+        let mut tags = BTreeSet::new();
+        for name in names {
+            if let Some(label) = name.strip_prefix("raise ") {
+                tags.insert(EffectTag::condition_named(label));
+            } else if let Some(label) = name.strip_prefix("warn ") {
+                tags.insert(EffectTag::warning_named(label));
+            } else {
+                match name.as_str() {
+                    "Condition" => {
+                        tags.insert(EffectTag::condition());
+                    }
+                    "Warning" => {
+                        tags.insert(EffectTag::warning());
+                    }
+                    other => {
+                        if let Some(tag) = self.effect_tags_by_name.get(other) {
+                            tags.insert(tag.clone());
+                        } else if let Some(expanded) = self.effect_aliases.get(other) {
+                            for t in expanded {
+                                tags.insert(t.clone());
+                            }
+                        } else {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Unknown effect or effect alias `{}` in type annotation (declare `effect {}` first)",
+                                    other, other
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(tags)
+    }
+
+    pub(super) fn register_effect_alias(
+        &mut self,
+        name: &str,
+        row: &crate::construct::tree::TypeEffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if row.tags.iter().any(|t| t == name) {
+            return Err(Syntax::error(
+                &format!("Cyclic effect alias `{}` cannot reference itself", name),
+                span,
+            ));
+        }
+        let expanded: Vec<EffectTag> = self
+            .resolve_effect_tag_names(&row.tags, span)?
+            .into_iter()
+            .collect();
+        self.effect_aliases.insert(name.to_string(), expanded);
+        Ok(())
+    }
+
+    /// Rejects any generative `effect` owned by a non-root local block scope
+    /// that escapes in `eff`, in a returned value/closure type `result_ty`, or
+    /// through a captured outer `mut` binding without its `Ty::EffectHandle`
+    /// escaping alongside it (preventing uncatchable closure-private aborts).
+    /// Any local effect whose handle IS returned transfers ownership up to the
+    /// enclosing block scope so dropping the handle later is still caught.
+    pub(super) fn check_no_escaping_local_effects(
+        &mut self,
+        local_tags: Vec<EffectTag>,
+        result_ty: &Ty,
+        eff: &EffectRow,
+        pre_mut_syms: &[UniqueSymbol],
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if local_tags.is_empty() {
+            return Ok(());
+        }
+        let mut returned_handles: HashSet<u64> = HashSet::new();
+        let mut escaping_tags: Vec<EffectTag> = Vec::new();
+        let (eff_tags, _) = self.flatten_effect_row(eff);
+        escaping_tags.extend(eff_tags);
+        self.collect_effect_handles_and_fn_tags(
+            result_ty,
+            &mut returned_handles,
+            &mut escaping_tags,
+            0,
+        );
+        let mut dummy_handles: HashSet<u64> = HashSet::new();
+        for sym in pre_mut_syms {
+            if let Some(sch) = self.env.get(sym) {
+                self.collect_effect_handles_and_fn_tags(
+                    &sch.ty,
+                    &mut dummy_handles,
+                    &mut escaping_tags,
+                    0,
+                );
+            }
+        }
+        for tag in local_tags {
+            if returned_handles.contains(&tag.id) {
+                if let Some(parent) = self.effect_scope_stack.last_mut() {
+                    parent.push(tag);
+                }
+            } else if escaping_tags.iter().any(|t| t.id == tag.id) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Local effect `{}` escapes its declaring scope without its handle and can never be handled by callers; handle it inside this scope, return its handle, or declare it at top level",
+                        tag.name
+                    ),
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_effect_handles_and_fn_tags(
+        &self,
+        ty: &Ty,
+        handles: &mut HashSet<u64>,
+        fn_tags: &mut Vec<EffectTag>,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        match self.prune_ty(ty) {
+            Ty::EffectHandle { tag, arg, ret } => {
+                handles.insert(tag.id);
+                self.collect_effect_handles_and_fn_tags(&arg, handles, fn_tags, depth + 1);
+                self.collect_effect_handles_and_fn_tags(&ret, handles, fn_tags, depth + 1);
+            }
+            Ty::Function { arg, ret, effect } => {
+                let (tags, _) = self.flatten_effect_row(&effect);
+                fn_tags.extend(tags);
+                self.collect_effect_handles_and_fn_tags(&arg, handles, fn_tags, depth + 1);
+                self.collect_effect_handles_and_fn_tags(&ret, handles, fn_tags, depth + 1);
+            }
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
+                for x in &xs {
+                    self.collect_effect_handles_and_fn_tags(x, handles, fn_tags, depth + 1);
+                }
+            }
+            Ty::List(x) | Ty::Set(x) | Ty::Neg(x) => {
+                self.collect_effect_handles_and_fn_tags(&x, handles, fn_tags, depth + 1);
+            }
+            Ty::Map(k, v) => {
+                self.collect_effect_handles_and_fn_tags(&k, handles, fn_tags, depth + 1);
+                self.collect_effect_handles_and_fn_tags(&v, handles, fn_tags, depth + 1);
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let (fields, _) = self.flatten_field_row(&row);
+                for v in fields.values() {
+                    self.collect_effect_handles_and_fn_tags(v, handles, fn_tags, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Type-checks the `where` predicate (or `Qr{...}` regex) of a boundary
     /// contract declaration and records its [`ContractKind`] in [`TraitPlan`].
     pub(super) fn infer_contract_decl(
@@ -727,6 +866,7 @@ pub(super) fn is_non_expansive(sst: &Spanned<SST>) -> bool {
             | Base::Symbol(_)
             | Base::Label(_, _)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Impl(_) => true,
@@ -828,6 +968,7 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
             | Base::Lit(_)
             | Base::Label(_, _)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => {}

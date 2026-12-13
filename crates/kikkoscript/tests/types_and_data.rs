@@ -318,7 +318,7 @@ map Ask [1, 2, 3]
     assert!(cond_res.effects.iter().any(|t| t.name == "raise Bad" && t.is_condition()));
 
     let warn_res = typecheck(Source::source("warn (Old 1)")).unwrap();
-    assert_eq!(warn_res.to_string(), "() / <warn Old>");
+    assert_eq!(warn_res.to_string(), "() can warn Old");
 
     // Restart arm return type mismatch caught statically
     assert!(typecheck(Source::source(
@@ -367,19 +367,19 @@ handle (
     assert_eq!(session.type_of("count").unwrap().to_string(), "[a] -> Int");
     assert_eq!(
         session.type_of("map").unwrap().to_string(),
-        "(a -> b / e) -> [a] -> [b] / e"
+        "(a -> b can e) -> [a] -> [b] can e"
     );
     assert_eq!(
         session.type_of("filter").unwrap().to_string(),
-        "(a -> Bool / e) -> [a] -> [a] / e"
+        "(a -> Bool can e) -> [a] -> [a] can e"
     );
     assert_eq!(
         session.type_of("first").unwrap().to_string(),
-        "[a] -> a / <raise Empty-List>"
+        "[a] -> a can raise Empty-List"
     );
     assert_eq!(
         session.type_of("run-state").unwrap().to_string(),
-        "a -> (() -> b / <State-Get, State-Put | e>) -> (b, a) / e"
+        "a -> (() -> b can (State-Get, State-Put, ..e)) -> (b, a) can e"
     );
     assert_eq!(
         session.type_of("with-default 0 do { first [] }").unwrap().to_string(),
@@ -505,7 +505,7 @@ from-block = {
     .is_err());
     // Prelude assertion helpers also type-check cleanly
     let assert_ty = typecheck_with_prelude(Source::source("assert-eq 1 1")).unwrap();
-    assert_eq!(assert_ty.to_string(), "() / <raise Assertion-Failed>");
+    assert_eq!(assert_ty.to_string(), "() can raise Assertion-Failed");
 }
 
 #[test]

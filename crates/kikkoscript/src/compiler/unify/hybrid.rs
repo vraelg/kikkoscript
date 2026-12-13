@@ -1287,11 +1287,42 @@ impl Unifier {
                 if stmts.is_empty() {
                     return self.check_subtype(&Ty::Unit, &exp, &expr.span);
                 }
-                let last_idx = stmts.len() - 1;
-                if last_idx > 0 {
-                    let _ = self.infer_block(&stmts[..last_idx], eff)?;
+                let is_root = core::mem::replace(&mut self.in_root_block, false);
+                let pre_mut_syms: Vec<UniqueSymbol> = if !is_root && !self.mutable_symbols.is_empty() {
+                    self.mutable_symbols
+                        .iter()
+                        .filter(|s| self.env.contains_key(s))
+                        .copied()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !is_root {
+                    self.effect_scope_stack.push(Vec::new());
                 }
-                self.check_expr(&stmts[last_idx], &exp, eff)
+                let res = (|| {
+                    let last_idx = stmts.len() - 1;
+                    if last_idx > 0 {
+                        let _ = self.infer_block_inner(&stmts[..last_idx], eff)?;
+                    }
+                    self.check_expr(&stmts[last_idx], &exp, eff)
+                })();
+                let local_tags = if !is_root {
+                    self.effect_scope_stack.pop().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                res?;
+                if !is_root {
+                    self.check_no_escaping_local_effects(
+                        local_tags,
+                        &exp,
+                        eff,
+                        &pre_mut_syms,
+                        &expr.span,
+                    )?;
+                }
+                Ok(())
             }
             (SST::Base(Base::If(cond, then_b, else_b)), _) => {
                 let _ = self.infer_if_hybrid(cond, then_b, else_b, Some(&exp), eff, &expr.span)?;

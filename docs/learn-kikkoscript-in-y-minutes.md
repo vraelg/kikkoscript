@@ -115,12 +115,12 @@ argument order, so partial application feeds pure `|>` pipelines
 
 Type annotations are **always optional** — the compiler infers full types and
 side effects automatically — but writing them on public helpers turns a
-signature into compiler-checked documentation. A function type can also include
-a `/ <Effects>` suffix describing what side effects or conditions it may raise:
+signature into compiler-checked documentation. Annotated function arrows are
+**pure by default**, and effectful functions declare what they can do with `can`:
 
-- `A -> B` — takes `A` and returns `B` (effects inferred).
-- `A -> B / {}` — takes `A`, returns `B`, and is **strictly pure** (zero effects).
-- `A -> B / <Eff>` — takes `A`, returns `B`, and may perform `<Eff>`.
+- `A -> B` — takes `A`, returns `B`, and is **strictly pure** (zero effects).
+- `A -> B can Eff` — takes `A`, returns `B`, and may perform `Eff`.
+- `A -> B can (Eff-A, raise Err-B, ..e)` — performs `Eff-A`, may raise `Err-B`, plus any caller effects `e`.
 
 ```kk
 # Identical functions without vs. with explicit type annotations.
@@ -131,8 +131,9 @@ active-names = users -> users |> filter .active |> map .name
 
 # Annotated (identical implementation, now self-documenting and compiler-enforced):
 # `{ active: Bool, name: String, .. }` accepts any record with at least those two fields.
-add-int: (Int -> Int -> Int / {}) = a b -> a + b
-active-names-typed: ([{ active: Bool, name: String, .. }] -> [String] / {}) =
+# No `can` clause means strictly pure by default.
+add-int: Int -> Int -> Int = a b -> a + b
+active-names-typed: [{ active: Bool, name: String, .. }] -> [String] =
     users -> users |> filter .active |> map .name
 
 add-ten = add 10
@@ -364,19 +365,19 @@ pair with `opaque type` module sealing and lower to recoverable
 
 ```kk
 # Like Raku `subset Port of Int where 1..65535`, sealed inside a module:
-# validated once at `make`, so external consumers stay pure `/ {}`.
-# Remember `Arg -> Ret / <Effects>` declares both the return type and allowed effects.
+# validated once at `make`, so external consumers stay strictly pure (`Port -> Int`).
+# Annotated arrows are pure by default; `can Condition` marks the validation boundary.
 net = mod {
     opaque type Port = Int where n -> n >= 1 and n <= 65535
     # Takes an Int, validates the `where` range contract to produce a sealed Port,
-    # and may raise `<Condition>` (`Contract-Failed`) if `n` is out of range.
-    make: (Int -> Port / <Condition>) = n -> n
-    # Takes an already-validated Port and unwraps its Int; `/ {}` guarantees zero effects.
-    raw: (Port -> Int / {}) = p -> p + 0
+    # and may raise `Condition` (`Contract-Failed`) if `n` is out of range.
+    make: Int -> Port can Condition = n -> n
+    # Takes an already-validated Port and unwraps its Int; no `can` guarantees zero effects.
+    raw: Port -> Int = p -> p + 0
 }
 use net.{ make, raw }
 
-fmt-port: (Port -> String / {}) = p -> ":#{raw p}"
+fmt-port: Port -> String = p -> ":#{raw p}"
 assert-eq (fmt-port (make 8080)) ':8080'
 
 # Regex contracts (`where Qr{...}`) + recoverable `Use-Value` restart
@@ -455,8 +456,8 @@ one mechanism: **a typed, resumable exception**.
 1. `effect Name` declares a **generative** effect operation (two modules defining `effect Read` get isolated IDs).
 2. Calling `Name payload` suspends the current call stack up to the nearest enclosing `on-effect [k] { ... }` or `handle <expr> with [k] { ... }` matching `Name`.
 3. Binding `k` exposes an explicit capability record `{ resume, restart, try-restart, has-restart, restarts, decline }`. Calling **`k.resume value`** jumps right back into the suspended call site with `value`; omitting it aborts cleanly and unwinds inner `defer`s LIFO.
-4. **`handler [k] { ... }`** builds a first-class reusable handler value (`(() -> a / <Handled | e>) -> a / e`) that composes with `do { ... }` thunks, `|>`, and `then-handle`.
-5. The type checker tracks every unhandled effect in the function's **effect row** (`() -> String / <Ask-Config>` vs. pure `/ {}`). Handling an effect removes it from the row.
+4. **`handler [k] { ... }`** builds a first-class reusable handler value (`(() -> a can (Handled, ..e)) -> a can e`) that composes with `do { ... }` thunks, `|>`, and `then-handle`.
+5. The type checker tracks every unhandled effect in the function's **effect row** (`() -> String can Ask-Config` vs. pure `() -> String`). Handling an effect removes it from the row. Reusable effect groups can be named structurally with `effect Net-IO = (Tcp-Open, Tcp-Write, Tcp-Close)`.
 
 ```kk
 # 1. Dependency injection & capability mocking:
@@ -464,7 +465,7 @@ one mechanism: **a typed, resumable exception**.
 # `handler k { ... }` when you want a reusable first-class handler value for `|>`.
 effect Ask-Config
 
-build-url: (() -> String / <Ask-Config>) = do {
+build-url: () -> String can Ask-Config = do {
     host = Ask-Config 'host'
     port = Ask-Config 'port'
     "https://#{host}:#{port}"
@@ -525,9 +526,9 @@ or invokes a restart:
 
 ```kk
 # Low-level parser declares recovery mechanisms flat at the top of its block.
-# Multiple conditions list in the row as `/ <raise Empty-Input, raise Invalid-Port>`,
-# or `/ <raise Invalid-Port | e>` when polymorphic over additional outer effects.
-parse-port: (String -> Int / <raise Invalid-Port>) = raw -> {
+# Multiple conditions list as `can raise (Empty-Input, Invalid-Port)`,
+# or `can (raise Invalid-Port, ..e)` when polymorphic over additional outer effects.
+parse-port: String -> Int can raise Invalid-Port = raw -> {
     on-restart {
         | Use-Value fallback -> fallback
         | Skip               -> -1
@@ -749,7 +750,7 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Closed `type` ADTs + open nominal tags (`Some`/`Ok`) + opt-in untagged `A \| B` unions + `[&]` intersections |
 | **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` + Nickel/Raku `where` boundary contracts (predicates or `Qr{...}`) |
 | **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`on-restart`/`on-raise` (row-typed `<raise Label>`) |
-| **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in effect rows (`/ {}` vs. `/ <Eff>`) |
+| **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in pure-by-default effect rows (`A -> B` vs. `A -> B can Eff`) |
 | **Polymorphism** | Multi-param `trait`, associated types, global coherence + orphan rules | First-class records of functions + lexical static single-parameter `trait`/`impl` |
 | **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | First-class `mod { ... }` records + `use`; `opaque type` seals representation across module boundaries |
 | **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + host `par_call` |

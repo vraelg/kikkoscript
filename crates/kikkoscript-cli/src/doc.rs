@@ -220,8 +220,13 @@ double = n -> n * 2
             md
         );
         assert!(
-            md.contains("Port -> Int / {}"),
-            "missing explicit pure effect annotation:\n{}",
+            md.contains("net.raw: Port -> Int"),
+            "missing pure Design 3 signature:\n{}",
+            md
+        );
+        assert!(
+            md.contains("net.make: Int -> Port can Condition"),
+            "missing effectful Design 3 signature:\n{}",
             md
         );
         assert!(
@@ -346,7 +351,8 @@ offset-port = base delta -> base + delta
             "expected polymorphic inferred signature, got:\n{}",
             md
         );
-        assert!(md.contains("Port -> Int / {}"), "got:\n{}", md);
+        assert!(md.contains("net.raw: Port -> Int"), "got:\n{}", md);
+        assert!(md.contains("net.make: Int -> Port can Condition"), "got:\n{}", md);
         assert!(
             !md.contains("__contract_") && !md.contains("__impl_"),
             "synthetic compiler fields must not leak into kk doc output:\n{}",

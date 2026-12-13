@@ -256,7 +256,7 @@ recovered-zip = handle {
     let ty = typecheck_with_prelude(src(code)).expect("boundary contracts must typecheck");
     assert_eq!(
         ty.to_string(),
-        "(Int, String, String, Int, Int, String) / <Condition>"
+        "(Int, String, String, Int, Int, String) can Condition"
     );
     let val = eval_with_prelude(code).expect("boundary contracts must evaluate");
     assert_eq!(
@@ -296,8 +296,8 @@ type Non-Empty-List a = [a] where xs -> count xs > 0
 type Endpoint = | Endpoint Port
 
 connect = (p: Port) -> "http://localhost:" + to-string p
-make-port: (Int -> Port / <Condition>) = n -> n
-curried: (Port -> Http-Port -> Int / <Condition>) = a -> b -> a + b
+make-port: Int -> Port can Condition = n -> n
+curried: Port -> (Http-Port -> Int can Condition) can Condition = a -> b -> a + b
 first-item = (xs: Non-Empty-List Int) -> match xs {
     | [h, .._] -> h
     | [] -> 0
@@ -400,7 +400,7 @@ bad-fallback = handle {
 "#;
     let ty = typecheck_with_prelude(src(code))
         .expect("opaque boundary contract with pure `/ {}` external consumer must typecheck");
-    assert_eq!(ty.to_string(), "(String, String) / <Condition>");
+    assert_eq!(ty.to_string(), "(String, String) can Condition");
     assert_eq!(
         eval_with_prelude(code).unwrap(),
         Data::tuple(vec![Data::string(":8080"), Data::string(":443")])

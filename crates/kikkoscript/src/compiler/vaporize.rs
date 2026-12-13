@@ -180,6 +180,7 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
             | Base::Label(_, _)
             | Base::Lit(_)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => {}
@@ -282,6 +283,7 @@ fn number_symbol_sites(
             | Base::Lit(_)
             | Base::Label(_, _)
             | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => {}
@@ -399,6 +401,7 @@ fn analyze_backward(
             Base::Effect(sym, _) => {
                 live.remove(sym);
             }
+            Base::EffectAlias(_, _) => {}
             Base::Trait(decl) => {
                 live.remove(&decl.sym.item);
                 for m in &decl.methods {

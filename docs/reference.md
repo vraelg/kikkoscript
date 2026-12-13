@@ -132,8 +132,8 @@ assert-eq (describe [7, 8]) "[int:7, int:8]"
 
 ## 7. Algebraic Effects, Conditions, and Restarts
 
-- **Effects**: Declared with `effect Name : ArgType -> ReturnType` (or `effect Name` for polymorphic host effects). Calling `Name arg` yields to the nearest enclosing `on-effect` / `handle` block or to the Rust `Host`.
-- **Effect Rows**: Inferred automatically in function signatures (`[a] -> a / <raise Empty-List>`). Pure functions carry an empty effect row.
+- **Effects & Structural Effect Aliases**: Declared with `effect Name : ArgType -> ReturnType` (or `effect Name` for polymorphic host effects). Calling `Name arg` yields to the nearest enclosing `on-effect` / `handle` block or to the Rust `Host`. Reusable effect sets can be grouped with zero runtime overhead via `effect Net-IO = (Tcp-Open, Tcp-Write, Tcp-Close)`. Local generative effects declared inside a block cannot escape unhandled without their handle.
+- **Pure-by-Default Effect Rows (`can`)**: Annotated arrows (`A -> B`) are strictly pure by default. Effectful signatures declare what they may perform with `can`: `Int -> Port can Condition`, `String -> Int can raise Invalid-Port`, `String -> Int can raise (Empty-Input, Invalid-Port)`, `String -> Port can (Ask-Config, raise Invalid-Port, ..e)`, or `(a -> b can e) -> [a] -> [b] can e`. Use `kk check --strict-effects` or `Host::with_strict_effects(true)` to require all top-level algebraic effects to be handled or registered on the host.
 - **Top-of-Block Declarative Phasers (Canonical Style)**: Placed strictly at the top of an enclosing `{ ... }` block (before regular statements) so the happy path stays flat:
   - `on-restart { | Restart-Name [pat] -> recovery }` installs named recovery strategies without unwinding the stack.
   - `on-raise [err] { | pat [if guard] -> ... }` handles signaled `raise` conditions directly without repeating `raise` on every arm.

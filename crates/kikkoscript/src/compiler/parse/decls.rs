@@ -723,8 +723,21 @@ impl Parser {
             TokenTree::Label(label_name) => {
                 let name = label_name.clone();
                 let label_span = target.span.clone();
-                let sym = self.intern_symbol(&name);
                 *trees_idx += 1;
+                if matches!(
+                    trees.get(*trees_idx).map(|t| &t.item),
+                    Some(TokenTree::Op(op)) if op == "="
+                ) {
+                    let eq_span = trees[*trees_idx].span.clone();
+                    *trees_idx += 1;
+                    let (row, rhs_span) =
+                        self.parse_can_effect_spec(trees, trees_idx, &eq_span, false)?;
+                    return Ok(Spanned::new(
+                        AST::Base(Base::EffectAlias(name, row)),
+                        Span::combine(&kw_span, &rhs_span),
+                    ));
+                }
+                let sym = self.intern_symbol(&name);
                 Ok(Spanned::new(
                     AST::Base(Base::Effect(sym, name)),
                     Span::combine(&kw_span, &label_span),

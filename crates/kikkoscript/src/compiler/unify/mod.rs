@@ -185,8 +185,15 @@ pub struct Unifier {
     /// When `true` (Pass 1 of union member matching), covariant effect subtyping
     /// rejects candidates that would mutate an open effect row to absorb extra tags.
     strict_effect_match: bool,
-    /// Active effect tags in scope keyed by effect name (for `/ Eff` annotations).
+    /// Active effect tags in scope keyed by effect name (for `can Eff` annotations).
     effect_tags_by_name: HashMap<String, EffectTag>,
+    /// Structural effect groups / aliases (`effect Net-IO = (Tcp-Open, ...)`).
+    effect_aliases: HashMap<String, Vec<EffectTag>>,
+    /// Stack of generative `EffectTag`s owned by each active non-root block scope,
+    /// used to reject closure-private local effects that escape without their handle.
+    effect_scope_stack: Vec<Vec<EffectTag>>,
+    /// `true` when entering the top-level program block or a `mod { ... }` root block.
+    in_root_block: bool,
     /// Named algebraic data types and transparent type aliases declared via `type`.
     type_defs: HashMap<String, TypeDef>,
     /// Reverse index from ADT constructor name (`"Leaf"`) to owning ADT (`"Tree"`).
@@ -272,6 +279,9 @@ impl Unifier {
             ann_eff_scopes: vec![HashMap::new()],
             strict_effect_match: false,
             effect_tags_by_name: HashMap::new(),
+            effect_aliases: HashMap::new(),
+            effect_scope_stack: Vec::new(),
+            in_root_block: true,
             type_defs: HashMap::new(),
             ctor_to_adt: HashMap::new(),
             alias_depth: 0,
@@ -455,6 +465,7 @@ impl Unifier {
         // starts with a full step budget and clean span set.
         unifier.unify_steps = 0;
         unifier.decimal_lit_vars.clear();
+        unifier.in_root_block = true;
         Ok((unifier, root_eff))
     }
 
@@ -477,6 +488,7 @@ impl Unifier {
         if meta.next_unique_id + 1 > self.next_synthetic_sym {
             self.next_synthetic_sym = meta.next_unique_id + 1;
         }
+        self.in_root_block = true;
         self.level += 1;
         let ty = self.infer(user_sst, root_eff)?;
         self.level -= 1;

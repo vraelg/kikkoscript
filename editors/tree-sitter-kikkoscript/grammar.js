@@ -76,7 +76,10 @@ module.exports = grammar({
     effect_declaration: $ => seq(
       'effect',
       $.label,
-      optional(seq(':', $._type_expr)),
+      optional(choice(
+        seq(':', $._type_expr),
+        seq('=', $._effect_row),
+      )),
     ),
 
     macro_declaration: $ => seq(
@@ -293,8 +296,20 @@ module.exports = grammar({
       $._type_expr,
       '->',
       $._type_expr,
-      optional(seq('/', $._type_expr)),
+      optional(choice(
+        seq('can', $._effect_row),
+        seq('/', $._type_expr),
+      )),
     )),
+
+    _effect_row: $ => choice(
+      $.label,
+      $.identifier,
+      '..',
+      seq('..', $.identifier),
+      seq(choice('raise', 'warn'), choice($.label, seq('(', $.label, repeat(seq(',', $.label)), optional(','), ')'))),
+      seq('(', optional(seq($._effect_row, repeat(seq(',', $._effect_row)), optional(','))), ')'),
+    ),
 
     type_union: $ => prec.left(2, seq($._type_expr, '|', $._type_expr)),
 

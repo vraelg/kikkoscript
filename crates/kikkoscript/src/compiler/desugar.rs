@@ -176,6 +176,7 @@ impl Desugarer {
                     .collect::<Result<Vec<_>, Syntax>>()?,
             ),
             Base::Effect(s, name) => Base::Effect(s, name),
+            Base::EffectAlias(name, row) => Base::EffectAlias(name, row),
             Base::Builtin(b) => Base::Builtin(b),
             Base::TypeDecl(td) => {
                 let td = *td;
