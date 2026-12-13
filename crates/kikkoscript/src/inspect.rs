@@ -15,7 +15,7 @@ use crate::{
     common::{
         data::Builtin,
         span::Span,
-        ty::Scheme,
+        ty::{FieldRow, Scheme, Ty},
         Source, Spanned,
     },
     compat::*,
@@ -617,6 +617,31 @@ pub fn static_signature_entries() -> Vec<SignatureEntry> {
     out
 }
 
+fn strip_synthetic_fields(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Record(row) => {
+            let (fields, tail) = row.flatten();
+            let cleaned: BTreeMap<String, Ty> = fields
+                .into_iter()
+                .filter(|(k, _)| !k.starts_with("__"))
+                .map(|(k, v)| (k, strip_synthetic_fields(&v)))
+                .collect();
+            Ty::Record(FieldRow::from_fields(cleaned, tail))
+        }
+        other => other.clone(),
+    }
+}
+
+fn format_user_scheme(scheme: &Scheme) -> String {
+    if matches!(scheme.ty, Ty::Record(_)) {
+        let mut cleaned = scheme.clone();
+        cleaned.ty = strip_synthetic_fields(&scheme.ty);
+        cleaned.to_string()
+    } else {
+        scheme.to_string()
+    }
+}
+
 fn format_sig_hover(name: &str, detail: &str, doc: Option<&str>) -> String {
     let header = if detail == "macro"
         || detail.starts_with("type ")
@@ -680,7 +705,7 @@ fn build_completion_entries(
     named_schemes.sort_by(|a, b| a.0.cmp(b.0));
     for (name, scheme) in named_schemes {
         if seen.insert(name.clone()) {
-            let ty_str = scheme.to_string();
+            let ty_str = format_user_scheme(scheme);
             let kind = if ty_str.contains("->") {
                 CompletionKind::Function
             } else {
@@ -762,7 +787,7 @@ fn build_signature_entries(
         .collect();
     named_schemes.sort_by(|a, b| a.0.cmp(b.0));
     for (name, scheme) in named_schemes {
-        let sig = scheme.to_string();
+        let sig = format_user_scheme(scheme);
         if sig.contains("->") && seen.insert(name.clone()) {
             out.push(SignatureEntry {
                 name: name.clone(),
@@ -1103,7 +1128,7 @@ fn collect_pattern_defs(
                             index.sym_docs.entry(*sym).or_insert_with(|| doc.clone());
                         }
                         if let Some(name) = s.names.get(sym) {
-                            let detail = s.schemes.get(sym).map(|sc| sc.to_string());
+                            let detail = s.schemes.get(sym).map(format_user_scheme);
                             if let Some(mod_sym) = s.owner_mod {
                                 index.module_members.insert(
                                     (mod_sym, name.clone()),
@@ -1144,7 +1169,7 @@ fn collect_pattern_defs(
                                 .or_insert_with(|| doc.clone());
                         }
                         if let Some(name) = s.names.get(&alias.item) {
-                            let detail = s.schemes.get(&alias.item).map(|sc| sc.to_string());
+                            let detail = s.schemes.get(&alias.item).map(format_user_scheme);
                             if let Some(mod_sym) = s.owner_mod {
                                 index.module_members.insert(
                                     (mod_sym, name.clone()),
@@ -1339,7 +1364,7 @@ fn collect_defs_and_symbols(
                     if let Some(ref d) = doc {
                         index.sym_docs.entry(*sym).or_insert_with(|| d.clone());
                     }
-                    let detail = schemes.get(sym).map(|s| s.to_string());
+                    let detail = schemes.get(sym).map(format_user_scheme);
                     if let Some(mod_sym) = owner_mod {
                         index
                             .module_members
@@ -1883,7 +1908,7 @@ fn push_symbol_hover(
         let doc = index.sym_docs.get(&sym).map(String::as_str);
         hovers.push(HoverEntry {
             range: span_to_text_range(span),
-            contents: format_sig_hover(name, &scheme.to_string(), doc),
+            contents: format_sig_hover(name, &format_user_scheme(scheme), doc),
         });
     }
 }

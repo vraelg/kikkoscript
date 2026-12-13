@@ -270,4 +270,118 @@ double = n -> n * 2
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn smoke_test_kk_doc_output_runs_cleanly_through_kk_test_and_skips_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "kk_doc_smoke_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("pkg/src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let outside_file = base.join("secret_outside.kk");
+        fs::write(&outside_file, "secret-leak = 999\n").unwrap();
+
+        fs::write(
+            src_dir.join("ports.kk"),
+            r#"## Port validation utilities.
+
+## Algebraic config lookup effect.
+effect Ask-Config
+
+## Validated port module.
+net = mod {
+    ## TCP port in 1..65535.
+    opaque type Port = Int where n -> n >= 1 and n <= 65535
+
+    ## Constructs a validated `Port`.
+    make: (Int -> Port / <Condition>) = n -> n
+
+    ## Extracts the raw integer port.
+    raw: (Port -> Int / {}) = p -> p + 0
+}
+
+## Computes a fallback port from a default offset.
+##
+## ```kk
+## assert-eq (8000 + 80) 8080
+## ```
+##
+## Adding a string to an integer fails statically:
+##
+## ```kk,compile_fail
+## 8000 + "nope"
+## ```
+offset-port = base delta -> base + delta
+"#,
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlinked file pointing outside the package and cyclic directory symlink.
+            symlink(&outside_file, src_dir.join("linked_secret.kk")).unwrap();
+            symlink(&src_dir, src_dir.join("loop_dir")).unwrap();
+
+            // Direct symlink target must be rejected cleanly.
+            let direct_err = doc(src_dir.join("linked_secret.kk"), None);
+            assert!(
+                direct_err.is_err(),
+                "expected direct symlink to be refused, got {:?}",
+                direct_err
+            );
+        }
+
+        // 1. Run real `kk doc --output <md> <dir>` entrypoint.
+        let out_md = base.join("generated/api.md");
+        doc(base.join("pkg"), Some(out_md.clone())).unwrap();
+        let md = fs::read_to_string(&out_md).unwrap();
+
+        assert!(md.contains("```kk,ignore"), "expected kk,ignore signature fences:\n{}", md);
+        assert!(
+            md.contains("offset-port: Add a => a -> a -> a"),
+            "expected polymorphic inferred signature, got:\n{}",
+            md
+        );
+        assert!(md.contains("Port -> Int / {}"), "got:\n{}", md);
+        assert!(
+            !md.contains("__contract_") && !md.contains("__impl_"),
+            "synthetic compiler fields must not leak into kk doc output:\n{}",
+            md
+        );
+        assert!(
+            !md.contains("secret-leak"),
+            "symlinked outside file must be skipped:\n{}",
+            md
+        );
+
+        // 2. Run real `kk test <generated.md>` entrypoint directly on the generated Markdown.
+        crate::test::test(out_md.clone()).expect("kk test must pass on kk doc generated Markdown");
+
+        // 3. Also verify exact executed vs. ignored doctest counts.
+        let results = run_markdown_doctests("api.md", &md);
+        let ignored_count = results.iter().filter(|r| r.is_ignored()).count();
+        let executed: Vec<_> = results.iter().filter(|r| !r.is_ignored()).collect();
+        assert!(
+            ignored_count >= 4,
+            "expected signature fences to be marked kk,ignore, got {:?}",
+            results
+        );
+        assert_eq!(
+            executed.len(),
+            2,
+            "expected 2 live doctests (normal + compile_fail), got {:?}",
+            results
+        );
+        assert!(
+            executed.iter().all(|r| r.is_passed()),
+            "expected all live doctests to pass, got {:?}",
+            executed
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
