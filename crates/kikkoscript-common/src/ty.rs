@@ -930,6 +930,15 @@ pub fn ty_canonical_cmp(a: &Ty, b: &Ty) -> core::cmp::Ordering {
     }
 }
 
+/// A static single-parameter trait bound in a polymorphic [`Scheme`],
+/// optionally parameterized by an effect row variable (`Render a can e => ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitBound {
+    pub trait_name: String,
+    pub ty_var: TyVarId,
+    pub eff_var: Option<RowVarId>,
+}
+
 /// Polymorphic type scheme (`forall a b r e. (Trait a) => ty`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scheme {
@@ -941,9 +950,10 @@ pub struct Scheme {
     /// Qualified Rémy lacks predicates `(row_var, absent_keys)` asserting that
     /// none of `absent_keys` may appear in `row_var` (set by `{ k, ..rest }`).
     pub lacks_rows: Vec<(RowVarId, BTreeSet<String>)>,
-    /// Qualified single-parameter trait bounds `(trait_name, ty_var)` elaborated
-    /// to compile-time dictionary parameters (e.g. `Describe a => a -> String`).
-    pub trait_bounds: Vec<(String, TyVarId)>,
+    /// Qualified single-parameter trait bounds elaborated to compile-time
+    /// dictionary parameters (e.g. `Describe a => a -> String` or
+    /// `Render a can e => a -> String can e`).
+    pub trait_bounds: Vec<TraitBound>,
     pub ty: Ty,
 }
 
@@ -1021,7 +1031,7 @@ fn format_effect_tag_names(tags: &BTreeSet<EffectTag>) -> Vec<String> {
 
 struct PrettyPrinter {
     ty_kinds: HashMap<TyVarId, VarKind>,
-    trait_bounds: Vec<(String, TyVarId)>,
+    trait_bounds: Vec<TraitBound>,
     ty_names: HashMap<TyVarId, String>,
     ty_order: Vec<TyVarId>,
     row_names: HashMap<RowVarId, String>,
@@ -1033,9 +1043,14 @@ struct PrettyPrinter {
 }
 
 impl PrettyPrinter {
-    fn new(ty_vars: &[(TyVarId, VarKind)], trait_bounds: &[(String, TyVarId)], root: &Ty) -> Self {
+    fn new(ty_vars: &[(TyVarId, VarKind)], trait_bounds: &[TraitBound], root: &Ty) -> Self {
         let mut eff_var_counts = HashMap::new();
         count_eff_vars_in_ty(root, &mut eff_var_counts);
+        for bound in trait_bounds {
+            if let Some(ev) = bound.eff_var {
+                *eff_var_counts.entry(ev).or_insert(0) += 1;
+            }
+        }
         PrettyPrinter {
             ty_kinds: ty_vars.iter().copied().collect(),
             trait_bounds: trait_bounds.to_vec(),
@@ -1059,10 +1074,10 @@ impl PrettyPrinter {
         }) || self
             .trait_bounds
             .iter()
-            .any(|(_, id)| self.ty_names.contains_key(id))
+            .any(|b| self.ty_names.contains_key(&b.ty_var))
     }
 
-    fn format_constraints(&self) -> String {
+    fn format_constraints(&mut self) -> String {
         let mut parts = Vec::new();
         for id in &self.ty_order {
             if let Some(kind) = self.ty_kinds.get(id) {
@@ -1075,9 +1090,15 @@ impl PrettyPrinter {
                 }
             }
         }
-        for (trait_name, id) in &self.trait_bounds {
-            if let Some(name) = self.ty_names.get(id) {
-                parts.push(format!("{} {}", trait_name, name));
+        let bounds = self.trait_bounds.clone();
+        for bound in &bounds {
+            if let Some(name) = self.ty_names.get(&bound.ty_var).cloned() {
+                if let Some(ev) = bound.eff_var {
+                    let ename = self.name_eff_var(ev);
+                    parts.push(format!("{} {} can {}", bound.trait_name, name, ename));
+                } else {
+                    parts.push(format!("{} {}", bound.trait_name, name));
+                }
             }
         }
         if parts.len() == 1 {

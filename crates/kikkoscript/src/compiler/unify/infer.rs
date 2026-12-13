@@ -254,14 +254,16 @@ impl Unifier {
                             .and_then(|mt| mt.method_to_trait.get(field).cloned());
                         let field_key = span.key();
                         if let Some((trait_name, method_name)) = is_trait_method {
-                            let (_, bound_var) = &scheme.trait_bounds[0];
+                            let bound = &scheme.trait_bounds[0];
                             let inst_bound_ty = ty_subst
-                                .get(bound_var)
+                                .get(&bound.ty_var)
                                 .cloned()
-                                .unwrap_or_else(|| Ty::Var(*bound_var));
+                                .unwrap_or_else(|| Ty::Var(bound.ty_var));
+                            let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
                             let cid = self.push_wanted_constraint(
                                 trait_name,
                                 inst_bound_ty,
+                                inst_eff,
                                 span.clone(),
                                 Some(method_name.clone()),
                             );
@@ -271,14 +273,16 @@ impl Unifier {
                             );
                         } else {
                             let mut args = Vec::with_capacity(scheme.trait_bounds.len());
-                            for (trait_name, bound_var) in &scheme.trait_bounds {
+                            for bound in &scheme.trait_bounds {
                                 let inst_bound_ty = ty_subst
-                                    .get(bound_var)
+                                    .get(&bound.ty_var)
                                     .cloned()
-                                    .unwrap_or_else(|| Ty::Var(*bound_var));
+                                    .unwrap_or_else(|| Ty::Var(bound.ty_var));
+                                let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
                                 let cid = self.push_wanted_constraint(
-                                    trait_name.clone(),
+                                    bound.trait_name.clone(),
                                     inst_bound_ty,
+                                    inst_eff,
                                     span.clone(),
                                     None,
                                 );
@@ -899,15 +903,27 @@ impl Unifier {
                 None => (None, Vec::new()),
             };
             let prev_givens_len = self.given_dicts.len();
-            let mut explicit_bounds_with_syms: Vec<(String, TyVarId, UniqueSymbol)> =
+            let mut explicit_bounds_with_syms: Vec<(crate::common::ty::TraitBound, UniqueSymbol)> =
                 Vec::with_capacity(explicit_bounds.len());
-            for (trait_name, v_id) in &explicit_bounds {
+            for bound in &explicit_bounds {
                 let p_sym = UniqueSymbol(self.next_synthetic_sym);
                 self.next_synthetic_sym += 1;
-                explicit_bounds_with_syms.push((trait_name.clone(), *v_id, p_sym));
+                let given_eff = if let Some(ev) = bound.eff_var {
+                    Some(EffectRow::Var(ev))
+                } else if self
+                    .trait_defs
+                    .get(&bound.trait_name)
+                    .is_some_and(|td| td.effect_param.is_some())
+                {
+                    Some(EffectRow::Empty)
+                } else {
+                    None
+                };
+                explicit_bounds_with_syms.push((bound.clone(), p_sym));
                 self.given_dicts.push(super::GivenDict {
-                    trait_name: trait_name.clone(),
-                    target_ty: Ty::Var(*v_id),
+                    trait_name: bound.trait_name.clone(),
+                    target_ty: Ty::Var(bound.ty_var),
+                    effect: given_eff,
                     expr: super::DictExpr::LocalParam(p_sym),
                 });
             }
@@ -1057,6 +1073,7 @@ impl Unifier {
                     rhs_wanted,
                     Some(sym),
                     &scheme.ty_vars,
+                    &scheme.row_vars,
                     explicit_opt,
                     false,
                 );
@@ -1065,7 +1082,7 @@ impl Unifier {
                 self.env.insert(sym, scheme);
             } else {
                 self.clamp_levels(&final_ty, self.level);
-                let res = self.resolve_wanted_for_scope(rhs_wanted, None, &[], None, false);
+                let res = self.resolve_wanted_for_scope(rhs_wanted, None, &[], &[], None, false);
                 self.given_dicts.truncate(prev_givens_len);
                 let _ = res?;
                 self.env.insert(sym, Scheme::mono(final_ty));
@@ -1886,7 +1903,7 @@ impl Unifier {
             self.ctor_to_adt = prev_ctor_to_adt;
             return Err(err);
         }
-        if let Err(err) = self.resolve_wanted_for_scope(mod_wanted, None, &[], None, false) {
+        if let Err(err) = self.resolve_wanted_for_scope(mod_wanted, None, &[], &[], None, false) {
             self.trait_defs = prev_traits;
             self.impl_defs.truncate(prev_impls_len);
             self.type_defs = prev_type_defs;

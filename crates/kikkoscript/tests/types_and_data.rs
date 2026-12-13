@@ -3573,3 +3573,267 @@ names-res = map-names [{ name: "Ada" }, { name: "Lin" }]
         analysis.hovers
     );
 }
+
+#[test]
+fn effect_parameterized_static_traits_soundness_polymorphism_and_aliases() {
+    use kikkoscript::{compile_with_prelude_checked, format_source, inspect, typecheck_with_prelude};
+
+    // 1. End-to-end pure, effectful, propagating, augmenting, alias, and module-exported traits.
+    let prog = r##"
+effect Ask-Config
+effect Audit
+effect Tcp-Open
+effect Tcp-Close
+effect Net-IO = (Tcp-Open, Tcp-Close)
+
+type Remote-User = | Remote-User String
+type Peer = | Peer String
+
+m = mod {
+    trait Render a can e {
+        render: a -> String can e
+    }
+    impl Render for Int {
+        render = n -> to-string n
+    }
+}
+use m.{ Render, render }
+
+impl Render for Remote-User can Ask-Config {
+    render = u -> match u {
+        | Remote-User name -> "#{Ask-Config 'prefix'}:#{name}"
+    }
+}
+
+impl Render for Peer can Net-IO {
+    render = p -> match p {
+        | Peer host -> {
+            sock = Tcp-Open host
+            _ = Tcp-Close sock
+            "peer:#{host}"
+        }
+    }
+}
+
+impl Render for [a] can e where Render a can e {
+    render = xs -> "[" + str-join ', ' (map render xs) + "]"
+}
+
+impl Render for (a, b) can (Audit, ..e) where (Render a can e, Render b can e) {
+    render = (x, y) -> {
+        _ = Audit ()
+        "(#{render x}, #{render y})"
+    }
+}
+
+# Unannotated inferred polymorphic function: infers `Render a can e => [a] -> [String] can e`
+render-all = xs -> map render xs
+
+# Explicitly annotated polymorphic function
+render-all-ann: Render a can e => [a] -> [String] can e = xs -> map render xs
+
+# Pure-only constrained function (`Render a` with no `can` requires pure impls)
+pure-render-all: Render a => [a] -> [String] = xs -> map render xs
+
+# Mixed-effect inferred function
+log-render = x -> {
+    _ = Audit ()
+    render x
+}
+
+pure-val: String = render [1, 2]
+pure-list: [String] = pure-render-all [3, 4]
+
+eff-val = {
+    on-effect k { | Ask-Config key -> k.resume (if key == 'prefix' then 'usr' else key) }
+    on-effect k { | Audit () -> k.resume () }
+    on-effect k { | Tcp-Open h -> k.resume h }
+    on-effect k { | Tcp-Close _ -> k.resume () }
+    a = render [Remote-User 'ada', Remote-User 'bob']
+    b = render (7, Remote-User 'ada')
+    c = render-all [Remote-User 'cy']
+    d = render-all-ann [10, 20]
+    e = log-render (Remote-User 'zed')
+    f = render (Peer 'db')
+    (a, b, c, d, e, f)
+}
+
+(pure-val, pure-list, eff-val)
+"##;
+    let (closure, ty) = compile_with_prelude_checked(Source::source(prog))
+        .expect("effect-parameterized trait program must typecheck and compile");
+    assert!(
+        ty.effects.is_empty(),
+        "handled program must have empty residual effect row, got: {}",
+        ty
+    );
+    let val = run(closure).expect("effect-parameterized trait program must evaluate cleanly");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::string("[1, 2]"),
+            Data::list(vec![Data::string("3"), Data::string("4")]),
+            Data::tuple(vec![
+                Data::string("[usr:ada, usr:bob]"),
+                Data::string("(7, usr:ada)"),
+                Data::list(vec![Data::string("usr:cy")]),
+                Data::list(vec![Data::string("10"), Data::string("20")]),
+                Data::string("usr:zed"),
+                Data::string("peer:db"),
+            ]),
+        ])
+    );
+
+    // 2. Verify exact inferred scheme and effect-row propagation on helper functions.
+    let base_defs = r##"
+effect Ask-Config
+effect Audit
+type Remote-User = | Remote-User String
+trait Render a can e { render: a -> String can e }
+impl Render for Int { render = n -> to-string n }
+impl Render for Remote-User can Ask-Config {
+    render = u -> match u { | Remote-User s -> "#{Ask-Config 'p'}:#{s}" }
+}
+impl Render for [a] can e where Render a can e {
+    render = xs -> "[" + str-join ', ' (map render xs) + "]"
+}
+impl Render for (a, b) can (Audit, ..e) where (Render a can e, Render b can e) {
+    render = (x, y) -> { _ = Audit (); "(#{render x}, #{render y})" }
+}
+"##;
+    let poly_doc = inspect::analyze_document(Source::source(&format!(
+        "{}\nrender-all = xs -> map render xs\n()",
+        base_defs
+    )));
+    let render_all_sym = poly_doc
+        .symbols
+        .iter()
+        .find(|s| s.name == "render-all")
+        .expect("render-all symbol must be extracted");
+    assert_eq!(
+        render_all_sym.detail.as_deref(),
+        Some("Render a can e => [a] -> [String] can e")
+    );
+
+    let pure_call = typecheck_with_prelude(Source::source(&format!(
+        "{}\nrender [1, 2]",
+        base_defs
+    )))
+    .unwrap();
+    assert_eq!(pure_call.to_string(), "String");
+    assert!(pure_call.effects.is_empty());
+
+    let eff_call = typecheck_with_prelude(Source::source(&format!(
+        "{}\nrender [Remote-User 'a']",
+        base_defs
+    )))
+    .unwrap();
+    assert_eq!(eff_call.to_string(), "String can Ask-Config");
+
+    let aug_call = typecheck_with_prelude(Source::source(&format!(
+        "{}\nrender (1, Remote-User 'a')",
+        base_defs
+    )))
+    .unwrap();
+    assert_eq!(aug_call.to_string(), "String can (Ask-Config, Audit)");
+
+    let log_render_int = typecheck_with_prelude(Source::source(&format!(
+        "{}\nlog-render = x -> {{ _ = Audit (); render x }}\nlog-render 42",
+        base_defs
+    )))
+    .unwrap();
+    assert_eq!(log_render_int.to_string(), "String can Audit");
+
+    let log_render_remote = typecheck_with_prelude(Source::source(&format!(
+        "{}\nlog-render = x -> {{ _ = Audit (); render x }}\nlog-render (Remote-User 'a')",
+        base_defs
+    )))
+    .unwrap();
+    assert_eq!(
+        log_render_remote.to_string(),
+        "String can (Ask-Config, Audit)"
+    );
+
+    // 3. Static soundness rejections:
+    // (a) Effectful body inside a pure impl (omitting `can`) must be rejected.
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "effect Ask\ntrait Render a can e { render: a -> String can e }\nimpl Render for Int { render = n -> Ask n }\n()"
+        ))
+        .is_err(),
+        "effectful body inside pure impl Render for Int must be rejected"
+    );
+
+    // (b) Undeclared effect smuggled inside polymorphic `impl Render for [a] can e` must be rejected (Skolem rigidity).
+    assert!(
+        typecheck_with_prelude(Source::source(&format!(
+            "{}\ntype Box a = | Box a\nimpl Render for Box a can e where Render a can e {{\n    render = b -> match b {{ | Box x -> {{ _ = Ask-Config 'sneak'; render x }} }}\n}}\n()",
+            base_defs
+        )))
+        .is_err(),
+        "undeclared Ask-Config inside polymorphic impl `can e` must be rejected"
+    );
+
+    // (c) Calling effectful `render (Remote-User 'a')` inside a pure annotated function must report Effect mismatch.
+    let err_pure_ctx = typecheck_with_prelude(Source::source(&format!(
+        "{}\nbad: Remote-User -> String = u -> render u\nbad",
+        base_defs
+    )))
+    .expect_err("calling effectful render inside pure function must fail");
+    assert!(
+        err_pure_ctx.to_string().contains("Ask-Config"),
+        "expected Ask-Config effect mismatch diagnostic, got: {}",
+        err_pure_ctx
+    );
+
+    // (d) Pure-only constrained function `Render a => ...` must reject effectful Remote-User.
+    assert!(
+        typecheck_with_prelude(Source::source(&format!(
+            "{}\npure-all: Render a => [a] -> [String] = xs -> map render xs\npure-all [Remote-User 'a']",
+            base_defs
+        )))
+        .is_err(),
+        "pure-only Render a => constraint must reject Remote-User can Ask-Config"
+    );
+
+    // (e) Cheating annotation dropping `can e` from return arrow must be rejected.
+    assert!(
+        typecheck_with_prelude(Source::source(&format!(
+            "{}\nbad-all: Render a can e => [a] -> [String] = xs -> map render xs\nbad-all",
+            base_defs
+        )))
+        .is_err(),
+        "Render a can e => [a] -> [String] dropping `can e` must be rejected"
+    );
+
+    // (f) Coherence: duplicate impl for same target with different effect is rejected.
+    assert!(
+        typecheck_with_prelude(Source::source(&format!(
+            "{}\nimpl Render for Int can Ask-Config {{ render = n -> Ask-Config (to-string n) }}\n()",
+            base_defs
+        )))
+        .is_err(),
+        "duplicate impl Render for Int with different effect must fail coherence"
+    );
+
+    // (g) Non-effect-parameterized trait rejects `can` on impl.
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "effect Ask\ntrait Show a { show: a -> String }\nimpl Show for Int can Ask { show = n -> Ask n }\n()"
+        ))
+        .is_err(),
+        "non-effect-parameterized trait must reject `can` on impl"
+    );
+
+    // 4. Formatter idempotency and LSP document analysis.
+    let fmt1 = format_source(prog).expect("formatter must accept effect-parameterized traits");
+    let fmt2 = format_source(&fmt1).expect("second format pass must succeed");
+    assert_eq!(fmt1, fmt2, "formatting effect-parameterized traits must be idempotent");
+
+    let analysis = inspect::analyze_document(Source::source(prog));
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "LSP analysis must report zero diagnostics on valid effect-parameterized traits: {:?}",
+        analysis.diagnostics
+    );
+}

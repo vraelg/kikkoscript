@@ -212,6 +212,7 @@ impl Desugarer {
                 trait_name: impl_decl.trait_name,
                 trait_span: impl_decl.trait_span,
                 target: impl_decl.target,
+                effect: impl_decl.effect,
                 dict_sym: impl_decl.dict_sym,
                 dict_field_name: impl_decl.dict_field_name,
                 methods: impl_decl

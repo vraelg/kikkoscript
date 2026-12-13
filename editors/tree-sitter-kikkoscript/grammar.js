@@ -59,6 +59,8 @@ module.exports = grammar({
       'trait',
       $.label,
       $.identifier,
+      optional(seq('can', $.identifier)),
+      optional('='),
       $.block,
     ),
 
@@ -68,6 +70,7 @@ module.exports = grammar({
       $.label,
       optional('for'),
       $._type_expr,
+      optional(seq('can', $._effect_row)),
       optional(seq('where', $._type_expr)),
       optional('='),
       $.block,

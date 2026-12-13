@@ -97,12 +97,13 @@ pub enum TypeExpr {
     },
 }
 
-/// A single single-parameter trait constraint (`Describe a`) appearing before
-/// `=>` in a constrained `impl` header or qualified type annotation.
+/// A single single-parameter trait constraint (`Describe a` or `Render a can e`)
+/// appearing in a constrained `impl` header (`where` / `=>`) or qualified type annotation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitConstraint {
     pub trait_name: String,
     pub type_var: SharedSymbol,
+    pub effect: Option<TypeEffectRow>,
     pub span: Span,
 }
 
@@ -224,17 +225,19 @@ pub struct TraitMethodSig<S> {
     pub ty: Spanned<TypeExpr>,
 }
 
-/// A static single-parameter trait declaration (`trait Describe a = { describe: a -> String }`).
+/// A static single-parameter trait declaration (`trait Describe a { ... }` or
+/// effect-parameterized `trait Render a can e { render: a -> String can e }`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitDecl<S> {
     pub name: String,
     pub sym: Spanned<S>,
     pub param: SharedSymbol,
     pub param_name: String,
+    pub effect_param: Option<(SharedSymbol, String)>,
     pub methods: Vec<TraitMethodSig<S>>,
 }
 
-/// A static trait implementation (`impl [Constraints =>] Trait Target = { m = fn, ... }`),
+/// A static trait implementation (`impl Trait for Target [can Eff] [where Constraints] { ... }`),
 /// elaborated at compile time into a pure lexical record-of-functions dictionary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDecl<T, S> {
@@ -242,6 +245,7 @@ pub struct ImplDecl<T, S> {
     pub trait_name: String,
     pub trait_span: Span,
     pub target: Spanned<TypeExpr>,
+    pub effect: Option<TypeEffectRow>,
     /// Hidden lexical symbol holding this impl's compiled dictionary record (or
     /// dictionary constructor closure when `constraints` is non-empty).
     pub dict_sym: S,
@@ -1010,6 +1014,24 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
         let span = node.span.clone();
         match node.item {
             AST::Sugar(Sugar::Group(inner)) => parse_one(*inner),
+            AST::Base(Base::BinOp(BinOp::Div, left, rhs))
+                if matches!(rhs.item, AST::Sugar(Sugar::EffectRow(_))) =>
+            {
+                let eff_row = match rhs.item {
+                    AST::Sugar(Sugar::EffectRow(r)) => r,
+                    _ => unreachable!(),
+                };
+                let mut c = parse_one(*left)?;
+                if c.effect.is_some() {
+                    return Err((
+                        "Duplicate effect clause on trait constraint".into(),
+                        span,
+                    ));
+                }
+                c.effect = Some(eff_row);
+                c.span = span;
+                Ok(c)
+            }
             AST::Sugar(Sugar::Form(mut items)) if items.len() == 2 => {
                 let head = items.remove(0);
                 let arg = items.remove(0);
@@ -1036,6 +1058,7 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
                 Ok(TraitConstraint {
                     trait_name,
                     type_var,
+                    effect: None,
                     span,
                 })
             }

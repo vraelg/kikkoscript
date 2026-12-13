@@ -112,7 +112,7 @@ assert-eq p 443
 
 ## 6. Static Traits (`trait` / `impl`)
 
-Single-parameter static traits elaborate at compile time into pure records of functions (dictionary passing) with zero runtime reflection:
+Single-parameter static traits elaborate at compile time into pure records of functions (dictionary passing) with zero runtime reflection. Traits can optionally be parameterized over an effect row (`trait Render a can e`), letting pure and effectful implementations coexist with exact static effect tracking:
 
 ```kk
 trait Describe a {
@@ -128,6 +128,34 @@ impl Describe for [a] where Describe a {
 }
 
 assert-eq (describe [7, 8]) "[int:7, int:8]"
+
+# Effect-parameterized trait: omitting `can` on an `impl` means pure by default.
+effect Ask-Prefix
+type Tagged = | Tagged String
+
+trait Render a can e {
+    render: a -> String can e
+}
+
+impl Render for Int {
+    render = n -> to-string n
+}
+
+impl Render for Tagged can Ask-Prefix {
+    render = t -> match t { | Tagged s -> "#{Ask-Prefix ()}:#{s}" }
+}
+
+impl Render for [a] can e where Render a can e {
+    render = xs -> "[" + str-join ', ' (map render xs) + "]"
+}
+
+render-all: Render a can e => [a] -> [String] can e = xs -> map render xs
+assert-eq (render-all [1, 2]) ['1', '2']
+res = {
+    on-effect k { | Ask-Prefix () -> k.resume 'v1' }
+    render [Tagged 'ok']
+}
+assert-eq res '[v1:ok]'
 ```
 
 ## 7. Algebraic Effects, Conditions, and Restarts

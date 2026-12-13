@@ -476,6 +476,7 @@ impl Hoister {
             sym: Spanned::new(trait_unique, decl.sym.span),
             param: decl.param,
             param_name: decl.param_name,
+            effect_param: decl.effect_param,
             methods,
         })))
     }
@@ -492,6 +493,7 @@ impl Hoister {
             trait_name: decl.trait_name,
             trait_span: decl.trait_span,
             target: decl.target,
+            effect: decl.effect,
             dict_sym: dict_unique,
             dict_field_name: decl.dict_field_name,
             methods: sst_methods,

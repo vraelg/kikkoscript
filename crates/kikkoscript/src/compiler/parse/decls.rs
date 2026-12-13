@@ -8,8 +8,8 @@ use crate::{
         symbol::SharedSymbol,
         token::{ResIden, TokenTree},
         tree::{
-            parse_trait_constraints, Base, ImplDecl, TraitDecl, TraitMethodSig, TypeDecl,
-            TypeDeclBody, TypeExpr, UseImport, UseItems, VariantDef, AST,
+            parse_trait_constraints, Base, BinOp, ImplDecl, Sugar, TraitDecl, TraitMethodSig,
+            TypeDecl, TypeDeclBody, TypeExpr, UseImport, UseItems, VariantDef, AST,
         },
     },
 };
@@ -269,6 +269,43 @@ impl Parser {
             }
         };
 
+        // Optional effect-row parameter: `trait Render a can e { ... }`.
+        let effect_param = if matches!(
+            trees.get(*trees_idx).map(|t| &t.item),
+            Some(TokenTree::Iden(kw)) if kw == "can"
+        ) {
+            let can_span = trees[*trees_idx].span.clone();
+            *trees_idx += 1;
+            match trees.get(*trees_idx).map(|t| (&t.item, &t.span)) {
+                Some((TokenTree::Iden(ep), _)) if ResIden::try_new(ep).is_none() => {
+                    let sym = self.intern_symbol(ep);
+                    let ep_name = ep.clone();
+                    *trees_idx += 1;
+                    Some((sym, ep_name))
+                }
+                Some((other, sp)) => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a lowercase effect variable after `can` in `trait {} {}` (e.g. `can e`), found {}",
+                            name, param_name, other
+                        ),
+                        sp,
+                    ));
+                }
+                None => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a lowercase effect variable after `can` in `trait {} {}` (e.g. `can e`)",
+                            name, param_name
+                        ),
+                        &can_span,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
         // Accept optional `=` (`trait Describe a = { ... }` or `trait Describe a { ... }`).
         if *trees_idx < trees.len()
             && matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == "=")
@@ -374,6 +411,7 @@ impl Parser {
                 sym: trait_sym,
                 param,
                 param_name,
+                effect_param,
                 methods,
             }))),
             Span::combine(&kw_span, &block_span),
@@ -533,6 +571,18 @@ impl Parser {
                 &target_tokens[target_idx].span,
             ));
         }
+        let (target_ast, impl_effect) = match target_ast.item {
+            AST::Base(Base::BinOp(BinOp::Div, left, rhs))
+                if matches!(rhs.item, AST::Sugar(Sugar::EffectRow(_))) =>
+            {
+                let eff_row = match rhs.item {
+                    AST::Sugar(Sugar::EffectRow(r)) => r,
+                    _ => unreachable!(),
+                };
+                (*left, Some(eff_row))
+            }
+            _ => (target_ast, None),
+        };
         let target = TypeExpr::try_from_ast(target_ast)
             .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
 
@@ -625,6 +675,7 @@ impl Parser {
                 trait_name,
                 trait_span,
                 target,
+                effect: impl_effect,
                 dict_sym,
                 dict_field_name,
                 methods,

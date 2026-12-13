@@ -8,13 +8,13 @@
 use crate::{
     common::{
         span::{Span, Spanned},
-        ty::{EffectRow, FieldRow, Scheme, Ty, TyVarId, VarKind},
+        ty::{EffectRow, EffectTag, FieldRow, RowVarId, Scheme, TraitBound, Ty, TyVarId, VarKind},
     },
     compat::*,
     compiler::syntax::Syntax,
     construct::{
         symbol::{SharedSymbol, UniqueSymbol},
-        tree::{ImplDecl, TraitDecl, TypeExpr, SST},
+        tree::{ImplDecl, TraitDecl, TypeEffectTail, TypeExpr, SST},
     },
 };
 
@@ -154,12 +154,27 @@ impl TraitPlan {
     }
 }
 
-/// Static definition of a declared single-parameter trait.
+/// Static definition of a declared single-parameter trait, optionally
+/// parameterized by an effect row variable (`trait Render a can e { ... }`).
 #[derive(Debug, Clone)]
 pub(super) struct TraitDef {
     pub name: String,
     pub param: SharedSymbol,
+    pub effect_param: Option<SharedSymbol>,
     pub methods: Vec<(String, Spanned<TypeExpr>)>,
+}
+
+/// How an `impl`'s sub-constraint (`where Render a can e`) specifies its effect row.
+#[derive(Debug, Clone)]
+pub(super) enum ConstraintEffect {
+    /// Non-effect-parameterized trait (`Describe a`).
+    None,
+    /// Effect-parameterized trait constrained to strictly pure impls (`Render a`).
+    Pure,
+    /// References the `impl`'s own effect variable index (`0..effect_param_count`).
+    Param(usize),
+    /// Concrete closed effect tags (`Render a can Ask-Config`).
+    Concrete(Vec<EffectTag>),
 }
 
 /// Static definition of an in-scope `impl` declaration.
@@ -170,8 +185,14 @@ pub(super) struct ImplDef {
     pub param_count: usize,
     /// Normalized target type template whose free parameters are `Ty::Var(TyVarId(0..param_count))`.
     pub target_template: Ty,
-    /// Required sub-constraints `(required_trait_name, param_index)`.
-    pub constraints: Vec<(String, usize)>,
+    /// Concrete effect tags contributed by this `impl` (`impl Render for Remote can Ask-Config`).
+    pub effect_tags: Vec<EffectTag>,
+    /// Number of effect variables quantified on this `impl` header (`0` or `1`).
+    pub effect_param_count: usize,
+    /// Optional index (`0..effect_param_count`) of the open effect tail on this `impl`.
+    pub effect_tail_var: Option<usize>,
+    /// Required sub-constraints `(required_trait_name, ty_param_index, effect_spec)`.
+    pub constraints: Vec<(String, usize, ConstraintEffect)>,
     /// Runtime lexical dictionary access path.
     pub access: DictAccess,
     /// Stable export field name (`__impl_<Trait>_<n>`) for module re-exporting.
@@ -179,11 +200,12 @@ pub(super) struct ImplDef {
 }
 
 /// Local given dictionary available inside a constrained `impl` or explicitly
-/// constrained function (`Describe a => ...`).
+/// constrained function (`Describe a => ...` or `Render a can e => ...`).
 #[derive(Debug, Clone)]
 pub(super) struct GivenDict {
     pub trait_name: String,
     pub target_ty: Ty,
+    pub effect: Option<EffectRow>,
     pub expr: DictExpr,
 }
 
@@ -193,6 +215,7 @@ pub(super) struct GivenDict {
 pub(super) struct ActiveSelfImpl {
     pub trait_name: String,
     pub skolem_target: Ty,
+    pub effect: Option<EffectRow>,
     pub method_syms: HashMap<String, UniqueSymbol>,
 }
 
@@ -202,6 +225,7 @@ pub(super) struct WantedConstraint {
     pub id: usize,
     pub trait_name: String,
     pub ty: Ty,
+    pub effect: Option<EffectRow>,
     pub span: Span,
     pub method_name: Option<String>,
 }
@@ -228,6 +252,7 @@ impl Unifier {
         &mut self,
         trait_name: String,
         ty: Ty,
+        effect: Option<EffectRow>,
         span: Span,
         method_name: Option<String>,
     ) -> usize {
@@ -236,6 +261,7 @@ impl Unifier {
             id,
             trait_name,
             ty,
+            effect,
             span,
             method_name,
         };
@@ -247,7 +273,8 @@ impl Unifier {
         id
     }
 
-    /// Registers a static single-parameter trait (`trait Describe a = { ... }`).
+    /// Registers a static single-parameter trait (`trait Describe a { ... }` or
+    /// effect-parameterized `trait Render a can e { ... }`).
     pub(super) fn infer_trait(&mut self, decl: &TraitDecl<UniqueSymbol>) -> Result<(), Syntax> {
         if matches!(
             decl.name.as_str(),
@@ -269,9 +296,15 @@ impl Unifier {
                 Ty::Var(id) => id,
                 _ => unreachable!(),
             };
+            let eff_var_id = decl.effect_param.as_ref().map(|_| self.fresh_effect_row_var());
             let mut scope = HashMap::new();
             scope.insert(decl.param, param_var);
             self.push_ann_scope(scope);
+            if let (Some((eff_sym, _)), Some(ev)) = (&decl.effect_param, eff_var_id) {
+                if let Some(eff_scope) = self.ann_eff_scopes.last_mut() {
+                    eff_scope.insert(*eff_sym, ev);
+                }
+            }
             let resolved = self.resolve_type_expr(&m.ty);
             self.pop_ann_scope();
             let resolved = match resolved {
@@ -294,12 +327,21 @@ impl Unifier {
             }
 
             let mut scheme = self.generalize_checked(&resolved, &m.ty.span)?;
+            if let Some(ev) = eff_var_id {
+                if !scheme.row_vars.contains(&ev) {
+                    scheme.row_vars.push(ev);
+                }
+            }
             if !scheme
                 .trait_bounds
                 .iter()
-                .any(|(t, v)| t == &decl.name && *v == param_var_id)
+                .any(|b| b.trait_name == decl.name && b.ty_var == param_var_id)
             {
-                scheme.trait_bounds.push((decl.name.clone(), param_var_id));
+                scheme.trait_bounds.push(TraitBound {
+                    trait_name: decl.name.clone(),
+                    ty_var: param_var_id,
+                    eff_var: eff_var_id,
+                });
             }
             bound_schemes.push((m.sym.item, m.name.clone(), scheme));
             method_defs.push((m.name.clone(), m.ty.clone()));
@@ -310,6 +352,7 @@ impl Unifier {
             TraitDef {
                 name: decl.name.clone(),
                 param: decl.param,
+                effect_param: decl.effect_param.as_ref().map(|(s, _)| *s),
                 methods: method_defs,
             },
         );
@@ -402,19 +445,57 @@ impl Unifier {
             ));
         }
 
+        // Validate optional `can ...` effect clause on `impl` header against trait definition.
+        let (impl_eff_tags, eff_param_syms, effect_tail_var): (
+            Vec<EffectTag>,
+            Vec<SharedSymbol>,
+            Option<usize>,
+        ) = match (&trait_def.effect_param, &decl.effect) {
+            (None, Some(_)) => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Trait `{}` is not effect-parameterized; remove `can ...` from `impl` or declare `trait {} a can e`",
+                        decl.trait_name, decl.trait_name
+                    ),
+                    &decl.target.span,
+                ));
+            }
+            (None, None) | (Some(_), None) => (Vec::new(), Vec::new(), None),
+            (Some(_), Some(eff_row)) => {
+                let tags: Vec<EffectTag> = self
+                    .resolve_effect_tag_names(&eff_row.tags, &decl.target.span)?
+                    .into_iter()
+                    .collect();
+                match eff_row.tail {
+                    TypeEffectTail::Closed => (tags, Vec::new(), None),
+                    TypeEffectTail::OpenVar(sym) => (tags, vec![sym], Some(0)),
+                    TypeEffectTail::OpenAnon => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Effect-parameterized `impl {}` must name its effect variable (e.g. `can e` or `can (Audit, ..e)`)",
+                                decl.trait_name
+                            ),
+                            &decl.target.span,
+                        ));
+                    }
+                }
+            }
+        };
+
         // Collect free lowercase type variables in `decl.target` in deterministic order.
         let mut param_syms: Vec<SharedSymbol> = Vec::new();
         collect_type_expr_vars(&decl.target.item, &mut param_syms);
 
-        // Validate every `impl` constraint (`TraitC v`).
-        let mut template_constraints: Vec<(String, usize)> = Vec::with_capacity(decl.constraints.len());
+        // Validate every `impl` constraint (`TraitC v [can ...]`).
+        let mut template_constraints: Vec<(String, usize, ConstraintEffect)> =
+            Vec::with_capacity(decl.constraints.len());
         for c in &decl.constraints {
-            if !self.trait_defs.contains_key(&c.trait_name) {
+            let Some(c_trait_def) = self.trait_defs.get(&c.trait_name).cloned() else {
                 return Err(Syntax::error(
                     &format!("Unknown trait `{}` in `impl` constraint", c.trait_name),
                     &c.span,
                 ));
-            }
+            };
             let Some(p_idx) = param_syms.iter().position(|&s| s == c.type_var) else {
                 return Err(Syntax::error(
                     &format!(
@@ -424,7 +505,54 @@ impl Unifier {
                     &c.span,
                 ));
             };
-            template_constraints.push((c.trait_name.clone(), p_idx));
+            let c_eff = match (&c_trait_def.effect_param, &c.effect) {
+                (None, Some(_)) => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Trait `{}` in `impl` constraint is not effect-parameterized",
+                            c.trait_name
+                        ),
+                        &c.span,
+                    ));
+                }
+                (None, None) => ConstraintEffect::None,
+                (Some(_), None) => ConstraintEffect::Pure,
+                (Some(_), Some(eff_row)) => match eff_row.tail {
+                    TypeEffectTail::Closed => {
+                        let tags: Vec<EffectTag> = self
+                            .resolve_effect_tag_names(&eff_row.tags, &c.span)?
+                            .into_iter()
+                            .collect();
+                        if tags.is_empty() {
+                            ConstraintEffect::Pure
+                        } else {
+                            ConstraintEffect::Concrete(tags)
+                        }
+                    }
+                    TypeEffectTail::OpenVar(ev_sym) if eff_row.tags.is_empty() => {
+                        let Some(e_idx) = eff_param_syms.iter().position(|&s| s == ev_sym) else {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Effect variable in constraint `{}` must appear in the `impl {}` header's `can ...` clause",
+                                    c.trait_name, decl.trait_name
+                                ),
+                                &c.span,
+                            ));
+                        };
+                        ConstraintEffect::Param(e_idx)
+                    }
+                    _ => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Constraint `{}` must specify a pure, concrete, or named effect variable (e.g. `{} a can e`)",
+                                c.trait_name, c.trait_name
+                            ),
+                            &c.span,
+                        ));
+                    }
+                },
+            };
+            template_constraints.push((c.trait_name.clone(), p_idx, c_eff));
         }
 
         // Build normalized template target type (with `Ty::Var(TyVarId(i))` for each param).
@@ -503,12 +631,35 @@ impl Unifier {
             method_syms_map.insert(m_name.clone(), sym);
         }
 
+        // Create rigid Skolem effect tags for any quantified effect parameter in the
+        // `impl` header so method bodies cannot smuggle undeclared effects into `e`.
+        let mut skolem_eff_rows: Vec<EffectRow> = Vec::with_capacity(eff_param_syms.len());
+        let mut skolem_eff_tags: Vec<EffectTag> = Vec::with_capacity(eff_param_syms.len());
+        for idx in 0..eff_param_syms.len() {
+            let sk_tag = self.fresh_effect_tag(format!("e{}", idx));
+            skolem_eff_rows.push(EffectRow::from_tags(
+                core::iter::once(sk_tag.clone()).collect(),
+                None,
+            ));
+            skolem_eff_tags.push(sk_tag);
+        }
+        let impl_skolem_eff: Option<EffectRow> = trait_def.effect_param.map(|_| {
+            let mut all_tags: BTreeSet<EffectTag> = impl_eff_tags.iter().cloned().collect();
+            if let Some(e_idx) = effect_tail_var {
+                all_tags.insert(skolem_eff_tags[e_idx].clone());
+            }
+            EffectRow::from_tags(all_tags, None)
+        });
+
         // Register the new `ImplDef` BEFORE checking bodies (enabling polymorphic
         // recursion on nested types like `Tree (Tree a)`).
         let new_impl = ImplDef {
             trait_name: decl.trait_name.clone(),
             param_count: param_syms.len(),
             target_template,
+            effect_tags: impl_eff_tags,
+            effect_param_count: eff_param_syms.len(),
+            effect_tail_var,
             constraints: template_constraints.clone(),
             access: DictAccess::Local(decl.dict_sym),
             dict_field_name: decl.dict_field_name.clone(),
@@ -518,19 +669,29 @@ impl Unifier {
         // Push local given dictionaries (for each `impl` constraint) and active self-impl.
         let mut impl_param_syms = Vec::with_capacity(template_constraints.len());
         let prev_givens_len = self.given_dicts.len();
-        for (c_trait, p_idx) in &template_constraints {
+        for (c_trait, p_idx, c_eff) in &template_constraints {
             let p_sym = UniqueSymbol(self.next_synthetic_sym);
             self.next_synthetic_sym += 1;
             impl_param_syms.push(p_sym);
+            let given_eff = match c_eff {
+                ConstraintEffect::None => None,
+                ConstraintEffect::Pure => Some(EffectRow::Empty),
+                ConstraintEffect::Param(e_idx) => Some(skolem_eff_rows[*e_idx].clone()),
+                ConstraintEffect::Concrete(tags) => {
+                    Some(EffectRow::from_tags(tags.iter().cloned().collect(), None))
+                }
+            };
             self.given_dicts.push(GivenDict {
                 trait_name: c_trait.clone(),
                 target_ty: skolem_tys[*p_idx].clone(),
+                effect: given_eff,
                 expr: DictExpr::LocalParam(p_sym),
             });
         }
         self.active_self_impls.push(ActiveSelfImpl {
             trait_name: decl.trait_name.clone(),
             skolem_target: skolem_target.clone(),
+            effect: impl_skolem_eff.clone(),
             method_syms: method_syms_map,
         });
         self.wanted_stack.push(Vec::new());
@@ -541,6 +702,16 @@ impl Unifier {
                 let mut m_scope = HashMap::new();
                 m_scope.insert(trait_def.param, skolem_target.clone());
                 self.push_ann_scope(m_scope);
+                if let (Some(eff_sym), Some(sk_eff)) = (trait_def.effect_param, &impl_skolem_eff) {
+                    let bound_eff_rv = self.fresh_effect_row_var();
+                    self.set_row_var(
+                        bound_eff_rv,
+                        super::RowVarState::LinkEffect(sk_eff.clone()),
+                    );
+                    if let Some(eff_scope) = self.ann_eff_scopes.last_mut() {
+                        eff_scope.insert(eff_sym, bound_eff_rv);
+                    }
+                }
                 let expected_ty = self.resolve_type_expr(sig_te);
                 self.pop_ann_scope();
                 let expected_ty = expected_ty?;
@@ -562,9 +733,14 @@ impl Unifier {
             self.default_fractional_vars_above(self.level);
             for wc in wanted {
                 let target = self.resolve_ty(&wc.ty);
-                if let Some(dict) =
-                    self.solve_constraint(&wc.trait_name, &target, wc.method_name.as_deref(), 0)
-                {
+                if let Some(dict) = self.solve_constraint(
+                    &wc.trait_name,
+                    &target,
+                    wc.effect.as_ref(),
+                    wc.method_name.as_deref(),
+                    &wc.span,
+                    0,
+                )? {
                     self.trait_plan.resolved_constraints.insert(wc.id, dict);
                 } else if self.ty_has_unbound_var(&target) {
                     // Defer constraints referencing outer-scope type variables upward.
@@ -622,20 +798,22 @@ impl Unifier {
         wanted: Vec<WantedConstraint>,
         binding_sym: Option<UniqueSymbol>,
         gen_ty_vars: &[(TyVarId, VarKind)],
-        explicit_bounds: Option<&[(String, TyVarId, UniqueSymbol)]>,
+        gen_row_vars: &[RowVarId],
+        explicit_bounds: Option<&[(TraitBound, UniqueSymbol)]>,
         is_top_level: bool,
-    ) -> Result<Vec<(String, TyVarId)>, Syntax> {
+    ) -> Result<Vec<TraitBound>, Syntax> {
         let gen_set: HashSet<TyVarId> = gen_ty_vars.iter().map(|(id, _)| *id).collect();
-        let mut abstracted: Vec<(String, TyVarId, UniqueSymbol)> = Vec::new();
+        let gen_row_set: HashSet<RowVarId> = gen_row_vars.iter().copied().collect();
+        let mut abstracted: Vec<(TraitBound, UniqueSymbol)> = Vec::new();
         if let Some(explicit) = explicit_bounds {
-            for (t, v, psym) in explicit {
-                let resolved_id = match self.prune_ty(&Ty::Var(*v)) {
+            for (bound, psym) in explicit {
+                let resolved_id = match self.prune_ty(&Ty::Var(bound.ty_var)) {
                     Ty::Var(id) if gen_set.contains(&id) => id,
                     other => {
                         return Err(Syntax::error(
                             &format!(
                                 "Constrained type variable in `{}` was specialized to `{}`",
-                                t, other
+                                bound.trait_name, other
                             ),
                             &wanted
                                 .first()
@@ -644,7 +822,34 @@ impl Unifier {
                         ));
                     }
                 };
-                abstracted.push((t.clone(), resolved_id, *psym));
+                let resolved_eff = if let Some(ev) = bound.eff_var {
+                    let (tags, tail) = self.flatten_effect_row(&EffectRow::Var(ev));
+                    match tail {
+                        Some(r_ev) if tags.is_empty() && gen_row_set.contains(&r_ev) => Some(r_ev),
+                        _ => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Constrained effect variable in `{}` was specialized; include `can e` on the function signature",
+                                    bound.trait_name
+                                ),
+                                &wanted
+                                    .first()
+                                    .map(|w| w.span.clone())
+                                    .unwrap_or_else(|| Span::point(&crate::common::Source::source(""), 0)),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                abstracted.push((
+                    TraitBound {
+                        trait_name: bound.trait_name.clone(),
+                        ty_var: resolved_id,
+                        eff_var: resolved_eff,
+                    },
+                    *psym,
+                ));
             }
         }
 
@@ -655,13 +860,16 @@ impl Unifier {
             if let Some(dict) = self.solve_constraint_reducing(
                 &wc.trait_name,
                 &target,
+                wc.effect.as_ref(),
                 wc.method_name.as_deref(),
                 &gen_set,
+                &gen_row_set,
                 allow_abstract,
                 !is_top_level,
                 &mut abstracted,
+                &wc.span,
                 0,
-            ) {
+            )? {
                 self.trait_plan.resolved_constraints.insert(wc.id, dict);
                 continue;
             }
@@ -707,11 +915,11 @@ impl Unifier {
 
         if let Some(sym) = binding_sym {
             if !abstracted.is_empty() {
-                let param_syms: Vec<UniqueSymbol> = abstracted.iter().map(|(_, _, s)| *s).collect();
+                let param_syms: Vec<UniqueSymbol> = abstracted.iter().map(|(_, s)| *s).collect();
                 self.trait_plan.fn_dict_params.insert(sym, param_syms);
             }
         }
-        Ok(abstracted.into_iter().map(|(t, v, _)| (t, v)).collect())
+        Ok(abstracted.into_iter().map(|(b, _)| b).collect())
     }
 
     /// Context-reducing constraint solver used during let-generalization: solves
@@ -723,53 +931,89 @@ impl Unifier {
         &mut self,
         trait_name: &str,
         ty: &Ty,
+        wanted_eff: Option<&EffectRow>,
         method_name: Option<&str>,
         gen_set: &HashSet<TyVarId>,
+        gen_row_set: &HashSet<RowVarId>,
         allow_abstract: bool,
         allow_existing_abstract: bool,
-        abstracted: &mut Vec<(String, TyVarId, UniqueSymbol)>,
+        abstracted: &mut Vec<(TraitBound, UniqueSymbol)>,
+        span: &Span,
         depth: usize,
-    ) -> Option<DictExpr> {
+    ) -> Result<Option<DictExpr>, Syntax> {
         if depth > MAX_IMPL_SEARCH_DEPTH {
-            return None;
+            return Ok(None);
         }
         let target = self.resolve_ty(ty);
 
         // 1. Direct zero-allocation self-impl shortcut.
         if let Some(m_name) = method_name {
+            let mut found = None;
             for active in self.active_self_impls.iter().rev() {
                 if active.trait_name == trait_name && active.skolem_target == target {
                     if let Some(&local_sym) = active.method_syms.get(m_name) {
-                        return Some(DictExpr::SelfImplMethod(local_sym));
+                        found = Some((local_sym, active.effect.clone()));
+                        break;
                     }
                 }
+            }
+            if let Some((local_sym, active_eff)) = found {
+                if let (Some(a_eff), Some(w_eff)) = (&active_eff, wanted_eff) {
+                    self.check_effect_subtype(a_eff, w_eff, span)?;
+                }
+                return Ok(Some(DictExpr::SelfImplMethod(local_sym)));
             }
         }
 
         // 2. Local given dictionaries.
+        let mut found_given = None;
         for given in self.given_dicts.iter().rev() {
             if given.trait_name == trait_name && self.resolve_ty(&given.target_ty) == target {
-                return Some(given.expr.clone());
+                found_given = Some((given.expr.clone(), given.effect.clone()));
+                break;
             }
+        }
+        if let Some((expr, given_eff)) = found_given {
+            if let (Some(g_eff), Some(w_eff)) = (&given_eff, wanted_eff) {
+                self.check_effect_subtype(g_eff, w_eff, span)?;
+            }
+            return Ok(Some(expr));
         }
 
         // 3. Bare generalized type variable: reuse or abstract into a dictionary param.
         if let Ty::Var(v_id) = target {
             if allow_existing_abstract && gen_set.contains(&v_id) {
-                if let Some((_, _, p_sym)) = abstracted
+                if let Some((bound, p_sym)) = abstracted
                     .iter()
-                    .find(|(t, id, _)| t == trait_name && *id == v_id)
+                    .find(|(b, _)| b.trait_name == trait_name && b.ty_var == v_id)
+                    .cloned()
                 {
-                    return Some(DictExpr::LocalParam(*p_sym));
+                    if let (Some(ev), Some(w_eff)) = (bound.eff_var, wanted_eff) {
+                        self.check_effect_subtype(&EffectRow::Var(ev), w_eff, span)?;
+                    }
+                    return Ok(Some(DictExpr::LocalParam(p_sym)));
                 }
                 if allow_abstract {
+                    let eff_var = if let Some(w_eff) = wanted_eff {
+                        let (_, tail) = self.flatten_effect_row(w_eff);
+                        tail.filter(|rv| gen_row_set.contains(rv))
+                    } else {
+                        None
+                    };
                     let p_sym = UniqueSymbol(self.next_synthetic_sym);
                     self.next_synthetic_sym += 1;
-                    abstracted.push((trait_name.to_string(), v_id, p_sym));
-                    return Some(DictExpr::LocalParam(p_sym));
+                    abstracted.push((
+                        TraitBound {
+                            trait_name: trait_name.to_string(),
+                            ty_var: v_id,
+                            eff_var,
+                        },
+                        p_sym,
+                    ));
+                    return Ok(Some(DictExpr::LocalParam(p_sym)));
                 }
             }
-            return None;
+            return Ok(None);
         }
 
         // 4. In-scope `impl` declarations (with recursive context reduction).
@@ -786,23 +1030,40 @@ impl Unifier {
             if let Some(bindings) = matched {
                 let access = self.impl_defs[idx].access.clone();
                 let constraints = self.impl_defs[idx].constraints.clone();
-                if constraints.is_empty() {
-                    return Some(DictExpr::ImplRef(access));
+                let eff_tags = self.impl_defs[idx].effect_tags.clone();
+                let eff_param_count = self.impl_defs[idx].effect_param_count;
+                let eff_tail_var = self.impl_defs[idx].effect_tail_var;
+
+                let mut eff_bindings = Vec::with_capacity(eff_param_count);
+                for _ in 0..eff_param_count {
+                    eff_bindings.push(self.fresh_effect_row_var());
                 }
+
                 let saved_abs_len = abstracted.len();
                 let mut sub_dicts = Vec::with_capacity(constraints.len());
                 let mut all_ok = true;
-                for (sub_trait, p_idx) in &constraints {
+                for (sub_trait, p_idx, sub_eff_spec) in &constraints {
+                    let sub_eff = match sub_eff_spec {
+                        ConstraintEffect::None => None,
+                        ConstraintEffect::Pure => Some(EffectRow::Empty),
+                        ConstraintEffect::Param(e_idx) => Some(EffectRow::Var(eff_bindings[*e_idx])),
+                        ConstraintEffect::Concrete(tags) => {
+                            Some(EffectRow::from_tags(tags.iter().cloned().collect(), None))
+                        }
+                    };
                     if let Some(sub_dict) = self.solve_constraint_reducing(
                         sub_trait,
                         &bindings[*p_idx],
+                        sub_eff.as_ref(),
                         None,
                         gen_set,
+                        gen_row_set,
                         allow_abstract,
                         allow_existing_abstract,
                         abstracted,
+                        span,
                         depth + 1,
-                    ) {
+                    )? {
                         sub_dicts.push(sub_dict);
                     } else {
                         all_ok = false;
@@ -810,69 +1071,122 @@ impl Unifier {
                     }
                 }
                 if all_ok {
-                    return Some(DictExpr::ImplApp(access, sub_dicts));
+                    if let Some(w_eff) = wanted_eff {
+                        let impl_eff = EffectRow::from_tags(
+                            eff_tags.into_iter().collect(),
+                            eff_tail_var.map(|i| eff_bindings[i]),
+                        );
+                        self.check_effect_subtype(&impl_eff, w_eff, span)?;
+                    }
+                    return Ok(Some(if sub_dicts.is_empty() {
+                        DictExpr::ImplRef(access)
+                    } else {
+                        DictExpr::ImplApp(access, sub_dicts)
+                    }));
                 }
                 abstracted.truncate(saved_abs_len);
             }
         }
 
-        None
+        Ok(None)
     }
 
     /// Attempts to construct a [`DictExpr`] proving `trait_name` holds for `ty`
     /// using local givens, active self-impls, and in-scope `impl` declarations.
     pub(super) fn solve_constraint(
-        &self,
+        &mut self,
         trait_name: &str,
         ty: &Ty,
+        wanted_eff: Option<&EffectRow>,
         method_name: Option<&str>,
+        span: &Span,
         depth: usize,
-    ) -> Option<DictExpr> {
+    ) -> Result<Option<DictExpr>, Syntax> {
         if depth > MAX_IMPL_SEARCH_DEPTH {
-            return None;
+            return Ok(None);
         }
         let target = self.resolve_ty(ty);
 
         // 1. Direct zero-allocation self-impl shortcut (recursive / mutual methods).
         if let Some(m_name) = method_name {
+            let mut found = None;
             for active in self.active_self_impls.iter().rev() {
                 if active.trait_name == trait_name && active.skolem_target == target {
                     if let Some(&local_sym) = active.method_syms.get(m_name) {
-                        return Some(DictExpr::SelfImplMethod(local_sym));
+                        found = Some((local_sym, active.effect.clone()));
+                        break;
                     }
                 }
+            }
+            if let Some((local_sym, active_eff)) = found {
+                if let (Some(a_eff), Some(w_eff)) = (&active_eff, wanted_eff) {
+                    self.check_effect_subtype(a_eff, w_eff, span)?;
+                }
+                return Ok(Some(DictExpr::SelfImplMethod(local_sym)));
             }
         }
 
         // 2. Local given dictionaries (constrained `impl` or `Trait a => ...`).
+        let mut found_given = None;
         for given in self.given_dicts.iter().rev() {
             if given.trait_name == trait_name && self.resolve_ty(&given.target_ty) == target {
-                return Some(given.expr.clone());
+                found_given = Some((given.expr.clone(), given.effect.clone()));
+                break;
             }
+        }
+        if let Some((expr, given_eff)) = found_given {
+            if let (Some(g_eff), Some(w_eff)) = (&given_eff, wanted_eff) {
+                self.check_effect_subtype(g_eff, w_eff, span)?;
+            }
+            return Ok(Some(expr));
         }
 
         // Never eagerly pick an `impl` for an unconstrained bare type variable.
         if matches!(target, Ty::Var(_)) {
-            return None;
+            return Ok(None);
         }
 
         // 3. In-scope `impl` declarations (search most-recent lexical scope first).
-        for imp in self.impl_defs.iter().rev() {
-            if imp.trait_name != trait_name {
+        let impl_count = self.impl_defs.len();
+        for idx in (0..impl_count).rev() {
+            if self.impl_defs[idx].trait_name != trait_name {
                 continue;
             }
-            if let Some(bindings) =
-                match_impl_target(&imp.target_template, imp.param_count, &target)
-            {
-                if imp.constraints.is_empty() {
-                    return Some(DictExpr::ImplRef(imp.access.clone()));
+            if let Some(bindings) = match_impl_target(
+                &self.impl_defs[idx].target_template,
+                self.impl_defs[idx].param_count,
+                &target,
+            ) {
+                let access = self.impl_defs[idx].access.clone();
+                let constraints = self.impl_defs[idx].constraints.clone();
+                let eff_tags = self.impl_defs[idx].effect_tags.clone();
+                let eff_param_count = self.impl_defs[idx].effect_param_count;
+                let eff_tail_var = self.impl_defs[idx].effect_tail_var;
+
+                let mut eff_bindings = Vec::with_capacity(eff_param_count);
+                for _ in 0..eff_param_count {
+                    eff_bindings.push(self.fresh_effect_row_var());
                 }
-                let mut sub_dicts = Vec::with_capacity(imp.constraints.len());
+
+                let mut sub_dicts = Vec::with_capacity(constraints.len());
                 let mut all_ok = true;
-                for (sub_trait, p_idx) in &imp.constraints {
-                    if let Some(sub_dict) =
-                        self.solve_constraint(sub_trait, &bindings[*p_idx], None, depth + 1)
-                    {
+                for (sub_trait, p_idx, sub_eff_spec) in &constraints {
+                    let sub_eff = match sub_eff_spec {
+                        ConstraintEffect::None => None,
+                        ConstraintEffect::Pure => Some(EffectRow::Empty),
+                        ConstraintEffect::Param(e_idx) => Some(EffectRow::Var(eff_bindings[*e_idx])),
+                        ConstraintEffect::Concrete(tags) => {
+                            Some(EffectRow::from_tags(tags.iter().cloned().collect(), None))
+                        }
+                    };
+                    if let Some(sub_dict) = self.solve_constraint(
+                        sub_trait,
+                        &bindings[*p_idx],
+                        sub_eff.as_ref(),
+                        None,
+                        span,
+                        depth + 1,
+                    )? {
                         sub_dicts.push(sub_dict);
                     } else {
                         all_ok = false;
@@ -880,12 +1194,23 @@ impl Unifier {
                     }
                 }
                 if all_ok {
-                    return Some(DictExpr::ImplApp(imp.access.clone(), sub_dicts));
+                    if let Some(w_eff) = wanted_eff {
+                        let impl_eff = EffectRow::from_tags(
+                            eff_tags.into_iter().collect(),
+                            eff_tail_var.map(|i| eff_bindings[i]),
+                        );
+                        self.check_effect_subtype(&impl_eff, w_eff, span)?;
+                    }
+                    return Ok(Some(if sub_dicts.is_empty() {
+                        DictExpr::ImplRef(access)
+                    } else {
+                        DictExpr::ImplApp(access, sub_dicts)
+                    }));
                 }
             }
         }
 
-        None
+        Ok(None)
     }
 
     /// Instantiates a polymorphic [`Scheme`] at a concrete expression site,
@@ -974,14 +1299,16 @@ impl Unifier {
         if !scheme.trait_bounds.is_empty() {
             let site_key = (span.key(), sym);
             if let Some((trait_name, method_name)) = self.trait_method_syms.get(&sym).cloned() {
-                let (_, bound_var) = &scheme.trait_bounds[0];
+                let bound = &scheme.trait_bounds[0];
                 let inst_bound_ty = ty_subst
-                    .get(bound_var)
+                    .get(&bound.ty_var)
                     .cloned()
-                    .unwrap_or_else(|| Ty::Var(*bound_var));
+                    .unwrap_or_else(|| Ty::Var(bound.ty_var));
+                let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
                 let cid = self.push_wanted_constraint(
                     trait_name,
                     inst_bound_ty,
+                    inst_eff,
                     span.clone(),
                     Some(method_name.clone()),
                 );
@@ -990,14 +1317,16 @@ impl Unifier {
                     .insert(site_key, (method_name, DictExpr::Deferred(cid)));
             } else {
                 let mut args = Vec::with_capacity(scheme.trait_bounds.len());
-                for (trait_name, bound_var) in &scheme.trait_bounds {
+                for bound in &scheme.trait_bounds {
                     let inst_bound_ty = ty_subst
-                        .get(bound_var)
+                        .get(&bound.ty_var)
                         .cloned()
-                        .unwrap_or_else(|| Ty::Var(*bound_var));
+                        .unwrap_or_else(|| Ty::Var(bound.ty_var));
+                    let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
                     let cid = self.push_wanted_constraint(
-                        trait_name.clone(),
+                        bound.trait_name.clone(),
                         inst_bound_ty,
+                        inst_eff,
                         span.clone(),
                         None,
                     );
@@ -1010,23 +1339,42 @@ impl Unifier {
         Ok(inst_ty)
     }
 
+    pub(super) fn instantiated_bound_effect(
+        &self,
+        bound: &TraitBound,
+        row_subst: &HashMap<RowVarId, RowVarId>,
+    ) -> Option<EffectRow> {
+        if let Some(ev) = bound.eff_var {
+            let mapped = row_subst.get(&ev).copied().unwrap_or(ev);
+            Some(EffectRow::Var(mapped))
+        } else if self
+            .trait_defs
+            .get(&bound.trait_name)
+            .is_some_and(|td| td.effect_param.is_some())
+        {
+            Some(EffectRow::Empty)
+        } else {
+            None
+        }
+    }
+
     /// Resolves a potentially constrained surface type annotation
-    /// (`Describe a => a -> String` or plain `Int -> Int`), returning the
-    /// resolved `Ty` plus any explicit `(trait_name, TyVarId)` bounds in order.
+    /// (`Describe a => a -> String` or `Render a can e => [a] -> [String] can e`),
+    /// returning the resolved `Ty` plus any explicit [`TraitBound`]s in order.
     pub(super) fn resolve_maybe_constrained_type(
         &mut self,
         te: &Spanned<TypeExpr>,
-    ) -> Result<(Ty, Vec<(String, TyVarId)>), Syntax> {
+    ) -> Result<(Ty, Vec<TraitBound>), Syntax> {
         match &te.item {
             TypeExpr::Constrained { constraints, ty } => {
                 let mut bounds = Vec::with_capacity(constraints.len());
                 for c in constraints {
-                    if !self.trait_defs.contains_key(&c.trait_name) {
+                    let Some(tdef) = self.trait_defs.get(&c.trait_name).cloned() else {
                         return Err(Syntax::error(
                             &format!("Unknown trait `{}` in type constraint", c.trait_name),
                             &c.span,
                         ));
-                    }
+                    };
                     let var_ty = self.resolve_type_expr(&Spanned::new(
                         TypeExpr::Var(c.type_var),
                         c.span.clone(),
@@ -1037,7 +1385,51 @@ impl Unifier {
                             &c.span,
                         ));
                     };
-                    bounds.push((c.trait_name.clone(), v_id));
+                    let eff_var = match (&tdef.effect_param, &c.effect) {
+                        (None, Some(_)) => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Trait `{}` in type constraint is not effect-parameterized",
+                                    c.trait_name
+                                ),
+                                &c.span,
+                            ));
+                        }
+                        (None, None) | (Some(_), None) => None,
+                        (Some(_), Some(eff_row)) => match eff_row.tail {
+                            TypeEffectTail::OpenVar(ev_sym) if eff_row.tags.is_empty() => {
+                                let rv = if let Some(existing) = self
+                                    .ann_eff_scopes
+                                    .last()
+                                    .and_then(|s| s.get(&ev_sym).copied())
+                                {
+                                    existing
+                                } else {
+                                    let fresh = self.fresh_effect_row_var();
+                                    if let Some(scope) = self.ann_eff_scopes.last_mut() {
+                                        scope.insert(ev_sym, fresh);
+                                    }
+                                    fresh
+                                };
+                                Some(rv)
+                            }
+                            TypeEffectTail::Closed if eff_row.tags.is_empty() => None,
+                            _ => {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Effect-parameterized constraint `{}` in a signature must bind an effect variable (e.g. `{} a can e`)",
+                                        c.trait_name, c.trait_name
+                                    ),
+                                    &c.span,
+                                ));
+                            }
+                        },
+                    };
+                    bounds.push(TraitBound {
+                        trait_name: c.trait_name.clone(),
+                        ty_var: v_id,
+                        eff_var,
+                    });
                 }
                 let inner_ty = self.resolve_type_expr(ty)?;
                 Ok((inner_ty, bounds))

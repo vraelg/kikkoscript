@@ -411,7 +411,7 @@ impl Unifier {
         let scheme = unifier.generalize_checked(&ty, &target.span)?;
         unifier.default_fractional_vars_above(0);
         let top_wanted = unifier.wanted_stack.pop().unwrap_or_default();
-        let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], None, true)?;
+        let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
         for (&sym, sch) in &unifier.env {
             if !sch.trait_bounds.is_empty() {
                 unifier.trait_plan.constrained_syms.insert(sym);
@@ -459,7 +459,7 @@ impl Unifier {
         unifier.level -= 1;
         unifier.default_fractional_vars_above(0);
         let top_wanted = unifier.wanted_stack.pop().unwrap_or_default();
-        let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], None, true)?;
+        let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
         unifier.wanted_stack.push(Vec::new());
         // Reset per-run counters and decimal tracking so each user suffix
         // starts with a full step budget and clean span set.
@@ -496,7 +496,7 @@ impl Unifier {
         let scheme = self.generalize_checked(&ty, &user_sst.span)?;
         self.default_fractional_vars_above(0);
         let top_wanted = self.wanted_stack.pop().unwrap_or_default();
-        let _ = self.resolve_wanted_for_scope(top_wanted, None, &[], None, true)?;
+        let _ = self.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
         let float_spans = self.collect_decimal_float_spans();
         let resolved_eff = self.resolve_effect_row(root_eff);
         let (effects, _) = resolved_eff.flatten();
@@ -530,7 +530,7 @@ impl Unifier {
             let scheme = unifier.generalize_checked(&ty, &sst.span)?;
             unifier.default_fractional_vars_above(0);
             let top_wanted = unifier.wanted_stack.pop().unwrap_or_default();
-            let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], None, true)?;
+            let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
             let resolved_eff = unifier.resolve_effect_row(&root_eff);
             let (effects, _) = resolved_eff.flatten();
             Ok(InferredType { scheme, effects })
@@ -992,8 +992,18 @@ impl Unifier {
         let trait_bounds = scheme
             .trait_bounds
             .iter()
-            .filter_map(|(t, id)| match self.prune_ty(&Ty::Var(*id)) {
-                Ty::Var(resolved_id) => Some((t.clone(), resolved_id)),
+            .filter_map(|bound| match self.prune_ty(&Ty::Var(bound.ty_var)) {
+                Ty::Var(resolved_id) => {
+                    let eff_var = bound.eff_var.and_then(|ev| {
+                        let (_, tail) = self.flatten_effect_row(&EffectRow::Var(ev));
+                        tail
+                    });
+                    Some(crate::common::ty::TraitBound {
+                        trait_name: bound.trait_name.clone(),
+                        ty_var: resolved_id,
+                        eff_var,
+                    })
+                }
                 _ => None,
             })
             .collect();

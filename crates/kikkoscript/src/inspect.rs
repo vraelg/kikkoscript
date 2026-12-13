@@ -1465,7 +1465,11 @@ fn collect_defs_and_symbols(
                     let doc = index.doc_by_target_line.get(&range.start_line).cloned();
                     let snippet = compact_source_snippet(&node.span, 140);
                     let detail = if snippet.is_empty() {
-                        format!("trait {} {}", tr.name, tr.param_name)
+                        if let Some((_, eff_name)) = &tr.effect_param {
+                            format!("trait {} {} can {}", tr.name, tr.param_name, eff_name)
+                        } else {
+                            format!("trait {} {}", tr.name, tr.param_name)
+                        }
                     } else {
                         snippet
                     };
