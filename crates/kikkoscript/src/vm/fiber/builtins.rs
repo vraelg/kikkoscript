@@ -197,6 +197,11 @@ fn regex_err_to_outcome(err: RegexRuntimeError, op: &str, span: &crate::common::
             op,
             format!("Left-recursive grammar cycle detected: {}", cycle.join(" -> ")),
         ))),
+        RegexRuntimeError::InputTooLarge(limit) => Ok(BuiltinOutcome::Condition(simple_condition(
+            "Grammar-Error",
+            op,
+            format!("Grammar input exceeded max_bytes limit ({} bytes)", limit),
+        ))),
     }
 }
 
