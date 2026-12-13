@@ -60,8 +60,12 @@ struct Continuation {
     original_effect: Effect,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FrameExit {
+    /// 0-based index into `stack.frames` owning these cleanups (`frame_depth =
+    /// stack.frame_depth() - 1`). Sparse and strictly ascending across
+    /// `Fiber::frame_exits`, matching `Prompt::base_frame`.
+    frame_depth: usize,
     /// LIFO cleanup closures registered by `defer` in this call frame.
     defers: Vec<(Closure, Span)>,
     /// If this frame is an active `handle` dispatch closure, tracks its
@@ -165,7 +169,7 @@ impl Fiber {
             ip: 0,
             awaiting_effect: false,
             prompts: Vec::new(),
-            frame_exits: vec![FrameExit::default()],
+            frame_exits: Vec::new(),
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
             memory_budget: None,
@@ -671,8 +675,6 @@ impl Fiber {
             while let Some(exit) = self.frame_exits.pop() {
                 Self::drain_frame_exit_defers(exit, &mut exec_order);
             }
-            // Restore empty root exit slot so root cleanups have valid frame_exits alignment.
-            self.frame_exits.push(FrameExit::default());
             if exec_order.is_empty() {
                 return Ok(Step::Done(value));
             }
@@ -702,9 +704,7 @@ impl Fiber {
         let unwound = self.unwind_trace(trace);
         let mut exec_order = Vec::new();
         self.drain_all_defers(&mut exec_order);
-        // After unwinding to root frame, keep `frame_exits` aligned with `stack.frames` (len 1).
         self.frame_exits.clear();
-        self.frame_exits.push(FrameExit::default());
         if skip_defers || exec_order.is_empty() {
             return Err(unwound);
         }
@@ -728,22 +728,33 @@ impl Fiber {
         self.drive_loop(Some(trace))
     }
 
-    /// Collects every pending `defer` cleanup from `self` (live frames,
-    /// unconsumed handler segments, and any queued `Cleanup` prompts) in exact
-    /// innermost-first execution order.
-    fn drain_all_defers(&mut self, exec_order: &mut Vec<(Closure, Span)>) {
-        // Walk frames from innermost (top) down to root, interleaving any
-        // queued `Cleanup` prompts anchored at each frame level.
-        while let Some(exit) = self.frame_exits.pop() {
-            let cur_frame = self.frame_exits.len();
-            Self::drain_frame_exit_defers(exit, exec_order);
-            while self
-                .prompts
+    /// Drains sparse `exits` and `prompts` (both ascending by frame index) in
+    /// exact innermost-first LIFO execution order.
+    fn drain_exits_and_prompts(
+        exits: &mut Vec<FrameExit>,
+        prompts: &mut Vec<Prompt>,
+        exec_order: &mut Vec<(Closure, Span)>,
+    ) {
+        while let Some(exit) = exits.pop() {
+            let cur_frame = exit.frame_depth;
+            while prompts
                 .last()
-                .map(|p| p.base_frame >= cur_frame)
-                .unwrap_or(false)
+                .is_some_and(|p| p.base_frame > cur_frame)
             {
-                if let Some(prompt) = self.prompts.pop() {
+                if let Some(prompt) = prompts.pop() {
+                    if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
+                        while let Some(item) = remaining.pop() {
+                            exec_order.push(item);
+                        }
+                    }
+                }
+            }
+            Self::drain_frame_exit_defers(exit, exec_order);
+            while prompts
+                .last()
+                .is_some_and(|p| p.base_frame >= cur_frame)
+            {
+                if let Some(prompt) = prompts.pop() {
                     if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
                         while let Some(item) = remaining.pop() {
                             exec_order.push(item);
@@ -752,7 +763,7 @@ impl Fiber {
                 }
             }
         }
-        while let Some(prompt) = self.prompts.pop() {
+        while let Some(prompt) = prompts.pop() {
             if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
                 while let Some(item) = remaining.pop() {
                     exec_order.push(item);
@@ -761,34 +772,17 @@ impl Fiber {
         }
     }
 
+    /// Collects every pending `defer` cleanup from `self` (live frames,
+    /// unconsumed handler segments, and any queued `Cleanup` prompts) in exact
+    /// innermost-first execution order.
+    fn drain_all_defers(&mut self, exec_order: &mut Vec<(Closure, Span)>) {
+        Self::drain_exits_and_prompts(&mut self.frame_exits, &mut self.prompts, exec_order);
+    }
+
     /// Collects every pending `defer` cleanup from an aborted [`StackSegment`]
     /// in exact innermost-first execution order.
     fn drain_segment_defers(mut seg: StackSegment, exec_order: &mut Vec<(Closure, Span)>) {
-        while let Some(exit) = seg.frame_exits.pop() {
-            let cur_frame = seg.frame_exits.len();
-            Self::drain_frame_exit_defers(exit, exec_order);
-            while seg
-                .prompts
-                .last()
-                .map(|p| p.base_frame >= cur_frame)
-                .unwrap_or(false)
-            {
-                if let Some(prompt) = seg.prompts.pop() {
-                    if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
-                        while let Some(item) = remaining.pop() {
-                            exec_order.push(item);
-                        }
-                    }
-                }
-            }
-        }
-        while let Some(prompt) = seg.prompts.pop() {
-            if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
-                while let Some(item) = remaining.pop() {
-                    exec_order.push(item);
-                }
-            }
-        }
+        Self::drain_exits_and_prompts(&mut seg.frame_exits, &mut seg.prompts, exec_order);
     }
 
     /// Drains a single frame's `defer` cleanups and any unconsumed aborted
@@ -842,7 +836,6 @@ impl Fiber {
                 let suspend = self.stack.pop_frame();
                 self.ip = suspend.ip;
                 self.closure = suspend.closure;
-                self.frame_exits.pop();
                 self.finish_return_to_frame(val)
             }
             CleanupFinish::CompleteRoot(val) => Ok(Tick::Done(val)),

@@ -91,12 +91,46 @@ impl Fiber {
         let base_frame_offset = self.stack.frame_depth();
         self.stack
             .splice_segment(caller_suspend, seg.frames, seg.slots);
+        for e in &mut seg.frame_exits {
+            e.frame_depth += base_frame_offset;
+        }
         self.frame_exits.extend(seg.frame_exits);
         for p in &mut seg.prompts {
             p.base_frame += base_frame_offset;
         }
         self.prompts.extend(seg.prompts);
         Ok(())
+    }
+
+    #[inline]
+    fn frame_exit_for_current_mut(&mut self) -> &mut FrameExit {
+        let cur_frame = self.stack.frame_depth() - 1;
+        if self
+            .frame_exits
+            .last()
+            .is_some_and(|e| e.frame_depth == cur_frame)
+        {
+            return self.frame_exits.last_mut().unwrap();
+        }
+        self.frame_exits.push(FrameExit {
+            frame_depth: cur_frame,
+            defers: Vec::new(),
+            owned_cont: None,
+        });
+        self.frame_exits.last_mut().unwrap()
+    }
+
+    #[inline]
+    fn clear_current_owned_cont(&mut self, handle: &ContinuationHandle) {
+        let cur_frame = self.stack.frame_depth() - 1;
+        if let Some(exit) = self.frame_exits.last_mut() {
+            if exit.frame_depth == cur_frame && exit.owned_cont.as_ref() == Some(handle) {
+                exit.owned_cont = None;
+                if exit.defers.is_empty() {
+                    self.frame_exits.pop();
+                }
+            }
+        }
     }
 
     /// Dispatches a yielded [`Effect`] outward across live [`Prompt`]s starting
@@ -136,7 +170,13 @@ impl Fiber {
 
                     let (caller_suspend, seg_frames, seg_slots) =
                         self.stack.split_segment(base_frame);
-                    let seg_exits = self.frame_exits.split_off(base_frame + 1);
+                    let split_exit_idx = self
+                        .frame_exits
+                        .partition_point(|e| e.frame_depth <= base_frame);
+                    let mut seg_exits = self.frame_exits.split_off(split_exit_idx);
+                    for e in &mut seg_exits {
+                        e.frame_depth -= base_frame + 1;
+                    }
                     for p in &mut inner_prompts {
                         p.base_frame -= base_frame + 1;
                     }
@@ -197,9 +237,7 @@ impl Fiber {
                         Data::Decliner(cont.clone()),
                     ]);
                     self.enter_closure(dispatch, dispatch_arg, None)?;
-                    if let Some(exit) = self.frame_exits.last_mut() {
-                        exit.owned_cont = Some(cont);
-                    }
+                    self.frame_exit_for_current_mut().owned_cont = Some(cont);
                     return Ok(Tick::Continue);
                 }
             }
@@ -243,31 +281,11 @@ impl Fiber {
         // Drain all `defer` cleanups strictly above `base_frame` in exact
         // innermost-first order.
         let mut exec_order = Vec::new();
-        let mut aborted_exits = self.frame_exits.split_off(base_frame + 1);
-        while let Some(exit) = aborted_exits.pop() {
-            let cur_frame = base_frame + 1 + aborted_exits.len();
-            Self::drain_frame_exit_defers(exit, &mut exec_order);
-            while aborted_prompts
-                .last()
-                .map(|p| p.base_frame >= cur_frame)
-                .unwrap_or(false)
-            {
-                if let Some(prompt) = aborted_prompts.pop() {
-                    if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
-                        while let Some(item) = remaining.pop() {
-                            exec_order.push(item);
-                        }
-                    }
-                }
-            }
-        }
-        while let Some(prompt) = aborted_prompts.pop() {
-            if let PromptKind::Cleanup { mut remaining, .. } = prompt.kind {
-                while let Some(item) = remaining.pop() {
-                    exec_order.push(item);
-                }
-            }
-        }
+        let split_exit_idx = self
+            .frame_exits
+            .partition_point(|e| e.frame_depth <= base_frame);
+        let mut aborted_exits = self.frame_exits.split_off(split_exit_idx);
+        Self::drain_exits_and_prompts(&mut aborted_exits, &mut aborted_prompts, &mut exec_order);
 
         let dispatch_arg = Data::tuple(vec![Data::string(name), arg]);
         if exec_order.is_empty() {
@@ -411,17 +429,18 @@ impl Fiber {
     }
 
     pub(super) fn tail_return_locals(&self) -> Option<usize> {
+        let cur_frame = self.stack.frame_depth() - 1;
         if let Some(exit) = self.frame_exits.last() {
-            if !exit.defers.is_empty() || exit.owned_cont.is_some() {
+            if exit.frame_depth == cur_frame
+                && (!exit.defers.is_empty() || exit.owned_cont.is_some())
+            {
                 return None;
             }
         }
-        let cur_frame = self.stack.frame_depth() - 1;
         if self
             .prompts
             .last()
-            .map(|p| p.base_frame == cur_frame)
-            .unwrap_or(false)
+            .is_some_and(|p| p.base_frame == cur_frame)
         {
             return None;
         }
@@ -495,7 +514,6 @@ impl Fiber {
         // that context is intrinsic to the Fiber itself.
         if tail_locals.is_none() {
             self.stack.push_frame(suspend);
-            self.frame_exits.push(FrameExit::default());
         }
 
         // set up the stack for the function call
@@ -627,11 +645,7 @@ impl Fiber {
                         .downcast::<Continuation>()
                         .expect("ContinuationHandle must contain a Continuation");
 
-                    if let Some(exit) = self.frame_exits.last_mut() {
-                        if exit.owned_cont.as_ref() == Some(&handle) {
-                            exit.owned_cont = None;
-                        }
-                    }
+                    self.clear_current_owned_cont(&handle);
                     self.next();
 
                     // Re-arm any previously declined prompts inside the resumed segment.
@@ -648,7 +662,6 @@ impl Fiber {
                         let suspend = self.stack.pop_frame();
                         self.ip = suspend.ip;
                         self.closure = suspend.closure;
-                        self.frame_exits.pop();
                     }
                     let base_frame = self.stack.frame_depth() - 1;
                     self.prompts.push(Prompt {
@@ -711,11 +724,7 @@ impl Fiber {
                         .downcast::<Continuation>()
                         .expect("ContinuationHandle must contain a Continuation");
 
-                    if let Some(exit) = self.frame_exits.last_mut() {
-                        if exit.owned_cont.as_ref() == Some(&handle) {
-                            exit.owned_cont = None;
-                        }
-                    }
+                    self.clear_current_owned_cont(&handle);
                     self.next();
 
                     if let Some(locals) = self.tail_resumptive_locals() {
@@ -723,7 +732,6 @@ impl Fiber {
                         let suspend = self.stack.pop_frame();
                         self.ip = suspend.ip;
                         self.closure = suspend.closure;
-                        self.frame_exits.pop();
                     }
                     let base_frame = self.stack.frame_depth() - 1;
                     let declined_prompt_idx = self.prompts.len();
@@ -775,9 +783,9 @@ impl Fiber {
         };
         self.charge_bytes(core::mem::size_of::<(Closure, crate::common::span::Span)>())?;
         let span = self.current_span();
-        if let Some(exit) = self.frame_exits.last_mut() {
-            exit.defers.push((closure, span));
-        }
+        self.frame_exit_for_current_mut()
+            .defers
+            .push((closure, span));
         self.done()
     }
 
@@ -798,27 +806,31 @@ impl Fiber {
         let locals = self.next_number();
         self.stack.discard(locals);
 
-        // Drain any `defer` cleanups (and aborted handler continuations) while
-        // the exiting frame is still on the stack so nested `handle` delimiters
-        // strictly below this frame stay cleanly ordered (`p.base_frame > base_frame`).
-        let mut exec_order = Vec::new();
-        if let Some(exit) = self.frame_exits.last_mut() {
-            let taken = mem::take(exit);
-            Self::drain_frame_exit_defers(taken, &mut exec_order);
-        }
-        if !exec_order.is_empty() {
-            exec_order.reverse();
-            return self.start_cleanup_queue(
-                exec_order,
-                CleanupFinish::FinishReturn { val, locals: 0 },
-            );
+        // Sparse fast path: 99%+ of calls register neither `defer` nor a
+        // handler continuation, so this is a single predicted-not-taken check
+        // with zero allocation or `FrameExit` pop.
+        let cur_frame = self.stack.frame_depth() - 1;
+        if self
+            .frame_exits
+            .last()
+            .is_some_and(|e| e.frame_depth == cur_frame)
+        {
+            let exit = self.frame_exits.pop().unwrap();
+            let mut exec_order = Vec::new();
+            Self::drain_frame_exit_defers(exit, &mut exec_order);
+            if !exec_order.is_empty() {
+                exec_order.reverse();
+                return self.start_cleanup_queue(
+                    exec_order,
+                    CleanupFinish::FinishReturn { val, locals: 0 },
+                );
+            }
         }
 
         // Fast path: no cleanups, tear down the frame immediately.
         let suspend = self.stack.pop_frame();
         self.ip = suspend.ip;
         self.closure = suspend.closure;
-        self.frame_exits.pop();
 
         self.finish_return_to_frame(val)
     }
@@ -826,30 +838,32 @@ impl Fiber {
     /// Completes returning `val` into the now-restored caller frame, popping
     /// any completed `Handler` / `Restart` prompt or advancing an active
     /// `Cleanup` prompt anchored at this frame.
+    #[inline]
     pub(super) fn finish_return_to_frame(&mut self, val: Data) -> Result<Tick, Trace> {
-        let restored_frame = self.stack.frame_depth() - 1;
-        while self
-            .prompts
-            .last()
-            .map(|p| p.base_frame == restored_frame)
-            .unwrap_or(false)
-        {
-            match self.prompts.last_mut().unwrap().kind {
-                PromptKind::Handler { .. } | PromptKind::Restart { .. } => {
-                    self.prompts.pop();
-                }
-                PromptKind::Cleanup {
-                    ref mut remaining, ..
-                } => {
-                    if let Some((next_closure, _span)) = remaining.pop() {
-                        self.enter_closure(next_closure, Data::Unit, None)?;
-                        return Ok(Tick::Continue);
+        if !self.prompts.is_empty() {
+            let restored_frame = self.stack.frame_depth() - 1;
+            while self
+                .prompts
+                .last()
+                .is_some_and(|p| p.base_frame == restored_frame)
+            {
+                match self.prompts.last_mut().unwrap().kind {
+                    PromptKind::Handler { .. } | PromptKind::Restart { .. } => {
+                        self.prompts.pop();
                     }
-                    let prompt = self.prompts.pop().unwrap();
-                    let PromptKind::Cleanup { finish, .. } = prompt.kind else {
-                        unreachable!()
-                    };
-                    return self.complete_cleanup_finish(finish);
+                    PromptKind::Cleanup {
+                        ref mut remaining, ..
+                    } => {
+                        if let Some((next_closure, _span)) = remaining.pop() {
+                            self.enter_closure(next_closure, Data::Unit, None)?;
+                            return Ok(Tick::Continue);
+                        }
+                        let prompt = self.prompts.pop().unwrap();
+                        let PromptKind::Cleanup { finish, .. } = prompt.kind else {
+                            unreachable!()
+                        };
+                        return self.complete_cleanup_finish(finish);
+                    }
                 }
             }
         }
@@ -877,11 +891,7 @@ impl Fiber {
             .downcast::<Continuation>()
             .expect("ContinuationHandle must contain a Continuation");
 
-        if let Some(exit) = self.frame_exits.last_mut() {
-            if exit.owned_cont.as_ref() == Some(&handle) {
-                exit.owned_cont = None;
-            }
-        }
+        self.clear_current_owned_cont(&handle);
         self.next();
 
         if let Some(locals) = self.tail_resumptive_locals() {
@@ -889,7 +899,6 @@ impl Fiber {
             let suspend = self.stack.pop_frame();
             self.ip = suspend.ip;
             self.closure = suspend.closure;
-            self.frame_exits.pop();
         }
         let base_frame = self.stack.frame_depth() - 1;
         self.prompts.push(Prompt {
