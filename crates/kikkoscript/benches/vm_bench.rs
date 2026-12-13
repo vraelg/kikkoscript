@@ -248,6 +248,47 @@ run-n (200, 0)
         },
     ));
 
+    // 5b. Zero-copy `grammar-parse-spans` over a 250-attribute Nix-subset config
+    //     with custom ASCII `<ws>`, `#` comments, `:rule:a`, and `::` cuts.
+    let mut nix_250 = String::from("# Kikko Nix config\n{\n");
+    for i in 0..250 {
+        nix_250.push_str(&format!("  opt_{} = \"val-{}\"; # comment {}\n", i, i, i));
+    }
+    nix_250.push_str("}\n");
+    let nix_spans_src = format!(
+        r###"
+nix-tokens = {{
+    ws:    Qr:token:a{{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }},
+    ident: Qr:token:a{{ <alpha + [_]> <alnum + [_ -]>* }},
+}}
+nix-g = {{
+    ..nix-tokens,
+    str:  Qr:token:a{{ '"' <[\x20..\x7E] - ["\\$]>* '"' }},
+    attr: Qr:rule:a{{ $<k>=<ident> '=' :: $<v>=<str> ';' }},
+    top:  Qr:rule:a{{ ^ '{{' :: <attr>* '}}' $ }},
+}}
+doc = Q:to/END/
+{}END
+match grammar-parse-spans nix-g "top" doc {{
+    | Ok (Span-Node info) -> count info.children
+    | Err _ -> -1
+}}
+"###,
+        nix_250
+    );
+    let nix_spans_bc = host.compile_bytecode(Source::source(&nix_spans_src)).unwrap();
+    results.push(bench(
+        "kikko_nix_spans_250_attrs",
+        2,
+        20,
+        "zero-copy Span-Node parse of 250-attr Nix file (custom ws + :rule:a)",
+        || {
+            let v = host.run_bytecode(nix_spans_bc.clone()).unwrap();
+            assert_eq!(v, Data::Integer(250));
+            black_box(v);
+        },
+    ));
+
     // 6. std.concurrency cooperative task fan-out & bounded queue throughput.
     let conc_bc = host
         .compile_bytecode(Source::source(

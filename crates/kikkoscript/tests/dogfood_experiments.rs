@@ -1380,3 +1380,310 @@ fn proptest_hybrid_b_soundness_fuzzer() {
         })
         .expect("Hybrid B proptest soundness fuzzer must never find a runtime type error");
 }
+
+#[test]
+fn kikko_wave_kk1_nix_security_grammars_policy_and_brick_dogfood() {
+    // Full end-to-end Wave KK-1 dogfood test modeling Kikko's `policy.janet`
+    // (`hardware-configuration.nix`, `kikko-options.nix` with `let-vars` symbol
+    // table, `packages = p: [ p.* ]` leaf-only lambda, `lib.mkDefault` cut,
+    // `lib.optionalAttrs (hasBrick "...")` gating, all 4 stub-differential RCEs,
+    // Unicode/BiDi/CR/NUL rejection, 1,000-entry linear-time scaling, and
+    // resource bounds) plus `kikko-brick.janet`'s `# --- config.h ---` sections
+    // sharing one audited `nix-tokens` base grammar via `{ ..base, ..mixin }`.
+    let code = r###"
+# 1. Shared audited lexical & scalar mixins (`:token:a` strict ASCII, custom `<ws>`)
+nix-tokens = {
+    ws:      Qr:token:a{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* },
+    keyword: Qr:token:a{ [ 'import' | 'let' | 'in' | 'inherit' | 'with' | 'rec' | 'assert' | 'or' ] <!before <alnum + [_ -]>> },
+    ident:   Qr:token:a{ <!keyword> <alpha + [_]> <alnum + [_ -]>* },
+}
+
+nix-scalars = {
+    str:    Qr:token:a{ '"' <[ \x20 .. \x7E ] - ["\\$]>* '"' },
+    int:    Qr:token:a{ '-'? <digit>+ },
+    bool:   Qr:token:a{ [ 'true' | 'false' ] <!before <alnum + [_ -]>> },
+    scalar: Qr:token:a{ <str> | <bool> | <int> },
+}
+
+# 2. Composed `kikko-options.nix` security grammar (`{ ..nix-tokens, ..nix-scalars, ... }`)
+kikko-opts-grammar = {
+    ..nix-tokens,
+    ..nix-scalars,
+    has-brick-def: Qr:rule:a{ 'hasBrick' '=' 'name' ':' 'builtins.elem' 'name' 'bricks' ';' },
+    let-binding:   Qr:rule:a{ $<name>=<ident> '=' :: $<val>=<scalar> ';' },
+    let-entry:     Qr:rule:a{ <has-brick-def> | <let-binding> },
+    let-block:     Qr:rule:a{ 'let' :: <let-entry>+ 'in' },
+    pkg-item:      Qr:token:a{ $<param>=<ident> '.' $<pkg>=<ident> },
+    pkg-lambda:    Qr:rule:a{ $<param>=<ident> ':' :: '[' [ <pkg-item> ]* ']' },
+    mk-default:    Qr:rule:a{ 'lib.mkDefault' :: <scalar> },
+    opt-attrs:     Qr:rule:a{ 'lib.optionalAttrs' '(' 'hasBrick' $<brick>=<str> ')' :: <attrset> },
+    var-ref:       Qr:token:a{ <ident> },
+    val: Qr:rule:a{
+        <?eq($0, 'lambda')> <pkg-lambda>
+        | <mk-default>
+        | <opt-attrs>
+        | <attrset>
+        | <scalar>
+        | <var-ref>
+    },
+    inherit-stmt: Qr:rule:a{ 'inherit' :: [ <var-ref> ]+ ';' },
+    attr-assign: Qr:rule:a{
+        $<key>=<ident> '=' :: [
+            <?eq($0, 'pkgs')> <val('lambda')>
+            | <val('scalar')>
+        ] ';'
+    },
+    pkg-assign: Qr:rule:a{
+        $<key>='packages' '=' :: <val('lambda')> ';'
+    },
+    attr-entry: Qr:rule:a{ <inherit-stmt> | <pkg-assign> | <attr-assign('scalar')> },
+    attrset:    Qr:rule:a{ '{' :: <attr-entry>* '}' },
+    top:        Qr:rule:a{ ^ <let-block>? <attrset> $ },
+}
+
+# 3. Pure post-parse semantic validator (provably PURE under Design 3: zero `can Condition`)
+type Sem-Res =
+    | Sem-Ok String
+    | Sem-Err String
+
+first-err = xs -> match xs {
+    | [] -> Sem-Ok "ok"
+    | [x, ..rest] -> match x {
+        | Sem-Err msg -> Sem-Err msg
+        | Sem-Ok _    -> first-err rest
+    }
+}
+
+extract-let-env = root -> match root {
+    | Parse-Node info -> reduce (
+        env kid -> match kid {
+            | Parse-Node kinfo ->
+                if kinfo.rule == "let-block" then
+                    reduce (
+                        e2 entry -> match entry {
+                            | Parse-Node einfo -> reduce (
+                                e3 inner -> match inner {
+                                    | Parse-Node iinfo ->
+                                        if iinfo.rule == "has-brick-def" then
+                                            { ..e3, has-brick: True }
+                                        else if iinfo.rule == "let-binding" then {
+                                            nm = iinfo.captures |> map-get "name" |> unwrap-or ""
+                                            { ..e3, vars: set-conj nm e3.vars }
+                                        } else e3
+                                }
+                            ) e2 einfo.children
+                        }
+                    ) env kinfo.children
+                else env
+        }
+    ) { has-brick: False, vars: set-empty () } info.children
+}
+
+validate-kikko-options: String -> Sem-Res = src ->
+    match grammar-parse-result kikko-opts-grammar "top" src {
+        | Err perr -> Sem-Err "#{perr.kind}@L#{perr.line}:C#{perr.col}[#{perr.rule},cut=#{perr.committed}]: #{perr.message}"
+        | Ok root -> {
+            env0 = extract-let-env root
+            enter = env info ->
+                if info.rule == "pkg-lambda" then
+                    { ..env, lambda-param: info.captures |> map-get "param" |> unwrap-or "" }
+                else env
+            actions = {
+                attr-assign: ctx -> {
+                    k = ctx.captures |> map-get "key" |> unwrap-or ""
+                    if k == "__functor" then Sem-Err "forbidden attribute key '__functor'"
+                    else first-err (map ((_, v) -> v) ctx.children-made)
+                },
+                var-ref: ctx ->
+                    if set-has ctx.text ctx.env.vars then Sem-Ok ctx.text
+                    else Sem-Err "undeclared let-var '#{ctx.text}'",
+                opt-attrs: ctx ->
+                    if not ctx.env.has-brick then
+                        Sem-Err "lib.optionalAttrs requires canonical hasBrick definition"
+                    else first-err (map ((_, v) -> v) ctx.children-made),
+                pkg-item: ctx -> {
+                    p = ctx.captures |> map-get "param" |> unwrap-or ""
+                    if p == ctx.env.lambda-param then Sem-Ok ctx.text
+                    else Sem-Err "packages item '#{ctx.text}' must use bound param '#{ctx.env.lambda-param}'"
+                },
+            }
+            fallback = ctx -> first-err (map ((_, v) -> v) ctx.children-made)
+            grammar-walk-with { ..env0, lambda-param: "" } enter actions fallback root
+        }
+    }
+
+# Valid `kikko-options.nix` with comments, `let-vars`, `inherit`, `lib.mkDefault`,
+# canonical `hasBrick` + `lib.optionalAttrs`, and `packages = p: [ p.* ]`
+valid-opts = Q:to/END/
+# Kikko options
+let
+  hasBrick = name: builtins.elem name bricks;
+  myHost = "kikko-vm";
+  myPort = 443;
+in
+{
+  inherit myHost;
+  host = lib.mkDefault "fallback";
+  port = myPort;
+  packages = p: [ p.firefox p.git ];
+  gui = lib.optionalAttrs (hasBrick "vmSysGui") {
+    enable = true;
+  };
+}
+END
+r-valid = validate-kikko-options valid-opts
+
+# All 4 stub-differential RCE attacks from the Kikko security audit + semantic escapes:
+r-rce1 = validate-kikko-options "{ a = lib.id // { x = 1; }; }"
+r-rce2 = validate-kikko-options "{\n  host = lib.mkDefault { __functor = 1; };\n}"
+r-rce3 = validate-kikko-options "{ a = {} // { \"mkIf\" = 1; }; }"
+r-rce4 = validate-kikko-options "{ gui = !(hasBrick \"vmSysGui\"); }"
+r-functor = validate-kikko-options "{ __functor = 1; }"
+r-undecl = validate-kikko-options "{ host = secretVar; }"
+r-bad-inherit = validate-kikko-options "{ inherit unknownVar; }"
+r-bad-lambda-key = validate-kikko-options "{ host = p: [ p.firefox ]; }"
+r-bad-lambda-param = validate-kikko-options "{ packages = p: [ q.firefox ]; }"
+r-missing-hasbrick = validate-kikko-options "{ gui = lib.optionalAttrs (hasBrick \"vmSysGui\") { enable = true; }; }"
+r-interp = validate-kikko-options "{ host = \"${builtins.readFile /etc/passwd}\"; }"
+r-crlf = validate-kikko-options "{\r\n  host = \"a\";\r\n}"
+r-nul = validate-kikko-options "{ host = \"a\u{0000}b\"; }"
+r-nbsp = validate-kikko-options "{ host =\u{00A0}\"a\"; }"
+r-bidi = validate-kikko-options "{ host = \"\u{202E}evil\"; }"
+r-arabic-digit = validate-kikko-options "{ port = \u{0664}\u{0662}; }"
+
+is-err = r -> match r { | Sem-Err _ -> True | Sem-Ok _ -> False }
+rce2-cut-ok = match r-rce2 {
+    | Sem-Err msg -> str-contains "L2:" msg and str-contains "scalar" msg and str-contains "cut=True" msg
+    | Sem-Ok _    -> False
+}
+nbsp-diag-ok = match r-nbsp {
+    | Sem-Err msg -> str-contains "U+00A0" msg
+    | Sem-Ok _    -> False
+}
+bidi-diag-ok = match r-bidi {
+    | Sem-Err msg -> str-contains "U+202E" msg
+    | Sem-Ok _    -> False
+}
+
+# 4. Configurable resource bounds (`max-depth`, `max-bytes`) returning clean `Parse-Error`
+deep-g = {
+    ..nix-tokens,
+    list: Qr:token:a{ '[' <list>? ']' },
+}
+mk-deep = (n, pre, post) ->
+    if n <= 0 then pre + post
+    else mk-deep (n - 1, pre + "[", post + "]")
+deep-src = mk-deep (80, "", "")
+depth-kind = match grammar-parse-spans-opts { ..grammar-default-opts, max-depth: 24 } deep-g "list" deep-src {
+    | Err e -> e.kind
+    | Ok _  -> "ok"
+}
+bytes-kind = match grammar-parse-spans-opts { ..grammar-default-opts, max-bytes: 64 } kikko-opts-grammar "top" valid-opts {
+    | Err e -> e.kind
+    | Ok _  -> "ok"
+}
+
+# 5. 1,000-entry Nix attrset parsed zero-copy via `grammar-parse-spans` + `grammar-reduce-spans`
+mk-big = (i, acc) ->
+    if i >= 1000 then acc + "}\n"
+    else mk-big (i + 1, acc + "  k_#{i} = #{i};\n")
+big-nix = mk-big (0, "{\n")
+big-count = match grammar-parse-spans kikko-opts-grammar "top" big-nix {
+    | Ok root -> grammar-reduce-spans {
+        attr-assign: _ -> 1,
+        top: ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
+        attrset: ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
+        attr-entry: ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
+    } (_ -> 0) root
+    | Err _ -> -1
+}
+
+# 6. `kikko-brick.janet` `# --- <section> ---` grammar sharing `nix-tokens`
+brick-grammar = {
+    ..nix-tokens,
+    sec-name: Qr:token:a{ <alnum + [_ . -]>+ },
+    header:   Qr:token:a{ '# --- ' $<name>=<sec-name> ' ---' '\n' },
+    body-ln:  Qr:token:a{ <!before '# --- '> <-[\n\r]>* '\n' },
+    section:  Qr:token:a{ <header> $<body-text>=<body-ln>* },
+    top:      Qr:token:a{ ^ <section>+ $ },
+}
+brick-src = "# --- config.h ---\n#define KIKKO 1\n# --- kikko-bricks.nix ---\n{ enable = true; }\n"
+brick-names = match grammar-parse-spans brick-grammar "top" brick-src {
+    | Ok root -> grammar-reduce-spans {
+        header: ctx -> match map-get "name" ctx.captures {
+            | Some (s, e) -> [str-byte-slice s e brick-src]
+            | None        -> []
+        },
+        section: ctx -> ctx.made |> map-get "header" |> unwrap-or [] |> reduce (a b -> a + b) [],
+        top: ctx -> ctx.made |> map-get "section" |> unwrap-or [] |> reduce (a b -> a + b) [],
+    } (_ -> []) root
+    | Err _ -> []
+}
+
+(
+    r-valid == Sem-Ok "ok",
+    all is-err [
+        r-rce1, r-rce2, r-rce3, r-rce4, r-functor, r-undecl, r-bad-inherit,
+        r-bad-lambda-key, r-bad-lambda-param, r-missing-hasbrick, r-interp,
+        r-crlf, r-nul, r-nbsp, r-bidi, r-arabic-digit,
+    ],
+    rce2-cut-ok,
+    nbsp-diag-ok,
+    bidi-diag-ok,
+    depth-kind,
+    bytes-kind,
+    big-count,
+    brick-names,
+)
+"###;
+
+    // Verify 100% Design 3 purity under `Host::with_strict_effects(true)`
+    let mut host = kikkoscript::Host::new().with_strict_effects(true);
+    let val = host
+        .eval_str(code)
+        .expect("Wave KK-1 Nix security & brick dogfood must typecheck and run purely");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::string("Max-Depth"),
+            Data::string("Input-Too-Large"),
+            Data::Integer(1000),
+            Data::list(vec![
+                Data::string("config.h"),
+                Data::string("kikko-bricks.nix"),
+            ]),
+        ])
+    );
+
+    // Soundness check: spreading an open polymorphic record as RHS mixin in `{ ..a, ..open }` is rejected.
+    let bad_open_spread = r#"
+merge-open = (a, b) -> { ..a, ..b }
+"#;
+    let open_err = kikkoscript::typecheck_with_prelude(Source::source(bad_open_spread))
+        .expect_err("spreading an open polymorphic record as RHS mixin must be rejected");
+    assert!(
+        open_err.to_string().contains("open polymorphic record"),
+        "unexpected error: {}",
+        open_err
+    );
+
+    // Sandbox step-budget cap cannot be raised or caught as recoverable `Err` by untrusted guest.
+    let redos_opts_err = kikkoscript::Host::sandbox(5_000)
+        .eval_str(
+            r#"
+g = { top: Qr{ ^ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' $ } }
+grammar-parse-spans-opts { ..grammar-default-opts, max-steps: 999999999 } g "top" "aaaaaaaaaaaaaaaaaaaaaaaaaac"
+"#,
+        )
+        .expect_err("sandbox step budget exhaustion must remain uncatchable Budget error");
+    assert!(
+        redos_opts_err.to_string().contains("Budget"),
+        "expected uncatchable Budget error, got: {}",
+        redos_opts_err
+    );
+}
