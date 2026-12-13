@@ -342,11 +342,23 @@ impl Parser {
 
         // Functional record update & multi-mixin composition:
         // `{ ..base, k1: v1, k2, ... }` or `{ ..base, ..mixin, k1: v1, ... }`
-        if entries.len() >= 2
+        if !self.in_type_expr
+            && entries.len() >= 2
             && is_spread(&entries[0])
             && entries[1..].iter().all(|e| is_record_field(e) || is_spread(e))
         {
-            let mut acc = self.expr(&entries[0][1..], &mut 0, Prec::None)?;
+            let parse_full_entry = |p: &mut Self, slice: &[Spanned<TokenTree>]| -> Result<Spanned<AST>, Syntax> {
+                let mut i = 0;
+                let expr = p.expr(slice, &mut i, Prec::None)?;
+                if i < slice.len() {
+                    return Err(Syntax::error(
+                        "Unexpected trailing token inside record literal entry",
+                        &slice[i].span,
+                    ));
+                }
+                Ok(expr)
+            };
+            let mut acc = parse_full_entry(self, &entries[0][1..])?;
             let mut pending_fields: Vec<(String, Spanned<AST>)> = Vec::new();
             for entry in &entries[1..] {
                 if is_spread(entry) {
@@ -357,7 +369,7 @@ impl Parser {
                             span.clone(),
                         );
                     }
-                    let mixin = self.expr(&entry[1..], &mut 0, Prec::None)?;
+                    let mixin = parse_full_entry(self, &entry[1..])?;
                     let merge_fn = Spanned::new(
                         AST::Base(Base::Builtin(crate::common::data::Builtin::RecordMerge)),
                         entry[0].span.clone(),
@@ -385,7 +397,7 @@ impl Parser {
                         TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
                         _ => unreachable!(),
                     };
-                    let val = self.expr(&entry[2..], &mut 0, Prec::None)?;
+                    let val = parse_full_entry(self, &entry[2..])?;
                     pending_fields.push((key, val));
                 }
             }

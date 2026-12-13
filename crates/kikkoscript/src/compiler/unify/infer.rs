@@ -153,7 +153,7 @@ impl Unifier {
                 Base::RecordUpdate(base, fields) => {
                     let base_ty = self.infer(base, eff)?;
                     let open_row = self.fresh_field_row();
-                    self.unify(&base_ty, &Ty::Record(open_row), &base.span)?;
+                    self.unify(&base_ty, &Ty::Record(open_row.clone()), &base.span)?;
 
                     let mut updated_vals = Vec::with_capacity(fields.len());
                     for (name, val) in fields {
@@ -162,11 +162,11 @@ impl Unifier {
 
                     // Leijen Scoped Labels: `{ ..base, k: v }` extends or shadows
                     // `base`'s row on the outside without requiring `k` to exist
-                    // on `base`, preserving all untouched fields in `tail`
-                    let (mut result_fields, tail) = match self.prune_ty(&base_ty) {
-                        Ty::Record(row) => self.flatten_field_row(&row),
-                        _ => (BTreeMap::new(), Some(self.fresh_field_row_var())),
-                    };
+                    // on `base`, preserving all untouched fields in `tail`.
+                    // Always flatten `open_row` (not `prune_ty(&base_ty)`) so in-module
+                    // `opaque type` aliases unsealed during unification never fall back
+                    // to an unconstrained bogus row variable.
+                    let (mut result_fields, tail) = self.flatten_field_row(&open_row);
                     for (name, val_ty) in updated_vals {
                         result_fields.insert(name, val_ty);
                     }
@@ -2162,20 +2162,14 @@ impl Unifier {
             if let SST::Base(Base::Builtin(Builtin::RecordMerge)) = &inner_fun.item {
                 let lhs_ty = self.infer(lhs, eff)?;
                 let lhs_open = self.fresh_field_row();
-                self.unify(&lhs_ty, &Ty::Record(lhs_open), &lhs.span)?;
+                self.unify(&lhs_ty, &Ty::Record(lhs_open.clone()), &lhs.span)?;
 
                 let rhs_ty = self.infer(arg, eff)?;
                 let rhs_open = self.fresh_field_row();
-                self.unify(&rhs_ty, &Ty::Record(rhs_open), &arg.span)?;
+                self.unify(&rhs_ty, &Ty::Record(rhs_open.clone()), &arg.span)?;
 
-                let (mut merged, lhs_tail) = match self.prune_ty(&lhs_ty) {
-                    Ty::Record(row) => self.flatten_field_row(&row),
-                    _ => (BTreeMap::new(), Some(self.fresh_field_row_var())),
-                };
-                let (rhs_fields, rhs_tail) = match self.prune_ty(&rhs_ty) {
-                    Ty::Record(row) => self.flatten_field_row(&row),
-                    _ => (BTreeMap::new(), Some(self.fresh_field_row_var())),
-                };
+                let (mut merged, lhs_tail) = self.flatten_field_row(&lhs_open);
+                let (rhs_fields, rhs_tail) = self.flatten_field_row(&rhs_open);
                 if rhs_tail.is_some() {
                     return Err(Syntax::error(
                         "Cannot spread an open polymorphic record as a mixin in `{ ..base, ..mixin }` (bind or annotate the mixin record concretely)",

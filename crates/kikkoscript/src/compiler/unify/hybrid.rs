@@ -1531,12 +1531,14 @@ impl Unifier {
             (SST::Base(Base::RecordUpdate(base, fields)), Ty::Record(row)) => {
                 let (exp_fields, exp_tail) = self.flatten_field_row(row);
                 let mut overridden = HashSet::new();
+                let mut extra_fields: BTreeMap<String, Ty> = BTreeMap::new();
                 for (k, v) in fields {
                     overridden.insert(k.as_str());
                     if let Some(exp_v) = exp_fields.get(k) {
                         self.check_expr(v, exp_v, eff)?;
                     } else if exp_tail.is_some() {
-                        let _ = self.infer(v, eff)?;
+                        let v_ty = self.infer(v, eff)?;
+                        extra_fields.insert(k.clone(), v_ty);
                     } else {
                         return Err(Syntax::error(
                             &format!(
@@ -1550,65 +1552,80 @@ impl Unifier {
                 }
                 let base_ty = self.infer(base, eff)?;
                 let open_row = self.fresh_field_row();
-                self.unify(&base_ty, &Ty::Record(open_row), &base.span)?;
-                if let Ty::Record(base_row) = self.prune_ty(&base_ty) {
-                    let (base_fields, base_tail) = self.flatten_field_row(&base_row);
-                    let mut missing_from_base = BTreeMap::new();
-                    for (req_k, exp_v) in &exp_fields {
-                        if overridden.contains(req_k.as_str()) {
-                            continue;
-                        }
-                        if let Some(base_v) = base_fields.get(req_k) {
-                            self.check_subtype(base_v, exp_v, &base.span)?;
-                        } else if base_tail.is_some() {
-                            missing_from_base.insert(req_k.clone(), exp_v.clone());
+                self.unify(&base_ty, &Ty::Record(open_row.clone()), &base.span)?;
+                let (base_fields, base_tail) = self.flatten_field_row(&open_row);
+                let mut missing_from_base = BTreeMap::new();
+                for (req_k, exp_v) in &exp_fields {
+                    if overridden.contains(req_k.as_str()) {
+                        continue;
+                    }
+                    if let Some(base_v) = base_fields.get(req_k) {
+                        self.check_subtype(base_v, exp_v, &base.span)?;
+                    } else if base_tail.is_some() {
+                        missing_from_base.insert(req_k.clone(), exp_v.clone());
+                    } else {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Record update is missing required field `{}`",
+                                req_k
+                            ),
+                            &expr.span,
+                        ));
+                    }
+                }
+                let mut remaining_base_tail = base_tail;
+                if !missing_from_base.is_empty() {
+                    if let Some(bt) = base_tail {
+                        let next_tail = if exp_tail.is_some() {
+                            Some(self.fresh_field_row_var())
                         } else {
+                            None
+                        };
+                        self.unify_field_row(
+                            &FieldRow::Var(bt),
+                            &FieldRow::from_fields(missing_from_base, next_tail),
+                            false,
+                            &base.span,
+                        )?;
+                        remaining_base_tail = next_tail;
+                    }
+                } else if exp_tail.is_none() {
+                    if let Some(bt) = base_tail {
+                        self.unify_field_row(
+                            &FieldRow::Var(bt),
+                            &FieldRow::Empty,
+                            false,
+                            &base.span,
+                        )?;
+                    }
+                }
+                if let Some(et) = exp_tail {
+                    // Soundness: unify ALL untouched extra base fields, extra
+                    // updated fields, and remaining base row tail against `exp_tail`
+                    // (enforcing homogeneous grammar rows, lacks, and Skolem rows).
+                    for (k, v_ty) in &base_fields {
+                        if !exp_fields.contains_key(k) && !overridden.contains(k.as_str()) {
+                            extra_fields.insert(k.clone(), v_ty.clone());
+                        }
+                    }
+                    self.unify_field_row(
+                        &FieldRow::Var(et),
+                        &FieldRow::from_fields(extra_fields, remaining_base_tail),
+                        false,
+                        &expr.span,
+                    )?;
+                } else {
+                    for k in base_fields.keys() {
+                        if !exp_fields.contains_key(k) {
                             return Err(Syntax::error(
                                 &format!(
-                                    "Record update is missing required field `{}`",
-                                    req_k
+                                    "Record `{}` has unexpected extra field `{}` (expected `{}`)",
+                                    self.resolve_ty(&base_ty),
+                                    k,
+                                    self.resolve_ty(&exp)
                                 ),
-                                &expr.span,
+                                &base.span,
                             ));
-                        }
-                    }
-                    if !missing_from_base.is_empty() {
-                        if let Some(bt) = base_tail {
-                            let next_tail = if exp_tail.is_some() {
-                                Some(self.fresh_field_row_var())
-                            } else {
-                                None
-                            };
-                            self.unify_field_row(
-                                &FieldRow::Var(bt),
-                                &FieldRow::from_fields(missing_from_base, next_tail),
-                                false,
-                                &base.span,
-                            )?;
-                        }
-                    } else if exp_tail.is_none() {
-                        if let Some(bt) = base_tail {
-                            self.unify_field_row(
-                                &FieldRow::Var(bt),
-                                &FieldRow::Empty,
-                                false,
-                                &base.span,
-                            )?;
-                        }
-                    }
-                    if exp_tail.is_none() {
-                        for k in base_fields.keys() {
-                            if !exp_fields.contains_key(k) {
-                                return Err(Syntax::error(
-                                    &format!(
-                                        "Record `{}` has unexpected extra field `{}` (expected `{}`)",
-                                        self.resolve_ty(&base_ty),
-                                        k,
-                                        self.resolve_ty(&exp)
-                                    ),
-                                    &base.span,
-                                ));
-                            }
                         }
                     }
                 }
@@ -1718,6 +1735,10 @@ impl Unifier {
                         &inner_fun.item,
                         SST::Base(Base::Builtin(Builtin::RecordToMap | Builtin::RecordMerge))
                             | SST::Base(Base::Label(_, _))
+                    ) || matches!(
+                        &inner_fun.item,
+                        SST::Base(Base::Call(grand_fun, _))
+                            if matches!(&grand_fun.item, SST::Base(Base::Builtin(Builtin::RecordMerge)))
                     ) {
                         break;
                     }

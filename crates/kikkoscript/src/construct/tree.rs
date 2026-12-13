@@ -586,6 +586,22 @@ impl Pattern<SharedSymbol> {
                     span,
                 ));
             }
+            AST::Base(Base::Call(inner, _))
+                if matches!(
+                    &inner.item,
+                    AST::Base(Base::Call(f, _))
+                        if matches!(
+                            &f.item,
+                            AST::Base(Base::Builtin(crate::common::data::Builtin::RecordMerge))
+                        )
+                ) =>
+            {
+                return Err((
+                    "Record spread composition `{ ..a, ..b }` is only valid in expressions, not patterns"
+                        .into(),
+                    span,
+                ));
+            }
             AST::Base(Base::Block(exprs)) if !exprs.is_empty() => {
                 // Shorthand record-pattern punning: `{ target, amount }` or `{ target }`.
                 // Blocks are never otherwise valid patterns, so bare identifiers inside

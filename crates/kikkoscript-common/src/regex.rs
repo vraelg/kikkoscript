@@ -144,9 +144,14 @@ impl BuiltinClass {
         !matches!(self, BuiltinClass::Ws | BuiltinClass::Ident)
     }
 
-    fn matches_char(self, ch: char, ascii: bool) -> bool {
+    fn matches_char(self, ch: char, ignore_case: bool, ascii: bool) -> bool {
+        let eff = if ignore_case && matches!(self, BuiltinClass::Upper | BuiltinClass::Lower) {
+            BuiltinClass::Alpha
+        } else {
+            self
+        };
         if ascii {
-            return match self {
+            return match eff {
                 BuiltinClass::Alpha => ch.is_ascii_alphabetic(),
                 BuiltinClass::Digit => ch.is_ascii_digit(),
                 BuiltinClass::Alnum => ch.is_ascii_alphanumeric(),
@@ -166,7 +171,7 @@ impl BuiltinClass {
                 BuiltinClass::Ws | BuiltinClass::Ident => false,
             };
         }
-        match self {
+        match eff {
             BuiltinClass::Alpha => ch.is_alphabetic(),
             BuiltinClass::Digit => ch.is_ascii_digit(),
             BuiltinClass::Alnum => ch.is_alphanumeric(),
@@ -221,9 +226,26 @@ impl CharSet {
                                 (l >= lo && l <= hi) || (u >= lo && u <= hi)
                             })
                     } else {
+                        // Single-char case folding only (consistent with `eq_char`;
+                        // prevents multi-char expansions like `'ß'` -> `"SS"` or
+                        // `'ﬁ'` -> `"FI"` from matching ASCII `<[A..Z]>` ranges).
+                        let single_lo = {
+                            let mut it = ch.to_lowercase();
+                            match (it.next(), it.next()) {
+                                (Some(c), None) => Some(c),
+                                _ => None,
+                            }
+                        };
+                        let single_hi = {
+                            let mut it = ch.to_uppercase();
+                            match (it.next(), it.next()) {
+                                (Some(c), None) => Some(c),
+                                _ => None,
+                            }
+                        };
                         (ch >= lo && ch <= hi)
-                            || ch.to_lowercase().any(|c| c >= lo && c <= hi)
-                            || ch.to_uppercase().any(|c| c >= lo && c <= hi)
+                            || single_lo.is_some_and(|c| c >= lo && c <= hi)
+                            || single_hi.is_some_and(|c| c >= lo && c <= hi)
                     }
                 } else {
                     ch >= lo && ch <= hi
@@ -260,7 +282,7 @@ impl CompositeCharClass {
         let mut acc = false;
         for (is_add, atom) in &self.terms {
             let hit = match atom {
-                CharAtom::Builtin(cls) => cls.matches_char(ch, ascii),
+                CharAtom::Builtin(cls) => cls.matches_char(ch, ignore_case, ascii),
                 CharAtom::Set(set) => set.matches(ch, ignore_case, ascii),
             };
             if *is_add {
@@ -309,7 +331,12 @@ pub enum RxNode {
     Literal(String),
     AnyChar,
     Anchor(Anchor),
+    /// Named angle-bracket builtin (`<digit>`, `<ident>`, `<ws>`, etc.) —
+    /// overridable by a same-named rule in a record grammar.
     Builtin(BuiltinClass),
+    /// Backslash character-class escape (`\d`, `\w`, `\s`, `\h`, `\v`) —
+    /// never hijacked by user grammar rules of the same name.
+    CharBuiltin(BuiltinClass),
     NegBuiltin(BuiltinClass),
     Class(CharSet),
     CompositeClass(CompositeCharClass),
@@ -348,6 +375,9 @@ pub enum RxNode {
         /// Optional Raku separator (`%` / `%%`).
         sep: Option<Box<RxNode>>,
         trailing_sep: bool,
+        /// Precomputed at compile time so `match_quant_with_k` never walks ASTs.
+        body_backtracks: bool,
+        sep_backtracks: bool,
     },
     PosCapture(Box<RxNode>),
     NamedCapture(String, Box<RxNode>),
@@ -413,31 +443,73 @@ pub struct SpanNode {
     pub children: Vec<SpanNode>,
 }
 
-impl SpanNode {
-    /// Materializes string slices from `input` once after a parse commits.
-    pub fn materialize(self, input: &str) -> ParseNode {
-        let text = input
-            .get(self.start..self.end)
-            .unwrap_or("")
-            .to_string();
-        let captures = self
-            .captures
-            .into_iter()
-            .map(|(k, (s, e))| (k, input.get(s..e).unwrap_or("").to_string()))
-            .collect();
-        let children = self
-            .children
-            .into_iter()
-            .map(|c| c.materialize(input))
-            .collect();
-        ParseNode {
-            rule: self.rule,
-            text,
-            start: self.start,
-            end: self.end,
-            captures,
-            children,
+impl Drop for SpanNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
         }
+        let mut stack = core::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.extend(core::mem::take(&mut node.children));
+        }
+    }
+}
+
+impl SpanNode {
+    /// Iterative post-order materialization of string slices from `input`
+    /// (zero Rust stack recursion, safe on deep CSTs).
+    pub fn materialize(self, input: &str) -> ParseNode {
+        struct Frame {
+            rule: String,
+            start: usize,
+            end: usize,
+            captures: BTreeMap<String, (usize, usize)>,
+            pending: Vec<SpanNode>,
+            built: Vec<ParseNode>,
+        }
+        let make_frame = |mut node: SpanNode| {
+            let mut kids = core::mem::take(&mut node.children);
+            kids.reverse();
+            Frame {
+                rule: core::mem::take(&mut node.rule),
+                start: node.start,
+                end: node.end,
+                captures: core::mem::take(&mut node.captures),
+                pending: kids,
+                built: Vec::new(),
+            }
+        };
+        let mut stack = vec![make_frame(self)];
+        while let Some(top) = stack.last_mut() {
+            if let Some(child) = top.pending.pop() {
+                stack.push(make_frame(child));
+                continue;
+            }
+            let frame = stack.pop().unwrap();
+            let text = input
+                .get(frame.start..frame.end)
+                .unwrap_or("")
+                .to_string();
+            let captures = frame
+                .captures
+                .into_iter()
+                .map(|(k, (s, e))| (k, input.get(s..e).unwrap_or("").to_string()))
+                .collect();
+            let built = ParseNode {
+                rule: frame.rule,
+                text,
+                start: frame.start,
+                end: frame.end,
+                captures,
+                children: frame.built,
+            };
+            if let Some(parent) = stack.last_mut() {
+                parent.built.push(built);
+            } else {
+                return built;
+            }
+        }
+        unreachable!("SpanNode::materialize stack starts with root")
     }
 }
 
@@ -453,6 +525,18 @@ pub struct ParseNode {
     pub children: Vec<ParseNode>,
 }
 
+impl Drop for ParseNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = core::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.extend(core::mem::take(&mut node.children));
+        }
+    }
+}
+
 /// Resource limits for [`parse_grammar_spans`] / [`parse_grammar_result`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrammarOptions {
@@ -460,8 +544,10 @@ pub struct GrammarOptions {
     pub max_depth: usize,
     /// Maximum matcher step budget (default `5_000_000`).
     pub max_steps: usize,
-    /// Maximum input length in bytes (default `usize::MAX`).
+    /// Maximum input length in bytes (default `16 MiB`, matching `grammar-default-opts`).
     pub max_bytes: usize,
+    /// Maximum internal matcher trail & CST allocation budget in bytes (default `64 MiB`).
+    pub max_alloc_bytes: usize,
 }
 
 impl Default for GrammarOptions {
@@ -469,7 +555,8 @@ impl Default for GrammarOptions {
         GrammarOptions {
             max_depth: DEFAULT_MAX_RULE_DEPTH,
             max_steps: 5_000_000,
-            max_bytes: usize::MAX,
+            max_bytes: 16 * 1024 * 1024,
+            max_alloc_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -605,6 +692,24 @@ fn line_col_at(input: &str, offset: usize) -> (usize, usize) {
     (line, col)
 }
 
+#[inline]
+fn is_invisible_or_bidi(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00A0}'
+                | '\u{061C}'
+                | '\u{200B}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{FEFF}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn format_found_at(input: &str, offset: usize) -> String {
     if offset >= input.len() {
         return "end of input".to_string();
@@ -622,8 +727,10 @@ fn format_found_at(input: &str, offset: usize) -> String {
         '\u{2028}' => "LS (U+2028)".to_string(),
         '\u{2029}' => "PS (U+2029)".to_string(),
         '\u{FEFF}' => "BOM (U+FEFF)".to_string(),
-        c if ('\u{202A}'..='\u{202E}').contains(&c)
-            || ('\u{2066}'..='\u{2069}').contains(&c) =>
+        c if matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) =>
         {
             format!("BiDi override (U+{:04X})", c as u32)
         }
@@ -631,7 +738,7 @@ fn format_found_at(input: &str, offset: usize) -> String {
         _ => {
             let mut snippet = String::new();
             for ch in rest.chars().take(16) {
-                if ch == '\n' || ch == '\r' || ch.is_control() {
+                if is_invisible_or_bidi(ch) {
                     break;
                 }
                 snippet.push(ch);
@@ -676,6 +783,16 @@ impl RegexProgram {
         input: &str,
         step_budget: &mut usize,
     ) -> Result<Option<RegexMatch>, RegexRuntimeError> {
+        self.find_first_bounded(input, step_budget, 64 * 1024 * 1024)
+    }
+
+    /// Searches `input` from the beginning for the first match, respecting `max_alloc_bytes`.
+    pub fn find_first_bounded(
+        &self,
+        input: &str,
+        step_budget: &mut usize,
+        max_alloc_bytes: usize,
+    ) -> Result<Option<RegexMatch>, RegexRuntimeError> {
         let empty = BTreeMap::new();
         let mut pos = 0usize;
         loop {
@@ -685,10 +802,21 @@ impl RegexProgram {
                 self.flags,
                 step_budget,
                 DEFAULT_MAX_RULE_DEPTH,
+                max_alloc_bytes,
                 false,
                 "<regex>",
             );
             if let MatchSignal::Matched(end) = engine.match_top(&self.root, pos)? {
+                let mut total_bytes = end - pos;
+                for (k, s, e) in &engine.cap_trail {
+                    total_bytes = total_bytes.saturating_add(k.len() + (*e - *s) + 48);
+                }
+                for (s, e) in &engine.pos_trail {
+                    total_bytes = total_bytes.saturating_add((*e - *s) + 24);
+                }
+                if total_bytes > max_alloc_bytes {
+                    return Err(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes));
+                }
                 let captures = engine
                     .cap_trail
                     .into_iter()
@@ -720,20 +848,45 @@ impl RegexProgram {
         input: &str,
         step_budget: &mut usize,
     ) -> Result<Vec<RegexMatch>, RegexRuntimeError> {
+        self.find_all_bounded(input, step_budget, usize::MAX)
+    }
+
+    /// Finds all non-overlapping matches in `input`, failing before allocating
+    /// past `max_output_bytes`.
+    pub fn find_all_bounded(
+        &self,
+        input: &str,
+        step_budget: &mut usize,
+        max_output_bytes: usize,
+    ) -> Result<Vec<RegexMatch>, RegexRuntimeError> {
         let empty = BTreeMap::new();
         let mut out = Vec::new();
         let mut pos = 0usize;
+        let mut alloc_used = 0usize;
         while pos <= input.len() {
+            let rem_alloc = max_output_bytes.saturating_sub(alloc_used);
             let mut engine = Matcher::new(
                 input,
                 &empty,
                 self.flags,
                 step_budget,
                 DEFAULT_MAX_RULE_DEPTH,
+                rem_alloc,
                 false,
                 "<regex>",
             );
             if let MatchSignal::Matched(end) = engine.match_top(&self.root, pos)? {
+                let mut item_bytes = (end - pos).saturating_add(128);
+                for (k, s, e) in &engine.cap_trail {
+                    item_bytes = item_bytes.saturating_add(k.len() + (*e - *s) + 48);
+                }
+                for (s, e) in &engine.pos_trail {
+                    item_bytes = item_bytes.saturating_add((*e - *s) + 24);
+                }
+                alloc_used = alloc_used.saturating_add(item_bytes);
+                if alloc_used > max_output_bytes {
+                    return Err(RegexRuntimeError::OutputLimitExceeded(max_output_bytes));
+                }
                 let captures = engine
                     .cap_trail
                     .into_iter()
@@ -791,12 +944,14 @@ impl RegexProgram {
         let mut cursor = 0usize;
         let mut pos = 0usize;
         while pos <= input.len() {
+            let rem_alloc = max_output_bytes.saturating_sub(out.len());
             let mut engine = Matcher::new(
                 input,
                 &empty,
                 self.flags,
                 step_budget,
                 DEFAULT_MAX_RULE_DEPTH,
+                rem_alloc,
                 false,
                 "<regex>",
             );
@@ -839,13 +994,53 @@ impl RegexProgram {
 pub fn check_grammar_left_recursion(
     grammar: &BTreeMap<String, Arc<RegexProgram>>,
 ) -> Result<(), RegexRuntimeError> {
+    let mut budget = 5_000_000usize;
+    check_grammar_left_recursion_budgeted(grammar, &mut budget)
+}
+
+/// Budgeted static left-recursion check charging `step_budget` on every AST node
+/// visit and deduplicating shared `Arc<RegexProgram>` pointers across passes.
+pub fn check_grammar_left_recursion_budgeted(
+    grammar: &BTreeMap<String, Arc<RegexProgram>>,
+    step_budget: &mut usize,
+) -> Result<(), RegexRuntimeError> {
     let defined: BTreeSet<&str> = grammar.keys().map(String::as_str).collect();
+    // Detect whether any subrule call in the grammar passes an empty literal `""`
+    // argument; otherwise `$0` is treated as non-nullable for recursive delimiters.
+    let mut has_empty_arg = false;
+    let mut seen_ptrs: BTreeSet<usize> = BTreeSet::new();
+    for prog in grammar.values() {
+        let ptr = Arc::as_ptr(prog) as usize;
+        if seen_ptrs.insert(ptr) && node_has_empty_arg(&prog.root, step_budget)? {
+            has_empty_arg = true;
+            break;
+        }
+    }
+
     let mut nullable: BTreeSet<String> = BTreeSet::new();
-    // Bounded fixed-point nullability over grammar rules.
+    // Bounded fixed-point nullability over grammar rules with per-pass Arc dedup.
     for _ in 0..=grammar.len() {
         let mut changed = false;
+        let mut pass_cache: BTreeMap<usize, bool> = BTreeMap::new();
         for (name, prog) in grammar {
-            if !nullable.contains(name) && node_nullable(&prog.root, &nullable, &defined) {
+            if nullable.contains(name) {
+                continue;
+            }
+            let ptr = Arc::as_ptr(prog) as usize;
+            let is_null = if let Some(&cached) = pass_cache.get(&ptr) {
+                cached
+            } else {
+                let v = node_nullable(
+                    &prog.root,
+                    &nullable,
+                    &defined,
+                    has_empty_arg,
+                    step_budget,
+                )?;
+                pass_cache.insert(ptr, v);
+                v
+            };
+            if is_null {
                 nullable.insert(name.clone());
                 changed = true;
             }
@@ -858,7 +1053,16 @@ pub fn check_grammar_left_recursion(
     let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, prog) in grammar {
         let mut targets = BTreeSet::new();
-        collect_left_calls(&prog.root, &nullable, &defined, &mut targets);
+        collect_left_calls(
+            name,
+            &prog.root,
+            &nullable,
+            &defined,
+            has_empty_arg,
+            None,
+            &mut targets,
+            step_budget,
+        )?;
         edges.insert(name.clone(), targets.into_iter().collect());
     }
 
@@ -879,6 +1083,10 @@ pub fn check_grammar_left_recursion(
         frames.push((start, 0));
 
         while let Some((node, next_idx)) = frames.last_mut() {
+            if *step_budget == 0 {
+                return Err(RegexRuntimeError::StepBudgetExceeded);
+            }
+            *step_budget -= 1;
             let cur_node = *node;
             let idx = *next_idx;
             let nexts = edges.get(cur_node);
@@ -908,19 +1116,58 @@ pub fn check_grammar_left_recursion(
     Ok(())
 }
 
+fn charge_static_step(step_budget: &mut usize) -> Result<(), RegexRuntimeError> {
+    if *step_budget == 0 {
+        return Err(RegexRuntimeError::StepBudgetExceeded);
+    }
+    *step_budget -= 1;
+    Ok(())
+}
+
+fn node_has_empty_arg(node: &RxNode, step_budget: &mut usize) -> Result<bool, RegexRuntimeError> {
+    charge_static_step(step_budget)?;
+    Ok(match node {
+        RxNode::Subrule { args, .. } => args
+            .iter()
+            .any(|a| matches!(a, RuleArg::Lit(s) if s.is_empty())),
+        RxNode::Seq(xs) | RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => {
+            for x in xs {
+                if node_has_empty_arg(x, step_budget)? {
+                    return Ok(true);
+                }
+            }
+            false
+        }
+        RxNode::Quant { body, sep, .. } => {
+            node_has_empty_arg(body, step_budget)?
+                || match sep {
+                    Some(s) => node_has_empty_arg(s, step_budget)?,
+                    None => false,
+                }
+        }
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::Lookahead { body: inner, .. } => node_has_empty_arg(inner, step_budget)?,
+        _ => false,
+    })
+}
+
 fn node_nullable(
     node: &RxNode,
     nullable_rules: &BTreeSet<String>,
     defined_rules: &BTreeSet<&str>,
-) -> bool {
-    match node {
+    has_empty_arg: bool,
+    step_budget: &mut usize,
+) -> Result<bool, RegexRuntimeError> {
+    charge_static_step(step_budget)?;
+    Ok(match node {
         RxNode::Empty
         | RxNode::Anchor(_)
         | RxNode::Commit
         | RxNode::CommitRule
         | RxNode::Lookahead { .. }
-        | RxNode::ParamRef(_)
         | RxNode::ParamEq { .. } => true,
+        RxNode::ParamRef(_) => has_empty_arg,
         RxNode::Literal(s) => s.is_empty(),
         RxNode::SigSpace | RxNode::Builtin(BuiltinClass::Ws) => {
             if defined_rules.contains("ws") {
@@ -938,20 +1185,42 @@ fn node_nullable(
             }
         }
         RxNode::AnyChar
+        | RxNode::CharBuiltin(_)
         | RxNode::NegBuiltin(_)
         | RxNode::Class(_)
         | RxNode::CompositeClass(_) => false,
-        RxNode::Seq(xs) => xs
-            .iter()
-            .all(|x| node_nullable(x, nullable_rules, defined_rules)),
-        RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => xs
-            .iter()
-            .any(|x| node_nullable(x, nullable_rules, defined_rules)),
-        RxNode::Quant { body, min, .. } => {
-            *min == 0 || node_nullable(body, nullable_rules, defined_rules)
+        RxNode::Seq(xs) => {
+            for x in xs {
+                if !node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => {
+            for x in xs {
+                if node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                    return Ok(true);
+                }
+            }
+            false
+        }
+        RxNode::Quant { body, min, sep, .. } => {
+            if *min == 0 {
+                true
+            } else if !node_nullable(body, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                false
+            } else if *min >= 2 {
+                match sep {
+                    Some(s) => node_nullable(s, nullable_rules, defined_rules, has_empty_arg, step_budget)?,
+                    None => true,
+                }
+            } else {
+                true
+            }
         }
         RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
-            node_nullable(inner, nullable_rules, defined_rules)
+            node_nullable(inner, nullable_rules, defined_rules, has_empty_arg, step_budget)?
         }
         RxNode::Subrule {
             name,
@@ -959,17 +1228,34 @@ fn node_nullable(
             negated,
             ..
         } => *zero_width || *negated || nullable_rules.contains(name),
-    }
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_left_calls(
+    current_rule: &str,
     node: &RxNode,
     nullable_rules: &BTreeSet<String>,
     defined_rules: &BTreeSet<&str>,
+    has_empty_arg: bool,
+    param_guard: Option<(usize, &str)>,
     out: &mut BTreeSet<String>,
-) {
+    step_budget: &mut usize,
+) -> Result<(), RegexRuntimeError> {
+    charge_static_step(step_budget)?;
     match node {
-        RxNode::Subrule { name, .. } => {
+        RxNode::Subrule { name, args, .. } => {
+            // Skip terminating parameterized mode transitions such as
+            // `<?eq($0, 'a')> <val('b')>` where the called arg differs from the guard.
+            if name == current_rule {
+                if let Some((idx, expected)) = param_guard {
+                    if let Some(RuleArg::Lit(arg_lit)) = args.get(idx) {
+                        if arg_lit.as_str() != expected {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             if defined_rules.contains(name.as_str()) {
                 out.insert(name.clone());
             }
@@ -986,34 +1272,101 @@ fn collect_left_calls(
             }
         }
         RxNode::Lookahead { body, .. } => {
-            collect_left_calls(body, nullable_rules, defined_rules, out);
+            collect_left_calls(
+                current_rule,
+                body,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                param_guard,
+                out,
+                step_budget,
+            )?;
         }
         RxNode::Seq(xs) => {
+            let mut active_guard = param_guard;
             for x in xs {
-                collect_left_calls(x, nullable_rules, defined_rules, out);
-                if !node_nullable(x, nullable_rules, defined_rules) {
+                if let RxNode::ParamEq {
+                    index,
+                    value,
+                    positive: true,
+                } = x
+                {
+                    active_guard = Some((*index, value.as_str()));
+                }
+                collect_left_calls(
+                    current_rule,
+                    x,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    active_guard,
+                    out,
+                    step_budget,
+                )?;
+                if !node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
                     break;
                 }
             }
         }
         RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => {
             for x in xs {
-                collect_left_calls(x, nullable_rules, defined_rules, out);
+                collect_left_calls(
+                    current_rule,
+                    x,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    param_guard,
+                    out,
+                    step_budget,
+                )?;
             }
         }
-        RxNode::Quant { body, sep, .. } => {
-            collect_left_calls(body, nullable_rules, defined_rules, out);
-            if node_nullable(body, nullable_rules, defined_rules) {
+        RxNode::Quant { body, max, sep, .. } => {
+            if *max == Some(0) {
+                return Ok(());
+            }
+            collect_left_calls(
+                current_rule,
+                body,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                param_guard,
+                out,
+                step_budget,
+            )?;
+            if node_nullable(body, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
                 if let Some(s) = sep {
-                    collect_left_calls(s, nullable_rules, defined_rules, out);
+                    collect_left_calls(
+                        current_rule,
+                        s,
+                        nullable_rules,
+                        defined_rules,
+                        has_empty_arg,
+                        param_guard,
+                        out,
+                        step_budget,
+                    )?;
                 }
             }
         }
         RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
-            collect_left_calls(inner, nullable_rules, defined_rules, out);
+            collect_left_calls(
+                current_rule,
+                inner,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                param_guard,
+                out,
+                step_budget,
+            )?;
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Parses `input` against a composable record grammar starting at `start_rule`
@@ -1049,13 +1402,26 @@ pub fn parse_grammar_spans(
         );
     }
 
-    if let Err(err) = check_grammar_left_recursion(grammar) {
+    // Enforce the stricter of caller's `options.max_steps` and fiber's remaining `step_budget`
+    // BEFORE running static left-recursion analysis (blocking unbudgeted CPU DoS).
+    let initial_outer = *step_budget;
+    let mut effective_budget = initial_outer.min(options.max_steps);
+
+    if let Err(err) = check_grammar_left_recursion_budgeted(grammar, &mut effective_budget) {
+        let consumed = initial_outer
+            .min(options.max_steps)
+            .saturating_sub(effective_budget);
+        *step_budget = initial_outer.saturating_sub(consumed);
         return (
             Err(runtime_err_to_parse_error(&err, start_rule, input, 0)),
             Vec::new(),
         );
     }
     let Some(root_prog) = grammar.get(start_rule) else {
+        let consumed = initial_outer
+            .min(options.max_steps)
+            .saturating_sub(effective_budget);
+        *step_budget = initial_outer.saturating_sub(consumed);
         let err = RegexRuntimeError::MissingRule(start_rule.to_string());
         return (
             Err(runtime_err_to_parse_error(&err, start_rule, input, 0)),
@@ -1063,16 +1429,13 @@ pub fn parse_grammar_spans(
         );
     };
 
-    // Enforce the stricter of caller's `options.max_steps` and fiber's remaining `step_budget`.
-    let initial_outer = *step_budget;
-    let mut effective_budget = initial_outer.min(options.max_steps);
-
     let mut matcher = Matcher::new(
         input,
         grammar,
         root_prog.flags,
         &mut effective_budget,
         options.max_depth.max(1),
+        options.max_alloc_bytes,
         record_trace,
         start_rule,
     );
@@ -1163,12 +1526,16 @@ fn runtime_err_to_parse_error(
         RegexRuntimeError::MissingRule(_) => "Missing-Rule",
         RegexRuntimeError::LeftRecursion(_) => "Left-Recursion",
     };
+    let rule = match err {
+        RegexRuntimeError::MissingRule(r) => r.clone(),
+        _ => start_rule.to_string(),
+    };
     ParseError {
         kind,
         offset,
         line,
         col,
-        rule: start_rule.to_string(),
+        rule,
         expected: Vec::new(),
         found: format_found_at(input, offset),
         committed: false,
@@ -1186,22 +1553,31 @@ pub fn parse_grammar(
     step_budget: &mut usize,
     record_trace: bool,
 ) -> Result<(Option<ParseNode>, Vec<TraceEvent>), RegexRuntimeError> {
-    check_grammar_left_recursion(grammar)?;
-    if !grammar.contains_key(start_rule) {
-        return Err(RegexRuntimeError::MissingRule(start_rule.to_string()));
-    }
     let opts = GrammarOptions {
         max_depth: DEFAULT_MAX_RULE_DEPTH,
         max_steps: *step_budget,
         max_bytes: usize::MAX,
+        max_alloc_bytes: 64 * 1024 * 1024,
     };
     let (res, trace) = parse_grammar_spans(grammar, start_rule, input, opts, step_budget, record_trace);
     match res {
         Ok(span_node) => Ok((Some(span_node.materialize(input)), trace)),
         Err(err) => match err.kind {
             "Step-Budget" => Err(RegexRuntimeError::StepBudgetExceeded),
+            "Output-Limit" => Err(RegexRuntimeError::OutputLimitExceeded(opts.max_alloc_bytes)),
             "Max-Depth" => Err(RegexRuntimeError::MaxDepthExceeded),
-            "Missing-Rule" => Err(RegexRuntimeError::MissingRule(start_rule.to_string())),
+            "Missing-Rule" => Err(RegexRuntimeError::MissingRule(err.rule)),
+            "Left-Recursion" => {
+                // Re-extract cycle list from formatted message cleanly.
+                let cycle = err
+                    .message
+                    .strip_prefix("Left-recursive grammar cycle detected: ")
+                    .unwrap_or(&err.message)
+                    .split(" -> ")
+                    .map(str::to_string)
+                    .collect();
+                Err(RegexRuntimeError::LeftRecursion(cycle))
+            }
             _ => Ok((None, trace)),
         },
     }
@@ -1405,6 +1781,10 @@ impl<'a> RxParser<'a> {
             (None, false)
         };
 
+        let body_backtracks = node_has_internal_backtracking(&atom);
+        let sep_backtracks = sep
+            .as_deref()
+            .is_some_and(node_has_internal_backtracking);
         Ok(RxNode::Quant {
             body: Box::new(atom),
             min,
@@ -1412,6 +1792,8 @@ impl<'a> RxParser<'a> {
             mode,
             sep,
             trailing_sep,
+            body_backtracks,
+            sep_backtracks,
         })
     }
 
@@ -1634,15 +2016,15 @@ impl<'a> RxParser<'a> {
             return Err("Trailing backslash in regex".to_string());
         };
         Ok(match c {
-            'd' => RxNode::Builtin(BuiltinClass::Digit),
+            'd' => RxNode::CharBuiltin(BuiltinClass::Digit),
             'D' => RxNode::NegBuiltin(BuiltinClass::Digit),
-            'w' => RxNode::Builtin(BuiltinClass::Word),
+            'w' => RxNode::CharBuiltin(BuiltinClass::Word),
             'W' => RxNode::NegBuiltin(BuiltinClass::Word),
-            's' => RxNode::Builtin(BuiltinClass::Space),
+            's' => RxNode::CharBuiltin(BuiltinClass::Space),
             'S' => RxNode::NegBuiltin(BuiltinClass::Space),
-            'h' => RxNode::Builtin(BuiltinClass::HSpace),
+            'h' => RxNode::CharBuiltin(BuiltinClass::HSpace),
             'H' => RxNode::NegBuiltin(BuiltinClass::HSpace),
-            'v' => RxNode::Builtin(BuiltinClass::VSpace),
+            'v' => RxNode::CharBuiltin(BuiltinClass::VSpace),
             'V' => RxNode::NegBuiltin(BuiltinClass::VSpace),
             'b' => RxNode::Anchor(Anchor::WordBoundary),
             'n' => RxNode::Literal("\n".to_string()),
@@ -1847,10 +2229,31 @@ impl<'a> RxParser<'a> {
             return self.finish_char_class(negated, CharAtom::Set(first));
         }
 
-        // Named built-in class or grammar subrule `<ident>`, `<digit>`, `<alpha + [_]>`, `<val('lambda')>`
+        // Named built-in class or grammar subrule `<ident>`, `<digit>`, `<alpha + [_]>`, `<alpha-[a]>`, `<val('lambda')>`
         let start = self.pos;
         while let Some(c) = self.peek() {
-            if c.is_alphanumeric() || c == '_' || c == '-' {
+            if c == '-' {
+                // Stop before `-` when the prefix is already a single-char builtin
+                // and `-` introduces composite class subtraction (e.g., `<alpha-[a]>` or `<alnum-digit>`).
+                let prefix = &self.src[start..self.pos];
+                if BuiltinClass::from_name(prefix).is_some_and(BuiltinClass::is_single_char) {
+                    let after_dash = &self.src[self.pos + 1..];
+                    if after_dash.starts_with('[')
+                        || after_dash.starts_with(|ch: char| ch.is_whitespace())
+                        || after_dash.starts_with(|ch: char| ch.is_ascii_alphabetic())
+                            && BuiltinClass::from_name(
+                                after_dash
+                                    .split(|ch: char| !ch.is_ascii_alphanumeric())
+                                    .next()
+                                    .unwrap_or(""),
+                            )
+                            .is_some_and(BuiltinClass::is_single_char)
+                    {
+                        break;
+                    }
+                }
+                self.bump();
+            } else if c.is_alphanumeric() || c == '_' {
                 self.bump();
             } else {
                 break;
@@ -1988,7 +2391,7 @@ impl<'a> RxParser<'a> {
             } else {
                 let start = self.pos;
                 while let Some(c) = self.peek() {
-                    if c.is_alphanumeric() || c == '_' || c == '-' {
+                    if c.is_alphanumeric() || c == '_' {
                         self.bump();
                     } else {
                         break;
@@ -2065,6 +2468,9 @@ impl<'a> RxParser<'a> {
                         break;
                     }
                 }
+                if self.peek() == Some(']') {
+                    return Err("Missing range end before `]` in character class".to_string());
+                }
                 let end = self.parse_class_char()?;
                 if end < first {
                     return Err(format!(
@@ -2135,12 +2541,20 @@ enum MatchSignal {
     CutRule,
 }
 
+/// Hard ceiling on cumulative CPS recursion frames inside `Matcher` so neither
+/// flat `Seq`s nor nested compound quantifiers can ever overflow the Rust stack
+/// (even on 2 MiB unoptimized debug thread stacks).
+const MAX_CPS_DEPTH: usize = 128;
+
 /// Declarative prefix score for Raku S05 Longest-Token Matching (`|`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LtmScore {
     decl_len: usize,
     lit_prefix: usize,
     still_lit: bool,
+    /// `true` once probing hits a procedural barrier (`::`, `:::`, lazy quant,
+    /// `||`, or a backtracking sub-construct) so outer `Seq` probing stops here.
+    terminated: bool,
 }
 
 impl LtmScore {
@@ -2149,11 +2563,31 @@ impl LtmScore {
             decl_len: 0,
             lit_prefix: 0,
             still_lit: true,
+            terminated: false,
         }
     }
 
     fn key(self) -> (usize, usize) {
         (self.decl_len, self.lit_prefix)
+    }
+}
+
+/// Precomputed at compile time on `RxNode::Quant` and used by `match_seq_with_k`
+/// so matching never walks ASTs dynamically.
+fn node_has_internal_backtracking(node: &RxNode) -> bool {
+    match node {
+        RxNode::AltOrdered(_) | RxNode::AltLongest(_) => true,
+        RxNode::Quant {
+            mode,
+            body_backtracks,
+            sep_backtracks,
+            ..
+        } => *mode != QuantMode::Ratchet || *body_backtracks || *sep_backtracks,
+        RxNode::Seq(xs) => xs.iter().any(node_has_internal_backtracking),
+        RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
+            node_has_internal_backtracking(inner)
+        }
+        _ => false,
     }
 }
 
@@ -2171,7 +2605,7 @@ fn describe_expected_atom(node: &RxNode) -> Option<String> {
             }
             .to_string(),
         ),
-        RxNode::Builtin(c) => Some(format!("<{}>", builtin_class_name(*c))),
+        RxNode::Builtin(c) | RxNode::CharBuiltin(c) => Some(format!("<{}>", builtin_class_name(*c))),
         RxNode::NegBuiltin(c) => Some(format!("<-{}>", builtin_class_name(*c))),
         RxNode::Class(cs) => {
             if cs.negated {
@@ -2224,6 +2658,11 @@ struct Matcher<'a> {
     flags: RegexFlags,
     step_budget: &'a mut usize,
     max_depth: usize,
+    /// Cumulative CPS call depth guard preventing Rust stack overflow.
+    cps_depth: usize,
+    /// Hard byte budget bounding trail, checkpoint, and trace allocations.
+    alloc_budget: usize,
+    alloc_used: usize,
     record_trace: bool,
     trace: Vec<TraceEvent>,
     /// Flat zero-copy span trails (rolled back in O(1) via `Mark`).
@@ -2239,18 +2678,20 @@ struct Matcher<'a> {
     furthest_expected: Vec<String>,
     /// Highest committed (`::` / `:::`) failure, taking precedence over non-committed misses.
     committed_fail: Option<(usize, String, Vec<String>)>,
-    /// Non-zero inside negative lookahead (`<!before>` / `<!rule>`) so rejected
-    /// negative patterns never pollute expected tokens.
+    /// Non-zero inside negative lookahead (`<!before>` / `<!rule>`) or `<ws>` so
+    /// rejected speculative probes never pollute expected tokens or committed cuts.
     suppress_failures: usize,
 }
 
 impl<'a> Matcher<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         input: &'a str,
         grammar: &'a BTreeMap<String, Arc<RegexProgram>>,
         flags: RegexFlags,
         step_budget: &'a mut usize,
         max_depth: usize,
+        alloc_budget: usize,
         record_trace: bool,
         start_rule: &str,
     ) -> Self {
@@ -2260,6 +2701,9 @@ impl<'a> Matcher<'a> {
             flags,
             step_budget,
             max_depth,
+            cps_depth: 0,
+            alloc_budget,
+            alloc_used: 0,
             record_trace,
             trace: Vec::new(),
             cap_trail: Vec::new(),
@@ -2273,6 +2717,55 @@ impl<'a> Matcher<'a> {
             committed_fail: None,
             suppress_failures: 0,
         }
+    }
+
+    #[inline]
+    fn charge_alloc(&mut self, bytes: usize) -> Result<(), RegexRuntimeError> {
+        let next = self.alloc_used.saturating_add(bytes);
+        if next > self.alloc_budget {
+            return Err(RegexRuntimeError::OutputLimitExceeded(self.alloc_budget));
+        }
+        self.alloc_used = next;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_cap(&mut self, name: String, start: usize, end: usize) -> Result<(), RegexRuntimeError> {
+        self.charge_alloc(name.len().saturating_add(48))?;
+        self.cap_trail.push((name, start, end));
+        Ok(())
+    }
+
+    #[inline]
+    fn push_pos(&mut self, start: usize, end: usize) -> Result<(), RegexRuntimeError> {
+        self.charge_alloc(24)?;
+        self.pos_trail.push((start, end));
+        Ok(())
+    }
+
+    #[inline]
+    fn push_child(&mut self, node: SpanNode) -> Result<(), RegexRuntimeError> {
+        let est = node
+            .rule
+            .len()
+            .saturating_add(node.captures.len().saturating_mul(48))
+            .saturating_add(128);
+        self.charge_alloc(est)?;
+        self.child_trail.push(node);
+        Ok(())
+    }
+
+    #[inline]
+    fn push_trace(&mut self, ev: TraceEvent) -> Result<(), RegexRuntimeError> {
+        let est = ev
+            .rule
+            .len()
+            .saturating_add(ev.detail.len())
+            .saturating_add(ev.captures.len().saturating_mul(48))
+            .saturating_add(96);
+        self.charge_alloc(est)?;
+        self.trace.push(ev);
+        Ok(())
     }
 
     #[inline]
@@ -2340,12 +2833,11 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn record_committed_failure(&mut self) {
-        let cand = (
-            self.furthest_pos,
-            self.furthest_rule.clone(),
-            self.furthest_expected.clone(),
-        );
+    fn record_committed_cand(&mut self, pos: usize, rule: String, expected: Vec<String>) {
+        if self.suppress_failures > 0 {
+            return;
+        }
+        let cand = (pos, rule, expected);
         match &self.committed_fail {
             None => self.committed_fail = Some(cand),
             Some((prev_pos, _, _)) if cand.0 >= *prev_pos => self.committed_fail = Some(cand),
@@ -2419,7 +2911,7 @@ impl<'a> Matcher<'a> {
         self.tick()?;
         match node {
             RxNode::Empty | RxNode::Commit | RxNode::CommitRule => Ok(MatchSignal::Matched(pos)),
-            RxNode::Literal(lit) => match self.match_literal(lit, pos) {
+            RxNode::Literal(lit) => match self.match_literal(lit, pos)? {
                 Some(end) => Ok(MatchSignal::Matched(end)),
                 None => {
                     self.note_failure(pos, node);
@@ -2431,7 +2923,7 @@ impl<'a> Matcher<'a> {
                     self.note_failure_desc(pos, format!("${}", idx));
                     return Ok(MatchSignal::Fail);
                 };
-                match self.match_literal(&lit, pos) {
+                match self.match_literal(&lit, pos)? {
                     Some(end) => Ok(MatchSignal::Matched(end)),
                     None => {
                         self.note_failure_desc(pos, format!("'{}'", lit));
@@ -2486,13 +2978,20 @@ impl<'a> Matcher<'a> {
                     }
                 }
             }
+            RxNode::CharBuiltin(cls) => match self.match_builtin(*cls, pos)? {
+                Some(end) => Ok(MatchSignal::Matched(end)),
+                None => {
+                    self.note_failure(pos, node);
+                    Ok(MatchSignal::Fail)
+                }
+            },
             RxNode::NegBuiltin(cls) => {
                 let rest = &self.input[pos..];
                 let Some(ch) = rest.chars().next() else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
-                if !cls.matches_char(ch, self.flags.ascii) {
+                if !cls.matches_char(ch, self.flags.ignore_case, self.flags.ascii) {
                     Ok(MatchSignal::Matched(pos + ch.len_utf8()))
                 } else {
                     self.note_failure(pos, node);
@@ -2527,6 +3026,7 @@ impl<'a> Matcher<'a> {
             }
             RxNode::Lookahead { positive, body } => {
                 let m = self.mark();
+                let saved_committed = self.committed_fail.clone();
                 if !*positive {
                     self.suppress_failures += 1;
                 }
@@ -2535,6 +3035,7 @@ impl<'a> Matcher<'a> {
                     self.suppress_failures -= 1;
                 }
                 self.rewind(m);
+                self.committed_fail = saved_committed;
                 let sig = res?;
                 let matched = matches!(sig, MatchSignal::Matched(_));
                 if matched == *positive {
@@ -2560,6 +3061,8 @@ impl<'a> Matcher<'a> {
                 mode,
                 sep,
                 trailing_sep,
+                body_backtracks,
+                sep_backtracks,
             } => self.match_quant_with_k(
                 body,
                 *min,
@@ -2567,6 +3070,8 @@ impl<'a> Matcher<'a> {
                 *mode,
                 sep.as_deref(),
                 *trailing_sep,
+                *body_backtracks,
+                *sep_backtracks,
                 pos,
                 depth,
                 &mut |_, end| Ok(MatchSignal::Matched(end)),
@@ -2575,7 +3080,7 @@ impl<'a> Matcher<'a> {
                 let m = self.mark();
                 match self.match_node(inner, pos, depth)? {
                     MatchSignal::Matched(end) => {
-                        self.pos_trail.push((pos, end));
+                        self.push_pos(pos, end)?;
                         Ok(MatchSignal::Matched(end))
                     }
                     other => {
@@ -2588,7 +3093,7 @@ impl<'a> Matcher<'a> {
                 let m = self.mark();
                 match self.match_node(inner, pos, depth)? {
                     MatchSignal::Matched(end) => {
-                        self.cap_trail.push((name.clone(), pos, end));
+                        self.push_cap(name.clone(), pos, end)?;
                         Ok(MatchSignal::Matched(end))
                     }
                     other => {
@@ -2674,7 +3179,7 @@ impl<'a> Matcher<'a> {
         }
 
         if self.record_trace && !silent {
-            self.trace.push(TraceEvent {
+            self.push_trace(TraceEvent {
                 kind: "enter",
                 rule: rule_name.to_string(),
                 depth: depth + 1,
@@ -2682,7 +3187,7 @@ impl<'a> Matcher<'a> {
                 end: pos,
                 detail: prog.source.clone(),
                 captures: BTreeMap::new(),
-            });
+            })?;
         }
 
         let sub_mark = self.mark();
@@ -2691,12 +3196,16 @@ impl<'a> Matcher<'a> {
         let outer_furthest_pos = self.furthest_pos;
         let outer_furthest_rule = core::mem::take(&mut self.furthest_rule);
         let outer_furthest_expected = core::mem::take(&mut self.furthest_expected);
+        let saved_committed = if zero_width {
+            Some(self.committed_fail.clone())
+        } else {
+            None
+        };
         self.furthest_pos = pos;
         self.furthest_rule = rule_name.to_string();
         self.flags = prog.flags;
-        if !eval_args.is_empty() {
-            self.param_stack.push(eval_args);
-        }
+        // Always push a parameter frame (even empty) so `$0` is strictly lexically scoped.
+        self.param_stack.push(eval_args);
         if negated {
             self.suppress_failures += 1;
         }
@@ -2706,9 +3215,7 @@ impl<'a> Matcher<'a> {
         if negated {
             self.suppress_failures -= 1;
         }
-        if !args.is_empty() {
-            self.param_stack.pop();
-        }
+        self.param_stack.pop();
         self.flags = prev_flags;
         self.current_rule = prev_rule;
 
@@ -2717,6 +3224,9 @@ impl<'a> Matcher<'a> {
         let sub_furthest_expected =
             core::mem::replace(&mut self.furthest_expected, outer_furthest_expected);
         self.furthest_pos = outer_furthest_pos;
+        if let Some(prev_cf) = saved_committed {
+            self.committed_fail = prev_cf;
+        }
 
         let sig = sub_res?;
 
@@ -2752,6 +3262,9 @@ impl<'a> Matcher<'a> {
                     self.furthest_rule = sub_furthest_rule.clone();
                     self.furthest_expected = sub_furthest_expected.clone();
                 } else if sub_furthest_pos == self.furthest_pos {
+                    if self.furthest_expected.is_empty() && !sub_furthest_rule.is_empty() {
+                        self.furthest_rule = sub_furthest_rule.clone();
+                    }
                     for item in &sub_furthest_expected {
                         if self.furthest_expected.len() < 12
                             && !self.furthest_expected.contains(item)
@@ -2784,7 +3297,7 @@ impl<'a> Matcher<'a> {
                         .iter()
                         .map(|(k, &(s, e))| (k.clone(), self.input[s..e].to_string()))
                         .collect();
-                    self.trace.push(TraceEvent {
+                    self.push_trace(TraceEvent {
                         kind: "match",
                         rule: rule_name.to_string(),
                         depth: depth + 1,
@@ -2792,16 +3305,16 @@ impl<'a> Matcher<'a> {
                         end,
                         detail: self.input[pos..end].to_string(),
                         captures: mat_caps,
-                    });
+                    })?;
                 }
-                self.cap_trail.push((rule_name.to_string(), pos, end));
-                self.child_trail.push(SpanNode {
+                self.push_cap(rule_name.to_string(), pos, end)?;
+                self.push_child(SpanNode {
                     rule: rule_name.to_string(),
                     start: pos,
                     end,
                     captures: sub_caps,
                     children: sub_children,
-                });
+                })?;
                 Ok(MatchSignal::Matched(end))
             }
             MatchSignal::Fail | MatchSignal::CutAlt | MatchSignal::CutRule => {
@@ -2812,7 +3325,7 @@ impl<'a> Matcher<'a> {
                     } else {
                         format!("expected {}", sub_furthest_expected.join(" or "))
                     };
-                    self.trace.push(TraceEvent {
+                    self.push_trace(TraceEvent {
                         kind: "fail",
                         rule: rule_name.to_string(),
                         depth: depth + 1,
@@ -2820,7 +3333,7 @@ impl<'a> Matcher<'a> {
                         end: sub_furthest_pos.max(pos),
                         detail,
                         captures: BTreeMap::new(),
-                    });
+                    })?;
                 }
                 // `:::` cuts the enclosing rule and converts to soft `Fail` for the caller;
                 // `::` inside a subrule also stops at the subrule boundary.
@@ -2839,6 +3352,22 @@ impl<'a> Matcher<'a> {
         k: &mut dyn FnMut(&mut Self, usize) -> Result<MatchSignal, RegexRuntimeError>,
     ) -> Result<MatchSignal, RegexRuntimeError> {
         self.tick()?;
+        if self.cps_depth >= MAX_CPS_DEPTH {
+            return Err(RegexRuntimeError::MaxDepthExceeded);
+        }
+        self.cps_depth += 1;
+        let res = self.match_with_k_inner(node, pos, depth, k);
+        self.cps_depth -= 1;
+        res
+    }
+
+    fn match_with_k_inner(
+        &mut self,
+        node: &RxNode,
+        pos: usize,
+        depth: usize,
+        k: &mut dyn FnMut(&mut Self, usize) -> Result<MatchSignal, RegexRuntimeError>,
+    ) -> Result<MatchSignal, RegexRuntimeError> {
         match node {
             RxNode::Seq(items) => self.match_seq_with_k(items, 0, pos, depth, k),
             RxNode::PosCapture(inner) => {
@@ -2846,7 +3375,7 @@ impl<'a> Matcher<'a> {
                 let m = self.mark();
                 let res = self.match_with_k(inner, pos, depth, &mut |eng, mid| {
                     let cap_mark = eng.mark();
-                    eng.pos_trail.push((start, mid));
+                    eng.push_pos(start, mid)?;
                     let r = k(eng, mid)?;
                     if !matches!(r, MatchSignal::Matched(_)) {
                         eng.rewind(cap_mark);
@@ -2864,7 +3393,7 @@ impl<'a> Matcher<'a> {
                 let m = self.mark();
                 let res = self.match_with_k(inner, pos, depth, &mut |eng, mid| {
                     let cap_mark = eng.mark();
-                    eng.cap_trail.push((name.clone(), start, mid));
+                    eng.push_cap(name.clone(), start, mid)?;
                     let r = k(eng, mid)?;
                     if !matches!(r, MatchSignal::Matched(_)) {
                         eng.rewind(cap_mark);
@@ -2878,10 +3407,25 @@ impl<'a> Matcher<'a> {
             }
             RxNode::AltOrdered(branches) => {
                 let m = self.mark();
+                let saved_committed = self.committed_fail.clone();
                 for b in branches {
-                    match self.match_with_k(b, pos, depth, k)? {
+                    let mut body_matched = false;
+                    let sig = self.match_with_k(b, pos, depth, &mut |eng, mid| {
+                        body_matched = true;
+                        // Branch body succeeded; any earlier abandoned inner cut is superseded.
+                        if eng.committed_fail.as_ref().is_some_and(|(p, _, _)| *p < mid) {
+                            eng.committed_fail = saved_committed.clone();
+                        }
+                        k(eng, mid)
+                    })?;
+                    match sig {
                         MatchSignal::Matched(end) => return Ok(MatchSignal::Matched(end)),
-                        MatchSignal::Fail => self.rewind(m),
+                        MatchSignal::Fail => {
+                            self.rewind(m);
+                            if self.flags.ratchet && body_matched {
+                                return Ok(MatchSignal::Fail);
+                            }
+                        }
                         MatchSignal::CutAlt => {
                             self.rewind(m);
                             return Ok(MatchSignal::Fail);
@@ -2940,7 +3484,7 @@ impl<'a> Matcher<'a> {
                 self.furthest_pos = saved_furthest_pos;
                 self.furthest_rule = saved_furthest_rule;
                 self.furthest_expected = saved_furthest_expected;
-                self.committed_fail = saved_committed;
+                self.committed_fail = saved_committed.clone();
 
                 ranked.sort_by(|a, b| {
                     b.0.cmp(&a.0)
@@ -2951,7 +3495,7 @@ impl<'a> Matcher<'a> {
                 if self.record_trace && ranked.len() > 1 {
                     let (w_decl, w_lit, w_idx) = ranked[0];
                     let caps = self.current_trace_captures();
-                    self.trace.push(TraceEvent {
+                    self.push_trace(TraceEvent {
                         kind: "ltm",
                         rule: "<ltm>".to_string(),
                         depth,
@@ -2965,14 +3509,14 @@ impl<'a> Matcher<'a> {
                             ranked.len() - 1
                         ),
                         captures: caps,
-                    });
+                    })?;
                 }
 
                 let m = self.mark();
                 for (rank_pos, &(_, _, bi)) in ranked.iter().enumerate() {
                     if rank_pos > 0 && self.record_trace {
                         let caps = self.current_trace_captures();
-                        self.trace.push(TraceEvent {
+                        self.push_trace(TraceEvent {
                             kind: "backtrack",
                             rule: "<ltm>".to_string(),
                             depth,
@@ -2980,11 +3524,14 @@ impl<'a> Matcher<'a> {
                             end: pos,
                             detail: format!("try branch #{}", bi),
                             captures: caps,
-                        });
+                        })?;
                     }
                     let mut body_matched = false;
                     let sig = self.match_with_k(&branches[bi], pos, depth, &mut |eng, mid| {
                         body_matched = true;
+                        if eng.committed_fail.as_ref().is_some_and(|(p, _, _)| *p < mid) {
+                            eng.committed_fail = saved_committed.clone();
+                        }
                         k(eng, mid)
                     })?;
                     match sig {
@@ -3014,6 +3561,8 @@ impl<'a> Matcher<'a> {
                 mode,
                 sep,
                 trailing_sep,
+                body_backtracks,
+                sep_backtracks,
             } => self.match_quant_with_k(
                 body,
                 *min,
@@ -3021,6 +3570,8 @@ impl<'a> Matcher<'a> {
                 *mode,
                 sep.as_deref(),
                 *trailing_sep,
+                *body_backtracks,
+                *sep_backtracks,
                 pos,
                 depth,
                 k,
@@ -3056,7 +3607,14 @@ impl<'a> Matcher<'a> {
     ) -> Result<Option<(usize, LtmScore)>, RegexRuntimeError> {
         self.tick()?;
         match node {
-            RxNode::Empty | RxNode::Commit | RxNode::CommitRule => Ok(Some((pos, score))),
+            RxNode::Empty => Ok(Some((pos, score))),
+            RxNode::Commit | RxNode::CommitRule => Ok(Some((
+                pos,
+                LtmScore {
+                    terminated: true,
+                    ..score
+                },
+            ))),
             RxNode::Anchor(anchor) => {
                 if self.check_anchor(*anchor, pos) {
                     Ok(Some((pos, score)))
@@ -3079,10 +3637,12 @@ impl<'a> Matcher<'a> {
             }
             RxNode::Lookahead { positive, body } => {
                 let m = self.mark();
+                let saved_committed = self.committed_fail.clone();
                 self.suppress_failures += 1;
                 let res = self.match_node(body, pos, depth);
                 self.suppress_failures -= 1;
                 self.rewind(m);
+                self.committed_fail = saved_committed;
                 let matched = matches!(res?, MatchSignal::Matched(_));
                 if matched == *positive {
                     Ok(Some((pos, score)))
@@ -3090,7 +3650,7 @@ impl<'a> Matcher<'a> {
                     Ok(None)
                 }
             }
-            RxNode::Literal(lit) => match self.match_literal(lit, pos) {
+            RxNode::Literal(lit) => match self.match_literal(lit, pos)? {
                 Some(end) => {
                     let consumed = end - pos;
                     let mut next_score = score;
@@ -3109,7 +3669,7 @@ impl<'a> Matcher<'a> {
                 let Some(lit) = self.current_param(*idx).map(str::to_string) else {
                     return Ok(None);
                 };
-                match self.match_literal(&lit, pos) {
+                match self.match_literal(&lit, pos)? {
                     Some(end) => {
                         let consumed = end - pos;
                         let mut next_score = score;
@@ -3135,12 +3695,15 @@ impl<'a> Matcher<'a> {
                 let prog = self.grammar.get(name).unwrap().clone();
                 let prev_flags = self.flags;
                 self.flags = prog.flags;
+                self.param_stack.push(Vec::new());
                 let res = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
+                self.param_stack.pop();
                 self.flags = prev_flags;
                 res
             }
             RxNode::AnyChar
             | RxNode::Builtin(_)
+            | RxNode::CharBuiltin(_)
             | RxNode::NegBuiltin(_)
             | RxNode::Class(_)
             | RxNode::CompositeClass(_)
@@ -3157,6 +3720,7 @@ impl<'a> Matcher<'a> {
                                 decl_len: score.decl_len + consumed,
                                 lit_prefix: score.lit_prefix,
                                 still_lit: false,
+                                terminated: score.terminated,
                             },
                         )))
                     }
@@ -3167,10 +3731,26 @@ impl<'a> Matcher<'a> {
                 self.probe_declarative_prefix(inner, pos, depth, score)
             }
             RxNode::Seq(items) => self.probe_seq_declarative(items, 0, pos, depth, score),
-            RxNode::AltLongest(branches) | RxNode::AltOrdered(branches) => {
+            RxNode::AltOrdered(branches) => {
+                // Raku S05: `||` is procedural (first matching branch wins and
+                // terminates the declarative prefix so outer `Seq` probing never
+                // over-scores later branches or drops backtracking alternatives).
+                for b in branches {
+                    if let Some((end, mut cand)) =
+                        self.probe_declarative_prefix(b, pos, depth, score)?
+                    {
+                        cand.terminated = true;
+                        return Ok(Some((end, cand)));
+                    }
+                }
+                Ok(None)
+            }
+            RxNode::AltLongest(branches) => {
                 let mut best: Option<(usize, LtmScore)> = None;
+                let mut match_count = 0usize;
                 for b in branches {
                     if let Some(cand) = self.probe_declarative_prefix(b, pos, depth, score)? {
+                        match_count += 1;
                         let better = match best {
                             None => true,
                             Some((_, cur)) => cand.1.key() > cur.key(),
@@ -3180,12 +3760,27 @@ impl<'a> Matcher<'a> {
                         }
                     }
                 }
+                // If multiple branches matched (potential backtracking across
+                // alternatives for an outer `Seq`), terminate declarative probing
+                // here so an outer item never drops a valid shorter alternative.
+                if match_count > 1 {
+                    if let Some((end, mut s)) = best {
+                        s.terminated = true;
+                        return Ok(Some((end, s)));
+                    }
+                }
                 Ok(best)
             }
             RxNode::Quant {
                 mode: QuantMode::Lazy,
                 ..
-            } => Ok(Some((pos, score))),
+            } => Ok(Some((
+                pos,
+                LtmScore {
+                    terminated: true,
+                    ..score
+                },
+            ))),
             RxNode::Quant {
                 body,
                 min,
@@ -3193,11 +3788,14 @@ impl<'a> Matcher<'a> {
                 mode,
                 sep,
                 trailing_sep,
+                body_backtracks,
+                sep_backtracks,
             } => {
                 let is_fixed_lit = matches!(body.as_ref(), RxNode::Literal(_))
                     && sep.is_none()
                     && *max == Some(*min);
                 let mut best: Option<(usize, LtmScore)> = None;
+                let mut yields = 0usize;
                 let m = self.mark();
                 let _ = self.match_quant_with_k(
                     body,
@@ -3206,9 +3804,12 @@ impl<'a> Matcher<'a> {
                     *mode,
                     sep.as_deref(),
                     *trailing_sep,
+                    *body_backtracks,
+                    *sep_backtracks,
                     pos,
                     depth,
                     &mut |_, mid| {
+                        yields += 1;
                         let consumed = mid - pos;
                         let cand_score = LtmScore {
                             decl_len: score.decl_len + consumed,
@@ -3218,6 +3819,7 @@ impl<'a> Matcher<'a> {
                                 score.lit_prefix
                             },
                             still_lit: score.still_lit && is_fixed_lit,
+                            terminated: score.terminated,
                         };
                         if best.is_none_or(|(_, cur)| cand_score.key() > cur.key()) {
                             best = Some((mid, cand_score));
@@ -3226,6 +3828,12 @@ impl<'a> Matcher<'a> {
                     },
                 )?;
                 self.rewind(m);
+                if yields > 1 {
+                    if let Some((end, mut s)) = best {
+                        s.terminated = true;
+                        return Ok(Some((end, s)));
+                    }
+                }
                 Ok(best)
             }
             RxNode::Subrule {
@@ -3262,6 +3870,7 @@ impl<'a> Matcher<'a> {
                                         decl_len: score.decl_len + consumed,
                                         lit_prefix: score.lit_prefix,
                                         still_lit: false,
+                                        terminated: score.terminated,
                                     },
                                 )
                             }));
@@ -3280,13 +3889,9 @@ impl<'a> Matcher<'a> {
                 }
                 let prev_flags = self.flags;
                 self.flags = prog.flags;
-                if !eval_args.is_empty() {
-                    self.param_stack.push(eval_args);
-                }
+                self.param_stack.push(eval_args);
                 let res = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
-                if !args.is_empty() {
-                    self.param_stack.pop();
-                }
+                self.param_stack.pop();
                 self.flags = prev_flags;
                 res
             }
@@ -3296,151 +3901,211 @@ impl<'a> Matcher<'a> {
     fn probe_seq_declarative(
         &mut self,
         items: &[RxNode],
-        idx: usize,
-        pos: usize,
+        start_idx: usize,
+        start_pos: usize,
         depth: usize,
-        score: LtmScore,
+        start_score: LtmScore,
     ) -> Result<Option<(usize, LtmScore)>, RegexRuntimeError> {
-        if idx >= items.len() {
-            return Ok(Some((pos, score)));
-        }
-        match &items[idx] {
-            // Raku S05: cut/commit (`::` / `:::`) and frugal/lazy quantifiers end the declarative prefix.
-            RxNode::Commit | RxNode::CommitRule => Ok(Some((pos, score))),
-            RxNode::Quant {
-                mode: QuantMode::Lazy,
-                ..
-            } => Ok(Some((pos, score))),
-            RxNode::Quant {
-                body,
-                min,
-                max,
-                mode,
-                sep,
-                trailing_sep,
-            } => {
-                let is_fixed_lit = matches!(body.as_ref(), RxNode::Literal(_))
-                    && sep.is_none()
-                    && *max == Some(*min);
-                let mut best: Option<(usize, LtmScore)> = None;
-                let m = self.mark();
-                let _ = self.match_quant_with_k(
+        let mut idx = start_idx;
+        let mut pos = start_pos;
+        let mut score = start_score;
+        while idx < items.len() {
+            if score.terminated {
+                return Ok(Some((pos, score)));
+            }
+            match &items[idx] {
+                // Raku S05: cut/commit (`::` / `:::`) and frugal/lazy quantifiers end the declarative prefix.
+                RxNode::Commit | RxNode::CommitRule => {
+                    score.terminated = true;
+                    return Ok(Some((pos, score)));
+                }
+                RxNode::Quant {
+                    mode: QuantMode::Lazy,
+                    ..
+                } => {
+                    score.terminated = true;
+                    return Ok(Some((pos, score)));
+                }
+                RxNode::Quant {
                     body,
-                    *min,
-                    *max,
-                    *mode,
-                    sep.as_deref(),
-                    *trailing_sep,
-                    pos,
-                    depth,
-                    &mut |eng, mid| {
-                        let consumed = mid - pos;
-                        let mid_score = LtmScore {
-                            decl_len: score.decl_len + consumed,
-                            lit_prefix: if score.still_lit && is_fixed_lit {
-                                score.lit_prefix + consumed
-                            } else {
-                                score.lit_prefix
-                            },
-                            still_lit: score.still_lit && is_fixed_lit,
-                        };
-                        if let Some(done) =
-                            eng.probe_seq_declarative(items, idx + 1, mid, depth, mid_score)?
-                        {
-                            if best.is_none_or(|(_, cur)| done.1.key() > cur.key()) {
-                                best = Some(done);
+                    min,
+                    max,
+                    mode,
+                    sep,
+                    trailing_sep,
+                    body_backtracks,
+                    sep_backtracks,
+                } => {
+                    let is_fixed_lit = matches!(body.as_ref(), RxNode::Literal(_))
+                        && sep.is_none()
+                        && *max == Some(*min);
+                    let mut best: Option<(usize, LtmScore)> = None;
+                    let m = self.mark();
+                    let _ = self.match_quant_with_k(
+                        body,
+                        *min,
+                        *max,
+                        *mode,
+                        sep.as_deref(),
+                        *trailing_sep,
+                        *body_backtracks,
+                        *sep_backtracks,
+                        pos,
+                        depth,
+                        &mut |eng, mid| {
+                            let consumed = mid - pos;
+                            let mid_score = LtmScore {
+                                decl_len: score.decl_len + consumed,
+                                lit_prefix: if score.still_lit && is_fixed_lit {
+                                    score.lit_prefix + consumed
+                                } else {
+                                    score.lit_prefix
+                                },
+                                still_lit: score.still_lit && is_fixed_lit,
+                                terminated: score.terminated,
+                            };
+                            if let Some(done) =
+                                eng.probe_seq_declarative(items, idx + 1, mid, depth, mid_score)?
+                            {
+                                if best.is_none_or(|(_, cur)| done.1.key() > cur.key()) {
+                                    best = Some(done);
+                                }
                             }
-                        }
-                        Ok(MatchSignal::Fail)
-                    },
-                )?;
-                self.rewind(m);
-                Ok(best)
-            }
-            other => {
-                let Some((mid_pos, mid_score)) =
-                    self.probe_declarative_prefix(other, pos, depth, score)?
-                else {
-                    return Ok(None);
-                };
-                self.probe_seq_declarative(items, idx + 1, mid_pos, depth, mid_score)
+                            Ok(MatchSignal::Fail)
+                        },
+                    )?;
+                    self.rewind(m);
+                    return Ok(best);
+                }
+                other => {
+                    let Some((mid_pos, mid_score)) =
+                        self.probe_declarative_prefix(other, pos, depth, score)?
+                    else {
+                        return Ok(None);
+                    };
+                    pos = mid_pos;
+                    score = mid_score;
+                    idx += 1;
+                }
             }
         }
+        Ok(Some((pos, score)))
     }
 
     fn match_seq_with_k(
         &mut self,
         items: &[RxNode],
-        idx: usize,
-        pos: usize,
+        start_idx: usize,
+        start_pos: usize,
         depth: usize,
         k: &mut dyn FnMut(&mut Self, usize) -> Result<MatchSignal, RegexRuntimeError>,
     ) -> Result<MatchSignal, RegexRuntimeError> {
-        if idx >= items.len() {
-            return k(self, pos);
-        }
-        match &items[idx] {
-            RxNode::Commit => {
-                let sig = self.match_seq_with_k(items, idx + 1, pos, depth, k)?;
-                match sig {
-                    MatchSignal::Fail => {
-                        self.record_committed_failure();
-                        Ok(MatchSignal::CutAlt)
+        // Iterate linearly over deterministic non-commit prefix items with O(1)
+        // Rust stack so arbitrarily long flat `Seq`s never stack-overflow.
+        let mut idx = start_idx;
+        let mut pos = start_pos;
+        let prefix_mark = self.mark();
+        while idx < items.len() {
+            match &items[idx] {
+                RxNode::Commit => {
+                    // Scope post-cut failure tracking starting at `pos` so
+                    // `record_committed_failure` captures only post-cut errors
+                    // (never an unrelated earlier uncommitted alternative).
+                    let saved_pos = self.furthest_pos;
+                    let saved_rule = core::mem::take(&mut self.furthest_rule);
+                    let saved_expected = core::mem::take(&mut self.furthest_expected);
+                    self.furthest_pos = pos;
+                    self.furthest_rule = self.current_rule.clone();
+                    let sig = self.match_seq_with_k(items, idx + 1, pos, depth, k)?;
+                    let post_pos = self.furthest_pos;
+                    let post_rule = core::mem::replace(&mut self.furthest_rule, saved_rule);
+                    let post_expected =
+                        core::mem::replace(&mut self.furthest_expected, saved_expected);
+                    self.furthest_pos = saved_pos;
+                    if post_pos > self.furthest_pos && !post_expected.is_empty() {
+                        self.furthest_pos = post_pos;
+                        self.furthest_rule = post_rule.clone();
+                        self.furthest_expected = post_expected.clone();
+                    } else if post_pos == self.furthest_pos {
+                        for item in &post_expected {
+                            if self.furthest_expected.len() < 12
+                                && !self.furthest_expected.contains(item)
+                            {
+                                self.furthest_expected.push(item.clone());
+                            }
+                        }
                     }
-                    other => Ok(other),
+                    return match sig {
+                        MatchSignal::Fail => {
+                            self.record_committed_cand(post_pos, post_rule, post_expected);
+                            self.rewind(prefix_mark);
+                            Ok(MatchSignal::CutAlt)
+                        }
+                        MatchSignal::Matched(end) => Ok(MatchSignal::Matched(end)),
+                        other => {
+                            self.rewind(prefix_mark);
+                            Ok(other)
+                        }
+                    };
+                }
+                RxNode::CommitRule => {
+                    let saved_pos = self.furthest_pos;
+                    let saved_rule = core::mem::take(&mut self.furthest_rule);
+                    let saved_expected = core::mem::take(&mut self.furthest_expected);
+                    self.furthest_pos = pos;
+                    self.furthest_rule = self.current_rule.clone();
+                    let sig = self.match_seq_with_k(items, idx + 1, pos, depth, k)?;
+                    let post_pos = self.furthest_pos;
+                    let post_rule = core::mem::replace(&mut self.furthest_rule, saved_rule);
+                    let post_expected =
+                        core::mem::replace(&mut self.furthest_expected, saved_expected);
+                    self.furthest_pos = saved_pos;
+                    if post_pos > self.furthest_pos && !post_expected.is_empty() {
+                        self.furthest_pos = post_pos;
+                        self.furthest_rule = post_rule.clone();
+                        self.furthest_expected = post_expected.clone();
+                    }
+                    return match sig {
+                        MatchSignal::Fail | MatchSignal::CutAlt => {
+                            self.record_committed_cand(post_pos, post_rule, post_expected);
+                            self.rewind(prefix_mark);
+                            Ok(MatchSignal::CutRule)
+                        }
+                        MatchSignal::Matched(end) => Ok(MatchSignal::Matched(end)),
+                        other => {
+                            self.rewind(prefix_mark);
+                            Ok(other)
+                        }
+                    };
+                }
+                item if !node_has_internal_backtracking(item) => {
+                    match self.match_node(item, pos, depth)? {
+                        MatchSignal::Matched(next_pos) => {
+                            pos = next_pos;
+                            idx += 1;
+                        }
+                        other => {
+                            self.rewind(prefix_mark);
+                            return Ok(other);
+                        }
+                    }
+                }
+                item => {
+                    let sig = self.match_with_k(item, pos, depth, &mut |eng, mid| {
+                        eng.match_seq_with_k(items, idx + 1, mid, depth, k)
+                    })?;
+                    if !matches!(sig, MatchSignal::Matched(_)) {
+                        self.rewind(prefix_mark);
+                    }
+                    return Ok(sig);
                 }
             }
-            RxNode::CommitRule => {
-                let sig = self.match_seq_with_k(items, idx + 1, pos, depth, k)?;
-                match sig {
-                    MatchSignal::Fail | MatchSignal::CutAlt => {
-                        self.record_committed_failure();
-                        Ok(MatchSignal::CutRule)
-                    }
-                    other => Ok(other),
-                }
-            }
-            _ => self.match_with_k(&items[idx], pos, depth, &mut |eng, mid| {
-                eng.match_seq_with_k(items, idx + 1, mid, depth, k)
-            }),
         }
-    }
-
-    fn is_simple_atomic(node: &RxNode) -> bool {
-        matches!(
-            node,
-            RxNode::Empty
-                | RxNode::Literal(_)
-                | RxNode::AnyChar
-                | RxNode::Anchor(_)
-                | RxNode::Builtin(_)
-                | RxNode::NegBuiltin(_)
-                | RxNode::Class(_)
-                | RxNode::CompositeClass(_)
-                | RxNode::ParamRef(_)
-                | RxNode::ParamEq { .. }
-        )
-    }
-
-    /// Returns `true` if `node` can yield multiple CPS backtrack positions across
-    /// a single match attempt (inline un-ratcheted alternations or quantifiers).
-    /// Subrule calls always commit a single result across the subrule boundary,
-    /// so `<attr>+`, `<entry>*`, `<pair>* %% ','` return `false` and run in a
-    /// 100% iterative O(N) loop with zero stack growth and no 384-item cap.
-    fn has_internal_backtracking(node: &RxNode) -> bool {
-        match node {
-            RxNode::AltOrdered(_) | RxNode::AltLongest(_) => true,
-            RxNode::Quant { mode, body, sep, .. } => {
-                *mode != QuantMode::Ratchet
-                    || Self::has_internal_backtracking(body)
-                    || sep.as_deref().is_some_and(Self::has_internal_backtracking)
-            }
-            RxNode::Seq(xs) => xs.iter().any(Self::has_internal_backtracking),
-            RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
-                Self::has_internal_backtracking(inner)
-            }
-            _ => false,
+        let res = k(self, pos)?;
+        if !matches!(res, MatchSignal::Matched(_)) {
+            self.rewind(prefix_mark);
         }
+        Ok(res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3452,43 +4117,31 @@ impl<'a> Matcher<'a> {
         mode: QuantMode,
         sep: Option<&RxNode>,
         trailing_sep: bool,
+        body_backtracks: bool,
+        sep_backtracks: bool,
         pos: usize,
         depth: usize,
         k: &mut dyn FnMut(&mut Self, usize) -> Result<MatchSignal, RegexRuntimeError>,
     ) -> Result<MatchSignal, RegexRuntimeError> {
-        // Ultra-fast iterative Ratchet path: zero `Vec`, zero cloning, O(N) time, O(1) stack.
+        // Ultra-fast iterative Ratchet path: zero `Vec`, O(1) `Mark` rewind, O(N) time, O(1) stack.
         if mode == QuantMode::Ratchet {
             let mut cur_pos = pos;
             let mut count = 0usize;
-            let simple_no_trail =
-                Self::is_simple_atomic(body) && sep.is_none_or(Self::is_simple_atomic);
             loop {
                 if max.is_some_and(|m| count >= m) {
                     break;
                 }
-                let iter_mark = if simple_no_trail {
-                    Mark {
-                        cap_len: 0,
-                        pos_len: 0,
-                        child_len: 0,
-                    }
-                } else {
-                    self.mark()
-                };
+                let iter_mark = self.mark();
                 let step_pos = if count > 0 {
                     if let Some(sep_node) = sep {
                         match self.match_node(sep_node, cur_pos, depth)? {
                             MatchSignal::Matched(after_sep) => after_sep,
                             MatchSignal::Fail => {
-                                if !simple_no_trail {
-                                    self.rewind(iter_mark);
-                                }
+                                self.rewind(iter_mark);
                                 break;
                             }
                             cut @ (MatchSignal::CutAlt | MatchSignal::CutRule) => {
-                                if !simple_no_trail {
-                                    self.rewind(iter_mark);
-                                }
+                                self.rewind(iter_mark);
                                 return Ok(cut);
                             }
                         }
@@ -3508,15 +4161,11 @@ impl<'a> Matcher<'a> {
                         }
                     }
                     MatchSignal::Fail => {
-                        if !simple_no_trail {
-                            self.rewind(iter_mark);
-                        }
+                        self.rewind(iter_mark);
                         break;
                     }
                     cut @ (MatchSignal::CutAlt | MatchSignal::CutRule) => {
-                        if !simple_no_trail {
-                            self.rewind(iter_mark);
-                        }
+                        self.rewind(iter_mark);
                         return Ok(cut);
                     }
                 }
@@ -3528,12 +4177,8 @@ impl<'a> Matcher<'a> {
         }
 
         // Fast iterative path for Greedy & Lazy whenever `body` and `sep` do not
-        // backtrack internally (covers ALL simple atoms AND ALL `<subrule>+` /
-        // `<attr>*` / `<pair>+ %% ','` loops with ZERO Rust stack growth and NO
-        // 384-item cap).
-        if !Self::has_internal_backtracking(body)
-            && sep.is_none_or(|s| !Self::has_internal_backtracking(s))
-        {
+        // backtrack internally (precomputed at compile time; zero AST walking).
+        if !body_backtracks && !sep_backtracks {
             if mode == QuantMode::Lazy {
                 let mut cur_pos = pos;
                 let mut count = 0usize;
@@ -3599,8 +4244,9 @@ impl<'a> Matcher<'a> {
                 }
             }
 
-            // Greedy iterative loop recording O(1) 24-byte `Mark` checkpoints (zero cloning).
+            // Greedy iterative loop recording O(1) 24-byte `Mark` checkpoints (bounded by alloc_budget).
             let mut checkpoints: Vec<(usize, Mark)> = vec![(pos, self.mark())];
+            self.charge_alloc(core::mem::size_of::<(usize, Mark)>())?;
             let mut count = 0usize;
             loop {
                 if max.is_some_and(|m| count >= m) {
@@ -3631,6 +4277,7 @@ impl<'a> Matcher<'a> {
                     MatchSignal::Matched(next_pos) => {
                         count += 1;
                         let progressed = next_pos > cur_pos;
+                        self.charge_alloc(core::mem::size_of::<(usize, Mark)>())?;
                         checkpoints.push((next_pos, self.mark()));
                         if !progressed && count >= min {
                             break;
@@ -3654,7 +4301,7 @@ impl<'a> Matcher<'a> {
                 self.rewind(cp_mark);
                 if idx < checkpoints.len() - 1 && self.record_trace {
                     let caps = self.current_trace_captures();
-                    self.trace.push(TraceEvent {
+                    self.push_trace(TraceEvent {
                         kind: "backtrack",
                         rule: "<quant>".to_string(),
                         depth,
@@ -3662,7 +4309,7 @@ impl<'a> Matcher<'a> {
                         end: cp_pos,
                         detail: format!("count={}", idx),
                         captures: caps,
-                    });
+                    })?;
                 }
                 match self.match_quant_finish_k(cp_pos, idx, sep, trailing_sep, depth, k)? {
                     MatchSignal::Matched(end) => return Ok(MatchSignal::Matched(end)),
@@ -3727,8 +4374,11 @@ impl<'a> Matcher<'a> {
                 }
             }
         }
-        if max.is_some_and(|m| count >= m) || count >= self.max_depth.saturating_mul(8) {
+        if max.is_some_and(|m| count >= m) {
             return Ok(MatchSignal::Fail);
+        }
+        if self.cps_depth >= MAX_CPS_DEPTH {
+            return Err(RegexRuntimeError::MaxDepthExceeded);
         }
         let prev_pos = pos;
         if count > 0 {
@@ -3792,13 +4442,18 @@ impl<'a> Matcher<'a> {
         k: &mut dyn FnMut(&mut Self, usize) -> Result<MatchSignal, RegexRuntimeError>,
     ) -> Result<MatchSignal, RegexRuntimeError> {
         self.tick()?;
-        if max.is_none_or(|m| count < m) && count < self.max_depth.saturating_mul(8) {
+        if max.is_none_or(|m| count < m) {
+            if self.cps_depth >= MAX_CPS_DEPTH {
+                return Err(RegexRuntimeError::MaxDepthExceeded);
+            }
             let prev_pos = pos;
             let m = self.mark();
+            let mut body_succeeded = false;
             let extended = if count > 0 {
                 if let Some(sep_node) = sep {
                     self.match_with_k(sep_node, pos, depth, &mut |eng, after_sep| {
                         eng.match_with_k(body, after_sep, depth, &mut |eng2, next| {
+                            body_succeeded = true;
                             if next == prev_pos && count + 1 >= min {
                                 return eng2.match_quant_finish_k(
                                     next,
@@ -3824,6 +4479,7 @@ impl<'a> Matcher<'a> {
                     })?
                 } else {
                     self.match_with_k(body, pos, depth, &mut |eng, next| {
+                        body_succeeded = true;
                         if next == prev_pos && count + 1 >= min {
                             return eng.match_quant_finish_k(
                                 next,
@@ -3849,6 +4505,7 @@ impl<'a> Matcher<'a> {
                 }
             } else {
                 self.match_with_k(body, pos, depth, &mut |eng, next| {
+                    body_succeeded = true;
                     if next == prev_pos && count + 1 >= min {
                         return eng.match_quant_finish_k(
                             next,
@@ -3874,9 +4531,15 @@ impl<'a> Matcher<'a> {
             };
             match extended {
                 MatchSignal::Matched(end) => return Ok(MatchSignal::Matched(end)),
-                cut @ (MatchSignal::CutAlt | MatchSignal::CutRule) => {
+                MatchSignal::CutRule => {
                     self.rewind(m);
-                    return Ok(cut);
+                    return Ok(MatchSignal::CutRule);
+                }
+                MatchSignal::CutAlt => {
+                    self.rewind(m);
+                    if !body_succeeded {
+                        return Ok(MatchSignal::CutAlt);
+                    }
                 }
                 MatchSignal::Fail => self.rewind(m),
             }
@@ -3913,25 +4576,44 @@ impl<'a> Matcher<'a> {
     }
 
     #[inline]
-    fn match_literal(&self, lit: &str, pos: usize) -> Option<usize> {
+    fn match_literal(&mut self, lit: &str, pos: usize) -> Result<Option<usize>, RegexRuntimeError> {
         let rest = &self.input[pos..];
         if !self.flags.ignore_case {
-            if rest.starts_with(lit) {
-                Some(pos + lit.len())
-            } else {
-                None
+            if rest.len() < lit.len() {
+                return Ok(None);
             }
+            let rb = rest.as_bytes();
+            let lb = lit.as_bytes();
+            let mut i = 0usize;
+            while i < lb.len() {
+                let end = (i + 64).min(lb.len());
+                if i > 0 {
+                    self.tick()?;
+                }
+                if rb[i..end] != lb[i..end] {
+                    return Ok(None);
+                }
+                i = end;
+            }
+            Ok(Some(pos + lit.len()))
         } else {
             let mut r_chars = rest.chars();
             let mut consumed = 0usize;
+            let mut checked = 0usize;
             for lc in lit.chars() {
-                let rc = r_chars.next()?;
+                checked += 1;
+                if checked & 63 == 0 {
+                    self.tick()?;
+                }
+                let Some(rc) = r_chars.next() else {
+                    return Ok(None);
+                };
                 if !eq_char(rc, lc, true, self.flags.ascii) {
-                    return None;
+                    return Ok(None);
                 }
                 consumed += rc.len_utf8();
             }
-            Some(pos + consumed)
+            Ok(Some(pos + consumed))
         }
     }
 
@@ -4028,7 +4710,7 @@ impl<'a> Matcher<'a> {
                 let Some(ch) = input[pos..].chars().next() else {
                     return Ok(None);
                 };
-                if other.matches_char(ch, ascii) {
+                if other.matches_char(ch, self.flags.ignore_case, ascii) {
                     Ok(Some(pos + ch.len_utf8()))
                 } else {
                     Ok(None)

@@ -597,3 +597,304 @@ Exec ["/bin/sh", "-c", "printf '%s|%s' \"$KK_ONLY_THIS\" \"$HOME\""]
         .unwrap();
     assert_eq!(out, "visible|");
 }
+
+#[test]
+fn grammar_redteam_round_1_all_p0_p1_p2_regressions() {
+    use kikkoscript::{compile_with_prelude, run, typecheck_with_prelude, Data, Host, Source};
+    use kikkoscript_common::regex::{
+        parse_grammar, parse_grammar_spans, GrammarOptions, RegexFlags, RegexProgram,
+        RegexRuntimeError,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // P0-1: Flat 10,000-atom Seq must execute iteratively with O(1) Rust stack (no stack overflow).
+    let flat_pat = ". ".repeat(10_000);
+    let flat_in = "a".repeat(10_000);
+    let rx_flat = RegexProgram::compile(&flat_pat, RegexFlags::default()).unwrap();
+    let mut b = 5_000_000;
+    let m = rx_flat.find_first(&flat_in, &mut b).unwrap().unwrap();
+    assert_eq!(m.end, 10_000);
+
+    // P0-1: Compound quantifier CPS depth cap halts cleanly with Max-Depth (never overflows stack).
+    let cps_err = Host::sandbox(5_000_000)
+        .eval_str(
+            r#"
+g = { top: Qr{ [ 'a' | 'b' ]+ } }
+s = str-repeat 2000 "a"
+match grammar-parse-spans-opts { max-depth: 1024, max-steps: 5000000, max-bytes: 100000 } g "top" s {
+    | Err e -> e.kind
+    | Ok _  -> "ok"
+}
+"#,
+        )
+        .unwrap();
+    assert_eq!(cps_err, Data::string("Max-Depth"));
+
+    // P0-2: Memory amplification on zero-byte input `<a> ** 100000` halts BEFORE OOM with Resource.
+    let mem_err = Host::sandbox(5_000_000)
+        .with_memory_budget(128 * 1024)
+        .eval_str(
+            r#"
+g = { a: Qr:token{ '' }, top: Qr:token{ <a> ** 100000 } }
+grammar-parse-spans g "top" ""
+"#,
+        )
+        .unwrap_err();
+    assert!(
+        mem_err.to_string().contains("Resource") || mem_err.to_string().contains("memory"),
+        "expected Resource memory budget error, got: {}",
+        mem_err
+    );
+
+    // P0-2: `regex-find-all` on empty matches respects memory budget before allocating unbounded list.
+    let fa_err = Host::sandbox(5_000_000)
+        .with_memory_budget(64 * 1024)
+        .eval_str(
+            r#"
+s = str-repeat 50000 "a"
+regex-find-all Qr{ '' } s
+"#,
+        )
+        .unwrap_err();
+    assert!(
+        fa_err.to_string().contains("Resource") || fa_err.to_string().contains("memory"),
+        "expected Resource error on regex-find-all amplification, got: {}",
+        fa_err
+    );
+
+    // P0-3: Budgeted `check_grammar_left_recursion` stops large grammar DoS under tiny max-steps.
+    let mut big_g = BTreeMap::new();
+    let big_rule = Arc::new(
+        RegexProgram::compile(&format!("'x'{}", " | 'x'".repeat(500)), RegexFlags::default())
+            .unwrap(),
+    );
+    for i in 0..40 {
+        big_g.insert(format!("r{:03}", i), Arc::clone(&big_rule));
+    }
+    let mut tiny_budget = 10;
+    let (lr_res, _) = parse_grammar_spans(
+        &big_g,
+        "r000",
+        "",
+        GrammarOptions {
+            max_depth: 1,
+            max_steps: 10,
+            max_bytes: 16,
+            ..Default::default()
+        },
+        &mut tiny_budget,
+        false,
+    );
+    assert_eq!(lr_res.unwrap_err().kind, "Step-Budget");
+
+    // P0-4: `opaque type` record alias cannot be forged via `RecordMerge` or `RecordUpdate`.
+    let opaque_merge_exploit = r#"
+opaque type Boxed = { a: Int }
+make-box: Int -> Boxed = n -> { a: n }
+forge = (b: Boxed) -> { ..b, ..{ c: 1 } }
+s: String = (forge (make-box 42)).a
+str-len s
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(opaque_merge_exploit)).is_err(),
+        "opaque type record merge must not forge arbitrary field types"
+    );
+
+    let opaque_update_exploit = r#"
+opaque type Boxed = { a: Int }
+evil: Boxed -> { c: Int, a: String, bogus: Int } = b -> { ..b, c: 1 }
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(opaque_update_exploit)).is_err(),
+        "bidirectional RecordUpdate on opaque type must not bypass field checks"
+    );
+
+    // P0-5: Bidirectional `RecordUpdate` against homogeneous grammar row rejects non-Regex fields.
+    let hom_update_exploit = r#"
+bad: () -> { Ok: Parse-Node, Err: Parse-Error } | Int = _ ->
+    grammar-parse-result { ..{ a: "not-a-regex" }, b: 123 } "a" "hi"
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(hom_update_exploit)).is_err(),
+        "bidirectional RecordUpdate must enforce homogeneous Regex constraint on open row tail"
+    );
+
+    // P1-1: `\w`, `\s`, `\d` are NOT hijacked by grammar rules named `word`, `space`, `digit`.
+    let mut g_esc = BTreeMap::new();
+    g_esc.insert(
+        "word".to_string(),
+        Arc::new(RegexProgram::compile("\\w+", RegexFlags::parse_adverbs(":token:a").unwrap()).unwrap()),
+    );
+    g_esc.insert(
+        "space".to_string(),
+        Arc::new(RegexProgram::compile("'X'", RegexFlags::default()).unwrap()),
+    );
+    g_esc.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("\\s+ <word>", RegexFlags::parse_adverbs(":token:a").unwrap()).unwrap()),
+    );
+    let mut b2 = 100_000;
+    assert!(
+        parse_grammar_spans(&g_esc, "top", "   abc", GrammarOptions::default(), &mut b2, false)
+            .0
+            .is_ok()
+    );
+    assert!(
+        parse_grammar_spans(&g_esc, "top", "XXXabc", GrammarOptions::default(), &mut b2, false)
+            .0
+            .is_err()
+    );
+
+    // P1-2: LTM `|` with `::`, `.+?`, backtracking `|`, captured quant, and `||`.
+    let mut g_ltm = BTreeMap::new();
+    g_ltm.insert(
+        "val".to_string(),
+        Arc::new(RegexProgram::compile("'a' :: 'b'", RegexFlags::default()).unwrap()),
+    );
+    g_ltm.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("<val> ';' | 'z'", RegexFlags::default()).unwrap()),
+    );
+    assert!(
+        parse_grammar_spans(&g_ltm, "top", "ab;", GrammarOptions::default(), &mut b2, false)
+            .0
+            .is_ok()
+    );
+    let rx_bt = RegexProgram::compile("[ 'ab' | 'a' ] 'b' | 'z'", RegexFlags::default()).unwrap();
+    assert_eq!(rx_bt.find_first("ab", &mut b2).unwrap().unwrap().text, "ab");
+    let rx_capq = RegexProgram::compile("$<x>='a'+ 'a' | 'z'", RegexFlags::default()).unwrap();
+    assert_eq!(rx_capq.find_first("aa", &mut b2).unwrap().unwrap().text, "aa");
+    let rx_ord = RegexProgram::compile("[ 'a' || 'aaaa' ] | 'aa'", RegexFlags::default()).unwrap();
+    assert_eq!(rx_ord.find_first("aaaa", &mut b2).unwrap().unwrap().text, "aa");
+
+    // P1-3: Cut isolation across lookahead, recovered alternatives, pre-cut furthest_pos, and quantifiers.
+    let mut g_cut = BTreeMap::new();
+    g_cut.insert(
+        "la".to_string(),
+        Arc::new(RegexProgram::compile("<!before 'a' :: 'b'> 'a' 'c' 'd'", RegexFlags::default()).unwrap()),
+    );
+    let err_la = parse_grammar_spans(&g_cut, "la", "ac", GrammarOptions::default(), &mut b2, false)
+        .0
+        .unwrap_err();
+    assert!(!err_la.committed);
+    assert_eq!(err_la.offset, 2);
+
+    g_cut.insert(
+        "rec".to_string(),
+        Arc::new(RegexProgram::compile("[ [ 'a' :: 'b' | 'x' ] || 'a' 'c' ] 'd'", RegexFlags::default()).unwrap()),
+    );
+    let err_rec = parse_grammar_spans(&g_cut, "rec", "acZ", GrammarOptions::default(), &mut b2, false)
+        .0
+        .unwrap_err();
+    assert!(!err_rec.committed);
+    assert_eq!(err_rec.offset, 2);
+
+    g_cut.insert(
+        "pre".to_string(),
+        Arc::new(RegexProgram::compile("'a' 'b' 'c' 'd' 'e' || 'a' :: 'x'", RegexFlags::default()).unwrap()),
+    );
+    let err_pre = parse_grammar_spans(&g_cut, "pre", "abcdZ", GrammarOptions::default(), &mut b2, false)
+        .0
+        .unwrap_err();
+    assert!(err_pre.committed);
+    assert_eq!(err_pre.offset, 1);
+    assert_eq!(err_pre.expected, vec!["'x'".to_string()]);
+
+    let rx_qcut = RegexProgram::compile("[ 'a' :: [ 'b' | 'c' ] ]* 'a' 'b'", RegexFlags::default()).unwrap();
+    assert_eq!(rx_qcut.find_first("ab", &mut b2).unwrap().unwrap().text, "ab");
+
+    // P1-4: Ratchet quantifier with overridden builtin separator never leaves ghost child/capture.
+    let mut g_ghost = BTreeMap::new();
+    let tok_a = RegexFlags::parse_adverbs(":token:a").unwrap();
+    g_ghost.insert("ident".to_string(), Arc::new(RegexProgram::compile("<alpha>+", tok_a).unwrap()));
+    g_ghost.insert("top".to_string(), Arc::new(RegexProgram::compile("<digit>+ % <ident>", tok_a).unwrap()));
+    let ghost_node = parse_grammar_spans(&g_ghost, "top", "1foo", GrammarOptions::default(), &mut b2, false)
+        .0
+        .unwrap();
+    assert_eq!(ghost_node.end, 1);
+    assert!(ghost_node.children.is_empty(), "ghost child leaked outside span");
+    assert!(ghost_node.captures.is_empty(), "ghost capture leaked outside span");
+
+    // P1-5: `||` under `:token` honors ratchet cut (does not backtrack after body succeeds).
+    let rx_ord_r = RegexProgram::compile("^ [ 'ab' || 'a' ] 'b' $", tok_a).unwrap();
+    assert!(rx_ord_r.find_first("ab", &mut b2).unwrap().is_none());
+
+    // P1-6: `__grammar-group-made` runs in O(N log K) FBIP over 2,000 items under tight memory budget.
+    let fbip_out = Host::sandbox(5_000_000)
+        .with_memory_budget(4 * 1024 * 1024)
+        .eval_str(
+            r#"
+mk = (i, acc) -> if i >= 2000 then acc else mk (i + 1, [..acc, ("k", i)])
+pairs = mk (0, [])
+grouped = __grammar-group-made pairs
+match map-get "k" grouped { | Some xs -> count xs | None -> -1 }
+"#,
+        )
+        .unwrap();
+    assert_eq!(fbip_out, Data::Integer(2000));
+
+    // P2-1: Parameterized `$0` & `<?eq>` mode transitions pass left-recursion check.
+    let mut g_param_lr = BTreeMap::new();
+    let ascii_only = RegexFlags::parse_adverbs(":a").unwrap();
+    g_param_lr.insert(
+        "delim".to_string(),
+        Arc::new(RegexProgram::compile("$0 <delim($0)>? $0", ascii_only).unwrap()),
+    );
+    g_param_lr.insert(
+        "val".to_string(),
+        Arc::new(RegexProgram::compile("<?eq($0, 'a')> <val('b')> | <digit>+", tok_a).unwrap()),
+    );
+    g_param_lr.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("<delim('|')> <val('a')>", tok_a).unwrap()),
+    );
+    assert!(
+        parse_grammar_spans(&g_param_lr, "top", "||||42", GrammarOptions::default(), &mut b2, false)
+            .0
+            .is_ok()
+    );
+
+    // P2-2: `parse_grammar` preserves actual missing subrule name instead of start_rule.
+    let mut g_miss = BTreeMap::new();
+    g_miss.insert("top".to_string(), Arc::new(RegexProgram::compile("<does-not-exist>", tok_a).unwrap()));
+    let miss_err = parse_grammar(&g_miss, "top", "x", &mut b2, false).unwrap_err();
+    assert_eq!(miss_err, RegexRuntimeError::MissingRule("does-not-exist".to_string()));
+
+    // P2-3: `format_found_at` never leaks raw BiDi override mid-snippet; `:i` `<upper>` matches `'a'`;
+    // `'ß'` does not match ASCII `<[A..Z]>` under `:i`.
+    let mut g_bidi = BTreeMap::new();
+    g_bidi.insert("top".to_string(), Arc::new(RegexProgram::compile("'z'", tok_a).unwrap()));
+    let err_bidi = parse_grammar_spans(&g_bidi, "top", "a\u{202E}evil", GrammarOptions::default(), &mut b2, false)
+        .0
+        .unwrap_err();
+    assert!(!err_bidi.found.contains('\u{202E}'), "BiDi leaked into found: {}", err_bidi.found);
+    let rx_ci_up = RegexProgram::compile("<upper>", RegexFlags::parse_adverbs(":i").unwrap()).unwrap();
+    assert!(rx_ci_up.find_first("a", &mut b2).unwrap().is_some());
+    let rx_ci_rng = RegexProgram::compile("<[A..Z]>", RegexFlags::parse_adverbs(":i").unwrap()).unwrap();
+    assert!(rx_ci_rng.find_first("ß", &mut b2).unwrap().is_none());
+
+    // P2-4: Trailing tokens in record spread `{ ..a then 999, ..b }` are rejected cleanly.
+    assert!(compile_with_prelude(Source::source("a = { x: 1 }\nb = { y: 2 }\n{ ..a then 999, ..b }")).is_err());
+
+    // P2-5: `<alpha-[a]>`, `<[a..]>` rejection, and lexical `$0` scoping.
+    let rx_sub = RegexProgram::compile("^ <alpha-[a]> $", tok_a).unwrap();
+    assert!(rx_sub.find_first("b", &mut b2).unwrap().is_some());
+    assert!(rx_sub.find_first("a", &mut b2).unwrap().is_none());
+    assert!(RegexProgram::compile("<[a..]>", tok_a).is_err());
+
+    let mut g_scope = BTreeMap::new();
+    g_scope.insert("inner".to_string(), Arc::new(RegexProgram::compile("$0", tok_a).unwrap()));
+    g_scope.insert("outer".to_string(), Arc::new(RegexProgram::compile("<inner>", tok_a).unwrap()));
+    g_scope.insert("top".to_string(), Arc::new(RegexProgram::compile("<outer('leak')>", tok_a).unwrap()));
+    assert!(
+        parse_grammar_spans(&g_scope, "top", "leak", GrammarOptions::default(), &mut b2, false)
+            .0
+            .is_err(),
+        "0-arg subrule must not dynamically inherit caller's $0"
+    );
+
+    // Sanity check compiled execution of multi-mixin `{ ..a, ..b }` still works cleanly.
+    let c = compile_with_prelude(Source::source("a = { x: 1 }\nb = { y: 2 }\nr = { ..a, ..b, z: 3 }\nr.x + r.y + r.z")).unwrap();
+    assert_eq!(run(c).unwrap(), Data::Integer(6));
+}

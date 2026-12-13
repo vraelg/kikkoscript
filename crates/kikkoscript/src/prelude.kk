@@ -603,18 +603,22 @@ span-capture = input key node -> match node {
 }
 
 # Internal FBIP helper grouping ordered `(rule, val)` pairs by rule name in
-# O(N log K) without quadratic list copying.
-__grammar-group-made = children-made -> reduce (
-    acc pair -> {
-        (kr, kv) = pair
-        prev = match map-get kr acc {
-            | Some vs -> vs
-            | None    -> []
+# O(N log K) without quadratic list copying (uses an uncurried 2-tuple loop so
+# `acc` is moved via `Opcode::Move` into `map-dissoc` at `strong_count == 1`).
+__grammar-group-made = children-made -> {
+    go = (acc, remaining) -> match remaining {
+        | [] -> acc
+        | [(kr, kv), ..rest] -> {
+            prev = match map-get kr acc {
+                | Some vs -> vs
+                | None    -> []
+            }
+            acc2 = map-dissoc kr acc
+            go (map-assoc kr [..prev, kv] acc2, rest)
         }
-        acc2 = map-dissoc kr acc
-        map-assoc kr [..prev, kv] acc2
     }
-) (map-empty ()) children-made
+    go (map-empty (), children-made)
+}
 
 # Pure KikkoScript corollary to Raku `Actions`: runs a record of pure
 # rule-reduction functions bottom-up over the matched `Parse-Node` tree.
