@@ -73,6 +73,21 @@ impl Fiber {
     fn splice_segment(&mut self, mut seg: StackSegment) -> Result<(), Trace> {
         let resulting_frames = self.stack.frame_depth().saturating_add(seg.frames.len());
         if resulting_frames > self.max_frames {
+            // Preserve all suspended `defer` cleanups inside `seg` before
+            // returning StackOverflow so unwinding executes them in LIFO order.
+            let mut seg_exec = Vec::new();
+            Self::drain_segment_defers(seg, &mut seg_exec);
+            if !seg_exec.is_empty() {
+                seg_exec.reverse();
+                let base_frame = self.stack.frame_depth() - 1;
+                self.prompts.push(Prompt {
+                    base_frame,
+                    kind: PromptKind::Cleanup {
+                        remaining: seg_exec,
+                        finish: CleanupFinish::CompleteRoot(Data::Unit),
+                    },
+                });
+            }
             return Err(Trace::error(
                 "StackOverflow",
                 &format!(
@@ -281,11 +296,27 @@ impl Fiber {
         // Drain all `defer` cleanups strictly above `base_frame` in exact
         // innermost-first order.
         let mut exec_order = Vec::new();
+        let mut aborted_conts = Vec::new();
         let split_exit_idx = self
             .frame_exits
             .partition_point(|e| e.frame_depth <= base_frame);
         let mut aborted_exits = self.frame_exits.split_off(split_exit_idx);
-        Self::drain_exits_and_prompts(&mut aborted_exits, &mut aborted_prompts, &mut exec_order);
+        Self::drain_exits_and_prompts(
+            &mut aborted_exits,
+            &mut aborted_prompts,
+            &mut exec_order,
+            &mut aborted_conts,
+        );
+        for handle in aborted_conts {
+            if Arc::strong_count(&handle.0) == 1 {
+                if let Some(boxed) = lock_unpoisoned(&handle.0).take() {
+                    let cont = *boxed
+                        .downcast::<Continuation>()
+                        .expect("ContinuationHandle must contain a Continuation");
+                    Self::drain_segment_defers(cont.segment, &mut exec_order);
+                }
+            }
+        }
 
         let dispatch_arg = Data::tuple(vec![Data::string(name), arg]);
         if exec_order.is_empty() {
@@ -815,14 +846,29 @@ impl Fiber {
             .last()
             .is_some_and(|e| e.frame_depth == cur_frame)
         {
-            let exit = self.frame_exits.pop().unwrap();
+            let mut exit = self.frame_exits.pop().unwrap();
             let mut exec_order = Vec::new();
-            Self::drain_frame_exit_defers(exit, &mut exec_order);
+            let deferred_cont = if !exit.defers.is_empty() && exit.owned_cont.is_some() {
+                // Run the handler arm's own `defer`s FIRST so any `k` they captured
+                // is dropped before checking whether the continuation was aborted.
+                let h = exit.owned_cont.take();
+                while let Some(item) = exit.defers.pop() {
+                    exec_order.push(item);
+                }
+                h
+            } else {
+                Self::drain_frame_exit_defers(exit, &mut exec_order, None);
+                None
+            };
             if !exec_order.is_empty() {
                 exec_order.reverse();
                 return self.start_cleanup_queue(
                     exec_order,
-                    CleanupFinish::FinishReturn { val, locals: 0 },
+                    CleanupFinish::FinishReturn {
+                        val,
+                        locals: 0,
+                        aborted_cont: deferred_cont,
+                    },
                 );
             }
         }
@@ -854,7 +900,18 @@ impl Fiber {
                     PromptKind::Cleanup {
                         ref mut remaining, ..
                     } => {
-                        if let Some((next_closure, _span)) = remaining.pop() {
+                        if !remaining.is_empty() {
+                            if self.stack.frame_depth() >= self.max_frames {
+                                return Err(Trace::error(
+                                    "StackOverflow",
+                                    &format!(
+                                        "Maximum call stack depth ({}) exceeded while entering defer cleanup",
+                                        self.max_frames
+                                    ),
+                                    vec![self.current_span()],
+                                ));
+                            }
+                            let (next_closure, _span) = remaining.pop().unwrap();
                             self.enter_closure(next_closure, Data::Unit, None)?;
                             return Ok(Tick::Continue);
                         }

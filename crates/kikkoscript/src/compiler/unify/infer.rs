@@ -319,7 +319,7 @@ impl Unifier {
                     // May already be pre-registered by `infer_block` so `type`
                     // aliases referencing `can Eff` resolve against the exact
                     // same generative `EffectTag`.
-                    self.register_effect_decl(*sym, name);
+                    self.register_effect_decl(*sym, name, span);
                     Ok(Ty::Unit)
                 }
 
@@ -469,7 +469,7 @@ impl Unifier {
         }
     }
 
-    pub(super) fn register_effect_decl(&mut self, sym: UniqueSymbol, name: &str) {
+    pub(super) fn register_effect_decl(&mut self, sym: UniqueSymbol, name: &str, span: &Span) {
         if self.env.contains_key(&sym) {
             return;
         }
@@ -478,14 +478,16 @@ impl Unifier {
             scope.push(tag.clone());
         }
         self.effect_tags_by_name.insert(name.to_string(), tag.clone());
-        if name == "Par-Map" {
-            // `Par-Map` is parametrically polymorphic with a strictly pure
-            // callback: `forall a b. ((a -> b), [a]) -> [b]`.
+        let is_std_par = name == "Par-Map"
+            && matches!(span.source().path_display().as_str(), "<std.par>" | "<std>");
+        if is_std_par {
+            // `std.par`'s `Par-Map` is parametrically polymorphic with a strictly
+            // pure callback: `forall a b. ((a -> b), [a]) -> [b]`.
             self.level += 1;
             let a = self.fresh_ty_var(VarKind::Any);
             let b = self.fresh_ty_var(VarKind::Any);
             let eff_ty = Ty::EffectHandle {
-                tag,
+                tag: tag.clone(),
                 arg: Box::new(Ty::Tuple(vec![
                     Ty::Function {
                         arg: Box::new(a.clone()),
@@ -498,6 +500,7 @@ impl Unifier {
             };
             self.level -= 1;
             let scheme = self.generalize_unbounded(&eff_ty);
+            self.poly_effect_schemes.insert(tag, scheme.clone());
             self.env.insert(sym, scheme);
             return;
         }
@@ -560,7 +563,7 @@ impl Unifier {
         // against the exact same generative `EffectTag`.
         for stmt in stmts {
             if let SST::Base(Base::Effect(sym, name)) = &stmt.item {
-                self.register_effect_decl(*sym, name);
+                self.register_effect_decl(*sym, name, &stmt.span);
             }
         }
         for stmt in stmts {
@@ -2621,35 +2624,47 @@ impl Unifier {
         let mut discharged: BTreeSet<EffectTag> = BTreeSet::new();
 
         for arm in &sh.arms {
+            let mut arm_skolems: HashSet<u64> = HashSet::new();
+            let mut entered_skolem_level = false;
             let (resume_arg_ty, decline_eff, bound) = match &arm.matcher {
                 HandleArmMatch::Effect(eff_expr) => {
-                    let eff_handle_ty = if let SST::Base(Base::Symbol(sym)) = &eff_expr.item {
-                        if let Some(sch) = self.env.get(sym).cloned() {
-                            if !sch.ty_vars.is_empty()
-                                && matches!(sch.ty, Ty::EffectHandle { .. })
-                            {
-                                // Instantiate polymorphic effect handles with rigid Skolems
-                                // inside handler arms so handlers stay parametrically sound.
+                    let raw_handle_ty = self.infer(eff_expr, outer_eff)?;
+                    // Soundness: look up polymorphic effect schemes by generative
+                    // `EffectTag` (never by syntactic `Base::Symbol`), so record
+                    // projections `m.p`, non-generalized bindings `p = id Par-Map`,
+                    // and `mut p = Par-Map` are ALWAYS instantiated with rigid
+                    // scoped Skolems at `self.level + 1`.
+                    let eff_handle_ty = match self.prune_ty(&raw_handle_ty) {
+                        Ty::EffectHandle { ref tag, .. } => {
+                            if let Some(sch) = self.poly_effect_schemes.get(tag).cloned() {
+                                self.level += 1;
+                                entered_skolem_level = true;
                                 let mut subst = HashMap::new();
                                 for (idx, &(vid, _)) in sch.ty_vars.iter().enumerate() {
-                                    subst.insert(vid, self.fresh_skolem(&format!("pe{}", idx)));
+                                    let sk = self.fresh_skolem(&format!("pe{}", idx));
+                                    if let Ty::Skolem(id, _) = sk {
+                                        arm_skolems.insert(id);
+                                    }
+                                    subst.insert(vid, sk);
                                 }
                                 let mut budget = super::MAX_RESOLVE_NODES;
                                 self.apply_subst(&sch.ty, &subst, &HashMap::new(), &mut budget)
                                     .unwrap_or(sch.ty)
                             } else {
-                                self.infer(eff_expr, outer_eff)?
+                                raw_handle_ty
                             }
-                        } else {
-                            self.infer(eff_expr, outer_eff)?
                         }
-                    } else {
-                        self.infer(eff_expr, outer_eff)?
+                        _ => raw_handle_ty,
                     };
                     match self.prune_ty(&eff_handle_ty) {
                         Ty::EffectHandle { tag, arg, ret } => {
                             let mut bound = Vec::new();
-                            self.bind_pattern(&arm.pattern, &arg, &mut bound, true)?;
+                            if let Err(err) = self.bind_pattern(&arm.pattern, &arg, &mut bound, true) {
+                                if entered_skolem_level {
+                                    self.level -= 1;
+                                }
+                                return Err(err);
+                            }
                             if arm.guard.is_none()
                                 && self.is_irrefutable_for_ty(&arm.pattern.item, &arg)
                             {
@@ -2662,6 +2677,9 @@ impl Unifier {
                             (*ret, decline_eff, bound)
                         }
                         other => {
+                            if entered_skolem_level {
+                                self.level -= 1;
+                            }
                             return Err(Syntax::error(
                                 &format!(
                                     "Expected an algebraic effect handle in `handle` arm, found `{}` (to catch a condition raised with `raise`, write `| raise <pattern> -> ...`)",
@@ -2804,7 +2822,19 @@ impl Unifier {
                     }
                 }
             }
+            if entered_skolem_level {
+                self.level -= 1;
+            }
             arm_res?;
+            if let Some(escaped) = self.find_escaped_skolem(&handle_ret, &arm_skolems) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Rigid polymorphic type variable `{}` cannot escape its `handle` arm into the handler return type",
+                        escaped
+                    ),
+                    &arm.body.span,
+                ));
+            }
         }
 
         // Discharge all fully handled effects from `body_eff` and forward any

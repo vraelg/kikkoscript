@@ -416,7 +416,21 @@ impl Unifier {
                 self.occurs_and_adjust_ty(target_var, target_level, &arg, span)?;
                 self.occurs_and_adjust_ty(target_var, target_level, &ret, span)
             }
-            Ty::Skolem(_, _) | Ty::Never | Ty::Singleton(_) => Ok(()),
+            Ty::Skolem(sk_id, sk_name) => {
+                if let Some(&sk_level) = self.skolem_levels.get(&sk_id) {
+                    if target_level < sk_level {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Rigid polymorphic type variable `{}` cannot escape its lexical handler scope",
+                                sk_name
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Ty::Never | Ty::Singleton(_) => Ok(()),
             Ty::Neg(inner) => {
                 self.occurs_and_adjust_ty(target_var, target_level, &inner, span)
             }
@@ -447,8 +461,21 @@ impl Unifier {
             | Ty::FloatArray
             | Ty::Regex
             | Ty::Never
-            | Ty::Singleton(_)
-            | Ty::Skolem(_, _) => Ok(()),
+            | Ty::Singleton(_) => Ok(()),
+            Ty::Skolem(sk_id, sk_name) => {
+                if let Some(&sk_level) = self.skolem_levels.get(&sk_id) {
+                    if target_level < sk_level {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Rigid polymorphic type variable `{}` cannot escape its lexical handler scope",
+                                sk_name
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                Ok(())
+            }
             Ty::Neg(inner) => self.occurs_row_in_ty(target_row, target_level, &inner, span),
             Ty::Var(id) => {
                 self.lower_ty_var_level(id, target_level);

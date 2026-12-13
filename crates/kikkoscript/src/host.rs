@@ -418,6 +418,12 @@ struct ParPolicy {
     max_frames: usize,
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
+    /// Live parent fiber remaining budgets published by `run_fiber_inner` right
+    /// before invoking `Par-Map`, and debited back upon return.
+    active_step_budget: Option<Option<usize>>,
+    active_memory_budget: Option<Option<usize>>,
+    consumed_steps: usize,
+    consumed_bytes: usize,
 }
 
 #[cfg(feature = "std")]
@@ -428,6 +434,10 @@ impl Default for ParPolicy {
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
             memory_budget: None,
+            active_step_budget: None,
+            active_memory_budget: None,
+            consumed_steps: 0,
+            consumed_bytes: 0,
         }
     }
 }
@@ -1603,15 +1613,31 @@ impl<'a> Host<'a> {
                     .map(|n| n.get())
                     .unwrap_or(1)
             });
-            run_par_call_impl::<Data, Data>(
+            let eff_steps = snap.active_step_budget.unwrap_or(snap.step_budget);
+            let eff_mem = snap.active_memory_budget.unwrap_or(snap.memory_budget);
+            match run_par_call_with_usage::<Data, Data>(
                 &func,
                 items,
                 max_threads,
                 snap.max_frames,
-                snap.step_budget,
-                snap.memory_budget,
-            )
-            .map_err(|e| e.to_string())
+                eff_steps,
+                eff_mem,
+            ) {
+                Ok((out, used_steps, used_bytes)) => {
+                    if let Ok(mut guard) = policy.lock() {
+                        guard.consumed_steps = guard.consumed_steps.saturating_add(used_steps);
+                        guard.consumed_bytes = guard.consumed_bytes.saturating_add(used_bytes);
+                    }
+                    Ok(out)
+                }
+                Err(HostError::Runtime(trace)) if trace.kind() == "Budget" => {
+                    Err(format!("__KK_BUDGET__:{}", trace))
+                }
+                Err(HostError::Runtime(trace)) if trace.kind() == "Resource" => {
+                    Err(format!("__KK_RESOURCE__:{}", trace))
+                }
+                Err(e) => Err(e.to_string()),
+            }
         })
     }
 
@@ -1700,63 +1726,142 @@ impl<'a> Host<'a> {
         let fallback_effect_handlers = &mut self.fallback_effect_handlers;
         let condition_handlers = &mut self.condition_handlers;
         let warning_handler = &mut self.warning_handler;
+        #[cfg(feature = "std")]
+        let par_policy = Arc::clone(&self.par_policy);
 
-        let result = fiber.eval_with_signal_handler(|effect| {
-            let meta = record.as_ref().map(|_| {
-                (
-                    effect.name().to_string(),
-                    effect.is_condition(),
-                    effect.is_warning(),
-                    effect.data().cloned().unwrap_or(Data::Unit),
-                )
-            });
+        let mut step = fiber.resume_signal(None)?;
+        loop {
+            match step {
+                Step::Done(val) => return Ok(val),
+                Step::Effect(mut effect) => {
+                    let meta = record.as_ref().map(|_| {
+                        (
+                            effect.name().to_string(),
+                            effect.is_condition(),
+                            effect.is_warning(),
+                            effect.data().cloned().unwrap_or(Data::Unit),
+                        )
+                    });
 
-            let outcome = if effect.is_warning() {
-                if let Some(handler) = warning_handler.as_mut() {
-                    Some(handler(effect))
-                } else {
-                    Some(Ok(ResumeSignal::Value(Data::Unit)))
-                }
-            } else if effect.is_condition() {
-                let mut handled = None;
-                for handler in condition_handlers.iter_mut() {
-                    if let Some(res) = handler(effect) {
-                        handled = Some(res);
-                        break;
+                    #[cfg(feature = "std")]
+                    let is_par_map = !effect.is_condition()
+                        && !effect.is_warning()
+                        && effect.name() == "Par-Map";
+                    #[cfg(feature = "std")]
+                    if is_par_map {
+                        if let Ok(mut p) = par_policy.lock() {
+                            p.active_step_budget = Some(fiber.remaining_step_budget());
+                            p.active_memory_budget = Some(fiber.remaining_memory_budget());
+                            p.consumed_steps = 0;
+                            p.consumed_bytes = 0;
+                        }
                     }
-                }
-                handled
-            } else {
-                let mut handled = None;
-                if let Some(handler) = named_effect_handlers.get_mut(effect.name()) {
-                    handled = handler(effect);
-                }
-                if handled.is_none() {
-                    for handler in fallback_effect_handlers.iter_mut() {
-                        if let Some(res) = handler(effect) {
-                            handled = Some(res);
-                            break;
+
+                    let outcome = if effect.is_warning() {
+                        if let Some(handler) = warning_handler.as_mut() {
+                            Some(handler(&mut effect))
+                        } else {
+                            Some(Ok(ResumeSignal::Value(Data::Unit)))
+                        }
+                    } else if effect.is_condition() {
+                        let mut handled = None;
+                        for handler in condition_handlers.iter_mut() {
+                            if let Some(res) = handler(&mut effect) {
+                                handled = Some(res);
+                                break;
+                            }
+                        }
+                        handled
+                    } else {
+                        let mut handled = None;
+                        if let Some(handler) = named_effect_handlers.get_mut(effect.name()) {
+                            handled = handler(&mut effect);
+                        }
+                        if handled.is_none() {
+                            for handler in fallback_effect_handlers.iter_mut() {
+                                if let Some(res) = handler(&mut effect) {
+                                    handled = Some(res);
+                                    break;
+                                }
+                            }
+                        }
+                        handled
+                    };
+
+                    #[cfg(feature = "std")]
+                    if is_par_map {
+                        let (used_steps, used_bytes) = if let Ok(mut p) = par_policy.lock() {
+                            p.active_step_budget = None;
+                            p.active_memory_budget = None;
+                            let s = core::mem::take(&mut p.consumed_steps);
+                            let b = core::mem::take(&mut p.consumed_bytes);
+                            (s, b)
+                        } else {
+                            (0, 0)
+                        };
+                        fiber.debit_parent_budgets(used_steps, used_bytes);
+                    }
+
+                    if let (
+                        Some(trace),
+                        Some((name, is_condition, is_warning, payload)),
+                        Some(Ok(sig)),
+                    ) = (record.as_deref_mut(), meta, outcome.as_ref())
+                    {
+                        trace.events.push(EffectEvent {
+                            name,
+                            is_condition,
+                            is_warning,
+                            payload,
+                            response: sig.clone(),
+                        });
+                    }
+
+                    match outcome {
+                        Some(Ok(signal)) => {
+                            step = fiber.resume_signal(Some(signal))?;
+                        }
+                        Some(Err(msg)) => {
+                            let spans = vec![fiber
+                                .closure
+                                .lambda
+                                .index_span(fiber.ip.saturating_sub(1))];
+                            let (kind, body) =
+                                if let Some(rest) = msg.strip_prefix("__KK_BUDGET__:") {
+                                    ("Budget", rest)
+                                } else if let Some(rest) = msg.strip_prefix("__KK_RESOURCE__:") {
+                                    ("Resource", rest)
+                                } else if effect.is_warning() {
+                                    ("Warning", msg.as_str())
+                                } else if effect.is_condition() {
+                                    ("Condition", msg.as_str())
+                                } else {
+                                    ("Effect", msg.as_str())
+                                };
+                            let trace = Trace::error(kind, body, spans);
+                            step = fiber.abort_with_defers(trace)?;
+                        }
+                        None => {
+                            if effect.is_warning() {
+                                step = fiber.resume_signal(Some(ResumeSignal::Value(Data::Unit)))?;
+                            } else {
+                                let spans = vec![fiber
+                                    .closure
+                                    .lambda
+                                    .index_span(fiber.ip.saturating_sub(1))];
+                                let kind = if effect.is_condition() {
+                                    "Condition"
+                                } else {
+                                    "Effect"
+                                };
+                                let trace = Trace::error(kind, &effect.format_unhandled(), spans);
+                                step = fiber.abort_with_defers(trace)?;
+                            }
                         }
                     }
                 }
-                handled
-            };
-
-            if let (Some(trace), Some((name, is_condition, is_warning, payload)), Some(Ok(sig))) =
-                (record.as_deref_mut(), meta, outcome.as_ref())
-            {
-                trace.events.push(EffectEvent {
-                    name,
-                    is_condition,
-                    is_warning,
-                    payload,
-                    response: sig.clone(),
-                });
             }
-
-            outcome
-        })?;
-        Ok(result)
+        }
     }
 
     /// Runtime-agnostic async driver: steps a pre-compiled [`Closure`] using
@@ -1895,7 +2000,7 @@ impl<'a> Host<'a> {
             if expected.name != actual_name
                 || expected.is_condition != effect.is_condition()
                 || expected.is_warning != effect.is_warning()
-                || expected.payload != actual_payload
+                || !replay_data_eq(&expected.payload, &actual_payload)
             {
                 let msg = format!(
                     "Replay diverged at event #{}: expected `{}` ({}), observed `{}` ({})",
@@ -2088,11 +2193,158 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Returns `true` if `root` is or transitively references any `Closure` that
-/// executes `Opcode::SaveCap` against a captured outer `mut` variable.
+/// Structural equality helper for [`EffectTrace`] replay that compares
+/// `Data::Closure` payloads by bytecode (`Lambda`) and dereferenced upvalue
+/// contents instead of raw heap `Arc::as_ptr` addresses (enabling deterministic
+/// replay of effects carrying closures such as `std.par`'s `Par-Map`).
+fn replay_data_eq(left: &Data, right: &Data) -> bool {
+    use crate::common::{closure::Upvalue, sync::lock_unpoisoned};
+
+    const MAX_VISITS: usize = 100_000;
+    let mut visited: HashSet<(usize, usize)> = HashSet::new();
+    let mut stack: Vec<(Data, Data)> = vec![(left.clone(), right.clone())];
+    let mut visits = 0usize;
+
+    while let Some((a, b)) = stack.pop() {
+        visits += 1;
+        if visits > MAX_VISITS {
+            return false;
+        }
+        match (a, b) {
+            (Data::Closure(ca), Data::Closure(cb)) => {
+                if ca.lambda != cb.lambda || ca.captures.len() != cb.captures.len() {
+                    return false;
+                }
+                for (ua, ub) in ca.captures.iter().zip(cb.captures.iter()) {
+                    match (ua, ub) {
+                        (Upvalue::Strong(xa), Upvalue::Strong(xb)) => {
+                            let pa = Arc::as_ptr(xa) as usize;
+                            let pb = Arc::as_ptr(xb) as usize;
+                            if pa == pb || !visited.insert((pa, pb)) {
+                                continue;
+                            }
+                            let va = lock_unpoisoned(xa).clone();
+                            let vb = lock_unpoisoned(xb).clone();
+                            match (va, vb) {
+                                (Some(da), Some(db)) => stack.push((da, db)),
+                                (None, None) => {}
+                                _ => return false,
+                            }
+                        }
+                        (
+                            Upvalue::WeakGroup {
+                                group: ga,
+                                slot: sa,
+                            },
+                            Upvalue::WeakGroup {
+                                group: gb,
+                                slot: sb,
+                            },
+                        ) => {
+                            if sa != sb {
+                                return false;
+                            }
+                            match (ga.upgrade(), gb.upgrade()) {
+                                (Some(a_grp), Some(b_grp)) => {
+                                    let pa = Arc::as_ptr(&a_grp) as usize ^ (*sa << 1);
+                                    let pb = Arc::as_ptr(&b_grp) as usize ^ (*sb << 1);
+                                    if pa == pb || !visited.insert((pa, pb)) {
+                                        continue;
+                                    }
+                                    let va = lock_unpoisoned(&a_grp.slots)
+                                        .get(*sa)
+                                        .and_then(|o| o.clone());
+                                    let vb = lock_unpoisoned(&b_grp.slots)
+                                        .get(*sb)
+                                        .and_then(|o| o.clone());
+                                    match (va, vb) {
+                                        (Some(da), Some(db)) => stack.push((da, db)),
+                                        (None, None) => {}
+                                        _ => return false,
+                                    }
+                                }
+                                (None, None) => {}
+                                _ => return false,
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            (Data::List(la), Data::List(lb)) => {
+                if la.len() != lb.len() {
+                    return false;
+                }
+                for (xa, xb) in la.iter().zip(lb.iter()) {
+                    stack.push((xa.clone(), xb.clone()));
+                }
+            }
+            (Data::Tuple(ta), Data::Tuple(tb)) => {
+                if ta.len() != tb.len() {
+                    return false;
+                }
+                for (xa, xb) in ta.iter().zip(tb.iter()) {
+                    stack.push((xa.clone(), xb.clone()));
+                }
+            }
+            (Data::Record(ra), Data::Record(rb)) => {
+                if ra.len() != rb.len() {
+                    return false;
+                }
+                for ((ka, va), (kb, vb)) in ra.iter().zip(rb.iter()) {
+                    if ka != kb {
+                        return false;
+                    }
+                    stack.push((va.clone(), vb.clone()));
+                }
+            }
+            (Data::Map(ma), Data::Map(mb)) => {
+                if ma.len() != mb.len() {
+                    return false;
+                }
+                for ((ka, va), (kb, vb)) in ma.iter().zip(mb.iter()) {
+                    stack.push((ka.clone(), kb.clone()));
+                    stack.push((va.clone(), vb.clone()));
+                }
+            }
+            (Data::Set(sa), Data::Set(sb)) => {
+                if sa.len() != sb.len() {
+                    return false;
+                }
+                for (xa, xb) in sa.iter().zip(sb.iter()) {
+                    stack.push((xa.clone(), xb.clone()));
+                }
+            }
+            (Data::Label(la), Data::Label(lb)) => {
+                if la.0 != lb.0 {
+                    return false;
+                }
+                stack.push((la.1.clone(), lb.1.clone()));
+            }
+            (Data::PartialBuiltin(pa), Data::PartialBuiltin(pb)) => {
+                if pa.0.builtin != pb.0.builtin || pa.0.args.len() != pb.0.args.len() {
+                    return false;
+                }
+                for (xa, xb) in pa.0.args.iter().zip(pb.0.args.iter()) {
+                    stack.push((xa.clone(), xb.clone()));
+                }
+            }
+            (x, y) => {
+                if x != y {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` if `func` or any item in `items` transitively references a
+/// `Closure` executing `Opcode::SaveCap` against a captured outer `mut` cell,
+/// or any live continuation/handler handle (`Continuation`/`Decliner`/`RestartInvoker`).
 /// Fails closed (`true`) if the traversal budget is exceeded.
 #[cfg(feature = "std")]
-fn data_has_shared_mut_capture(root: &Data) -> bool {
+fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
     use crate::common::{
         closure::Upvalue,
         sync::lock_unpoisoned,
@@ -2101,7 +2353,11 @@ fn data_has_shared_mut_capture(root: &Data) -> bool {
     const MAX_VISITS: usize = 65_536;
     let mut visited_cells: HashSet<usize> = HashSet::new();
     let mut visited_groups: HashSet<(usize, usize)> = HashSet::new();
-    let mut work: Vec<Data> = vec![root.clone()];
+    let mut work: Vec<Data> = Vec::with_capacity(items.len() + 1);
+    work.push(func.clone());
+    for it in items {
+        work.push(it.clone());
+    }
     let mut visits = 0usize;
 
     while let Some(item) = work.pop() {
@@ -2110,6 +2366,9 @@ fn data_has_shared_mut_capture(root: &Data) -> bool {
             return true;
         }
         match item {
+            Data::Continuation(_) | Data::Decliner(_) | Data::RestartInvoker(_) => {
+                return true;
+            }
             Data::Closure(c) => {
                 if c.lambda.mutated_captures().into_iter().any(|m| m) {
                     return true;
@@ -2180,6 +2439,92 @@ fn data_has_shared_mut_capture(root: &Data) -> bool {
     false
 }
 
+/// Estimates heap footprint of a `Data::HostFn` return value against a shared
+/// atomic memory budget before retaining it in parallel worker output vectors.
+#[cfg(feature = "std")]
+fn charge_shared_data_bytes(
+    val: &Data,
+    shared_mem: &std::sync::atomic::AtomicUsize,
+) -> Result<(), HostError> {
+    use std::sync::atomic::Ordering;
+    let mut bytes = 0usize;
+    let mut visits = 0usize;
+    let mut stack = vec![val];
+    while let Some(d) = stack.pop() {
+        visits += 1;
+        if visits > 250_000 {
+            return Err(HostError::Runtime(Trace::error(
+                "Resource",
+                "Parallel HostFn output exceeded value node budget",
+                vec![],
+            )));
+        }
+        bytes = bytes.saturating_add(core::mem::size_of::<Data>());
+        match d {
+            Data::String(s) => bytes = bytes.saturating_add(s.len()),
+            Data::Bytes(b) => bytes = bytes.saturating_add(b.len()),
+            Data::FloatArray(f) => bytes = bytes.saturating_add(f.len().saturating_mul(8)),
+            Data::List(xs) => {
+                for x in xs.iter() {
+                    stack.push(x);
+                }
+            }
+            Data::Tuple(xs) => {
+                for x in xs.iter() {
+                    stack.push(x);
+                }
+            }
+            Data::Record(r) => {
+                for (k, v) in r.iter() {
+                    bytes = bytes.saturating_add(k.len());
+                    stack.push(v);
+                }
+            }
+            Data::Map(m) => {
+                for (k, v) in m.iter() {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+            Data::Set(s) => {
+                for x in s.iter() {
+                    stack.push(x);
+                }
+            }
+            Data::Label(l) => {
+                bytes = bytes.saturating_add(l.0.len());
+                stack.push(&l.1);
+            }
+            _ => {}
+        }
+    }
+    if bytes == 0 {
+        return Ok(());
+    }
+    let mut cur = shared_mem.load(Ordering::Relaxed);
+    loop {
+        if bytes > cur {
+            return Err(HostError::Runtime(Trace::error(
+                "Resource",
+                &format!(
+                    "Parallel memory budget exceeded ({} bytes requested, {} bytes remaining)",
+                    bytes, cur
+                ),
+                vec![],
+            )));
+        }
+        match shared_mem.compare_exchange_weak(
+            cur,
+            cur - bytes,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// Validates that a resolved `SocketAddr` IP is permitted for `requested_host`:
 /// literal IPs must match the allowlisted literal; `"localhost"` may resolve
 /// only to loopback; domain names may resolve only to globally routable IPs
@@ -2210,8 +2555,24 @@ fn run_par_call_impl<A: Inject + Send, R: Inject + Send>(
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
 ) -> Result<Vec<R>, HostError> {
+    let (out, _, _) =
+        run_par_call_with_usage(func, inputs, max_threads, max_frames, step_budget, memory_budget)?;
+    Ok(out)
+}
+
+#[cfg(feature = "std")]
+fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
+    func: &Data,
+    inputs: Vec<A>,
+    max_threads: usize,
+    max_frames: usize,
+    step_budget: Option<usize>,
+    memory_budget: Option<usize>,
+) -> Result<(Vec<R>, usize, usize), HostError> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     if inputs.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0, 0));
     }
     match func {
         Data::Closure(c) => {
@@ -2228,89 +2589,233 @@ fn run_par_call_impl<A: Inject + Send, R: Inject + Send>(
             });
         }
     }
-    if data_has_shared_mut_capture(func) {
+
+    let serialized: Vec<Data> = inputs.into_iter().map(A::serialize).collect();
+    if data_has_shared_mut_or_continuation(func, &serialized) {
         return Err(HostError::Runtime(Trace::error(
             "Concurrency",
-            "Cannot execute a closure that mutates a captured outer `mut` variable in parallel (use call-local `mut` or pure functions instead)",
+            "Cannot execute a closure or input that mutates a captured outer `mut` variable or captures a live continuation in parallel (use call-local `mut` or pure functions instead)",
             vec![],
         )));
     }
 
-    let workers = max_threads.max(1).min(inputs.len());
-    let chunk_size = inputs.len().div_ceil(workers);
-    let mut chunks: Vec<Vec<A>> = Vec::with_capacity(workers);
-    let mut iter = inputs.into_iter();
-    while chunks.len() < workers {
-        let chunk: Vec<A> = iter.by_ref().take(chunk_size).collect();
-        if chunk.is_empty() {
-            break;
-        }
-        chunks.push(chunk);
-    }
+    let shared_steps = step_budget.map(|b| Arc::new(AtomicUsize::new(b)));
+    let shared_mem = memory_budget.map(|b| Arc::new(AtomicUsize::new(b)));
+    let cancel = Arc::new(AtomicBool::new(false));
 
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            let func_clone = func.clone();
-            handles.push(s.spawn(move || -> Result<Vec<R>, HostError> {
-                let mut local_out = Vec::with_capacity(chunk.len());
-                for item in chunk {
-                    let arg = A::serialize(item);
-                    let raw = match &func_clone {
-                        Data::Closure(c) => {
-                            let span = c.lambda.index_span(0);
-                            let mut fiber = Fiber::init_call((**c).clone(), arg, span)
-                                .with_max_frames(max_frames);
-                            if let Some(budget) = step_budget {
-                                fiber = fiber.with_step_budget(budget);
-                            }
-                            if let Some(mem) = memory_budget {
-                                fiber = fiber.with_memory_budget(mem);
-                            }
-                            fiber.eval().map_err(HostError::Runtime)?
-                        }
-                        Data::Builtin(_) | Data::PartialBuiltin(_) => {
-                            let span = Span::point(&Source::source("<host>"), 0);
-                            let mut fiber = Fiber::init_call_value(func_clone.clone(), arg, span)
-                                .with_max_frames(max_frames);
-                            if let Some(budget) = step_budget {
-                                fiber = fiber.with_step_budget(budget);
-                            }
-                            if let Some(mem) = memory_budget {
-                                fiber = fiber.with_memory_budget(mem);
-                            }
-                            fiber.eval().map_err(HostError::Runtime)?
-                        }
-                        Data::HostFn(hf) => hf.invoke(arg).map_err(|msg| {
-                            HostError::Runtime(Trace::error(
-                                "HostFn",
-                                &msg,
-                                vec![Span::point(&Source::source("<host>"), 0)],
-                            ))
-                        })?,
-                        Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
-                            Data::label(lbl.0.clone(), arg)
-                        }
-                        _ => unreachable!(),
-                    };
-                    local_out.push(deserialize_as::<R>(raw)?);
-                }
-                Ok(local_out)
-            }));
-        }
-        let mut out = Vec::new();
-        for h in handles {
-            let part = h.join().map_err(|_| {
-                HostError::Runtime(Trace::error(
+    let run_chunk = |func_clone: &Data,
+                     chunk: Vec<Data>,
+                     s_steps: Option<&Arc<AtomicUsize>>,
+                     s_mem: Option<&Arc<AtomicUsize>>,
+                     cancel_flag: &Arc<AtomicBool>|
+     -> Result<Vec<R>, HostError> {
+        let mut local_out = Vec::with_capacity(chunk.len());
+        for arg in chunk {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(HostError::Runtime(Trace::error(
                     "Parallel",
-                    "Worker thread panicked during parallel worker execution",
+                    "Parallel worker cancelled after sibling worker error",
                     vec![],
-                ))
-            })??;
-            out.extend(part);
+                )));
+            }
+            let raw = match func_clone {
+                Data::Closure(c) => {
+                    let span = c.lambda.index_span(0);
+                    let mut fiber = Fiber::init_call((**c).clone(), arg, span)
+                        .with_max_frames(max_frames);
+                    if let Some(sm) = s_mem {
+                        fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
+                    }
+                    match fiber.eval_shared_budget(s_steps.map(Arc::as_ref), cancel_flag) {
+                        Ok(v) => v,
+                        Err(t) => {
+                            cancel_flag.store(true, Ordering::Relaxed);
+                            return Err(HostError::Runtime(t));
+                        }
+                    }
+                }
+                Data::Builtin(_) | Data::PartialBuiltin(_) => {
+                    let span = Span::point(&Source::source("<host>"), 0);
+                    let mut fiber = Fiber::init_call_value(func_clone.clone(), arg, span)
+                        .with_max_frames(max_frames);
+                    if let Some(sm) = s_mem {
+                        fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
+                    }
+                    match fiber.eval_shared_budget(s_steps.map(Arc::as_ref), cancel_flag) {
+                        Ok(v) => v,
+                        Err(t) => {
+                            cancel_flag.store(true, Ordering::Relaxed);
+                            return Err(HostError::Runtime(t));
+                        }
+                    }
+                }
+                Data::HostFn(hf) => {
+                    if let Some(ss) = s_steps {
+                        let mut cur = ss.load(Ordering::Relaxed);
+                        loop {
+                            if cur == 0 {
+                                cancel_flag.store(true, Ordering::Relaxed);
+                                return Err(HostError::Runtime(Trace::error(
+                                    "Budget",
+                                    "Parallel HostFn exceeded shared instruction step budget",
+                                    vec![],
+                                )));
+                            }
+                            match ss.compare_exchange_weak(
+                                cur,
+                                cur - 1,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                    }
+                    let res = hf.invoke(arg).map_err(|msg| {
+                        cancel_flag.store(true, Ordering::Relaxed);
+                        HostError::Runtime(Trace::error(
+                            "HostFn",
+                            &msg,
+                            vec![Span::point(&Source::source("<host>"), 0)],
+                        ))
+                    })?;
+                    if let Some(sm) = s_mem {
+                        if let Err(e) = charge_shared_data_bytes(&res, sm) {
+                            cancel_flag.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    }
+                    res
+                }
+                Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
+                    Data::label(lbl.0.clone(), arg)
+                }
+                _ => unreachable!(),
+            };
+            local_out.push(deserialize_as::<R>(raw)?);
         }
-        Ok(out)
-    })
+        Ok(local_out)
+    };
+
+    // Cap OS worker count to <= 256 and execute inline when workers == 1 (zero spawn cost).
+    let workers = max_threads.clamp(1, 256).min(serialized.len());
+    let out = if workers == 1 {
+        run_chunk(
+            func,
+            serialized,
+            shared_steps.as_ref(),
+            shared_mem.as_ref(),
+            &cancel,
+        )?
+    } else {
+        let chunk_size = serialized.len().div_ceil(workers);
+        let mut chunks: Vec<Vec<Data>> = Vec::with_capacity(workers);
+        let mut iter = serialized.into_iter();
+        while chunks.len() < workers {
+            let chunk: Vec<Data> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+
+        enum ChunkTask<'s, R> {
+            Spawned(std::thread::ScopedJoinHandle<'s, Result<Vec<R>, HostError>>),
+            Inline(Result<Vec<R>, HostError>),
+        }
+
+        std::thread::scope(|s| {
+            let mut tasks: Vec<ChunkTask<'_, R>> = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                let func_clone = func.clone();
+                let s_steps = shared_steps.clone();
+                let s_mem = shared_mem.clone();
+                let cancel_flag = Arc::clone(&cancel);
+                let builder = std::thread::Builder::new();
+                // Move `chunk` only if thread creation succeeds; on OS thread
+                // limit (EAGAIN/ENOMEM), run inline instead of panicking host.
+                let fallback_box = Arc::new(std::sync::Mutex::new(Some(chunk)));
+                let worker_box = Arc::clone(&fallback_box);
+                let func_for_thread = func_clone.clone();
+                let s_steps_t = s_steps.clone();
+                let s_mem_t = s_mem.clone();
+                let cancel_t = Arc::clone(&cancel_flag);
+                match builder.spawn_scoped(s, move || {
+                    let my_chunk = worker_box
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .unwrap_or_default();
+                    run_chunk(
+                        &func_for_thread,
+                        my_chunk,
+                        s_steps_t.as_ref(),
+                        s_mem_t.as_ref(),
+                        &cancel_t,
+                    )
+                }) {
+                    Ok(handle) => tasks.push(ChunkTask::Spawned(handle)),
+                    Err(_) => {
+                        let my_chunk = fallback_box
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .unwrap_or_default();
+                        tasks.push(ChunkTask::Inline(run_chunk(
+                            &func_clone,
+                            my_chunk,
+                            s_steps.as_ref(),
+                            s_mem.as_ref(),
+                            &cancel_flag,
+                        )));
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            let mut first_err: Option<HostError> = None;
+            for task in tasks {
+                let part = match task {
+                    ChunkTask::Spawned(h) => h.join().map_err(|_| {
+                        HostError::Runtime(Trace::error(
+                            "Parallel",
+                            "Worker thread panicked during parallel worker execution",
+                            vec![],
+                        ))
+                    })?,
+                    ChunkTask::Inline(r) => r,
+                };
+                match part {
+                    Ok(v) if first_err.is_none() => out.extend(v),
+                    Ok(_) => {}
+                    Err(e) => {
+                        // Prefer Budget/Resource errors over secondary sibling cancellation errors.
+                        let is_cancel = matches!(
+                            &e,
+                            HostError::Runtime(t) if t.kind() == "Parallel" && t.to_string().contains("cancelled")
+                        );
+                        if first_err.is_none() || (!is_cancel && matches!(&first_err, Some(HostError::Runtime(t)) if t.kind() == "Parallel")) {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(out)
+        })?
+    };
+
+    let consumed_steps = match (step_budget, shared_steps.as_ref()) {
+        (Some(init), Some(rem)) => init.saturating_sub(rem.load(Ordering::Relaxed)),
+        _ => 0,
+    };
+    let consumed_bytes = match (memory_budget, shared_mem.as_ref()) {
+        (Some(init), Some(rem)) => init.saturating_sub(rem.load(Ordering::Relaxed)),
+        _ => 0,
+    };
+    Ok((out, consumed_steps, consumed_bytes))
 }
 
 #[cfg(all(test, feature = "std"))]

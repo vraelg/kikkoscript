@@ -898,3 +898,297 @@ match map-get "k" grouped { | Some xs -> count xs | None -> -1 }
     let c = compile_with_prelude(Source::source("a = { x: 1 }\nb = { y: 2 }\nr = { ..a, ..b, z: 3 }\nr.x + r.y + r.z")).unwrap();
     assert_eq!(run(c).unwrap(), Data::Integer(6));
 }
+
+#[test]
+fn vm_and_par_redteam_round_2_all_p0_p1_p2_regressions() {
+    use kikkoscript::{typecheck_with_prelude, Data, Host, Session, Source};
+
+    // P0-1a: Sandbox step-budget cannot be multiplied by N in `Host::with_par`,
+    //        and worker Budget exhaustion suppresses untrusted parent `defer`.
+    let mut defer_log: Vec<u8> = Vec::new();
+    let step_amp_err = {
+        let mut h = Host::sandbox(20_000)
+            .with_max_parallel_threads(4)
+            .with_par()
+            .with_io(&mut defer_log);
+        h.eval_str(
+            r#"
+use std.par.{ par-map }
+effect Write
+defer (Write "must-not-run")
+spin = n -> if n <= 0 then 1 else spin (n - 1)
+par-map (_ -> spin 4000) (range 0 200)
+"#,
+        )
+    }
+    .expect_err("parallel step amplification must halt at shared parent step budget");
+    assert!(
+        step_amp_err.to_string().contains("Budget"),
+        "expected Budget trace, got: {}",
+        step_amp_err
+    );
+    assert!(
+        defer_log.is_empty(),
+        "untrusted parent defer must NOT run after parallel Budget exhaustion, got: {:?}",
+        String::from_utf8_lossy(&defer_log)
+    );
+
+    // P0-1b: Sandbox memory-budget cannot be multiplied by N across workers.
+    let mut mem_defer_log: Vec<u8> = Vec::new();
+    let mem_amp_err = {
+        let mut h = Host::sandbox(5_000_000)
+            .with_memory_budget(256 * 1024)
+            .with_max_parallel_threads(4)
+            .with_par()
+            .with_io(&mut mem_defer_log);
+        h.eval_str(
+            r#"
+use std.par.{ par-map }
+effect Write
+defer (Write "must-not-run")
+par-map (_ -> str-repeat 40000 "a") (range 0 40)
+"#,
+        )
+    }
+    .expect_err("parallel memory amplification must halt at shared parent memory budget");
+    assert!(
+        mem_amp_err.to_string().contains("Resource") || mem_amp_err.to_string().contains("memory"),
+        "expected Resource trace, got: {}",
+        mem_amp_err
+    );
+    assert!(
+        mem_defer_log.is_empty(),
+        "untrusted parent defer must NOT run after parallel Resource exhaustion, got: {:?}",
+        String::from_utf8_lossy(&mem_defer_log)
+    );
+
+    // P0-2: Skolem bypass via record field `m.p` or non-generalized `p = id Par-Map` rejected.
+    let bypass_field = r#"
+use std.par.{ par-map }
+m = { p: Par-Map }
+bad: [Int] = handle {
+    par-map (x -> x + 1) [1]
+} with k {
+    | m.p (_, _) -> k.resume ["not an int"]
+}
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(bypass_field)).is_err(),
+        "field-projected Par-Map handler must remain Skolem-rigid"
+    );
+
+    let bypass_expansive = r#"
+use std.par.{ par-map }
+p = (x -> x) Par-Map
+bad: [Int] = handle {
+    par-map (x -> x + 1) [1]
+} with k {
+    | p (_, _) -> k.resume ["not an int"]
+}
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(bypass_expansive)).is_err(),
+        "non-generalized Par-Map binding must remain Skolem-rigid"
+    );
+
+    // P0-3: Direct `Par-Map` Skolem escape into outer `mut box` or handler return rejected.
+    let skolem_escape = r#"
+use std.par.{ par-map }
+mut box = []
+bad: [Int] = handle {
+    _ = par-map (s -> s) ["boom"]
+    par-map (n -> n) [1]
+} with k {
+    | Par-Map (f, xs) -> match box {
+        | [] -> {
+            box := xs
+            k.resume (map f xs)
+        }
+        | saved -> k.resume (map f saved)
+    }
+}
+"#;
+    assert!(
+        typecheck_with_prelude(Source::source(skolem_escape)).is_err(),
+        "Skolem from Par-Map handler must not escape into outer mut cell"
+    );
+
+    // P1-4: Closures capturing `mut` inside `items` list AND capturing `k.resume` rejected.
+    let mut_in_items_err = Host::sandbox(500_000)
+        .with_par()
+        .eval_str(
+            r#"
+use std.par.{ par-map }
+mut counter = 0
+bump = () -> { counter := counter + 1; counter }
+par-map (f -> f ()) [bump, bump, bump, bump]
+"#,
+        )
+        .expect_err("shared mut closure inside items list must be rejected");
+    assert!(
+        mut_in_items_err.to_string().contains("Concurrency"),
+        "expected Concurrency error, got: {}",
+        mut_in_items_err
+    );
+
+    let cont_in_par_err = Host::sandbox(500_000)
+        .with_par()
+        .eval_str(
+            r#"
+use std.par.{ par-map }
+effect Ask
+handle { Ask () } with k {
+    | Ask () -> {
+        _ = par-map (x -> k.resume x) [1, 2]
+        0
+    }
+}
+"#,
+        )
+        .expect_err("closure capturing k.resume in par-map must be rejected");
+    assert!(
+        cont_in_par_err.to_string().contains("Concurrency"),
+        "expected Concurrency error, got: {}",
+        cont_in_par_err
+    );
+
+    // P1-5: `EffectTrace` record + replay succeeds deterministically on `Par-Map` with capturing closure.
+    let par_src = "use std.par.{ par-map }\nk = 10\npar-map (x -> x + k) [1, 2, 3]";
+    let (val, trace) = Host::sandbox(200_000)
+        .with_par()
+        .eval_str_recorded(par_src)
+        .expect("recorded par-map must succeed");
+    let replayed = Host::sandbox(200_000)
+        .replay_str(par_src, &trace)
+        .expect("replaying par-map with capturing closure must not diverge");
+    assert_eq!(val, replayed);
+    assert_eq!(
+        val,
+        Data::list(vec![Data::Integer(11), Data::Integer(12), Data::Integer(13)])
+    );
+
+    // P1-6: Exact LIFO defer order when inner `dispatch_restart` cleanup raises unhandled error.
+    let mut lifo_log: Vec<u8> = Vec::new();
+    let lifo_res = {
+        let mut h = Host::new().with_io(&mut lifo_log);
+        h.eval_str(
+            r#"
+effect Write
+f = () -> {
+    defer (Write "outer,")
+    restart {
+        defer (Write "inner1,")
+        defer {
+            Write "inner2,"
+            raise "boom"
+        }
+        raise "go"
+    } with { | Recover () -> "ok" }
+}
+handle { f () } with k { | raise "go" -> k.restart Recover }
+"#,
+        )
+    };
+    let lifo_err = lifo_res.expect_err("inner defer raise must abort");
+    assert!(
+        lifo_err.to_string().contains("boom"),
+        "expected boom error, got: {}",
+        lifo_err
+    );
+    assert_eq!(String::from_utf8(lifo_log).unwrap(), "inner2,inner1,outer,");
+
+    // P1-7: `Session` exposes `Par-Map` AND preserves generative `EffectId` across lazy `std.json` load.
+    let mut sess = Session::with_prelude().unwrap();
+    let s1 = sess
+        .eval_str(
+            "use std.par.{ par-map }\nh = () -> handle { par-map (x -> x + 1) [1, 2] } with k { | Par-Map (f, xs) -> k.resume (map f xs) }\nh ()",
+        )
+        .expect("Session must expose Par-Map directly");
+    assert_eq!(s1, Data::list(vec![Data::Integer(2), Data::Integer(3)]));
+    // Load `std.json` in a second prompt and verify previously bound `h` STILL matches `Par-Map`.
+    let s2 = sess
+        .eval_str("use std.json.{ parse }\n(parse \"42\", h ())")
+        .expect("Loading std.json after std.par must preserve Par-Map EffectId");
+    assert!(matches!(s2, Data::Tuple(_)));
+    assert!(sess.type_of("h ()").is_ok());
+
+    // P1-8: Aborted handler continuation `defer` runs even when handler's own `defer` captures `k`.
+    let mut abort_k_log: Vec<u8> = Vec::new();
+    let abort_val = {
+        let mut h = Host::new().with_io(&mut abort_k_log);
+        h.eval_str(
+            r#"
+effect Write
+handle {
+    defer (Write "body-cleanup,")
+    raise "err"
+} with k {
+    | raise _ -> {
+        defer {
+            _ = k.restarts
+            Write "handler-cleanup,"
+        }
+        "aborted"
+    }
+}
+"#,
+        )
+    }
+    .expect("aborted handler must succeed");
+    assert_eq!(abort_val, Data::string("aborted"));
+    assert_eq!(
+        String::from_utf8(abort_k_log).unwrap(),
+        "handler-cleanup,body-cleanup,"
+    );
+
+    // P2-9: Both `d2` and `d1` run on StackOverflow at exact `max_frames - 1` (neither dropped).
+    let mut so_log: Vec<u8> = Vec::new();
+    let so_res = {
+        let mut h = Host::new().with_max_frames(12).with_io(&mut so_log);
+        h.eval_str(
+            r#"
+effect Write
+dive = n ->
+    if n == 0 then {
+        defer (Write "d1,")
+        defer (Write "d2,")
+        99
+    } else {
+        1 + dive (n - 1)
+    }
+dive 10
+"#,
+        )
+    };
+    let so_err = so_res.expect_err("must hit frame limit");
+    assert!(
+        so_err.to_string().to_lowercase().contains("stack"),
+        "expected stack overflow error, got: {}",
+        so_err
+    );
+    assert_eq!(String::from_utf8(so_log).unwrap(), "d2,d1,");
+
+    // P2-10: Huge `max_threads` caps safely (no host panic) and `max_threads == 1` runs inline.
+    let mut h_par = Host::sandbox(500_000);
+    let f = h_par.eval_str("x -> x * 2").unwrap();
+    let res_huge: Vec<i64> = h_par
+        .par_call_with_threads(&f, (0..64i64).collect(), usize::MAX)
+        .unwrap();
+    assert_eq!(res_huge.len(), 64);
+    assert_eq!(res_huge[63], 126);
+    let res_one: Vec<i64> = h_par
+        .par_call_with_threads(&f, vec![10i64, 20, 30], 1)
+        .unwrap();
+    assert_eq!(res_one, vec![20, 40, 60]);
+
+    // P2-11: User-declared `effect Par-Map` outside `std.par` works with arbitrary payload types.
+    let user_par_map = Host::new()
+        .eval_str(
+            r#"
+effect Par-Map
+handle { Par-Map 41 } with k { | Par-Map x -> k.resume (x + 1) }
+"#,
+        )
+        .expect("user-declared effect Par-Map must not collide with std.par");
+    assert_eq!(user_par_map, Data::Integer(42));
+}

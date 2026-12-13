@@ -279,12 +279,45 @@ impl Session {
         replace_live_fn: Option<&str>,
         tail_src: Arc<Source>,
     ) -> Result<InferredType, SessionError> {
+        let expr_toks = Lexer::lex(tail_src)?;
+        let req_std = tokens_std_needs(&expr_toks);
+        let cur_std = self.loaded_std_needs();
+        let added_std = StdNeeds {
+            concurrency: req_std.concurrency && !cur_std.concurrency,
+            json: req_std.json && !cur_std.json,
+            par: req_std.par && !cur_std.par,
+        };
+        let combined_std = StdNeeds {
+            concurrency: req_std.concurrency || cur_std.concurrency,
+            json: req_std.json || cur_std.json,
+            par: req_std.par || cur_std.par,
+        };
+
         let mut symbols: HashMap<String, SharedSymbol> = HashMap::new();
         let mut macro_env = MacroModule::default();
         let mut stmts: Vec<Spanned<AST>> = Vec::new();
         let mut shadow_id = 0usize;
+        let mut injected_std = false;
 
         for (live_fn_name, hist_src) in &self.type_history {
+            let is_std_hist = matches!(
+                hist_src.path_display().as_str(),
+                "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
+            );
+            if added_std.any() && is_std_hist {
+                if !injected_std {
+                    injected_std = true;
+                    let std_toks = Lexer::lex(build_combined_std_source(combined_std))?;
+                    let std_tree = Reader::read(std_toks)?;
+                    let (std_expanded, _) = Expander::expand_with_env(std_tree, &macro_env)?;
+                    let std_parsed = Parser::parse_with_symbols(std_expanded, &mut symbols)?;
+                    match std_parsed.item {
+                        AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
+                        other => stmts.push(Spanned::new(other, std_parsed.span)),
+                    }
+                }
+                continue;
+            }
             if let Some(fname) = live_fn_name {
                 // Redefining a top-level function in a REPL replaces the prior
                 // function binding rather than closing over it recursively.
@@ -312,15 +345,7 @@ impl Session {
             }
         }
 
-        let expr_toks = Lexer::lex(tail_src)?;
-        let req_std = tokens_std_needs(&expr_toks);
-        let cur_std = self.loaded_std_needs();
-        let combined_std = StdNeeds {
-            concurrency: req_std.concurrency || cur_std.concurrency,
-            json: req_std.json || cur_std.json,
-            par: req_std.par || cur_std.par,
-        };
-        if combined_std != cur_std && combined_std.any() {
+        if added_std.any() && !injected_std {
             let std_toks = Lexer::lex(build_combined_std_source(combined_std))?;
             let std_tree = Reader::read(std_toks)?;
             let (std_expanded, _) = Expander::expand_with_env(std_tree, &macro_env)?;
@@ -381,18 +406,71 @@ impl Session {
         let tokens = Lexer::lex(Arc::clone(&source))?;
         let req_std = tokens_std_needs(&tokens);
         let cur_std = self.loaded_std_needs();
-        let target_std = StdNeeds {
-            concurrency: req_std.concurrency || cur_std.concurrency,
-            json: req_std.json || cur_std.json,
-            par: req_std.par || cur_std.par,
+        let added_std = StdNeeds {
+            concurrency: req_std.concurrency && !cur_std.concurrency,
+            json: req_std.json && !cur_std.json,
+            par: req_std.par && !cur_std.par,
         };
-        if target_std != cur_std && target_std.any() {
-            let std_src = build_combined_std_source(target_std);
+        if added_std.any() {
+            let target_std = StdNeeds {
+                concurrency: req_std.concurrency || cur_std.concurrency,
+                json: req_std.json || cur_std.json,
+                par: req_std.par || cur_std.par,
+            };
             #[cfg(feature = "std")]
             {
-                let cached = Self::cached_std_session(target_std);
-                if let Some(std_val) = cached.values.get("std") {
-                    self.values.insert("std".to_string(), std_val.clone());
+                // Load ONLY newly requested submodules individually and merge them
+                // into `self.values["std"]` so already-loaded submodules keep their
+                // exact generative `EffectId`s (e.g. `Par-Map`), and copy any
+                // top-level std bindings such as `Par-Map` into `self.values`.
+                let singles = [
+                    (
+                        added_std.concurrency,
+                        StdNeeds {
+                            concurrency: true,
+                            json: false,
+                            par: false,
+                        },
+                    ),
+                    (
+                        added_std.json,
+                        StdNeeds {
+                            concurrency: false,
+                            json: true,
+                            par: false,
+                        },
+                    ),
+                    (
+                        added_std.par,
+                        StdNeeds {
+                            concurrency: false,
+                            json: false,
+                            par: true,
+                        },
+                    ),
+                ];
+                let mut merged_std_fields: BTreeMap<String, Data> = match self.values.get("std") {
+                    Some(Data::Record(rec)) => {
+                        rec.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                    }
+                    _ => BTreeMap::new(),
+                };
+                for (needed, single_need) in singles {
+                    if !needed {
+                        continue;
+                    }
+                    let cached = Self::cached_std_session(single_need);
+                    if let Some(Data::Record(std_rec)) = cached.values.get("std") {
+                        for (sub_k, sub_v) in std_rec.iter() {
+                            merged_std_fields.insert(sub_k.clone(), sub_v.clone());
+                        }
+                    }
+                    for (k, v) in &cached.values {
+                        if k != "std" && !self.prelude_names.contains(k) {
+                            self.values.insert(k.clone(), v.clone());
+                            self.prelude_names.insert(k.clone());
+                        }
+                    }
                     for decl in &cached.decl_sources {
                         if !self.decl_sources.iter().any(|d| d.contents == decl.contents) {
                             self.decl_sources.push(Arc::clone(decl));
@@ -401,9 +479,32 @@ impl Session {
                     for (ctor, adt_name) in &cached.adt_ctors {
                         self.adt_ctors.insert(ctor.clone(), adt_name.clone());
                     }
-                    self.prelude_names.insert("std".to_string());
-                    self.type_history.push((None, std_src));
                 }
+                self.values
+                    .insert("std".to_string(), Data::record(merged_std_fields));
+                self.prelude_names.insert("std".to_string());
+                // Replace any prior `<std*>` type_history entry IN PLACE with the unified
+                // combined std source so `effect Par-Map` / `type Json` are never duplicated
+                // and stay ahead of all earlier user prompts that referenced `std`.
+                let insert_idx = self
+                    .type_history
+                    .iter()
+                    .position(|(_, src)| {
+                        matches!(
+                            src.path_display().as_str(),
+                            "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
+                        )
+                    })
+                    .unwrap_or(self.type_history.len());
+                self.type_history.retain(|(_, src)| {
+                    !matches!(
+                        src.path_display().as_str(),
+                        "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
+                    )
+                });
+                let clamped = insert_idx.min(self.type_history.len());
+                self.type_history
+                    .insert(clamped, (None, build_combined_std_source(target_std)));
             }
             #[cfg(not(feature = "std"))]
             {
@@ -414,9 +515,73 @@ impl Session {
                         Err(eff.format_unhandled())
                     }
                 };
-                let std_tokens = Lexer::lex(Arc::clone(&std_src))?;
-                self.eval_tokens_inner(std_src, std_tokens, None, None, &mut default_handler)?;
+                let singles = [
+                    (
+                        added_std.concurrency,
+                        StdNeeds {
+                            concurrency: true,
+                            json: false,
+                            par: false,
+                        },
+                    ),
+                    (
+                        added_std.json,
+                        StdNeeds {
+                            concurrency: false,
+                            json: true,
+                            par: false,
+                        },
+                    ),
+                    (
+                        added_std.par,
+                        StdNeeds {
+                            concurrency: false,
+                            json: false,
+                            par: true,
+                        },
+                    ),
+                ];
+                let mut merged_std_fields: BTreeMap<String, Data> = match self.values.get("std") {
+                    Some(Data::Record(rec)) => {
+                        rec.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                    }
+                    _ => BTreeMap::new(),
+                };
+                for (needed, single_need) in singles {
+                    if !needed {
+                        continue;
+                    }
+                    let std_src = build_combined_std_source(single_need);
+                    let std_tokens = Lexer::lex(Arc::clone(&std_src))?;
+                    self.eval_tokens_inner(std_src, std_tokens, None, None, &mut default_handler)?;
+                    if let Some(Data::Record(std_rec)) = self.values.get("std") {
+                        for (sub_k, sub_v) in std_rec.iter() {
+                            merged_std_fields.insert(sub_k.clone(), sub_v.clone());
+                        }
+                    }
+                }
+                self.values
+                    .insert("std".to_string(), Data::record(merged_std_fields));
                 self.prelude_names.insert("std".to_string());
+                let insert_idx = self
+                    .type_history
+                    .iter()
+                    .position(|(_, src)| {
+                        matches!(
+                            src.path_display().as_str(),
+                            "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
+                        )
+                    })
+                    .unwrap_or(self.type_history.len());
+                self.type_history.retain(|(_, src)| {
+                    !matches!(
+                        src.path_display().as_str(),
+                        "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
+                    )
+                });
+                let clamped = insert_idx.min(self.type_history.len());
+                self.type_history
+                    .insert(clamped, (None, build_combined_std_source(target_std)));
             }
         }
         self.eval_tokens_inner(source, tokens, limits, float_spans, on_effect)

@@ -187,6 +187,14 @@ pub struct Unifier {
     strict_effect_match: bool,
     /// Active effect tags in scope keyed by effect name (for `can Eff` annotations).
     effect_tags_by_name: HashMap<String, EffectTag>,
+    /// Polymorphic effect handle schemes keyed by generative `EffectTag` (e.g.
+    /// `std.par`'s `Par-Map`) so every `handle` arm referencing that tag —
+    /// whether directly, via a record field, or via a non-generalized binding —
+    /// is unconditionally instantiated with rigid scoped Skolems.
+    poly_effect_schemes: HashMap<EffectTag, Scheme>,
+    /// Lexical scope level of each rigid `Ty::Skolem(id, _)` so outer-level
+    /// unification variables can never capture or leak an inner arm's Skolem.
+    skolem_levels: HashMap<u64, usize>,
     /// Structural effect groups / aliases (`effect Net-IO = (Tcp-Open, ...)`).
     effect_aliases: HashMap<String, Vec<EffectTag>>,
     /// Stack of generative `EffectTag`s owned by each active non-root block scope,
@@ -279,6 +287,8 @@ impl Unifier {
             ann_eff_scopes: vec![HashMap::new()],
             strict_effect_match: false,
             effect_tags_by_name: HashMap::new(),
+            poly_effect_schemes: HashMap::new(),
+            skolem_levels: HashMap::new(),
             effect_aliases: HashMap::new(),
             effect_scope_stack: Vec::new(),
             in_root_block: true,
@@ -833,7 +843,55 @@ impl Unifier {
     fn fresh_skolem(&mut self, name: &str) -> Ty {
         let id = self.next_skolem_id;
         self.next_skolem_id += 1;
+        self.skolem_levels.insert(id, self.level);
         Ty::Skolem(id, name.to_string())
+    }
+
+    /// Returns the name of the first Skolem in `forbidden` reachable from `ty`, if any.
+    pub(super) fn find_escaped_skolem(&self, ty: &Ty, forbidden: &HashSet<u64>) -> Option<String> {
+        if forbidden.is_empty() {
+            return None;
+        }
+        let mut stack = vec![ty.clone()];
+        let mut visited_vars = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            match self.prune_ty(&cur) {
+                Ty::Skolem(id, name) => {
+                    if forbidden.contains(&id) {
+                        return Some(name);
+                    }
+                }
+                Ty::Var(id) => {
+                    if !visited_vars.insert(id) {
+                        continue;
+                    }
+                }
+                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => stack.push(*e),
+                Ty::Map(k, v) => {
+                    stack.push(*k);
+                    stack.push(*v);
+                }
+                Ty::Tuple(xs)
+                | Ty::Named(_, xs)
+                | Ty::Union(xs)
+                | Ty::Intersection(xs) => stack.extend(xs),
+                Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                    stack.push(*arg);
+                    stack.push(*ret);
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let (fields, tail) = self.flatten_field_row(&row);
+                    stack.extend(fields.into_values());
+                    if let Some(rv) = tail {
+                        if let Some(hom) = self.field_row_homogeneous(rv) {
+                            stack.push(hom);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn fresh_skolem_field_row(&mut self, name: &str) -> FieldRow {
