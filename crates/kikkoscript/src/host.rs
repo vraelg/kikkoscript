@@ -61,7 +61,9 @@ use crate::{
     },
 };
 #[cfg(feature = "std")]
-use crate::kernel::{self, Exec, ExecShell, ReadFile, TcpClose, TcpOpen, TcpTryRead, TcpWrite};
+use crate::kernel::{
+    self, Exec, ExecShell, ParMap, ReadFile, TcpClose, TcpOpen, TcpTryRead, TcpWrite,
+};
 
 /// Default call-stack frame limit used by [`Host::sandbox`].
 pub const SANDBOX_MAX_FRAMES: usize = 256;
@@ -133,6 +135,29 @@ pub struct EffectEvent {
 /// Deterministic log of every yielded effect/condition/warning and its host
 /// [`ResumeSignal`], replayable offline via [`Host::replay_source`] with zero
 /// ambient IO or registered capabilities.
+///
+/// # Cross-Process Replay Disclaimer (`UserData`)
+///
+/// Effects whose payloads or responses are plain KikkoScript [`Data`] values
+/// (ints, floats including canonical `NaN`, strings, lists, maps, sets,
+/// records, labels, bytes) are self-contained and portable.
+///
+/// Effects that return or accept opaque [`UserDataHandle`](crate::UserDataHandle)
+/// values (such as [`Host::with_tcp_allowlist`] socket handles or custom
+/// [`Host::with_user_data`] Rust objects) hold process-local `Arc<dyn Any>`
+/// pointers. In-process replay via [`Host::replay_source`] /
+/// [`Host::replay_str`] works cleanly within the same process, but opaque
+/// `UserData` handles cannot be serialized to disk and replayed in a separate
+/// OS process. If you need cross-process record/replay, model external
+/// resources using plain `Data` identifiers (for example integer or string
+/// handles) instead of `UserData`.
+///
+/// # Determinism & Replay Safety (`Host::with_fn`)
+///
+/// Native Rust functions registered via [`Host::with_fn`], [`Host::with_raw_fn`],
+/// [`HostModule::with_fn`], or [`HostModule::with_raw_fn`] execute inline
+/// outside the algebraic effect log and are **not** captured in `EffectTrace`.
+/// See the `# Determinism & Replay Safety` section on [`Host::with_fn`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EffectTrace {
     pub events: Vec<EffectEvent>,
@@ -164,6 +189,20 @@ impl HostModule {
     }
 
     /// Registers a typed native Rust function on this module.
+    ///
+    /// # Determinism & Replay Safety
+    ///
+    /// Like Rust's `unsafe` boundary for memory invariants, `with_fn` is a
+    /// **trusted determinism escape hatch**. Closures registered here execute
+    /// inline with zero effect suspension and are **invisible** to the effect
+    /// type checker and [`EffectTrace`].
+    ///
+    /// To preserve deterministic execution and [`Host::replay_source`] fidelity,
+    /// the caller must guarantee that `func` is referentially transparent
+    /// (depends solely on its input `A`, with no wall-clock reads, OS entropy,
+    /// ambient IO, or observable mutable host state). Any stateful or
+    /// nondeterministic capability should instead be registered as an algebraic
+    /// effect via [`Host::on_effect`].
     pub fn with_fn<A, R, F>(mut self, name: impl Into<String>, func: F) -> Self
     where
         A: Inject,
@@ -187,6 +226,13 @@ impl HostModule {
 
     /// Registers a raw `Data -> Result<Data, String>` native Rust function on
     /// this module (useful for variadic callbacks or inspecting `UserData`).
+    ///
+    /// # Determinism & Replay Safety
+    ///
+    /// Same trusted escape-hatch contract as [`Host::with_fn`]: `func` runs
+    /// outside [`EffectTrace`] and outside static effect rows. Only register
+    /// pure, deterministic functions here; route IO, time, entropy, or mutable
+    /// host state through [`Host::on_effect`].
     pub fn with_raw_fn<F>(mut self, name: impl Into<String>, func: F) -> Self
     where
         F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
@@ -214,6 +260,13 @@ impl HostModule {
     }
 
     /// Registers an opaque `Send + Sync` Rust object on this module.
+    ///
+    /// # Cross-Process Replay Disclaimer
+    ///
+    /// Opaque `UserData` handles are process-local `Arc<dyn Any>` pointers and
+    /// cannot be serialized across OS processes for offline [`EffectTrace`]
+    /// replay. Use plain `Data` identifiers if traces must cross process
+    /// boundaries.
     pub fn with_user_data<T: Any + Send + Sync + 'static>(
         mut self,
         name: impl Into<String>,
@@ -358,6 +411,27 @@ fn apply_exec_env(cmd: &mut std::process::Command, policy: &ExecEnvPolicy) {
     }
 }
 
+#[cfg(feature = "std")]
+#[derive(Debug, Clone)]
+struct ParPolicy {
+    max_threads: Option<usize>,
+    max_frames: usize,
+    step_budget: Option<usize>,
+    memory_budget: Option<usize>,
+}
+
+#[cfg(feature = "std")]
+impl Default for ParPolicy {
+    fn default() -> Self {
+        ParPolicy {
+            max_threads: None,
+            max_frames: DEFAULT_MAX_FRAMES,
+            step_budget: None,
+            memory_budget: None,
+        }
+    }
+}
+
 /// Capability-based KikkoScript embedding host and sandbox.
 pub struct Host<'a> {
     use_prelude: bool,
@@ -368,6 +442,10 @@ pub struct Host<'a> {
     max_frames: usize,
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
+    #[cfg(feature = "std")]
+    max_parallel_threads: Option<usize>,
+    #[cfg(feature = "std")]
+    par_policy: Arc<std::sync::Mutex<ParPolicy>>,
     #[cfg(feature = "std")]
     exec_policy: Arc<std::sync::Mutex<ExecPolicy>>,
     /// Native host functions, values, `UserData`, and `HostModule`s bound in
@@ -404,6 +482,10 @@ impl<'a> Host<'a> {
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
             memory_budget: None,
+            #[cfg(feature = "std")]
+            max_parallel_threads: None,
+            #[cfg(feature = "std")]
+            par_policy: Arc::new(std::sync::Mutex::new(ParPolicy::default())),
             #[cfg(feature = "std")]
             exec_policy: Arc::new(std::sync::Mutex::new(ExecPolicy::default())),
             globals: BTreeMap::new(),
@@ -505,23 +587,65 @@ impl<'a> Host<'a> {
     /// Sets the maximum non-tail call-frame depth for executed fibers.
     pub fn with_max_frames(mut self, max_frames: usize) -> Self {
         self.max_frames = max_frames;
+        #[cfg(feature = "std")]
+        if let Ok(mut p) = self.par_policy.lock() {
+            p.max_frames = max_frames;
+        }
         self
     }
 
     /// Sets a deterministic VM instruction step budget per script invocation.
     pub fn with_step_budget(mut self, step_budget: usize) -> Self {
         self.step_budget = Some(step_budget);
+        #[cfg(feature = "std")]
+        if let Ok(mut p) = self.par_policy.lock() {
+            p.step_budget = Some(step_budget);
+        }
         self
     }
 
     /// Sets a cumulative heap allocation budget (in bytes) per script invocation.
     pub fn with_memory_budget(mut self, bytes: usize) -> Self {
         self.memory_budget = Some(bytes);
+        #[cfg(feature = "std")]
+        if let Ok(mut p) = self.par_policy.lock() {
+            p.memory_budget = Some(bytes);
+        }
+        self
+    }
+
+    /// Caps the maximum number of OS worker threads spawned by [`Host::par_call`]
+    /// and [`Host::with_par`] (`std.par.{ par-map, par-filter, par-flat-map }`).
+    /// Values below `1` are clamped to `1`. Defaults to
+    /// `std::thread::available_parallelism()`.
+    #[cfg(feature = "std")]
+    pub fn with_max_parallel_threads(mut self, max_threads: usize) -> Self {
+        let clamped = max_threads.max(1);
+        self.max_parallel_threads = Some(clamped);
+        if let Ok(mut p) = self.par_policy.lock() {
+            p.max_threads = Some(clamped);
+        }
         self
     }
 
     /// Registers a typed native Rust function callable directly inline from
     /// KikkoScript (`name arg`) with zero effect-suspension overhead.
+    ///
+    /// # Determinism & Replay Safety
+    ///
+    /// `with_fn` is a **trusted determinism escape hatch**, analogous in discipline
+    /// to Rust's `unsafe` boundary for memory safety:
+    ///
+    /// - Calls to `func` execute directly in Rust without yielding an algebraic
+    ///   effect, so they are **not recorded** in [`EffectTrace`] and **not
+    ///   tracked** in KikkoScript's static `can ...` effect rows.
+    /// - If `func` reads wall-clock time, OS randomness, environment variables,
+    ///   filesystem/network state, or interior-mutable host state (`Atomic*`,
+    ///   `Mutex`), deterministic replay via [`Host::replay_source`] is silently
+    ///   broken.
+    /// - Only register **pure, referentially transparent** Rust functions here
+    ///   (math, hashing, compression, parsing). Register any IO, time, RNG, or
+    ///   stateful host capability as an algebraic effect via [`Host::on_effect`].
     pub fn with_fn<A, R, F>(mut self, name: impl Into<String>, func: F) -> Self
     where
         A: Inject,
@@ -544,6 +668,13 @@ impl<'a> Host<'a> {
 
     /// Registers a raw `Data -> Result<Data, String>` native Rust callback
     /// callable inline from KikkoScript.
+    ///
+    /// # Determinism & Replay Safety
+    ///
+    /// Same trusted determinism escape-hatch contract as [`Host::with_fn`]:
+    /// `func` bypasses [`EffectTrace`] and static effect rows. Register only
+    /// pure deterministic helpers here; use [`Host::on_effect`] for any
+    /// stateful or nondeterministic host capability.
     pub fn with_raw_fn<F>(mut self, name: impl Into<String>, func: F) -> Self
     where
         F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
@@ -573,6 +704,12 @@ impl<'a> Host<'a> {
 
     /// Injects an opaque `Send + Sync` Rust object (`DBPool`, `Regex`, etc.)
     /// as a lexical global binding visible to scripts compiled by this host.
+    ///
+    /// # Cross-Process Replay Disclaimer
+    ///
+    /// Opaque `UserData` handles are process-local `Arc<dyn Any>` pointers:
+    /// in-process [`Host::replay_source`] works cleanly, but traces containing
+    /// `UserData` cannot be serialized and replayed in a different OS process.
     pub fn with_user_data<T: Any + Send + Sync + 'static>(
         mut self,
         name: impl Into<String>,
@@ -802,6 +939,13 @@ impl<'a> Host<'a> {
     /// returns `Tcp-Would-Block ()` immediately without blocking the fiber,
     /// enabling cooperative multiplexing inside `std.concurrency.scope` with
     /// zero `unsafe` code and zero external dependencies.
+    ///
+    /// # Cross-Process Replay Disclaimer
+    ///
+    /// `Tcp-Open` returns a process-local [`UserDataHandle`]. In-process
+    /// record/replay via [`Host::eval_source_recorded`] + [`Host::replay_source`]
+    /// works cleanly, but traces holding raw `UserDataHandle` socket objects
+    /// cannot be serialized across separate OS processes.
     #[cfg(feature = "std")]
     pub fn with_tcp_allowlist<I, S>(self, allowed_hosts: I) -> Self
     where
@@ -1435,10 +1579,47 @@ impl<'a> Host<'a> {
         deserialize_as::<R>(data)
     }
 
+    /// Grants optional host-backed data parallelism (`Par-Map`, backing
+    /// `std.par.{ par-map, par-filter, par-flat-map }`).
+    ///
+    /// Sealed by default in [`Host::sandbox`] and [`Host::new`]. Every callback
+    /// invoked via `Par-Map` is checked both statically (Design 3 pure arrow
+    /// `a -> b`) and dynamically (rejecting any closure capturing a shared
+    /// outer `mut` cell). Worker threads are capped by
+    /// [`Host::with_max_parallel_threads`] (defaulting to
+    /// `std::thread::available_parallelism()`), preserve exact input order, and
+    /// enforce this host's `max_frames`, `step_budget`, and `memory_budget` on
+    /// every item.
+    #[cfg(feature = "std")]
+    pub fn with_par(self) -> Self {
+        let policy = Arc::clone(&self.par_policy);
+        self.on_effect::<ParMap, Vec<Data>, _>(move |ParMap((func, items))| {
+            let snap = policy
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|e| e.into_inner().clone());
+            let max_threads = snap.max_threads.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            });
+            run_par_call_impl::<Data, Data>(
+                &func,
+                items,
+                max_threads,
+                snap.max_frames,
+                snap.step_budget,
+                snap.memory_budget,
+            )
+            .map_err(|e| e.to_string())
+        })
+    }
+
     /// True multi-core CPU fan-out (`std` only): invokes a pure KikkoScript
     /// callable (`Closure`, `HostFn`, `Builtin`, or bare `Label`) over
     /// `inputs` using a bounded worker pool capped at
-    /// `std::thread::available_parallelism()` inside `std::thread::scope` and
+    /// [`Host::with_max_parallel_threads`] (defaulting to
+    /// `std::thread::available_parallelism()`) inside `std::thread::scope` and
     /// independent `Send` [`Fiber`]s, preserving exact input order and
     /// enforcing this host's `max_frames`, `step_budget`, and `memory_budget`
     /// on every item.
@@ -1448,115 +1629,31 @@ impl<'a> Host<'a> {
         func: &Data,
         inputs: Vec<A>,
     ) -> Result<Vec<R>, HostError> {
-        if inputs.is_empty() {
-            return Ok(Vec::new());
-        }
-        match func {
-            Data::Closure(c) => {
-                if let Err(msg) = c.lambda.verify_callable_detailed(c.captures.len()) {
-                    return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
-                }
-            }
-            Data::HostFn(_) | Data::Builtin(_) | Data::PartialBuiltin(_) => {}
-            Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {}
-            other => {
-                return Err(HostError::TypeMismatch {
-                    expected: "Function (Closure, HostFn, Builtin, or bare Label)",
-                    actual: other.clone(),
-                });
-            }
-        }
-        if data_has_shared_mut_capture(func) {
-            return Err(HostError::Runtime(Trace::error(
-                "Concurrency",
-                "Cannot execute a closure that mutates a captured outer `mut` variable in parallel via `Host::par_call` (use call-local `mut` or pure functions instead)",
-                vec![],
-            )));
-        }
-        let max_frames = self.max_frames;
-        let step_budget = self.step_budget;
-        let memory_budget = self.memory_budget;
+        let max_threads = self.max_parallel_threads.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        });
+        self.par_call_with_threads(func, inputs, max_threads)
+    }
 
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(inputs.len())
-            .max(1);
-
-        let chunk_size = inputs.len().div_ceil(workers);
-        let mut chunks: Vec<Vec<A>> = Vec::with_capacity(workers);
-        let mut iter = inputs.into_iter();
-        while chunks.len() < workers {
-            let chunk: Vec<A> = iter.by_ref().take(chunk_size).collect();
-            if chunk.is_empty() {
-                break;
-            }
-            chunks.push(chunk);
-        }
-
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(chunks.len());
-            for chunk in chunks {
-                let func_clone = func.clone();
-                handles.push(s.spawn(move || -> Result<Vec<R>, HostError> {
-                    let mut local_out = Vec::with_capacity(chunk.len());
-                    for item in chunk {
-                        let arg = A::serialize(item);
-                        let raw = match &func_clone {
-                            Data::Closure(c) => {
-                                let span = c.lambda.index_span(0);
-                                let mut fiber = Fiber::init_call((**c).clone(), arg, span)
-                                    .with_max_frames(max_frames);
-                                if let Some(budget) = step_budget {
-                                    fiber = fiber.with_step_budget(budget);
-                                }
-                                if let Some(mem) = memory_budget {
-                                    fiber = fiber.with_memory_budget(mem);
-                                }
-                                fiber.eval().map_err(HostError::Runtime)?
-                            }
-                            Data::Builtin(_) | Data::PartialBuiltin(_) => {
-                                let span = Span::point(&Source::source("<host>"), 0);
-                                let mut fiber = Fiber::init_call_value(func_clone.clone(), arg, span)
-                                    .with_max_frames(max_frames);
-                                if let Some(budget) = step_budget {
-                                    fiber = fiber.with_step_budget(budget);
-                                }
-                                if let Some(mem) = memory_budget {
-                                    fiber = fiber.with_memory_budget(mem);
-                                }
-                                fiber.eval().map_err(HostError::Runtime)?
-                            }
-                            Data::HostFn(hf) => hf.invoke(arg).map_err(|msg| {
-                                HostError::Runtime(Trace::error(
-                                    "HostFn",
-                                    &msg,
-                                    vec![Span::point(&Source::source("<host>"), 0)],
-                                ))
-                            })?,
-                            Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
-                                Data::label(lbl.0.clone(), arg)
-                            }
-                            _ => unreachable!(),
-                        };
-                        local_out.push(deserialize_as::<R>(raw)?);
-                    }
-                    Ok(local_out)
-                }));
-            }
-            let mut out = Vec::new();
-            for h in handles {
-                let part = h.join().map_err(|_| {
-                    HostError::Runtime(Trace::error(
-                        "Parallel",
-                        "Worker thread panicked during Host::par_call",
-                        vec![],
-                    ))
-                })??;
-                out.extend(part);
-            }
-            Ok(out)
-        })
+    /// Like [`Host::par_call`], with an explicit per-call upper bound on the
+    /// number of OS worker threads spawned (`max_threads` is clamped to `>= 1`).
+    #[cfg(feature = "std")]
+    pub fn par_call_with_threads<A: Inject + Send, R: Inject + Send>(
+        &self,
+        func: &Data,
+        inputs: Vec<A>,
+        max_threads: usize,
+    ) -> Result<Vec<R>, HostError> {
+        run_par_call_impl(
+            func,
+            inputs,
+            max_threads,
+            self.max_frames,
+            self.step_budget,
+            self.memory_budget,
+        )
     }
 
     fn dispatch_sync_effect(
@@ -1847,6 +1944,15 @@ impl<'a> Host<'a> {
 
     /// Compiles and deterministically replays a [`Source`] against a recorded
     /// [`EffectTrace`] with zero real host capabilities.
+    ///
+    /// # Replay Caveats
+    ///
+    /// - Functions registered via [`Host::with_fn`] / [`Host::with_raw_fn`]
+    ///   execute outside `EffectTrace` and must be pure to preserve replay
+    ///   determinism.
+    /// - Traces containing opaque [`UserDataHandle`](crate::UserDataHandle)
+    ///   values replay cleanly within the same process, but cannot be
+    ///   serialized across separate OS processes.
     pub fn replay_source(
         &self,
         source: Arc<Source>,
@@ -2091,6 +2197,120 @@ pub(crate) fn tcp_resolved_ip_permitted(requested_host: &str, ip: std::net::IpAd
         return ip.is_loopback();
     }
     !is_non_global_ip(ip)
+}
+
+/// Bounded multi-core worker implementation shared by [`Host::par_call`],
+/// [`Host::par_call_with_threads`], and [`Host::with_par`] (`std.par`).
+#[cfg(feature = "std")]
+fn run_par_call_impl<A: Inject + Send, R: Inject + Send>(
+    func: &Data,
+    inputs: Vec<A>,
+    max_threads: usize,
+    max_frames: usize,
+    step_budget: Option<usize>,
+    memory_budget: Option<usize>,
+) -> Result<Vec<R>, HostError> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    match func {
+        Data::Closure(c) => {
+            if let Err(msg) = c.lambda.verify_callable_detailed(c.captures.len()) {
+                return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
+            }
+        }
+        Data::HostFn(_) | Data::Builtin(_) | Data::PartialBuiltin(_) => {}
+        Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {}
+        other => {
+            return Err(HostError::TypeMismatch {
+                expected: "Function (Closure, HostFn, Builtin, or bare Label)",
+                actual: other.clone(),
+            });
+        }
+    }
+    if data_has_shared_mut_capture(func) {
+        return Err(HostError::Runtime(Trace::error(
+            "Concurrency",
+            "Cannot execute a closure that mutates a captured outer `mut` variable in parallel (use call-local `mut` or pure functions instead)",
+            vec![],
+        )));
+    }
+
+    let workers = max_threads.max(1).min(inputs.len());
+    let chunk_size = inputs.len().div_ceil(workers);
+    let mut chunks: Vec<Vec<A>> = Vec::with_capacity(workers);
+    let mut iter = inputs.into_iter();
+    while chunks.len() < workers {
+        let chunk: Vec<A> = iter.by_ref().take(chunk_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let func_clone = func.clone();
+            handles.push(s.spawn(move || -> Result<Vec<R>, HostError> {
+                let mut local_out = Vec::with_capacity(chunk.len());
+                for item in chunk {
+                    let arg = A::serialize(item);
+                    let raw = match &func_clone {
+                        Data::Closure(c) => {
+                            let span = c.lambda.index_span(0);
+                            let mut fiber = Fiber::init_call((**c).clone(), arg, span)
+                                .with_max_frames(max_frames);
+                            if let Some(budget) = step_budget {
+                                fiber = fiber.with_step_budget(budget);
+                            }
+                            if let Some(mem) = memory_budget {
+                                fiber = fiber.with_memory_budget(mem);
+                            }
+                            fiber.eval().map_err(HostError::Runtime)?
+                        }
+                        Data::Builtin(_) | Data::PartialBuiltin(_) => {
+                            let span = Span::point(&Source::source("<host>"), 0);
+                            let mut fiber = Fiber::init_call_value(func_clone.clone(), arg, span)
+                                .with_max_frames(max_frames);
+                            if let Some(budget) = step_budget {
+                                fiber = fiber.with_step_budget(budget);
+                            }
+                            if let Some(mem) = memory_budget {
+                                fiber = fiber.with_memory_budget(mem);
+                            }
+                            fiber.eval().map_err(HostError::Runtime)?
+                        }
+                        Data::HostFn(hf) => hf.invoke(arg).map_err(|msg| {
+                            HostError::Runtime(Trace::error(
+                                "HostFn",
+                                &msg,
+                                vec![Span::point(&Source::source("<host>"), 0)],
+                            ))
+                        })?,
+                        Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
+                            Data::label(lbl.0.clone(), arg)
+                        }
+                        _ => unreachable!(),
+                    };
+                    local_out.push(deserialize_as::<R>(raw)?);
+                }
+                Ok(local_out)
+            }));
+        }
+        let mut out = Vec::new();
+        for h in handles {
+            let part = h.join().map_err(|_| {
+                HostError::Runtime(Trace::error(
+                    "Parallel",
+                    "Worker thread panicked during parallel worker execution",
+                    vec![],
+                ))
+            })??;
+            out.extend(part);
+        }
+        Ok(out)
+    })
 }
 
 #[cfg(all(test, feature = "std"))]

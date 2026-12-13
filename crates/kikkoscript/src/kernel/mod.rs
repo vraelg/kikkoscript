@@ -113,6 +113,16 @@ pub struct ExecShell(pub String);
 #[derive(Effect, Debug, Clone, PartialEq)]
 pub struct Exec(pub alloc::vec::Vec<String>);
 
+/// Capability-gated host-backed data-parallel map effect (`effect Par-Map`),
+/// backing `std.par.{ par-map, par-filter, par-flat-map }`.
+///
+/// Sealed by default in `Host::sandbox` and `Host::new`; hosts opt in via
+/// `Host::with_par()` (and optionally cap worker threads via
+/// `Host::with_max_parallel_threads(n)`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Par-Map")]
+pub struct ParMap(pub (Data, alloc::vec::Vec<Data>));
+
 /// Maximum stdout/stderr bytes buffered from a subprocess before aborting
 /// cleanly to prevent host OOM on runaway commands.
 #[cfg(feature = "std")]

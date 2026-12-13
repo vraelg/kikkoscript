@@ -729,8 +729,20 @@ token = Fetch-Secret { key-name: "edge-api" }
 
 `Host` also supports `HostModule` namespaces, deterministic effect recording &
 offline replay (`eval_str_recorded` / `replay_str`), runtime-agnostic async
-effects (`run_closure_async`), and multi-core fan-out (`par_call`). See
-[`docs/embedding-rust.md`](./embedding-rust.md) for the complete host guide.
+effects (`run_closure_async`), bounded multi-core fan-out (`par_call` /
+`par_call_with_threads` / `with_max_parallel_threads`), and opt-in script-side
+parallelism (`with_par()` backing `std.par`).
+
+> **Determinism & Replay Safety (`Host::with_fn` & `UserData`)**:
+> Treat `Host::with_fn` / `Host::with_raw_fn` like Rust's `unsafe` boundary for
+> determinism: inline native callbacks bypass static effect rows and
+> `EffectTrace`, so only register pure, deterministic functions there (route IO,
+> time, randomness, or mutable host state through `Host::on_effect`). Likewise,
+> traces holding opaque `UserData` handles (such as `with_tcp_allowlist`
+> sockets) replay cleanly in-process via `replay_str`, but cannot be serialized
+> across separate OS processes.
+
+See [`docs/embedding-rust.md`](./embedding-rust.md) for the complete host guide.
 
 ---
 

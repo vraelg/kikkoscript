@@ -319,21 +319,7 @@ impl Unifier {
                     // May already be pre-registered by `infer_block` so `type`
                     // aliases referencing `can Eff` resolve against the exact
                     // same generative `EffectTag`.
-                    if !self.env.contains_key(sym) {
-                        let tag = self.fresh_effect_tag(name.clone());
-                        if let Some(scope) = self.effect_scope_stack.last_mut() {
-                            scope.push(tag.clone());
-                        }
-                        self.effect_tags_by_name.insert(name.clone(), tag.clone());
-                        let arg = self.fresh_ty_var(VarKind::Any);
-                        let ret = self.fresh_ty_var(VarKind::Any);
-                        let eff_ty = Ty::EffectHandle {
-                            tag,
-                            arg: Box::new(arg),
-                            ret: Box::new(ret),
-                        };
-                        self.env.insert(*sym, Scheme::mono(eff_ty));
-                    }
+                    self.register_effect_decl(*sym, name);
                     Ok(Ty::Unit)
                 }
 
@@ -478,6 +464,48 @@ impl Unifier {
         }
     }
 
+    pub(super) fn register_effect_decl(&mut self, sym: UniqueSymbol, name: &str) {
+        if self.env.contains_key(&sym) {
+            return;
+        }
+        let tag = self.fresh_effect_tag(name.to_string());
+        if let Some(scope) = self.effect_scope_stack.last_mut() {
+            scope.push(tag.clone());
+        }
+        self.effect_tags_by_name.insert(name.to_string(), tag.clone());
+        if name == "Par-Map" {
+            // `Par-Map` is parametrically polymorphic with a strictly pure
+            // callback: `forall a b. ((a -> b), [a]) -> [b]`.
+            self.level += 1;
+            let a = self.fresh_ty_var(VarKind::Any);
+            let b = self.fresh_ty_var(VarKind::Any);
+            let eff_ty = Ty::EffectHandle {
+                tag,
+                arg: Box::new(Ty::Tuple(vec![
+                    Ty::Function {
+                        arg: Box::new(a.clone()),
+                        ret: Box::new(b.clone()),
+                        effect: EffectRow::Empty,
+                    },
+                    Ty::List(Box::new(a)),
+                ])),
+                ret: Box::new(Ty::List(Box::new(b))),
+            };
+            self.level -= 1;
+            let scheme = self.generalize_unbounded(&eff_ty);
+            self.env.insert(sym, scheme);
+            return;
+        }
+        let arg = self.fresh_ty_var(VarKind::Any);
+        let ret = self.fresh_ty_var(VarKind::Any);
+        let eff_ty = Ty::EffectHandle {
+            tag,
+            arg: Box::new(arg),
+            ret: Box::new(ret),
+        };
+        self.env.insert(sym, Scheme::mono(eff_ty));
+    }
+
     pub(super) fn infer_block(
         &mut self,
         stmts: &[Spanned<SST>],
@@ -527,21 +555,7 @@ impl Unifier {
         // against the exact same generative `EffectTag`.
         for stmt in stmts {
             if let SST::Base(Base::Effect(sym, name)) = &stmt.item {
-                if !self.env.contains_key(sym) {
-                    let tag = self.fresh_effect_tag(name.clone());
-                    if let Some(scope) = self.effect_scope_stack.last_mut() {
-                        scope.push(tag.clone());
-                    }
-                    self.effect_tags_by_name.insert(name.clone(), tag.clone());
-                    let arg = self.fresh_ty_var(VarKind::Any);
-                    let ret = self.fresh_ty_var(VarKind::Any);
-                    let eff_ty = Ty::EffectHandle {
-                        tag,
-                        arg: Box::new(arg),
-                        ret: Box::new(ret),
-                    };
-                    self.env.insert(*sym, Scheme::mono(eff_ty));
-                }
+                self.register_effect_decl(*sym, name);
             }
         }
         for stmt in stmts {
@@ -2448,7 +2462,29 @@ impl Unifier {
         for arm in &sh.arms {
             let (resume_arg_ty, decline_eff, bound) = match &arm.matcher {
                 HandleArmMatch::Effect(eff_expr) => {
-                    let eff_handle_ty = self.infer(eff_expr, outer_eff)?;
+                    let eff_handle_ty = if let SST::Base(Base::Symbol(sym)) = &eff_expr.item {
+                        if let Some(sch) = self.env.get(sym).cloned() {
+                            if !sch.ty_vars.is_empty()
+                                && matches!(sch.ty, Ty::EffectHandle { .. })
+                            {
+                                // Instantiate polymorphic effect handles with rigid Skolems
+                                // inside handler arms so handlers stay parametrically sound.
+                                let mut subst = HashMap::new();
+                                for (idx, &(vid, _)) in sch.ty_vars.iter().enumerate() {
+                                    subst.insert(vid, self.fresh_skolem(&format!("pe{}", idx)));
+                                }
+                                let mut budget = super::MAX_RESOLVE_NODES;
+                                self.apply_subst(&sch.ty, &subst, &HashMap::new(), &mut budget)
+                                    .unwrap_or(sch.ty)
+                            } else {
+                                self.infer(eff_expr, outer_eff)?
+                            }
+                        } else {
+                            self.infer(eff_expr, outer_eff)?
+                        }
+                    } else {
+                        self.infer(eff_expr, outer_eff)?
+                    };
                     match self.prune_ty(&eff_handle_ty) {
                         Ty::EffectHandle { tag, arg, ret } => {
                             let mut bound = Vec::new();

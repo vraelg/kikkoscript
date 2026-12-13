@@ -158,7 +158,11 @@ impl Session {
     #[cfg(feature = "std")]
     fn cached_std_session(needs: StdNeeds) -> &'static Session {
         use std::sync::OnceLock;
-        static STD_SESSIONS: [OnceLock<Box<Session>>; 4] = [
+        static STD_SESSIONS: [OnceLock<Box<Session>>; 8] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
@@ -187,6 +191,7 @@ impl Session {
             Some(Data::Record(rec)) => StdNeeds {
                 concurrency: rec.contains_key("concurrency"),
                 json: rec.contains_key("json"),
+                par: rec.contains_key("par"),
             },
             _ => StdNeeds::default(),
         }
@@ -313,6 +318,7 @@ impl Session {
         let combined_std = StdNeeds {
             concurrency: req_std.concurrency || cur_std.concurrency,
             json: req_std.json || cur_std.json,
+            par: req_std.par || cur_std.par,
         };
         if combined_std != cur_std && combined_std.any() {
             let std_toks = Lexer::lex(build_combined_std_source(combined_std))?;
@@ -378,6 +384,7 @@ impl Session {
         let target_std = StdNeeds {
             concurrency: req_std.concurrency || cur_std.concurrency,
             json: req_std.json || cur_std.json,
+            par: req_std.par || cur_std.par,
         };
         if target_std != cur_std && target_std.any() {
             let std_src = build_combined_std_source(target_std);

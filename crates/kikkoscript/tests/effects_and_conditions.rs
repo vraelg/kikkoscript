@@ -3230,6 +3230,156 @@ net-only
     );
 }
 
+#[test]
+fn bounded_par_call_thread_caps_and_std_par_host_capability() {
+    use kikkoscript::{typecheck_with_prelude, Host};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    // 1. `Host::with_max_parallel_threads` and `par_call_with_threads` strictly cap OS threads.
+    let seen_threads = Arc::new(Mutex::new(HashSet::new()));
+    let seen_clone = Arc::clone(&seen_threads);
+    let mut cap_host = Host::sandbox(200_000)
+        .with_max_parallel_threads(2)
+        .with_fn("record-tid", move |x: i64| {
+            seen_clone
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id());
+            Ok(x * 3)
+        });
+    let worker = cap_host
+        .eval_str("x -> record-tid x")
+        .expect("worker must compile");
+    let inputs: Vec<i64> = (0..128).collect();
+    let out: Vec<i64> = cap_host
+        .par_call(&worker, inputs.clone())
+        .expect("bounded par_call must succeed");
+    assert_eq!(out, inputs.iter().map(|&x| x * 3).collect::<Vec<_>>());
+    assert!(
+        seen_threads.lock().unwrap().len() <= 2,
+        "with_max_parallel_threads(2) must spawn at most 2 OS threads, saw {}",
+        seen_threads.lock().unwrap().len()
+    );
+
+    // Per-call override `par_call_with_threads(..., 1)` runs on at most 1 worker thread.
+    seen_threads.lock().unwrap().clear();
+    let out_one: Vec<i64> = cap_host
+        .par_call_with_threads(&worker, (0..32).collect(), 1)
+        .expect("par_call_with_threads(1) must succeed");
+    assert_eq!(out_one.len(), 32);
+    assert_eq!(seen_threads.lock().unwrap().len(), 1);
+
+    // 2. `std.par` is sealed by default in `Host::sandbox`.
+    let mut sealed = Host::sandbox(200_000);
+    assert!(
+        sealed
+            .eval_str("use std.par.{ par-map }\npar-map (x -> x + 1) [1, 2, 3]")
+            .is_err(),
+        "std.par must remain sealed in Host::sandbox without .with_par()"
+    );
+
+    // 3. `Host::with_par()` + `with_max_parallel_threads(2)` works across multiple
+    //    polymorphic types (`Int -> Int`, `String -> Int`, `par-filter`, `par-flat-map`)
+    //    in the SAME script, regardless of builder order.
+    let mut par_host = Host::sandbox(200_000)
+        .with_par()
+        .with_max_parallel_threads(2)
+        .with_strict_effects(true);
+    let script = r#"
+use std.par.{ par-map, par-filter, par-flat-map }
+
+nums  = par-map (x -> x * x) (range 1 9)
+lens  = par-map str-len ['a', 'bb', 'ccc', 'dddd']
+evens = par-filter is-even (range 1 11)
+dups  = par-flat-map (n -> [n, n * 10]) [1, 2, 3]
+(nums, lens, evens, dups)
+"#;
+    let res = par_host
+        .eval_str(script)
+        .expect("std.par must succeed when Host::with_par() is enabled");
+    assert_eq!(
+        res,
+        Data::tuple(vec![
+            Data::list((1..9).map(|x| Data::Integer(x * x)).collect()),
+            Data::list(vec![
+                Data::Integer(1),
+                Data::Integer(2),
+                Data::Integer(3),
+                Data::Integer(4),
+            ]),
+            Data::list(vec![
+                Data::Integer(2),
+                Data::Integer(4),
+                Data::Integer(6),
+                Data::Integer(8),
+                Data::Integer(10),
+            ]),
+            Data::list(vec![
+                Data::Integer(1),
+                Data::Integer(10),
+                Data::Integer(2),
+                Data::Integer(20),
+                Data::Integer(3),
+                Data::Integer(30),
+            ]),
+        ])
+    );
+
+    // 4. Static purity enforcement: passing an effectful callback to `par-map`
+    //    is rejected at compile time (Design 3 pure arrow `a -> b`).
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "use std.par.{ par-map }\neffect Ask\npar-map (x -> Ask x) [1, 2]"
+        ))
+        .is_err(),
+        "par-map must statically reject effectful callbacks"
+    );
+
+    // 5. Dynamic defense-in-depth: capturing an outer `mut` variable in `par-map`
+    //    is rejected cleanly at runtime.
+    let mut par_host2 = Host::sandbox(200_000).with_par();
+    assert!(
+        par_host2
+            .eval_str(
+                "use std.par.{ par-map }\nmut acc = 0\npar-map (x -> { acc := acc + x\n x }) [1, 2, 3]"
+            )
+            .is_err(),
+        "par-map must reject closures mutating captured outer mut bindings"
+    );
+
+    // 6. Local in-language mocking of `Par-Map` via `on-effect` works deterministically
+    //    inside a sealed sandbox without `.with_par()` AND enforces Skolem soundness.
+    let mocked = Host::sandbox(200_000)
+        .eval_str(
+            r#"
+use std.par.{ par-map }
+{
+    on-effect k { | Par-Map (f, xs) -> k.resume (map f xs) }
+    par-map (x -> x + 10) [1, 2, 3]
+}
+"#,
+        )
+        .expect("in-language on-effect handler for Par-Map must succeed in sealed sandbox");
+    assert_eq!(
+        mocked,
+        Data::list(vec![Data::Integer(11), Data::Integer(12), Data::Integer(13)])
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+use std.par.{ par-map }
+{
+    on-effect k { | Par-Map (f, xs) -> k.resume [f 'wrong'] }
+    par-map (x -> x + 1) [1, 2]
+}
+"#
+        ))
+        .is_err(),
+        "Skolem-rigid polymorphic Par-Map handler must reject type-violating mock"
+    );
+}
+
 
 
 

@@ -205,6 +205,10 @@ Loaded automatically on first reference with zero startup cost when unused:
   - `parse input` — RFC 8259 JSON parser (`Result Json-Val String`, depth cap 64).
   - `stringify doc`, `stringify-pretty doc` — deterministic JSON serializers.
   - `get-field key doc`, `get-index idx doc`, `as-string doc`, `as-int doc` — typed `Option` accessors.
+- **`std.par`** (opt-in host capability via `Host::with_par()`, sealed by default in `Host::sandbox`):
+  - `par-map f xs` — `(a -> b) -> [a] -> [b] can Par-Map`; evaluates pure `f` across bounded worker threads in exact input order.
+  - `par-filter pred xs` — `(a -> Bool) -> [a] -> [a] can Par-Map`.
+  - `par-flat-map f xs` — `(a -> [b]) -> [a] -> [b] can Par-Map`.
 
 ```kk
 use std.json.{ parse, stringify, get-field }

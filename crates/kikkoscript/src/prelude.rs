@@ -38,6 +38,10 @@ pub const STD_CONCURRENCY_SOURCE: &str = include_str!("std_concurrency.kk");
 /// (`std.json`), lazily loaded when a script references `std.json`.
 pub const STD_JSON_SOURCE: &str = include_str!("std_json.kk");
 
+/// Source code of KikkoScript's built-in optional host-backed data-parallelism
+/// module (`std.par`), lazily loaded when a script references `std.par`.
+pub const STD_PAR_SOURCE: &str = include_str!("std_par.kk");
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
     Source::named(PRELUDE_SOURCE, "<prelude>")
@@ -55,21 +59,29 @@ pub fn std_json_source() -> Arc<Source> {
     Source::named(STD_JSON_SOURCE, "<std.json>")
 }
 
+/// Returns a [`Source`] pointing to `<std.par>` containing [`STD_PAR_SOURCE`].
+pub fn std_par_source() -> Arc<Source> {
+    Source::named(STD_PAR_SOURCE, "<std.par>")
+}
+
 /// Lazily selected built-in `std.*` submodules referenced by a script or module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct StdNeeds {
     pub concurrency: bool,
     pub json: bool,
+    pub par: bool,
 }
 
 impl StdNeeds {
     pub(crate) fn any(self) -> bool {
-        self.concurrency || self.json
+        self.concurrency || self.json || self.par
     }
 
     #[cfg(feature = "std")]
     pub(crate) fn cache_slot(self) -> usize {
-        (usize::from(self.concurrency)) | (usize::from(self.json) << 1)
+        (usize::from(self.concurrency))
+            | (usize::from(self.json) << 1)
+            | (usize::from(self.par) << 2)
     }
 }
 
@@ -92,6 +104,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
     StdNeeds {
         concurrency: tokens_reference_std_submod(tokens, "concurrency"),
         json: tokens_reference_std_submod(tokens, "json"),
+        par: tokens_reference_std_submod(tokens, "par"),
     }
 }
 
@@ -99,11 +112,13 @@ fn module_std_needs(module: &Module) -> StdNeeds {
     let mut needs = StdNeeds {
         concurrency: module.source().contents.contains("std.concurrency"),
         json: module.source().contents.contains("std.json"),
+        par: module.source().contents.contains("std.par"),
     };
     for child in module.children() {
         let c = module_std_needs(child);
         needs.concurrency |= c.concurrency;
         needs.json |= c.json;
+        needs.par |= c.par;
     }
     needs
 }
@@ -125,31 +140,45 @@ fn split_std_mod_source(src: &str) -> (&str, &str) {
 }
 
 pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
-    if needs.concurrency && !needs.json {
-        return std_concurrency_source();
+    let mut sources: Vec<&str> = Vec::new();
+    if needs.concurrency {
+        sources.push(STD_CONCURRENCY_SOURCE);
     }
-    if needs.json && !needs.concurrency {
-        return std_json_source();
+    if needs.json {
+        sources.push(STD_JSON_SOURCE);
     }
-    let (conc_pre, conc_body) = split_std_mod_source(STD_CONCURRENCY_SOURCE);
-    let (json_pre, json_body) = split_std_mod_source(STD_JSON_SOURCE);
-    let mut combined = String::with_capacity(
-        STD_CONCURRENCY_SOURCE.len() + STD_JSON_SOURCE.len() + 64,
-    );
-    combined.push_str(conc_pre);
-    combined.push('\n');
-    combined.push_str(json_pre);
+    if needs.par {
+        sources.push(STD_PAR_SOURCE);
+    }
+    if sources.len() == 1 {
+        if needs.concurrency {
+            return std_concurrency_source();
+        }
+        if needs.json {
+            return std_json_source();
+        }
+        return std_par_source();
+    }
+    let mut prefixes = String::new();
+    let mut bodies = String::new();
+    for src in sources {
+        let (pre, body) = split_std_mod_source(src);
+        prefixes.push_str(pre);
+        prefixes.push('\n');
+        bodies.push_str(body);
+        bodies.push('\n');
+    }
+    let mut combined = String::with_capacity(prefixes.len() + bodies.len() + 32);
+    combined.push_str(&prefixes);
     combined.push_str("\nstd = mod {\n");
-    combined.push_str(conc_body);
-    combined.push('\n');
-    combined.push_str(json_body);
+    combined.push_str(&bodies);
     combined.push_str("\n}\n");
     Source::named(&combined, "<std>")
 }
 
 /// Parses and caches `prelude.kk` together with any requested lazy `std.*`
-/// submodules so scripts referencing `std.concurrency` and/or `std.json` pay
-/// zero repeated parse/expand cost.
+/// submodules so scripts referencing `std.concurrency`, `std.json`, or `std.par`
+/// pay zero repeated parse/expand cost.
 pub(crate) fn parse_prelude_with_std(
     needs: StdNeeds,
     symbols: &mut HashMap<String, SharedSymbol>,
@@ -166,7 +195,11 @@ pub(crate) fn parse_prelude_with_std(
             macros: MacroModule,
             symbols: HashMap<String, SharedSymbol>,
         }
-        static CACHES: [OnceLock<CachedPreludeWithStd>; 4] = [
+        static CACHES: [OnceLock<CachedPreludeWithStd>; 8] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
@@ -454,7 +487,11 @@ fn build_prelude_type_baseline(needs: StdNeeds) -> Box<PreludeTypeBaseline> {
 #[cfg(feature = "std")]
 fn cached_prelude_type_baseline(needs: StdNeeds) -> &'static PreludeTypeBaseline {
     use std::sync::OnceLock;
-    static CACHES: [OnceLock<Box<PreludeTypeBaseline>>; 4] = [
+    static CACHES: [OnceLock<Box<PreludeTypeBaseline>>; 8] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),

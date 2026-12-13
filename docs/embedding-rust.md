@@ -63,6 +63,9 @@ let sum: i64 = host.eval_str_as("crypto.xor-checksum \"kikko\"").unwrap();
 
 For polymorphic or low-level host primitives, use `with_raw_fn` (accepts and returns `Data`). For opaque Rust handles that scripts can pass around without inspecting internals, use `with_user_data` (`Arc<T>` wrapped in `Data::UserData`).
 
+> **Determinism & Replay Safety (`with_fn` / `with_raw_fn`)**:
+> Treat `Host::with_fn`, `Host::with_raw_fn`, `HostModule::with_fn`, and `HostModule::with_raw_fn` with the same discipline as Rust's `unsafe` boundary for memory safety. Native closures registered via `with_fn` execute inline without yielding an algebraic effect, so they are **invisible** to KikkoScript's static `can ...` effect rows and are **not captured** in `EffectTrace`. To preserve deterministic replay via `Host::replay_source`, every closure registered through `with_fn` must be referentially transparent (depending solely on its input argument, with no wall-clock reads, OS entropy, ambient IO, or interior-mutable host state such as `Atomic*` or `Mutex`). Any stateful or nondeterministic host capability should be registered via `Host::on_effect` instead.
+
 ## 4. Capability-Gated Effects (`#[derive(Effect)]`)
 
 Instead of ambient globals, define typed algebraic effects in Rust and handle them on `Host`:
@@ -104,21 +107,27 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_shell()` | `Exec-Shell`, `Exec` | Explicitly enables `Qx{...}` / `QQx{...}` shell execution |
 | `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline with concurrent bounded pipe draining |
 | `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Scrubs inherited host environment variables down to an explicit allowlist |
+| `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures |
+| `with_max_parallel_threads(n)` | Worker cap | Caps OS threads spawned by `Host::par_call` and `Host::with_par` (defaults to `available_parallelism()`) |
 
-## 6. Precompiled Bytecode (`HostBytecode`), Parallel Calls (`par_call`), and Replay (`EffectTrace`)
+## 6. Precompiled Bytecode (`HostBytecode`), Parallel Calls (`par_call` / `std.par`), and Replay (`EffectTrace`)
 
 Compile once and execute repeatedly across many inputs or threads with zero recompilation:
 
 ```rust
 use kikkoscript::{Host, Source};
 
-let mut host = Host::sandbox(200_000);
+let mut host = Host::sandbox(200_000)
+    .with_max_parallel_threads(4)
+    .with_par();
 let compiled = host.compile_bytecode(Source::source("x -> x * 2")).unwrap();
 let func = host.run_bytecode(compiled).unwrap();
 
-// Parallel fan-out across worker threads for pure functions:
+// Parallel fan-out across bounded worker threads for pure functions:
 let inputs = vec![1i64, 2, 3, 4];
 let outputs: Vec<i64> = host.par_call(&func, inputs).unwrap();
+// Or override the thread cap per call:
+let outputs2: Vec<i64> = host.par_call_with_threads(&func, vec![5, 6], 2).unwrap();
 ```
 
 Record every host effect yielded during execution into an `EffectTrace` and deterministically replay the script offline without touching real IO, network, or clocks:
@@ -134,6 +143,9 @@ let offline = Host::sandbox(50_000);
 let replayed = offline.replay_source(src, &trace).unwrap();
 assert_eq!(val, replayed);
 ```
+
+> **Cross-Process Replay Disclaimer (`UserData`)**:
+> Effects carrying plain KikkoScript `Data` values (ints, floats including canonical `NaN`, strings, bytes, lists, maps, sets, records, labels) are self-contained and replay deterministically. Effects that return or consume opaque `UserDataHandle` values (such as `with_tcp_allowlist` socket handles or custom `with_user_data` objects) hold process-local `Arc<dyn Any>` pointers: in-process replay via `Host::replay_source` / `Host::replay_str` works cleanly, but traces containing `UserData` cannot be serialized to disk and replayed in a separate OS process. Model external resources with plain `Data` identifiers if traces must cross process boundaries.
 
 ## 7. `#![no_std] + alloc` Embedding
 
