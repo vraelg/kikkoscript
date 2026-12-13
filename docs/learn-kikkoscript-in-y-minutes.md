@@ -654,12 +654,11 @@ assert-eq parsed (Some '[net] port=443')
 
 ---
 
-## 12. Embedding in Rust & Coming from Lua
+## 12. Embedding in Rust & Comparing with Lua
 
-Once you know the language, embedding `.kk` inside a Rust host crate replaces
-`mlua` with compile-time FFI typing (`Inject::ty()` + `#[derive(Effect)]`),
-sealed capability sandboxes (`Host::sandbox`), and direct Rust hooks into
-KikkoScript's live restart stack (`.on_condition`):
+Once you know the language, if you are already familiar with embedding Lua via
+`mlua`, here is how KikkoScript's Rust host API maps onto those concepts
+(`Inject::ty()`, `#[derive(Effect)]`, `Host::sandbox`, and `.on_condition`):
 
 | Concept | Lua (`mlua`) | KikkoScript (`kikkoscript`) |
 |---|---|---|

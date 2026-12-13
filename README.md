@@ -30,7 +30,10 @@ patterns, and discarding whatever doesn't survive scrutiny.
   responsible solely for acknowledging the existence of the idea — bringing the
   idea to a coding agent, staying with it across many rounds of massaging and
   revision until willing to publish the result, and then typing `git push` and
-  pressing Enter.
+  pressing Enter. Andrew also maintains pre-AI Rust crates for embedding
+  Fennel/Lua in Rust, and those efforts have been informative here.
+  KikkoScript does not seek to compete with or outdo Lua at what Lua does best
+  (`K < L`, so it all sorts out in Lua's favor).
 - **Open Fork**: Anyone can make a project similar to KikkoScript by starting
   from the same [Passerine](https://github.com/vrtbl/passerine) base commit
   (`2336b6e744bd787b89aac15eb15cef5a3d306675`, tagged `passerine-base`). See
@@ -50,7 +53,7 @@ patterns, and discarding whatever doesn't survive scrutiny.
 > hygienic token-tree macros (`quote`), Lisp-grade conditions & restarts,
 > zero-opcode structured concurrency (`std.concurrency`: `scope`/`fork`/`await`/`race`/`make-queue`),
 > exact `Rat` / `Bytes` / `F64Array`, static last-use Vaporization, and the `kk` CLI
-> (`new`, `run`, `check`, `test`, `fmt`, `repl`, `debug-grammar`).
+> (`new`, `run`, `check`, `test`, `fmt`, `doc`, `repl`, `lsp`, `debug-grammar`, `fetch`, `lock`).
 
 ## Core Design Pillars
 
@@ -73,7 +76,7 @@ patterns, and discarding whatever doesn't survive scrutiny.
 | Element | Convention |
 |---|---|
 | Source file extension | `.kk` |
-| CLI binary | `kk` (`kk new`, `kk run`, `kk check`, `kk test`, `kk fmt`, `kk repl`, `kk debug-grammar`) |
+| CLI binary | `kk` (`kk new`, `kk run`, `kk check`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`) |
 | Package manifest | `Umibudo.toml` |
 | Entrypoint | `src/main.kk` |
 | Naming style | `kebab-case` values/keys/files; `Title-Kebab` labels/types/effects ([Style Guide](./docs/style-guide.md)) |
@@ -107,6 +110,10 @@ cargo test
 
 - [`docs/learn-kikkoscript-in-y-minutes.md`](./docs/learn-kikkoscript-in-y-minutes.md)
   — Full-sized, live-doctested **Learn KikkoScript in Y Minutes** language tour (run `kk test docs/learn-kikkoscript-in-y-minutes.md`).
+- [`docs/reference.md`](./docs/reference.md)
+  — Concise, normative language reference manual (run `kk test docs/reference.md`).
+- [`docs/api.md`](./docs/api.md)
+  — Complete catalog of built-ins, `prelude.kk`, lazy `std` modules, and built-in conditions/restarts (run `kk test docs/api.md`).
 - [`docs/style-guide.md`](./docs/style-guide.md)
   — Canonical `kebab-case` & `Title-Kebab` naming guidelines (Clojure semantics translated to ML).
 - [`docs/epics/0001-completing-passerines-core.md`](./docs/epics/0001-completing-passerines-core.md)

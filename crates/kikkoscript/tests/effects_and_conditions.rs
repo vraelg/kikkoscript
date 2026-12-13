@@ -2906,6 +2906,96 @@ x -> {
     assert_eq!(par_out, expected);
 }
 
+#[test]
+fn par_call_pure_closure_stress_shared_collections_and_mut_escape_matrix() {
+    let mut par_host = Host::sandbox(400_000);
+
+    // 1. Additional adversarial outer-`mut` escape vectors must all be rejected.
+    for (label, fn_src) in [
+        (
+            "record-embedded mutable closure",
+            "mut n = 0\nbox = { bump: x -> { n := n + 1; x + n } }\nx -> box.bump x",
+        ),
+        (
+            "list-embedded mutable closure",
+            "mut n = 0\nfns = [x -> { n := n + 1; x + n }]\nx -> (first fns) x",
+        ),
+        (
+            "tuple-embedded mutable closure",
+            "mut n = 0\npair = (1, x -> { n := n + 1; x + n })\nx -> match pair { | (_, f) -> f x }",
+        ),
+        (
+            "closure-returning-closure capturing outer mut",
+            "mut n = 0\nmake = () -> (x -> { n := n + 1; x + n })\nmake ()",
+        ),
+    ] {
+        let closure = par_host
+            .eval_str(fn_src)
+            .expect("mutable escape test program must evaluate");
+        let err = par_host
+            .par_call::<i64, i64>(&closure, vec![1, 2, 3, 4])
+            .expect_err(&format!("par_call must reject {}", label))
+            .to_string();
+        assert!(
+            err.contains("Concurrency") && err.contains("mut"),
+            "expected Concurrency mut diagnostic for {}, got: {}",
+            label,
+            err
+        );
+    }
+
+    // 2. Stress-test pure closures sharing immutable Map, Set, Record, Bytes,
+    //    F64Array, nested closures, and call-local `std.concurrency.scope` across
+    //    64 inputs and repeated multi-threaded waves for bit-for-bit determinism.
+    let pure_worker = par_host
+        .eval_str(
+            r#"
+use std.concurrency.{ scope, fork, await }
+
+weights = map-from [("lo", 2), ("hi", 5)]
+special = set-from [0, 7, 15, 31, 63]
+table   = { base: 10, scale: 3 }
+raw-buf = bytes-from-list [1, 2, 3, 4]
+dense   = f64-from-list [1.0, 2.0, 3.0]
+helper  = a b -> a * table.scale + b
+
+x -> {
+    tag = if x % 2 == 0 then "lo" else "hi"
+    w   = weights |> map-get tag |> unwrap-or 1
+    bonus = if set-has x special then 100 else 0
+    sub = scope (s -> {
+        t1 = fork s (do { helper x w + bytes-len raw-buf })
+        t2 = fork s (do { floor (f64-sum dense) + table.base })
+        await s t1 + await s t2
+    })
+    sub + bonus
+}
+"#,
+        )
+        .expect("pure parallel worker must compile");
+
+    let inputs: Vec<i64> = (0..64_i64).collect();
+    let expected: Vec<i64> = inputs
+        .iter()
+        .map(|&x| {
+            let w = if x % 2 == 0 { 2 } else { 5 };
+            let bonus = if matches!(x, 0 | 7 | 15 | 31 | 63) {
+                100
+            } else {
+                0
+            };
+            (x * 3 + w + 4) + (6 + 10) + bonus
+        })
+        .collect();
+
+    for wave in 0..4 {
+        let got: Vec<i64> = par_host
+            .par_call(&pure_worker, inputs.clone())
+            .expect("pure parallel stress wave must succeed");
+        assert_eq!(got, expected, "wave {} diverged", wave);
+    }
+}
+
 
 
 

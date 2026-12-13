@@ -1818,6 +1818,253 @@ token = Fetch-Secret { key-name: "edge-api" }
     );
 }
 
+#[test]
+fn effect_trace_replay_comprehensive_drift_concurrency_tcp_nan_and_with_fn_caveat() {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    // 1. Full multi-capability recording: Clock-Now, Clock-Monotonic, Read-Env,
+    //    Read-File, Random, Write, warn, raise + InvokeRestart, NaN float payload,
+    //    cooperative `std.concurrency` interleaved effects, AND live TCP (`UserData`).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = listener.local_addr().unwrap().port() as i64;
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        let reply = format!("ECHO:{}\n", line.trim());
+        let _ = stream.write_all(reply.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "kk_replay_audit_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    fs::write(tmp_dir.join("cfg.txt"), "tier=gold").unwrap();
+
+    let script = format!(
+        r#"
+use std.concurrency.{{ scope, fork, await, yield }}
+
+effect Clock-Now
+effect Clock-Monotonic
+effect Read-Env
+effect Read-File
+effect Random
+effect Write
+effect Tcp-Open
+effect Tcp-Write
+effect Tcp-Try-Read
+effect Tcp-Close
+effect Log-Float
+
+now  = Clock-Now ()
+t0   = Clock-Monotonic ()
+env  = unwrap-or "none" (Read-Env "APP_ENV")
+file = unwrap-ok "missing" (Read-File "cfg.txt")
+warn (Audit-Note {{ env }})
+
+# Interleaved cooperative tasks yielding host effects deterministically
+pair = scope (s -> {{
+    a = fork s (do {{
+        r = Random ()
+        yield s
+        Write "A"
+        r
+    }})
+    b = fork s (do {{
+        yield s
+        r = Random ()
+        Write "B"
+        r
+    }})
+    (await s a, await s b)
+}})
+
+# NaN float payload tests canonical NaN equality in replay verification
+nan-val = sqrt (-1.0)
+Log-Float nan-val
+
+# Live condition + host restart invocation
+patched = {{
+    on-restart {{ | Use-Value v -> v }}
+    raise (Need-Fix {{ key: "port" }})
+}}
+
+# Live TCP UserData handle (`ManagedTcpSocket`) round-tripped inside EffectTrace
+tcp-reply = match Tcp-Open {{ host: "127.0.0.1", port: {tcp_port} }} {{
+    | Err e -> "err:" + e
+    | Ok sock -> {{
+        defer {{ Tcp-Close sock }}
+        _ = Tcp-Write {{ handle: sock, data: "HI\n" }}
+        read-all = acc n ->
+            if n <= 0 then acc
+            else match Tcp-Try-Read {{ handle: sock, max-bytes: 128 }} {{
+                | Tcp-Data chunk -> {{
+                    next = acc + chunk
+                    if str-contains "\n" next then next else read-all next (n - 1)
+                }}
+                | Tcp-Eof -> acc
+                | Tcp-Would-Block -> read-all acc (n - 1)
+                | Tcp-Err m -> "err:" + m
+            }}
+        str-trim (read-all "" 64)
+    }}
+}}
+
+t1 = Clock-Monotonic ()
+(now, t1 - t0 >= 0, env, file, pair, patched, tcp-reply)
+"#,
+        tcp_port = tcp_port
+    );
+
+    let mut env_map = BTreeMap::new();
+    env_map.insert("APP_ENV".to_string(), "staging".to_string());
+    let mut io_buf = Vec::new();
+
+    #[derive(Effect, Debug, Clone)]
+    #[effect(name = "Log-Float")]
+    struct LogFloat(f64);
+
+    let (live_val, trace) = {
+        let mut host = Host::sandbox(500_000)
+            .with_fixed_clock(1_700_000_000_000, 100)
+            .with_env_map(env_map)
+            .with_read_root(&tmp_dir)
+            .with_seed(4242)
+            .with_io(&mut io_buf)
+            .with_tcp_allowlist(["127.0.0.1"])
+            .on_effect::<LogFloat, (), _>(|_lf| Ok(()))
+            .on_warning(|_| Ok(ResumeSignal::Value(Data::Unit)))
+            .on_condition(|eff| {
+                if eff.restarts().iter().any(|r| r == "Use-Value") {
+                    Some(Ok(ResumeSignal::InvokeRestart(
+                        "Use-Value".into(),
+                        Data::Integer(8443),
+                    )))
+                } else {
+                    None
+                }
+            });
+        host.eval_str_recorded(&script).unwrap()
+    };
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    assert_eq!(String::from_utf8(io_buf).unwrap(), "AB");
+    assert!(
+        trace.events.len() >= 12,
+        "expected full multi-capability event trace, got {} events",
+        trace.events.len()
+    );
+
+    // Offline replay on a completely bare Host (no clock, no env, no fs, no rng,
+    // no tcp, no warning/condition hooks) reproduces `live_val` bit-for-bit.
+    let bare = Host::sandbox(500_000);
+    let replayed = bare.replay_str(&script, &trace).unwrap();
+    assert_eq!(replayed, live_val);
+
+    // 2. Exhaustive `HostError::ReplayDivergence` matrix:
+    let tiny_script = "effect Read-Env\neffect Write\na = Read-Env \"K\"\nWrite \"done\"\na\n";
+    let mut tiny_env = BTreeMap::new();
+    tiny_env.insert("K".to_string(), "V".to_string());
+    let mut tiny_out = Vec::new();
+    let (tiny_val, tiny_trace) = Host::sandbox(100_000)
+        .with_env_map(tiny_env)
+        .with_io(&mut tiny_out)
+        .eval_str_recorded(tiny_script)
+        .unwrap();
+    assert_eq!(bare.replay_str(tiny_script, &tiny_trace).unwrap(), tiny_val);
+
+    // 2a. Payload mismatch
+    let err_payload = bare
+        .replay_str(
+            "effect Read-Env\neffect Write\na = Read-Env \"OTHER\"\nWrite \"done\"\na\n",
+            &tiny_trace,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_payload, HostError::ReplayDivergence(ref m) if m.contains("diverged")),
+        "expected payload ReplayDivergence, got {:?}",
+        err_payload
+    );
+
+    // 2b. Effect name mismatch
+    let err_name = bare
+        .replay_str(
+            "effect Write\neffect Read-Env\nWrite \"K\"\nRead-Env \"done\"\n",
+            &tiny_trace,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_name, HostError::ReplayDivergence(ref m) if m.contains("diverged")),
+        "expected effect-name ReplayDivergence, got {:?}",
+        err_name
+    );
+
+    // 2c. Extra trailing effect (truncated trace)
+    let err_extra = bare
+        .replay_str(
+            "effect Read-Env\neffect Write\na = Read-Env \"K\"\nWrite \"done\"\nWrite \"extra\"\na\n",
+            &tiny_trace,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_extra, HostError::ReplayDivergence(ref m) if m.contains("unexpected extra effect")),
+        "expected extra-effect ReplayDivergence, got {:?}",
+        err_extra
+    );
+
+    // 2d. Missing trailing effect (leftover unconsumed trace events)
+    let err_leftover = bare
+        .replay_str("effect Read-Env\nRead-Env \"K\"\n", &tiny_trace)
+        .unwrap_err();
+    assert!(
+        matches!(err_leftover, HostError::ReplayDivergence(ref m) if m.contains("unconsumed event")),
+        "expected unconsumed-events ReplayDivergence, got {:?}",
+        err_leftover
+    );
+
+    // 2e. Kind mismatch (warning vs condition with identical payload)
+    let (_, warn_trace) = Host::sandbox(100_000)
+        .on_warning(|_| Ok(ResumeSignal::Value(Data::Unit)))
+        .eval_str_recorded("warn (Tag 1)\n()")
+        .unwrap();
+    let err_kind = bare
+        .replay_str("raise (Tag 1)\n()", &warn_trace)
+        .unwrap_err();
+    assert!(
+        matches!(err_kind, HostError::ReplayDivergence(ref m) if m.contains("diverged")),
+        "expected warning-vs-condition ReplayDivergence, got {:?}",
+        err_kind
+    );
+
+    // 3. Contrived caveat verification: raw `Host::with_fn` bypasses `EffectTrace`,
+    //    whereas effect-gated capabilities are captured and replayed cleanly.
+    let counter = Arc::new(AtomicI64::new(0));
+    let c1 = Arc::clone(&counter);
+    let mut fn_host = Host::sandbox(100_000).with_fn("next-id", move |_: ()| {
+        Ok(c1.fetch_add(1, Ordering::SeqCst) + 1)
+    });
+    let (v1, empty_trace) = fn_host.eval_str_recorded("next-id ()").unwrap();
+    assert_eq!(v1, Data::Integer(1));
+    assert!(
+        empty_trace.events.is_empty(),
+        "raw with_fn bypasses EffectTrace recording"
+    );
+    // Replaying against `fn_host` calls the live Rust closure again and yields 2, not 1.
+    let v2 = fn_host.replay_str("next-id ()", &empty_trace).unwrap();
+    assert_eq!(v2, Data::Integer(2));
+}
+
 
 
 
