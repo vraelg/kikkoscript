@@ -213,21 +213,32 @@ macro swap-pair = [a, b] -> quote { ($b, $a) }
 assert-eq (swap-pair 1 2) (2, 1)
 ```
 
-## 10. Raku S05 Regexes and Record Grammars
+## 10. Raku S05 Regexes and Composable Record Grammars
 
-- Regex literals `Qr{ ... }` (with `:i`, `:s`, `:m` adverbs) support character classes (`<alpha>`, `<digit>`, `<xdigit>`, `<[a..z0..9.-]>`), named subrule calls `<rule>`, quantifiers (`+`, `*`, `?`, `** n..m`), alternation (`|`, `||`), and backtracking control (`:`).
-- Record grammars are plain records of `Qr{...}` rules matched via `grammar-parse` and debugged interactively via `kk debug-grammar`.
+- Regex literals `Qr{ ... }` support chainable adverbs: `:i` (ignorecase), `:r` / `:token` (non-backtracking ratchet PEG tokens), `:s` (sigspace), `:rule` (ratchet + sigspace), `:a` / `:ascii` (strict ASCII `\d`/`\s`/`\w`/`<alpha>`/`<alnum>`/`<space>`/`<ident>`), and `:m`.
+- Supported Raku S05 constructs include:
+  - Longest-Token Matching `|` vs. ordered choice `||`, and cut/commit operators `::` (alternation cut) and `:::` (rule cut).
+  - Custom `<ws>` and built-in rule overrides: defining `ws` (or `ident`, etc.) inside a grammar record overrides implicit `:s`/`:rule` sigspace and `<ws>` calls throughout the grammar.
+  - Character classes, hex/Unicode escapes (`\xHH`, `\x[HHHH]`, `\0`, `\e`, `\f`), and composite set arithmetic (`<alpha + [_ -]>`, `<[\x20..\x7E] - ["\\]>`).
+  - Lookaheads and silent/negated calls: `<?before ...>`, `<!before ...>`, `<.rule>` (silent consuming), `<?rule>` / `<!rule>` (zero-width assertions).
+  - Pure parameterized rules (`<val('lambda')>`, `$0`, `<?eq($0, 'lambda')>`, `<!eq($0, 'lambda')>`).
+  - Multi-mixin grammar inheritance via `{ ..base, ..mixin, rule: Qr:rule:a{ ... } }`.
+- Pure `Result`-returning parsers (`grammar-parse-result`, `grammar-parse-spans`, `grammar-parse-opts`, `grammar-parse-spans-opts`) track farthest-failure diagnostics (`Parse-Error`: `kind`, `offset`, `line`, `col`, `rule`, `expected`, `found`, `committed`, `message`) with `::` cut priority and configurable `{ max-depth, max-steps, max-bytes }` resource bounds. Post-parse `Actions` run purely via `grammar-parse-with-result`, `grammar-reduce-spans`, and `grammar-walk-with`, and grammars can be stepped interactively via `kk debug-grammar`.
 
 ```kk
-kv = {
-    top: Qr{ ^ <key> '=' <val> $ },
-    key: Qr{ <[a..z_-]>+ },
-    val: Qr{ <digit>+ }
+nix-tokens = {
+    ws:    Qr:token:a{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* },
+    ident: Qr:token:a{ <alpha + [_]> <alnum + [_ -]>* },
 }
-parsed = grammar-parse kv "top" "port=8080"
+kv = {
+    ..nix-tokens,
+    val: Qr:token:a{ <digit>+ },
+    top: Qr:rule:a{ ^ $<k>=<ident> '=' :: $<v>=<val> $ },
+}
+parsed = grammar-parse-spans kv "top" "# comment\nport = 8080\n"
 ok = match parsed {
-    | Some m -> m.text == "port=8080"
-    | None -> False
+    | Ok root -> span-capture "# comment\nport = 8080\n" "v" root == Some "8080"
+    | Err _   -> False
 }
 assert-eq ok True
 ```

@@ -542,7 +542,8 @@ effect Exec
 __shell-quote = raw -> "'" + str-replace "'" "'\\''" raw + "'"
 
 # --- Composable Record Grammars & Pure `Actions` Reduction -------------------
-# Structured parse tree node returned by `grammar-parse-tree`.
+# Structured parse tree node returned by `grammar-parse-tree`,
+# `grammar-parse-result`, and `grammar-parse-opts`.
 type Parse-Node =
     | Parse-Node {
         rule: String,
@@ -553,32 +554,89 @@ type Parse-Node =
         children: [Parse-Node],
     }
 
+# Zero-copy parse tree node returned by `grammar-parse-spans` and
+# `grammar-parse-spans-opts` (stores UTF-8 byte offsets instead of substrings).
+type Span-Node =
+    | Span-Node {
+        rule: String,
+        start: Int,
+        end: Int,
+        captures: Map String (Int, Int),
+        children: [Span-Node],
+    }
+
+# Structured farthest-failure and resource-bound diagnostic returned as
+# `Err err` by `grammar-parse-result`, `grammar-parse-spans`,
+# `grammar-parse-opts`, and `grammar-parse-spans-opts`.
+type Parse-Error = {
+    kind: String,
+    offset: Int,
+    line: Int,
+    col: Int,
+    rule: String,
+    expected: [String],
+    found: String,
+    committed: Bool,
+    message: String,
+}
+
+# Default resource bounds record for `grammar-parse-opts` and
+# `grammar-parse-spans-opts` (override selectively via
+# `{ ..grammar-default-opts, max-depth: 64, max-bytes: 65536 }`).
+grammar-default-opts = {
+    max-depth: 96,
+    max-steps: 5000000,
+    max-bytes: 16777216,
+}
+
+# O(1) UTF-8 byte-slice text extraction for a zero-copy `Span-Node`.
+span-text = input node -> match node {
+    | Span-Node info -> str-byte-slice info.start info.end input
+}
+
+# O(1) UTF-8 byte-slice named capture extraction for a zero-copy `Span-Node`.
+span-capture = input key node -> match node {
+    | Span-Node info -> match map-get key info.captures {
+        | Some (s, e) -> Some (str-byte-slice s e input)
+        | None        -> None
+    }
+}
+
+# Internal FBIP helper grouping ordered `(rule, val)` pairs by rule name in
+# O(N log K) without quadratic list copying.
+__grammar-group-made = children-made -> reduce (
+    acc pair -> {
+        (kr, kv) = pair
+        prev = match map-get kr acc {
+            | Some vs -> vs
+            | None    -> []
+        }
+        acc2 = map-dissoc kr acc
+        map-assoc kr [..prev, kv] acc2
+    }
+) (map-empty ()) children-made
+
 # Pure KikkoScript corollary to Raku `Actions`: runs a record of pure
 # rule-reduction functions bottom-up over the matched `Parse-Node` tree.
-# Each action receives `{ rule, text, start, end, captures, made }` where
-# `made: Map String [a]` collects already-reduced child values by rule name.
+# Each action receives `{ rule, text, start, end, captures, made, children-made }`
+# where `made: Map String [a]` groups reduced children by rule name and
+# `children-made: [(String, a)]` preserves exact heterogeneous source order.
 grammar-parse-with = grammar start-rule actions fallback input -> {
     action-map = record-to-map actions
     reduce-node = node -> match node {
         | Parse-Node info -> {
-            made = reduce (
-                acc kid -> {
-                    kid-rule = match kid { | Parse-Node kr -> kr.rule }
-                    kid-val = reduce-node kid
-                    prev = match map-get kid-rule acc {
-                        | Some vs -> vs
-                        | None -> []
-                    }
-                    map-assoc kid-rule [..prev, kid-val] acc
-                }
-            ) (map-empty ()) info.children
+            children-made = map (kid -> {
+                kr = match kid { | Parse-Node k -> k.rule }
+                (kr, reduce-node kid)
+            }) info.children
             ctx = {
                 rule: info.rule,
                 text: info.text,
                 start: info.start,
                 end: info.end,
                 captures: info.captures,
-                made: made,
+                made: __grammar-group-made children-made,
+                children-made: children-made,
             }
             match map-get info.rule action-map {
                 | Some act -> act ctx
@@ -590,4 +648,95 @@ grammar-parse-with = grammar start-rule actions fallback input -> {
         | Some root -> Some (reduce-node root)
         | None      -> None
     }
+}
+
+# Pure `Result`-returning corollary to `grammar-parse-with`: parses with
+# `grammar-parse-result` (zero `Condition` effect) and returns either
+# `Ok reduced` or `Err Parse-Error` with farthest-failure / `::` cut details.
+grammar-parse-with-result = grammar start-rule actions fallback input -> {
+    action-map = record-to-map actions
+    reduce-node = node -> match node {
+        | Parse-Node info -> {
+            children-made = map (kid -> {
+                kr = match kid { | Parse-Node k -> k.rule }
+                (kr, reduce-node kid)
+            }) info.children
+            ctx = {
+                rule: info.rule,
+                text: info.text,
+                start: info.start,
+                end: info.end,
+                captures: info.captures,
+                made: __grammar-group-made children-made,
+                children-made: children-made,
+            }
+            match map-get info.rule action-map {
+                | Some act -> act ctx
+                | None     -> fallback ctx
+            }
+        }
+    }
+    match grammar-parse-result grammar start-rule input {
+        | Ok root -> Ok (reduce-node root)
+        | Err err -> Err err
+    }
+}
+
+# Pure zero-copy bottom-up `Actions` reducer over a `Span-Node` CST returned by
+# `grammar-parse-spans` / `grammar-parse-spans-opts`.
+grammar-reduce-spans = actions fallback root -> {
+    action-map = record-to-map actions
+    reduce-node = node -> match node {
+        | Span-Node info -> {
+            children-made = map (kid -> {
+                kr = match kid { | Span-Node k -> k.rule }
+                (kr, reduce-node kid)
+            }) info.children
+            ctx = {
+                rule: info.rule,
+                start: info.start,
+                end: info.end,
+                captures: info.captures,
+                made: __grammar-group-made children-made,
+                children-made: children-made,
+            }
+            match map-get info.rule action-map {
+                | Some act -> act ctx
+                | None     -> fallback ctx
+            }
+        }
+    }
+    reduce-node root
+}
+
+# Pure top-down + bottom-up contextual walker over a `Parse-Node` CST:
+# `enter env info` derives an immutable child environment (e.g. a `let-vars`
+# symbol table) before descending, and each action in `actions` receives
+# `{ env, rule, text, start, end, captures, made, children-made }`.
+grammar-walk-with = env0 enter actions fallback root -> {
+    action-map = record-to-map actions
+    walk-node = env node -> match node {
+        | Parse-Node info -> {
+            child-env = enter env info
+            children-made = map (kid -> {
+                kr = match kid { | Parse-Node k -> k.rule }
+                (kr, walk-node child-env kid)
+            }) info.children
+            ctx = {
+                env: child-env,
+                rule: info.rule,
+                text: info.text,
+                start: info.start,
+                end: info.end,
+                captures: info.captures,
+                made: __grammar-group-made children-made,
+                children-made: children-made,
+            }
+            match map-get info.rule action-map {
+                | Some act -> act ctx
+                | None     -> fallback ctx
+            }
+        }
+    }
+    walk-node env0 root
 }

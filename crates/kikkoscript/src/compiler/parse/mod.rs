@@ -336,35 +336,66 @@ impl Parser {
             is_explicit_field(entry) || is_punned_field(entry)
         };
 
-        // Functional record update: `{ ..base, k1: v1, k2, ... }`
+        let is_spread = |entry: &[Spanned<TokenTree>]| {
+            entry.len() >= 2 && matches!(&entry[0].item, TokenTree::Op(op) if op == "..")
+        };
+
+        // Functional record update & multi-mixin composition:
+        // `{ ..base, k1: v1, k2, ... }` or `{ ..base, ..mixin, k1: v1, ... }`
         if entries.len() >= 2
-            && entries[0].len() >= 2
-            && matches!(&entries[0][0].item, TokenTree::Op(op) if op == "..")
-            && entries[1..].iter().all(|e| is_record_field(e))
+            && is_spread(&entries[0])
+            && entries[1..].iter().all(|e| is_record_field(e) || is_spread(e))
         {
-            let base = self.expr(&entries[0][1..], &mut 0, Prec::None)?;
-            let mut fields = Vec::with_capacity(entries.len() - 1);
+            let mut acc = self.expr(&entries[0][1..], &mut 0, Prec::None)?;
+            let mut pending_fields: Vec<(String, Spanned<AST>)> = Vec::new();
             for entry in &entries[1..] {
-                if entry.len() == 1 {
+                if is_spread(entry) {
+                    if !pending_fields.is_empty() {
+                        let fields = core::mem::take(&mut pending_fields);
+                        acc = Spanned::new(
+                            AST::Base(Base::RecordUpdate(Box::new(acc), fields)),
+                            span.clone(),
+                        );
+                    }
+                    let mixin = self.expr(&entry[1..], &mut 0, Prec::None)?;
+                    let merge_fn = Spanned::new(
+                        AST::Base(Base::Builtin(crate::common::data::Builtin::RecordMerge)),
+                        entry[0].span.clone(),
+                    );
+                    let partial = Spanned::new(
+                        AST::Base(Base::Call(Box::new(merge_fn), Box::new(acc))),
+                        span.clone(),
+                    );
+                    acc = Spanned::new(
+                        AST::Base(Base::Call(Box::new(partial), Box::new(mixin))),
+                        span.clone(),
+                    );
+                } else if entry.len() == 1 {
                     let key = match &entry[0].item {
                         TokenTree::Iden(s) => s.clone(),
                         _ => unreachable!(),
                     };
                     let sym = self.intern_symbol(&key);
-                    fields.push((key, Spanned::new(AST::Base(Base::Symbol(sym)), entry[0].span.clone())));
+                    pending_fields.push((
+                        key,
+                        Spanned::new(AST::Base(Base::Symbol(sym)), entry[0].span.clone()),
+                    ));
                 } else {
                     let key = match &entry[0].item {
                         TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
                         _ => unreachable!(),
                     };
                     let val = self.expr(&entry[2..], &mut 0, Prec::None)?;
-                    fields.push((key, val));
+                    pending_fields.push((key, val));
                 }
             }
-            return Ok(Some(Spanned::new(
-                AST::Base(Base::RecordUpdate(Box::new(base), fields)),
-                span.clone(),
-            )));
+            if !pending_fields.is_empty() {
+                acc = Spanned::new(
+                    AST::Base(Base::RecordUpdate(Box::new(acc), pending_fields)),
+                    span.clone(),
+                );
+            }
+            return Ok(Some(acc));
         }
 
         let tail_kind = entries.last().and_then(|last| {

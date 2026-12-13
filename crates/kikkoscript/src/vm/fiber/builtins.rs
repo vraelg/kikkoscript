@@ -3,7 +3,10 @@ use crate::{
         data::{Builtin, Data, SharedMap, SharedSet},
         effect::Effect,
         rat::Rat,
-        regex::{parse_grammar, ParseNode, RegexMatch, RegexProgram, RegexRuntimeError, TraceEvent},
+        regex::{
+            parse_grammar, parse_grammar_spans, GrammarOptions, ParseError, ParseNode, RegexMatch,
+            RegexProgram, RegexRuntimeError, SpanNode, TraceEvent, DEFAULT_MAX_RULE_DEPTH,
+        },
     },
     compat::*,
     vm::{math, trace::Trace},
@@ -118,6 +121,163 @@ fn parse_node_to_adt_data(root: ParseNode) -> Data {
         }
     }
     unreachable!("parse_node_to_adt_data stack always starts with root")
+}
+
+/// Iterative post-order lowering of a zero-copy [`SpanNode`] tree directly into
+/// nested `Span-Node` ADT values (zero substring allocations, zero Rust recursion).
+fn span_node_to_adt_data(root: SpanNode) -> Data {
+    struct Frame {
+        rule: String,
+        start: usize,
+        end: usize,
+        captures: BTreeMap<String, (usize, usize)>,
+        pending_children: Vec<SpanNode>,
+        built_children: Vec<Data>,
+    }
+
+    let make_frame = |mut node: SpanNode| {
+        node.children.reverse();
+        Frame {
+            rule: node.rule,
+            start: node.start,
+            end: node.end,
+            captures: node.captures,
+            pending_children: node.children,
+            built_children: Vec::new(),
+        }
+    };
+
+    let mut stack = vec![make_frame(root)];
+    while let Some(top) = stack.last_mut() {
+        if let Some(child) = top.pending_children.pop() {
+            stack.push(make_frame(child));
+            continue;
+        }
+        let frame = stack.pop().unwrap();
+        let mut caps = BTreeMap::new();
+        for (k, (s, e)) in frame.captures {
+            caps.insert(
+                Data::string(k),
+                Data::tuple(vec![Data::Integer(s as i64), Data::Integer(e as i64)]),
+            );
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert("rule".into(), Data::string(frame.rule));
+        fields.insert("start".into(), Data::Integer(frame.start as i64));
+        fields.insert("end".into(), Data::Integer(frame.end as i64));
+        fields.insert("captures".into(), Data::map(caps));
+        fields.insert("children".into(), Data::list(frame.built_children));
+        let built = Data::label("Span-Node", Data::record(fields));
+        if let Some(parent) = stack.last_mut() {
+            parent.built_children.push(built);
+        } else {
+            return built;
+        }
+    }
+    unreachable!("span_node_to_adt_data stack always starts with root")
+}
+
+/// Iterative post-order lowering of a [`SpanNode`] tree directly into
+/// materialized `Parse-Node` ADT values without intermediate `ParseNode` trees.
+fn span_node_to_parse_adt_data(root: SpanNode, input: &str) -> Data {
+    struct Frame {
+        rule: String,
+        start: usize,
+        end: usize,
+        captures: BTreeMap<String, (usize, usize)>,
+        pending_children: Vec<SpanNode>,
+        built_children: Vec<Data>,
+    }
+
+    let make_frame = |mut node: SpanNode| {
+        node.children.reverse();
+        Frame {
+            rule: node.rule,
+            start: node.start,
+            end: node.end,
+            captures: node.captures,
+            pending_children: node.children,
+            built_children: Vec::new(),
+        }
+    };
+
+    let mut stack = vec![make_frame(root)];
+    while let Some(top) = stack.last_mut() {
+        if let Some(child) = top.pending_children.pop() {
+            stack.push(make_frame(child));
+            continue;
+        }
+        let frame = stack.pop().unwrap();
+        let mut caps = BTreeMap::new();
+        for (k, (s, e)) in frame.captures {
+            caps.insert(Data::string(k), Data::string(&input[s..e]));
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert("rule".into(), Data::string(frame.rule));
+        fields.insert("text".into(), Data::string(&input[frame.start..frame.end]));
+        fields.insert("start".into(), Data::Integer(frame.start as i64));
+        fields.insert("end".into(), Data::Integer(frame.end as i64));
+        fields.insert("captures".into(), Data::map(caps));
+        fields.insert("children".into(), Data::list(frame.built_children));
+        let built = Data::label("Parse-Node", Data::record(fields));
+        if let Some(parent) = stack.last_mut() {
+            parent.built_children.push(built);
+        } else {
+            return built;
+        }
+    }
+    unreachable!("span_node_to_parse_adt_data stack always starts with root")
+}
+
+fn parse_error_to_data(err: ParseError) -> Data {
+    let mut fields = BTreeMap::new();
+    fields.insert("kind".into(), Data::string(err.kind));
+    fields.insert("offset".into(), Data::Integer(err.offset as i64));
+    fields.insert("line".into(), Data::Integer(err.line as i64));
+    fields.insert("col".into(), Data::Integer(err.col as i64));
+    fields.insert("rule".into(), Data::string(err.rule));
+    fields.insert(
+        "expected".into(),
+        Data::list(err.expected.into_iter().map(Data::string).collect()),
+    );
+    fields.insert("found".into(), Data::string(err.found));
+    fields.insert("committed".into(), Data::Boolean(err.committed));
+    fields.insert("message".into(), Data::string(err.message));
+    Data::record(fields)
+}
+
+fn extract_grammar_opts(
+    val: Data,
+    op: &str,
+    type_err: &dyn Fn(&str) -> Trace,
+) -> Result<GrammarOptions, Trace> {
+    let Data::Record(rec) = val else {
+        return Err(type_err(&format!(
+            "`{}` expects an options Record `{{ max-depth, max-steps, max-bytes }}`, found '{}'",
+            op,
+            val.format_preview(256)
+        )));
+    };
+    let mut opts = GrammarOptions::default();
+    if let Some(v) = rec.get("max-depth") {
+        let Data::Integer(n) = v else {
+            return Err(type_err(&format!("`{}` option `max-depth` must be Int", op)));
+        };
+        opts.max_depth = usize::try_from((*n).clamp(1, 1024)).unwrap_or(DEFAULT_MAX_RULE_DEPTH);
+    }
+    if let Some(v) = rec.get("max-steps") {
+        let Data::Integer(n) = v else {
+            return Err(type_err(&format!("`{}` option `max-steps` must be Int", op)));
+        };
+        opts.max_steps = usize::try_from((*n).max(1)).unwrap_or(usize::MAX);
+    }
+    if let Some(v) = rec.get("max-bytes") {
+        let Data::Integer(n) = v else {
+            return Err(type_err(&format!("`{}` option `max-bytes` must be Int", op)));
+        };
+        opts.max_bytes = usize::try_from((*n).max(0)).unwrap_or(usize::MAX);
+    }
+    Ok(opts)
 }
 
 fn trace_event_to_data(ev: TraceEvent) -> Data {
@@ -301,6 +461,23 @@ impl Fiber {
                 }
                 other => Err(type_err(&format!(
                     "`{}` expects a 3-tuple, found '{}'",
+                    op,
+                    other.format_preview(256)
+                ))),
+            }
+        };
+        let expect_tuple4 = |d: Data, op: &str| -> Result<(Data, Data, Data, Data), Trace> {
+            match d {
+                Data::Tuple(elems) if elems.len() == 4 => {
+                    let mut elems = elems.into_vec();
+                    let d = elems.pop().unwrap();
+                    let c = elems.pop().unwrap();
+                    let b = elems.pop().unwrap();
+                    let a = elems.pop().unwrap();
+                    Ok((a, b, c, d))
+                }
+                other => Err(type_err(&format!(
+                    "`{}` expects a 4-tuple, found '{}'",
                     op,
                     other.format_preview(256)
                 ))),
@@ -494,6 +671,95 @@ impl Fiber {
                     }
                     Ok((None, _)) => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
                     Err(e) => regex_err_to_outcome(e, "grammar-parse-tree", &span),
+                }
+            }
+            Builtin::GrammarParseResult | Builtin::GrammarParseSpans => {
+                let op = builtin.name();
+                let (g_data, start_data, txt_data) = expect_tuple3(arg, op)?;
+                let grammar = extract_grammar_map(g_data, op, &type_err)?;
+                let start_rule = expect_str(start_data, op)?;
+                let text = expect_str(txt_data, op)?;
+                let outer_cap = self.step_budget;
+                let mut budget = outer_cap.unwrap_or(5_000_000);
+                let (res, _) = parse_grammar_spans(
+                    &grammar,
+                    &start_rule,
+                    &text,
+                    GrammarOptions::default(),
+                    &mut budget,
+                    false,
+                );
+                if let Some(ref mut sb) = self.step_budget {
+                    *sb = budget;
+                }
+                match res {
+                    Ok(node) => {
+                        let inner = if builtin == Builtin::GrammarParseSpans {
+                            span_node_to_adt_data(node)
+                        } else {
+                            span_node_to_parse_adt_data(node, &text)
+                        };
+                        let out = Data::label("Ok", inner);
+                        self.charge_host_value(&out)?;
+                        Ok(BuiltinOutcome::Value(out))
+                    }
+                    Err(err) => {
+                        if err.kind == "Step-Budget" && outer_cap.is_some() && budget == 0 {
+                            return Err(Trace::error(
+                                "Budget",
+                                &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
+                                vec![span.clone()],
+                            ));
+                        }
+                        let out = Data::label("Err", parse_error_to_data(err));
+                        self.charge_host_value(&out)?;
+                        Ok(BuiltinOutcome::Value(out))
+                    }
+                }
+            }
+            Builtin::GrammarParseOpts | Builtin::GrammarParseSpansOpts => {
+                let op = builtin.name();
+                let (opts_data, g_data, start_data, txt_data) = expect_tuple4(arg, op)?;
+                let opts = extract_grammar_opts(opts_data, op, &type_err)?;
+                let grammar = extract_grammar_map(g_data, op, &type_err)?;
+                let start_rule = expect_str(start_data, op)?;
+                let text = expect_str(txt_data, op)?;
+                let outer_cap = self.step_budget;
+                let mut budget = outer_cap.unwrap_or(5_000_000);
+                let (res, _) = parse_grammar_spans(
+                    &grammar,
+                    &start_rule,
+                    &text,
+                    opts,
+                    &mut budget,
+                    false,
+                );
+                if let Some(ref mut sb) = self.step_budget {
+                    *sb = budget;
+                }
+                match res {
+                    Ok(node) => {
+                        let inner = if builtin == Builtin::GrammarParseSpansOpts {
+                            span_node_to_adt_data(node)
+                        } else {
+                            span_node_to_parse_adt_data(node, &text)
+                        };
+                        let out = Data::label("Ok", inner);
+                        self.charge_host_value(&out)?;
+                        Ok(BuiltinOutcome::Value(out))
+                    }
+                    Err(err) => {
+                        if err.kind == "Step-Budget" && outer_cap.is_some() && budget == 0 {
+                            return Err(Trace::error(
+                                "Budget",
+                                &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
+                                vec![span.clone()],
+                            ));
+                        }
+                        let out = Data::label("Err", parse_error_to_data(err));
+                        self.charge_host_value(&out)?;
+                        Ok(BuiltinOutcome::Value(out))
+                    }
                 }
             }
             Builtin::GrammarTrace => {
@@ -1504,6 +1770,21 @@ impl Fiber {
                     Ok(Data::string(slice))
                 }
             }
+            Builtin::StrByteSlice => {
+                let (start_data, end_data, s_data) = expect_tuple3(arg, "str-byte-slice")?;
+                let start = expect_int(start_data, "str-byte-slice")?;
+                let end = expect_int(end_data, "str-byte-slice")?;
+                let s = expect_str(s_data, "str-byte-slice")?;
+                let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX).min(s.len());
+                let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX).min(s.len());
+                if lo >= hi || !s.is_char_boundary(lo) || !s.is_char_boundary(hi) {
+                    Ok(Data::string(""))
+                } else {
+                    let slice = &s[lo..hi];
+                    self.charge_bytes(slice.len())?;
+                    Ok(Data::string(slice))
+                }
+            }
             Builtin::ToString => match arg {
                 Data::String(s) => Ok(Data::String(s)),
                 other => {
@@ -1735,6 +2016,29 @@ impl Fiber {
                     other.format_preview(256)
                 ))),
             },
+            Builtin::RecordMerge => {
+                let (lhs_data, rhs_data) = expect_tuple2(arg, "record-merge")?;
+                match (lhs_data, rhs_data) {
+                    (Data::Record(lhs), Data::Record(rhs)) => {
+                        let total = lhs.len().saturating_add(rhs.len());
+                        self.charge_work_steps(total)?;
+                        self.charge_bytes(total.saturating_mul(core::mem::size_of::<Data>() + 24))?;
+                        let mut out = BTreeMap::new();
+                        for (k, v) in lhs.iter() {
+                            out.insert(k.clone(), v.clone());
+                        }
+                        for (k, v) in rhs.iter() {
+                            out.insert(k.clone(), v.clone());
+                        }
+                        Ok(Data::record(out))
+                    }
+                    (lhs, rhs) => Err(type_err(&format!(
+                        "`record-merge` expects two Records, found '{}' and '{}'",
+                        lhs.format_preview(128),
+                        rhs.format_preview(128)
+                    ))),
+                }
+            }
             Builtin::ListReverse => match arg {
                 Data::List(mut list) => {
                     self.charge_work_steps(list.len())?;
@@ -1881,6 +2185,10 @@ impl Fiber {
             | Builtin::RegexReplace
             | Builtin::GrammarParse
             | Builtin::GrammarParseTree
+            | Builtin::GrammarParseResult
+            | Builtin::GrammarParseSpans
+            | Builtin::GrammarParseOpts
+            | Builtin::GrammarParseSpansOpts
             | Builtin::GrammarTrace
             | Builtin::BytesEmpty
             | Builtin::BytesFromList

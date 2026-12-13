@@ -355,7 +355,7 @@ module.exports = grammar({
 
     raku_quote: _ => token(seq(
       choice('QQx', 'Qx', 'Qr', 'QQ', 'Q'),
-      optional(seq(':', /[a-z]+/)),
+      repeat(seq(':', /[a-z]+/)),
       '{',
       repeat(choice(/\\./, /[^{}\\]+/)),
       '}',

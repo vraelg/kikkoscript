@@ -144,7 +144,19 @@ pub fn render_debug_frame_with_stack(
         remainder.dimmed()
     );
 
-    let mut out = format!("[{}/{}] {}{}\n", step_idx + 1, total, indent, badge);
+    let prefix = &input[..safe_off];
+    let line_no = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let col_no = input[line_start..safe_off].chars().count() + 1;
+    let mut out = format!(
+        "[{}/{}] (L{}:C{}) {}{}\n",
+        step_idx + 1,
+        total,
+        line_no,
+        col_no,
+        indent,
+        badge
+    );
     if !call_stack.is_empty() {
         let safe_stack: Vec<String> = call_stack.iter().map(|s| sanitize_terminal_text(s)).collect();
         out.push_str(&format!("  stack:    {}\n", safe_stack.join(" > ").dimmed()));

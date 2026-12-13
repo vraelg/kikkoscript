@@ -163,7 +163,15 @@ pub enum Builtin {
     RegexReplace,
     GrammarParse,
     GrammarParseTree,
+    GrammarParseResult,
+    GrammarParseSpans,
+    GrammarParseOpts,
+    GrammarParseSpansOpts,
     GrammarTrace,
+    // O(1) UTF-8-boundary-safe byte-offset string slicing (pairs with `Span-Node`)
+    StrByteSlice,
+    // Static Leijen Scoped Labels multi-mixin record merge (`{ ..a, ..b, k: v }`)
+    RecordMerge,
     // Runtime type predicates (enabling flow-sensitive occurrence typing)
     IsUnit,
     IsInt,
@@ -304,7 +312,13 @@ impl Builtin {
             "regex-replace" => Builtin::RegexReplace,
             "grammar-parse" => Builtin::GrammarParse,
             "grammar-parse-tree" => Builtin::GrammarParseTree,
+            "grammar-parse-result" => Builtin::GrammarParseResult,
+            "grammar-parse-spans" => Builtin::GrammarParseSpans,
+            "grammar-parse-opts" => Builtin::GrammarParseOpts,
+            "grammar-parse-spans-opts" => Builtin::GrammarParseSpansOpts,
             "grammar-trace" => Builtin::GrammarTrace,
+            "str-byte-slice" => Builtin::StrByteSlice,
+            "record-merge" => Builtin::RecordMerge,
             "is-unit" => Builtin::IsUnit,
             "is-int" => Builtin::IsInt,
             "is-float" => Builtin::IsFloat,
@@ -439,7 +453,13 @@ impl Builtin {
             Builtin::RegexReplace => "regex-replace",
             Builtin::GrammarParse => "grammar-parse",
             Builtin::GrammarParseTree => "grammar-parse-tree",
+            Builtin::GrammarParseResult => "grammar-parse-result",
+            Builtin::GrammarParseSpans => "grammar-parse-spans",
+            Builtin::GrammarParseOpts => "grammar-parse-opts",
+            Builtin::GrammarParseSpansOpts => "grammar-parse-spans-opts",
             Builtin::GrammarTrace => "grammar-trace",
+            Builtin::StrByteSlice => "str-byte-slice",
+            Builtin::RecordMerge => "record-merge",
             Builtin::IsUnit => "is-unit",
             Builtin::IsInt => "is-int",
             Builtin::IsFloat => "is-float",
@@ -462,13 +482,16 @@ impl Builtin {
     #[inline]
     pub const fn arity(self) -> usize {
         match self {
-            // Arity 4 (internal pre-bound handler capability)
-            Builtin::TryRestart => 4,
+            // Arity 4 (curried)
+            Builtin::TryRestart
+            | Builtin::GrammarParseOpts
+            | Builtin::GrammarParseSpansOpts => 4,
 
             // Arity 3 (curried data-last)
             Builtin::MapAssoc
             | Builtin::StrReplace
             | Builtin::StrSlice
+            | Builtin::StrByteSlice
             | Builtin::Clamp
             | Builtin::BytesSet
             | Builtin::BytesSlice
@@ -477,6 +500,8 @@ impl Builtin {
             | Builtin::RegexReplace
             | Builtin::GrammarParse
             | Builtin::GrammarParseTree
+            | Builtin::GrammarParseResult
+            | Builtin::GrammarParseSpans
             | Builtin::GrammarTrace => 3,
 
             // Arity 2 (curried)
@@ -484,6 +509,7 @@ impl Builtin {
             | Builtin::MapDissoc
             | Builtin::MapMerge
             | Builtin::MapHas
+            | Builtin::RecordMerge
             | Builtin::SetConj
             | Builtin::SetDisj
             | Builtin::SetHas

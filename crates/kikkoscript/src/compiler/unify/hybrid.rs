@@ -1703,8 +1703,12 @@ impl Unifier {
             (SST::Base(Base::Call(fun, arg)), _)
                 if !matches!(
                     &fun.item,
-                    SST::Base(Base::Builtin(Builtin::RecordToMap))
+                    SST::Base(Base::Builtin(Builtin::RecordToMap | Builtin::RecordMerge))
                         | SST::Base(Base::Label(_, _))
+                ) && !matches!(
+                    &fun.item,
+                    SST::Base(Base::Call(inner, _))
+                        if matches!(&inner.item, SST::Base(Base::Builtin(Builtin::RecordMerge)))
                 ) =>
             {
                 let mut spine: Vec<(&Spanned<SST>, &Span)> = vec![(arg, &expr.span)];
@@ -1712,7 +1716,7 @@ impl Unifier {
                 while let SST::Base(Base::Call(inner_fun, inner_arg)) = &head.item {
                     if matches!(
                         &inner_fun.item,
-                        SST::Base(Base::Builtin(Builtin::RecordToMap))
+                        SST::Base(Base::Builtin(Builtin::RecordToMap | Builtin::RecordMerge))
                             | SST::Base(Base::Label(_, _))
                     ) {
                         break;

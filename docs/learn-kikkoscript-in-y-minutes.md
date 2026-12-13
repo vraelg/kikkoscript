@@ -639,18 +639,20 @@ assert-eq tmp 32
 ```
 
 ```kk
-# Zero-dep Raku regexes (`Qr:s{}` sigspace + S05 LTM `|` vs. ordered `||`) and
-# composable record grammars inherited via `{ ..base, ... }` + pure `Actions`.
-base = { pair: Qr:s{ $<k>=<ident> '=' $<v>=<digit>+ }, top: Qr:s{ ^ <pair>+ $ } }
-ini = { ..base, hdr: Qr:s{ '[' $<name>=<ident> ']' }, top: Qr:s{ ^ <hdr> <pair>+ $ } }
+# Zero-dep Raku regexes (`Qr:rule:a{}` / `Qr:token:a{}` ratchet + sigspace +
+# strict ASCII, S05 LTM `|` vs. `||`, `::` cuts, custom `<ws>`, parameterized
+# rules), multi-mixin grammars via `{ ..base, ..mixin, ... }`, and pure `Actions`.
+base = { pair: Qr:rule:a{ $<k>=<ident> '=' :: $<v>=<digit>+ }, top: Qr:rule:a{ ^ <pair>+ $ } }
+hdr-mixin = { hdr: Qr:rule:a{ '[' $<name>=<ident> ']' } }
+ini = { ..base, ..hdr-mixin, top: Qr:rule:a{ ^ <hdr> <pair>+ $ } }
 
 actions = {
     pair: ctx -> (ctx.captures |> map-get 'k' |> unwrap-or '') + '=' + (ctx.captures |> map-get 'v' |> unwrap-or ''),
     hdr: ctx -> '[' + (ctx.captures |> map-get 'name' |> unwrap-or '') + ']',
-    top: ctx -> ((ctx.made |> map-get 'hdr' |> unwrap-or []) + (ctx.made |> map-get 'pair' |> unwrap-or [])) |> str-join ' ',
+    top: ctx -> ctx.children-made |> map ((_, v) -> v) |> str-join ' ',
 }
-parsed = "[net]\nport = 443" |> grammar-parse-with ini 'top' actions (_ -> '')
-assert-eq parsed (Some '[net] port=443')
+parsed = "[net]\nport = 443" |> grammar-parse-with-result ini 'top' actions (_ -> '')
+assert-eq parsed (Ok '[net] port=443')
 ```
 
 ---

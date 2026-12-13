@@ -147,9 +147,9 @@ assert-eq (map-get-or 'c' 0 m, set-count s) (30, 3)
 
 ## 6. Strings, UTF-8 Layers, Regexes & Grammars
 
-- **Strings**: `str-len`, `str-is-empty`, `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`, `to-string v`.
+- **Strings**: `str-len`, `str-is-empty`, `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-slice start end s`, `str-byte-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`, `to-string v`.
 - **Explicit UTF-8 layers**: `str-bytes s` (`[Int]`), `str-chars s` / `str-scalars s` (`[String]`), `str-graphemes s` (UAX #29 extended grapheme clusters `[String]`).
-- **Regex & Grammars**: `regex-match rx s`, `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-with g rule actions fallback s`, `grammar-trace g rule s`.
+- **Regex & Grammars**: `regex-match rx s`, `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-default-opts`, `span-text s node`, `span-capture s key node`, `grammar-parse-with g rule actions fallback s`, `grammar-parse-with-result g rule actions fallback s`, `grammar-reduce-spans actions fallback root`, `grammar-walk-with env0 enter actions fallback root`, `grammar-trace g rule s`.
 
 ```kk
 assert-eq ('  a,b,c  ' |> str-trim |> str-split ',' |> str-join '-') 'a-b-c'
