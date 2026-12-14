@@ -1,11 +1,12 @@
 use std::{
     collections::BTreeSet,
-    io,
+    fs, io,
+    path::Path,
 };
 
 use kikkoscript::{
     host::{current_os_uid, Host},
-    kernel::{Exec, ExecProc, ExecShell, ProcError, ProcOutput},
+    kernel::{Exec, ExecProc, ExecShell, OsUidInfo, ProcError, ProcOutput},
     Data,
 };
 
@@ -13,6 +14,45 @@ use crate::{cli::RunOpts, deps, manifest::Manifest};
 
 /// Default VM instruction step budget when `kk run --sandbox` is active.
 const CLI_SANDBOX_STEPS: usize = 5_000_000;
+
+/// Fail-closed `--forbid-root` check rejecting real UID 0, effective UID 0, or
+/// any failure to inspect the current process UID.
+fn enforce_forbid_root(uid_res: Result<OsUidInfo, String>) -> Result<(), String> {
+    let info = uid_res.map_err(|err| {
+        format!(
+            "Unable to verify non-root identity for `--forbid-root`: {}",
+            err
+        )
+    })?;
+    if info.uid == 0 || info.euid == 0 {
+        return Err(
+            "Refusing to execute as root (real or effective UID is 0 under `--forbid-root`)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates that a CLI capability directory argument exists and resolves to a
+/// real directory before any script is read or compiled.
+fn validate_cli_dir(flag: &str, dir: &Path) -> Result<(), String> {
+    let meta = fs::metadata(dir).map_err(|err| {
+        format!(
+            "Invalid directory '{}' for `{}`: {}",
+            dir.display(),
+            flag,
+            err
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "Invalid directory '{}' for `{}`: path is not a directory",
+            dir.display(),
+            flag
+        ));
+    }
+    Ok(())
+}
 
 pub fn run(opts: RunOpts) -> Result<(), String> {
     let mut stdout = io::stdout();
@@ -25,18 +65,7 @@ pub fn run(opts: RunOpts) -> Result<(), String> {
 
 pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data, String> {
     if opts.forbid_root {
-        let info = current_os_uid().map_err(|err| {
-            format!(
-                "Unable to verify non-root identity for `--forbid-root`: {}",
-                err
-            )
-        })?;
-        if info.uid == 0 || info.euid == 0 {
-            return Err(
-                "Refusing to execute as root (real or effective UID is 0 under `--forbid-root`)"
-                    .to_string(),
-            );
-        }
+        enforce_forbid_root(current_os_uid())?;
     }
 
     let mut host = if opts.sandbox {
@@ -46,10 +75,11 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
     };
     host = host.with_io(writer);
 
-    // Register jailed read-only and read-write `Dir-Cap` capabilities.
+    // Validate and register jailed read-only and read-write `Dir-Cap` capabilities.
     let mut bound_names: BTreeSet<String> = BTreeSet::new();
     let mut read_root_installed = false;
     for (opt_name, dir_path) in &opts.ro_dirs {
+        validate_cli_dir("--ro-dir", dir_path)?;
         let binding = opt_name.clone().unwrap_or_else(|| "ro-dir".to_string());
         if !bound_names.insert(binding.clone()) {
             return Err(format!(
@@ -64,6 +94,7 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
         host = host.with_ro_dir(binding, dir_path);
     }
     for (opt_name, dir_path) in &opts.rw_dirs {
+        validate_cli_dir("--rw-dir", dir_path)?;
         let binding = opt_name.clone().unwrap_or_else(|| "rw-dir".to_string());
         if !bound_names.insert(binding.clone()) {
             return Err(format!(
@@ -81,6 +112,7 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
         host = host.with_os_uid();
     }
     if let Some(ref mktemp_base) = opts.allow_mktemp {
+        validate_cli_dir("--allow-mktemp", mktemp_base)?;
         host = host.with_mktemp_dir(mktemp_base);
     }
 
@@ -300,5 +332,18 @@ staged = match (mktemp-dir "stage") {{
         assert!(dup_err.contains("Duplicate directory capability name"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forbid_root_rejects_uid0_euid0_and_uid_lookup_errors() {
+        assert!(enforce_forbid_root(Ok(OsUidInfo { uid: 0, euid: 0 })).is_err());
+        assert!(enforce_forbid_root(Ok(OsUidInfo { uid: 0, euid: 1000 })).is_err());
+        assert!(enforce_forbid_root(Ok(OsUidInfo { uid: 1000, euid: 0 })).is_err());
+        assert!(enforce_forbid_root(Err("procfs unavailable".to_string())).is_err());
+        assert!(enforce_forbid_root(Ok(OsUidInfo {
+            uid: 1000,
+            euid: 1000,
+        }))
+        .is_ok());
     }
 }

@@ -320,6 +320,9 @@ fn parse_named_dir(flag: &str, raw: &str) -> Result<(Option<String>, PathBuf), S
     if raw.is_empty() {
         return Err(format!("Expected a directory path for `{}`", flag));
     }
+    if raw.bytes().any(|b| b == 0) {
+        return Err(format!("Path for `{}` contains NUL byte", flag));
+    }
     // Treat `NAME=PATH` as a named capability binding whenever `=` precedes any path separator.
     if let Some(eq_idx) = raw.find('=') {
         let prefix = &raw[..eq_idx];
@@ -347,6 +350,9 @@ fn push_allow_exec(dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
     if raw.is_empty() {
         return Err("Expected at least one executable name for `--allow-exec`".to_string());
     }
+    if raw.bytes().any(|b| b == 0) {
+        return Err("Executable entry in `--allow-exec` contains NUL byte".to_string());
+    }
     for part in raw.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
@@ -360,9 +366,25 @@ fn push_allow_exec(dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
 fn parse_run(args: &[String]) -> Result<Cli, String> {
     let mut opts = RunOpts::default();
     let mut path: Option<String> = None;
+    let mut end_of_flags = false;
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        if end_of_flags {
+            if arg.bytes().any(|b| b == 0) {
+                return Err("Script path for `kk run` contains NUL byte".to_string());
+            }
+            if path.is_some() {
+                return Err(format!("Unexpected extra argument `{}` for `kk run`", arg));
+            }
+            path = Some(arg.to_string());
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--" => {
+                end_of_flags = true;
+            }
             "-h" | "--help" => return Ok(Cli::Help),
             "--sandbox" => opts.sandbox = true,
             "--allow-shell" => opts.allow_shell = true,
@@ -407,20 +429,32 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
                     .push(parse_named_dir("--rw-dir", &s["--rw-dir=".len()..])?);
             }
             "--allow-mktemp" => {
+                if opts.allow_mktemp.is_some() {
+                    return Err("Duplicate `--allow-mktemp` flag on `kk run`".to_string());
+                }
                 let Some(next) = args.get(i + 1) else {
                     return Err("Expected a base directory path after `--allow-mktemp`".to_string());
                 };
-                if next.is_empty() {
-                    return Err("Expected a non-empty base directory path after `--allow-mktemp`".to_string());
+                if next.is_empty() || next.bytes().any(|b| b == 0) {
+                    return Err(
+                        "Expected a valid non-empty base directory path after `--allow-mktemp`"
+                            .to_string(),
+                    );
                 }
                 opts.allow_mktemp = Some(PathBuf::from(next));
                 i += 2;
                 continue;
             }
             s if s.starts_with("--allow-mktemp=") => {
+                if opts.allow_mktemp.is_some() {
+                    return Err("Duplicate `--allow-mktemp` flag on `kk run`".to_string());
+                }
                 let val = &s["--allow-mktemp=".len()..];
-                if val.is_empty() {
-                    return Err("Expected a non-empty base directory path after `--allow-mktemp=`".to_string());
+                if val.is_empty() || val.bytes().any(|b| b == 0) {
+                    return Err(
+                        "Expected a valid non-empty base directory path after `--allow-mktemp=`"
+                            .to_string(),
+                    );
                 }
                 opts.allow_mktemp = Some(PathBuf::from(val));
             }
@@ -428,6 +462,9 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
                 return Err(format!("Unknown flag `{}` for `kk run`", s));
             }
             p => {
+                if p.bytes().any(|b| b == 0) {
+                    return Err("Script path for `kk run` contains NUL byte".to_string());
+                }
                 if path.is_some() {
                     return Err(format!("Unexpected extra argument `{}` for `kk run`", p));
                 }
@@ -630,7 +667,17 @@ mod tests {
         assert!(Cli::parse_args(&s(&["run", "--allow-shell", "--allow-exec=git", "app.kk"])).is_err());
         assert!(Cli::parse_args(&s(&["run", "--ro-dir", "BAD=/tmp", "app.kk"])).is_err());
         assert!(Cli::parse_args(&s(&["run", "--allow-exec=", "app.kk"])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--allow-exec=git,", "app.kk"])).is_err());
         assert!(Cli::parse_args(&s(&["run", "--allow-mktemp"])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--allow-mktemp=/tmp", "--allow-mktemp=/var/tmp", "app.kk"])).is_err());
+        assert_eq!(
+            Cli::parse_args(&s(&["run", "--", "--allow-shell.kk"])).unwrap(),
+            Cli::Run(RunOpts {
+                path: PathBuf::from("--allow-shell.kk"),
+                allow_shell: false,
+                ..RunOpts::default()
+            })
+        );
         assert_eq!(
             Cli::parse_args(&s(&["fmt", "--check", "src/main.kk"])).unwrap(),
             Cli::Fmt(FmtOpts {

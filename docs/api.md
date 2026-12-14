@@ -183,11 +183,6 @@ assert-eq (f64-dot (f64-from-list [1.0, 2.0]) (f64-from-list [3.0, 4.0])) 11.0
 
 - **Composable handlers**: `with-default fallback thunk`, `try-condition thunk` (returns `Ok v` or `Err cond`), `ignore-warnings thunk`, `strict-warnings thunk`, `collect-warnings thunk` (returns `(val, warnings)`), `then-handle outer inner thunk`.
 - **Pure state effect**: `run-state init thunk` (returns `(val, final-state)`), `get-state ()`, `put-state v`, `modify-state f`.
-- **Capability-gated OS/FS/subprocess effects (sealed by default unless granted on `Host` or `kk run`)**:
-  - Subprocesses: `Exec-Proc` (shell-free `{ argv, cwd, stdin, env } -> Result Proc-Output Proc-Error`), `Exec`, `Exec-Shell` (`qx`/`qqx`).
-  - Jailed reads & `lstat`: `Read-File`, `Read-Bytes`, `Fs-Lstat` (returns `Fs-Stat { kind: Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other, mode, size }`).
-  - Jailed `Dir-Cap` handles: `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Write-Bytes` (atomic `0o600`), `Dir-Lstat`, `Dir-List` (sorted), `Dir-Mkdir`, `Dir-Chmod` (refuses symlinks), `Dir-Remove`.
-  - OS identity, CSPRNG & staging dirs: `Csprng-Bytes`, `Os-Uid`, `Os-Umask`, `Fs-Mktemp-Dir` (atomic `0o700` returning `{ path, dir }`).
 - **Assertions**: `assert cond msg`, `assert-eq actual expected`, `assert-raises thunk msg`.
 
 ```kk
@@ -217,6 +212,11 @@ Loaded automatically on first reference with zero startup cost when unused:
   - `par-map f xs` — `(a -> b) -> [a] -> [b] can Par-Map`; evaluates pure `f` across bounded worker threads in exact input order.
   - `par-filter pred xs` — `(a -> Bool) -> [a] -> [a] can Par-Map`.
   - `par-flat-map f xs` — `(a -> [b]) -> [a] -> [b] can Par-Map`.
+- **`std.os`** (opt-in host-backed OS, filesystem, CSPRNG, jailed `Dir-Cap`, and shell-free subprocess capabilities; sealed by default unless granted on `Host` or `kk run`):
+  - Subprocesses: `exec-proc` (`Exec-Proc`, shell-free `{ argv, cwd, stdin: Bytes, env } -> Result Proc-Output Proc-Error`; clean `env_clear()` by default; non-zero exit codes return `Ok Proc-Output`).
+  - Jailed reads & `lstat`: `read-file`, `read-bytes`, `lstat` (`Fs-Stat` with `Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other`).
+  - Jailed `Dir-Cap` operations: `dir-read-file`, `dir-read-bytes`, `dir-write-bytes` (atomic `0o600`), `dir-write-bytes-mode` (atomic explicit `0..=0o777` via `fchmod` before `rename`, e.g. `420` = `0o644` or `493` = `0o755`; setuid/setgid/sticky forbidden), `dir-lstat`, `dir-list` (sorted, fails closed on non-UTF-8), `dir-mkdir`, `dir-chmod` (fd-level `fchmod`, refuses symlinks), `dir-remove`.
+  - Identity, CSPRNG & staging dirs: `csprng-bytes` (`/dev/urandom`, capped 64 KiB), `uid`, `umask`, `mktemp-dir` (atomic `0o700` returning `{ path, dir }`).
 
 ```kk
 use std.json.{ parse, stringify, get-field, get-in, get-index, as-string }
