@@ -44,7 +44,7 @@ fn main() {
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check),
         Cli::Doc(opts) => doc::doc(opts.path, opts.output),
         Cli::Test(package) => test::test(package.path),
-        Cli::Run(opts) => run::run(opts.path, opts.sandbox, opts.allow_shell),
+        Cli::Run(opts) => run::run(opts),
         Cli::Repl(opts) => repl::repl(opts.sandbox, opts.allow_shell),
         Cli::Lsp => lsp::lsp(),
         Cli::DebugGrammar(opts) => {
