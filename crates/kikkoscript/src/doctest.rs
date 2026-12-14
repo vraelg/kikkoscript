@@ -624,7 +624,7 @@ pub fn run_markdown_doctests(label: &str, markdown: &str) -> Vec<DocTestResult> 
         .collect()
 }
 
-/// Extracts and runs every `;;` doc-comment doctest inside a `.kk` source file,
+/// Extracts and runs every `;;;` / `;;;;` doc-comment doctest inside a `.kk` source file,
 /// evaluating each snippet with that file's definitions in scope.
 pub fn run_kk_doctests(label: &str, source: &str) -> Vec<DocTestResult> {
     let tests = extract_kk_doc_comment_tests(source);

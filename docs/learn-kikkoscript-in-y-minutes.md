@@ -19,7 +19,8 @@ kk test docs/learn-kikkoscript-in-y-minutes.md
 ## 1. Comments, Numbers, Booleans & Strings
 
 ```kk
-; Line comments start with `;`. Doc-comments start with `;;`.
+; Line comments start with `;` (trailing) or `;;` (standalone).
+; Doc-comments start with `;;;` (declaration) or `;;;;` (file/module header).
 ; Values and record keys use `kebab-case`; types, labels, and effects use `Title-Kebab`.
 
 ; Numbers: 64-bit `Int`, IEEE-754 `Float`, and Raku-inspired exact `Rat`.
@@ -691,8 +692,8 @@ Once you know the language, if you are already familiar with embedding Lua via
 
 | Concept | Lua (`mlua`) | KikkoScript (`kikkoscript`) |
 |---|---|---|
-| Comments | `-- line`, `--[[ block ]]` | `# line`, `## doc-comment` |
-| Bindings | `local x = 1` (mutable by default) | `x = 1` (immutable); `mut x = 1; x := 2` |
+| Comments | `-- line`, `--[[ block ]]` | `;` / `;;` line, `;;;` / `;;;;` doc-comment |
+| Bindings | `local x = 1` (mutable by default) | `x = 1` (immutable), `mut x = 1` and `x := 2` |
 | Indexing | 1-based (`t[1]`) | 0-based (`nth 0 xs`) |
 | Tables vs. Data | One mutable `table` for arrays + maps | Distinct immutable `[a]`, `{ k: v }`, `Map k v`, `Set a` |
 | Nil / Errors | `nil`, `error()`, `pcall()` (stack unwound) | `Some`/`None`, `Ok`/`Err`, `raise`/`on-restart`/`on-raise` |

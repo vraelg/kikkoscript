@@ -85,7 +85,7 @@ pub fn run_markdown_file(label: &str, markdown: &str) -> Vec<TestCaseResult> {
 /// 3. If top-level `test-*` / `test_*` functions were defined, executes each
 ///    test function independently; otherwise treats the file itself as a single
 ///    test case.
-/// 4. Also executes any `;;` doc-comment ```` ```kk ```` doctests in the file.
+/// 4. Also executes any `;;;` / `;;;;` doc-comment ```` ```kk ```` doctests in the file.
 pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> {
     if let Err(syntax) = typecheck_with_prelude(Arc::clone(&source)) {
         return vec![TestCaseResult {
@@ -196,7 +196,7 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
         }
     }
 
-    // Also run any `;;` doc-comment doctests declared in this `.kk` file.
+    // Also run any `;;;` / `;;;;` doc-comment doctests declared in this `.kk` file.
     for dt in run_kk_doctests(label, &source.contents) {
         results.push(doctest_to_case(dt));
     }

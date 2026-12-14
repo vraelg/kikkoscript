@@ -255,7 +255,7 @@ pub fn span_to_text_range(span: &Span) -> TextRange {
 pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
     let mut analysis = DocumentAnalysis::default();
 
-    // Extract `;;` doc-comment blocks up front so both module docs and
+    // Extract `;;;` / `;;;;` doc-comment blocks up front so both module docs and
     // declaration-attached docs are available even if later phases fail.
     let (module_doc, doc_by_target_line) = partition_doc_comments(&source.contents);
     analysis.module_doc = module_doc;
