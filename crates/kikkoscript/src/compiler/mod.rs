@@ -109,7 +109,7 @@ fn pat_contains_decimal<S>(pat: &Pattern<S>) -> bool {
             head.iter().any(|x| pat_contains_decimal(&x.item))
                 || rest.as_ref().is_some_and(|r| pat_contains_decimal(&r.item))
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             fields.iter().any(|(_, p)| pat_contains_decimal(&p.item))
                 || rest.as_ref().is_some_and(|r| pat_contains_decimal(&r.item))
         }
@@ -125,12 +125,15 @@ fn sst_contains_decimal(sst: &SST) -> bool {
                 crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
                     sst_contains_decimal(&predicate.item)
                 }
+                crate::construct::tree::TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => sst_contains_decimal(&c.predicate.item),
                 _ => false,
             },
             Base::Label(_, _) | Base::Use(_) => false,
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => xs.iter().any(|x| sst_contains_decimal(&x.item)),
-            Base::Record(fs) => fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
-            Base::RecordUpdate(b, fs) => sst_contains_decimal(&b.item) || fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
+            Base::Record(fs) | Base::NominalRecord(_, fs) => fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => sst_contains_decimal(&b.item) || fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
             Base::Field(r, _) | Base::UnaryOp(_, r) | Base::Module(r) | Base::Raise(r) | Base::Warn(r) | Base::Defer(r) | Base::TypeAscribe(r, _) => sst_contains_decimal(&r.item),
             Base::Assign(p, rhs) | Base::DeclareMut(p, rhs) | Base::MutAssign(p, rhs) => pat_contains_decimal(&p.item) || sst_contains_decimal(&rhs.item),
             Base::BinOp(_, l, r) | Base::Call(l, r) => sst_contains_decimal(&l.item) || sst_contains_decimal(&r.item),
@@ -174,6 +177,10 @@ pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
                     || matches!(
                         td.body,
                         crate::construct::tree::TypeDeclBody::Contract { .. }
+                            | crate::construct::tree::TypeDeclBody::Record {
+                                contract: Some(_),
+                                ..
+                            }
                     )
             }
             Base::Lit(_)
@@ -187,8 +194,10 @@ pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 xs.iter().any(|x| sst_contains_trait_or_impl(&x.item))
             }
-            Base::Record(fs) => fs.iter().any(|(_, v)| sst_contains_trait_or_impl(&v.item)),
-            Base::RecordUpdate(b, fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                fs.iter().any(|(_, v)| sst_contains_trait_or_impl(&v.item))
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
                 sst_contains_trait_or_impl(&b.item)
                     || fs.iter().any(|(_, v)| sst_contains_trait_or_impl(&v.item))
             }
@@ -424,13 +433,19 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
                     || matches!(
                         td.body,
                         crate::construct::tree::TypeDeclBody::Contract { .. }
+                            | crate::construct::tree::TypeDeclBody::Record {
+                                contract: Some(_),
+                                ..
+                            }
                     )
             }
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 xs.iter().any(|x| ast_contains_trait_or_impl(&x.item))
             }
-            Base::Record(fs) => fs.iter().any(|(_, v)| ast_contains_trait_or_impl(&v.item)),
-            Base::RecordUpdate(b, fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                fs.iter().any(|(_, v)| ast_contains_trait_or_impl(&v.item))
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
                 ast_contains_trait_or_impl(&b.item)
                     || fs.iter().any(|(_, v)| ast_contains_trait_or_impl(&v.item))
             }
@@ -494,7 +509,8 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             | crate::construct::tree::Sugar::TypeNot(e) => {
                 ast_contains_trait_or_impl(&e.item)
             }
-            crate::construct::tree::Sugar::OpenRecord(fs, rest) => {
+            crate::construct::tree::Sugar::OpenRecord(fs, rest)
+            | crate::construct::tree::Sugar::NominalOpenRecord(_, fs, rest) => {
                 fs.iter().any(|(_, v)| ast_contains_trait_or_impl(&v.item))
                     || rest
                         .as_ref()

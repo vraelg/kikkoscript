@@ -201,7 +201,7 @@ impl DocumentAnalysis {
         let label = if entry.signature.starts_with(&entry.name) {
             entry.signature.clone()
         } else {
-            format!("{}: {}", entry.name, entry.signature)
+            format!("{} :: {}", entry.name, entry.signature)
         };
         Some(SignatureHelpResult {
             label,
@@ -576,16 +576,17 @@ pub fn static_completion_entries() -> Vec<CompletionEntry> {
                 kind: CompletionKind::Function,
                 detail: Some(sig.clone()),
                 documentation: Some(format!(
-                    "```kk\n{}: {}\n```\n\nBuilt-in VM primitive.",
+                    "```kk\n{} :: {}\n```\n\nBuilt-in VM primitive.",
                     bname, sig
                 )),
             });
         }
     }
     for kw in [
-        "if", "then", "else", "match", "type", "opaque", "trait", "impl", "for", "where",
+        "if", "then", "else", "match", "type", "record", "opaque", "trait", "impl", "for", "where",
         "effect", "can", "on-restart", "on-raise", "on-warn", "on-effect", "handle", "handler",
-        "restart", "raise", "warn", "defer", "do", "mod", "use", "mut", "macro", "quote",
+        "restart", "raise", "warn", "defer", "do", "end", "mod", "use", "as", "mut", "macro",
+        "quote", "grammar", "include",
     ] {
         out.push(CompletionEntry {
             label: kw.to_string(),
@@ -649,6 +650,8 @@ fn format_sig_hover(name: &str, detail: &str, doc: Option<&str>) -> String {
     let header = if detail == "macro"
         || detail.starts_with("type ")
         || detail.starts_with("opaque type ")
+        || detail.starts_with("record ")
+        || detail.starts_with("opaque record ")
         || detail.starts_with("trait ")
     {
         if detail == "macro" {
@@ -657,7 +660,7 @@ fn format_sig_hover(name: &str, detail: &str, doc: Option<&str>) -> String {
             format!("```kk\n{}\n```", detail)
         }
     } else {
-        format!("```kk\n{}: {}\n```", name, detail)
+        format!("```kk\n{} :: {}\n```", name, detail)
     };
     match doc {
         Some(d) if !d.is_empty() => format!("{}\n\n{}", header, d),
@@ -1085,6 +1088,13 @@ fn collect_raw_macro_refs(
                 }
             }
         }
+        TokenTree::Brace(lines) => {
+            for line in lines {
+                for item in &line.item {
+                    collect_raw_macro_refs(item, user_source, macro_defs, hovers, definitions);
+                }
+            }
+        }
         TokenTree::List(items) | TokenTree::Form(items) => {
             for item in items {
                 collect_raw_macro_refs(item, user_source, macro_defs, hovers, definitions);
@@ -1219,7 +1229,7 @@ fn collect_pattern_defs(
                 collect_pattern_defs(r, user_source, index, sink);
             }
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             for (_, p) in fields {
                 collect_pattern_defs(p, user_source, index, sink.as_deref_mut());
             }
@@ -1459,18 +1469,36 @@ fn collect_defs_and_symbols(
                         });
                     }
                 }
-                if let TypeDeclBody::Contract { predicate, .. } = &td.body {
-                    collect_defs_and_symbols(
-                        predicate,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                    );
+                match &td.body {
+                    TypeDeclBody::Contract { predicate, .. } => {
+                        collect_defs_and_symbols(
+                            predicate,
+                            false,
+                            None,
+                            user_source,
+                            names,
+                            schemes,
+                            index,
+                            symbols,
+                            definitions,
+                        );
+                    }
+                    TypeDeclBody::Record {
+                        contract: Some(c), ..
+                    } => {
+                        collect_defs_and_symbols(
+                            &c.predicate,
+                            false,
+                            None,
+                            user_source,
+                            names,
+                            schemes,
+                            index,
+                            symbols,
+                            definitions,
+                        );
+                    }
+                    _ => {}
                 }
             }
             Base::Trait(tr) => {
@@ -1571,7 +1599,7 @@ fn collect_defs_and_symbols(
                     );
                 }
             }
-            Base::Record(fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
                 for (_, v) in fs {
                     collect_defs_and_symbols(
                         v,
@@ -1586,7 +1614,7 @@ fn collect_defs_and_symbols(
                     );
                 }
             }
-            Base::RecordUpdate(b, fs) => {
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
                 collect_defs_and_symbols(
                     b,
                     false,
@@ -2159,7 +2187,7 @@ fn collect_pattern_hovers(
                 );
             }
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             for (_, p) in fields {
                 collect_pattern_hovers(
                     p,
@@ -2267,6 +2295,22 @@ fn collect_hovers_and_refs(
                             hovers,
                             definitions,
                         );
+                    }
+                    TypeDeclBody::Record { fields, contract } => {
+                        for (_, fte) in fields {
+                            collect_type_expr_refs(fte, user_source, index, hovers, definitions);
+                        }
+                        if let Some(c) = contract {
+                            collect_hovers_and_refs(
+                                &c.predicate,
+                                user_source,
+                                names,
+                                schemes,
+                                index,
+                                hovers,
+                                definitions,
+                            );
+                        }
                     }
                 }
             }
@@ -2389,7 +2433,64 @@ fn collect_hovers_and_refs(
                     );
                 }
             }
+            Base::NominalRecord(rec_name, fs) => {
+                if is_user_span(&node.span, user_source) {
+                    if let Some((target, summary, doc)) = index.type_defs.get(rec_name) {
+                        let range = find_ident_subrange(&node.span, rec_name);
+                        hovers.push(HoverEntry {
+                            range,
+                            contents: format_sig_hover(rec_name, summary, doc.as_deref()),
+                        });
+                        if range != *target {
+                            definitions.push(DefinitionLink {
+                                origin: range,
+                                target: *target,
+                            });
+                        }
+                    }
+                }
+                for (_, v) in fs {
+                    collect_hovers_and_refs(
+                        v,
+                        user_source,
+                        names,
+                        schemes,
+                        index,
+                        hovers,
+                        definitions,
+                    );
+                }
+            }
             Base::RecordUpdate(b, fs) => {
+                collect_hovers_and_refs(b, user_source, names, schemes, index, hovers, definitions);
+                for (_, v) in fs {
+                    collect_hovers_and_refs(
+                        v,
+                        user_source,
+                        names,
+                        schemes,
+                        index,
+                        hovers,
+                        definitions,
+                    );
+                }
+            }
+            Base::NominalRecordUpdate(rec_name, b, fs) => {
+                if is_user_span(&node.span, user_source) {
+                    if let Some((target, summary, doc)) = index.type_defs.get(rec_name) {
+                        let range = find_ident_subrange(&node.span, rec_name);
+                        hovers.push(HoverEntry {
+                            range,
+                            contents: format_sig_hover(rec_name, summary, doc.as_deref()),
+                        });
+                        if range != *target {
+                            definitions.push(DefinitionLink {
+                                origin: range,
+                                target: *target,
+                            });
+                        }
+                    }
+                }
                 collect_hovers_and_refs(b, user_source, names, schemes, index, hovers, definitions);
                 for (_, v) in fs {
                     collect_hovers_and_refs(
@@ -2821,6 +2922,7 @@ fn is_non_callee_keyword(s: &str) -> bool {
             | "else"
             | "match"
             | "type"
+            | "record"
             | "opaque"
             | "trait"
             | "impl"
@@ -2837,11 +2939,15 @@ fn is_non_callee_keyword(s: &str) -> bool {
             | "with"
             | "defer"
             | "do"
+            | "end"
             | "mod"
             | "use"
+            | "as"
             | "mut"
             | "macro"
             | "quote"
+            | "grammar"
+            | "include"
             | "and"
             | "or"
     )

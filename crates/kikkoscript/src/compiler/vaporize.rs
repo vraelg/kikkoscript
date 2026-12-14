@@ -199,12 +199,12 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
                     collect_captured_locals(x, captured);
                 }
             }
-            Base::Record(fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
                 for (_, v) in fs {
                     collect_captured_locals(v, captured);
                 }
             }
-            Base::RecordUpdate(base, fs) => {
+            Base::RecordUpdate(base, fs) | Base::NominalRecordUpdate(_, base, fs) => {
                 for (_, v) in fs {
                     collect_captured_locals(v, captured);
                 }
@@ -287,11 +287,17 @@ fn number_symbol_sites(
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => {}
-            Base::TypeDecl(td) => {
-                if let crate::construct::tree::TypeDeclBody::Contract { predicate, .. } = &td.body {
+            Base::TypeDecl(td) => match &td.body {
+                crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
                     number_symbol_sites(predicate, site_ids, next_site);
                 }
-            }
+                crate::construct::tree::TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    number_symbol_sites(&c.predicate, site_ids, next_site);
+                }
+                _ => {}
+            },
             Base::Impl(decl) => {
                 for (_, _, expr) in &decl.methods {
                     number_symbol_sites(expr, site_ids, next_site);
@@ -302,13 +308,13 @@ fn number_symbol_sites(
                     number_symbol_sites(x, site_ids, next_site);
                 }
             }
-            Base::Record(fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
                 for (_, v) in fs {
                     number_symbol_sites(v, site_ids, next_site);
                 }
             }
             // Must match `Compiler::record_update`: fields first, then base.
-            Base::RecordUpdate(base, fs) => {
+            Base::RecordUpdate(base, fs) | Base::NominalRecordUpdate(_, base, fs) => {
                 for (_, v) in fs {
                     number_symbol_sites(v, site_ids, next_site);
                 }
@@ -387,17 +393,23 @@ fn analyze_backward(
             | Base::Label(_, _)
             | Base::Builtin(_)
             | Base::Use(_) => {}
-            Base::TypeDecl(td) => {
-                if let crate::construct::tree::TypeDeclBody::Contract {
+            Base::TypeDecl(td) => match &td.body {
+                crate::construct::tree::TypeDeclBody::Contract {
                     predicate,
                     check_sym,
                     ..
-                } = &td.body
-                {
+                } => {
                     live.remove(check_sym);
                     analyze_backward(predicate, scope, captured, site_ids, live, move_sites);
                 }
-            }
+                crate::construct::tree::TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    live.remove(&c.check_sym);
+                    analyze_backward(&c.predicate, scope, captured, site_ids, live, move_sites);
+                }
+                _ => {}
+            },
             Base::Effect(sym, _) => {
                 live.remove(sym);
             }
@@ -419,14 +431,14 @@ fn analyze_backward(
                     analyze_backward(x, scope, captured, site_ids, live, move_sites);
                 }
             }
-            Base::Record(fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
                 for (_, v) in fs.iter().rev() {
                     analyze_backward(v, scope, captured, site_ids, live, move_sites);
                 }
             }
             // Reverse of `Compiler::record_update` (`fields` then `base`):
             // walk `base` first in backward pass, then `fields` in reverse.
-            Base::RecordUpdate(base, fs) => {
+            Base::RecordUpdate(base, fs) | Base::NominalRecordUpdate(_, base, fs) => {
                 analyze_backward(base, scope, captured, site_ids, live, move_sites);
                 for (_, v) in fs.iter().rev() {
                     analyze_backward(v, scope, captured, site_ids, live, move_sites);
@@ -523,7 +535,7 @@ fn kill_pattern_symbols(pat: &Pattern<UniqueSymbol>, live: &mut HashSet<UniqueSy
                 kill_pattern_symbols(&r.item, live);
             }
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             for (_, p) in fields {
                 kill_pattern_symbols(&p.item, live);
             }

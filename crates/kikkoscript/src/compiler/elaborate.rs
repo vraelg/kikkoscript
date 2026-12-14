@@ -128,7 +128,7 @@ fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>
                 collect_pattern_syms(&r.item, out);
             }
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             for (_, p) in fields {
                 collect_pattern_syms(&p.item, out);
             }
@@ -434,6 +434,18 @@ fn rewrite_type_decl(
                 span,
             )
         }
+        TypeDeclBody::Record {
+            contract: Some(c), ..
+        } => {
+            let pred_rewritten = rewrite_sst(*c.predicate, plan, next_sym);
+            Spanned::new(
+                SST::Base(Base::assign(
+                    Spanned::new(Pattern::Symbol(c.check_sym), span.clone()),
+                    pred_rewritten,
+                )),
+                span,
+            )
+        }
         other => Spanned::new(
             SST::Base(Base::TypeDecl(Box::new(crate::construct::tree::TypeDecl {
                 name: td.name,
@@ -680,6 +692,22 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
                 )),
                 span,
             ),
+            Base::NominalRecord(name, fs) => {
+                let node = Spanned::new(
+                    SST::Base(Base::NominalRecord(
+                        name,
+                        fs.into_iter()
+                            .map(|(k, v)| (k, rewrite_sst(v, plan, next_sym)))
+                            .collect(),
+                    )),
+                    span.clone(),
+                );
+                if let Some(checks) = plan.contract_ascribe_sites.get(&span.key()) {
+                    wrap_contract_checks(node, checks, next_sym, &span)
+                } else {
+                    node
+                }
+            }
             Base::RecordUpdate(b, fs) => Spanned::new(
                 SST::Base(Base::RecordUpdate(
                     Box::new(rewrite_sst(*b, plan, next_sym)),
@@ -689,6 +717,23 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
                 )),
                 span,
             ),
+            Base::NominalRecordUpdate(name, b, fs) => {
+                let node = Spanned::new(
+                    SST::Base(Base::NominalRecordUpdate(
+                        name,
+                        Box::new(rewrite_sst(*b, plan, next_sym)),
+                        fs.into_iter()
+                            .map(|(k, v)| (k, rewrite_sst(v, plan, next_sym)))
+                            .collect(),
+                    )),
+                    span.clone(),
+                );
+                if let Some(checks) = plan.contract_ascribe_sites.get(&span.key()) {
+                    wrap_contract_checks(node, checks, next_sym, &span)
+                } else {
+                    node
+                }
+            }
             Base::Call(f, a) => {
                 let f_rewritten = rewrite_sst(*f, plan, next_sym);
                 let mut a_rewritten = rewrite_sst(*a, plan, next_sym);
@@ -895,14 +940,19 @@ fn sst_references_sym(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::Use(_) => false,
             Base::TypeDecl(td) => match &td.body {
                 TypeDeclBody::Contract { predicate, .. } => sst_references_sym(predicate, target),
+                TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => sst_references_sym(&c.predicate, target),
                 _ => false,
             },
             Base::Impl(d) => d.methods.iter().any(|(_, _, e)| sst_references_sym(e, target)),
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 xs.iter().any(|x| sst_references_sym(x, target))
             }
-            Base::Record(fs) => fs.iter().any(|(_, v)| sst_references_sym(v, target)),
-            Base::RecordUpdate(b, fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                fs.iter().any(|(_, v)| sst_references_sym(v, target))
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
                 sst_references_sym(b, target)
                     || fs.iter().any(|(_, v)| sst_references_sym(v, target))
             }
@@ -979,11 +1029,17 @@ fn substitute_sym(sst: &mut Spanned<SST>, from: UniqueSymbol, to: UniqueSymbol) 
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => {}
-            Base::TypeDecl(td) => {
-                if let TypeDeclBody::Contract { predicate, .. } = &mut td.body {
+            Base::TypeDecl(td) => match &mut td.body {
+                TypeDeclBody::Contract { predicate, .. } => {
                     substitute_sym(predicate, from, to);
                 }
-            }
+                TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    substitute_sym(&mut c.predicate, from, to);
+                }
+                _ => {}
+            },
             Base::Impl(d) => {
                 for (_, _, e) in &mut d.methods {
                     substitute_sym(e, from, to);
@@ -994,12 +1050,12 @@ fn substitute_sym(sst: &mut Spanned<SST>, from: UniqueSymbol, to: UniqueSymbol) 
                     substitute_sym(x, from, to);
                 }
             }
-            Base::Record(fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
                 for (_, v) in fs {
                     substitute_sym(v, from, to);
                 }
             }
-            Base::RecordUpdate(b, fs) => {
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
                 substitute_sym(b, from, to);
                 for (_, v) in fs {
                     substitute_sym(v, from, to);
@@ -1133,7 +1189,7 @@ fn collect_pattern_locals(
                 collect_pattern_locals(&r.item, enclosing, allow_enclosing_mut, scope);
             }
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             for (_, p) in fields {
                 collect_pattern_locals(&p.item, enclosing, allow_enclosing_mut, scope);
             }
@@ -1178,7 +1234,7 @@ fn collect_pattern_enclosing_refs(
                 collect_pattern_enclosing_refs(&r.item, enclosing, refs);
             }
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             for (_, p) in fields {
                 collect_pattern_enclosing_refs(&p.item, enclosing, refs);
             }
@@ -1210,17 +1266,23 @@ fn collect_scope_locals(
             | Base::Label(_, _)
             | Base::Builtin(_)
             | Base::Use(_) => {}
-            Base::TypeDecl(td) => {
-                if let TypeDeclBody::Contract {
+            Base::TypeDecl(td) => match &td.body {
+                TypeDeclBody::Contract {
                     predicate,
                     check_sym,
                     ..
-                } = &td.body
-                {
+                } => {
                     scope.locals.push(*check_sym);
                     collect_scope_locals(predicate, enclosing, scope);
                 }
-            }
+                TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    scope.locals.push(c.check_sym);
+                    collect_scope_locals(&c.predicate, enclosing, scope);
+                }
+                _ => {}
+            },
             Base::Effect(sym, _) => {
                 scope.locals.push(*sym);
             }
@@ -1250,12 +1312,12 @@ fn collect_scope_locals(
                     collect_scope_locals(x, enclosing, scope);
                 }
             }
-            Base::Record(fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
                 for (_, v) in fs {
                     collect_scope_locals(v, enclosing, scope);
                 }
             }
-            Base::RecordUpdate(b, fs) => {
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
                 collect_scope_locals(b, enclosing, scope);
                 for (_, v) in fs {
                     collect_scope_locals(v, enclosing, scope);
@@ -1503,11 +1565,17 @@ fn recompute_expr_refs(
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => {}
-            Base::TypeDecl(td) => {
-                if let TypeDeclBody::Contract { predicate, .. } = &mut td.body {
+            Base::TypeDecl(td) => match &mut td.body {
+                TypeDeclBody::Contract { predicate, .. } => {
                     recompute_expr_refs(predicate, enclosing, child_enclosing, refs);
                 }
-            }
+                TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    recompute_expr_refs(&mut c.predicate, enclosing, child_enclosing, refs);
+                }
+                _ => {}
+            },
             Base::Impl(d) => {
                 for (_, _, e) in &mut d.methods {
                     recompute_expr_refs(e, enclosing, child_enclosing, refs);
@@ -1524,12 +1592,12 @@ fn recompute_expr_refs(
                     recompute_expr_refs(x, enclosing, child_enclosing, refs);
                 }
             }
-            Base::Record(fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
                 for (_, v) in fs {
                     recompute_expr_refs(v, enclosing, child_enclosing, refs);
                 }
             }
-            Base::RecordUpdate(b, fs) => {
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
                 recompute_expr_refs(b, enclosing, child_enclosing, refs);
                 for (_, v) in fs {
                     recompute_expr_refs(v, enclosing, child_enclosing, refs);

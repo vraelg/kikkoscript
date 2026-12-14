@@ -660,7 +660,7 @@ mod tests {
         .unwrap();
         fs::write(
             remote_dir.join("src/main.kk"),
-            "greet = who -> \"hello, #{who}\"\n",
+            "greet = who -> \"hello, ${who}\"\n",
         )
         .unwrap();
 

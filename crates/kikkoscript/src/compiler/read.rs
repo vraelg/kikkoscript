@@ -12,8 +12,6 @@ pub struct Reader {
     opening: Vec<Spanned<Delim>>,
 }
 
-// TODO: return Token
-
 impl Reader {
     pub fn read(tokens: Spanned<Tokens>) -> Result<Spanned<TokenTree>, Syntax> {
         let mut reader = Reader {
@@ -22,14 +20,12 @@ impl Reader {
             opening: vec![],
         };
 
-        let result = reader.block()?;
+        let result = reader.block(false)?;
 
-        // if there are still unclosed delimiters on the opening
-        // stack
         if !reader.opening.is_empty() {
             let still_opened = reader.opening.last().unwrap();
             Err(Syntax::error(
-                &format!("Unclosed opening {}", still_opened.item,),
+                &format!("Unclosed opening {}", still_opened.item),
                 &still_opened.span,
             ))
         } else {
@@ -37,12 +33,10 @@ impl Reader {
         }
     }
 
-    /// Returns the next token, advancing the lexer by 1.
     fn next_token(&mut self) -> Option<Spanned<Token>> {
         if self.index < self.tokens.item.len() {
             let token = &self.tokens.item[self.index];
             self.index += 1;
-            // We can clone here because it's not that expensive
             Some(token.clone())
         } else {
             None
@@ -53,10 +47,6 @@ impl Reader {
         self.tokens.item.get(self.index).map(|t| &t.item)
     }
 
-    /// Performs a trivial identity conversion.
-    /// If the conversion is not trivial, this returns None.
-    /// Yes, I know this is opaque.
-    /// I plan to refactor this out eventually.
     fn trivial(token: Token) -> Option<TokenTree> {
         let token = match token {
             Token::Iden(iden) => TokenTree::Iden(iden),
@@ -69,6 +59,62 @@ impl Reader {
         Some(token)
     }
 
+    /// Returns `true` when `Token::Iden("do")` opens a `do ... end` code block
+    /// rather than acting as a field name (`.do`, `{ do = ... }`, `record { do :: ... }`,
+    /// or grammar rule name `token do { ... }`).
+    fn is_do_opener(&self, prev: Option<&TokenTree>) -> bool {
+        if let Some(TokenTree::Op(op)) = prev {
+            if op == "." {
+                return false;
+            }
+        }
+        if let Some(TokenTree::Iden(s)) = prev {
+            if matches!(s.as_str(), "token" | "rule" | "regex")
+                && matches!(
+                    self.peek_token(),
+                    Some(Token::Open(Delim::Curly))
+                        | Some(Token::Lit(crate::common::lit::Lit::Regex(_)))
+                )
+            {
+                return false;
+            }
+        }
+        if self.opening.last().map(|d| &d.item) == Some(&Delim::Curly)
+            && matches!(self.peek_token(), Some(Token::Op(op)) if op == "=" || op == "::")
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `true` when `Token::Iden("end")` closes a `do ... end` code block
+    /// rather than acting as a field name (`.end`, `info.end`, `Span-Node { end = ... }`,
+    /// `record Span-Node = { end :: Int }`, or grammar rule name `token end { ... }`).
+    fn is_end_closer(&self, prev: Option<&TokenTree>) -> bool {
+        if let Some(TokenTree::Op(op)) = prev {
+            if op == "." {
+                return false;
+            }
+        }
+        if let Some(TokenTree::Iden(s)) = prev {
+            if matches!(s.as_str(), "token" | "rule" | "regex")
+                && matches!(
+                    self.peek_token(),
+                    Some(Token::Open(Delim::Curly))
+                        | Some(Token::Lit(crate::common::lit::Lit::Regex(_)))
+                )
+            {
+                return false;
+            }
+        }
+        if self.opening.last().map(|d| &d.item) == Some(&Delim::Curly)
+            && matches!(self.peek_token(), Some(Token::Op(op)) if op == "=" || op == "::")
+        {
+            return false;
+        }
+        true
+    }
+
     fn form(&mut self) -> Result<Spanned<TokenTrees>, Syntax> {
         let mut tokens: TokenTrees = vec![];
 
@@ -76,7 +122,6 @@ impl Reader {
             let token = match self.next_token() {
                 Some(t) => t,
                 None => {
-                    // TODO: unwrap to the end of source span?
                     return Err(Syntax::error(
                         "Unexpected end of source while parsing form",
                         &Spanned::build(&tokens).unwrap_or_else(|| self.tokens.span.clone()),
@@ -85,15 +130,22 @@ impl Reader {
             };
 
             let span = token.span;
+            let prev = tokens.last().map(|t| &t.item);
             let item = match token.item {
                 Token::Open(delim) => self.enter_group(Spanned::new(delim, span.clone()))?,
                 Token::Close(delim) => {
                     let span = self.exit_group(Spanned::new(delim, span))?;
                     break span;
                 }
+                Token::Iden(ref s) if s == "do" && self.is_do_opener(prev) => {
+                    self.enter_group(Spanned::new(Delim::DoEnd, span.clone()))?
+                }
+                Token::Iden(ref s) if s == "end" && self.is_end_closer(prev) => {
+                    let span = self.exit_group(Spanned::new(Delim::DoEnd, span))?;
+                    break span;
+                }
                 Token::Sep => continue,
 
-                // Trivial conversion
                 other => Spanned::new(Self::trivial(other).unwrap(), span),
             };
 
@@ -103,7 +155,119 @@ impl Reader {
         Ok(Spanned::new(tokens, entire_span))
     }
 
-    fn block(&mut self) -> Result<Spanned<TokenTree>, Syntax> {
+    /// Reads `[ ... ]` list contents, inserting synthetic `,` separators across
+    /// statement-splitting newlines so multi-line lists do not require commas
+    /// while preserving multi-line binary operators (`1 +\n 2`, `1\n+ 2`) and
+    /// `if`/`then`/`else`/`and`/`or`/`with` continuations.
+    fn list(&mut self) -> Result<Spanned<TokenTrees>, Syntax> {
+        let mut tokens: TokenTrees = vec![];
+        let mut after_sep = false;
+        let mut after_op = false;
+        let mut after_kw_cont = false;
+        let mut sep_span: Option<Span> = None;
+
+        let entire_span = loop {
+            let token = match self.next_token() {
+                Some(t) => t,
+                None => {
+                    return Err(Syntax::error(
+                        "Unexpected end of source while parsing list",
+                        &Spanned::build(&tokens).unwrap_or_else(|| self.tokens.span.clone()),
+                    ));
+                }
+            };
+
+            let span = token.span;
+            let prev = tokens.last().map(|t| &t.item);
+            match token.item {
+                Token::Close(delim) => {
+                    let span = self.exit_group(Spanned::new(delim, span))?;
+                    break span;
+                }
+                Token::Iden(ref s) if s == "end" && self.is_end_closer(prev) => {
+                    let span = self.exit_group(Spanned::new(Delim::DoEnd, span))?;
+                    break span;
+                }
+                Token::Sep => {
+                    after_sep = true;
+                    sep_span = Some(span);
+                    continue;
+                }
+                Token::Op(op) => {
+                    let is_attached_unary_minus = op == "-"
+                        && span
+                            .source()
+                            .contents
+                            .get(span.end()..)
+                            .and_then(|rest| rest.chars().next())
+                            .is_some_and(|c| !c.is_whitespace() && c != ';');
+                    let starts_new_elem = matches!(op.as_str(), "$" | "..$" | "$$" | "." | ".." | "->")
+                        || is_attached_unary_minus;
+                    if after_sep
+                        && !after_op
+                        && !after_kw_cont
+                        && !tokens.is_empty()
+                        && starts_new_elem
+                    {
+                        let comma_sp = sep_span.take().unwrap_or_else(|| span.clone());
+                        tokens.push(Spanned::new(TokenTree::Op(",".to_string()), comma_sp));
+                    }
+                    tokens.push(Spanned::new(TokenTree::Op(op), span));
+                    after_sep = false;
+                    after_op = true;
+                    after_kw_cont = false;
+                    continue;
+                }
+                other => {
+                    let item = match other {
+                        Token::Open(delim) => {
+                            self.enter_group(Spanned::new(delim, span.clone()))?
+                        }
+                        Token::Iden(ref s) if s == "do" && self.is_do_opener(prev) => {
+                            self.enter_group(Spanned::new(Delim::DoEnd, span.clone()))?
+                        }
+                        leaf => Spanned::new(Self::trivial(leaf).unwrap(), span),
+                    };
+
+                    let is_cont_head_kw = matches!(
+                        &item.item,
+                        TokenTree::Iden(s)
+                            if matches!(s.as_str(), "then" | "else" | "and" | "or" | "with")
+                    );
+                    if after_sep
+                        && !after_op
+                        && !after_kw_cont
+                        && !is_cont_head_kw
+                        && !tokens.is_empty()
+                    {
+                        let comma_sp = sep_span.take().unwrap_or_else(|| item.span.clone());
+                        tokens.push(Spanned::new(TokenTree::Op(",".to_string()), comma_sp));
+                    }
+
+                    let prev_was_dot = tokens
+                        .last()
+                        .is_some_and(|t| matches!(&t.item, TokenTree::Op(op) if op == "."));
+                    let ends_with_cont_kw = !prev_was_dot
+                        && matches!(
+                            &item.item,
+                            TokenTree::Iden(s)
+                                if matches!(s.as_str(), "if" | "then" | "else" | "and" | "or" | "with")
+                        );
+                    after_sep = false;
+                    after_op = false;
+                    after_kw_cont = ends_with_cont_kw;
+                    tokens.push(item);
+                }
+            }
+        };
+
+        Ok(Spanned::new(tokens, entire_span))
+    }
+
+    /// Reads either a code block (`is_brace == false`, top-level or `do ... end`)
+    /// producing `TokenTree::Block(lines)` or curly data braces (`is_brace == true`,
+    /// `{ ... }`) producing `TokenTree::Brace(lines)`.
+    fn block(&mut self, is_brace: bool) -> Result<Spanned<TokenTree>, Syntax> {
         let mut lines: Vec<Spanned<TokenTrees>> = vec![];
         let mut line: TokenTrees = vec![];
         let mut after_sep = false;
@@ -114,19 +278,22 @@ impl Reader {
         let entire_span = loop {
             let token = match self.next_token() {
                 Some(t) => t,
-                // We didn't hit a closing `}`, so this must either be the main
-                // body, or we're missing a closing `}`. The missing closing `}`
-                // is handled by `exit_group`, so we just need to break with a
-                // realistic span.
-                // TODO: get a realistic span.
                 None => break self.tokens.span.clone(),
             };
 
             let span = token.span;
+            let prev = line.last().map(|t| &t.item);
             let item = match token.item {
                 Token::Open(delim) => self.enter_group(Spanned::new(delim, span.clone()))?,
                 Token::Close(delim) => {
                     let span = self.exit_group(Spanned::new(delim, span))?;
+                    break span;
+                }
+                Token::Iden(ref s) if s == "do" && self.is_do_opener(prev) => {
+                    self.enter_group(Spanned::new(Delim::DoEnd, span.clone()))?
+                }
+                Token::Iden(ref s) if s == "end" && self.is_end_closer(prev) => {
+                    let span = self.exit_group(Spanned::new(Delim::DoEnd, span))?;
                     break span;
                 }
                 Token::Sep => {
@@ -136,10 +303,10 @@ impl Reader {
 
                 Token::Op(op) => {
                     // Prefix quasiquote operators (`$`, `..$`, `$$`), leading
-                    // field-accessor sections (`.field`), and attached unary
-                    // negation (`-5`, `-x`, `-(...)` with no space after `-`)
-                    // begin a new statement line rather than continuing a
-                    // binary expression across a newline.
+                    // field-accessor sections (`.field`), spread (`..`),
+                    // parameterless thunk (`->`), and attached unary negation
+                    // (`-5`, `-x`, `-(...)` with no space after `-`) begin a new
+                    // statement/entry line rather than continuing a binary op.
                     let is_attached_unary_minus = op == "-"
                         && span
                             .source()
@@ -151,7 +318,7 @@ impl Reader {
                         && !after_op
                         && !after_kw_cont
                         && !line.is_empty()
-                        && (matches!(op.as_str(), "$" | "..$" | "$$" | ".")
+                        && (matches!(op.as_str(), "$" | "..$" | "$$" | "." | ".." | "->")
                             || is_attached_unary_minus)
                     {
                         let line_span = Spanned::build(&line).unwrap();
@@ -173,25 +340,30 @@ impl Reader {
                     } else {
                         false
                     };
+                    let is_comma = op == ",";
                     let spanned = Spanned::new(TokenTree::Op(op), span);
                     line.push(spanned);
                     after_sep = false;
-                    after_op = !closes_eff_row;
+                    // Inside `{ ... }` braces, a trailing comma at end-of-line
+                    // terminates the entry rather than joining the next line.
+                    after_op = if is_brace && is_comma {
+                        false
+                    } else {
+                        !closes_eff_row
+                    };
                     after_kw_cont = false;
                     continue;
                 }
 
-                // Trivial conversion
                 other => Spanned::new(Self::trivial(other).unwrap(), span),
             };
 
             let is_cont_head_kw = matches!(
                 &item.item,
                 TokenTree::Iden(s) if matches!(s.as_str(), "then" | "else" | "and" | "or" | "with")
-            ) && !matches!(self.peek_token(), Some(Token::Op(op)) if op == ":");
+            ) && !matches!(self.peek_token(), Some(Token::Op(op)) if op == "::" || op == "=");
 
             if after_sep && !after_op && !after_kw_cont && !is_cont_head_kw && !line.is_empty() {
-                // we can unwrap because we checked the line isn't empty
                 let line_span = Spanned::build(&line).unwrap();
                 let spanned_line = Spanned::new(line, line_span);
                 lines.push(spanned_line);
@@ -207,7 +379,7 @@ impl Reader {
                     TokenTree::Iden(s)
                         if matches!(s.as_str(), "if" | "then" | "else" | "and" | "or" | "with")
                 )
-                && !matches!(self.peek_token(), Some(Token::Op(op)) if op == ":");
+                && !matches!(self.peek_token(), Some(Token::Op(op)) if op == "::" || op == "=");
 
             after_sep = false;
             after_op = false;
@@ -221,7 +393,12 @@ impl Reader {
             lines.push(spanned_line);
         }
 
-        Ok(Spanned::new(TokenTree::Block(lines), entire_span))
+        let node = if is_brace {
+            TokenTree::Brace(lines)
+        } else {
+            TokenTree::Block(lines)
+        };
+        Ok(Spanned::new(node, entire_span))
     }
 
     fn enter_group(&mut self, delim: Spanned<Delim>) -> Result<Spanned<TokenTree>, Syntax> {
@@ -238,12 +415,13 @@ impl Reader {
         self.opening.push(delim.clone());
 
         let tree = match delim.item {
-            Delim::Curly => self.block()?,
-            Delim::Paren => self.form()?.map(|x| TokenTree::Form(x)),
-            Delim::Square => self.form()?.map(|x| TokenTree::List(x)),
+            Delim::DoEnd => self.block(false)?,
+            Delim::Curly => self.block(true)?,
+            Delim::Paren => self.form()?.map(TokenTree::Form),
+            Delim::Square => self.list()?.map(TokenTree::List),
         };
 
-        return Ok(tree);
+        Ok(tree)
     }
 
     fn exit_group(&mut self, closing_delim: Spanned<Delim>) -> Result<Span, Syntax> {
@@ -281,10 +459,6 @@ mod test {
     use super::*;
     use crate::{common::source::Source, compiler::lex::Lexer};
 
-    /// Generates a source file from some tokens.
-    /// Replaces each token with a minimal representative
-    /// token. for example, all delimiters become curly
-    /// brackets, all identifiers become `x`, and so on.
     fn generate_minimal_source(tokens: &[Token]) -> String {
         let mut buffer = String::new();
         for token in tokens {
@@ -302,10 +476,6 @@ mod test {
         buffer
     }
 
-    /// Checks if there are a matching number of opening and
-    /// closing delims. Doesn't care if delims are of
-    /// different types To be used with
-    /// `generate_minimal_source`.
     fn check_if_balanced(tokens: &[Token]) -> bool {
         let mut delims = 0;
 
@@ -329,7 +499,6 @@ mod test {
         fn check_balance(tokens: Vec<Token>) {
             let balanced = check_if_balanced(&tokens);
             let source = generate_minimal_source(&tokens);
-            // dbg!(&source);
             let tokens = Lexer::lex(Source::source(&source)).unwrap();
             let token_tree = Reader::read(tokens);
 
@@ -342,7 +511,6 @@ mod test {
 
         #[test]
         fn multiline_ops(splits: Vec<bool>) {
-            // generate a random valid buffer
             let mut buffer = "2".to_string();
             for (index, split) in splits.iter().enumerate() {
                 let sep = if *split { '\n' } else { ' ' };
@@ -354,11 +522,8 @@ mod test {
                 buffer.write_char('2').unwrap();
             }
 
-            // check that the buffer is valid
-            dbg!(&buffer);
             let tokens = Lexer::lex(Source::source(&buffer)).unwrap();
             let token_tree = Reader::read(tokens);
-            dbg!(&token_tree);
             prop_assert!(token_tree.is_ok());
             if let TokenTree::Block(block) = token_tree.unwrap().item {
                 prop_assert_eq!(block.len(), 1);
@@ -389,7 +554,6 @@ mod test {
         assert!(token_tree.is_ok())
     }
 
-    /// Should return a syntax error - mismatched delimiters
     #[test]
     fn unbalanced_delims() {
         let source = Source::source("([)]");
@@ -404,6 +568,20 @@ mod test {
         let tokens = Lexer::lex(source).unwrap();
         let token_tree = Reader::read(tokens);
         assert!(token_tree.is_ok())
+    }
+
+    #[test]
+    fn do_end_and_end_field_disambiguation() {
+        let src = Source::source(
+            "record Span = { start :: Int, end :: Int }\nf = s -> do\n  s.end - s.start\nend\n",
+        );
+        let tokens = Lexer::lex(src).unwrap();
+        let tree = Reader::read(tokens).unwrap();
+        assert!(matches!(tree.item, TokenTree::Block(lines) if lines.len() == 2));
+
+        // Mismatched `do { end }` must fail.
+        let bad = Lexer::lex(Source::source("do\n  {\n  end\n}")).unwrap();
+        assert!(Reader::read(bad).is_err());
     }
 
     #[test]
@@ -434,7 +612,6 @@ mod test {
     fn multiline_block() {
         let tokens = Lexer::lex(Source::source("2\n+2")).unwrap();
         let token_tree = Reader::read(tokens);
-        dbg!(&token_tree);
         assert!(token_tree.is_ok());
         if let TokenTree::Block(block) = token_tree.unwrap().item {
             assert_eq!(block.len(), 1);
@@ -447,6 +624,5 @@ mod test {
         let tokens = Lexer::lex(source).unwrap();
         let token_tree = Reader::read(tokens);
         assert!(token_tree.is_ok());
-        println!("{}", token_tree.unwrap().span);
     }
 }

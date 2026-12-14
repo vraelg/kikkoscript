@@ -707,7 +707,16 @@ impl Session {
                 }
                 AST::Base(Base::TypeDecl(td)) => {
                     introduced_decls = true;
-                    if td.is_opaque || matches!(td.body, TypeDeclBody::Contract { .. }) {
+                    if td.is_opaque
+                        || matches!(
+                            td.body,
+                            TypeDeclBody::Contract { .. }
+                                | TypeDeclBody::Record {
+                                    contract: Some(_),
+                                    ..
+                                }
+                        )
+                    {
                         prompt_has_traits = true;
                         prompt_has_contracts = true;
                     }
@@ -772,6 +781,20 @@ impl Session {
                                 hist_contract_counter += 1;
                                 *check_sym = intern_sym(&mut symbols, &uniq_name);
                                 *check_field_name = uniq_name;
+                                hist_trait_and_impl_decls
+                                    .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s.span));
+                            } else if let TypeDeclBody::Record {
+                                contract: Some(ref mut c),
+                                ..
+                            } = td.body
+                            {
+                                let uniq_name = format!(
+                                    "__contract_{}_hist_{}",
+                                    td.name, hist_contract_counter
+                                );
+                                hist_contract_counter += 1;
+                                c.check_sym = intern_sym(&mut symbols, &uniq_name);
+                                c.check_field_name = uniq_name;
                                 hist_trait_and_impl_decls
                                     .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s.span));
                             } else {
@@ -1142,7 +1165,7 @@ fn collect_pattern_names(
                 collect_pattern_names(&r.item, sym_to_name, is_mut, out);
             }
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             for (_, p) in fields {
                 collect_pattern_names(&p.item, sym_to_name, is_mut, out);
             }

@@ -8,8 +8,9 @@ use crate::{
         symbol::SharedSymbol,
         token::{ResIden, TokenTree},
         tree::{
-            parse_trait_constraints, Base, BinOp, ImplDecl, Sugar, TraitDecl, TraitMethodSig,
-            TypeDecl, TypeDeclBody, TypeExpr, UseImport, UseItems, VariantDef, AST,
+            parse_trait_constraints, Base, BinOp, ImplDecl, Pattern, RecordContract, Sugar,
+            TraitDecl, TraitMethodSig, TypeDecl, TypeDeclBody, TypeExpr, UseImport, UseItems,
+            VariantDef, AST,
         },
     },
 };
@@ -210,6 +211,407 @@ impl Parser {
         ))
     }
 
+    /// Parses `[opaque] record Name [a b ...] = { field :: Type, ... } [where pred]`.
+    pub(super) fn parse_record_decl(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+        is_opaque: bool,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if is_opaque {
+            // Consume `record` immediately following contextual `opaque`.
+            *trees_idx += 1;
+        }
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a capitalized record name after `record`",
+                &kw_span,
+            ));
+        }
+
+        let name = match &trees[*trees_idx].item {
+            TokenTree::Label(label) => label.clone(),
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected a capitalized record name after `record`, found {}",
+                        other
+                    ),
+                    &trees[*trees_idx].span,
+                ))
+            }
+        };
+        *trees_idx += 1;
+
+        let mut params = Vec::new();
+        let mut seen_params = HashSet::new();
+        let mut saw_eq = false;
+        while *trees_idx < trees.len() {
+            match &trees[*trees_idx].item {
+                TokenTree::Op(op) if op == "=" => {
+                    *trees_idx += 1;
+                    saw_eq = true;
+                    break;
+                }
+                TokenTree::Iden(param_name) => {
+                    if !seen_params.insert(param_name.clone()) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Duplicate type parameter `{}` in `record {}`",
+                                param_name, name
+                            ),
+                            &trees[*trees_idx].span,
+                        ));
+                    }
+                    params.push(self.intern_symbol(param_name));
+                    *trees_idx += 1;
+                }
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a lowercase type parameter or `=` in `record {}`, found {}",
+                            name, other
+                        ),
+                        &trees[*trees_idx].span,
+                    ))
+                }
+            }
+        }
+        if !saw_eq || *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                &format!(
+                    "Expected `= {{ field :: Type, ... }}` in `record {}` declaration",
+                    name
+                ),
+                &trees[trees.len() - 1].span,
+            ));
+        }
+
+        let brace_tok = &trees[*trees_idx];
+        let brace_span = brace_tok.span.clone();
+        let lines = match &brace_tok.item {
+            TokenTree::Brace(lines) => lines,
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected `{{ field :: Type, ... }}` field list in `record {}`, found {}",
+                        name, other
+                    ),
+                    &brace_span,
+                ))
+            }
+        };
+        *trees_idx += 1;
+
+        let mut fields = Vec::new();
+        let mut seen_fields = HashSet::new();
+        for line in lines {
+            for entry in Parser::split_top_level_commas(&line.item, true) {
+                if entry.is_empty() {
+                    continue;
+                }
+                let field_name = match &entry[0].item {
+                    TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                    other => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Expected a field name inside `record {}`, found {}",
+                                name, other
+                            ),
+                            &entry[0].span,
+                        ))
+                    }
+                };
+                if !seen_fields.insert(field_name.clone()) {
+                    return Err(Syntax::error(
+                        &format!("Duplicate field `{}` in `record {}`", field_name, name),
+                        &entry[0].span,
+                    ));
+                }
+                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op) if op == "::") {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected `{} :: Type` inside `record {}`",
+                            field_name, name
+                        ),
+                        &entry[0].span,
+                    ));
+                }
+                let ty_slice = &entry[2..];
+                let mut ty_idx = 0;
+                let ty_ast = self.expr_in_type_mode(ty_slice, &mut ty_idx, Prec::None)?;
+                if ty_idx < ty_slice.len() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unexpected trailing tokens in type of field `{}` in `record {}`",
+                            field_name, name
+                        ),
+                        &ty_slice[ty_idx].span,
+                    ));
+                }
+                let ty_expr = TypeExpr::try_from_ast(ty_ast)
+                    .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                fields.push((field_name, ty_expr));
+            }
+        }
+
+        if fields.is_empty() {
+            return Err(Syntax::error(
+                &format!(
+                    "`record {}` must declare at least one field (use `type {} = | {}` for empty nominal markers)",
+                    name, name, name
+                ),
+                &brace_span,
+            ));
+        }
+
+        // Optional trailing `where <predicate>` boundary contract on the record.
+        let mut end_span = brace_span;
+        let contract = if *trees_idx < trees.len()
+            && matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "where")
+        {
+            let where_span = trees[*trees_idx].span.clone();
+            *trees_idx += 1;
+            if *trees_idx >= trees.len() {
+                return Err(Syntax::error(
+                    &format!("Expected a predicate function after `where` in `record {}`", name),
+                    &where_span,
+                ));
+            }
+            let pred_slice = &trees[*trees_idx..];
+            let mut pred_idx = 0;
+            let pred_ast = self.expr(pred_slice, &mut pred_idx, Prec::None)?;
+            if pred_idx < pred_slice.len() {
+                return Err(Syntax::error(
+                    "Unexpected trailing tokens in `where` record contract predicate",
+                    &pred_slice[pred_idx].span,
+                ));
+            }
+            end_span = pred_ast.span.clone();
+            *trees_idx = trees.len();
+
+            let mut suffix = 0usize;
+            let check_field_name = loop {
+                let candidate = format!("__contract_{}_{}", name, suffix);
+                if !self.symbols.contains_key(&candidate) {
+                    break candidate;
+                }
+                suffix += 1;
+            };
+            let check_sym = self.intern_symbol(&check_field_name);
+            Some(Box::new(RecordContract {
+                predicate: Box::new(pred_ast),
+                check_sym,
+                check_field_name,
+            }))
+        } else {
+            None
+        };
+
+        Ok(Spanned::new(
+            AST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                name,
+                params,
+                is_opaque,
+                body: TypeDeclBody::Record { fields, contract },
+            }))),
+            Span::combine(&kw_span, &end_span),
+        ))
+    }
+
+    /// Parses a Raku-inspired `grammar [Name] do [include Base] [token|rule|regex name { ... }]+ end`
+    /// declaration, lowering directly onto KK's Raku S05 grammar record representation
+    /// (binding `Name` in scope when named so `Name.rule` exports every rule directly).
+    pub(super) fn parse_grammar(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = trees[*trees_idx].span.clone();
+        *trees_idx += 1;
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected a grammar name and `do ... end` block after `grammar`",
+                &kw_span,
+            ));
+        }
+
+        let binding_name = match &trees[*trees_idx].item {
+            TokenTree::Label(n) | TokenTree::Iden(n) => {
+                let sp = trees[*trees_idx].span.clone();
+                let n = n.clone();
+                *trees_idx += 1;
+                Some((n, sp))
+            }
+            TokenTree::Block(_) => None,
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected grammar name or `do ... end` block after `grammar`, found {}",
+                        other
+                    ),
+                    &trees[*trees_idx].span,
+                ))
+            }
+        };
+
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected `do ... end` body block for `grammar`",
+                &kw_span,
+            ));
+        }
+        let block_tok = &trees[*trees_idx];
+        let block_span = block_tok.span.clone();
+        let lines = match &block_tok.item {
+            TokenTree::Block(lines) => lines,
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected `do ... end` body block for `grammar`, found {}",
+                        other
+                    ),
+                    &block_span,
+                ))
+            }
+        };
+        *trees_idx += 1;
+
+        let mut includes: Vec<Spanned<AST>> = Vec::new();
+        let mut rules: Vec<(String, Spanned<AST>)> = Vec::new();
+        let mut seen_rules: HashSet<String> = HashSet::new();
+
+        for line in lines {
+            let toks = &line.item;
+            if toks.is_empty() {
+                continue;
+            }
+            match &toks[0].item {
+                TokenTree::Iden(kw) if kw == "include" => {
+                    if toks.len() < 2 {
+                        return Err(Syntax::error(
+                            "Expected a base grammar expression after `include`",
+                            &toks[0].span,
+                        ));
+                    }
+                    let mut i = 1;
+                    let base_expr = self.expr(toks, &mut i, Prec::None)?;
+                    if i < toks.len() {
+                        return Err(Syntax::error(
+                            "Unexpected trailing tokens after `include` inside `grammar`",
+                            &toks[i].span,
+                        ));
+                    }
+                    includes.push(base_expr);
+                }
+                TokenTree::Iden(kw) if matches!(kw.as_str(), "token" | "rule" | "regex") => {
+                    if toks.len() != 3 {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Expected `{} <name> {{ <pattern> }}` inside `grammar`",
+                                kw
+                            ),
+                            &line.span,
+                        ));
+                    }
+                    let rule_name = match &toks[1].item {
+                        TokenTree::Iden(n) | TokenTree::Label(n) => n.clone(),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected rule identifier after `{}`, found {}",
+                                    kw, other
+                                ),
+                                &toks[1].span,
+                            ))
+                        }
+                    };
+                    if !seen_rules.insert(rule_name.clone()) {
+                        return Err(Syntax::error(
+                            &format!("Duplicate grammar rule `{}` in `grammar` block", rule_name),
+                            &toks[1].span,
+                        ));
+                    }
+                    let rx_ast = match &toks[2].item {
+                        TokenTree::Lit(lit @ crate::common::lit::Lit::Regex(_)) => {
+                            Spanned::new(AST::Base(Base::Lit(lit.clone())), toks[2].span.clone())
+                        }
+                        other => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected compiled regex body `{{ ... }}` for `{} {}`, found {}",
+                                    kw, rule_name, other
+                                ),
+                                &toks[2].span,
+                            ))
+                        }
+                    };
+                    rules.push((rule_name, rx_ast));
+                }
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected `token`, `rule`, `regex`, or `include` inside `grammar`, found {}",
+                            other
+                        ),
+                        &toks[0].span,
+                    ))
+                }
+            }
+        }
+
+        if includes.is_empty() && rules.is_empty() {
+            return Err(Syntax::error(
+                "`grammar` block must declare at least one rule or `include` a base grammar",
+                &block_span,
+            ));
+        }
+
+        let full_span = Span::combine(&kw_span, &block_span);
+        let grammar_expr = if includes.is_empty() {
+            Spanned::new(AST::Base(Base::Record(rules)), full_span.clone())
+        } else {
+            let mut iter = includes.into_iter();
+            let mut acc = iter.next().unwrap();
+            for next_inc in iter {
+                let sp = Span::combine(&acc.span, &next_inc.span);
+                let merge_fn = Spanned::new(
+                    AST::Base(Base::Builtin(crate::common::data::Builtin::RecordMerge)),
+                    sp.clone(),
+                );
+                let partial = Spanned::new(
+                    AST::Base(Base::Call(Box::new(merge_fn), Box::new(acc))),
+                    sp.clone(),
+                );
+                acc = Spanned::new(
+                    AST::Base(Base::Call(Box::new(partial), Box::new(next_inc))),
+                    sp,
+                );
+            }
+            if rules.is_empty() {
+                acc
+            } else {
+                Spanned::new(
+                    AST::Base(Base::RecordUpdate(Box::new(acc), rules)),
+                    full_span.clone(),
+                )
+            }
+        };
+
+        if let Some((gname, gspan)) = binding_name {
+            let sym = self.intern_symbol(&gname);
+            let pat = Spanned::new(Pattern::Symbol(sym), gspan);
+            Ok(Spanned::new(
+                AST::Base(Base::assign(pat, grammar_expr)),
+                full_span,
+            ))
+        } else {
+            Ok(grammar_expr)
+        }
+    }
+
     /// Parses a static single-parameter trait declaration:
     /// `trait Describe a = { describe: a -> String }` (with optional `=`).
     pub(super) fn parse_trait(
@@ -366,10 +768,10 @@ impl Parser {
                         &entry[0].span,
                     ));
                 }
-                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op) if op == ":") {
+                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op) if op == "::") {
                     return Err(Syntax::error(
                         &format!(
-                            "Expected `method: Type` signature for `{}` in `trait {}`",
+                            "Expected `method :: Type` signature for `{}` in `trait {}`",
                             method_name, name
                         ),
                         &entry[0].span,
@@ -889,7 +1291,7 @@ impl Parser {
                     last_span = next_tok.span.clone();
                     *trees_idx += 1;
                 }
-                TokenTree::Block(lines) => {
+                TokenTree::Brace(lines) => {
                     block_items = Some(self.parse_use_block(lines, &next_tok.span)?);
                     last_span = next_tok.span.clone();
                     *trees_idx += 1;
@@ -982,8 +1384,8 @@ impl Parser {
                     let sym = self.intern_symbol(&name);
                     named.push((name, Spanned::new(sym, tok.span.clone())));
                 }
-                [src_tok, colon_tok, alias_tok]
-                    if matches!(&colon_tok.item, TokenTree::Op(op) if op == ":") =>
+                [src_tok, as_tok, alias_tok]
+                    if matches!(&as_tok.item, TokenTree::Iden(kw) if kw == "as") =>
                 {
                     let src_name = match &src_tok.item {
                         TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
@@ -998,7 +1400,7 @@ impl Parser {
                         TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
                         other => {
                             return Err(Syntax::error(
-                                &format!("Expected an alias identifier after `:`, found {}", other),
+                                &format!("Expected an alias identifier after `as`, found {}", other),
                                 &alias_tok.span,
                             ))
                         }
@@ -1009,7 +1411,7 @@ impl Parser {
                 _ => {
                     let span = Spanned::build(entry).unwrap_or_else(|| block_span.clone());
                     return Err(Syntax::error(
-                        "Invalid import entry; expected `name`, `name: alias`, or `..`",
+                        "Invalid import entry; expected `name`, `name as alias`, or `..`",
                         &span,
                     ));
                 }

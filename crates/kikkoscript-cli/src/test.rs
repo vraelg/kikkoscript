@@ -422,19 +422,19 @@ mod tests {
     fn runs_multiple_condition_powered_tests_and_formats_failures() {
         let src = Source::source(
             r#"
-test-math = () -> {
+test-math = -> do
     assert-eq (2 + 2) 4
     assert (count [1, 2, 3] == 3) "count must be 3"
-}
+end
 
-test-conditions = () -> {
-    assert-raises (() -> first []) "empty first must raise"
-    assert-eq (with-default 99 (() -> first [])) 99
-}
+test-conditions = -> do
+    assert-raises (-> first []) "empty first must raise"
+    assert-eq (with-default 99 (-> first [])) 99
+end
 
-test-failing = () -> {
+test-failing = -> do
     assert-eq (1 + 2) 4
-}
+end
 "#,
         );
 
@@ -461,7 +461,7 @@ test-failing = () -> {
 
     #[test]
     fn standalone_assertion_file_and_type_errors_are_handled_cleanly() {
-        let ok_src = Source::source("x: Int = 40 + 2\nassert-eq x 42\n");
+        let ok_src = Source::source("x :: Int = 40 + 2\nassert-eq x 42\n");
         let ok_res = run_test_source("smoke.kk", ok_src);
         assert_eq!(ok_res.len(), 1);
         assert!(ok_res[0].passed);
@@ -483,7 +483,7 @@ assert-eq (inc 41) 42
 ```
 
 ```kk
-val: Int | String = if True then 10 else "ten"
+val :: Int | String = if True then 10 else "ten"
 assert (is-int val) "should be int"
 ```
 

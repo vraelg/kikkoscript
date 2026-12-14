@@ -184,7 +184,7 @@ mod tests {
         assert!(err_json.contains("\"line\":1"));
         assert!(err_json.contains("\"macro_trace\":[]"));
 
-        let mac_src = Source::source("macro bad = [x] -> quote { $x + \"nope\" }\nbad 1\n");
+        let mac_src = Source::source("macro bad = [x] -> quote do $x + \"nope\" end\nbad 1\n");
         let mac_err = typecheck_with_prelude(mac_src).unwrap_err();
         let mac_json = format_json_err("hybrid", &CheckFailure::Syntax(mac_err));
         assert!(
@@ -205,7 +205,7 @@ mod tests {
         let eff_file = dir.join("eff.kk");
         std::fs::write(&eff_file, "effect Unhandled-Io\nUnhandled-Io ()\n").unwrap();
         let pure_file = dir.join("pure.kk");
-        std::fs::write(&pure_file, "f: Int -> Int = x -> x + 1\nf 41\n").unwrap();
+        std::fs::write(&pure_file, "f :: Int -> Int\nf = x -> x + 1\nf 41\n").unwrap();
 
         assert!(run_check(&eff_file, false).is_ok());
         assert!(run_check(&eff_file, true).is_err());

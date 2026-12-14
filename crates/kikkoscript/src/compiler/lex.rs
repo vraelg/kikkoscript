@@ -19,6 +19,7 @@ use crate::{
 
 const OP_CHARS: &str = "!$%&*+,-./:<=>?@^|~";
 const MAX_INTERPOLATION_DEPTH: usize = 64;
+const MAX_INTERP_SCAN_DEPTH: usize = 32;
 
 macro_rules! RemainingIter {
     () => { Peekable<impl Iterator<Item = char>> };
@@ -31,10 +32,11 @@ pub struct Lexer {
     end: usize,
     depth: usize,
     tokens: Tokens,
+    do_depth: usize,
+    grammar_depths: Vec<usize>,
 }
 
 impl Lexer {
-    // TODO: lexer needs to return all macro declarations
     /// Lexes a source file into a stream of tokens.
     pub fn lex(source: Arc<Source>) -> Result<Spanned<Tokens>, Syntax> {
         let len = source.contents.len();
@@ -44,7 +46,7 @@ impl Lexer {
     }
 
     /// Lexes byte slice `start..end` of `source`, preserving exact original
-    /// source spans (used recursively for `#{expr}` string interpolation).
+    /// source spans (used recursively for `${expr}` string & backtick interpolation).
     fn lex_range(
         source: Arc<Source>,
         start: usize,
@@ -66,46 +68,67 @@ impl Lexer {
             end,
             depth,
             tokens: vec![],
+            do_depth: 0,
+            grammar_depths: vec![],
         };
 
         lexer.strip();
 
         while lexer.index < lexer.end {
-            // Check for multi-token interpolated strings, heredocs, and shell
-            // quotes before taking a single token, since they expand into a
-            // parenthesized token stream whose outer `(` span preserves the
-            // opening delimiter for lossless formatting.
             let rest = &lexer.source.contents[lexer.index..lexer.end];
-            if rest.starts_with('"') && lexer.string_has_interpolation() {
-                lexer.lex_interpolated_string()?;
-            } else if rest.starts_with("qq:to/") {
-                lexer.lex_interpolated_heredoc()?;
-            } else if let Some(open) = match_raku_quote_open(rest) {
-                match open.kind {
-                    QuoteKind::Raw => {
-                        let (tok, len) = lexer.lex_raku_raw_quote(open)?;
-                        let sp = Span::new(&lexer.source, lexer.index, len);
-                        lexer.tokens.push(Spanned::new(tok, sp));
-                        lexer.index += len;
-                    }
-                    QuoteKind::Interpolated => {
-                        lexer.lex_raku_interpolated_quote(open, false)?;
-                    }
-                    QuoteKind::ShellRaw => {
-                        lexer.lex_raku_shell_raw(open)?;
-                    }
-                    QuoteKind::ShellInterp => {
-                        lexer.lex_raku_interpolated_quote(open, true)?;
-                    }
-                    QuoteKind::Regex => {
-                        let (tok, len) = lexer.lex_raku_regex(open)?;
-                        let sp = Span::new(&lexer.source, lexer.index, len);
-                        lexer.tokens.push(Spanned::new(tok, sp));
-                        lexer.index += len;
-                    }
+
+            if lexer.in_grammar_body()
+                && lexer.at_grammar_stmt_start()
+                && looks_like_grammar_rule(rest)
+            {
+                lexer.lex_grammar_rule()?;
+            } else if rest.starts_with('"') {
+                let qcount = count_leading_byte(rest, b'"');
+                if qcount >= 3 {
+                    lexer.lex_multi_double_string(qcount)?;
+                } else if qcount == 2 {
+                    let sp = Span::new(&lexer.source, lexer.index, 2);
+                    lexer
+                        .tokens
+                        .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
+                    lexer.index += 2;
+                } else if lexer.string_has_interpolation() {
+                    lexer.lex_interpolated_string()?;
+                } else {
+                    let (tok, len) = lexer.string()?;
+                    let sp = Span::new(&lexer.source, lexer.index, len);
+                    lexer.tokens.push(Spanned::new(tok, sp));
+                    lexer.index += len;
                 }
+            } else if rest.starts_with('\'') {
+                let qcount = count_leading_byte(rest, b'\'');
+                if qcount >= 3 {
+                    let (tok, len) = lexer.lex_multi_single_string(qcount)?;
+                    let sp = Span::new(&lexer.source, lexer.index, len);
+                    lexer.tokens.push(Spanned::new(tok, sp));
+                    lexer.index += len;
+                } else if qcount == 2 {
+                    let sp = Span::new(&lexer.source, lexer.index, 2);
+                    lexer
+                        .tokens
+                        .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
+                    lexer.index += 2;
+                } else {
+                    let (tok, len) = lexer.single_quoted_string()?;
+                    let sp = Span::new(&lexer.source, lexer.index, len);
+                    lexer.tokens.push(Spanned::new(tok, sp));
+                    lexer.index += len;
+                }
+            } else if rest.starts_with('`') {
+                lexer.lex_backtick_exec()?;
+            } else if rest.starts_with('/') && lexer.can_start_ad_hoc_regex() {
+                let (tok, len) = lexer.lex_ad_hoc_regex()?;
+                let sp = Span::new(&lexer.source, lexer.index, len);
+                lexer.tokens.push(Spanned::new(tok, sp));
+                lexer.index += len;
             } else {
                 let token = lexer.next_token()?;
+                lexer.track_do_end(&token);
                 lexer.tokens.push(token);
             }
             lexer.strip();
@@ -114,28 +137,114 @@ impl Lexer {
         Ok(lexer.tokens)
     }
 
-    /// Selects a range of a string of length `len` from the
-    /// current index position.
+    fn in_grammar_body(&self) -> bool {
+        self.do_depth > 0 && self.grammar_depths.last() == Some(&self.do_depth)
+    }
+
+    fn at_grammar_stmt_start(&self) -> bool {
+        match self.tokens.last().map(|t| &t.item) {
+            None | Some(Token::Sep) => true,
+            Some(Token::Iden(s)) => s == "do",
+            _ => false,
+        }
+    }
+
+    /// Tracks `do ... end` nesting in the lexer strictly to know when we are
+    /// inside a `grammar [Name] do ... end` body for lexing rule `{ ... }` regexes.
+    fn track_do_end(&mut self, tok: &Spanned<Token>) {
+        let prev_is_dot = self
+            .tokens
+            .last()
+            .is_some_and(|t| matches!(&t.item, Token::Op(op) if op == "."));
+        if prev_is_dot {
+            return;
+        }
+        // Look ahead past horizontal whitespace to avoid misclassifying field names
+        // such as `end = ...` or `end :: Int` inside `{ ... }`.
+        let after = self.source.contents[self.index..self.end].trim_start_matches([' ', '\t']);
+        let followed_by_field_op = after.starts_with("::")
+            || (after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>"));
+        if followed_by_field_op {
+            return;
+        }
+        match &tok.item {
+            Token::Iden(s) if s == "do" => {
+                let is_grammar = match self.tokens.as_slice() {
+                    [.., last] if matches!(&last.item, Token::Iden(k) if k == "grammar") => true,
+                    [.., prev, last]
+                        if matches!(&prev.item, Token::Iden(k) if k == "grammar")
+                            && matches!(last.item, Token::Label(_) | Token::Iden(_)) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                self.do_depth += 1;
+                if is_grammar {
+                    self.grammar_depths.push(self.do_depth);
+                }
+            }
+            Token::Iden(s) if s == "end" => {
+                if self.do_depth > 0 {
+                    if self.grammar_depths.last() == Some(&self.do_depth) {
+                        self.grammar_depths.pop();
+                    }
+                    self.do_depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Ruby-style whitespace disambiguation for ad-hoc `/regex/` literals:
+    /// - `/` followed by whitespace, newline, `;`, EOF, or `/` is division / operator.
+    /// - `/` immediately attached to a preceding non-delimiter token (`a/b`, `10/2`)
+    ///   is division.
+    /// - Otherwise (`= /pat/`, `rx-test /:i cat/ s`, `(/pat/)`, `[/pat/]`), starts a regex.
+    fn can_start_ad_hoc_regex(&self) -> bool {
+        let rest = &self.source.contents[self.index..self.end];
+        let mut chars = rest.chars();
+        if chars.next() != Some('/') {
+            return false;
+        }
+        let Some(after) = chars.next() else {
+            return false;
+        };
+        if after.is_whitespace() || after == ';' || after == '/' {
+            return false;
+        }
+        if self.index == 0 {
+            return true;
+        }
+        let prev_byte = self.source.contents.as_bytes()[self.index - 1];
+        if prev_byte.is_ascii_whitespace()
+            || matches!(prev_byte, b'(' | b'[' | b'{' | b',' | b';')
+        {
+            return true;
+        }
+        matches!(
+            self.tokens.last().map(|t| &t.item),
+            Some(Token::Op(_) | Token::Open(_) | Token::Sep)
+        )
+    }
+
+    /// Selects a range of a string of length `len` from the current index position.
     fn grab_from_index(&self, len: usize) -> &str {
         &self.source.contents[self.index..self.index + len]
     }
 
-    /// Returns all characters after the current index
-    /// position up to `self.end`.
+    /// Returns all characters after the current index position up to `self.end`.
     fn remaining(&self) -> Chars<'_> {
         self.source.contents[self.index..self.end].chars()
     }
 
-    // TODO: use own index instead of self.index
     fn strip(&mut self) {
         loop {
             let mut remaining = self.remaining().peekable();
             let mut new_index = self.index;
             let old_index = new_index;
 
-            // strip whitespace...
             while let Some(c) = remaining.peek() {
-                // ...but don't strip newlines.
                 if !c.is_whitespace() || *c == '\n' {
                     break;
                 }
@@ -143,11 +252,9 @@ impl Lexer {
                 remaining.next();
             }
 
-            // Strip single line comment (`; ...` to end of line, freeing `#` outside strings)
+            // Strip single-line Lisp comment (`; ...` to end of line, keeping `#` free).
             if let Some(';') = remaining.next() {
-                // the comment `;` length
                 new_index += 1;
-                // eat comment until the end of the line
                 for c in remaining {
                     if c == '\n' {
                         break;
@@ -156,7 +263,6 @@ impl Lexer {
                 }
             }
 
-            // If nothing was stripped, we're done
             self.index = new_index;
             if old_index == new_index {
                 break;
@@ -164,15 +270,6 @@ impl Lexer {
         }
     }
 
-    /// Starting at the parser's current index.
-    /// consumes characters one at a time according to a
-    /// `pred`icate. after the predicate returns false,
-    /// the string is passed to a `wrap` function, which
-    /// converts the string slice of consumed characters
-    /// into a type `T`, and returns that type along
-    /// with the number of bytes consumed. (The number
-    /// of bytes consumed can be used to advance
-    /// `self.index`.)
     fn take_while<T>(
         &self,
         remaining: &mut RemainingIter!(),
@@ -193,7 +290,7 @@ impl Lexer {
 
     /// Decodes a string escape sequence starting immediately after `\` at byte
     /// offset `pos`, returning `(decoded_char, next_byte_pos)`.
-    /// Supports `\"`, `\\`, `\#`, `\n`, `\r`, `\t`, `\0`, `\xHH`, and `\u{H...}`.
+    /// Supports `\"`, `\\`, `\$`, `\n`, `\r`, `\t`, `\0`, `\xHH`, and `\u{H...}`.
     fn decode_escape(&self, pos: usize) -> Result<(char, usize), Syntax> {
         self.decode_escape_within(pos, self.end)
     }
@@ -210,7 +307,7 @@ impl Lexer {
         match ch {
             '"' => Ok(('"', pos + 1)),
             '\\' => Ok(('\\', pos + 1)),
-            '#' => Ok(('#', pos + 1)),
+            '$' => Ok(('$', pos + 1)),
             'n' => Ok(('\n', pos + 1)),
             'r' => Ok(('\r', pos + 1)),
             't' => Ok(('\t', pos + 1)),
@@ -309,10 +406,8 @@ impl Lexer {
 
     /// Lexes a Raku-style single-quoted string literal (`'...'`).
     ///
-    /// Performs zero interpolation (`#{...}` is kept verbatim) and recognizes
-    /// only the minimal escapes `\'` (literal `'`) and `\\` (literal `\`);
-    /// every other backslash sequence (such as `\n`, `\t`, `\d`, or Windows
-    /// paths) is preserved literally.
+    /// Performs zero interpolation (`${...}` is kept verbatim) and recognizes
+    /// only `\'` and `\\`; every other backslash sequence is preserved literally.
     fn single_quoted_string(&self) -> Result<(Token, usize), Syntax> {
         let mut pos = self.index + 1; // skip opening '\''
         let mut string = String::new();
@@ -346,8 +441,189 @@ impl Lexer {
         ))
     }
 
-    /// Lookahead check for whether the string literal starting at `self.index`
-    /// contains an unescaped `#{` interpolation splice.
+    /// Lexes a Janet/Raku multi-quote verbatim string (`'''...'''`, `''''...''''`,
+    /// `N >= 3`), performing zero escaping and zero interpolation and automatically
+    /// dedenting lines by the closing delimiter's leading indentation.
+    fn lex_multi_single_string(&self, qcount: usize) -> Result<(Token, usize), Syntax> {
+        let open_end = self.index + qcount;
+        let Some((body_end, close_end)) =
+            find_multi_quote_close(&self.source.contents, open_end, self.end, b'\'', qcount, false)
+        else {
+            let quotes: String = core::iter::repeat('\'').take(qcount).collect();
+            return Err(Syntax::error(
+                &format!(
+                    "Unterminated multi-quote string literal: expected closing `{}`",
+                    quotes
+                ),
+                &Span::new(&self.source, self.index, qcount),
+            ));
+        };
+
+        let (content_start, content_end, indent) =
+            compute_multiquote_dedent(&self.source.contents, open_end, body_end);
+        let raw_body = &self.source.contents[content_start..content_end];
+        let dedented = dedent_verbatim_body(raw_body, &indent);
+        Ok((Token::Lit(Lit::String(dedented)), close_end - self.index))
+    }
+
+    /// Lexes a Janet/Raku multi-quote interpolated string (`"""..."""`,
+    /// `""""...""""`, `N >= 3`) with automatic closing-delimiter dedenting,
+    /// backslash escapes, and `${expr}` / `${= expr =}` interpolation.
+    fn lex_multi_double_string(&mut self, qcount: usize) -> Result<(), Syntax> {
+        let start_idx = self.index;
+        let open_end = start_idx + qcount;
+        let Some((body_end, close_end)) =
+            find_multi_quote_close(&self.source.contents, open_end, self.end, b'"', qcount, true)
+        else {
+            let quotes: String = core::iter::repeat('"').take(qcount).collect();
+            return Err(Syntax::error(
+                &format!(
+                    "Unterminated multi-quote string literal: expected closing `{}`",
+                    quotes
+                ),
+                &Span::new(&self.source, start_idx, qcount),
+            ));
+        };
+
+        let (content_start, content_end, indent) =
+            compute_multiquote_dedent(&self.source.contents, open_end, body_end);
+
+        // Fast path: if there is no unescaped `${` interpolation inside `content_start..content_end`,
+        // emit a single `Token::Lit(Lit::String(...))` token without wrapping parens.
+        let has_interp = slice_has_dollar_interp(&self.source.contents, content_start, content_end);
+        if !has_interp {
+            let mut lit_buf = String::new();
+            let mut pos = content_start;
+            let mut at_line_start = true;
+            while pos < content_end {
+                if at_line_start {
+                    at_line_start = false;
+                    pos += matched_indent_len(&self.source.contents[pos..content_end], &indent);
+                    if pos >= content_end {
+                        break;
+                    }
+                }
+                let ch = self.source.contents[pos..content_end]
+                    .chars()
+                    .next()
+                    .unwrap();
+                let ch_len = ch.len_utf8();
+                if ch == '\r'
+                    && pos + 1 < content_end
+                    && self.source.contents.as_bytes()[pos + 1] == b'\n'
+                {
+                    lit_buf.push('\n');
+                    pos += 2;
+                    at_line_start = true;
+                    continue;
+                }
+                if ch == '\n' {
+                    lit_buf.push('\n');
+                    pos += 1;
+                    at_line_start = true;
+                    continue;
+                }
+                if ch == '\\' {
+                    let (decoded, next_pos) = self.decode_escape_within(pos + 1, content_end)?;
+                    lit_buf.push(decoded);
+                    pos = next_pos;
+                    continue;
+                }
+                lit_buf.push(ch);
+                pos += ch_len;
+            }
+            let sp = Span::new(&self.source, start_idx, close_end - start_idx);
+            self.tokens
+                .push(Spanned::new(Token::Lit(Lit::String(lit_buf)), sp));
+            self.index = close_end;
+            return Ok(());
+        }
+
+        let open_span = Span::new(&self.source, start_idx, qcount);
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Paren), open_span));
+
+        let mut pos = content_start;
+        let mut at_line_start = true;
+        let mut lit_buf = String::new();
+        let mut lit_start = pos;
+        let mut part_count = 0usize;
+
+        while pos < content_end {
+            if at_line_start {
+                at_line_start = false;
+                pos += matched_indent_len(&self.source.contents[pos..content_end], &indent);
+                if pos >= content_end {
+                    break;
+                }
+            }
+            let ch = self.source.contents[pos..content_end]
+                .chars()
+                .next()
+                .unwrap();
+            let ch_len = ch.len_utf8();
+
+            if ch == '\r'
+                && pos + 1 < content_end
+                && self.source.contents.as_bytes()[pos + 1] == b'\n'
+            {
+                lit_buf.push('\n');
+                pos += 2;
+                at_line_start = true;
+                continue;
+            }
+            if ch == '\n' {
+                lit_buf.push('\n');
+                pos += 1;
+                at_line_start = true;
+                continue;
+            }
+            if ch == '\\' {
+                let (unescaped, next_pos) = self.decode_escape_within(pos + 1, content_end)?;
+                lit_buf.push(unescaped);
+                pos = next_pos;
+                continue;
+            }
+            if ch == '$' && self.source.contents[pos + 1..content_end].starts_with('{') {
+                Self::push_lit_part(
+                    &mut self.tokens,
+                    &self.source,
+                    &mut lit_buf,
+                    lit_start,
+                    pos,
+                    &mut part_count,
+                );
+                pos = self.lex_interpolation_splice(pos, content_end, &mut part_count)?;
+                lit_start = pos;
+                continue;
+            }
+            lit_buf.push(ch);
+            pos += ch_len;
+        }
+
+        Self::push_lit_part(
+            &mut self.tokens,
+            &self.source,
+            &mut lit_buf,
+            lit_start,
+            content_end,
+            &mut part_count,
+        );
+        if part_count == 0 {
+            let sp = Span::new(&self.source, start_idx, close_end - start_idx);
+            self.tokens
+                .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
+        }
+
+        let close_span = Span::new(&self.source, close_end - qcount, qcount);
+        self.tokens
+            .push(Spanned::new(Token::Close(Delim::Paren), close_span));
+        self.index = close_end;
+        Ok(())
+    }
+
+    /// Lookahead check for whether the single-delimiter `"..."` literal starting
+    /// at `self.index` contains an unescaped `${` interpolation splice.
     fn string_has_interpolation(&self) -> bool {
         let slice = &self.source.contents[self.index..self.end];
         let mut chars = slice.chars().peekable();
@@ -362,33 +638,22 @@ impl Lexer {
                 escape = true;
             } else if c == '"' {
                 return false;
-            } else if c == '#' && chars.peek() == Some(&'{') {
+            } else if c == '$' && chars.peek() == Some(&'{') {
                 return true;
             }
         }
         false
     }
 
-    /// Parses a `#{expr}` or custom-delimiter `#{= expr =}` / `#{== expr ==}`
+    /// Parses a `${expr}` or custom-delimiter `${= expr =}` / `${== expr ==}`
     /// interpolation splice starting at `splice_start` within `limit`, emitting
-    /// `+ (to-string (<inner_tokens>))` (or `+ (__shell-quote (to-string (<inner_tokens>)))`
-    /// when `shell_quote` is `true` inside `qqx{...}`), and returning the byte
-    /// offset immediately after the closing delimiter.
+    /// `+ (to-string (<inner_tokens>))`, and returning the byte offset immediately
+    /// after the closing delimiter.
     fn lex_interpolation_splice(
         &mut self,
         splice_start: usize,
         limit: usize,
         part_count: &mut usize,
-    ) -> Result<usize, Syntax> {
-        self.lex_interpolation_splice_mode(splice_start, limit, part_count, false)
-    }
-
-    fn lex_interpolation_splice_mode(
-        &mut self,
-        splice_start: usize,
-        limit: usize,
-        part_count: &mut usize,
-        shell_quote: bool,
     ) -> Result<usize, Syntax> {
         let (expr_start, expr_end, after_close) =
             match find_interpolation_close(&self.source.contents, splice_start, limit) {
@@ -396,14 +661,14 @@ impl Lexer {
                 Err((eq_count, open_len)) => {
                     if eq_count == 0 {
                         return Err(Syntax::error(
-                            "Unclosed `#{...}` interpolation inside string literal",
+                            "Unclosed `${...}` interpolation inside string literal",
                             &Span::new(&self.source, splice_start, open_len),
                         ));
                     } else {
                         let eqs: String = core::iter::repeat('=').take(eq_count).collect();
                         return Err(Syntax::error(
                             &format!(
-                                "Unclosed `#{{{} ... {}}}` interpolation inside string literal",
+                                "Unclosed `${{{} ... {}}}` interpolation inside string literal",
                                 eqs, eqs
                             ),
                             &Span::new(&self.source, splice_start, open_len),
@@ -415,7 +680,7 @@ impl Lexer {
         let expr_span = Span::new(&self.source, expr_start, expr_end - expr_start);
         if self.source.contents[expr_start..expr_end].trim().is_empty() {
             return Err(Syntax::error(
-                "Empty `#{}` interpolation inside string literal",
+                "Empty `${}` interpolation inside string literal",
                 &Span::new(&self.source, splice_start, after_close - splice_start),
             ));
         }
@@ -425,14 +690,6 @@ impl Lexer {
         if *part_count > 0 {
             self.tokens
                 .push(Spanned::new(Token::Op("+".to_string()), expr_span.clone()));
-        }
-        if shell_quote {
-            self.tokens
-                .push(Spanned::new(Token::Open(Delim::Paren), expr_span.clone()));
-            self.tokens.push(Spanned::new(
-                Token::Iden("__shell-quote".to_string()),
-                expr_span.clone(),
-            ));
         }
         self.tokens
             .push(Spanned::new(Token::Open(Delim::Paren), expr_span.clone()));
@@ -446,19 +703,14 @@ impl Lexer {
         self.tokens
             .push(Spanned::new(Token::Close(Delim::Paren), expr_span.clone()));
         self.tokens
-            .push(Spanned::new(Token::Close(Delim::Paren), expr_span.clone()));
-        if shell_quote {
-            self.tokens
-                .push(Spanned::new(Token::Close(Delim::Paren), expr_span));
-        }
+            .push(Spanned::new(Token::Close(Delim::Paren), expr_span));
         *part_count += 1;
 
         Ok(after_close)
     }
 
-    /// Lexes an interpolated string literal `"prefix #{expr} suffix"` (or
-    /// custom-delimiter `"prefix #{= expr =} suffix"`) directly into a
-    /// parenthesized concatenation token stream:
+    /// Lexes an interpolated string literal `"prefix ${expr} suffix"` directly into
+    /// a parenthesized concatenation token stream:
     /// `("prefix " + (to-string (expr)) + " suffix")`.
     fn lex_interpolated_string(&mut self) -> Result<(), Syntax> {
         let start_idx = self.index;
@@ -503,7 +755,7 @@ impl Lexer {
                 return Ok(());
             }
 
-            if ch == '#' && self.source.contents[pos + 1..self.end].starts_with('{') {
+            if ch == '$' && self.source.contents[pos + 1..self.end].starts_with('{') {
                 Self::push_lit_part(
                     &mut self.tokens,
                     &self.source,
@@ -549,543 +801,521 @@ impl Lexer {
         *parts += 1;
     }
 
-    /// Parses the shared header and closing line of a Raku-style indented heredoc
-    /// (`q:to/DELIM/` or `qq:to/DELIM/`), returning:
-    /// `(header_len, body_abs_start, body_abs_end, close_end_rel, indent_slice)`.
-    fn scan_heredoc_bounds(
-        &self,
-        prefix: &str,
-    ) -> Result<(usize, usize, usize, usize, String), Syntax> {
-        let rest = &self.source.contents[self.index..self.end];
-        debug_assert!(rest.starts_with(prefix));
-
-        let after_prefix = &rest[prefix.len()..];
-        let Some(slash_off) = after_prefix.find('/') else {
-            return Err(Syntax::error(
-                &format!("Expected closing `/` in heredoc header `{}DELIM/`", prefix),
-                &Span::new(&self.source, self.index, prefix.len()),
-            ));
-        };
-        let delim = &after_prefix[..slash_off];
-        if delim.is_empty() || delim.contains('\n') || delim.chars().any(char::is_whitespace) {
-            return Err(Syntax::error(
-                &format!(
-                    "Heredoc delimiter in `{}DELIM/` must be a non-empty single-line word",
-                    prefix
-                ),
-                &Span::new(&self.source, self.index, prefix.len() + slash_off + 1),
-            ));
-        }
-
-        let header_len = prefix.len() + slash_off + 1;
-        let mut cursor = header_len;
-        while cursor < rest.len() {
-            let b = rest.as_bytes()[cursor];
-            if b == b' ' || b == b'\t' || b == b'\r' {
-                cursor += 1;
-            } else if b == b'\n' {
-                cursor += 1;
-                break;
-            } else {
-                return Err(Syntax::error(
-                    &format!("Unexpected characters after `{}DELIM/` before newline", prefix),
-                    &Span::point(&self.source, self.index + cursor),
-                ));
-            }
-        }
-
-        let body_start = cursor;
-        let interpolated = prefix.starts_with("qq");
-        if !interpolated {
-            while cursor <= rest.len() {
-                let line_start = cursor;
-                let (line_end, next_cursor) = match rest[line_start..].find('\n') {
-                    Some(off) => (line_start + off, line_start + off + 1),
-                    None => (rest.len(), rest.len() + 1),
-                };
-                let raw_line = rest[line_start..line_end]
-                    .strip_suffix('\r')
-                    .unwrap_or(&rest[line_start..line_end]);
-                let trimmed_start = raw_line.trim_start_matches([' ', '\t']);
-                if trimmed_start.trim_end_matches([' ', '\t']) == delim {
-                    let indent_len = raw_line.len() - trimmed_start.len();
-                    let indent = raw_line[..indent_len].to_string();
-                    return Ok((
-                        header_len,
-                        self.index + body_start,
-                        self.index + line_start,
-                        line_end,
-                        indent,
-                    ));
-                }
-                if next_cursor > rest.len() {
-                    break;
-                }
-                cursor = next_cursor;
-            }
-        } else {
-            // Interpolated heredoc (`qq:to/DELIM/`): skip over escapes and
-            // `#{...}` / `#{= ... =}` splices (including multi-line splices) so
-            // a line matching `DELIM` inside an interpolation expression never
-            // terminates the heredoc early.
-            let bytes = rest.as_bytes();
-            let mut pos = body_start;
-            let mut at_line_start = true;
-            while pos <= bytes.len() {
-                if at_line_start {
-                    let line_start = pos;
-                    let line_end = match rest[line_start..].find('\n') {
-                        Some(off) => line_start + off,
-                        None => rest.len(),
-                    };
-                    let raw_line = rest[line_start..line_end]
-                        .strip_suffix('\r')
-                        .unwrap_or(&rest[line_start..line_end]);
-                    let trimmed_start = raw_line.trim_start_matches([' ', '\t']);
-                    if trimmed_start.trim_end_matches([' ', '\t']) == delim {
-                        let indent_len = raw_line.len() - trimmed_start.len();
-                        let indent = raw_line[..indent_len].to_string();
-                        return Ok((
-                            header_len,
-                            self.index + body_start,
-                            self.index + line_start,
-                            line_end,
-                            indent,
-                        ));
-                    }
-                    at_line_start = false;
-                }
-                if pos >= bytes.len() {
-                    break;
-                }
-                let b = bytes[pos];
-                if b == b'\\' {
-                    pos = (pos + 1).min(bytes.len());
-                    if pos < bytes.len() {
-                        let c = rest[pos..].chars().next().unwrap();
-                        if c == '\n' {
-                            at_line_start = true;
-                        }
-                        pos += c.len_utf8();
-                    }
-                } else if b == b'#' && pos + 1 < bytes.len() && bytes[pos + 1] == b'{' {
-                    match find_interpolation_close(rest, pos, rest.len()) {
-                        Ok((_, _, after_close)) => {
-                            pos = after_close;
-                        }
-                        Err((eq_count, open_len)) => {
-                            if eq_count == 0 {
-                                return Err(Syntax::error(
-                                    "Unclosed `#{...}` interpolation inside heredoc",
-                                    &Span::new(&self.source, self.index + pos, open_len),
-                                ));
-                            } else {
-                                let eqs: String = core::iter::repeat('=').take(eq_count).collect();
-                                return Err(Syntax::error(
-                                    &format!(
-                                        "Unclosed `#{{{} ... {}}}` interpolation inside heredoc",
-                                        eqs, eqs
-                                    ),
-                                    &Span::new(&self.source, self.index + pos, open_len),
-                                ));
-                            }
-                        }
-                    }
-                } else if b == b'\n' {
-                    pos += 1;
-                    at_line_start = true;
-                } else {
-                    let c = rest[pos..].chars().next().unwrap();
-                    pos += c.len_utf8();
-                }
-            }
-        }
-
-        Err(Syntax::error(
-            &format!("Unterminated heredoc: expected closing `{}` line", delim),
-            &Span::new(&self.source, self.index, header_len),
-        ))
-    }
-
-    /// Lexes a Raku-style raw indented heredoc (`q:to/END/\n    ...\n    END`).
-    ///
-    /// Strips the closing delimiter's exact leading whitespace prefix from
-    /// every body line while preserving relative indentation and raw content.
-    fn lex_heredoc(&self) -> Result<(Token, usize), Syntax> {
-        let (_, body_start, body_end, close_end_rel, indent) =
-            self.scan_heredoc_bounds("q:to/")?;
-        let body = &self.source.contents[body_start..body_end];
-        let mut raw_lines: Vec<&str> = Vec::new();
-        let mut pos = 0;
-        while pos < body.len() {
-            let (line_end, next_pos) = match body[pos..].find('\n') {
-                Some(off) => (pos + off, pos + off + 1),
-                None => (body.len(), body.len()),
-            };
-            let raw_line = body[pos..line_end]
-                .strip_suffix('\r')
-                .unwrap_or(&body[pos..line_end]);
-            raw_lines.push(raw_line);
-            pos = next_pos;
-        }
-        let mut dedented = Vec::with_capacity(raw_lines.len());
-        for body_line in raw_lines {
-            dedented.push(strip_heredoc_indent(body_line, &indent));
-        }
-        Ok((Token::Lit(Lit::String(dedented.join("\n"))), close_end_rel))
-    }
-
-    /// Lexes a Raku-style interpolated indented heredoc (`qq:to/END/\n    ...\n    END`).
-    ///
-    /// Strips the closing delimiter's leading indentation, evaluates escapes and
-    /// recursive `#{expr}` / `#{= expr =}` interpolations, and preserves exact
-    /// source spans for diagnostics and formatting.
-    fn lex_interpolated_heredoc(&mut self) -> Result<(), Syntax> {
-        let start_idx = self.index;
-        let (header_len, body_start, body_end, close_end_rel, indent) =
-            self.scan_heredoc_bounds("qq:to/")?;
-        let close_abs = start_idx + close_end_rel;
-
-        // Strip trailing newline immediately preceding the closing delimiter line.
-        let mut content_end = body_end;
-        if content_end > body_start && self.source.contents.as_bytes()[content_end - 1] == b'\n' {
-            content_end -= 1;
-            if content_end > body_start
-                && self.source.contents.as_bytes()[content_end - 1] == b'\r'
-            {
-                content_end -= 1;
-            }
-        }
-
-        let open_span = Span::new(&self.source, start_idx, header_len);
-        self.tokens
-            .push(Spanned::new(Token::Open(Delim::Paren), open_span));
-
-        let mut pos = body_start;
-        let mut at_line_start = true;
-        let mut lit_buf = String::new();
-        let mut lit_start = pos;
-        let mut part_count = 0usize;
-
-        while pos < content_end {
-            if at_line_start {
-                at_line_start = false;
-                let rest_line = &self.source.contents[pos..content_end];
-                let mut matched = 0usize;
-                for (a, b) in rest_line.bytes().zip(indent.bytes()) {
-                    if a == b {
-                        matched += 1;
-                    } else {
-                        break;
-                    }
-                }
-                pos += matched;
-                if pos >= content_end {
-                    break;
-                }
-            }
-
-            let ch = self.source.contents[pos..content_end]
-                .chars()
-                .next()
-                .unwrap();
-            let ch_len = ch.len_utf8();
-
-            if ch == '\r'
-                && pos + 1 < content_end
-                && self.source.contents.as_bytes()[pos + 1] == b'\n'
-            {
-                lit_buf.push('\n');
-                pos += 2;
-                at_line_start = true;
-                continue;
-            }
-            if ch == '\n' {
-                lit_buf.push('\n');
-                pos += 1;
-                at_line_start = true;
-                continue;
-            }
-
-            if ch == '\\' {
-                let (unescaped, next_pos) = self.decode_escape_within(pos + 1, content_end)?;
-                lit_buf.push(unescaped);
-                pos = next_pos;
-                continue;
-            }
-
-            if ch == '#' && self.source.contents[pos + 1..content_end].starts_with('{') {
-                Self::push_lit_part(
-                    &mut self.tokens,
-                    &self.source,
-                    &mut lit_buf,
-                    lit_start,
-                    pos,
-                    &mut part_count,
-                );
-                pos = self.lex_interpolation_splice(pos, content_end, &mut part_count)?;
-                lit_start = pos;
-                continue;
-            }
-
-            lit_buf.push(ch);
-            pos += ch_len;
-        }
-
-        Self::push_lit_part(
-            &mut self.tokens,
-            &self.source,
-            &mut lit_buf,
-            lit_start,
-            content_end,
-            &mut part_count,
-        );
-        if part_count == 0 {
-            let sp = Span::new(&self.source, start_idx, close_abs - start_idx);
-            self.tokens
-                .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
-        }
-
-        let close_span = Span::new(&self.source, close_abs.saturating_sub(1), 1);
-        self.tokens
-            .push(Spanned::new(Token::Close(Delim::Paren), close_span));
-        self.index = close_abs;
-        Ok(())
-    }
-
-    /// Lexes a Raku-style raw quote (`q{...}`, `q(...)`, `q<...>`, or custom
-    /// arbitrary-delimiter `q{={...}=}`, `q{=={...}==}`). For custom `{=...={`
-    /// delimiters, skips a single immediate leading newline after the opener.
-    fn lex_raku_raw_quote(&self, open: QuoteOpen) -> Result<(Token, usize), Syntax> {
-        let mut body_start = self.index + open.open_len;
-        let Some((body_end, close_end)) =
-            find_raku_quote_close(&self.source.contents, body_start, self.end, open)
+    /// Lexes an ad-hoc Raku regex `/pattern/` or `/:i:a pattern/` with
+    /// `'...'` literal support (so `/^'/nix/store/' .../` needs zero `\/` escaping).
+    fn lex_ad_hoc_regex(&self) -> Result<(Token, usize), Syntax> {
+        let start = self.index;
+        let Some((body_end, close_end)) = scan_ad_hoc_regex_body(&self.source.contents, start + 1, self.end)
         else {
             return Err(Syntax::error(
-                &format!(
-                    "Unterminated raw quote: expected closing `{}`",
-                    open.closing_display()
-                ),
-                &Span::new(&self.source, self.index, open.open_len),
+                "Unterminated `/regex/` literal: expected closing `/`",
+                &Span::new(&self.source, start, 1),
             ));
         };
-        if matches!(open.delim, QuoteDelim::CustomBrace { .. }) && body_start < body_end {
-            if self.source.contents[body_start..body_end].starts_with("\r\n") {
-                body_start += 2;
-            } else if self.source.contents.as_bytes()[body_start] == b'\n' {
-                body_start += 1;
-            }
-        }
-        let content = self.source.contents[body_start..body_end].replace("\r\n", "\n");
-        Ok((Token::Lit(Lit::String(content)), close_end - self.index))
-    }
 
-    /// Lexes and pre-compiles a Raku-style regular expression (`rx{...}`,
-    /// `rx:i:r:s{...}`, `rx(...)`, `rx<...>`, `rx{={...}=}`) into an immutable
-    /// `Lit::Regex` constant, reporting syntax errors at compile time.
-    fn lex_raku_regex(&self, open: QuoteOpen) -> Result<(Token, usize), Syntax> {
-        let mut body_start = self.index + open.open_len;
-        let Some((body_end, close_end)) =
-            find_raku_quote_close(&self.source.contents, body_start, self.end, open)
-        else {
-            return Err(Syntax::error(
-                &format!(
-                    "Unterminated regex quote: expected closing `{}`",
-                    open.closing_display()
-                ),
-                &Span::new(&self.source, self.index, open.open_len),
-            ));
-        };
-        let adverbs_start = self.index + 2; // right after "rx"
-        let delim_open_len = match open.delim {
-            QuoteDelim::Balanced { .. } => 1,
-            QuoteDelim::CustomBrace { eq_count } => eq_count + 2,
-        };
-        let adverbs_end = self.index + open.open_len - delim_open_len;
-        let adverbs_str = &self.source.contents[adverbs_start..adverbs_end];
+        let raw_body = &self.source.contents[start + 1..body_end];
+        let (adverbs_str, pattern_slice) = split_inline_regex_adverbs(raw_body);
         let flags = RegexFlags::parse_adverbs(adverbs_str).map_err(|msg| {
             Syntax::error(
                 &msg,
-                &Span::new(&self.source, self.index, open.open_len),
+                &Span::new(&self.source, start, close_end - start),
             )
         })?;
-        if matches!(open.delim, QuoteDelim::CustomBrace { .. }) && body_start < body_end {
-            if self.source.contents[body_start..body_end].starts_with("\r\n") {
-                body_start += 2;
-            } else if self.source.contents.as_bytes()[body_start] == b'\n' {
-                body_start += 1;
-            }
-        }
-        let pattern = self.source.contents[body_start..body_end].replace("\r\n", "\n");
+        let pattern = pattern_slice.replace("\r\n", "\n");
         let compiled = RegexProgram::compile(&pattern, flags).map_err(|msg| {
             Syntax::error(
                 &format!("Invalid regex pattern: {}", msg),
-                &Span::new(&self.source, self.index, close_end - self.index),
+                &Span::new(&self.source, start, close_end - start),
             )
         })?;
-        Ok((Token::Lit(Lit::Regex(Arc::new(compiled))), close_end - self.index))
+        Ok((Token::Lit(Lit::Regex(Arc::new(compiled))), close_end - start))
     }
 
-    /// Lexes a raw capability-gated shell quote (`qx{...}`, `qx(...)`, `qx<...>`,
-    /// `qx{={...}=}`) desugaring cleanly into `(Exec-Shell "<raw>")`.
-    fn lex_raku_shell_raw(&mut self, open: QuoteOpen) -> Result<(), Syntax> {
-        let start_idx = self.index;
-        let mut body_start = start_idx + open.open_len;
-        let Some((body_end, close_end)) =
-            find_raku_quote_close(&self.source.contents, body_start, self.end, open)
-        else {
+    /// Lexes one `token[:adverbs] name { ... }`, `rule[:adverbs] name { ... }`,
+    /// or `regex[:adverbs] name { ... }` declaration inside a `grammar ... do ... end` body.
+    fn lex_grammar_rule(&mut self) -> Result<(), Syntax> {
+        let start = self.index;
+        let rest = &self.source.contents[start..self.end];
+
+        let (kind, kw_len, base_flags) = if rest.starts_with("token") {
+            (
+                "token",
+                5usize,
+                RegexFlags {
+                    ratchet: true,
+                    ..RegexFlags::default()
+                },
+            )
+        } else if rest.starts_with("rule") {
+            (
+                "rule",
+                4usize,
+                RegexFlags {
+                    ratchet: true,
+                    sigspace: true,
+                    ..RegexFlags::default()
+                },
+            )
+        } else {
+            ("regex", 5usize, RegexFlags::default())
+        };
+
+        let mut pos = start + kw_len;
+        let bytes = self.source.contents.as_bytes();
+
+        // Parse optional attached `:adverb` flags (`token:a`, `rule:i:a`, etc.).
+        let adv_start = pos;
+        while pos < self.end && bytes[pos] == b':' {
+            let mut j = pos + 1;
+            while j < self.end && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j == pos + 1 {
+                return Err(Syntax::error(
+                    &format!("Expected adverb name after `:` on `{}`", kind),
+                    &Span::new(&self.source, pos, 1),
+                ));
+            }
+            pos = j;
+        }
+        let extra_flags = RegexFlags::parse_adverbs(&self.source.contents[adv_start..pos])
+            .map_err(|msg| {
+                Syntax::error(&msg, &Span::new(&self.source, start, pos - start))
+            })?;
+        let flags = RegexFlags {
+            ignore_case: base_flags.ignore_case || extra_flags.ignore_case,
+            ratchet: base_flags.ratchet || extra_flags.ratchet,
+            sigspace: base_flags.sigspace || extra_flags.sigspace,
+            ascii: base_flags.ascii || extra_flags.ascii,
+        };
+
+        let kw_span = Span::new(&self.source, start, pos - start);
+
+        // Skip horizontal whitespace before rule name.
+        while pos < self.end && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= self.end {
+            return Err(Syntax::error(
+                &format!("Expected rule name after `{}` in `grammar`", kind),
+                &kw_span,
+            ));
+        }
+        let first_ch = self.source.contents[pos..self.end].chars().next().unwrap();
+        if !(first_ch.is_alphabetic() || first_ch == '_') {
+            return Err(Syntax::error(
+                &format!("Expected identifier rule name after `{}` in `grammar`", kind),
+                &Span::point(&self.source, pos),
+            ));
+        }
+        let name_len = take_ident_len_at(&self.source.contents, pos, self.end, first_ch);
+        let rule_name = self.source.contents[pos..pos + name_len].to_string();
+        let name_span = Span::new(&self.source, pos, name_len);
+        pos += name_len;
+
+        // Skip horizontal whitespace before `{`.
+        while pos < self.end && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= self.end || bytes[pos] != b'{' {
             return Err(Syntax::error(
                 &format!(
-                    "Unterminated shell quote: expected closing `{}`",
-                    open.closing_display()
+                    "Expected `{{ ... }}` pattern body for `{} {}` in `grammar`",
+                    kind, rule_name
                 ),
-                &Span::new(&self.source, start_idx, open.open_len),
+                &Span::point(&self.source, pos),
+            ));
+        }
+
+        let body_open = pos;
+        let Some((body_start, body_end, close_end)) =
+            scan_grammar_brace_body(&self.source.contents, body_open, self.end)
+        else {
+            return Err(Syntax::error(
+                &format!("Unterminated `{{ ... }}` pattern body for `{} {}`", kind, rule_name),
+                &Span::new(&self.source, body_open, 1),
             ));
         };
-        if matches!(open.delim, QuoteDelim::CustomBrace { .. }) && body_start < body_end {
-            if self.source.contents[body_start..body_end].starts_with("\r\n") {
-                body_start += 2;
-            } else if self.source.contents.as_bytes()[body_start] == b'\n' {
-                body_start += 1;
-            }
-        }
-        let content = self.source.contents[body_start..body_end].replace("\r\n", "\n");
-        let open_span = Span::new(&self.source, start_idx, open.open_len);
-        let body_span = Span::new(&self.source, body_start, body_end.saturating_sub(body_start));
-        let close_span = Span::new(&self.source, close_end - open.close_len, open.close_len);
+
+        let pattern = self.source.contents[body_start..body_end].replace("\r\n", "\n");
+        let compiled = RegexProgram::compile(&pattern, flags).map_err(|msg| {
+            Syntax::error(
+                &format!("Invalid regex in `{} {}`: {}", kind, rule_name, msg),
+                &Span::new(&self.source, body_open, close_end - body_open),
+            )
+        })?;
+
         self.tokens
-            .push(Spanned::new(Token::Open(Delim::Paren), open_span.clone()));
+            .push(Spanned::new(Token::Iden(kind.to_string()), kw_span));
         self.tokens
-            .push(Spanned::new(Token::Label("Exec-Shell".to_string()), open_span));
-        self.tokens
-            .push(Spanned::new(Token::Lit(Lit::String(content)), body_span));
-        self.tokens
-            .push(Spanned::new(Token::Close(Delim::Paren), close_span));
+            .push(Spanned::new(Token::Iden(rule_name), name_span));
+        self.tokens.push(Spanned::new(
+            Token::Lit(Lit::Regex(Arc::new(compiled))),
+            Span::new(&self.source, body_open, close_end - body_open),
+        ));
         self.index = close_end;
         Ok(())
     }
 
-    /// Lexes a Raku-style interpolated quote (`qq{...}`, `qq(...)`, `qq<...>`,
-    /// `qq{={...}=}`) or interpolated shell quote (`qqx{...}`, `qqx{={...}=}`).
-    /// When `is_shell` is `true`, wraps the expanded string in `(Exec-Shell (...))`
-    /// and automatically POSIX-single-quotes every interpolated value via
-    /// `__shell-quote` to prevent shell injection.
-    fn lex_raku_interpolated_quote(
-        &mut self,
-        open: QuoteOpen,
-        is_shell: bool,
-    ) -> Result<(), Syntax> {
+    /// Lexes a shell-free backtick command `` `rg ${pat} ${file}` `` directly into
+    /// a shell-free `Exec-Proc` call:
+    /// `(Exec-Proc (Proc-Req { argv = ["rg", (to-string (pat)), (to-string (file))], cwd = None, stdin = (bytes-empty ()), env = None }))`.
+    ///
+    /// Zero `/bin/sh -c` is ever invoked; each `${expr}` interpolation occupies
+    /// a single exact `argv` slot (or concatenates into a single slot like `--flag=${v}`).
+    fn lex_backtick_exec(&mut self) -> Result<(), Syntax> {
         let start_idx = self.index;
-        let mut body_start = start_idx + open.open_len;
-        let Some((body_end, close_end)) =
-            find_raku_quote_close(&self.source.contents, body_start, self.end, open)
-        else {
-            return Err(Syntax::error(
-                &format!(
-                    "Unterminated interpolated quote: expected closing `{}`",
-                    open.closing_display()
-                ),
-                &Span::new(&self.source, start_idx, open.open_len),
-            ));
-        };
-        if matches!(open.delim, QuoteDelim::CustomBrace { .. }) && body_start < body_end {
-            if self.source.contents[body_start..body_end].starts_with("\r\n") {
-                body_start += 2;
-            } else if self.source.contents.as_bytes()[body_start] == b'\n' {
-                body_start += 1;
+        let open_span = Span::new(&self.source, start_idx, 1);
+
+        enum ArgPiece {
+            Lit(String, Span),
+            Interp(usize, usize, Span),
+        }
+
+        let mut args: Vec<Vec<ArgPiece>> = Vec::new();
+        let mut cur_arg: Vec<ArgPiece> = Vec::new();
+        let mut cur_lit = String::new();
+        let mut cur_lit_start = start_idx + 1;
+        let mut has_explicit_empty = false;
+
+        let flush_lit = |buf: &mut String,
+                         lstart: usize,
+                         lend: usize,
+                         pieces: &mut Vec<ArgPiece>,
+                         source: &Arc<Source>| {
+            if !buf.is_empty() {
+                let sp = Span::new(source, lstart, lend.saturating_sub(lstart));
+                pieces.push(ArgPiece::Lit(core::mem::take(buf), sp));
             }
-        }
+        };
 
-        let open_span = Span::new(&self.source, start_idx, open.open_len);
-        let close_span = Span::new(&self.source, close_end - open.close_len, open.close_len);
-        self.tokens
-            .push(Spanned::new(Token::Open(Delim::Paren), open_span.clone()));
-        if is_shell {
-            self.tokens.push(Spanned::new(
-                Token::Label("Exec-Shell".to_string()),
-                open_span.clone(),
-            ));
-            self.tokens
-                .push(Spanned::new(Token::Open(Delim::Paren), open_span));
-        }
+        let mut pos = start_idx + 1;
+        let mut close_pos = None;
 
-        let mut pos = body_start;
-        let mut lit_buf = String::new();
-        let mut lit_start = pos;
-        let mut part_count = 0usize;
-
-        while pos < body_end {
-            let ch = self.source.contents[pos..body_end].chars().next().unwrap();
+        while pos < self.end {
+            let ch = self.source.contents[pos..self.end].chars().next().unwrap();
             let ch_len = ch.len_utf8();
 
-            if ch == '\r'
-                && pos + 1 < body_end
-                && self.source.contents.as_bytes()[pos + 1] == b'\n'
-            {
-                lit_buf.push('\n');
-                pos += 2;
+            if ch == '`' {
+                flush_lit(&mut cur_lit, cur_lit_start, pos, &mut cur_arg, &self.source);
+                if !cur_arg.is_empty() {
+                    args.push(core::mem::take(&mut cur_arg));
+                } else if has_explicit_empty {
+                    args.push(vec![ArgPiece::Lit(
+                        String::new(),
+                        Span::new(&self.source, pos, 1),
+                    )]);
+                }
+                close_pos = Some(pos);
+                break;
+            }
+
+            if ch.is_whitespace() {
+                flush_lit(&mut cur_lit, cur_lit_start, pos, &mut cur_arg, &self.source);
+                if !cur_arg.is_empty() {
+                    args.push(core::mem::take(&mut cur_arg));
+                    has_explicit_empty = false;
+                } else if has_explicit_empty {
+                    args.push(vec![ArgPiece::Lit(
+                        String::new(),
+                        Span::new(&self.source, pos, 1),
+                    )]);
+                    has_explicit_empty = false;
+                }
+                pos += ch_len;
+                cur_lit_start = pos;
                 continue;
             }
+
             if ch == '\\' {
-                // Allow escaping the closing delimiter inside balanced `qq{}` / `qq()` / `qq<>`.
-                if let QuoteDelim::Balanced { open: ob, close: cb } = open.delim {
-                    if pos + 1 < body_end {
-                        let next_b = self.source.contents.as_bytes()[pos + 1];
-                        if next_b == ob || next_b == cb {
-                            lit_buf.push(next_b as char);
-                            pos += 2;
-                            continue;
-                        }
+                if pos + 1 >= self.end {
+                    return Err(Syntax::error(
+                        "Unexpected end of source after `\\` inside backtick command",
+                        &Span::point(&self.source, pos),
+                    ));
+                }
+                let next = self.source.contents[pos + 1..self.end]
+                    .chars()
+                    .next()
+                    .unwrap();
+                match next {
+                    '`' | '$' | '\\' | ' ' | '\t' | '\'' | '"' => {
+                        cur_lit.push(next);
+                        pos += 1 + next.len_utf8();
+                    }
+                    _ => {
+                        let (decoded, next_pos) = self.decode_escape(pos + 1)?;
+                        cur_lit.push(decoded);
+                        pos = next_pos;
                     }
                 }
-                let (unescaped, next_pos) = self.decode_escape_within(pos + 1, body_end)?;
-                lit_buf.push(unescaped);
-                pos = next_pos;
                 continue;
             }
-            if ch == '#' && self.source.contents[pos + 1..body_end].starts_with('{') {
-                Self::push_lit_part(
-                    &mut self.tokens,
-                    &self.source,
-                    &mut lit_buf,
-                    lit_start,
-                    pos,
-                    &mut part_count,
-                );
-                pos = self.lex_interpolation_splice_mode(pos, body_end, &mut part_count, is_shell)?;
-                lit_start = pos;
+
+            if ch == '\'' {
+                // Verbatim single-quoted segment inside an argv slot.
+                has_explicit_empty = true;
+                pos += 1;
+                let mut closed = false;
+                while pos < self.end {
+                    let b = self.source.contents.as_bytes()[pos];
+                    if b == b'\\'
+                        && pos + 1 < self.end
+                        && matches!(self.source.contents.as_bytes()[pos + 1], b'\'' | b'\\')
+                    {
+                        cur_lit.push(self.source.contents.as_bytes()[pos + 1] as char);
+                        pos += 2;
+                    } else if b == b'\'' {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        let c = self.source.contents[pos..self.end].chars().next().unwrap();
+                        cur_lit.push(c);
+                        pos += c.len_utf8();
+                    }
+                }
+                if !closed {
+                    return Err(Syntax::error(
+                        "Unterminated single-quoted argument inside backtick command",
+                        &open_span,
+                    ));
+                }
                 continue;
             }
-            lit_buf.push(ch);
+
+            if ch == '"' {
+                // Double-quoted segment inside an argv slot (keeps whitespace, supports `${expr}`).
+                has_explicit_empty = true;
+                pos += 1;
+                let mut closed = false;
+                while pos < self.end {
+                    let c = self.source.contents[pos..self.end].chars().next().unwrap();
+                    let cl = c.len_utf8();
+                    if c == '\\' {
+                        let (decoded, next_pos) = self.decode_escape(pos + 1)?;
+                        cur_lit.push(decoded);
+                        pos = next_pos;
+                    } else if c == '"' {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    } else if c == '$' && self.source.contents[pos + 1..self.end].starts_with('{') {
+                        flush_lit(&mut cur_lit, cur_lit_start, pos, &mut cur_arg, &self.source);
+                        let (es, ee, after) =
+                            find_interpolation_close(&self.source.contents, pos, self.end)
+                                .map_err(|(_, olen)| {
+                                    Syntax::error(
+                                        "Unclosed `${...}` interpolation inside backtick command",
+                                        &Span::new(&self.source, pos, olen),
+                                    )
+                                })?;
+                        let esp = Span::new(&self.source, es, ee - es);
+                        if self.source.contents[es..ee].trim().is_empty() {
+                            return Err(Syntax::error(
+                                "Empty `${}` interpolation inside backtick command",
+                                &Span::new(&self.source, pos, after - pos),
+                            ));
+                        }
+                        cur_arg.push(ArgPiece::Interp(es, ee, esp));
+                        pos = after;
+                        cur_lit_start = pos;
+                    } else {
+                        cur_lit.push(c);
+                        pos += cl;
+                    }
+                }
+                if !closed {
+                    return Err(Syntax::error(
+                        "Unterminated double-quoted argument inside backtick command",
+                        &open_span,
+                    ));
+                }
+                continue;
+            }
+
+            if ch == '$' && self.source.contents[pos + 1..self.end].starts_with('{') {
+                flush_lit(&mut cur_lit, cur_lit_start, pos, &mut cur_arg, &self.source);
+                let (es, ee, after) =
+                    find_interpolation_close(&self.source.contents, pos, self.end).map_err(
+                        |(_, olen)| {
+                            Syntax::error(
+                                "Unclosed `${...}` interpolation inside backtick command",
+                                &Span::new(&self.source, pos, olen),
+                            )
+                        },
+                    )?;
+                let esp = Span::new(&self.source, es, ee - es);
+                if self.source.contents[es..ee].trim().is_empty() {
+                    return Err(Syntax::error(
+                        "Empty `${}` interpolation inside backtick command",
+                        &Span::new(&self.source, pos, after - pos),
+                    ));
+                }
+                cur_arg.push(ArgPiece::Interp(es, ee, esp));
+                pos = after;
+                cur_lit_start = pos;
+                continue;
+            }
+
+            cur_lit.push(ch);
             pos += ch_len;
         }
 
-        Self::push_lit_part(
-            &mut self.tokens,
-            &self.source,
-            &mut lit_buf,
-            lit_start,
-            body_end,
-            &mut part_count,
-        );
-        if part_count == 0 {
-            let sp = Span::new(&self.source, start_idx, close_end - start_idx);
-            self.tokens
-                .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
+        let Some(close_idx) = close_pos else {
+            return Err(Syntax::error(
+                "Unterminated backtick command: expected closing `` ` ``",
+                &open_span,
+            ));
+        };
+        let close_span = Span::new(&self.source, close_idx, 1);
+        let full_span = Span::new(&self.source, start_idx, close_idx + 1 - start_idx);
+
+        if args.is_empty() {
+            return Err(Syntax::error(
+                "Empty backtick command: expected at least a program name",
+                &full_span,
+            ));
         }
 
-        if is_shell {
-            self.tokens
-                .push(Spanned::new(Token::Close(Delim::Paren), close_span.clone()));
+        // Emit:
+        // (Exec-Proc (Proc-Req { argv = [ arg0, arg1, ... ], cwd = None, stdin = (bytes-empty ()), env = None }))
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Paren), open_span.clone()));
+        self.tokens.push(Spanned::new(
+            Token::Label("Exec-Proc".to_string()),
+            open_span.clone(),
+        ));
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Paren), open_span.clone()));
+        self.tokens.push(Spanned::new(
+            Token::Label("Proc-Req".to_string()),
+            open_span.clone(),
+        ));
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Curly), open_span.clone()));
+        self.tokens.push(Spanned::new(
+            Token::Iden("argv".to_string()),
+            open_span.clone(),
+        ));
+        self.tokens.push(Spanned::new(
+            Token::Op("=".to_string()),
+            open_span.clone(),
+        ));
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Square), open_span.clone()));
+
+        for (arg_i, pieces) in args.into_iter().enumerate() {
+            if arg_i > 0 {
+                self.tokens.push(Spanned::new(
+                    Token::Op(",".to_string()),
+                    full_span.clone(),
+                ));
+            }
+            let multi = pieces.len() > 1;
+            if multi {
+                self.tokens
+                    .push(Spanned::new(Token::Open(Delim::Paren), full_span.clone()));
+            }
+            for (pi, piece) in pieces.into_iter().enumerate() {
+                if pi > 0 {
+                    self.tokens.push(Spanned::new(
+                        Token::Op("+".to_string()),
+                        full_span.clone(),
+                    ));
+                }
+                match piece {
+                    ArgPiece::Lit(s, sp) => {
+                        self.tokens
+                            .push(Spanned::new(Token::Lit(Lit::String(s)), sp));
+                    }
+                    ArgPiece::Interp(es, ee, esp) => {
+                        let inner_toks = Self::lex_range(
+                            Arc::clone(&self.source),
+                            es,
+                            ee,
+                            self.depth + 1,
+                        )?;
+                        self.tokens
+                            .push(Spanned::new(Token::Open(Delim::Paren), esp.clone()));
+                        self.tokens.push(Spanned::new(
+                            Token::Iden("to-string".to_string()),
+                            esp.clone(),
+                        ));
+                        self.tokens
+                            .push(Spanned::new(Token::Open(Delim::Paren), esp.clone()));
+                        self.tokens.extend(inner_toks);
+                        self.tokens
+                            .push(Spanned::new(Token::Close(Delim::Paren), esp.clone()));
+                        self.tokens
+                            .push(Spanned::new(Token::Close(Delim::Paren), esp));
+                    }
+                }
+            }
+            if multi {
+                self.tokens
+                    .push(Spanned::new(Token::Close(Delim::Paren), full_span.clone()));
+            }
         }
+
+        self.tokens.push(Spanned::new(
+            Token::Close(Delim::Square),
+            close_span.clone(),
+        ));
+        // , cwd = None, stdin = (bytes-empty ()), env = None
+        for (field, is_bytes) in [("cwd", false), ("stdin", true), ("env", false)] {
+            self.tokens.push(Spanned::new(
+                Token::Op(",".to_string()),
+                close_span.clone(),
+            ));
+            self.tokens.push(Spanned::new(
+                Token::Iden(field.to_string()),
+                close_span.clone(),
+            ));
+            self.tokens.push(Spanned::new(
+                Token::Op("=".to_string()),
+                close_span.clone(),
+            ));
+            if is_bytes {
+                self.tokens.push(Spanned::new(
+                    Token::Open(Delim::Paren),
+                    close_span.clone(),
+                ));
+                self.tokens.push(Spanned::new(
+                    Token::Iden("bytes-empty".to_string()),
+                    close_span.clone(),
+                ));
+                self.tokens.push(Spanned::new(
+                    Token::Lit(Lit::Unit),
+                    close_span.clone(),
+                ));
+                self.tokens.push(Spanned::new(
+                    Token::Close(Delim::Paren),
+                    close_span.clone(),
+                ));
+            } else {
+                self.tokens.push(Spanned::new(
+                    Token::Label("None".to_string()),
+                    close_span.clone(),
+                ));
+            }
+        }
+        self.tokens.push(Spanned::new(
+            Token::Close(Delim::Curly),
+            close_span.clone(),
+        ));
+        self.tokens.push(Spanned::new(
+            Token::Close(Delim::Paren),
+            close_span.clone(),
+        ));
         self.tokens
             .push(Spanned::new(Token::Close(Delim::Paren), close_span));
-        self.index = close_end;
+
+        self.index = close_idx + 1;
         Ok(())
     }
 
-    /// Must start with two-byte prefix `0?`, where `?`
-    /// indicates radix.
+    /// Must start with two-byte prefix `0?`, where `?` indicates radix.
     fn integer_literal(
         &self,
         radix: u32,
@@ -1105,7 +1335,6 @@ impl Lexer {
         let integer = i64::from_str_radix(&self.grab_from_index(len)[2..], radix).map_err(|_| {
             Syntax::error(
                 "Integer literal too large to fit in a signed 64-bit integer",
-                // + 2 chars to take the `0?` into account
                 &Span::new(&self.source, self.index, len),
             )
         });
@@ -1116,20 +1345,14 @@ impl Lexer {
     fn radix_literal(
         &self,
         n: char,
-        // remaining does not lead with `n`
         remaining: RemainingIter!(),
     ) -> Result<(Token, usize), Syntax> {
-        // TODO: figure out something more elegant than this += 2 -=
-        // 2 ordeal
         match n {
             'b' => self.integer_literal(2, remaining),
-            'o' => self.integer_literal(8, remaining), // Octal
-            // Decimal, for kicks
+            'o' => self.integer_literal(8, remaining),
             'd' => self.integer_literal(10, remaining),
             'x' => self.integer_literal(16, remaining),
-            // Decimal literal with a leading zero
             _ => {
-                // rebuild the iterator, ugh
                 let remaining = once('0').chain(once(n)).chain(remaining);
                 self.decimal_literal(remaining.peekable())
             }
@@ -1144,7 +1367,6 @@ impl Lexer {
         let mut has_dot = false;
         let mut has_exp = false;
 
-        // Optional decimal fraction (not `..` range and not `.field` access)
         if matches!(remaining.peek(), Some(&'.')) {
             let after_dot = &self.source.contents[self.index + len + 1..self.end];
             let next_after_dot = after_dot.chars().next();
@@ -1160,7 +1382,6 @@ impl Lexer {
             }
         }
 
-        // Optional scientific notation exponent (`e`/`E` with optional `+`/`-` and digits)
         if matches!(remaining.peek(), Some(&'e') | Some(&'E')) {
             remaining.next();
             len += 1;
@@ -1212,132 +1433,97 @@ impl Lexer {
         }
     }
 
-    /// Consumes a kebab-case identifier or nominal label starting with `first`.
-    ///
-    /// Internal hyphens (`-`) continue the identifier only when immediately
-    /// followed by an alphanumeric character, so `my-var`, `utf-8`, and
-    /// `Not-Found` lex as single tokens while `a - b`, `x->y`, `foo--`, and
-    /// trailing `foo-` leave `-` / `->` as operators.
     fn take_ident_len(&self, first: char) -> usize {
-        let mut len = first.len_utf8();
-        let mut chars = self.source.contents[self.index + len..self.end]
-            .chars()
-            .peekable();
-        while let Some(&ch) = chars.peek() {
-            if ch.is_alphanumeric() || ch == '_' {
-                chars.next();
-                len += ch.len_utf8();
-            } else if ch == '-' {
-                let mut lookahead = chars.clone();
-                lookahead.next(); // skip '-'
-                if lookahead.peek().is_some_and(|next| next.is_alphanumeric()) {
-                    chars.next();
-                    len += 1;
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-        len
+        take_ident_len_at(&self.source.contents, self.index, self.end, first)
     }
 
-    /// Parses the next token.
-    /// Expects all whitespace and comments to be stripped.
+    /// Parses the next token. Expects horizontal whitespace and comments to be stripped.
     fn next_token(&mut self) -> Result<Spanned<Token>, Syntax> {
         let mut remaining = self.remaining().peekable();
 
         let (token, len) = match remaining.next().unwrap() {
-            // Soft newline separator
             '\n' => self.take_while(
                 &mut once('\n').chain(remaining).peekable(),
                 |_| Token::Sep,
-                |n| n.is_whitespace()
+                |n| n.is_whitespace(),
             ),
 
-            // the unit type, `()`
-            '(' if Some(')') == remaining.next() => {
+            '(' if Some(')') == remaining.peek().copied() => {
+                remaining.next();
                 (Token::Lit(Lit::Unit), 2)
-            },
+            }
 
-            // Grouping
             '(' => (Token::Open(Delim::Paren), 1),
             '{' => (Token::Open(Delim::Curly), 1),
             '[' => (Token::Open(Delim::Square), 1),
             ')' => (Token::Close(Delim::Paren), 1),
             '}' => (Token::Close(Delim::Curly), 1),
             ']' => (Token::Close(Delim::Square), 1),
+            ',' => (Token::Op(",".to_string()), 1),
 
-            // Raku-style raw indented heredoc (`q:to/END/\n...\nEND`)
-            'q' if self.source.contents[self.index..self.end].starts_with("q:to/") => {
-                self.lex_heredoc()?
+            // First-class `:keyword` literal (`:host`, `:exit-code`, `:GET`),
+            // keeping `::` (type signature) and `:=` (mutation) as operators.
+            ':' if remaining
+                .peek()
+                .is_some_and(|c| c.is_alphabetic() || *c == '_') =>
+            {
+                let first_kw = remaining.next().unwrap();
+                let name_len =
+                    take_ident_len_at(&self.source.contents, self.index + 1, self.end, first_kw);
+                let name = self.source.contents[self.index + 1..self.index + 1 + name_len]
+                    .to_string();
+                (Token::Lit(Lit::Keyword(name)), 1 + name_len)
             }
 
-            // Label (supports PascalCase and kebab-case, e.g. `Some`, `Zero-Div`)
+            // Label (PascalCase / Title-Kebab, e.g. `Some`, `Zero-Div`, `Server-Cfg`)
             c if c.is_alphabetic() && c.is_uppercase() => {
                 let len = self.take_ident_len(c);
                 let text = self.grab_from_index(len);
                 let tok = match text {
-                    // TODO: In the future, booleans in prelude as ADTs
                     "True" => Token::Lit(Lit::Boolean(true)),
                     "False" => Token::Lit(Lit::Boolean(false)),
                     _ => Token::Label(text.to_string()),
                 };
                 (tok, len)
-            },
+            }
 
-            // Iden (supports snake_case and kebab-case, e.g. `my-var`, `utf-8`)
+            // Identifier (snake_case / kebab-case, e.g. `my-var`, `utf-8`, `q`, `rx`)
             c if c.is_alphabetic() || c == '_' => {
                 let len = self.take_ident_len(c);
                 let text = self.grab_from_index(len);
                 (Token::Iden(text.to_string()), len)
-            },
+            }
 
-            // Number literal:
-            // Integer: 28173908, etc.
-            // Radix:   0b1011001011, 0xFF, etc.
-            // Float:   420.69, 0.0, etc.
             c @ '0'..='9' => {
                 if c == '0' {
                     if let Some(n) = remaining.next() {
-                        // Potentially integers in other radixes
                         self.radix_literal(n, remaining)?
                     } else {
-                        // End of source, must be just `0`
                         (Token::Lit(Lit::Integer(0)), 1)
                     }
                 } else {
-                    // parse decimal literal
-                    // this could be an integer
-                    // but also a floating point number
                     self.decimal_literal(once(c).chain(remaining).peekable())?
                 }
             }
 
-            // String (double-quoted with escapes/interpolation, or Raku single-quoted)
             '"' => self.string()?,
             '\'' => self.single_quoted_string()?,
 
-            // TODO: choose characters for operator set
-            // don't have both a list and `is_ascii_punctuation`
-            // Op
-            c if OP_CHARS.contains(c) => {
-                self.take_while(
-                    &mut once(c).chain(remaining).peekable(),
-                    |s| Token::Op(s.to_string()),
-                    |n| OP_CHARS.contains(n),
-                )
-            },
+            c if OP_CHARS.contains(c) => self.take_while(
+                &mut once(c).chain(remaining).peekable(),
+                |s| Token::Op(s.to_string()),
+                |n| n != ',' && OP_CHARS.contains(n),
+            ),
 
-            // Unrecognized char
-            unknown => return Err(Syntax::error(
-                &format!(
-                    "Hmm... The character `{}` is not recognized in this context - check for encoding issues or typos",
-                    unknown,
-                ),
-                &Span::point(&self.source, self.index),
-            )),
+            unknown => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Hmm... The character `{}` is not recognized in this context - check for encoding issues or typos",
+                        unknown,
+                    ),
+                    &Span::point(&self.source, self.index),
+                ))
+            }
         };
 
         let spanned = Spanned::new(token, Span::new(&self.source, self.index, len));
@@ -1347,163 +1533,417 @@ impl Lexer {
     }
 }
 
-/// Quoting mode for Raku-inspired `q` / `qq` / `qx` / `qqx` / `rx` forms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuoteKind {
-    Raw,
-    Interpolated,
-    ShellRaw,
-    ShellInterp,
-    Regex,
+fn count_leading_byte(s: &str, byte: u8) -> usize {
+    s.bytes().take_while(|&b| b == byte).count()
 }
 
-impl QuoteKind {
-    pub fn is_interpolated(self) -> bool {
-        matches!(self, QuoteKind::Interpolated | QuoteKind::ShellInterp)
+fn take_ident_len_at(contents: &str, start: usize, end: usize, first: char) -> usize {
+    let mut len = first.len_utf8();
+    let mut chars = contents[start + len..end].chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_alphanumeric() || ch == '_' {
+            chars.next();
+            len += ch.len_utf8();
+        } else if ch == '-' {
+            let mut lookahead = chars.clone();
+            lookahead.next();
+            if lookahead.peek().is_some_and(|next| next.is_alphanumeric()) {
+                chars.next();
+                len += 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
     }
+    len
 }
 
-/// Opening/closing delimiter style for Raku-inspired quoting forms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuoteDelim {
-    /// Balanced single-character delimiters: `{...}`, `(...)`, `<...>`.
-    Balanced { open: u8, close: u8 },
-    /// Arbitrary `=`-delimited braces congruent with `#{= expr =}`:
-    /// `{={...}=}`, `{=={...}==}`, etc.
-    CustomBrace { eq_count: usize },
-}
-
-/// Parsed Raku-style quote opening header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QuoteOpen {
-    pub kind: QuoteKind,
-    pub delim: QuoteDelim,
-    pub open_len: usize,
-    pub close_len: usize,
-}
-
-impl QuoteOpen {
-    pub fn closing_display(self) -> String {
-        match self.delim {
-            QuoteDelim::Balanced { close, .. } => (close as char).to_string(),
-            QuoteDelim::CustomBrace { eq_count } => {
-                let mut out = String::with_capacity(eq_count + 2);
-                out.push('}');
-                for _ in 0..eq_count {
-                    out.push('=');
+fn looks_like_grammar_rule(rest: &str) -> bool {
+    for kw in ["token", "rule", "regex"] {
+        if let Some(after) = rest.strip_prefix(kw) {
+            if let Some(next) = after.chars().next() {
+                if next == ':' || next == ' ' || next == '\t' {
+                    return true;
                 }
-                out.push('}');
-                out
             }
         }
     }
+    false
 }
 
-/// Checks whether `s` begins a Raku-style quoting form (`q{...}`, `q(...)`,
-/// `q<...>`, `q{={...}=}`, `qq{...}`, `qx{...}`, `qqx{...}`, `rx{...}`,
-/// `rx:i:r:s:a{...}`, etc.).
-pub fn match_raku_quote_open(s: &str) -> Option<QuoteOpen> {
-    let (kind, mut prefix_len) = if s.starts_with("qqx") {
-        (QuoteKind::ShellInterp, 3usize)
-    } else if s.starts_with("qq") {
-        (QuoteKind::Interpolated, 2usize)
-    } else if s.starts_with("qx") {
-        (QuoteKind::ShellRaw, 2usize)
-    } else if s.starts_with("rx") {
-        (QuoteKind::Regex, 2usize)
-    } else if s.starts_with('q') {
-        (QuoteKind::Raw, 1usize)
-    } else {
-        return None;
-    };
+fn matched_indent_len(line: &str, indent: &str) -> usize {
+    let mut matched = 0;
+    for (a, b) in line.bytes().zip(indent.bytes()) {
+        if a == b {
+            matched += 1;
+        } else {
+            break;
+        }
+    }
+    matched
+}
 
-    let bytes = s.as_bytes();
-    // Allow optional Raku adverbs (`:i`, `:r`, `:s`, `:a`, `:rule`, `:token`, ...) on `rx`.
-    if kind == QuoteKind::Regex {
-        while prefix_len < bytes.len() && bytes[prefix_len] == b':' {
-            let mut j = prefix_len + 1;
-            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                j += 1;
+fn compute_multiquote_dedent(
+    contents: &str,
+    open_end: usize,
+    body_end: usize,
+) -> (usize, usize, String) {
+    let mut content_start = open_end;
+    if content_start < body_end {
+        if contents[content_start..body_end].starts_with("\r\n") {
+            content_start += 2;
+        } else if contents.as_bytes()[content_start] == b'\n' {
+            content_start += 1;
+        }
+    }
+    let mut content_end = body_end;
+    let mut indent = String::new();
+    if let Some(last_nl_rel) = contents[content_start..body_end].rfind('\n') {
+        let last_line_start = content_start + last_nl_rel + 1;
+        let trailing = &contents[last_line_start..body_end];
+        if trailing.bytes().all(|b| b == b' ' || b == b'\t') {
+            indent = trailing.to_string();
+            content_end = content_start + last_nl_rel;
+            if content_end > content_start && contents.as_bytes()[content_end - 1] == b'\r' {
+                content_end -= 1;
             }
-            if j == prefix_len + 1 {
+        }
+    } else if content_start > open_end {
+        // Closing delimiter appeared on the line immediately after opening newline.
+        let trailing = &contents[content_start..body_end];
+        if trailing.bytes().all(|b| b == b' ' || b == b'\t') {
+            indent = trailing.to_string();
+            content_end = content_start;
+        }
+    }
+    (content_start, content_end, indent)
+}
+
+fn dedent_verbatim_body(raw_body: &str, indent: &str) -> String {
+    if raw_body.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    let mut pos = 0;
+    while pos <= raw_body.len() {
+        let (line_end, next_pos) = match raw_body[pos..].find('\n') {
+            Some(off) => (pos + off, pos + off + 1),
+            None => (raw_body.len(), raw_body.len() + 1),
+        };
+        let raw_line = raw_body[pos..line_end]
+            .strip_suffix('\r')
+            .unwrap_or(&raw_body[pos..line_end]);
+        lines.push(strip_indent_prefix(raw_line, indent));
+        if next_pos > raw_body.len() {
+            break;
+        }
+        pos = next_pos;
+    }
+    lines.join("\n")
+}
+
+fn strip_indent_prefix<'a>(body_line: &'a str, indent: &str) -> &'a str {
+    if let Some(stripped) = body_line.strip_prefix(indent) {
+        stripped
+    } else {
+        let matched = matched_indent_len(body_line, indent);
+        &body_line[matched..]
+    }
+}
+
+fn slice_has_dollar_interp(contents: &str, start: usize, end: usize) -> bool {
+    let bytes = contents.as_bytes();
+    let mut pos = start;
+    while pos < end {
+        if bytes[pos] == b'\\' {
+            pos = (pos + 1).min(end);
+            if pos < end {
+                pos += contents[pos..end].chars().next().unwrap().len_utf8();
+            }
+        } else if bytes[pos] == b'$' && pos + 1 < end && bytes[pos + 1] == b'{' {
+            return true;
+        } else {
+            pos += contents[pos..end].chars().next().unwrap().len_utf8();
+        }
+    }
+    false
+}
+
+/// Finds the closing run of `qcount` quote bytes (`b'"'` or `b'\''`) starting at
+/// `body_start` within `limit`, returning `Some((body_end, close_end))`.
+/// If a run of `m >= qcount` quotes closes the literal, the first `m - qcount`
+/// quotes belong to the body and the final `qcount` quotes close the delimiter.
+fn find_multi_quote_close(
+    contents: &str,
+    body_start: usize,
+    limit: usize,
+    quote: u8,
+    qcount: usize,
+    interpolated: bool,
+) -> Option<(usize, usize)> {
+    find_multi_quote_close_inner(contents, body_start, limit, quote, qcount, interpolated, 0)
+}
+
+fn find_multi_quote_close_inner(
+    contents: &str,
+    body_start: usize,
+    limit: usize,
+    quote: u8,
+    qcount: usize,
+    interpolated: bool,
+    rec_depth: usize,
+) -> Option<(usize, usize)> {
+    if rec_depth >= MAX_INTERP_SCAN_DEPTH {
+        return None;
+    }
+    let bytes = contents.as_bytes();
+    let mut pos = body_start;
+    while pos < limit {
+        if interpolated {
+            if bytes[pos] == b'\\' {
+                pos = (pos + 1).min(limit);
+                if pos < limit {
+                    pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+                }
+                continue;
+            }
+            if bytes[pos] == b'$' && pos + 1 < limit && bytes[pos + 1] == b'{' {
+                let (_, _, after) =
+                    find_interpolation_close_inner(contents, pos, limit, rec_depth + 1).ok()?;
+                pos = after;
+                continue;
+            }
+        }
+        if bytes[pos] == quote {
+            let run_start = pos;
+            while pos < limit && bytes[pos] == quote {
+                pos += 1;
+            }
+            let run_len = pos - run_start;
+            if run_len >= qcount {
+                let extra = run_len - qcount;
+                return Some((run_start + extra, pos));
+            }
+            continue;
+        }
+        pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+    }
+    None
+}
+
+fn split_inline_regex_adverbs(body: &str) -> (&str, &str) {
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && bytes[pos] == b':' {
+        let mut j = pos + 1;
+        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        if j == pos + 1 {
+            break;
+        }
+        // Only treat `:word` as a leading regex adverb if followed by `:`, whitespace, or end.
+        if j < bytes.len() && bytes[j] != b':' && !bytes[j].is_ascii_whitespace() {
+            break;
+        }
+        pos = j;
+    }
+    if pos == 0 {
+        ("", body)
+    } else {
+        let adv = &body[..pos];
+        let rest = body[pos..].trim_start_matches([' ', '\t']);
+        (adv, rest)
+    }
+}
+
+/// Scans an ad-hoc `/regex/` body starting immediately after the opening `/` at
+/// `body_start` within `limit`, returning `Some((body_end, close_end))`.
+/// Respects `\\`, `\/`, Raku `'...'` / `"..."` string literals, and `<[...]>` char classes.
+fn scan_ad_hoc_regex_body(contents: &str, body_start: usize, limit: usize) -> Option<(usize, usize)> {
+    let bytes = contents.as_bytes();
+    let mut pos = body_start;
+    let mut in_char_class = false;
+    while pos < limit {
+        let b = bytes[pos];
+        if b == b'\\' {
+            pos = (pos + 1).min(limit);
+            if pos < limit {
+                pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+        if in_char_class {
+            if b == b']' {
+                in_char_class = false;
+            }
+            pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            pos += 1;
+            let mut closed = false;
+            while pos < limit {
+                if bytes[pos] == b'\\' {
+                    pos = (pos + 1).min(limit);
+                    if pos < limit {
+                        pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+                    }
+                } else if bytes[pos] == q {
+                    pos += 1;
+                    closed = true;
+                    break;
+                } else {
+                    pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+                }
+            }
+            if !closed {
                 return None;
             }
-            prefix_len = j;
+            continue;
         }
+        if b == b'<'
+            && ((pos + 1 < limit && bytes[pos + 1] == b'[')
+                || (pos + 2 < limit && bytes[pos + 1] == b'-' && bytes[pos + 2] == b'['))
+        {
+            in_char_class = true;
+            pos += if bytes[pos + 1] == b'-' { 3 } else { 2 };
+            continue;
+        }
+        if b == b'/' {
+            return Some((pos, pos + 1));
+        }
+        if b == b'\n' {
+            // Ad-hoc `/.../` literals do not silently swallow entire files on typo.
+            return None;
+        }
+        pos += contents[pos..limit].chars().next().unwrap().len_utf8();
     }
+    None
+}
 
-    if prefix_len >= bytes.len() {
+/// Scans a `grammar` rule body starting at `{` (supporting both balanced `{ ... }`
+/// and custom `{=...={ ... }=...=}`), respecting Raku `'...'` / `"..."` literals,
+/// `<[...]>` char classes, and `\\` escapes so `'{'` / `'}'` inside regex literals
+/// never miscount brace depth.
+fn scan_grammar_brace_body(
+    contents: &str,
+    open_pos: usize,
+    limit: usize,
+) -> Option<(usize, usize, usize)> {
+    let bytes = contents.as_bytes();
+    if open_pos >= limit || bytes[open_pos] != b'{' {
+        return None;
+    }
+    // Support optional custom `{=...={ ... }=...=}` delimiters too.
+    let mut eq_scan = open_pos + 1;
+    let mut eq_count = 0usize;
+    while eq_scan < limit && bytes[eq_scan] == b'=' {
+        eq_count += 1;
+        eq_scan += 1;
+    }
+    if eq_count >= 1 && eq_scan < limit && bytes[eq_scan] == b'{' {
+        let mut body_start = eq_scan + 1;
+        let close_len = eq_count + 2;
+        let mut i = body_start;
+        while i + close_len <= limit {
+            if bytes[i] == b'}'
+                && bytes[i + close_len - 1] == b'}'
+                && bytes[i + 1..i + 1 + eq_count].iter().all(|&b| b == b'=')
+            {
+                if body_start < i {
+                    if contents[body_start..i].starts_with("\r\n") {
+                        body_start += 2;
+                    } else if bytes[body_start] == b'\n' {
+                        body_start += 1;
+                    }
+                }
+                return Some((body_start, i, i + close_len));
+            }
+            i += contents[i..limit].chars().next().unwrap().len_utf8();
+        }
         return None;
     }
 
-    match bytes[prefix_len] {
-        b'{' => {
-            // Check for `{=...={` custom delimiter (`eq_count >= 1`).
-            let mut i = prefix_len + 1;
-            let mut eq_count = 0usize;
-            while i < bytes.len() && bytes[i] == b'=' {
-                eq_count += 1;
-                i += 1;
+    let body_start = open_pos + 1;
+    let mut pos = body_start;
+    let mut depth = 1usize;
+    let mut in_char_class = false;
+    while pos < limit {
+        let b = bytes[pos];
+        if b == b'\\' {
+            pos = (pos + 1).min(limit);
+            if pos < limit {
+                pos += contents[pos..limit].chars().next().unwrap().len_utf8();
             }
-            if eq_count >= 1 && i < bytes.len() && bytes[i] == b'{' {
-                Some(QuoteOpen {
-                    kind,
-                    delim: QuoteDelim::CustomBrace { eq_count },
-                    open_len: i + 1,
-                    close_len: eq_count + 2,
-                })
-            } else {
-                Some(QuoteOpen {
-                    kind,
-                    delim: QuoteDelim::Balanced {
-                        open: b'{',
-                        close: b'}',
-                    },
-                    open_len: prefix_len + 1,
-                    close_len: 1,
-                })
-            }
+            continue;
         }
-        b'(' => Some(QuoteOpen {
-            kind,
-            delim: QuoteDelim::Balanced {
-                open: b'(',
-                close: b')',
-            },
-            open_len: prefix_len + 1,
-            close_len: 1,
-        }),
-        b'<' => Some(QuoteOpen {
-            kind,
-            delim: QuoteDelim::Balanced {
-                open: b'<',
-                close: b'>',
-            },
-            open_len: prefix_len + 1,
-            close_len: 1,
-        }),
-        _ => None,
+        if in_char_class {
+            if b == b']' {
+                in_char_class = false;
+            }
+            pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            pos += 1;
+            let mut closed = false;
+            while pos < limit {
+                if bytes[pos] == b'\\' {
+                    pos = (pos + 1).min(limit);
+                    if pos < limit {
+                        pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+                    }
+                } else if bytes[pos] == q {
+                    pos += 1;
+                    closed = true;
+                    break;
+                } else {
+                    pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+                }
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        if b == b'<'
+            && ((pos + 1 < limit && bytes[pos + 1] == b'[')
+                || (pos + 2 < limit && bytes[pos + 1] == b'-' && bytes[pos + 2] == b'['))
+        {
+            in_char_class = true;
+            pos += if bytes[pos + 1] == b'-' { 3 } else { 2 };
+            continue;
+        }
+        if b == b'#' {
+            // Raku `#` comment to end of line inside regex body.
+            while pos < limit && bytes[pos] != b'\n' {
+                pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+            pos += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((body_start, pos, pos + 1));
+            }
+            pos += 1;
+        } else {
+            pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+        }
     }
+    None
 }
 
-/// Scans `contents[splice_start..limit]` starting at `#{` (supporting both
-/// `#{expr}` and custom-delimiter `#{= expr =}` / `#{== expr ==}`), returning
-const MAX_INTERP_SCAN_DEPTH: usize = 32;
-
-/// Returns `true` iff byte offset `start` sits at a valid word boundary where
-/// a Raku quote prefix (`q{...}`, `q(...)`, `q<...>`, `qq{...}`, `rx{...}`,
-/// etc.) may legally begin (never mid-identifier such as `xq(x)`, `my-q(x)`,
-/// or `kv-rx{...}`).
-fn is_raku_quote_boundary(contents: &str, start: usize) -> bool {
-    if start == 0 {
-        return true;
-    }
-    match contents[..start].chars().next_back() {
-        Some(prev) => !(prev.is_alphanumeric() || prev == '_' || prev == '-'),
-        None => true,
-    }
-}
-
+/// Scans `contents[splice_start..limit]` starting at `${` (supporting both
+/// `${expr}` and custom-delimiter `${= expr =}` / `${== expr ==}`), returning
 /// `Ok((expr_start, expr_end, after_close))` or `Err((eq_count, open_len))`.
 pub fn find_interpolation_close(
     contents: &str,
@@ -1533,8 +1973,6 @@ fn find_interpolation_close_inner(
     if eq_count == 0 {
         let mut cur = expr_start;
         let mut depth = 1usize;
-        let mut in_str = false;
-        let mut str_esc = false;
         let mut in_comment = false;
 
         while cur < limit && depth > 0 {
@@ -1544,50 +1982,36 @@ fn find_interpolation_close_inner(
                 if c == '\n' {
                     in_comment = false;
                 }
-            } else if in_str {
-                if str_esc {
-                    str_esc = false;
-                } else if c == '\\' {
-                    str_esc = true;
-                } else if c == '#' && cur + 1 < limit && bytes[cur + 1] == b'{' {
-                    let (_, _, after_close) =
-                        find_interpolation_close_inner(contents, cur, limit, rec_depth + 1)?;
-                    cur = after_close;
-                    continue;
-                } else if c == '"' {
-                    in_str = false;
-                }
-            } else if is_raku_quote_boundary(contents, cur)
-                && match_raku_quote_open(&contents[cur..limit]).is_some()
-            {
-                let nested_open = match_raku_quote_open(&contents[cur..limit]).unwrap();
-                if let Some((_, close_end)) = find_raku_quote_close_inner(
-                    contents,
-                    cur + nested_open.open_len,
-                    limit,
-                    nested_open,
-                    rec_depth + 1,
-                ) {
-                    cur = close_end;
-                    continue;
-                } else {
-                    return Err((0, 2));
-                }
-            } else {
-                match c {
-                    '"' => in_str = true,
-                    '\'' => match scan_single_quoted_string_end(contents, cur, limit) {
-                        Some(end_off) => {
-                            cur = end_off;
-                            continue;
-                        }
-                        None => return Err((0, 2)),
-                    },
-                    ';' => in_comment = true,
-                    '{' => depth += 1,
-                    '}' => depth -= 1,
-                    _ => {}
-                }
+                cur += cl;
+                continue;
+            }
+            match c {
+                '"' => match scan_double_quoted_string_end_inner(contents, cur, limit, rec_depth + 1)
+                {
+                    Some(end_off) => {
+                        cur = end_off;
+                        continue;
+                    }
+                    None => return Err((0, 2)),
+                },
+                '\'' => match scan_single_quoted_string_end(contents, cur, limit) {
+                    Some(end_off) => {
+                        cur = end_off;
+                        continue;
+                    }
+                    None => return Err((0, 2)),
+                },
+                '`' => match scan_backtick_end_inner(contents, cur, limit, rec_depth + 1) {
+                    Some(end_off) => {
+                        cur = end_off;
+                        continue;
+                    }
+                    None => return Err((0, 2)),
+                },
+                ';' => in_comment = true,
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
             }
             cur += cl;
         }
@@ -1597,8 +2021,6 @@ fn find_interpolation_close_inner(
         Ok((expr_start, cur - 1, cur))
     } else {
         let mut cur = expr_start;
-        let mut in_str = false;
-        let mut str_esc = false;
         let mut in_comment = false;
         while cur < limit {
             if in_comment {
@@ -1609,42 +2031,6 @@ fn find_interpolation_close_inner(
                 }
                 continue;
             }
-            if in_str {
-                let c = contents[cur..limit].chars().next().unwrap();
-                if str_esc {
-                    str_esc = false;
-                    cur += c.len_utf8();
-                } else if c == '\\' {
-                    str_esc = true;
-                    cur += c.len_utf8();
-                } else if c == '#' && cur + 1 < limit && bytes[cur + 1] == b'{' {
-                    let (_, _, after_close) =
-                        find_interpolation_close_inner(contents, cur, limit, rec_depth + 1)?;
-                    cur = after_close;
-                } else if c == '"' {
-                    in_str = false;
-                    cur += c.len_utf8();
-                } else {
-                    cur += c.len_utf8();
-                }
-                continue;
-            }
-            if is_raku_quote_boundary(contents, cur) {
-                if let Some(nested_open) = match_raku_quote_open(&contents[cur..limit]) {
-                    if let Some((_, close_end)) = find_raku_quote_close_inner(
-                        contents,
-                        cur + nested_open.open_len,
-                        limit,
-                        nested_open,
-                        rec_depth + 1,
-                    ) {
-                        cur = close_end;
-                        continue;
-                    } else {
-                        return Err((eq_count, 2 + eq_count));
-                    }
-                }
-            }
             if cur + eq_count < limit
                 && bytes[cur..cur + eq_count].iter().all(|&b| b == b'=')
                 && bytes[cur + eq_count] == b'}'
@@ -1653,8 +2039,22 @@ fn find_interpolation_close_inner(
             }
             let c = contents[cur..limit].chars().next().unwrap();
             match c {
-                '"' => in_str = true,
+                '"' => match scan_double_quoted_string_end_inner(contents, cur, limit, rec_depth + 1)
+                {
+                    Some(end_off) => {
+                        cur = end_off;
+                        continue;
+                    }
+                    None => return Err((eq_count, 2 + eq_count)),
+                },
                 '\'' => match scan_single_quoted_string_end(contents, cur, limit) {
+                    Some(end_off) => {
+                        cur = end_off;
+                        continue;
+                    }
+                    None => return Err((eq_count, 2 + eq_count)),
+                },
+                '`' => match scan_backtick_end_inner(contents, cur, limit, rec_depth + 1) {
                     Some(end_off) => {
                         cur = end_off;
                         continue;
@@ -1670,14 +2070,22 @@ fn find_interpolation_close_inner(
     }
 }
 
-/// Scans a Raku-style single-quoted string literal (`'...'`, verbatim except
-/// `\'` and `\\`, zero interpolation) starting at byte offset `start` (which
-/// must point to `'`) within `limit`, returning the byte offset immediately
-/// after the closing `'` or `None` if unterminated.
+/// Scans a single-quoted (`'...'`) or multi-quote verbatim (`'''...'''`, `N >= 3`)
+/// string literal starting at byte offset `start` within `limit`, returning the
+/// byte offset immediately after the closing quote(s) or `None` if unterminated.
 pub fn scan_single_quoted_string_end(contents: &str, start: usize, limit: usize) -> Option<usize> {
     let bytes = contents.as_bytes();
     if start >= limit || bytes[start] != b'\'' {
         return None;
+    }
+    let qcount = count_leading_byte(&contents[start..limit], b'\'');
+    if qcount >= 3 {
+        let (_, close_end) =
+            find_multi_quote_close(contents, start + qcount, limit, b'\'', qcount, false)?;
+        return Some(close_end);
+    }
+    if qcount == 2 {
+        return Some(start + 2);
     }
     let mut pos = start + 1;
     while pos < limit {
@@ -1699,203 +2107,143 @@ pub fn scan_single_quoted_string_end(contents: &str, start: usize, limit: usize)
     None
 }
 
-/// Finds the closing delimiter of a Raku-style quote starting at `body_start`
-/// within `limit`, returning `Some((body_end, close_end))`.
-pub fn find_raku_quote_close(
-    contents: &str,
-    body_start: usize,
-    limit: usize,
-    open: QuoteOpen,
-) -> Option<(usize, usize)> {
-    find_raku_quote_close_inner(contents, body_start, limit, open, 0)
+/// Scans a double-quoted (`"..."`) or multi-quote interpolated (`"""..."""`, `N >= 3`)
+/// string literal starting at `start` within `limit` (skipping nested `${...}`),
+/// returning the byte offset immediately after the closing quote(s) or `None`.
+pub fn scan_double_quoted_string_end(contents: &str, start: usize, limit: usize) -> Option<usize> {
+    scan_double_quoted_string_end_inner(contents, start, limit, 0)
 }
 
-fn find_raku_quote_close_inner(
+fn scan_double_quoted_string_end_inner(
     contents: &str,
-    body_start: usize,
+    start: usize,
     limit: usize,
-    open: QuoteOpen,
     rec_depth: usize,
-) -> Option<(usize, usize)> {
+) -> Option<usize> {
     if rec_depth >= MAX_INTERP_SCAN_DEPTH {
         return None;
     }
     let bytes = contents.as_bytes();
-    let interp = open.kind.is_interpolated();
-    match open.delim {
-        QuoteDelim::CustomBrace { eq_count } => {
-            let close_len = eq_count + 2;
-            let mut i = body_start;
-            while i < limit {
-                if interp {
-                    if bytes[i] == b'\\' {
-                        i = (i + 1).min(limit);
-                        if i < limit {
-                            i += contents[i..limit].chars().next().unwrap().len_utf8();
-                        }
-                        continue;
-                    }
-                    if bytes[i] == b'#' && i + 1 < limit && bytes[i + 1] == b'{' {
-                        let (_, _, after_close) =
-                            find_interpolation_close_inner(contents, i, limit, rec_depth + 1)
-                                .ok()?;
-                        i = after_close;
-                        continue;
-                    }
-                }
-                if i + close_len <= limit
-                    && bytes[i] == b'}'
-                    && bytes[i + close_len - 1] == b'}'
-                    && bytes[i + 1..i + 1 + eq_count].iter().all(|&b| b == b'=')
-                {
-                    return Some((i, i + close_len));
-                }
-                i += contents[i..limit].chars().next().unwrap().len_utf8();
-            }
-            None
-        }
-        QuoteDelim::Balanced { open: ob, close: cb } => {
-            let mut depth = 1usize;
-            let mut i = body_start;
-            while i < limit {
-                let b = bytes[i];
-                if interp {
-                    if b == b'\\' {
-                        i = (i + 1).min(limit);
-                        if i < limit {
-                            i += contents[i..limit].chars().next().unwrap().len_utf8();
-                        }
-                        continue;
-                    }
-                    if b == b'#' && i + 1 < limit && bytes[i + 1] == b'{' {
-                        let (_, _, after_close) =
-                            find_interpolation_close_inner(contents, i, limit, rec_depth + 1)
-                                .ok()?;
-                        i = after_close;
-                        continue;
-                    }
-                }
-                if b == ob {
-                    depth += 1;
-                    i += 1;
-                } else if b == cb {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((i, i + 1));
-                    }
-                    i += 1;
-                } else {
-                    i += contents[i..limit].chars().next().unwrap().len_utf8();
-                }
-            }
-            None
-        }
-    }
-}
-
-/// Shared single-source-of-truth scanner for `doctest.rs` and `kk repl`:
-/// if `src[start..]` begins a Raku quote (`q{...}`, `q{={...}=}`, `qq{...}`,
-/// `qx{...}`, `qqx{...}`, `rx{...}`, `q(...)`, `q<...>`) or heredoc
-/// (`q:to/DELIM/`, `qq:to/DELIM/`), returns `Some(Some(end_offset))` when
-/// properly closed or `Some(None)` when opened but not yet closed; returns
-/// `None` otherwise.
-pub fn scan_raku_quote_span(src: &str, start: usize) -> Option<Option<usize>> {
-    if !is_raku_quote_boundary(src, start) {
+    if start >= limit || bytes[start] != b'"' {
         return None;
     }
-    let rest = &src[start..];
-    for (prefix, interp) in [("qq:to/", true), ("q:to/", false)] {
-        if rest.starts_with(prefix) {
-            let after = &rest[prefix.len()..];
-            let slash_off = after.find('/')?;
-            let delim = &after[..slash_off];
-            if delim.is_empty() || delim.contains('\n') || delim.chars().any(char::is_whitespace) {
-                return None;
-            }
-            let header_end = prefix.len() + slash_off + 1;
-            let nl_off = match rest[header_end..].find('\n') {
-                Some(off) => off,
-                None => return Some(None),
-            };
-            let body_start = header_end + nl_off + 1;
-            let bytes = rest.as_bytes();
-            let mut pos = body_start;
-            let mut at_line_start = true;
-            while pos <= bytes.len() {
-                if at_line_start {
-                    let line_start = pos;
-                    let (line_end, next_pos) = match rest[line_start..].find('\n') {
-                        Some(off) => (line_start + off, line_start + off + 1),
-                        None => (rest.len(), rest.len()),
-                    };
-                    let raw_line = rest[line_start..line_end]
-                        .strip_suffix('\r')
-                        .unwrap_or(&rest[line_start..line_end]);
-                    if raw_line.trim() == delim {
-                        return Some(Some(start + next_pos));
-                    }
-                    at_line_start = false;
-                }
-                if pos >= bytes.len() {
-                    break;
-                }
-                if interp {
-                    if bytes[pos] == b'\\' {
-                        pos = (pos + 1).min(bytes.len());
-                        if pos < bytes.len() {
-                            let c = rest[pos..].chars().next().unwrap();
-                            if c == '\n' {
-                                at_line_start = true;
-                            }
-                            pos += c.len_utf8();
-                        }
-                        continue;
-                    }
-                    if bytes[pos] == b'#' && pos + 1 < bytes.len() && bytes[pos + 1] == b'{' {
-                        match find_interpolation_close(rest, pos, rest.len()) {
-                            Ok((_, _, after_close)) => {
-                                pos = after_close;
-                                continue;
-                            }
-                            Err(_) => return Some(None),
-                        }
-                    }
-                }
-                if bytes[pos] == b'\n' {
-                    pos += 1;
-                    at_line_start = true;
-                } else {
-                    pos += rest[pos..].chars().next().unwrap().len_utf8();
+    let qcount = count_leading_byte(&contents[start..limit], b'"');
+    if qcount >= 3 {
+        let (_, close_end) = find_multi_quote_close_inner(
+            contents,
+            start + qcount,
+            limit,
+            b'"',
+            qcount,
+            true,
+            rec_depth + 1,
+        )?;
+        return Some(close_end);
+    }
+    if qcount == 2 {
+        return Some(start + 2);
+    }
+    let mut pos = start + 1;
+    while pos < limit {
+        match bytes[pos] {
+            b'\\' => {
+                pos = (pos + 1).min(limit);
+                if pos < limit {
+                    pos += contents[pos..limit].chars().next().unwrap().len_utf8();
                 }
             }
-            return Some(None);
+            b'$' if pos + 1 < limit && bytes[pos + 1] == b'{' => {
+                let (_, _, after) =
+                    find_interpolation_close_inner(contents, pos, limit, rec_depth + 1).ok()?;
+                pos = after;
+            }
+            b'"' => return Some(pos + 1),
+            _ => {
+                pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+            }
         }
     }
-
-    if let Some(open) = match_raku_quote_open(rest) {
-        return match find_raku_quote_close(src, start + open.open_len, src.len(), open) {
-            Some((_, close_end)) => Some(Some(close_end)),
-            None => Some(None),
-        };
-    }
-
     None
 }
 
-fn strip_heredoc_indent<'a>(body_line: &'a str, indent: &str) -> &'a str {
-    if let Some(stripped) = body_line.strip_prefix(indent) {
-        stripped
-    } else {
-        let mut matched = 0;
-        for (a, b) in body_line.bytes().zip(indent.bytes()) {
-            if a == b {
-                matched += 1;
-            } else {
-                break;
+/// Scans a shell-free backtick command `` `...` `` starting at `start` within `limit`,
+/// returning the byte offset immediately after the closing `` ` `` or `None`.
+pub fn scan_backtick_end(contents: &str, start: usize, limit: usize) -> Option<usize> {
+    scan_backtick_end_inner(contents, start, limit, 0)
+}
+
+fn scan_backtick_end_inner(
+    contents: &str,
+    start: usize,
+    limit: usize,
+    rec_depth: usize,
+) -> Option<usize> {
+    if rec_depth >= MAX_INTERP_SCAN_DEPTH {
+        return None;
+    }
+    let bytes = contents.as_bytes();
+    if start >= limit || bytes[start] != b'`' {
+        return None;
+    }
+    let mut pos = start + 1;
+    while pos < limit {
+        match bytes[pos] {
+            b'\\' => {
+                pos = (pos + 1).min(limit);
+                if pos < limit {
+                    pos += contents[pos..limit].chars().next().unwrap().len_utf8();
+                }
+            }
+            b'\'' => {
+                pos = scan_single_quoted_string_end(contents, pos, limit)?;
+            }
+            b'"' => {
+                pos = scan_double_quoted_string_end_inner(contents, pos, limit, rec_depth + 1)?;
+            }
+            b'$' if pos + 1 < limit && bytes[pos + 1] == b'{' => {
+                let (_, _, after) =
+                    find_interpolation_close_inner(contents, pos, limit, rec_depth + 1).ok()?;
+                pos = after;
+            }
+            b'`' => return Some(pos + 1),
+            _ => {
+                pos += contents[pos..limit].chars().next().unwrap().len_utf8();
             }
         }
-        &body_line[matched..]
     }
+    None
+}
+
+/// Shared scanner helper for `format.rs`, `doctest.rs`, and `repl.rs`:
+/// if `src[start..]` begins an ad-hoc `/regex/` literal (following the Ruby
+/// whitespace rule), returns `Some(Some(end_offset))` if closed or `Some(None)`
+/// if unclosed; returns `None` if `/` is division/operator.
+pub fn scan_ad_hoc_regex_span(src: &str, start: usize) -> Option<Option<usize>> {
+    let bytes = src.as_bytes();
+    if start >= bytes.len() || bytes[start] != b'/' {
+        return None;
+    }
+    let after = src[start + 1..].chars().next()?;
+    if after.is_whitespace() || after == ';' || after == '/' {
+        return None;
+    }
+    if start > 0 {
+        let prev = bytes[start - 1];
+        if !(prev.is_ascii_whitespace() || matches!(prev, b'(' | b'[' | b'{' | b',' | b';' | b'=' | b'|' | b'>')) {
+            return None;
+        }
+    }
+    match scan_ad_hoc_regex_body(src, start + 1, src.len()) {
+        Some((_, close_end)) => Some(Some(close_end)),
+        None => Some(None),
+    }
+}
+
+/// Shared scanner helper for `format.rs`, `doctest.rs`, and `repl.rs`:
+/// scans a `{ ... }` grammar rule body starting at `{` (at `open_pos`), returning
+/// `Some(close_end)` or `None` if unclosed.
+pub fn scan_grammar_rule_body_end(src: &str, open_pos: usize) -> Option<usize> {
+    scan_grammar_brace_body(src, open_pos, src.len()).map(|(_, _, close_end)| close_end)
 }
 
 #[cfg(test)]
@@ -1904,9 +2252,6 @@ mod test {
 
     use super::*;
     use crate::common::lit::Lit;
-
-    // NOTE: lexing individual tokens is tested in
-    // pipeline::token
 
     proptest! {
         #[test]
@@ -1922,7 +2267,7 @@ mod test {
         }
 
         #[test]
-        fn operators(s in "[!$%&*+,-./:<=>?@^|~]+") {
+        fn operators(s in "[!$%&*+\\-.:<=>?@^|~]+") {
             let result = Lexer::lex(Source::source(&s));
             prop_assert!(result.is_ok());
             if let Token::Op(op) = &result.unwrap().item[0].item {
@@ -2002,5 +2347,38 @@ mod test {
     #[test]
     fn new_empty() {
         Lexer::lex(Source::source("")).unwrap();
+    }
+
+    #[test]
+    fn v2_keywords_strings_regexes_and_freed_idents() {
+        // Keywords vs `::` and `:=`
+        let toks = Lexer::lex(Source::source(":host :exit-code :: :=")).unwrap().item;
+        assert_eq!(toks[0].item, Token::Lit(Lit::Keyword("host".into())));
+        assert_eq!(toks[1].item, Token::Lit(Lit::Keyword("exit-code".into())));
+        assert_eq!(toks[2].item, Token::Op("::".into()));
+        assert_eq!(toks[3].item, Token::Op(":=".into()));
+
+        // Freed identifiers `q`, `qq`, `qx`, `rx`
+        let ids = Lexer::lex(Source::source("q qq qx qqx rx")).unwrap().item;
+        assert_eq!(ids[0].item, Token::Iden("q".into()));
+        assert_eq!(ids[1].item, Token::Iden("qq".into()));
+        assert_eq!(ids[2].item, Token::Iden("qx".into()));
+        assert_eq!(ids[3].item, Token::Iden("qqx".into()));
+        assert_eq!(ids[4].item, Token::Iden("rx".into()));
+
+        // Multi-quote dedenting verbatim and interpolated strings
+        let mq = Lexer::lex(Source::source("'''\n  hello\n    world\n  '''")).unwrap().item;
+        assert_eq!(mq[0].item, Token::Lit(Lit::String("hello\n  world".into())));
+
+        let bare_dollar = Lexer::lex(Source::source("\"$5 \\${x} #free\"")).unwrap().item;
+        assert_eq!(bare_dollar[0].item, Token::Lit(Lit::String("$5 ${x} #free".into())));
+
+        // Ruby whitespace rule: division vs ad-hoc regex
+        let div = Lexer::lex(Source::source("a / b")).unwrap().item;
+        assert_eq!(div[1].item, Token::Op("/".into()));
+        let compact_div = Lexer::lex(Source::source("10/2")).unwrap().item;
+        assert_eq!(compact_div[1].item, Token::Op("/".into()));
+        let rx = Lexer::lex(Source::source("r = /:i '/nix/store/' \\w+/")).unwrap().item;
+        assert!(matches!(rx[2].item, Token::Lit(Lit::Regex(_))));
     }
 }

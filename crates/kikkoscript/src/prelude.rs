@@ -113,20 +113,42 @@ fn tokens_reference_std_submod(tokens: &Spanned<Tokens>, submod: &str) -> bool {
 }
 
 pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
+    let uses_os_type_or_effect = tokens.item.iter().any(|t| {
+        matches!(
+            &t.item,
+            Token::Label(l)
+                if matches!(
+                    l.as_str(),
+                    "Exec-Proc"
+                        | "Proc-Req"
+                        | "Proc-Output"
+                        | "Proc-Error"
+                        | "Fs-Stat"
+                        | "Os-Uid-Info"
+                        | "Mktemp-Dir"
+                        | "Dir-Path"
+                        | "Dir-Write-Req"
+                        | "Dir-Mode-Req"
+                )
+        )
+    });
     StdNeeds {
         concurrency: tokens_reference_std_submod(tokens, "concurrency"),
         json: tokens_reference_std_submod(tokens, "json"),
         par: tokens_reference_std_submod(tokens, "par"),
-        os: tokens_reference_std_submod(tokens, "os"),
+        os: tokens_reference_std_submod(tokens, "os") || uses_os_type_or_effect,
     }
 }
 
 fn module_std_needs(module: &Module) -> StdNeeds {
+    let contents = &module.source().contents;
     let mut needs = StdNeeds {
-        concurrency: module.source().contents.contains("std.concurrency"),
-        json: module.source().contents.contains("std.json"),
-        par: module.source().contents.contains("std.par"),
-        os: module.source().contents.contains("std.os"),
+        concurrency: contents.contains("std.concurrency"),
+        json: contents.contains("std.json"),
+        par: contents.contains("std.par"),
+        os: contents.contains("std.os")
+            || contents.contains('`')
+            || contents.contains("Exec-Proc"),
     };
     for child in module.children() {
         let c = module_std_needs(child);
@@ -140,17 +162,17 @@ fn module_std_needs(module: &Module) -> StdNeeds {
 
 /// Splits a `std_*.kk` source into `(top_level_prefix, inner_std_mod_body)` so
 /// multiple lazily requested `std.*` submodules combine cleanly inside a single
-/// `std = mod { ... }` record with full `nested_module_schemes` support.
+/// `std = mod do ... end` record with full `nested_module_schemes` support.
 fn split_std_mod_source(src: &str) -> (&str, &str) {
-    let marker = "std = mod {";
+    let marker = "std = mod do";
     let start = src
         .find(marker)
-        .expect("built-in std module must declare `std = mod { ... }`");
+        .expect("built-in std module must declare `std = mod do ... end`");
     let prefix = &src[..start];
     let after_open = &src[start + marker.len()..];
     let end = after_open
-        .rfind('}')
-        .expect("built-in std module must close `std = mod { ... }`");
+        .rfind("\nend")
+        .expect("built-in std module must close `std = mod do ... end`");
     (prefix, &after_open[..end])
 }
 
@@ -191,9 +213,9 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     }
     let mut combined = String::with_capacity(prefixes.len() + bodies.len() + 32);
     combined.push_str(&prefixes);
-    combined.push_str("\nstd = mod {\n");
+    combined.push_str("\nstd = mod do\n");
     combined.push_str(&bodies);
-    combined.push_str("\n}\n");
+    combined.push_str("\nend\n");
     Source::named(&combined, "<std>")
 }
 

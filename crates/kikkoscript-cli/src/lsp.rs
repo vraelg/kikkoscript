@@ -1121,7 +1121,7 @@ mod tests {
             .and_then(Json::as_str)
             .expect("hover value");
         assert!(
-            hover_val.contains("double: Int -> Int"),
+            hover_val.contains("double :: Int -> Int"),
             "unexpected hover:\n{}",
             hover_val
         );
@@ -1178,7 +1178,7 @@ mod tests {
 
     #[test]
     fn lsp_condition_hover_and_completion_for_contract_failed_and_builtins() {
-        let doc = "type Zip = String where rx{ ^ \\d ** 5 $ }\nrecovered = {\n    on-raise err {\n        | Contract-Failed { contract } -> err.restart (Use-Value '00000')\n    }\n    z: Zip = 'bad'\n    z\n}\n";
+        let doc = "type Zip = String where /^ \\d ** 5 $/\nrecovered = do\n    on-raise err do\n        | Contract-Failed info -> err.restart (Use-Value '00000')\n    end\n    z :: Zip = 'bad'\n    z\nend\n";
         let escaped_doc = doc
             .replace('\\', "\\\\")
             .replace('\n', "\\n")
@@ -1196,9 +1196,9 @@ mod tests {
         input.push_str(&frame(
             r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":12}}}"#,
         ));
-        // Hover over `Use-Value` on line 3, col 58.
+        // Hover over `Use-Value` on line 3, col 50.
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":58}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":50}}}"#,
         ));
         // Completion at `Contract-` (line 3, col 19) -> suggests `Contract-Failed`.
         input.push_str(&frame(
@@ -1290,26 +1290,27 @@ mod tests {
     fn lsp_expanded_definitions_signature_help_and_doc_hovers() {
         let doc = concat!(
             ";;; Renderable trait.\n",                                      // line 0
-            "trait Show a = { show: a -> String }\n",                       // line 1
+            "trait Show a = do show :: a -> String end\n",                  // line 1
             ";;; Validated TCP port.\n",                                    // line 2
             "type Port = Int where n -> n >= 1 and n <= 65535\n",           // line 3
-            "impl Show for Port {\n",                                       // line 4
+            "impl Show for Port do\n",                                      // line 4
             "    show = p -> to-string p\n",                                // line 5
-            "}\n",                                                          // line 6
-            "net = mod {\n",                                                // line 7
+            "end\n",                                                        // line 6
+            "net = mod do\n",                                               // line 7
             "    ;;; Builds a port.\n",                                     // line 8
-            "    make: (Int -> Port / <Condition>) = n -> n\n",             // line 9
-            "}\n",                                                          // line 10
+            "    make :: (Int -> Port / <Condition>) = n -> n\n",           // line 9
+            "end\n",                                                        // line 10
             "use net.{ make }\n",                                           // line 11
             "pair-add = (a, b) -> a + b\n",                                 // line 12
             "p1 = net.make 8080\n",                                         // line 13
             "p2 = make 443\n",                                              // line 14
             "mut counter = 0\n",                                            // line 15
             "counter := counter + 1\n",                                     // line 16
-            "whole @ { host, .. } = { host: 'db', port: 5432 }\n",          // line 17
-            "seen = whole.host\n",                                          // line 18
-            "total = reduce (acc x -> acc + x) 0 [1, 2, 3]\n",              // line 19
-            "sum2 = pair-add (10, 20)\n",                                   // line 20
+            "record Db = { host :: String, port :: Int }\n",                // line 17
+            "whole @ Db { host, .. } = Db { host = 'db', port = 5432 }\n",  // line 18
+            "seen = whole.host\n",                                          // line 19
+            "total = reduce (acc x -> acc + x) 0 [1, 2, 3]\n",              // line 20
+            "sum2 = pair-add (10, 20)\n",                                   // line 21
         );
         let escaped_doc = doc
             .replace('\\', "\\\\")
@@ -1344,25 +1345,25 @@ mod tests {
         input.push_str(&frame(
             r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":16,"character":2}}}"#,
         ));
-        // id 7: definition on `whole` in `seen = whole.host` (line 18, col 9) -> line 17
+        // id 7: definition on `whole` in `seen = whole.host` (line 19, col 9) -> line 18
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":18,"character":9}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":19,"character":9}}}"#,
         ));
         // id 8: hover on `make` in `p1 = net.make 8080` (line 13, col 11) -> includes `;;` doc
         input.push_str(&frame(
             r#"{"jsonrpc":"2.0","id":8,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":13,"character":11}}}"#,
         ));
-        // id 9: signatureHelp on `total = reduce (acc x -> acc + x) 0 [1, 2, 3]` at `0` (line 19, col 35) -> activeParameter 1
+        // id 9: signatureHelp on `total = reduce (acc x -> acc + x) 0 [1, 2, 3]` at `0` (line 20, col 35) -> activeParameter 1
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":9,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":19,"character":35}}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":20,"character":35}}}"#,
         ));
         // id 10: signatureHelp on `p1 = net.make 8080` at `8080` (line 13, col 16) -> net.make + doc
         input.push_str(&frame(
             r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":13,"character":16}}}"#,
         ));
-        // id 11: signatureHelp on `sum2 = pair-add (10, 20)` at `20` (line 20, col 22) -> tuple activeParameter 1
+        // id 11: signatureHelp on `sum2 = pair-add (10, 20)` at `20` (line 21, col 22) -> tuple activeParameter 1
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":20,"character":22}}}"#,
+            r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":21,"character":22}}}"#,
         ));
         // id 12: documentSymbol includes nested `children` under `net`
         input.push_str(&frame(
@@ -1409,7 +1410,7 @@ mod tests {
         assert_eq!(def_line(&msgs[4]), 1, "impl trait `Show` should jump to line 1");
         assert_eq!(def_line(&msgs[5]), 3, "impl target `Port` should jump to line 3");
         assert_eq!(def_line(&msgs[6]), 15, "`:=` LHS `counter` should jump to line 15");
-        assert_eq!(def_line(&msgs[7]), 17, "`@` alias `whole` should jump to line 17");
+        assert_eq!(def_line(&msgs[7]), 18, "`@` alias `whole` should jump to line 18");
 
         // 8: hover on `net.make` includes attached `;;` doc comment
         let hover_val = msgs[8]
@@ -1442,7 +1443,7 @@ mod tests {
             .and_then(|s| s.get("label"))
             .and_then(Json::as_str)
             .unwrap_or("");
-        assert!(reduce_label.starts_with("reduce:"), "got {}", reduce_label);
+        assert!(reduce_label.starts_with("reduce ::"), "got {}", reduce_label);
 
         // 10: signatureHelp on `net.make` includes doc comment
         let net_sig_doc = msgs[10]

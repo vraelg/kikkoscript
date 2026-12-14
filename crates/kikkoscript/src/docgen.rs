@@ -247,15 +247,15 @@ fn format_symbol_code_block(sym: &DocumentSymbolInfo, display_name: &str) -> Str
             .unwrap_or_else(|| format!("{} {}", kind_label(sym.kind).to_ascii_lowercase(), display_name)),
         DocumentSymbolKind::Macro => format!("macro {}", display_name),
         DocumentSymbolKind::Effect => match &sym.detail {
-            Some(sig) => format!("effect {}\n{}: {}", display_name, display_name, sig),
+            Some(sig) => format!("effect {}\n{} :: {}", display_name, display_name, sig),
             None => format!("effect {}", display_name),
         },
         DocumentSymbolKind::Module => match &sym.detail {
-            Some(sig) => format!("{}: {}", display_name, sig),
-            None => format!("{} = mod {{ ... }}", display_name),
+            Some(sig) => format!("{} :: {}", display_name, sig),
+            None => format!("{} = mod do ... end", display_name),
         },
         DocumentSymbolKind::Function | DocumentSymbolKind::Variable => match &sym.detail {
-            Some(sig) => format!("{}: {}", display_name, sig),
+            Some(sig) => format!("{} :: {}", display_name, sig),
             None => display_name.to_string(),
         },
     }

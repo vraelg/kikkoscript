@@ -145,7 +145,7 @@ mod tests {
     fn fmt_check_and_write_roundtrip() {
         let dir = unique_temp_dir("roundtrip");
         let file = dir.join("sample.kk");
-        fs::write(&file, "add=(a,b)->{\na+b\n}\n").unwrap();
+        fs::write(&file, "add=(a,b)->do\na+b\nend\n").unwrap();
 
         // --check fails on unformatted file
         let err = fmt(file.clone(), true).unwrap_err();
@@ -154,7 +154,7 @@ mod tests {
         // write mode formats in place
         fmt(file.clone(), false).unwrap();
         let after = fs::read_to_string(&file).unwrap();
-        assert_eq!(after, "add = (a, b) -> {\n    a + b\n}\n");
+        assert_eq!(after, "add = (a, b) -> do\n    a + b\nend\n");
 
         // --check now passes
         fmt(file.clone(), true).unwrap();

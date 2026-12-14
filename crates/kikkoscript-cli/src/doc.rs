@@ -167,19 +167,23 @@ mod tests {
 effect Ask-Config
 
 ;;; Renderable values.
-trait Show a = { show: a -> String }
+trait Show a = do
+    show :: a -> String
+end
 
 ;;; Validated TCP port module.
-net = mod {
+net = mod do
     ;;; Validated TCP port in `1..=65535`.
     opaque type Port = Int where n -> n >= 1 and n <= 65535
 
     ;;; Constructs a validated `Port`.
-    make: (Int -> Port / <Condition>) = n -> n
+    make :: Int -> Port / <Condition>
+    make = n -> n
 
     ;;; Unwraps a validated `Port` back to `Int`.
-    raw: (Port -> Int / {}) = p -> p + 0
-}
+    raw :: Port -> Int / {}
+    raw = p -> p + 0
+end
 
 ;;; Doubles an integer.
 ;;;
@@ -222,12 +226,12 @@ double = n -> n * 2
             md
         );
         assert!(
-            md.contains("net.raw: Port -> Int"),
+            md.contains("net.raw :: Port -> Int"),
             "missing pure Design 3 signature:\n{}",
             md
         );
         assert!(
-            md.contains("net.make: Int -> Port can Condition"),
+            md.contains("net.make :: Int -> Port can Condition"),
             "missing effectful Design 3 signature:\n{}",
             md
         );
@@ -272,8 +276,8 @@ double = n -> n * 2
         let written = fs::read_to_string(&out_file).unwrap();
         assert!(written.contains("## Module `a`"), "got:\n{}", written);
         assert!(written.contains("## Module `b`"), "got:\n{}", written);
-        assert!(written.contains("add-one: Int -> Int"), "got:\n{}", written);
-        assert!(written.contains("greet: String -> String"), "got:\n{}", written);
+        assert!(written.contains("add-one :: Int -> Int"), "got:\n{}", written);
+        assert!(written.contains("greet :: String -> String"), "got:\n{}", written);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -299,16 +303,18 @@ double = n -> n * 2
 effect Ask-Config
 
 ;;; Validated port module.
-net = mod {
+net = mod do
     ;;; TCP port in 1..65535.
     opaque type Port = Int where n -> n >= 1 and n <= 65535
 
     ;;; Constructs a validated `Port`.
-    make: (Int -> Port / <Condition>) = n -> n
+    make :: Int -> Port / <Condition>
+    make = n -> n
 
     ;;; Extracts the raw integer port.
-    raw: (Port -> Int / {}) = p -> p + 0
-}
+    raw :: Port -> Int / {}
+    raw = p -> p + 0
+end
 
 ;;; Computes a fallback port from a default offset.
 ;;;
@@ -349,12 +355,12 @@ offset-port = base delta -> base + delta
 
         assert!(md.contains("```kk,ignore"), "expected kk,ignore signature fences:\n{}", md);
         assert!(
-            md.contains("offset-port: Add a => a -> a -> a"),
+            md.contains("offset-port :: Add a => a -> a -> a"),
             "expected polymorphic inferred signature, got:\n{}",
             md
         );
-        assert!(md.contains("net.raw: Port -> Int"), "got:\n{}", md);
-        assert!(md.contains("net.make: Int -> Port can Condition"), "got:\n{}", md);
+        assert!(md.contains("net.raw :: Port -> Int"), "got:\n{}", md);
+        assert!(md.contains("net.make :: Int -> Port can Condition"), "got:\n{}", md);
         assert!(
             !md.contains("__contract_") && !md.contains("__impl_"),
             "synthetic compiler fields must not leak into kk doc output:\n{}",

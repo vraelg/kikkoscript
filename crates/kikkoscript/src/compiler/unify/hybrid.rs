@@ -1010,6 +1010,9 @@ impl Unifier {
                 } => {
                     table.insert(name.clone(), vec![Variance::Bivariant; params.len()]);
                 }
+                TypeDef::Record(rec) if rec.is_opaque => {
+                    table.insert(name.clone(), vec![Variance::Bivariant; rec.params.len()]);
+                }
                 _ => {}
             }
         }
@@ -1080,6 +1083,26 @@ impl Unifier {
                             &mut v,
                             0,
                         );
+                        v
+                    }
+                    TypeDef::Record(rec) if rec.is_opaque => {
+                        let mut v = vec![Variance::Bivariant; rec.params.len()];
+                        let param_map: HashMap<SharedSymbol, usize> = rec
+                            .params
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| (*s, i))
+                            .collect();
+                        for (_, fte) in &rec.fields {
+                            self.collect_type_expr_variance(
+                                &fte.item,
+                                Variance::Covariant,
+                                &param_map,
+                                &table,
+                                &mut v,
+                                0,
+                            );
+                        }
                         v
                     }
                     _ => continue,
@@ -1203,6 +1226,55 @@ impl Unifier {
                                     depth + 1,
                                 );
                             }
+                        }
+                    }
+                }
+                Some(TypeDef::Record(rec)) if rec.is_opaque => {
+                    if let Some(vars) = table.get(name) {
+                        for (arg, &v) in args.iter().zip(vars.iter()) {
+                            let composed = Variance::compose(polarity, v);
+                            if composed != Variance::Bivariant {
+                                self.collect_type_expr_variance(
+                                    &arg.item,
+                                    composed,
+                                    param_map,
+                                    table,
+                                    out,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(TypeDef::Record(rec)) => {
+                    let mut rec_vars = vec![Variance::Bivariant; rec.params.len()];
+                    let rec_map: HashMap<SharedSymbol, usize> = rec
+                        .params
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| (*s, i))
+                        .collect();
+                    for (_, fte) in &rec.fields {
+                        self.collect_type_expr_variance(
+                            &fte.item,
+                            Variance::Covariant,
+                            &rec_map,
+                            table,
+                            &mut rec_vars,
+                            depth + 1,
+                        );
+                    }
+                    for (arg, v) in args.iter().zip(rec_vars.into_iter()) {
+                        let composed = Variance::compose(polarity, v);
+                        if composed != Variance::Bivariant {
+                            self.collect_type_expr_variance(
+                                &arg.item,
+                                composed,
+                                param_map,
+                                table,
+                                out,
+                                depth + 1,
+                            );
                         }
                     }
                 }
@@ -1551,6 +1623,119 @@ impl Unifier {
                     }
                 }
                 Ok(())
+            }
+            (SST::Base(Base::NominalRecord(rec_name, fields)), Ty::Record(_) | Ty::Named(_, _)) => {
+                let (expected_fields, _struct_ty, result_ty, checks) =
+                    self.instantiate_record_def(rec_name, &expr.span)?;
+                let mark = self.begin_trail();
+                if self.unify(&result_ty, &exp, &expr.span).is_ok() {
+                    self.commit_trail(mark);
+                } else {
+                    self.rollback_trail(mark);
+                }
+                let mut seen = HashSet::new();
+                for (fname, val) in fields {
+                    if !seen.insert(fname.as_str()) {
+                        return Err(Syntax::error(
+                            &format!("Duplicate field `{}` in record `{}`", fname, rec_name),
+                            &val.span,
+                        ));
+                    }
+                    let Some(expected_fty) = expected_fields.get(fname) else {
+                        let declared: Vec<&str> =
+                            expected_fields.keys().map(|s| s.as_str()).collect();
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unknown field `{}` in record `{}` (declared fields: {})",
+                                fname,
+                                rec_name,
+                                declared.join(", ")
+                            ),
+                            &val.span,
+                        ));
+                    };
+                    let pruned_fty = self.prune_ty(expected_fty);
+                    self.check_expr(val, &pruned_fty, eff)?;
+                }
+                let missing: Vec<&str> = expected_fields
+                    .keys()
+                    .filter(|k| !seen.contains(k.as_str()))
+                    .map(|s| s.as_str())
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Missing required field(s) `{}` in record `{}`",
+                            missing.join("`, `"),
+                            rec_name
+                        ),
+                        &expr.span,
+                    ));
+                }
+                if !checks.is_empty() {
+                    self.add_effect_tag(
+                        eff,
+                        crate::common::ty::EffectTag::condition(),
+                        &expr.span,
+                    )?;
+                    self.trait_plan
+                        .contract_ascribe_sites
+                        .insert(expr.span.key(), checks);
+                }
+                self.check_subtype(&result_ty, &exp, &expr.span)
+            }
+            (
+                SST::Base(Base::NominalRecordUpdate(rec_name, base, fields)),
+                Ty::Record(_) | Ty::Named(_, _),
+            ) => {
+                let (expected_fields, _struct_ty, result_ty, checks) =
+                    self.instantiate_record_def(rec_name, &expr.span)?;
+                let mark = self.begin_trail();
+                if self.unify(&result_ty, &exp, &expr.span).is_ok() {
+                    self.commit_trail(mark);
+                } else {
+                    self.rollback_trail(mark);
+                }
+                let pruned_res = self.prune_ty(&result_ty);
+                self.check_expr(base, &pruned_res, eff)?;
+                let mut seen = HashSet::new();
+                for (fname, val) in fields {
+                    if !seen.insert(fname.as_str()) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Duplicate field `{}` in update of record `{}`",
+                                fname, rec_name
+                            ),
+                            &val.span,
+                        ));
+                    }
+                    let Some(expected_fty) = expected_fields.get(fname) else {
+                        let declared: Vec<&str> =
+                            expected_fields.keys().map(|s| s.as_str()).collect();
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unknown field `{}` in record `{}` (declared fields: {})",
+                                fname,
+                                rec_name,
+                                declared.join(", ")
+                            ),
+                            &val.span,
+                        ));
+                    };
+                    let pruned_fty = self.prune_ty(expected_fty);
+                    self.check_expr(val, &pruned_fty, eff)?;
+                }
+                if !checks.is_empty() {
+                    self.add_effect_tag(
+                        eff,
+                        crate::common::ty::EffectTag::condition(),
+                        &expr.span,
+                    )?;
+                    self.trait_plan
+                        .contract_ascribe_sites
+                        .insert(expr.span.key(), checks);
+                }
+                self.check_subtype(&result_ty, &exp, &expr.span)
             }
             // Record update `{ ..base, port: "8080" } : { host: String, port: Int | String }`
             (SST::Base(Base::RecordUpdate(base, fields)), Ty::Record(row)) => {
@@ -1901,7 +2086,9 @@ impl Unifier {
                     Base::List(_)
                     | Base::Tuple(_)
                     | Base::Record(_)
+                    | Base::NominalRecord(_, _)
                     | Base::RecordUpdate(_, _)
+                    | Base::NominalRecordUpdate(_, _, _)
                     | Base::Call(_, _)
                     | Base::BinOp(BinOp::Add, _, _),
                 )
@@ -2776,6 +2963,7 @@ impl Unifier {
     ) -> Option<Vec<Ty>> {
         match pat {
             Pattern::Record {
+                name: pat_rec_name,
                 fields: pat_fields,
                 rest,
             } => {
@@ -2795,6 +2983,7 @@ impl Unifier {
                         if let Pattern::Record {
                             fields: inner_fields,
                             rest: inner_rest,
+                            ..
                         } = cur
                         {
                             collect_req_fields(inner_fields, inner_rest, out);
@@ -2806,6 +2995,7 @@ impl Unifier {
                 let matched = remaining
                     .iter()
                     .filter(|m| match self.prune_ty(m) {
+                        Ty::Named(n, _) => pat_rec_name.as_deref() == Some(n.as_str()),
                         Ty::Record(row) => {
                             let (rec_fields, tail) = self.flatten_field_row(&row);
                             req_fields.iter().all(|(k, p)| match rec_fields.get(*k) {
@@ -2895,6 +3085,7 @@ impl Unifier {
             Pattern::Record {
                 fields: pat_fields,
                 rest,
+                ..
             } => {
                 let mut combined_fields = BTreeMap::new();
                 for (k, _) in pat_fields {
@@ -3539,6 +3730,7 @@ impl Unifier {
             Pattern::Record {
                 fields: pat_fields,
                 rest,
+                ..
             } => match pruned {
                 Ty::Record(row) => {
                     let (rec_fields, tail) = self.flatten_field_row(&row);

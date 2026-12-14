@@ -14,41 +14,16 @@ use crate::{
 
 use super::{Parser, Prec};
 
-/// Returns `true` when a `TokenTree::Block` looks like a record literal or
-/// record update (`{ k: v, ... }`, `{ ..base, ... }`, or `{}`) rather than a
-/// control-flow or `match`/`handle` arm block.
-fn is_record_shaped_block(tt: &TokenTree) -> bool {
-    let TokenTree::Block(lines) = tt else {
-        return false;
-    };
-    if lines.is_empty() {
-        return true;
-    }
-    if lines.iter().any(|l| {
-        l.item
-            .iter()
-            .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "->" || op == "="))
-    }) {
-        return false;
-    }
-    let first = &lines[0].item;
-    matches!(first.first().map(|t| &t.item), Some(TokenTree::Op(op)) if op == "..")
-        || matches!(
-            (first.first().map(|t| &t.item), first.get(1).map(|t| &t.item)),
-            (Some(TokenTree::Iden(_)), Some(TokenTree::Op(op))) if op == ":"
-        )
-}
-
 /// Splits a `match` / `handle` / `restart` arm line on top-level `|` arm
 /// delimiters while preserving `|` inside inline union type annotations
-/// (`| x: Int | String -> ...`) before `->`.
+/// (`| x :: Int | String -> ...`) before `->`.
 fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]> {
     let mut arm_slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
     let mut slice_start = 0usize;
     let mut in_type_ann = false;
     for (idx, tok) in tokens.iter().enumerate() {
         match &tok.item {
-            TokenTree::Op(op) if op == ":" => {
+            TokenTree::Op(op) if op == "::" => {
                 in_type_ann = true;
             }
             TokenTree::Op(op) if op == "->" => {
@@ -160,13 +135,6 @@ impl Parser {
         let mut scrut_end = scrut_start;
         while scrut_end < trees.len() {
             if matches!(trees[scrut_end].item, TokenTree::Block(_)) {
-                let has_later_block = trees[scrut_end + 1..]
-                    .iter()
-                    .any(|t| matches!(t.item, TokenTree::Block(_)));
-                if has_later_block && is_record_shaped_block(&trees[scrut_end].item) {
-                    scrut_end += 1;
-                    continue;
-                }
                 break;
             }
             scrut_end += 1;
@@ -179,7 +147,7 @@ impl Parser {
         }
         if scrut_end >= trees.len() {
             return Err(Syntax::error(
-                "Expected a `{ ... }` block of match arms",
+                "Expected a `do ... end` block of match arms",
                 &trees[scrut_end - 1].span,
             ));
         }
@@ -297,27 +265,8 @@ impl Parser {
         ))
     }
 
-    /// Parses a zero-argument thunk `do { ... }` as pure sugar for `() -> { ... }`.
-    pub(super) fn parse_do(
-        &mut self,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
-    ) -> Result<Spanned<AST>, Syntax> {
-        let kw_span = trees[*trees_idx].span.clone();
-        *trees_idx += 1; // consume `do`
-        let block_tree = &trees[*trees_idx];
-        let body = self.rule_prefix(block_tree)?;
-        *trees_idx += 1;
-        let full_span = Span::combine(&kw_span, &body.span);
-        let unit_pat = Spanned::new(Pattern::Lit(Lit::Unit), kw_span);
-        Ok(Spanned::new(
-            AST::Lambda(Lambda::new(unit_pat, body)),
-            full_span,
-        ))
-    }
-
-    /// Parses a first-class composable handler value `handler [k] { | ... }`,
-    /// desugaring directly to `__thunk -> handle (__thunk ()) with [k] { | ... }`.
+    /// Parses a first-class composable handler value `handler [k] do | ... end`,
+    /// desugaring directly to `__thunk -> handle (__thunk ()) with [k] do | ... end`.
     pub(super) fn parse_handler(
         &mut self,
         trees: &[Spanned<TokenTree>],
@@ -400,7 +349,7 @@ impl Parser {
             if ResIden::try_new(cap_name).is_some()
                 || matches!(
                     cap_name.as_str(),
-                    "then" | "else" | "and" | "or" | "with" | "do" | "_"
+                    "then" | "else" | "and" | "or" | "with" | "do" | "end" | "_"
                 )
             {
                 return Err(Syntax::error(
@@ -887,7 +836,7 @@ impl Parser {
             if ResIden::try_new(cap_name).is_some()
                 || matches!(
                     cap_name.as_str(),
-                    "then" | "else" | "and" | "or" | "with" | "do" | "_"
+                    "then" | "else" | "and" | "or" | "with" | "do" | "end" | "_"
                 )
             {
                 return Err(Syntax::error(

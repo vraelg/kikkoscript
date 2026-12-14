@@ -545,11 +545,11 @@ mod tests {
     #[test]
     fn tui_grammar_debugger_steps_sets_breakpoints_and_continues() {
         let src = r#"
-g = {
-    top: rx:s{ <pair>+ },
-    pair: rx:s{ $<k>=<ident> '=' $<v>=<digit>+ },
-}
-grammar-trace g "top" "port = 8080"
+grammar G do
+    rule top { <pair>+ }
+    rule pair { $<k>=<ident> '=' $<v>=<digit>+ }
+end
+grammar-trace G "top" "port = 8080"
 "#;
         let closure = compile_with_prelude(Source::source(src)).unwrap();
         let val = run(closure).unwrap();
@@ -568,7 +568,7 @@ grammar-trace g "top" "port = 8080"
 
     #[test]
     fn escape_kk_string_neutralizes_interpolation_injection_and_supports_next_command() {
-        let hostile = "hello #{1 + 2} \"quoted\"\r\n\t\\end";
+        let hostile = "hello ${1 + 2} \"quoted\"\r\n\t\\end";
         let escaped = escape_kk_string(hostile);
         let src = format!("\"{}\"", escaped);
         let closure = compile_with_prelude(Source::source(&src)).unwrap();
@@ -627,11 +627,11 @@ grammar-trace g "top" "port = 8080"
     fn jnthn_debugger_captures_deepest_failure_why_up_find_and_profile() {
         // 1. Live captures, call-stack breadcrumb, `u` (step out), `f <off>`, and `r` (profile).
         let src_ok = r#"
-g = {
-    top: rx:s{ <pair>+ },
-    pair: rx:s{ $<k>=<ident> '=' $<v>=<digit>+ },
-}
-grammar-trace g "top" "port = 8080\nhost = 443"
+grammar G do
+    rule top { <pair>+ }
+    rule pair { $<k>=<ident> '=' $<v>=<digit>+ }
+end
+grammar-trace G "top" "port = 8080\nhost = 443"
 "#;
         let closure = compile_with_prelude(Source::source(src_ok)).unwrap();
         let val = run(closure).unwrap();
@@ -649,11 +649,11 @@ grammar-trace g "top" "port = 8080\nhost = 443"
 
         // 2. Deepest-offset failure diagnosis (`w` / `why` and auto-report on NO MATCH).
         let src_fail = r#"
-g = {
-    top: rx:s{ ^ <pair> $ },
-    pair: rx:s{ $<k>=<ident> '=' $<v>=<digit>+ },
-}
-grammar-trace g "top" "port = oops"
+grammar G do
+    rule top { ^ <pair> $ }
+    rule pair { $<k>=<ident> '=' $<v>=<digit>+ }
+end
+grammar-trace G "top" "port = oops"
 "#;
         let closure2 = compile_with_prelude(Source::source(src_fail)).unwrap();
         let val2 = run(closure2).unwrap();

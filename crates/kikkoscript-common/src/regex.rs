@@ -401,7 +401,12 @@ pub struct RegexProgram {
 
 impl fmt::Display for RegexProgram {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "rx{}{{{}}}", self.flags.format_adverbs(), self.source)
+        let adv = self.flags.format_adverbs();
+        if adv.is_empty() {
+            write!(f, "/{}/", self.source)
+        } else {
+            write!(f, "/{} {}/", adv, self.source)
+        }
     }
 }
 

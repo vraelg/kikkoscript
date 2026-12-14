@@ -373,7 +373,7 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
             }
             acc
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             let mut sorted: BTreeMap<String, Pat> = BTreeMap::new();
             fn collect_rec_fields(
                 fields: &[(String, Spanned<Pattern<UniqueSymbol>>)],
@@ -391,6 +391,7 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
                     if let Pattern::Record {
                         fields: inner_fields,
                         rest: inner_rest,
+                        ..
                     } = cur
                     {
                         collect_rec_fields(inner_fields, inner_rest, sorted);
@@ -1018,7 +1019,7 @@ where
                         continue;
                     }
                     let fty = row_fields.get(k).unwrap_or(&Ty::Unit);
-                    parts.push(format!("{}: {}", k, format_witness(a, fty, resolve_adt_ctors)));
+                    parts.push(format!("{} = {}", k, format_witness(a, fty, resolve_adt_ctors)));
                 }
                 if parts.is_empty() {
                     "{}".to_string()

@@ -133,7 +133,22 @@ impl Desugarer {
                     .map(|(k, v)| Ok((k, self.walk(v)?)))
                     .collect::<Result<Vec<_>, Syntax>>()?,
             ),
+            Base::NominalRecord(name, fields) => Base::NominalRecord(
+                name,
+                fields
+                    .into_iter()
+                    .map(|(k, v)| Ok((k, self.walk(v)?)))
+                    .collect::<Result<Vec<_>, Syntax>>()?,
+            ),
             Base::RecordUpdate(base, fields) => Base::RecordUpdate(
+                Box::new(self.walk(*base)?),
+                fields
+                    .into_iter()
+                    .map(|(k, v)| Ok((k, self.walk(v)?)))
+                    .collect::<Result<Vec<_>, Syntax>>()?,
+            ),
+            Base::NominalRecordUpdate(name, base, fields) => Base::NominalRecordUpdate(
+                name,
                 Box::new(self.walk(*base)?),
                 fields
                     .into_iter()
@@ -198,6 +213,17 @@ impl Desugarer {
                         check_sym,
                         check_field_name,
                     },
+                    crate::construct::tree::TypeDeclBody::Record { fields, contract } => {
+                        let contract = match contract {
+                            Some(c) => Some(Box::new(crate::construct::tree::RecordContract {
+                                predicate: Box::new(self.walk(*c.predicate)?),
+                                check_sym: c.check_sym,
+                                check_field_name: c.check_field_name,
+                            })),
+                            None => None,
+                        };
+                        crate::construct::tree::TypeDeclBody::Record { fields, contract }
+                    }
                 };
                 Base::TypeDecl(Box::new(crate::construct::tree::TypeDecl {
                     name: td.name,
@@ -298,12 +324,12 @@ impl Desugarer {
                     .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
                 Ok(CST::Base(Base::TypeAscribe(Box::new(desugared), ty)))
             }
-            Sugar::OpenRecord(_, Some(_)) => Err(Syntax::error(
-                "Record rest-capture `..rest` is only valid in destructuring patterns; for record updates put `..base` first: `{ ..base, field: val }`",
+            Sugar::OpenRecord(_, Some(_)) | Sugar::NominalOpenRecord(_, _, Some(_)) => Err(Syntax::error(
+                "Record rest-capture `..rest` is only valid in destructuring patterns; for record updates put `..base` first: `Name { ..base, field = val }`",
                 span,
             )),
-            Sugar::OpenRecord(_, None) => Err(Syntax::error(
-                "Open record row `..` is only valid in type annotations or patterns (e.g. `{ x: Int, .. }`)",
+            Sugar::OpenRecord(_, None) | Sugar::NominalOpenRecord(_, _, None) => Err(Syntax::error(
+                "Open record row `..` is only valid in type annotations or patterns (e.g. `Name { host, .. }` or `{ host :: String, .. }`)",
                 span,
             )),
             Sugar::Arrow(lhs, _) => Err(Syntax::error(

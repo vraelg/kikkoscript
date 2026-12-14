@@ -153,6 +153,65 @@ impl Unifier {
                     Ok(Ty::Record(FieldRow::from_fields(map, None)))
                 }
 
+                Base::NominalRecord(rec_name, fields) => {
+                    let (expected_fields, _struct_ty, result_ty, checks) =
+                        self.instantiate_record_def(rec_name, span)?;
+                    let mut seen = HashSet::new();
+                    for (fname, val) in fields {
+                        if !seen.insert(fname.as_str()) {
+                            return Err(Syntax::error(
+                                &format!("Duplicate field `{}` in record `{}`", fname, rec_name),
+                                &val.span,
+                            ));
+                        }
+                        let Some(expected_fty) = expected_fields.get(fname) else {
+                            let declared: Vec<&str> =
+                                expected_fields.keys().map(|s| s.as_str()).collect();
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Unknown field `{}` in record `{}` (declared fields: {})",
+                                    fname,
+                                    rec_name,
+                                    declared.join(", ")
+                                ),
+                                &val.span,
+                            ));
+                        };
+                        if self.ty_needs_bidirectional(expected_fty) {
+                            self.check_expr(val, expected_fty, eff)?;
+                        } else {
+                            let val_ty = self.infer(val, eff)?;
+                            if self.ty_needs_bidirectional(&val_ty) {
+                                self.check_subtype(&val_ty, expected_fty, &val.span)?;
+                            } else {
+                                self.unify(&val_ty, expected_fty, &val.span)?;
+                            }
+                        }
+                    }
+                    let missing: Vec<&str> = expected_fields
+                        .keys()
+                        .filter(|k| !seen.contains(k.as_str()))
+                        .map(|s| s.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Missing required field(s) `{}` in record `{}`",
+                                missing.join("`, `"),
+                                rec_name
+                            ),
+                            span,
+                        ));
+                    }
+                    if !checks.is_empty() {
+                        self.add_effect_tag(eff, EffectTag::condition(), span)?;
+                        self.trait_plan
+                            .contract_ascribe_sites
+                            .insert(span.key(), checks);
+                    }
+                    Ok(result_ty)
+                }
+
                 Base::RecordUpdate(base, fields) => {
                     let base_ty = self.infer(base, eff)?;
                     let open_row = self.fresh_field_row();
@@ -174,6 +233,63 @@ impl Unifier {
                         result_fields.insert(name, val_ty);
                     }
                     Ok(Ty::Record(FieldRow::from_fields(result_fields, tail)))
+                }
+
+                Base::NominalRecordUpdate(rec_name, base, fields) => {
+                    let (expected_fields, _struct_ty, result_ty, checks) =
+                        self.instantiate_record_def(rec_name, span)?;
+                    if self.ty_needs_bidirectional(&result_ty) {
+                        self.check_expr(base, &result_ty, eff)?;
+                    } else {
+                        let base_ty = self.infer(base, eff)?;
+                        if self.ty_needs_bidirectional(&base_ty) {
+                            self.check_subtype(&base_ty, &result_ty, &base.span)?;
+                        } else {
+                            self.unify(&base_ty, &result_ty, &base.span)?;
+                        }
+                    }
+                    let mut seen = HashSet::new();
+                    for (fname, val) in fields {
+                        if !seen.insert(fname.as_str()) {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Duplicate field `{}` in update of record `{}`",
+                                    fname, rec_name
+                                ),
+                                &val.span,
+                            ));
+                        }
+                        let Some(expected_fty) = expected_fields.get(fname) else {
+                            let declared: Vec<&str> =
+                                expected_fields.keys().map(|s| s.as_str()).collect();
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Unknown field `{}` in record `{}` (declared fields: {})",
+                                    fname,
+                                    rec_name,
+                                    declared.join(", ")
+                                ),
+                                &val.span,
+                            ));
+                        };
+                        if self.ty_needs_bidirectional(expected_fty) {
+                            self.check_expr(val, expected_fty, eff)?;
+                        } else {
+                            let val_ty = self.infer(val, eff)?;
+                            if self.ty_needs_bidirectional(&val_ty) {
+                                self.check_subtype(&val_ty, expected_fty, &val.span)?;
+                            } else {
+                                self.unify(&val_ty, expected_fty, &val.span)?;
+                            }
+                        }
+                    }
+                    if !checks.is_empty() {
+                        self.add_effect_tag(eff, EffectTag::condition(), span)?;
+                        self.trait_plan
+                            .contract_ascribe_sites
+                            .insert(span.key(), checks);
+                    }
+                    Ok(result_ty)
                 }
 
                 Base::Field(rec, field) => {
@@ -705,6 +821,7 @@ impl Unifier {
         // statically known module preserves each exported symbol's polymorphic
         // `Scheme`
         if let Pattern::Record {
+            name: None,
             fields: ref field_pats,
             rest: None,
         } = pat.item
@@ -831,11 +948,16 @@ impl Unifier {
                                 }
                                 _ => continue,
                             };
-                            if let Some(super::TypeDef::Contract {
-                                check_access, ..
-                            }) = self.type_defs.get_mut(cname)
-                            {
-                                *check_access = access;
+                            match self.type_defs.get_mut(cname) {
+                                Some(super::TypeDef::Contract { check_access, .. }) => {
+                                    *check_access = access;
+                                }
+                                Some(super::TypeDef::Record(rec)) => {
+                                    if let Some((ref mut check_access, _)) = rec.contract {
+                                        *check_access = access;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1123,11 +1245,17 @@ impl Unifier {
             }
             if let Some(mt) = mod_traits_out {
                 for (cname, (field_name, _kind)) in &mt.contracts {
-                    if let Some(super::TypeDef::Contract { check_access, .. }) =
-                        self.type_defs.get_mut(cname)
-                    {
-                        *check_access =
-                            super::DictAccess::ModuleField(sym, field_name.clone());
+                    let access = super::DictAccess::ModuleField(sym, field_name.clone());
+                    match self.type_defs.get_mut(cname) {
+                        Some(super::TypeDef::Contract { check_access, .. }) => {
+                            *check_access = access;
+                        }
+                        Some(super::TypeDef::Record(rec)) => {
+                            if let Some((ref mut check_access, _)) = rec.contract {
+                                *check_access = access;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 self.module_traits.insert(sym, mt);
@@ -1135,14 +1263,21 @@ impl Unifier {
             if let Some(nt) = nested_traits_out {
                 for (sub_name, sub_mt) in &nt {
                     for (cname, (field_name, _kind)) in &sub_mt.contracts {
-                        if let Some(super::TypeDef::Contract { check_access, .. }) =
-                            self.type_defs.get_mut(cname)
-                        {
-                            *check_access = super::DictAccess::NestedModuleField(
-                                sym,
-                                sub_name.clone(),
-                                field_name.clone(),
-                            );
+                        let access = super::DictAccess::NestedModuleField(
+                            sym,
+                            sub_name.clone(),
+                            field_name.clone(),
+                        );
+                        match self.type_defs.get_mut(cname) {
+                            Some(super::TypeDef::Contract { check_access, .. }) => {
+                                *check_access = access;
+                            }
+                            Some(super::TypeDef::Record(rec)) => {
+                                if let Some((ref mut check_access, _)) = rec.contract {
+                                    *check_access = access;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2118,6 +2253,17 @@ impl Unifier {
                         .contracts
                         .insert(tname.clone(), (check_field_name.clone(), *kind));
                 }
+                super::TypeDef::Record(rec) => {
+                    if rec.is_opaque {
+                        rec.sealed = true;
+                    }
+                    if let Some((_, ref check_field_name)) = rec.contract {
+                        mod_traits.contracts.insert(
+                            tname.clone(),
+                            (check_field_name.clone(), super::ContractKind::Fn),
+                        );
+                    }
+                }
             }
         }
 
@@ -2959,7 +3105,48 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Pattern::Record { fields, rest } => {
+            Pattern::Record { name, fields, rest } => {
+                if let Some(rec_name) = name {
+                    let (expected_fields, _struct_ty, rec_ty, _checks) =
+                        self.instantiate_record_def(rec_name, span)?;
+                    if self.ty_needs_bidirectional(expected) || self.ty_needs_bidirectional(&rec_ty)
+                    {
+                        self.check_subtype(expected, &rec_ty, span)?;
+                    } else {
+                        self.unify(expected, &rec_ty, span)?;
+                    }
+                    let mut seen = HashSet::new();
+                    let mut pairs = Vec::with_capacity(fields.len());
+                    for (fname, sub) in fields {
+                        let Some(fty) = expected_fields.get(fname) else {
+                            let declared: Vec<&str> =
+                                expected_fields.keys().map(|s| s.as_str()).collect();
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Unknown field `{}` in record pattern `{}` (declared fields: {})",
+                                    fname,
+                                    rec_name,
+                                    declared.join(", ")
+                                ),
+                                &sub.span,
+                            ));
+                        };
+                        seen.insert(fname.as_str());
+                        pairs.push((sub, fty.clone()));
+                    }
+                    for (sub, ty) in pairs {
+                        self.bind_pattern(sub, &ty, out, allow_open_label)?;
+                    }
+                    if let Some(rest_pat) = rest {
+                        let remaining: BTreeMap<String, Ty> = expected_fields
+                            .into_iter()
+                            .filter(|(k, _)| !seen.contains(k.as_str()))
+                            .collect();
+                        let rest_ty = Ty::Record(FieldRow::from_fields(remaining, None));
+                        self.bind_pattern(rest_pat, &rest_ty, out, allow_open_label)?;
+                    }
+                    return Ok(());
+                }
                 let mut field_tys = BTreeMap::new();
                 let mut pairs = Vec::with_capacity(fields.len());
                 for (name, sub) in fields {
@@ -3117,7 +3304,7 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Pattern::Record { fields, rest } => {
+            Pattern::Record { fields, rest, .. } => {
                 for (_, p) in fields {
                     self.attach_pattern_typed_contracts(p, eff)?;
                 }

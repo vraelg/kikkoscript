@@ -88,6 +88,7 @@ const MAX_MACRO_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone)]
 enum RawKind {
     Block(Vec<Spanned<Vec<RawTree>>>),
+    Brace(Vec<Spanned<Vec<RawTree>>>),
     List(Vec<RawTree>),
     Form(Vec<RawTree>),
     Iden { name: String, is_macro_origin: bool },
@@ -317,6 +318,21 @@ impl Expander {
                 let (expanded, _) = self.expand_scoped_block(lines, span, depth)?;
                 Ok(expanded)
             }
+            TokenTree::Brace(lines) => {
+                let mut out_lines = Vec::with_capacity(lines.len());
+                for line in lines {
+                    let Spanned {
+                        item: tokens,
+                        span: line_span,
+                    } = line;
+                    if tokens.is_empty() {
+                        continue;
+                    }
+                    let walked = self.expand_inline_macros(tokens, &line_span, depth)?;
+                    out_lines.push(Spanned::new(walked, line_span));
+                }
+                Ok(Spanned::new(TokenTree::Brace(out_lines), span))
+            }
             TokenTree::Form(form) => self.expand_form(form, span, depth),
             TokenTree::List(trees) => {
                 let lowered = self.lower_quotes_in_tokens(trees)?;
@@ -512,7 +528,7 @@ impl Expander {
                     path.push(s.clone());
                     idx += 2;
                 }
-                TokenTree::Block(_) => {
+                TokenTree::Brace(_) => {
                     block_idx = Some(idx + 1);
                     idx += 2;
                     break;
@@ -533,7 +549,7 @@ impl Expander {
 
             let block_span = tokens[b_idx].span.clone();
             let block_lines = match &tokens[b_idx].item {
-                TokenTree::Block(lines) => lines,
+                TokenTree::Brace(lines) => lines,
                 _ => unreachable!(),
             };
 
@@ -585,8 +601,8 @@ impl Expander {
                         TokenTree::Iden(s) | TokenTree::Label(s) => Some((s.clone(), s.clone())),
                         _ => None,
                     },
-                    [orig, colon, alias]
-                        if matches!(&colon.item, TokenTree::Op(op) if op == ":") =>
+                    [orig, kw_as, alias]
+                        if matches!(&kw_as.item, TokenTree::Iden(kw) if kw == "as") =>
                     {
                         match (&orig.item, &alias.item) {
                             (
@@ -632,7 +648,7 @@ impl Expander {
                 })
                 .collect();
             let mut out = tokens;
-            out[b_idx] = Spanned::new(TokenTree::Block(rebuilt_lines), block_span);
+            out[b_idx] = Spanned::new(TokenTree::Brace(rebuilt_lines), block_span);
             Ok(Some(out))
         } else if let Some(leaf) = path.pop() {
             let Some(target_mod) = root_mod.lookup_path(&path).cloned() else {
@@ -753,7 +769,7 @@ impl Expander {
             // 3. `=`, `:=`, `->`, `:`, or `defer` followed immediately by a macro invocation.
             //    Stop at the next top-level `,` so tuples `(x -> and x True, 2)` and
             //    record literals `{ a: and x y, b: or p q }` expand each element cleanly.
-            let is_rhs_trigger = matches!(&lowered[i].item, TokenTree::Op(op) if op == "=" || op == ":=" || op == "->" || op == ":")
+            let is_rhs_trigger = matches!(&lowered[i].item, TokenTree::Op(op) if op == "=" || op == ":=" || op == "->" || op == "::")
                 || matches!(&lowered[i].item, TokenTree::Iden(s) if s == "defer");
             if is_rhs_trigger && i + 1 < lowered.len() {
                 if let TokenTree::Iden(name) = &lowered[i + 1].item {
@@ -820,7 +836,10 @@ impl Expander {
                 && i + 1 < tokens.len()
                 && matches!(
                     &tokens[i + 1].item,
-                    TokenTree::Block(_) | TokenTree::Form(_) | TokenTree::List(_)
+                    TokenTree::Block(_)
+                        | TokenTree::Brace(_)
+                        | TokenTree::Form(_)
+                        | TokenTree::List(_)
                 )
             {
                 let q_span = Span::combine(&tokens[i].span, &tokens[i + 1].span);
@@ -1046,7 +1065,7 @@ impl Expander {
 fn stamp_macro_origin(node: &mut Spanned<TokenTree>, origin: &Arc<MacroOrigin>) {
     node.span = node.span.with_shared_macro_origin(origin);
     match &mut node.item {
-        TokenTree::Block(lines) => {
+        TokenTree::Block(lines) | TokenTree::Brace(lines) => {
             for line in lines {
                 line.span = line.span.with_shared_macro_origin(origin);
                 for tok in &mut line.item {
@@ -1073,6 +1092,22 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
     let item = match &tree.item {
         TokenTree::Block(lines) => Data::label(
             "Block",
+            Data::list(
+                lines
+                    .iter()
+                    .map(|line| {
+                        Data::list(
+                            line.item
+                                .iter()
+                                .map(|tok| encode_spanned_tree(tok, span_table))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            ),
+        ),
+        TokenTree::Brace(lines) => Data::label(
+            "Brace",
             Data::list(
                 lines
                     .iter()
@@ -1199,13 +1234,15 @@ fn decode_raw_tree(
         Data::Label(lbl) => {
             let (tag, inner) = lbl.into_parts();
             match tag.as_str() {
-                "Block" => {
+                "Block" | "Brace" => {
+                    let is_brace = tag.as_str() == "Brace";
                     let lines_data = match inner {
                         Data::List(items) => items,
                         other => {
                             return Err(Syntax::error(
                                 &format!(
-                                    "`Block` expects a List of lines, found '{}'",
+                                    "`{}` expects a List of lines, found '{}'",
+                                    tag,
                                     other.format_preview(256)
                                 ),
                                 call_span,
@@ -1246,7 +1283,11 @@ fn decode_raw_tree(
                         }
                     }
                     Ok(RawTree {
-                        kind: RawKind::Block(lines),
+                        kind: if is_brace {
+                            RawKind::Brace(lines)
+                        } else {
+                            RawKind::Block(lines)
+                        },
                         span: call_span.clone(),
                     })
                 }
@@ -1417,7 +1458,7 @@ fn raw_span_union(nodes: &[RawTree], fallback: &Span) -> Span {
 }
 
 fn is_non_renameable(name: &str) -> bool {
-    matches!(name, "_" | "then" | "else" | "and" | "or" | "with" | "do")
+    matches!(name, "_" | "then" | "else" | "and" | "or" | "with" | "do" | "end")
         || ResIden::try_new(name).is_some()
 }
 
@@ -1428,6 +1469,16 @@ fn collect_macro_binders(tree: &RawTree, binders: &mut HashSet<String>) {
         RawKind::Block(lines) => {
             for line in lines {
                 collect_binders_in_seq(&line.item, binders);
+            }
+        }
+        RawKind::Brace(lines) => {
+            // Inside `{ ... }` value expressions (`Name { field = expr }` or `{ :k v }`),
+            // recurse into sub-expressions without treating `field = expr` field labels
+            // as lexical variable binders.
+            for line in lines {
+                for item in &line.item {
+                    collect_macro_binders(item, binders);
+                }
             }
         }
         RawKind::List(items) => {
@@ -1592,7 +1643,20 @@ fn collect_module_runtime_exports(lines: &[Spanned<TokenTrees>]) -> HashSet<Stri
             continue;
         }
         match &toks[0].item {
-            TokenTree::Iden(kw) if matches!(kw.as_str(), "macro" | "type" | "opaque" | "impl") => {
+            TokenTree::Iden(kw)
+                if matches!(kw.as_str(), "macro" | "type" | "record" | "opaque" | "impl") =>
+            {
+                continue;
+            }
+            TokenTree::Iden(kw) if kw == "grammar" => {
+                if let Some(tok) = toks.get(1) {
+                    match &tok.item {
+                        TokenTree::Label(gname) | TokenTree::Iden(gname) if gname != "do" => {
+                            exports.insert(gname.clone());
+                        }
+                        _ => {}
+                    }
+                }
                 continue;
             }
             TokenTree::Iden(kw) if kw == "effect" => {
@@ -1605,7 +1669,7 @@ fn collect_module_runtime_exports(lines: &[Spanned<TokenTrees>]) -> HashSet<Stri
                 if let Some(TokenTree::Block(method_lines)) = toks.last().map(|t| &t.item) {
                     for mline in method_lines {
                         if mline.item.len() >= 2
-                            && matches!(&mline.item[1].item, TokenTree::Op(op) if op == ":")
+                            && matches!(&mline.item[1].item, TokenTree::Op(op) if op == "::")
                         {
                             if let TokenTree::Iden(mname) = &mline.item[0].item {
                                 exports.insert(mname.clone());
@@ -1616,7 +1680,7 @@ fn collect_module_runtime_exports(lines: &[Spanned<TokenTrees>]) -> HashSet<Stri
                 continue;
             }
             TokenTree::Iden(kw) if kw == "use" => {
-                if let Some(TokenTree::Block(use_lines)) = toks.last().map(|t| &t.item) {
+                if let Some(TokenTree::Brace(use_lines)) = toks.last().map(|t| &t.item) {
                     for uline in use_lines {
                         let mut start = 0;
                         let mut parts: Vec<&[Spanned<TokenTree>]> = Vec::new();
@@ -1639,8 +1703,8 @@ fn collect_module_runtime_exports(lines: &[Spanned<TokenTrees>]) -> HashSet<Stri
                                     }
                                     _ => {}
                                 },
-                                [_, colon, alias]
-                                    if matches!(&colon.item, TokenTree::Op(op) if op == ":") =>
+                                [_, kw_as, alias]
+                                    if matches!(&kw_as.item, TokenTree::Iden(kw) if kw == "as") =>
                                 {
                                     match &alias.item {
                                         TokenTree::Iden(a) | TokenTree::Label(a) => {
@@ -1683,7 +1747,7 @@ fn collect_module_runtime_exports(lines: &[Spanned<TokenTrees>]) -> HashSet<Stri
 fn collect_surface_pat_names(pat: &[Spanned<TokenTree>], out: &mut HashSet<String>) {
     let mut skip_type = false;
     for tok in pat {
-        if matches!(&tok.item, TokenTree::Op(op) if op == ":") {
+        if matches!(&tok.item, TokenTree::Op(op) if op == "::") {
             skip_type = true;
             continue;
         }
@@ -1701,54 +1765,37 @@ fn collect_surface_pat_names(pat: &[Spanned<TokenTree>], out: &mut HashSet<Strin
             TokenTree::Form(inner) | TokenTree::List(inner) => {
                 collect_surface_pat_names(inner, out);
             }
+            TokenTree::Brace(lines) => {
+                for line in lines {
+                    let mut start = 0;
+                    for (idx, t) in line.item.iter().enumerate() {
+                        if matches!(&t.item, TokenTree::Op(op) if op == ",") {
+                            let slice = &line.item[start..idx];
+                            if slice.len() >= 3
+                                && matches!(&slice[1].item, TokenTree::Op(op) if op == "=")
+                            {
+                                collect_surface_pat_names(&slice[2..], out);
+                            } else {
+                                collect_surface_pat_names(slice, out);
+                            }
+                            start = idx + 1;
+                        }
+                    }
+                    if start < line.item.len() {
+                        let slice = &line.item[start..];
+                        if slice.len() >= 3
+                            && matches!(&slice[1].item, TokenTree::Op(op) if op == "=")
+                        {
+                            collect_surface_pat_names(&slice[2..], out);
+                        } else {
+                            collect_surface_pat_names(slice, out);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
-}
-
-fn is_record_update_lines(lines: &[Spanned<Vec<RawTree>>]) -> bool {
-    lines
-        .first()
-        .and_then(|l| l.item.first())
-        .is_some_and(|t| matches!(&t.kind, RawKind::Op(op) if op == ".."))
-}
-
-fn is_record_literal_lines(lines: &[Spanned<Vec<RawTree>>]) -> bool {
-    if lines.is_empty() {
-        return false;
-    }
-    let mut saw_explicit = false;
-    for line in lines {
-        let mut start = 0;
-        let mut entries: Vec<&[RawTree]> = Vec::new();
-        for (idx, tok) in line.item.iter().enumerate() {
-            if matches!(&tok.kind, RawKind::Op(op) if op == ",") {
-                if idx > start {
-                    entries.push(&line.item[start..idx]);
-                }
-                start = idx + 1;
-            }
-        }
-        if start < line.item.len() {
-            entries.push(&line.item[start..]);
-        }
-        for entry in entries {
-            let explicit = entry.len() >= 3
-                && matches!(entry[0].kind, RawKind::Iden { .. } | RawKind::Label { .. })
-                && matches!(&entry[1].kind, RawKind::Op(op) if op == ":")
-                && !entry[2..]
-                    .iter()
-                    .any(|t| matches!(&t.kind, RawKind::Op(op) if op == "=" || op == ":="));
-            let punned = entry.len() == 1
-                && matches!(&entry[0].kind, RawKind::Iden { name, .. } if !is_non_renameable(name));
-            if explicit {
-                saw_explicit = true;
-            } else if !punned {
-                return false;
-            }
-        }
-    }
-    saw_explicit
 }
 
 fn build_qualified_tokens(
@@ -1795,7 +1842,7 @@ fn collect_pattern_binders(
                 collect_pattern_binders(&entry[1..], binders, false);
             } else if entry.len() >= 3
                 && matches!(entry[0].kind, RawKind::Iden { .. } | RawKind::Label { .. })
-                && matches!(&entry[1].kind, RawKind::Op(op) if op == ":")
+                && matches!(&entry[1].kind, RawKind::Op(op) if op == "=")
             {
                 collect_pattern_binders(&entry[2..], binders, false);
             } else {
@@ -1807,7 +1854,7 @@ fn collect_pattern_binders(
 
     let mut skip_type_ann = false;
     for (idx, tok) in pat_tokens.iter().enumerate() {
-        if matches!(&tok.kind, RawKind::Op(op) if op == ":") {
+        if matches!(&tok.kind, RawKind::Op(op) if op == "::") {
             skip_type_ann = true;
             continue;
         }
@@ -1830,10 +1877,10 @@ fn collect_pattern_binders(
             RawKind::Form(inner) | RawKind::List(inner) => {
                 collect_pattern_binders(inner, binders, false);
             }
-            RawKind::Block(lines) => {
-                // Record pattern `{ field: binder, punned, ..rest }`: explicit keys before `:`
-                // are skipped; punned bare identifiers are recorded as binders and later
-                // expanded to `punned: punned#mN` by `apply_hygiene_record_block`.
+            RawKind::Brace(lines) => {
+                // Nominal record pattern `Name { field = binder, punned, ..rest }`: explicit keys
+                // before `=` are skipped; punned bare identifiers are recorded as binders and later
+                // expanded to `punned = punned#mN` by `apply_hygiene_brace`.
                 for line in lines {
                     collect_pattern_binders(&line.item, binders, true);
                 }
@@ -1857,28 +1904,25 @@ fn apply_hygiene(
     let span = tree.span;
     let item = match tree.kind {
         RawKind::Block(lines) => {
-            if in_pattern || is_record_update_lines(&lines) || is_record_literal_lines(&lines) {
-                TokenTree::Block(apply_hygiene_record_block(
-                    lines,
-                    binders,
-                    expansion_id,
-                    in_pattern,
-                    qualify,
-                ))
-            } else {
-                let new_lines = lines
-                    .into_iter()
-                    .map(|line| {
-                        let lspan = line.span;
-                        Spanned::new(
-                            apply_hygiene_seq(line.item, binders, expansion_id, false, qualify),
-                            lspan,
-                        )
-                    })
-                    .collect();
-                TokenTree::Block(new_lines)
-            }
+            let new_lines = lines
+                .into_iter()
+                .map(|line| {
+                    let lspan = line.span;
+                    Spanned::new(
+                        apply_hygiene_seq(line.item, binders, expansion_id, false, qualify),
+                        lspan,
+                    )
+                })
+                .collect();
+            TokenTree::Block(new_lines)
         }
+        RawKind::Brace(lines) => TokenTree::Brace(apply_hygiene_brace(
+            lines,
+            binders,
+            expansion_id,
+            in_pattern,
+            qualify,
+        )),
         RawKind::List(items) => TokenTree::List(apply_hygiene_seq(
             items,
             binders,
@@ -1929,12 +1973,12 @@ fn apply_hygiene(
     Spanned::new(item, span)
 }
 
-/// Hygienically renames a record pattern (`{ target, a: b }`), record literal
-/// (`{ key: val, helper }`), or record update (`{ ..base, target }`) block:
-/// explicit keys before `:` are preserved verbatim, while bare punned
-/// macro-origin identifiers expand into `name: name#mN` (for local binders) or
-/// `name: mod.name` (for qualified module helpers).
-fn apply_hygiene_record_block(
+/// Hygienically renames a `{ ... }` brace group (nominal record literal/update/pattern
+/// `Name { field = val, punned }`, record type `{ field :: Type }`, or persistent map
+/// `{ :k v }`): explicit record field names before `=` or `::` are preserved verbatim,
+/// while bare punned macro-origin identifiers expand into `name = name#mN` (for local
+/// binders) or `name = mod.name` (for qualified module helpers).
+fn apply_hygiene_brace(
     lines: Vec<Spanned<Vec<RawTree>>>,
     binders: &HashSet<String>,
     expansion_id: usize,
@@ -1974,7 +2018,7 @@ fn apply_hygiene_record_block(
                         if binders.contains(name) {
                             let sp = entry[0].span.clone();
                             out.push(Spanned::new(TokenTree::Iden(name.clone()), sp.clone()));
-                            out.push(Spanned::new(TokenTree::Op(":".to_string()), sp.clone()));
+                            out.push(Spanned::new(TokenTree::Op("=".to_string()), sp.clone()));
                             out.push(Spanned::new(
                                 TokenTree::Iden(format!("{}#m{}", name, expansion_id)),
                                 sp,
@@ -1987,7 +2031,7 @@ fn apply_hygiene_record_block(
                             let (path, _) = qualify.unwrap();
                             let sp = entry[0].span.clone();
                             out.push(Spanned::new(TokenTree::Iden(name.clone()), sp.clone()));
-                            out.push(Spanned::new(TokenTree::Op(":".to_string()), sp.clone()));
+                            out.push(Spanned::new(TokenTree::Op("=".to_string()), sp.clone()));
                             out.extend(build_qualified_tokens(path, name.clone(), false, &sp));
                             continue;
                         }
@@ -1995,18 +2039,22 @@ fn apply_hygiene_record_block(
                 }
                 if entry.len() >= 3
                     && matches!(entry[0].kind, RawKind::Iden { .. } | RawKind::Label { .. })
-                    && matches!(&entry[1].kind, RawKind::Op(op) if op == ":")
+                    && matches!(&entry[1].kind, RawKind::Op(op) if op == "=" || op == "::")
                 {
                     let mut iter = entry.into_iter();
                     let key_tok = iter.next().unwrap();
-                    let colon_tok = iter.next().unwrap();
+                    let sep_tok = iter.next().unwrap();
                     let key_tt = match key_tok.kind {
                         RawKind::Iden { name, .. } => TokenTree::Iden(name),
                         RawKind::Label { name, .. } => TokenTree::Label(name),
                         _ => unreachable!(),
                     };
+                    let sep_str = match sep_tok.kind {
+                        RawKind::Op(op) => op,
+                        _ => unreachable!(),
+                    };
                     out.push(Spanned::new(key_tt, key_tok.span));
-                    out.push(Spanned::new(TokenTree::Op(":".to_string()), colon_tok.span));
+                    out.push(Spanned::new(TokenTree::Op(sep_str), sep_tok.span));
                     out.extend(apply_hygiene_seq(
                         iter.collect(),
                         binders,
@@ -2220,6 +2268,19 @@ fn lower_quote_root(arg: &Spanned<TokenTree>, span: &Span) -> Result<Spanned<Tok
             let block_expr = lower_quote_block_lines(&non_empty, span)?;
             Ok(make_tag_app("Block", block_expr, span))
         }
+        TokenTree::Brace(lines) => {
+            let non_empty: Vec<&Spanned<TokenTrees>> =
+                lines.iter().filter(|l| !l.item.is_empty()).collect();
+            if non_empty.is_empty() {
+                return Ok(make_tag_app(
+                    "Brace",
+                    make_quoted_list_literal(Vec::new(), span),
+                    span,
+                ));
+            }
+            let brace_expr = lower_quote_block_lines(&non_empty, span)?;
+            Ok(make_tag_app("Brace", brace_expr, span))
+        }
         TokenTree::Form(items) => {
             let seq_expr = lower_quote_seq(items, &arg.span)?;
             Ok(make_tag_app("Form", seq_expr, span))
@@ -2424,6 +2485,12 @@ fn lower_quote_node(node: &Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syn
                 lines.iter().filter(|l| !l.item.is_empty()).collect();
             let block_expr = lower_quote_block_lines(&non_empty, sp)?;
             Ok(make_tag_app("Block", block_expr, sp))
+        }
+        TokenTree::Brace(lines) => {
+            let non_empty: Vec<&Spanned<TokenTrees>> =
+                lines.iter().filter(|l| !l.item.is_empty()).collect();
+            let brace_expr = lower_quote_block_lines(&non_empty, sp)?;
+            Ok(make_tag_app("Brace", brace_expr, sp))
         }
     }
 }

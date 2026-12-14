@@ -45,7 +45,7 @@ struct OpenDelim {
 
 /// Escapes an arbitrary Rust string into a safe KikkoScript double-quoted
 /// string body, neutralizing backslashes, quotes, control characters (including
-/// NUL), and `#{...}` interpolation injection so untrusted text can never
+/// NUL), and `${...}` interpolation injection so untrusted text can never
 /// trigger code evaluation when embedded in `.kk` source.
 pub fn escape_kk_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -53,7 +53,7 @@ pub fn escape_kk_string(s: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '#' => out.push_str("\\#"),
+            '$' => out.push_str("\\$"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -104,9 +104,8 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
         let end = t.span.end();
         let start = end.saturating_sub(t.span.len());
         let text = &src_str[start..end];
-        // Interpolated strings (`"hi #{name}"`), interpolated heredocs
-        // (`qq:to/END/...`), Raku interpolated quotes (`qq{...}`, `qq{={...}=}`),
-        // and shell quotes (`qx{...}`, `qqx{...}`) lex into a synthetic
+        // Interpolated strings (`"hi ${name}"`, `"""..."""`) and shell-free
+        // backtick commands (`` `rg ${pat}` ``) lex into a synthetic
         // parenthesized stream whose opening `(` span covers the opening
         // delimiter rather than a literal `(`. Collapse them back verbatim.
         if matches!(t.item, Token::Open(Delim::Paren)) && text != "(" {
@@ -291,12 +290,18 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 // Record the last token of the finishing line for continuation heuristics.
                 prev_line_last_tok = Some(&tokens[idx - 1]);
                 prev_line_closed_eff_angle = prev_tok_closed_eff_angle;
-                let delim_just_opened_on_prev_line = matches!(tokens[idx - 1].token, Token::Open(_));
+                let delim_just_opened_on_prev_line = matches!(tokens[idx - 1].token, Token::Open(_))
+                    || is_do_open_token(
+                        tokens,
+                        idx - 1,
+                        &delim_stack,
+                        /* after_push */ true,
+                    );
                 if delim_stack
                     .last()
-                    .is_none_or(|d| d.delim == Delim::Curly)
+                    .is_none_or(|d| matches!(d.delim, Delim::Curly | Delim::DoEnd))
                 {
-                    // Newline is a statement separator at top-level or inside `{ ... }`.
+                    // Newline is a statement separator at top-level or inside `do ... end` / `{ ... }`.
                     prev_token_in_expr = None;
                 }
                 out.push('\n');
@@ -311,7 +316,8 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                     gap.events.remove(0);
                 }
                 // Strip trailing blank lines right before a closing delimiter.
-                if matches!(tok.token, Token::Close(_))
+                if (matches!(tok.token, Token::Close(_))
+                    || is_end_close_token(tokens, idx, &delim_stack))
                     && matches!(gap.events.last(), Some(GapEvent::BlankLine))
                 {
                     gap.events.pop();
@@ -337,7 +343,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
 
         if at_line_start {
             // Compute the indentation for this new line.
-            let leading_closes = count_leading_closes(src, tokens, idx);
+            let leading_closes = count_leading_closes(src, tokens, idx, &delim_stack);
             let base_indent = if leading_closes > 0 {
                 let target_idx = delim_stack.len().saturating_sub(leading_closes);
                 delim_stack.get(target_idx).map_or(0, |d| d.close_indent)
@@ -396,11 +402,23 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             Token::Close(_) => {
                 delim_stack.pop();
             }
+            _ if is_do_open_token(tokens, idx, &delim_stack, false) => {
+                delim_stack.push(OpenDelim {
+                    delim: Delim::DoEnd,
+                    close_indent: current_line_indent,
+                    inner_indent: current_line_indent + 1,
+                });
+            }
+            _ if is_end_close_token(tokens, idx, &delim_stack) => {
+                delim_stack.pop();
+            }
             _ => {}
         }
 
-        if tok.text.starts_with("q:to/") || tok.text.starts_with("qq:to/") {
-            emit_heredoc(&mut out, tok.text, current_line_indent);
+        if (tok.text.starts_with("\"\"\"") || tok.text.starts_with("'''"))
+            && tok.text.contains('\n')
+        {
+            emit_multiquote(&mut out, tok.text, current_line_indent);
         } else {
             out.push_str(tok.text);
         }
@@ -441,16 +459,90 @@ fn push_indent(out: &mut String, level: usize) {
     }
 }
 
-/// Emits a `q:to/DELIM/\n...\nDELIM` or `qq:to/DELIM/\n...\nDELIM` heredoc
-/// re-indented cleanly to `base_indent + 1` while preserving its exact runtime
-/// dedented string value and remaining idempotent across repeated formatting passes.
-fn emit_heredoc(out: &mut String, text: &str, base_indent: usize) {
+fn is_do_open_token(
+    tokens: &[RawToken<'_>],
+    idx: usize,
+    delim_stack: &[OpenDelim],
+    after_push: bool,
+) -> bool {
+    if !matches!(&tokens[idx].token, Token::Iden(s) if s == "do") {
+        return false;
+    }
+    if idx > 0 {
+        match &tokens[idx - 1].token {
+            Token::Op(op) if op == "." => return false,
+            Token::Iden(s)
+                if matches!(s.as_str(), "token" | "rule" | "regex")
+                    && tokens.get(idx + 1).is_some_and(|n| {
+                        matches!(
+                            n.token,
+                            Token::Open(Delim::Curly)
+                                | Token::Lit(crate::common::lit::Lit::Regex(_))
+                        )
+                    }) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    let enclosing = if after_push {
+        delim_stack.len().checked_sub(2).and_then(|i| delim_stack.get(i))
+    } else {
+        delim_stack.last()
+    };
+    if enclosing.is_some_and(|d| d.delim == Delim::Curly)
+        && tokens
+            .get(idx + 1)
+            .is_some_and(|n| matches!(&n.token, Token::Op(op) if op == "=" || op == "::"))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDelim]) -> bool {
+    if !matches!(&tokens[idx].token, Token::Iden(s) if s == "end") {
+        return false;
+    }
+    if idx > 0 {
+        match &tokens[idx - 1].token {
+            Token::Op(op) if op == "." => return false,
+            Token::Iden(s)
+                if matches!(s.as_str(), "token" | "rule" | "regex")
+                    && tokens.get(idx + 1).is_some_and(|n| {
+                        matches!(
+                            n.token,
+                            Token::Open(Delim::Curly)
+                                | Token::Lit(crate::common::lit::Lit::Regex(_))
+                        )
+                    }) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    if delim_stack.last().is_some_and(|d| d.delim == Delim::Curly)
+        && tokens
+            .get(idx + 1)
+            .is_some_and(|n| matches!(&n.token, Token::Op(op) if op == "=" || op == "::"))
+    {
+        return false;
+    }
+    true
+}
+
+/// Emits a multi-line `"""..."""` or `'''...'''` (`N >= 3`) dedenting string
+/// literal re-indented cleanly to `base_indent + 1` while preserving its exact
+/// runtime dedented string value and remaining idempotent across repeated passes.
+fn emit_multiquote(out: &mut String, text: &str, base_indent: usize) {
     let lines: Vec<&str> = text.split('\n').collect();
     if lines.len() < 2 {
         out.push_str(text);
         return;
     }
-    let header = lines[0].trim_end_matches([' ', '\t']);
+    let header = lines[0];
     let closing = lines[lines.len() - 1];
     let trimmed_closing = closing.trim_start_matches([' ', '\t']);
     let old_indent = &closing[..closing.len() - trimmed_closing.len()];
@@ -482,13 +574,23 @@ fn emit_heredoc(out: &mut String, text: &str, base_indent: usize) {
     out.push_str(delim);
 }
 
-/// Counts consecutive closing delimiters starting at `idx` on the same line
-/// (stopping at any newline).
-fn count_leading_closes(src: &str, tokens: &[RawToken<'_>], idx: usize) -> usize {
+/// Counts consecutive closing delimiters (`)`, `]`, `}`, `end`) starting at `idx`
+/// on the same line (stopping at any newline).
+fn count_leading_closes(
+    src: &str,
+    tokens: &[RawToken<'_>],
+    idx: usize,
+    delim_stack: &[OpenDelim],
+) -> usize {
     let mut count = 0;
     let mut i = idx;
-    while i < tokens.len() && matches!(tokens[i].token, Token::Close(_)) {
+    let mut sim_depth = delim_stack.len();
+    while i < tokens.len()
+        && (matches!(tokens[i].token, Token::Close(_))
+            || is_end_close_token(tokens, i, &delim_stack[..sim_depth]))
+    {
         count += 1;
+        sim_depth = sim_depth.saturating_sub(1);
         if i + 1 < tokens.len()
             && tokens[i].end <= tokens[i + 1].start
             && src[tokens[i].end..tokens[i + 1].start].contains('\n')
@@ -541,7 +643,7 @@ fn should_continuation_indent(
     }
     // Multi-line leading `and` / `or` / `with` continuations (excluding record keys).
     if matches!(&curr.token, Token::Iden(kw) if matches!(kw.as_str(), "and" | "or" | "with"))
-        && !next.is_some_and(|n| matches!(&n.token, Token::Op(op) if op == ":"))
+        && !next.is_some_and(|n| matches!(&n.token, Token::Op(op) if op == "=" || op == "::"))
     {
         return true;
     }
@@ -614,16 +716,22 @@ fn needs_space_between(prev: &RawToken<'_>, curr: &RawToken<'_>, prev_was_unary_
         return false;
     }
 
-    // Tight `,` and `:` before, space after (already handled when `prev` is `,` or `:`).
-    if matches!(&curr.token, Token::Op(op) if op == "," || op == ":") {
+    // Tight `,` before, space after (already handled when `prev` is `,`).
+    if matches!(&curr.token, Token::Op(op) if op == ",") {
         return false;
     }
 
-    // Tight field/module access `.` and `::`, while preserving leading space before
-    // prefix field-accessor sections (`filter .active`, `= .host`, `map .db.port`).
-    if matches!(&prev.token, Token::Op(op) if op == "." || op == "::")
-        || matches!(&curr.token, Token::Op(op) if op == "::")
+    // Grammar rule adverbs attach tightly when originally attached (`token:a`, `rule:i`).
+    if matches!(&prev.token, Token::Iden(s) if matches!(s.as_str(), "token" | "rule" | "regex"))
+        && matches!(&curr.token, Token::Lit(crate::common::lit::Lit::Keyword(_)))
+        && prev.end == curr.start
     {
+        return false;
+    }
+
+    // Tight field/module access `.`, while preserving leading space before
+    // prefix field-accessor sections (`filter .active`, `= .host`, `map .db.port`).
+    if matches!(&prev.token, Token::Op(op) if op == ".") {
         return false;
     }
     if matches!(&curr.token, Token::Op(op) if op == ".") {
@@ -660,28 +768,30 @@ mod tests {
   ; Sub comment
 
 
-add=(a,b)->{
+add=(a,b)->do
 x=a+b
   y = x - 1 ; inline note
     y + (-2)
-}
+end
 
-rec={host:"localhost",port:8080}
-upd = {..rec,port:9090}
+cfg=Server{host="localhost",port=8080}
+upd = Server{..cfg,port=9090}
+m={:host "localhost",:port 8080}
 lst=[1,2,3]
 "#;
         let expected = "\
 ; Header comment
 ; Sub comment
 
-add = (a, b) -> {
+add = (a, b) -> do
     x = a + b
     y = x - 1 ; inline note
     y + (-2)
-}
+end
 
-rec = { host: \"localhost\", port: 8080 }
-upd = { ..rec, port: 9090 }
+cfg = Server { host = \"localhost\", port = 8080 }
+upd = Server { ..cfg, port = 9090 }
+m = { :host \"localhost\", :port 8080 }
 lst = [1, 2, 3]
 ";
         let once = format_source(messy).expect("first format");
@@ -737,22 +847,22 @@ total = items
     }
 
     #[test]
-    fn formats_interpolated_strings_and_heredocs_idempotently() {
+    fn formats_interpolated_strings_and_multiquotes_idempotently() {
         let src = r#"name = "world"
-raw = 'don\'t interpolate #{name} or \n'
-msg = "hello #{name}, nested #{"ok #{1 + 2}"}!"
-doc = q:to/END/
+raw = 'don\'t interpolate ${name} or \n'
+msg = "hello ${name}, nested ${"ok ${1 + 2}"}"
+doc = '''
   line 1
     line 2
-  END
+  '''
 (raw, msg, doc)
 "#;
-        let once = format_source(src).expect("format interpolated strings and heredocs");
+        let once = format_source(src).expect("format interpolated strings and multiquotes");
         let twice = format_source(&once).expect("second pass must succeed");
-        assert_eq!(once, twice, "formatting interpolated strings and heredocs must be idempotent");
-        assert!(once.contains(r#"raw = 'don\'t interpolate #{name} or \n'"#));
-        assert!(once.contains(r#""hello #{name}, nested #{"ok #{1 + 2}"}!""#));
-        assert!(once.contains("q:to/END/"));
+        assert_eq!(once, twice, "formatting interpolated strings and multiquotes must be idempotent");
+        assert!(once.contains(r#"raw = 'don\'t interpolate ${name} or \n'"#));
+        assert!(once.contains(r#""hello ${name}, nested ${"ok ${1 + 2}"}""#));
+        assert!(once.contains("'''"));
 
         // Verify formatted output evaluates identically to the original source.
         let orig_val = crate::run(crate::compile_with_prelude(Source::source(src)).unwrap()).unwrap();
@@ -762,13 +872,13 @@ doc = q:to/END/
 
     #[test]
     fn rejects_unbalanced_source() {
-        let err = format_source("f = (x -> { x + 1 }").unwrap_err();
+        let err = format_source("f = (x -> do x + 1 end").unwrap_err();
         assert!(!format!("{}", err).is_empty());
     }
 
     #[test]
     fn formats_block_unary_minus_and_splice_unquote_idempotently() {
-        let src = "{\n    x = 1\n    -5\n}\n";
+        let src = "do\n    x = 1\n    -5\nend\n";
         let once = format_source(src).expect("format unary minus after newline in block");
         let twice = format_source(&once).expect("second pass");
         assert_eq!(once, twice);
@@ -787,7 +897,7 @@ doc = q:to/END/
         assert_eq!(e_once, e_twice);
         assert_eq!(e_once, eff);
 
-        let tr = "trait Describe a = {\n    describe: a -> String / {}\n}\nimpl Describe a => Describe [a] = {\n    describe = xs -> str-join ', ' (map describe xs)\n}\nshout: (Describe a => a -> String) = x -> str-upper (describe x)\n";
+        let tr = "trait Describe a = do\n    describe :: a -> String / {}\nend\nimpl Describe a => Describe [a] = do\n    describe = xs -> str-join ', ' (map describe xs)\nend\nshout :: Describe a => a -> String\nshout = x -> str-upper (describe x)\n";
         let t_once = format_source(tr).expect("format static traits");
         let t_twice = format_source(&t_once).expect("reformat static traits");
         assert_eq!(t_once, t_twice);

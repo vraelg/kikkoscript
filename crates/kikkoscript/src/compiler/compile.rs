@@ -193,10 +193,10 @@ impl Compiler {
             }
             SST::Base(Base::Tuple(tuple)) => self.tuple(tuple),
             SST::Base(Base::List(items)) => self.list(items),
-            SST::Base(Base::Record(fields)) => self.record(fields),
-            SST::Base(Base::RecordUpdate(base, fields)) => {
-                self.record_update(*base, fields, &sst.span)
-            }
+            SST::Base(Base::Record(fields) | Base::NominalRecord(_, fields)) => self.record(fields),
+            SST::Base(
+                Base::RecordUpdate(base, fields) | Base::NominalRecordUpdate(_, base, fields),
+            ) => self.record_update(*base, fields, &sst.span),
             SST::Base(Base::Field(rec, name)) => self.field(*rec, name, &sst.span),
             SST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression),
             SST::Base(Base::DeclareMut(_, _) | Base::MutAssign(_, _)) => {
@@ -855,7 +855,7 @@ impl Compiler {
                 }
                 self.lambda.emit(Opcode::Del);
             }
-            Pattern::Record { fields, rest } => {
+            Pattern::Record { fields, rest, .. } => {
                 let excluded_keys: Vec<Data> = fields
                     .iter()
                     .map(|(name, _)| Data::string(name.clone()))
@@ -977,7 +977,7 @@ impl Compiler {
                     self.lambda.patch_jump(skip_cleanup);
                 }
             }
-            Pattern::Record { fields, rest } => {
+            Pattern::Record { fields, rest, .. } => {
                 let mut inner_fails = Vec::new();
                 let excluded_keys: Vec<Data> = fields
                     .iter()
@@ -1425,7 +1425,7 @@ fn count_pattern_writes(pattern: &Pattern<UniqueSymbol>, counts: &mut HashMap<Un
                 count_pattern_writes(&rest_pat.item, counts);
             }
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             for (_, pat) in fields {
                 count_pattern_writes(&pat.item, counts);
             }
@@ -1458,14 +1458,28 @@ fn collect_writes_and_defs<'a>(
             | Base::Builtin(_)
             | Base::Use(_) => {}
             Base::TypeDecl(td) => {
-                if let crate::construct::tree::TypeDeclBody::Contract {
-                    predicate,
-                    check_sym,
-                    ..
-                } = &td.body
-                {
-                    *write_counts.entry(*check_sym).or_insert(0) += 1;
-                    collect_writes_and_defs(predicate, scope, false, write_counts, lambda_defs);
+                match &td.body {
+                    crate::construct::tree::TypeDeclBody::Contract {
+                        predicate,
+                        check_sym,
+                        ..
+                    } => {
+                        *write_counts.entry(*check_sym).or_insert(0) += 1;
+                        collect_writes_and_defs(predicate, scope, false, write_counts, lambda_defs);
+                    }
+                    crate::construct::tree::TypeDeclBody::Record {
+                        contract: Some(c), ..
+                    } => {
+                        *write_counts.entry(c.check_sym).or_insert(0) += 1;
+                        collect_writes_and_defs(
+                            &c.predicate,
+                            scope,
+                            false,
+                            write_counts,
+                            lambda_defs,
+                        );
+                    }
+                    _ => {}
                 }
             }
             Base::Effect(sym, _) => {
@@ -1489,12 +1503,12 @@ fn collect_writes_and_defs<'a>(
                     collect_writes_and_defs(item, scope, in_this_scope, write_counts, lambda_defs);
                 }
             }
-            Base::Record(fields) => {
+            Base::Record(fields) | Base::NominalRecord(_, fields) => {
                 for (_, val) in fields {
                     collect_writes_and_defs(val, scope, in_this_scope, write_counts, lambda_defs);
                 }
             }
-            Base::RecordUpdate(base, fields) => {
+            Base::RecordUpdate(base, fields) | Base::NominalRecordUpdate(_, base, fields) => {
                 for (_, val) in fields {
                     collect_writes_and_defs(val, scope, in_this_scope, write_counts, lambda_defs);
                 }
@@ -1635,6 +1649,9 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
                 crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
                     captures_in_nested_scopes(predicate, target)
                 }
+                crate::construct::tree::TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => captures_in_nested_scopes(&c.predicate, target),
                 _ => false,
             },
             Base::Impl(decl) => decl
@@ -1644,10 +1661,10 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             Base::Tuple(items) | Base::List(items) | Base::Block(items) => {
                 items.iter().any(|i| captures_in_nested_scopes(i, target))
             }
-            Base::Record(fields) => fields
+            Base::Record(fields) | Base::NominalRecord(_, fields) => fields
                 .iter()
                 .any(|(_, v)| captures_in_nested_scopes(v, target)),
-            Base::RecordUpdate(base, fields) => {
+            Base::RecordUpdate(base, fields) | Base::NominalRecordUpdate(_, base, fields) => {
                 captures_in_nested_scopes(base, target)
                     || fields
                         .iter()

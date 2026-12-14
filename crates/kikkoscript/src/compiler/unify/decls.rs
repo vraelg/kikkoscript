@@ -173,6 +173,51 @@ impl Unifier {
                         }
                         Ok(Ty::Named(name.clone(), resolved))
                     }
+                    TypeDef::Record(rec) => {
+                        if args.len() != rec.params.len() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Record `{}` expects {} type argument(s), found {}",
+                                    name,
+                                    rec.params.len(),
+                                    args.len()
+                                ),
+                                &te.span,
+                            ));
+                        }
+                        let mut resolved = Vec::with_capacity(args.len());
+                        for arg in args {
+                            resolved.push(self.resolve_type_expr(arg)?);
+                        }
+                        if rec.is_opaque {
+                            return Ok(Ty::Named(name.clone(), resolved));
+                        }
+                        if self.alias_depth >= 32 {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cyclic record type `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
+                                    name, name
+                                ),
+                                &te.span,
+                            ));
+                        }
+                        let mut scope = HashMap::new();
+                        for (param, ty) in rec.params.iter().zip(resolved.into_iter()) {
+                            scope.insert(*param, ty);
+                        }
+                        self.alias_depth += 1;
+                        self.push_ann_scope(scope);
+                        let res = (|| -> Result<Ty, Syntax> {
+                            let mut map = BTreeMap::new();
+                            for (fname, fte) in &rec.fields {
+                                map.insert(fname.clone(), self.resolve_type_expr(fte)?);
+                            }
+                            Ok(Ty::Record(FieldRow::from_fields(map, None)))
+                        })();
+                        self.pop_ann_scope();
+                        self.alias_depth -= 1;
+                        res
+                    }
                     TypeDef::Alias {
                         params,
                         target,
@@ -296,7 +341,33 @@ impl Unifier {
     /// currently inside its defining module), resolves and returns its
     /// underlying representation type. Returns `None` once sealed outside `mod`.
     pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
-        let (params, target) = match self.type_defs.get(name)?.clone() {
+        let def = self.type_defs.get(name)?.clone();
+        match def {
+            TypeDef::Record(rec) if rec.is_opaque && !rec.sealed => {
+                if rec.params.len() != args.len() || self.alias_depth >= 32 {
+                    return None;
+                }
+                let mut scope = HashMap::new();
+                for (p, a) in rec.params.iter().zip(args.iter()) {
+                    scope.insert(*p, a.clone());
+                }
+                self.alias_depth += 1;
+                self.push_ann_scope(scope);
+                let res = (|| -> Result<Ty, Syntax> {
+                    let mut map = BTreeMap::new();
+                    for (fname, fte) in &rec.fields {
+                        map.insert(fname.clone(), self.resolve_type_expr(fte)?);
+                    }
+                    Ok(Ty::Record(FieldRow::from_fields(map, None)))
+                })()
+                .ok();
+                self.pop_ann_scope();
+                self.alias_depth -= 1;
+                return res;
+            }
+            _ => {}
+        }
+        let (params, target) = match def {
             TypeDef::Alias {
                 params,
                 target,
@@ -370,6 +441,9 @@ impl Unifier {
                 sealed: false,
                 ..
             }) => te_needs_bidir(&base.item),
+            Some(TypeDef::Record(rec)) if rec.is_opaque && !rec.sealed => {
+                rec.fields.iter().any(|(_, f)| te_needs_bidir(&f.item))
+            }
             _ => false,
         }
     }
@@ -418,6 +492,16 @@ impl Unifier {
                         go(u, &base.item, check_opaque, depth + 1, out);
                         if !out.iter().any(|(n, _)| n == name) {
                             out.push((name.clone(), check_access.clone()));
+                        }
+                    }
+                    Some(TypeDef::Record(rec)) => {
+                        if let Some((ref check_access, _)) = rec.contract {
+                            if rec.is_opaque && (!check_opaque || rec.sealed) {
+                                return;
+                            }
+                            if !out.iter().any(|(n, _)| n == name) {
+                                out.push((name.clone(), check_access.clone()));
+                            }
                         }
                     }
                     _ => {}
@@ -505,6 +589,21 @@ impl Unifier {
                     },
                 );
             }
+            TypeDeclBody::Record { fields, contract } => {
+                self.type_defs.insert(
+                    td.name.clone(),
+                    TypeDef::Record(super::RecordDef {
+                        name: td.name.clone(),
+                        params: td.params.clone(),
+                        fields: fields.clone(),
+                        is_opaque: td.is_opaque,
+                        sealed: false,
+                        contract: contract.as_ref().map(|c| {
+                            (DictAccess::Local(c.check_sym), c.check_field_name.clone())
+                        }),
+                    }),
+                );
+            }
         }
         Ok(())
     }
@@ -534,6 +633,16 @@ impl Unifier {
             }
             TypeDeclBody::Alias(target) => self.resolve_type_expr(target).map(|_| ()),
             TypeDeclBody::Contract { base, .. } => self.resolve_type_expr(base).map(|_| ()),
+            TypeDeclBody::Record { fields, .. } => {
+                let mut out = Ok(());
+                for (_, fte) in fields {
+                    if let Err(err) = self.resolve_type_expr(fte) {
+                        out = Err(err);
+                        break;
+                    }
+                }
+                out
+            }
         };
         self.pop_ann_scope();
         res
@@ -709,6 +818,40 @@ impl Unifier {
         eff: &EffectRow,
         _span: &Span,
     ) -> Result<(), Syntax> {
+        if let TypeDeclBody::Record {
+            fields,
+            contract: Some(c),
+        } = &td.body
+        {
+            let mut scope = HashMap::new();
+            for (idx, &p) in td.params.iter().enumerate() {
+                scope.insert(p, self.fresh_skolem(&format!("c{}", idx)));
+            }
+            self.push_ann_scope(scope);
+            let rec_ty_res = (|| -> Result<Ty, Syntax> {
+                let mut map = BTreeMap::new();
+                for (fname, fte) in fields {
+                    map.insert(fname.clone(), self.resolve_type_expr(fte)?);
+                }
+                Ok(Ty::Record(FieldRow::from_fields(map, None)))
+            })();
+            self.pop_ann_scope();
+            let rec_ty = rec_ty_res?;
+            let pred_ty = self.infer(&c.predicate, eff)?;
+            let allowed_eff = EffectRow::Extend {
+                tag: EffectTag::condition(),
+                tail: Box::new(EffectRow::Empty),
+            };
+            let expected_pred = Ty::Function {
+                arg: Box::new(rec_ty),
+                ret: Box::new(Ty::Bool),
+                effect: allowed_eff,
+            };
+            self.check_subtype(&pred_ty, &expected_pred, &c.predicate.span)?;
+            self.trait_plan.contract_defs.insert(c.check_sym, ContractKind::Fn);
+            self.env.insert(c.check_sym, Scheme::mono(Ty::Unit));
+            return Ok(());
+        }
         let TypeDeclBody::Contract {
             base,
             predicate,
@@ -762,6 +905,73 @@ impl Unifier {
         // Bind `check_sym` so module export records include `__contract_*` cleanly.
         self.env.insert(*check_sym, Scheme::mono(Ty::Unit));
         Ok(())
+    }
+
+    /// Instantiates a declared nominal `record Name = { ... }` with fresh type
+    /// parameters, returning `(expected_fields, record_struct_ty, nominal_result_ty, contract_checks)`.
+    pub(super) fn instantiate_record_def(
+        &mut self,
+        name: &str,
+        span: &Span,
+    ) -> Result<(BTreeMap<String, Ty>, Ty, Ty, Vec<(String, DictAccess)>), Syntax> {
+        let rec = match self.type_defs.get(name) {
+            Some(TypeDef::Record(def)) => def.clone(),
+            _ => {
+                if self.ctor_to_adt.contains_key(name) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "`{}` is a variant constructor, not a declared `record`; wrap record payloads in parentheses or match `{} info`",
+                            name, name
+                        ),
+                        span,
+                    ));
+                }
+                return Err(Syntax::error(
+                    &format!(
+                        "Unknown record type `{}`; declare `record {} = {{ ... }}` before constructing or matching it",
+                        name, name
+                    ),
+                    span,
+                ));
+            }
+        };
+        if rec.is_opaque && rec.sealed {
+            return Err(Syntax::error(
+                &format!(
+                    "Cannot construct, update, or destructure sealed opaque record `{}` outside its defining module",
+                    name
+                ),
+                span,
+            ));
+        }
+        let mut fresh_args = Vec::with_capacity(rec.params.len());
+        let mut scope = HashMap::new();
+        for &param in &rec.params {
+            let v = self.fresh_ty_var(VarKind::Any);
+            fresh_args.push(v.clone());
+            scope.insert(param, v);
+        }
+        self.push_ann_scope(scope);
+        let mut field_map = BTreeMap::new();
+        let res = (|| -> Result<(), Syntax> {
+            for (fname, fte) in &rec.fields {
+                field_map.insert(fname.clone(), self.resolve_type_expr(fte)?);
+            }
+            Ok(())
+        })();
+        self.pop_ann_scope();
+        res?;
+        let struct_ty = Ty::Record(FieldRow::from_fields(field_map.clone(), None));
+        let result_ty = if rec.is_opaque {
+            Ty::Named(rec.name.clone(), fresh_args)
+        } else {
+            struct_ty.clone()
+        };
+        let checks = match rec.contract {
+            Some((access, _)) => vec![(rec.name, access)],
+            None => Vec::new(),
+        };
+        Ok((field_map, struct_ty, result_ty, checks))
     }
 
     /// Instantiates a declared ADT constructor with fresh type parameters,
@@ -877,12 +1087,17 @@ pub(super) fn is_non_expansive(sst: &Spanned<SST>) -> bool {
             | Base::Impl(_) => true,
             Base::TypeDecl(td) => match &td.body {
                 TypeDeclBody::Contract { predicate, .. } => is_non_expansive(predicate),
+                TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => is_non_expansive(&c.predicate),
                 _ => true,
             },
             Base::TypeAscribe(e, _) => is_non_expansive(e),
             Base::Tuple(xs) | Base::List(xs) => xs.iter().all(is_non_expansive),
-            Base::Record(fs) => fs.iter().all(|(_, v)| is_non_expansive(v)),
-            Base::RecordUpdate(base, fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                fs.iter().all(|(_, v)| is_non_expansive(v))
+            }
+            Base::RecordUpdate(base, fs) | Base::NominalRecordUpdate(_, base, fs) => {
                 is_non_expansive(base) && fs.iter().all(|(_, v)| is_non_expansive(v))
             }
             Base::Call(f, a) => {
@@ -906,7 +1121,7 @@ pub(super) fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<Unique
             head.iter().any(|x| pattern_has_mut(&x.item, muts))
                 || rest.as_ref().is_some_and(|r| pattern_has_mut(&r.item, muts))
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             fields.iter().any(|(_, p)| pattern_has_mut(&p.item, muts))
                 || rest.as_ref().is_some_and(|r| pattern_has_mut(&r.item, muts))
         }
@@ -944,7 +1159,7 @@ pub(super) fn collect_bound_schemes(
                 collect_bound_schemes(r, unifier, out);
             }
         }
-        Pattern::Record { fields, rest } => {
+        Pattern::Record { fields, rest, .. } => {
             for (_, p) in fields {
                 collect_bound_schemes(p, unifier, out);
             }
@@ -977,11 +1192,17 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
             | Base::Builtin(_)
             | Base::Trait(_)
             | Base::Use(_) => {}
-            Base::TypeDecl(td) => {
-                if let TypeDeclBody::Contract { predicate, .. } = &td.body {
+            Base::TypeDecl(td) => match &td.body {
+                TypeDeclBody::Contract { predicate, .. } => {
                     collect_sst_refs(predicate, refs);
                 }
-            }
+                TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    collect_sst_refs(&c.predicate, refs);
+                }
+                _ => {}
+            },
             Base::Impl(impl_decl) => {
                 for (_, _, expr) in &impl_decl.methods {
                     collect_sst_refs(expr, refs);
@@ -995,12 +1216,12 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
                     collect_sst_refs(x, refs);
                 }
             }
-            Base::Record(fs) => {
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
                 for (_, v) in fs {
                     collect_sst_refs(v, refs);
                 }
             }
-            Base::RecordUpdate(base, fs) => {
+            Base::RecordUpdate(base, fs) | Base::NominalRecordUpdate(_, base, fs) => {
                 collect_sst_refs(base, refs);
                 for (_, v) in fs {
                     collect_sst_refs(v, refs);

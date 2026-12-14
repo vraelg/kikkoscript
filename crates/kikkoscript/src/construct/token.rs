@@ -13,6 +13,7 @@ pub enum Delim {
     Paren,
     Curly,
     Square,
+    DoEnd,
 }
 
 impl Display for Delim {
@@ -21,6 +22,7 @@ impl Display for Delim {
             Delim::Paren => "parenthesis",
             Delim::Curly => "curly brackets",
             Delim::Square => "square brackets",
+            Delim::DoEnd => "`do ... end` block",
         };
 
         write!(f, "{}", name)
@@ -54,6 +56,7 @@ pub type TokenTrees = Vec<Spanned<TokenTree>>;
 pub enum TokenTree {
     // Grouping
     Block(Vec<Spanned<TokenTrees>>),
+    Brace(Vec<Spanned<TokenTrees>>),
     List(TokenTrees),
     Form(TokenTrees),
 
@@ -70,7 +73,8 @@ impl Display for TokenTree {
         // just use debug if you're not printing a message or something.
         use TokenTree::*;
         let message = match self {
-            Block(_) => "tokens grouped by curly brackets".to_string(),
+            Block(_) => "code block (`do ... end`)".to_string(),
+            Brace(_) => "tokens grouped by curly brackets".to_string(),
             List(_) => "tokens grouped by square brackets".to_string(),
             Form(_) => "a group of tokens".to_string(),
             Iden(i) => format!("identifier `{}`", i),
@@ -170,7 +174,7 @@ impl ResOp {
             "**" => Pow,
             "|>" => Compose,
             "." => Field,
-            ":" => Is,
+            "::" => Is,
             "@" => At,
             "," => Pair,
             "+" => Add,

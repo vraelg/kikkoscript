@@ -115,15 +115,23 @@ pub struct VariantDef {
     pub span: Span,
 }
 
-/// Body of a `[opaque] type Name a ... = ...` declaration.
+/// Optional `where` boundary contract attached to a declared `record`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordContract<T, S> {
+    pub predicate: Box<T>,
+    pub check_sym: S,
+    pub check_field_name: String,
+}
+
+/// Body of a `[opaque] type Name a ... = ...` or `[opaque] record Name a ... = { ... }` declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeDeclBody<T, S> {
     /// Closed nominal algebraic data type (`| Ctor1 T | Ctor2`).
     Adt(Vec<VariantDef>),
-    /// Type alias (`type Point = { x: Int, y: Int }`, or opaque alias inside `mod`).
+    /// Type alias (`type Point = { x :: Int, y :: Int }`, or opaque alias inside `mod`).
     Alias(Spanned<TypeExpr>),
     /// Nickel-style boundary contract (`type Port = Int where n -> ...` or
-    /// `type Zip = String where rx{ ... }`), statically verified and lowered
+    /// `type Zip = String where /^[0-9]**5$/`), statically verified and lowered
     /// at type boundaries to a recoverable `Contract-Failed` condition with
     /// a `use-value` restart.
     Contract {
@@ -131,6 +139,11 @@ pub enum TypeDeclBody<T, S> {
         predicate: Box<T>,
         check_sym: S,
         check_field_name: String,
+    },
+    /// Declared nominal record (`[opaque] record Server-Cfg [a ...] = { host :: String, port :: Int } [where ...]`).
+    Record {
+        fields: Vec<(String, Spanned<TypeExpr>)>,
+        contract: Option<Box<RecordContract<T, S>>>,
     },
 }
 
@@ -162,9 +175,11 @@ pub enum Pattern<S> {
         head: Vec<Spanned<Self>>,
         rest: Option<Box<Spanned<Self>>>,
     },
-    /// Structural record destructuring pattern (`{ x: a, y: b }`, `{ x, .. }`,
-    /// `{ x, ..rest }`, `{ ..rest }`).
+    /// Record destructuring pattern (`Server-Cfg { host = h, port }`,
+    /// `Server-Cfg { host, .. }`, `Server-Cfg { host, ..rest }`, or internal
+    /// unnamed module-import destructuring `{ a, b }`).
     Record {
+        name: Option<String>,
         fields: Vec<(String, Spanned<Self>)>,
         rest: Option<Box<Spanned<Self>>>,
     },
@@ -307,9 +322,13 @@ pub enum Base<T, S> {
     Tuple(Vec<T>),
     List(Vec<T>),
     Record(Vec<(String, T)>),
-    /// Functional record update `{ ..base, k1: v1, ... }` (copy-on-write,
+    /// Declared nominal record construction (`Server-Cfg { host = "a", port = 80 }`).
+    NominalRecord(String, Vec<(String, T)>),
+    /// Functional record update (`{ ..base, k1 = v1, ... }`, copy-on-write,
     /// vaporized in-place when `base` is at its static last use).
     RecordUpdate(Box<T>, Vec<(String, T)>),
+    /// Declared nominal record update (`Server-Cfg { ..base, port = 443 }`).
+    NominalRecordUpdate(String, Box<T>, Vec<(String, T)>),
     Field(Box<T>, String),
     Module(Box<T>),
     Use(UseImport<S>),
@@ -415,7 +434,8 @@ pub enum Sugar<T> {
     Keyword(ResIden),
     Spread(Box<T>),        // `..rest` inside list patterns
     At(Box<T>, Box<T>),    // `name @ pattern` whole-pattern alias
-    OpenRecord(Vec<(String, T)>, Option<Box<T>>), // `{ x: Int, .. }` or `{ x, ..rest }`
+    OpenRecord(Vec<(String, T)>, Option<Box<T>>), // `{ x :: Int, .. }` or `{ x, ..rest }`
+    NominalOpenRecord(String, Vec<(String, T)>, Option<Box<T>>), // `Cfg { host, .. }` or `Cfg { host, ..rest }`
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
     TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
     TypeIntersection(Box<T>, Box<T>), // `A & B` in type annotation position
@@ -564,6 +584,18 @@ impl Pattern<SharedSymbol> {
                     pats.push((name, Pattern::try_from_spanned_with(val, resolve_name)?));
                 }
                 Pattern::Record {
+                    name: None,
+                    fields: pats,
+                    rest: None,
+                }
+            }
+            AST::Base(Base::NominalRecord(rec_name, fields)) => {
+                let mut pats = Vec::with_capacity(fields.len());
+                for (fname, val) in fields {
+                    pats.push((fname, Pattern::try_from_spanned_with(val, resolve_name)?));
+                }
+                Pattern::Record {
+                    name: Some(rec_name),
                     fields: pats,
                     rest: None,
                 }
@@ -577,11 +609,30 @@ impl Pattern<SharedSymbol> {
                     Some(r) => Some(Box::new(Pattern::try_from_spanned_with(*r, resolve_name)?)),
                     None => None,
                 };
-                Pattern::Record { fields: pats, rest }
+                Pattern::Record {
+                    name: None,
+                    fields: pats,
+                    rest,
+                }
             }
-            AST::Base(Base::RecordUpdate(_, _)) => {
+            AST::Sugar(Sugar::NominalOpenRecord(rec_name, fields, rest_ast)) => {
+                let mut pats = Vec::with_capacity(fields.len());
+                for (fname, val) in fields {
+                    pats.push((fname, Pattern::try_from_spanned_with(val, resolve_name)?));
+                }
+                let rest = match rest_ast {
+                    Some(r) => Some(Box::new(Pattern::try_from_spanned_with(*r, resolve_name)?)),
+                    None => None,
+                };
+                Pattern::Record {
+                    name: Some(rec_name),
+                    fields: pats,
+                    rest,
+                }
+            }
+            AST::Base(Base::RecordUpdate(_, _) | Base::NominalRecordUpdate(_, _, _)) => {
                 return Err((
-                    "Record rest pattern `..rest` must be the last entry in `{ ... }` (e.g. `{ a, ..rest }`)"
+                    "Record rest pattern `..rest` must be the last entry in `Name { ... }` (e.g. `Name { a, ..rest }`)"
                         .into(),
                     span,
                 ));
@@ -637,6 +688,7 @@ impl Pattern<SharedSymbol> {
                     }
                 }
                 Pattern::Record {
+                    name: None,
                     fields: pats,
                     rest: None,
                 }
@@ -1004,7 +1056,7 @@ impl TypeExpr {
                 let inner = TypeExpr::try_from_pattern(head.pop().unwrap())?;
                 TypeExpr::List(Box::new(inner))
             }
-            Pattern::Record { fields, rest } if rest.is_none() => {
+            Pattern::Record { fields, rest, .. } if rest.is_none() => {
                 let mut out = Vec::with_capacity(fields.len());
                 for (name, sub) in fields {
                     out.push((name, TypeExpr::try_from_pattern(sub)?));

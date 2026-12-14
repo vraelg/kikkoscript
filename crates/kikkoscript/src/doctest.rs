@@ -257,12 +257,13 @@ impl DocCommentBlock {
 /// Extracts every contiguous `;;;` (declaration) and `;;;;` (file/module)
 /// doc-comment block inside a `.kk` source file, leaving `;` and `;;` as
 /// ordinary non-doc comments and skipping any doc-comment lookalikes inside
-/// multi-line strings, Raku quotes (`q{...}`, `q{={...}=}`, `qq{...}`,
-/// `qx{...}`, `qqx{...}`, `q(...)`, `q<...>`), or heredocs (`q:to/DELIM/`,
-/// `qq:to/DELIM/`) via the shared lexer quote scanner.
+/// multi-line strings (`"..."`, `"""..."""`, `'...'`, `'''...'''`),
+/// backtick command literals, ad-hoc `/regex/` literals, and grammar rule bodies
+/// via the shared lexer scanners.
 pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
     use crate::compiler::lex::{
-        find_interpolation_close, scan_raku_quote_span, scan_single_quoted_string_end,
+        scan_ad_hoc_regex_span, scan_backtick_end, scan_double_quoted_string_end,
+        scan_single_quoted_string_end,
     };
 
     let mut out = Vec::new();
@@ -272,10 +273,6 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
     let bytes = source.as_bytes();
     let mut line_no = 0usize; // 0-based line index
     let mut pos = 0usize;
-    // Persist string state across lines so `;;;` / `;;;;` lines inside
-    // multi-line `"..."` literals are never misread as doc comments.
-    let mut in_str = false;
-    let mut escaped = false;
 
     while pos < bytes.len() {
         let line_start = pos;
@@ -288,16 +285,12 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
             .unwrap_or(&source[line_start..line_end]);
         let trimmed = raw_line.trim_start_matches([' ', '\t']);
 
-        let doc_line = if !in_str {
-            if trimmed.starts_with(";;;;") && !trimmed.starts_with(";;;;;") {
-                let after = &trimmed[4..];
-                Some((true, after.strip_prefix(' ').unwrap_or(after)))
-            } else if trimmed.starts_with(";;;") && !trimmed.starts_with(";;;;") {
-                let after = &trimmed[3..];
-                Some((false, after.strip_prefix(' ').unwrap_or(after)))
-            } else {
-                None
-            }
+        let doc_line = if trimmed.starts_with(";;;;") && !trimmed.starts_with(";;;;;") {
+            let after = &trimmed[4..];
+            Some((true, after.strip_prefix(' ').unwrap_or(after)))
+        } else if trimmed.starts_with(";;;") && !trimmed.starts_with(";;;;") {
+            let after = &trimmed[3..];
+            Some((false, after.strip_prefix(' ').unwrap_or(after)))
         } else {
             None
         };
@@ -335,47 +328,29 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
             });
         }
 
-        // Scan the code line for comments, normal strings, and multi-line Raku
-        // quotes/heredocs using char-boundary-safe UTF-8 stepping so non-ASCII
-        // identifiers never panic and embedded `##` inside literals are skipped.
+        // Scan the code line for comments, multi-line strings (`"..."`, `"""..."""`,
+        // `'...'`, `'''...'''`), backticks, and `/regex/` literals using char-boundary-safe
+        // UTF-8 stepping so embedded `;;;` lines inside literals are never misread.
         let mut i = line_start;
         let mut jumped_to: Option<usize> = None;
         while i < line_end {
             let ch = source[i..line_end].chars().next().unwrap();
             let cl = ch.len_utf8();
-            if in_str {
-                if escaped {
-                    escaped = false;
-                    i += cl;
-                } else if ch == '\\' {
-                    escaped = true;
-                    i += cl;
-                } else if ch == '#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    match find_interpolation_close(source, i, bytes.len()) {
-                        Ok((_, _, after_close)) => {
-                            if after_close > line_end {
-                                jumped_to = Some(after_close);
-                                break;
-                            }
-                            i = after_close;
-                        }
-                        Err(_) => {
-                            jumped_to = Some(bytes.len());
-                            break;
-                        }
-                    }
-                } else if ch == '"' {
-                    in_str = false;
-                    i += cl;
-                } else {
-                    i += cl;
-                }
-                continue;
-            }
             if ch == '"' {
-                in_str = true;
-                i += cl;
-                continue;
+                match scan_double_quoted_string_end(source, i, bytes.len()) {
+                    Some(end_off) if end_off > line_end => {
+                        jumped_to = Some(end_off);
+                        break;
+                    }
+                    Some(end_off) => {
+                        i = end_off;
+                        continue;
+                    }
+                    None => {
+                        jumped_to = Some(bytes.len());
+                        break;
+                    }
+                }
             }
             if ch == '\'' {
                 match scan_single_quoted_string_end(source, i, bytes.len()) {
@@ -393,11 +368,8 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
                     }
                 }
             }
-            if ch == ';' {
-                break;
-            }
-            if let Some(end_opt) = scan_raku_quote_span(source, i) {
-                match end_opt {
+            if ch == '`' {
+                match scan_backtick_end(source, i, bytes.len()) {
                     Some(end_off) if end_off > line_end => {
                         jumped_to = Some(end_off);
                         break;
@@ -407,11 +379,31 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
                         continue;
                     }
                     None => {
-                        // Unclosed quote runs to end of file.
                         jumped_to = Some(bytes.len());
                         break;
                     }
                 }
+            }
+            if ch == '/' {
+                if let Some(end_opt) = scan_ad_hoc_regex_span(source, i) {
+                    match end_opt {
+                        Some(end_off) if end_off > line_end => {
+                            jumped_to = Some(end_off);
+                            break;
+                        }
+                        Some(end_off) => {
+                            i = end_off;
+                            continue;
+                        }
+                        None => {
+                            jumped_to = Some(bytes.len());
+                            break;
+                        }
+                    }
+                }
+            }
+            if ch == ';' {
+                break;
             }
             i += cl;
         }
@@ -683,7 +675,7 @@ this is inside an outer markdown fence and MUST NOT be extracted
 ````
 
 ```kk
-v: Int | String = if True then 1 else "two"
+v :: Int | String = if True then 1 else "two"
 assert (is-int v) "expected int"
 ```
 
@@ -746,15 +738,15 @@ broken syntax (((
 ;;; ```kk,compile_fail
 ;;; double "nope"
 ;;; ```
-double = n: Int -> n * 2
+double = n :: Int -> n * 2
 
-; Regular comment with a heredoc containing Markdown `;;;` must NOT be mistaken for a doctest:
-doc-str = q:to/MD/
+; Regular comment with a multi-quote raw string containing Markdown `;;;` must NOT be mistaken for a doctest:
+doc-str = '''
     ;;; Not a doc-comment
     ```kk
-    1 + "ignored-inside-heredoc"
+    1 + "ignored-inside-raw-string"
     ```
-    MD
+    '''
 "#;
 
         let extracted = extract_kk_doc_comment_tests(kk);
@@ -774,7 +766,7 @@ doc-str = q:to/MD/
         for i in 0..60 {
             let _ = writeln!(
                 md,
-                "```kk\nv: Int | String = if {} then {} else \"s\"\nassert-eq (if is-int v then v + 1 else 0) {}\n```\n",
+                "```kk\nv :: Int | String = if {} then {} else \"s\"\nassert-eq (if is-int v then v + 1 else 0) {}\n```\n",
                 if i % 2 == 0 { "True" } else { "False" },
                 i,
                 if i % 2 == 0 { i + 1 } else { 0 }
@@ -795,7 +787,7 @@ doc-str = q:to/MD/
 ;;; ```kk
 ;;; assert-eq (double-π 2) 6
 ;;; ```
-double-π = n: Int -> n * 3
+double-π = n :: Int -> n * 3
 
 msg = "first line with π
 ;;; not a doc comment

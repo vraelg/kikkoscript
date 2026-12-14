@@ -78,8 +78,19 @@ struct AdtDef {
 }
 
 #[derive(Debug, Clone)]
+struct RecordDef {
+    name: String,
+    params: Vec<SharedSymbol>,
+    fields: Vec<(String, Spanned<TypeExpr>)>,
+    is_opaque: bool,
+    sealed: bool,
+    contract: Option<(DictAccess, String)>,
+}
+
+#[derive(Debug, Clone)]
 enum TypeDef {
     Adt(AdtDef),
+    Record(RecordDef),
     Alias {
         params: Vec<SharedSymbol>,
         target: Spanned<TypeExpr>,

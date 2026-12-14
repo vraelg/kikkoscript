@@ -319,7 +319,22 @@ impl Hoister {
             CST::Base(Base::Tuple(tuple)) => self.tuple(tuple)?,
             CST::Base(Base::List(items)) => self.hoist_list(items)?,
             CST::Base(Base::Record(fields)) => self.hoist_record(fields)?,
+            CST::Base(Base::NominalRecord(name, fields)) => {
+                let mut sst_fields = Vec::with_capacity(fields.len());
+                for (k, val) in fields {
+                    sst_fields.push((k, self.walk(val)?));
+                }
+                SST::Base(Base::NominalRecord(name, sst_fields))
+            }
             CST::Base(Base::RecordUpdate(base, fields)) => self.hoist_record_update(*base, fields)?,
+            CST::Base(Base::NominalRecordUpdate(name, base, fields)) => {
+                let sst_base = self.walk(*base)?;
+                let mut sst_fields = Vec::with_capacity(fields.len());
+                for (k, val) in fields {
+                    sst_fields.push((k, self.walk(val)?));
+                }
+                SST::Base(Base::NominalRecordUpdate(name, Box::new(sst_base), sst_fields))
+            }
             CST::Base(Base::Field(rec, name)) => SST::Base(Base::field(self.walk(*rec)?, name)),
             CST::Base(Base::Assign(pattern, expression)) => {
                 self.assign(pattern, *expression, false)?
@@ -450,6 +465,21 @@ impl Hoister {
                     check_field_name,
                 }
             }
+            TypeDeclBody::Record { fields, contract } => {
+                let contract = match contract {
+                    Some(c) => {
+                        let pred_sst = self.walk(*c.predicate)?;
+                        let check_unique = self.resolve_bind(c.check_sym, false, false);
+                        Some(Box::new(crate::construct::tree::RecordContract {
+                            predicate: Box::new(pred_sst),
+                            check_sym: check_unique,
+                            check_field_name: c.check_field_name,
+                        }))
+                    }
+                    None => None,
+                };
+                TypeDeclBody::Record { fields, contract }
+            }
         };
         Ok(SST::Base(Base::TypeDecl(Box::new(TypeDecl {
             name: td.name,
@@ -544,7 +574,8 @@ impl Hoister {
                     .collect(),
                 rest: rest.map(|r| Box::new(self.walk_pattern(*r, is_mut, always_fresh))),
             },
-            Pattern::Record { fields, rest } => Pattern::Record {
+            Pattern::Record { name, fields, rest } => Pattern::Record {
+                name,
                 fields: fields
                     .into_iter()
                     .map(|(k, p)| (k, self.walk_pattern(p, is_mut, always_fresh)))
@@ -625,7 +656,8 @@ impl Hoister {
                     None => None,
                 },
             },
-            Pattern::Record { fields, rest } => Pattern::Record {
+            Pattern::Record { name, fields, rest } => Pattern::Record {
+                name,
                 fields: fields
                     .into_iter()
                     .map(|(k, p)| Ok((k, self.walk_mut_pattern(p)?)))
@@ -706,7 +738,8 @@ impl Hoister {
                     .collect(),
                 rest: rest.map(|r| Box::new(self.walk_match_pattern(*r))),
             },
-            Pattern::Record { fields, rest } => Pattern::Record {
+            Pattern::Record { name, fields, rest } => Pattern::Record {
+                name,
                 fields: fields
                     .into_iter()
                     .map(|(k, p)| (k, self.walk_match_pattern(p)))
@@ -805,6 +838,7 @@ impl Hoister {
                 Ok(SST::Base(Base::assign(
                     Spanned::new(
                         Pattern::Record {
+                            name: None,
                             fields: record_pats,
                             rest: None,
                         },
@@ -839,6 +873,7 @@ impl Hoister {
                 Ok(SST::Base(Base::assign(
                     Spanned::new(
                         Pattern::Record {
+                            name: None,
                             fields: record_pats,
                             rest: None,
                         },
@@ -1300,6 +1335,6 @@ mod test_super {
 
     #[test]
     fn nested_capture() {
-        assert!(test_source("_ -> {\n x = _ -> pi\n pi = 3\n}\npi = 3.14"));
+        assert!(test_source("_ -> do\n x = _ -> pi\n pi = 3\nend\npi = 3.14"));
     }
 }

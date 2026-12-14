@@ -5,7 +5,7 @@
 ; immutable data, hygienic token-tree macros, algebraic effects, and
 ; Lisp-grade conditions & restarts.
 
-; --- Core Nominal Algebraic Data Types ---------------------------------------
+; --- Core Nominal Algebraic Data Types & Records -----------------------------
 
 type Option a =
     | Some a
@@ -21,14 +21,76 @@ type Tcp-Read =
     | Tcp-Would-Block
     | Tcp-Err String
 
+record Tcp-Target = {
+    host :: String,
+    port :: Int,
+}
+
+record Tcp-Write-Req = {
+    handle :: UserData,
+    data :: String,
+}
+
+record Tcp-Read-Req = {
+    handle :: UserData,
+    max-bytes :: Int,
+}
+
+record Cond-Msg = {
+    message :: String,
+}
+
+record Op-Cond = {
+    op :: String,
+    message :: String,
+}
+
+record Index-Cond = {
+    index :: Int,
+    message :: String,
+}
+
+record Unwrap-Err-Cond e = {
+    error :: e,
+    message :: String,
+}
+
+record Assert-Eq-Cond a = {
+    actual :: a,
+    expected :: a,
+    message :: String,
+}
+
+record Contract-Fail a = {
+    contract :: String,
+    value :: a,
+}
+
+record Map-Select-Spec k v = {
+    required :: [k],
+    defaults :: Map k v,
+}
+
+record Map-Selected k v = {
+    selected :: Map k v,
+    missing :: [k],
+    excess :: Map k v,
+}
+
+record Map-Selected-All k v = {
+    selected :: Map k v,
+    missing :: [k],
+}
+
 type Token-Tree =
     | Block [[Token-Tree]]
+    | Brace [[Token-Tree]]
     | List [Token-Tree]
     | Form [Token-Tree]
     | Iden String
     | Label String
     | Op String
-    | Lit (Int | Float | Rat | String | Bool | () | Regex)
+    | Lit (Int | Float | Rat | String | Keyword | Bool | () | Regex)
 
 ; --- Standard Hygienic Control & Logic Macros --------------------------------
 
@@ -68,152 +130,152 @@ is-odd = n -> n % 2 != 0
 
 ; --- Immutable Sequence Operations (Vaporized & Tail-Recursive) --------------
 
-is-empty = coll -> match coll {
+is-empty = coll -> match coll do
     | [] -> True
     | _  -> False
-}
+end
 
-count = coll -> {
-    go = (total, remaining) -> match remaining {
+count = coll -> do
+    go = (total, remaining) -> match remaining do
         | []               -> total
         | [_, ..tail-items] -> go (total + 1, tail-items)
-    }
+    end
     go (0, coll)
-}
+end
 
 reverse = coll -> list-reverse coll
 
-reduce = step init coll -> {
-    go = (acc, remaining) -> match remaining {
+reduce = step init coll -> do
+    go = (acc, remaining) -> match remaining do
         | []                   -> acc
         | [item, ..tail-items] -> go (step acc item, tail-items)
-    }
+    end
     go (init, coll)
-}
+end
 
-reduce-right = step init coll -> {
-    go = remaining -> match remaining {
+reduce-right = step init coll -> do
+    go = remaining -> match remaining do
         | []                   -> init
         | [item, ..tail-items] -> step item (go tail-items)
-    }
+    end
     go coll
-}
+end
 
-map = transform coll -> {
-    go = (acc, remaining) -> match remaining {
+map = transform coll -> do
+    go = (acc, remaining) -> match remaining do
         | []                   -> acc
         | [item, ..tail-items] -> go ([..acc, transform item], tail-items)
-    }
+    end
     go ([], coll)
-}
+end
 
-filter = pred coll -> {
-    go = (acc, remaining) -> match remaining {
+filter = pred coll -> do
+    go = (acc, remaining) -> match remaining do
         | []                   -> acc
         | [item, ..tail-items] -> if pred item then
             go ([..acc, item], tail-items)
         else
             go (acc, tail-items)
-    }
+    end
     go ([], coll)
-}
+end
 
 remove = pred coll -> filter (complement pred) coll
 
-keep = transform coll -> {
-    go = (acc, remaining) -> match remaining {
+keep = transform coll -> do
+    go = (acc, remaining) -> match remaining do
         | []                   -> acc
-        | [item, ..tail-items] -> match transform item {
+        | [item, ..tail-items] -> match transform item do
             | Some kept -> go ([..acc, kept], tail-items)
             | None      -> go (acc, tail-items)
-        }
-    }
+        end
+    end
     go ([], coll)
-}
+end
 
-flat-map = transform coll -> {
-    go = (acc, remaining) -> match remaining {
+flat-map = transform coll -> do
+    go = (acc, remaining) -> match remaining do
         | []                   -> acc
         | [item, ..tail-items] -> go (acc + transform item, tail-items)
-    }
+    end
     go ([], coll)
-}
+end
 
 concat = colls -> reduce (acc coll -> acc + coll) [] colls
 
-interpose = sep coll -> match coll {
+interpose = sep coll -> match coll do
     | []                         -> []
-    | [first-item, ..rest-items] -> {
-        go = (acc, remaining) -> match remaining {
+    | [first-item, ..rest-items] -> do
+        go = (acc, remaining) -> match remaining do
             | []                   -> acc
             | [item, ..tail-items] -> go ([..acc, sep, item], tail-items)
-        }
+        end
         go ([first-item], rest-items)
-    }
-}
+    end
+end
 
-any = pred coll -> {
-    go = remaining -> match remaining {
+any = pred coll -> do
+    go = remaining -> match remaining do
         | []                   -> False
         | [item, ..tail-items] -> if pred item then True else go tail-items
-    }
+    end
     go coll
-}
+end
 
-all = pred coll -> {
-    go = remaining -> match remaining {
+all = pred coll -> do
+    go = remaining -> match remaining do
         | []                   -> True
         | [item, ..tail-items] -> if pred item then go tail-items else False
-    }
+    end
     go coll
-}
+end
 
-find = pred coll -> {
-    go = remaining -> match remaining {
+find = pred coll -> do
+    go = remaining -> match remaining do
         | []                   -> None
         | [item, ..tail-items] -> if pred item then Some item else go tail-items
-    }
+    end
     go coll
-}
+end
 
-take = limit coll -> {
+take = limit coll -> do
     go = (rem, acc, remaining) -> if rem <= 0 then
         acc
     else
-        match remaining {
+        match remaining do
             | []                   -> acc
             | [item, ..tail-items] -> go (rem - 1, [..acc, item], tail-items)
-        }
+        end
     go (limit, [], coll)
-}
+end
 
-drop = limit coll -> {
+drop = limit coll -> do
     go = (rem, remaining) -> if rem <= 0 then
         remaining
     else
-        match remaining {
+        match remaining do
             | []                -> []
             | [_, ..tail-items] -> go (rem - 1, tail-items)
-        }
+        end
     go (limit, coll)
-}
+end
 
-range = start end -> {
-    go = (current, acc) -> if current >= end then
+range = start stop -> do
+    go = (current, acc) -> if current >= stop then
         acc
     else
         go (current + 1, [..acc, current])
     go (start, [])
-}
+end
 
-zip = left right -> {
-    go = (acc, left-rem, right-rem) -> match (left-rem, right-rem) {
+zip = left right -> do
+    go = (acc, left-rem, right-rem) -> match (left-rem, right-rem) do
         | ([left-item, ..left-tail], [right-item, ..right-tail]) ->
             go ([..acc, (left-item, right-item)], left-tail, right-tail)
         | _ -> acc
-    }
+    end
     go ([], left, right)
-}
+end
 
 sum = nums -> reduce (acc n -> acc + n) 0 nums
 
@@ -221,177 +283,179 @@ product = nums -> reduce (acc n -> acc * n) 1 nums
 
 ; --- Condition-First Partial Accessors (with Named Restarts) -----------------
 
-first = coll -> {
-    on-restart {
+first = coll -> do
+    on-restart do
         | Use-Value value -> value
-    }
-    match coll {
+    end
+    match coll do
         | [item, .._] -> item
-        | []          -> raise (Empty-List {
-            op: "first",
-            message: "Cannot take `first` of an empty list",
-        })
-    }
-}
+        | []          -> raise (Empty-List (Op-Cond {
+            op = "first",
+            message = "Cannot take `first` of an empty list",
+        }))
+    end
+end
 
-rest = coll -> {
-    on-restart {
+rest = coll -> do
+    on-restart do
         | Use-Value value -> value
-    }
-    match coll {
+    end
+    match coll do
         | [_, ..tail-items] -> tail-items
-        | []                -> raise (Empty-List {
-            op: "rest",
-            message: "Cannot take `rest` of an empty list",
-        })
-    }
-}
+        | []                -> raise (Empty-List (Op-Cond {
+            op = "rest",
+            message = "Cannot take `rest` of an empty list",
+        }))
+    end
+end
 
-nth = index coll -> {
-    on-restart {
+nth = index coll -> do
+    on-restart do
         | Use-Value value -> value
-    }
-    go = (remaining-idx, remaining) -> match remaining {
-        | [] -> raise (Index-Out-Of-Bounds {
-            index: index,
-            message: "List index out of bounds",
-        })
+    end
+    go = (remaining-idx, remaining) -> match remaining do
+        | [] -> raise (Index-Out-Of-Bounds (Index-Cond {
+            index = index,
+            message = "List index out of bounds",
+        }))
         | [item, ..tail-items] -> if remaining-idx == 0 then
             item
         else
             go (remaining-idx - 1, tail-items)
-    }
+    end
     if index < 0 then
-        raise (Index-Out-Of-Bounds {
-            index: index,
-            message: "List index cannot be negative",
-        })
+        raise (Index-Out-Of-Bounds (Index-Cond {
+            index = index,
+            message = "List index cannot be negative",
+        }))
     else
         go (index, coll)
-}
+end
 
 ; --- Option & Result Predicates & Helpers ------------------------------------
 
-is-some = opt -> match opt {
+is-some = opt -> match opt do
     | Some _ -> True
     | None   -> False
-}
+end
 
-is-none = opt -> match opt {
+is-none = opt -> match opt do
     | None   -> True
     | Some _ -> False
-}
+end
 
-is-ok = res -> match res {
+is-ok = res -> match res do
     | Ok _  -> True
     | Err _ -> False
-}
+end
 
-is-err = res -> match res {
+is-err = res -> match res do
     | Err _ -> True
     | Ok _  -> False
-}
+end
 
-option-or = fallback opt -> match opt {
+option-or = fallback opt -> match opt do
     | Some inner -> inner
     | None       -> fallback
-}
+end
 
-ok-or = fallback res -> match res {
+ok-or = fallback res -> match res do
     | Ok inner -> inner
     | Err _    -> fallback
-}
+end
 
-option-unwrap = opt -> {
-    on-restart {
+option-unwrap = opt -> do
+    on-restart do
         | Use-Value replacement -> replacement
-    }
-    match opt {
+    end
+    match opt do
         | Some inner -> inner
-        | None       -> raise (Unwrap-None {
-            message: "Called `option-unwrap` on `None`",
-        })
-    }
-}
+        | None       -> raise (Unwrap-None (Cond-Msg {
+            message = "Called `option-unwrap` on `None`",
+        }))
+    end
+end
 
-ok-unwrap = res -> {
-    on-restart {
+ok-unwrap = res -> do
+    on-restart do
         | Use-Value replacement -> replacement
-    }
-    match res {
+    end
+    match res do
         | Ok inner   -> inner
-        | Err reason -> raise (Unwrap-Err {
-            error: reason,
-            message: "Called `ok-unwrap` on `Err`",
-        })
-    }
-}
+        | Err reason -> raise (Unwrap-Err (Unwrap-Err-Cond {
+            error = reason,
+            message = "Called `ok-unwrap` on `Err`",
+        }))
+    end
+end
 
-unwrap-or: a -> ([&] (Option a -> a) (Result a e -> a)) = fallback value -> match value {
+unwrap-or :: a -> ([&] (Option a -> a) (Result a e -> a))
+unwrap-or = fallback value -> match value do
     | Some inner -> inner
     | Ok inner   -> inner
     | None       -> fallback
     | Err _      -> fallback
-}
+end
 
-unwrap: ([&] (Option a -> a can raise Unwrap-None) (Result a e -> a can raise Unwrap-Err)) = value -> {
-    on-restart {
+unwrap :: ([&] (Option a -> a can raise Unwrap-None) (Result a e -> a can raise Unwrap-Err))
+unwrap = value -> do
+    on-restart do
         | Use-Value replacement -> replacement
-    }
-    match value {
+    end
+    match value do
         | Some inner -> inner
         | Ok inner   -> inner
-        | None       -> raise (Unwrap-None {
-            message: "Called `unwrap` on `None`",
-        })
-        | Err reason -> raise (Unwrap-Err {
-            error: reason,
-            message: "Called `unwrap` on `Err`",
-        })
-    }
-}
+        | None       -> raise (Unwrap-None (Cond-Msg {
+            message = "Called `unwrap` on `None`",
+        }))
+        | Err reason -> raise (Unwrap-Err (Unwrap-Err-Cond {
+            error = reason,
+            message = "Called `unwrap` on `Err`",
+        }))
+    end
+end
 
-map-option = transform opt -> match opt {
+map-option = transform opt -> match opt do
     | Some inner -> Some (transform inner)
     | None       -> None
-}
+end
 
-option-and-then = transform opt -> match opt {
+option-and-then = transform opt -> match opt do
     | Some inner -> transform inner
     | None       -> None
-}
+end
 
-map-ok = transform res -> match res {
+map-ok = transform res -> match res do
     | Ok inner   -> Ok (transform inner)
     | Err reason -> Err reason
-}
+end
 
-result-and-then = transform res -> match res {
+result-and-then = transform res -> match res do
     | Ok inner   -> transform inner
     | Err reason -> Err reason
-}
+end
 
 ; Stable pure O(N log N) merge sort parameterized by a curried `<=` predicate `a -> a -> Bool`.
-list-sort-by = lte coll -> {
-    merge = (xs, ys, acc) -> match (xs, ys) {
+list-sort-by = lte coll -> do
+    merge = (xs, ys, acc) -> match (xs, ys) do
         | ([], _)                -> acc + ys
         | (_, [])                -> acc + xs
         | ([x, ..rx], [y, ..ry]) -> if lte x y then
             merge (rx, ys, [..acc, x])
         else
             merge (xs, ry, [..acc, y])
-    }
-    sort = items -> {
+    end
+    sort = items -> do
         n = count items
         if n <= 1 then
             items
-        else {
+        else do
             mid = n / 2
             merge (sort (take mid items), sort (drop mid items), [])
-        }
-    }
+        end
+    end
     sort coll
-}
+end
 
 ; Stable ascending sort over numeric lists (`Num a => [a] -> [a]`).
 list-sort = coll -> list-sort-by (a b -> a <= b) coll
@@ -400,76 +464,76 @@ list-sort = coll -> list-sort-by (a b -> a <= b) coll
 
 ; Runs `thunk ()`; if any condition is signaled, invokes its `Use-Value`
 ; restart with `fallback` when available, or returns `fallback` directly.
-with-default = fallback thunk -> {
-    on-raise err {
+with-default = fallback thunk -> do
+    on-raise err do
         | _ -> err.try-restart (Use-Value fallback) fallback
-    }
+    end
     thunk ()
-}
+end
 
 ; Evaluates `thunk ()` and converts any signaled condition into `Err cond`.
-try-condition = thunk -> {
-    on-raise {
+try-condition = thunk -> do
+    on-raise do
         | cond -> Err cond
-    }
+    end
     Ok (thunk ())
-}
+end
 
 ; Silences advisory warnings without interfering with serious conditions.
-ignore-warnings = thunk -> {
-    on-warn w {
+ignore-warnings = thunk -> do
+    on-warn w do
         | _ -> w.resume ()
-    }
+    end
     thunk ()
-}
+end
 
 ; Promotes every advisory `warn` into a serious `raise` condition.
-strict-warnings = thunk -> {
-    on-warn {
+strict-warnings = thunk -> do
+    on-warn do
         | warning -> raise warning
-    }
+    end
     thunk ()
-}
+end
 
 ; Composes an inner handler with an outer handler in data-last pipeline order:
 ; `inner |> then-handle outer` runs a thunk inside `inner`, wrapped by `outer`.
-then-handle = outer inner thunk -> outer (do { inner thunk })
+then-handle = outer inner thunk -> outer (-> inner thunk)
 
 ; Evaluates `thunk ()`, returning `(result, collected-warnings)` purely with
 ; zero mutable variables via delimited-continuation state passing.
-collect-warnings = thunk -> {
-    runner = {
-        on-warn w {
+collect-warnings = thunk -> do
+    runner = do
+        on-warn w do
             | warning -> acc -> (w.resume ()) [..acc, warning]
-        }
+        end
         val = thunk ()
         acc -> (val, acc)
-    }
+    end
     runner []
-}
+end
 
 ; --- Pure Algebraic State Combinator -----------------------------------------
 
 effect State-Get
 effect State-Put
 
-get-state = () -> State-Get ()
+get-state = -> State-Get ()
 put-state = next-state -> State-Put next-state
 modify-state = update -> State-Put (update (State-Get ()))
 
 ; Runs a pure stateful computation `run-state init thunk` with zero `mut`
 ; bindings, returning `(result, final-state)`.
-run-state = init thunk -> {
-    runner = {
-        on-effect k {
+run-state = init thunk -> do
+    runner = do
+        on-effect k do
             | State-Get ()         -> state -> (k.resume state) state
             | State-Put next-state -> _     -> (k.resume ()) next-state
-        }
+        end
         result = thunk ()
         state -> (result, state)
-    }
+    end
     runner init
-}
+end
 
 ; --- Immutable Map & Set Helpers ---------------------------------------------
 
@@ -483,41 +547,41 @@ map-filter = pred coll -> map-from (filter ((key, value) -> pred key value) (map
 map-map = transform coll -> map-from (map ((key, value) -> (key, transform value)) (map-entries coll))
 
 map-select-keys = keys coll -> reduce (
-    acc key -> match map-get key coll {
+    acc key -> match map-get key coll do
         | Some value -> map-assoc key value acc
         | None       -> acc
-    }
-) (map-empty ()) keys
+    end
+) {} keys
 
 ; Returns True when every element of `candidate` is in `superset`
 ; (`candidate |> set-is-subset superset`).
 set-is-subset = superset candidate -> all (item -> set-has item superset) (set-to-list candidate)
 
 ; Data-driven boundary map selector (Clojure 1.13 `:select` / `:missing` / `:excess`):
-; `spec` is `{ required: [k], defaults: Map k v }` and `coll` is `Map k v`.
-; Returns `{ selected: Map k v, missing: [k], excess: Map k v }`.
-select-map = spec coll -> {
+; `spec` is `Map-Select-Spec { required = [k], defaults = Map k v }` and `coll` is `Map k v`.
+; Returns `Map-Selected { selected, missing, excess }`.
+select-map = spec coll -> do
     default-keys = map-keys spec.defaults
     allowed = set-union (set-from default-keys) (set-from spec.required)
     selected = reduce (
-        acc key -> match map-get key coll {
+        acc key -> match map-get key coll do
             | Some value -> map-assoc key value acc
             | None       -> acc
-        }
+        end
     ) spec.defaults (set-to-list allowed)
     missing = filter (key -> not (map-has key selected)) spec.required
     excess = map-filter (key _ -> not (set-has key allowed)) coll
-    { selected: selected, missing: missing, excess: excess }
-}
+    Map-Selected { selected = selected, missing = missing, excess = excess }
+end
 
 ; Data-driven open map selector (Clojure 1.13 `:all` / `:missing`):
 ; Retains every key in `coll`, fills absent defaults from `spec.defaults`, and
 ; lists any missing keys from `spec.required`.
-select-all-map = spec coll -> {
+select-all-map = spec coll -> do
     merged = map-merge coll spec.defaults
     missing = filter (key -> not (map-has key merged)) spec.required
-    { selected: merged, missing: missing }
-}
+    Map-Selected-All { selected = merged, missing = missing }
+end
 
 ; --- Pure UTF-8 String Helpers -----------------------------------------------
 
@@ -525,273 +589,314 @@ str-is-empty = text -> str-len text == 0
 
 str-lines = text -> if str-len text == 0 then [] else str-split "\n" text
 
-str-words = text -> {
-    go = (remaining, cur, acc) -> match remaining {
+str-words = text -> do
+    go = (remaining, cur, acc) -> match remaining do
         | [] -> if str-len cur > 0 then [..acc, cur] else acc
         | [ch, ..rest] -> if str-len (str-trim ch) == 0 then
             if str-len cur > 0 then go (rest, "", [..acc, cur]) else go (rest, "", acc)
         else
             go (rest, cur + ch, acc)
-    }
+    end
     go (str-chars text, "", [])
-}
+end
 
-str-repeat = count text -> {
+str-repeat = count text -> do
     go = (remaining, acc) -> if remaining <= 0 then
         acc
     else
         go (remaining - 1, acc + text)
     go (count, "")
-}
+end
 
 ; --- Condition-Powered Testing Assertions ------------------------------------
 
 ; Signals `Assertion-Failed` (with a `Continue` restart) if `cond` is `False`.
-assert = cond message -> when (not cond) {
-    on-restart {
+assert = cond message -> when (not cond) do
+    on-restart do
         | Continue -> ()
-    }
-    raise (Assertion-Failed { message: message })
-}
+    end
+    raise (Assertion-Failed (Cond-Msg { message = message }))
+end
 
 ; Signals `Assertion-Failed` with structured `actual` / `expected` fields when
 ; `actual != expected`.
-assert-eq = actual expected -> when (actual != expected) {
-    on-restart {
+assert-eq = actual expected -> when (actual != expected) do
+    on-restart do
         | Continue -> ()
-    }
-    raise (Assertion-Failed {
-        actual: actual,
-        expected: expected,
-        message: "Assertion failed: values are not equal",
-    })
-}
+    end
+    raise (Assertion-Failed (Assert-Eq-Cond {
+        actual = actual,
+        expected = expected,
+        message = "Assertion failed: values are not equal",
+    }))
+end
 
 ; Asserts that evaluating `thunk ()` signals a condition (useful for testing
 ; custom conditions and error paths).
-assert-raises = thunk message -> {
-    caught = {
-        on-raise {
+assert-raises = thunk message -> do
+    caught = do
+        on-raise do
             | _ -> True
-        }
+        end
         thunk ()
         False
-    }
+    end
     assert caught message
-}
+end
 
-; --- Capability-Gated Shell Subprocess Effects (`qx{...}` / `qqx{...}`) ------
+; --- Capability-Gated Subprocess Effects -------------------------------------
 ; Core KikkoScript is `#![no_std]` with zero ambient OS access. `Exec-Shell`
 ; and `Exec` stay sealed by default unless granted on `Host` or `kk run`.
 ; Additional OS, filesystem, CSPRNG, jailed `Dir-Cap`, and shell-free
-; `Exec-Proc` capabilities live in the lazy `std.os` module.
+; `Exec-Proc` (targeted by backtick syntax) live in the lazy `std.os` module.
 effect Exec-Shell
 effect Exec
 
-; POSIX-safe single-quoting helper used automatically by `qqx{...}` splices so
-; interpolated values cannot inject shell metacharacters.
-__shell-quote = raw -> "'" + str-replace "'" "'\\''" raw + "'"
-
-; --- Composable Record Grammars & Pure `Actions` Reduction -------------------
+; --- Composable Grammars & Pure `Actions` Reduction --------------------------
 ; Structured parse tree node returned by `grammar-parse-tree`,
 ; `grammar-parse-result`, and `grammar-parse-opts`.
 type Parse-Node =
     | Parse-Node {
-        rule: String,
-        text: String,
-        start: Int,
-        end: Int,
-        captures: Map String String,
-        children: [Parse-Node],
+        rule :: String,
+        text :: String,
+        start :: Int,
+        end :: Int,
+        captures :: Map String String,
+        children :: [Parse-Node],
     }
 
 ; Zero-copy parse tree node returned by `grammar-parse-spans` and
 ; `grammar-parse-spans-opts` (stores UTF-8 byte offsets instead of substrings).
 type Span-Node =
     | Span-Node {
-        rule: String,
-        start: Int,
-        end: Int,
-        captures: Map String (Int, Int),
-        children: [Span-Node],
+        rule :: String,
+        start :: Int,
+        end :: Int,
+        captures :: Map String (Int, Int),
+        children :: [Span-Node],
     }
 
 ; Structured farthest-failure and resource-bound diagnostic returned as
 ; `Err err` by `grammar-parse-result`, `grammar-parse-spans`,
 ; `grammar-parse-opts`, and `grammar-parse-spans-opts`.
-type Parse-Error = {
-    kind: String,
-    offset: Int,
-    line: Int,
-    col: Int,
-    rule: String,
-    expected: [String],
-    found: String,
-    committed: Bool,
-    message: String,
+record Parse-Error = {
+    kind :: String,
+    offset :: Int,
+    line :: Int,
+    col :: Int,
+    rule :: String,
+    expected :: [String],
+    found :: String,
+    committed :: Bool,
+    message :: String,
 }
 
-; Default resource bounds record for `grammar-parse-opts` and
-; `grammar-parse-spans-opts` (override selectively via
-; `{ ..grammar-default-opts, max-depth: 64, max-bytes: 65536 }`).
-grammar-default-opts = {
-    max-depth: 96,
-    max-steps: 5000000,
-    max-bytes: 16777216,
+; Resource bounds record for `grammar-parse-opts` and `grammar-parse-spans-opts`
+; (override selectively via `Grammar-Opts { ..default-grammar-opts, max-depth = 64 }`).
+record Grammar-Opts = {
+    max-depth :: Int,
+    max-steps :: Int,
+    max-bytes :: Int,
+}
+
+default-grammar-opts = Grammar-Opts {
+    max-depth = 96,
+    max-steps = 5000000,
+    max-bytes = 16777216,
+}
+
+grammar-default-opts = default-grammar-opts
+
+record Action-Ctx a = {
+    rule :: String,
+    text :: String,
+    start :: Int,
+    end :: Int,
+    captures :: Map String String,
+    made :: Map String [a],
+    children-made :: [(String, a)],
+}
+
+record Span-Action-Ctx a = {
+    rule :: String,
+    start :: Int,
+    end :: Int,
+    captures :: Map String (Int, Int),
+    made :: Map String [a],
+    children-made :: [(String, a)],
+}
+
+record Action-Env-Ctx e a = {
+    env :: e,
+    rule :: String,
+    text :: String,
+    start :: Int,
+    end :: Int,
+    captures :: Map String String,
+    made :: Map String [a],
+    children-made :: [(String, a)],
 }
 
 ; O(1) UTF-8 byte-slice text extraction for a zero-copy `Span-Node`.
-span-text = input node -> match node {
+span-text = input node -> match node do
     | Span-Node info -> str-byte-slice info.start info.end input
-}
+end
 
 ; O(1) UTF-8 byte-slice named capture extraction for a zero-copy `Span-Node`.
-span-capture = input key node -> match node {
-    | Span-Node info -> match map-get key info.captures {
+span-capture = input key node -> match node do
+    | Span-Node info -> match map-get key info.captures do
         | Some (s, e) -> Some (str-byte-slice s e input)
         | None        -> None
-    }
-}
+    end
+end
 
 ; Internal FBIP helper grouping ordered `(rule, val)` pairs by rule name in
 ; O(N log K) without quadratic list copying (uses an uncurried 2-tuple loop so
 ; `acc` is moved via `Opcode::Move` into `map-dissoc` at `strong_count == 1`).
-__grammar-group-made = children-made -> {
-    go = (acc, remaining) -> match remaining {
+__grammar-group-made = children-made -> do
+    go = (acc, remaining) -> match remaining do
         | [] -> acc
-        | [(kr, kv), ..rest] -> {
-            prev = match map-get kr acc {
+        | [(kr, kv), ..rest] -> do
+            prev = match map-get kr acc do
                 | Some vs -> vs
                 | None    -> []
-            }
+            end
             acc2 = map-dissoc kr acc
             go (map-assoc kr [..prev, kv] acc2, rest)
-        }
-    }
-    go (map-empty (), children-made)
-}
+        end
+    end
+    go ({}, children-made)
+end
 
-; Pure KikkoScript corollary to Raku `Actions`: runs a record of pure
+; Pure KikkoScript corollary to Raku `Actions`: runs a record or map of pure
 ; rule-reduction functions bottom-up over the matched `Parse-Node` tree.
-; Each action receives `{ rule, text, start, end, captures, made, children-made }`
-; where `made: Map String [a]` groups reduced children by rule name and
-; `children-made: [(String, a)]` preserves exact heterogeneous source order.
-grammar-parse-with = grammar start-rule actions fallback input -> {
+; Each action receives an `Action-Ctx` record (`rule`, `text`, `start`, `end`,
+; `captures`, `made`, `children-made`).
+grammar-parse-with = grammar start-rule actions fallback input -> do
     action-map = record-to-map actions
-    reduce-node = node -> match node {
-        | Parse-Node info -> {
-            children-made = map (kid -> {
-                kr = match kid { | Parse-Node k -> k.rule }
+    reduce-node = node -> match node do
+        | Parse-Node info -> do
+            children-made = map (kid -> do
+                kr = match kid do
+                    | Parse-Node k -> k.rule
+                end
                 (kr, reduce-node kid)
-            }) info.children
-            ctx = {
-                rule: info.rule,
-                text: info.text,
-                start: info.start,
-                end: info.end,
-                captures: info.captures,
-                made: __grammar-group-made children-made,
-                children-made: children-made,
+            end) info.children
+            ctx = Action-Ctx {
+                rule = info.rule,
+                text = info.text,
+                start = info.start,
+                end = info.end,
+                captures = info.captures,
+                made = __grammar-group-made children-made,
+                children-made = children-made,
             }
-            match map-get info.rule action-map {
+            match map-get info.rule action-map do
                 | Some act -> act ctx
                 | None     -> fallback ctx
-            }
-        }
-    }
-    match grammar-parse-tree grammar start-rule input {
+            end
+        end
+    end
+    match grammar-parse-tree grammar start-rule input do
         | Some root -> Some (reduce-node root)
         | None      -> None
-    }
-}
+    end
+end
 
 ; Pure `Result`-returning corollary to `grammar-parse-with`: parses with
 ; `grammar-parse-result` (zero `Condition` effect) and returns either
 ; `Ok reduced` or `Err Parse-Error` with farthest-failure / `::` cut details.
-grammar-parse-with-result = grammar start-rule actions fallback input -> {
+grammar-parse-with-result = grammar start-rule actions fallback input -> do
     action-map = record-to-map actions
-    reduce-node = node -> match node {
-        | Parse-Node info -> {
-            children-made = map (kid -> {
-                kr = match kid { | Parse-Node k -> k.rule }
+    reduce-node = node -> match node do
+        | Parse-Node info -> do
+            children-made = map (kid -> do
+                kr = match kid do
+                    | Parse-Node k -> k.rule
+                end
                 (kr, reduce-node kid)
-            }) info.children
-            ctx = {
-                rule: info.rule,
-                text: info.text,
-                start: info.start,
-                end: info.end,
-                captures: info.captures,
-                made: __grammar-group-made children-made,
-                children-made: children-made,
+            end) info.children
+            ctx = Action-Ctx {
+                rule = info.rule,
+                text = info.text,
+                start = info.start,
+                end = info.end,
+                captures = info.captures,
+                made = __grammar-group-made children-made,
+                children-made = children-made,
             }
-            match map-get info.rule action-map {
+            match map-get info.rule action-map do
                 | Some act -> act ctx
                 | None     -> fallback ctx
-            }
-        }
-    }
-    match grammar-parse-result grammar start-rule input {
+            end
+        end
+    end
+    match grammar-parse-result grammar start-rule input do
         | Ok root -> Ok (reduce-node root)
         | Err err -> Err err
-    }
-}
+    end
+end
 
 ; Pure zero-copy bottom-up `Actions` reducer over a `Span-Node` CST returned by
 ; `grammar-parse-spans` / `grammar-parse-spans-opts`.
-grammar-reduce-spans = actions fallback root -> {
+grammar-reduce-spans = actions fallback root -> do
     action-map = record-to-map actions
-    reduce-node = node -> match node {
-        | Span-Node info -> {
-            children-made = map (kid -> {
-                kr = match kid { | Span-Node k -> k.rule }
+    reduce-node = node -> match node do
+        | Span-Node info -> do
+            children-made = map (kid -> do
+                kr = match kid do
+                    | Span-Node k -> k.rule
+                end
                 (kr, reduce-node kid)
-            }) info.children
-            ctx = {
-                rule: info.rule,
-                start: info.start,
-                end: info.end,
-                captures: info.captures,
-                made: __grammar-group-made children-made,
-                children-made: children-made,
+            end) info.children
+            ctx = Span-Action-Ctx {
+                rule = info.rule,
+                start = info.start,
+                end = info.end,
+                captures = info.captures,
+                made = __grammar-group-made children-made,
+                children-made = children-made,
             }
-            match map-get info.rule action-map {
+            match map-get info.rule action-map do
                 | Some act -> act ctx
                 | None     -> fallback ctx
-            }
-        }
-    }
+            end
+        end
+    end
     reduce-node root
-}
+end
 
 ; Pure top-down + bottom-up contextual walker over a `Parse-Node` CST:
 ; `enter env info` derives an immutable child environment (e.g. a `let-vars`
-; symbol table) before descending, and each action in `actions` receives
-; `{ env, rule, text, start, end, captures, made, children-made }`.
-grammar-walk-with = env0 enter actions fallback root -> {
+; symbol table) before descending, and each action in `actions` receives an
+; `Action-Env-Ctx` record (`env`, `rule`, `text`, `start`, `end`, `captures`,
+; `made`, `children-made`).
+grammar-walk-with = env0 enter actions fallback root -> do
     action-map = record-to-map actions
-    walk-node = env node -> match node {
-        | Parse-Node info -> {
+    walk-node = env node -> match node do
+        | Parse-Node info -> do
             child-env = enter env info
-            children-made = map (kid -> {
-                kr = match kid { | Parse-Node k -> k.rule }
+            children-made = map (kid -> do
+                kr = match kid do
+                    | Parse-Node k -> k.rule
+                end
                 (kr, walk-node child-env kid)
-            }) info.children
-            ctx = {
-                env: child-env,
-                rule: info.rule,
-                text: info.text,
-                start: info.start,
-                end: info.end,
-                captures: info.captures,
-                made: __grammar-group-made children-made,
-                children-made: children-made,
+            end) info.children
+            ctx = Action-Env-Ctx {
+                env = child-env,
+                rule = info.rule,
+                text = info.text,
+                start = info.start,
+                end = info.end,
+                captures = info.captures,
+                made = __grammar-group-made children-made,
+                children-made = children-made,
             }
-            match map-get info.rule action-map {
+            match map-get info.rule action-map do
                 | Some act -> act ctx
                 | None     -> fallback ctx
-            }
-        }
-    }
+            end
+        end
+    end
     walk-node env0 root
-}
+end

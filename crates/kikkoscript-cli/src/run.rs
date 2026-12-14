@@ -214,35 +214,35 @@ mod tests {
             &script_path,
             format!(
                 r#"
-use std.os.{{ uid, dir-read-bytes, csprng-bytes, exec-proc, dir-write-bytes-mode, mktemp-dir, dir-lstat }}
+use std.os.{{ uid, dir-read-bytes, csprng-bytes, exec-proc, dir-write-bytes-mode, mktemp-dir, dir-lstat, default-proc }}
 
-uid-ok = match (uid ()) {{
+uid-ok = match (uid ()) do
     Ok u -> u.uid >= 0
     Err _ -> False
-}}
-raw = match (dir-read-bytes repo "input.bin") {{
+end
+raw = match (dir-read-bytes repo "input.bin") do
     Ok b -> b
     Err _ -> bytes-empty ()
-}}
-rand = match (csprng-bytes 4) {{
+end
+rand = match (csprng-bytes 4) do
     Ok b -> bytes-to-hex b
     Err _ -> ""
-}}
-cat-hash = match (exec-proc {{ argv: ["{cat}"], cwd: None, stdin: raw, env: None }}) {{
+end
+cat-hash = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdin = raw }})) do
     Ok p -> sha256-hex p.stdout
     Err _ -> ""
-}}
-wrote = match (dir-write-bytes-mode 420 out "digest.txt" (bytes-from-str cat-hash)) {{
+end
+wrote = match (dir-write-bytes-mode 420 out "digest.txt" (bytes-from-str cat-hash)) do
     Ok () -> True
     Err _ -> False
-}}
-staged = match (mktemp-dir "stage") {{
-    Ok s -> match (dir-lstat s.dir ".") {{
+end
+staged = match (mktemp-dir "stage") do
+    Ok s -> match (dir-lstat s.dir ".") do
         Ok st -> st.mode == 448
         Err _ -> False
-    }}
+    end
     Err _ -> False
-}}
+end
 (uid-ok, str-len rand, wrote and staged, cat-hash == sha256-hex raw)
 "#,
                 cat = cat_bin
@@ -280,7 +280,7 @@ staged = match (mktemp-dir "stage") {{
 
         // Exec-Shell must fail closed when `--forbid-shell` / `--allow-exec` is active.
         let shell_script = base.join("try-shell.kk");
-        fs::write(&shell_script, "qx{echo nope}").unwrap();
+        fs::write(&shell_script, "effect Exec-Shell\nExec-Shell \"echo nope\"\n").unwrap();
         let err = run_with_writer(
             RunOpts {
                 path: shell_script,
@@ -301,7 +301,7 @@ staged = match (mktemp-dir "stage") {{
         let net_script = base.join("try-net.kk");
         fs::write(
             &net_script,
-            "effect Tcp-Open\nTcp-Open { host: \"127.0.0.1\", port: 80 }",
+            "effect Tcp-Open\nTcp-Open (Tcp-Target { host = \"127.0.0.1\", port = 80 })",
         )
         .unwrap();
         let net_err = run_with_writer(

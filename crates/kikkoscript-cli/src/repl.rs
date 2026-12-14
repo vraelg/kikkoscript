@@ -4,59 +4,20 @@ use kikkoscript::{kernel, Data, RaisedEffect, ResumeSignal, Session, Source};
 
 fn is_balanced(input: &str) -> bool {
     use kikkoscript::compiler::lex::{
-        find_interpolation_close, scan_raku_quote_span, scan_single_quoted_string_end,
+        scan_ad_hoc_regex_span, scan_backtick_end, scan_double_quoted_string_end,
+        scan_single_quoted_string_end,
     };
 
-    // Track nested string / interpolation contexts on a small state stack so
-    // `"hello #{"world"}"`, `#{= expr =}`, `q:to/END/`, `qq:to/END/`, `q{...}`,
-    // `q{={...}=}`, `qq{...}`, `qx{...}`, and `qqx{...}` are all balanced
-    // identically to the lexer.
     let bytes = input.as_bytes();
-    let mut in_str = false;
+    let mut delim_stack: Vec<char> = Vec::new();
     let mut overall_depth: isize = 0;
     let mut i = 0usize;
+    let mut prev_non_ws: Option<char> = None;
+    let mut prev_word: Option<&str> = None;
 
     while i < bytes.len() {
         let ch = input[i..].chars().next().unwrap();
         let cl = ch.len_utf8();
-        if in_str {
-            if ch == '\\' {
-                i += cl;
-                if i < bytes.len() {
-                    i += input[i..].chars().next().unwrap().len_utf8();
-                }
-                continue;
-            }
-            if ch == '"' {
-                in_str = false;
-                i += cl;
-                continue;
-            }
-            if ch == '#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                match find_interpolation_close(input, i, bytes.len()) {
-                    Ok((_, _, after_close)) => {
-                        i = after_close;
-                        continue;
-                    }
-                    Err(_) => return false,
-                }
-            }
-            i += cl;
-            continue;
-        }
-
-        // Delegate all Raku quotes (`q{...}`, `q{={...}=}`, `qq{...}`, `qx{...}`,
-        // `qqx{...}`, `q(...)`, `q<...>`) and heredocs (`q:to/`, `qq:to/`) to the
-        // exact lexer scanner.
-        if let Some(end_opt) = scan_raku_quote_span(input, i) {
-            match end_opt {
-                Some(end_off) => {
-                    i = end_off;
-                    continue;
-                }
-                None => return false,
-            }
-        }
 
         if ch == ';' {
             // Skip line comment up to '\n'.
@@ -68,28 +29,104 @@ fn is_balanced(input: &str) -> bool {
             continue;
         }
         if ch == '"' {
-            in_str = true;
-            i += cl;
-            continue;
-        }
-        if ch == '\'' {
-            match scan_single_quoted_string_end(input, i, bytes.len()) {
+            match scan_double_quoted_string_end(input, i, bytes.len()) {
                 Some(end_off) => {
                     i = end_off;
+                    prev_non_ws = Some('"');
+                    prev_word = None;
                     continue;
                 }
                 None => return false,
             }
         }
+        if ch == '\'' {
+            match scan_single_quoted_string_end(input, i, bytes.len()) {
+                Some(end_off) => {
+                    i = end_off;
+                    prev_non_ws = Some('\'');
+                    prev_word = None;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if ch == '`' {
+            match scan_backtick_end(input, i, bytes.len()) {
+                Some(end_off) => {
+                    i = end_off;
+                    prev_non_ws = Some('`');
+                    prev_word = None;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if ch == '/' {
+            if let Some(end_opt) = scan_ad_hoc_regex_span(input, i) {
+                match end_opt {
+                    Some(end_off) => {
+                        i = end_off;
+                        prev_non_ws = Some('/');
+                        prev_word = None;
+                        continue;
+                    }
+                    None => return false,
+                }
+            }
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let start = i;
+            i += cl;
+            while i < bytes.len() {
+                let c = input[i..].chars().next().unwrap();
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &input[start..i];
+            if word == "do" || word == "end" {
+                let after_dot = prev_non_ws == Some('.');
+                let rest = input[i..].trim_start_matches([' ', '\t']);
+                let after_rule_kw = matches!(prev_word, Some("token" | "rule" | "regex"))
+                    && rest.starts_with('{');
+                let is_field_in_curly = delim_stack.last() == Some(&'{')
+                    && (rest.starts_with("::")
+                        || (rest.starts_with('=') && !rest.starts_with("==")));
+                if !after_dot && !after_rule_kw && !is_field_in_curly {
+                    if word == "do" {
+                        delim_stack.push('d');
+                        overall_depth += 1;
+                    } else {
+                        delim_stack.pop();
+                        overall_depth -= 1;
+                    }
+                }
+            }
+            prev_non_ws = word.chars().last();
+            prev_word = Some(word);
+            continue;
+        }
         match ch {
-            '(' | '{' | '[' => overall_depth += 1,
-            ')' | '}' | ']' => overall_depth -= 1,
+            '(' | '{' | '[' => {
+                delim_stack.push(ch);
+                overall_depth += 1;
+            }
+            ')' | '}' | ']' => {
+                delim_stack.pop();
+                overall_depth -= 1;
+            }
             _ => {}
+        }
+        if !ch.is_whitespace() {
+            prev_non_ws = Some(ch);
+            prev_word = None;
         }
         i += cl;
     }
 
-    !in_str && overall_depth <= 0
+    overall_depth <= 0
 }
 
 /// Interactive REPL wrapper backed by an incremental [`Session`] (with the
@@ -139,7 +176,7 @@ impl ReplSession {
                     .map(|v| v.format_preview(64))
                     .unwrap_or_else(|| "<unknown>".to_string()),
             };
-            lines.push(format!("{}{}: {}", mut_prefix, name, ty_str));
+            lines.push(format!("{}{} :: {}", mut_prefix, name, ty_str));
         }
         lines
     }
@@ -294,7 +331,7 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
                 .or_else(|| trimmed.strip_prefix(":t "))
             {
                 match session.type_of(expr.trim()) {
-                    Ok(ty) => println!(": {}", ty),
+                    Ok(ty) => println!(":: {}", ty),
                     Err(err) => eprintln!("{}", err),
                 }
                 continue;
@@ -355,37 +392,34 @@ mod tests {
     #[test]
     fn bracket_balance_handles_strings_and_comments() {
         assert!(is_balanced("1 + 2"));
-        assert!(!is_balanced("f = x -> {"));
-        assert!(is_balanced("f = x -> {\n  x + 1\n}"));
+        assert!(!is_balanced("f = x -> do"));
+        assert!(is_balanced("f = x -> do\n  x + 1\nend"));
+        assert!(is_balanced("node.end"));
+        assert!(is_balanced("Span-Node { start = 0, end = 5 }"));
         assert!(is_balanced("\"unclosed { inside string\""));
-        assert!(is_balanced("1 ; { in comment\n"));
+        assert!(is_balanced("1 ; do in comment\n"));
         // Nested string interpolation quotes & braces
-        assert!(is_balanced("\"hello #{\"world\"}\""));
-        assert!(!is_balanced("\"hello #{\"world\""));
-        assert!(!is_balanced("\"hello #{1 + (2\""));
-        // Raku-style indented heredocs (`q:to/` and `qq:to/`), balanced quotes,
-        // custom `q{={...}=}` delimiters, `qx{...}`, and `#{= expr =}`
-        assert!(!is_balanced("doc = q:to/END/\n    line 1\n"));
-        assert!(is_balanced("doc = q:to/END/\n    line 1\n    END\n"));
-        assert!(!is_balanced("doc = qq:to/END/\n    val = #{1 + 2}\n"));
-        assert!(is_balanced("doc = qq:to/END/\n    val = #{1 + 2}\n    END\n"));
-        assert!(!is_balanced("s = q{={ line 1\n"));
-        assert!(is_balanced("s = q{={ line 1\n}=}"));
-        assert!(!is_balanced("s = qq{ hi #{name} { open "));
-        assert!(is_balanced("s = qq{ hi #{name} { nested } }"));
-        assert!(!is_balanced("cmd = qx{ echo hi"));
-        assert!(is_balanced("cmd = qx{ echo hi }"));
-        assert!(!is_balanced("rx = rx:s{ <alpha>+ {"));
-        assert!(is_balanced("rx = rx:s{ <alpha>+ { nested } }"));
-        assert!(!is_balanced("rx = rx{={ a } b"));
-        assert!(is_balanced("rx = rx{={ a } b }=}"));
-        assert!(!is_balanced("\"x=#{= { a: 1 }\""));
-        assert!(is_balanced("\"x=#{= ({ a: 1 }).a =}\""));
+        assert!(is_balanced("\"hello ${\"world\"}\""));
+        assert!(!is_balanced("\"hello ${\"world\""));
+        assert!(!is_balanced("\"hello ${1 + (2\""));
+        // Multi-quote strings (`"""..."""`, `'''...'''`), `${= expr =}`, `/regex/`, backticks
+        assert!(!is_balanced("doc = '''\n    line 1\n"));
+        assert!(is_balanced("doc = '''\n    line 1\n    '''\n"));
+        assert!(!is_balanced("doc = \"\"\"\n    val = ${1 + 2}\n"));
+        assert!(is_balanced("doc = \"\"\"\n    val = ${1 + 2}\n    \"\"\"\n"));
+        assert!(!is_balanced("s = \"\"\"\" line 1\n"));
+        assert!(is_balanced("s = \"\"\"\" line 1\n\"\"\"\""));
+        assert!(!is_balanced("cmd = `echo hi"));
+        assert!(is_balanced("cmd = `echo ${name}`"));
+        assert!(!is_balanced("pat = /:i cat"));
+        assert!(is_balanced("pat = /:i cat/"));
+        assert!(!is_balanced("\"x=${= { :a 1 }\""));
+        assert!(is_balanced("\"x=${= :a { :a 1 } =}\""));
         assert!(!is_balanced("s = 'unclosed { brace"));
         assert!(!is_balanced("s = 'escaped \\'"));
         assert!(is_balanced("s = 'don\\'t close { brace'"));
         assert!(is_balanced("s = 'trailing backslash \\\\'"));
-        assert!(is_balanced("s = \"interp=#{ 'a}b' }\""));
+        assert!(is_balanced("s = \"interp=${ 'a}b' }\""));
     }
 
     #[test]
@@ -420,7 +454,7 @@ mod tests {
             Some(Data::list(vec![Data::Integer(6), Data::Integer(8)]))
         );
         assert_eq!(
-            session.eval("when True { 42 }", &mut out2).unwrap(),
+            session.eval("when True do 42 end", &mut out2).unwrap(),
             Some(Data::Integer(42))
         );
 
@@ -431,7 +465,7 @@ mod tests {
             None
         );
         let err = session
-            .eval("restart (10 / 0) with { | Use-Zero _ -> 0 }", &mut out2)
+            .eval("restart (10 / 0) with do | Use-Zero _ -> 0 end", &mut out2)
             .expect_err("unhandled Zero-Div should format cleanly in REPL");
         assert!(
             err.contains("Zero-Div") && err.contains("Use-Zero"),
@@ -491,8 +525,8 @@ mod tests {
     #[test]
     fn repl_is_balanced_handles_multibyte_utf8_identifiers_and_strings() {
         assert!(is_balanced("π = 3"));
-        assert!(is_balanced("\"héllo #{π}\""));
-        assert!(!is_balanced("f = π -> {\n    π + 1"));
+        assert!(is_balanced("\"héllo ${π}\""));
+        assert!(!is_balanced("f = π -> do\n    π + 1"));
     }
 
     #[test]
@@ -513,11 +547,11 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "once\n");
 
         let env_lines = session.format_env();
-        assert!(env_lines.iter().any(|l| l == "mut counter: Int"), "{:?}", env_lines);
-        assert!(env_lines.iter().any(|l| l == "f: Int -> Int"), "{:?}", env_lines);
-        assert!(env_lines.iter().any(|l| l == "g: Int -> Int"), "{:?}", env_lines);
+        assert!(env_lines.iter().any(|l| l == "mut counter :: Int"), "{:?}", env_lines);
+        assert!(env_lines.iter().any(|l| l == "f :: Int -> Int"), "{:?}", env_lines);
+        assert!(env_lines.iter().any(|l| l == "g :: Int -> Int"), "{:?}", env_lines);
         assert!(
-            !env_lines.iter().any(|l| l.starts_with("count:")),
+            !env_lines.iter().any(|l| l.starts_with("count ::")),
             "prelude bindings should not appear in :env: {:?}",
             env_lines
         );

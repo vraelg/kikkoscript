@@ -1285,7 +1285,7 @@ impl PrettyPrinter {
                 let (fields, tail) = row.flatten();
                 let mut parts: Vec<String> = fields
                     .iter()
-                    .map(|(k, v)| format!("{}: {}", k, self.fmt_ty(v, false)))
+                    .map(|(k, v)| format!("{} :: {}", k, self.fmt_ty(v, false)))
                     .collect();
                 match tail {
                     Some(v) => {
