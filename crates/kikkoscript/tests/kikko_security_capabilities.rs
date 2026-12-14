@@ -167,6 +167,40 @@ match (Exec-Proc { argv: [sleep-bin, "5"], cwd: None, stdin: bytes-empty (), env
         .expect("timeout check");
     assert!(timed_out);
 
+    // 4. Host `with_exec_env_allowlist` bounds guest-supplied `env: Some ...`
+    //    so scripts cannot inject `LD_PRELOAD` / `NIX_CONFIG` / `GIT_CONFIG_PARAMETERS`.
+    let mut env_bounded = Host::new()
+        .with_exec_env_allowlist(["LANG"])
+        .with_exec_proc_allowlist([&env_bin])
+        .with_value("env-bin", env_bin.clone());
+    let (inject_blocked, allowed_ok): (bool, String) = env_bounded
+        .eval_str_as(
+            r#"
+blocked = match (Exec-Proc {
+    argv: [env-bin],
+    cwd: None,
+    stdin: bytes-empty (),
+    env: Some (map-from [("LD_PRELOAD", "/tmp/pwn.so")]),
+}) {
+    Err (Proc-Denied _) -> True
+    _ -> False
+}
+allowed = match (Exec-Proc {
+    argv: [env-bin],
+    cwd: None,
+    stdin: bytes-empty (),
+    env: Some (map-from [("LANG", "C")]),
+}) {
+    Ok out -> str-trim (ok-or "" (bytes-to-str out.stdout))
+    Err _ -> "ERR"
+}
+(blocked, allowed)
+"#,
+        )
+        .expect("env allowlist upper bound");
+    assert!(inject_blocked);
+    assert_eq!(allowed_ok, "LANG=C");
+
     let _ = fs::remove_dir_all(&workdir);
 }
 
@@ -291,7 +325,7 @@ ro-read = match (Dir-Read-File { dir: repo, path: "a.txt" }) {
     Ok s -> s
     Err _ -> ""
 }
-ro-write-denied = match (Dir-Write-Bytes { dir: repo, path: "evil.txt", data: bytes-from-str "x" }) {
+ro-write-denied = match (Dir-Write-Bytes { dir: repo, path: "evil.txt", data: bytes-from-str "x", mode: None }) {
     Err _ -> True
     Ok _ -> False
 }
@@ -304,14 +338,32 @@ ro-escape-denied = match (Dir-Read-File { dir: repo, path: "escape-dir/secret.tx
     Ok _ -> False
 }
 
-;; Read-write out checks: mkdir 0700, atomic write 0600, chmod 0640, symlink defenses, remove.
+;; Read-write out checks: mkdir 0700, atomic write 0600 / 0644 / 0755, chmod 0640, symlink & setuid defenses, remove.
 mk-ok = match (Dir-Mkdir { dir: out, path: "staged", mode: 448 }) {
     Ok () -> True
     Err _ -> False
 }
-wr-ok = match (Dir-Write-Bytes { dir: out, path: "staged/manifest.bin", data: bytes-from-list [1, 2, 3, 255] }) {
+wr-ok = match (Dir-Write-Bytes { dir: out, path: "staged/manifest.bin", data: bytes-from-list [1, 2, 3, 255], mode: None }) {
     Ok () -> True
     Err _ -> False
+}
+wr-644-ok = match (Dir-Write-Bytes { dir: out, path: "staged/options.nix", data: bytes-from-str "{}\n", mode: Some 420 }) {
+    Ok () -> match (Dir-Lstat { dir: out, path: "staged/options.nix" }) {
+        Ok s -> s.mode == 420
+        Err _ -> False
+    }
+    Err _ -> False
+}
+wr-755-ok = match (Dir-Write-Bytes { dir: out, path: "staged/run.sh", data: bytes-from-str "echo ok\n", mode: Some 493 }) {
+    Ok () -> match (Dir-Lstat { dir: out, path: "staged/run.sh" }) {
+        Ok s -> s.mode == 493
+        Err _ -> False
+    }
+    Err _ -> False
+}
+setuid-denied = match (Dir-Write-Bytes { dir: out, path: "staged/suid", data: bytes-from-str "x", mode: Some 2541 }) {
+    Err _ -> True
+    Ok _ -> False
 }
 init-mode = match (Dir-Lstat { dir: out, path: "staged/manifest.bin" }) {
     Ok s -> (s.kind == Fs-File, s.mode)
@@ -329,7 +381,7 @@ chmod-link-denied = match (Dir-Chmod { dir: out, path: "link-out.txt", mode: 384
     Err _ -> True
     Ok _ -> False
 }
-write-link-denied = match (Dir-Write-Bytes { dir: out, path: "link-out.txt", data: bytes-from-str "clobber" }) {
+write-link-denied = match (Dir-Write-Bytes { dir: out, path: "link-out.txt", data: bytes-from-str "clobber", mode: Some 420 }) {
     Err _ -> True
     Ok _ -> False
 }
@@ -341,17 +393,16 @@ rm-root-denied = match (Dir-Remove { dir: out, path: "." }) {
     Err _ -> True
     Ok _ -> False
 }
-rm-file-ok = match (Dir-Remove { dir: out, path: "staged/manifest.bin" }) {
-    Ok () -> True
-    Err _ -> False
-}
+rm-file-ok = (match (Dir-Remove { dir: out, path: "staged/manifest.bin" }) { Ok () -> True, Err _ -> False })
+    and (match (Dir-Remove { dir: out, path: "staged/options.nix" }) { Ok () -> True, Err _ -> False })
+    and (match (Dir-Remove { dir: out, path: "staged/run.sh" }) { Ok () -> True, Err _ -> False })
 rm-dir-ok = match (Dir-Remove { dir: out, path: "staged" }) {
     Ok () -> True
     Err _ -> False
 }
 
 ((entries, ro-read, ro-write-denied and ro-mkdir-denied and ro-escape-denied),
- (mk-ok and wr-ok and ch-ok, init-mode, new-mode,
+ (mk-ok and wr-ok and wr-644-ok and wr-755-ok and setuid-denied and ch-ok, init-mode, new-mode,
   chmod-link-denied and write-link-denied and bad-mode-denied and rm-root-denied and rm-file-ok and rm-dir-ok))
 "#;
 
@@ -440,7 +491,7 @@ stage-ok = match (Fs-Mktemp-Dir "kikko-stage") {
             Err _ -> False
         }
         body = bytes-from-str (rev + ":" + host-id)
-        wrote = match (Dir-Write-Bytes { dir: stage.dir, path: "PROVENANCE.txt", data: body }) {
+        wrote = match (Dir-Write-Bytes { dir: stage.dir, path: "PROVENANCE.txt", data: body, mode: Some 420 }) {
             Ok () -> True
             Err _ -> False
         }

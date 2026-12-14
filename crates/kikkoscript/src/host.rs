@@ -475,6 +475,25 @@ fn exec_proc_with_policy(
         }
     }
     if let Some(ref explicit_env) = req.env {
+        match &policy.env {
+            ExecEnvPolicy::ExplicitMap(_) => {
+                return Err(ProcError::Denied(
+                    "Exec-Proc script env overrides are forbidden when host locks an explicit env map"
+                        .to_string(),
+                ));
+            }
+            ExecEnvPolicy::AllowKeys(allowed) => {
+                for k in explicit_env.keys() {
+                    if !allowed.contains(k) {
+                        return Err(ProcError::Denied(format!(
+                            "Exec-Proc env key '{}' is not in host allowlist",
+                            k
+                        )));
+                    }
+                }
+            }
+            ExecEnvPolicy::Inherit => {}
+        }
         for (k, v) in explicit_env {
             if k.is_empty()
                 || k.contains('=')
@@ -495,7 +514,8 @@ fn exec_proc_with_policy(
         match &policy.env {
             ExecEnvPolicy::Inherit => {
                 // Clean environment by default for `Exec-Proc` so ambient
-                // credentials are never leaked implicitly.
+                // credentials (`LD_PRELOAD`, `NIX_CONFIG`, `GIT_CONFIG_PARAMETERS`,
+                // etc.) are never leaked implicitly.
                 c.env_clear();
             }
             other => apply_exec_env(&mut c, other),
@@ -989,13 +1009,25 @@ impl<'a> Host<'a> {
                 }
             },
         )
-        .on_effect::<DirWriteBytes, Result<(), String>, _>(|DirWriteBytes { dir, path, data }| {
-            let cap = match host_os::downcast_dir_cap(&dir) {
-                Ok(c) => c,
-                Err(e) => return Ok(Err(e)),
-            };
-            Ok(host_os::write_jailed_bytes(cap, &path, data.0.as_slice()))
-        })
+        .on_effect::<DirWriteBytes, Result<(), String>, _>(
+            |DirWriteBytes {
+                 dir,
+                 path,
+                 data,
+                 mode,
+             }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::write_jailed_bytes(
+                    cap,
+                    &path,
+                    data.0.as_slice(),
+                    mode,
+                ))
+            },
+        )
         .on_effect::<DirLstat, Result<FsStat, String>, _>(|DirLstat { dir, path }| {
             let cap = match host_os::downcast_dir_cap(&dir) {
                 Ok(c) => c,

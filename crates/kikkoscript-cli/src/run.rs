@@ -198,7 +198,7 @@ cat-hash = match (Exec-Proc {{ argv: ["{cat}"], cwd: None, stdin: raw, env: None
     Ok p -> sha256-hex p.stdout
     Err _ -> ""
 }}
-wrote = match (Dir-Write-Bytes {{ dir: out, path: "digest.txt", data: bytes-from-str cat-hash }}) {{
+wrote = match (Dir-Write-Bytes {{ dir: out, path: "digest.txt", data: bytes-from-str cat-hash, mode: Some 420 }}) {{
     Ok () -> True
     Err _ -> False
 }}

@@ -243,13 +243,15 @@ pub struct DirReadBytes {
     pub path: String,
 }
 
-/// Jailed directory capability (`Dir-Cap`): atomically write `Bytes` inside writable `dir`.
+/// Jailed directory capability (`Dir-Cap`): atomically write `Bytes` inside writable `dir`
+/// with optional explicit POSIX mode (`None` defaults to `0o600`; `Some m` accepts `0..=0o777`).
 #[derive(Effect, Debug, Clone, PartialEq)]
 #[effect(name = "Dir-Write-Bytes")]
 pub struct DirWriteBytes {
     pub dir: UserDataHandle,
     pub path: String,
     pub data: Bytes,
+    pub mode: Option<i64>,
 }
 
 /// Jailed directory capability (`Dir-Cap`): `lstat` entry inside `dir` without following symlinks.

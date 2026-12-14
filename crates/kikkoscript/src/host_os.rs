@@ -421,19 +421,48 @@ pub(crate) fn list_jailed_dir(root: &Path, rel: &str) -> Result<Vec<String>, Str
         .map_err(|err| format!("Unable to list '{}': {}", rel, err))?;
     for entry in entries {
         let entry = entry.map_err(|err| format!("Unable to read dir entry in '{}': {}", rel, err))?;
-        names.push(entry.file_name().to_string_lossy().into_owned());
+        let name = entry.file_name().into_string().map_err(|_| {
+            format!(
+                "Access denied: non-UTF-8 directory entry encountered in '{}'",
+                rel
+            )
+        })?;
+        names.push(name);
     }
     names.sort();
     Ok(names)
 }
 
+/// Validates a sandboxed POSIX permission mode (`0..=0o777`), explicitly
+/// forbidding setuid (`0o4000`), setgid (`0o2000`), and sticky (`0o1000`) bits.
+fn validate_sandbox_mode(mode: i64) -> Result<u32, String> {
+    if !(0..=0o777).contains(&mode) {
+        return Err(format!(
+            "Invalid POSIX mode {} (expected 0..=0o777; setuid/setgid/sticky bits are forbidden)",
+            mode
+        ));
+    }
+    Ok(mode as u32)
+}
+
 /// Atomically writes `data` to `rel` inside a writable jailed directory using
-/// a `0o600` + `create_new` + `O_NOFOLLOW` sibling temp file and `rename`,
-/// refusing symlinks, directories, FIFOs, and oversized payloads.
-pub(crate) fn write_jailed_bytes(cap: &JailedDirCap, rel: &str, data: &[u8]) -> Result<(), String> {
+/// a `create_new` + `O_NOFOLLOW | O_NONBLOCK` sibling temp file, fd-level
+/// `fchmod` (`File::set_permissions`) to the explicit mode (`0o600` by default,
+/// or `Some mode` in `0..=0o777` such as `0o644` / `0o755`), ancestor and
+/// destination re-verification, and atomic `rename`.
+pub(crate) fn write_jailed_bytes(
+    cap: &JailedDirCap,
+    rel: &str,
+    data: &[u8],
+    mode: Option<i64>,
+) -> Result<(), String> {
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
+    let target_mode = match mode {
+        None => 0o600u32,
+        Some(m) => validate_sandbox_mode(m)?,
+    };
     if data.len() > cap.max_write_bytes {
         return Err(format!(
             "Access denied: write payload exceeds sandbox write limit ({} > {} bytes)",
@@ -463,20 +492,102 @@ pub(crate) fn write_jailed_bytes(cap: &JailedDirCap, rel: &str, data: &[u8]) -> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(platform_o_nofollow());
+        opts.mode(0o600)
+            .custom_flags(platform_o_nofollow() | platform_o_nonblock());
     }
 
     let mut tmp = opts
         .open(&tmp_path)
         .map_err(|err| format!("Unable to create temp file for '{}': {}", rel, err))?;
+    let tmp_meta = tmp
+        .metadata()
+        .map_err(|err| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Unable to inspect temp file for '{}': {}", rel, err)
+        })?;
+    if !tmp_meta.is_file() {
+        drop(tmp);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Access denied: temp file for '{}' is not a regular file",
+            rel
+        ));
+    }
+    #[cfg(unix)]
+    let (tmp_dev, tmp_ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (tmp_meta.dev(), tmp_meta.ino())
+    };
+
     if let Err(err) = tmp.write_all(data).and_then(|()| tmp.flush()) {
         drop(tmp);
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Unable to write '{}': {}", rel, err));
     }
+
+    // Apply exact requested mode on the open file descriptor (`fchmod`) before
+    // `rename`, making the file appear atomically with its final mode regardless
+    // of ambient process `umask` and with zero path TOCTOU.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(target_mode);
+        if let Err(err) = tmp.set_permissions(perms) {
+            drop(tmp);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Unable to set mode on temp file for '{}': {}", rel, err));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = tmp_meta.permissions();
+        perms.set_readonly((target_mode & 0o222) == 0);
+        if let Err(err) = tmp.set_permissions(perms) {
+            drop(tmp);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Unable to set mode on temp file for '{}': {}", rel, err));
+        }
+    }
     drop(tmp);
 
-    // Re-check destination before rename so a concurrent symlink swap is rejected.
+    // Re-verify ancestor chain, temp-file inode stability, and destination
+    // file type immediately prior to atomic `rename`.
+    let (_, rechecked_target, _) = match resolve_jailed_target(&cap.root, rel, false) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    if rechecked_target != target {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Access denied: destination path '{}' changed concurrently",
+            rel
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let check_tmp = match fs::symlink_metadata(&tmp_path) {
+            Ok(m) => m,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("Unable to verify temp file for '{}': {}", rel, err));
+            }
+        };
+        if check_tmp.file_type().is_symlink()
+            || !check_tmp.file_type().is_file()
+            || check_tmp.dev() != tmp_dev
+            || check_tmp.ino() != tmp_ino
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Access denied: temp file for '{}' changed concurrently",
+                rel
+            ));
+        }
+    }
     if let Ok(existing) = fs::symlink_metadata(&target) {
         if existing.file_type().is_symlink() || !existing.file_type().is_file() {
             let _ = fs::remove_file(&tmp_path);
@@ -495,63 +606,92 @@ pub(crate) fn write_jailed_bytes(cap: &JailedDirCap, rel: &str, data: &[u8]) -> 
 }
 
 /// Creates a directory inside a writable jailed directory with an atomic POSIX
-/// creation mode (`0..=0o7777`).
+/// creation mode (`0..=0o777`; setuid/setgid/sticky bits are forbidden).
 pub(crate) fn mkdir_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(), String> {
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
-    if !(0..=0o7777).contains(&mode) {
-        return Err(format!(
-            "Invalid POSIX mode {} (expected 0..=0o7777)",
-            mode
-        ));
-    }
+    let validated = validate_sandbox_mode(mode)?;
     let (_, target, _) = resolve_jailed_target(&cap.root, rel, false)?;
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(mode as u32);
+        builder.mode(validated);
     }
     #[cfg(not(unix))]
-    let _ = mode;
+    let _ = validated;
     builder
         .create(&target)
         .map_err(|err| format!("Unable to create directory '{}': {}", rel, err))
 }
 
-/// Applies POSIX mode bits (`0..=0o7777`) to a non-symlink file or directory
-/// inside a writable jailed directory.
+/// Applies POSIX mode bits (`0..=0o777`; setuid/setgid/sticky bits forbidden)
+/// to a non-symlink regular file or directory inside a writable jailed
+/// directory, using `O_NOFOLLOW | O_NONBLOCK` + fd-level `fchmod`
+/// (`File::set_permissions`) on Unix to prevent symlink TOCTOU races.
 pub(crate) fn chmod_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(), String> {
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
-    if !(0..=0o7777).contains(&mode) {
-        return Err(format!(
-            "Invalid POSIX mode {} (expected 0..=0o7777)",
-            mode
-        ));
-    }
-    let (_, target, _) = resolve_jailed_target(&cap.root, rel, true)?;
-    let meta = fs::symlink_metadata(&target)
+    let validated = validate_sandbox_mode(mode)?;
+    let (canonical_root, target, _) = resolve_jailed_target(&cap.root, rel, true)?;
+    let pre_meta = fs::symlink_metadata(&target)
         .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
-    if meta.file_type().is_symlink() {
+    if pre_meta.file_type().is_symlink() {
         return Err(format!(
             "Access denied: refusing to chmod symlink '{}'",
             rel
         ));
     }
+    if !pre_meta.file_type().is_file() && !pre_meta.file_type().is_dir() {
+        return Err(format!(
+            "Access denied: refusing to chmod special file '{}'",
+            rel
+        ));
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(mode as u32);
-        fs::set_permissions(&target, perms)
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(platform_o_nofollow() | platform_o_nonblock())
+            .open(&target)
+            .map_err(|err| format!("Unable to open '{}' for chmod: {}", rel, err))?;
+        let post_meta = file
+            .metadata()
+            .map_err(|err| format!("Unable to inspect opened '{}': {}", rel, err))?;
+        if !post_meta.is_file() && !post_meta.is_dir() {
+            return Err(format!(
+                "Access denied: refusing to chmod non-regular/non-directory '{}'",
+                rel
+            ));
+        }
+        let post_canonical = fs::canonicalize(&target)
+            .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
+        if !post_canonical.starts_with(&canonical_root) {
+            return Err(format!("Access denied: '{}' escapes sandbox root", rel));
+        }
+        let path_meta = fs::symlink_metadata(&post_canonical)
+            .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
+        if path_meta.file_type().is_symlink()
+            || path_meta.dev() != post_meta.dev()
+            || path_meta.ino() != post_meta.ino()
+        {
+            return Err(format!(
+                "Access denied: '{}' changed concurrently before chmod",
+                rel
+            ));
+        }
+        let perms = fs::Permissions::from_mode(validated);
+        file.set_permissions(perms)
             .map_err(|err| format!("Unable to chmod '{}': {}", rel, err))
     }
     #[cfg(not(unix))]
     {
-        let mut perms = meta.permissions();
-        perms.set_readonly((mode & 0o222) == 0);
+        let _ = canonical_root;
+        let mut perms = pre_meta.permissions();
+        perms.set_readonly((validated & 0o222) == 0);
         fs::set_permissions(&target, perms)
             .map_err(|err| format!("Unable to chmod '{}': {}", rel, err))
     }
@@ -850,5 +990,45 @@ mod tests {
         assert_eq!(b1.0.len(), 16);
         assert_eq!(b2.0.len(), 16);
         assert_ne!(b1, b2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jailed_write_modes_and_fd_fchmod_reject_special_bits_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("kk_write_mode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cap = JailedDirCap::read_write(base.clone(), 65_536, 65_536);
+
+        write_jailed_bytes(&cap, "default.bin", b"a", None).unwrap();
+        assert_eq!(lstat_jailed(&base, "default.bin").unwrap().mode, 0o600);
+
+        write_jailed_bytes(&cap, "config.nix", b"{}", Some(0o644)).unwrap();
+        assert_eq!(lstat_jailed(&base, "config.nix").unwrap().mode, 0o644);
+
+        write_jailed_bytes(&cap, "script.sh", b"echo ok\n", Some(0o755)).unwrap();
+        assert_eq!(lstat_jailed(&base, "script.sh").unwrap().mode, 0o755);
+
+        // Setuid, setgid, sticky, and negative modes must all be rejected.
+        for bad in [-1, 0o1755, 0o2755, 0o4755, 0o7777] {
+            assert!(write_jailed_bytes(&cap, "bad.bin", b"x", Some(bad)).is_err());
+            assert!(chmod_jailed(&cap, "config.nix", bad).is_err());
+            assert!(mkdir_jailed(&cap, "baddir", bad).is_err());
+        }
+
+        // fd-level fchmod works on both regular files and directories, rejects symlinks.
+        mkdir_jailed(&cap, "sub", 0o700).unwrap();
+        chmod_jailed(&cap, "sub", 0o750).unwrap();
+        assert_eq!(lstat_jailed(&base, "sub").unwrap().mode, 0o750);
+        chmod_jailed(&cap, "config.nix", 0o640).unwrap();
+        assert_eq!(lstat_jailed(&base, "config.nix").unwrap().mode, 0o640);
+
+        symlink(base.join("config.nix"), base.join("sym.nix")).unwrap();
+        assert!(chmod_jailed(&cap, "sym.nix", 0o644).is_err());
+        assert!(write_jailed_bytes(&cap, "sym.nix", b"clobber", Some(0o644)).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
