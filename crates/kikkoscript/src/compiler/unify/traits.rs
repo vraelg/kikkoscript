@@ -278,7 +278,7 @@ impl Unifier {
     pub(super) fn infer_trait(&mut self, decl: &TraitDecl<UniqueSymbol>) -> Result<(), Syntax> {
         if matches!(
             decl.name.as_str(),
-            "Int" | "Float" | "Rat" | "Bool" | "String" | "Bytes" | "F64Array" | "Regex" | "UserData" | "Map" | "Set"
+            "Int" | "Float" | "Rat" | "Bool" | "String" | "Keyword" | "Bytes" | "F64Array" | "Regex" | "UserData" | "Map" | "Set"
         ) {
             return Err(Syntax::error(
                 &format!("Cannot name a trait after built-in type `{}`", decl.name),
@@ -435,6 +435,7 @@ impl Unifier {
                 | TypeExpr::LitBool(_)
                 | TypeExpr::LitInt(_)
                 | TypeExpr::LitString(_)
+                | TypeExpr::LitKeyword(_)
         ) {
             return Err(Syntax::error(
                 &format!(
@@ -1556,6 +1557,7 @@ fn collect_type_expr_vars(te: &TypeExpr, out: &mut Vec<SharedSymbol>) {
         | TypeExpr::LitBool(_)
         | TypeExpr::LitInt(_)
         | TypeExpr::LitString(_)
+        | TypeExpr::LitKeyword(_)
         | TypeExpr::Wildcard => {}
     }
 }
@@ -1579,6 +1581,7 @@ fn match_impl_target(template: &Ty, param_count: usize, target: &Ty) -> Option<V
             | (Ty::Rat, Ty::Rat)
             | (Ty::Bool, Ty::Bool)
             | (Ty::String, Ty::String)
+            | (Ty::Keyword, Ty::Keyword)
             | (Ty::Bytes, Ty::Bytes)
             | (Ty::FloatArray, Ty::FloatArray)
             | (Ty::Regex, Ty::Regex) => true,
@@ -1714,6 +1717,7 @@ fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: usize) -> boo
             | (Ty::Rat, Ty::Rat)
             | (Ty::Bool, Ty::Bool)
             | (Ty::String, Ty::String)
+            | (Ty::Keyword, Ty::Keyword)
             | (Ty::Bytes, Ty::Bytes)
             | (Ty::FloatArray, Ty::FloatArray)
             | (Ty::Regex, Ty::Regex) => true,

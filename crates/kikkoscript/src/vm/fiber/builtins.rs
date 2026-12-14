@@ -2308,6 +2308,21 @@ impl Fiber {
             Builtin::IsBytes => Ok(Data::Boolean(matches!(arg, Data::Bytes(_)))),
             Builtin::IsFloatArray => Ok(Data::Boolean(matches!(arg, Data::FloatArray(_)))),
             Builtin::IsRegex => Ok(Data::Boolean(matches!(arg, Data::Regex(_)))),
+            Builtin::IsKeyword => Ok(Data::Boolean(matches!(arg, Data::Keyword(_)))),
+            Builtin::KeywordName => match arg {
+                Data::Keyword(k) => {
+                    self.charge_bytes(k.len())?;
+                    Ok(Data::String(k))
+                }
+                other => Err(Trace::error(
+                    "Type",
+                    &format!(
+                        "`keyword-name` expects a Keyword, found '{}'",
+                        other.format_preview(256)
+                    ),
+                    vec![self.current_span()],
+                )),
+            },
             Builtin::TryRestart => Err(Trace::error(
                 "Restart",
                 "`try-restart` may only be invoked via a handler capability record",

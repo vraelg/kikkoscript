@@ -1237,6 +1237,7 @@ fn infer_data_template_ty(data: &Data, adt_ctors: &HashMap<String, String>) -> T
         Data::Rat(_) => Ty::Rat,
         Data::Boolean(_) => Ty::Bool,
         Data::String(_) => Ty::String,
+        Data::Keyword(_) => Ty::Keyword,
         Data::Bytes(_) => Ty::Bytes,
         Data::FloatArray(_) => Ty::FloatArray,
         Data::Regex(_) => Ty::Regex,

@@ -239,6 +239,7 @@ pub enum SingletonTy {
     Bool(bool),
     Int(i64),
     String(String),
+    Keyword(String),
 }
 
 impl SingletonTy {
@@ -248,6 +249,7 @@ impl SingletonTy {
             SingletonTy::Bool(_) => Ty::Bool,
             SingletonTy::Int(_) => Ty::Int,
             SingletonTy::String(_) => Ty::String,
+            SingletonTy::Keyword(_) => Ty::Keyword,
         }
     }
 }
@@ -261,6 +263,7 @@ pub enum Ty {
     Rat,
     Bool,
     String,
+    Keyword,
     Bytes,
     FloatArray,
     Regex,
@@ -323,6 +326,10 @@ impl Ty {
 
     pub fn singleton_str(s: impl Into<String>) -> Ty {
         Ty::Singleton(SingletonTy::String(s.into()))
+    }
+
+    pub fn singleton_keyword(k: impl Into<String>) -> Ty {
+        Ty::Singleton(SingletonTy::Keyword(k.into()))
     }
 
     /// Constructs a canonical set-theoretic negation `not inner`.
@@ -404,16 +411,19 @@ impl Ty {
             let has_bool = flat.contains(&Ty::Bool);
             let has_int = flat.contains(&Ty::Int);
             let has_str = flat.contains(&Ty::String);
+            let has_kw = flat.contains(&Ty::Keyword);
             let before = flat.len();
             flat.retain(|t| match t {
                 Ty::Never => false,
                 Ty::Singleton(SingletonTy::Bool(_)) => !has_bool,
                 Ty::Singleton(SingletonTy::Int(_)) => !has_int,
                 Ty::Singleton(SingletonTy::String(_)) => !has_str,
+                Ty::Singleton(SingletonTy::Keyword(_)) => !has_kw,
                 Ty::Intersection(parts) => {
                     !(has_bool && parts.contains(&Ty::Bool)
                         || has_int && parts.contains(&Ty::Int)
-                        || has_str && parts.contains(&Ty::String))
+                        || has_str && parts.contains(&Ty::String)
+                        || has_kw && parts.contains(&Ty::Keyword))
                 }
                 _ => true,
             });
@@ -742,6 +752,7 @@ pub fn concrete_strict_subtype(sub: &Ty, sup: &Ty) -> bool {
         (Ty::Singleton(SingletonTy::Bool(_)), Ty::Bool)
             | (Ty::Singleton(SingletonTy::Int(_)), Ty::Int)
             | (Ty::Singleton(SingletonTy::String(_)), Ty::String)
+            | (Ty::Singleton(SingletonTy::Keyword(_)), Ty::Keyword)
     )
 }
 
@@ -782,6 +793,7 @@ fn ty_head_tag(ty: &Ty) -> u8 {
         Ty::Float => 4,
         Ty::Rat => 5,
         Ty::String => 6,
+        Ty::Keyword => 19,
         Ty::Bytes => 7,
         Ty::FloatArray => 8,
         Ty::Regex => 9,
@@ -806,6 +818,7 @@ fn ty_discriminant(ty: &Ty) -> u8 {
         Ty::Float => 3,
         Ty::Rat => 4,
         Ty::String => 5,
+        Ty::Keyword => 25,
         Ty::Bytes => 6,
         Ty::FloatArray => 7,
         Ty::Regex => 8,
@@ -862,6 +875,7 @@ pub fn ty_canonical_cmp(a: &Ty, b: &Ty) -> core::cmp::Ordering {
         | (Ty::Float, Ty::Float)
         | (Ty::Rat, Ty::Rat)
         | (Ty::String, Ty::String)
+        | (Ty::Keyword, Ty::Keyword)
         | (Ty::Bytes, Ty::Bytes)
         | (Ty::FloatArray, Ty::FloatArray)
         | (Ty::Regex, Ty::Regex)
@@ -1158,6 +1172,7 @@ impl PrettyPrinter {
             Ty::Rat => "Rat".to_string(),
             Ty::Bool => "Bool".to_string(),
             Ty::String => "String".to_string(),
+            Ty::Keyword => "Keyword".to_string(),
             Ty::Bytes => "Bytes".to_string(),
             Ty::FloatArray => "F64Array".to_string(),
             Ty::Regex => "Regex".to_string(),
@@ -1167,6 +1182,7 @@ impl PrettyPrinter {
                 SingletonTy::Bool(false) => "False".to_string(),
                 SingletonTy::Int(n) => n.to_string(),
                 SingletonTy::String(text) => format_singleton_string(text),
+                SingletonTy::Keyword(kw) => format!(":{}", kw),
             },
             Ty::Neg(inner) => {
                 let needs_parens = matches!(
@@ -1439,6 +1455,7 @@ fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
         | Ty::Rat
         | Ty::Bool
         | Ty::String
+        | Ty::Keyword
         | Ty::Bytes
         | Ty::FloatArray
         | Ty::Regex

@@ -3,7 +3,7 @@ use crate::{
         data::Builtin,
         lit::Lit,
         span::{Span, Spanned},
-        ty::{EffectRow, EffectTag, FieldRow, Scheme, Ty, TyVarId, VarKind},
+        ty::{EffectRow, EffectTag, FieldRow, Scheme, SingletonTy, Ty, TyVarId, VarKind},
     },
     compat::*,
     compiler::{exhaust, syntax::Syntax},
@@ -50,6 +50,7 @@ impl Unifier {
                     }
                     Lit::Boolean(_) => Ty::Bool,
                     Lit::String(_) => Ty::String,
+                    Lit::Keyword(_) => Ty::Keyword,
                 }),
 
                 Base::Symbol(sym) => {
@@ -1908,6 +1909,7 @@ impl Unifier {
             | Builtin::IsRat
             | Builtin::IsBool
             | Builtin::IsString
+            | Builtin::IsKeyword
             | Builtin::IsList
             | Builtin::IsRecord
             | Builtin::IsMap
@@ -1918,6 +1920,7 @@ impl Unifier {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::Bool)
             }
+            Builtin::KeywordName => pure_fn(self, Ty::Keyword, Ty::String),
             Builtin::TryRestart => {
                 let ret = self.fresh_ty_var(VarKind::Any);
                 let label = Ty::Variant(self.fresh_field_row());
@@ -1933,7 +1936,7 @@ impl Unifier {
 
     /// Nominal `Option a` when declared in scope (standard prelude), falling back
     /// to a structural variant only for bare prelude-less compiler unit tests.
-    fn option_ty(&mut self, inner: Ty) -> Ty {
+    pub(super) fn option_ty(&mut self, inner: Ty) -> Ty {
         if self.type_defs.contains_key("Option") {
             Ty::Named("Option".to_string(), vec![inner])
         } else {
@@ -2308,6 +2311,17 @@ impl Unifier {
             self.unify(&arg_ty, &eff_arg, arg_span)?;
             self.add_effect_tag(eff, tag, span)?;
             return Ok(*eff_ret);
+        }
+
+        // First-class callable keyword lookup: `:key map -> Option v`
+        if matches!(
+            self.prune_ty(&fun_ty),
+            Ty::Keyword | Ty::Singleton(SingletonTy::Keyword(_))
+        ) {
+            let val_ty = self.fresh_ty_var(VarKind::Any);
+            let map_ty = Ty::Map(Box::new(Ty::Keyword), Box::new(val_ty.clone()));
+            self.unify(&arg_ty, &map_ty, arg_span)?;
+            return Ok(self.option_ty(val_ty));
         }
 
         // Known function call: apply covariant effect-row checking so pure `/ {}`
@@ -2865,6 +2879,7 @@ impl Unifier {
                     Lit::Integer(n) => Some(Ty::singleton_int(*n)),
                     Lit::Boolean(b) => Some(Ty::singleton_bool(*b)),
                     Lit::String(s) => Some(Ty::singleton_str(s.clone())),
+                    Lit::Keyword(k) => Some(Ty::singleton_keyword(k.clone())),
                     _ => None,
                 };
                 if let Some(ex) = exact_ty {
@@ -2897,6 +2912,7 @@ impl Unifier {
                     }
                     Lit::Boolean(_) => Ty::Bool,
                     Lit::String(_) => Ty::String,
+                    Lit::Keyword(_) => Ty::Keyword,
                 };
                 self.unify(expected, &lit_ty, span)
             }

@@ -35,6 +35,7 @@ impl Unifier {
             TypeExpr::LitBool(b) => Ok(Ty::singleton_bool(*b)),
             TypeExpr::LitInt(n) => Ok(Ty::singleton_int(*n)),
             TypeExpr::LitString(s) => Ok(Ty::singleton_str(s.clone())),
+            TypeExpr::LitKeyword(k) => Ok(Ty::singleton_keyword(k.clone())),
             TypeExpr::Neg(inner) => Ok(Ty::neg(self.resolve_type_expr(inner)?)),
             TypeExpr::Wildcard => Ok(self.fresh_ty_var(VarKind::Any)),
             TypeExpr::Var(sym) => {
@@ -107,6 +108,7 @@ impl Unifier {
                 })
             }
             TypeExpr::Named(name, args) if name == "Rat" && args.is_empty() => Ok(Ty::Rat),
+            TypeExpr::Named(name, args) if name == "Keyword" && args.is_empty() => Ok(Ty::Keyword),
             TypeExpr::Named(name, args) if name == "Bytes" && args.is_empty() => Ok(Ty::Bytes),
             TypeExpr::Named(name, args) if name == "F64Array" && args.is_empty() => {
                 Ok(Ty::FloatArray)
@@ -336,7 +338,8 @@ impl Unifier {
                 | TypeExpr::Never
                 | TypeExpr::LitBool(_)
                 | TypeExpr::LitInt(_)
-                | TypeExpr::LitString(_) => true,
+                | TypeExpr::LitString(_)
+                | TypeExpr::LitKeyword(_) => true,
                 TypeExpr::Function { arg, ret, effects } => {
                     matches!(
                         effects,
@@ -444,7 +447,7 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         if matches!(
             td.name.as_str(),
-            "Int" | "Float" | "Rat" | "Bool" | "String" | "Bytes" | "F64Array" | "Regex" | "UserData" | "Map" | "Set"
+            "Int" | "Float" | "Rat" | "Bool" | "String" | "Keyword" | "Bytes" | "F64Array" | "Regex" | "UserData" | "Map" | "Set"
         ) {
             return Err(Syntax::error(
                 &format!("Cannot redefine built-in primitive type `{}`", td.name),

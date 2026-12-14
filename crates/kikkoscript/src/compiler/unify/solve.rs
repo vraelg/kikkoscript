@@ -1,7 +1,7 @@
 use crate::{
     common::{
         span::Span,
-        ty::{EffectRow, EffectTag, FieldRow, RowVarId, Ty, TyVarId, VarKind},
+        ty::{EffectRow, EffectTag, FieldRow, RowVarId, SingletonTy, Ty, TyVarId, VarKind},
     },
     compat::*,
     compiler::syntax::Syntax,
@@ -32,6 +32,7 @@ impl Unifier {
             | (Ty::Rat, Ty::Rat)
             | (Ty::Bool, Ty::Bool)
             | (Ty::String, Ty::String)
+            | (Ty::Keyword, Ty::Keyword)
             | (Ty::Bytes, Ty::Bytes)
             | (Ty::FloatArray, Ty::FloatArray)
             | (Ty::Regex, Ty::Regex) => Ok(()),
@@ -80,6 +81,28 @@ impl Unifier {
                 self.unify(&a1, &a2, span)?;
                 self.unify(&r1, &r2, span)?;
                 self.unify_effect_row(&e1, &e2, span)
+            }
+
+            // First-class callable keywords: `:key` acts as a pure lookup function
+            // `Map Keyword v -> Option v` when passed to higher-order functions like
+            // `map :host cfgs` or piped as `cfg |> :host`.
+            (
+                Ty::Keyword | Ty::Singleton(SingletonTy::Keyword(_)),
+                Ty::Function { arg, ret, effect },
+            )
+            | (
+                Ty::Function { arg, ret, effect },
+                Ty::Keyword | Ty::Singleton(SingletonTy::Keyword(_)),
+            ) => {
+                let val_ty = self.fresh_ty_var(VarKind::Any);
+                self.unify(
+                    &arg,
+                    &Ty::Map(Box::new(Ty::Keyword), Box::new(val_ty.clone())),
+                    span,
+                )?;
+                let opt_ty = self.option_ty(val_ty);
+                self.unify(&ret, &opt_ty, span)?;
+                self.check_effect_subtype(&EffectRow::Empty, &effect, span)
             }
 
             (Ty::Record(r1), Ty::Record(r2)) => self.unify_field_row(&r1, &r2, false, span),
@@ -357,6 +380,7 @@ impl Unifier {
             | Ty::Rat
             | Ty::Bool
             | Ty::String
+            | Ty::Keyword
             | Ty::Bytes
             | Ty::FloatArray
             | Ty::Regex => Ok(()),
@@ -457,6 +481,7 @@ impl Unifier {
             | Ty::Rat
             | Ty::Bool
             | Ty::String
+            | Ty::Keyword
             | Ty::Bytes
             | Ty::FloatArray
             | Ty::Regex

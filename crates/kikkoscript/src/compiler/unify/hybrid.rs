@@ -87,6 +87,7 @@ pub(super) enum TypePred {
     Rat,
     Bool,
     String,
+    Keyword,
     List,
     Record,
     Map,
@@ -105,6 +106,7 @@ impl TypePred {
             Builtin::IsRat => Some(TypePred::Rat),
             Builtin::IsBool => Some(TypePred::Bool),
             Builtin::IsString => Some(TypePred::String),
+            Builtin::IsKeyword => Some(TypePred::Keyword),
             Builtin::IsList => Some(TypePred::List),
             Builtin::IsRecord => Some(TypePred::Record),
             Builtin::IsMap => Some(TypePred::Map),
@@ -124,6 +126,7 @@ impl TypePred {
             TypePred::Rat => "Rat",
             TypePred::Bool => "Bool",
             TypePred::String => "String",
+            TypePred::Keyword => "Keyword",
             TypePred::List => "List",
             TypePred::Record => "Record",
             TypePred::Map => "Map",
@@ -142,6 +145,7 @@ impl TypePred {
             TypePred::Rat => Some(Ty::Rat),
             TypePred::Bool => Some(Ty::Bool),
             TypePred::String => Some(Ty::String),
+            TypePred::Keyword => Some(Ty::Keyword),
             TypePred::Bytes => Some(Ty::Bytes),
             TypePred::FloatArray => Some(Ty::FloatArray),
             TypePred::Regex => Some(Ty::Regex),
@@ -496,6 +500,7 @@ impl Unifier {
             (Ty::Rat, TypePred::Rat) => true,
             (Ty::Bool | Ty::Singleton(SingletonTy::Bool(_)), TypePred::Bool) => true,
             (Ty::String | Ty::Singleton(SingletonTy::String(_)), TypePred::String) => true,
+            (Ty::Keyword | Ty::Singleton(SingletonTy::Keyword(_)), TypePred::Keyword) => true,
             (Ty::List(_), TypePred::List) => true,
             (Ty::Record(_), TypePred::Record) => true,
             (Ty::Map(_, _), TypePred::Map) => true,
@@ -527,6 +532,9 @@ impl Unifier {
             }
             (Ty::String, Ty::Singleton(SingletonTy::String(_))) => {
                 format!(" (cannot prove string is always `{}`)", exp_res)
+            }
+            (Ty::Keyword, Ty::Singleton(SingletonTy::Keyword(_))) => {
+                format!(" (cannot prove keyword is always `{}`)", exp_res)
             }
             _ => String::new(),
         };
@@ -688,8 +696,23 @@ impl Unifier {
                 }
             }
             (Ty::Singleton(s), rhs) if s.base_ty() == rhs => Ok(()),
-            (lhs @ (Ty::Bool | Ty::Int | Ty::String), rhs @ Ty::Singleton(_)) => {
+            (lhs @ (Ty::Bool | Ty::Int | Ty::String | Ty::Keyword), rhs @ Ty::Singleton(_)) => {
                 Err(self.format_set_mismatch(&lhs, &rhs, span))
+            }
+            // Callable keyword subtyping: `:key <: Map Keyword v -> Option v / eff`.
+            (
+                Ty::Keyword | Ty::Singleton(SingletonTy::Keyword(_)),
+                Ty::Function { arg, ret, effect },
+            ) => {
+                let val_ty = self.fresh_ty_var(VarKind::Any);
+                self.check_subtype(
+                    &arg,
+                    &Ty::Map(Box::new(Ty::Keyword), Box::new(val_ty.clone())),
+                    span,
+                )?;
+                let opt_ty = self.option_ty(val_ty);
+                self.check_subtype(&opt_ty, &ret, span)?;
+                self.check_effect_subtype(&EffectRow::Empty, &effect, span)
             }
 
             // Contravariant negation: `not A <: not B` iff `B <: A`.
@@ -1098,6 +1121,7 @@ impl Unifier {
             | TypeExpr::LitBool(_)
             | TypeExpr::LitInt(_)
             | TypeExpr::LitString(_)
+            | TypeExpr::LitKeyword(_)
             | TypeExpr::Wildcard => {}
             TypeExpr::Var(sym) => {
                 if let Some(&idx) = param_map.get(sym) {
@@ -1270,7 +1294,7 @@ impl Unifier {
                 return self.check_expr(expr, &unsealed, eff);
             }
         }
-        let allow_singleton_base_check = (matches!(exp, Ty::Int | Ty::Bool | Ty::String)
+        let allow_singleton_base_check = (matches!(exp, Ty::Int | Ty::Bool | Ty::String | Ty::Keyword)
             || self.intersection_arm_ctx.is_some())
             && matches!(
                 &expr.item,
@@ -1942,6 +1966,7 @@ impl Unifier {
             SST::Base(Base::Lit(Lit::Boolean(b))) => Ok(Ty::singleton_bool(*b)),
             SST::Base(Base::Lit(Lit::Integer(n))) => Ok(Ty::singleton_int(*n)),
             SST::Base(Base::Lit(Lit::String(s))) => Ok(Ty::singleton_str(s.clone())),
+            SST::Base(Base::Lit(Lit::Keyword(k))) => Ok(Ty::singleton_keyword(k.clone())),
             SST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => {
                 if let SST::Base(Base::Lit(Lit::Integer(n))) = &inner.item {
                     if let Some(neg) = n.checked_neg() {
@@ -3560,6 +3585,7 @@ fn sst_singleton_ty(sst: &SST) -> Option<Ty> {
         SST::Base(Base::Lit(Lit::Boolean(b))) => Some(Ty::singleton_bool(*b)),
         SST::Base(Base::Lit(Lit::Integer(n))) => Some(Ty::singleton_int(*n)),
         SST::Base(Base::Lit(Lit::String(s))) => Some(Ty::singleton_str(s.clone())),
+        SST::Base(Base::Lit(Lit::Keyword(k))) => Some(Ty::singleton_keyword(k.clone())),
         SST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => match &inner.item {
             SST::Base(Base::Lit(Lit::Integer(n))) => n.checked_neg().map(Ty::singleton_int),
             _ => None,
@@ -3575,6 +3601,7 @@ fn pattern_exact_ty(pat: &Pattern<UniqueSymbol>) -> Option<Ty> {
         Pattern::Lit(Lit::Boolean(b)) => Some(Ty::singleton_bool(*b)),
         Pattern::Lit(Lit::Integer(n)) => Some(Ty::singleton_int(*n)),
         Pattern::Lit(Lit::String(s)) => Some(Ty::singleton_str(s.clone())),
+        Pattern::Lit(Lit::Keyword(k)) => Some(Ty::singleton_keyword(k.clone())),
         Pattern::Typed(inner, _) | Pattern::As(_, inner) => pattern_exact_ty(&inner.item),
         _ => None,
     }
@@ -3628,6 +3655,7 @@ fn pattern_type_pred(pat: &Pattern<UniqueSymbol>) -> Option<TypePred> {
         Pattern::Lit(Lit::Decimal(_)) => None,
         Pattern::Lit(Lit::Boolean(_)) => Some(TypePred::Bool),
         Pattern::Lit(Lit::String(_)) => Some(TypePred::String),
+        Pattern::Lit(Lit::Keyword(_)) => Some(TypePred::Keyword),
         Pattern::List { .. } => Some(TypePred::List),
         Pattern::Record { .. } => Some(TypePred::Record),
         Pattern::Typed(inner, _) | Pattern::As(_, inner) => pattern_type_pred(&inner.item),

@@ -459,7 +459,7 @@ impl Fiber {
                 }
             }
             match node {
-                Data::String(s) | Data::Kind(s) => bytes = bytes.saturating_add(s.len()),
+                Data::String(s) | Data::Keyword(s) | Data::Kind(s) => bytes = bytes.saturating_add(s.len()),
                 Data::Bytes(b) => bytes = bytes.saturating_add(b.len()),
                 Data::FloatArray(v) => {
                     bytes = bytes.saturating_add(v.len().saturating_mul(core::mem::size_of::<f64>()))

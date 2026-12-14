@@ -80,6 +80,8 @@ pub enum TypeExpr {
     LitInt(i64),
     /// Singleton string literal type (`"a"`, `"GET"`).
     LitString(String),
+    /// Singleton keyword literal type (`:prod`, `:dev`).
+    LitKeyword(String),
     /// Set-theoretic negation type (`not "a"`, `not 0`, `not Int`).
     Neg(Box<Spanned<TypeExpr>>),
     /// Explicit set-theoretic union type annotation (`Int | String`, `[|] Int String`).
@@ -703,6 +705,7 @@ impl TypeExpr {
             AST::Base(Base::Lit(Lit::Boolean(b))) => TypeExpr::LitBool(b),
             AST::Base(Base::Lit(Lit::Integer(n))) => TypeExpr::LitInt(n),
             AST::Base(Base::Lit(Lit::String(s))) => TypeExpr::LitString(s),
+            AST::Base(Base::Lit(Lit::Keyword(k))) => TypeExpr::LitKeyword(k),
             AST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => match inner.item {
                 AST::Base(Base::Lit(Lit::Integer(n))) => {
                     let Some(neg) = n.checked_neg() else {
@@ -973,6 +976,7 @@ impl TypeExpr {
             Pattern::Lit(Lit::Boolean(b)) => TypeExpr::LitBool(b),
             Pattern::Lit(Lit::Integer(n)) => TypeExpr::LitInt(n),
             Pattern::Lit(Lit::String(s)) => TypeExpr::LitString(s),
+            Pattern::Lit(Lit::Keyword(k)) => TypeExpr::LitKeyword(k),
             Pattern::Wildcard => TypeExpr::Wildcard,
             Pattern::Symbol(sym) => TypeExpr::Var(sym),
             Pattern::Label(name, inner) => {

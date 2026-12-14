@@ -14,7 +14,7 @@ use crate::{
     common::{
         lit::Lit,
         span::{Span, Spanned},
-        ty::{FieldRow, Ty},
+        ty::{FieldRow, SingletonTy, Ty},
     },
     compat::*,
     compiler::syntax::{Note, Syntax},
@@ -62,6 +62,7 @@ enum Ctor {
     /// Compiled regex literal (formatted as `rx...{...}`).
     Regex(String),
     String(String),
+    Keyword(String),
     Tuple(usize),
     ListNil,
     ListCons,
@@ -84,6 +85,7 @@ impl Ctor {
             | Ctor::Rat(_, _)
             | Ctor::Regex(_)
             | Ctor::String(_)
+            | Ctor::Keyword(_)
             | Ctor::ListNil => 0,
             Ctor::Tuple(n) => *n,
             Ctor::ListCons => 2,
@@ -330,6 +332,10 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
                 ctor: Ctor::String(s.clone()),
                 args: Vec::new(),
             },
+            Lit::Keyword(k) => Pat::Ctor {
+                ctor: Ctor::Keyword(k.clone()),
+                args: Vec::new(),
+            },
         },
         Pattern::Label(tag, inner) => Pat::Ctor {
             ctor: Ctor::Label(tag.clone()),
@@ -473,10 +479,20 @@ where
                     .collect(),
             )
         }
+        Ty::Singleton(s) => Some(vec![(
+            match s {
+                SingletonTy::Bool(b) => Ctor::Bool(*b),
+                SingletonTy::Int(n) => Ctor::Int(*n),
+                SingletonTy::String(st) => Ctor::String(st.clone()),
+                SingletonTy::Keyword(kw) => Ctor::Keyword(kw.clone()),
+            },
+            Vec::new(),
+        )]),
         Ty::Int
         | Ty::Float
         | Ty::Rat
         | Ty::String
+        | Ty::Keyword
         | Ty::Bytes
         | Ty::FloatArray
         | Ty::Regex
@@ -488,7 +504,6 @@ where
         | Ty::Skolem(_, _)
         | Ty::Union(_)
         | Ty::Never
-        | Ty::Singleton(_)
         | Ty::Neg(_)
         | Ty::Intersection(_) => None,
     }
@@ -630,12 +645,17 @@ where
     }
     match ctor {
         Ctor::Unit => matches!(member, Ty::Unit),
-        Ctor::Bool(_) => matches!(member, Ty::Bool),
-        Ctor::Int(_) => matches!(member, Ty::Int),
+        Ctor::Bool(b) => matches!(member, Ty::Bool)
+            || matches!(member, Ty::Singleton(SingletonTy::Bool(sb)) if sb == b),
+        Ctor::Int(n) => matches!(member, Ty::Int)
+            || matches!(member, Ty::Singleton(SingletonTy::Int(sn)) if sn == n),
         Ctor::Float(_) => matches!(member, Ty::Float),
         Ctor::Rat(_, _) => matches!(member, Ty::Rat | Ty::Float),
         Ctor::Regex(_) => matches!(member, Ty::Regex),
-        Ctor::String(_) => matches!(member, Ty::String),
+        Ctor::String(s) => matches!(member, Ty::String)
+            || matches!(member, Ty::Singleton(SingletonTy::String(ss)) if ss == s),
+        Ctor::Keyword(k) => matches!(member, Ty::Keyword)
+            || matches!(member, Ty::Singleton(SingletonTy::Keyword(sk)) if sk == k),
         Ctor::Tuple(n) => matches!(member, Ty::Tuple(ts) if ts.len() == *n),
         Ctor::ListNil | Ctor::ListCons | Ctor::ListAny => matches!(member, Ty::List(_)),
         Ctor::Record(pat_keys) => match member {
@@ -968,6 +988,7 @@ where
             }
             Ctor::Regex(s) => s.clone(),
             Ctor::String(s) => format!("{:?}", s),
+            Ctor::Keyword(k) => format!(":{}", k),
             Ctor::Tuple(_) => {
                 let elem_tys = match ty {
                     Ty::Tuple(ts) => ts.as_slice(),

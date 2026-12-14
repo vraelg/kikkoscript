@@ -634,6 +634,7 @@ impl Unifier {
             | Ty::Rat
             | Ty::Bool
             | Ty::String
+            | Ty::Keyword
             | Ty::Bytes
             | Ty::FloatArray
             | Ty::Regex
@@ -949,6 +950,7 @@ impl Unifier {
             Ty::Rat => Ty::Rat,
             Ty::Bool => Ty::Bool,
             Ty::String => Ty::String,
+            Ty::Keyword => Ty::Keyword,
             Ty::Bytes => Ty::Bytes,
             Ty::FloatArray => Ty::FloatArray,
             Ty::Regex => Ty::Regex,
@@ -1144,6 +1146,7 @@ impl Unifier {
             | Ty::Rat
             | Ty::Bool
             | Ty::String
+            | Ty::Keyword
             | Ty::Bytes
             | Ty::FloatArray
             | Ty::Regex => {}
@@ -1511,6 +1514,7 @@ impl Unifier {
             | Ty::Rat
             | Ty::Bool
             | Ty::String
+            | Ty::Keyword
             | Ty::Bytes
             | Ty::FloatArray
             | Ty::Regex
@@ -1682,6 +1686,7 @@ impl Unifier {
             Ty::Rat => Ty::Rat,
             Ty::Bool => Ty::Bool,
             Ty::String => Ty::String,
+            Ty::Keyword => Ty::Keyword,
             Ty::Bytes => Ty::Bytes,
             Ty::FloatArray => Ty::FloatArray,
             Ty::Regex => Ty::Regex,

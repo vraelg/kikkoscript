@@ -2027,7 +2027,8 @@ fn collect_type_expr_refs(
         | TypeExpr::Never
         | TypeExpr::LitBool(_)
         | TypeExpr::LitInt(_)
-        | TypeExpr::LitString(_) => {}
+        | TypeExpr::LitString(_)
+        | TypeExpr::LitKeyword(_) => {}
     }
 }
 

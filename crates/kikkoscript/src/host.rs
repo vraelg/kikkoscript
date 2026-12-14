@@ -1803,7 +1803,7 @@ impl<'a> Host<'a> {
                 }
                 self.run_fiber_inner(fiber, None)
             }
-            Data::Builtin(_) | Data::PartialBuiltin(_) => {
+            Data::Builtin(_) | Data::PartialBuiltin(_) | Data::Keyword(_) => {
                 let span = Span::point(&Source::source("<host>"), 0);
                 let mut fiber = Fiber::init_call_value(func.clone(), arg, span)
                     .with_max_frames(self.max_frames);
@@ -2630,6 +2630,7 @@ fn is_primitive_scalar(d: &Data) -> bool {
             | Data::Boolean(_)
             | Data::Unit
             | Data::String(_)
+            | Data::Keyword(_)
             | Data::Bytes(_)
             | Data::Rat(_)
             | Data::FloatArray(_)
@@ -3118,6 +3119,7 @@ fn charge_shared_data_bytes(
         }
         match d {
             Data::String(s) => bytes = bytes.saturating_add(s.len()),
+            Data::Keyword(k) => bytes = bytes.saturating_add(k.len()),
             Data::Bytes(b) => bytes = bytes.saturating_add(b.len()),
             Data::FloatArray(f) => bytes = bytes.saturating_add(f.len().saturating_mul(8)),
             Data::Regex(rx) => bytes = bytes.saturating_add(rx.source.len()),
@@ -3250,7 +3252,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                 return (Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![]))), 0, 0);
             }
         }
-        Data::HostFn(_) | Data::Builtin(_) | Data::PartialBuiltin(_) => {}
+        Data::HostFn(_) | Data::Builtin(_) | Data::PartialBuiltin(_) | Data::Keyword(_) => {}
         Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {}
         other => {
             return (
@@ -3333,7 +3335,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                         }
                     }
                 }
-                Data::Builtin(_) | Data::PartialBuiltin(_) => {
+                Data::Builtin(_) | Data::PartialBuiltin(_) | Data::Keyword(_) => {
                     let span = Span::point(&Source::source("<host>"), 0);
                     let mut fiber = Fiber::init_call_value(func_clone.clone(), arg, span)
                         .with_max_frames(max_frames);

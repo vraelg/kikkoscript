@@ -29,6 +29,8 @@ pub enum Lit {
     Integer(i64),
     /// A UTF-8 encoded string.
     String(String),
+    /// First-class interned keyword atom (`:host`, `:prod`, `:net-io`).
+    Keyword(String),
     /// The empty tuple `()`.
     Unit,
     Boolean(bool),
@@ -53,6 +55,7 @@ impl Lit {
             Lit::Regex(rx) => Data::Regex(rx),
             Lit::Integer(i) => Data::Integer(i),
             Lit::String(s) => Data::String(s.into()),
+            Lit::Keyword(k) => Data::Keyword(k.into()),
             Lit::Unit => Data::Unit,
             Lit::Boolean(b) => Data::Boolean(b),
         }
@@ -69,6 +72,7 @@ impl Display for Lit {
             Lit::Regex(rx) => write!(f, "{}", rx),
             Lit::Integer(n) => write!(f, "{}", n),
             Lit::String(s) => write!(f, "{}", s),
+            Lit::Keyword(k) => write!(f, ":{}", k),
             Lit::Unit => write!(f, "()"),
             Lit::Boolean(b) => {
                 write!(f, "{}", if *b { "True" } else { "False" })

@@ -1381,6 +1381,7 @@ fn lit_to_data(lit: &Lit) -> Data {
         Lit::Regex(rx) => Data::Regex(Arc::clone(rx)),
         Lit::Boolean(b) => Data::Boolean(*b),
         Lit::String(s) => Data::string(s.clone()),
+        Lit::Keyword(k) => Data::keyword(k.clone()),
         Lit::Unit => Data::Unit,
     }
 }
@@ -1393,10 +1394,11 @@ fn data_to_lit(data: Data, span: &Span) -> Result<Lit, Syntax> {
         Data::Regex(rx) => Ok(Lit::Regex(rx)),
         Data::Boolean(b) => Ok(Lit::Boolean(b)),
         Data::String(s) => Ok(Lit::String(s.into_string())),
+        Data::Keyword(k) => Ok(Lit::Keyword(k.into_string())),
         Data::Unit => Ok(Lit::Unit),
         other => Err(Syntax::error(
             &format!(
-                "`Lit` expects Integer, Float, Rat, Boolean, String, or (), found '{}'",
+                "`Lit` expects Integer, Float, Rat, Boolean, String, Keyword, or (), found '{}'",
                 other.format_preview(256)
             ),
             span,

@@ -189,6 +189,9 @@ pub enum Builtin {
     IsBytes,
     IsFloatArray,
     IsRegex,
+    IsKeyword,
+    /// Returns the name of a `:keyword` atom as a `String` (`keyword-name :host` -> `"host"`).
+    KeywordName,
     /// Internal curried helper backing `err.try-restart <Label> <fallback>` on
     /// handler capability records (pre-bound with invoker + restart checker).
     TryRestart,
@@ -337,6 +340,8 @@ impl Builtin {
             "is-bytes" => Builtin::IsBytes,
             "is-f64-array" => Builtin::IsFloatArray,
             "is-regex" => Builtin::IsRegex,
+            "is-keyword" => Builtin::IsKeyword,
+            "keyword-name" => Builtin::KeywordName,
             _ => return None,
         })
     }
@@ -480,6 +485,8 @@ impl Builtin {
             Builtin::IsBytes => "is-bytes",
             Builtin::IsFloatArray => "is-f64-array",
             Builtin::IsRegex => "is-regex",
+            Builtin::IsKeyword => "is-keyword",
+            Builtin::KeywordName => "keyword-name",
             Builtin::TryRestart => "try-restart",
             Builtin::RecordRest => "record-rest",
         }
@@ -633,7 +640,9 @@ impl Builtin {
             | Builtin::IsSet
             | Builtin::IsBytes
             | Builtin::IsFloatArray
-            | Builtin::IsRegex => 1,
+            | Builtin::IsRegex
+            | Builtin::IsKeyword
+            | Builtin::KeywordName => 1,
         }
     }
 }
@@ -1740,6 +1749,8 @@ pub enum Data {
     Boolean(bool),
     /// Copy-on-write UTF-8 encoded string (O(1) clone).
     String(SharedString),
+    /// First-class immutable interned keyword atom (`:host`, `:prod`).
+    Keyword(SharedString),
     /// Copy-on-write immutable byte buffer `Bytes`.
     Bytes(Arc<Vec<u8>>),
     /// Copy-on-write dense contiguous `f64` array `F64Array`.
@@ -1850,6 +1861,12 @@ impl Data {
         Data::String(s.into())
     }
 
+    /// Convenience constructor for a copy-on-write `Data::Keyword`.
+    #[inline]
+    pub fn keyword(k: impl Into<SharedString>) -> Data {
+        Data::Keyword(k.into())
+    }
+
     /// Convenience constructor for a copy-on-write `Data::Kind`.
     #[inline]
     pub fn kind(s: impl Into<SharedString>) -> Data {
@@ -1910,6 +1927,7 @@ impl Data {
             Data::Float(_) => 3,
             Data::Rat(_) => 4,
             Data::String(_) => 5,
+            Data::Keyword(_) => 29,
             Data::Bytes(_) => 6,
             Data::FloatArray(_) => 7,
             Data::Regex(_) => 27,
@@ -1994,6 +2012,10 @@ impl Data {
                     Data::Rat(r) => push_str(&format!("{}", r), out)?,
                     Data::Boolean(b) => push_str(if *b { "True" } else { "False" }, out)?,
                     Data::String(s) => push_str(s.as_str(), out)?,
+                    Data::Keyword(k) => {
+                        push_str(":", out)?;
+                        push_str(k.as_str(), out)?;
+                    }
                     Data::Bytes(buf) => {
                         let mut tmp = format!("#<bytes {}:", buf.len());
                         for b in buf.iter().take(16) {
@@ -2183,6 +2205,13 @@ impl Data {
                         (Data::Float(a), Data::Float(b)) => cmp_f64_canonical(*a, *b),
                         (Data::Rat(a), Data::Rat(b)) => a.cmp(b),
                         (Data::String(a), Data::String(b)) => {
+                            if a.ptr_eq(b) {
+                                Ordering::Equal
+                            } else {
+                                a.as_str().cmp(b.as_str())
+                            }
+                        }
+                        (Data::Keyword(a), Data::Keyword(b)) => {
                             if a.ptr_eq(b) {
                                 Ordering::Equal
                             } else {
@@ -2385,6 +2414,7 @@ impl Data {
             Data::Set(s) => Some((6, Arc::as_ptr(&s.0) as usize, s.len())),
             Data::PartialBuiltin(pb) => Some((7, Arc::as_ptr(&pb.0) as usize, pb.0.args.len())),
             Data::String(s) => Some((8, s.as_str().as_ptr() as usize, s.len())),
+            Data::Keyword(k) => Some((11, k.as_str().as_ptr() as usize, k.len())),
             Data::Bytes(b) => Some((9, Arc::as_ptr(b) as usize, b.len())),
             Data::FloatArray(v) => Some((10, Arc::as_ptr(v) as usize, v.len())),
             _ => None,
@@ -2454,6 +2484,7 @@ impl Debug for Data {
                 Data::Rat(r) => write!(f, "Rat({})", r),
                 Data::Boolean(b) => write!(f, "Boolean({:?})", b),
                 Data::String(s) => write!(f, "String({:?})", s.as_str()),
+                Data::Keyword(k) => write!(f, "Keyword(:{})", k.as_str()),
                 Data::Bytes(b) => write!(f, "Bytes({:?})", b),
                 Data::FloatArray(vals) => write!(f, "FloatArray({:?})", vals),
                 Data::Regex(rx) => write!(f, "Regex({})", rx),

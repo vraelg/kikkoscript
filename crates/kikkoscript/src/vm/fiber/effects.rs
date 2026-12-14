@@ -767,6 +767,27 @@ impl Fiber {
                     self.splice_segment(cont.segment)?;
                     return self.dispatch_yield(cont.original_effect, declined_prompt_idx);
                 }
+                Data::Keyword(kw) => {
+                    let Data::Map(m) = arg else {
+                        return Err(Trace::error(
+                            "Type",
+                            &format!(
+                                "Keyword ':{}' expects a Map argument, found '{}'",
+                                kw.as_str(),
+                                arg.format_preview(256)
+                            ),
+                            vec![self.current_span()],
+                        ));
+                    };
+                    let key = Data::Keyword(kw);
+                    let res = match m.0.get(&key) {
+                        Some(v) => Data::label("Some", v.clone()),
+                        None => Data::label("None", Data::Unit),
+                    };
+                    self.stack.push_data(res);
+                    self.next();
+                    return Ok(Tick::Continue);
+                }
                 o => {
                     return Err(Trace::error(
                         "Call",
