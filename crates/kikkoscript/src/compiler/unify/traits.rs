@@ -469,15 +469,6 @@ impl Unifier {
                 match eff_row.tail {
                     TypeEffectTail::Closed => (tags, Vec::new(), None),
                     TypeEffectTail::OpenVar(sym) => (tags, vec![sym], Some(0)),
-                    TypeEffectTail::OpenAnon => {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Effect-parameterized `impl {}` must name its effect variable (e.g. `can e` or `can (Audit, ..e)`)",
-                                decl.trait_name
-                            ),
-                            &decl.target.span,
-                        ));
-                    }
                 }
             }
         };

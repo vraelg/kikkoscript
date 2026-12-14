@@ -3048,7 +3048,7 @@ my-map: (a -> b can e) -> [a] -> [b] can e = f xs -> {
     go ([], xs)
 }
 
-open-any: Int -> Int can .. = x -> {
+open-any: Int -> Int can (Ask-Config, ..e) = x -> {
     _ = Ask-Config 'ping'
     x + 1
 }
@@ -3129,16 +3129,39 @@ net-only
         .is_err(),
         "higher-order map claiming pure return for Ask-Config callback must be rejected"
     );
-    //    (b) Wildcard `can _` infers/unifies with `e`, preserving callback effects soundly.
-    let wild_ty = typecheck_with_prelude(Source::source(
-        "effect Ask-Config\nw-map: (a -> b can _) -> [a] -> [b] can e = f xs -> map f xs\nw-map Ask-Config ['a']",
-    ))
-    .expect("wildcard `can _` must unify cleanly with `e`");
-    assert!(
-        wild_ty.effects.iter().any(|t| t.name == "Ask-Config"),
-        "wildcard `can _` must preserve Ask-Config in caller effect row, got: {}",
-        wild_ty
-    );
+    //    (b) Anonymous `can _` and anonymous `can ..` / `can (Io, ..)` are
+    //        explicitly forbidden so effect propagation across arrows is always explicit.
+    for (desc, bad_sig) in [
+        (
+            "can _",
+            "effect Ask-Config\nw-map: (a -> b can _) -> [a] -> [b] can e = f xs -> map f xs\nw-map",
+        ),
+        (
+            "can (_)",
+            "f: Int -> Int can (_) = x -> x\nf",
+        ),
+        (
+            "can .._",
+            "effect Ask-Config\nf: Int -> Int can (Ask-Config, .._) = x -> { _ = Ask-Config 'a'; x }\nf",
+        ),
+        (
+            "can ..",
+            "effect Ask-Config\nf: Int -> Int can .. = x -> { _ = Ask-Config 'a'; x }\nf",
+        ),
+        (
+            "can (Ask-Config, ..)",
+            "effect Ask-Config\nf: Int -> Int can (Ask-Config, ..) = x -> { _ = Ask-Config 'a'; x }\nf",
+        ),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_sig))
+            .expect_err(&format!("{} must be rejected", desc));
+        assert!(
+            err.to_string().contains("not permitted in"),
+            "expected explicit anonymous effect rejection for {}, got: {}",
+            desc,
+            err
+        );
+    }
 
     // 4. Cyclic effect alias must be rejected statically.
     assert!(

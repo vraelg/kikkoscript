@@ -1051,49 +1051,41 @@ impl Parser {
                             break;
                         }
                         TokenTree::Op(op) if op == ".." => {
-                            if !tags.is_empty() {
-                                return Err(Syntax::error(
-                                    "Use `|` before `..` in an open effect row (e.g. `<Ask | ..>`)",
-                                    &trees[*trees_idx].span,
-                                ));
-                            }
-                            tail = TypeEffectTail::OpenAnon;
-                            *trees_idx += 1;
-                            if *trees_idx < trees.len()
-                                && matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == ">")
-                            {
-                                close_span = trees[*trees_idx].span.clone();
-                                *trees_idx += 1;
-                                closed = true;
-                                break;
-                            }
                             return Err(Syntax::error(
-                                "Expected `>` after `..` in effect row",
-                                &trees[trees_idx.saturating_sub(1)].span,
+                                "Anonymous `..` is not permitted in effect rows; use a closed row (`can Ask`, which subtypes covariantly) or a named effect variable (`can e` or `can (Ask, ..e)`)",
+                                &trees[*trees_idx].span,
                             ));
                         }
                         TokenTree::Op(op) if op == "|" => {
                             *trees_idx += 1;
                             if *trees_idx >= trees.len() {
                                 return Err(Syntax::error(
-                                    "Expected a row variable (e.g. `e`) or `..` after `|` in effect row",
+                                    "Expected a named effect row variable (e.g. `e`) after `|` in effect row",
                                     &trees[*trees_idx - 1].span,
                                 ));
                             }
                             match &trees[*trees_idx].item {
+                                TokenTree::Iden(var) if var == "_" => {
+                                    return Err(Syntax::error(
+                                        "Anonymous `_` is not permitted in effect rows; name the effect variable explicitly (e.g. `can e` or `can (Ask, ..e)`)",
+                                        &trees[*trees_idx].span,
+                                    ));
+                                }
                                 TokenTree::Iden(var) => {
                                     let sym = self.intern_symbol(var);
                                     tail = TypeEffectTail::OpenVar(sym);
                                     *trees_idx += 1;
                                 }
                                 TokenTree::Op(op) if op == ".." => {
-                                    tail = TypeEffectTail::OpenAnon;
-                                    *trees_idx += 1;
+                                    return Err(Syntax::error(
+                                        "Anonymous `..` is not permitted in effect rows; use a closed row (`can Ask`, which subtypes covariantly) or a named effect variable (`can e` or `can (Ask, ..e)`)",
+                                        &trees[*trees_idx].span,
+                                    ));
                                 }
                                 other => {
                                     return Err(Syntax::error(
                                         &format!(
-                                            "Expected a lowercase effect row variable or `..` after `|`, found {}",
+                                            "Expected a named lowercase effect row variable after `|`, found {}",
                                             other
                                         ),
                                         &trees[*trees_idx].span,
@@ -1141,6 +1133,12 @@ impl Parser {
                             }
                         }
                         TokenTree::Iden(var) if tags.is_empty() => {
+                            if var == "_" {
+                                return Err(Syntax::error(
+                                    "Anonymous `_` is not permitted in effect rows; name the effect variable explicitly (e.g. `can e` or `can (Ask, ..e)`)",
+                                    &trees[*trees_idx].span,
+                                ));
+                            }
                             let sym = self.intern_symbol(var);
                             tail = TypeEffectTail::OpenVar(sym);
                             *trees_idx += 1;
@@ -1223,6 +1221,12 @@ impl Parser {
             }
             TokenTree::Iden(var) => {
                 let sp = trees[*trees_idx].span.clone();
+                if var == "_" {
+                    return Err(Syntax::error(
+                        "Anonymous `_` is not permitted in effect rows; name the effect variable explicitly (e.g. `can e` or `can (Ask, ..e)`)",
+                        &sp,
+                    ));
+                }
                 let sym = self.intern_symbol(var);
                 *trees_idx += 1;
                 (
@@ -1336,6 +1340,12 @@ impl Parser {
                 *trees_idx += 1;
                 if let Some(TokenTree::Iden(var)) = trees.get(*trees_idx).map(|t| &t.item) {
                     let var_span = trees[*trees_idx].span.clone();
+                    if var == "_" {
+                        return Err(Syntax::error(
+                            "Anonymous `_` is not permitted in `can` effect rows; use a named effect variable (e.g. `can e` or `can (Io, ..e)`)",
+                            &var_span,
+                        ));
+                    }
                     let sym = self.intern_symbol(var);
                     *trees_idx += 1;
                     Ok((
@@ -1346,12 +1356,9 @@ impl Parser {
                         Span::combine(&start_span, &var_span),
                     ))
                 } else {
-                    Ok((
-                        TypeEffectRow {
-                            tags: Vec::new(),
-                            tail: TypeEffectTail::OpenAnon,
-                        },
-                        start_span,
+                    Err(Syntax::error(
+                        "Anonymous `..` is not permitted in `can` effect rows; use a closed row (`can Io`, which subtypes covariantly) or a named effect variable (`can e` or `can (Io, ..e)`)",
+                        &start_span,
                     ))
                 }
             }
@@ -1388,6 +1395,12 @@ impl Parser {
                         &start_span,
                     ));
                 }
+                if var == "_" {
+                    return Err(Syntax::error(
+                        "Anonymous `_` is not permitted in `can` effect rows; use a named effect variable (e.g. `can e` or `can (Io, ..e)`) so effect flow across arrows stays explicit",
+                        &start_span,
+                    ));
+                }
                 let sym = self.intern_symbol(var);
                 *trees_idx += 1;
                 Ok((
@@ -1416,7 +1429,7 @@ impl Parser {
                 while i < items.len() {
                     if !matches!(tail, TypeEffectTail::Closed) {
                         return Err(Syntax::error(
-                            "Open row tail (`..` or `..e`) must appear last inside `can (...)`",
+                            "Open row tail (`..e`) must appear last inside `can (...)`",
                             &items[i].span,
                         ));
                     }
@@ -1428,13 +1441,23 @@ impl Parser {
                                     &items[i].span,
                                 ));
                             }
+                            let dots_span = items[i].span.clone();
                             i += 1;
                             if let Some(TokenTree::Iden(var)) = items.get(i).map(|t| &t.item) {
+                                if var == "_" {
+                                    return Err(Syntax::error(
+                                        "Anonymous `_` is not permitted in `can` effect rows; use a named effect variable (e.g. `can e` or `can (Io, ..e)`)",
+                                        &items[i].span,
+                                    ));
+                                }
                                 let sym = self.intern_symbol(var);
                                 tail = TypeEffectTail::OpenVar(sym);
                                 i += 1;
                             } else {
-                                tail = TypeEffectTail::OpenAnon;
+                                return Err(Syntax::error(
+                                    "Anonymous `..` is not permitted in `can` effect rows; use a closed row (`can Io`, which subtypes covariantly) or a named effect variable (`can e` or `can (Io, ..e)`)",
+                                    &dots_span,
+                                ));
                             }
                         }
                         TokenTree::Op(op) if op == "|" => {
@@ -1446,18 +1469,26 @@ impl Parser {
                             }
                             i += 1;
                             match items.get(i).map(|t| &t.item) {
+                                Some(TokenTree::Iden(var)) if var == "_" => {
+                                    return Err(Syntax::error(
+                                        "Anonymous `_` is not permitted in `can` effect rows; use a named effect variable (e.g. `can e` or `can (Io, ..e)`)",
+                                        &items[i].span,
+                                    ));
+                                }
                                 Some(TokenTree::Iden(var)) => {
                                     let sym = self.intern_symbol(var);
                                     tail = TypeEffectTail::OpenVar(sym);
                                     i += 1;
                                 }
                                 Some(TokenTree::Op(op)) if op == ".." => {
-                                    tail = TypeEffectTail::OpenAnon;
-                                    i += 1;
+                                    return Err(Syntax::error(
+                                        "Anonymous `..` is not permitted in `can` effect rows; use a closed row (`can Io`, which subtypes covariantly) or a named effect variable (`can e` or `can (Io, ..e)`)",
+                                        &items[i].span,
+                                    ));
                                 }
                                 _ => {
                                     return Err(Syntax::error(
-                                        "Expected effect row variable or `..` after `|`",
+                                        "Expected named effect row variable (e.g. `e`) after `|`",
                                         &items[i.saturating_sub(1)].span,
                                     ))
                                 }
@@ -1478,6 +1509,12 @@ impl Parser {
                                         "Expected a capitalized effect name in effect alias, found `{}`",
                                         var
                                     ),
+                                    &items[i].span,
+                                ));
+                            }
+                            if var == "_" {
+                                return Err(Syntax::error(
+                                    "Anonymous `_` is not permitted in `can` effect rows; use a named effect variable (e.g. `can e` or `can (Io, ..e)`)",
                                     &items[i].span,
                                 ));
                             }

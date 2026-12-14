@@ -81,7 +81,6 @@ impl Unifier {
                         let tags = self.resolve_effect_tag_names(&eff_spec.tags, &te.span)?;
                         let tail = match eff_spec.tail {
                             TypeEffectTail::Closed => None,
-                            TypeEffectTail::OpenAnon => Some(self.fresh_effect_row_var()),
                             TypeEffectTail::OpenVar(sym) => {
                                 if let Some(existing) = self
                                     .ann_eff_scopes

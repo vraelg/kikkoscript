@@ -27,16 +27,14 @@ use crate::{
     },
 };
 
-/// Tail of a surface effect-row annotation (`/ {}`, `/ <>`, `/ <Ask>`,
-/// `/ <Ask | e>`, `/ <Ask | ..>`, or `/ e`).
+/// Tail of a surface effect-row annotation (`can ()`, `can Ask`,
+/// `can (Ask, ..e)`, or `can e`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeEffectTail {
-    /// Exact closed effect row (`/ {}`, `/ <>`, `/ <Ask>`, `/ <Ask, Write>`).
+    /// Exact closed effect row (`can ()`, `can Ask`, `can (Ask, Write)`).
     Closed,
-    /// Open polymorphic effect row with a named row variable (`/ <Ask | e>`, `/ e`).
+    /// Open polymorphic effect row with a named row variable (`can (Ask, ..e)`, `can e`).
     OpenVar(SharedSymbol),
-    /// Open polymorphic effect row with an anonymous fresh tail (`/ <Ask | ..>`, `/ <..>`).
-    OpenAnon,
 }
 
 /// Surface effect-row annotation on a function type (`A -> B / <Ask | e>`).
