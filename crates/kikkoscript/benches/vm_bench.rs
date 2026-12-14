@@ -217,9 +217,9 @@ run-n (50, 0)
         .compile_bytecode(Source::source(
             r#"
 g = {
-    top: Qr{ ^ <key> '=' <val> (',' <key> '=' <val>)* $ },
-    key: Qr{ <[a..z_-]>+ },
-    val: Qr{ <[a..zA..Z0..9.:/-]>+ }
+    top: rx{ ^ <key> '=' <val> (',' <key> '=' <val>)* $ },
+    key: rx{ <[a..z_-]>+ },
+    val: rx{ <[a..zA..Z0..9.:/-]>+ }
 }
 line = "host=10.0.0.1,port=8443,env=prod,region=eu-west-1"
 run-n = (n, ok) ->
@@ -258,16 +258,16 @@ run-n (200, 0)
     let nix_spans_src = format!(
         r###"
 nix-tokens = {{
-    ws:    Qr:token:a{{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }},
-    ident: Qr:token:a{{ <alpha + [_]> <alnum + [_ -]>* }},
+    ws:    rx:token:a{{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }},
+    ident: rx:token:a{{ <alpha + [_]> <alnum + [_ -]>* }},
 }}
 nix-g = {{
     ..nix-tokens,
-    str:  Qr:token:a{{ '"' <[\x20..\x7E] - ["\\$]>* '"' }},
-    attr: Qr:rule:a{{ $<k>=<ident> '=' :: $<v>=<str> ';' }},
-    top:  Qr:rule:a{{ ^ '{{' :: <attr>* '}}' $ }},
+    str:  rx:token:a{{ '"' <[\x20..\x7E] - ["\\$]>* '"' }},
+    attr: rx:rule:a{{ $<k>=<ident> '=' :: $<v>=<str> ';' }},
+    top:  rx:rule:a{{ ^ '{{' :: <attr>* '}}' $ }},
 }}
-doc = Q:to/END/
+doc = q:to/END/
 {}END
 match grammar-parse-spans nix-g "top" doc {{
     | Ok (Span-Node info) -> count info.children

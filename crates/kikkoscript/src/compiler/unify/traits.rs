@@ -63,7 +63,7 @@ pub struct ImplElabInfo {
 }
 
 /// Whether a boundary contract (`type Name = Base where pred`) is checked via a
-/// predicate function (`Base -> Bool`) or a Raku regex (`Qr{...}` on `String`).
+/// predicate function (`Base -> Bool`) or a Raku regex (`rx{...}` on `String`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContractKind {
     Fn,

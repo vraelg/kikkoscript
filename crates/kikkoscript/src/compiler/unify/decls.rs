@@ -696,7 +696,7 @@ impl Unifier {
         }
     }
 
-    /// Type-checks the `where` predicate (or `Qr{...}` regex) of a boundary
+    /// Type-checks the `where` predicate (or `rx{...}` regex) of a boundary
     /// contract declaration and records its [`ContractKind`] in [`TraitPlan`].
     pub(super) fn infer_contract_decl(
         &mut self,

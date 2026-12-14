@@ -1378,6 +1378,32 @@ fn rounds_7_and_8_lexer_reader_hygiene_and_parser_control_heads() {
         host.eval_str(r##"xQ = x -> x + 1; "#{xQ(41)}""##).unwrap(),
         Data::string("42")
     );
+    // Patched Option A boundaries: mid-identifier `xq(41)` and kebab `my-q(41)` /
+    // `my-rx(41)` must NOT trigger lowercase Raku quotes, and uppercase `Q`/`QQ`/`Qr`
+    // are completely free for nominal `Title-Kebab` ADTs and constructors.
+    assert_eq!(
+        host.eval_str(r##"xq = x -> x + 1; my-q = x -> x + 2; "#{xq(41)}:#{my-q(40)}""##)
+            .unwrap(),
+        Data::string("42:42")
+    );
+    assert_eq!(
+        host.eval_str(
+            r#"
+type Q = | Q Int
+type Qr = | Qr String
+q: Int = 7
+(Q 41, Qr "ok", q, q{raw}, rx:a{ \d+ } |> (r -> match regex-match r "99" { | Some m -> m.text | None -> "" }))
+"#
+        )
+        .unwrap(),
+        Data::tuple(vec![
+            Data::label("Q", Data::Integer(41)),
+            Data::label("Qr", Data::string("ok")),
+            Data::Integer(7),
+            Data::string("raw"),
+            Data::string("99"),
+        ])
+    );
 
     // 3. Round 8 (#16): macro hygiene on typed bindings (`tmp: Int = ...`) and
     //    `restart` / `handle` arm heads (`| Retry x -> ...`).

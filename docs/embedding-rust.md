@@ -104,7 +104,7 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_read_root(dir)` / `with_read_root_max_bytes(dir, cap)` | `Read-File` | Canonicalized sandbox root rejecting symlink/traversal escapes and oversized reads |
 | `with_tcp_allowlist(["host:port"])` | `Tcp-Connect`, `Tcp-Write`, `Tcp-Read`, `Tcp-Close` | Exact allowlisted endpoints with non-blocking cooperative polling |
 | `with_exec_allowlist(["git"])` | `Exec` | Direct argv execution without a shell; rejects unlisted binaries |
-| `with_shell()` | `Exec-Shell`, `Exec` | Explicitly enables `Qx{...}` / `QQx{...}` shell execution |
+| `with_shell()` | `Exec-Shell`, `Exec` | Explicitly enables `qx{...}` / `qqx{...}` shell execution |
 | `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline with concurrent bounded pipe draining |
 | `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Scrubs inherited host environment variables down to an explicit allowlist |
 | `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures |

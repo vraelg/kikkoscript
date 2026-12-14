@@ -123,7 +123,7 @@ pub enum TypeDeclBody<T, S> {
     /// Type alias (`type Point = { x: Int, y: Int }`, or opaque alias inside `mod`).
     Alias(Spanned<TypeExpr>),
     /// Nickel-style boundary contract (`type Port = Int where n -> ...` or
-    /// `type Zip = String where Qr{ ... }`), statically verified and lowered
+    /// `type Zip = String where rx{ ... }`), statically verified and lowered
     /// at type boundaries to a recoverable `Contract-Failed` condition with
     /// a `use-value` restart.
     Contract {

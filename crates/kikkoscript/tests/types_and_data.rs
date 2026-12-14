@@ -2946,7 +2946,7 @@ double-all = map (n -> n * 2)
 split-csv = str-split ','
 with-host = map-assoc 'host' 'kikko.local'
 clamp-pct = clamp 0 100
-mask-digits = regex-replace (Qr:r{ <digit>+ }) 'X'
+mask-digits = regex-replace (rx:r{ <digit>+ }) 'X'
 
 # Partial application of a Condition-raising builtin is PURE until saturated
 pure-partial: (Bytes -> Bytes / <Condition>) = bytes-set 0 65

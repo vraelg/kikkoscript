@@ -1,4 +1,4 @@
-//! Phase 8c feature tests (`match` guards, Raku `Q:to/END/` heredocs, `#{expr}`
+//! Phase 8c feature tests (`match` guards, Raku `q:to/END/` heredocs, `#{expr}`
 //! string interpolation, `str-bytes`/`str-scalars`/`str-graphemes`, `quote { ... }`
 //! quasiquote) AND real-world dogfooding / Stage-2 HM vs. `Simple-Sub` split-test
 //! programs (effect-based TOML parser, mini O'Doyle Rules, Kikko/Nix config
@@ -171,7 +171,7 @@ port = 8080
 greeting = "Hello, #{name}! Port=#{port + 1}, nested=#{if port > 8000 then "hi-#{name}" else "lo"}"
 escaped = "literal \#{not-interpolated}"
 
-heredoc = Q:to/END/
+heredoc = q:to/END/
     line one
       indented two
     line three
@@ -227,10 +227,10 @@ fn interpolated_heredocs_raku_quotes_shell_effects_and_custom_interp_delimiters(
 host = "kikko.local"
 port = 8080
 
-# 1. Raku-style interpolated heredoc (`QQ:to/DELIM/`) with dedent, unescaped
+# 1. Raku-style interpolated heredoc (`qq:to/DELIM/`) with dedent, unescaped
 #    quotes, and a multi-line `#{ ... }` splice containing a `conf` line that
 #    must NOT terminate the heredoc early.
-tpl = QQ:to/conf/
+tpl = qq:to/conf/
     [server]
     host = "#{host}"
       port = #{ {
@@ -240,28 +240,28 @@ tpl = QQ:to/conf/
     escaped = "\#{literal}"
     conf
 
-# 2. Congruent Raku balanced quotes (`Q{...}`, `Q(...)`, `Q<...>`) and custom `Q{={...}=}`
-raw-bal = Q{ json { "k": "v" } and #{verbatim} }
-raw-par = Q(nested (parens))
-raw-ang = Q<tag <inner>>
-raw-custom = Q{=={
+# 2. Congruent Raku balanced quotes (`q{...}`, `q(...)`, `q<...>`) and custom `q{={...}=}`
+raw-bal = q{ json { "k": "v" } and #{verbatim} }
+raw-par = q(nested (parens))
+raw-ang = q<tag <inner>>
+raw-custom = q{=={
 line with "quotes" and {={nested}=} and #{verbatim}
 }==}
 
-# 3. Interpolated Raku quotes (`QQ{...}`, `QQ{={...}=}`)
-interp-bal = QQ{ hi #{host} { raw } }
-interp-custom = QQ{={
+# 3. Interpolated Raku quotes (`qq{...}`, `qq{={...}=}`)
+interp-bal = qq{ hi #{host} { raw } }
+interp-custom = qq{={
 "#{host}": #{= ({ p: port }).p =}
 }=}
 
 # 4. Custom-delimiter interpolation `#{= expr =}` and `#{== expr ==}` inside normal strings
 custom-interp = "a=#{= ({ x: 40 }).x + 2 =}, b=#{== "inner=}" ==}"
 
-# 5. Capability-gated `Qx{...}` and injection-safe `QQx{...}` mocked via `handle`
+# 5. Capability-gated `qx{...}` and injection-safe `qqx{...}` mocked via `handle`
 evil = "foo'; echo injected #"
 shell-mock = handle {
-    r1 = Qx{ git status --short }
-    r2 = QQx{ echo #{evil} }
+    r1 = qx{ git status --short }
+    r2 = qqx{ echo #{evil} }
     (r1, r2)
 } with k {
     | Exec-Shell cmd -> k.resume ("cmd:" + cmd)
@@ -270,17 +270,17 @@ shell-mock = handle {
 (tpl, raw-bal, raw-par, raw-ang, raw-custom, interp-bal, interp-custom, custom-interp, shell-mock)
 "###;
 
-    let hm = typecheck_with_prelude(Source::source(code)).expect("HM Raku quoting & Qx forms");
+    let hm = typecheck_with_prelude(Source::source(code)).expect("HM Raku quoting & qx forms");
     assert_eq!(
         hm.to_string(),
         "(String, String, String, String, String, String, String, String, (String, String))"
     );
 
-    let formatted = kikkoscript::format_source(code).expect("formatter handles QQ:to, Q{=={, Qx{");
+    let formatted = kikkoscript::format_source(code).expect("formatter handles QQ:to, q{=={, qx{");
     assert_eq!(
         kikkoscript::format_source(&formatted).unwrap(),
         formatted,
-        "formatting Raku quoting and Qx forms must be idempotent"
+        "formatting Raku quoting and qx forms must be idempotent"
     );
 
     let expected = Data::tuple(vec![
@@ -302,13 +302,13 @@ shell-mock = handle {
     assert_eq!(eval_kk(code), expected);
     assert_eq!(eval_kk(&formatted), expected);
 
-    // 6. Verify `Host::sandbox` denies `Qx{}` by default, while `Host::with_shell()`
-    //    executes safely (including injection-proof `QQx{}`) and `Host::with_exec_allowlist`
+    // 6. Verify `Host::sandbox` denies `qx{}` by default, while `Host::with_shell()`
+    //    executes safely (including injection-proof `qqx{}`) and `Host::with_exec_allowlist`
     //    gates structured `Exec` calls.
     let mut sandbox = kikkoscript::Host::sandbox(100_000);
     assert!(
-        sandbox.eval_str("Qx{ echo denied }").is_err(),
-        "Host::sandbox must deny Qx{{}} without explicit shell capability"
+        sandbox.eval_str("qx{ echo denied }").is_err(),
+        "Host::sandbox must deny qx{{}} without explicit shell capability"
     );
 
     let mut shell_host = kikkoscript::Host::new().with_shell();
@@ -316,10 +316,10 @@ shell-mock = handle {
         .eval_str_as(
             r#"
 bad = "safe; echo INJECTED"
-str-trim (QQx{ printf '%s' #{bad} })
+str-trim (qqx{ printf '%s' #{bad} })
 "#,
         )
-        .expect("Host::with_shell executes injection-safe QQx");
+        .expect("Host::with_shell executes injection-safe qqx");
     assert_eq!(payload_out, "safe; echo INJECTED");
 
     let mut exec_host = kikkoscript::Host::new().with_exec_allowlist(["printf"]);
@@ -397,7 +397,7 @@ meta-res = eval-expr (map-empty (), prog)
 
 /// Experiment #3: Pure-`.kk` effect-based TOML parser from scratch.
 /// Parses sections, strings, ints, booleans, flat string arrays, and comments
-/// using `Q:to/TOML/`, algebraic effects (`effect Parse-Error`), and `match` guards.
+/// using `q:to/TOML/`, algebraic effects (`effect Parse-Error`), and `match` guards.
 #[test]
 fn experiment_03_pure_kk_effect_based_toml_parser_hm_and_simplesub() {
     let code = r##"
@@ -472,7 +472,7 @@ parse-toml = text -> {
     go ("", map-empty (), lines)
 }
 
-sample = Q:to/TOML/
+sample = q:to/TOML/
     # Kikko deployment manifest
     name = "kikko-edge"
 
@@ -871,8 +871,8 @@ rec = { a: if-not True True False, b: if-not False True False }
 #[test]
 fn raku_style_regexes_composable_record_grammars_actions_trace_and_redos_guard() {
     let code = r###"
-# 1. Raku regexes (`Qr{...}`, `:i`, `:r`, `:s`, custom `Qr{={...}=}`, `%%` separators)
-kv-rx: Regex = Qr:s{
+# 1. Raku regexes (`rx{...}`, `:i`, `:r`, `:s`, custom `rx{={...}=}`, `%%` separators)
+kv-rx: Regex = rx:s{
     # Comments and insignificant whitespace work just like Raku
     $<key>=<ident> '=' $<nums>=[ [ <digit>+ ]+ %% ',' ]
 }
@@ -880,30 +880,30 @@ hit = match regex-match kv-rx "ports = 80, 443, 8080," {
     | Some m -> (map-get "key" m.captures, map-get "nums" m.captures)
     | None   -> (None, None)
 }
-ci-ok = match regex-match (Qr:i{ 'hello' }) "HeLLo world" {
+ci-ok = match regex-match (rx:i{ 'hello' }) "HeLLo world" {
     | Some m -> m.text
     | None   -> ""
 }
-custom-rx = Qr{={ 'a' '{' 'b' '}' }=}
+custom-rx = rx{={ 'a' '{' 'b' '}' }=}
 custom-ok = match regex-match custom-rx "x a{b} y" {
     | Some m -> m.text
     | None   -> ""
 }
-all-nums = "a12 b345 c6" |> regex-find-all (Qr:r{ <digit>+ }) |> map (m -> m.text)
-replaced = "p=80 q=443" |> regex-replace (Qr:r{ <digit>+ }) "X"
+all-nums = "a12 b345 c6" |> regex-find-all (rx:r{ <digit>+ }) |> map (m -> m.text)
+replaced = "p=80 q=443" |> regex-replace (rx:r{ <digit>+ }) "X"
 is-rx-ok = is-regex kv-rx and not (is-regex "not-a-regex")
 
 # 2. Composable record grammars + Leijen spread inheritance + pure `Actions`
 base-grammar = {
-    pair: Qr:s{ $<k>=<ident> '=' $<v>=<-[\n]>+ },
-    top: Qr:s{ ^ <pair>+ $ },
+    pair: rx:s{ $<k>=<ident> '=' $<v>=<-[\n]>+ },
+    top: rx:s{ ^ <pair>+ $ },
 }
 # Inherit & extend via standard Leijen record spread `{ ..base-grammar, ... }`
 ini-grammar = {
     ..base-grammar,
-    header: Qr:s{ '[' $<name>=<ident> ']' },
-    section: Qr:s{ <header> <pair>+ },
-    top: Qr:s{ ^ <section>+ $ },
+    header: rx:s{ '[' $<name>=<ident> ']' },
+    section: rx:s{ <header> <pair>+ },
+    top: rx:s{ ^ <section>+ $ },
 }
 
 type Ini-Ast =
@@ -939,7 +939,7 @@ ini-actions = {
     },
 }
 
-ini-input = Q:to/INI/
+ini-input = q:to/INI/
     [server]
     host = kikko.local
     port = 8080
@@ -960,7 +960,7 @@ trace-len-ok = count trace-events >= 10
 
 # 4. Static left-recursion check catches zero-consumption cycles as a condition
 bad-grammar = {
-    expr: Qr{ <expr> '+' <digit> },
+    expr: rx{ <expr> '+' <digit> },
 }
 left-rec-caught = handle {
     _ = grammar-parse bad-grammar "expr" "1+2"
@@ -976,11 +976,11 @@ left-rec-caught = handle {
         .expect("Raku regexes, record grammars, Actions, and trace must type-check");
     assert!(ty.to_string().starts_with("("));
 
-    let formatted = kikkoscript::format_source(code).expect("formatter handles Qr{} and Qr{={}=}");
+    let formatted = kikkoscript::format_source(code).expect("formatter handles rx{} and rx{={}=}");
     assert_eq!(
         kikkoscript::format_source(&formatted).unwrap(),
         formatted,
-        "formatting Qr{{}} regexes must be idempotent"
+        "formatting rx{{}} regexes must be idempotent"
     );
 
     let res = eval_kk(code);
@@ -1021,7 +1021,7 @@ left-rec-caught = handle {
             r#"
 effect Write
 defer (Write "must-not-run")
-regex-match (Qr{ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' }) "aaaaaaaaaaaaaaaaaaaaaaaaaac"
+regex-match (rx{ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' }) "aaaaaaaaaaaaaaaaaaaaaaaaaac"
 "#,
         )
     }
@@ -1253,7 +1253,7 @@ else
     castagna-rec-tup (3, 4),
     narrow-bytes (bytes-from-str "hi"),
     narrow-f64 (f64-from-list [1.0, 2.0, 3.0]),
-    narrow-rx (Qr{ <digit>+ }),
+    narrow-rx (rx{ <digit>+ }),
 )
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(occurrence_code))
@@ -1393,32 +1393,32 @@ fn kikko_wave_kk1_nix_security_grammars_policy_and_brick_dogfood() {
     let code = r###"
 # 1. Shared audited lexical & scalar mixins (`:token:a` strict ASCII, custom `<ws>`)
 nix-tokens = {
-    ws:      Qr:token:a{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* },
-    keyword: Qr:token:a{ [ 'import' | 'let' | 'in' | 'inherit' | 'with' | 'rec' | 'assert' | 'or' ] <!before <alnum + [_ -]>> },
-    ident:   Qr:token:a{ <!keyword> <alpha + [_]> <alnum + [_ -]>* },
+    ws:      rx:token:a{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* },
+    keyword: rx:token:a{ [ 'import' | 'let' | 'in' | 'inherit' | 'with' | 'rec' | 'assert' | 'or' ] <!before <alnum + [_ -]>> },
+    ident:   rx:token:a{ <!keyword> <alpha + [_]> <alnum + [_ -]>* },
 }
 
 nix-scalars = {
-    str:    Qr:token:a{ '"' <[ \x20 .. \x7E ] - ["\\$]>* '"' },
-    int:    Qr:token:a{ '-'? <digit>+ },
-    bool:   Qr:token:a{ [ 'true' | 'false' ] <!before <alnum + [_ -]>> },
-    scalar: Qr:token:a{ <str> | <bool> | <int> },
+    str:    rx:token:a{ '"' <[ \x20 .. \x7E ] - ["\\$]>* '"' },
+    int:    rx:token:a{ '-'? <digit>+ },
+    bool:   rx:token:a{ [ 'true' | 'false' ] <!before <alnum + [_ -]>> },
+    scalar: rx:token:a{ <str> | <bool> | <int> },
 }
 
 # 2. Composed `kikko-options.nix` security grammar (`{ ..nix-tokens, ..nix-scalars, ... }`)
 kikko-opts-grammar = {
     ..nix-tokens,
     ..nix-scalars,
-    has-brick-def: Qr:rule:a{ 'hasBrick' '=' 'name' ':' 'builtins.elem' 'name' 'bricks' ';' },
-    let-binding:   Qr:rule:a{ $<name>=<ident> '=' :: $<val>=<scalar> ';' },
-    let-entry:     Qr:rule:a{ <has-brick-def> | <let-binding> },
-    let-block:     Qr:rule:a{ 'let' :: <let-entry>+ 'in' },
-    pkg-item:      Qr:token:a{ $<param>=<ident> '.' $<pkg>=<ident> },
-    pkg-lambda:    Qr:rule:a{ $<param>=<ident> ':' :: '[' [ <pkg-item> ]* ']' },
-    mk-default:    Qr:rule:a{ 'lib.mkDefault' :: <scalar> },
-    opt-attrs:     Qr:rule:a{ 'lib.optionalAttrs' '(' 'hasBrick' $<brick>=<str> ')' :: <attrset> },
-    var-ref:       Qr:token:a{ <ident> },
-    val: Qr:rule:a{
+    has-brick-def: rx:rule:a{ 'hasBrick' '=' 'name' ':' 'builtins.elem' 'name' 'bricks' ';' },
+    let-binding:   rx:rule:a{ $<name>=<ident> '=' :: $<val>=<scalar> ';' },
+    let-entry:     rx:rule:a{ <has-brick-def> | <let-binding> },
+    let-block:     rx:rule:a{ 'let' :: <let-entry>+ 'in' },
+    pkg-item:      rx:token:a{ $<param>=<ident> '.' $<pkg>=<ident> },
+    pkg-lambda:    rx:rule:a{ $<param>=<ident> ':' :: '[' [ <pkg-item> ]* ']' },
+    mk-default:    rx:rule:a{ 'lib.mkDefault' :: <scalar> },
+    opt-attrs:     rx:rule:a{ 'lib.optionalAttrs' '(' 'hasBrick' $<brick>=<str> ')' :: <attrset> },
+    var-ref:       rx:token:a{ <ident> },
+    val: rx:rule:a{
         <?eq($0, 'lambda')> <pkg-lambda>
         | <mk-default>
         | <opt-attrs>
@@ -1426,19 +1426,19 @@ kikko-opts-grammar = {
         | <scalar>
         | <var-ref>
     },
-    inherit-stmt: Qr:rule:a{ 'inherit' :: [ <var-ref> ]+ ';' },
-    attr-assign: Qr:rule:a{
+    inherit-stmt: rx:rule:a{ 'inherit' :: [ <var-ref> ]+ ';' },
+    attr-assign: rx:rule:a{
         $<key>=<ident> '=' :: [
             <?eq($0, 'pkgs')> <val('lambda')>
             | <val('scalar')>
         ] ';'
     },
-    pkg-assign: Qr:rule:a{
+    pkg-assign: rx:rule:a{
         $<key>='packages' '=' :: <val('lambda')> ';'
     },
-    attr-entry: Qr:rule:a{ <inherit-stmt> | <pkg-assign> | <attr-assign('scalar')> },
-    attrset:    Qr:rule:a{ '{' :: <attr-entry>* '}' },
-    top:        Qr:rule:a{ ^ <let-block>? <attrset> $ },
+    attr-entry: rx:rule:a{ <inherit-stmt> | <pkg-assign> | <attr-assign('scalar')> },
+    attrset:    rx:rule:a{ '{' :: <attr-entry>* '}' },
+    top:        rx:rule:a{ ^ <let-block>? <attrset> $ },
 }
 
 # 3. Pure post-parse semantic validator (provably PURE under Design 3: zero `can Condition`)
@@ -1514,7 +1514,7 @@ validate-kikko-options: String -> Sem-Res = src ->
 
 # Valid `kikko-options.nix` with comments, `let-vars`, `inherit`, `lib.mkDefault`,
 # canonical `hasBrick` + `lib.optionalAttrs`, and `packages = p: [ p.* ]`
-valid-opts = Q:to/END/
+valid-opts = q:to/END/
 # Kikko options
 let
   hasBrick = name: builtins.elem name bricks;
@@ -1568,7 +1568,7 @@ bidi-diag-ok = match r-bidi {
 # 4. Configurable resource bounds (`max-depth`, `max-bytes`) returning clean `Parse-Error`
 deep-g = {
     ..nix-tokens,
-    list: Qr:token:a{ '[' <list>? ']' },
+    list: rx:token:a{ '[' <list>? ']' },
 }
 mk-deep = (n, pre, post) ->
     if n <= 0 then pre + post
@@ -1601,11 +1601,11 @@ big-count = match grammar-parse-spans kikko-opts-grammar "top" big-nix {
 # 6. `kikko-brick.janet` `# --- <section> ---` grammar sharing `nix-tokens`
 brick-grammar = {
     ..nix-tokens,
-    sec-name: Qr:token:a{ <alnum + [_ . -]>+ },
-    header:   Qr:token:a{ '# --- ' $<name>=<sec-name> ' ---' '\n' },
-    body-ln:  Qr:token:a{ <!before '# --- '> <-[\n\r]>* '\n' },
-    section:  Qr:token:a{ <header> $<body-text>=<body-ln>* },
-    top:      Qr:token:a{ ^ <section>+ $ },
+    sec-name: rx:token:a{ <alnum + [_ . -]>+ },
+    header:   rx:token:a{ '# --- ' $<name>=<sec-name> ' ---' '\n' },
+    body-ln:  rx:token:a{ <!before '# --- '> <-[\n\r]>* '\n' },
+    section:  rx:token:a{ <header> $<body-text>=<body-ln>* },
+    top:      rx:token:a{ ^ <section>+ $ },
 }
 brick-src = "# --- config.h ---\n#define KIKKO 1\n# --- kikko-bricks.nix ---\n{ enable = true; }\n"
 brick-names = match grammar-parse-spans brick-grammar "top" brick-src {
@@ -1676,7 +1676,7 @@ merge-open = (a, b) -> { ..a, ..b }
     let redos_opts_err = kikkoscript::Host::sandbox(5_000)
         .eval_str(
             r#"
-g = { top: Qr{ ^ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' $ } }
+g = { top: rx{ ^ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' $ } }
 grammar-parse-spans-opts { ..grammar-default-opts, max-steps: 999999999 } g "top" "aaaaaaaaaaaaaaaaaaaaaaaaaac"
 "#,
         )

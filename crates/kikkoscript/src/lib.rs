@@ -41,7 +41,7 @@
 //!
 //! The compiler pipeline flows strictly in order:
 //! 1. **Lexing** ([`Lexer::lex`](compiler::lex::Lexer::lex)): converts [`Source`]
-//!    into a flat stream of `Spanned<Token>`s (handling `Q:to/END/` heredocs and
+//!    into a flat stream of `Spanned<Token>`s (handling `q:to/END/` heredocs and
 //!    `#{expr}` string interpolation).
 //! 2. **Reading** ([`Reader::read`](compiler::read::Reader::read)): groups matched
 //!    delimiters into a [`TokenTree`](construct::token::TokenTree).

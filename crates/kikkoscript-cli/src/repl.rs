@@ -8,8 +8,8 @@ fn is_balanced(input: &str) -> bool {
     };
 
     // Track nested string / interpolation contexts on a small state stack so
-    // `"hello #{"world"}"`, `#{= expr =}`, `Q:to/END/`, `QQ:to/END/`, `Q{...}`,
-    // `Q{={...}=}`, `QQ{...}`, `Qx{...}`, and `QQx{...}` are all balanced
+    // `"hello #{"world"}"`, `#{= expr =}`, `q:to/END/`, `qq:to/END/`, `q{...}`,
+    // `q{={...}=}`, `qq{...}`, `qx{...}`, and `qqx{...}` are all balanced
     // identically to the lexer.
     let bytes = input.as_bytes();
     let mut in_str = false;
@@ -45,8 +45,8 @@ fn is_balanced(input: &str) -> bool {
             continue;
         }
 
-        // Delegate all Raku quotes (`Q{...}`, `Q{={...}=}`, `QQ{...}`, `Qx{...}`,
-        // `QQx{...}`, `Q(...)`, `Q<...>`) and heredocs (`Q:to/`, `QQ:to/`) to the
+        // Delegate all Raku quotes (`q{...}`, `q{={...}=}`, `qq{...}`, `qx{...}`,
+        // `qqx{...}`, `q(...)`, `q<...>`) and heredocs (`q:to/`, `qq:to/`) to the
         // exact lexer scanner.
         if let Some(end_opt) = scan_raku_quote_span(input, i) {
             match end_opt {
@@ -363,22 +363,22 @@ mod tests {
         assert!(is_balanced("\"hello #{\"world\"}\""));
         assert!(!is_balanced("\"hello #{\"world\""));
         assert!(!is_balanced("\"hello #{1 + (2\""));
-        // Raku-style indented heredocs (`Q:to/` and `QQ:to/`), balanced quotes,
-        // custom `Q{={...}=}` delimiters, `Qx{...}`, and `#{= expr =}`
-        assert!(!is_balanced("doc = Q:to/END/\n    line 1\n"));
-        assert!(is_balanced("doc = Q:to/END/\n    line 1\n    END\n"));
-        assert!(!is_balanced("doc = QQ:to/END/\n    val = #{1 + 2}\n"));
-        assert!(is_balanced("doc = QQ:to/END/\n    val = #{1 + 2}\n    END\n"));
-        assert!(!is_balanced("s = Q{={ line 1\n"));
-        assert!(is_balanced("s = Q{={ line 1\n}=}"));
-        assert!(!is_balanced("s = QQ{ hi #{name} { open "));
-        assert!(is_balanced("s = QQ{ hi #{name} { nested } }"));
-        assert!(!is_balanced("cmd = Qx{ echo hi"));
-        assert!(is_balanced("cmd = Qx{ echo hi }"));
-        assert!(!is_balanced("rx = Qr:s{ <alpha>+ {"));
-        assert!(is_balanced("rx = Qr:s{ <alpha>+ { nested } }"));
-        assert!(!is_balanced("rx = Qr{={ a } b"));
-        assert!(is_balanced("rx = Qr{={ a } b }=}"));
+        // Raku-style indented heredocs (`q:to/` and `qq:to/`), balanced quotes,
+        // custom `q{={...}=}` delimiters, `qx{...}`, and `#{= expr =}`
+        assert!(!is_balanced("doc = q:to/END/\n    line 1\n"));
+        assert!(is_balanced("doc = q:to/END/\n    line 1\n    END\n"));
+        assert!(!is_balanced("doc = qq:to/END/\n    val = #{1 + 2}\n"));
+        assert!(is_balanced("doc = qq:to/END/\n    val = #{1 + 2}\n    END\n"));
+        assert!(!is_balanced("s = q{={ line 1\n"));
+        assert!(is_balanced("s = q{={ line 1\n}=}"));
+        assert!(!is_balanced("s = qq{ hi #{name} { open "));
+        assert!(is_balanced("s = qq{ hi #{name} { nested } }"));
+        assert!(!is_balanced("cmd = qx{ echo hi"));
+        assert!(is_balanced("cmd = qx{ echo hi }"));
+        assert!(!is_balanced("rx = rx:s{ <alpha>+ {"));
+        assert!(is_balanced("rx = rx:s{ <alpha>+ { nested } }"));
+        assert!(!is_balanced("rx = rx{={ a } b"));
+        assert!(is_balanced("rx = rx{={ a } b }=}"));
         assert!(!is_balanced("\"x=#{= { a: 1 }\""));
         assert!(is_balanced("\"x=#{= ({ a: 1 }).a =}\""));
         assert!(!is_balanced("s = 'unclosed { brace"));

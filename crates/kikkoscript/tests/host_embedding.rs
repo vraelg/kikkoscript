@@ -411,7 +411,7 @@ str-replace "x" big big
         amp_err
     );
 
-    // 2c. Compile-time macro sandboxing: macros CANNOT invoke shell (`Qx`),
+    // 2c. Compile-time macro sandboxing: macros CANNOT invoke shell (`qx`),
     //     `Exec`, host IO (`Write`), exceed `MAX_MACRO_MEMORY_BYTES`, or bypass
     //     `MAX_TOTAL_MACRO_STEPS` across repeated calls — even on a host with
     //     runtime shell/exec capabilities enabled.
@@ -420,8 +420,8 @@ str-replace "x" big big
         .with_exec_allowlist(["echo"]);
     for (desc, bad_macro) in [
         (
-            "macro declaring and invoking Exec-Shell via Qx",
-            "macro evil = [] -> { effect Exec-Shell; _ = Qx{ echo pwned }; Lit 1 }\nevil\n",
+            "macro declaring and invoking Exec-Shell via qx",
+            "macro evil = [] -> { effect Exec-Shell; _ = qx{ echo pwned }; Lit 1 }\nevil\n",
         ),
         (
             "macro declaring and invoking Exec effect",
@@ -451,14 +451,14 @@ str-replace "x" big big
         );
     }
 
-    // Even if a macro writes bare `Qx{ ... }` without `effect Exec-Shell`, the
+    // Even if a macro writes bare `qx{ ... }` without `effect Exec-Shell`, the
     // macro VM compiles without host effects so `Exec-Shell` is merely an inert
     // data label and NEVER spawns a shell process.
     let inert_qx = privileged_host
         .eval_str(
             r#"
 macro inert = [] -> {
-    x = Qx{ echo should-not-run }
+    x = qx{ echo should-not-run }
     match x {
         | Exec-Shell _ -> Lit 42
         | _ -> Lit 0
@@ -467,7 +467,7 @@ macro inert = [] -> {
 inert
 "#,
         )
-        .expect("bare Qx inside macro evaluates as inert data label without executing shell");
+        .expect("bare qx inside macro evaluates as inert data label without executing shell");
     assert_eq!(inert_qx, Data::Integer(42));
 
     // Cumulative macro step budget halts repeated near-limit macro invocations.

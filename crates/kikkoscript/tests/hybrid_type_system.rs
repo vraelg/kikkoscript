@@ -391,9 +391,9 @@ match w { | Box v -> if is-int v then v else str-len v }
     // 6. Regex literal in `match` must NEVER be treated as exhaustive wildcard.
     let non_exhaustive_regex = r#"
 f = (r: Regex) -> match r {
-    | Qr{'foo'} -> 1
+    | rx{'foo'} -> 1
 }
-f Qr{'bar'}
+f rx{'bar'}
 "#;
     assert!(
         typecheck_with_prelude(src(non_exhaustive_regex)).is_err(),

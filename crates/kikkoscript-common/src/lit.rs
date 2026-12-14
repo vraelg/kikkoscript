@@ -24,7 +24,7 @@ pub enum Lit {
     /// over `Fractional` (`Float | Rat`): unifies directly with `Float` when
     /// expected and defaults to exact [`Rat`] otherwise.
     Decimal(Box<(Rat, f64)>),
-    /// Pre-compiled Raku-style regular expression (`Qr{...}`, `Qr:s{...}`, `Qr{={...}=}`).
+    /// Pre-compiled Raku-style regular expression (`rx{...}`, `rx:s{...}`, `rx{={...}=}`).
     Regex(Arc<RegexProgram>),
     Integer(i64),
     /// A UTF-8 encoded string.

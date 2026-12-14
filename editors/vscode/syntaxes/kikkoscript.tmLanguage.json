@@ -31,7 +31,7 @@
       "patterns": [
         {
           "name": "string.quoted.other.heredoc.kikkoscript",
-          "begin": "\\b(QQ?:to)/([A-Za-z_][A-Za-z0-9_-]*)/",
+          "begin": "(?<![A-Za-z0-9_-])(qq?:to)/([A-Za-z_][A-Za-z0-9_-]*)/",
           "beginCaptures": {
             "1": { "name": "keyword.other.quote.kikkoscript" },
             "2": { "name": "punctuation.definition.string.begin.kikkoscript" }
@@ -43,7 +43,7 @@
         },
         {
           "name": "string.regexp.kikkoscript",
-          "begin": "\\b(Qr(?::[a-z]+)*)\\{",
+          "begin": "(?<![A-Za-z0-9_-])(rx(?::[a-z]+)*)\\{",
           "beginCaptures": {
             "1": { "name": "keyword.other.regex.kikkoscript" }
           },
@@ -54,7 +54,7 @@
         },
         {
           "name": "string.quoted.other.raku.kikkoscript",
-          "begin": "\\b(QQx|Qx|QQ|Q)(?::[a-z]+)*\\{",
+          "begin": "(?<![A-Za-z0-9_-])(qqx|qx|qq|q)(?::[a-z]+)*\\{",
           "beginCaptures": {
             "1": { "name": "keyword.other.quote.kikkoscript" }
           },

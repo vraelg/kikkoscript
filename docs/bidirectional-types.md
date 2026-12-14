@@ -140,7 +140,7 @@ use net.{ make, raw }
 show-port: (Port -> String / {}) = p -> ":" + to-string (raw p)
 assert-eq (show-port (make 443)) ":443"
 
-type Zip = String where Qr{ ^ \d ** 5 $ }
+type Zip = String where rx{ ^ \d ** 5 $ }
 ok-zip: Zip = "94107"
 fixed-zip = handle {
     bad: Zip = "abc"

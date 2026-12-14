@@ -224,8 +224,8 @@ bad
 fn boundary_contract_predicates_and_raku_regexes_enforce_and_recover() {
     let code = r#"
 type Port = Int where n -> n >= 1 and n <= 65535
-type Zip = String where Qr{ ^ \d ** 5 $ }
-type Code = String where Qr{ \h+ \d+ '.' }
+type Zip = String where rx{ ^ \d ** 5 $ }
+type Code = String where rx{ \h+ \d+ '.' }
 type Range = { lo: Int, hi: Int } where r -> r.lo <= r.hi
 
 p: Port = 8080
@@ -273,7 +273,7 @@ recovered-zip = handle {
 
     // Unhandled violation raises Contract-Failed condition.
     let unhandled_code = r#"
-type Code = String where Qr{ \h+ \d+ '.' }
+type Code = String where rx{ \h+ \d+ '.' }
 bad: Code = "abc"
 bad
 "#;
@@ -451,7 +451,7 @@ type Port = Int where n -> n + 1
 
     // 2. Regex predicate on non-String base type.
     let bad_rx = r#"
-type Num-Zip = Int where Qr{ ^ \d ** 5 $ }
+type Num-Zip = Int where rx{ ^ \d ** 5 $ }
 0
 "#;
     let err = typecheck_source(src(bad_rx))
@@ -511,7 +511,7 @@ fn boundary_contracts_persist_across_repl_session_prompts() {
         .eval_str("type Port = Int where n -> n >= 1 and n <= 65535")
         .expect("declare Port contract");
     session
-        .eval_str(r#"type Zip = String where Qr{ ^ \d ** 5 $ }"#)
+        .eval_str(r#"type Zip = String where rx{ ^ \d ** 5 $ }"#)
         .expect("declare Zip regex contract");
 
     let ok_p = session.eval_str("p: Port = 8080\np").expect("valid Port");
@@ -546,7 +546,7 @@ handle {
 fn format_source_handles_opaque_type_and_where_contracts_idempotently() {
     let raw = r#"net = mod {
 opaque type Port = Int where n -> n >= 1 and n <= 65535
-type Zip = String where Qr{ ^ \d ** 5 $ }
+type Zip = String where rx{ ^ \d ** 5 $ }
 make: (Int -> Port / <Condition>) = n -> n
 }
 "#;
@@ -554,7 +554,7 @@ make: (Int -> Port / <Condition>) = n -> n
     let twice = format_source(&once).expect("second format_source must succeed");
     assert_eq!(once, twice, "formatting must be idempotent");
     assert!(once.contains("opaque type Port = Int where"));
-    assert!(once.contains("type Zip = String where Qr{"));
+    assert!(once.contains("type Zip = String where rx{"));
 }
 
 #[test]
@@ -598,11 +598,11 @@ outer
     // 3. Named predicate function, regex variable, and shadowing immunity.
     let named_and_shadow = r#"
 valid-port = n -> n >= 1 and n <= 65535
-zip-rx = Qr{ ^ \d ** 5 $ }
+zip-rx = rx{ ^ \d ** 5 $ }
 type Port = Int where valid-port
 type Zip = String where zip-rx
 valid-port = n -> False
-zip-rx = Qr{ ^ "never" $ }
+zip-rx = rx{ ^ "never" $ }
 
 use-port = (p: Port) -> p + 1
 recovered = handle {

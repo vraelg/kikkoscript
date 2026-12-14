@@ -546,8 +546,8 @@ mod tests {
     fn tui_grammar_debugger_steps_sets_breakpoints_and_continues() {
         let src = r#"
 g = {
-    top: Qr:s{ <pair>+ },
-    pair: Qr:s{ $<k>=<ident> '=' $<v>=<digit>+ },
+    top: rx:s{ <pair>+ },
+    pair: rx:s{ $<k>=<ident> '=' $<v>=<digit>+ },
 }
 grammar-trace g "top" "port = 8080"
 "#;
@@ -628,8 +628,8 @@ grammar-trace g "top" "port = 8080"
         // 1. Live captures, call-stack breadcrumb, `u` (step out), `f <off>`, and `r` (profile).
         let src_ok = r#"
 g = {
-    top: Qr:s{ <pair>+ },
-    pair: Qr:s{ $<k>=<ident> '=' $<v>=<digit>+ },
+    top: rx:s{ <pair>+ },
+    pair: rx:s{ $<k>=<ident> '=' $<v>=<digit>+ },
 }
 grammar-trace g "top" "port = 8080\nhost = 443"
 "#;
@@ -650,8 +650,8 @@ grammar-trace g "top" "port = 8080\nhost = 443"
         // 2. Deepest-offset failure diagnosis (`w` / `why` and auto-report on NO MATCH).
         let src_fail = r#"
 g = {
-    top: Qr:s{ ^ <pair> $ },
-    pair: Qr:s{ $<k>=<ident> '=' $<v>=<digit>+ },
+    top: rx:s{ ^ <pair> $ },
+    pair: rx:s{ $<k>=<ident> '=' $<v>=<digit>+ },
 }
 grammar-trace g "top" "port = oops"
 "#;

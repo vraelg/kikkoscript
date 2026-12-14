@@ -16,7 +16,7 @@
 
 use std.json.{stringify-pretty}
 
-type Mac-Addr = String where Qr{^ <xdigit> ** 2 (':' <xdigit> ** 2) ** 5 $}
+type Mac-Addr = String where rx{^ <xdigit> ** 2 (':' <xdigit> ** 2) ** 5 $}
 
 type Mac-Policy =
     | Keep-Mac

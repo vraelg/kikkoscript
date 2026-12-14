@@ -440,10 +440,10 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
             );
 
             // 2. Single-pass interpolation invariance: splicing a hostile
-            //    string variable into `"..."`, `QQ{...}`, and `QQ:to/END/` must
+            //    string variable into `"..."`, `qq{...}`, and `qq:to/END/` must
             //    NEVER re-interpolate `#{...}` inside the runtime value.
             let splice_src = format!(
-                "v = {}\n(\n    \"A#{{v}}B\",\n    QQ{{A#{{v}}B}},\n    QQ:to/END/\n      A#{{v}}B\n      END\n)\n",
+                "v = {}\n(\n    \"A#{{v}}B\",\n    qq{{A#{{v}}B}},\n    qq:to/END/\n      A#{{v}}B\n      END\n)\n",
                 lit
             );
             let expected = format!("A{}B", payload);
@@ -466,10 +466,10 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
                 payload
             );
 
-            // 3. `QQx{echo #{v}}` shell-quoting invariant: every spliced string
+            // 3. `qqx{echo #{v}}` shell-quoting invariant: every spliced string
             //    must be enclosed in single quotes with every interior `'`
             //    escaped strictly as `'\''`.
-            let shell_src = format!("v = {}\nQQx{{echo #{{v}}}}\n", lit);
+            let shell_src = format!("v = {}\nqqx{{echo #{{v}}}}\n", lit);
             let mut captured_cmd = String::new();
             {
                 let mut sh_host = Host::sandbox(50_000)
@@ -479,7 +479,7 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
                     });
                 prop_assert!(
                     sh_host.eval_str(&shell_src).is_ok(),
-                    "QQx shell-quote eval failed for {:?}",
+                    "qqx shell-quote eval failed for {:?}",
                     payload
                 );
             }

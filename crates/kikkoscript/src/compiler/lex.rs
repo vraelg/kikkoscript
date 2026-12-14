@@ -78,7 +78,7 @@ impl Lexer {
             let rest = &lexer.source.contents[lexer.index..lexer.end];
             if rest.starts_with('"') && lexer.string_has_interpolation() {
                 lexer.lex_interpolated_string()?;
-            } else if rest.starts_with("QQ:to/") {
+            } else if rest.starts_with("qq:to/") {
                 lexer.lex_interpolated_heredoc()?;
             } else if let Some(open) = match_raku_quote_open(rest) {
                 match open.kind {
@@ -372,7 +372,7 @@ impl Lexer {
     /// Parses a `#{expr}` or custom-delimiter `#{= expr =}` / `#{== expr ==}`
     /// interpolation splice starting at `splice_start` within `limit`, emitting
     /// `+ (to-string (<inner_tokens>))` (or `+ (__shell-quote (to-string (<inner_tokens>)))`
-    /// when `shell_quote` is `true` inside `QQx{...}`), and returning the byte
+    /// when `shell_quote` is `true` inside `qqx{...}`), and returning the byte
     /// offset immediately after the closing delimiter.
     fn lex_interpolation_splice(
         &mut self,
@@ -550,7 +550,7 @@ impl Lexer {
     }
 
     /// Parses the shared header and closing line of a Raku-style indented heredoc
-    /// (`Q:to/DELIM/` or `QQ:to/DELIM/`), returning:
+    /// (`q:to/DELIM/` or `qq:to/DELIM/`), returning:
     /// `(header_len, body_abs_start, body_abs_end, close_end_rel, indent_slice)`.
     fn scan_heredoc_bounds(
         &self,
@@ -595,7 +595,7 @@ impl Lexer {
         }
 
         let body_start = cursor;
-        let interpolated = prefix.starts_with("QQ");
+        let interpolated = prefix.starts_with("qq");
         if !interpolated {
             while cursor <= rest.len() {
                 let line_start = cursor;
@@ -624,7 +624,7 @@ impl Lexer {
                 cursor = next_cursor;
             }
         } else {
-            // Interpolated heredoc (`QQ:to/DELIM/`): skip over escapes and
+            // Interpolated heredoc (`qq:to/DELIM/`): skip over escapes and
             // `#{...}` / `#{= ... =}` splices (including multi-line splices) so
             // a line matching `DELIM` inside an interpolation expression never
             // terminates the heredoc early.
@@ -707,13 +707,13 @@ impl Lexer {
         ))
     }
 
-    /// Lexes a Raku-style raw indented heredoc (`Q:to/END/\n    ...\n    END`).
+    /// Lexes a Raku-style raw indented heredoc (`q:to/END/\n    ...\n    END`).
     ///
     /// Strips the closing delimiter's exact leading whitespace prefix from
     /// every body line while preserving relative indentation and raw content.
     fn lex_heredoc(&self) -> Result<(Token, usize), Syntax> {
         let (_, body_start, body_end, close_end_rel, indent) =
-            self.scan_heredoc_bounds("Q:to/")?;
+            self.scan_heredoc_bounds("q:to/")?;
         let body = &self.source.contents[body_start..body_end];
         let mut raw_lines: Vec<&str> = Vec::new();
         let mut pos = 0;
@@ -735,7 +735,7 @@ impl Lexer {
         Ok((Token::Lit(Lit::String(dedented.join("\n"))), close_end_rel))
     }
 
-    /// Lexes a Raku-style interpolated indented heredoc (`QQ:to/END/\n    ...\n    END`).
+    /// Lexes a Raku-style interpolated indented heredoc (`qq:to/END/\n    ...\n    END`).
     ///
     /// Strips the closing delimiter's leading indentation, evaluates escapes and
     /// recursive `#{expr}` / `#{= expr =}` interpolations, and preserves exact
@@ -743,7 +743,7 @@ impl Lexer {
     fn lex_interpolated_heredoc(&mut self) -> Result<(), Syntax> {
         let start_idx = self.index;
         let (header_len, body_start, body_end, close_end_rel, indent) =
-            self.scan_heredoc_bounds("QQ:to/")?;
+            self.scan_heredoc_bounds("qq:to/")?;
         let close_abs = start_idx + close_end_rel;
 
         // Strip trailing newline immediately preceding the closing delimiter line.
@@ -853,8 +853,8 @@ impl Lexer {
         Ok(())
     }
 
-    /// Lexes a Raku-style raw quote (`Q{...}`, `Q(...)`, `Q<...>`, or custom
-    /// arbitrary-delimiter `Q{={...}=}`, `Q{=={...}==}`). For custom `{=...={`
+    /// Lexes a Raku-style raw quote (`q{...}`, `q(...)`, `q<...>`, or custom
+    /// arbitrary-delimiter `q{={...}=}`, `q{=={...}==}`). For custom `{=...={`
     /// delimiters, skips a single immediate leading newline after the opener.
     fn lex_raku_raw_quote(&self, open: QuoteOpen) -> Result<(Token, usize), Syntax> {
         let mut body_start = self.index + open.open_len;
@@ -880,8 +880,8 @@ impl Lexer {
         Ok((Token::Lit(Lit::String(content)), close_end - self.index))
     }
 
-    /// Lexes and pre-compiles a Raku-style regular expression (`Qr{...}`,
-    /// `Qr:i:r:s{...}`, `Qr(...)`, `Qr<...>`, `Qr{={...}=}`) into an immutable
+    /// Lexes and pre-compiles a Raku-style regular expression (`rx{...}`,
+    /// `rx:i:r:s{...}`, `rx(...)`, `rx<...>`, `rx{={...}=}`) into an immutable
     /// `Lit::Regex` constant, reporting syntax errors at compile time.
     fn lex_raku_regex(&self, open: QuoteOpen) -> Result<(Token, usize), Syntax> {
         let mut body_start = self.index + open.open_len;
@@ -896,7 +896,7 @@ impl Lexer {
                 &Span::new(&self.source, self.index, open.open_len),
             ));
         };
-        let adverbs_start = self.index + 2; // right after "Qr"
+        let adverbs_start = self.index + 2; // right after "rx"
         let delim_open_len = match open.delim {
             QuoteDelim::Balanced { .. } => 1,
             QuoteDelim::CustomBrace { eq_count } => eq_count + 2,
@@ -926,8 +926,8 @@ impl Lexer {
         Ok((Token::Lit(Lit::Regex(Arc::new(compiled))), close_end - self.index))
     }
 
-    /// Lexes a raw capability-gated shell quote (`Qx{...}`, `Qx(...)`, `Qx<...>`,
-    /// `Qx{={...}=}`) desugaring cleanly into `(Exec-Shell "<raw>")`.
+    /// Lexes a raw capability-gated shell quote (`qx{...}`, `qx(...)`, `qx<...>`,
+    /// `qx{={...}=}`) desugaring cleanly into `(Exec-Shell "<raw>")`.
     fn lex_raku_shell_raw(&mut self, open: QuoteOpen) -> Result<(), Syntax> {
         let start_idx = self.index;
         let mut body_start = start_idx + open.open_len;
@@ -965,8 +965,8 @@ impl Lexer {
         Ok(())
     }
 
-    /// Lexes a Raku-style interpolated quote (`QQ{...}`, `QQ(...)`, `QQ<...>`,
-    /// `QQ{={...}=}`) or interpolated shell quote (`QQx{...}`, `QQx{={...}=}`).
+    /// Lexes a Raku-style interpolated quote (`qq{...}`, `qq(...)`, `qq<...>`,
+    /// `qq{={...}=}`) or interpolated shell quote (`qqx{...}`, `qqx{={...}=}`).
     /// When `is_shell` is `true`, wraps the expanded string in `(Exec-Shell (...))`
     /// and automatically POSIX-single-quotes every interpolated value via
     /// `__shell-quote` to prevent shell injection.
@@ -1027,7 +1027,7 @@ impl Lexer {
                 continue;
             }
             if ch == '\\' {
-                // Allow escaping the closing delimiter inside balanced `QQ{}` / `QQ()` / `QQ<>`.
+                // Allow escaping the closing delimiter inside balanced `qq{}` / `qq()` / `qq<>`.
                 if let QuoteDelim::Balanced { open: ob, close: cb } = open.delim {
                     if pos + 1 < body_end {
                         let next_b = self.source.contents.as_bytes()[pos + 1];
@@ -1272,8 +1272,8 @@ impl Lexer {
             '}' => (Token::Close(Delim::Curly), 1),
             ']' => (Token::Close(Delim::Square), 1),
 
-            // Raku-style raw indented heredoc (`Q:to/END/\n...\nEND`)
-            'Q' if self.source.contents[self.index..self.end].starts_with("Q:to/") => {
+            // Raku-style raw indented heredoc (`q:to/END/\n...\nEND`)
+            'q' if self.source.contents[self.index..self.end].starts_with("q:to/") => {
                 self.lex_heredoc()?
             }
 
@@ -1350,7 +1350,7 @@ impl Lexer {
     }
 }
 
-/// Quoting mode for Raku-inspired `Q` / `QQ` / `Qx` / `QQx` / `Qr` forms.
+/// Quoting mode for Raku-inspired `q` / `qq` / `qx` / `qqx` / `rx` forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteKind {
     Raw,
@@ -1402,26 +1402,26 @@ impl QuoteOpen {
     }
 }
 
-/// Checks whether `s` begins a Raku-style quoting form (`Q{...}`, `Q(...)`,
-/// `Q<...>`, `Q{={...}=}`, `QQ{...}`, `Qx{...}`, `QQx{...}`, `Qr{...}`,
-/// `Qr:i:r:s{...}`, etc.).
+/// Checks whether `s` begins a Raku-style quoting form (`q{...}`, `q(...)`,
+/// `q<...>`, `q{={...}=}`, `qq{...}`, `qx{...}`, `qqx{...}`, `rx{...}`,
+/// `rx:i:r:s:a{...}`, etc.).
 pub fn match_raku_quote_open(s: &str) -> Option<QuoteOpen> {
-    let (kind, mut prefix_len) = if s.starts_with("QQx") {
+    let (kind, mut prefix_len) = if s.starts_with("qqx") {
         (QuoteKind::ShellInterp, 3usize)
-    } else if s.starts_with("QQ") {
+    } else if s.starts_with("qq") {
         (QuoteKind::Interpolated, 2usize)
-    } else if s.starts_with("Qx") {
+    } else if s.starts_with("qx") {
         (QuoteKind::ShellRaw, 2usize)
-    } else if s.starts_with("Qr") {
+    } else if s.starts_with("rx") {
         (QuoteKind::Regex, 2usize)
-    } else if s.starts_with('Q') {
+    } else if s.starts_with('q') {
         (QuoteKind::Raw, 1usize)
     } else {
         return None;
     };
 
     let bytes = s.as_bytes();
-    // Allow optional Raku adverbs (`:i`, `:r`, `:s`, `:i:s`) on `Qr`.
+    // Allow optional Raku adverbs (`:i`, `:r`, `:s`, `:a`, `:rule`, `:token`, ...) on `rx`.
     if kind == QuoteKind::Regex {
         while prefix_len < bytes.len() && bytes[prefix_len] == b':' {
             let mut j = prefix_len + 1;
@@ -1494,14 +1494,15 @@ pub fn match_raku_quote_open(s: &str) -> Option<QuoteOpen> {
 const MAX_INTERP_SCAN_DEPTH: usize = 32;
 
 /// Returns `true` iff byte offset `start` sits at a valid word boundary where
-/// a Raku quote prefix (`Q{...}`, `Q(...)`, `Q<...>`, `QQ{...}`, etc.) may
-/// legally begin (never mid-identifier such as `EQ(x)` or `xQ<5`).
+/// a Raku quote prefix (`q{...}`, `q(...)`, `q<...>`, `qq{...}`, `rx{...}`,
+/// etc.) may legally begin (never mid-identifier such as `xq(x)`, `my-q(x)`,
+/// or `kv-rx{...}`).
 fn is_raku_quote_boundary(contents: &str, start: usize) -> bool {
     if start == 0 {
         return true;
     }
     match contents[..start].chars().next_back() {
-        Some(prev) => !(prev.is_alphanumeric() || prev == '_'),
+        Some(prev) => !(prev.is_alphanumeric() || prev == '_' || prev == '-'),
         None => true,
     }
 }
@@ -1796,16 +1797,17 @@ fn find_raku_quote_close_inner(
 }
 
 /// Shared single-source-of-truth scanner for `doctest.rs` and `kk repl`:
-/// if `src[start..]` begins a Raku quote (`Q{...}`, `Q{={...}=}`, `QQ{...}`,
-/// `Qx{...}`, `QQx{...}`, `Q(...)`, `Q<...>`) or heredoc (`Q:to/DELIM/`,
-/// `QQ:to/DELIM/`), returns `Some(Some(end_offset))` when properly closed or
-/// `Some(None)` when opened but not yet closed; returns `None` otherwise.
+/// if `src[start..]` begins a Raku quote (`q{...}`, `q{={...}=}`, `qq{...}`,
+/// `qx{...}`, `qqx{...}`, `rx{...}`, `q(...)`, `q<...>`) or heredoc
+/// (`q:to/DELIM/`, `qq:to/DELIM/`), returns `Some(Some(end_offset))` when
+/// properly closed or `Some(None)` when opened but not yet closed; returns
+/// `None` otherwise.
 pub fn scan_raku_quote_span(src: &str, start: usize) -> Option<Option<usize>> {
     if !is_raku_quote_boundary(src, start) {
         return None;
     }
     let rest = &src[start..];
-    for (prefix, interp) in [("QQ:to/", true), ("Q:to/", false)] {
+    for (prefix, interp) in [("qq:to/", true), ("q:to/", false)] {
         if rest.starts_with(prefix) {
             let after = &rest[prefix.len()..];
             let slash_off = after.find('/')?;

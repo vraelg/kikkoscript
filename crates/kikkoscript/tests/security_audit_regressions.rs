@@ -97,7 +97,7 @@ fn c2_regex_replace_amplification_halts_at_memory_budget_and_ws_is_budgeted() {
 big = "abcdefghij"
 rep = big + big + big + big + big + big + big + big + big + big
 r1 = rep + rep + rep + rep + rep + rep + rep + rep + rep + rep
-regex-replace Qr{""} r1 "01234567890123456789012345678901234567890123456789"
+regex-replace rx{""} r1 "01234567890123456789012345678901234567890123456789"
 "#;
     let err = Host::sandbox(500_000)
         .with_memory_budget(8_192)
@@ -297,7 +297,7 @@ raise (Big-Dag (mk 40))
 fn c6_lexer_unclosed_raku_interpolation_bomb_finishes_fast() {
     let mut bomb = String::new();
     for _ in 0..16 {
-        bomb.push_str("QQ( #{ ");
+        bomb.push_str("qq( #{ ");
     }
     let err = Host::sandbox(500_000).eval_str(&bomb).unwrap_err();
     assert!(
@@ -620,7 +620,7 @@ fn grammar_redteam_round_1_all_p0_p1_p2_regressions() {
     let cps_err = Host::sandbox(5_000_000)
         .eval_str(
             r#"
-g = { top: Qr{ [ 'a' | 'b' ]+ } }
+g = { top: rx{ [ 'a' | 'b' ]+ } }
 s = str-repeat 2000 "a"
 match grammar-parse-spans-opts { max-depth: 1024, max-steps: 5000000, max-bytes: 100000 } g "top" s {
     | Err e -> e.kind
@@ -636,7 +636,7 @@ match grammar-parse-spans-opts { max-depth: 1024, max-steps: 5000000, max-bytes:
         .with_memory_budget(128 * 1024)
         .eval_str(
             r#"
-g = { a: Qr:token{ '' }, top: Qr:token{ <a> ** 100000 } }
+g = { a: rx:token{ '' }, top: rx:token{ <a> ** 100000 } }
 grammar-parse-spans g "top" ""
 "#,
         )
@@ -653,7 +653,7 @@ grammar-parse-spans g "top" ""
         .eval_str(
             r#"
 s = str-repeat 50000 "a"
-regex-find-all Qr{ '' } s
+regex-find-all rx{ '' } s
 "#,
         )
         .unwrap_err();
@@ -1308,7 +1308,7 @@ Guest-Fail "__KK_BUDGET__:spoofed"
         .eval_str(
             r#"
 use std.par.{ par-map }
-g = { TOP: Qr:rule:a{ <item>+ }, item: Qr:token:a{ \w+ ','? } }
+g = { TOP: rx:rule:a{ <item>+ }, item: rx:token:a{ \w+ ','? } }
 big = str-join "," (map to-string (range 0 120))
 res = par-map (txt -> match grammar-parse-result g "TOP" txt { | Ok _ -> True | Err _ -> False }) [big, big]
 res

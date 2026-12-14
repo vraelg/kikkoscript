@@ -71,7 +71,7 @@ pub struct RunOpts {
     pub path: PathBuf,
     /// Run inside a resource-bounded sandbox (step/frame/memory caps, no shell, no user macros)
     pub sandbox: bool,
-    /// Explicitly grant `Exec-Shell` (`Qx`/`QQx`) and `Exec` subprocess execution
+    /// Explicitly grant `Exec-Shell` (`qx`/`qqx`) and `Exec` subprocess execution
     pub allow_shell: bool,
 }
 
@@ -79,7 +79,7 @@ pub struct RunOpts {
 pub struct ReplOpts {
     /// Run REPL expressions inside a strict sandbox (no shell)
     pub sandbox: bool,
-    /// Explicitly grant `Exec-Shell` (`Qx`/`QQx`) and `Exec` subprocess execution
+    /// Explicitly grant `Exec-Shell` (`qx`/`qqx`) and `Exec` subprocess execution
     pub allow_shell: bool,
 }
 

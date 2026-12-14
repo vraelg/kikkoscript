@@ -1207,7 +1207,7 @@ impl<'a> Host<'a> {
         self
     }
 
-    /// Grants subprocess shell (`Exec-Shell`, backing `Qx{...}` / `QQx{...}`)
+    /// Grants subprocess shell (`Exec-Shell`, backing `qx{...}` / `qqx{...}`)
     /// and structured argv (`Exec`) execution capabilities on `std` hosts.
     /// Never enabled by default on `Host::new()` or `Host::sandbox()`.
     #[cfg(feature = "std")]

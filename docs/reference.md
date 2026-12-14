@@ -14,7 +14,7 @@ This manual is the concise, normative reference for KikkoScript syntax, static s
 - **Strings & Raku Quotes**:
   - Double-quoted strings `"hello #{name}"` support backslash escapes (`\n`, `\r`, `\t`, `\\`, `\"`, `\u{...}`) and `#{expr}` or `#{= expr =}` interpolation.
   - Single-quoted strings `'raw text'` disable interpolation (`\'` and `\\` escapes only).
-  - Raku quoting forms: `Q{...}` (raw balanced), `QQ{...}` (interpolated balanced), `Q:to/END/` and `QQ:to/END/` (de-indented heredocs), `Qr{...}` (Raku S05 regex literals), `Qx{...}` and `QQx{...}` (capability-gated shell execution via `Exec-Shell`).
+  - Raku quoting forms: `q{...}` (raw balanced), `qq{...}` (interpolated balanced), `q:to/END/` and `qq:to/END/` (de-indented heredocs), `rx{...}` (Raku S05 regex literals), `qx{...}` and `qqx{...}` (capability-gated shell execution via `Exec-Shell`).
 
 ```kk
 assert-eq (0.1 + 0.2 == 0.3) True
@@ -215,25 +215,25 @@ assert-eq (swap-pair 1 2) (2, 1)
 
 ## 10. Raku S05 Regexes and Composable Record Grammars
 
-- Regex literals `Qr{ ... }` support chainable adverbs: `:i` (ignorecase), `:r` / `:token` (non-backtracking ratchet PEG tokens), `:s` (sigspace), `:rule` (ratchet + sigspace), `:a` / `:ascii` (strict ASCII `\d`/`\s`/`\w`/`<alpha>`/`<alnum>`/`<space>`/`<ident>`), and `:m`.
+- Regex literals `rx{ ... }` support chainable adverbs: `:i` (ignorecase), `:r` / `:token` (non-backtracking ratchet PEG tokens), `:s` (sigspace), `:rule` (ratchet + sigspace), `:a` / `:ascii` (strict ASCII `\d`/`\s`/`\w`/`<alpha>`/`<alnum>`/`<space>`/`<ident>`), and `:m`.
 - Supported Raku S05 constructs include:
   - Longest-Token Matching `|` vs. ordered choice `||`, and cut/commit operators `::` (alternation cut) and `:::` (rule cut).
   - Custom `<ws>` and built-in rule overrides: defining `ws` (or `ident`, etc.) inside a grammar record overrides implicit `:s`/`:rule` sigspace and `<ws>` calls throughout the grammar.
   - Character classes, hex/Unicode escapes (`\xHH`, `\x[HHHH]`, `\0`, `\e`, `\f`), and composite set arithmetic (`<alpha + [_ -]>`, `<[\x20..\x7E] - ["\\]>`).
   - Lookaheads and silent/negated calls: `<?before ...>`, `<!before ...>`, `<.rule>` (silent consuming), `<?rule>` / `<!rule>` (zero-width assertions).
   - Pure parameterized rules (`<val('lambda')>`, `$0`, `<?eq($0, 'lambda')>`, `<!eq($0, 'lambda')>`).
-  - Multi-mixin grammar inheritance via `{ ..base, ..mixin, rule: Qr:rule:a{ ... } }`.
+  - Multi-mixin grammar inheritance via `{ ..base, ..mixin, rule: rx:rule:a{ ... } }`.
 - Pure `Result`-returning parsers (`grammar-parse-result`, `grammar-parse-spans`, `grammar-parse-opts`, `grammar-parse-spans-opts`) track farthest-failure diagnostics (`Parse-Error`: `kind`, `offset`, `line`, `col`, `rule`, `expected`, `found`, `committed`, `message`) with `::` cut priority and configurable `{ max-depth, max-steps, max-bytes }` resource bounds. Post-parse `Actions` run purely via `grammar-parse-with-result`, `grammar-reduce-spans`, and `grammar-walk-with`, and grammars can be stepped interactively via `kk debug-grammar`.
 
 ```kk
 nix-tokens = {
-    ws:    Qr:token:a{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* },
-    ident: Qr:token:a{ <alpha + [_]> <alnum + [_ -]>* },
+    ws:    rx:token:a{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* },
+    ident: rx:token:a{ <alpha + [_]> <alnum + [_ -]>* },
 }
 kv = {
     ..nix-tokens,
-    val: Qr:token:a{ <digit>+ },
-    top: Qr:rule:a{ ^ $<k>=<ident> '=' :: $<v>=<val> $ },
+    val: rx:token:a{ <digit>+ },
+    top: rx:rule:a{ ^ $<k>=<ident> '=' :: $<v>=<val> $ },
 }
 parsed = grammar-parse-spans kv "top" "# comment\nport = 8080\n"
 ok = match parsed {

@@ -10,7 +10,7 @@
 use std.json.{parse, stringify-pretty, get-field, as-string, as-num}
 
 type Port = Int where (p -> p >= 1 and p <= 65535)
-type Host-Name = String where Qr{^ <[a..z0..9.-]>+ $}
+type Host-Name = String where rx{^ <[a..z0..9.-]>+ $}
 
 tier-replicas: ([&] ('prod' -> 3) ('staging' -> 2) ('dev' -> 1)) = tier ->
     match tier {
@@ -82,12 +82,12 @@ render-config = raw-csv base-json -> {
     }
 }
 
-sample-csv = Q:to/CSV/
+sample-csv = q:to/CSV/
     name,host,port
     api,api.internal,8080
     metrics,prom.internal,9090
     CSV
 
-sample-base = Q{{"env":"prod","owner":"ops"}}
+sample-base = q{{"env":"prod","owner":"ops"}}
 
 render-config sample-csv sample-base

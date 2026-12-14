@@ -1178,7 +1178,7 @@ mod tests {
 
     #[test]
     fn lsp_condition_hover_and_completion_for_contract_failed_and_builtins() {
-        let doc = "type Zip = String where Qr{ ^ \\d ** 5 $ }\nrecovered = {\n    on-raise err {\n        | Contract-Failed { contract } -> err.restart (Use-Value '00000')\n    }\n    z: Zip = 'bad'\n    z\n}\n";
+        let doc = "type Zip = String where rx{ ^ \\d ** 5 $ }\nrecovered = {\n    on-raise err {\n        | Contract-Failed { contract } -> err.restart (Use-Value '00000')\n    }\n    z: Zip = 'bad'\n    z\n}\n";
         let escaped_doc = doc
             .replace('\\', "\\\\")
             .replace('\n', "\\n")

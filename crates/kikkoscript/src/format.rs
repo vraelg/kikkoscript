@@ -106,8 +106,8 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
         let start = end.saturating_sub(t.span.len());
         let text = &src_str[start..end];
         // Interpolated strings (`"hi #{name}"`), interpolated heredocs
-        // (`QQ:to/END/...`), Raku interpolated quotes (`QQ{...}`, `QQ{={...}=}`),
-        // and shell quotes (`Qx{...}`, `QQx{...}`) lex into a synthetic
+        // (`qq:to/END/...`), Raku interpolated quotes (`qq{...}`, `qq{={...}=}`),
+        // and shell quotes (`qx{...}`, `qqx{...}`) lex into a synthetic
         // parenthesized stream whose opening `(` span covers the opening
         // delimiter rather than a literal `(`. Collapse them back verbatim.
         if matches!(t.item, Token::Open(Delim::Paren)) && text != "(" {
@@ -416,7 +416,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             _ => {}
         }
 
-        if tok.text.starts_with("Q:to/") || tok.text.starts_with("QQ:to/") {
+        if tok.text.starts_with("q:to/") || tok.text.starts_with("qq:to/") {
             emit_heredoc(&mut out, tok.text, current_line_indent);
         } else {
             out.push_str(tok.text);
@@ -458,9 +458,9 @@ fn push_indent(out: &mut String, level: usize) {
     }
 }
 
-/// Emits a `Q:to/DELIM/\n...\nDELIM` heredoc re-indented cleanly to
-/// `base_indent + 1` while preserving its exact runtime dedented string value
-/// and remaining idempotent across repeated formatting passes.
+/// Emits a `q:to/DELIM/\n...\nDELIM` or `qq:to/DELIM/\n...\nDELIM` heredoc
+/// re-indented cleanly to `base_indent + 1` while preserving its exact runtime
+/// dedented string value and remaining idempotent across repeated formatting passes.
 fn emit_heredoc(out: &mut String, text: &str, base_indent: usize) {
     let lines: Vec<&str> = text.split('\n').collect();
     if lines.len() < 2 {
@@ -758,7 +758,7 @@ total = items
         let src = r#"name = "world"
 raw = 'don\'t interpolate #{name} or \n'
 msg = "hello #{name}, nested #{"ok #{1 + 2}"}!"
-doc = Q:to/END/
+doc = q:to/END/
   line 1
     line 2
   END
@@ -769,7 +769,7 @@ doc = Q:to/END/
         assert_eq!(once, twice, "formatting interpolated strings and heredocs must be idempotent");
         assert!(once.contains(r#"raw = 'don\'t interpolate #{name} or \n'"#));
         assert!(once.contains(r#""hello #{name}, nested #{"ok #{1 + 2}"}!""#));
-        assert!(once.contains("Q:to/END/"));
+        assert!(once.contains("q:to/END/"));
 
         // Verify formatted output evaluates identically to the original source.
         let orig_val = crate::run(crate::compile_with_prelude(Source::source(src)).unwrap()).unwrap();

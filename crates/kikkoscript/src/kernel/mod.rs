@@ -101,7 +101,7 @@ pub struct TcpTryRead {
 pub struct TcpClose(pub UserDataHandle);
 
 /// Capability-gated shell command effect (`effect Exec-Shell`), targeted by
-/// Raku-inspired `Qx{...}` and `QQx{...}` syntax sugar.
+/// Raku-inspired `qx{...}` and `qqx{...}` syntax sugar.
 /// Core KikkoScript stays `#![no_std]` and zero-ambient-capability; hosts
 /// explicitly opt in via `Host::with_shell()` or mock via `handle`.
 #[derive(Effect, Debug, Clone, PartialEq)]

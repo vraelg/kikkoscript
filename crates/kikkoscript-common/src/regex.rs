@@ -34,7 +34,7 @@ use alloc::{
 };
 use core::fmt;
 
-/// Adverbs controlling matching behavior (`Qr:i:r:s:a{...}`, `Qr:token:a{...}`, `Qr:rule:a{...}`).
+/// Adverbs controlling matching behavior (`rx:i:r:s:a{...}`, `rx:token:a{...}`, `rx:rule:a{...}`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct RegexFlags {
     /// `:i` — case-insensitive matching (ASCII-only when `ascii` is also set).
@@ -401,7 +401,7 @@ pub struct RegexProgram {
 
 impl fmt::Display for RegexProgram {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Qr{}{{{}}}", self.flags.format_adverbs(), self.source)
+        write!(f, "rx{}{{{}}}", self.flags.format_adverbs(), self.source)
     }
 }
 
@@ -5138,8 +5138,8 @@ mod tests {
         );
         assert_eq!(bytes_err.unwrap_err().kind, "Input-Too-Large");
 
-        // Left-recursion check catches `ws: Qr:rule{ 'a'? 'b' }` nullable-prefix self-cycle statically,
-        // while allowing `ws: Qr:rule{ 'a' 'b' }` which consumes `'a'` before `<ws>`.
+        // Left-recursion check catches `ws: rx:rule{ 'a'? 'b' }` nullable-prefix self-cycle statically,
+        // while allowing `ws: rx:rule{ 'a' 'b' }` which consumes `'a'` before `<ws>`.
         let mut g_bad_ws = BTreeMap::new();
         g_bad_ws.insert(
             "ws".to_string(),

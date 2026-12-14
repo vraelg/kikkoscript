@@ -251,8 +251,8 @@ impl DocCommentBlock {
 
 /// Extracts every contiguous `##` doc-comment block inside a `.kk` source file,
 /// skipping any `##` lines appearing inside multi-line strings, Raku quotes
-/// (`Q{...}`, `Q{={...}=}`, `QQ{...}`, `Qx{...}`, `QQx{...}`, `Q(...)`,
-/// `Q<...>`), or heredocs (`Q:to/DELIM/`, `QQ:to/DELIM/`) via the shared lexer
+/// (`q{...}`, `q{={...}=}`, `qq{...}`, `qx{...}`, `qqx{...}`, `q(...)`,
+/// `q<...>`), or heredocs (`q:to/DELIM/`, `qq:to/DELIM/`) via the shared lexer
 /// quote scanner.
 pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
     use crate::compiler::lex::{
@@ -708,7 +708,7 @@ broken syntax (((
 double = n: Int -> n * 2
 
 # Regular comment with a heredoc containing Markdown `##` must NOT be mistaken for a doctest:
-doc-str = Q:to/MD/
+doc-str = q:to/MD/
     ## Not a doc-comment
     ```kk
     1 + "ignored-inside-heredoc"

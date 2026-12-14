@@ -1735,7 +1735,7 @@ pub enum Data {
     Bytes(Arc<Vec<u8>>),
     /// Copy-on-write dense contiguous `f64` array `F64Array`.
     FloatArray(Arc<Vec<f64>>),
-    /// Pre-compiled Raku-style regular expression (`Qr{...}`).
+    /// Pre-compiled Raku-style regular expression (`rx{...}`).
     Regex(Arc<RegexProgram>),
 
     /// Represents a function, i.e. some bytecode without a context.

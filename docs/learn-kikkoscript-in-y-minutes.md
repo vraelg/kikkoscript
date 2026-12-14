@@ -47,17 +47,17 @@ assert-eq "#{host}:#{port + 1}" 'kikko:8081'
 assert-eq "v=#{= ({ n: 40 }).n + 2 =}" 'v=42'
 assert-eq 'don\'t interpolate #{host} or \n' "don't interpolate \#{host} or \\n"
 
-# Raku-style quoting: indented raw `Q:to/DELIM/` and interpolated `QQ:to/DELIM/`
+# Raku-style quoting: indented raw `q:to/DELIM/` and interpolated `qq:to/DELIM/`
 # strip the closing delimiter's leading indentation.
-conf = QQ:to/CONF/
+conf = qq:to/CONF/
     host = "#{host}"
       port = #{port}
     CONF
 assert-eq conf "host = \"kikko\"\n  port = 8080"
 
-# Balanced `Q{...}` / `Q(...)` / `Q<...>` and arbitrary `Q{={...}=}` delimiters
-# work uniformly across `Q`, `QQ`, `Qx`, `QQx`, and `Qr`.
-assert-eq Q{={ "raw" {nested} #{verbatim} }=} " \"raw\" {nested} \#{verbatim} "
+# Balanced `q{...}` / `q(...)` / `q<...>` and arbitrary `q{={...}=}` delimiters
+# work uniformly across `q`, `qq`, `qx`, `qqx`, and `rx`.
+assert-eq q{={ "raw" {nested} #{verbatim} }=} " \"raw\" {nested} \#{verbatim} "
 
 # Explicit UTF-8 layers (no ambiguous `.len()`): bytes, scalars, UAX #29 graphemes.
 family = "👨‍👩‍👧‍👦"
@@ -380,8 +380,8 @@ use net.{ make, raw }
 fmt-port: Port -> String = p -> ":#{raw p}"
 assert-eq (fmt-port (make 8080)) ':8080'
 
-# Regex contracts (`where Qr{...}`) + recoverable `Use-Value` restart
-type Zip = String where Qr{ ^ \d ** 5 $ }
+# Regex contracts (`where rx{...}`) + recoverable `Use-Value` restart
+type Zip = String where rx{ ^ \d ** 5 $ }
 
 recovered = {
     on-raise err {
@@ -447,7 +447,7 @@ default-port: (
 
 ---
 
-## 8. Algebraic Effects (`effect`, `on-effect`, `handler`, `Qx`)
+## 8. Algebraic Effects (`effect`, `on-effect`, `handler`, `qx`)
 
 Algebraic effects are the heart of KikkoScript — they replace ambient IO,
 global mutable state, dependency injection frameworks, and `async` coloring with
@@ -499,12 +499,12 @@ assert-eq both 42
 }
 assert-eq (total, final-state) (40, 31)
 
-# 4. Shell quoting (`Qx`, `QQx`) desugars to the `Exec-Shell` effect — sealed by
+# 4. Shell quoting (`qx`, `qqx`) desugars to the `Exec-Shell` effect — sealed by
 # default in `Host::sandbox`, trivially mockable via `on-effect`, and auto-quoting `#{...}`
 arg = "a'b; echo injected"
 cmd = {
     on-effect k { | Exec-Shell s -> k.resume s }
-    QQx{ echo #{arg} }
+    qqx{ echo #{arg} }
 }
 assert-eq cmd " echo 'a'\\''b; echo injected' "
 ```
@@ -639,12 +639,12 @@ assert-eq tmp 32
 ```
 
 ```kk
-# Zero-dep Raku regexes (`Qr:rule:a{}` / `Qr:token:a{}` ratchet + sigspace +
+# Zero-dep Raku regexes (`rx:rule:a{}` / `rx:token:a{}` ratchet + sigspace +
 # strict ASCII, S05 LTM `|` vs. `||`, `::` cuts, custom `<ws>`, parameterized
 # rules), multi-mixin grammars via `{ ..base, ..mixin, ... }`, and pure `Actions`.
-base = { pair: Qr:rule:a{ $<k>=<ident> '=' :: $<v>=<digit>+ }, top: Qr:rule:a{ ^ <pair>+ $ } }
-hdr-mixin = { hdr: Qr:rule:a{ '[' $<name>=<ident> ']' } }
-ini = { ..base, ..hdr-mixin, top: Qr:rule:a{ ^ <hdr> <pair>+ $ } }
+base = { pair: rx:rule:a{ $<k>=<ident> '=' :: $<v>=<digit>+ }, top: rx:rule:a{ ^ <pair>+ $ } }
+hdr-mixin = { hdr: rx:rule:a{ '[' $<name>=<ident> ']' } }
+ini = { ..base, ..hdr-mixin, top: rx:rule:a{ ^ <hdr> <pair>+ $ } }
 
 actions = {
     pair: ctx -> (ctx.captures |> map-get 'k' |> unwrap-or '') + '=' + (ctx.captures |> map-get 'v' |> unwrap-or ''),
@@ -762,14 +762,14 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Type Inference** | Local Hindley-Milner; function signatures require explicit types | Global HM + Leijen/Rémy open rows + Koka effect rows; all annotations optional |
 | **Records / Structs** | Nominal `struct User { ... }` (closed) | Structural open `{ host: "a", .. }` with spread `{ ..r, k: v }` and rest-capture `{ k, ..rest }` |
 | **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Closed `type` ADTs + open nominal tags (`Some`/`Ok`) + opt-in untagged `A \| B` unions + `[&]` intersections |
-| **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` + Nickel/Raku `where` boundary contracts (predicates or `Qr{...}`) |
+| **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` + Nickel/Raku `where` boundary contracts (predicates or `rx{...}`) |
 | **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`on-restart`/`on-raise` (row-typed `<raise Label>`) |
 | **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in pure-by-default effect rows (`A -> B` vs. `A -> B can Eff`) |
 | **Polymorphism** | Multi-param `trait`, associated types, global coherence + orphan rules | First-class records of functions + lexical static single-parameter `trait`/`impl` |
 | **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | First-class `mod { ... }` records + `use`; `opaque type` seals representation across module boundaries |
 | **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + host `par_call` |
 | **Macros** | `macro_rules!` + external proc-macro crates | Pure compile-time token-tree `macro` + hygienic `quote` (`$x`, `..$xs`) |
-| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | Explicit `str-bytes`/`str-scalars`/`str-graphemes` (UAX #29); built-in Raku `Qr{}` + record grammars |
+| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | Explicit `str-bytes`/`str-scalars`/`str-graphemes` (UAX #29); built-in Raku `rx{}` + record grammars |
 | **Resource Sandboxing** | OS processes / cgroups / WASM | Built-in VM `step_budget`, `max_frames`, `memory_budget`, jailed `Host` capabilities |
 
 ---

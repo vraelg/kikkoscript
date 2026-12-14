@@ -59,7 +59,7 @@ enum Ctor {
     Float(u64),
     /// Exact normalized rational `(num, den)` for `Rat` / `Decimal` patterns.
     Rat(i128, u128),
-    /// Compiled regex literal (formatted as `Qr...{...}`).
+    /// Compiled regex literal (formatted as `rx...{...}`).
     Regex(String),
     String(String),
     Tuple(usize),
