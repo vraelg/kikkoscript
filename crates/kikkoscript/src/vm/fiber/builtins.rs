@@ -1140,6 +1140,20 @@ impl Fiber {
                 }
                 Ok(BuiltinOutcome::Value(Data::string(out)))
             }
+            Builtin::Sha256Bytes => {
+                let buf = expect_bytes(arg, "sha256-bytes")?;
+                self.charge_work_steps((buf.len() / 64).saturating_add(1).saturating_mul(8))?;
+                self.charge_bytes(32)?;
+                let digest = crate::common::sha256::Sha256::digest_bytes(&buf);
+                Ok(BuiltinOutcome::Value(Data::bytes(digest.to_vec())))
+            }
+            Builtin::Sha256Hex => {
+                let buf = expect_bytes(arg, "sha256-hex")?;
+                self.charge_work_steps((buf.len() / 64).saturating_add(1).saturating_mul(8))?;
+                self.charge_bytes(64)?;
+                let hex = crate::common::sha256::Sha256::digest_hex(&buf);
+                Ok(BuiltinOutcome::Value(Data::string(hex)))
+            }
             Builtin::BytesFromHex => {
                 let s = expect_str(arg, "bytes-from-hex")?;
                 let raw = s.trim().as_bytes();
@@ -2381,6 +2395,8 @@ impl Fiber {
             | Builtin::BytesWriteU32Be
             | Builtin::BytesReadU64Be
             | Builtin::BytesWriteU64Be
+            | Builtin::Sha256Bytes
+            | Builtin::Sha256Hex
             | Builtin::F64Zeros
             | Builtin::F64FromList
             | Builtin::F64ToList

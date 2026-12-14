@@ -22,34 +22,37 @@ use kikkoscript_derive::{Effect, Inject};
 #[test]
 fn std_json_parses_escapes_nested_structures_pretty_prints_and_caps_depth() {
     let src = r#"
-use std.json.{parse, stringify, stringify-pretty, get-field, as-string, as-num, as-bool}
+use std.json.{parse, stringify, stringify-pretty, get-field, get-in, get-index, as-string, as-num, as-bool}
 
-raw = "{\"name\":\"Kikko\\nScript\",\"ok\":true,\"count\":42,\"tags\":[\"ml\",\"effects\"],\"empty\":null}"
+raw = "{\"name\":\"Kikko\\nScript\",\"ok\":true,\"count\":42,\"tags\":[\"ml\",\"effects\"],\"nested\":{\"rev\":\"deadbeef\"},\"empty\":null}"
 doc = match parse raw {
     | Ok j  -> j
     | Err e -> raise (Parse-Fail e)
 }
 
-name = match get-field "name" doc |> option-and-then as-string {
-    | Some s -> s
-    | None   -> ""
-}
-ok = match get-field "ok" doc |> option-and-then as-bool {
-    | Some b -> b
-    | None   -> False
-}
-n = match get-field "count" doc |> option-and-then as-num {
-    | Some x -> x
-    | None   -> 0.0
-}
+name = get-field "name" doc |> option-and-then as-string |> option-or ""
+ok = get-field "ok" doc |> option-and-then as-bool |> option-or False
+n = get-field "count" doc |> option-and-then as-num |> option-or 0.0
+tag1 = get-field "tags" doc |> option-and-then (get-index 1) |> option-and-then as-string |> option-or ""
+bad-idx = get-field "tags" doc |> option-and-then (get-index 9) |> is-none
+rev = get-in ["nested", "rev"] doc |> option-and-then as-string |> option-or ""
+miss = get-in ["nested", "absent", "deep"] doc |> is-none
+digest-ok = sha256-hex (bytes-from-list [0xff, 0x00, 0xfe, 0x01]) == bytes-to-hex (sha256-bytes (bytes-from-list [0xff, 0x00, 0xfe, 0x01]))
 roundtrip = match parse (stringify-pretty doc) {
     | Ok j2 -> stringify j2 == stringify doc
     | Err _ -> False
 }
-(name, ok, n, roundtrip)
+((name, ok, n, roundtrip), (tag1, bad-idx, rev, miss and digest-ok))
 "#;
-    let out: (String, bool, f64, bool) = Host::sandbox(1_000_000).eval_str_as(src).unwrap();
-    assert_eq!(out, ("Kikko\nScript".to_string(), true, 42.0, true));
+    let out: ((String, bool, f64, bool), (String, bool, String, bool)) =
+        Host::sandbox(1_000_000).eval_str_as(src).unwrap();
+    assert_eq!(
+        out,
+        (
+            ("Kikko\nScript".to_string(), true, 42.0, true),
+            ("effects".to_string(), true, "deadbeef".to_string(), true)
+        )
+    );
 
     // Reject trailing tokens and excessive nesting depth (> 64).
     let trailing: Result<String, String> = Host::sandbox(500_000)

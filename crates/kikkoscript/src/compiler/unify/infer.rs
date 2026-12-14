@@ -1562,6 +1562,8 @@ impl Unifier {
                 }
             }
             Builtin::BytesWriteU64Be => pure_fn(self, Ty::Int, Ty::Bytes),
+            Builtin::Sha256Bytes => pure_fn(self, Ty::Bytes, Ty::Bytes),
+            Builtin::Sha256Hex => pure_fn(self, Ty::Bytes, Ty::String),
             Builtin::F64Zeros => {
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),

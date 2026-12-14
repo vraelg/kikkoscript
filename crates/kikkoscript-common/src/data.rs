@@ -130,6 +130,9 @@ pub enum Builtin {
     BytesWriteU32Be,
     BytesReadU64Be,
     BytesWriteU64Be,
+    // Pure-Rust FIPS 180-4 SHA-256 over raw `Bytes`
+    Sha256Bytes,
+    Sha256Hex,
     // Dense contiguous f64 arrays (`F64Array`)
     F64Zeros,
     F64FromList,
@@ -283,6 +286,8 @@ impl Builtin {
             "bytes-write-u32-be" => Builtin::BytesWriteU32Be,
             "bytes-read-u64-be" => Builtin::BytesReadU64Be,
             "bytes-write-u64-be" => Builtin::BytesWriteU64Be,
+            "sha256-bytes" => Builtin::Sha256Bytes,
+            "sha256-hex" => Builtin::Sha256Hex,
             "f64-zeros" => Builtin::F64Zeros,
             "f64-from-list" => Builtin::F64FromList,
             "f64-to-list" => Builtin::F64ToList,
@@ -424,6 +429,8 @@ impl Builtin {
             Builtin::BytesWriteU32Be => "bytes-write-u32-be",
             Builtin::BytesReadU64Be => "bytes-read-u64-be",
             Builtin::BytesWriteU64Be => "bytes-write-u64-be",
+            Builtin::Sha256Bytes => "sha256-bytes",
+            Builtin::Sha256Hex => "sha256-hex",
             Builtin::F64Zeros => "f64-zeros",
             Builtin::F64FromList => "f64-from-list",
             Builtin::F64ToList => "f64-to-list",
@@ -605,6 +612,8 @@ impl Builtin {
             | Builtin::BytesFromHex
             | Builtin::BytesWriteU32Be
             | Builtin::BytesWriteU64Be
+            | Builtin::Sha256Bytes
+            | Builtin::Sha256Hex
             | Builtin::F64Zeros
             | Builtin::F64FromList
             | Builtin::F64ToList

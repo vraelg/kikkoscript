@@ -165,13 +165,15 @@ assert-eq (count (str-graphemes "👨‍👩‍👧‍👦")) 1
 - **Bitwise**: `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `bit-shl`, `bit-shr`.
 - **Exact `Rat`**: `rat num den`, `rat-from-int n`, `rat-num r`, `rat-den r`, `rat-to-float r`.
 - **Wrapping `u64`**: `u64-add`, `u64-sub`, `u64-mul`, `u64-div`, `u64-rem`, `u64-lt`, `u64-le`, `u64-shr`, `u64-rotl`, `u64-rotr`, `u64-to-string`.
-- **Immutable `Bytes`**: `bytes-empty`, `bytes-from-list`, `bytes-to-list`, `bytes-from-str`, `bytes-to-str`, `bytes-len`, `bytes-get`, `bytes-set`, `bytes-push`, `bytes-slice`, `bytes-xor`, `bytes-to-hex`, `bytes-from-hex`, `bytes-read-u32-be`, `bytes-write-u32-be`, `bytes-read-u64-be`, `bytes-write-u64-be`.
+- **Immutable `Bytes` & SHA-256**: `bytes-empty`, `bytes-from-list`, `bytes-to-list`, `bytes-from-str`, `bytes-to-str`, `bytes-len`, `bytes-get`, `bytes-set`, `bytes-push`, `bytes-slice`, `bytes-xor`, `bytes-to-hex`, `bytes-from-hex`, `bytes-read-u32-be`, `bytes-write-u32-be`, `bytes-read-u64-be`, `bytes-write-u64-be`, `sha256-bytes`, `sha256-hex`.
 - **Dense `FloatArray`**: `f64-zeros`, `f64-from-list`, `f64-to-list`, `f64-len`, `f64-get`, `f64-set`, `f64-push`, `f64-slice`, `f64-sum`, `f64-dot`, `f64-add`, `f64-scale`.
 - **Runtime type predicates (flow-sensitive in `if` & `match` guards)**: `is-unit`, `is-int`, `is-float`, `is-rat`, `is-bool`, `is-string`, `is-list`, `is-record`, `is-map`, `is-set`, `is-bytes`, `is-f64-array`, `is-regex`.
 
 ```kk
 assert-eq (rat 1 3 + rat 1 6) 0.5
 assert-eq (bytes-from-str 'hi' |> bytes-to-hex) '6869'
+assert-eq (bytes-from-str 'abc' |> sha256-hex) 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+assert-eq (bytes-from-str 'abc' |> sha256-bytes |> bytes-len) 32
 assert-eq (f64-dot (f64-from-list [1.0, 2.0]) (f64-from-list [3.0, 4.0])) 11.0
 ```
 
@@ -203,16 +205,18 @@ Loaded automatically on first reference with zero startup cost when unused:
   - `race branch-a branch-b` — runs both concurrently, cancels the loser (firing LIFO `defer`s), returns winner.
   - `make-queue s capacity` — bounded backpressure channel returning `{ send, recv, close }`.
 - **`std.json`**:
-  - `parse input` — RFC 8259 JSON parser (`Result Json-Val String`, depth cap 64).
-  - `stringify doc`, `stringify-pretty doc` — deterministic JSON serializers.
-  - `get-field key doc`, `get-index idx doc`, `as-string doc`, `as-int doc` — typed `Option` accessors.
+  - `parse input` — RFC 8259 JSON parser (`Result Json String`, depth cap 64).
+  - `stringify doc`, `stringify-pretty doc` — deterministic key-sorted JSON serializers.
+  - `get-field key doc`, `get-in path doc`, `get-index idx doc`, `as-string doc`, `as-num doc`, `as-bool doc`, `as-array doc`, `as-object doc` — pure typed `Option` accessors.
 - **`std.par`** (opt-in host capability via `Host::with_par()`, sealed by default in `Host::sandbox`):
   - `par-map f xs` — `(a -> b) -> [a] -> [b] can Par-Map`; evaluates pure `f` across bounded worker threads in exact input order.
   - `par-filter pred xs` — `(a -> Bool) -> [a] -> [a] can Par-Map`.
   - `par-flat-map f xs` — `(a -> [b]) -> [a] -> [b] can Par-Map`.
 
 ```kk
-use std.json.{ parse, stringify, get-field }
-doc = unwrap (parse '{"ok":true,"n":7}')
-assert-eq (stringify doc, get-field 'n' doc) ('{"n":7,"ok":true}', Some (Json-Num 7.0))
+use std.json.{ parse, stringify, get-field, get-in, get-index, as-string }
+doc = unwrap (parse '{"nodes":{"nixpkgs":{"locked":{"rev":"abc123"}}},"tags":["edge","prod"]}')
+rev = doc |> get-in ['nodes', 'nixpkgs', 'locked', 'rev'] |> option-and-then as-string |> option-or ''
+tag1 = doc |> get-field 'tags' |> option-and-then (get-index 1) |> option-and-then as-string |> option-or ''
+assert-eq (rev, tag1) ('abc123', 'prod')
 ```

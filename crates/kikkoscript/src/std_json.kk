@@ -189,6 +189,25 @@ std = mod {
         | _ -> None
     }
 
+    get-index = idx val -> match val {
+        | Json-Arr xs -> {
+            go = (i, rem) -> match rem {
+                | [] -> None
+                | [x, ..more] -> if i == 0 then Some x else go (i - 1, more)
+            }
+            if idx < 0 then None else go (idx, xs)
+        }
+        | _ -> None
+    }
+
+    get-in = path val -> match path {
+        | [] -> Some val
+        | [k, ..rest] -> match get-field k val {
+            | Some next -> get-in rest next
+            | None      -> None
+        }
+    }
+
     as-string = val -> match val {
         | Json-Str s -> Some s
         | _ -> None

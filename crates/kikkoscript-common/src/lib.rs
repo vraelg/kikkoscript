@@ -26,6 +26,7 @@ pub mod number;
 pub mod opcode;
 pub mod rat;
 pub mod regex;
+pub mod sha256;
 pub mod source;
 pub mod span;
 pub mod sync;
