@@ -85,6 +85,8 @@ pub mod docgen;
 pub mod doctest;
 pub mod format;
 pub mod host;
+#[cfg(feature = "std")]
+pub(crate) mod host_os;
 pub mod inspect;
 pub mod kernel;
 pub mod prelude;

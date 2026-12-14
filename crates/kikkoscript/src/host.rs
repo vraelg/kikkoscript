@@ -53,7 +53,7 @@ use crate::{
     },
     compat::*,
     compiler::{compile_ast, compile_ast_checked_with_globals, syntax::Syntax},
-    kernel::{ClockMonotonic, ClockNow, Random, ReadEnv},
+    kernel::{ClockMonotonic, ClockNow, OsUid, OsUidInfo, OsUmask, Random, ReadEnv},
     prelude::{build_module_ast_with_full_options, build_source_ast_with_full_options},
     vm::{
         fiber::{Fiber, ResumeSignal, Step, DEFAULT_MAX_FRAMES},
@@ -61,8 +61,18 @@ use crate::{
     },
 };
 #[cfg(feature = "std")]
-use crate::kernel::{
-    self, Exec, ExecShell, ParMap, ReadFile, TcpClose, TcpOpen, TcpTryRead, TcpWrite,
+pub use crate::host_os::{
+    current_os_uid, current_os_umask, read_os_csprng_bytes, JailedDirCap, MAX_CSPRNG_BYTES,
+};
+#[cfg(feature = "std")]
+use crate::{
+    host_os,
+    kernel::{
+        self, CsprngBytes, DirChmod, DirList, DirLstat, DirMkdir, DirReadBytes, DirReadFile,
+        DirRemove, DirWriteBytes, Exec, ExecProc, ExecShell, FsLstat, FsMktempDir, FsStat,
+        MktempDirResult, ParMap, ProcError, ProcOutput, ReadBytes, ReadFile, TcpClose, TcpOpen,
+        TcpTryRead, TcpWrite,
+    },
 };
 
 /// Default call-stack frame limit used by [`Host::sandbox`].
@@ -409,6 +419,95 @@ fn apply_exec_env(cmd: &mut std::process::Command, policy: &ExecEnvPolicy) {
             }
         }
     }
+}
+
+#[cfg(feature = "std")]
+fn exec_proc_with_policy(
+    req: ExecProc,
+    allowlist: Option<&BTreeSet<String>>,
+    policy: &ExecPolicy,
+) -> Result<ProcOutput, ProcError> {
+    use std::process::Command;
+
+    let Some((prog, args)) = req.argv.split_first() else {
+        return Err(ProcError::Denied(
+            "Exec-Proc expects a non-empty argv list `[program, ...]`".to_string(),
+        ));
+    };
+    if req.argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
+        return Err(ProcError::Denied(
+            "Exec-Proc argv contains NUL byte".to_string(),
+        ));
+    }
+    if let Some(allow) = allowlist {
+        if !allow.contains(prog) {
+            return Err(ProcError::Denied(format!(
+                "Exec-Proc access denied: program '{}' is not in allowlist",
+                prog
+            )));
+        }
+    }
+    let mut c = Command::new(prog);
+    c.args(args);
+    if let Some(ref cwd) = req.cwd {
+        if cwd.bytes().any(|b| b == 0) {
+            return Err(ProcError::Denied(
+                "Exec-Proc cwd contains NUL byte".to_string(),
+            ));
+        }
+        let cwd_path = Path::new(cwd);
+        match fs::metadata(cwd_path) {
+            Ok(m) if m.is_dir() => {
+                c.current_dir(cwd_path);
+            }
+            Ok(_) => {
+                return Err(ProcError::SpawnFailed(format!(
+                    "Exec-Proc cwd '{}' is not a directory",
+                    cwd
+                )));
+            }
+            Err(err) => {
+                return Err(ProcError::SpawnFailed(format!(
+                    "Exec-Proc cwd '{}' unavailable: {}",
+                    cwd, err
+                )));
+            }
+        }
+    }
+    if let Some(ref explicit_env) = req.env {
+        for (k, v) in explicit_env {
+            if k.is_empty()
+                || k.contains('=')
+                || k.bytes().any(|b| b == 0)
+                || v.bytes().any(|b| b == 0)
+            {
+                return Err(ProcError::Denied(format!(
+                    "Exec-Proc env entry '{}' is invalid",
+                    k
+                )));
+            }
+        }
+        c.env_clear();
+        for (k, v) in explicit_env {
+            c.env(k, v);
+        }
+    } else {
+        match &policy.env {
+            ExecEnvPolicy::Inherit => {
+                // Clean environment by default for `Exec-Proc` so ambient
+                // credentials are never leaked implicitly.
+                c.env_clear();
+            }
+            other => apply_exec_env(&mut c, other),
+        }
+    }
+    crate::kernel::run_proc_bounded_with_timeout(
+        &mut c,
+        &format!("Exec-Proc `{}`", prog),
+        req.stdin.0.as_slice(),
+        SANDBOX_MAX_READ_BYTES,
+        policy.timeout,
+    )
 }
 
 #[cfg(feature = "std")]
@@ -818,126 +917,246 @@ impl<'a> Host<'a> {
         })
     }
 
-    /// Grants sandboxed, read-only `Read-File` access jailed strictly within
-    /// `root_dir`, enforcing [`SANDBOX_MAX_READ_BYTES`] and rejecting symlinks
-    /// escaping `root_dir`, directories, FIFOs, sockets, and device nodes.
+    /// Grants sandboxed, read-only `Read-File`, `Read-Bytes`, and `Fs-Lstat`
+    /// access jailed strictly within `root_dir`, enforcing
+    /// [`SANDBOX_MAX_READ_BYTES`] and rejecting symlinks escaping `root_dir`,
+    /// directories, FIFOs, sockets, and device nodes.
     #[cfg(feature = "std")]
     pub fn with_read_root(self, root_dir: impl AsRef<Path>) -> Self {
         self.with_read_root_max_bytes(root_dir, SANDBOX_MAX_READ_BYTES)
     }
 
     /// Like [`Host::with_read_root`], with an explicit maximum readable file
-    /// size in bytes.
+    /// size in bytes. Grants `Read-File` (`String`), `Read-Bytes` (raw
+    /// non-UTF-8 `Bytes`), and `Fs-Lstat` (symlink-safe metadata).
     #[cfg(feature = "std")]
     pub fn with_read_root_max_bytes(
         self,
         root_dir: impl AsRef<Path>,
         max_bytes: usize,
     ) -> Self {
-        use std::io::Read;
-        let root: PathBuf = root_dir.as_ref().to_path_buf();
+        let root_str: PathBuf = root_dir.as_ref().to_path_buf();
+        let root_bytes: PathBuf = root_str.clone();
+        let root_lstat: PathBuf = root_str.clone();
         self.on_effect::<ReadFile, Result<String, String>, _>(move |ReadFile(rel)| {
-            let rel_path = Path::new(&rel);
-            if rel_path.is_absolute() {
-                return Ok(Err(format!(
-                    "Access denied: absolute path '{}' is not permitted in sandbox",
-                    rel
-                )));
+            match host_os::read_jailed_bytes(&root_str, &rel, max_bytes) {
+                Ok(buf) => match String::from_utf8(buf) {
+                    Ok(contents) => Ok(Ok(contents)),
+                    Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", rel, err))),
+                },
+                Err(msg) => Ok(Err(msg)),
             }
-            let canonical_root = match fs::canonicalize(&root) {
-                Ok(p) => p,
-                Err(err) => return Ok(Err(format!("Invalid sandbox root: {}", err))),
+        })
+        .on_effect::<ReadBytes, Result<crate::common::data::Bytes, String>, _>(
+            move |ReadBytes(rel)| match host_os::read_jailed_bytes(&root_bytes, &rel, max_bytes) {
+                Ok(buf) => Ok(Ok(crate::common::data::Bytes(buf))),
+                Err(msg) => Ok(Err(msg)),
+            },
+        )
+        .on_effect::<FsLstat, Result<FsStat, String>, _>(move |FsLstat(rel)| {
+            Ok(host_os::lstat_jailed(&root_lstat, &rel))
+        })
+    }
+
+    /// Registers the jailed `Dir-Cap` effect handlers (`Dir-Read-File`,
+    /// `Dir-Read-Bytes`, `Dir-Write-Bytes`, `Dir-Lstat`, `Dir-List`,
+    /// `Dir-Mkdir`, `Dir-Chmod`, `Dir-Remove`). Called automatically by
+    /// [`Host::with_ro_dir`], [`Host::with_rw_dir`], and [`Host::with_mktemp_dir`].
+    #[cfg(feature = "std")]
+    pub fn with_dir_cap_handlers(self) -> Self {
+        self.on_effect::<DirReadFile, Result<String, String>, _>(|DirReadFile { dir, path }| {
+            let cap = match host_os::downcast_dir_cap(&dir) {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
             };
-            let candidate = canonical_root.join(rel_path);
-            let canonical_target = match fs::canonicalize(&candidate) {
-                Ok(p) => p,
-                Err(err) => return Ok(Err(format!("Unable to open '{}': {}", rel, err))),
-            };
-            if !canonical_target.starts_with(&canonical_root) {
-                return Ok(Err(format!(
-                    "Access denied: '{}' escapes sandbox root",
-                    rel
-                )));
+            match host_os::read_jailed_bytes(&cap.root, &path, cap.max_read_bytes) {
+                Ok(buf) => match String::from_utf8(buf) {
+                    Ok(s) => Ok(Ok(s)),
+                    Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", path, err))),
+                },
+                Err(e) => Ok(Err(e)),
             }
-            // Pre-check file type BEFORE calling `File::open` so opening a FIFO
-            // (named pipe) or blocking character device inside the read root
-            // fails immediately instead of hanging in `open(2)`.
-            let pre_meta = match fs::symlink_metadata(&canonical_target) {
-                Ok(m) => m,
-                Err(err) => return Ok(Err(format!("Unable to inspect '{}': {}", rel, err))),
-            };
-            if !pre_meta.file_type().is_file() {
-                return Ok(Err(format!(
-                    "Access denied: '{}' is not a regular file",
-                    rel
-                )));
-            }
-            let file = match fs::File::open(&canonical_target) {
-                Ok(f) => f,
-                Err(err) => return Ok(Err(format!("Unable to open '{}': {}", rel, err))),
-            };
-            let meta = match file.metadata() {
-                Ok(m) => m,
-                Err(err) => return Ok(Err(format!("Unable to inspect '{}': {}", rel, err))),
-            };
-            if !meta.is_file() {
-                return Ok(Err(format!(
-                    "Access denied: '{}' is not a regular file",
-                    rel
-                )));
-            }
-            // Re-verify post-open that the canonical path still stays inside the
-            // root and wasn't symlink-swapped between `canonicalize` and `open`.
-            let post_canonical = match fs::canonicalize(&canonical_target) {
-                Ok(p) => p,
-                Err(err) => return Ok(Err(format!("Unable to verify '{}': {}", rel, err))),
-            };
-            if !post_canonical.starts_with(&canonical_root) {
-                return Ok(Err(format!(
-                    "Access denied: '{}' escapes sandbox root",
-                    rel
-                )));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let path_meta = match fs::symlink_metadata(&post_canonical) {
-                    Ok(m) => m,
-                    Err(err) => return Ok(Err(format!("Unable to verify '{}': {}", rel, err))),
+        })
+        .on_effect::<DirReadBytes, Result<crate::common::data::Bytes, String>, _>(
+            |DirReadBytes { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
                 };
-                if path_meta.file_type().is_symlink()
-                    || path_meta.dev() != meta.dev()
-                    || path_meta.ino() != meta.ino()
-                {
-                    return Ok(Err(format!(
-                        "Access denied: '{}' changed concurrently while opening",
-                        rel
-                    )));
+                match host_os::read_jailed_bytes(&cap.root, &path, cap.max_read_bytes) {
+                    Ok(buf) => Ok(Ok(crate::common::data::Bytes(buf))),
+                    Err(e) => Ok(Err(e)),
                 }
-            }
-            if meta.len() > max_bytes as u64 {
-                return Ok(Err(format!(
-                    "Access denied: '{}' exceeds sandbox read limit ({} > {} bytes)",
-                    rel,
-                    meta.len(),
-                    max_bytes
-                )));
-            }
-            let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
-            let mut limited = file.take((max_bytes as u64).saturating_add(1));
-            if let Err(err) = limited.read_to_end(&mut buf) {
-                return Ok(Err(format!("Unable to read '{}': {}", rel, err)));
-            }
-            if buf.len() > max_bytes {
-                return Ok(Err(format!(
-                    "Access denied: '{}' exceeds sandbox read limit ({} bytes)",
-                    rel, max_bytes
-                )));
-            }
-            match String::from_utf8(buf) {
-                Ok(contents) => Ok(Ok(contents)),
-                Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", rel, err))),
-            }
+            },
+        )
+        .on_effect::<DirWriteBytes, Result<(), String>, _>(|DirWriteBytes { dir, path, data }| {
+            let cap = match host_os::downcast_dir_cap(&dir) {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(host_os::write_jailed_bytes(cap, &path, data.0.as_slice()))
+        })
+        .on_effect::<DirLstat, Result<FsStat, String>, _>(|DirLstat { dir, path }| {
+            let cap = match host_os::downcast_dir_cap(&dir) {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(host_os::lstat_jailed(&cap.root, &path))
+        })
+        .on_effect::<DirList, Result<Vec<String>, String>, _>(|DirList { dir, path }| {
+            let cap = match host_os::downcast_dir_cap(&dir) {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(host_os::list_jailed_dir(&cap.root, &path))
+        })
+        .on_effect::<DirMkdir, Result<(), String>, _>(|DirMkdir { dir, path, mode }| {
+            let cap = match host_os::downcast_dir_cap(&dir) {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(host_os::mkdir_jailed(cap, &path, mode))
+        })
+        .on_effect::<DirChmod, Result<(), String>, _>(|DirChmod { dir, path, mode }| {
+            let cap = match host_os::downcast_dir_cap(&dir) {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(host_os::chmod_jailed(cap, &path, mode))
+        })
+        .on_effect::<DirRemove, Result<(), String>, _>(|DirRemove { dir, path }| {
+            let cap = match host_os::downcast_dir_cap(&dir) {
+                Ok(c) => c,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(host_os::remove_jailed(cap, &path))
+        })
+    }
+
+    /// Binds a jailed read-only directory capability (`Dir-Cap`) as lexical
+    /// global `name` and enables `Dir-*` effects (all mutating operations fail
+    /// closed on read-only handles).
+    #[cfg(feature = "std")]
+    pub fn with_ro_dir(self, name: impl Into<String>, root_dir: impl AsRef<Path>) -> Self {
+        self.with_ro_dir_max_bytes(name, root_dir, SANDBOX_MAX_READ_BYTES)
+    }
+
+    /// Like [`Host::with_ro_dir`], with an explicit per-file read byte limit.
+    #[cfg(feature = "std")]
+    pub fn with_ro_dir_max_bytes(
+        self,
+        name: impl Into<String>,
+        root_dir: impl AsRef<Path>,
+        max_read_bytes: usize,
+    ) -> Self {
+        let cap = JailedDirCap::read_only(root_dir.as_ref().to_path_buf(), max_read_bytes);
+        self.with_user_data(name, cap).with_dir_cap_handlers()
+    }
+
+    /// Binds a jailed read-write directory capability (`Dir-Cap`) as lexical
+    /// global `name` and enables `Dir-*` effects.
+    #[cfg(feature = "std")]
+    pub fn with_rw_dir(self, name: impl Into<String>, root_dir: impl AsRef<Path>) -> Self {
+        self.with_rw_dir_max_bytes(
+            name,
+            root_dir,
+            SANDBOX_MAX_READ_BYTES,
+            SANDBOX_MAX_READ_BYTES,
+        )
+    }
+
+    /// Like [`Host::with_rw_dir`], with explicit per-file read and write byte limits.
+    #[cfg(feature = "std")]
+    pub fn with_rw_dir_max_bytes(
+        self,
+        name: impl Into<String>,
+        root_dir: impl AsRef<Path>,
+        max_read_bytes: usize,
+        max_write_bytes: usize,
+    ) -> Self {
+        let cap = JailedDirCap::read_write(
+            root_dir.as_ref().to_path_buf(),
+            max_read_bytes,
+            max_write_bytes,
+        );
+        self.with_user_data(name, cap).with_dir_cap_handlers()
+    }
+
+    /// Grants OS CSPRNG bytes (`effect Csprng-Bytes`, `Int -> Result Bytes String`),
+    /// backed by verified character device `/dev/urandom` on Unix and bounded
+    /// to 64 KiB per call. Strictly separate from deterministic SplitMix64 `Random`.
+    #[cfg(feature = "std")]
+    pub fn with_csprng(self) -> Self {
+        self.on_effect::<CsprngBytes, Result<crate::common::data::Bytes, String>, _>(
+            |CsprngBytes(n)| Ok(host_os::read_os_csprng_bytes(n)),
+        )
+    }
+
+    /// Grants fork-free process identity queries (`Os-Uid` returning
+    /// `{ uid, euid }` and `Os-Umask` returning octal umask bits).
+    #[cfg(feature = "std")]
+    pub fn with_os_uid(self) -> Self {
+        self.on_effect::<OsUid, Result<OsUidInfo, String>, _>(|OsUid(())| {
+            Ok(host_os::current_os_uid())
+        })
+        .on_effect::<OsUmask, Result<i64, String>, _>(|OsUmask(())| {
+            Ok(host_os::current_os_umask())
+        })
+    }
+
+    /// Grants deterministic fixed `Os-Uid` and `Os-Umask` values for testing
+    /// non-root refusal logic offline.
+    pub fn with_fixed_uid(self, uid: i64, euid: i64, umask: i64) -> Self {
+        self.on_effect::<OsUid, Result<OsUidInfo, String>, _>(move |OsUid(())| {
+            Ok(Ok(OsUidInfo { uid, euid }))
+        })
+        .on_effect::<OsUmask, Result<i64, String>, _>(move |OsUmask(())| Ok(Ok(umask)))
+    }
+
+    /// Grants atomic `0o700` temporary directory creation (`Fs-Mktemp-Dir`)
+    /// strictly confined under `base_dir`, returning `{ path, dir }` with a
+    /// live jailed read-write `Dir-Cap` handle.
+    #[cfg(feature = "std")]
+    pub fn with_mktemp_dir(self, base_dir: impl AsRef<Path>) -> Self {
+        let base = base_dir.as_ref().to_path_buf();
+        self.on_effect::<FsMktempDir, Result<MktempDirResult, String>, _>(
+            move |FsMktempDir(prefix)| {
+                Ok(host_os::create_mktemp_dir(
+                    &base,
+                    &prefix,
+                    SANDBOX_MAX_READ_BYTES,
+                    SANDBOX_MAX_READ_BYTES,
+                ))
+            },
+        )
+        .with_dir_cap_handlers()
+    }
+
+    /// Explicitly forbids `Exec-Shell` (`qx`/`qqx`), failing closed even if
+    /// another builder previously enabled shell execution.
+    #[cfg(feature = "std")]
+    pub fn with_forbid_shell(self) -> Self {
+        self.on_effect::<ExecShell, String, _>(|_| {
+            Err("Exec-Shell is explicitly forbidden by host policy".to_string())
+        })
+    }
+
+    /// Explicitly forbids all TCP network effects (`Tcp-Open`, `Tcp-Write`,
+    /// `Tcp-Try-Read`, `Tcp-Close`), failing closed even if another builder
+    /// previously enabled TCP access.
+    #[cfg(feature = "std")]
+    pub fn with_forbid_net(self) -> Self {
+        self.on_effect::<TcpOpen, Result<crate::common::data::UserDataHandle, String>, _>(|_| {
+            Err("Network access (Tcp-Open) is explicitly forbidden by host policy".to_string())
+        })
+        .on_effect::<TcpWrite, Result<i64, String>, _>(|_| {
+            Err("Network access (Tcp-Write) is explicitly forbidden by host policy".to_string())
+        })
+        .on_effect::<TcpTryRead, Data, _>(|_| {
+            Err("Network access (Tcp-Try-Read) is explicitly forbidden by host policy".to_string())
+        })
+        .on_effect::<TcpClose, (), _>(|_| {
+            Err("Network access (Tcp-Close) is explicitly forbidden by host policy".to_string())
         })
     }
 
@@ -1207,15 +1426,17 @@ impl<'a> Host<'a> {
         self
     }
 
-    /// Grants subprocess shell (`Exec-Shell`, backing `qx{...}` / `qqx{...}`)
-    /// and structured argv (`Exec`) execution capabilities on `std` hosts.
-    /// Never enabled by default on `Host::new()` or `Host::sandbox()`.
+    /// Grants subprocess shell (`Exec-Shell`, backing `qx{...}` / `qqx{...}`),
+    /// structured argv (`Exec`), and shell-free `Exec-Proc` execution
+    /// capabilities on `std` hosts. Never enabled by default on `Host::new()`
+    /// or `Host::sandbox()`.
     #[cfg(feature = "std")]
     pub fn with_shell(self) -> Self {
         use std::process::Command;
 
         let pol_shell = Arc::clone(&self.exec_policy);
         let pol_exec = Arc::clone(&self.exec_policy);
+        let pol_proc = Arc::clone(&self.exec_policy);
 
         self.on_effect::<ExecShell, String, _>(move |ExecShell(cmd)| {
             let policy = pol_shell.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1244,10 +1465,23 @@ impl<'a> Host<'a> {
                 policy.timeout,
             )
         })
+        .on_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(move |req| {
+            let policy = pol_proc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Ok(exec_proc_with_policy(req, None, &policy))
+        })
     }
 
-    /// Grants structured argv subprocess execution (`Exec [prog, ...]`) strictly
-    /// restricted to executable names in `allowed_programs` (zero `/bin/sh`).
+    /// Grants structured shell-free subprocess execution (`Exec` and
+    /// `Exec-Proc`) strictly restricted to executable names in
+    /// `allowed_programs` (zero `/bin/sh -c`; `Exec-Shell` remains forbidden).
+    ///
+    /// For `Exec-Proc`:
+    /// - `env: Some map` clears the environment (`env_clear`) and passes only
+    ///   `map`.
+    /// - `env: None` applies the host `ExecEnvPolicy` when configured via
+    ///   `with_exec_env_allowlist` / `with_exec_env_map`, or clears the
+    ///   environment (`env_clear`) by default so ambient host secrets are never
+    ///   inherited accidentally.
     #[cfg(feature = "std")]
     pub fn with_exec_allowlist<I, S>(self, allowed_programs: I) -> Self
     where
@@ -1257,7 +1491,9 @@ impl<'a> Host<'a> {
         use std::process::Command;
 
         let allow: BTreeSet<String> = allowed_programs.into_iter().map(Into::into).collect();
+        let allow_proc = allow.clone();
         let pol_exec = Arc::clone(&self.exec_policy);
+        let pol_proc = Arc::clone(&self.exec_policy);
         self.on_effect::<Exec, String, _>(move |Exec(argv)| {
             let Some((prog, args)) = argv.split_first() else {
                 return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
@@ -1279,6 +1515,21 @@ impl<'a> Host<'a> {
                 policy.timeout,
             )
         })
+        .on_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(move |req| {
+            let policy = pol_proc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Ok(exec_proc_with_policy(req, Some(&allow_proc), &policy))
+        })
+    }
+
+    /// Alias for [`Host::with_exec_allowlist`] highlighting structured
+    /// shell-free `Exec-Proc` capability granting with `Exec-Shell` forbidden.
+    #[cfg(feature = "std")]
+    pub fn with_exec_proc_allowlist<I, S>(self, allowed_programs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.with_exec_allowlist(allowed_programs).with_forbid_shell()
     }
 
     /// Registers a typed O(1)-dispatched handler for an algebraic effect `E`

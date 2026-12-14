@@ -1,0 +1,854 @@
+//! Hardened `#![forbid(unsafe_code)]`, zero-external-dependency OS,
+//! filesystem, CSPRNG, and jailed directory-capability primitives backing
+//! [`crate::host::Host`].
+//!
+//! Security properties enforced without `unsafe`:
+//! - Component-by-component ancestor traversal with `fs::symlink_metadata` so
+//!   absolute paths, `..`, NUL bytes, and intermediate symlinks are rejected
+//!   before opening any file or directory.
+//! - Kernel `O_NOFOLLOW | O_NONBLOCK` flags via `OpenOptionsExt::custom_flags`
+//!   so a concurrent symlink swap fails with `ELOOP` and a race-injected FIFO
+//!   never hangs `open(2)`.
+//! - Post-open `(dev, ino)` identity verification and bounded `Read::take`
+//!   caps on all file reads.
+//! - Atomic symlink-safe `write_bytes` via sibling `create_new` + `0o600` +
+//!   `O_NOFOLLOW` temp file followed by destination re-check and `rename`.
+//! - Atomic `0o700` temporary directory creation via `DirBuilderExt::mode`
+//!   with 128-bit OS CSPRNG suffixes from verified char-device `/dev/urandom`.
+//! - Fork-free Linux `/proc/self/status` `uid`/`euid`/`umask` inspection.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+};
+
+use crate::{
+    common::data::{Bytes, UserDataHandle},
+    kernel::{FsEntryKind, FsStat, MktempDirResult, OsUidInfo},
+};
+
+/// Maximum bytes readable in a single `Csprng-Bytes` invocation (64 KiB).
+pub const MAX_CSPRNG_BYTES: usize = 64 * 1024;
+
+/// Maximum `Fs-Mktemp-Dir` collision retry attempts.
+const MAX_MKTEMP_ATTEMPTS: usize = 8;
+
+/// Platform-accurate `O_NOFOLLOW` constant for `OpenOptionsExt::custom_flags`
+/// (verified by unit test `o_nofollow_rejects_symlinks_without_following`).
+#[cfg(unix)]
+pub(crate) fn platform_o_nofollow() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0x0000_8000 // 0o100000 on Linux ARM/AArch64
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "powerpc", target_arch = "powerpc64")
+    ))]
+    {
+        0x0001_0000 // 0o200000 on Linux PowerPC
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "mips",
+            target_arch = "mips64"
+        )
+    ))]
+    {
+        0x0002_0000 // 0o400000 on Linux x86_64/x86/riscv/s390x/loongarch/mips
+    }
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64"
+            )
+        ),
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    )))]
+    {
+        0
+    }
+}
+
+/// Platform-accurate `O_NONBLOCK` constant so `open(2)` never hangs on FIFOs.
+#[cfg(unix)]
+pub(crate) fn platform_o_nonblock() -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "loongarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        0x0000_0800
+    }
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "loongarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x"
+            )
+        ),
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    )))]
+    {
+        0
+    }
+}
+
+/// Opaque jailed directory capability handle stored inside [`UserDataHandle`].
+///
+/// Separate read-only (`Read-Dir`) and read-write (`Write-Dir`) capabilities
+/// structurally enforce least privilege across `Dir-*` effects.
+#[derive(Debug, Clone)]
+pub struct JailedDirCap {
+    pub(crate) root: PathBuf,
+    pub(crate) writable: bool,
+    pub(crate) max_read_bytes: usize,
+    pub(crate) max_write_bytes: usize,
+}
+
+impl JailedDirCap {
+    pub fn read_only(root: PathBuf, max_read_bytes: usize) -> Self {
+        JailedDirCap {
+            root,
+            writable: false,
+            max_read_bytes,
+            max_write_bytes: 0,
+        }
+    }
+
+    pub fn read_write(root: PathBuf, max_read_bytes: usize, max_write_bytes: usize) -> Self {
+        JailedDirCap {
+            root,
+            writable: true,
+            max_read_bytes,
+            max_write_bytes,
+        }
+    }
+}
+
+/// Validates `rel` as a safe relative path strictly inside `root` and walks
+/// every ancestor component with `symlink_metadata`, rejecting NUL bytes,
+/// absolute paths, `..`, and any intermediate symlink.
+///
+/// Returns `(canonical_root, target_path, is_root)`.
+fn resolve_jailed_target(
+    root: &Path,
+    rel: &str,
+    allow_root: bool,
+) -> Result<(PathBuf, PathBuf, bool), String> {
+    if rel.bytes().any(|b| b == 0) {
+        return Err("Access denied: path contains NUL byte".to_string());
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() || rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(format!(
+            "Access denied: absolute path '{}' is not permitted in sandbox",
+            rel
+        ));
+    }
+    let canonical_root =
+        fs::canonicalize(root).map_err(|err| format!("Invalid sandbox root: {}", err))?;
+    let root_meta = fs::symlink_metadata(&canonical_root)
+        .map_err(|err| format!("Unable to inspect sandbox root: {}", err))?;
+    if !root_meta.file_type().is_dir() {
+        return Err("Invalid sandbox root: not a directory".to_string());
+    }
+
+    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => components.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Access denied: '{}' escapes sandbox root via disallowed path component",
+                    rel
+                ));
+            }
+        }
+    }
+
+    if components.is_empty() {
+        if allow_root {
+            return Ok((canonical_root.clone(), canonical_root, true));
+        }
+        return Err("Access denied: empty relative path".to_string());
+    }
+
+    // Walk every ancestor component strictly without following symlinks.
+    let mut cur = canonical_root.clone();
+    let last_idx = components.len() - 1;
+    for seg in &components[..last_idx] {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|err| format!("Unable to traverse '{}': {}", rel, err))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Access denied: '{}' traverses symlink ancestor",
+                rel
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "Access denied: '{}' has non-directory ancestor",
+                rel
+            ));
+        }
+    }
+
+    cur.push(components[last_idx]);
+    Ok((canonical_root, cur, false))
+}
+
+/// Classifies `fs::Metadata` (from `symlink_metadata`) into exact POSIX
+/// [`FsStat`] without ever following symlinks.
+pub(crate) fn metadata_to_fs_stat(meta: &fs::Metadata) -> FsStat {
+    let ft = meta.file_type();
+    #[cfg(unix)]
+    let (kind, mode) = {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let kind = if ft.is_symlink() {
+            FsEntryKind::Symlink
+        } else if ft.is_fifo() {
+            FsEntryKind::Fifo
+        } else if ft.is_socket() {
+            FsEntryKind::Socket
+        } else if ft.is_char_device() {
+            FsEntryKind::CharDev
+        } else if ft.is_block_device() {
+            FsEntryKind::BlockDev
+        } else if ft.is_dir() {
+            FsEntryKind::Dir
+        } else if ft.is_file() {
+            FsEntryKind::File
+        } else {
+            FsEntryKind::Other
+        };
+        (kind, (meta.mode() & 0o7777) as i64)
+    };
+    #[cfg(not(unix))]
+    let (kind, mode) = {
+        let kind = if ft.is_symlink() {
+            FsEntryKind::Symlink
+        } else if ft.is_dir() {
+            FsEntryKind::Dir
+        } else if ft.is_file() {
+            FsEntryKind::File
+        } else {
+            FsEntryKind::Other
+        };
+        (kind, if meta.permissions().readonly() { 0o444 } else { 0o644 })
+    };
+    FsStat {
+        kind,
+        mode,
+        size: meta.len().min(i64::MAX as u64) as i64,
+    }
+}
+
+/// Performs jailed `lstat` on `rel` inside `root` without following the final
+/// component (while rejecting any intermediate symlink traversal).
+pub(crate) fn lstat_jailed(root: &Path, rel: &str) -> Result<FsStat, String> {
+    let (_, target, _) = resolve_jailed_target(root, rel, true)?;
+    let meta = fs::symlink_metadata(&target)
+        .map_err(|err| format!("Unable to lstat '{}': {}", rel, err))?;
+    Ok(metadata_to_fs_stat(&meta))
+}
+
+/// Opens and reads raw bytes of a regular file jailed inside `root`, rejecting
+/// symlinks, FIFOs, sockets, devices, directories, ancestor-symlink escapes,
+/// and oversized files (`> max_bytes`).
+pub(crate) fn read_jailed_bytes(
+    root: &Path,
+    rel: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let (canonical_root, target, _) = resolve_jailed_target(root, rel, false)?;
+
+    // Pre-check file type without following symlinks so FIFOs, symlinks,
+    // sockets, and devices fail immediately before `open(2)`.
+    let pre_meta = fs::symlink_metadata(&target)
+        .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(format!("Access denied: '{}' is a symlink", rel));
+    }
+    if !pre_meta.file_type().is_file() {
+        return Err(format!("Access denied: '{}' is not a regular file", rel));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(platform_o_nofollow() | platform_o_nonblock());
+    }
+    let file = opts
+        .open(&target)
+        .map_err(|err| format!("Unable to open '{}': {}", rel, err))?;
+
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
+    if !meta.is_file() {
+        return Err(format!("Access denied: '{}' is not a regular file", rel));
+    }
+
+    // Re-verify canonical containment and inode stability post-open.
+    let post_canonical = fs::canonicalize(&target)
+        .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
+    if !post_canonical.starts_with(&canonical_root) {
+        return Err(format!("Access denied: '{}' escapes sandbox root", rel));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let path_meta = fs::symlink_metadata(&post_canonical)
+            .map_err(|err| format!("Unable to verify '{}': {}", rel, err))?;
+        if path_meta.file_type().is_symlink()
+            || path_meta.dev() != meta.dev()
+            || path_meta.ino() != meta.ino()
+        {
+            return Err(format!(
+                "Access denied: '{}' changed concurrently while opening",
+                rel
+            ));
+        }
+    }
+
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "Access denied: '{}' exceeds sandbox read limit ({} > {} bytes)",
+            rel,
+            meta.len(),
+            max_bytes
+        ));
+    }
+
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("Unable to read '{}': {}", rel, err))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "Access denied: '{}' exceeds sandbox read limit ({} bytes)",
+            rel, max_bytes
+        ));
+    }
+    Ok(buf)
+}
+
+/// Lists sorted directory entry names inside a jailed directory without
+/// following symlinks.
+pub(crate) fn list_jailed_dir(root: &Path, rel: &str) -> Result<Vec<String>, String> {
+    let (_, target, _) = resolve_jailed_target(root, rel, true)?;
+    let meta = fs::symlink_metadata(&target)
+        .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!("Access denied: '{}' is not a real directory", rel));
+    }
+    let mut names = Vec::new();
+    let entries = fs::read_dir(&target)
+        .map_err(|err| format!("Unable to list '{}': {}", rel, err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("Unable to read dir entry in '{}': {}", rel, err))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Atomically writes `data` to `rel` inside a writable jailed directory using
+/// a `0o600` + `create_new` + `O_NOFOLLOW` sibling temp file and `rename`,
+/// refusing symlinks, directories, FIFOs, and oversized payloads.
+pub(crate) fn write_jailed_bytes(cap: &JailedDirCap, rel: &str, data: &[u8]) -> Result<(), String> {
+    if !cap.writable {
+        return Err("Permission denied: directory capability is read-only".to_string());
+    }
+    if data.len() > cap.max_write_bytes {
+        return Err(format!(
+            "Access denied: write payload exceeds sandbox write limit ({} > {} bytes)",
+            data.len(),
+            cap.max_write_bytes
+        ));
+    }
+    let (_, target, _) = resolve_jailed_target(&cap.root, rel, false)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("Invalid destination path '{}'", rel))?;
+
+    // Reject existing symlinks, directories, FIFOs, sockets, or devices.
+    if let Ok(existing) = fs::symlink_metadata(&target) {
+        if existing.file_type().is_symlink() || !existing.file_type().is_file() {
+            return Err(format!(
+                "Access denied: destination '{}' is not a regular file",
+                rel
+            ));
+        }
+    }
+
+    let suffix = random_hex_suffix(12)?;
+    let tmp_path = parent.join(format!(".kk-tmp-{}", suffix));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(platform_o_nofollow());
+    }
+
+    let mut tmp = opts
+        .open(&tmp_path)
+        .map_err(|err| format!("Unable to create temp file for '{}': {}", rel, err))?;
+    if let Err(err) = tmp.write_all(data).and_then(|()| tmp.flush()) {
+        drop(tmp);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Unable to write '{}': {}", rel, err));
+    }
+    drop(tmp);
+
+    // Re-check destination before rename so a concurrent symlink swap is rejected.
+    if let Ok(existing) = fs::symlink_metadata(&target) {
+        if existing.file_type().is_symlink() || !existing.file_type().is_file() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Access denied: destination '{}' changed into non-regular file",
+                rel
+            ));
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Unable to commit write to '{}': {}", rel, err));
+    }
+    Ok(())
+}
+
+/// Creates a directory inside a writable jailed directory with an atomic POSIX
+/// creation mode (`0..=0o7777`).
+pub(crate) fn mkdir_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(), String> {
+    if !cap.writable {
+        return Err("Permission denied: directory capability is read-only".to_string());
+    }
+    if !(0..=0o7777).contains(&mode) {
+        return Err(format!(
+            "Invalid POSIX mode {} (expected 0..=0o7777)",
+            mode
+        ));
+    }
+    let (_, target, _) = resolve_jailed_target(&cap.root, rel, false)?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(mode as u32);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    builder
+        .create(&target)
+        .map_err(|err| format!("Unable to create directory '{}': {}", rel, err))
+}
+
+/// Applies POSIX mode bits (`0..=0o7777`) to a non-symlink file or directory
+/// inside a writable jailed directory.
+pub(crate) fn chmod_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(), String> {
+    if !cap.writable {
+        return Err("Permission denied: directory capability is read-only".to_string());
+    }
+    if !(0..=0o7777).contains(&mode) {
+        return Err(format!(
+            "Invalid POSIX mode {} (expected 0..=0o7777)",
+            mode
+        ));
+    }
+    let (_, target, _) = resolve_jailed_target(&cap.root, rel, true)?;
+    let meta = fs::symlink_metadata(&target)
+        .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Access denied: refusing to chmod symlink '{}'",
+            rel
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(mode as u32);
+        fs::set_permissions(&target, perms)
+            .map_err(|err| format!("Unable to chmod '{}': {}", rel, err))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = meta.permissions();
+        perms.set_readonly((mode & 0o222) == 0);
+        fs::set_permissions(&target, perms)
+            .map_err(|err| format!("Unable to chmod '{}': {}", rel, err))
+    }
+}
+
+/// Removes a single file, symlink, or empty directory inside a writable jailed
+/// directory (never removes the jail root itself and never recurses).
+pub(crate) fn remove_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), String> {
+    if !cap.writable {
+        return Err("Permission denied: directory capability is read-only".to_string());
+    }
+    let (_, target, is_root) = resolve_jailed_target(&cap.root, rel, false)?;
+    if is_root {
+        return Err("Access denied: cannot remove directory capability root".to_string());
+    }
+    let meta = fs::symlink_metadata(&target)
+        .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir(&target)
+            .map_err(|err| format!("Unable to remove directory '{}': {}", rel, err))
+    } else {
+        fs::remove_file(&target)
+            .map_err(|err| format!("Unable to remove '{}': {}", rel, err))
+    }
+}
+
+/// Atomically creates a `0o700` temporary directory under `base_dir` using
+/// 128-bit OS CSPRNG hex suffixes and returns both its path and a jailed
+/// read-write [`JailedDirCap`] handle.
+pub(crate) fn create_mktemp_dir(
+    base_dir: &Path,
+    prefix: &str,
+    max_read_bytes: usize,
+    max_write_bytes: usize,
+) -> Result<MktempDirResult, String> {
+    if prefix.is_empty()
+        || prefix.len() > 32
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(
+            "Invalid mktemp-dir prefix: must be 1..=32 ASCII `[A-Za-z0-9_-]` characters"
+                .to_string(),
+        );
+    }
+    let canonical_base =
+        fs::canonicalize(base_dir).map_err(|err| format!("Invalid mktemp base dir: {}", err))?;
+    let base_meta = fs::symlink_metadata(&canonical_base)
+        .map_err(|err| format!("Unable to inspect mktemp base dir: {}", err))?;
+    if !base_meta.file_type().is_dir() {
+        return Err("Invalid mktemp base dir: not a directory".to_string());
+    }
+
+    for _ in 0..MAX_MKTEMP_ATTEMPTS {
+        let suffix = random_hex_suffix(16)?;
+        let candidate = canonical_base.join(format!("{}-{}", prefix, suffix));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                // Explicitly enforce `0o700` regardless of ambient process umask.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))
+                        .map_err(|err| format!("Unable to set 0700 mode on temp dir: {}", err))?;
+                }
+                let path_str = candidate.to_string_lossy().into_owned();
+                let cap = JailedDirCap::read_write(candidate, max_read_bytes, max_write_bytes);
+                return Ok(MktempDirResult {
+                    path: path_str,
+                    dir: UserDataHandle::new(cap),
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Unable to create temporary directory under '{}': {}",
+                    canonical_base.display(),
+                    err
+                ));
+            }
+        }
+    }
+    Err("Exhausted collision retries creating temporary directory".to_string())
+}
+
+/// Reads `count` cryptographically secure random bytes from the OS kernel
+/// CSPRNG (`/dev/urandom` on Unix, verified via `symlink_metadata` to be a
+/// genuine character device opened with `O_NOFOLLOW`), strictly bounded by
+/// [`MAX_CSPRNG_BYTES`].
+pub fn read_os_csprng_bytes(count: i64) -> Result<Bytes, String> {
+    if count < 0 {
+        return Err("Csprng-Bytes count must be non-negative".to_string());
+    }
+    let n = count as usize;
+    if n > MAX_CSPRNG_BYTES {
+        return Err(format!(
+            "Csprng-Bytes count {} exceeds maximum per-call limit ({})",
+            n, MAX_CSPRNG_BYTES
+        ));
+    }
+    if n == 0 {
+        return Ok(Bytes(Vec::new()));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        let dev = Path::new("/dev/urandom");
+        let meta = fs::symlink_metadata(dev)
+            .map_err(|err| format!("Unable to inspect /dev/urandom: {}", err))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_char_device() {
+            return Err("Refusing to read CSPRNG: /dev/urandom is not a character device".to_string());
+        }
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(platform_o_nofollow())
+            .open(dev)
+            .map_err(|err| format!("Unable to open /dev/urandom: {}", err))?;
+        let post_meta = f
+            .metadata()
+            .map_err(|err| format!("Unable to inspect opened /dev/urandom: {}", err))?;
+        if !post_meta.file_type().is_char_device() {
+            return Err("Refusing to read CSPRNG: opened /dev/urandom is not a character device".to_string());
+        }
+        let mut buf = vec![0u8; n];
+        f.read_exact(&mut buf)
+            .map_err(|err| format!("Unable to read from /dev/urandom: {}", err))?;
+        Ok(Bytes(buf))
+    }
+
+    #[cfg(not(unix))]
+    {
+        Err("OS CSPRNG device is unavailable on this platform without a custom host handler".to_string())
+    }
+}
+
+fn random_hex_suffix(num_bytes: usize) -> Result<String, String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let raw = read_os_csprng_bytes(num_bytes as i64)?;
+    let mut out = String::with_capacity(num_bytes * 2);
+    for &b in raw.0.iter() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+/// Queries the current process real and effective user IDs (`uid`, `euid`)
+/// without spawning any external subprocess (reading `/proc/self/status` on
+/// Linux with zero `unsafe`).
+pub fn current_os_uid() -> Result<OsUidInfo, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string("/proc/self/status")
+            .map_err(|err| format!("Unable to read /proc/self/status: {}", err))?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut parts = rest.split_whitespace();
+                let real = parts
+                    .next()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or_else(|| "Malformed Uid line in /proc/self/status".to_string())?;
+                let eff = parts
+                    .next()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or_else(|| "Malformed effective Uid in /proc/self/status".to_string())?;
+                return Ok(OsUidInfo {
+                    uid: real,
+                    euid: eff,
+                });
+            }
+        }
+        Err("Missing Uid entry in /proc/self/status".to_string())
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command;
+
+        // Prefer zero-fork procfs when mounted (e.g. FreeBSD with procfs).
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            let u = meta.uid() as i64;
+            return Ok(OsUidInfo { uid: u, euid: u });
+        }
+        // Shell-free direct execve fallback on BSD/macOS when procfs is absent.
+        let parse_id = |flag: &str| -> Result<i64, String> {
+            let out = Command::new("/usr/bin/id")
+                .arg(flag)
+                .env_clear()
+                .output()
+                .map_err(|err| format!("Unable to query uid via /usr/bin/id {}: {}", flag, err))?;
+            if !out.status.success() {
+                return Err(format!("/usr/bin/id {} exited with non-zero status", flag));
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("Malformed numeric output from /usr/bin/id {}", flag))
+        };
+        let real = parse_id("-ru")?;
+        let eff = parse_id("-u")?;
+        Ok(OsUidInfo {
+            uid: real,
+            euid: eff,
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        Err("Os-Uid is only available on Unix platforms".to_string())
+    }
+}
+
+/// Queries the current process `umask` value (octal bits, e.g. `0o022`) without
+/// mutating global process state or invoking `unsafe` (Linux `/proc/self/status`).
+pub fn current_os_umask() -> Result<i64, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string("/proc/self/status")
+            .map_err(|err| format!("Unable to read /proc/self/status: {}", err))?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Umask:") {
+                let trimmed = rest.trim();
+                let val = i64::from_str_radix(trimmed, 8)
+                    .map_err(|_| format!("Malformed Umask value '{}' in /proc/self/status", trimmed))?;
+                return Ok(val);
+            }
+        }
+        Err("Missing Umask entry in /proc/self/status".to_string())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Os-Umask requires Linux /proc/self/status or a host-provided Os-Umask handler on this OS".to_string())
+    }
+}
+
+/// Extracts a [`JailedDirCap`] from a script-supplied [`UserDataHandle`].
+pub(crate) fn downcast_dir_cap(handle: &UserDataHandle) -> Result<&JailedDirCap, String> {
+    handle
+        .downcast_ref::<JailedDirCap>()
+        .ok_or_else(|| "Invalid directory capability handle (expected Dir-Cap)".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn o_nofollow_rejects_symlinks_without_following() {
+        use std::os::unix::fs::{symlink, OpenOptionsExt};
+
+        let base = std::env::temp_dir().join(format!("kk_onofollow_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let real = base.join("real.txt");
+        let link = base.join("link.txt");
+        fs::write(&real, b"secret").unwrap();
+        symlink(&real, &link).unwrap();
+
+        let err = OpenOptions::new()
+            .read(true)
+            .custom_flags(platform_o_nofollow() | platform_o_nonblock())
+            .open(&link)
+            .expect_err("O_NOFOLLOW must reject symlink at kernel level");
+        assert!(
+            err.raw_os_error().is_some(),
+            "expected OS ELOOP error, got: {}",
+            err
+        );
+
+        let st = lstat_jailed(&base, "link.txt").unwrap();
+        assert_eq!(st.kind, FsEntryKind::Symlink);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_uid_umask_and_csprng_work_without_forks() {
+        let u = current_os_uid().unwrap();
+        assert!(u.uid >= 0 && u.euid >= 0);
+        let um = current_os_umask().unwrap();
+        assert!((0..=0o777).contains(&um));
+        let b1 = read_os_csprng_bytes(16).unwrap();
+        let b2 = read_os_csprng_bytes(16).unwrap();
+        assert_eq!(b1.0.len(), 16);
+        assert_eq!(b2.0.len(), 16);
+        assert_ne!(b1, b2);
+    }
+}

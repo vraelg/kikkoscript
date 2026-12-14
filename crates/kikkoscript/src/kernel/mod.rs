@@ -1,14 +1,14 @@
 //! Core algebraic effects and reusable host handlers for KikkoScript.
 
-use alloc::string::String;
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 #[cfg(feature = "std")]
 use alloc::format;
 #[cfg(feature = "std")]
 use std::io;
 
-use kikkoscript_derive::Effect;
+use kikkoscript_derive::{Effect, Inject};
 
-use crate::common::data::{Data, UserDataHandle};
+use crate::common::data::{Bytes, Data, UserDataHandle};
 #[cfg(feature = "std")]
 use crate::common::effect::Effect as RaisedEffect;
 
@@ -111,7 +111,188 @@ pub struct ExecShell(pub String);
 /// Capability-gated structured argv subprocess effect (`effect Exec`; takes
 /// `[program, arg1, arg2, ...]`, bypassing `/bin/sh` completely).
 #[derive(Effect, Debug, Clone, PartialEq)]
-pub struct Exec(pub alloc::vec::Vec<String>);
+pub struct Exec(pub Vec<String>);
+
+/// Structured shell-free subprocess invocation (`effect Exec-Proc`; bypasses
+/// `/bin/sh -c` completely with explicit `argv`, optional `cwd`, raw `Bytes`
+/// `stdin`, and explicit clean `env`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Exec-Proc")]
+pub struct ExecProc {
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub stdin: Bytes,
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+/// Captured structured output returned as `Ok Proc-Output` by `Exec-Proc`
+/// (including non-zero exit codes so callers can inspect `exit-code` directly).
+#[derive(Inject, Debug, Clone, PartialEq)]
+pub struct ProcOutput {
+    pub stdout: Bytes,
+    pub stderr: Bytes,
+    pub exit_code: i64,
+}
+
+/// Structured failure ADT returned as `Err Proc-Error` by `Exec-Proc`.
+#[derive(Inject, Debug, Clone, PartialEq)]
+pub enum ProcError {
+    #[inject(name = "Proc-Denied")]
+    Denied(String),
+    #[inject(name = "Proc-Spawn-Failed")]
+    SpawnFailed(String),
+    #[inject(name = "Proc-Timeout")]
+    Timeout(String),
+    #[inject(name = "Proc-Output-Limit")]
+    OutputLimit(String),
+    #[inject(name = "Proc-Io-Error")]
+    IoError(String),
+}
+
+/// Sandboxed raw binary file read capability (`effect Read-Bytes`; returns
+/// `Result Bytes String` without rejecting non-UTF-8 files).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Read-Bytes")]
+pub struct ReadBytes(pub String);
+
+/// Exact POSIX filesystem entry kind returned by `Fs-Lstat` and `Dir-Lstat`
+/// without following symlinks.
+#[derive(Inject, Debug, Clone, PartialEq, Eq)]
+pub enum FsEntryKind {
+    #[inject(name = "Fs-File")]
+    File,
+    #[inject(name = "Fs-Dir")]
+    Dir,
+    #[inject(name = "Fs-Symlink")]
+    Symlink,
+    #[inject(name = "Fs-Fifo")]
+    Fifo,
+    #[inject(name = "Fs-Socket")]
+    Socket,
+    #[inject(name = "Fs-Char-Dev")]
+    CharDev,
+    #[inject(name = "Fs-Block-Dev")]
+    BlockDev,
+    #[inject(name = "Fs-Other")]
+    Other,
+}
+
+/// Metadata record returned by `Fs-Lstat` and `Dir-Lstat` without following symlinks.
+#[derive(Inject, Debug, Clone, PartialEq, Eq)]
+pub struct FsStat {
+    pub kind: FsEntryKind,
+    pub mode: i64,
+    pub size: i64,
+}
+
+/// Sandboxed `lstat` capability (`effect Fs-Lstat`; inspects entry type and
+/// mode bits inside a jailed read root without following the final symlink).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Fs-Lstat")]
+pub struct FsLstat(pub String);
+
+/// Cryptographically secure OS random bytes capability (`effect Csprng-Bytes`;
+/// `Int -> Result Bytes String`, strictly separate from SplitMix64 `Random`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Csprng-Bytes")]
+pub struct CsprngBytes(pub i64);
+
+/// Real and effective POSIX user IDs returned by `Os-Uid`.
+#[derive(Inject, Debug, Clone, PartialEq, Eq)]
+pub struct OsUidInfo {
+    pub uid: i64,
+    pub euid: i64,
+}
+
+/// Fork-free process user ID inspection capability (`effect Os-Uid`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Os-Uid")]
+pub struct OsUid(pub ());
+
+/// Fork-free process umask inspection capability (`effect Os-Umask`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Os-Umask")]
+pub struct OsUmask(pub ());
+
+/// Atomic `0o700` temporary directory creation capability (`effect Fs-Mktemp-Dir`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Fs-Mktemp-Dir")]
+pub struct FsMktempDir(pub String);
+
+/// Return payload of `Fs-Mktemp-Dir`: created absolute path paired with a
+/// jailed read-write `Dir-Cap` handle.
+#[derive(Inject, Debug, Clone, PartialEq)]
+pub struct MktempDirResult {
+    pub path: String,
+    pub dir: UserDataHandle,
+}
+
+/// Jailed directory capability (`Dir-Cap`): read UTF-8 file inside `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Read-File")]
+pub struct DirReadFile {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+
+/// Jailed directory capability (`Dir-Cap`): read raw `Bytes` file inside `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Read-Bytes")]
+pub struct DirReadBytes {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+
+/// Jailed directory capability (`Dir-Cap`): atomically write `Bytes` inside writable `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Write-Bytes")]
+pub struct DirWriteBytes {
+    pub dir: UserDataHandle,
+    pub path: String,
+    pub data: Bytes,
+}
+
+/// Jailed directory capability (`Dir-Cap`): `lstat` entry inside `dir` without following symlinks.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Lstat")]
+pub struct DirLstat {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+
+/// Jailed directory capability (`Dir-Cap`): sorted directory listing inside `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-List")]
+pub struct DirList {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+
+/// Jailed directory capability (`Dir-Cap`): atomic-mode `mkdir` inside writable `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Mkdir")]
+pub struct DirMkdir {
+    pub dir: UserDataHandle,
+    pub path: String,
+    pub mode: i64,
+}
+
+/// Jailed directory capability (`Dir-Cap`): `chmod` non-symlink entry inside writable `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Chmod")]
+pub struct DirChmod {
+    pub dir: UserDataHandle,
+    pub path: String,
+    pub mode: i64,
+}
+
+/// Jailed directory capability (`Dir-Cap`): remove a single file, symlink, or empty dir inside writable `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Remove")]
+pub struct DirRemove {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
 
 /// Capability-gated host-backed data-parallel map effect (`effect Par-Map`),
 /// backing `std.par.{ par-map, par-filter, par-flat-map }`.
@@ -294,6 +475,182 @@ pub(crate) fn run_command_bounded_with_timeout(
             stderr.trim()
         ))
     }
+}
+
+/// Runs a structured shell-free subprocess (`Exec-Proc`) with concurrent
+/// deadlock-free `stdin` piping, bounded `stdout`/`stderr` raw byte capture,
+/// and optional wall-clock timeout. Non-zero exit codes are returned in
+/// `Ok(ProcOutput { stdout, stderr, exit_code })`.
+#[cfg(feature = "std")]
+pub(crate) fn run_proc_bounded_with_timeout(
+    cmd: &mut std::process::Command,
+    label: &str,
+    stdin_bytes: &[u8],
+    max_bytes: usize,
+    timeout: Option<std::time::Duration>,
+) -> Result<ProcOutput, ProcError> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    cmd.stdin(if stdin_bytes.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| ProcError::SpawnFailed(format!("{} failed to spawn: {}", label, err)))?;
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let limit = max_bytes as u64;
+    let truncated_flag = AtomicBool::new(false);
+    let mut timed_out = false;
+    let mut exit_status = None;
+
+    let (in_res, out_res, err_res) = std::thread::scope(|s| {
+        let in_handle = s.spawn(move || -> Result<(), io::Error> {
+            if let Some(mut p) = stdin_pipe {
+                match p.write_all(stdin_bytes) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                    Err(e) => return Err(e),
+                }
+                let _ = p.flush();
+                drop(p);
+            }
+            Ok(())
+        });
+
+        let trunc_out = &truncated_flag;
+        let out_handle = s.spawn(move || -> Result<(Vec<u8>, bool), io::Error> {
+            let mut out_buf = Vec::new();
+            let mut truncated = false;
+            if let Some(p) = stdout_pipe {
+                let mut take = p.take(limit.saturating_add(1));
+                take.read_to_end(&mut out_buf)?;
+                if out_buf.len() as u64 > limit {
+                    truncated = true;
+                    trunc_out.store(true, Ordering::Release);
+                }
+            }
+            Ok((out_buf, truncated))
+        });
+
+        let trunc_err = &truncated_flag;
+        let err_handle = s.spawn(move || -> Result<(Vec<u8>, bool), io::Error> {
+            let mut err_buf = Vec::new();
+            let mut truncated = false;
+            if let Some(p) = stderr_pipe {
+                let mut take = p.take(limit.saturating_add(1));
+                take.read_to_end(&mut err_buf)?;
+                if err_buf.len() as u64 > limit {
+                    truncated = true;
+                    trunc_err.store(true, Ordering::Release);
+                }
+            }
+            Ok((err_buf, truncated))
+        });
+
+        if let Some(dur) = timeout {
+            let deadline = Instant::now() + dur;
+            loop {
+                if truncated_flag.load(Ordering::Acquire) {
+                    let _ = child.kill();
+                    break;
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exit_status = Some(status);
+                        break;
+                    }
+                    Ok(None) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            timed_out = true;
+                            let _ = child.kill();
+                            break;
+                        }
+                        let rem = deadline.saturating_duration_since(now);
+                        std::thread::sleep(rem.min(Duration::from_millis(5)));
+                    }
+                    Err(_) => break,
+                }
+            }
+        } else {
+            loop {
+                if truncated_flag.load(Ordering::Acquire) {
+                    let _ = child.kill();
+                    break;
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exit_status = Some(status);
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let in_res = match in_handle.join() {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::other("stdin writer thread panicked")),
+        };
+        let out_res = match out_handle.join() {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::other("stdout reader thread panicked")),
+        };
+        let err_res = match err_handle.join() {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::other("stderr reader thread panicked")),
+        };
+        (in_res, out_res, err_res)
+    });
+
+    if timed_out {
+        let _ = child.wait();
+        let ms = timeout.map(|d| d.as_millis()).unwrap_or(0);
+        return Err(ProcError::Timeout(format!(
+            "{} timed out after {} ms",
+            label, ms
+        )));
+    }
+
+    in_res.map_err(|e| ProcError::IoError(format!("{} stdin write error: {}", label, e)))?;
+    let (out_buf, out_trunc) =
+        out_res.map_err(|e| ProcError::IoError(format!("{} stdout read error: {}", label, e)))?;
+    let (err_buf, err_trunc) =
+        err_res.map_err(|e| ProcError::IoError(format!("{} stderr read error: {}", label, e)))?;
+
+    if out_trunc || err_trunc {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ProcError::OutputLimit(format!(
+            "{} output exceeded maximum limit of {} bytes",
+            label, max_bytes
+        )));
+    }
+
+    let status = match exit_status {
+        Some(st) => st,
+        None => child
+            .wait()
+            .map_err(|err| ProcError::IoError(format!("{} wait error: {}", label, err)))?,
+    };
+    let exit_code = status.code().unwrap_or(-1) as i64;
+    Ok(ProcOutput {
+        stdout: Bytes(out_buf),
+        stderr: Bytes(err_buf),
+        exit_code,
+    })
 }
 
 /// Handles `Exec-Shell` (via `/bin/sh -c`) and `Exec` (direct argv, zero shell)
