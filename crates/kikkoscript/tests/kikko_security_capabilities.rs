@@ -1,11 +1,16 @@
-//! End-to-end tests for KikkoScript's security-critical host capabilities:
-//! - Shell-free `Exec-Proc` (direct argv, binary stdin/stdout/stderr, clean env, cwd, timeout)
+//! End-to-end tests for KikkoScript's security-critical host capabilities in
+//! the lazy `std.os` module:
+//! - Shell-free `std.os.exec-proc` (direct argv, binary stdin/stdout/stderr,
+//!   clean env, host env allowlist upper bound, cwd, timeout)
 //! - Explicit `with_forbid_shell` and `with_forbid_net` deny-overrides
-//! - Raw binary `Read-Bytes`, `Fs-Lstat` (file/dir/symlink/FIFO), and pure `sha256-hex`
-//! - Jailed `Dir-Cap` (`with_ro_dir` / `with_rw_dir`) with `O_NOFOLLOW`, atomic writes,
-//!   `Dir-Mkdir`, `Dir-Chmod`, `Dir-List`, and `Dir-Remove`
-//! - OS CSPRNG `Csprng-Bytes` (including deterministic record/replay)
-//! - Fork-free `Os-Uid` / `Os-Umask` and atomic `0o700` `Fs-Mktemp-Dir`
+//! - Raw binary `std.os.read-bytes`, `std.os.lstat` (file/dir/symlink/FIFO),
+//!   and pure `sha256-hex`
+//! - Jailed `Dir-Cap` (`with_ro_dir` / `with_rw_dir`) with `O_NOFOLLOW`,
+//!   atomic explicit-mode writes (`0o600`/`0o644`/`0o755`), fd-level `fchmod`,
+//!   setuid/setgid/sticky rejection, `dir-mkdir`, `dir-list`, and `dir-remove`
+//! - OS CSPRNG `std.os.csprng-bytes` (including deterministic record/replay)
+//! - Fork-free `std.os.uid` / `std.os.umask` and atomic `0o700` `std.os.mktemp-dir`
+//! - Confirms OS/FS effects stay out of `prelude.kk` unless `std.os` is referenced
 
 #![forbid(unsafe_code)]
 
@@ -52,6 +57,19 @@ fn find_program(names: &[&str]) -> Option<String> {
     None
 }
 
+#[test]
+fn os_effects_are_excluded_from_prelude_unless_std_os_is_referenced() {
+    let mut host = Host::new();
+    let err = host
+        .eval_str("Os-Uid ()")
+        .expect_err("Os-Uid must not be in default prelude without std.os");
+    assert!(
+        err.to_string().contains("Os-Uid"),
+        "expected unknown constructor/effect diagnostic for Os-Uid, got: {}",
+        err
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_proc_shell_free_argv_stdin_stderr_clean_env_cwd_timeout_and_forbid_shell() {
@@ -76,36 +94,38 @@ fn exec_proc_shell_free_argv_stdin_stderr_clean_env_cwd_timeout_and_forbid_shell
         .with_value("work-dir", canonical_workdir.to_string_lossy().into_owned());
 
     let src = r#"
+use std.os.{ exec-proc }
+
 raw = bytes-from-list [255, 0, 254, 1, 65]
-cat-res = match (Exec-Proc { argv: [cat-bin], cwd: None, stdin: raw, env: None }) {
+cat-res = match (exec-proc { argv: [cat-bin], cwd: None, stdin: raw, env: None }) {
     Ok out -> (out.exit-code, sha256-hex out.stdout, bytes-len out.stdout)
     Err _ -> (-1, "", 0)
 }
-false-code = match (Exec-Proc { argv: [false-bin], cwd: None, stdin: bytes-empty (), env: None }) {
+false-code = match (exec-proc { argv: [false-bin], cwd: None, stdin: bytes-empty (), env: None }) {
     Ok out -> out.exit-code
     Err _ -> -1
 }
-ls-err = match (Exec-Proc { argv: [ls-bin, "definitely-missing-kikko-file"], cwd: Some work-dir, stdin: bytes-empty (), env: None }) {
+ls-err = match (exec-proc { argv: [ls-bin, "definitely-missing-kikko-file"], cwd: Some work-dir, stdin: bytes-empty (), env: None }) {
     Ok out -> (out.exit-code != 0, bytes-len out.stderr > 0)
     Err _ -> (False, False)
 }
-clean-env = match (Exec-Proc { argv: [env-bin], cwd: None, stdin: bytes-empty (), env: None }) {
+clean-env = match (exec-proc { argv: [env-bin], cwd: None, stdin: bytes-empty (), env: None }) {
     Ok out -> str-trim (ok-or "BADUTF8" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 }
-explicit-env = match (Exec-Proc { argv: [env-bin], cwd: None, stdin: bytes-empty (), env: Some (map-from [("KIKKO_TOKEN", "ok-42")]) }) {
+explicit-env = match (exec-proc { argv: [env-bin], cwd: None, stdin: bytes-empty (), env: Some (map-from [("KIKKO_TOKEN", "ok-42")]) }) {
     Ok out -> str-trim (ok-or "BADUTF8" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 }
-cwd-out = match (Exec-Proc { argv: [pwd-bin], cwd: Some work-dir, stdin: bytes-empty (), env: None }) {
+cwd-out = match (exec-proc { argv: [pwd-bin], cwd: Some work-dir, stdin: bytes-empty (), env: None }) {
     Ok out -> str-trim (ok-or "BADUTF8" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 }
-denied-prog = match (Exec-Proc { argv: ["/bin/sh", "-c", "echo pwn"], cwd: None, stdin: bytes-empty (), env: None }) {
+denied-prog = match (exec-proc { argv: ["/bin/sh", "-c", "echo pwn"], cwd: None, stdin: bytes-empty (), env: None }) {
     Err (Proc-Denied _) -> True
     _ -> False
 }
-denied-env = match (Exec-Proc { argv: [env-bin], cwd: None, stdin: bytes-empty (), env: Some (map-from [("BAD=KEY", "1")]) }) {
+denied-env = match (exec-proc { argv: [env-bin], cwd: None, stdin: bytes-empty (), env: Some (map-from [("BAD=KEY", "1")]) }) {
     Err (Proc-Denied _) -> True
     _ -> False
 }
@@ -158,7 +178,8 @@ denied-env = match (Exec-Proc { argv: [env-bin], cwd: None, stdin: bytes-empty (
     let timed_out: bool = timeout_host
         .eval_str_as(
             r#"
-match (Exec-Proc { argv: [sleep-bin, "5"], cwd: None, stdin: bytes-empty (), env: None }) {
+use std.os.{ exec-proc }
+match (exec-proc { argv: [sleep-bin, "5"], cwd: None, stdin: bytes-empty (), env: None }) {
     Err (Proc-Timeout _) -> True
     _ -> False
 }
@@ -176,7 +197,8 @@ match (Exec-Proc { argv: [sleep-bin, "5"], cwd: None, stdin: bytes-empty (), env
     let (inject_blocked, allowed_ok): (bool, String) = env_bounded
         .eval_str_as(
             r#"
-blocked = match (Exec-Proc {
+use std.os.{ exec-proc }
+blocked = match (exec-proc {
     argv: [env-bin],
     cwd: None,
     stdin: bytes-empty (),
@@ -185,7 +207,7 @@ blocked = match (Exec-Proc {
     Err (Proc-Denied _) -> True
     _ -> False
 }
-allowed = match (Exec-Proc {
+allowed = match (exec-proc {
     argv: [env-bin],
     cwd: None,
     stdin: bytes-empty (),
@@ -225,31 +247,33 @@ fn read_bytes_and_lstat_handle_binary_files_symlinks_and_fifos_safely() {
 
     let mut host = Host::new().with_read_root(&root);
     let src = r#"
-raw-ok = match (Read-Bytes "baseline.bin") {
+use std.os.{ read-file, read-bytes, lstat }
+
+raw-ok = match (read-bytes "baseline.bin") {
     Ok b -> (bytes-len b, sha256-hex b)
     Err _ -> (0, "")
 }
-utf8-err = match (Read-File "baseline.bin") {
+utf8-err = match (read-file "baseline.bin") {
     Err _ -> True
     Ok _ -> False
 }
-st-file = match (Fs-Lstat "baseline.bin") {
+st-file = match (lstat "baseline.bin") {
     Ok s -> (s.kind == Fs-File, s.size == 8)
     Err _ -> (False, False)
 }
-st-dir = match (Fs-Lstat "subdir") {
+st-dir = match (lstat "subdir") {
     Ok s -> s.kind == Fs-Dir
     Err _ -> False
 }
-st-link = match (Fs-Lstat "link.bin") {
+st-link = match (lstat "link.bin") {
     Ok s -> s.kind == Fs-Symlink
     Err _ -> False
 }
-link-read-denied = match (Read-Bytes "link.bin") {
+link-read-denied = match (read-bytes "link.bin") {
     Err _ -> True
     Ok _ -> False
 }
-escape-denied = match (Read-Bytes "../etc/passwd") {
+escape-denied = match (read-bytes "../etc/passwd") {
     Err _ -> True
     Ok _ -> False
 }
@@ -273,11 +297,12 @@ escape-denied = match (Read-Bytes "../etc/passwd") {
         let (is_fifo, read_fifo_denied): (bool, bool) = host
             .eval_str_as(
                 r#"
-is-fifo = match (Fs-Lstat "trap.fifo") {
+use std.os.{ lstat, read-bytes }
+is-fifo = match (lstat "trap.fifo") {
     Ok s -> s.kind == Fs-Fifo
     Err _ -> False
 }
-read-denied = match (Read-Bytes "trap.fifo") {
+read-denied = match (read-bytes "trap.fifo") {
     Err _ -> True
     Ok _ -> False
 }
@@ -316,87 +341,92 @@ fn jailed_dir_cap_enforces_ro_vs_rw_atomic_writes_chmod_mkdir_and_symlink_blocki
         .with_rw_dir("out", &out);
 
     let src = r#"
+use std.os.{
+    dir-list, dir-read-file, dir-write-bytes, dir-write-bytes-mode,
+    dir-lstat, dir-mkdir, dir-chmod, dir-remove
+}
+
 ;; Read-only repo checks: deterministic sorted listing, reads allowed, mutations denied.
-entries = match (Dir-List { dir: repo, path: "." }) {
+entries = match (dir-list repo ".") {
     Ok xs -> xs
     Err _ -> []
 }
-ro-read = match (Dir-Read-File { dir: repo, path: "a.txt" }) {
+ro-read = match (dir-read-file repo "a.txt") {
     Ok s -> s
     Err _ -> ""
 }
-ro-write-denied = match (Dir-Write-Bytes { dir: repo, path: "evil.txt", data: bytes-from-str "x", mode: None }) {
+ro-write-denied = match (dir-write-bytes repo "evil.txt" (bytes-from-str "x")) {
     Err _ -> True
     Ok _ -> False
 }
-ro-mkdir-denied = match (Dir-Mkdir { dir: repo, path: "sub", mode: 448 }) {
+ro-mkdir-denied = match (dir-mkdir 448 repo "sub") {
     Err _ -> True
     Ok _ -> False
 }
-ro-escape-denied = match (Dir-Read-File { dir: repo, path: "escape-dir/secret.txt" }) {
+ro-escape-denied = match (dir-read-file repo "escape-dir/secret.txt") {
     Err _ -> True
     Ok _ -> False
 }
 
 ;; Read-write out checks: mkdir 0700, atomic write 0600 / 0644 / 0755, chmod 0640, symlink & setuid defenses, remove.
-mk-ok = match (Dir-Mkdir { dir: out, path: "staged", mode: 448 }) {
+mk-ok = match (dir-mkdir 448 out "staged") {
     Ok () -> True
     Err _ -> False
 }
-wr-ok = match (Dir-Write-Bytes { dir: out, path: "staged/manifest.bin", data: bytes-from-list [1, 2, 3, 255], mode: None }) {
+wr-ok = match (dir-write-bytes out "staged/manifest.bin" (bytes-from-list [1, 2, 3, 255])) {
     Ok () -> True
     Err _ -> False
 }
-wr-644-ok = match (Dir-Write-Bytes { dir: out, path: "staged/options.nix", data: bytes-from-str "{}\n", mode: Some 420 }) {
-    Ok () -> match (Dir-Lstat { dir: out, path: "staged/options.nix" }) {
+wr-644-ok = match (dir-write-bytes-mode 420 out "staged/options.nix" (bytes-from-str "{}\n")) {
+    Ok () -> match (dir-lstat out "staged/options.nix") {
         Ok s -> s.mode == 420
         Err _ -> False
     }
     Err _ -> False
 }
-wr-755-ok = match (Dir-Write-Bytes { dir: out, path: "staged/run.sh", data: bytes-from-str "echo ok\n", mode: Some 493 }) {
-    Ok () -> match (Dir-Lstat { dir: out, path: "staged/run.sh" }) {
+wr-755-ok = match (dir-write-bytes-mode 493 out "staged/run.sh" (bytes-from-str "echo ok\n")) {
+    Ok () -> match (dir-lstat out "staged/run.sh") {
         Ok s -> s.mode == 493
         Err _ -> False
     }
     Err _ -> False
 }
-setuid-denied = match (Dir-Write-Bytes { dir: out, path: "staged/suid", data: bytes-from-str "x", mode: Some 2541 }) {
+setuid-denied = match (dir-write-bytes-mode 2541 out "staged/suid" (bytes-from-str "x")) {
     Err _ -> True
     Ok _ -> False
 }
-init-mode = match (Dir-Lstat { dir: out, path: "staged/manifest.bin" }) {
+init-mode = match (dir-lstat out "staged/manifest.bin") {
     Ok s -> (s.kind == Fs-File, s.mode)
     Err _ -> (False, -1)
 }
-ch-ok = match (Dir-Chmod { dir: out, path: "staged/manifest.bin", mode: 416 }) {
+ch-ok = match (dir-chmod 416 out "staged/manifest.bin") {
     Ok () -> True
     Err _ -> False
 }
-new-mode = match (Dir-Lstat { dir: out, path: "staged/manifest.bin" }) {
+new-mode = match (dir-lstat out "staged/manifest.bin") {
     Ok s -> s.mode
     Err _ -> -1
 }
-chmod-link-denied = match (Dir-Chmod { dir: out, path: "link-out.txt", mode: 384 }) {
+chmod-link-denied = match (dir-chmod 384 out "link-out.txt") {
     Err _ -> True
     Ok _ -> False
 }
-write-link-denied = match (Dir-Write-Bytes { dir: out, path: "link-out.txt", data: bytes-from-str "clobber", mode: Some 420 }) {
+write-link-denied = match (dir-write-bytes-mode 420 out "link-out.txt" (bytes-from-str "clobber")) {
     Err _ -> True
     Ok _ -> False
 }
-bad-mode-denied = match (Dir-Chmod { dir: out, path: "staged/manifest.bin", mode: -1 }) {
+bad-mode-denied = match (dir-chmod (-1) out "staged/manifest.bin") {
     Err _ -> True
     Ok _ -> False
 }
-rm-root-denied = match (Dir-Remove { dir: out, path: "." }) {
+rm-root-denied = match (dir-remove out ".") {
     Err _ -> True
     Ok _ -> False
 }
-rm-file-ok = (match (Dir-Remove { dir: out, path: "staged/manifest.bin" }) { Ok () -> True, Err _ -> False })
-    and (match (Dir-Remove { dir: out, path: "staged/options.nix" }) { Ok () -> True, Err _ -> False })
-    and (match (Dir-Remove { dir: out, path: "staged/run.sh" }) { Ok () -> True, Err _ -> False })
-rm-dir-ok = match (Dir-Remove { dir: out, path: "staged" }) {
+rm-file-ok = (match (dir-remove out "staged/manifest.bin") { Ok () -> True, Err _ -> False })
+    and (match (dir-remove out "staged/options.nix") { Ok () -> True, Err _ -> False })
+    and (match (dir-remove out "staged/run.sh") { Ok () -> True, Err _ -> False })
+rm-dir-ok = match (dir-remove out "staged") {
     Ok () -> True
     Err _ -> False
 }
@@ -443,7 +473,8 @@ fn csprng_uid_umask_mktemp_dir_json_get_in_and_forbid_net_kikko_pipeline() {
     let refused: bool = root_host
         .eval_str_as(
             r#"
-match (Os-Uid ()) {
+use std.os.{ uid }
+match (uid ()) {
     Ok u -> u.uid == 0 or u.euid == 0
     Err _ -> False
 }
@@ -454,21 +485,22 @@ match (Os-Uid ()) {
 
     // 2. Full Kikko-style planner pipeline with deterministic `Csprng-Bytes` replay.
     let script = r#"
-use std.json.{parse, get-in, as-string}
+use std.json.{ parse, get-in, as-string }
+use std.os.{ uid, csprng-bytes, dir-read-file, dir-read-bytes, dir-write-bytes-mode, dir-lstat, mktemp-dir }
 
 ;; Check non-root identity + umask + JSON nested lookup + CSPRNG + SHA-256 + atomic 0700 mktemp.
-uid-ok = match (Os-Uid ()) {
+uid-ok = match (uid ()) {
     Ok u -> u.uid >= 0 and u.euid >= 0
     Err _ -> False
 }
-rand-raw = match (Csprng-Bytes 4) {
+rand-raw = match (csprng-bytes 4) {
     Ok b -> b
     Err _ -> bytes-empty ()
 }
 host-id = str-slice 0 8 (bytes-to-hex rand-raw)
-csprng-bounds-ok = (match (Csprng-Bytes (-1)) { Err _ -> True, Ok _ -> False }) and (match (Csprng-Bytes 70000) { Err _ -> True, Ok _ -> False })
+csprng-bounds-ok = (match (csprng-bytes (-1)) { Err _ -> True, Ok _ -> False }) and (match (csprng-bytes 70000) { Err _ -> True, Ok _ -> False })
 
-lock-text = match (Dir-Read-File { dir: repo, path: "flake.lock" }) {
+lock-text = match (dir-read-file repo "flake.lock") {
     Ok s -> s
     Err _ -> "{}"
 }
@@ -480,22 +512,22 @@ rev = match (parse lock-text) {
     Err _ -> "parse-err"
 }
 
-bad-prefix = match (Fs-Mktemp-Dir "../escape") {
+bad-prefix = match (mktemp-dir "../escape") {
     Err _ -> True
     Ok _ -> False
 }
-stage-ok = match (Fs-Mktemp-Dir "kikko-stage") {
+stage-ok = match (mktemp-dir "kikko-stage") {
     Ok stage -> {
-        mode-ok = match (Dir-Lstat { dir: stage.dir, path: "." }) {
+        mode-ok = match (dir-lstat stage.dir ".") {
             Ok s -> s.kind == Fs-Dir and s.mode == 448
             Err _ -> False
         }
         body = bytes-from-str (rev + ":" + host-id)
-        wrote = match (Dir-Write-Bytes { dir: stage.dir, path: "PROVENANCE.txt", data: body, mode: Some 420 }) {
+        wrote = match (dir-write-bytes-mode 420 stage.dir "PROVENANCE.txt" body) {
             Ok () -> True
             Err _ -> False
         }
-        digest = match (Dir-Read-Bytes { dir: stage.dir, path: "PROVENANCE.txt" }) {
+        digest = match (dir-read-bytes stage.dir "PROVENANCE.txt") {
             Ok b -> sha256-hex b
             Err _ -> ""
         }

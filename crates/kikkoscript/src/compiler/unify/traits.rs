@@ -278,7 +278,7 @@ impl Unifier {
     pub(super) fn infer_trait(&mut self, decl: &TraitDecl<UniqueSymbol>) -> Result<(), Syntax> {
         if matches!(
             decl.name.as_str(),
-            "Int" | "Float" | "Rat" | "Bool" | "String" | "Bytes" | "F64Array" | "Regex" | "Map" | "Set"
+            "Int" | "Float" | "Rat" | "Bool" | "String" | "Bytes" | "F64Array" | "Regex" | "UserData" | "Map" | "Set"
         ) {
             return Err(Syntax::error(
                 &format!("Cannot name a trait after built-in type `{}`", decl.name),

@@ -112,6 +112,9 @@ impl Unifier {
                 Ok(Ty::FloatArray)
             }
             TypeExpr::Named(name, args) if name == "Regex" && args.is_empty() => Ok(Ty::Regex),
+            TypeExpr::Named(name, args) if name == "UserData" && args.is_empty() => {
+                Ok(Ty::Named(String::from("UserData"), Vec::new()))
+            }
             TypeExpr::Named(name, args) if name == "Map" => {
                 if args.len() != 2 {
                     return Err(Syntax::error(
@@ -441,7 +444,7 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         if matches!(
             td.name.as_str(),
-            "Int" | "Float" | "Rat" | "Bool" | "String" | "Bytes" | "F64Array" | "Regex" | "Map" | "Set"
+            "Int" | "Float" | "Rat" | "Bool" | "String" | "Bytes" | "F64Array" | "Regex" | "UserData" | "Map" | "Set"
         ) {
             return Err(Syntax::error(
                 &format!("Cannot redefine built-in primitive type `{}`", td.name),

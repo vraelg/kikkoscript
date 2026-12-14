@@ -159,7 +159,15 @@ impl Session {
     #[cfg(feature = "std")]
     fn cached_std_session(needs: StdNeeds) -> &'static Session {
         use std::sync::OnceLock;
-        static STD_SESSIONS: [OnceLock<Box<Session>>; 8] = [
+        static STD_SESSIONS: [OnceLock<Box<Session>>; 16] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
@@ -193,6 +201,7 @@ impl Session {
                 concurrency: rec.contains_key("concurrency"),
                 json: rec.contains_key("json"),
                 par: rec.contains_key("par"),
+                os: rec.contains_key("os"),
             },
             _ => StdNeeds::default(),
         }
@@ -287,11 +296,13 @@ impl Session {
             concurrency: req_std.concurrency && !cur_std.concurrency,
             json: req_std.json && !cur_std.json,
             par: req_std.par && !cur_std.par,
+            os: req_std.os && !cur_std.os,
         };
         let combined_std = StdNeeds {
             concurrency: req_std.concurrency || cur_std.concurrency,
             json: req_std.json || cur_std.json,
             par: req_std.par || cur_std.par,
+            os: req_std.os || cur_std.os,
         };
 
         let mut symbols: HashMap<String, SharedSymbol> = HashMap::new();
@@ -303,7 +314,7 @@ impl Session {
         for (live_fn_name, hist_src) in &self.type_history {
             let is_std_hist = matches!(
                 hist_src.path_display().as_str(),
-                "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
+                "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>" | "<std.os>"
             );
             if added_std.any() && is_std_hist {
                 if !injected_std {
@@ -411,6 +422,7 @@ impl Session {
             concurrency: req_std.concurrency && !cur_std.concurrency,
             json: req_std.json && !cur_std.json,
             par: req_std.par && !cur_std.par,
+            os: req_std.os && !cur_std.os,
         };
         let rollback_snapshot = if added_std.any() {
             Some(self.clone())
@@ -422,6 +434,7 @@ impl Session {
                 concurrency: req_std.concurrency || cur_std.concurrency,
                 json: req_std.json || cur_std.json,
                 par: req_std.par || cur_std.par,
+                os: req_std.os || cur_std.os,
             };
             let singles = [
                 (
@@ -430,6 +443,7 @@ impl Session {
                         concurrency: true,
                         json: false,
                         par: false,
+                        os: false,
                     },
                 ),
                 (
@@ -438,6 +452,7 @@ impl Session {
                         concurrency: false,
                         json: true,
                         par: false,
+                        os: false,
                     },
                 ),
                 (
@@ -446,6 +461,16 @@ impl Session {
                         concurrency: false,
                         json: false,
                         par: true,
+                        os: false,
+                    },
+                ),
+                (
+                    added_std.os,
+                    StdNeeds {
+                        concurrency: false,
+                        json: false,
+                        par: false,
+                        os: true,
                     },
                 ),
             ];
@@ -572,14 +597,14 @@ impl Session {
                 .position(|(_, src)| {
                     matches!(
                         src.path_display().as_str(),
-                        "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
+                        "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>" | "<std.os>"
                     )
                 })
                 .unwrap_or(self.type_history.len());
             self.type_history.retain(|(_, src)| {
                 !matches!(
                     src.path_display().as_str(),
-                    "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>"
+                    "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>" | "<std.os>"
                 )
             });
             let clamped = insert_idx.min(self.type_history.len());

@@ -580,63 +580,13 @@ assert-raises = thunk message -> {
     assert caught message
 }
 
-; --- Capability-Gated Subprocess, OS, Crypto & Jailed Dir-Cap ADTs/Effects ---
-; Core KikkoScript is `#![no_std]` with zero ambient OS access. All OS,
-; filesystem, CSPRNG, and subprocess effects remain sealed in `Host::sandbox`
-; unless explicitly granted on `Host` / `kk run` or mocked with `handle`.
-
-type Proc-Output = {
-    stdout: Bytes,
-    stderr: Bytes,
-    exit-code: Int,
-}
-
-type Proc-Error =
-    | Proc-Denied String
-    | Proc-Spawn-Failed String
-    | Proc-Timeout String
-    | Proc-Output-Limit String
-    | Proc-Io-Error String
-
-type Fs-Entry-Kind =
-    | Fs-File
-    | Fs-Dir
-    | Fs-Symlink
-    | Fs-Fifo
-    | Fs-Socket
-    | Fs-Char-Dev
-    | Fs-Block-Dev
-    | Fs-Other
-
-type Fs-Stat = {
-    kind: Fs-Entry-Kind,
-    mode: Int,
-    size: Int,
-}
-
-type Os-Uid-Info = {
-    uid: Int,
-    euid: Int,
-}
-
+; --- Capability-Gated Shell Subprocess Effects (`qx{...}` / `qqx{...}`) ------
+; Core KikkoScript is `#![no_std]` with zero ambient OS access. `Exec-Shell`
+; and `Exec` stay sealed by default unless granted on `Host` or `kk run`.
+; Additional OS, filesystem, CSPRNG, jailed `Dir-Cap`, and shell-free
+; `Exec-Proc` capabilities live in the lazy `std.os` module.
 effect Exec-Shell
 effect Exec
-effect Exec-Proc
-effect Read-File
-effect Read-Bytes
-effect Fs-Lstat
-effect Csprng-Bytes
-effect Os-Uid
-effect Os-Umask
-effect Fs-Mktemp-Dir
-effect Dir-Read-File
-effect Dir-Read-Bytes
-effect Dir-Write-Bytes
-effect Dir-Lstat
-effect Dir-List
-effect Dir-Mkdir
-effect Dir-Chmod
-effect Dir-Remove
 
 ; POSIX-safe single-quoting helper used automatically by `qqx{...}` splices so
 ; interpolated values cannot inject shell metacharacters.

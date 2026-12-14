@@ -42,6 +42,11 @@ pub const STD_JSON_SOURCE: &str = include_str!("std_json.kk");
 /// module (`std.par`), lazily loaded when a script references `std.par`.
 pub const STD_PAR_SOURCE: &str = include_str!("std_par.kk");
 
+/// Source code of KikkoScript's built-in optional host-backed OS, filesystem,
+/// CSPRNG, jailed `Dir-Cap`, and shell-free subprocess module (`std.os`),
+/// lazily loaded when a script explicitly references `std.os`.
+pub const STD_OS_SOURCE: &str = include_str!("std_os.kk");
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
     Source::named(PRELUDE_SOURCE, "<prelude>")
@@ -64,17 +69,23 @@ pub fn std_par_source() -> Arc<Source> {
     Source::named(STD_PAR_SOURCE, "<std.par>")
 }
 
+/// Returns a [`Source`] pointing to `<std.os>` containing [`STD_OS_SOURCE`].
+pub fn std_os_source() -> Arc<Source> {
+    Source::named(STD_OS_SOURCE, "<std.os>")
+}
+
 /// Lazily selected built-in `std.*` submodules referenced by a script or module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct StdNeeds {
     pub concurrency: bool,
     pub json: bool,
     pub par: bool,
+    pub os: bool,
 }
 
 impl StdNeeds {
     pub(crate) fn any(self) -> bool {
-        self.concurrency || self.json || self.par
+        self.concurrency || self.json || self.par || self.os
     }
 
     #[cfg(feature = "std")]
@@ -82,6 +93,7 @@ impl StdNeeds {
         (usize::from(self.concurrency))
             | (usize::from(self.json) << 1)
             | (usize::from(self.par) << 2)
+            | (usize::from(self.os) << 3)
     }
 }
 
@@ -105,6 +117,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
         concurrency: tokens_reference_std_submod(tokens, "concurrency"),
         json: tokens_reference_std_submod(tokens, "json"),
         par: tokens_reference_std_submod(tokens, "par"),
+        os: tokens_reference_std_submod(tokens, "os"),
     }
 }
 
@@ -113,12 +126,14 @@ fn module_std_needs(module: &Module) -> StdNeeds {
         concurrency: module.source().contents.contains("std.concurrency"),
         json: module.source().contents.contains("std.json"),
         par: module.source().contents.contains("std.par"),
+        os: module.source().contents.contains("std.os"),
     };
     for child in module.children() {
         let c = module_std_needs(child);
         needs.concurrency |= c.concurrency;
         needs.json |= c.json;
         needs.par |= c.par;
+        needs.os |= c.os;
     }
     needs
 }
@@ -150,6 +165,9 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     if needs.par {
         sources.push(STD_PAR_SOURCE);
     }
+    if needs.os {
+        sources.push(STD_OS_SOURCE);
+    }
     if sources.len() == 1 {
         if needs.concurrency {
             return std_concurrency_source();
@@ -157,7 +175,10 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
         if needs.json {
             return std_json_source();
         }
-        return std_par_source();
+        if needs.par {
+            return std_par_source();
+        }
+        return std_os_source();
     }
     let mut prefixes = String::new();
     let mut bodies = String::new();
@@ -195,7 +216,15 @@ pub(crate) fn parse_prelude_with_std(
             macros: MacroModule,
             symbols: HashMap<String, SharedSymbol>,
         }
-        static CACHES: [OnceLock<CachedPreludeWithStd>; 8] = [
+        static CACHES: [OnceLock<CachedPreludeWithStd>; 16] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
             OnceLock::new(),
@@ -487,7 +516,15 @@ fn build_prelude_type_baseline(needs: StdNeeds) -> Box<PreludeTypeBaseline> {
 #[cfg(feature = "std")]
 fn cached_prelude_type_baseline(needs: StdNeeds) -> &'static PreludeTypeBaseline {
     use std::sync::OnceLock;
-    static CACHES: [OnceLock<Box<PreludeTypeBaseline>>; 8] = [
+    static CACHES: [OnceLock<Box<PreludeTypeBaseline>>; 16] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),

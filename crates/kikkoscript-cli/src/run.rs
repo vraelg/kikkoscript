@@ -182,28 +182,30 @@ mod tests {
             &script_path,
             format!(
                 r#"
-uid-ok = match (Os-Uid ()) {{
+use std.os.{{ uid, dir-read-bytes, csprng-bytes, exec-proc, dir-write-bytes-mode, mktemp-dir, dir-lstat }}
+
+uid-ok = match (uid ()) {{
     Ok u -> u.uid >= 0
     Err _ -> False
 }}
-raw = match (Dir-Read-Bytes {{ dir: repo, path: "input.bin" }}) {{
+raw = match (dir-read-bytes repo "input.bin") {{
     Ok b -> b
     Err _ -> bytes-empty ()
 }}
-rand = match (Csprng-Bytes 4) {{
+rand = match (csprng-bytes 4) {{
     Ok b -> bytes-to-hex b
     Err _ -> ""
 }}
-cat-hash = match (Exec-Proc {{ argv: ["{cat}"], cwd: None, stdin: raw, env: None }}) {{
+cat-hash = match (exec-proc {{ argv: ["{cat}"], cwd: None, stdin: raw, env: None }}) {{
     Ok p -> sha256-hex p.stdout
     Err _ -> ""
 }}
-wrote = match (Dir-Write-Bytes {{ dir: out, path: "digest.txt", data: bytes-from-str cat-hash, mode: Some 420 }}) {{
+wrote = match (dir-write-bytes-mode 420 out "digest.txt" (bytes-from-str cat-hash)) {{
     Ok () -> True
     Err _ -> False
 }}
-staged = match (Fs-Mktemp-Dir "stage") {{
-    Ok s -> match (Dir-Lstat {{ dir: s.dir, path: "." }}) {{
+staged = match (mktemp-dir "stage") {{
+    Ok s -> match (dir-lstat s.dir ".") {{
         Ok st -> st.mode == 448
         Err _ -> False
     }}
