@@ -19,7 +19,7 @@
       "patterns": [
         {
           "name": "comment.line.documentation.kikkoscript",
-          "match": ";;.*$"
+          "match": ";;;.*$"
         },
         {
           "name": "comment.line.semicolon.kikkoscript",

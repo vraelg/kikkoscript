@@ -507,11 +507,11 @@ this is skipped intentionally
 
         let kk_with_docs = Source::source(
             r#"
-;; Adds 10 to `n`.
-;;
-;; ```kk
-;; assert-eq (add-ten 32) 42
-;; ```
+;;; Adds 10 to `n`.
+;;;
+;;; ```kk
+;;; assert-eq (add-ten 32) 42
+;;; ```
 add-ten = n -> n + 10
 
 test-add-ten = () -> assert-eq (add-ten 0) 10

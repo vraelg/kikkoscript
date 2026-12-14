@@ -2,7 +2,7 @@
 
 This reference catalogs every built-in VM primitive, always-loaded `prelude.kk`
 combinator, built-in condition and standard restart, and lazy `std` module
-export. To generate matching Markdown documentation from `;;` doc comments and
+export. To generate matching Markdown documentation from `;;;` / `;;;;` doc comments and
 inferred/annotated signatures in your own `.kk` modules, run `kk doc [PATH]`.
 Every ```` ```kk ```` block below is live-tested with:
 

@@ -159,31 +159,33 @@ mod tests {
 
     #[test]
     fn generates_markdown_with_doc_comments_signatures_and_modules() {
-        let src = r#";; Networking helpers for validated TCP ports.
+        let src = r#";;;; Networking helpers for validated TCP ports.
 
-;; Algebraic effect for reading configuration keys.
+;; Regular Lisp line comment (must NOT appear as doc text).
+
+;;; Algebraic effect for reading configuration keys.
 effect Ask-Config
 
-;; Renderable values.
+;;; Renderable values.
 trait Show a = { show: a -> String }
 
-;; Validated TCP port module.
+;;; Validated TCP port module.
 net = mod {
-    ;; Validated TCP port in `1..=65535`.
+    ;;; Validated TCP port in `1..=65535`.
     opaque type Port = Int where n -> n >= 1 and n <= 65535
 
-    ;; Constructs a validated `Port`.
+    ;;; Constructs a validated `Port`.
     make: (Int -> Port / <Condition>) = n -> n
 
-    ;; Unwraps a validated `Port` back to `Int`.
+    ;;; Unwraps a validated `Port` back to `Int`.
     raw: (Port -> Int / {}) = p -> p + 0
 }
 
-;; Doubles an integer.
-;;
-;; ```kk
-;; assert-eq (21 * 2) 42
-;; ```
+;;; Doubles an integer.
+;;;
+;;; ```kk
+;;; assert-eq (21 * 2) 42
+;;; ```
 double = n -> n * 2
 "#;
         let mod_doc = extract_module_doc(Source::named(src, "src/net.kk"));
@@ -256,12 +258,12 @@ double = n -> n * 2
         fs::create_dir_all(base.join("src")).unwrap();
         fs::write(
             base.join("src/a.kk"),
-            ";; Alpha helpers.\n\n;; Adds one.\nadd-one = n -> n + 1\n",
+            ";;;; Alpha helpers.\n\n;;; Adds one.\nadd-one = n -> n + 1\n",
         )
         .unwrap();
         fs::write(
             base.join("src/b.kk"),
-            ";; Beta helpers.\n\n;; Greets a name.\ngreet = name -> \"hi \" + name\n",
+            ";;;; Beta helpers.\n\n;;; Greets a name.\ngreet = name -> \"hi \" + name\n",
         )
         .unwrap();
 
@@ -291,34 +293,34 @@ double = n -> n * 2
 
         fs::write(
             src_dir.join("ports.kk"),
-            r#";; Port validation utilities.
+            r#";;;; Port validation utilities.
 
-;; Algebraic config lookup effect.
+;;; Algebraic config lookup effect.
 effect Ask-Config
 
-;; Validated port module.
+;;; Validated port module.
 net = mod {
-    ;; TCP port in 1..65535.
+    ;;; TCP port in 1..65535.
     opaque type Port = Int where n -> n >= 1 and n <= 65535
 
-    ;; Constructs a validated `Port`.
+    ;;; Constructs a validated `Port`.
     make: (Int -> Port / <Condition>) = n -> n
 
-    ;; Extracts the raw integer port.
+    ;;; Extracts the raw integer port.
     raw: (Port -> Int / {}) = p -> p + 0
 }
 
-;; Computes a fallback port from a default offset.
-;;
-;; ```kk
-;; assert-eq (8000 + 80) 8080
-;; ```
-;;
-;; Adding a string to an integer fails statically:
-;;
-;; ```kk,compile_fail
-;; 8000 + "nope"
-;; ```
+;;; Computes a fallback port from a default offset.
+;;;
+;;; ```kk
+;;; assert-eq (8000 + 80) 8080
+;;; ```
+;;;
+;;; Adding a string to an integer fails statically:
+;;;
+;;; ```kk,compile_fail
+;;; 8000 + "nope"
+;;; ```
 offset-port = base delta -> base + delta
 "#,
         )

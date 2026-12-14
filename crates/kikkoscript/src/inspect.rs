@@ -883,13 +883,15 @@ fn syntax_to_diagnostics(err: &Syntax, user_source: &Arc<Source>) -> Vec<Diagnos
     out
 }
 
-/// Splits `;;` doc-comment blocks in `contents` into an optional module-level
-/// doc header (leading `;;` block separated from declarations by a blank line)
-/// and a map from 0-based declaration start line to its attached doc Markdown.
+/// Splits `;;;;` (file/module) and `;;;` (declaration) doc-comment blocks in
+/// `contents` into an optional module-level doc header and a map from 0-based
+/// declaration start line to its attached doc Markdown. Regular `;` and `;;`
+/// comments are ignored cleanly.
 fn partition_doc_comments(contents: &str) -> (Option<String>, HashMap<usize, String>) {
     let blocks = extract_kk_doc_blocks(contents);
     let lines: Vec<&str> = contents.split('\n').collect();
-    let mut module_doc: Option<String> = None;
+    let mut module_docs: Vec<String> = Vec::new();
+    let mut fallback_leading_doc: Option<String> = None;
     let mut by_line: HashMap<usize, String> = HashMap::new();
 
     // First non-empty line in the file (ignoring leading blank lines).
@@ -903,17 +905,27 @@ fn partition_doc_comments(contents: &str) -> (Option<String>, HashMap<usize, Str
         if md.is_empty() {
             continue;
         }
+        if block.is_file_doc {
+            module_docs.push(md);
+            continue;
+        }
         let next_line_idx = block.end_line + 1;
         let followed_by_blank_or_eof = lines
             .get(next_line_idx)
             .map(|l| l.trim().is_empty())
             .unwrap_or(true);
         if idx == 0 && block.start_line == first_non_blank && followed_by_blank_or_eof {
-            module_doc = Some(md);
+            fallback_leading_doc = Some(md);
         } else if !followed_by_blank_or_eof {
             by_line.insert(next_line_idx, md);
         }
     }
+
+    let module_doc = if !module_docs.is_empty() {
+        Some(module_docs.join("\n\n"))
+    } else {
+        fallback_leading_doc
+    };
 
     (module_doc, by_line)
 }

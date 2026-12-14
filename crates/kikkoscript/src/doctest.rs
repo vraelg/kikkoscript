@@ -3,8 +3,9 @@
 //! Extracts and executes fenced ```` ```kk ```` / ```` ```kikkoscript ````
 //! code blocks from:
 //! - Standalone Markdown files (e.g., `kk test docs/learn-kikkoscript-in-y-minutes.md`), and
-//! - `;;` doc-comment blocks inside `.kk` source files (running each doc-test
-//!   against the definitions declared in that `.kk` file).
+//! - `;;;` / `;;;;` doc-comment blocks inside `.kk` source files (running each
+//!   doc-test against the definitions declared in that `.kk` file; `;` and `;;`
+//!   are regular non-doc comments following Lisp convention).
 //!
 //! Supported Rustdoc-style fence attributes (comma- or space-separated):
 //! - ```` ```kk ```` — type-check and execute in a fresh prelude session.
@@ -229,16 +230,20 @@ pub fn extract_markdown_doctests(markdown: &str) -> Vec<DocTest> {
     extract_from_numbered_lines(&numbered)
 }
 
-/// A contiguous block of `;;` doc-comment lines extracted from a `.kk` source
-/// file (skipping any `;;` appearing inside multi-line strings, Raku quotes,
-/// or heredocs).
+/// A contiguous block of `;;;` (declaration) or `;;;;` (file/module-level)
+/// doc-comment lines extracted from a `.kk` source file (skipping any appearing
+/// inside multi-line strings, Raku quotes, or heredocs, and treating `;` / `;;`
+/// as regular non-doc comments).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocCommentBlock {
-    /// 0-based first line of the `;;` block.
+    /// 0-based first line of the doc-comment block.
     pub start_line: usize,
-    /// 0-based last line (inclusive) of the `;;` block.
+    /// 0-based last line (inclusive) of the doc-comment block.
     pub end_line: usize,
-    /// Markdown lines with leading `;;` and at most one following space stripped.
+    /// `true` for `;;;;` file/module-level doc headers; `false` for `;;;`
+    /// declaration doc comments.
+    pub is_file_doc: bool,
+    /// Markdown lines with leading `;;;`/`;;;;` and at most one space stripped.
     pub lines: Vec<String>,
 }
 
@@ -249,11 +254,12 @@ impl DocCommentBlock {
     }
 }
 
-/// Extracts every contiguous `;;` doc-comment block inside a `.kk` source file,
-/// skipping any `;;` lines appearing inside multi-line strings, Raku quotes
-/// (`q{...}`, `q{={...}=}`, `qq{...}`, `qx{...}`, `qqx{...}`, `q(...)`,
-/// `q<...>`), or heredocs (`q:to/DELIM/`, `qq:to/DELIM/`) via the shared lexer
-/// quote scanner.
+/// Extracts every contiguous `;;;` (declaration) and `;;;;` (file/module)
+/// doc-comment block inside a `.kk` source file, leaving `;` and `;;` as
+/// ordinary non-doc comments and skipping any doc-comment lookalikes inside
+/// multi-line strings, Raku quotes (`q{...}`, `q{={...}=}`, `qq{...}`,
+/// `qx{...}`, `qqx{...}`, `q(...)`, `q<...>`), or heredocs (`q:to/DELIM/`,
+/// `qq:to/DELIM/`) via the shared lexer quote scanner.
 pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
     use crate::compiler::lex::{
         find_interpolation_close, scan_raku_quote_span, scan_single_quoted_string_end,
@@ -261,12 +267,13 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
 
     let mut out = Vec::new();
     let mut block_start: Option<usize> = None;
+    let mut block_is_file: bool = false;
     let mut block_lines: Vec<String> = Vec::new();
     let bytes = source.as_bytes();
     let mut line_no = 0usize; // 0-based line index
     let mut pos = 0usize;
-    // Persist string state across lines so `;;` lines inside multi-line `"..."`
-    // literals are never misread as doc comments.
+    // Persist string state across lines so `;;;` / `;;;;` lines inside
+    // multi-line `"..."` literals are never misread as doc comments.
     let mut in_str = false;
     let mut escaped = false;
 
@@ -281,11 +288,36 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
             .unwrap_or(&source[line_start..line_end]);
         let trimmed = raw_line.trim_start_matches([' ', '\t']);
 
-        if !in_str && trimmed.starts_with(";;") && !trimmed.starts_with(";;;") {
-            let after = &trimmed[2..];
-            let stripped = after.strip_prefix(' ').unwrap_or(after);
-            if block_start.is_none() {
+        let doc_line = if !in_str {
+            if trimmed.starts_with(";;;;") && !trimmed.starts_with(";;;;;") {
+                let after = &trimmed[4..];
+                Some((true, after.strip_prefix(' ').unwrap_or(after)))
+            } else if trimmed.starts_with(";;;") && !trimmed.starts_with(";;;;") {
+                let after = &trimmed[3..];
+                Some((false, after.strip_prefix(' ').unwrap_or(after)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((is_file, stripped)) = doc_line {
+            if let Some(start_line) = block_start {
+                if block_is_file != is_file {
+                    let end_line = start_line + block_lines.len().saturating_sub(1);
+                    out.push(DocCommentBlock {
+                        start_line,
+                        end_line,
+                        is_file_doc: block_is_file,
+                        lines: core::mem::take(&mut block_lines),
+                    });
+                    block_start = Some(line_no);
+                    block_is_file = is_file;
+                }
+            } else {
                 block_start = Some(line_no);
+                block_is_file = is_file;
             }
             block_lines.push(stripped.to_string());
             pos = next_pos;
@@ -298,6 +330,7 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
             out.push(DocCommentBlock {
                 start_line,
                 end_line,
+                is_file_doc: block_is_file,
                 lines: core::mem::take(&mut block_lines),
             });
         }
@@ -404,6 +437,7 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
         out.push(DocCommentBlock {
             start_line,
             end_line,
+            is_file_doc: block_is_file,
             lines: block_lines,
         });
     }
@@ -412,7 +446,7 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
 }
 
 /// Extracts all fenced ```` ```kk ```` documentation tests from contiguous
-/// `;;` doc-comment blocks inside a `.kk` source file.
+/// `;;;` / `;;;;` doc-comment blocks inside a `.kk` source file.
 pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
     let mut out = Vec::new();
     for block in extract_kk_doc_blocks(source) {
@@ -694,22 +728,29 @@ broken syntax (((
     #[test]
     fn extracts_and_runs_kk_doc_comment_tests_against_file_definitions() {
         let kk = r#"
-;; Doubles an integer.
-;;
+;;;; Math helpers module header.
+
+;; Ordinary Lisp-style `;;` line comments must NEVER be treated as doc comments:
 ;; ```kk
-;; assert-eq (double 21) 42
+;; 1 + "ignored-inside-regular-double-semicolon-comment"
 ;; ```
-;;
-;; Passing a String is rejected statically:
-;;
-;; ```kk,compile_fail
-;; double "nope"
-;; ```
+
+;;; Doubles an integer.
+;;;
+;;; ```kk
+;;; assert-eq (double 21) 42
+;;; ```
+;;;
+;;; Passing a String is rejected statically:
+;;;
+;;; ```kk,compile_fail
+;;; double "nope"
+;;; ```
 double = n: Int -> n * 2
 
-; Regular comment with a heredoc containing Markdown `;;` must NOT be mistaken for a doctest:
+; Regular comment with a heredoc containing Markdown `;;;` must NOT be mistaken for a doctest:
 doc-str = q:to/MD/
-    ;; Not a doc-comment
+    ;;; Not a doc-comment
     ```kk
     1 + "ignored-inside-heredoc"
     ```
@@ -718,8 +759,8 @@ doc-str = q:to/MD/
 
         let extracted = extract_kk_doc_comment_tests(kk);
         assert_eq!(extracted.len(), 2);
-        assert_eq!(extracted[0].line, 4);
-        assert_eq!(extracted[1].line, 10);
+        assert_eq!(extracted[0].line, 11);
+        assert_eq!(extracted[1].line, 17);
 
         let results = run_kk_doctests("math.kk", kk);
         assert_eq!(results.len(), 2);
@@ -749,22 +790,22 @@ doc-str = q:to/MD/
     #[test]
     fn kk_doctest_extractor_handles_multiline_strings_and_multibyte_utf8() {
         let kk = r#"
-;; Computes π double.
-;;
-;; ```kk
-;; assert-eq (double-π 2) 6
-;; ```
+;;; Computes π double.
+;;;
+;;; ```kk
+;;; assert-eq (double-π 2) 6
+;;; ```
 double-π = n: Int -> n * 3
 
 msg = "first line with π
-;; not a doc comment
+;;; not a doc comment
 ```kk
 1 + \"bad\"
 ```
 last line"
 
 raw-msg = 'single-quoted line
-;; also not a doc comment
+;;; also not a doc comment
 ```kk
 1 + "bad-single"
 ```

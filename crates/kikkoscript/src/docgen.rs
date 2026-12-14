@@ -1,6 +1,6 @@
 //! Markdown API documentation generator (`kk doc`).
 //!
-//! Extracts module-level and declaration-attached `;;` doc comments paired with
+//! Extracts module-level (`;;;;`) and declaration-attached (`;;;`) doc comments paired with
 //! inferred and annotated Hindley-Milner / Castagna / Koka effect-row
 //! signatures via [`crate::inspect::analyze_document`], rendering Markdown
 //! tables and reference sections matching `docs/api.md`.

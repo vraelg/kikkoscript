@@ -1289,15 +1289,15 @@ mod tests {
     #[test]
     fn lsp_expanded_definitions_signature_help_and_doc_hovers() {
         let doc = concat!(
-            ";; Renderable trait.\n",                                       // line 0
+            ";;; Renderable trait.\n",                                      // line 0
             "trait Show a = { show: a -> String }\n",                       // line 1
-            ";; Validated TCP port.\n",                                     // line 2
+            ";;; Validated TCP port.\n",                                    // line 2
             "type Port = Int where n -> n >= 1 and n <= 65535\n",           // line 3
             "impl Show for Port {\n",                                       // line 4
             "    show = p -> to-string p\n",                                // line 5
             "}\n",                                                          // line 6
             "net = mod {\n",                                                // line 7
-            "    ;; Builds a port.\n",                                      // line 8
+            "    ;;; Builds a port.\n",                                     // line 8
             "    make: (Int -> Port / <Condition>) = n -> n\n",             // line 9
             "}\n",                                                          // line 10
             "use net.{ make }\n",                                           // line 11

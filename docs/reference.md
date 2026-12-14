@@ -4,7 +4,7 @@ This manual is the concise, normative reference for KikkoScript syntax, static s
 
 ## 1. Lexical Structure
 
-- **Comments**: Line comments begin with `;` (Lisp-style, keeping `#` completely free outside strings). Doc comments begin with `;;`, may contain fenced `kk` doctests executed by `kk test`, and are extracted alongside inferred/annotated signatures into Markdown by `kk doc` (and displayed in `kk lsp` hovers and signature help).
+- **Comments**: Line comments follow standard Lisp semicolon conventions: `;` for trailing end-of-line comments and `;;` for ordinary standalone line comments (keeping `#` completely free outside strings). Documentation comments use `;;;` (attached to the following declaration) and `;;;;` (file/module-level header comments); both may contain fenced `kk` doctests executed by `kk test`, are extracted alongside inferred/annotated signatures into Markdown by `kk doc`, and appear in `kk lsp` hovers and signature help.
 - **Identifiers**: Lowercase or Unicode kebab-case (`parse-json`, `user-id`, `π`). Internal hyphens are part of an identifier when bordered by identifier characters (`a-b` is one identifier; `a - b` is subtraction).
 - **Nominal Labels & Type Names**: `Title-Kebab` identifiers beginning with an uppercase letter (`Ok`, `Err`, `Use-Value`, `Empty-List`, `Int`, `String`).
 - **Numbers**:

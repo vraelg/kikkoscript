@@ -95,7 +95,7 @@ pub enum Cli {
     Check(CheckOpts),
     /// Formats `.kk` source files in canonical KikkoScript style
     Fmt(FmtOpts),
-    /// Extracts `;;` doc comments and signatures into Markdown documentation
+    /// Extracts `;;;` / `;;;;` doc comments and signatures into Markdown documentation
     Doc(DocOpts),
     /// Runs KikkoScript tests & doctests in a `.kk` file, `.md` doc, or package
     Test(Package),
@@ -125,8 +125,8 @@ SUBCOMMANDS:
     lock [PATH]                              Resolves dependencies and writes Umibudo.lock
     check [--json] [--strict-effects] [PATH] Statically type-checks a `.kk` file or package
     fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
-    doc [--output FILE] [PATH]               Generates Markdown docs from `;;` comments & signatures
-    test [PATH]                              Runs tests & doctests (`.kk`, `;;` docs, `.md`, or package)
+    doc [--output FILE] [PATH]               Generates Markdown docs from `;;;`/`;;;;` comments & signatures
+    test [PATH]                              Runs tests & doctests (`.kk`, `;;;` docs, `.md`, or package)
     run [--sandbox | --allow-shell] [PATH]   Runs the specified `.kk` file or package (shell off by default)
     repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
     lsp                                      Starts the Language Server Protocol server on stdio
