@@ -68,14 +68,18 @@ fn combined_output(out: &Output) -> String {
 fn default_deny_matrix_blocks_all_os_fs_net_and_subprocess_effects() {
     let dir = audit_dir("default_deny");
     let cases: &[(&str, &str)] = &[
-        ("exec_shell.kk", r#"qx{echo pwn}"#),
+        ("exec_shell.kk", r#"Exec-Shell "echo pwn""#),
         ("exec_argv.kk", r#"Exec ["echo", "pwn"]"#),
         (
             "exec_proc.kk",
             r#"
-use std.os.{ exec-proc }
-exec-proc { argv: ["echo", "pwn"], cwd: None, stdin: bytes-empty (), env: None }
+use std.os.{ exec-proc, default-proc }
+exec-proc (Proc-Req { ..default-proc, argv = ["echo", "pwn"] })
 "#,
+        ),
+        (
+            "exec_backtick.kk",
+            r#"`echo pwn`"#,
         ),
         (
             "read_file.kk",
@@ -123,7 +127,7 @@ mktemp-dir "probe"
             "tcp_open.kk",
             r#"
 effect Tcp-Open
-Tcp-Open { host: "127.0.0.1", port: 80 }
+Tcp-Open (Tcp-Target { host = "127.0.0.1", port = 80 })
 "#,
         ),
     ];
@@ -161,42 +165,42 @@ fn forbid_shell_and_allow_exec_scrub_ambient_env_capture_nonzero_exit_and_block_
         &script,
         format!(
             r#"
-use std.os.{{ exec-proc }}
+use std.os.{{ exec-proc, default-proc }}
 
 ;; 1. Default clean env strips poisoned ambient NIX_CONFIG / GIT_CONFIG_PARAMETERS / secrets.
-ambient = match (exec-proc {{ argv: ["{env}"], cwd: None, stdin: bytes-empty (), env: None }}) {{
+ambient = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"] }})) do
     Ok out -> str-trim (ok-or "BAD" (bytes-to-str out.stdout))
     Err _ -> "ERR"
-}}
+end
 
 ;; 2. Explicit env passes strictly the requested map.
-explicit = match (exec-proc {{ argv: ["{env}"], cwd: None, stdin: bytes-empty (), env: Some (map-from [("KIKKO_ONLY", "1")]) }}) {{
+explicit = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env = Some {{ "KIKKO_ONLY" "1" }} }})) do
     Ok out -> str-trim (ok-or "BAD" (bytes-to-str out.stdout))
     Err _ -> "ERR"
-}}
+end
 
 ;; 3. Non-zero exit codes return Ok Proc-Output with captured stderr bytes.
-false-ok = match (exec-proc {{ argv: ["{false_bin}"], cwd: None, stdin: bytes-empty (), env: None }}) {{
+false-ok = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{false_bin}"] }})) do
     Ok out -> out.exit-code != 0
     Err _ -> False
-}}
-ls-stderr = match (exec-proc {{ argv: ["{ls}", "no-such-kikko-file-audit"], cwd: Some "{cwd}", stdin: bytes-empty (), env: None }}) {{
+end
+ls-stderr = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{ls}", "no-such-kikko-file-audit"], cwd = Some "{cwd}" }})) do
     Ok out -> out.exit-code != 0 and bytes-len out.stderr > 0
     Err _ -> False
-}}
+end
 
 ;; 4. Raw non-UTF-8 stdin pipes cleanly through allowlisted binary.
 raw = bytes-from-list [255, 0, 128, 1]
-cat-ok = match (exec-proc {{ argv: ["{cat}"], cwd: None, stdin: raw, env: None }}) {{
+cat-ok = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdin = raw }})) do
     Ok out -> out.exit-code == 0 and sha256-hex out.stdout == sha256-hex raw
     Err _ -> False
-}}
+end
 
 ;; 5. Non-allowlisted binary is denied as Err (Proc-Denied _).
-sh-denied = match (exec-proc {{ argv: ["/bin/sh", "-c", "echo pwn"], cwd: None, stdin: bytes-empty (), env: None }}) {{
+sh-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["/bin/sh", "-c", "echo pwn"] }})) do
     Err (Proc-Denied _) -> True
     _ -> False
-}}
+end
 
 assert-eq ambient ""
 assert-eq explicit "KIKKO_ONLY=1"
@@ -238,9 +242,9 @@ assert-eq (false-ok and ls-stderr and cat-ok and sh-denied) True
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // Same flags MUST reject `qx{...}` (`Exec-Shell`) with non-zero exit code.
+    // Same flags MUST reject `Exec-Shell` with non-zero exit code.
     let shell_probe = dir.join("shell_probe.kk");
-    fs::write(&shell_probe, "qx{echo pwn}").unwrap();
+    fs::write(&shell_probe, "Exec-Shell \"echo pwn\"").unwrap();
     let out2 = Command::new(kk_bin())
         .args([
             "run",
@@ -296,7 +300,7 @@ use std.os.{{
 }}
 
 ;; Read-only repo guards
-raw = match (dir-read-bytes repo "data.bin") {{ Ok b -> b, Err _ -> bytes-empty () }}
+raw = match (dir-read-bytes repo "data.bin") do | Ok b -> b | Err _ -> bytes-empty () end
 assert-eq (bytes-len raw) 4
 assert-eq (is-err (dir-write-bytes repo "evil.txt" raw)) True
 assert-eq (is-err (dir-read-bytes repo "escape-link/secret.txt")) True
@@ -326,7 +330,7 @@ assert-eq (is-ok (dir-chmod 488 out "subdir")) True
 
 ;; FIFO lstat & write rejection
 fifo-check = if {has_fifo} then
-    (match (dir-lstat out "out.fifo") {{ Ok s -> s.kind == Fs-Fifo, Err _ -> False }})
+    (match (dir-lstat out "out.fifo") do | Ok s -> s.kind == Fs-Fifo | Err _ -> False end)
     and (is-err (dir-write-bytes-mode 420 out "out.fifo" raw))
 else
     True
@@ -402,7 +406,7 @@ fn forbid_net_blocks_tcp_and_prevents_git_dependency_fetching_offline() {
     let tcp_script = base.join("tcp.kk");
     fs::write(
         &tcp_script,
-        "effect Tcp-Open\nTcp-Open { host: \"127.0.0.1\", port: 80 }",
+        "effect Tcp-Open\nTcp-Open (Tcp-Target { host = \"127.0.0.1\", port = 80 })",
     )
     .unwrap();
     let out = Command::new(kk_bin())
@@ -460,13 +464,13 @@ fn allow_mktemp_sandbox_and_cli_flag_injection_defenses() {
         r#"
 use std.os.{ mktemp-dir, dir-write-bytes }
 assert-eq (is-err (mktemp-dir "../escape")) True
-match (mktemp-dir "kikko-audit") {
-    Ok s -> {
+match (mktemp-dir "kikko-audit") do
+    Ok s -> do
         assert-eq (is-ok (dir-write-bytes s.dir "ok.bin" (bytes-from-str "hi"))) True
         s.path
-    }
+    end
     Err e -> e
-}
+end
 "#,
     )
     .unwrap();
@@ -501,7 +505,7 @@ match (mktemp-dir "kikko-audit") {
 
     // 3. `--` prevents flag injection from script filenames like `--allow-shell.kk`.
     let tricky = base.join("--allow-shell.kk");
-    fs::write(&tricky, "qx{echo pwn}").unwrap();
+    fs::write(&tricky, "Exec-Shell \"echo pwn\"").unwrap();
     let out_tricky = Command::new(kk_bin())
         .current_dir(&base)
         .args(["run", "--", "--allow-shell.kk"])

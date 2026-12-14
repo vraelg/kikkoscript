@@ -1804,7 +1804,7 @@ pub enum Data {
     Tuple(SharedTuple),
     /// Copy-on-write O(1)-sliceable list `[a, b, c]`.
     List(ListSlice),
-    /// A copy-on-write structural record (and module export map) `{ x: 1, y: 2 }`.
+    /// A copy-on-write record (nominal `Rec { x = 1, y = 2 }` or module export map).
     Record(Arc<RecordData>),
     /// Copy-on-write immutable associative map `Map k v`.
     Map(SharedMap),

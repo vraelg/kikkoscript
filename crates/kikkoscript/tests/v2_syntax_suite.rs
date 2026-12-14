@@ -1,0 +1,536 @@
+//! Comprehensive integration test suite for KikkoScript v2 surface syntax
+//! (`Option D'` + Nominal `record`s + Choice B stdlib).
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use kikkoscript::{
+    common::data::Data,
+    compile_with_prelude, compile_with_prelude_checked, format_source, run,
+    typecheck_with_prelude, Host, Inject, Source,
+};
+
+#[test]
+fn v2_strings_interpolation_multiquote_dedent_and_freed_identifiers() {
+    let mut host = Host::new();
+
+    // `${expr}`, `${= expr =}`, `\$` escape, bare `$5` literal, `#` completely free,
+    // single-quoted verbatim `'...'`, and Janet/Raku `N >= 3` auto-dedenting multi-quotes.
+    let src = r####"
+name = "kikko"
+price = 5
+interp = "hello ${name}, cost \$${price} (literal $5, #free #{not-interp})"
+delim = "sum=${= 20 + 22 =}"
+nested = "outer ${"inner ${1 + 2}"}"
+raw-sq = 'verbatim ${name} \n \' \\'
+
+multi-raw = '''
+    line 1 ${name}
+      indented 'single' and ''double''
+    line 3
+    '''
+
+multi-quad = ''''
+    contains '''triple''' safely
+    second line
+    ''''
+
+multi-interp = """
+    greeting: ${name}
+    price: \$${price} and $5
+    """
+
+multi-quad-interp = """"
+    outer """${name}""" done
+    """"
+
+; `q`, `qq`, `qx`, `qqx`, `rx` are ordinary user identifiers in v2
+q = 10
+qq = 20
+qx = x -> x + 1
+qqx = 5
+rx = /:a \d+/
+rx-hit = match regex-match rx "abc123def" do
+    | Some m -> m.text
+    | None -> ""
+end
+
+(
+    (interp, delim, nested, raw-sq),
+    (multi-raw, multi-quad, multi-interp, multi-quad-interp),
+    (q + qq + qx qqx, rx-hit),
+)
+"####;
+
+    let (
+        (interp, delim, nested, raw_sq),
+        (multi_raw, multi_quad, multi_interp, multi_quad_interp),
+        (freed_sum, rx_hit),
+    ): (
+        (String, String, String, String),
+        (String, String, String, String),
+        (i64, String),
+    ) = host.eval_str_as(src).expect("v2 string suite");
+
+    assert_eq!(interp, "hello kikko, cost $5 (literal $5, #free #{not-interp})");
+    assert_eq!(delim, "sum=42");
+    assert_eq!(nested, "outer inner 3");
+    assert_eq!(raw_sq, "verbatim ${name} \\n ' \\");
+    assert_eq!(
+        multi_raw,
+        "line 1 ${name}\n  indented 'single' and ''double''\nline 3"
+    );
+    assert_eq!(multi_quad, "contains '''triple''' safely\nsecond line");
+    assert_eq!(multi_interp, "greeting: kikko\nprice: $5 and $5");
+    assert_eq!(multi_quad_interp, "outer \"\"\"kikko\"\"\" done");
+    assert_eq!(freed_sum, 36);
+    assert_eq!(rx_hit, "123");
+}
+
+#[test]
+fn v2_keywords_callable_lookup_singleton_exhaustiveness_and_maps() {
+    let mut host = Host::new().with_par();
+
+    let src = r#"
+; First-class `:keyword` atoms: equality, ordering, predicates, callable lookup
+k-eq = :host == :host and :host != :port
+k-ord = map-keys { :beta 1, :alpha 2 } == [:alpha, :beta] and set-to-list (set-from [:z, :a, :m]) == [:a, :m, :z]
+k-pred = is-keyword :net-io and not (is-keyword "net-io")
+k-name = keyword-name :exit-code
+
+; Bare `{ ... }` persistent maps with inline commas and newline-optional commas
+empty-m = {}
+inline-m = { :host "kikko.local", :env "prod" }
+multiline-m = {
+    :host "db.local"
+    :env "staging"
+}
+merged-m = { ..inline-m, :env "canary" }
+
+; Callable keyword lookup `:key map -> Option v`
+direct-hit = :host inline-m
+direct-miss = :missing inline-m
+mapped = map :host [inline-m, multiline-m]
+par-mapped = std.par.par-map :env [inline-m, multiline-m, merged-m]
+
+; Bidirectional union-typed heterogeneous keyword map
+cfg :: Map Keyword (String | Int | [Int])
+cfg = {
+    :host "kikko.local"
+    :port 8080
+    :ports [80, 443]
+}
+
+; Newline-optional commas in lists while keeping ML `f x` single-element semantics
+inc-list = [
+    inc 1
+    inc 2
+    inc 3
+]
+
+; Exhaustive singleton keyword matching
+tier-port :: :prod | :staging | :dev -> Int
+tier-port = env -> match env do
+    | :prod -> 443
+    | :staging -> 8443
+    | :dev -> 3000
+end
+
+(
+    (k-eq, k-ord, k-pred, k-name),
+    ((map-count empty-m, direct-hit, direct-miss), (mapped, par-mapped)),
+    (map-count cfg, inc-list, (tier-port :prod, tier-port :staging, tier-port :dev)),
+)
+"#;
+
+    let (
+        (k_eq, k_ord, k_pred, k_name),
+        ((empty_cnt, direct_hit, direct_miss), (mapped, par_mapped)),
+        (cfg_cnt, inc_list, (p_prod, p_stg, p_dev)),
+    ): (
+        (bool, bool, bool, String),
+        (
+            (i64, Option<String>, Option<String>),
+            (Vec<Option<String>>, Vec<Option<String>>),
+        ),
+        (i64, Vec<i64>, (i64, i64, i64)),
+    ) = host.eval_str_as(src).expect("v2 keywords and maps");
+
+    assert!(k_eq && k_ord && k_pred);
+    assert_eq!(k_name, "exit-code");
+    assert_eq!(empty_cnt, 0);
+    assert_eq!(direct_hit, Some("kikko.local".into()));
+    assert_eq!(direct_miss, None);
+    assert_eq!(
+        mapped,
+        vec![Some("kikko.local".into()), Some("db.local".into())]
+    );
+    assert_eq!(
+        par_mapped,
+        vec![
+            Some("prod".into()),
+            Some("staging".into()),
+            Some("canary".into()),
+        ]
+    );
+    assert_eq!(cfg_cnt, 3);
+    assert_eq!(inc_list, vec![2, 3, 4]);
+    assert_eq!((p_prod, p_stg, p_dev), (443, 8443, 3000));
+
+    // Non-exhaustive singleton keyword match must fail statically.
+    let non_exh = r#"
+tier-port :: :prod | :staging | :dev -> Int
+tier-port = env -> match env do
+    | :prod -> 443
+    | :staging -> 8443
+end
+tier-port :prod
+"#;
+    let err = typecheck_with_prelude(Source::source(non_exh))
+        .expect_err("missing :dev arm must fail exhaustiveness check");
+    assert!(
+        err.to_string().contains(":dev"),
+        "expected missing :dev witness, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn v2_nominal_records_opaque_contracts_rust_inject_and_negative_checks() {
+    #[derive(Inject, Debug, PartialEq)]
+    struct ServerCfg {
+        host: String,
+        port: i64,
+        tls: bool,
+    }
+
+    let mut host = Host::new();
+
+    // Positive: nominal record, FBIP update, destructuring, standalone `::` sig,
+    // polymorphic bidirectional record, opaque record with `where` contract,
+    // and 1:1 Rust `#[derive(Inject)]` roundtrip.
+    let src = r#"
+record Server-Cfg = {
+    host :: String,
+    port :: Int,
+    tls :: Bool,
+}
+
+record Box a = {
+    val :: a,
+}
+
+record Range-Span = {
+    start :: Int,
+    end :: Int,
+}
+
+vault = mod do
+    opaque record Safe-Port = {
+        port :: Int,
+    } where p -> p.port >= 1 and p.port <= 65535
+
+    make :: Int -> Safe-Port can Condition
+    make = n -> Safe-Port { port = n }
+
+    bump :: Safe-Port -> Safe-Port can Condition
+    bump = s -> Safe-Port { ..s, port = s.port + 1 }
+
+    value :: Safe-Port -> Int
+    value = s -> s.port
+end
+
+describe-server :: Server-Cfg -> String
+describe-server = s -> do
+    Server-Cfg { host, port = p, .. } = s
+    "${host}:${p}"
+end
+
+base = Server-Cfg { host = "kikko.local", port = 8080, tls = False }
+prod = Server-Cfg { ..base, port = 443, tls = True }
+
+; Polymorphic record with bidirectional union field
+b :: Box (Int | String)
+b = Box { val = if False then 1 else "ok" }
+
+; `end` as a record field name inside `do ... end`
+seg = Range-Span { start = 2, end = 9 }
+seg-len = seg.end - seg.start
+
+; Opaque record contract succeeds on valid input, recovers via Use-Value on invalid input
+ok-port = vault.value (vault.bump (vault.make 8079))
+patched-port = do
+    on-raise err do
+        | Contract-Failed _ -> err.restart (Use-Value (vault.make 443))
+    end
+    vault.value (vault.make 99999)
+end
+
+(prod, describe-server prod, b.val, seg-len, ok-port, patched-port)
+"#;
+
+    let raw = host.eval_str(src).expect("nominal records suite");
+    let Data::Tuple(items) = raw else {
+        panic!("expected tuple");
+    };
+    let cfg = ServerCfg::deserialize(items[0].clone()).expect("Inject ServerCfg roundtrip");
+    assert_eq!(
+        cfg,
+        ServerCfg {
+            host: "kikko.local".into(),
+            port: 443,
+            tls: true,
+        }
+    );
+    assert_eq!(items[1], Data::string("kikko.local:443"));
+    assert_eq!(items[2], Data::string("ok"));
+    assert_eq!(items[3], Data::Integer(7));
+    assert_eq!(items[4], Data::Integer(8080));
+    assert_eq!(items[5], Data::Integer(443));
+
+    // Compile-time negative checks for nominal records:
+    let neg_cases: &[(&str, &str)] = &[
+        // 1. Bare anonymous record `{ host = "a" }` rejected
+        (r#"x = { host = "a", port = 80 }"#, "Anonymous record"),
+        // 2. Undeclared record name rejected
+        (r#"x = Ghost-Rec { a = 1 }"#, "Unknown record type"),
+        // 3. Missing required field rejected
+        (
+            "record S = { host :: String, port :: Int }\nS { host = \"a\" }",
+            "Missing required field",
+        ),
+        // 4. Unknown / misspelled field on construction rejected
+        (
+            "record S = { host :: String, port :: Int }\nS { host = \"a\", prot = 80 }",
+            "Unknown field `prot`",
+        ),
+        // 5. Unknown field on update rejected
+        (
+            "record S = { host :: String, port :: Int }\ns = S { host = \"a\", port = 80 }\nS { ..s, prot = 443 }",
+            "Unknown field `prot`",
+        ),
+        // 6. Unknown field on destructuring rejected
+        (
+            "record S = { host :: String, port :: Int }\ns = S { host = \"a\", port = 80 }\nS { prot } = s\nprot",
+            "Unknown field `prot`",
+        ),
+        // 7. Duplicate field rejected
+        (
+            "record S = { a :: Int }\nS { a = 1, a = 2 }",
+            "Duplicate field",
+        ),
+        // 8. Sealed `opaque record` construction outside module rejected
+        (
+            "m = mod do\n    opaque record Tok = { raw :: String }\n    make = s -> Tok { raw = s }\nend\nTok { raw = \"forged\" }",
+            "opaque record `Tok`",
+        ),
+        // 9. Mismatched `do { end }` delimiter rejected
+        ("do { end }", "Mismatched"),
+    ];
+
+    for (code, expected_substr) in neg_cases {
+        let err = typecheck_with_prelude(Source::source(code))
+            .expect_err(&format!("expected static error for:\n{}", code));
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected `{}` in error for:\n{}\ngot:\n{}",
+            expected_substr,
+            code,
+            err
+        );
+    }
+}
+
+#[test]
+fn v2_thunks_do_end_quote_and_use_as() {
+    let mut host = Host::new();
+
+    let src = r#"
+math = mod do
+    square :: Int -> Int
+    square = n -> n * n
+end
+
+use math.{ square as sq }
+
+; Parameterless `-> expr` and `-> do ... end` thunk shorthand
+(state-val, final-state) = run-state 5 (-> do
+    x = get-state ()
+    put-state (sq x)
+    get-state () + 1
+end)
+
+def-val = with-default 77 (-> first [])
+
+; Hygienic `quote do ... end` and `quote { ... }` (`Brace`)
+macro make-map = [k, v] -> quote { $k $v }
+macro twice-add = [x] -> quote do
+    tmp = $x
+    tmp + tmp
+end
+
+tmp = 999
+m = make-map :port 8080
+d = twice-add 21
+
+((state-val, final-state, def-val), (:port m, d, tmp))
+"#;
+
+    let out: ((i64, i64, i64), (Option<i64>, i64, i64)) =
+        host.eval_str_as(src).expect("thunks, quote, use-as");
+    assert_eq!(out, ((26, 25, 77), (Some(8080), 42, 999)));
+
+    // Verify formatter handles v2 syntax cleanly and idempotently.
+    let once = format_source(src).expect("format v2 source");
+    let twice = format_source(&once).expect("reformat v2 source");
+    assert_eq!(once, twice, "v2 formatting must be idempotent");
+}
+
+#[test]
+fn v2_raku_grammars_ad_hoc_regexes_and_division_disambiguation() {
+    let mut host = Host::new();
+
+    let src = r#"
+grammar Base-Tokens do
+    token:a ws { [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }
+    token:a ident { <alpha + [_]> <alnum + [_ -]>* }
+    token:a num { <digit>+ }
+    token:a end { 'END' }
+end
+
+grammar Config-Grammar do
+    include Base-Tokens
+    rule:a entry { $<k>=<ident> '=' $<v>=<num> ';' }
+    rule:a top { ^ <entry>+ <end> $ }
+end
+
+; Exported rule works directly as `Config-Grammar.ident`
+ident-hit = match regex-match Config-Grammar.ident "hello-world 123" do
+    | Some m -> m.text
+    | None -> ""
+end
+
+; Parse full document with custom `Grammar-Opts`
+opts = Grammar-Opts { ..default-grammar-opts, max-depth = 48 }
+parsed-count = match grammar-parse-spans-opts opts Config-Grammar "top" "port = 8080; # comment\nworkers = 4;\nEND" do
+    | Ok (Span-Node info) -> count info.children
+    | Err _ -> -1
+end
+
+; Ad-hoc `/regex/` with inline adverbs and Raku `'...'` path literals (zero `\/` escapes)
+ci-hit = match regex-match /:i cat/ "My CAT sleeps" do
+    | Some m -> m.text
+    | None -> ""
+end
+nix-path-ok = match regex-match /^'/nix/store/' <[a..z0..9]>+ '-' <[a..z0..9-]>+ $/ "/nix/store/abc123-kikko" do
+    | Some _ -> True
+    | None -> False
+end
+
+; Ruby whitespace disambiguation keeps division intact
+a = 20
+b = 4
+div-vals = (a / b, 10/2, (a + b) / 6)
+
+((ident-hit, parsed-count), (ci-hit, nix-path-ok, div-vals))
+"#;
+
+    let ((ident_hit, parsed_count), (ci_hit, nix_path_ok, div_vals)): (
+        (String, i64),
+        (String, bool, (i64, i64, i64)),
+    ) = host.eval_str_as(src).expect("v2 grammar and regex suite");
+
+    assert_eq!(ident_hit, "hello-world");
+    assert_eq!(parsed_count, 3); // 2 `entry` + 1 `end`
+    assert_eq!(ci_hit, "CAT");
+    assert!(nix_path_ok);
+    assert_eq!(div_vals, (5, 5, 4));
+}
+
+#[test]
+fn v2_shell_free_backticks_zero_sh_and_injection_immunity() {
+    // 1. Pure in-language verification via `on-effect` handler:
+    //    interpolated metacharacters `$(id); echo pwned` occupy ONE exact argv slot
+    //    and NEVER pass through `/bin/sh -c`.
+    let src_mock = r#"
+evil = "$(id); echo pwned"
+file = "a b.txt"
+captured-argv = do
+    on-effect k do
+        | Exec-Proc req -> k.resume (Ok (Proc-Output {
+            stdout = bytes-from-str (str-join "|" req.argv),
+            stderr = bytes-empty (),
+            exit-code = 0,
+        }))
+    end
+    match `rg --fixed-strings ${evil} ${file}` do
+        | Ok out -> ok-or "" (bytes-to-str out.stdout)
+        | Err _ -> "ERR"
+    end
+end
+captured-argv
+"#;
+    let (cl, ty) =
+        compile_with_prelude_checked(Source::source(src_mock)).expect("backticks typecheck");
+    assert_eq!(ty.to_string(), "String");
+    assert_eq!(
+        run(cl).unwrap(),
+        Data::string("rg|--fixed-strings|$(id); echo pwned|a b.txt")
+    );
+
+    // 2. Real Unix execution via `Host::with_exec_proc_allowlist`:
+    //    proves backtick executes allowlisted binary directly without `/bin/sh`,
+    //    preserves literal metacharacters, and denies unallowlisted binaries.
+    #[cfg(unix)]
+    {
+        let echo_bin = ["/bin/echo", "/usr/bin/echo"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .map(String::from)
+            .or_else(|| {
+                std::env::var("PATH").ok().and_then(|pv| {
+                    std::env::split_paths(&pv)
+                        .map(|d| d.join("echo"))
+                        .find(|p| p.is_file())
+                        .map(|p| p.to_string_lossy().into_owned())
+                })
+            })
+            .expect("echo binary");
+
+        let mut host = Host::new()
+            .with_exec_proc_allowlist([&echo_bin])
+            .with_value("echo-bin", echo_bin);
+
+        let (out_str, denied): (String, bool) = host
+            .eval_str_as(
+                r#"
+payload = "$(id); echo pwned | cat"
+ok-out = match `${echo-bin} ${payload}` do
+    | Ok p -> str-trim (ok-or "" (bytes-to-str p.stdout))
+    | Err _ -> "ERR"
+end
+denied = match `/bin/sh -c evil` do
+    | Err (Proc-Denied _) -> True
+    | _ -> False
+end
+(ok-out, denied)
+"#,
+            )
+            .expect("real backtick exec-proc test");
+
+        assert_eq!(out_str, "$(id); echo pwned | cat");
+        assert!(denied);
+    }
+
+    // 3. Default-deny: backtick fails closed on bare sandbox with zero capabilities.
+    let mut sandbox = Host::sandbox(100_000);
+    assert!(
+        sandbox.eval_str("`echo blocked`").is_err(),
+        "backticks must be denied by default on Host::sandbox"
+    );
+
+    // Suppress unused import warning on non-unix if any
+    let _ = BTreeMap::<String, String>::new();
+    let _ = compile_with_prelude(Source::source("1")).unwrap();
+}

@@ -1,4 +1,4 @@
-// Tree-sitter grammar for KikkoScript (.kk)
+// Tree-sitter grammar for KikkoScript (.kk) v2
 // Build with `tree-sitter generate` inside this directory.
 
 module.exports = grammar({
@@ -12,7 +12,6 @@ module.exports = grammar({
   word: $ => $.identifier,
 
   conflicts: $ => [
-    [$.record_literal, $.block],
     [$.type_union, $.type_intersection],
   ],
 
@@ -23,12 +22,15 @@ module.exports = grammar({
 
     _statement: $ => choice(
       $.type_declaration,
+      $.record_declaration,
+      $.grammar_declaration,
       $.trait_declaration,
       $.impl_declaration,
       $.effect_declaration,
       $.macro_declaration,
       $.use_statement,
       $.block_phaser,
+      $.type_signature,
       $.mut_declaration,
       $.assignment,
       $.mut_assignment,
@@ -36,9 +38,9 @@ module.exports = grammar({
     ),
 
     block_phaser: $ => choice(
-      seq('on-restart', '{', repeat($.match_arm), '}'),
-      seq(choice('on-raise', 'on-warn'), optional($.identifier), '{', repeat($.match_arm), '}'),
-      seq('on-effect', optional($.identifier), '{', repeat($.handle_arm), '}'),
+      seq('on-restart', 'do', repeat($.match_arm), 'end'),
+      seq(choice('on-raise', 'on-warn'), optional($.identifier), 'do', repeat($.match_arm), 'end'),
+      seq('on-effect', optional($.identifier), 'do', repeat($.handle_arm), 'end'),
     ),
 
     type_declaration: $ => seq(
@@ -48,6 +50,36 @@ module.exports = grammar({
       repeat($.identifier),
       '=',
       $._type_body,
+    ),
+
+    record_declaration: $ => seq(
+      optional('opaque'),
+      'record',
+      $.label,
+      repeat($.identifier),
+      '=',
+      '{',
+      repeat(seq($.identifier, '::', $._type_expr, optional(','))),
+      '}',
+      optional(seq('where', $._expression)),
+    ),
+
+    grammar_declaration: $ => seq(
+      'grammar',
+      optional($.label),
+      'do',
+      repeat(choice(
+        seq('include', $.label),
+        seq(
+          choice('token', 'rule', 'regex'),
+          repeat(seq(':', /[a-z]+/)),
+          $.identifier,
+          '{',
+          repeat(choice(/\\./, /[^{}\\]+/)),
+          '}',
+        ),
+      )),
+      'end',
     ),
 
     _type_body: $ => choice(
@@ -80,7 +112,7 @@ module.exports = grammar({
       'effect',
       $.label,
       optional(choice(
-        seq(':', $._type_expr),
+        seq('::', $._type_expr),
         seq('=', $._effect_row),
       )),
     ),
@@ -109,14 +141,16 @@ module.exports = grammar({
 
     use_item: $ => seq(
       choice($.identifier, $.label),
-      optional(seq(':', choice($.identifier, $.label))),
+      optional(seq('as', choice($.identifier, $.label))),
     ),
+
+    type_signature: $ => seq($.identifier, '::', $._type_expr),
 
     mut_declaration: $ => seq('mut', $.pattern, '=', $._expression),
 
     assignment: $ => seq(
       $.pattern,
-      optional(seq(':', $._type_expr)),
+      optional(seq('::', $._type_expr)),
       '=',
       $._expression,
     ),
@@ -125,7 +159,9 @@ module.exports = grammar({
 
     _expression: $ => choice(
       $.lambda,
+      $.thunk,
       $.if_expression,
+      $.when_unless_expression,
       $.match_expression,
       $.handle_expression,
       $.handler_expression,
@@ -145,6 +181,8 @@ module.exports = grammar({
 
     lambda: $ => prec.right(1, seq($.pattern, '->', $._expression)),
 
+    thunk: $ => prec.right(1, seq('->', $._expression)),
+
     if_expression: $ => prec.right(2, seq(
       'if',
       $._expression,
@@ -154,12 +192,18 @@ module.exports = grammar({
       $._expression,
     )),
 
+    when_unless_expression: $ => seq(
+      choice('when', 'unless'),
+      $._expression,
+      $.block,
+    ),
+
     match_expression: $ => seq(
       'match',
       $._expression,
-      '{',
+      'do',
       repeat($.match_arm),
-      '}',
+      'end',
     ),
 
     match_arm: $ => seq(
@@ -175,17 +219,17 @@ module.exports = grammar({
       $._expression,
       'with',
       optional($.identifier),
-      '{',
+      'do',
       repeat($.handle_arm),
-      '}',
+      'end',
     ),
 
     handler_expression: $ => seq(
       'handler',
       optional($.identifier),
-      '{',
+      'do',
       repeat($.handle_arm),
-      '}',
+      'end',
     ),
 
     handle_arm: $ => seq(
@@ -202,14 +246,14 @@ module.exports = grammar({
       'restart',
       $._expression,
       'with',
-      '{',
+      'do',
       repeat($.match_arm),
-      '}',
+      'end',
     ),
 
     module_expression: $ => seq('mod', $.block),
 
-    quote_expression: $ => seq('quote', choice($.block, $.tuple_or_group, $.list_literal)),
+    quote_expression: $ => seq('quote', choice($.block, $.map_literal, $.tuple_or_group, $.list_literal)),
 
     raise_expression: $ => prec.right(3, seq('raise', $._expression)),
 
@@ -236,20 +280,23 @@ module.exports = grammar({
 
     _primary_expression: $ => choice(
       $.identifier,
+      $.keyword,
+      $.nominal_record_literal,
       $.label,
       $.field_section,
       $.boolean,
       $.number,
       $.string,
       $.single_string,
-      $.raku_quote,
+      $.backtick_command,
+      $.regex_literal,
       $.list_literal,
-      $.record_literal,
+      $.map_literal,
       $.tuple_or_group,
       $.block,
     ),
 
-    block: $ => seq('{', repeat($._statement), '}'),
+    block: $ => seq('do', repeat($._statement), 'end'),
 
     tuple_or_group: $ => seq(
       '(',
@@ -259,33 +306,40 @@ module.exports = grammar({
 
     list_literal: $ => seq(
       '[',
-      optional(seq($._expression, repeat(seq(',', $._expression)), optional(','))),
+      repeat(seq($._expression, optional(','))),
       ']',
     ),
 
-    record_literal: $ => seq(
+    map_literal: $ => seq(
       '{',
       optional(seq('..', $._expression, optional(','))),
-      $.record_field,
-      repeat(seq(',', $.record_field)),
-      optional(','),
+      repeat(seq($._expression, $._expression, optional(','))),
       '}',
     ),
 
-    record_field: $ => seq($.identifier, optional(seq(':', $._expression))),
+    nominal_record_literal: $ => seq(
+      $.label,
+      '{',
+      optional(seq('..', $._expression, optional(','))),
+      repeat(seq($.record_field, optional(','))),
+      '}',
+    ),
+
+    record_field: $ => seq($.identifier, optional(seq('=', $._expression))),
 
     pattern: $ => choice(
       '_',
       $.identifier,
+      $.keyword,
       $.boolean,
       $.number,
       $.string,
       $.single_string,
       prec.right(2, seq($.identifier, '@', $.pattern)),
+      seq($.label, '{', repeat(seq($.identifier, optional(seq('=', $.pattern)), optional(','))), optional(seq('..', optional($.pattern))), '}'),
       seq($.label, optional($.pattern)),
       seq('(', optional(seq($.pattern, repeat(seq(',', $.pattern)))), ')'),
       seq('[', optional(seq($.pattern, repeat(seq(',', $.pattern)), optional(seq('..', $.pattern)))), ']'),
-      seq('{', optional(seq($.identifier, optional(seq(':', $.pattern)), repeat(seq(',', $.identifier, optional(seq(':', $.pattern)))), optional(seq(',', '..', optional($.pattern))))), '}'),
     ),
 
     _type_expr: $ => choice(
@@ -299,10 +353,7 @@ module.exports = grammar({
       $._type_expr,
       '->',
       $._type_expr,
-      optional(choice(
-        seq('can', $._effect_row),
-        seq('/', $._type_expr),
-      )),
+      optional(seq('can', $._effect_row)),
     )),
 
     _effect_row: $ => choice(
@@ -321,14 +372,17 @@ module.exports = grammar({
     type_primary: $ => choice(
       $.label,
       $.identifier,
+      $.keyword,
       $.single_string,
       $.number,
       seq('[', $._type_expr, ']'),
       seq('(', optional(seq($._type_expr, repeat(seq(',', $._type_expr)))), ')'),
-      seq('{', repeat(seq($.identifier, ':', $._type_expr, optional(','))), optional('..'), '}'),
+      seq('{', repeat(seq($.identifier, '::', $._type_expr, optional(','))), optional('..'), '}'),
     ),
 
     boolean: _ => choice('True', 'False'),
+
+    keyword: _ => token(seq(':', /[a-zA-Z_][a-zA-Z0-9_-]*/)),
 
     number: _ => token(choice(
       /0[xX][0-9a-fA-F_]+/,
@@ -343,22 +397,31 @@ module.exports = grammar({
       repeat(choice(
         $.string_interpolation,
         /\\./,
-        /[^"\\#]+/,
-        /#[^{"]/,
+        /[^"\\$]+/,
+        /\$[^{"]/,
       )),
       '"',
     ),
 
-    string_interpolation: $ => seq('#{', $._expression, '}'),
+    string_interpolation: $ => seq('${', $._expression, '}'),
 
     single_string: _ => token(seq("'", repeat(choice(/\\./, /[^'\\]/)), "'")),
 
-    raku_quote: _ => token(seq(
-      choice('qqx', 'qx', 'rx', 'qq', 'q'),
-      repeat(seq(':', /[a-z]+/)),
-      '{',
-      repeat(choice(/\\./, /[^{}\\]+/)),
-      '}',
+    backtick_command: $ => seq(
+      '`',
+      repeat(choice(
+        $.string_interpolation,
+        /\\./,
+        /[^`\\$]+/,
+        /\$[^{`]/,
+      )),
+      '`',
+    ),
+
+    regex_literal: _ => token(seq(
+      '/',
+      repeat1(choice(/\\./, /[^/\\]/)),
+      '/',
     )),
 
     label: _ => /[A-Z][A-Za-z0-9_-]*/,

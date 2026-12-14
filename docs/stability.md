@@ -11,8 +11,8 @@ This document specifies what KikkoScript freezes at `v1.0.0`, how evolution work
 ## 2. Type System, Effects, and Runtime Semantics
 
 Frozen across `1.x`:
-- **Hybrid B + Castagna Static Type System**: Strict Hindley-Milner inference, Leijen Scoped Labels open/closed records, opt-in `A | B` unions, `A & B` function intersections, `not A` negation, singleton literals, flow-sensitive occurrence typing, Maranget pattern exhaustiveness, static single-parameter `trait` / `impl` dictionary elaboration, `opaque type` module sealing, and `where` boundary contracts.
-- **Koka Effect Rows and Conditions**: Closed (`/ {}`, `/ <Eff>`) and open (`/ <Eff | e>`) effect rows, `effect`, `handle ... with [k] { ... }`, `handler [k] { ... }`, `restart ... with { ... }`, `raise`, `warn`, `defer`, and nominal `Title-Kebab` restarts (`k.restart`, `k.has-restart`, `k.resume`, `k.decline`).
+- **Hybrid B + Castagna Static Type System**: Strict Hindley-Milner inference, declared nominal `record`s with Leijen Scoped Labels row projection, opt-in `A | B` unions, `A & B` function intersections, `not A` negation, first-class `:keyword` and singleton literals, flow-sensitive occurrence typing, Maranget pattern exhaustiveness, static single-parameter `trait` / `impl` dictionary elaboration, `opaque type` / `opaque record` module sealing, and `where` boundary contracts.
+- **Koka Effect Rows and Conditions**: Closed (`can ()`, `can Eff`) and open (`can Eff | e`) effect rows, `effect`, `handle ... with [k] do ... end`, `handler [k] do ... end`, `on-effect`, `on-raise`, `on-warn`, `on-restart`, `restart ... with do ... end`, `raise`, `warn`, `defer`, and nominal `Title-Kebab` restarts (`k.restart`, `k.has-restart`, `k.resume`, `k.decline`).
 - **Evaluation Model**: Strict left-to-right call-by-value, immutable-by-default bindings with explicit `mut` / `:=`, hygienic token-tree `macro` / `quote`, and deterministic `Fiber` drop reclamation of `mut` upvalue cycles.
 - **Memory Layout Invariants**: `size_of::<Data>() <= 24` bytes and `size_of::<Slot>() <= 32` bytes (enforced by tests and benchmarks).
 
@@ -27,7 +27,7 @@ Following Isaac Clayton's Passerine minimalism, KikkoScript keeps its core stand
 
 `kikkoscript` and `kikkoscript-common` follow strict Rust Cargo Semantic Versioning (`MAJOR.MINOR.PATCH`):
 - **Public Stable API Surface**: `Host`, `HostModule`, `HostBytecode`, `HostError`, `EffectTrace`, `EffectEvent`, `Inject`, `#[derive(Inject)]`, `Effect`, `#[derive(Effect)]`, `Session`, `SessionError`, `Module`, `Source`, `Span`, `MacroOrigin`, `Data`, `Fiber`, `Step`, `ResumeSignal`, `kernel` effect structs/handlers, `inspect::analyze_document`, `format_source`, `compile_with_prelude`, `typecheck_with_prelude`.
-- **Default-Deny Security Invariant**: `Host::sandbox`, `kk run`, and `kk repl` remain default-deny for ambient OS capabilities (`Exec-Shell`, `Exec`, filesystem, network, env, clock). Security fixes that tighten validation of malformed or abusive inputs (e.g. path traversal, SSRF, budget bypasses) may ship in patch releases.
+- **Default-Deny Security Invariant**: `Host::sandbox`, `kk run`, and `kk repl` remain default-deny for ambient OS capabilities (`Exec-Proc`, `Exec-Shell`, filesystem, network, env, clock). Security fixes that tighten validation of malformed or abusive inputs (e.g. path traversal, SSRF, budget bypasses) may ship in patch releases.
 - **Zero-Unsafe & `#![no_std]` Commitment**: `#![forbid(unsafe_code)]`, `#![no_std] + alloc` compilation (`--no-default-features`), and zero external runtime dependencies in `kikkoscript-common` and `kikkoscript` are permanent CI-enforced release gates.
 
 ## 5. Bytecode (`Lambda` / `Opcode`) Stability

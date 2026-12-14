@@ -5,9 +5,11 @@ KikkoScript's single static type checker (**Dotty-style Hybrid B**, implemented 
 
 1. **Strict Hindley-Milner synthesis** (`Gamma |- e => T / E`) for all
    unannotated expressions, preserving principal types, Leijen Scoped Labels
-   (`{ field: T | r }`), and Koka-style extensible effect rows (`<Eff | e>`).
+   (`{ field :: T, .. }`), declared nominal `record`s, first-class `:keyword`s,
+   and Koka-style extensible effect rows (`can (Eff, ..e)`).
 2. **Bidirectional checking** (`Gamma |- e <= T / E`) activated only when an
-   explicit type annotation introduces a canonical set-theoretic union `A | B`.
+   explicit `::` type annotation introduces a canonical set-theoretic union
+   `A | B`, singleton literal (`:prod`, `'prod'`, `80`), or `[&]` intersection.
 3. **Flow-sensitive occurrence typing and type-aware Castagna subtraction** for
    eliminating unions safely via `if` and `match`.
 
@@ -19,16 +21,16 @@ Unions are flattened, deduplicated, and canonically sorted (`A | B == B | A`,
 `A | A == A`, `(A | B) | C == A | B | C`).
 
 - **Strict value-type boundary**: Unions appear only in value types. Effect rows
-  remain strictly row-polymorphic with explicit closed-pure (`/ {}` or `/ <>`),
-  exact closed (`/ <Ask>`, `/ <Ask, Write>`), and open polymorphic (`/ <Ask | e>`,
-  `/ <Ask | ..>`, `/ e`) annotations, plus covariant closed-effect subtyping so
-  narrower callbacks can safely enter wider effectful containers without
-  polluting their own inferred row.
+  remain strictly row-polymorphic with pure-by-default closed arrows (`A -> B`
+  or `can ()`), exact closed (`can Ask`, `can (Ask, Write)`), and open
+  polymorphic (`can (Ask, ..e)`, `can e`) annotations, plus covariant
+  closed-effect subtyping so narrower callbacks can safely enter wider effectful
+  containers without polluting their own inferred row.
 - **Zero implicit widening**: Without an explicit union annotation, branch
   mismatches (`if flag then 443 else "8080"`) always fail in synthesis mode
   at the definition site.
-- **Static Single-Parameter Traits (`trait` / `impl`)**: Traits (`trait Describe a = { ... }`)
-  and constrained implementations (`impl Describe a => Describe (Tree a) = { ... }`)
+- **Static Single-Parameter Traits (`trait` / `impl`)**: Traits (`trait Describe a = do ... end`)
+  and constrained implementations (`impl Describe for (Tree a) where Describe a do ... end`)
   are checked statically for coherence (rejecting duplicate/overlapping impls)
   and rigid Skolem parametricity, then elaborated at compile time into plain
   immutable records of functions with zero VM opcodes and zero mutable global state.
@@ -43,9 +45,10 @@ function types). Otherwise:
 |---|---|
 | `U-Left` | `(A1 \| ... \| An) <: B` iff for every `i`, `Ai <: B` |
 | `U-Right` | `A <: (B1 \| ... \| Bn)` iff there exists `j` with `A <: Bj` (two-pass non-polluting probe + transactional WAM undo-trail rollback, capped at backtracking depth `12`) |
-| `Fn` | `(A1 -> R1 / E1) <: (A2 -> R2 / E2)` iff `A2 <: A1` (contravariant), `R1 <: R2` (covariant), and `E1 <: E2` (covariant closed-effect subtyping) |
+| `Fn` | `(A1 -> R1 can E1) <: (A2 -> R2 can E2)` iff `A2 <: A1` (contravariant), `R1 <: R2` (covariant), and `E1 <: E2` (covariant closed-effect subtyping) |
+| `Keyword-Fn` | `:key <: Map Keyword v -> Option v` (first-class callable keyword lookup) and `:key <: Keyword` |
 | `Containers` | `[A] <: [B]`, `Set A <: Set B`, `Map K1 V1 <: Map K2 V2`, `(A1, ..., An) <: (B1, ..., Bn)`, and variants `[Tag A \| r]` are checked covariantly; declared ADTs (`Adt A1... <: Adt B1...`) check each type parameter by computed variance (`Covariant`, `Contravariant`, `Invariant`, or `Bivariant`) |
-| `Record` | `{ f: Ai \| r1 } <: { f: Bi \| r2 }` checks shared fields covariantly (`Ai <: Bi`), forbids extra fields when `r2` is closed, and requires all fields of `r2` |
+| `Record` | `{ f :: Ai, .. } <: { f :: Bi, .. }` checks shared fields covariantly (`Ai <: Bi`), forbids extra fields when the target row is closed, and requires all fields of the target row; non-opaque `record Name` unifies structurally with `{ f :: T, .. }`, while `opaque record Name` stays sealed (`Ty::Named`) outside its defining module |
 
 ## 3. Bidirectional Checking Judgments (`Gamma |- e <= T / E`)
 
@@ -55,32 +58,32 @@ and checks `S <: T`):
 
 | Form | Checking Rule (`<= T`) |
 |---|---|
-| `x: T = e`, `(a, b): T = e`, `e: T` | Enters checking mode `e <= T` |
-| `{ s1; ...; sn }` | Synthesizes `s1 .. s(n-1)`, checks `sn <= T` |
+| `x :: T = e`, `(a, b) :: T = e`, `e :: T`, standalone `x :: T` above `x = e` | Enters checking mode `e <= T` |
+| `do s1; ...; sn end` | Synthesizes `s1 .. s(n-1)`, checks `sn <= T` |
 | `if c then t else f` | Synthesizes `c => Bool`, applies occurrence narrowing, checks `t <= T` and `f <= T` |
-| `match s { arms }` | Synthesizes `s`; checks every arm body `<= T` |
-| `handle b with [k] { arms }` / `restart b with { arms }` | Checks `b <= T` and every arm body `<= T` (with optional `k.resume` / `k.decline` / `k.restart` returning `T`, plus `if` guard checks `<= Bool`) |
-| `p -> b <= A -> R / Ef` | Binds `p : A`, checks `b <= R / Ef` |
+| `match s do arms end` | Synthesizes `s`; checks every arm body `<= T` |
+| `handle b with [k] do arms end` / `restart b with do arms end` (and `on-*` phasers) | Checks `b <= T` and every arm body `<= T` (with optional `k.resume` / `k.decline` / `k.restart` returning `T`, plus `if` guard checks `<= Bool`) |
+| `p -> b <= A -> R can Ef` | Binds `p :: A`, checks `b <= R can Ef` |
 | `[e1, ...] <= [A]` | Checks each `ei <= A` |
 | `l + r <= [A]` | Checks `l <= [A]` and `r <= [A]` |
 | `(e1, ..., en) <= (A1, ..., An)` | Checks each `ei <= Ai` |
-| `{ k: v, ... } <= { k: A, ... \| r }` | Checks each `v <= A`, rejects missing/extra fields on closed target rows |
-| `{ ..base, k: v } <= { k: A, ... \| r }` | Checks each updated `v <= A` and verifies untouched fields of `base` satisfy `<:` |
+| `{ :k v, ... } <= Map K V` | Desugars through `map-from`; spine checking propagates `K` and `V` into every key-value pair |
+| `Name { f = v, ... } <= T` / `Name { ..base, f = v } <= T` | Instantiates declared `record Name`, checks each field against its declared type (running any `where` contract under `can Condition`), and checks `Name <: T` |
 | `Ctor e <= Adt A...` / `Tag e <= [Tag A \| r]` | Instantiates constructor payload type `P`, checks `e <= P` |
 | `record-to-map r <= Map String V` | Checks every known field of `r` satisfies `Fi <: V` and attaches homogeneous `V` constraint to any open row tail |
-| `f e <= T` (generic call) | Synthesizes `f => A -> R / Ef`; speculatively unifies `R ~ T` under WAM trail to propagate unions into `A` and checks `e <= A`, rolling back to `e <= A` + `R <: T` otherwise |
+| `f e <= T` (generic call spine) | Unwinds curried spine; speculatively unifies return type `R ~ T` under WAM trail to propagate unions into arguments and checks each `arg <= A`, rolling back to `arg <= A` + `R <: T` otherwise |
 
 ## 4. Occurrence Typing and Type-Aware Castagna Subtraction
 
 - **Immutable-only narrowing**: Guards narrow `x` only when `x` is immutable.
-  Mutable bindings (`mut x: Int | String`) are never narrowed in place; bind an
-  immutable snapshot (`v = x`) before testing `is-* v`.
+  Mutable bindings (`mut x :: Int | String`) are never narrowed in place; bind
+  an immutable snapshot (`v = x`) before testing `is-* v`.
 - **Recognized `if` / `match` guards**:
   - `is-* x` (`is-unit`, `is-int`, `is-float`, `is-rat`, `is-bool`, `is-string`,
-    `is-list`, `is-record`, `is-map`, `is-set`, `is-bytes`, `is-f64-array`,
-    `is-regex`) narrows `x` to matched members in `then` and remaining members
-    in `else`. Testing an impossible predicate (e.g., `is-bool x` on
-    `Int | String`) is a static error.
+    `is-keyword`, `is-list`, `is-record`, `is-map`, `is-set`, `is-bytes`,
+    `is-f64-array`, `is-regex`) narrows `x` to matched members in `then` and
+    remaining members in `else`. Testing an impossible predicate (e.g.,
+    `is-bool x` on `Int | String`) is a static error.
   - `not (is-* x)` swaps the narrowed `then` and `else` sets.
   - `is-* x and c2` narrows `x` inside both `c2` and `then`, while keeping
     `else` unnarrowed (sound because `c2` may evaluate to `False`).
@@ -88,65 +91,73 @@ and checks `S <: T`):
   - Both standard HM `match` and Hybrid B `Ty::Union` `match` share one Maranget
     pattern-matrix engine (`exhaust.rs`) that splits `Ty::Union` columns by
     member constructor at any nesting depth (`(Bool, Bool) | String`,
-    `Maybe (Bool | ()) | String`, `(Int | (), Int)`).
+    `Option (Bool | ()) | String`, `(Int | (), Int)`, singleton `:prod | :dev`).
   - Pure `is-*` / `not (is-*)` guarded arms participate directly in the matrix
     alongside structural arms, catching unreachable dead guards and reporting
-    exact concrete missing witnesses (e.g., `(True, False)`).
-  - Multi-member structural patterns (`{ a }` over `{ a: Int } | { a: String }`,
-    `(a, b)` over `(Int, Int) | (Int, String)`, `[h, ..t]` over `[Int] | [String]`)
-    synthesize component-wise union bindings cleanly.
+    exact concrete missing witnesses (e.g., `(True, False)` or `:dev`).
+  - Multi-member structural patterns (`(a, b)` over `(Int, Int) | (Int, String)`,
+    `[h, ..t]` over `[Int] | [String]`) synthesize component-wise union bindings
+    cleanly.
 
 ```kk
 ; Live-verified check of key bidirectional & Castagna rules
-type Val = Bool | Int | String
+type Val = Bool | Int | String | Keyword
 
-; Bidirectional checking across handle, list +, and record-to-map
+; Bidirectional checking across handle, list +, bare `{ :k v }` maps, and `record-to-map`
 effect Flag
-chosen: Val = handle {
+chosen :: Val = handle do
     if Flag () then 42 else "from-body"
-} with {
+end with do
     | Flag () -> "from-handler"
-}
-items: [Val] = [1] + ["two"] + [True]
-cfg: Map String Val = record-to-map { port: 443, host: "kikko", tls: True }
+end
+items :: [Val] = [1] + ["two"] + [True] + [:ok]
+kw-cfg :: Map Keyword Val = { :port 443, :host "kikko", :tls True, :env :prod }
 
-; Occurrence narrowing with `and` / `not` and multi-member structural match
-describe-val = (v: Val) -> match v {
+record Raw-Cfg = { port :: Int, host :: String, tls :: Bool }
+str-cfg :: Map String Val = record-to-map (Raw-Cfg { port = 443, host = "kikko", tls = True })
+
+; Occurrence narrowing with `and` / `not`, `is-keyword`, and multi-member structural match
+describe-val = (v :: Val) -> match v do
     | True  -> "true"
     | False -> "false"
     | s if is-string s and str-len s > 0 -> s
     | n if is-int n -> to-string n
+    | k if is-keyword k -> keyword-name k
     | _ -> "empty"
-}
+end
 
-pair-sum = (p: (Int, Int) | (Int, String)) -> match p {
+pair-sum = (p :: (Int, Int) | (Int, String)) -> match p do
     | (a, b) -> if is-int b then a + b else a + str-len b
-}
+end
 
 assert-eq (describe-val chosen) "from-handler"
-assert-eq (count items) 3
-assert-eq (map-count cfg) 3
+assert-eq (describe-val :prod) "prod"
+assert-eq (count items) 4
+assert-eq (map-count kw-cfg, map-count str-cfg) (4, 3)
 assert-eq (pair-sum (10, 32)) 42
 assert-eq (pair-sum (10, "hi")) 12
 
 ; `opaque type` module sealing and Nickel-style `where` boundary contracts
-net = mod {
+net = mod do
     opaque type Port = Int where n -> n >= 1 and n <= 65535
-    make: (Int -> Port / <Condition>) = n -> n
-    raw: (Port -> Int / {}) = p -> p + 0
-}
+    make :: Int -> Port can Condition
+    make = n -> n
+    raw :: Port -> Int
+    raw = p -> p + 0
+end
 use net.{ make, raw }
 
-show-port: (Port -> String / {}) = p -> ":" + to-string (raw p)
+show-port :: Port -> String
+show-port = p -> ":" + to-string (raw p)
 assert-eq (show-port (make 443)) ":443"
 
-type Zip = String where rx{ ^ \d ** 5 $ }
-ok-zip: Zip = "94107"
-fixed-zip = handle {
-    bad: Zip = "abc"
+type Zip = String where /^ \d ** 5 $/
+ok-zip :: Zip = "94107"
+fixed-zip = handle do
+    bad :: Zip = "abc"
     bad
-} with k {
-    | raise Contract-Failed { contract } -> k.restart (Use-Value contract)
-}
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value contract)
+end
 assert-eq (ok-zip, fixed-zip) ("94107", "Zip")
 ```

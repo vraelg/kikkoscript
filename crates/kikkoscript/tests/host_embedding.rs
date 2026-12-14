@@ -126,9 +126,9 @@ spin 0
     let src_handled_spin = r#"
 effect Never
 spin = n -> spin (n + 1)
-handle (spin 0) with k {
+handle (spin 0) with k do
     | Never () -> k.resume ()
-}
+end
 "#;
     let closure = compile(Source::source(src_handled_spin)).unwrap();
     let mut fiber = Fiber::init(closure).with_step_budget(500);
@@ -236,12 +236,16 @@ effect Read-Env
 effect Read-File
 effect Fetch-Pkg
 
-Write "booting\n"
-Log { level: "info", message: "starting-kikko" }
-warn (Deprecated-Flag { flag: "old-mode" })
+record Log-Entry = { level :: String, message :: String }
+record Dep-Flag = { flag :: String }
+record Fetch-Req = { pkg-name :: String, max-retries :: Int, extra-tag :: Bool }
 
-; Open record passed into `Fetch-Pkg` (extra `extra-tag` field tolerated)
-info = Fetch-Pkg { pkg-name: "kikko-core", max-retries: 2, extra-tag: True }
+Write "booting\n"
+Log (Log-Entry { level = "info", message = "starting-kikko" })
+warn (Deprecated-Flag (Dep-Flag { flag = "old-mode" }))
+
+; Nominal record with extra field passed into `Fetch-Pkg` (extra `extra-tag` tolerated by Inject)
+info = Fetch-Pkg (Fetch-Req { pkg-name = "kikko-core", max-retries = 2, extra-tag = True })
 
 env-hit = Read-Env "KIKKO_ENV"
 env-miss = Read-Env "SECRET_UNLISTED"
@@ -356,10 +360,10 @@ fn security_hardening_macro_dos_oom_bomb_read_cap_and_protocol_drop() {
     let macro_err = sandbox
         .eval_str(
             r#"
-macro hang = [] -> {
+macro hang = [] -> do
     spin = x -> spin x
     spin 0
-}
+end
 hang
 "#,
         )
@@ -411,33 +415,33 @@ str-replace "x" big big
         amp_err
     );
 
-    // 2c. Compile-time macro sandboxing: macros CANNOT invoke shell (`qx`),
-    //     `Exec`, host IO (`Write`), exceed `MAX_MACRO_MEMORY_BYTES`, or bypass
-    //     `MAX_TOTAL_MACRO_STEPS` across repeated calls — even on a host with
+    // 2c. Compile-time macro sandboxing: macros CANNOT invoke `Exec-Shell`,
+    //     `Exec`, backticks (`Exec-Proc`), host IO (`Write`), exceed `MAX_MACRO_MEMORY_BYTES`,
+    //     or bypass `MAX_TOTAL_MACRO_STEPS` across repeated calls — even on a host with
     //     runtime shell/exec capabilities enabled.
     let mut privileged_host = Host::new()
         .with_shell()
         .with_exec_allowlist(["echo"]);
     for (desc, bad_macro) in [
         (
-            "macro declaring and invoking Exec-Shell via qx",
-            "macro evil = [] -> { effect Exec-Shell; _ = qx{ echo pwned }; Lit 1 }\nevil\n",
+            "macro declaring and invoking Exec-Shell",
+            "macro evil = [] -> do\n    effect Exec-Shell\n    _ = Exec-Shell \"echo pwned\"\n    Lit 1\nend\nevil\n",
         ),
         (
             "macro declaring and invoking Exec effect",
-            "macro evil = [] -> { effect Exec; _ = Exec [\"echo\", \"pwned\"]; Lit 1 }\nevil\n",
+            "macro evil = [] -> do\n    effect Exec\n    _ = Exec [\"echo\", \"pwned\"]\n    Lit 1\nend\nevil\n",
         ),
         (
             "macro declaring and invoking Write effect",
-            "macro evil = [] -> { effect Write; _ = Write \"leak\"; Lit 1 }\nevil\n",
+            "macro evil = [] -> do\n    effect Write\n    _ = Write \"leak\"\n    Lit 1\nend\nevil\n",
         ),
         (
             "macro raising unhandled condition",
-            "macro evil = [] -> { raise (Boom 1); Lit 1 }\nevil\n",
+            "macro evil = [] -> do\n    raise (Boom 1)\n    Lit 1\nend\nevil\n",
         ),
         (
             "macro heap OOM allocation bomb",
-            "macro oom = [] -> { _ = f64-zeros 2000000; Lit 1 }\noom\n",
+            "macro oom = [] -> do\n    _ = f64-zeros 2000000\n    Lit 1\nend\noom\n",
         ),
     ] {
         let err = privileged_host
@@ -451,28 +455,28 @@ str-replace "x" big big
         );
     }
 
-    // Even if a macro writes bare `qx{ ... }` without `effect Exec-Shell`, the
-    // macro VM compiles without host effects so `Exec-Shell` is merely an inert
+    // Even if a macro writes bare `Exec-Shell "..."` without `effect Exec-Shell`,
+    // the macro VM compiles without host effects so `Exec-Shell` is merely an inert
     // data label and NEVER spawns a shell process.
-    let inert_qx = privileged_host
+    let inert_shell = privileged_host
         .eval_str(
             r#"
-macro inert = [] -> {
-    x = qx{ echo should-not-run }
-    match x {
+macro inert = [] -> do
+    x = Exec-Shell "echo should-not-run"
+    match x do
         | Exec-Shell _ -> Lit 42
         | _ -> Lit 0
-    }
-}
+    end
+end
 inert
 "#,
         )
-        .expect("bare qx inside macro evaluates as inert data label without executing shell");
-    assert_eq!(inert_qx, Data::Integer(42));
+        .expect("bare Exec-Shell inside macro evaluates as inert data label without executing shell");
+    assert_eq!(inert_shell, Data::Integer(42));
 
     // Cumulative macro step budget halts repeated near-limit macro invocations.
     let mut many_calls = String::from(
-        "macro burn = [] -> {\n    go = n -> if n == 0 then Lit 1 else go (n - 1)\n    go 20000\n}\n",
+        "macro burn = [] -> do\n    go = n -> if n == 0 then Lit 1 else go (n - 1)\n    go 20000\nend\n",
     );
     for i in 0..30 {
         many_calls.push_str(&format!("x{} = (burn)\n", i));
@@ -528,19 +532,19 @@ type Node =
     | Tip Int
     | Fork [Node]
 
-make-and-run = () -> {
-    trait Show-Node a = {
-        show-node: a -> String
-    }
-    impl Show-Node Node = {
-        show-node = n -> match n {
+make-and-run = -> do
+    trait Show-Node a = do
+        show-node :: a -> String
+    end
+    impl Show-Node Node = do
+        show-node = n -> match n do
             | Tip x -> to-string x
             | Fork kids -> "[" + str-join "," (map show-node kids) + "]"
-        }
-    }
-    fn-ref = (x: Node) -> show-node x
+        end
+    end
+    fn-ref = (x :: Node) -> show-node x
     (fn-ref, show-node (Fork [Tip 1, Fork [Tip 2, Tip 3]]))
-}
+end
 
 make-and-run ()
 "#,
@@ -582,13 +586,16 @@ effect Read-Env
 effect Random
 effect Write
 
+record Audit-Step = { step :: Int }
+record Rate-Key = { key :: String }
+
 env-tag = option-or "dev" (Read-Env "APP_ENV")
 r1 = Random ()
 r2 = Random ()
-warn (Audit-Note { step: 1 })
-recovered = restart (raise (Missing-Rate { key: "usd" })) with {
+warn (Audit-Note (Audit-Step { step = 1 }))
+recovered = restart (raise (Missing-Rate (Rate-Key { key = "usd" }))) with do
     | Use-Value v -> v
-}
+end
 Write (env-tag + ":" + to-string recovered)
 (env-tag, r1, r2, recovered)
 "#;
@@ -709,22 +716,30 @@ fn platinum_host_ffi_native_fns_userdata_derive_inject_call_fn_bytecode_and_asyn
     // `metrics.prefix`, and returns a derived `ServiceConfig` + `DeployAction`
     // plus reusable exported functions.
     let plugin_src = r#"
+record Service-Config = {
+    host-name :: String,
+    port-num :: Int,
+}
+
+record Configure-Payload = {
+    target-env :: String,
+    dry-run :: Bool,
+}
+
 type Deploy-Action =
     | Noop
     | Restart String
     | Scale (String, Int)
-    | Configure { target-env: String, dry-run: Bool }
+    | Configure Configure-Payload
 
-make-config = name -> {
-    host-name: metrics.prefix + "-" + slugify name,
-    port-num: 8000 + metrics.bump (metrics.registry, 5),
-}
-plan-action = cfg -> Configure { target-env: cfg.host-name, dry-run: False }
-{
-    make-config: make-config,
-    plan-action: plan-action,
-    quick-restart: svc -> Restart (slugify svc),
-}
+mod do
+    make-config = name -> Service-Config {
+        host-name = metrics.prefix + "-" + slugify name,
+        port-num = 8000 + metrics.bump (metrics.registry, 5),
+    }
+    plan-action = cfg -> Configure (Configure-Payload { target-env = cfg.host-name, dry-run = False })
+    quick-restart = svc -> Restart (slugify svc)
+end
 "#;
     // Compile once to shareable `Arc<Lambda>` bytecode and execute via `run_bytecode`.
     let bytecode = host.compile_bytecode(Source::source(plugin_src)).unwrap();
@@ -823,10 +838,10 @@ fn security_and_panic_hardening_audit_regressions() {
 
     // 1. Macro definition-time infinite loop is bounded (closes register_macro bypass).
     let macro_def_dos = r#"
-macro bad = {
+macro bad = do
     loop = x -> loop x
     loop 0
-}
+end
 1
 "#;
     assert!(
@@ -836,10 +851,10 @@ macro bad = {
 
     // 2. Macro DAG amplification bomb is caught by MAX_DECODED_NODES.
     let macro_dag_dos = r#"
-macro boom = [_] -> {
+macro boom = [_] -> do
     dup = (n, t) -> if n == 0 then t else dup (n - 1, Form [t, t])
     dup (22, Lit 1)
-}
+end
 boom 0
 "#;
     assert!(
@@ -850,10 +865,10 @@ boom 0
     // 3. Static trait impls cannot form dynamic cross-protocol delegation cycles
     //    because each `impl` must resolve against already-declared `impl`s in scope.
     let forward_trait_cycle = r#"
-trait P a = { f: a -> Int }
-trait Q a = { g: a -> Int }
-impl P Int = { f = g }
-impl Q Int = { g = f }
+trait P a = do f :: a -> Int end
+trait Q a = do g :: a -> Int end
+impl P Int = do f = g end
+impl Q Int = do g = f end
 f 1
 "#;
     let mut host = Host::sandbox(100_000);
@@ -908,7 +923,7 @@ build (500, map-empty ())
     assert!(compile_with_prelude(Source::source(&flat_unary)).is_err());
     let flat_and = format!("{}True", "True and ".repeat(200));
     assert!(compile_with_prelude(Source::source(&flat_and)).is_err());
-    let deep_interp = format!("{}1{}", "\"#{".repeat(80), "}\"".repeat(80));
+    let deep_interp = format!("{}1{}", "\"${".repeat(80), "}\"".repeat(80));
     assert!(compile_with_prelude(Source::source(&deep_interp)).is_err());
 
     // 7. Empty parenthesized whitespace `(   )` parses cleanly as `()` (no panic).
@@ -920,9 +935,9 @@ build (500, map-empty ())
     let numeric_guards = r#"
 nan-val = sqrt (-1.0)
 clamped-nan = clamp 0.0 1.0 nan-val
-f-rec = handle { floor nan-val } with { | raise Invalid-Float _ -> -1 }
-u32-rec = handle { bytes-write-u32-be (-5) } with { | raise Invalid-Range _ -> bytes-empty () }
-z-rec = handle { f64-zeros (-3) } with { | raise Invalid-Length _ -> f64-zeros 0 }
+f-rec = handle do floor nan-val end with do | raise Invalid-Float _ -> -1 end
+u32-rec = handle do bytes-write-u32-be (-5) end with do | raise Invalid-Range _ -> bytes-empty () end
+z-rec = handle do f64-zeros (-3) end with do | raise Invalid-Length _ -> f64-zeros 0 end
 (clamped-nan != 0.0, f-rec, bytes-len u32-rec, f64-len z-rec)
 "#;
     assert_eq!(
@@ -1100,11 +1115,11 @@ fn static_host_ffi_typing_bytecode_fingerprint_async_defers_bounded_par_call_and
     });
     let async_src = r#"
 effect Fetch
-f = () -> {
+f = -> do
     defer (mark "async-defer-1")
     defer (mark "async-defer-2")
     Fetch "https://example.invalid"
-}
+end
 f ()
 "#;
     let closure = async_host.compile_source(Source::source(async_src)).unwrap();
@@ -1256,7 +1271,7 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
     sess.eval_str("type Boxed = | Boxed-Val Int | Boxed-Empty")
         .unwrap();
     sess.eval_str(
-        "trait Describe a = { desc: a -> String }\nimpl Describe Boxed = { desc = b -> match b { | Boxed-Val n -> to-string n | Boxed-Empty -> \"empty\" } }",
+        "trait Describe a = do desc :: a -> String end\nimpl Describe Boxed = do desc = b -> match b do | Boxed-Val n -> to-string n | Boxed-Empty -> \"empty\" end end",
     )
     .unwrap();
     let res = sess
@@ -1279,7 +1294,7 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
 
     // 2. Round 11 (#21): typed recursive redefinition in Session works cleanly.
     sess.eval_str("fact = n -> n").unwrap();
-    sess.eval_str("fact: (Int -> Int) = n -> if n <= 1 then 1 else n * fact (n - 1)")
+    sess.eval_str("fact :: Int -> Int\nfact = n -> if n <= 1 then 1 else n * fact (n - 1)")
         .unwrap();
     assert_eq!(sess.eval_str("fact 5").unwrap(), Data::Integer(120));
 
@@ -1398,11 +1413,11 @@ effect AsyncFetch
 a = bump 10
 SyncTag "sync-1"
 b = AsyncFetch "first"
-c = restart {
+c = restart do
     raise (Need-Fix "bad-input")
-} with {
+end with do
     | Repair v -> v + bump 5
-}
+end
 d = AsyncFetch "second"
 (a, b, c, d)
 "#;
@@ -1800,10 +1815,12 @@ fn learn_x_in_y_minutes_rust_crate_condition_restart_example() {
     let script = r#"
 effect Fetch-Secret
 type Port = Int where n -> n >= 1 and n <= 65535
+record Secret-Req = { key-name :: String }
+record Service-Spec = { service-name :: String, listen-port :: Int, secret-uri :: String }
 
-port: Port = 99999
-token = Fetch-Secret { key-name: "edge-api" }
-{ service-name: slugify "Edge-Gateway", listen-port: port, secret-uri: token }
+port :: Port = 99999
+token = Fetch-Secret (Secret-Req { key-name = "edge-api" })
+Service-Spec { service-name = slugify "Edge-Gateway", listen-port = port, secret-uri = token }
 "#;
 
     let dev = eval_policy(script, false).expect("dev mode must patch port in place via use-value");
@@ -1872,59 +1889,62 @@ effect Tcp-Try-Read
 effect Tcp-Close
 effect Log-Float
 
+record Audit-Env = {{ env :: String }}
+record Fix-Key = {{ key :: String }}
+
 now  = Clock-Now ()
 t0   = Clock-Monotonic ()
 env  = unwrap-or "none" (Read-Env "APP_ENV")
 file = ok-or "missing" (Read-File "cfg.txt")
-warn (Audit-Note {{ env }})
+warn (Audit-Note (Audit-Env {{ env = env }}))
 
 ; Interleaved cooperative tasks yielding host effects deterministically
-pair = scope (s -> {{
-    a = fork s (do {{
+pair = scope (s -> do
+    a = fork s (-> do
         r = Random ()
         yield s
         Write "A"
         r
-    }})
-    b = fork s (do {{
+    end)
+    b = fork s (-> do
         yield s
         r = Random ()
         Write "B"
         r
-    }})
+    end)
     (await s a, await s b)
-}})
+end)
 
 ; NaN float payload tests canonical NaN equality in replay verification
 nan-val = sqrt (-1.0)
 Log-Float nan-val
 
 ; Live condition + host restart invocation
-patched = {{
-    on-restart {{ | Use-Value v -> v }}
-    raise (Need-Fix {{ key: "port" }})
-}}
+patched = do
+    on-restart do | Use-Value v -> v end
+    raise (Need-Fix (Fix-Key {{ key = "port" }}))
+end
 
 ; Live TCP UserData handle (`ManagedTcpSocket`) round-tripped inside EffectTrace
-tcp-reply = match Tcp-Open {{ host: "127.0.0.1", port: {tcp_port} }} {{
+tcp-reply = match Tcp-Open (Tcp-Target {{ host = "127.0.0.1", port = {tcp_port} }}) do
     | Err e -> "err:" + e
-    | Ok sock -> {{
-        defer {{ Tcp-Close sock }}
-        _ = Tcp-Write {{ handle: sock, data: "HI\n" }}
+    | Ok sock -> do
+        defer do Tcp-Close sock end
+        _ = Tcp-Write (Tcp-Write-Req {{ handle = sock, data = "HI\n" }})
         read-all = acc n ->
             if n <= 0 then acc
-            else match Tcp-Try-Read {{ handle: sock, max-bytes: 128 }} {{
-                | Tcp-Data chunk -> {{
+            else match Tcp-Try-Read (Tcp-Read-Req {{ handle = sock, max-bytes = 128 }}) do
+                | Tcp-Data chunk -> do
                     next = acc + chunk
                     if str-contains "\n" next then next else read-all next (n - 1)
-                }}
+                end
                 | Tcp-Eof -> acc
                 | Tcp-Would-Block -> read-all acc (n - 1)
                 | Tcp-Err m -> "err:" + m
-            }}
+            end
         str-trim (read-all "" 64)
-    }}
-}}
+    end
+end
 
 t1 = Clock-Monotonic ()
 (now, t1 - t0 >= 0, env, file, pair, patched, tcp-reply)

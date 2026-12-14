@@ -4,7 +4,7 @@
 
 mut pi = 2.7
 
-update-pi = () -> () -> { pi := 3.14 }
+update-pi = -> -> do pi := 3.14 end
 
 updater = update-pi ()
 updater ()

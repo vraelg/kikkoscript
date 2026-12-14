@@ -190,13 +190,13 @@ map-count (fill (2000, map-empty ()))
 payload = "{\"service\":\"kikko\",\"ports\":[80,443,8080],\"flags\":{\"tls\":true,\"ipv6\":false,\"retries\":3},\"tags\":[\"edge\",\"prod\",\"eu\"]}"
 run-n = (n, acc) ->
     if n <= 0 then acc
-    else {
-        out = match std.json.parse payload {
+    else do
+        out = match std.json.parse payload do
             | Ok doc -> std.json.stringify doc
             | Err _ -> ""
-        }
+        end
         run-n (n - 1, acc + str-len out)
-    }
+    end
 run-n (50, 0)
 "#,
         ))
@@ -212,26 +212,26 @@ run-n (50, 0)
         },
     ));
 
-    // 5. Raku S05 regex + record grammar throughput.
+    // 5. Raku S05 regex + grammar throughput.
     let grammar_bc = host
         .compile_bytecode(Source::source(
             r#"
-g = {
-    top: rx{ ^ <key> '=' <val> (',' <key> '=' <val>)* $ },
-    key: rx{ <[a..z_-]>+ },
-    val: rx{ <[a..zA..Z0..9.:/-]>+ }
-}
+grammar G do
+    regex top { ^ <key> '=' <val> (',' <key> '=' <val>)* $ }
+    regex key { <[a..z_-]>+ }
+    regex val { <[a..zA..Z0..9.:/-]>+ }
+end
 line = "host=10.0.0.1,port=8443,env=prod,region=eu-west-1"
 run-n = (n, ok) ->
     if n <= 0 then ok
-    else {
-        m = grammar-parse g "top" line
-        hit = match m {
+    else do
+        m = grammar-parse G "top" line
+        hit = match m do
             | Some _ -> 1
             | None -> 0
-        }
+        end
         run-n (n - 1, ok + hit)
-    }
+    end
 run-n (200, 0)
 "#,
         ))
@@ -240,7 +240,7 @@ run-n (200, 0)
         "raku_grammar_parse_200x",
         2,
         20,
-        "200x multi-rule record grammar matches",
+        "200x multi-rule grammar matches",
         || {
             let v = host.run_bytecode(grammar_bc.clone()).unwrap();
             assert_eq!(v, Data::Integer(200));
@@ -249,7 +249,7 @@ run-n (200, 0)
     ));
 
     // 5b. Zero-copy `grammar-parse-spans` over a 250-attribute Nix-subset config
-    //     with custom ASCII `<ws>`, `#` comments, `:rule:a`, and `::` cuts.
+    //     with custom ASCII `<ws>`, `#` comments, `rule:a`, and `::` cuts.
     let mut nix_250 = String::from("# Kikko Nix config\n{\n");
     for i in 0..250 {
         nix_250.push_str(&format!("  opt_{} = \"val-{}\"; # comment {}\n", i, i, i));
@@ -257,22 +257,22 @@ run-n (200, 0)
     nix_250.push_str("}\n");
     let nix_spans_src = format!(
         r###"
-nix-tokens = {{
-    ws:    rx:token:a{{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }},
-    ident: rx:token:a{{ <alpha + [_]> <alnum + [_ -]>* }},
-}}
-nix-g = {{
-    ..nix-tokens,
-    str:  rx:token:a{{ '"' <[\x20..\x7E] - ["\\$]>* '"' }},
-    attr: rx:rule:a{{ $<k>=<ident> '=' :: $<v>=<str> ';' }},
-    top:  rx:rule:a{{ ^ '{{' :: <attr>* '}}' $ }},
-}}
-doc = q:to/END/
-{}END
-match grammar-parse-spans nix-g "top" doc {{
+grammar Nix-Tokens do
+    token:a ws {{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }}
+    token:a ident {{ <alpha + [_]> <alnum + [_ -]>* }}
+end
+grammar Nix-G do
+    include Nix-Tokens
+    token:a str {{ '"' <[\x20..\x7E] - ["\\$]>* '"' }}
+    rule:a attr {{ $<k>=<ident> '=' :: $<v>=<str> ';' }}
+    rule:a top {{ ^ '{{' :: <attr>* '}}' $ }}
+end
+doc = '''
+{}'''
+match grammar-parse-spans Nix-G "top" doc do
     | Ok (Span-Node info) -> count info.children
     | Err _ -> -1
-}}
+end
 "###,
         nix_250
     );
@@ -281,7 +281,7 @@ match grammar-parse-spans nix-g "top" doc {{
         "kikko_nix_spans_250_attrs",
         2,
         20,
-        "zero-copy Span-Node parse of 250-attr Nix file (custom ws + :rule:a)",
+        "zero-copy Span-Node parse of 250-attr Nix file (custom ws + rule:a)",
         || {
             let v = host.run_bytecode(nix_spans_bc.clone()).unwrap();
             assert_eq!(v, Data::Integer(250));
@@ -295,28 +295,28 @@ match grammar-parse-spans nix-g "top" doc {{
             r#"
 use std.concurrency.{ scope, fork, await, make-queue }
 
-scope (s -> {
+scope (s -> do
     q = make-queue s 16
-    p = fork s (_ -> {
+    p = fork s (-> do
         loop-send = n ->
             if n <= 0 then q.close ()
-            else {
+            else do
                 q.send n
                 loop-send (n - 1)
-            }
+            end
         loop-send 200
-    })
-    c = fork s (_ -> {
+    end)
+    c = fork s (-> do
         loop-recv = acc ->
-            match q.recv () {
+            match q.recv () do
                 | Some v -> loop-recv (acc + v)
                 | None -> acc
-            }
+            end
         loop-recv 0
-    })
+    end)
     await s p
     await s c
-})
+end)
 "#,
         ))
         .unwrap();

@@ -1,8 +1,9 @@
-//! Phase 8c feature tests (`match` guards, Raku `q:to/END/` heredocs, `#{expr}`
-//! string interpolation, `str-bytes`/`str-scalars`/`str-graphemes`, `quote { ... }`
-//! quasiquote) AND real-world dogfooding / Stage-2 HM vs. `Simple-Sub` split-test
-//! programs (effect-based TOML parser, mini O'Doyle Rules, Kikko/Nix config
-//! evaluator, JSON/`jq`-lite, metacircular DSL evaluator, and proptest HM soundness).
+//! Phase 8c feature tests (`match` guards, multi-quote `'''...'''` / `"""..."""`
+//! dedenting strings, `${expr}` string interpolation, `str-bytes`/`str-scalars`/
+//! `str-graphemes`, `quote do ... end` quasiquote) AND real-world dogfooding /
+//! Stage-2 HM vs. `Simple-Sub` split-test programs (effect-based TOML parser,
+//! mini O'Doyle Rules, Kikko/Nix config evaluator, JSON/`jq`-lite, metacircular
+//! DSL evaluator, and proptest HM soundness).
 
 use kikkoscript::{compile_with_prelude, run, typecheck_with_prelude, Data, Host, Source};
 use proptest::prelude::*;
@@ -18,7 +19,7 @@ fn raku_single_quoted_strings_minimal_escapes_interp_nesting_and_singletons() {
     let code = r#"
 empty = ''
 plain = 'hello world'
-no-interp = '#{1 + 2} #{= x =} "quotes"'
+no-interp = '${1 + 2} ${= x =} "quotes"'
 apostrophe = 'don\'t stop'
 backslash = 'a\\b'
 trailing-bs = 'end\\'
@@ -26,16 +27,16 @@ mixed-esc = 'a\\\'b'
 verbatim-esc = 'C:\new\tab\d+\x41\u{41}'
 multiline = 'line1
 line2'
-in-interp = "val=#{ 'a}b' }"
-in-custom-interp = "val=#{= 'a=}b' =}"
+in-interp = "val=${ 'a}b' }"
+in-custom-interp = "val=${= 'a=}b' =}"
 
 ; Single-quoted literals also work seamlessly as Castagna singleton types & patterns.
-is-ok-tag: ([&] ('ok' -> True) ((String & not 'ok') -> False)) = s -> match s {
+is-ok-tag :: ([&] ('ok' -> True) ((String & not 'ok') -> False)) = s -> match s do
     | 'ok' -> True
     | _    -> False
-}
-t: True = is-ok-tag 'ok'
-f: False = is-ok-tag 'no'
+end
+t :: True = is-ok-tag 'ok'
+f :: False = is-ok-tag 'no'
 
 (
     empty,
@@ -61,7 +62,7 @@ f: False = is-ok-tag 'no'
         Data::tuple(vec![
             Data::string(""),
             Data::string("hello world"),
-            Data::string("#{1 + 2} #{= x =} \"quotes\""),
+            Data::string("${1 + 2} ${= x =} \"quotes\""),
             Data::string("don't stop"),
             Data::string("a\\b"),
             Data::string("end\\"),
@@ -92,18 +93,18 @@ f: False = is-ok-tag 'no'
 #[test]
 fn match_guards_semantics_exhaustiveness_and_typechecking() {
     let code = r#"
-classify = n -> match n {
+classify = n -> match n do
     | x if x < 0 -> "neg"
     | 0 -> "zero"
     | x if x % 2 == 0 -> "even"
     | _ -> "odd"
-}
+end
 
-check-pair = p -> match p {
+check-pair = p -> match p do
     | (a, b) if a == b -> "same"
     | (a, b) if a > b -> "gt"
     | _ -> "lt"
-}
+end
 
 (classify (-5), classify 0, classify 8, classify 7, check-pair (3, 3), check-pair (9, 2), check-pair (1, 4))
 "#;
@@ -129,9 +130,9 @@ check-pair = p -> match p {
 
     // Exhaustiveness: guarded wildcard alone MUST NOT count as exhaustive.
     let non_exhaustive = r#"
-f = n -> match n {
+f = n -> match n do
     | x if x > 0 -> "pos"
-}
+end
 f 1
 "#;
     let err = typecheck_with_prelude(Source::source(non_exhaustive)).unwrap_err();
@@ -143,20 +144,20 @@ f 1
 
     // Guard type check: non-Bool guard MUST be rejected by BOTH checkers.
     let bad_guard = r#"
-f = n -> match n {
+f = n -> match n do
     | x if x + 1 -> "bad"
     | _ -> "ok"
-}
+end
 f 1
 "#;
     assert!(typecheck_with_prelude(Source::source(bad_guard)).is_err());
 
     // Redundancy: guarded arm after unguarded catch-all is unreachable.
     let unreachable_guard = r#"
-f = n -> match n {
+f = n -> match n do
     | _ -> "all"
     | x if x > 0 -> "dead"
-}
+end
 f 1
 "#;
     let err = typecheck_with_prelude(Source::source(unreachable_guard)).unwrap_err();
@@ -168,14 +169,14 @@ fn raku_heredocs_string_interpolation_and_utf8_graphemes() {
     let code = r#"
 name = "Kikko"
 port = 8080
-greeting = "Hello, #{name}! Port=#{port + 1}, nested=#{if port > 8000 then "hi-#{name}" else "lo"}"
-escaped = "literal \#{not-interpolated}"
+greeting = "Hello, ${name}! Port=${port + 1}, nested=${if port > 8000 then "hi-${name}" else "lo"}"
+escaped = "literal \${not-interpolated}"
 
-heredoc = q:to/END/
+heredoc = '''
     line one
       indented two
     line three
-    END
+    '''
 
 ; Explicit UTF-8 layers: bytes, scalars, and UAX #29 grapheme clusters.
 family = "👨‍👩‍👧‍👦"
@@ -208,7 +209,7 @@ crlf = "a\r\nb"
         eval_kk(&code),
         Data::tuple(vec![
             Data::String("Hello, Kikko! Port=8081, nested=hi-Kikko".into()),
-            Data::String("literal #{not-interpolated}".into()),
+            Data::String("literal ${not-interpolated}".into()),
             Data::String("line one\n  indented two\nline three".into()),
             Data::Integer(2), // "Hi" = 2 UTF-8 bytes
             Data::Integer(7), // 👨‍👩‍👧‍👦 = 7 Unicode scalars (4 people + 3 ZWJ)
@@ -224,102 +225,130 @@ crlf = "a\r\nb"
 #[test]
 fn interpolated_heredocs_raku_quotes_shell_effects_and_custom_interp_delimiters() {
     let code = r###"
+record Port-Box = { p :: Int }
+record X-Box = { x :: Int }
+
 host = "kikko.local"
 port = 8080
 
-; 1. Raku-style interpolated heredoc (`qq:to/DELIM/`) with dedent, unescaped
-;    quotes, and a multi-line `#{ ... }` splice containing a `conf` line that
-;    must NOT terminate the heredoc early.
-tpl = qq:to/conf/
+; 1. Multi-quote interpolated string (`"""..."""`) with dedent, unescaped
+;    quotes, and a multi-line `${ ... }` splice containing a `do ... end` block.
+tpl = """
     [server]
-    host = "#{host}"
-      port = #{ {
+    host = "${host}"
+      port = ${ do
         conf = port + 1
         conf
-      } }
-    escaped = "\#{literal}"
-    conf
+      end }
+    escaped = "\${literal}"
+    """
 
-; 2. Congruent Raku balanced quotes (`q{...}`, `q(...)`, `q<...>`) and custom `q{={...}=}`
-raw-bal = q{ json { "k": "v" } and #{verbatim} }
-raw-par = q(nested (parens))
-raw-ang = q<tag <inner>>
-raw-custom = q{=={
-line with "quotes" and {={nested}=} and #{verbatim}
-}==}
+; 2. Single-quoted verbatim (`'...'`) and multi-quote (`'''...'''`, `''''...''''`)
+raw-bal = ' json { "k": "v" } and ${verbatim} '
+raw-par = 'nested (parens)'
+raw-ang = '''tag <inner>'''
+raw-custom = ''''
+    line with "quotes" and '''nested''' and ${verbatim}
+    ''''
 
-; 3. Interpolated Raku quotes (`qq{...}`, `qq{={...}=}`)
-interp-bal = qq{ hi #{host} { raw } }
-interp-custom = qq{={
-"#{host}": #{= ({ p: port }).p =}
-}=}
+; 3. Interpolated strings (`"..."`, `""""...""""`)
+interp-bal = " hi ${host} { raw } "
+interp-custom = """"
+    "${host}": ${= (Port-Box { p = port }).p =}
+    """"
 
-; 4. Custom-delimiter interpolation `#{= expr =}` and `#{== expr ==}` inside normal strings
-custom-interp = "a=#{= ({ x: 40 }).x + 2 =}, b=#{== "inner=}" ==}"
+; 4. Custom-delimiter interpolation `${= expr =}` and `${== expr ==}` inside normal strings
+custom-interp = "a=${= (X-Box { x = 40 }).x + 2 =}, b=${== "inner=}" ==}"
 
-; 5. Capability-gated `qx{...}` and injection-safe `qqx{...}` mocked via `handle`
+; 5. Capability-gated `Exec-Shell` and shell-free backticks (`Exec-Proc`) mocked via `handle`
 evil = "foo'; echo injected #"
-shell-mock = handle {
-    r1 = qx{ git status --short }
-    r2 = qqx{ echo #{evil} }
+shell-mock = handle do
+    r1 = Exec-Shell "git status --short"
+    r2 = match `echo ${evil}` do
+        | Ok out -> ok-or "" (bytes-to-str out.stdout)
+        | Err _  -> "ERR"
+    end
     (r1, r2)
-} with k {
+end with k do
     | Exec-Shell cmd -> k.resume ("cmd:" + cmd)
-}
+    | Exec-Proc req  -> k.resume (Ok (Proc-Output {
+        stdout = bytes-from-str ("argv:" + str-join "|" req.argv),
+        stderr = bytes-empty (),
+        exit-code = 0,
+    }))
+end
 
 (tpl, raw-bal, raw-par, raw-ang, raw-custom, interp-bal, interp-custom, custom-interp, shell-mock)
 "###;
 
-    let hm = typecheck_with_prelude(Source::source(code)).expect("HM Raku quoting & qx forms");
+    let hm = typecheck_with_prelude(Source::source(code)).expect("HM multi-quote & exec forms");
     assert_eq!(
         hm.to_string(),
         "(String, String, String, String, String, String, String, String, (String, String))"
     );
 
-    let formatted = kikkoscript::format_source(code).expect("formatter handles QQ:to, q{=={, qx{");
+    let formatted = kikkoscript::format_source(code)
+        .expect("formatter handles multi-quote strings, backticks, and custom interpolation");
     assert_eq!(
         kikkoscript::format_source(&formatted).unwrap(),
         formatted,
-        "formatting Raku quoting and qx forms must be idempotent"
+        "formatting multi-quote strings and backticks must be idempotent"
     );
 
     let expected = Data::tuple(vec![
         Data::string(
-            "[server]\nhost = \"kikko.local\"\n  port = 8081\nescaped = \"#{literal}\"",
+            "[server]\nhost = \"kikko.local\"\n  port = 8081\nescaped = \"${literal}\"",
         ),
-        Data::string(" json { \"k\": \"v\" } and #{verbatim} "),
+        Data::string(" json { \"k\": \"v\" } and ${verbatim} "),
         Data::string("nested (parens)"),
         Data::string("tag <inner>"),
-        Data::string("line with \"quotes\" and {={nested}=} and #{verbatim}\n"),
+        Data::string("line with \"quotes\" and '''nested''' and ${verbatim}"),
         Data::string(" hi kikko.local { raw } "),
-        Data::string("\"kikko.local\": 8080\n"),
+        Data::string("\"kikko.local\": 8080"),
         Data::string("a=42, b=inner=}"),
         Data::tuple(vec![
-            Data::string("cmd: git status --short "),
-            Data::string("cmd: echo 'foo'\\''; echo injected #' "),
+            Data::string("cmd:git status --short"),
+            Data::string("argv:echo|foo'; echo injected #"),
         ]),
     ]);
     assert_eq!(eval_kk(code), expected);
     assert_eq!(eval_kk(&formatted), expected);
 
-    // 6. Verify `Host::sandbox` denies `qx{}` by default, while `Host::with_shell()`
-    //    executes safely (including injection-proof `qqx{}`) and `Host::with_exec_allowlist`
-    //    gates structured `Exec` calls.
+    // 6. Verify `Host::sandbox` denies `Exec-Shell` and backtick `Exec-Proc` by default,
+    //    while `Host::with_exec_proc_allowlist` executes shell-free backticks safely
+    //    (zero shell injection) and `Host::with_exec_allowlist` gates structured `Exec`.
     let mut sandbox = kikkoscript::Host::sandbox(100_000);
     assert!(
-        sandbox.eval_str("qx{ echo denied }").is_err(),
-        "Host::sandbox must deny qx{{}} without explicit shell capability"
+        sandbox.eval_str("Exec-Shell \"echo denied\"").is_err(),
+        "Host::sandbox must deny Exec-Shell without explicit shell capability"
+    );
+    assert!(
+        sandbox.eval_str("`echo denied`").is_err(),
+        "Host::sandbox must deny backtick Exec-Proc without explicit allowlist"
     );
 
-    let mut shell_host = kikkoscript::Host::new().with_shell();
-    let payload_out: String = shell_host
+    let printf_bin = std::env::var_os("PATH")
+        .and_then(|pv| {
+            std::env::split_paths(&pv)
+                .map(|d| d.join("printf"))
+                .find(|p| p.is_file())
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "printf".to_string());
+    let mut proc_host = kikkoscript::Host::new()
+        .with_exec_proc_allowlist([&printf_bin])
+        .with_value("printf-bin", printf_bin);
+    let payload_out: String = proc_host
         .eval_str_as(
             r#"
 bad = "safe; echo INJECTED"
-str-trim (qqx{ printf '%s' #{bad} })
+match `${printf-bin} %s ${bad}` do
+    | Ok out -> str-trim (ok-or "" (bytes-to-str out.stdout))
+    | Err _  -> "ERR"
+end
 "#,
         )
-        .expect("Host::with_shell executes injection-safe qqx");
+        .expect("Host::with_exec_proc_allowlist executes shell-free backtick command");
     assert_eq!(payload_out, "safe; echo INJECTED");
 
     let mut exec_host = kikkoscript::Host::new().with_exec_allowlist(["printf"]);
@@ -338,17 +367,17 @@ str-trim (qqx{ printf '%s' #{bad} })
 #[test]
 fn quote_quasiquote_splicing_hygiene_and_metacircular_dsl() {
     let code = r#"
-; 1. Clean `quote { ... }` macro with `$var` unquoting & hygiene:
+; 1. Clean `quote do ... end` macro with `$var` unquoting & hygiene:
 ;    Macro's `tmp` must NEVER capture caller's `tmp`
-macro add-via-tmp = [expr] -> quote {
+macro add-via-tmp = [expr] -> quote do
     tmp = $expr
     tmp + 10
-}
+end
 
-; 2. `quote { ... }` with `..$list` token splicing:
-macro call-with = [fn-tok, ..args] -> quote {
+; 2. `quote do ... end` with `..$list` token splicing:
+macro call-with = [fn-tok, ..args] -> quote do
     $fn-tok ..$args
-}
+end
 
 ; 3. Tiny metacircular arithmetic/let-binding evaluator + DSL inside `.kk`
 type Expr =
@@ -358,20 +387,20 @@ type Expr =
     | EMul (Expr, Expr)
     | ELet (String, Expr, Expr)
 
-eval-expr = (env, e) -> match e {
+eval-expr = (env, e) -> match e do
     | ENum n -> n
-    | EVar k -> match map-get k env {
+    | EVar k -> match map-get k env do
         | Some v -> v
         | None -> 0
-    }
+    end
     | EAdd (a, b) -> eval-expr (env, a) + eval-expr (env, b)
     | EMul (a, b) -> eval-expr (env, a) * eval-expr (env, b)
     | ELet (k, v, body) -> eval-expr (map-assoc k (eval-expr (env, v)) env, body)
-}
+end
 
-macro let-expr = [name, val, body] -> quote {
+macro let-expr = [name, val, body] -> quote do
     ELet ($name, $val, $body)
-}
+end
 
 tmp = 32
 hyg-res = add-via-tmp tmp
@@ -397,7 +426,7 @@ meta-res = eval-expr (map-empty (), prog)
 
 /// Experiment #3: Pure-`.kk` effect-based TOML parser from scratch.
 /// Parses sections, strings, ints, booleans, flat string arrays, and comments
-/// using `q:to/TOML/`, algebraic effects (`effect Parse-Error`), and `match` guards.
+/// using `'''...'''` dedenting strings, algebraic effects, and `match` guards.
 #[test]
 fn experiment_03_pure_kk_effect_based_toml_parser_hm_and_simplesub() {
     let code = r##"
@@ -407,72 +436,72 @@ type TomlVal =
     | TBool Bool
     | TArr [TomlVal]
 
-strip-quotes = s -> {
+strip-quotes = s -> do
     t = str-trim s
     n = str-len t
     if n >= 2 and str-starts-with "\"" t and str-ends-with "\"" t then
         str-slice 1 (n - 1) t
     else
-        raise (Parse-Error "Expected quoted string: #{t}")
-}
+        raise (Parse-Error "Expected quoted string: ${t}")
+end
 
-parse-val = raw -> {
+parse-val = raw -> do
     t = str-trim raw
-    match t {
+    match t do
         | "true" -> TBool True
         | "false" -> TBool False
         | s if str-starts-with "\"" s -> TStr (strip-quotes s)
-        | s if str-starts-with "[" s -> {
+        | s if str-starts-with "[" s -> do
             n = str-len s
             inner = str-trim (str-slice 1 (n - 1) s)
             if str-is-empty inner then
                 TArr []
-            else {
+            else do
                 parts = str-split "," inner
                 TArr (map parse-val parts)
-            }
-        }
-        | s -> match parse-int s {
+            end
+        end
+        | s -> match parse-int s do
             | Ok n -> TInt n
-            | Err _ -> raise (Parse-Error "Invalid TOML value: #{s}")
-        }
-    }
-}
+            | Err _ -> raise (Parse-Error "Invalid TOML value: ${s}")
+        end
+    end
+end
 
-parse-toml = text -> {
+parse-toml = text -> do
     lines = str-lines text
-    go = (section, acc, remaining) -> match remaining {
+    go = (section, acc, remaining) -> match remaining do
         | [] -> acc
-        | [line, ..rest] -> {
+        | [line, ..rest] -> do
             t = str-trim line
-            match t {
+            match t do
                 | "" -> go (section, acc, rest)
                 | s if str-starts-with "#" s -> go (section, acc, rest)
-                | s if str-starts-with "[" s -> {
+                | s if str-starts-with "[" s -> do
                     n = str-len s
                     sec = str-trim (str-slice 1 (n - 1) s)
                     go (sec, acc, rest)
-                }
-                | s -> {
+                end
+                | s -> do
                     parts = str-split "=" s
-                    match parts {
-                        | [k, v] -> {
+                    match parts do
+                        | [k, v] -> do
                             key = if str-is-empty section then
                                 str-trim k
                             else
-                                "#{section}.#{str-trim k}"
+                                "${section}.${str-trim k}"
                             go (section, map-assoc key (parse-val v) acc, rest)
-                        }
-                        | _ -> raise (Parse-Error "Malformed TOML line: #{s}")
-                    }
-                }
-            }
-        }
-    }
+                        end
+                        | _ -> raise (Parse-Error "Malformed TOML line: ${s}")
+                    end
+                end
+            end
+        end
+    end
     go ("", map-empty (), lines)
-}
+end
 
-sample = q:to/TOML/
+sample = '''
     # Kikko deployment manifest
     name = "kikko-edge"
 
@@ -481,13 +510,13 @@ sample = q:to/TOML/
     port = 8080
     tls = true
     tags = ["nix", "edge", "prod"]
-    TOML
+    '''
 
-parsed = handle (Ok (parse-toml sample)) with {
+parsed = handle (Ok (parse-toml sample)) with do
     | raise Parse-Error msg -> Err msg
-}
+end
 
-match parsed {
+match parsed do
     | Ok tbl -> (
         map-get "name" tbl,
         map-get "server.port" tbl,
@@ -495,7 +524,7 @@ match parsed {
         map-get "server.tags" tbl,
     )
     | Err _ -> (None, None, None, None)
-}
+end
 "##;
 
     // Verify the full TOML parser type-checks cleanly.
@@ -528,39 +557,45 @@ match parsed {
 fn experiments_05_09_14_rules_nix_config_and_jq_lite_split_test() {
     // --- Experiment #5 (Mini O'Doyle Rules, HM nominal Fact ADT version) -----
     let rules_hm = r#"
+record Player-Data = { id :: Int, hp :: Int }
+record Damage-Data = { target :: Int, amount :: Int }
+record Player-Status = { id :: Int, remaining-hp :: Int }
+
 type Fact =
-    | Player { id: Int, hp: Int }
-    | Damage { target: Int, amount: Int }
+    | Player Player-Data
+    | Damage Damage-Data
 
-fire-rules = facts -> {
-    total-dmg = target-id -> reduce (acc f -> match f {
-        | Damage { target: t, amount: amt } if t == target-id -> acc + amt
+fire-rules = facts -> do
+    total-dmg = target-id -> reduce (acc f -> match f do
+        | Damage (Damage-Data { target = t, amount = amt }) if t == target-id -> acc + amt
         | _ -> acc
-    }) 0 facts
+    end) 0 facts
 
-    keep (f -> match f {
-        | Player { id: pid, hp: php } -> Some { id: pid, remaining-hp: max 0 (php - total-dmg pid) }
+    keep (f -> match f do
+        | Player (Player-Data { id = pid, hp = php }) ->
+            Some (Player-Status { id = pid, remaining-hp = max 0 (php - total-dmg pid) })
         | Damage _ -> None
-    }) facts
-}
+    end) facts
+end
 
 fire-rules [
-    Player { id: 1, hp: 100 },
-    Damage { target: 1, amount: 30 },
-    Damage { target: 1, amount: 25 },
-    Player { id: 2, hp: 50 },
+    Player (Player-Data { id = 1, hp = 100 }),
+    Damage (Damage-Data { target = 1, amount = 30 }),
+    Damage (Damage-Data { target = 1, amount = 25 }),
+    Player (Player-Data { id = 2, hp = 50 }),
 ]
 "#;
     let hm_ty = typecheck_with_prelude(Source::source(rules_hm)).expect("O'Doyle Rules");
-    assert_eq!(hm_ty.to_string(), "[{ id: Int, remaining-hp: Int }]");
+    assert_eq!(hm_ty.to_string(), "[{ id :: Int, remaining-hp :: Int }]");
     let res = eval_kk(rules_hm);
     assert!(res.to_string().contains("remaining-hp: 45"));
     assert!(res.to_string().contains("remaining-hp: 50"));
 
     // --- Experiment #9 (Kikko / NixOS Config Module Evaluator) ---------------
     let nix_cfg = r#"
-enable-tls = cfg -> { ..cfg, tls: True, port: if cfg.port == 80 then 443 else cfg.port }
-base = { host: "kikko.local", port: 80, tls: False, workers: 4 }
+record Service-Cfg = { host :: String, port :: Int, tls :: Bool, workers :: Int }
+enable-tls = cfg -> Service-Cfg { ..cfg, tls = True, port = if cfg.port == 80 then 443 else cfg.port }
+base = Service-Cfg { host = "kikko.local", port = 80, tls = False, workers = 4 }
 prod = enable-tls base
 (prod.host, prod.port, prod.tls, prod.workers)
 "#;
@@ -586,29 +621,29 @@ type Json =
     | JArr [Json]
     | JObj (Map String Json)
 
-jq-step = (node, seg) -> match node {
+jq-step = (node, seg) -> match node do
     | JObj m -> map-get seg m
-    | JArr xs -> match parse-int seg {
+    | JArr xs -> match parse-int seg do
         | Ok idx -> if idx >= 0 and idx < count xs then
             Some (nth idx xs)
         else
             None
         | Err _ -> None
-    }
+    end
     | _ -> None
-}
+end
 
-jq-path = (root, path) -> {
+jq-path = (root, path) -> do
     segs = path |> str-split "." |> filter (s -> not (str-is-empty s))
-    go = (cur, rem) -> match rem {
+    go = (cur, rem) -> match rem do
         | [] -> Some cur
-        | [s, ..rest] -> match jq-step (cur, s) {
+        | [s, ..rest] -> match jq-step (cur, s) do
             | Some next -> go (next, rest)
             | None -> None
-        }
-    }
+        end
+    end
     go (root, segs)
-}
+end
 
 doc = JObj (map-from [
     ("service", JObj (map-from [
@@ -649,20 +684,21 @@ proptest! {
             format!(
                 r#"
 effect Bump
+record State-Rec a b = {{ x :: a, tag :: b }}
 id = x -> x
-bump-rec = r -> {{ ..r, x: r.x + Bump 1 }}
+bump-rec = r -> State-Rec {{ ..r, x = r.x + Bump 1 }}
 mut acc = {a}
-res = handle {{
-    r0 = {{ x: id {a}, tag: id "ok" }}
+res = handle do
+    r0 = State-Rec {{ x = id {a}, tag = id "ok" }}
     r1 = bump-rec r0
     acc := acc + r1.x
-    match r1.x {{
+    match r1.x do
         | n if n {guard_op} {b} -> r1.tag
         | _ -> "alt"
-    }}
-}} with k {{
+    end
+end with k do
     | Bump d -> k.resume (d + {b})
-}}
+end
 (acc, res)
 "#,
                 a = a,
@@ -672,14 +708,15 @@ res = handle {{
         } else {
             format!(
                 r#"
+record Labeled = {{ x :: Int, label :: String }}
 id = x -> x
 mut v = id {a}
-r = {{ ..{{ x: v, label: "tag" }}, x: v + {b} }}
+r = Labeled {{ ..Labeled {{ x = v, label = "tag" }}, x = v + {b} }}
 v := r.x
-tag = match v {{
+tag = match v do
     | n if n {guard_op} 0 -> r.label
     | _ -> "other"
-}}
+end
 (v, tag)
 "#,
                 a = a,
@@ -700,38 +737,45 @@ tag = match v {{
 #[test]
 fn record_pattern_punning_and_inline_macro_positions() {
     let src = r##"
-; 1. All-punned, single-punned, mixed, and open-tail record patterns
-{ host, port } = { host: "kikko.local", port: 8080, extra: True }
-{ only-one } = { only-one: 99, other: "ignored" }
-{ kind, amount: qty } = { kind: "gold", amount: 7 }
-{ tag, .. } = { tag: "v1", sha: "abc" }
+record Endpoint = { host :: String, port :: Int, extra :: Bool }
+record Single = { only-one :: Int, other :: String }
+record Loot = { kind :: String, amount :: Int }
+record Commit = { tag :: String, sha :: String }
+record Built = { host :: String, port :: Int, bonus :: Int }
+record Target-Hit = { target :: String, amount :: Int }
+
+; 1. All-punned, single-punned, mixed, and open-tail nominal record patterns
+Endpoint { host, port, .. } = Endpoint { host = "kikko.local", port = 8080, extra = True }
+Single { only-one, .. } = Single { only-one = 99, other = "ignored" }
+Loot { kind, amount = qty } = Loot { kind = "gold", amount = 7 }
+Commit { tag, .. } = Commit { tag = "v1", sha = "abc" }
 
 ; 2. Punned record literals (mixed with explicit field) and punned record updates
 bonus = 5
-built = { host, port: port + 1, bonus }
-updated = { ..built, port, extra: False }
+built = Built { host, port = port + 1, bonus }
+updated = Built { ..built, port }
 
 ; 3. Record pattern punning in lambdas, match arms, and match guards + infix `and`/`or`.
-sum-fields = { host, port } -> "#{host}:#{port}"
-classify = rec -> match rec {
-    | { target, amount } if amount > 0 and target != "" -> "ok:#{target}:#{amount}"
-    | { target } if target == "boss" or target == "admin" -> "special:#{target}"
+sum-fields = Built { host, port, .. } -> "${host}:${port}"
+classify = rec -> match rec do
+    | Target-Hit { target, amount } if amount > 0 and target != "" -> "ok:${target}:${amount}"
+    | Target-Hit { target, .. } if target == "boss" or target == "admin" -> "special:${target}"
     | _ -> "skip"
-}
+end
 
 ; 4. Infix `and`/`or` in `if` conditions and inline macros after `else` and `defer`.
 mut trace = []
-check-branch = (a, b, c) -> {
-    defer when a { trace := [..trace, "cleaned"] }
+check-branch = (a, b, c) -> do
+    defer when a do trace := [..trace, "cleaned"] end
     if a and b then
         "both"
     else if b or c then
         "either"
     else if-not c "neither" "unreachable"
-}
+end
 
-; 5. Single-identifier `{ x }` in expression position STILL behaves as a block.
-blk-val = if True then { only-one } else 0
+; 5. Single-identifier `do x end` in expression position behaves as a block.
+blk-val = if True then do only-one end else 0
 
 (
     host,
@@ -743,9 +787,9 @@ blk-val = if True then { only-one } else 0
     built.port,
     updated.port,
     sum-fields updated,
-    classify { target: "orc", amount: 12 },
-    classify { target: "boss", amount: 0 },
-    classify { target: "", amount: 5 },
+    classify (Target-Hit { target = "orc", amount = 12 }),
+    classify (Target-Hit { target = "boss", amount = 0 }),
+    classify (Target-Hit { target = "", amount = 5 }),
     check-branch (True, True, False),
     check-branch (False, False, True),
     check-branch (False, False, False),
@@ -784,68 +828,72 @@ blk-val = if True then { only-one } else 0
 #[test]
 fn macro_hygiene_punning_guards_quote_block_splice_and_inline_commas() {
     let src = r#"
-; 1. Record pattern punning `{ target }` inside a macro preserves field name `"target"`
-;    while hygienically renaming the local binder so caller's `target` is untouched.
-macro extract-target = [rec-expr] -> quote {
-    { target, .. } = $rec-expr
+record Target-Rec = { target :: Int, other :: String }
+record Bool-Pair = { a :: Bool, b :: Bool }
+
+; 1. Nominal record pattern punning `Target-Rec { target, .. }` inside a macro
+;    preserves field name `"target"` while hygienically renaming the local binder
+;    so caller's `target` is untouched.
+macro extract-target = [rec-expr] -> quote do
+    Target-Rec { target, .. } = $rec-expr
     target + 1
-}
+end
 
 ; 2. Match arm guard inside a macro (`| x if is-even x -> ...`) must NOT rename `is-even`
-macro even-or-zero = [val-expr] -> quote {
-    match $val-expr {
+macro even-or-zero = [val-expr] -> quote do
+    match $val-expr do
         | x if is-even x -> x
         | _ -> 0
-    }
-}
+    end
+end
 
-; 3. Multi-line `..$lines` splicing inside `quote { ... }` blocks.
-macro with-preamble = [extra] -> {
+; 3. Multi-line `..$lines` splicing inside `quote do ... end` blocks.
+macro with-preamble = [extra] -> do
     lines = [
         [Iden "a", Op "=", Lit 10],
         [Iden "b", Op "=", Lit 30],
     ]
-    quote {
+    quote do
         ..$lines
         a + b + $extra
-    }
-}
+    end
+end
 
 ; 4. Literal `$$` escaping inside `quote` emits `Op "$"` cleanly, and
-;    `quote { ... }` yields `Block` uniformly for both 1-line and multi-line blocks.
+;    `quote do ... end` yields `Block` uniformly for both 1-line and multi-line blocks.
 dollar-form = quote ($$)
-is-dollar-op = match dollar-form {
+is-dollar-op = match dollar-form do
     | Form [Op "$"] -> True
     | _ -> False
-}
-dollar-block-ok = match (quote { $$ }) {
+end
+dollar-block-ok = match (quote do $$ end) do
     | Block [[Op "$"]] -> True
     | _ -> False
-}
+end
 assert-eq dollar-block-ok True
-one-line-is-block = match (quote { a = 1 }) {
+one-line-is-block = match (quote do a = 1 end) do
     | Block [[Iden "a", Op "=", Lit 1]] -> True
     | _ -> False
-}
-two-line-is-block = match (quote {
+end
+two-line-is-block = match (quote do
     a = 1
     b = 2
-}) {
+end) do
     | Block [[Iden "a", Op "=", Lit 1], [Iden "b", Op "=", Lit 2]] -> True
     | _ -> False
-}
+end
 assert-eq one-line-is-block True
 assert-eq two-line-is-block True
 
 target = 500
-pun-res = extract-target { target: 41, other: "ignored" }
+pun-res = extract-target (Target-Rec { target = 41, other = "ignored" })
 guard-even = even-or-zero 12
 guard-odd = even-or-zero 7
 spliced = with-preamble 2
 
 ; 5. Inline macro expansion stops at `,` inside tuples and works on record field values.
 (fn-and, num) = (x -> if-not x False True, 2)
-rec = { a: if-not True True False, b: if-not False True False }
+rec = Bool-Pair { a = if-not True True False, b = if-not False True False }
 
 (target, pun-res, guard-even, guard-odd, spliced, is-dollar-op, fn-and True, fn-and False, num, rec.a, rec.b)
 "#;
@@ -874,40 +922,40 @@ rec = { a: if-not True True False, b: if-not False True False }
 #[test]
 fn raku_style_regexes_composable_record_grammars_actions_trace_and_redos_guard() {
     let code = r###"
-; 1. Raku regexes (`rx{...}`, `:i`, `:r`, `:s`, custom `rx{={...}=}`, `%%` separators)
-kv-rx: Regex = rx:s{
-    # Comments and insignificant whitespace work just like Raku
-    $<key>=<ident> '=' $<nums>=[ [ <digit>+ ]+ %% ',' ]
-}
-hit = match regex-match kv-rx "ports = 80, 443, 8080," {
+; 1. Raku regexes (`/.../`, `/:i .../`, `/:r .../`, `/:s .../`, `%%` separators)
+kv-rx :: Regex = /:s $<key>=<ident> '=' $<nums>=[ [ <digit>+ ]+ %% ',' ]/
+hit = match regex-match kv-rx "ports = 80, 443, 8080," do
     | Some m -> (map-get "key" m.captures, map-get "nums" m.captures)
     | None   -> (None, None)
-}
-ci-ok = match regex-match (rx:i{ 'hello' }) "HeLLo world" {
+end
+ci-ok = match regex-match (/:i 'hello'/) "HeLLo world" do
     | Some m -> m.text
     | None   -> ""
-}
-custom-rx = rx{={ 'a' '{' 'b' '}' }=}
-custom-ok = match regex-match custom-rx "x a{b} y" {
+end
+custom-rx = /'a' '{' 'b' '}'/
+custom-ok = match regex-match custom-rx "x a{b} y" do
     | Some m -> m.text
     | None   -> ""
-}
-all-nums = "a12 b345 c6" |> regex-find-all (rx:r{ <digit>+ }) |> map (m -> m.text)
-replaced = "p=80 q=443" |> regex-replace (rx:r{ <digit>+ }) "X"
+end
+all-nums = "a12 b345 c6" |> regex-find-all (/:r <digit>+/) |> map (m -> m.text)
+replaced = "p=80 q=443" |> regex-replace (/:r <digit>+/) "X"
 is-rx-ok = is-regex kv-rx and not (is-regex "not-a-regex")
 
-; 2. Composable record grammars + Leijen spread inheritance + pure `Actions`
-base-grammar = {
-    pair: rx:s{ $<k>=<ident> '=' $<v>=<-[\n]>+ },
-    top: rx:s{ ^ <pair>+ $ },
-}
-; Inherit & extend via standard Leijen record spread `{ ..base-grammar, ... }`
-ini-grammar = {
-    ..base-grammar,
-    header: rx:s{ '[' $<name>=<ident> ']' },
-    section: rx:s{ <header> <pair>+ },
-    top: rx:s{ ^ <section>+ $ },
-}
+; 2. Composable grammars + `include` inheritance + pure `Actions`
+grammar base-grammar do
+    regex:s pair {
+        # Comments and insignificant whitespace work just like Raku
+        $<k>=<ident> '=' $<v>=<-[\n]>+
+    }
+    regex:s top { ^ <pair>+ $ }
+end
+; Inherit & extend via `include base-grammar`
+grammar ini-grammar do
+    include base-grammar
+    regex:s header { '[' $<name>=<ident> ']' }
+    regex:s section { <header> <pair>+ }
+    regex:s top { ^ <section>+ $ }
+end
 
 type Ini-Ast =
     | A-Pair (String, String)
@@ -915,75 +963,82 @@ type Ini-Ast =
     | A-Doc [Ini-Ast]
     | A-Text String
 
-ini-actions = {
-    pair: ctx -> {
-        k = match map-get "k" ctx.captures { | Some s -> s | None -> "" }
-        v = match map-get "v" ctx.captures { | Some s -> str-trim s | None -> "" }
-        A-Pair (k, v)
-    },
-    header: ctx -> match map-get "name" ctx.captures {
-        | Some s -> A-Text s
-        | None   -> A-Text ""
-    },
-    section: ctx -> {
-        sec-name = match map-get "header" ctx.made {
-            | Some [A-Text s, .._] -> s
-            | _ -> ""
-        }
-        pairs = match map-get "pair" ctx.made {
-            | Some ps -> ps
-            | None    -> []
-        }
-        A-Section (sec-name, pairs)
-    },
-    top: ctx -> match map-get "section" ctx.made {
-        | Some secs -> A-Doc secs
-        | None      -> A-Doc []
-    },
+record Ini-Actions f = {
+    pair :: f,
+    header :: f,
+    section :: f,
+    top :: f,
 }
 
-ini-input = q:to/INI/
+ini-actions = Ini-Actions {
+    pair = ctx -> do
+        k = match map-get "k" ctx.captures do | Some s -> s | None -> "" end
+        v = match map-get "v" ctx.captures do | Some s -> str-trim s | None -> "" end
+        A-Pair (k, v)
+    end,
+    header = ctx -> match map-get "name" ctx.captures do
+        | Some s -> A-Text s
+        | None   -> A-Text ""
+    end,
+    section = ctx -> do
+        sec-name = match map-get "header" ctx.made do
+            | Some [A-Text s, .._] -> s
+            | _ -> ""
+        end
+        pairs = match map-get "pair" ctx.made do
+            | Some ps -> ps
+            | None    -> []
+        end
+        A-Section (sec-name, pairs)
+    end,
+    top = ctx -> match map-get "section" ctx.made do
+        | Some secs -> A-Doc secs
+        | None      -> A-Doc []
+    end,
+}
+
+ini-input = '''
     [server]
     host = kikko.local
     port = 8080
     [db]
     pool = 16
-    INI
+    '''
 
 parsed-ast = ini-input |> grammar-parse-with ini-grammar "top" ini-actions (ctx -> A-Text ctx.text)
-sec-summary = match parsed-ast {
+sec-summary = match parsed-ast do
     | Some (A-Doc [A-Section (s1, p1), A-Section (s2, p2)]) -> (s1, count p1, s2, count p2)
     | _ -> ("err", 0, "err", 0)
-}
+end
 
 ; 3. `grammar-trace` records step-by-step rule events for `@jnthn`-style debugging
 (traced-match, trace-events) = grammar-trace ini-grammar "top" ini-input
-traced-ok = match traced-match { | Some _ -> True | None -> False }
+traced-ok = match traced-match do | Some _ -> True | None -> False end
 trace-len-ok = count trace-events >= 10
 
 ; 4. Static left-recursion check catches zero-consumption cycles as a condition
-bad-grammar = {
-    expr: rx{ <expr> '+' <digit> },
-}
-left-rec-caught = handle {
+grammar bad-grammar do
+    regex expr { <expr> '+' <digit> }
+end
+left-rec-caught = handle do
     _ = grammar-parse bad-grammar "expr" "1+2"
     False
-} with {
+end with do
     | raise Grammar-Left-Recursion _ -> True
-}
+end
 
 (hit, ci-ok, custom-ok, all-nums, replaced, is-rx-ok, sec-summary, traced-ok, trace-len-ok, left-rec-caught)
 "###;
 
     let ty = kikkoscript::typecheck_with_prelude(Source::source(code))
-        .expect("Raku regexes, record grammars, Actions, and trace must type-check");
+        .expect("Raku regexes, composable grammars, Actions, and trace must type-check");
     assert!(ty.to_string().starts_with("("));
 
-    let formatted = kikkoscript::format_source(code).expect("formatter handles rx{} and rx{={}=}");
+    let formatted = kikkoscript::format_source(code).expect("formatter handles /regex/ and grammar blocks");
     assert_eq!(
         kikkoscript::format_source(&formatted).unwrap(),
         formatted,
-        "formatting rx{{}} regexes must be idempotent"
+        "formatting /regex/ and grammar blocks must be idempotent"
     );
 
     let res = eval_kk(code);
@@ -1024,7 +1079,7 @@ left-rec-caught = handle {
             r#"
 effect Write
 defer (Write "must-not-run")
-regex-match (rx{ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' }) "aaaaaaaaaaaaaaaaaaaaaaaaaac"
+regex-match (/'a'* 'a'* 'a'* 'a'* 'a'* 'b'/) "aaaaaaaaaaaaaaaaaaaaaaaaaac"
 "#,
         )
     }
@@ -1047,11 +1102,11 @@ fn hybrid_b_hardening_soundness_bidirectional_castagna_and_dos_caps() {
 
     // 1. Canonical Ty::Union sorting (`String | Int` == `Int | String`)
     let t1 = kikkoscript::typecheck_with_prelude(Source::source(
-        "f = (x: String | Int) -> x\nf",
+        "f = (x :: String | Int) -> x\nf",
     ))
     .expect("canonical union must check");
     let t2 = kikkoscript::typecheck_with_prelude(Source::source(
-        "f = (x: Int | String) -> x\nf",
+        "f = (x :: Int | String) -> x\nf",
     ))
     .expect("canonical union must check");
     assert_eq!(t1.to_string(), t2.to_string());
@@ -1059,15 +1114,15 @@ fn hybrid_b_hardening_soundness_bidirectional_castagna_and_dos_caps() {
 
     // 2. P0 Soundness #1: reject occurrence narrowing on `mut` union bindings
     let mut_narrow_exploit = r#"
-mut x: Int | String = 42
-clobber = () -> {
+mut x :: Int | String = 42
+clobber = () -> do
     x := "boom"
     ()
-}
-if is-int x then {
+end
+if is-int x then do
     clobber ()
     x + 1
-} else
+end else
     0
 "#;
     assert!(
@@ -1077,16 +1132,16 @@ if is-int x then {
 
     // Immutable snapshot `v = x` narrows soundly even when `x` is mutable
     let mut_snapshot_safe = r#"
-mut x: Int | String = 42
-clobber = () -> {
+mut x :: Int | String = 42
+clobber = () -> do
     x := "boom"
     ()
-}
+end
 v = x
-if is-int v then {
+if is-int v then do
     clobber ()
     v + 1
-} else
+end else
     0
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(mut_snapshot_safe))
@@ -1095,7 +1150,7 @@ if is-int v then {
 
     // Non-narrowing `if is-int mut_x` still works cleanly
     let mut_check_only = r#"
-mut x: Int | String = 42
+mut x :: Int | String = 42
 if is-int x then "int" else "str"
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(mut_check_only))
@@ -1103,11 +1158,12 @@ if is-int x then "int" else "str"
 
     // 3. P0 Soundness #2: open-row `record-to-map` tail homogeneity check
     let open_row_exploit = r#"
-f = r -> {
-    m: Map String (Int | String) = record-to-map r
+record Bad-Row = { a :: Int, bad :: Bool }
+f = r -> do
+    m :: Map String (Int | String) = record-to-map r
     m
-}
-f { a: 1, bad: True }
+end
+f (Bad-Row { a = 1, bad = True })
 "#;
     assert!(
         kikkoscript::typecheck_with_prelude(Source::source(open_row_exploit)).is_err(),
@@ -1115,11 +1171,12 @@ f { a: 1, bad: True }
     );
 
     let open_row_valid = r#"
-f = r -> {
-    m: Map String (Int | String) = record-to-map r
+record Good-Row = { a :: Int, b :: String }
+f = r -> do
+    m :: Map String (Int | String) = record-to-map r
     m
-}
-m = f { a: 1, b: "ok" }
+end
+m = f (Good-Row { a = 1, b = "ok" })
 map-count m
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(open_row_valid))
@@ -1133,7 +1190,7 @@ map-count m
         dos_code.push_str(&format!("type U{} = [U{}] | Float\n", i, i - 1));
         deep_val = format!("[{}]", deep_val);
     }
-    dos_code.push_str(&format!("x: U14 = {}\nx\n", deep_val));
+    dos_code.push_str(&format!("x :: U14 = {}\nx\n", deep_val));
     let dos_err = kikkoscript::typecheck_with_prelude(Source::source(&dos_code))
         .expect_err("deep union backtracking must fail cleanly within depth cap");
     assert!(
@@ -1146,36 +1203,37 @@ map-count m
     //    compound Pattern::Typed, generic polymorphic calls, and ADT constructors
     let bidir_code = r#"
 effect Ask
+record Endpoint p = { host :: String, port :: p }
 
-handled: Int | String = handle {
+handled :: Int | String = handle do
     if Ask () then 42 else "from-body"
-} with {
+end with do
     | Ask _ -> "from-handler"
-}
+end
 
-restarted: Int | String = restart {
+restarted :: Int | String = restart do
     42
-} with {
+end with do
     | Use-Str s -> "recovered"
-}
+end
 
-base = { host: "localhost", port: 80 }
-updated: { host: String, port: Int | String } = { ..base, port: "8080" }
+base = Endpoint { host = "localhost", port = 80 }
+updated :: { host :: String, port :: Int | String } = Endpoint { ..base, port = "8080" }
 
-joined: [Int | String] = [1] + ["two"]
+joined :: [Int | String] = [1] + ["two"]
 
-(p1, p2): (Int | String, Int | String) = (if True then 1 else "a", if False then 2 else "b")
-(q1: Int | String, q2: Int) = (if False then 1 else "q", 9)
+(p1, p2) :: (Int | String, Int | String) = (if True then 1 else "a", if False then 2 else "b")
+(q1 :: Int | String, q2 :: Int) = (if False then 1 else "q", 9)
 
 wrap = x -> [x]
-wrapped: [Int | String] = wrap (if True then 7 else "seven")
+wrapped :: [Int | String] = wrap (if True then 7 else "seven")
 
-m1: Map String (Int | String) = map-from [("a", 1), ("b", "two")]
-m2: Map String (Int | String) = map-assoc "c" 3 m1
-s1: Set (Int | String) = set-from [1, "two"]
+m1 :: Map String (Int | String) = map-from [("a", 1), ("b", "two")]
+m2 :: Map String (Int | String) = map-assoc "c" 3 m1
+s1 :: Set (Int | String) = set-from [1, "two"]
 
 type Boxed a = | Boxed a
-b1: Boxed (Int | String) = Boxed (if True then 10 else "ten")
+b1 :: Boxed (Int | String) = Boxed (if True then 10 else "ten")
 
 (
     handled,
@@ -1189,7 +1247,7 @@ b1: Boxed (Int | String) = Boxed (if True then 10 else "ten")
     count wrapped,
     map-count m2,
     set-count s1,
-    match b1 { | Boxed v -> if is-int v then v else 0 },
+    match b1 do | Boxed v -> if is-int v then v else 0 end,
 )
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(bidir_code))
@@ -1215,39 +1273,41 @@ b1: Boxed (Int | String) = Boxed (if True then 10 else "ten")
     // 6. P1 Occurrence typing: `not`, `and`, dead-branch diagnostic, Castagna
     //    structural subtraction, and `is-bytes`/`is-f64-array`/`is-regex`
     let occurrence_code = r#"
-not-narrow = (x: Int | String) -> if not (is-string x) then
+record Host-Port = { host :: String, port :: Int }
+
+not-narrow = (x :: Int | String) -> if not (is-string x) then
     x + 1
 else
     str-len x
 
-and-narrow = (x: Int | String) -> if is-string x and str-len x > 2 then
+and-narrow = (x :: Int | String) -> if is-string x and str-len x > 2 then
     str-len x
 else
     0
 
-castagna-bool = (x: Bool | Int | String) -> match x {
+castagna-bool = (x :: Bool | Int | String) -> match x do
     | True  -> 1
     | False -> 0
     | n if is-int n -> n
     | s if is-string s -> str-len s
-}
+end
 
-castagna-list = (x: [Int] | String) -> match x {
+castagna-list = (x :: [Int] | String) -> match x do
     | [] -> 0
     | [h, .._] -> h
     | s if is-string s -> str-len s
-}
+end
 
-castagna-rec-tup = (x: { host: String, port: Int } | (Int, Int) | String) -> match x {
-    | { host, port } -> str-len host + port
+castagna-rec-tup = (x :: Host-Port | (Int, Int) | String) -> match x do
+    | Host-Port { host, port } -> str-len host + port
     | (a, b) -> a + b
     | s if is-string s -> str-len s
-}
+end
 
-narrow-bytes = (x: Bytes | String) -> if is-bytes x then bytes-len x else str-len x
-narrow-f64 = (x: F64Array | [Float]) -> if is-f64-array x then f64-len x else count x
-narrow-rx = (x: Regex | String) -> if is-regex x then
-    match regex-match x "123" { | Some m -> str-len m.text | None -> 0 }
+narrow-bytes = (x :: Bytes | String) -> if is-bytes x then bytes-len x else str-len x
+narrow-f64 = (x :: F64Array | [Float]) -> if is-f64-array x then f64-len x else count x
+narrow-rx = (x :: Regex | String) -> if is-regex x then
+    match regex-match x "123" do | Some m -> str-len m.text | None -> 0 end
 else
     str-len x
 
@@ -1258,11 +1318,11 @@ else
     and-narrow 99,
     castagna-bool True,
     castagna-list [42, 7],
-    castagna-rec-tup { host: "kk", port: 80 },
+    castagna-rec-tup (Host-Port { host = "kk", port = 80 }),
     castagna-rec-tup (3, 4),
     narrow-bytes (bytes-from-str "hi"),
     narrow-f64 (f64-from-list [1.0, 2.0, 3.0]),
-    narrow-rx (rx{ <digit>+ }),
+    narrow-rx (/<digit>+/),
 )
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(occurrence_code))
@@ -1286,7 +1346,7 @@ else
 
     // Dead-branch diagnostic on impossible `is-bool` over `Int | String`
     let impossible_guard = r#"
-f = (x: Int | String) -> if is-bool x then 1 else 2
+f = (x :: Int | String) -> if is-bool x then 1 else 2
 f 1
 "#;
     let dead_err = kikkoscript::typecheck_with_prelude(Source::source(impossible_guard))
@@ -1299,7 +1359,7 @@ f 1
 
     // `and` else-branch MUST NOT unsoundly narrow `x`
     let bad_and_else = r#"
-f = (x: Int | String) -> if is-string x and str-len x > 0 then
+f = (x :: Int | String) -> if is-string x and str-len x > 0 then
     str-len x
 else
     x + 1
@@ -1313,14 +1373,14 @@ f ""
     // 7. Formatter idempotence on Hybrid B union annotations
     let union_fmt_src = r#"type Fact-Val = Int | String | Bool
 
-normalize = (x: Int | String | Bool) -> match x {
+normalize = (x :: Int | String | Bool) -> match x do
     | True -> "true"
     | False -> "false"
     | n if is-int n -> to-string n
     | s if is-string s -> s
-}
+end
 
-cfg: Map String (Int | String) = map-from [("port", 443), ("host", "kikko")]
+cfg :: Map String (Int | String) = map-from [("port", 443), ("host", "kikko")]
 "#;
     let formatted = kikkoscript::format_source(union_fmt_src)
         .expect("formatter must handle Hybrid B union annotations cleanly");
@@ -1369,7 +1429,7 @@ fn proptest_hybrid_b_soundness_fuzzer() {
                 format!("{} v", pred)
             };
             format!(
-                "v: {} = if {} then {} else {}\nif {} then to-string v else to-string v\n",
+                "v :: {} = if {} then {} else {}\nif {} then to-string v else to-string v\n",
                 union_ty, cond, a, b, guard
             )
         });
@@ -1398,132 +1458,158 @@ fn kikko_wave_kk1_nix_security_grammars_policy_and_brick_dogfood() {
     // `lib.optionalAttrs (hasBrick "...")` gating, all 4 stub-differential RCEs,
     // Unicode/BiDi/CR/NUL rejection, 1,000-entry linear-time scaling, and
     // resource bounds) plus `kikko-brick.janet`'s `# --- config.h ---` sections
-    // sharing one audited `nix-tokens` base grammar via `{ ..base, ..mixin }`.
+    // sharing one audited `nix-tokens` base grammar via `include`.
     let code = r###"
-; 1. Shared audited lexical & scalar mixins (`:token:a` strict ASCII, custom `<ws>`)
-nix-tokens = {
-    ws:      rx:token:a{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* },
-    keyword: rx:token:a{ [ 'import' | 'let' | 'in' | 'inherit' | 'with' | 'rec' | 'assert' | 'or' ] <!before <alnum + [_ -]>> },
-    ident:   rx:token:a{ <!keyword> <alpha + [_]> <alnum + [_ -]>* },
-}
+; 1. Shared audited lexical & scalar mixins (`token:a` strict ASCII, custom `<ws>`)
+grammar nix-tokens do
+    token:a ws      { [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }
+    token:a keyword { [ 'import' | 'let' | 'in' | 'inherit' | 'with' | 'rec' | 'assert' | 'or' ] <!before <alnum + [_ -]>> }
+    token:a ident   { <!keyword> <alpha + [_]> <alnum + [_ -]>* }
+end
 
-nix-scalars = {
-    str:    rx:token:a{ '"' <[ \x20 .. \x7E ] - ["\\$]>* '"' },
-    int:    rx:token:a{ '-'? <digit>+ },
-    bool:   rx:token:a{ [ 'true' | 'false' ] <!before <alnum + [_ -]>> },
-    scalar: rx:token:a{ <str> | <bool> | <int> },
-}
+grammar nix-scalars do
+    token:a str    { '"' <[ \x20 .. \x7E ] - [\"\\$]>* '"' }
+    token:a int    { '-'? <digit>+ }
+    token:a bool   { [ 'true' | 'false' ] <!before <alnum + [_ -]>> }
+    token:a scalar { <str> | <bool> | <int> }
+end
 
-; 2. Composed `kikko-options.nix` security grammar (`{ ..nix-tokens, ..nix-scalars, ... }`)
-kikko-opts-grammar = {
-    ..nix-tokens,
-    ..nix-scalars,
-    has-brick-def: rx:rule:a{ 'hasBrick' '=' 'name' ':' 'builtins.elem' 'name' 'bricks' ';' },
-    let-binding:   rx:rule:a{ $<name>=<ident> '=' :: $<val>=<scalar> ';' },
-    let-entry:     rx:rule:a{ <has-brick-def> | <let-binding> },
-    let-block:     rx:rule:a{ 'let' :: <let-entry>+ 'in' },
-    pkg-item:      rx:token:a{ $<param>=<ident> '.' $<pkg>=<ident> },
-    pkg-lambda:    rx:rule:a{ $<param>=<ident> ':' :: '[' [ <pkg-item> ]* ']' },
-    mk-default:    rx:rule:a{ 'lib.mkDefault' :: <scalar> },
-    opt-attrs:     rx:rule:a{ 'lib.optionalAttrs' '(' 'hasBrick' $<brick>=<str> ')' :: <attrset> },
-    var-ref:       rx:token:a{ <ident> },
-    val: rx:rule:a{
+; 2. Composed `kikko-options.nix` security grammar (`include nix-tokens`, `include nix-scalars`)
+grammar kikko-opts-grammar do
+    include nix-tokens
+    include nix-scalars
+    rule:a has-brick-def { 'hasBrick' '=' 'name' ':' 'builtins.elem' 'name' 'bricks' ';' }
+    rule:a let-binding   { $<name>=<ident> '=' :: $<val>=<scalar> ';' }
+    rule:a let-entry     { <has-brick-def> | <let-binding> }
+    rule:a let-block     { 'let' :: <let-entry>+ 'in' }
+    token:a pkg-item     { $<param>=<ident> '.' $<pkg>=<ident> }
+    rule:a pkg-lambda    { $<param>=<ident> ':' :: '[' [ <pkg-item> ]* ']' }
+    rule:a mk-default    { 'lib.mkDefault' :: <scalar> }
+    rule:a opt-attrs     { 'lib.optionalAttrs' '(' 'hasBrick' $<brick>=<str> ')' :: <attrset> }
+    token:a var-ref      { <ident> }
+    rule:a val {
         <?eq($0, 'lambda')> <pkg-lambda>
         | <mk-default>
         | <opt-attrs>
         | <attrset>
         | <scalar>
         | <var-ref>
-    },
-    inherit-stmt: rx:rule:a{ 'inherit' :: [ <var-ref> ]+ ';' },
-    attr-assign: rx:rule:a{
+    }
+    rule:a inherit-stmt { 'inherit' :: [ <var-ref> ]+ ';' }
+    rule:a attr-assign {
         $<key>=<ident> '=' :: [
             <?eq($0, 'pkgs')> <val('lambda')>
             | <val('scalar')>
         ] ';'
-    },
-    pkg-assign: rx:rule:a{
+    }
+    rule:a pkg-assign {
         $<key>='packages' '=' :: <val('lambda')> ';'
-    },
-    attr-entry: rx:rule:a{ <inherit-stmt> | <pkg-assign> | <attr-assign('scalar')> },
-    attrset:    rx:rule:a{ '{' :: <attr-entry>* '}' },
-    top:        rx:rule:a{ ^ <let-block>? <attrset> $ },
-}
+    }
+    rule:a attr-entry { <inherit-stmt> | <pkg-assign> | <attr-assign('scalar')> }
+    rule:a attrset    { '{' :: <attr-entry>* '}' }
+    rule:a top        { ^ <let-block>? <attrset> $ }
+end
 
 ; 3. Pure post-parse semantic validator (provably PURE under Design 3: zero `can Condition`)
 type Sem-Res =
     | Sem-Ok String
     | Sem-Err String
 
-first-err = xs -> match xs {
-    | [] -> Sem-Ok "ok"
-    | [x, ..rest] -> match x {
-        | Sem-Err msg -> Sem-Err msg
-        | Sem-Ok _    -> first-err rest
-    }
+record Walk-Env = {
+    has-brick :: Bool,
+    vars :: Set String,
+    lambda-param :: String,
 }
 
-extract-let-env = root -> match root {
+record Nix-Actions f = {
+    attr-assign :: f,
+    var-ref :: f,
+    opt-attrs :: f,
+    pkg-item :: f,
+}
+
+record Count-Actions f = {
+    attr-assign :: f,
+    top :: f,
+    attrset :: f,
+    attr-entry :: f,
+}
+
+record Brick-Actions f = {
+    header :: f,
+    section :: f,
+    top :: f,
+}
+
+first-err = xs -> match xs do
+    | [] -> Sem-Ok "ok"
+    | [x, ..rest] -> match x do
+        | Sem-Err msg -> Sem-Err msg
+        | Sem-Ok _    -> first-err rest
+    end
+end
+
+extract-let-env = root -> match root do
     | Parse-Node info -> reduce (
-        env kid -> match kid {
+        env kid -> match kid do
             | Parse-Node kinfo ->
                 if kinfo.rule == "let-block" then
                     reduce (
-                        e2 entry -> match entry {
+                        e2 entry -> match entry do
                             | Parse-Node einfo -> reduce (
-                                e3 inner -> match inner {
+                                e3 inner -> match inner do
                                     | Parse-Node iinfo ->
                                         if iinfo.rule == "has-brick-def" then
-                                            { ..e3, has-brick: True }
-                                        else if iinfo.rule == "let-binding" then {
+                                            Walk-Env { ..e3, has-brick = True }
+                                        else if iinfo.rule == "let-binding" then do
                                             nm = iinfo.captures |> map-get "name" |> unwrap-or ""
-                                            { ..e3, vars: set-conj nm e3.vars }
-                                        } else e3
-                                }
+                                            Walk-Env { ..e3, vars = set-conj nm e3.vars }
+                                        end else e3
+                                end
                             ) e2 einfo.children
-                        }
+                        end
                     ) env kinfo.children
                 else env
-        }
-    ) { has-brick: False, vars: set-empty () } info.children
-}
+        end
+    ) (Walk-Env { has-brick = False, vars = set-empty (), lambda-param = "" }) info.children
+end
 
-validate-kikko-options: String -> Sem-Res = src ->
-    match grammar-parse-result kikko-opts-grammar "top" src {
-        | Err perr -> Sem-Err "#{perr.kind}@L#{perr.line}:C#{perr.col}[#{perr.rule},cut=#{perr.committed}]: #{perr.message}"
-        | Ok root -> {
+validate-kikko-options :: String -> Sem-Res = src ->
+    match grammar-parse-result kikko-opts-grammar "top" src do
+        | Err perr -> Sem-Err "${perr.kind}@L${perr.line}:C${perr.col}[${perr.rule},cut=${perr.committed}]: ${perr.message}"
+        | Ok root -> do
             env0 = extract-let-env root
             enter = env info ->
                 if info.rule == "pkg-lambda" then
-                    { ..env, lambda-param: info.captures |> map-get "param" |> unwrap-or "" }
+                    Walk-Env { ..env, lambda-param = info.captures |> map-get "param" |> unwrap-or "" }
                 else env
-            actions = {
-                attr-assign: ctx -> {
+            actions = Nix-Actions {
+                attr-assign = ctx -> do
                     k = ctx.captures |> map-get "key" |> unwrap-or ""
                     if k == "__functor" then Sem-Err "forbidden attribute key '__functor'"
                     else first-err (map ((_, v) -> v) ctx.children-made)
-                },
-                var-ref: ctx ->
+                end,
+                var-ref = ctx ->
                     if set-has ctx.text ctx.env.vars then Sem-Ok ctx.text
-                    else Sem-Err "undeclared let-var '#{ctx.text}'",
-                opt-attrs: ctx ->
+                    else Sem-Err "undeclared let-var '${ctx.text}'",
+                opt-attrs = ctx ->
                     if not ctx.env.has-brick then
                         Sem-Err "lib.optionalAttrs requires canonical hasBrick definition"
                     else first-err (map ((_, v) -> v) ctx.children-made),
-                pkg-item: ctx -> {
+                pkg-item = ctx -> do
                     p = ctx.captures |> map-get "param" |> unwrap-or ""
                     if p == ctx.env.lambda-param then Sem-Ok ctx.text
-                    else Sem-Err "packages item '#{ctx.text}' must use bound param '#{ctx.env.lambda-param}'"
-                },
+                    else Sem-Err "packages item '${ctx.text}' must use bound param '${ctx.env.lambda-param}'"
+                end,
             }
             fallback = ctx -> first-err (map ((_, v) -> v) ctx.children-made)
-            grammar-walk-with { ..env0, lambda-param: "" } enter actions fallback root
-        }
-    }
+            grammar-walk-with env0 enter actions fallback root
+        end
+    end
 
 ; Valid `kikko-options.nix` with comments, `let-vars`, `inherit`, `lib.mkDefault`,
 ; canonical `hasBrick` + `lib.optionalAttrs`, and `packages = p: [ p.* ]`
-valid-opts = q:to/END/
+valid-opts = '''
 # Kikko options
 let
   hasBrick = name: builtins.elem name bricks;
@@ -1539,7 +1625,7 @@ in
     enable = true;
   };
 }
-END
+'''
 r-valid = validate-kikko-options valid-opts
 
 ; All 4 stub-differential RCE attacks from the Kikko security audit + semantic escapes:
@@ -1553,81 +1639,81 @@ r-bad-inherit = validate-kikko-options "{ inherit unknownVar; }"
 r-bad-lambda-key = validate-kikko-options "{ host = p: [ p.firefox ]; }"
 r-bad-lambda-param = validate-kikko-options "{ packages = p: [ q.firefox ]; }"
 r-missing-hasbrick = validate-kikko-options "{ gui = lib.optionalAttrs (hasBrick \"vmSysGui\") { enable = true; }; }"
-r-interp = validate-kikko-options "{ host = \"${builtins.readFile /etc/passwd}\"; }"
+r-interp = validate-kikko-options "{ host = \"\${builtins.readFile /etc/passwd}\"; }"
 r-crlf = validate-kikko-options "{\r\n  host = \"a\";\r\n}"
 r-nul = validate-kikko-options "{ host = \"a\u{0000}b\"; }"
 r-nbsp = validate-kikko-options "{ host =\u{00A0}\"a\"; }"
 r-bidi = validate-kikko-options "{ host = \"\u{202E}evil\"; }"
 r-arabic-digit = validate-kikko-options "{ port = \u{0664}\u{0662}; }"
 
-is-err = r -> match r { | Sem-Err _ -> True | Sem-Ok _ -> False }
-rce2-cut-ok = match r-rce2 {
+is-err = r -> match r do | Sem-Err _ -> True | Sem-Ok _ -> False end
+rce2-cut-ok = match r-rce2 do
     | Sem-Err msg -> str-contains "L2:" msg and str-contains "scalar" msg and str-contains "cut=True" msg
     | Sem-Ok _    -> False
-}
-nbsp-diag-ok = match r-nbsp {
+end
+nbsp-diag-ok = match r-nbsp do
     | Sem-Err msg -> str-contains "U+00A0" msg
     | Sem-Ok _    -> False
-}
-bidi-diag-ok = match r-bidi {
+end
+bidi-diag-ok = match r-bidi do
     | Sem-Err msg -> str-contains "U+202E" msg
     | Sem-Ok _    -> False
-}
+end
 
 ; 4. Configurable resource bounds (`max-depth`, `max-bytes`) returning clean `Parse-Error`
-deep-g = {
-    ..nix-tokens,
-    list: rx:token:a{ '[' <list>? ']' },
-}
+grammar deep-g do
+    include nix-tokens
+    token:a list { '[' <list>? ']' }
+end
 mk-deep = (n, pre, post) ->
     if n <= 0 then pre + post
     else mk-deep (n - 1, pre + "[", post + "]")
 deep-src = mk-deep (80, "", "")
-depth-kind = match grammar-parse-spans-opts { ..grammar-default-opts, max-depth: 24 } deep-g "list" deep-src {
+depth-kind = match grammar-parse-spans-opts (Grammar-Opts { ..default-grammar-opts, max-depth = 24 }) deep-g "list" deep-src do
     | Err e -> e.kind
     | Ok _  -> "ok"
-}
-bytes-kind = match grammar-parse-spans-opts { ..grammar-default-opts, max-bytes: 64 } kikko-opts-grammar "top" valid-opts {
+end
+bytes-kind = match grammar-parse-spans-opts (Grammar-Opts { ..default-grammar-opts, max-bytes = 64 }) kikko-opts-grammar "top" valid-opts do
     | Err e -> e.kind
     | Ok _  -> "ok"
-}
+end
 
 ; 5. 1,000-entry Nix attrset parsed zero-copy via `grammar-parse-spans` + `grammar-reduce-spans`
 mk-big = (i, acc) ->
     if i >= 1000 then acc + "}\n"
-    else mk-big (i + 1, acc + "  k_#{i} = #{i};\n")
+    else mk-big (i + 1, acc + "  k_${i} = ${i};\n")
 big-nix = mk-big (0, "{\n")
-big-count = match grammar-parse-spans kikko-opts-grammar "top" big-nix {
-    | Ok root -> grammar-reduce-spans {
-        attr-assign: _ -> 1,
-        top: ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
-        attrset: ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
-        attr-entry: ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
-    } (_ -> 0) root
+big-count = match grammar-parse-spans kikko-opts-grammar "top" big-nix do
+    | Ok root -> grammar-reduce-spans (Count-Actions {
+        attr-assign = _ -> 1,
+        top = ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
+        attrset = ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
+        attr-entry = ctx -> reduce (a (_, v) -> a + v) 0 ctx.children-made,
+    }) (_ -> 0) root
     | Err _ -> -1
-}
+end
 
 ; 6. `kikko-brick.janet` `# --- <section> ---` grammar sharing `nix-tokens`
-brick-grammar = {
-    ..nix-tokens,
-    sec-name: rx:token:a{ <alnum + [_ . -]>+ },
-    header:   rx:token:a{ '# --- ' $<name>=<sec-name> ' ---' '\n' },
-    body-ln:  rx:token:a{ <!before '# --- '> <-[\n\r]>* '\n' },
-    section:  rx:token:a{ <header> $<body-text>=<body-ln>* },
-    top:      rx:token:a{ ^ <section>+ $ },
-}
+grammar brick-grammar do
+    include nix-tokens
+    token:a sec-name { <alnum + [_ . -]>+ }
+    token:a header   { '# --- ' $<name>=<sec-name> ' ---' '\n' }
+    token:a body-ln  { <!before '# --- '> <-[\n\r]>* '\n' }
+    token:a section  { <header> $<body-text>=<body-ln>* }
+    token:a top      { ^ <section>+ $ }
+end
 brick-src = "# --- config.h ---\n#define KIKKO 1\n# --- kikko-bricks.nix ---\n{ enable = true; }\n"
-brick-names = match grammar-parse-spans brick-grammar "top" brick-src {
-    | Ok root -> grammar-reduce-spans {
-        header: ctx -> match map-get "name" ctx.captures {
+brick-names = match grammar-parse-spans brick-grammar "top" brick-src do
+    | Ok root -> grammar-reduce-spans (Brick-Actions {
+        header = ctx -> match map-get "name" ctx.captures do
             | Some (s, e) -> [str-byte-slice s e brick-src]
             | None        -> []
-        },
-        section: ctx -> ctx.made |> map-get "header" |> unwrap-or [] |> reduce (a b -> a + b) [],
-        top: ctx -> ctx.made |> map-get "section" |> unwrap-or [] |> reduce (a b -> a + b) [],
-    } (_ -> []) root
+        end,
+        section = ctx -> ctx.made |> map-get "header" |> unwrap-or [] |> reduce (a b -> a + b) [],
+        top = ctx -> ctx.made |> map-get "section" |> unwrap-or [] |> reduce (a b -> a + b) [],
+    }) (_ -> []) root
     | Err _ -> []
-}
+end
 
 (
     r-valid == Sem-Ok "ok",
@@ -1669,12 +1755,12 @@ brick-names = match grammar-parse-spans brick-grammar "top" brick-src {
         ])
     );
 
-    // Soundness check: spreading an open polymorphic record as RHS mixin in `{ ..a, ..open }` is rejected.
+    // Soundness check: merging an open polymorphic record as RHS mixin in `record-merge` is rejected.
     let bad_open_spread = r#"
-merge-open = (a, b) -> { ..a, ..b }
+merge-open = (a, b) -> record-merge a b
 "#;
     let open_err = kikkoscript::typecheck_with_prelude(Source::source(bad_open_spread))
-        .expect_err("spreading an open polymorphic record as RHS mixin must be rejected");
+        .expect_err("merging an open polymorphic record as RHS mixin must be rejected");
     assert!(
         open_err.to_string().contains("open polymorphic record"),
         "unexpected error: {}",
@@ -1685,8 +1771,10 @@ merge-open = (a, b) -> { ..a, ..b }
     let redos_opts_err = kikkoscript::Host::sandbox(5_000)
         .eval_str(
             r#"
-g = { top: rx{ ^ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' $ } }
-grammar-parse-spans-opts { ..grammar-default-opts, max-steps: 999999999 } g "top" "aaaaaaaaaaaaaaaaaaaaaaaaaac"
+grammar g do
+    regex top { ^ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' $ }
+end
+grammar-parse-spans-opts (Grammar-Opts { ..default-grammar-opts, max-steps = 999999999 }) g "top" "aaaaaaaaaaaaaaaaaaaaaaaaaac"
 "#,
         )
         .expect_err("sandbox step budget exhaustion must remain uncatchable Budget error");

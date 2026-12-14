@@ -181,14 +181,18 @@ impl Session {
             let mut session = Session::with_prelude()
                 .expect("built-in prelude.kk must evaluate cleanly into Session");
             if needs.any() {
+                let std_src = build_combined_std_source(needs);
+                let std_tokens = Lexer::lex(Arc::clone(&std_src))
+                    .expect("built-in std module must lex cleanly");
+                let mut default_handler = |eff: RaisedEffect, _: &Session| {
+                    if eff.is_warning() {
+                        Ok(ResumeSignal::Value(Data::Unit))
+                    } else {
+                        Err(eff.format_unhandled())
+                    }
+                };
                 session
-                    .eval_source(build_combined_std_source(needs), |eff, _| {
-                        if eff.is_warning() {
-                            Ok(ResumeSignal::Value(Data::Unit))
-                        } else {
-                            Err(eff.format_unhandled())
-                        }
-                    })
+                    .eval_tokens_inner(std_src, std_tokens, None, None, &mut default_handler)
                     .expect("built-in std module must evaluate cleanly into Session");
             }
             Box::new(session)
@@ -416,7 +420,15 @@ impl Session {
         on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     ) -> Result<Data, SessionError> {
         let tokens = Lexer::lex(Arc::clone(&source))?;
-        let req_std = tokens_std_needs(&tokens);
+        let is_builtin_std = matches!(
+            source.path_display().as_str(),
+            "<prelude>" | "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>" | "<std.os>"
+        );
+        let req_std = if is_builtin_std {
+            StdNeeds::default()
+        } else {
+            tokens_std_needs(&tokens)
+        };
         let cur_std = self.loaded_std_needs();
         let added_std = StdNeeds {
             concurrency: req_std.concurrency && !cur_std.concurrency,

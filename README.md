@@ -45,21 +45,24 @@ patterns, and discarding whatever doesn't survive scrutiny.
 
 > **Status**: Active (`0.1.0`). KikkoScript is a working, `#![forbid(unsafe_code)]`,
 > `#![no_std] + alloc`-compatible, zero-runtime-dependency compiler and bytecode VM
-> with **Hybrid B** static typing (Hindley-Milner + Leijen Scoped Labels + closed/open Koka effect rows
+> with **Hybrid B** static typing (Hindley-Milner + nominal `record`s + Leijen Scoped Labels + closed/open Koka effect rows
 > + Dotty-style opt-in `A | B` unions + occurrence typing + unified Maranget/Castagna
 > exhaustiveness + automatic ADT variance + static single-parameter `trait`/`impl` dictionaries
-> + `opaque type` module sealing + Nickel-style `where` boundary contracts),
-> zero-dep Raku regexes & composable record grammars,
-> hygienic token-tree macros (`quote`), Lisp-grade conditions & restarts,
+> + `opaque type`/`opaque record` module sealing + Nickel-style `where` boundary contracts),
+> first-class `:keyword` atoms and bare `{ :k v }` persistent maps,
+> zero-dep Raku regexes (`/regex/`) & composable `grammar Name do ... end`,
+> shell-free backticks (`` `cmd ${arg}` `` via `Exec-Proc`),
+> hygienic token-tree macros (`quote do ... end` / `quote { ... }`), Lisp-grade conditions & restarts,
 > zero-opcode structured concurrency (`std.concurrency`: `scope`/`fork`/`await`/`race`/`make-queue`),
 > exact `Rat` / `Bytes` / `F64Array`, static last-use Vaporization, and the `kk` CLI
 > (`new`, `run`, `check`, `test`, `fmt`, `doc`, `repl`, `lsp`, `debug-grammar`, `fetch`, `lock`).
 
 ## Core Design Pillars
 
-- **Minimal, immutable-by-default functional core**: Lambda calculus,
-  open structural records (`{ ..user, age: inc user.age }`), declared
-  algebraic data types, fallible pattern matching, explicit `mut` / `:=`, and universal
+- **Minimal, immutable-by-default functional core**: Lambda calculus, `do ... end` blocks,
+  declared nominal records (`User { ..user, age = inc user.age }`), bare `{ :key val }`
+  persistent maps with first-class `:keyword` atoms, declared algebraic data types,
+  fallible pattern matching, explicit `mut` / `:=`, and universal
   `kebab-case` naming (see [`docs/style-guide.md`](./docs/style-guide.md)).
 - **Hygienic syntactic extension**: Token-tree macro expansion (`lex -> read -> expand`)
   before parsing and type inference, with cross-file macro exports.

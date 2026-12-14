@@ -17,12 +17,12 @@ fn run_untrusted(script: &str) -> Result<i64, HostError> {
 
 Customize budgets and compiler gates explicitly:
 - `Host::with_typecheck(true)` (default `true`): run static Hindley-Milner + Castagna + effect-row checking before bytecode execution.
-- `Host::with_macros(false)`: disable user `macro` declarations while keeping prelude macros (`when`, `unless`) active.
+- `Host::with_macros(false)`: disable user `macro` declarations while keeping prelude macros (`when`, `unless`, `if-not`) active.
 - `Host::with_step_budget(n)`, `Host::with_max_frames(n)`, `Host::with_memory_budget(bytes)`: enforce deterministic resource bounds.
 
 ## 2. Typed Rust/KikkoScript Values (`#[derive(Inject)]`)
 
-`Inject` maps between Rust types and KikkoScript `Data` with automatic static type signatures for the type-checker:
+`Inject` maps between Rust types and KikkoScript `Data` with automatic static type signatures for the type-checker. Rust `struct` fields are automatically kebab-cased to match declared KikkoScript `record`s (e.g., `record Service-Config = { host :: String, port :: Int, tls :: Bool }`), while Rust maps (`BTreeMap`) correspond to persistent KikkoScript `{ ... }` maps:
 
 ```rust
 use kikkoscript::{Host, Inject};
@@ -84,7 +84,7 @@ let mut host = Host::sandbox(100_000).on_effect::<Pledge, bool, _>(|Pledge(promi
 });
 
 let ok: bool = host
-    .eval_str_as("effect Pledge : [String] -> Bool\nPledge [\"stdio\", \"rpath\"]")
+    .eval_str_as("effect Pledge\nPledge [\"stdio\", \"rpath\"]")
     .unwrap();
 ```
 
@@ -106,12 +106,12 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_read_root(dir)` / `with_read_root_max_bytes(dir, cap)` | `Read-File`, `Read-Bytes`, `Fs-Lstat` | Jailed root rejecting `..`, absolute paths, ancestor/final symlinks (`O_NOFOLLOW`), FIFOs (`O_NONBLOCK`), and oversized reads |
 | `with_ro_dir(name, dir)` / `with_ro_dir_max_bytes(name, dir, cap)` | `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Lstat`, `Dir-List` | Read-only jailed `Dir-Cap` handle bound as `name`; all mutating `Dir-*` effects fail closed |
 | `with_rw_dir(name, dir)` / `with_rw_dir_max_bytes(name, dir, rcap, wcap)` | All `std.os` `Dir-*` effects | Read-write jailed `Dir-Cap` with sibling `create_new` + `O_NOFOLLOW \| O_NONBLOCK` + fd-level `fchmod` atomic `Dir-Write-Bytes` (`0o600` default or explicit `0..=0o777`, setuid/setgid/sticky forbidden), `Dir-Mkdir`, fd-level `Dir-Chmod`, and non-recursive `Dir-Remove` |
-| `with_mktemp_dir(base_dir)` | `Fs-Mktemp-Dir` + `Dir-*` | Atomically creates a `0o700` staging directory with 128-bit CSPRNG suffix under `base_dir`, returning `{ path, dir }` |
-| `with_tcp_allowlist(["host"])` | `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts with DNS-rebinding SSRF checks and non-blocking cooperative polling |
+| `with_mktemp_dir(base_dir)` | `Fs-Mktemp-Dir` + `Dir-*` | Atomically creates a `0o700` staging directory with 128-bit CSPRNG suffix under `base_dir`, returning `Mktemp-Dir { path, dir }` |
+| `with_tcp_allowlist(["host"])` | `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts with DNS-rebinding SSRF checks and non-blocking cooperative polling (`Tcp-Target`, `Tcp-Write-Req`, `Tcp-Read-Req`) |
 | `with_forbid_net()` | Denies `Tcp-*` | Explicit fail-closed override blocking all TCP effects |
-| `with_exec_allowlist(["git"])` / `with_exec_proc_allowlist(["git"])` | `Exec`, `std.os` `Exec-Proc` | Shell-free direct `argv` execution with binary stdin/stdout/stderr, clean `env_clear()` by default, and non-zero exit codes as `Ok Proc-Output`; `with_exec_proc_allowlist` explicitly forbids `Exec-Shell` |
-| `with_shell()` | `Exec-Shell`, `Exec`, `Exec-Proc` | Explicitly enables `qx{...}` / `qqx{...}` shell execution and structured subprocesses |
-| `with_forbid_shell()` | Denies `Exec-Shell` | Explicit fail-closed override blocking `qx{...}` / `qqx{...}` even if `with_shell()` was registered earlier |
+| `with_exec_allowlist(["git"])` / `with_exec_proc_allowlist(["git"])` | `Exec`, `std.os` `Exec-Proc` | Shell-free direct `argv` execution backing both `std.os.exec-proc` and backtick `` `git status` `` syntax (`Proc-Req -> Result Proc-Output Proc-Error`, binary stdin/stdout/stderr, clean `env_clear()` by default, non-zero exit codes as `Ok Proc-Output`); `with_exec_proc_allowlist` explicitly forbids `Exec-Shell` |
+| `with_shell()` | `Exec-Shell`, `Exec`, `Exec-Proc` | Explicitly enables legacy `Exec-Shell` and structured subprocesses |
+| `with_forbid_shell()` | Denies `Exec-Shell` | Explicit fail-closed override blocking `Exec-Shell` even if `with_shell()` was registered earlier (shell-free backticks and `std.os.exec-proc` stay governed by `with_exec_proc_allowlist`) |
 | `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline with concurrent deadlock-free 3-pipe streaming |
 | `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Scrubs inherited host env vars and acts as an upper bound over guest `Exec-Proc` `env` requests |
 | `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures |
@@ -142,7 +142,7 @@ Record every host effect yielded during execution into an `EffectTrace` and dete
 ```rust
 use kikkoscript::{Host, Source};
 
-let src = Source::source("effect Clock-Now : () -> Int\nClock-Now ()");
+let src = Source::source("effect Clock-Now\nClock-Now ()");
 let mut live = Host::sandbox(50_000).with_fixed_clock(1_700_000_000_000, 10);
 let (val, trace) = live.eval_source_recorded(src.clone()).unwrap();
 
@@ -152,7 +152,7 @@ assert_eq!(val, replayed);
 ```
 
 > **Cross-Process Replay Disclaimer (`UserData`)**:
-> Effects carrying plain KikkoScript `Data` values (ints, floats including canonical `NaN`, strings, bytes, lists, maps, sets, records, labels) are self-contained and replay deterministically. Effects that return or consume opaque `UserDataHandle` values (such as `with_tcp_allowlist` socket handles or custom `with_user_data` objects) hold process-local `Arc<dyn Any>` pointers: in-process replay via `Host::replay_source` / `Host::replay_str` works cleanly, but traces containing `UserData` cannot be serialized to disk and replayed in a separate OS process. Model external resources with plain `Data` identifiers if traces must cross process boundaries.
+> Effects carrying plain KikkoScript `Data` values (ints, floats including canonical `NaN`, strings, keywords, bytes, lists, maps, sets, records, labels) are self-contained and replay deterministically. Effects that return or consume opaque `UserDataHandle` values (such as `with_tcp_allowlist` socket handles or custom `with_user_data` objects) hold process-local `Arc<dyn Any>` pointers: in-process replay via `Host::replay_source` / `Host::replay_str` works cleanly, but traces containing `UserData` cannot be serialized to disk and replayed in a separate OS process. Model external resources with plain `Data` identifiers if traces must cross process boundaries.
 
 ## 7. `#![no_std] + alloc` Embedding
 

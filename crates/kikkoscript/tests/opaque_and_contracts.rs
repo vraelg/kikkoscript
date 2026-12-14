@@ -21,15 +21,15 @@ fn eval_with_prelude(code: &str) -> Result<Data, String> {
 #[test]
 fn opaque_adt_transparent_inside_mod_and_sealed_outside() {
     let good = r#"
-ids = mod {
+ids = mod do
     opaque type User-Id = | User-Id Int
-    make = (n: Int) -> User-Id n
-    raw = (u: User-Id) -> match u {
+    make = (n :: Int) -> User-Id n
+    raw = (u :: User-Id) -> match u do
         | User-Id n -> n
-    }
-}
+    end
+end
 use ids.{ make, raw }
-u: User-Id = make 42
+u :: User-Id = make 42
 raw u
 "#;
     let ty = typecheck_with_prelude(src(good)).expect("valid opaque ADT usage must typecheck");
@@ -38,10 +38,10 @@ raw u
 
     // External construction must be rejected statically.
     let bad_ctor = r#"
-ids = mod {
+ids = mod do
     opaque type User-Id = | User-Id Int
-    make = (n: Int) -> User-Id n
-}
+    make = (n :: Int) -> User-Id n
+end
 User-Id 99
 "#;
     let err = typecheck_with_prelude(src(bad_ctor))
@@ -54,14 +54,14 @@ User-Id 99
 
     // External pattern matching on internal constructor must also be rejected.
     let bad_match = r#"
-ids = mod {
+ids = mod do
     opaque type User-Id = | User-Id Int
-    make = (n: Int) -> User-Id n
-}
+    make = (n :: Int) -> User-Id n
+end
 u = ids.make 7
-match u {
+match u do
     | User-Id n -> n
-}
+end
 "#;
     let err = typecheck_with_prelude(src(bad_match))
         .expect_err("pattern-matching opaque ADT constructor outside defining module must fail");
@@ -73,25 +73,25 @@ match u {
 
     // External catch-all match works without leaking internal constructors.
     let ok_wildcard = r#"
-ids = mod {
+ids = mod do
     opaque type User-Id = | User-Id Int
-    make = (n: Int) -> User-Id n
-    raw = (u: User-Id) -> match u { | User-Id n -> n }
-}
+    make = (n :: Int) -> User-Id n
+    raw = (u :: User-Id) -> match u do | User-Id n -> n end
+end
 u = ids.make 11
-match u {
+match u do
     | x -> ids.raw x
-}
+end
 "#;
     assert_eq!(eval_with_prelude(ok_wildcard).unwrap(), Data::Integer(11));
 
     // External construction inside a bidirectional union check must also be blocked.
     let bad_bidir_ctor = r#"
-ids = mod {
+ids = mod do
     opaque type User-Id = | User-Id Int
-    make = (n: Int) -> User-Id n
-}
-x: User-Id | Int = User-Id 5
+    make = (n :: Int) -> User-Id n
+end
+x :: User-Id | Int = User-Id 5
 x
 "#;
     let err = typecheck_with_prelude(src(bad_bidir_ctor))
@@ -106,23 +106,23 @@ x
 #[test]
 fn opaque_alias_zero_cost_nominal_sealing_and_traits() {
     let good = r#"
-emails = mod {
+emails = mod do
     opaque type Email = String
-    make: (String -> Email) = s -> s
-    upper-domain = (e: Email) -> str-upper (e + ".ok")
-    raw: (Email -> String) = e -> e
-}
+    make :: (String -> Email) = s -> s
+    upper-domain = (e :: Email) -> str-upper (e + ".ok")
+    raw :: (Email -> String) = e -> e
+end
 use emails.{ make, upper-domain, raw }
 
-trait Describe a = {
-    describe: a -> String
-}
-impl Describe String = {
+trait Describe a = do
+    describe :: a -> String
+end
+impl Describe String = do
     describe = s -> "str:" + s
-}
-impl Describe Email = {
+end
+impl Describe Email = do
     describe = e -> "email:" + raw e
-}
+end
 
 e = make "a@b.c"
 (describe "plain", describe e, upper-domain e)
@@ -141,11 +141,11 @@ e = make "a@b.c"
 
     // Forging an Email from raw String outside `emails` must fail.
     let bad_forge = r#"
-emails = mod {
+emails = mod do
     opaque type Email = String
-    make: (String -> Email) = s -> s
-}
-bad: Email = "raw@example.com"
+    make :: (String -> Email) = s -> s
+end
+bad :: Email = "raw@example.com"
 bad
 "#;
     let err = typecheck_with_prelude(src(bad_forge))
@@ -158,10 +158,10 @@ bad
 
     // Treating sealed opaque Email as raw String outside `emails` must fail.
     let bad_unseal = r#"
-emails = mod {
+emails = mod do
     opaque type Email = String
-    make: (String -> Email) = s -> s
-}
+    make :: (String -> Email) = s -> s
+end
 e = emails.make "a@b.c"
 str-len e
 "#;
@@ -175,12 +175,12 @@ str-len e
 
     // Using `+` on sealed opaque Email outside `emails` must fail.
     let bad_add = r#"
-emails = mod {
+emails = mod do
     opaque type Email = String
-    make: (String -> Email) = s -> s
-}
+    make :: (String -> Email) = s -> s
+end
 e = emails.make "a@b.c"
-e + "!"
+e + "x"
 "#;
     assert!(
         typecheck_with_prelude(src(bad_add)).is_err(),
@@ -191,23 +191,23 @@ e + "!"
 #[test]
 fn opaque_parametric_alias_respects_covariant_and_contravariant_variance() {
     let ok_covariant = r#"
-boxes = mod {
+boxes = mod do
     opaque type Boxed a = [a]
-    wrap: (a -> Boxed a) = x -> [x]
-}
-b: Boxed (Int | String) = boxes.wrap 42
+    wrap :: (a -> Boxed a) = x -> [x]
+end
+b :: Boxed (Int | String) = boxes.wrap 42
 b
 "#;
     typecheck_with_prelude(src(ok_covariant))
         .expect("covariant opaque alias `Boxed a = [a]` must allow Boxed Int <: Boxed (Int | String)");
 
     let bad_contravariant = r#"
-sinks = mod {
+sinks = mod do
     opaque type Sink a = a -> Int
-    make: ((a -> Int) -> Sink a) = f -> f
-}
-s: Sink Int = sinks.make (n -> n + 1)
-bad: Sink (Int | String) = s
+    make :: ((a -> Int) -> Sink a) = f -> f
+end
+s :: Sink Int = sinks.make (n -> n + 1)
+bad :: Sink (Int | String) = s
 bad
 "#;
     assert!(
@@ -224,32 +224,32 @@ bad
 fn boundary_contract_predicates_and_raku_regexes_enforce_and_recover() {
     let code = r#"
 type Port = Int where n -> n >= 1 and n <= 65535
-type Zip = String where rx{ ^ \d ** 5 $ }
-type Code = String where rx{ \h+ \d+ '.' }
-type Range = { lo: Int, hi: Int } where r -> r.lo <= r.hi
+type Zip = String where /^ \d ** 5 $/
+type Code = String where /\h+ \d+ '.'/
+record Range = { lo :: Int, hi :: Int } where r -> r.lo <= r.hi
 
-p: Port = 8080
-z: Zip = "94107"
-c: Code = "   42."
-rng: Range = { lo: 1, hi: 10 }
+p :: Port = 8080
+z :: Zip = "94107"
+c :: Code = "   42."
+rng :: Range = Range { lo = 1, hi = 10 }
 
-recovered = handle {
-    bad: Port = 70000
+recovered = handle do
+    bad :: Port = 70000
     bad
-} with k {
-    | raise Contract-Failed { contract, value } ->
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, value }) ->
         if contract == "Port" and value == 70000 then
             k.restart (Use-Value 443)
         else
             k.restart (Use-Value 80)
-}
+end
 
-recovered-zip = handle {
-    ("nope": Zip)
-} with k {
-    | raise Contract-Failed { contract, value } ->
+recovered-zip = handle do
+    ("nope" :: Zip)
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, value }) ->
         k.restart (Use-Value (contract + ":" + value))
-}
+end
 
 (p + 1, z, c, rng.hi - rng.lo, recovered, recovered-zip)
 "#;
@@ -273,8 +273,8 @@ recovered-zip = handle {
 
     // Unhandled violation raises Contract-Failed condition.
     let unhandled_code = r#"
-type Code = String where rx{ \h+ \d+ '.' }
-bad: Code = "abc"
+type Code = String where /\h+ \d+ '.'/
+bad :: Code = "abc"
 bad
 "#;
     let err = eval_with_prelude(unhandled_code)
@@ -295,13 +295,13 @@ type Http-Port = Port
 type Non-Empty-List a = [a] where xs -> count xs > 0
 type Endpoint = | Endpoint Port
 
-connect = (p: Port) -> "http://localhost:" + to-string p
-make-port: Int -> Port can Condition = n -> n
-curried: Port -> (Http-Port -> Int can Condition) can Condition = a -> b -> a + b
-first-item = (xs: Non-Empty-List Int) -> match xs {
+connect = (p :: Port) -> "http://localhost:" + to-string p
+make-port :: Int -> Port can Condition = n -> n
+curried :: Port -> (Http-Port -> Int can Condition) can Condition = a -> b -> a + b
+first-item = (xs :: Non-Empty-List Int) -> match xs do
     | [h, .._] -> h
     | [] -> 0
-}
+end
 
 ; 1. Function parameter & return boundaries
 ok1 = connect 8080
@@ -310,50 +310,50 @@ ok3 = curried 80 443
 ok4 = first-item [10, 20]
 
 ; 2. Chained contract order: Positive runs before Port on -5, Port fails on 70000
-chain-neg = handle {
-    x: Port = -5
+chain-neg = handle do
+    x :: Port = -5
     x
-} with k {
-    | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Positive" then 1 else 2))
-}
-chain-hi = handle {
-    x: Port = 70000
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Positive" then 1 else 2))
+end
+chain-hi = handle do
+    x :: Port = 70000
     x
-} with k {
-    | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Port" then 3 else 4))
-}
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then 3 else 4))
+end
 
 ; 3. `mut` binding reassignment enforces the declared contract
-mut-res = handle {
-    mut p: Port = 8080
+mut-res = handle do
+    mut p :: Port = 8080
     p := 99999
     p
-} with k {
-    | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Port" then 8081 else 0))
-}
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then 8081 else 0))
+end
 
 ; 4. Compound destructuring enforces inline typed contracts
-destruct-res = handle {
-    (a: Port, b: Positive) = (80, -3)
+destruct-res = handle do
+    (a :: Port, b :: Positive) = (80, -3)
     a + b
-} with k {
-    | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Positive" then 7 else 0))
-}
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Positive" then 7 else 0))
+end
 
 ; 5. ADT constructor payload (both direct call and first-class `map`)
 ep1 = Endpoint 8080
-ep-bad = handle {
+ep-bad = handle do
     Endpoint 0
-} with k {
-    | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Positive" then 443 else 0))
-}
-ep-mapped = handle {
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Positive" then 443 else 0))
+end
+ep-mapped = handle do
     map Endpoint [80, 70000]
-} with k {
-    | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Port" then 443 else 0))
-}
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then 443 else 0))
+end
 
-ep-num = e -> match e { | Endpoint n -> n }
+ep-num = e -> match e do | Endpoint n -> n end
 (ok1, ok2, ok3, ok4, chain-neg, chain-hi, mut-res, destruct-res, ep-num ep1, ep-num ep-bad, map ep-num ep-mapped)
 "#;
     let val = eval_with_prelude(code).expect("all contract boundary sites must work");
@@ -378,24 +378,24 @@ ep-num = e -> match e { | Endpoint n -> n }
 #[test]
 fn opaque_boundary_contract_enforces_at_mod_boundary_and_keeps_external_consumers_pure() {
     let code = r#"
-net = mod {
+net = mod do
     opaque type Port = Int where n -> n >= 1 and n <= 65535
-    make: (Int -> Port / <Condition>) = n -> n
-    raw: (Port -> Int / {}) = p -> p + 0
-}
+    make :: (Int -> Port / <Condition>) = n -> n
+    raw :: (Port -> Int / {}) = p -> p + 0
+end
 use net.{ make, raw }
 
 ; External consumer of sealed opaque `Port` is strictly pure `/ {}` because
 ; every `Port` was already validated inside `net.make`.
-format-port: (Port -> String / {}) = p -> ":" + to-string (raw p)
+format-port :: (Port -> String / {}) = p -> ":" + to-string (raw p)
 
 p = make 8080
-bad-fallback = handle {
+bad-fallback = handle do
     make 99999
-} with {
-    | raise Contract-Failed { contract } ->
+end with do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) ->
         if contract == "Port" then make 443 else make 80
-}
+end
 (format-port p, format-port bad-fallback)
 "#;
     let ty = typecheck_with_prelude(src(code))
@@ -408,11 +408,11 @@ bad-fallback = handle {
 
     // Forging an opaque contract from a raw Int outside `net` must be rejected statically.
     let bad_forge = r#"
-net = mod {
+net = mod do
     opaque type Port = Int where n -> n >= 1 and n <= 65535
-    make: (Int -> Port / <Condition>) = n -> n
-}
-bad: Port = 8080
+    make :: (Int -> Port / <Condition>) = n -> n
+end
+bad :: Port = 8080
 bad
 "#;
     assert!(
@@ -422,16 +422,16 @@ bad
 
     // Transparent (non-opaque) contract exported from `mod` works outside `mod` too.
     let mod_transparent = r#"
-net = mod {
+net = mod do
     type Port = Int where n -> n >= 1 and n <= 65535
-    default-port: Port = 8080
-}
-recovered = handle {
-    bad: Port = 0
+    default-port :: Port = 8080
+end
+recovered = handle do
+    bad :: Port = 0
     bad
-} with k {
-    | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Port" then net.default-port else 1))
-}
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then net.default-port else 1))
+end
 recovered
 "#;
     assert_eq!(eval_with_prelude(mod_transparent).unwrap(), Data::Integer(8080));
@@ -451,7 +451,7 @@ type Port = Int where n -> n + 1
 
     // 2. Regex predicate on non-String base type.
     let bad_rx = r#"
-type Num-Zip = Int where rx{ ^ \d ** 5 $ }
+type Num-Zip = Int where /^ \d ** 5 $/
 0
 "#;
     let err = typecheck_source(src(bad_rx))
@@ -465,7 +465,10 @@ type Num-Zip = Int where rx{ ^ \d ** 5 $ }
     // 3. Unhandled user effect inside contract predicate.
     let bad_eff = r#"
 effect Ask
-type Port = Int where n -> { Ask (); n > 0 }
+type Port = Int where n -> do
+    Ask ()
+    n > 0
+end
 0
 "#;
     let err = typecheck_source(src(bad_eff))
@@ -479,7 +482,7 @@ type Port = Int where n -> { Ask (); n > 0 }
     // 4. Function taking transparent contract claiming closed-pure `/ {}`.
     let bad_pure = r#"
 type Port = Int where n -> n > 0
-f: (Port -> Int / {}) = p -> p + 1
+f :: (Port -> Int / {}) = p -> p + 1
 f
 "#;
     let err = typecheck_source(src(bad_pure))
@@ -492,10 +495,10 @@ f
 
     // 5. Parametric contract predicate trying to assume `a = Int` must be rejected by rigid Skolem.
     let bad_poly = r#"
-type Non-Empty a = [a] where xs -> match xs {
+type Non-Empty a = [a] where xs -> match xs do
     | [h, .._] -> h + 1 > 0
     | [] -> False
-}
+end
 0
 "#;
     assert!(
@@ -511,50 +514,50 @@ fn boundary_contracts_persist_across_repl_session_prompts() {
         .eval_str("type Port = Int where n -> n >= 1 and n <= 65535")
         .expect("declare Port contract");
     session
-        .eval_str(r#"type Zip = String where rx{ ^ \d ** 5 $ }"#)
+        .eval_str(r#"type Zip = String where /^ \d ** 5 $/"#)
         .expect("declare Zip regex contract");
 
-    let ok_p = session.eval_str("p: Port = 8080\np").expect("valid Port");
+    let ok_p = session.eval_str("p :: Port = 8080\np").expect("valid Port");
     assert_eq!(ok_p, Data::Integer(8080));
 
     let ok_z = session
-        .eval_str("z: Zip = \"94107\"\nz")
+        .eval_str("z :: Zip = \"94107\"\nz")
         .expect("valid Zip");
     assert_eq!(ok_z, Data::string("94107"));
 
     let recovered = session
         .eval_str(
             r#"
-handle {
-    bad: Port = 70000
+handle do
+    bad :: Port = 70000
     bad
-} with k {
-    | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Port" then 443 else 0))
-}
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then 443 else 0))
+end
 "#,
         )
         .expect("recover from contract failure across prompts");
     assert_eq!(recovered, Data::Integer(443));
 
     assert!(
-        session.eval_str(r#"bad-z: Zip = "abc""#).is_err(),
+        session.eval_str(r#"bad-z :: Zip = "abc""#).is_err(),
         "unhandled Zip contract failure across prompts must error"
     );
 }
 
 #[test]
 fn format_source_handles_opaque_type_and_where_contracts_idempotently() {
-    let raw = r#"net = mod {
+    let raw = r#"net = mod do
 opaque type Port = Int where n -> n >= 1 and n <= 65535
-type Zip = String where rx{ ^ \d ** 5 $ }
-make: (Int -> Port / <Condition>) = n -> n
-}
+type Zip = String where /^ \d ** 5 $/
+make :: (Int -> Port / <Condition>) = n -> n
+end
 "#;
     let once = format_source(raw).expect("format_source must succeed");
     let twice = format_source(&once).expect("second format_source must succeed");
     assert_eq!(once, twice, "formatting must be idempotent");
     assert!(once.contains("opaque type Port = Int where"));
-    assert!(once.contains("type Zip = String where rx{"));
+    assert!(once.contains("type Zip = String where /^"));
 }
 
 #[test]
@@ -562,15 +565,15 @@ fn adversarial_opaque_union_nested_mod_named_pred_and_shadowing() {
     // 1. Opaque alias wrapping an explicit union gets full occurrence typing inside `mod`
     //    and remains completely sealed outside `mod`.
     let opaque_union = r#"
-cfg = mod {
+cfg = mod do
     opaque type Config-Val = Int | String
-    from-int: (Int -> Config-Val) = n -> n
-    from-str: (String -> Config-Val) = s -> s
-    render: (Config-Val -> String) = v -> match v {
+    from-int :: (Int -> Config-Val) = n -> n
+    from-str :: (String -> Config-Val) = s -> s
+    render :: (Config-Val -> String) = v -> match v do
         | n if is-int n -> "int:" + to-string n
         | s if is-string s -> "str:" + s
-    }
-}
+    end
+end
 (cfg.render (cfg.from-int 42), cfg.render (cfg.from-str "hi"))
 "#;
     assert_eq!(
@@ -580,14 +583,14 @@ cfg = mod {
 
     // 2. Nested module sealing: `outer` cannot forge `inner`'s opaque `Key`.
     let nested_bad = r#"
-outer = mod {
-    inner = mod {
+outer = mod do
+    inner = mod do
         opaque type Key = String
-        make: (String -> Key) = s -> s
-    }
-    forged: Key = "raw"
+        make :: (String -> Key) = s -> s
+    end
+    forged :: Key = "raw"
     forged
-}
+end
 outer
 "#;
     assert!(
@@ -598,19 +601,19 @@ outer
     // 3. Named predicate function, regex variable, and shadowing immunity.
     let named_and_shadow = r#"
 valid-port = n -> n >= 1 and n <= 65535
-zip-rx = rx{ ^ \d ** 5 $ }
+zip-rx = /^ \d ** 5 $/
 type Port = Int where valid-port
 type Zip = String where zip-rx
 valid-port = n -> False
-zip-rx = rx{ ^ "never" $ }
+zip-rx = /^ "never" $/
 
-use-port = (p: Port) -> p + 1
-recovered = handle {
+use-port = (p :: Port) -> p + 1
+recovered = handle do
     use-port 70000
-} with k {
-    | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Port" then 443 else 0))
-}
-z: Zip = "94107"
+end with k do
+    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then 443 else 0))
+end
+z :: Zip = "94107"
 (use-port 8080, recovered, z)
 "#;
     assert_eq!(

@@ -7,7 +7,7 @@ use kikkoscript::{typecheck_with_prelude, Data, Session, Source};
 fn macro_provenance_trace_reports_single_expansion_on_type_error() {
     let src = Source::source(
         r#"
-macro bad-add = [x] -> quote { $x + "oops" }
+macro bad-add = [x] -> quote do $x + "oops" end
 bad-add 41
 "#,
     );
@@ -30,8 +30,8 @@ bad-add 41
 fn macro_provenance_trace_reports_nested_expansions_inner_to_outer() {
     let src = Source::source(
         r#"
-macro inner-boom = [x] -> quote { $x + "bad" }
-macro outer-wrap = [y] -> quote { inner-boom $y }
+macro inner-boom = [x] -> quote do $x + "bad" end
+macro outer-wrap = [y] -> quote do inner-boom $y end
 outer-wrap 99
 "#,
     );
@@ -54,7 +54,7 @@ outer-wrap 99
 fn macro_provenance_trace_reports_unbound_variable_in_macro_output() {
     let src = Source::source(
         r#"
-macro emit-missing = [] -> quote { nonexistent-var + 1 }
+macro emit-missing = [] -> quote do nonexistent-var + 1 end
 emit-missing
 "#,
     );
@@ -136,7 +136,7 @@ res
     // Line 4 (`res = double 21`): hover over `double` (col 6..12) and jump to line 3.
     let hover = analysis.hover_at(4, 8).expect("hover on double reference");
     assert!(
-        hover.contents.contains("double: Int -> Int"),
+        hover.contents.contains("double :: Int -> Int"),
         "unexpected hover: {}",
         hover.contents
     );
@@ -158,7 +158,7 @@ res
 
     // Error inside a macro produces a structured diagnostic with macro provenance.
     let broken = Source::named(
-        "macro bad = [x] -> quote { $x + \"no\" }\nvalid = 42\nbad valid\n",
+        "macro bad = [x] -> quote do $x + \"no\" end\nvalid = 42\nbad valid\n",
         "broken.kk",
     );
     let broken_analysis = kikkoscript::analyze_document(broken);
@@ -176,7 +176,7 @@ res
         .hover_at(1, 2)
         .expect("partial hover on valid binding");
     assert!(
-        partial_hover.contents.contains("valid: Int"),
+        partial_hover.contents.contains("valid :: Int"),
         "unexpected partial hover: {}",
         partial_hover.contents
     );

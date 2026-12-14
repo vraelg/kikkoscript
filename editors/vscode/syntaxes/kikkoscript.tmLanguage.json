@@ -5,9 +5,11 @@
   "fileTypes": ["kk"],
   "patterns": [
     { "include": "#comments" },
-    { "include": "#raku-quotes" },
+    { "include": "#backticks" },
     { "include": "#strings" },
+    { "include": "#regex" },
     { "include": "#numbers" },
+    { "include": "#keyword-atoms" },
     { "include": "#keywords" },
     { "include": "#booleans" },
     { "include": "#labels-and-types" },
@@ -27,41 +29,15 @@
         }
       ]
     },
-    "raku-quotes": {
+    "backticks": {
       "patterns": [
         {
-          "name": "string.quoted.other.heredoc.kikkoscript",
-          "begin": "(?<![A-Za-z0-9_-])(qq?:to)/([A-Za-z_][A-Za-z0-9_-]*)/",
-          "beginCaptures": {
-            "1": { "name": "keyword.other.quote.kikkoscript" },
-            "2": { "name": "punctuation.definition.string.begin.kikkoscript" }
-          },
-          "end": "^\\s*\\2\\s*$",
+          "name": "string.interpolated.command.kikkoscript",
+          "begin": "`",
+          "end": "`",
           "patterns": [
+            { "name": "constant.character.escape.kikkoscript", "match": "\\\\[\\\\`$]" },
             { "include": "#interpolation" }
-          ]
-        },
-        {
-          "name": "string.regexp.kikkoscript",
-          "begin": "(?<![A-Za-z0-9_-])(rx(?::[a-z]+)*)\\{",
-          "beginCaptures": {
-            "1": { "name": "keyword.other.regex.kikkoscript" }
-          },
-          "end": "\\}",
-          "patterns": [
-            { "name": "constant.character.escape.kikkoscript", "match": "\\\\." }
-          ]
-        },
-        {
-          "name": "string.quoted.other.raku.kikkoscript",
-          "begin": "(?<![A-Za-z0-9_-])(qqx|qx|qq|q)(?::[a-z]+)*\\{",
-          "beginCaptures": {
-            "1": { "name": "keyword.other.quote.kikkoscript" }
-          },
-          "end": "\\}",
-          "patterns": [
-            { "include": "#interpolation" },
-            { "name": "constant.character.escape.kikkoscript", "match": "\\\\." }
           ]
         }
       ]
@@ -69,11 +45,25 @@
     "strings": {
       "patterns": [
         {
+          "name": "string.quoted.double.multiline.kikkoscript",
+          "begin": "(\"{3,})",
+          "end": "\\1",
+          "patterns": [
+            { "name": "constant.character.escape.kikkoscript", "match": "\\\\(?:[nrt\\\\\"'$]|u\\{[0-9A-Fa-f]+\\})" },
+            { "include": "#interpolation" }
+          ]
+        },
+        {
+          "name": "string.quoted.single.multiline.kikkoscript",
+          "begin": "('{3,})",
+          "end": "\\1"
+        },
+        {
           "name": "string.quoted.double.kikkoscript",
           "begin": "\"",
           "end": "\"",
           "patterns": [
-            { "name": "constant.character.escape.kikkoscript", "match": "\\\\(?:[nrt\\\\\"']|u\\{[0-9A-Fa-f]+\\})" },
+            { "name": "constant.character.escape.kikkoscript", "match": "\\\\(?:[nrt\\\\\"'$]|u\\{[0-9A-Fa-f]+\\})" },
             { "include": "#interpolation" }
           ]
         },
@@ -87,18 +77,56 @@
         }
       ]
     },
-    "interpolation": {
-      "name": "meta.embedded.expression.kikkoscript",
-      "begin": "#\\{",
-      "beginCaptures": {
-        "0": { "name": "punctuation.section.embedded.begin.kikkoscript" }
-      },
-      "end": "\\}",
-      "endCaptures": {
-        "0": { "name": "punctuation.section.embedded.end.kikkoscript" }
-      },
+    "regex": {
       "patterns": [
-        { "include": "$self" }
+        {
+          "name": "string.regexp.kikkoscript",
+          "begin": "(?<![A-Za-z0-9_\\)\\]\\}\"'`])/(?![\\s=])",
+          "end": "/",
+          "patterns": [
+            { "name": "constant.character.escape.kikkoscript", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "interpolation": {
+      "patterns": [
+        {
+          "name": "meta.embedded.expression.kikkoscript",
+          "begin": "\\$\\{(=+)",
+          "beginCaptures": {
+            "0": { "name": "punctuation.section.embedded.begin.kikkoscript" }
+          },
+          "end": "\\1\\}",
+          "endCaptures": {
+            "0": { "name": "punctuation.section.embedded.end.kikkoscript" }
+          },
+          "patterns": [
+            { "include": "$self" }
+          ]
+        },
+        {
+          "name": "meta.embedded.expression.kikkoscript",
+          "begin": "\\$\\{",
+          "beginCaptures": {
+            "0": { "name": "punctuation.section.embedded.begin.kikkoscript" }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": { "name": "punctuation.section.embedded.end.kikkoscript" }
+          },
+          "patterns": [
+            { "include": "$self" }
+          ]
+        }
+      ]
+    },
+    "keyword-atoms": {
+      "patterns": [
+        {
+          "name": "constant.other.symbol.kikkoscript",
+          "match": "(?<!:):[a-zA-Z_][a-zA-Z0-9_-]*"
+        }
       ]
     },
     "numbers": {
@@ -129,11 +157,11 @@
       "patterns": [
         {
           "name": "keyword.control.kikkoscript",
-          "match": "\\b(?:if|then|else|match|with|handle|handler|restart|on-restart|on-raise|on-warn|on-effect|raise|warn|defer|while|for|in|do)\\b"
+          "match": "\\b(?:if|then|else|when|unless|match|with|handle|handler|restart|on-restart|on-raise|on-warn|on-effect|raise|warn|defer|while|for|in|do|end)\\b"
         },
         {
           "name": "keyword.declaration.kikkoscript",
-          "match": "\\b(?:mod|use|type|opaque|trait|impl|where|effect|macro|quote|mut)\\b"
+          "match": "\\b(?:mod|use|as|type|record|opaque|trait|impl|where|effect|can|grammar|include|token|rule|regex|macro|quote|mut)\\b"
         },
         {
           "name": "keyword.operator.logical.kikkoscript",

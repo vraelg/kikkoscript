@@ -15,59 +15,60 @@ kk test docs/api.md
 ## 1. Built-In Conditions & Standard Restarts
 
 Built-in conditions are signaled with `raise` and tracked in function effect
-rows (`<raise Empty-List>`, `<Condition>`). Handle them flat at the top of any
-`{ ... }` block via `on-raise [err] { ... }`, and hover or autocomplete them
-directly via `kk lsp`.
+rows (`can raise Empty-List`, `can Condition`). Handle them flat at the top of
+any `do ... end` block via `on-raise [err] do ... end`, and hover or
+autocomplete them directly via `kk lsp`.
 
 | Label | Payload Shape | Raised By | Offered Restarts |
 |---|---|---|---|
-| `Contract-Failed` | `{ contract: String, value: a }` | Any `where` boundary contract failure | `Use-Value` |
-| `Empty-List` | `{ op: String, message: String }` | `first []`, `rest []` | `Use-Value` |
-| `Index-Out-Of-Bounds` | `{ op: String, index: Int, message: String }` | `nth`, `bytes-set`, `f64-set` | `Use-Value` (`nth`) |
-| `Unwrap-None` | `{ op: String, message: String }` | `unwrap None` | `Use-Value` |
-| `Unwrap-Err` | `{ op: String, reason: e, message: String }` | `unwrap (Err reason)` | `Use-Value` |
-| `Assertion-Failed` | `{ message: String, ... }` | `assert`, `assert-eq`, `assert-raises` | — |
-| `Zero-Div` | `{ op: String, message: String }` | `/ 0`, `% 0`, `rat n 0`, `u64-div`/`u64-rem` by `0` | — |
-| `Arithmetic-Overflow` | `{ op: String, message: String }` | `rat-num`, `rat-den` outside signed 64-bit `Int` | — |
-| `Invalid-Float` | `{ op: String, message: String }` | `floor`, `ceil`, `round`, `float-to-int` on NaN/Inf/out-of-range | — |
-| `Invalid-Byte` | `{ op: String, message: String }` | `bytes-from-list`, `bytes-set`, `bytes-push` outside `0..=255` | — |
-| `Invalid-Range` | `{ op: String, message: String }` | `bytes-write-u32-be` outside `0..=4294967295` | — |
-| `Invalid-Length` | `{ op: String, message: String }` | `f64-zeros` on negative or oversized length | — |
-| `Length-Mismatch` | `{ op: String, message: String }` | `bytes-xor`, `f64-dot`, `f64-add` on unequal lengths | — |
-| `Match-Fail` | `{ message: String }` | Refutable pattern mismatch at runtime | — |
-| `Missing-Field` | `{ field: String, message: String }` | Dynamic record field miss | — |
-| `Grammar-Error` | `{ op: String, message: String }` | `grammar-parse*` missing rule or recursion limit | — |
-| `Grammar-Left-Recursion` | `{ op: String, message: String }` | `grammar-parse*` left-recursive rule cycle | — |
-| `Scope-Deadlock` | `{ message: String }` | `std.concurrency.scope` circular `await` or empty-queue stall | — |
-| `Scope-Aborted` | `{ message: String }` | `std.concurrency.scope` sibling abort propagation | — |
-| `Scope-Error` | `{ message: String }` | `std.concurrency` invalid task handle or scope misuse | — |
+| `Contract-Failed` | `Contract-Fail { contract :: String, value :: a }` | Any `where` boundary contract failure | `Use-Value` |
+| `Empty-List` | `Op-Cond { op :: String, message :: String }` | `first []`, `rest []` | `Use-Value` |
+| `Index-Out-Of-Bounds` | `Index-Cond { index :: Int, message :: String }` (or `{ op :: String, index :: Int, message :: String }` in byte/f64 builtins) | `nth`, `bytes-set`, `f64-set` | `Use-Value` (`nth`) |
+| `Unwrap-None` | `Cond-Msg { message :: String }` | `unwrap None`, `option-unwrap None` | `Use-Value` |
+| `Unwrap-Err` | `Unwrap-Err-Cond { error :: e, message :: String }` | `unwrap (Err reason)`, `ok-unwrap (Err reason)` | `Use-Value` |
+| `Assertion-Failed` | `Cond-Msg { message :: String }` or `Assert-Eq-Cond { actual :: a, expected :: a, message :: String }` | `assert`, `assert-eq`, `assert-raises` | `Continue` |
+| `Zero-Div` | `{ op :: String, message :: String }` | `/ 0`, `% 0`, `rat n 0`, `u64-div`/`u64-rem` by `0` | — |
+| `Arithmetic-Overflow` | `{ op :: String, message :: String }` | `rat-num`, `rat-den` outside signed 64-bit `Int` | — |
+| `Invalid-Float` | `{ op :: String, message :: String }` | `floor`, `ceil`, `round`, `float-to-int` on NaN/Inf/out-of-range | — |
+| `Invalid-Byte` | `{ op :: String, message :: String }` | `bytes-from-list`, `bytes-set`, `bytes-push` outside `0..=255` | — |
+| `Invalid-Range` | `{ op :: String, message :: String }` | `bytes-write-u32-be` outside `0..=4294967295` | — |
+| `Invalid-Length` | `{ op :: String, message :: String }` | `f64-zeros` on negative or oversized length | — |
+| `Length-Mismatch` | `{ op :: String, message :: String }` | `bytes-xor`, `f64-dot`, `f64-add` on unequal lengths | — |
+| `Match-Fail` | `{ message :: String }` | Refutable pattern mismatch at runtime | — |
+| `Missing-Field` | `{ field :: String, message :: String }` | Dynamic record field miss | — |
+| `Grammar-Error` | `{ op :: String, message :: String }` | `grammar-parse*` missing rule or recursion limit | — |
+| `Grammar-Left-Recursion` | `{ op :: String, message :: String }` | `grammar-parse*` left-recursive rule cycle | — |
+| `Scope-Deadlock` | `Cond-Msg { message :: String }` | `std.concurrency.scope` circular `await` or empty-queue stall | — |
+| `Scope-Aborted` | `Cond-Msg { message :: String }` | `std.concurrency.scope` sibling abort propagation | — |
+| `Scope-Error` | `Cond-Msg { message :: String }` | `std.concurrency` invalid task handle or scope misuse | — |
 | `Task-Cancelled` | `()` | Awaiting a cancelled task or dual-cancelled `race` | — |
-| `Queue-Closed` | `{ message: String }` | `q.send` on a closed bounded queue | — |
+| `Queue-Closed` | `Cond-Msg { message :: String }` | `q.send` on a closed bounded queue | — |
 
 **Standard Restart Conventions**:
 - `Use-Value replacement` — substitutes `replacement` at the signaling site without unwinding.
 - `Skip` — nullary convention for skipping a bad element in batch parsers.
+- `Continue` — nullary convention offered by `assert` and `assert-eq`.
 
 ```kk
 type Port = Int where n -> n >= 1 and n <= 65535
 
-recovered = {
-    on-raise err {
-        | Contract-Failed { contract } ->
+recovered = do
+    on-raise err do
+        | Contract-Failed (Contract-Fail { contract, .. }) ->
             err.try-restart (Use-Value (if contract == 'Port' then 8080 else 1)) 0
-    }
-    p: Port = 99999
+    end
+    p :: Port = 99999
     p
-}
+end
 assert-eq recovered 8080
-assert-eq (do { first [] } |> with-default 42) 42
+assert-eq ((-> first []) |> with-default 42) 42
 ```
 
 ---
 
 ## 2. Core Combinators & Control Macros (`prelude.kk`)
 
-- **Control macros**: `when cond body`, `unless cond body`, `if-not cond then-expr else-expr`.
+- **Control macros**: `when cond do ... end`, `unless cond do ... end`, `if-not cond then-expr else-expr`.
 - **Function combinators**: `identity x`, `constantly v _`, `flip f a b`, `not b`, `complement pred x`, `compose f g x`.
 - **Small numeric helpers**: `inc n`, `dec n`, `is-even n`, `is-odd n`.
 
@@ -131,30 +132,33 @@ assert-eq res 42
 
 ---
 
-## 5. Records, Persistent `Map`, `Set` & Data Selectors
+## 5. Nominal Records, `:keywords`, Persistent `Map`, `Set` & Data Selectors
 
-- **Records**: `record-keys rec`, `record-has key rec`, `record-to-map rec`.
-- **Persistent `Map k v`**: `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `map-dissoc key m`, `map-merge left right`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `map-select-keys keys m`.
-- **Clojure 1.13-style runtime map selection**: `select-map schema m`, `select-all-map schema m`.
+- **Nominal Records**: Declare `[opaque] record Name = { field :: Type, ... } [where pred]`, construct `Name { field = val }`, update via FBIP `Name { ..base, field = val }`, destructure `Name { field, ..rest }`, and inspect with `record-keys rec`, `record-has key rec`, `record-to-map rec`.
+- **Keywords (`Keyword`)**: First-class interned `:keyword` literals (`:host`, `:prod`), `is-keyword k`, `keyword-name k`, and callable map lookup `:key m -> Option v`.
+- **Persistent `Map k v`**: Bare `{ ... }` map literals (`{}`, `{ :a 1, :b 2 }`, `{ ..base, :c 3 }`), `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `map-dissoc key m`, `map-merge overrides base`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `map-select-keys keys m`.
+- **Clojure 1.13-style runtime map selection**: `select-map spec m` (takes `Map-Select-Spec { required, defaults }`, returns `Map-Selected { selected, missing, excess }`), `select-all-map spec m` (returns `Map-Selected-All { selected, missing }`).
 - **Persistent `Set a`**: `set-empty ()`, `set-from xs`, `set-conj x s`, `set-disj x s`, `set-has x s`, `set-count s`, `set-union a b`, `set-intersect a b`, `set-diff a b`, `set-to-list s`, `set-is-subset superset candidate`.
 
 ```kk
-m = map-from [('a', 1), ('b', 2)] |> map-assoc 'c' 3 |> map-map (v -> v * 10)
+m = { :a 1, :b 2 } |> map-assoc :c 3 |> map-map (v -> v * 10)
+m2 = { ..m, :d 40 }
 s = set-union (set-from [1, 2]) (set-from [2, 3])
-assert-eq (map-get-or 'c' 0 m, set-count s) (30, 3)
+assert-eq (:c m |> option-or 0, :d m2, keyword-name :c, set-count s) (30, Some 40, 'c', 3)
 ```
 
 ---
 
-## 6. Strings, UTF-8 Layers, Regexes & Grammars
+## 6. Strings, UTF-8 Layers, Ad-Hoc `/regex/` & `grammar` Blocks
 
 - **Strings**: `str-len`, `str-is-empty`, `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-slice start end s`, `str-byte-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`, `to-string v`.
 - **Explicit UTF-8 layers**: `str-bytes s` (`[Int]`), `str-chars s` / `str-scalars s` (`[String]`), `str-graphemes s` (UAX #29 extended grapheme clusters `[String]`).
-- **Regex & Grammars**: `regex-match rx s`, `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-default-opts`, `span-text s node`, `span-capture s key node`, `grammar-parse-with g rule actions fallback s`, `grammar-parse-with-result g rule actions fallback s`, `grammar-reduce-spans actions fallback root`, `grammar-walk-with env0 enter actions fallback root`, `grammar-trace g rule s`.
+- **Ad-hoc `/regex/` & Raku `grammar` blocks**: `regex-match rx s`, `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `default-grammar-opts` / `grammar-default-opts` (`Grammar-Opts { max-depth, max-steps, max-bytes }`), `Parse-Error`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`, `span-text s node`, `span-capture s key node`, `grammar-parse-with g rule actions fallback s`, `grammar-parse-with-result g rule actions fallback s`, `grammar-reduce-spans actions fallback root`, `grammar-walk-with env0 enter actions fallback root`, `grammar-trace g rule s`.
 
 ```kk
 assert-eq ('  a,b,c  ' |> str-trim |> str-split ',' |> str-join '-') 'a-b-c'
 assert-eq (count (str-graphemes "👨‍👩‍👧‍👦")) 1
+assert-eq (regex-match /:i cat/ 'CAT' |> map-option .text) (Some 'CAT')
 ```
 
 ---
@@ -167,10 +171,11 @@ assert-eq (count (str-graphemes "👨‍👩‍👧‍👦")) 1
 - **Wrapping `u64`**: `u64-add`, `u64-sub`, `u64-mul`, `u64-div`, `u64-rem`, `u64-lt`, `u64-le`, `u64-shr`, `u64-rotl`, `u64-rotr`, `u64-to-string`.
 - **Immutable `Bytes` & SHA-256**: `bytes-empty`, `bytes-from-list`, `bytes-to-list`, `bytes-from-str`, `bytes-to-str`, `bytes-len`, `bytes-get`, `bytes-set`, `bytes-push`, `bytes-slice`, `bytes-xor`, `bytes-to-hex`, `bytes-from-hex`, `bytes-read-u32-be`, `bytes-write-u32-be`, `bytes-read-u64-be`, `bytes-write-u64-be`, `sha256-bytes`, `sha256-hex`.
 - **Dense `FloatArray`**: `f64-zeros`, `f64-from-list`, `f64-to-list`, `f64-len`, `f64-get`, `f64-set`, `f64-push`, `f64-slice`, `f64-sum`, `f64-dot`, `f64-add`, `f64-scale`.
-- **Runtime type predicates (flow-sensitive in `if` & `match` guards)**: `is-unit`, `is-int`, `is-float`, `is-rat`, `is-bool`, `is-string`, `is-list`, `is-record`, `is-map`, `is-set`, `is-bytes`, `is-f64-array`, `is-regex`.
+- **Runtime type predicates (flow-sensitive in `if` & `match` guards)**: `is-unit`, `is-int`, `is-float`, `is-rat`, `is-bool`, `is-string`, `is-keyword`, `is-list`, `is-record`, `is-map`, `is-set`, `is-bytes`, `is-f64-array`, `is-regex`.
 
 ```kk
 assert-eq (rat 1 3 + rat 1 6) 0.5
+assert-eq (is-keyword :ok) True
 assert-eq (bytes-from-str 'hi' |> bytes-to-hex) '6869'
 assert-eq (bytes-from-str 'abc' |> sha256-hex) 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
 assert-eq (bytes-from-str 'abc' |> sha256-bytes |> bytes-len) 32
@@ -179,17 +184,18 @@ assert-eq (f64-dot (f64-from-list [1.0, 2.0]) (f64-from-list [3.0, 4.0])) 11.0
 
 ---
 
-## 8. Effects, Conditions, State & Testing (`prelude.kk`)
+## 8. Effects, Conditions, State, TCP Records & Testing (`prelude.kk`)
 
 - **Composable handlers**: `with-default fallback thunk`, `try-condition thunk` (returns `Ok v` or `Err cond`), `ignore-warnings thunk`, `strict-warnings thunk`, `collect-warnings thunk` (returns `(val, warnings)`), `then-handle outer inner thunk`.
 - **Pure state effect**: `run-state init thunk` (returns `(val, final-state)`), `get-state ()`, `put-state v`, `modify-state f`.
+- **Core TCP & Macro types**: `Tcp-Target { host, port }`, `Tcp-Write-Req { handle, data }`, `Tcp-Read-Req { handle, max-bytes }`, `Tcp-Read` (`Tcp-Data | Tcp-Eof | Tcp-Would-Block | Tcp-Err`), and `Token-Tree` (`Block | Brace | List | Form | Iden | Label | Op | Lit`).
 - **Assertions**: `assert cond msg`, `assert-eq actual expected`, `assert-raises thunk msg`.
 
 ```kk
-(val, st) = run-state 5 do {
+(val, st) = run-state 5 (-> do
     modify-state (n -> n * 4)
     get-state ()
-}
+end)
 assert-eq (val, st) (20, 20)
 ```
 
@@ -200,10 +206,10 @@ assert-eq (val, st) (20, 20)
 Loaded automatically on first reference with zero startup cost when unused:
 
 - **`std.concurrency`**:
-  - `scope (s -> ...)` — lexical Trio-style nursery; waits for all children and propagates cancellation.
-  - `fork s thunk`, `await s task`, `cancel-task s task`, `yield s`.
+  - `scope (s -> ...)` — lexical Trio-style nursery providing a `Scope-Handle`; waits for all children and propagates cancellation.
+  - `fork s thunk` (returns `Task-Handle`), `await s task`, `cancel-task s task`, `yield s`.
   - `race branch-a branch-b` — runs both concurrently, cancels the loser (firing LIFO `defer`s), returns winner.
-  - `make-queue s capacity` — bounded backpressure channel returning `{ send, recv, close }`.
+  - `make-queue s capacity` — bounded backpressure channel returning `Queue { send, recv, close }`.
 - **`std.json`**:
   - `parse input` — RFC 8259 JSON parser (`Result Json String`, depth cap 64).
   - `stringify doc`, `stringify-pretty doc` — deterministic key-sorted JSON serializers.
@@ -212,11 +218,11 @@ Loaded automatically on first reference with zero startup cost when unused:
   - `par-map f xs` — `(a -> b) -> [a] -> [b] can Par-Map`; evaluates pure `f` across bounded worker threads in exact input order.
   - `par-filter pred xs` — `(a -> Bool) -> [a] -> [a] can Par-Map`.
   - `par-flat-map f xs` — `(a -> [b]) -> [a] -> [b] can Par-Map`.
-- **`std.os`** (opt-in host-backed OS, filesystem, CSPRNG, jailed `Dir-Cap`, and shell-free subprocess capabilities; sealed by default unless granted on `Host` or `kk run`):
-  - Subprocesses: `exec-proc` (`Exec-Proc`, shell-free `{ argv, cwd, stdin: Bytes, env } -> Result Proc-Output Proc-Error`; clean `env_clear()` by default; non-zero exit codes return `Ok Proc-Output`).
-  - Jailed reads & `lstat`: `read-file`, `read-bytes`, `lstat` (`Fs-Stat` with `Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other`).
-  - Jailed `Dir-Cap` operations: `dir-read-file`, `dir-read-bytes`, `dir-write-bytes` (atomic `0o600`), `dir-write-bytes-mode` (atomic explicit `0..=0o777` via `fchmod` before `rename`, e.g. `420` = `0o644` or `493` = `0o755`; setuid/setgid/sticky forbidden), `dir-lstat`, `dir-list` (sorted, fails closed on non-UTF-8), `dir-mkdir`, `dir-chmod` (fd-level `fchmod`, refuses symlinks), `dir-remove`.
-  - Identity, CSPRNG & staging dirs: `csprng-bytes` (`/dev/urandom`, capped 64 KiB), `uid`, `umask`, `mktemp-dir` (atomic `0o700` returning `{ path, dir }`).
+- **`std.os`** (opt-in host-backed OS, filesystem, CSPRNG, jailed `Dir-Cap`, and shell-free subprocess capabilities; sealed by default unless granted on `Host` or `kk run`; also auto-loaded by shell-free backticks `` `cmd ${arg}` ``):
+  - Subprocesses: `exec-proc` (`Exec-Proc`, shell-free `Proc-Req { argv, cwd, stdin, env } -> Result Proc-Output Proc-Error` with `default-proc`; clean `env_clear()` by default; non-zero exit codes return `Ok (Proc-Output { stdout, stderr, exit-code })`). Backticks `` `rg ${pat} ${file}` `` desugar directly to `Exec-Proc (Proc-Req { ... })`.
+  - Jailed reads & `lstat`: `read-file`, `read-bytes`, `lstat` (`Fs-Stat { kind, mode, size }` with `Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other`).
+  - Jailed `Dir-Cap` operations (`Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`): `dir-read-file`, `dir-read-bytes`, `dir-write-bytes` (atomic `0o600`), `dir-write-bytes-mode` (atomic explicit `0..=0o777` via `fchmod` before `rename`, e.g. `420` = `0o644` or `493` = `0o755`; setuid/setgid/sticky forbidden), `dir-lstat`, `dir-list` (sorted, fails closed on non-UTF-8), `dir-mkdir`, `dir-chmod` (fd-level `fchmod`, refuses symlinks), `dir-remove`.
+  - Identity, CSPRNG & staging dirs: `csprng-bytes` (`/dev/urandom`, capped 64 KiB), `uid` (`Os-Uid-Info { uid, euid }`), `umask`, `mktemp-dir` (atomic `0o700` returning `Mktemp-Dir { path, dir }`).
 
 ```kk
 use std.json.{ parse, stringify, get-field, get-in, get-index, as-string }

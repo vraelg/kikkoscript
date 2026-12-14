@@ -10,15 +10,15 @@ effect Write
 effect Show
 effect Choice
 
-println = item -> {
+println = item -> do
     string = Show item + "\n"
     Write string
-}
+end
 
-fib = n -> {
+fib = n -> do
     branch = Choice (n <= 1, () -> n, () -> fib (n - 1) + fib (n - 2))
     branch ()
-}
+end
 
 result = fib 10
 println result
@@ -49,81 +49,81 @@ effect Bump
 effect Yield
 
 ; Resuming + fallible payload patterns
-res_ask = handle (Ask 0 + Ask 5) with k {
+res_ask = handle (Ask 0 + Ask 5) with k do
     | Ask 0 -> k.resume 100
     | Ask n -> k.resume (n * 2)
-}
+end
 
 ; Aborting handler (try/catch style)
-res_abort = handle (Fail "boom" + 999) with {
+res_abort = handle (Fail "boom" + 999) with do
     | Fail msg -> "caught: " + msg
-}
+end
 
 ; Mocking `Write` purely in-language with stateful log accumulation
 mut log = []
-res_log = handle {
+res_log = handle do
     Write "hello "
     Write "world"
     42
-} with k {
-    | Write msg -> {
+end with k do
+    | Write msg -> do
         log := [..log, msg]
         k.resume ()
-    }
-}
+    end
+end
 
 ; Deep post-processing handler: each `Bump ()` resumes with 10 and adds 1 on return
-res_post = handle (Bump () + Bump ()) with k {
+res_post = handle (Bump () + Bump ()) with k do
     | Bump () -> k.resume 10 + 1
-}
+end
 
 ; Scoped nominal `EffectId` isolation across modules AND functor instances
-m1 = mod {
+m1 = mod do
     effect Read
     get = () -> Read ()
-}
-m2 = mod {
+end
+m2 = mod do
     effect Read
     get = () -> Read ()
-}
-res_scoped = handle {
-    handle (m1.get () + m2.get ()) with k {
+end
+res_scoped = handle do
+    handle (m1.get () + m2.get ()) with k do
         | m1.Read () -> k.resume 10
-    }
-} with k {
+    end
+end with k do
     | m2.Read () -> k.resume 32
-}
+end
 
-make_cell = () -> mod {
+make_cell = () -> mod do
     effect Get
     get = () -> Get ()
-}
+end
 c1 = make_cell ()
 c2 = make_cell ()
-res_gen_id = handle {
-    handle (c1.get () * c2.get ()) with k {
+res_gen_id = handle do
+    handle (c1.get () * c2.get ()) with k do
         | c1.Get () -> k.resume 6
-    }
-} with k {
+    end
+end with k do
     | c2.Get () -> k.resume 7
-}
+end
 
 ; First-class generator coroutine by capturing `k.resume` in a closure.
-gen = () -> {
+gen = () -> do
     Yield 10
     Yield 20
     Yield 30
-}
-collect = step -> match step {
+end
+collect = step -> match step do
     | Done ()          -> []
     | Next (val, next) -> [val, ..(collect (next ()))]
-}
-first_step = handle {
+end
+first_step = handle do
     gen ()
     Done ()
-} with k {
-    | Yield x -> Next (x, do { k.resume () })
-}
+end with k do
+    | Yield x -> Next (x, -> k.resume ())
+end
 yielded = collect first_step
 
 (res_ask, res_abort, res_log, log, res_post, res_scoped, res_gen_id, yielded)
@@ -158,22 +158,22 @@ effect Log
 effect Ask
 
 mut logs = []
-val = handle {
-    handle {
+val = handle do
+    handle do
         Write "host:"
         Log "inner"
         a = Ask ()
         Write "done"
         a + 1
-    } with k {
+    end with k do
         | Ask () -> k.resume 41
-    }
-} with k {
-    | Log msg -> {
+    end
+end with k do
+    | Log msg -> do
         logs := [..logs, msg]
         k.resume ()
-    }
-}
+    end
+end
 (val, logs)
 "#;
     let closure = compile(Source::source(src_nested_host)).unwrap();
@@ -195,17 +195,17 @@ val = handle {
     // 3. 10,000 tail-resumptive effects run in O(1) stack space via TCO
     let src_tco_eff = r#"
 effect Tick
-count = n -> if n == 0 then 0 else {
+count = n -> if n == 0 then 0 else do
     Tick ()
     count (n - 1)
-}
+end
 mut ticks = 0
-handle count 10000 with k {
-    | Tick () -> {
+handle count 10000 with k do
+    | Tick () -> do
         ticks := ticks + 1
         k.resume ()
-    }
-}
+    end
+end
 ticks
 "#;
     let closure = compile(Source::source(src_tco_eff)).unwrap();
@@ -215,13 +215,13 @@ ticks
     // 4. Invoking a one-shot continuation twice raises a clean runtime Trace
     let src_double_resume = r#"
 effect Ping
-handle (Ping ()) with k {
-    | Ping () -> {
+handle (Ping ()) with k do
+    | Ping () -> do
         r = k.resume
         r ()
         r ()
-    }
-}
+    end
+end
 "#;
     let err = run(compile(Source::source(src_double_resume)).unwrap())
         .expect_err("double-resume must raise Trace");
@@ -236,50 +236,52 @@ fn conditions_system_restarts_policies_and_introspection() {
     //   - High-level callers choose completely different recovery policies without
     //     touching either low-level function.
     let src = r#"
-parse-entry = raw -> restart {
-    match raw {
+record Entry-Err = { raw :: String }
+
+parse-entry = raw -> restart do
+    match raw do
         | "10" -> Ok 10
         | "30" -> Ok 30
-        | other -> raise (Malformed-Entry { raw: other })
-    }
-} with {
+        | other -> raise (Malformed-Entry (Entry-Err { raw = other }))
+    end
+end with do
     | Use-Value v -> Ok v
     | Skip-Entry  -> Skipped
-}
+end
 
-parse-all = items -> restart {
-    loop = xs -> match xs {
+parse-all = items -> restart do
+    loop = xs -> match xs do
         | [] -> []
         | [head, ..tail] -> [parse-entry head] + loop tail
-    }
+    end
     loop items
-} with {
+end with do
     | Abort-Batch reason -> [Aborted reason]
-}
+end
 
 entries = ["10", "bad", "30"]
 
 ; Policy 1: substitute a fallback value via parameterized nominal restart
-with-fallback = handle (parse-all entries) with k {
+with-fallback = handle (parse-all entries) with k do
     | raise Malformed-Entry _ -> k.restart (Use-Value 0)
-}
+end
 
 ; Policy 2: skip malformed entries via nullary nominal restart
-with-skip = handle (parse-all entries) with k {
+with-skip = handle (parse-all entries) with k do
     | raise Malformed-Entry _ -> k.restart Skip-Entry
-}
+end
 
 ; Policy 3: abort the entire batch via the outer `parse-all` restart
-with-abort = handle (parse-all entries) with k {
-    | raise Malformed-Entry { raw: r } -> k.restart (Abort-Batch r)
-}
+with-abort = handle (parse-all entries) with k do
+    | raise Malformed-Entry (Entry-Err { raw = r }) -> k.restart (Abort-Batch r)
+end
 
 ; Policy 4: dynamically inspect active restarts (innermost first)
 mut observed-restarts = []
 mut has-skip = False
 mut has-nope = True
-with-introspect = handle (parse-all entries) with k {
-    | raise Malformed-Entry _ -> {
+with-introspect = handle (parse-all entries) with k do
+    | raise Malformed-Entry _ -> do
         observed-restarts := k.restarts
         has-skip := k.has-restart Skip-Entry
         has-nope := k.has-restart Does-Not-Exist
@@ -287,13 +289,13 @@ with-introspect = handle (parse-all entries) with k {
             k.restart (Use-Value 99)
         else
             k.restart Skip-Entry
-    }
-}
+    end
+end
 
 ; Policy 5: handler-case style direct abort (omit `with k` completely)
-with-direct-abort = handle (parse-all entries) with {
-    | raise Malformed-Entry { raw: r } -> Failed r
-}
+with-direct-abort = handle (parse-all entries) with do
+    | raise Malformed-Entry (Entry-Err { raw = r }) -> Failed r
+end
 
 (
     with-fallback,
@@ -345,43 +347,44 @@ fn conditions_decline_observation_warnings_and_effect_isolation() {
     //    intermediate `effect Ask` handler preserves all live restarts.
     let src_decline = r#"
 effect Ask
+record Seen-Err = { seen :: Int }
 
 mut audit-log = []
 result = handle (
     handle (
         handle (
-            restart {
+            restart do
                 base = Ask ()
-                val = raise (Bad-Input { seen: base })
+                val = raise (Bad-Input (Seen-Err { seen = base }))
                 base + val
-            } with {
+            end with do
                 | Use-Value v -> v + 100
-            }
-        ) with k {
+            end
+        ) with k do
             | Ask () -> k.resume 7
-        }
-    ) with k {
-        | raise Bad-Input { seen: s } -> {
+        end
+    ) with k do
+        | raise Bad-Input (Seen-Err { seen = s }) -> do
             audit-log := audit-log + [s]
             k.decline ()
-        }
-    }
-) with k {
-    | raise Bad-Input { seen: s } -> k.restart (Use-Value (s * 2))
-}
+        end
+    end
+) with k do
+    | raise Bad-Input (Seen-Err { seen = s }) -> k.restart (Use-Value (s * 2))
+end
 
 ; Non-tail `k.decline ()` also wraps the resumed result cleanly
 wrapped = handle (
     handle (
-        restart (raise (Step 5)) with {
+        restart (raise (Step 5)) with do
             | Use-Value v -> v
-        }
-    ) with k {
+        end
+    ) with k do
         | raise Step _ -> (k.decline ()) + 1000
-    }
-) with k {
+    end
+) with k do
     | raise Step n -> k.restart (Use-Value (n * 2))
-}
+end
 
 (audit-log, result, wrapped)
 "#;
@@ -400,56 +403,57 @@ wrapped = handle (
     //    and `| raise c -> ...` catch-all isolated from lexical `effect Ask`.
     let src_warnings = r#"
 effect Ask
+record Dep-Info = { api :: String }
 
 ; Unhandled warning auto-resumes with ()
-unhandled-warn = {
-    warn (Deprecated { api: "v1" })
+unhandled-warn = do
+    warn (Deprecated (Dep-Info { api = "v1" }))
     42
-}
+end
 
 ; `| warn w -> ...` intercepts warnings while leaving `raise` untouched
 mut seen-warnings = []
 warning-filter = handle (
-    handle {
-        warn (Deprecated { api: "old-fn" })
+    handle do
+        warn (Deprecated (Dep-Info { api = "old-fn" }))
         raise (Serious 9)
-    } with k {
-        | warn w -> {
+    end with k do
+        | warn w -> do
             seen-warnings := seen-warnings + [w]
             k.resume ()
-        }
-    }
-) with k {
+        end
+    end
+) with k do
     | raise Serious n -> k.resume (n * 2)
-}
+end
 
 ; Strict warnings mode: promote `warn` to a serious `raise` condition
 strict-warnings = handle (
-    handle {
-        warn (Deprecated { api: "strict-api" })
+    handle do
+        warn (Deprecated (Dep-Info { api = "strict-api" }))
         999
-    } with {
+    end with do
         | warn w -> raise w
-    }
-) with {
-    | raise Deprecated { api: name } -> name
-}
+    end
+) with do
+    | raise Deprecated (Dep-Info { api = name }) -> name
+end
 
 ; `| raise c -> ...` catches any condition without swallowing `effect Ask`
 catch-all = handle (
-    handle {
+    handle do
         a = Ask ()
         b = raise (Custom-Err a)
         a + b
-    } with k {
-        | raise c -> match c {
+    end with k do
+        | raise c -> match c do
             | Custom-Err n -> k.resume (n * 10)
             | _ -> k.decline ()
-        }
-    }
-) with k {
+        end
+    end
+) with k do
     | Ask () -> k.resume 3
-}
+end
 
 (unhandled-warn, seen-warnings, warning-filter, strict-warnings, catch-all)
 "#;
@@ -473,21 +477,25 @@ catch-all = handle (
 fn conditions_builtin_vm_recovery_and_rust_host_restarts() {
     // 1. Built-in recoverable VM conditions: Zero-Div (/ and %), Missing-Field, Match-Fail
     let src_builtin = r#"
-div-rec = handle (10 / 0 + 5) with k {
-    | raise Zero-Div { dividend: d, op: "/" } -> k.resume d
-}
-rem-rec = handle (10 % 0) with k {
-    | raise Zero-Div { op: "%" } -> k.resume 0
-}
-fdiv-rec = handle (10.0 / 0.0) with k {
+record Host = { host :: String }
+div-rec = handle (10 / 0 + 5) with k do
+    | raise Zero-Div info if info.op == "/" -> k.resume info.dividend
+end
+rem-rec = handle (10 % 0) with k do
+    | raise Zero-Div info if info.op == "%" -> k.resume 0
+end
+fdiv-rec = handle (10.0 / 0.0) with k do
     | raise Zero-Div _ -> k.resume 1.5
-}
-field-rec = handle ({ host: "localhost" }.port) with k {
-    | raise Missing-Field { field: "port" } -> k.resume 8080
-}
-match-rec = handle (match Some 7 { | None -> 0 }) with k {
-    | raise Match-Fail { value: Some n } -> k.resume (n * 100)
-}
+end
+field-rec = handle (Host { host = "localhost" }.port) with k do
+    | raise Missing-Field info if info.field == "port" -> k.resume 8080
+end
+match-rec = handle (match Some 7 do | None -> 0 end) with k do
+    | raise Match-Fail info -> match info.value do
+        | Some n -> k.resume (n * 100)
+        | _ -> k.resume 0
+    end
+end
 (div-rec, rem-rec, fdiv-rec, field-rec, match-rec)
 "#;
     let closure = compile(Source::source(src_builtin)).expect("builtin recovery should compile");
@@ -506,10 +514,10 @@ match-rec = handle (match Some 7 { | None -> 0 }) with k {
     // 2. Unhandled condition inside `restart` reports descriptive message + available restarts
     let err_unhandled = run(compile(Source::source(
         r#"
-restart (10 / 0) with {
+restart (10 / 0) with do
     | Use-Value v -> v
     | Use-Zero    -> 0
-}
+end
 "#,
     ))
     .unwrap())
@@ -525,15 +533,16 @@ restart (10 / 0) with {
 
     // 3. Rust host interactive restart recovery across an OS thread boundary.
     let src_host = r#"
-restart {
-    restart {
-        raise (Config-Missing { key: "port" })
-    } with {
+record Config-Key = { key :: String }
+restart do
+    restart do
+        raise (Config-Missing (Config-Key { key = "port" }))
+    end with do
         | Use-Value v -> v
-    }
-} with {
+    end
+end with do
     | Use-Default -> 3000
-}
+end
 "#;
     let closure = compile(Source::source(src_host)).unwrap();
     assert!(closure.lambda.verify());
@@ -563,9 +572,9 @@ restart {
     // 4. Error guardrails: nonexistent restart & double-consumption after resume
     let err_missing_restart = run(compile(Source::source(
         r#"
-handle (raise (Oops 1)) with k {
+handle (raise (Oops 1)) with k do
     | raise Oops _ -> k.restart (Nope 0)
-}
+end
 "#,
     ))
     .unwrap())
@@ -579,12 +588,12 @@ handle (raise (Oops 1)) with k {
 
     let err_double_use = run(compile(Source::source(
         r#"
-handle (raise (Oops 1)) with k {
-    | raise Oops _ -> {
+handle (raise (Oops 1)) with k do
+    | raise Oops _ -> do
         a = k.resume 10
         k.decline ()
-    }
-}
+    end
+end
 "#,
     ))
     .unwrap())
@@ -601,10 +610,10 @@ fn immutability_by_default_explicit_mut_and_state_effect() {
     let src = r#"
 ; 1. Plain `=` inside a closure shadows locally and NEVER mutates outer bindings
 pi = 2.7
-try-shadow = () -> () -> {
+try-shadow = () -> () -> do
     pi = 3.14
     pi
-}
+end
 inner-pi = try-shadow () ()
 
 ; 2. Same-scope shadowing preserves values captured by earlier closures
@@ -621,37 +630,37 @@ v-res = v 41
 
 ; 4. Branch-scoped shadowing in `if` and `match` never leaks out
 base = 100
-from-if = if True then {
+from-if = if True then do
     base = 200
     base
-} else {
+end else do
     300
-}
-from-match = match Some 5 {
-    | Some base -> {
+end
+from-match = match Some 5 do
+    | Some base -> do
         base = base + 10
         base
-    }
+    end
     | None -> 0
-}
+end
 
 ; 5. Shadowed top-level module bindings export their final value cleanly
-shadow-mod = mod {
+shadow-mod = mod do
     val = 1
     val = val + 41
-}
+end
 
 ; 6. Explicit `mut` + `:=` works across closures, `if` branches, and tuple swaps,
 ;    while plain `=` in a nested function still shadows instead of mutating.
 mut count = 0
-inc = () -> { count := count + 1 }
-shadow-not-mutate = () -> {
+inc = () -> do count := count + 1 end
+shadow-not-mutate = () -> do
     count = 999
     count
-}
+end
 inc ()
 shadowed-count = shadow-not-mutate ()
-if True then { count := count + 1 }
+if True then do count := count + 1 end
 mut (a, b) = (10, 20)
 (a, b) := (b, a)
 
@@ -660,24 +669,24 @@ effect Get
 effect Put
 
 ; Pure state-passing handler (Rich Hickey + Isaac Clayton style, zero `mut`)
-with-state = (init, thunk) -> {
-    runner = handle {
+with-state = (init, thunk) -> do
+    runner = handle do
         res = thunk ()
         s -> (res, s)
-    } with k {
+    end with k do
         | Get () -> s -> (k.resume s) s
         | Put s2 -> _ -> (k.resume ()) s2
-    }
+    end
     runner init
-}
+end
 
-state-result = with-state (10, () -> {
+state-result = with-state (10, () -> do
     first = Get ()
     Put (first * 2)
     second = Get ()
     Put (second + 5)
     first + second
-})
+end)
 
 (
     inner-pi,
@@ -728,7 +737,7 @@ state-result = with-state (10, () -> {
     );
 
     // 9. Attempting `:=` on an immutable variable from an inner closure also fails
-    let err_closure = compile(Source::source("x = 1\nf = () -> { x := 2 }\nf ()"))
+    let err_closure = compile(Source::source("x = 1\nf = () -> do x := 2 end\nf ()"))
         .expect_err("mutating outer immutable variable from closure must fail");
     assert!(
         err_closure
@@ -756,8 +765,8 @@ fn standard_prelude_lists_conditions_state_and_macros() {
 ; Short-circuiting infix `and` / `or` & prelude macros (must NOT trigger 1 / 0)
 sc-and = False and (1 / 0 == 0)
 sc-or  = True or (1 / 0 == 0)
-w-val  = when True { 7 }
-u-val  = unless False { 8 }
+w-val  = when True do 7 end
+u-val  = unless False do 8 end
 
 ; Combinators & tail-recursive immutable list ops (Curried Data-Last)
 nums = range 1 6
@@ -776,33 +785,33 @@ a-ok = nth 2 [10, 20, 30]
 h-fallback = with-default 99 (() -> first [])
 a-fallback = with-default (-1) (() -> nth 9 [1, 2])
 u-fallback = with-default "safe" (() -> unwrap None)
-err-caught = match try-condition (() -> unwrap (Err "boom")) {
-    | Err (Unwrap-Err { error: e }) -> e
+err-caught = match try-condition (() -> unwrap (Err "boom")) do
+    | Err (Unwrap-Err (Unwrap-Err-Cond { error = e, .. })) -> e
     | _ -> "unexpected"
-}
+end
 
 ; Warning combinators
-(warn-res, warn-list) = collect-warnings (() -> {
+(warn-res, warn-list) = collect-warnings (() -> do
     warn (Deprecated "old-a")
     warn (Deprecated "old-b")
     123
-})
-strict-res = match try-condition (() -> strict-warnings (() -> {
+end)
+strict-res = match try-condition (() -> strict-warnings (() -> do
     warn (Old 1)
     0
-})) {
+end)) do
     | Err (Old n) -> n
     | _ -> -1
-}
+end
 
 ; Pure algebraic State combinator (zero `mut`)
-state-res = run-state 10 (() -> {
+state-res = run-state 10 (() -> do
     a = get-state ()
     modify-state (s -> s * 3)
     b = get-state ()
     put-state (b + 1)
     a + b
-})
+end)
 
 (
     sc-and,
@@ -897,7 +906,7 @@ state-res = run-state 10 (() -> {
     );
     let main_m = Module::from_parts(
         Source::new(
-            "use util.{sum-evens}\nwhen True { sum-evens (range 1 7) }\n",
+            "use util.{sum-evens}\nwhen True do sum-evens (range 1 7) end\n",
             &PathBuf::from("src/main.kk"),
         ),
         vec![util],
@@ -1016,10 +1025,10 @@ fn incremental_session_persistence_macros_mut_and_wildcard_use() {
     session
         .eval_str(
             r#"
-m = mod {
+m = mod do
     macro plus-one = [e] -> Form [e, Op "+", Lit 1]
     double = x -> x * 2
-}
+end
 "#,
         )
         .unwrap();
@@ -1069,57 +1078,57 @@ fn defer_cleanup_on_normal_return_errors_restarts_and_aborted_continuations() {
 effect Write
 
 ; Normal return LIFO order (including tail-call expression inside function)
-work = () -> {
+work = () -> do
     defer (Write "work-1,")
     defer (Write "work-2,")
     Write "work-body,"
     10
-}
+end
 work-res = work ()
 
 ; Aborting `handle` arm (never calls `k.resume`): inner `defer`s MUST still run LIFO.
-aborted = handle {
+aborted = handle do
     defer (Write "handle-outer,")
-    inner = () -> {
+    inner = () -> do
         defer (Write "handle-inner,")
         raise (Boom "stop")
         Write "unreachable,"
-    }
+    end
     inner ()
-} with {
-    | raise Boom msg -> {
+end with do
+    | raise Boom msg -> do
         Write "handler-arm,"
         msg
-    }
-}
+    end
+end
 
 ; `k.restart` drops the suspended inner fiber: inner `defer` runs BEFORE
 ; the restart recovery arm executes.
-restarted = handle {
-    restart {
+restarted = handle do
+    restart do
         defer (Write "restart-defer,")
         raise (Need-Fix 1)
-    } with {
-        | Recover v -> {
+    end with do
+        | Recover v -> do
             Write "restart-arm,"
             v + 40
-        }
-    }
-} with k {
+        end
+    end
+end with k do
     | raise Need-Fix n -> k.restart (Recover (n + 1))
-}
+end
 
 ; Resuming continuation normally runs `defer` only once at normal exit.
-resumed = handle {
+resumed = handle do
     defer (Write "resumed-defer,")
-    v = handle (raise (Ask-Val ())) with k {
+    v = handle (raise (Ask-Val ())) with k do
         | raise Ask-Val () -> k.resume "ok"
-    }
+    end
     Write "resumed-after,"
     v
-} with {
+end with do
     | raise _ -> "unexpected"
-}
+end
 
 defer (Write "root-defer")
 (work-res, aborted, restarted, resumed)
@@ -1156,11 +1165,11 @@ defer (Write "root-defer")
         host.eval_str(
             r#"
 effect Write
-f = () -> {
+f = () -> do
     defer (Write "err-1,")
     defer (Write "err-2,")
     1 / 0
-}
+end
 f ()
 "#,
         )
@@ -1171,7 +1180,7 @@ f ()
     // 3. Static effect-row tracking: effects inside `defer` are tracked on the
     //    enclosing function's effect row.
     let (_, inferred) = compile_with_prelude_checked(Source::source(
-        "effect Close\nf = () -> {\n    defer (Close ())\n    1\n}\nf\n",
+        "effect Close\nf = () -> do\n    defer (Close ())\n    1\nend\nf\n",
     ))
     .unwrap();
     assert!(
@@ -1188,82 +1197,83 @@ fn structured_concurrency_scope_fork_await_cancel_queue_race_deadlock_and_par_ca
     let src = r#"
 use std.concurrency.{..}
 effect Write
+record Task-Rec = { ok :: Bool, n :: Int }
 
 ; 1. Heterogeneous typed `fork`/`await` + deterministic round-robin `yield`
 ;    + outer host `Write` effect bubbling right through `scope`
 mut interleave = []
-hetero = scope (s -> {
-    t-int = fork s (() -> {
+hetero = scope (s -> do
+    t-int = fork s (() -> do
         interleave := [..interleave, "A1"]
         yield s
         interleave := [..interleave, "A2"]
         Write "from-A,"
         40 + 2
-    })
-    t-str = fork s (() -> {
+    end)
+    t-str = fork s (() -> do
         interleave := [..interleave, "B1"]
         yield s
         interleave := [..interleave, "B2"]
         Write "from-B,"
         "hello"
-    })
-    t-rec = fork s (() -> { ok: True, n: 7 })
+    end)
+    t-rec = fork s (() -> Task-Rec { ok = True, n = 7 })
     (await s t-int, await s t-str, (await s t-rec).n)
-})
+end)
 
 ; 2. Trio nursery lifetime guarantee: child finishes BEFORE `scope` exits even
 ;    when the main body returns early without calling `await`
 mut bg-done = False
-early-ret = scope (s -> {
-    _ = fork s (() -> {
+early-ret = scope (s -> do
+    _ = fork s (() -> do
         yield s
         yield s
         bg-done := True
         ()
-    })
+    end)
     "parent-done"
-})
+end)
 
 ; 3. Nested `scope` inside a `scope`
-nested-val = scope (outer -> {
-    t = fork outer (() -> scope (inner -> {
-        a = fork inner (() -> {
+nested-val = scope (outer -> do
+    t = fork outer (() -> scope (inner -> do
+        a = fork inner (() -> do
             yield inner
             10
-        })
-        b = fork inner (() -> {
+        end)
+        b = fork inner (() -> do
             yield inner
             20
-        })
+        end)
         await inner a + await inner b
-    }))
+    end))
     await outer t + 5
-})
+end)
 
 ; 4. Structured failure cancellation + LIFO `defer` cleanup on sibling tasks.
 mut cancel-log = []
-fail-caught = handle (scope (s -> {
-    _ = fork s (() -> {
+fail-caught = handle (scope (s -> do
+    _ = fork s (() -> do
         defer (cancel-log := [..cancel-log, "sibling-defer-1"])
         defer (cancel-log := [..cancel-log, "sibling-defer-2"])
         yield s
         yield s
         cancel-log := [..cancel-log, "sibling-UNREACHABLE"]
         ()
-    })
-    _ = fork s (() -> {
+    end)
+    _ = fork s (() -> do
         defer (cancel-log := [..cancel-log, "crasher-defer"])
         yield s
         raise (Worker-Crash "db-down")
-    })
+    end)
     ()
-})) with {
+end)) with do
     | raise Worker-Crash msg -> msg
-}
+end
 
 ; 5. `race` returns faster winner and cancels slower loser (firing loser's `defer`s LIFO)
 mut race-log = []
-race-winner = race (s -> {
+race-winner = race (s -> do
     defer (race-log := [..race-log, "slow-defer-1"])
     defer (race-log := [..race-log, "slow-defer-2"])
     yield s
@@ -1271,15 +1281,15 @@ race-winner = race (s -> {
     yield s
     race-log := [..race-log, "slow-UNREACHABLE"]
     "slow"
-}) (s -> {
+end) (s -> do
     yield s
     "fast"
-})
+end)
 ; Explicit cooperative race with yields using `scope` + `cancel-task`:
 mut coop-race-log = []
-coop-winner = scope (s -> {
+coop-winner = scope (s -> do
     mut win = None
-    t-slow = fork s (() -> {
+    t-slow = fork s (() -> do
         defer (coop-race-log := [..coop-race-log, "slow-1"])
         defer (coop-race-log := [..coop-race-log, "slow-2"])
         yield s
@@ -1287,70 +1297,70 @@ coop-winner = scope (s -> {
         yield s
         coop-race-log := [..coop-race-log, "slow-UNREACHABLE"]
         "slow"
-    })
-    t-fast = fork s (() -> {
+    end)
+    t-fast = fork s (() -> do
         yield s
         win := Some "fast-won"
         cancel-task s t-slow
         "fast-won"
-    })
+    end)
     await s t-fast
-})
+end)
 
 ; 6. Bounded cooperative backpressure queue (`make-queue s 2`)
 mut max-seen-pending = 0
 mut pending = 0
-queue-items = scope (s -> {
+queue-items = scope (s -> do
     q = make-queue s 2
-    _ = fork s (() -> {
-        send-all = xs -> match xs {
+    _ = fork s (() -> do
+        send-all = xs -> match xs do
             | [] -> q.close ()
-            | [x, ..more] -> {
+            | [x, ..more] -> do
                 pending := pending + 1
-                when (pending > max-seen-pending) {
+                when (pending > max-seen-pending) do
                     max-seen-pending := pending
-                }
+                end
                 q.send x
                 send-all more
-            }
-        }
+            end
+        end
         send-all [10, 20, 30, 40, 50]
-    })
-    consumer = fork s (() -> {
-        drain = acc -> match q.recv () {
+    end)
+    consumer = fork s (() -> do
+        drain = acc -> match q.recv () do
             | None   -> acc
-            | Some v -> {
+            | Some v -> do
                 pending := pending - 1
                 drain [..acc, v * 2]
-            }
-        }
+            end
+        end
         drain []
-    })
+    end)
     await s consumer
-})
+end)
 
 ; 7. Deadlock detection: circular `await` fires BOTH tasks' `defer`s and raises `Scope-Deadlock`
 mut dl-log = []
-deadlock-caught = handle (scope (s -> {
+deadlock-caught = handle (scope (s -> do
     mut t2-box = None
-    t1 = fork s (() -> {
+    t1 = fork s (() -> do
         defer (dl-log := [..dl-log, "t1-defer"])
         yield s
-        match t2-box {
+        match t2-box do
             | Some t2 -> await s t2
             | None    -> 0
-        }
-    })
-    t2 = fork s (() -> {
+        end
+    end)
+    t2 = fork s (() -> do
         defer (dl-log := [..dl-log, "t2-defer"])
         await s t1
-    })
+    end)
     t2-box := Some t2
     _ = (await s t1, await s t2)
     "unreachable"
-})) with {
+end)) with do
     | raise Scope-Deadlock _ -> "deadlock-detected"
-}
+end
 
 (
     hetero,
@@ -1456,79 +1466,79 @@ use std.concurrency.{..}
 
 ; (a) Cancel task BEFORE its first tick, then `await` it
 mut never-started = True
-cancel-before-start = handle (scope (s -> {
-    t = fork s (() -> {
+cancel-before-start = handle (scope (s -> do
+    t = fork s (() -> do
         never-started := False
         "not-cancelled"
-    })
+    end)
     cancel-task s t
     await s t
-})) with {
+end)) with do
     | raise Task-Cancelled () -> "cancelled-before-start"
-}
+end
 
 ; (b) Self-cancellation (`cancel-task s self`) aborts immediately and fires `defer`
 mut self-log = []
-self-cancel = handle (scope (s -> {
+self-cancel = handle (scope (s -> do
     mut self-box = None
-    t = fork s (() -> {
+    t = fork s (() -> do
         defer (self-log := [..self-log, "self-defer"])
         yield s
-        match self-box {
+        match self-box do
             | Some me -> cancel-task s me
             | None    -> ()
-        }
+        end
         self-log := [..self-log, "UNREACHABLE"]
         "not-cancelled"
-    })
+    end)
     self-box := Some t
     await s t
-})) with {
+end)) with do
     | raise Task-Cancelled () -> "self-cancelled"
-}
+end
 
 ; (c) Blocked empty `make-queue` with zero producers parks & detects `Scope-Deadlock`
-queue-deadlock = handle (scope (s -> {
+queue-deadlock = handle (scope (s -> do
     q = make-queue s 2
     t = fork s (() -> q.recv ())
     await s t
     "unreachable"
-})) with {
+end)) with do
     | raise Scope-Deadlock _ -> "queue-deadlock"
-}
+end
 
 ; (d) Dual-cancelled `race` raises `Task-Cancelled ()` cleanly
-dual-cancel-race = handle (race (s -> {
+dual-cancel-race = handle (race (s -> do
     raise (Task-Cancelled ())
     "a"
-}) (s -> {
+end) (s -> do
     raise (Task-Cancelled ())
     "b"
-})) with {
+end)) with do
     | raise Task-Cancelled () -> "both-cancelled"
-}
+end
 
 ; (e) `fork` inside `defer` during sibling crash cancellation cleans up cleanly
 mut cleanup-ran = False
-defer-fork = handle (scope (s -> {
-    _ = fork s (() -> {
-        defer {
+defer-fork = handle (scope (s -> do
+    _ = fork s (() -> do
+        defer do
             cleanup-ran := True
             _ = fork s (() -> 1)
             ()
-        }
+        end
         yield s
         yield s
         ()
-    })
-    _ = fork s (() -> {
+    end)
+    _ = fork s (() -> do
         yield s
         raise (Boom "err")
-    })
+    end)
     "ok"
-})) with {
+end)) with do
     | raise Boom m -> m
-}
+end
 
 (
     cancel-before-start,
@@ -1569,10 +1579,10 @@ defer-fork = handle (scope (s -> {
         .eval_source(
             Source::source(
                 r#"
-work = () -> {
+work = () -> do
     defer (Log "cleaned-up")
     Fail "boom"
-}
+end
 work ()
 "#,
             ),
@@ -1596,7 +1606,7 @@ work ()
     );
 
     session
-        .eval_str("type Color = { | Red | Rgb (Int, Int, Int) }")
+        .eval_str("type Color = | Red | Rgb (Int, Int, Int)")
         .unwrap();
     let ty = session
         .type_of("Rgb (255, 0, 128)")
@@ -1644,34 +1654,34 @@ effect Tcp-Write
 effect Tcp-Try-Read
 effect Tcp-Close
 
-probe = (s, host, port) -> match (Tcp-Open {{ host: host, port: port }}) {{
+probe = (s, host, port) -> match (Tcp-Open (Tcp-Target {{ host = host, port = port }})) do
     | Err reason -> Err reason
-    | Ok fd -> {{
+    | Ok fd -> do
         defer (Tcp-Close fd)
-        _ = Tcp-Write {{ handle: fd, data: "PING\n" }}
+        _ = Tcp-Write (Tcp-Write-Req {{ handle = fd, data = "PING\n" }})
         mut acc = ""
-        read-loop = () -> match (Tcp-Try-Read {{ handle: fd, max-bytes: 256 }}) {{
-            | Tcp-Would-Block () -> {{
+        read-loop = () -> match (Tcp-Try-Read (Tcp-Read-Req {{ handle = fd, max-bytes = 256 }})) do
+            | Tcp-Would-Block () -> do
                 yield s
                 read-loop ()
-            }}
-            | Tcp-Data chunk -> {{
+            end
+            | Tcp-Data chunk -> do
                 acc := acc + chunk
                 read-loop ()
-            }}
+            end
             | Tcp-Eof () -> Ok acc
             | Tcp-Err msg -> Err msg
-        }}
+        end
         read-loop ()
-    }}
-}}
+    end
+end
 
-scope (s -> {{
+scope (s -> do
     t-a = fork s (() -> probe (s, "127.0.0.1", {port_a}))
     t-b = fork s (() -> probe (s, "127.0.0.1", {port_b}))
     t-denied = fork s (() -> probe (s, "example.com", 80))
     (await s t-a, await s t-b, await s t-denied)
-}})
+end)
 "#
     );
 
@@ -1736,14 +1746,14 @@ fn tcp_allowlist_drops_sockets_immediately_on_budget_abort_across_reused_host() 
 effect Tcp-Open
 effect Tcp-Close
 
-match (Tcp-Open {{ host: "127.0.0.1", port: {port} }}) {{
+match (Tcp-Open (Tcp-Target {{ host = "127.0.0.1", port = {port} }})) do
     | Err reason -> raise (Open-Failed reason)
-    | Ok fd -> {{
+    | Ok fd -> do
         defer (Tcp-Close fd)
         spin = n -> spin (n + 1)
         spin 0
-    }}
-}}
+    end
+end
 "#
     );
     let bc = host
@@ -1778,8 +1788,8 @@ match (Tcp-Open {{ host: "127.0.0.1", port: {port} }}) {{
 effect Tcp-Write
 effect Tcp-Try-Read
 
-w = Tcp-Write { handle: not-a-socket, data: "hi" }
-r = Tcp-Try-Read { handle: not-a-socket, max-bytes: 16 }
+w = Tcp-Write (Tcp-Write-Req { handle = not-a-socket, data = "hi" })
+r = Tcp-Try-Read (Tcp-Read-Req { handle = not-a-socket, max-bytes = 16 })
 (w, r)
 "#;
     let (write_res, read_res): (Result<i64, String>, kikkoscript::Data) = host
@@ -1805,15 +1815,15 @@ fn rounds_1_and_2_tail_resumptive_prompt_defer_and_warning_isolation() {
 effect Inner
 effect Outer
 
-res = handle {
+res = handle do
     a = Inner ()
     b = Outer ()
     a + b
-} with k {
-    | Inner () -> handle (k.resume 40) with k2 {
+end with k do
+    | Inner () -> handle (k.resume 40) with k2 do
         | Outer () -> k2.resume 2
-    }
-}
+    end
+end
 res
 "#;
     let mut host = Host::new();
@@ -1829,15 +1839,15 @@ res
 effect Write
 effect Ask
 
-handle {
+handle do
     defer (Write "inner-defer,")
     Ask ()
-} with {
-    | Ask () -> {
+end with do
+    | Ask () -> do
         Write "handler-boom,"
         1 / 0
-    }
-}
+    end
+end
 "#,
         )
     };
@@ -1853,33 +1863,33 @@ handle {
     let warn_isolation = r#"
 use std.concurrency.{..}
 
-r1 = try-condition (do {
+r1 = try-condition (-> do
     warn (Deprecated "old-flag")
     42
-})
-r2 = with-default 0 (do {
+end)
+r2 = with-default 0 (-> do
     warn (Deprecated "still-ok")
     7
-})
-r3 = scope (s -> {
-    t = fork s (do {
+end)
+r3 = scope (s -> do
+    t = fork s (-> do
         warn (Deprecated "in-task")
         10
-    })
+    end)
     await s t + 1
-})
+end)
 (r1, r2, r3)
 "#;
     let (_, inferred_pure) = compile_with_prelude_checked(Source::source(
         r#"
-r1 = try-condition (do {
+r1 = try-condition (-> do
     warn (Deprecated "old-flag")
     42
-})
-r2 = with-default 0 (do {
+end)
+r2 = with-default 0 (-> do
     warn (Deprecated "still-ok")
     7
-})
+end)
 (r1, r2)
 "#,
     ))
@@ -1920,14 +1930,14 @@ fn round_15_concurrency_race_suppression_root_self_cancel_and_two_slice_queues()
 effect Write
 use std.concurrency.{..}
 
-winner = race (s -> {
+winner = race (s -> do
     yield s
     "fast-wins"
-}) (s -> {
+end) (s -> do
     defer (Write "loser-defer,")
     yield s
     raise (Late-Failure "should-never-poison-winner")
-})
+end)
 winner
 "#,
         )
@@ -1947,20 +1957,20 @@ winner
 effect Write
 use std.concurrency.{..}
 
-handle (scope (s -> {
+handle (scope (s -> do
     defer (Write "root-defer,")
-    _ = fork s (() -> {
+    _ = fork s (() -> do
         defer (Write "child-defer,")
         yield s
         Write "child-unreachable,"
-    })
+    end)
     yield s
     s.cancel 0
     "never"
-})) with {
+end)) with do
     | raise Task-Cancelled () -> "cancelled-cleanly"
     | raise _                 -> "unexpected-err"
-}
+end
 "#,
         )
         .expect("root self-cancel should be caught as Task-Cancelled")
@@ -1976,30 +1986,30 @@ handle (scope (s -> {
     let queue_src = r#"
 use std.concurrency.{..}
 
-scope (s -> {
+scope (s -> do
     q = make-queue s 16
-    producer = fork s (() -> {
-        send-n = i -> if i < 150 then {
+    producer = fork s (() -> do
+        send-n = i -> if i < 150 then do
             q.send i
             send-n (i + 1)
-        } else {
+        end else do
             q.close ()
-        }
+        end
         send-n 0
-    })
-    consumer = fork s (() -> {
-        recv-all = (expected, acc) -> match q.recv () {
+    end)
+    consumer = fork s (() -> do
+        recv-all = (expected, acc) -> match q.recv () do
             | None -> (expected, acc)
             | Some v -> if v == expected then
                 recv-all (expected + 1, acc + v)
             else
                 raise (Out-Of-Order (expected, v))
-        }
+        end
         recv-all (0, 0)
-    })
+    end)
     await s producer
     await s consumer
-})
+end)
 "#;
     let mut sandbox = Host::sandbox(2_000_000).with_memory_budget(512 * 1024);
     let res = sandbox
@@ -2024,11 +2034,11 @@ res-err = Err "bad" |> result-and-then (x -> Ok (x + 1))
 sorted = list-sort [5, 1, 4, 1, 5, 9, 2, 6]
 ; Verify merge sort stability on equal keys:
 pairs = [(2, "a"), (1, "b"), (2, "c"), (1, "d")]
-stable = pairs |> list-sort-by (p q -> {
+stable = pairs |> list-sort-by (p q -> do
     (k1, _) = p
     (k2, _) = q
     k1 <= k2
-})
+end)
 mapped = map-from [("a", 1), ("b", 2)] |> map-map (v -> v * 10)
 (opt-ok, opt-none, res-ok, res-err, sorted, stable, map-get "b" mapped)
 "#;
@@ -2127,9 +2137,9 @@ or-res = (
     Ok 9 |> unwrap-or 7,
 )
 
-schema = {
-    required: ["host"],
-    defaults: map-from [("port", "443")],
+schema = Map-Select-Spec {
+    required = ["host"],
+    defaults = map-from [("port", "443")],
 }
 map-res = map-from [("host", "kikko.local"), ("drop", "no")]
     |> map-filter (k _ -> k != "drop")
@@ -2192,7 +2202,7 @@ flipped = flip (a b -> a - b) 3 10
     //    while STILL rejecting non-exhaustive matches that omit `None`.
     assert!(
         typecheck_with_prelude(Source::source(
-            "match map-get \"a\" (map-from [(\"a\", 1)]) { | Some v -> v }"
+            "match map-get \"a\" (map-from [(\"a\", 1)]) do | Some v -> v end"
         ))
         .is_err(),
         "omitting None when matching map-get must still fail exhaustiveness"
@@ -2203,101 +2213,104 @@ flipped = flip (a b -> a - b) 3 10
 fn unified_symmetry_thunks_first_class_handlers_explicit_caps_nominal_restarts_and_row_typed_conditions() {
     use kikkoscript::{compile_with_prelude_checked, format_source, run, typecheck_with_prelude, Source};
 
-    // 1. End-to-end showcase: `do { ... }` thunks, first-class composable `handler`,
+    // 1. End-to-end showcase: `-> do ... end` thunks, first-class composable `handler`,
     //    explicit capability record `k` passed to row-polymorphic helpers, `if` guards
     //    on `handle`/`handler` arms, zero magic shadowing when `k` is omitted,
     //    nominal `Title-Kebab` restarts, and row-typed `<raise Label>` / `<warn Label>`.
     let src = r#"
 effect Ask
+record Port-Err = { raw :: String }
+record Dep-Flag = { flag :: String }
+record Kw-Rec = { do :: Int, with :: Int }
 
 ; First-class row-polymorphic helper operating directly on capability record `k`
 try-use = (k, fallback) ->
     if k.has-restart Use-Value then k.restart (Use-Value fallback) else fallback
 
 ; First-class polymorphic handlers composed via `|>` and `compose`
-with-ask = v -> handler k {
+with-ask = v -> handler k do
     | Ask n if n > 10 -> k.resume (n + v)
     | Ask _           -> k.resume v
-}
+end
 
-recover-port = fallback -> handler k {
-    | raise Invalid-Port { raw } if raw == "http" -> try-use (k, 80)
-    | raise Invalid-Port _                        -> try-use (k, fallback)
-}
+recover-port = fallback -> handler k do
+    | raise Invalid-Port (Port-Err { raw }) if raw == "http" -> try-use (k, 80)
+    | raise Invalid-Port _                                   -> try-use (k, fallback)
+end
 
-silence-dep = handler k {
+silence-dep = handler k do
     | warn Deprecated _ -> k.resume ()
-}
+end
 
-parse-port: (String -> Int / <raise Invalid-Port, warn Deprecated>) = raw -> restart {
-    if raw == "8080" then {
-        warn (Deprecated { flag: "plain-8080" })
+parse-port :: (String -> Int / <raise Invalid-Port, warn Deprecated>) = raw -> restart do
+    if raw == "8080" then do
+        warn (Deprecated (Dep-Flag { flag = "plain-8080" }))
         8080
-    } else {
-        raise (Invalid-Port { raw: raw })
-    }
-} with {
+    end else do
+        raise (Invalid-Port (Port-Err { raw = raw }))
+    end
+end with do
     | Use-Value p -> p
     | Skip        -> -1
-}
+end
 
-; Composed handler pipeline using `then-handle` and `do { ... }` thunks
+; Composed handler pipeline using `then-handle` and `-> do ... end` thunks
 run-stack = with-ask 5
     |> then-handle (recover-port 443)
     |> then-handle silence-dep
 
-r1 = do {
+r1 = (-> do
     base = Ask 20
     p = parse-port "http"
     base + p
-} |> run-stack
+end) |> run-stack
 
 ; Reusable composed handler value applied to a second computation
 run-prod = with-ask 10
     |> then-handle (recover-port 443)
     |> then-handle silence-dep
 
-r2 = run-prod do {
+r2 = run-prod (-> do
     Ask 3 + parse-port "bad"
-}
+end)
 
 ; Polymorphic reuse of a single `handler` value at TWO different return types (`Int` and `String`)
-r3 = do { Ask 1 + 41 } |> with-ask 0
-r4 = do { to-string (Ask 1) + "-ok" } |> with-ask 7
+r3 = (-> Ask 1 + 41) |> with-ask 0
+r4 = (-> to-string (Ask 1) + "-ok") |> with-ask 7
 
 ; Zero magic shadowing: omitting `k` leaves local `resume` and `decline` untouched
 resume = "local-resume"
 decline = "local-decline"
-r5 = handle (raise (Oops 1)) with {
+r5 = handle (raise (Oops 1)) with do
     | raise Oops -> resume + ":" + decline
-}
+end
 
 ; Context-sensitive `do` and `with` remain valid record keys and variable names
-rec = { do: 10, with: 32 }
+rec = Kw-Rec { do = 10, with = 32 }
 r6 = rec.do + rec.with
 
 ; Destructuring capability record `k` (aliasing keyword field `restart`) and
 ; checking nullary + payloaded nominal restarts
-r7 = handle (restart {
+r7 = handle (restart do
     raise (Need-Fix 1)
-} with {
+end with do
     | Use-Value n -> n
     | Skip        -> 99
-}) with k {
-    | raise Need-Fix _ -> {
-        { restart: invoke, has-restart, restarts } = k
+end) with k do
+    | raise Need-Fix _ -> do
+        use k.{ restart as invoke, has-restart, restarts }
         if has-restart Skip and count restarts == 2 then
             invoke Skip
         else
             invoke (Use-Value 0)
-    }
-}
+    end
+end
 
-; Multi-line `handle ... with k { ... }` continuation and bare `| raise Label -> ...`
+; Multi-line `handle ... with do ... end` continuation and bare `| raise Label -> ...`
 r8 = handle (first [])
-    with {
+    with do
         | raise Empty-List -> 77
-    }
+    end
 
 (r1, r2, r3, r4, r5, r6, r7, r8)
 "#;
@@ -2326,9 +2339,9 @@ r8 = handle (first [])
     // 2. Row-typed condition & warning precision, selective discharge, and subsumption.
     let two_conds = r#"
 both = flag -> if flag then raise (Invalid-Port "x") else first []
-only-port-handled = flag -> handle (both flag) with {
+only-port-handled = flag -> handle (both flag) with do
     | raise Invalid-Port -> 80
-}
+end
 only-port-handled
 "#;
     let partial_ty = typecheck_with_prelude(Source::source(two_conds))
@@ -2341,10 +2354,10 @@ only-port-handled
 
     let both_handled = r#"
 both = flag -> if flag then raise (Invalid-Port "x") else first []
-handle (both True) with {
+handle (both True) with do
     | raise Invalid-Port -> 80
     | raise Empty-List   -> 0
-}
+end
 "#;
     let pure_ty = typecheck_with_prelude(Source::source(both_handled))
         .expect("handling both named conditions must yield pure Int");
@@ -2353,9 +2366,9 @@ handle (both True) with {
 
     // Guarded arm must NOT discharge `<raise Empty-List>`.
     let guarded_undischarged = r#"
-f = flag -> handle (first []) with {
+f = flag -> handle (first []) with do
     | raise Empty-List if flag -> 0
-}
+end
 f
 "#;
     let guarded_ty = typecheck_with_prelude(Source::source(guarded_undischarged)).unwrap();
@@ -2363,11 +2376,11 @@ f
 
     // Subsumption: `<raise Invalid-Port> <: <Condition>` and `<warn Deprecated> <: <Warning>` succeed.
     let subsumption_ok = r#"
-f: (Int -> Int / <Condition>) = n -> if n == 0 then raise (Invalid-Port n) else n
-g: (Int -> Int / <Warning>) = n -> {
+f :: (Int -> Int / <Condition>) = n -> if n == 0 then raise (Invalid-Port n) else n
+g :: (Int -> Int / <Warning>) = n -> do
     warn (Deprecated n)
     n
-}
+end
 (f, g)
 "#;
     assert!(typecheck_with_prelude(Source::source(subsumption_ok)).is_ok());
@@ -2375,8 +2388,8 @@ g: (Int -> Int / <Warning>) = n -> {
     // Reverse subsumption must be rejected statically: `<Condition>` cannot satisfy `<raise Invalid-Port>`,
     // and raising an undeclared `Other-Err` cannot satisfy `/ <raise Invalid-Port>`.
     let narrow_rejects_broad = r#"
-broad: (Int -> Int / <Condition>) = n -> raise n
-narrow: (Int -> Int / <raise Invalid-Port>) = n -> broad n
+broad :: (Int -> Int / <Condition>) = n -> raise n
+narrow :: (Int -> Int / <raise Invalid-Port>) = n -> broad n
 narrow
 "#;
     assert!(
@@ -2385,7 +2398,7 @@ narrow
     );
 
     let wrong_cond_rejected = r#"
-only-port: (Int -> Int / <raise Invalid-Port>) = n -> raise (Other-Err n)
+only-port :: (Int -> Int / <raise Invalid-Port>) = n -> raise (Other-Err n)
 only-port
 "#;
     assert!(
@@ -2394,7 +2407,7 @@ only-port
     );
 
     let wrong_warn_rejected = r#"
-only-dep: (Int -> () / <warn Deprecated>) = n -> warn (Other-Warn n)
+only-dep :: (Int -> () / <warn Deprecated>) = n -> warn (Other-Warn n)
 only-dep
 "#;
     assert!(
@@ -2404,13 +2417,13 @@ only-dep
 
     // 3. Static & syntax rejection of removed/invalid legacy patterns.
     for (desc, bad_src) in [
-        ("missing `with` in `handle`", "handle (first []) { | raise _ -> 0 }"),
-        ("missing `with` in `restart`", "restart 1 { | Use-Value v -> v }"),
-        ("lowercase restart arm name", "restart 1 with { | use-value v -> v }"),
-        ("bare magic `resume` without `with k`", "effect Ask\nhandle (Ask ()) with { | Ask () -> resume 1 }"),
-        ("stringly-typed `k.restart`", "handle (raise (Bad 1)) with k { | raise Bad _ -> k.restart \"Use-Value\" }"),
-        ("stringly-typed `k.has-restart`", "handle (raise (Bad 1)) with k { | raise Bad _ -> if k.has-restart \"Use-Value\" then 1 else 0 }"),
-        ("bare condition label without `raise`", "handle (raise (Bad 1)) with { | Bad _ -> 0 }"),
+        ("missing `with` in `handle`", "handle (first []) do | raise _ -> 0 end"),
+        ("missing `with` in `restart`", "restart 1 do | Use-Value v -> v end"),
+        ("lowercase restart arm name", "restart 1 with do | use-value v -> v end"),
+        ("bare magic `resume` without `with k`", "effect Ask\nhandle (Ask ()) with do | Ask () -> resume 1 end"),
+        ("stringly-typed `k.restart`", "handle (raise (Bad 1)) with k do | raise Bad _ -> k.restart \"Use-Value\" end"),
+        ("stringly-typed `k.has-restart`", "handle (raise (Bad 1)) with k do | raise Bad _ -> if k.has-restart \"Use-Value\" then 1 else 0 end"),
+        ("bare condition label without `raise`", "handle (raise (Bad 1)) with do | Bad _ -> 0 end"),
     ] {
         assert!(
             typecheck_with_prelude(Source::source(bad_src)).is_err(),
@@ -2433,42 +2446,47 @@ fn option_3_top_only_phasers_config_loader_try_restart_and_errors() {
     //    `if` guards, multiple active restarts on the live stack, and stacked
     //    top-only phasers inside a single block.
     let src = r#"
-parse-port = (service, raw-port, env) -> {
-    on-restart {
+record Port-Err = { service :: String, raw :: String, env :: String }
+record Line-Err = { line-no :: Int, raw :: String }
+record Config-Entry = { name :: String, port :: Int, env :: String }
+record Phaser-Rec = { on-raise :: Int, on-restart :: Int }
+
+parse-port = (service, raw-port, env) -> do
+    on-restart do
         | Use-Port replacement -> replacement
-    }
-    match parse-int raw-port {
+    end
+    match parse-int raw-port do
         | Ok n if n >= 1 and n <= 65535 -> n
-        | _ -> raise (Invalid-Port { service, raw: raw-port, env })
-    }
-}
+        | _ -> raise (Invalid-Port (Port-Err { service, raw = raw-port, env }))
+    end
+end
 
-parse-line = (line-no, raw) -> {
-    on-restart {
+parse-line = (line-no, raw) -> do
+    on-restart do
         | Skip-Row -> None
-    }
-    match str-split ":" raw {
-        | [name, raw-port, env] if env == "dev" or env == "prod" -> {
+    end
+    match str-split ":" raw do
+        | [name, raw-port, env] if env == "dev" or env == "prod" -> do
             port = parse-port (name, raw-port, env)
-            Some { name: name, port: port, env: env }
-        }
-        | _ -> {
-            raise (Malformed-Line { line-no: line-no, raw: raw })
+            Some (Config-Entry { name = name, port = port, env = env })
+        end
+        | _ -> do
+            raise (Malformed-Line (Line-Err { line-no = line-no, raw = raw }))
             None
-        }
-    }
-}
+        end
+    end
+end
 
-load-config = lines -> {
-    go = (idx, remaining, acc) -> match remaining {
+load-config = lines -> do
+    go = (idx, remaining, acc) -> match remaining do
         | [] -> acc
-        | [line, ..rest] -> match parse-line (idx, line) {
+        | [line, ..rest] -> match parse-line (idx, line) do
             | Some entry -> go (idx + 1, rest, acc + [entry])
             | None       -> go (idx + 1, rest, acc)
-        }
-    }
+        end
+    end
     go (1, lines, [])
-}
+end
 
 sample-lines = [
     "api:8080:prod",
@@ -2478,82 +2496,82 @@ sample-lines = [
     "metrics:9090:prod",
 ]
 
-dev-result = {
-    on-raise err {
-        | Invalid-Port { env: "dev", .. } -> err.restart (Use-Port 3000)
-        | Invalid-Port { env: "prod", .. } -> err.restart Skip-Row
-        | Malformed-Line { line-no, .. } if line-no > 1 -> err.restart Skip-Row
-        | Malformed-Line { line-no, raw } -> Err "invalid header on line #{line-no}: #{raw}"
-    }
+dev-result = do
+    on-raise err do
+        | Invalid-Port (Port-Err { env = "dev", .. }) -> err.restart (Use-Port 3000)
+        | Invalid-Port (Port-Err { env = "prod", .. }) -> err.restart Skip-Row
+        | Malformed-Line (Line-Err { line-no, .. }) if line-no > 1 -> err.restart Skip-Row
+        | Malformed-Line (Line-Err { line-no, raw }) -> Err "invalid header on line ${line-no}: ${raw}"
+    end
     Ok (load-config sample-lines)
-}
+end
 
-strict-result = {
-    on-raise {
-        | Invalid-Port { service, raw, env } ->
-            Err "strict mode: #{env} service '#{service}' has invalid port '#{raw}'"
-        | Malformed-Line { line-no, raw } ->
-            Err "strict mode: malformed syntax on line #{line-no}: '#{raw}'"
-    }
+strict-result = do
+    on-raise do
+        | Invalid-Port (Port-Err { service, raw, env }) ->
+            Err "strict mode: ${env} service '${service}' has invalid port '${raw}'"
+        | Malformed-Line (Line-Err { line-no, raw }) ->
+            Err "strict mode: malformed syntax on line ${line-no}: '${raw}'"
+    end
     Ok (load-config sample-lines)
-}
+end
 
 ; `err.try-restart` returns fallback cleanly when the requested restart
 ; (`FUBAR`) is not offered anywhere on the live stack.
-fubar-fallback = {
-    on-raise err {
+fubar-fallback = do
+    on-raise err do
         | _ -> err.try-restart FUBAR 777
-    }
+    end
     parse-port ("svc", "nope", "dev")
-}
+end
 
 ; Stacked top-only phasers in one block (`on-warn` + `on-raise` + `on-restart`).
-stacked = {
-    on-warn w {
+stacked = do
+    on-warn w do
         | _ -> w.resume ()
-    }
-    on-raise err {
+    end
+    on-raise err do
         | Bad-Input _ -> err.try-restart (Use-Value 42) 0
-    }
-    on-restart {
+    end
+    on-restart do
         | Use-Value v -> v
-    }
+    end
     warn (Deprecated "old")
     raise (Bad-Input "x")
-}
+end
 
 ; `on-effect` for custom algebraic effects.
 effect Ask-Config
-eff-val = {
-    on-effect k {
+eff-val = do
+    on-effect k do
         | Ask-Config key -> k.resume (key + ":ok")
-    }
+    end
     Ask-Config "db"
-}
+end
 
-; Hygienic macro expanding to `on-raise err { ... }` must not capture caller `err`.
-macro safe-or = [fallback, body] -> quote {
-    {
-        on-raise err {
+; Hygienic macro expanding to `on-raise err do ... end` must not capture caller `err`.
+macro safe-or = [fallback, body] -> quote do
+    do
+        on-raise err do
             | _ -> err.try-restart (Use-Value $fallback) $fallback
-        }
+        end
         $body
-    }
-}
+    end
+end
 err = 123
 hygienic-val = safe-or err (first [])
 
 ; Context-sensitive keywords remain valid as record field names.
-rec = { on-raise: 1, on-restart: 2 }
+rec = Phaser-Rec { on-raise = 1, on-restart = 2 }
 
-dev-ports = match dev-result {
+dev-ports = match dev-result do
     | Ok entries -> map (e -> e.port) entries
     | Err _      -> []
-}
-strict-msg = match strict-result {
+end
+strict-msg = match strict-result do
     | Ok _    -> ""
     | Err msg -> msg
-}
+end
 
 (dev-ports, strict-msg, fubar-fallback, stacked, eff-val, hygienic-val, rec.on-raise + rec.on-restart)
 "#;
@@ -2581,15 +2599,15 @@ strict-msg = match strict-result {
     // 2. Invoking an unhandled restart (`FUBAR`) via `err.restart` fails cleanly
     //    with a descriptive `Restart` trace naming `FUBAR`.
     let unhandled_fubar = r#"
-{
-    on-raise err {
+do
+    on-raise err do
         | _ -> err.restart FUBAR
-    }
-    on-restart {
+    end
+    on-restart do
         | Use-Port replacement -> replacement
-    }
+    end
     raise (Bad-Port 0)
-}
+end
 "#;
     let (cl_fubar, _) = compile_with_prelude_checked(Source::source(unhandled_fubar))
         .expect("unhandled restart call still typechecks");
@@ -2604,42 +2622,42 @@ strict-msg = match strict-result {
     for (desc, bad_src, expected_substr) in [
         (
             "mid-block on-raise",
-            "{\n    x = 1\n    on-raise { | _ -> 0 }\n    x\n}",
+            "do\n    x = 1\n    on-raise do | _ -> 0 end\n    x\nend",
             "must appear at the top of its enclosing",
         ),
         (
             "mid-block on-restart",
-            "{\n    x = 1\n    on-restart { | Use-Value v -> v }\n    x\n}",
+            "do\n    x = 1\n    on-restart do | Use-Value v -> v end\n    x\nend",
             "must appear at the top of its enclosing",
         ),
         (
             "mid-block on-warn",
-            "{\n    x = 1\n    on-warn w { | _ -> w.resume () }\n    x\n}",
+            "do\n    x = 1\n    on-warn w do | _ -> w.resume () end\n    x\nend",
             "must appear at the top of its enclosing",
         ),
         (
             "mid-block on-effect",
-            "effect Ask\n{\n    x = 1\n    on-effect k { | Ask () -> k.resume 1 }\n    x\n}",
+            "effect Ask\ndo\n    x = 1\n    on-effect k do | Ask () -> k.resume 1 end\n    x\nend",
             "must appear at the top of its enclosing",
         ),
         (
             "empty body after on-raise",
-            "{\n    on-raise { | _ -> 0 }\n}",
+            "do\n    on-raise do | _ -> 0 end\nend",
             "Expected at least one body expression",
         ),
         (
             "redundant `raise` inside `on-raise`",
-            "{\n    on-raise { | raise Empty-List -> 0 }\n    first []\n}",
+            "do\n    on-raise do | raise Empty-List -> 0 end\n    first []\nend",
             "without repeating `raise`",
         ),
         (
             "redundant `warn` inside `on-warn`",
-            "{\n    on-warn w { | warn _ -> w.resume () }\n    warn (Old 1)\n}",
+            "do\n    on-warn w do | warn _ -> w.resume () end\n    warn (Old 1)\nend",
             "without repeating `warn`",
         ),
         (
             "on-raise in RHS expression position",
-            "x = on-raise { | _ -> 0 }",
+            "x = on-raise do | _ -> 0 end",
             "must appear at the top of an enclosing",
         ),
     ] {
@@ -2671,8 +2689,8 @@ use std.concurrency.{ scope, fork, await, yield, cancel-task, race, make-queue }
 ; (a) Shared outer `mut` interleaved across `fork` + `yield` (deterministic round-robin)
 mut shared-total = 0
 mut (lo, hi) = (1, 100)
-(t1-local, t2-local) = scope (s -> {
-    t1 = fork s do {
+(t1-local, t2-local) = scope (s -> do
+    t1 = fork s (-> do
         mut local-a = 10
         shared-total := shared-total + 1
         (lo, hi) := (hi, lo)
@@ -2681,8 +2699,8 @@ mut (lo, hi) = (1, 100)
         shared-total := shared-total + 2
         yield s
         local-a
-    }
-    t2 = fork s do {
+    end)
+    t2 = fork s (-> do
         mut local-b = 20
         shared-total := shared-total + 10
         yield s
@@ -2690,104 +2708,105 @@ mut (lo, hi) = (1, 100)
         (lo, hi) := (hi, lo)
         shared-total := shared-total + 20
         local-b
-    }
+    end)
     (await s t1, await s t2)
-})
+end)
 
 ; (b) Nested `scope` + cancellation fires `defer` updating outer `mut` log cleanly
 mut cancel-events = []
 mut final-inner-count = 0
-nested-res = scope (outer -> {
+nested-res = scope (outer -> do
     mut inner-count = 0
-    bg = fork outer do {
+    bg = fork outer (-> do
         inner-count := inner-count + 1
         yield outer
         inner-count := inner-count + 1
         final-inner-count := inner-count
-    }
-    w = fork outer do {
+    end)
+    w = fork outer (-> do
         defer (cancel-events := [..cancel-events, "worker-defer"])
         yield outer
         yield outer
         yield outer
         999
-    }
+    end)
     yield outer
     cancel-task outer w
-    inner-val = scope (inner -> {
+    inner-val = scope (inner -> do
         q = make-queue inner 2
-        _ = fork inner do {
+        _ = fork inner (-> do
             mut i = 1
             q.send i
             i := i + 1
             q.send i
             q.close ()
-        }
-        r = fork inner do {
+        end)
+        r = fork inner (-> do
             mut acc = 0
-            loop = () -> match q.recv () {
-                | Some v -> {
+            loop = () -> match q.recv () do
+                | Some v -> do
                     acc := acc + v
                     loop ()
-                }
+                end
                 | None -> acc
-            }
+            end
             loop ()
-        }
+        end)
         await inner r + inner-count
-    })
+    end)
     _ = await outer bg
     (inner-val, inner-count)
-})
+end)
 
 ; (c) `mut` + `on-restart` / `on-raise` / `defer`: pre-raise mutations stick and `Use-Value` recovers
 mut steps = []
-restart-res = {
-    on-raise err {
-        | Bad-Step n -> {
+restart-res = do
+    on-raise err do
+        | Bad-Step n -> do
             steps := [..steps, "handler"]
             err.try-restart (Use-Value (n * 10)) (-1)
-        }
-    }
-    run-step = x -> {
-        on-restart {
-            | Use-Value v -> {
+        end
+    end
+    run-step = x -> do
+        on-restart do
+            | Use-Value v -> do
                 steps := [..steps, "restarted"]
                 v
-            }
-        }
+            end
+        end
         steps := [..steps, "before-raise"]
         if x < 0 then raise (Bad-Step x) else x
-    }
+    end
     run-step (-4)
-}
+end
 
 ; (d) Compound `mut` destructuring with `where` boundary contracts (both single-declared
 ;     reassigned via tuple AND tuple-declared reassigned via scalar).
 type Port = Int where p -> p >= 1 and p <= 65535
-mut p-single: Port = 80
+mut p-single :: Port = 80
 mut tag = "http"
-tuple-contract-res = {
-    on-raise err {
-        | Contract-Failed { contract } ->
+tuple-contract-res = do
+    on-raise err do
+        | Contract-Failed (Contract-Fail { contract, .. }) ->
             err.try-restart (Use-Value (if contract == "Port" then 443 else 1)) (0, "")
-    }
+    end
     (p-single, tag) := (99999, "https")
     (p-single, tag)
-}
+end
 
-mut (p-a: Port, p-b: Port) = (80, 443)
-scalar-contract-res = {
-    on-raise err {
+mut (p-a :: Port, p-b :: Port) = (80, 443)
+scalar-contract-res = do
+    on-raise err do
         | Contract-Failed _ -> err.try-restart (Use-Value 8080) (0, 0)
-    }
+    end
     p-a := 0
     (p-a, p-b)
-}
+end
 
 ; (e) Record rest-capture `mut` declaration & reassignment
-mut { head-key, ..rest-rec } = { head-key: 1, x: 2, y: 3 }
-{ head-key, ..rest-rec } := { head-key: 10, x: 20, y: 30 }
+record Rest-Entry = { head-key :: Int, x :: Int, y :: Int }
+mut Rest-Entry { head-key, ..rest-rec } = Rest-Entry { head-key = 1, x = 2, y = 3 }
+Rest-Entry { head-key, ..rest-rec } := Rest-Entry { head-key = 10, x = 20, y = 30 }
 
 (
     shared-total,
@@ -2828,13 +2847,13 @@ mut { head-key, ..rest-rec } = { head-key: 1, x: 2, y: 3 }
         ])
     );
 
-    // 2. Pure `/ {}` function mutating a tuple-declared `where` contract variable
-    //    MUST be rejected statically (contract re-check carries `<Condition>`).
+    // 2. Pure `can ()` function mutating a tuple-declared `where` contract variable
+    //    MUST be rejected statically (contract re-check carries `Condition`).
     let pure_bypass = typecheck_with_prelude(Source::source(
         r#"
 type Port = Int where p -> p >= 1 and p <= 65535
-mut (p: Port, q: Port) = (80, 443)
-bad: (() -> Unit / {}) = do { p := 0 }
+mut (p :: Port, q :: Port) = (80, 443)
+bad :: () -> () can () = -> do p := 0 end
 bad
 "#,
     ));
@@ -2846,9 +2865,9 @@ bad
     let pure_tuple_bypass = typecheck_with_prelude(Source::source(
         r#"
 type Port = Int where p -> p >= 1 and p <= 65535
-mut p: Port = 80
+mut p :: Port = 80
 mut q = 1
-bad: (() -> Unit / {}) = do { (p, q) := (0, 2) }
+bad :: () -> () can () = -> do (p, q) := (0, 2) end
 bad
 "#,
     ));
@@ -2868,23 +2887,23 @@ bad
     for (label, fn_src) in [
         (
             "direct outer mut capture",
-            "mut hits = 0\nx -> {\n    hits := hits + 1\n    x + hits\n}",
+            "mut hits = 0\nx -> do\n    hits := hits + 1\n    x + hits\nend",
         ),
         (
             "transitive helper closure capturing outer mut",
-            "mut hits = 0\nbump = do { hits := hits + 1 }\nx -> {\n    bump ()\n    x\n}",
+            "mut hits = 0\nbump = -> do hits := hits + 1 end\nx -> do\n    bump ()\n    x\nend",
         ),
         (
             "record-nested closure capturing outer mut",
-            "mut hits = 0\nops = { inc: do { hits := hits + 1 } }\nx -> {\n    ops.inc ()\n    x\n}",
+            "record Ops = { inc :: () -> () }\nmut hits = 0\nops = Ops { inc = -> do hits := hits + 1 end }\nx -> do\n    ops.inc ()\n    x\nend",
         ),
         (
             "nested lambda mutating outer mut via nonlocal chain",
-            "mut hits = 0\nx -> {\n    step = do { hits := hits + 1 }\n    step ()\n    x\n}",
+            "mut hits = 0\nx -> do\n    step = -> do hits := hits + 1 end\n    step ()\n    x\nend",
         ),
         (
             "PartialBuiltin holding mutable closure",
-            "mut hits = 0\nf = x -> {\n    hits := hits + 1\n    x + hits\n}\nmap f",
+            "mut hits = 0\nf = x -> do\n    hits := hits + 1\n    x + hits\nend\nmap f",
         ),
     ] {
         let closure = par_host
@@ -2907,15 +2926,15 @@ bad
         .eval_str(
             r#"
 factor = 3
-x -> {
+x -> do
     mut acc = 0
-    bump = d -> { acc := acc + d }
+    bump = d -> do acc := acc + d end
     bump x
     bump (x * factor)
     mut (a, b) = (acc, 1)
     (a, b) := (b, a)
     b + a
-}
+end
 "#,
         )
         .expect("safe parallel worker with call-local mut must compile");
@@ -2934,19 +2953,19 @@ fn par_call_pure_closure_stress_shared_collections_and_mut_escape_matrix() {
     for (label, fn_src) in [
         (
             "record-embedded mutable closure",
-            "mut n = 0\nbox = { bump: x -> {\n    n := n + 1\n    x + n\n} }\nx -> box.bump x",
+            "record Box-Fn = { bump :: Int -> Int }\nmut n = 0\nbox = Box-Fn { bump = x -> do\n    n := n + 1\n    x + n\nend }\nx -> box.bump x",
         ),
         (
             "list-embedded mutable closure",
-            "mut n = 0\nfns = [x -> {\n    n := n + 1\n    x + n\n}]\nx -> (first fns) x",
+            "mut n = 0\nfns = [x -> do\n    n := n + 1\n    x + n\nend]\nx -> (first fns) x",
         ),
         (
             "tuple-embedded mutable closure",
-            "mut n = 0\npair = (1, x -> {\n    n := n + 1\n    x + n\n})\nx -> match pair { | (_, f) -> f x }",
+            "mut n = 0\npair = (1, x -> do\n    n := n + 1\n    x + n\nend)\nx -> match pair do | (_, f) -> f x end",
         ),
         (
             "closure-returning-closure capturing outer mut",
-            "mut n = 0\nmake = () -> (x -> {\n    n := n + 1\n    x + n\n})\nmake ()",
+            "mut n = 0\nmake = () -> (x -> do\n    n := n + 1\n    x + n\nend)\nmake ()",
         ),
     ] {
         let closure = par_host
@@ -2971,25 +2990,26 @@ fn par_call_pure_closure_stress_shared_collections_and_mut_escape_matrix() {
         .eval_str(
             r#"
 use std.concurrency.{ scope, fork, await }
+record Table-Cfg = { base :: Int, scale :: Int }
 
 weights = map-from [("lo", 2), ("hi", 5)]
 special = set-from [0, 7, 15, 31, 63]
-table   = { base: 10, scale: 3 }
+table   = Table-Cfg { base = 10, scale = 3 }
 raw-buf = bytes-from-list [1, 2, 3, 4]
 dense   = f64-from-list [1.0, 2.0, 3.0]
 helper  = a b -> a * table.scale + b
 
-x -> {
+x -> do
     tag = if x % 2 == 0 then "lo" else "hi"
     w   = weights |> map-get tag |> unwrap-or 1
     bonus = if set-has x special then 100 else 0
-    sub = scope (s -> {
-        t1 = fork s (do { helper x w + bytes-len raw-buf })
-        t2 = fork s (do { floor (f64-sum dense) + table.base })
+    sub = scope (s -> do
+        t1 = fork s (-> helper x w + bytes-len raw-buf)
+        t2 = fork s (-> floor (f64-sum dense) + table.base)
         await s t1 + await s t2
-    })
+    end)
     sub + bonus
-}
+end
 "#,
         )
         .expect("pure parallel worker must compile");
@@ -3033,68 +3053,70 @@ effect Clock-Now
 effect Net-IO = (Tcp-Open, Tcp-Write, Tcp-Close)
 effect App-IO = (Net-IO, Clock-Now, raise Invalid-Port)
 
-net = mod {
+record Port-Raw = { raw :: String }
+
+net = mod do
     opaque type Port = Int where n -> n >= 1 and n <= 65535
-    make: Int -> Port can Condition = n -> n
-    raw: Port -> Int = p -> p + 0
-}
+    make :: Int -> Port can Condition = n -> n
+    raw :: Port -> Int = p -> p + 0
+end
 use net.{ make, raw }
 
-parse-port: String -> Int can raise Invalid-Port = raw-str -> {
-    on-restart {
+parse-port :: String -> Int can raise Invalid-Port = raw-str -> do
+    on-restart do
         | Use-Value fallback -> fallback
         | Skip               -> -1
-    }
-    match parse-int raw-str {
+    end
+    match parse-int raw-str do
         | Ok n  -> n
-        | Err _ -> raise (Invalid-Port { raw: raw-str })
-    }
-}
+        | Err _ -> raise (Invalid-Port (Port-Raw { raw = raw-str }))
+    end
+end
 
-parse-strict: String -> Int can raise (Empty-Input, Invalid-Port) = raw-str ->
+parse-strict :: String -> Int can raise (Empty-Input, Invalid-Port) = raw-str ->
     if raw-str == '' then raise (Empty-Input ()) else parse-port raw-str
 
-fetch-port: String -> Port can (Ask-Config, raise Invalid-Port, Condition, ..e) = key -> {
+fetch-port :: String -> Port can (Ask-Config, raise Invalid-Port, Condition, ..e) = key -> do
     raw-str = Ask-Config key
     n = parse-port raw-str
     make n
-}
+end
 
-my-map: (a -> b can e) -> [a] -> [b] can e = f xs -> {
-    go = (acc, rem) -> match rem {
+my-map :: (a -> b can e) -> [a] -> [b] can e = f xs -> do
+    go = (acc, rem) -> match rem do
         | []        -> acc
         | [x, ..ts] -> go ([..acc, f x], ts)
-    }
+    end
     go ([], xs)
-}
+end
 
-open-any: Int -> Int can (Ask-Config, ..e) = x -> {
+open-any :: Int -> Int can (Ask-Config, ..e) = x -> do
     _ = Ask-Config 'ping'
     x + 1
-}
+end
 
-explicit-pure: Int -> Int can () = x -> x * 2
+explicit-pure :: Int -> Int can () = x -> x * 2
 
-probe: String -> Int can App-IO = host -> {
+probe :: String -> Int can App-IO = host -> do
     _ = Clock-Now ()
     sock = Tcp-Open host
     _ = Tcp-Write sock
     _ = Tcp-Close sock
     if host == '' then raise (Invalid-Port host) else 200
-}
+end
 
 ; Partial discharge on an alias: handling Clock-Now and Invalid-Port leaves ONLY Net-IO tags.
-net-only = host -> {
-    on-effect k { | Clock-Now () -> k.resume 0 }
-    on-raise { | Invalid-Port _ -> 400 }
+net-only = host -> do
+    on-effect k do | Clock-Now () -> k.resume 0 end
+    on-raise do | Invalid-Port _ -> 400 end
     probe host
-}
+end
 
-val = {
-    on-effect k { | Ask-Config _ -> k.resume '8080' }
+val = do
+    on-effect k do | Ask-Config _ -> k.resume '8080' end
     p = fetch-port 'http'
     (raw p, my-map (x -> x + 1) [1, 2], explicit-pure 21, open-any 4)
-}
+end
 
 assert-eq val (8080, [2, 3], 42, 5)
 net-only
@@ -3134,7 +3156,7 @@ net-only
     // 2. Purity-by-default rejection: unannotated arrow `Int -> Int` rejects effects.
     assert!(
         typecheck(Source::source(
-            "effect Ask\nbad: Int -> Int = x -> {\n    _ = Ask x\n    x\n}\nbad"
+            "effect Ask\nbad :: Int -> Int = x -> do\n    _ = Ask x\n    x\nend\nbad"
         ))
         .is_err(),
         "annotated pure arrow Int -> Int must reject effectful body"
@@ -3144,7 +3166,7 @@ net-only
     //    (a) Dropping a callback's concrete effect into a pure return is rejected statically.
     assert!(
         typecheck_with_prelude(Source::source(
-            "effect Ask-Config\nbad-drop: (a -> b can Ask-Config) -> [a] -> [b] = f xs -> map f xs\nbad-drop"
+            "effect Ask-Config\nbad-drop :: (a -> b can Ask-Config) -> [a] -> [b] = f xs -> map f xs\nbad-drop"
         ))
         .is_err(),
         "higher-order map claiming pure return for Ask-Config callback must be rejected"
@@ -3154,23 +3176,23 @@ net-only
     for (desc, bad_sig) in [
         (
             "can _",
-            "effect Ask-Config\nw-map: (a -> b can _) -> [a] -> [b] can e = f xs -> map f xs\nw-map",
+            "effect Ask-Config\nw-map :: (a -> b can _) -> [a] -> [b] can e = f xs -> map f xs\nw-map",
         ),
         (
             "can (_)",
-            "f: Int -> Int can (_) = x -> x\nf",
+            "f :: Int -> Int can (_) = x -> x\nf",
         ),
         (
             "can .._",
-            "effect Ask-Config\nf: Int -> Int can (Ask-Config, .._) = x -> {\n    _ = Ask-Config 'a'\n    x\n}\nf",
+            "effect Ask-Config\nf :: Int -> Int can (Ask-Config, .._) = x -> do\n    _ = Ask-Config 'a'\n    x\nend\nf",
         ),
         (
             "can ..",
-            "effect Ask-Config\nf: Int -> Int can .. = x -> {\n    _ = Ask-Config 'a'\n    x\n}\nf",
+            "effect Ask-Config\nf :: Int -> Int can .. = x -> do\n    _ = Ask-Config 'a'\n    x\nend\nf",
         ),
         (
             "can (Ask-Config, ..)",
-            "effect Ask-Config\nf: Int -> Int can (Ask-Config, ..) = x -> {\n    _ = Ask-Config 'a'\n    x\n}\nf",
+            "effect Ask-Config\nf :: Int -> Int can (Ask-Config, ..) = x -> do\n    _ = Ask-Config 'a'\n    x\nend\nf",
         ),
     ] {
         let err = typecheck_with_prelude(Source::source(bad_sig))
@@ -3192,28 +3214,28 @@ net-only
     // 5. Closure-private generative effect escape rejection (closing uncatchable abort loophole).
     assert!(
         typecheck(Source::source(
-            "boom = { effect Secret-Abort\n () -> Secret-Abort () }\nboom"
+            "boom = do effect Secret-Abort\n () -> Secret-Abort () end\nboom"
         ))
         .is_err(),
         "escaping closure carrying local generative effect without its handle must be rejected"
     );
     assert!(
         typecheck(Source::source(
-            "boom = () -> { effect Secret-Abort\n Secret-Abort () }\nboom"
+            "boom = () -> do effect Secret-Abort\n Secret-Abort () end\nboom"
         ))
         .is_err(),
         "direct unhandled local generative effect escaping block must be rejected"
     );
     assert!(
         typecheck(Source::source(
-            "mut f = () -> 0\n{ effect Secret-Abort\n f := () -> Secret-Abort () }\nf"
+            "mut f = () -> 0\ndo effect Secret-Abort\n f := () -> Secret-Abort () end\nf"
         ))
         .is_err(),
         "local generative effect smuggled out via outer mut binding must be rejected"
     );
     assert!(
         typecheck(Source::source(
-            "boom = { m = mod { effect Secret\n fire = () -> Secret () }\n m.fire }\nboom"
+            "boom = do m = mod do effect Secret\n fire = () -> Secret () end\n m.fire end\nboom"
         ))
         .is_err(),
         "local generative effect dropped from local module export must be rejected"
@@ -3221,14 +3243,14 @@ net-only
     // Permitted: handle escapes alongside closure, or effect is handled locally.
     assert!(
         typecheck(Source::source(
-            "make-eff = () -> { effect E\n (E, () -> E ()) }\nmake-eff"
+            "make-eff = () -> do effect E\n (E, () -> E ()) end\nmake-eff"
         ))
         .is_ok(),
         "returning local effect handle alongside closure must be allowed"
     );
     assert!(
         typecheck(Source::source(
-            "ok = { effect E\n handle (E ()) with k { | E () -> k.resume 42 } }\nok"
+            "ok = do effect E\n handle (E ()) with k do | E () -> k.resume 42 end end\nok"
         ))
         .is_ok(),
         "locally handled generative effect must be allowed"
@@ -3248,7 +3270,7 @@ net-only
     );
     assert!(
         strict_sandbox
-            .check_str("effect Ask\nhandle (Ask 1) with k { | Ask n -> k.resume (n + 1) }")
+            .check_str("effect Ask\nhandle (Ask 1) with k do | Ask n -> k.resume (n + 1) end")
             .is_ok(),
         "locally handled effect must pass strict effects check"
     );
@@ -3385,7 +3407,7 @@ dups  = par-flat-map (n -> [n, n * 10]) [1, 2, 3]
     assert!(
         par_host2
             .eval_str(
-                "use std.par.{ par-map }\nmut acc = 0\npar-map (x -> { acc := acc + x\n x }) [1, 2, 3]"
+                "use std.par.{ par-map }\nmut acc = 0\npar-map (x -> do acc := acc + x\n x end) [1, 2, 3]"
             )
             .is_err(),
         "par-map must reject closures mutating captured outer mut bindings"
@@ -3397,10 +3419,10 @@ dups  = par-flat-map (n -> [n, n * 10]) [1, 2, 3]
         .eval_str(
             r#"
 use std.par.{ par-map }
-{
-    on-effect k { | Par-Map (f, xs) -> k.resume (map f xs) }
+do
+    on-effect k do | Par-Map (f, xs) -> k.resume (map f xs) end
     par-map (x -> x + 10) [1, 2, 3]
-}
+end
 "#,
         )
         .expect("in-language on-effect handler for Par-Map must succeed in sealed sandbox");
@@ -3412,10 +3434,10 @@ use std.par.{ par-map }
         typecheck_with_prelude(Source::source(
             r#"
 use std.par.{ par-map }
-{
-    on-effect k { | Par-Map (f, xs) -> k.resume [f 'wrong'] }
+do
+    on-effect k do | Par-Map (f, xs) -> k.resume [f 'wrong'] end
     par-map (x -> x + 1) [1, 2]
-}
+end
 "#
         ))
         .is_err(),

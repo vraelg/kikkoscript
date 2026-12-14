@@ -320,22 +320,15 @@ impl Hoister {
             CST::Base(Base::List(items)) => self.hoist_list(items)?,
             CST::Base(Base::Record(fields)) => self.hoist_record(fields)?,
             CST::Base(Base::NominalRecord(name, fields)) => {
-                let mut sst_fields = Vec::with_capacity(fields.len());
-                for (k, val) in fields {
-                    sst_fields.push((k, self.walk(val)?));
-                }
-                SST::Base(Base::NominalRecord(name, sst_fields))
+                self.hoist_nominal_record(name, fields)?
             }
-            CST::Base(Base::RecordUpdate(base, fields)) => self.hoist_record_update(*base, fields)?,
+            CST::Base(Base::RecordUpdate(base, fields)) => {
+                self.hoist_record_update(*base, fields)?
+            }
             CST::Base(Base::NominalRecordUpdate(name, base, fields)) => {
-                let sst_base = self.walk(*base)?;
-                let mut sst_fields = Vec::with_capacity(fields.len());
-                for (k, val) in fields {
-                    sst_fields.push((k, self.walk(val)?));
-                }
-                SST::Base(Base::NominalRecordUpdate(name, Box::new(sst_base), sst_fields))
+                self.hoist_nominal_record_update(name, *base, fields)?
             }
-            CST::Base(Base::Field(rec, name)) => SST::Base(Base::field(self.walk(*rec)?, name)),
+            CST::Base(Base::Field(rec, name)) => self.hoist_field(*rec, name)?,
             CST::Base(Base::Assign(pattern, expression)) => {
                 self.assign(pattern, *expression, false)?
             }
@@ -348,9 +341,7 @@ impl Hoister {
             CST::Lambda(Lambda { arg, body }) => self.lambda(arg, *body)?,
             CST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg)?,
             CST::Base(Base::BinOp(op, left, right)) => self.hoist_binop(op, *left, *right)?,
-            CST::Base(Base::UnaryOp(op, expr)) => {
-                SST::Base(Base::unary_op(op, self.walk(*expr)?))
-            }
+            CST::Base(Base::UnaryOp(op, expr)) => self.hoist_unary_op(op, *expr)?,
             CST::Base(Base::If(cond, then_branch, else_branch)) => {
                 self.hoist_if(*cond, *then_branch, *else_branch)?
             }
@@ -366,11 +357,9 @@ impl Hoister {
             CST::Base(Base::TypeDecl(td)) => self.hoist_type_decl(*td)?,
             CST::Base(Base::Trait(decl)) => self.hoist_trait(*decl),
             CST::Base(Base::Impl(decl)) => self.hoist_impl(*decl)?,
-            CST::Base(Base::TypeAscribe(expr, ty)) => {
-                SST::Base(Base::TypeAscribe(Box::new(self.walk(*expr)?), ty))
-            }
-            CST::Base(Base::Raise(expr)) => SST::Base(Base::Raise(Box::new(self.walk(*expr)?))),
-            CST::Base(Base::Warn(expr)) => SST::Base(Base::Warn(Box::new(self.walk(*expr)?))),
+            CST::Base(Base::TypeAscribe(expr, ty)) => self.hoist_type_ascribe(*expr, ty)?,
+            CST::Base(Base::Raise(expr)) => self.hoist_raise(*expr)?,
+            CST::Base(Base::Warn(expr)) => self.hoist_warn(*expr)?,
             CST::Base(Base::Defer(expr)) => self.hoist_defer(*expr)?,
             CST::Base(Base::Restart { body, arms }) => self.restart_expr(*body, arms)?,
             CST::Base(Base::Handle {
@@ -381,6 +370,71 @@ impl Hoister {
         };
 
         return Ok(Spanned::new(sst, tree.span));
+    }
+
+    #[inline(never)]
+    fn hoist_nominal_record(
+        &mut self,
+        name: String,
+        fields: Vec<(String, Spanned<CST>)>,
+    ) -> Result<SST, Syntax> {
+        let mut sst_fields = Vec::with_capacity(fields.len());
+        for (k, val) in fields {
+            sst_fields.push((k, self.walk(val)?));
+        }
+        Ok(SST::Base(Base::NominalRecord(name, sst_fields)))
+    }
+
+    #[inline(never)]
+    fn hoist_nominal_record_update(
+        &mut self,
+        name: String,
+        base: Spanned<CST>,
+        fields: Vec<(String, Spanned<CST>)>,
+    ) -> Result<SST, Syntax> {
+        let sst_base = self.walk(base)?;
+        let mut sst_fields = Vec::with_capacity(fields.len());
+        for (k, val) in fields {
+            sst_fields.push((k, self.walk(val)?));
+        }
+        Ok(SST::Base(Base::NominalRecordUpdate(
+            name,
+            Box::new(sst_base),
+            sst_fields,
+        )))
+    }
+
+    #[inline(never)]
+    fn hoist_field(&mut self, rec: Spanned<CST>, name: String) -> Result<SST, Syntax> {
+        Ok(SST::Base(Base::field(self.walk(rec)?, name)))
+    }
+
+    #[inline(never)]
+    fn hoist_unary_op(
+        &mut self,
+        op: crate::construct::tree::UnaryOp,
+        expr: Spanned<CST>,
+    ) -> Result<SST, Syntax> {
+        Ok(SST::Base(Base::unary_op(op, self.walk(expr)?)))
+    }
+
+    #[inline(never)]
+    fn hoist_type_ascribe(
+        &mut self,
+        expr: Spanned<CST>,
+        ty: Spanned<crate::construct::tree::TypeExpr>,
+    ) -> Result<SST, Syntax> {
+        Ok(SST::Base(Base::TypeAscribe(Box::new(self.walk(expr)?), ty)))
+    }
+
+    #[inline(never)]
+    fn hoist_raise(&mut self, expr: Spanned<CST>) -> Result<SST, Syntax> {
+        Ok(SST::Base(Base::Raise(Box::new(self.walk(expr)?))))
+    }
+
+    #[inline(never)]
+    fn hoist_warn(&mut self, expr: Spanned<CST>) -> Result<SST, Syntax> {
+        Ok(SST::Base(Base::Warn(Box::new(self.walk(expr)?))))
     }
 
     #[inline(never)]

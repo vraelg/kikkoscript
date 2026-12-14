@@ -25,10 +25,10 @@ fn std_json_parses_escapes_nested_structures_pretty_prints_and_caps_depth() {
 use std.json.{parse, stringify, stringify-pretty, get-field, get-in, get-index, as-string, as-num, as-bool}
 
 raw = "{\"name\":\"Kikko\\nScript\",\"ok\":true,\"count\":42,\"tags\":[\"ml\",\"effects\"],\"nested\":{\"rev\":\"deadbeef\"},\"empty\":null}"
-doc = match parse raw {
+doc = match parse raw do
     | Ok j  -> j
     | Err e -> raise (Parse-Fail e)
-}
+end
 
 name = get-field "name" doc |> option-and-then as-string |> option-or ""
 ok = get-field "ok" doc |> option-and-then as-bool |> option-or False
@@ -38,10 +38,10 @@ bad-idx = get-field "tags" doc |> option-and-then (get-index 9) |> is-none
 rev = get-in ["nested", "rev"] doc |> option-and-then as-string |> option-or ""
 miss = get-in ["nested", "absent", "deep"] doc |> is-none
 digest-ok = sha256-hex (bytes-from-list [0xff, 0x00, 0xfe, 0x01]) == bytes-to-hex (sha256-bytes (bytes-from-list [0xff, 0x00, 0xfe, 0x01]))
-roundtrip = match parse (stringify-pretty doc) {
+roundtrip = match parse (stringify-pretty doc) do
     | Ok j2 -> stringify j2 == stringify doc
     | Err _ -> False
-}
+end
 ((name, ok, n, roundtrip), (tag1, bad-idx, rev, miss and digest-ok))
 "#;
     let out: ((String, bool, f64, bool), (String, bool, String, bool)) =
@@ -58,10 +58,10 @@ roundtrip = match parse (stringify-pretty doc) {
     let trailing: Result<String, String> = Host::sandbox(500_000)
         .eval_str_as(
             r#"
-match std.json.parse "123 extra" {
+match std.json.parse "123 extra" do
     | Ok _  -> Ok "bad"
     | Err e -> Err e
-}
+end
 "#,
         )
         .unwrap();
@@ -72,10 +72,10 @@ match std.json.parse "123 extra" {
         .with_value("deep", deep_json)
         .eval_str_as(
             r#"
-match std.json.parse deep {
+match std.json.parse deep do
     | Ok _  -> Ok "bad"
     | Err e -> Err e
-}
+end
 "#,
         )
         .unwrap();

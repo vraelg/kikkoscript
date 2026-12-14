@@ -29,26 +29,26 @@ fn hybrid_b_explicit_unions_host_and_session_integration() {
     let union_prog = r#"
 type Fact-Val = Int | String | Bool
 
-normalize = (v: Fact-Val) -> match v {
+normalize = (v :: Fact-Val) -> match v do
     | True  -> "true"
     | False -> "false"
     | n if is-int n -> to-string n
     | s if is-string s -> s
-}
+end
 
-facts: Map String Fact-Val = map-from [("port", 443), ("host", "kikko.local"), ("tls", True)]
-host-str = match map-get "host" facts {
+facts :: Map String Fact-Val = map-from [("port", 443), ("host", "kikko.local"), ("tls", True)]
+host-str = match map-get "host" facts do
     | Some v -> normalize v
     | None   -> ""
-}
-port-str = match map-get "port" facts {
+end
+port-str = match map-get "port" facts do
     | Some v -> normalize v
     | None   -> ""
-}
-tls-str = match map-get "tls" facts {
+end
+tls-str = match map-get "tls" facts do
     | Some v -> normalize v
     | None   -> ""
-}
+end
 (host-str, port-str, tls-str)
 "#;
 
@@ -71,7 +71,7 @@ tls-str = match map-get "tls" facts {
 
     let mut session = Session::with_prelude().expect("prelude session");
     session
-        .eval_str("pick: (Bool -> Int | String) = f -> if f then 42 else \"ok\"")
+        .eval_str("pick :: (Bool -> Int | String) = f -> if f then 42 else \"ok\"")
         .expect("session eval");
     let inferred = session
         .type_of("pick")
@@ -82,7 +82,7 @@ tls-str = match map-get "tls" facts {
 #[test]
 fn hybrid_b_soundness_rejects_unnarrowed_operations_and_incomplete_matches() {
     let bad_arith = r#"
-pick: (Bool -> Int | String) = flag -> if flag then 42 else "oops"
+pick :: (Bool -> Int | String) = flag -> if flag then 42 else "oops"
 pick True + 1
 "#;
     assert!(
@@ -91,10 +91,10 @@ pick True + 1
     );
 
     let non_exhaustive = r#"
-fmt-val = (x: Int | String | Bool) -> match x {
+fmt-val = (x :: Int | String | Bool) -> match x do
     | n if is-int n    -> to-string n
     | s if is-string s -> s
-}
+end
 fmt-val 1
 "#;
     let err = typecheck_with_prelude(src(non_exhaustive))
@@ -117,10 +117,10 @@ fn castagna_subtraction_soundness_on_refutable_unit_nested_unions_and_multi_stru
     // 1. Soundness: `Pattern::Lit(Unit)` inside a tuple is REFUTABLE when the
     //    slot type is `Int | ()`, so `((), b)` must NOT subtract `(Int | (), Int)`.
     let bad_unit_tuple = r#"
-f = (x: (Int | (), Int) | String) -> match x {
+f = (x :: (Int | (), Int) | String) -> match x do
     | ((), b) -> b
     | s if is-string s -> str-len s
-}
+end
 f (42, 7)
 "#;
     assert!(
@@ -131,11 +131,11 @@ f (42, 7)
     // 2. Soundness: `[(), .._]` is REFUTABLE on `[Int | ()]`, so `[]` + `[(), .._]`
     //    must NOT falsely mark `[Int | ()]` exhaustive.
     let bad_unit_list = r#"
-f = (x: [Int | ()] | String) -> match x {
+f = (x :: [Int | ()] | String) -> match x do
     | [] -> 0
     | [(), .._] -> 1
     | s if is-string s -> str-len s
-}
+end
 f [42]
 "#;
     assert!(
@@ -147,11 +147,11 @@ f [42]
     //    must NOT falsely cover `Option (Int | ())`.
     let bad_unit_adt = r#"
 type Maybe a = | Just a | Nothing
-f = (x: Maybe (Int | ()) | String) -> match x {
+f = (x :: Maybe (Int | ()) | String) -> match x do
     | Just () -> 1
     | Nothing -> 0
     | s if is-string s -> str-len s
-}
+end
 f (Just 42)
 "#;
     assert!(
@@ -159,26 +159,29 @@ f (Just 42)
         "refutable unit ADT payload must not falsely cover Maybe (Int | ())"
     );
 
-    // 4. Expressiveness & soundness: disjoint structural records `{ a: Int } | { b: String }`
+    // 4. Expressiveness & soundness: disjoint structural records `{ a :: Int } | { b :: String }`
     //    and multi-member structural tuples `(Int, Int) | (Int, String)` match cleanly.
     let multi_struct = r#"
-handle-rec = (x: { a: Int } | { b: String }) -> match x {
-    | { a } -> a + 1
-    | { b } -> str-len b
-}
+record Rec-A = { a :: Int }
+record Rec-B = { b :: String }
 
-handle-tup = (x: (Int, Int) | (Int, String)) -> match x {
+handle-rec = (x :: { a :: Int } | { b :: String }) -> match x do
+    | Rec-A { a } -> a + 1
+    | Rec-B { b } -> str-len b
+end
+
+handle-tup = (x :: (Int, Int) | (Int, String)) -> match x do
     | (a, b) -> if is-int b then a + b else a + str-len b
-}
+end
 
-handle-list = (x: [Int] | [String]) -> match x {
+handle-list = (x :: [Int] | [String]) -> match x do
     | [] -> 0
     | [h, .._] -> if is-int h then h else str-len h
-}
+end
 
 (
-    handle-rec { a: 41 },
-    handle-rec { b: "kikko" },
+    handle-rec (Rec-A { a = 41 }),
+    handle-rec (Rec-B { b = "kikko" }),
     handle-tup (10, 32),
     handle-tup (10, "hi"),
     handle-list [7, 8],
@@ -207,27 +210,34 @@ fn hybrid_b_kikko_nixos_config_and_heterogeneous_collections() {
     let nix_pipeline = r#"
 type Option-Val = Int | String | Bool | [String]
 
-base-service = {
-    name: "kikko-sandbox",
-    port: 8443,
-    tls: True,
-    allowed-hosts: ["127.0.0.1", "::1"],
+record Service-Cfg = {
+    name :: String,
+    port :: Int,
+    tls :: Bool,
+    allowed-hosts :: [String],
 }
 
-as-map: Map String Option-Val = record-to-map base-service
+base-service = Service-Cfg {
+    name = "kikko-sandbox",
+    port = 8443,
+    tls = True,
+    allowed-hosts = ["127.0.0.1", "::1"],
+}
 
-render-opt = (v: Option-Val) -> match v {
+as-map :: Map String Option-Val = record-to-map base-service
+
+render-opt = (v :: Option-Val) -> match v do
     | True  -> "true"
     | False -> "false"
     | [..items] -> str-join "," items
     | n if is-int n -> to-string n
     | s if is-string s -> s
-}
+end
 
-rendered = match map-get "allowed-hosts" as-map {
+rendered = match map-get "allowed-hosts" as-map do
     | Some v -> render-opt v
     | None   -> ""
-}
+end
 rendered
 "#;
     let ty = typecheck_with_prelude(src(nix_pipeline))
@@ -246,12 +256,12 @@ fn unified_maranget_nested_union_exhaustiveness_variance_regex_and_handle_soundn
     //    `(True, True)`, `(True, False)`, `(False, _)` fully covers `(Bool, Bool)`,
     //    narrowing the final bare binder `s` to `String` without needing `is-string`.
     let nested_cross_product = r#"
-f = (x: (Bool, Bool) | String) -> match x {
+f = (x :: (Bool, Bool) | String) -> match x do
     | (True, True)  -> "tt"
     | (True, False) -> "tf"
     | (False, _)    -> "f"
     | s             -> "str:" + s
-}
+end
 (f (True, True), f (True, False), f (False, True), f "hi")
 "#;
     let ty = typecheck_with_prelude(src(nested_cross_product))
@@ -270,11 +280,11 @@ f = (x: (Bool, Bool) | String) -> match x {
 
     // 2. Missing `(True, False)` in `(Bool, Bool) | String` produces concrete witness.
     let missing_pair = r#"
-f = (x: (Bool, Bool) | String) -> match x {
+f = (x :: (Bool, Bool) | String) -> match x do
     | (True, True) -> "tt"
     | (False, _)   -> "f"
     | s if is-string s -> s
-}
+end
 f (True, False)
 "#;
     let err = typecheck_with_prelude(src(missing_pair)).unwrap_err();
@@ -289,18 +299,18 @@ f (True, False)
     let nested_adt_and_tuple = r#"
 type Maybe a = | Just a | Nothing
 
-g = (x: Maybe (Bool | ()) | String) -> match x {
+g = (x :: Maybe (Bool | ()) | String) -> match x do
     | Just True  -> 1
     | Just False -> 2
     | Just ()    -> 3
     | Nothing    -> 4
     | s          -> str-len s
-}
+end
 
-h = (p: (Int | (), Int)) -> match p {
+h = (p :: (Int | (), Int)) -> match p do
     | ((), b) -> b
     | (n, b)  -> if is-int n then n + b else b
-}
+end
 
 (g (Just True), g (Just ()), g Nothing, g "kikko", h ((), 7), h (35, 7))
 "#;
@@ -324,12 +334,12 @@ h = (p: (Int | (), Int)) -> match p {
 
     // 4. Unreachable `is-bool` guard after `True` + `False` must be caught.
     let dead_guard = r#"
-f = (x: Bool | Int) -> match x {
+f = (x :: Bool | Int) -> match x do
     | True -> 1
     | False -> 2
     | b if is-bool b -> 3
     | n if is-int n -> n
-}
+end
 f True
 "#;
     assert!(
@@ -341,9 +351,9 @@ f True
     //    invariant `Endo` MUST stay invariant, covariant `Box` MAY widen.
     let unsound_sink = r#"
 type Sink a = | Sink (a -> Int)
-f: Sink Int = Sink (n -> n + 1)
-g: Sink (Int | String) = f
-match g { | Sink h -> h "boom" }
+f :: Sink Int = Sink (n -> n + 1)
+g :: Sink (Int | String) = f
+match g do | Sink h -> h "boom" end
 "#;
     assert!(
         typecheck_with_prelude(src(unsound_sink)).is_err(),
@@ -352,9 +362,9 @@ match g { | Sink h -> h "boom" }
 
     let sound_sink = r#"
 type Sink a = | Sink (a -> Int)
-f: Sink (Int | String) = Sink (x -> if is-int x then x + 1 else str-len x)
-g: Sink Int = f
-match g { | Sink h -> h 41 }
+f :: Sink (Int | String) = Sink (x -> if is-int x then x + 1 else str-len x)
+g :: Sink Int = f
+match g do | Sink h -> h 41 end
 "#;
     assert_eq!(
         typecheck_with_prelude(src(sound_sink))
@@ -366,8 +376,8 @@ match g { | Sink h -> h 41 }
 
     let unsound_endo = r#"
 type Endo a = | Endo (a -> a)
-e: Endo Int = Endo (n -> n + 1)
-bad: Endo (Int | String) = e
+e :: Endo Int = Endo (n -> n + 1)
+bad :: Endo (Int | String) = e
 bad
 "#;
     assert!(
@@ -377,9 +387,9 @@ bad
 
     let sound_box = r#"
 type Box a = | Box a
-b: Box Int = Box 42
-w: Box (Int | String) = b
-match w { | Box v -> if is-int v then v else str-len v }
+b :: Box Int = Box 42
+w :: Box (Int | String) = b
+match w do | Box v -> if is-int v then v else str-len v end
 "#;
     assert_eq!(
         typecheck_with_prelude(src(sound_box))
@@ -390,10 +400,10 @@ match w { | Box v -> if is-int v then v else str-len v }
 
     // 6. Regex literal in `match` must NEVER be treated as exhaustive wildcard.
     let non_exhaustive_regex = r#"
-f = (r: Regex) -> match r {
-    | rx{'foo'} -> 1
-}
-f rx{'bar'}
+f = (r :: Regex) -> match r do
+    | /'foo'/ -> 1
+end
+f /'bar'/
 "#;
     assert!(
         typecheck_with_prelude(src(non_exhaustive_regex)).is_err(),
@@ -402,11 +412,11 @@ f rx{'bar'}
 
     // 7. Refutable `| raise () -> ...` arm MUST NOT discharge `raise Div-Zero`.
     let refutable_cond_handle = r#"
-handle {
+handle do
     raise (Div-Zero 1)
-} with {
+end with do
     | raise () -> 0
-}
+end
 "#;
     let inferred = typecheck_with_prelude(src(refutable_cond_handle))
         .expect("refutable `raise ()` handle still typechecks with residual condition");
@@ -428,18 +438,18 @@ fn effect_row_polymorphism_challenge_scenarios() {
 effect Ask
 effect Write
 
-pure-inc: (Int -> Int / {}) = x -> x + 1
-pure-alt: (Int -> Int / <>) = x -> x + 2
-run-pure = (f: (() -> Int / {})) -> f ()
+pure-inc :: (Int -> Int / {}) = x -> x + 1
+pure-alt :: (Int -> Int / <>) = x -> x + 2
+run-pure = (f :: (() -> Int / {})) -> f ()
 
 ; Calling pure `/ {}` functions inside effectful blocks succeeds covariantly:
-with-ask = () -> {
+with-ask = () -> do
     a = Ask ()
-    pure-inc a + pure-alt 0 + run-pure (do { 10 })
-}
-handle (with-ask ()) with k {
+    pure-inc a + pure-alt 0 + run-pure (-> 10)
+end
+handle (with-ask ()) with k do
     | Ask () -> k.resume 29
-}
+end
 "#;
     let inferred_pure = typecheck_with_prelude(src(closed_pure_ok))
         .expect("closed-pure `/ {}` and `/ <>` annotations must typecheck");
@@ -450,7 +460,10 @@ handle (with-ask ()) with k {
     // Rejects effectful body annotated `/ {}`:
     let impure_body_rejected = r#"
 effect Ask
-bad: (Int -> Int / {}) = x -> { Ask (); x }
+bad :: (Int -> Int / {}) = x -> do
+    Ask ()
+    x
+end
 bad 1
 "#;
     assert!(
@@ -461,35 +474,35 @@ bad 1
     // Rejects passing effectful callback where `/ {}` is required:
     let impure_arg_rejected = r#"
 effect Ask
-run-pure = (f: (() -> Int / {})) -> f ()
-run-pure (do { Ask () })
+run-pure = (f :: (() -> Int / {})) -> f ()
+run-pure (-> Ask ())
 "#;
     assert!(
         typecheck_with_prelude(src(impure_arg_rejected)).is_err(),
         "effectful callback passed to `/ {{}}` parameter must be rejected statically"
     );
 
-    // Exact `/ <Ask>` accepts pure `() -> 42` AND `() -> Ask ()`, rejects `() -> { Ask (); Write "x" }`:
+    // Exact `/ <Ask>` accepts pure `() -> 42` AND `() -> Ask ()`, rejects `() -> do Ask (); Write "x" end`:
     let exact_vs_open = r#"
 effect Ask
 effect Write
 
-only-ask = (f: (() -> Int / <Ask>)) -> handle (f ()) with k {
+only-ask = (f :: (() -> Int / <Ask>)) -> handle (f ()) with k do
     | Ask () -> k.resume 10
-}
-open-ask = (f: (() -> Int / <Ask | e>)) -> handle (f ()) with k {
+end
+open-ask = (f :: (() -> Int / <Ask | e>)) -> handle (f ()) with k do
     | Ask () -> k.resume 20
-}
+end
 
-pure-cb: (() -> Int / {}) = () -> 1
+pure-cb :: (() -> Int / {}) = () -> 1
 a = only-ask pure-cb
-b = only-ask (do { Ask () })
-c = handle (open-ask (do {
+b = only-ask (-> Ask ())
+c = handle (open-ask (-> do
     Write "hi"
     Ask ()
-})) with k {
+end)) with k do
     | Write _ -> k.resume ()
-}
+end
 a + b + c
 "#;
     let inferred_exact = typecheck_with_prelude(src(exact_vs_open))
@@ -500,13 +513,13 @@ a + b + c
     let exact_rejects_extra = r#"
 effect Ask
 effect Write
-only-ask = (f: (() -> Int / <Ask>)) -> handle (f ()) with k {
+only-ask = (f :: (() -> Int / <Ask>)) -> handle (f ()) with k do
     | Ask () -> k.resume 10
-}
-only-ask (do {
+end
+only-ask (-> do
     Write "extra"
     Ask ()
-})
+end)
 "#;
     assert!(
         typecheck_with_prelude(src(exact_rejects_extra)).is_err(),
@@ -516,10 +529,10 @@ only-ask (do {
     // Shared named row variable `(((Int -> Int / e), Int) -> Int / e)`:
     let named_row_var = r#"
 effect Ask
-apply-eff: (((Int -> Int / e), Int) -> Int / e) = (f, x) -> f x
-handle (apply-eff (n -> n + Ask (), 20)) with k {
+apply-eff :: (((Int -> Int / e), Int) -> Int / e) = (f, x) -> f x
+handle (apply-eff (n -> n + Ask (), 20)) with k do
     | Ask () -> k.resume 22
-}
+end
 "#;
     let inferred_named = typecheck_with_prelude(src(named_row_var))
         .expect("named effect row variable `/ e` must typecheck");
@@ -533,16 +546,16 @@ handle (apply-eff (n -> n + Ask (), 20)) with k {
 effect Eff-A
 effect Eff-B
 
-use-pair = (a: (() -> Int / <Eff-A>), b: (() -> Int / <Eff-B>)) -> {
-    _callbacks: [() -> Int / <Eff-A, Eff-B>] = [a, b]
+use-pair = (a :: (() -> Int / <Eff-A>), b :: (() -> Int / <Eff-B>)) -> do
+    _callbacks :: [() -> Int / <Eff-A, Eff-B>] = [a, b]
     a ()
-}
+end
 
-handle {
-    use-pair (do { Eff-A () }, do { Eff-B () })
-} with k {
+handle do
+    use-pair (-> Eff-A (), -> Eff-B ())
+end with k do
     | Eff-A () -> k.resume 42
-}
+end
 "#;
     let inferred_isolated = typecheck_with_prelude(src(no_monomorphic_pollution))
         .expect("covariant list placement must not pollute `a` with `Eff-B`");
@@ -559,18 +572,18 @@ handle {
 effect Eff-A
 effect Eff-B
 
-f-a = do { Eff-A () }
-f-b = do { Eff-B () }
+f-a = -> Eff-A ()
+f-b = -> Eff-B ()
 
 callbacks = [f-a, f-b]
-handle {
-    match callbacks {
+handle do
+    match callbacks do
         | [first-cb, .._] -> first-cb ()
         | [] -> 0
-    }
-} with k {
+    end
+end with k do
     | Eff-A () -> k.resume 42
-}
+end
 "#;
     let inferred = typecheck_with_prelude(src(list_element_union))
         .expect("list of heterogeneous effectful closures checks with unified row");
@@ -582,7 +595,7 @@ handle {
     assert_eq!(host.eval_str(list_element_union).unwrap(), Data::Integer(42));
 
     // 3. Challenge 2 FIXED (BOTH closed exact AND open polymorphic union backtracking):
-    //    Checking `cb: Cb-B` against `u: Cb-A | Cb-B` rolls back branch 1 cleanly
+    //    Checking `cb :: Cb-B` against `u :: Cb-A | Cb-B` rolls back branch 1 cleanly
     //    and matches `Cb-B` with ZERO phantom `Eff-A` pollution.
     let closed_union_no_conflation = r#"
 effect Eff-A
@@ -591,16 +604,16 @@ effect Eff-B
 type Cb-A = () -> Int / <Eff-A>
 type Cb-B = () -> Int / <Eff-B>
 
-use-cb = (cb: Cb-B) -> {
-    u: Cb-A | Cb-B = cb
+use-cb = (cb :: Cb-B) -> do
+    u :: Cb-A | Cb-B = cb
     cb ()
-}
+end
 
-handle {
-    use-cb (do { Eff-B () })
-} with k {
+handle do
+    use-cb (-> Eff-B ())
+end with k do
     | Eff-B () -> k.resume 7
-}
+end
 "#;
     let inferred_closed_u = typecheck_with_prelude(src(closed_union_no_conflation))
         .expect("exact closed effect union must check cleanly");
@@ -618,16 +631,16 @@ effect Eff-B
 type Open-A = () -> Int / <Eff-A | e>
 type Open-B = () -> Int / <Eff-B | e>
 
-use-open = (cb: Open-B) -> {
-    u: Open-A | Open-B = cb
+use-open = (cb :: Open-B) -> do
+    u :: Open-A | Open-B = cb
     cb ()
-}
+end
 
-handle {
-    use-open (do { Eff-B () })
-} with k {
+handle do
+    use-open (-> Eff-B ())
+end with k do
     | Eff-B () -> k.resume 9
-}
+end
 "#;
     let inferred_open_u = typecheck_with_prelude(src(open_union_no_conflation))
         .expect("open-row union with two-pass transactional backtracking must check cleanly");

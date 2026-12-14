@@ -344,10 +344,10 @@ fn labels_wildcards_and_fallible_match_pattern_matching() {
     // First-class label constructors, bare None, and ML-style `|` match arms
     let src_opt = r#"
 apply = f -> f 41
-unwrap_or = (opt, default) -> match opt {
+unwrap_or = (opt, default) -> match opt do
     | Some n -> n + 1
     | None   -> default
-}
+end
 
 (unwrap_or (apply Some, 0), unwrap_or (None, 99))
 "#;
@@ -360,14 +360,14 @@ unwrap_or = (opt, default) -> match opt {
 
     // Deep nested backtracking: verifies exact stack cleanup across failed tuple/label arms
     let src_nested = r#"
-classify = v -> match v {
+classify = v -> match v do
     Some (1, (2, x)) -> x + 100
     Some (1, (3, x)) -> x + 200
     Some (a, (_, b)) -> a + b
     Ok (Err msg)     -> msg
     (-1)             -> -10
     _                -> 0
-}
+end
 
 (
     classify (Some (1, (2, 5))),
@@ -396,10 +396,10 @@ classify = v -> match v {
     // and closures inside an arm capture the arm's shadowed binding cleanly.
     let src_scope = r#"
 x = 10
-make_getter = v -> match v {
-    | Some x -> () -> x * 2
-    | None   -> () -> x
-}
+make_getter = v -> match v do
+    | Some x -> -> x * 2
+    | None   -> -> x
+end
 
 g1 = make_getter (Some 7)
 g2 = make_getter None
@@ -425,14 +425,14 @@ g2 = make_getter None
     assert!(compile(Source::source("x = _")).is_err());
 
     // ML-style `|` bars allow unparenthesized negative literal patterns too
-    let src_bar_neg = "match (-1) {\n | -1 -> 100\n | _ -> 0\n}";
+    let src_bar_neg = "match (-1) do\n | -1 -> 100\n | _ -> 0\nend";
     assert_eq!(
         run(compile(Source::source(src_bar_neg)).unwrap()).unwrap(),
         Data::Integer(100)
     );
 
     // Non-exhaustive match raises a clean runtime Trace error
-    let src_fail = "match Some 1 { | None -> 0 }";
+    let src_fail = "match Some 1 do | None -> 0 end";
     let err = run(compile(Source::source(src_fail)).unwrap())
         .expect_err("non-exhaustive match must return Trace");
     assert!(err.to_string().contains("Non-exhaustive match"));
@@ -463,23 +463,23 @@ ys = [4, 5]
 
     // Recursive `sum`, `map`, and `filter` using `[head, ..tail]` patterns & spread construction
     let src_rec = r#"
-sum = xs -> match xs {
+sum = xs -> match xs do
     | []        -> 0
     | [x, ..ys] -> x + sum ys
-}
+end
 
-map = (f, xs) -> match xs {
+map = (f, xs) -> match xs do
     | []        -> []
     | [x, ..ys] -> [f x, ..(map (f, ys))]
-}
+end
 
-describe = xs -> match xs {
+describe = xs -> match xs do
     | []            -> "empty"
     | [x]           -> "one"
     | [1, 2]        -> "one-two"
     | [1, ..rest]   -> "starts-one"
     | [_, _, .._]   -> "many"
-}
+end
 
 doubled = map (x -> x * 2, [1, 2, 3, 4])
 (
@@ -544,43 +544,50 @@ doubled = map (x -> x * 2, [1, 2, 3, 4])
 
 #[test]
 fn records_field_access_and_structural_match() {
-    // Structural records, precedence (`k: 1 + 2`), multiline without/with commas,
-    // lambda fields, and `std/mod.kk`-style labeled records (`Spanned { item: ..., span: ... }`)
+    // Declared nominal records, precedence (`k = 1 + 2`), multiline without/with commas,
+    // lambda fields, and labeled nominal records (`Spanned (Span-Item { ... })`)
     let src = r#"
-point = { x: 1 + 2, y: 3 * 4 }
-ops = {
-    inc: n -> n + 1
-    scale: (k, n) -> k * n,
+record Point = { x :: Int, y :: Int }
+record Point-Extra = { x :: Int, y :: Int, extra :: Bool }
+record Only-X = { only_x :: Int }
+record Ops f g = { inc :: f, scale :: g }
+record Span-Range = { offset :: Int, length :: Int }
+record Span-Item a = { item :: a, span :: Span-Range }
+
+point = Point { x = 1 + 2, y = 3 * 4 }
+ops = Ops {
+    inc = n -> n + 1
+    scale = (k, n) -> k * n,
 }
 
-node = Spanned {
-    item: Block [
-        10,
-        20,
+node = Spanned (Span-Item {
+    item = Block [
+        10
+        20
     ]
-    span: {
-        offset: 0
-        length: 8,
+    span = Span-Range {
+        offset = 0
+        length = 8,
     }
-}
+})
 
-inspect = v -> match v {
-    | Spanned { item: Block [a, ..rest], span: { length: len } } -> (a, rest, len)
-    | { x: 0, y: y } -> (y, [], 0)
-    | { x: x, y: y } -> (x + y, [], 1)
+inspect = v -> match v do
+    | Spanned (Span-Item { item = Block [a, ..rest], span = Span-Range { length = len } }) -> (a, rest, len)
+    | Point { x = 0, y = y } -> (y, [], 0)
+    | Point { x = x, y = y } -> (x + y, [], 1)
     | _ -> (-1, [], -1)
-}
+end
 
-{ x: px, y: py } = point
+Point { x = px, y = py } = point
 (
     px,
     py,
     point.x + point.y,
     ops.inc (ops.scale (2, point.x)),
     inspect node,
-    inspect { x: 0, y: 7 },
-    inspect { x: 3, y: 4, extra: True },
-    inspect { only_x: 1 },
+    inspect (Point { x = 0, y = 7 }),
+    inspect (Point-Extra { x = 3, y = 4, extra = True }),
+    inspect (Only-X { only_x = 1 }),
     inspect 99,
 )
 "#;
@@ -606,7 +613,7 @@ inspect = v -> match v {
     );
 
     // Missing field & non-record field access produce clean runtime Trace errors
-    for bad in ["r = { a: 1 }\nr.missing", "42.x"] {
+    for bad in ["record R = { a :: Int }\nr = R { a = 1 }\nr.missing", "42.x"] {
         let closure = compile(Source::source(bad)).unwrap();
         assert!(run(closure).is_err(), "expected runtime Trace error for `{}`", bad);
     }
@@ -619,7 +626,7 @@ fn modules_isolation_mutual_recursion_and_functors() {
     let src = r#"
 x = 10
 
-math = mod {
+math = mod do
     x = 20
     y = x + 1
     count = 1
@@ -628,21 +635,21 @@ math = mod {
     cube = n -> n * square n
     even = n -> if n == 0 then True else odd (n - 1)
     odd  = n -> if n == 0 then False else even (n - 1)
-    derived = match x {
+    derived = match x do
         | secret -> secret * 2
-    }
-}
+    end
+end
 
-make_adder = base -> mod {
+make_adder = base -> mod do
     add = n -> n + base
     twice = n -> add (add n)
-}
+end
 
-outer = mod {
-    inner = mod {
+outer = mod do
+    inner = mod do
         value = x + 5
-    }
-}
+    end
+end
 
 add3 = make_adder 3
 add10 = make_adder 10
@@ -682,11 +689,11 @@ add10 = make_adder 10
 
     // Transient `match`-arm bindings inside `mod` must NOT leak into module exports
     let src_no_leak = r#"
-m = mod {
-    val = match 5 {
+m = mod do
+    val = match 5 do
         | secret -> secret + 1
-    }
-}
+    end
+end
 m.secret
 "#;
     let err = run(compile(Source::source(src_no_leak)).unwrap())
@@ -697,45 +704,45 @@ m.secret
 #[test]
 fn use_imports_named_aliased_wildcard_and_scoped() {
     let src = r#"
-math = mod {
+math = mod do
     pi = 3
     square = n -> n * n
-}
+end
 
-outer = mod {
-    inner = mod {
+outer = mod do
+    inner = mod do
         secret = 7
         bump = n -> n + secret
-    }
-}
+    end
+end
 
-reexport = mod {
+reexport = mod do
     use math.{..}
     quad = n -> square (square n)
-}
+end
 
 ; Wildcard import from re-exported module & nested submodule
 use reexport.{quad}
 use outer.inner.{..}
 
 ; Aliased import and single-item import
-use math.{square: sq}
+use math.{square as sq}
 use math.pi
 
 ; Function-scoped `use` must NOT clobber outer `square`
 square = n -> n + 100
-use_inside_fn = () -> {
+use_inside_fn = -> do
     use math.{square}
     square 4
-}
+end
 
 ; Explicit `use` also works on functor-returned runtime records
-make_adder = base -> mod {
+make_adder = base -> mod do
     add = n -> n + base
     twice = n -> add (add n)
-}
+end
 add5 = make_adder 5
-use add5.{add, twice: add_twice}
+use add5.{add, twice as add_twice}
 
 (
     quad 2,
@@ -766,10 +773,10 @@ use add5.{add, twice: add_twice}
 
     // Wildcard import of a module that exports an `effect`
     let src_eff = r#"
-io = mod {
+io = mod do
     effect Write
     say = msg -> Write msg
-}
+end
 use io.{..}
 Write "a"
 say "b"
@@ -785,7 +792,8 @@ say "b"
 
     // Wildcard import on a non-static runtime record returns a clear Syntax error
     let src_dyn_wildcard = r#"
-r = { a: 1, b: 2 }
+record Pair = { a :: Int, b :: Int }
+r = Pair { a = 1, b = 2 }
 use r.{..}
 a
 "#;
@@ -886,10 +894,10 @@ fn hygienic_token_tree_macros_expand_and_preserve_hygiene() {
     //    defining macro `defconst`, short-circuit `or_else`, variadic recursive `sum_all`,
     //    token inspection (`tok.item`), and RHS invocations after `=` and `->`.
     let src = r#"
-macro do_twice = [expr] -> Spanned {
-    item: Block [expr, expr]
-    span: expr.span,
-}
+macro do_twice = [expr] -> Spanned (Rec {
+    item = Block [expr, expr]
+    span = expr.span,
+})
 
 macro swap = [a, b] -> Block [
     [Iden "tmp", Op "=", a],
@@ -908,23 +916,23 @@ macro or_else = [a, b] -> Form [
     Iden "if", a, Iden "then", Lit True, Iden "else", b,
 ]
 
-macro sum_all = {
-    fold_add = xs -> match xs {
+macro sum_all = do
+    fold_add = xs -> match xs do
         | []        -> Lit 0
         | [x]       -> x
         | [x, ..ys] -> Form [x, Op "+", fold_add ys]
-    }
+    end
     xs -> fold_add xs
-}
+end
 
-macro iden_name = [tok] -> match tok.item {
+macro iden_name = [tok] -> match tok.item do
     | Iden name -> Ok (Lit name)
     | _         -> Err "expected an identifier"
-}
+end
 
 ; `do_twice` executes body twice
 counter = 0
-do_twice { counter = counter + 1 }
+do_twice do counter = counter + 1 end
 
 ; Hygiene test A: caller has `tmp`, macro introduces `tmp` -> caller's `tmp` untouched
 tmp = 100
@@ -996,10 +1004,10 @@ name_str = iden_name hello_world
 
     // Custom compile-time `Err` from a macro reports a clean Syntax error
     let src_err = r#"
-macro expect_iden = [tok] -> match tok.item {
+macro expect_iden = [tok] -> match tok.item do
     | Iden name -> Ok (Lit name)
     | _         -> Err "must pass an identifier"
-}
+end
 expect_iden 123
 "#;
     let err = compile(Source::source(src_err)).expect_err("macro Err must fail compile");
@@ -1019,11 +1027,11 @@ macro loop_forever = [] -> Form [Iden "loop_forever"]
 
     // Macros are pure: raising a runtime effect during expansion fails cleanly
     let src_impure = r#"
-macro impure = [] -> {
+macro impure = [] -> do
     effect Write
-    Write "side effect!"
+    Write "side effect"
     Lit 1
-}
+end
 (impure)
 "#;
     let impure_err = compile(Source::source(src_impure)).expect_err("impure macro must fail");
@@ -1031,10 +1039,10 @@ macro impure = [] -> {
 
     // Macros are lexically scoped to the block where they are declared
     let src_scoped = r#"
-inside = {
+inside = do
     macro only_here = [] -> Lit 7
     (only_here)
-}
+end
 (only_here)
 "#;
     assert!(
@@ -1083,11 +1091,11 @@ odd  = n -> if n == 0 then False else even (n - 1)
         // 3. Tier 2 returned out of a function (external owner keeps group alive, then drops cleanly)
         (
             r#"
-make_even = () -> {
+make_even = -> do
     even = n -> if n == 0 then True else odd (n - 1)
     odd  = n -> if n == 0 then False else even (n - 1)
     even
-}
+end
 e = make_even ()
 e 34
 "#,
@@ -1096,11 +1104,11 @@ e 34
         // 4. Tier 2 captured by an escaping child closure
         (
             r#"
-make_checker = k -> {
+make_checker = k -> do
     even = n -> if n == 0 then True else odd (n - 1)
     odd  = n -> if n == 0 then False else even (n - 1)
-    () -> even k
-}
+    -> even k
+end
 check = make_checker 18
 check ()
 "#,
@@ -1109,10 +1117,10 @@ check ()
         // 5. Direct self-recursion captured by a nested closure inside itself
         (
             r#"
-countdown = n -> {
-    step = () -> countdown (n - 1)
+countdown = n -> do
+    step = -> countdown (n - 1)
     if n == 0 then 0 else step ()
-}
+end
 countdown 25
 "#,
             Data::Integer(0),
@@ -1120,10 +1128,10 @@ countdown 25
         // 6. Mutual recursion exported from a parameterized module functor
         (
             r#"
-make_parity = () -> mod {
+make_parity = -> mod do
     even = n -> if n == 0 then True else odd (n - 1)
     odd  = n -> if n == 0 then False else even (n - 1)
-}
+end
 p = make_parity ()
 (p.even 10, p.odd 11)
 "#,
@@ -1157,11 +1165,11 @@ p = make_parity ()
 
     // 7. Also verify returning a live recursive closure keeps it alive until dropped.
     let src_live = r#"
-make_even = () -> {
+make_even = -> do
     even = n -> if n == 0 then True else odd (n - 1)
     odd  = n -> if n == 0 then False else even (n - 1)
     even
-}
+end
 make_even ()
 "#;
     let closure = compile(Source::source(src_live)).unwrap();
@@ -1211,11 +1219,11 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
 
     // 2. Grammar-dense token soup combining KikkoScript keywords, operators, and brackets
     let token_pool = prop::sample::select(vec![
-        "x", "y", "f", "Some", "None", "0", "1", "\"s\"", "_", "()",
-        "=", ":=", "->", "|", ":", ".", "..", ",", "+", "-", "*", "==",
+        "x", "y", "f", "Some", "None", "0", "1", "\"s\"", ":k", "_", "()",
+        "=", ":=", "->", "|", "::", ".", "..", ",", "+", "-", "*", "==",
         "mut", "if", "else", "match", "mod", "use", "effect", "handle", "restart",
-        "raise", "warn", "macro", "type",
-        "{", "}", "[", "]", "(", ")", "{ x = 1 }", "(x)", "[x]", "\n", ";",
+        "raise", "warn", "macro", "type", "record", "grammar", "do", "end",
+        "{", "}", "[", "]", "(", ")", "do x = 1 end", "(x)", "[x]", "\n", ";",
     ]);
     let program_strategy = prop::collection::vec(token_pool, 0..16)
         .prop_map(|parts| parts.join(" "));
@@ -1239,7 +1247,7 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
     // 3. Former compiler panic inputs must return clean `Err(Syntax)`, never panic
     for bad in [
         "(-)",
-        "x: Int",
+        "x :: Int",
         "a b = 1",
         "type Foo",
         "x = effect",
@@ -1247,7 +1255,7 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
         "warn",
         "restart",
         "restart 1",
-        "restart 1 {}",
+        "restart 1 do end",
         "mut",
         "mut x",
         "mut 1 = 2",
@@ -1262,7 +1270,7 @@ fn cross_file_and_module_macro_exports() {
     // 1. Inline `mod { ... }` exporting both macros and runtime functions,
     //    imported selectively, with aliases, and via wildcard `use m.{..}`.
     let src_inline = r#"
-helpers = mod {
+helpers = mod do
     macro when = [cond, body] -> Form [
         Iden "if", cond, Iden "then", body, Iden "else", Lit (),
     ]
@@ -1270,22 +1278,22 @@ helpers = mod {
         Iden "if", cond, Iden "then", Lit (), Iden "else", body,
     ]
     triple = n -> n * 3
-}
+end
 
-use helpers.{when, unless: if-not, triple}
+use helpers.{when, unless as if-not, triple}
 
 mut acc = 0
-when True { acc := acc + triple 5 }
-when False { acc := acc + 1000 }
-if-not False { acc := acc + 2 }
-if-not True { acc := acc + 1000 }
+when True do acc := acc + triple 5 end
+when False do acc := acc + 1000 end
+if-not False do acc := acc + 2 end
+if-not True do acc := acc + 1000 end
 
 ; Module alias + wildcard import brings both macros and runtime functions
 alias = helpers
-from-wildcard = {
+from-wildcard = do
     use alias.{..}
-    unless False { triple 4 }
-}
+    unless False do triple 4 end
+end
 
 (acc, from-wildcard)
 "#;
@@ -1321,13 +1329,13 @@ use ctrl.{when, or-else}
 
 macro add-ten = [expr] -> Form [expr, Op "+", Lit 10]
 
-bump-if = (flag, n) -> {
+bump-if = (flag, n) -> do
     mut out = n
-    when (or-else flag False) {
+    when (or-else flag False) do
         out := out + 1
-    }
+    end
     out
-}
+end
 "#,
             &PathBuf::from("src/logic.kk"),
         ),
@@ -1340,9 +1348,9 @@ use ctrl.{..}
 use logic.{add-ten, bump-if}
 
 mut total = add-ten (bump-if (True, 5))
-when (or-else False True) {
+when (or-else False True) do
     total := total + bump-if (False, 20)
-}
+end
 total
 "#,
             &PathBuf::from("src/main.kk"),
@@ -1371,21 +1379,20 @@ fn rounds_7_and_8_lexer_reader_hygiene_and_parser_control_heads() {
         radix_err
     );
     assert_eq!(
-        host.eval_str(r##" "a #{ "b #{ "c" }" }" "##).unwrap(),
+        host.eval_str(r##" "a ${ "b ${ "c" }" }" "##).unwrap(),
         Data::string("a b c")
     );
     assert_eq!(
         host.eval_str(r##"xQ = x -> x + 1
-"#{xQ(41)}""##).unwrap(),
+"${xQ(41)}""##).unwrap(),
         Data::string("42")
     );
-    // Patched Option A boundaries: mid-identifier `xq(41)` and kebab `my-q(41)` /
-    // `my-rx(41)` must NOT trigger lowercase Raku quotes, and uppercase `Q`/`QQ`/`Qr`
-    // are completely free for nominal `Title-Kebab` ADTs and constructors.
+    // Freed identifiers: `q`, `qq`, `qx`, `qqx`, `rx`, `xq`, `my-q`, and uppercase
+    // `Q` / `Qr` are all ordinary user identifiers / constructors in v2.
     assert_eq!(
         host.eval_str(r##"xq = x -> x + 1
 my-q = x -> x + 2
-"#{xq(41)}:#{my-q(40)}""##)
+"${xq(41)}:${my-q(40)}""##)
             .unwrap(),
         Data::string("42:42")
     );
@@ -1394,8 +1401,9 @@ my-q = x -> x + 2
             r#"
 type Q = | Q Int
 type Qr = | Qr String
-q: Int = 7
-(Q 41, Qr "ok", q, q{raw}, rx:a{ \d+ } |> (r -> match regex-match r "99" { | Some m -> m.text | None -> "" }))
+q :: Int = 7
+rx = /:a \d+/
+(Q 41, Qr "ok", q, 'raw', rx |> (r -> match regex-match r "99" do | Some m -> m.text | None -> "" end))
 "#
         )
         .unwrap(),
@@ -1408,27 +1416,27 @@ q: Int = 7
         ])
     );
 
-    // 3. Round 8 (#16): macro hygiene on typed bindings (`tmp: Int = ...`) and
+    // 3. Round 8 (#16): macro hygiene on typed bindings (`tmp :: Int = ...`) and
     //    `restart` / `handle` arm heads (`| Retry x -> ...`).
     let macro_hyg = r#"
-macro with-tmp = [expr] -> quote {
-    tmp: Int = $expr
+macro with-tmp = [expr] -> quote do
+    tmp :: Int = $expr
     tmp + 1
-}
-macro with-retry = [body] -> quote {
-    restart $body with {
+end
+macro with-retry = [body] -> quote do
+    restart $body with do
         | Retry v -> v
-    }
-}
+    end
+end
 tmp = 100
 a = with-tmp 41
-b = handle {
-    with-retry {
+b = handle do
+    with-retry do
         raise (Fail 7)
-    }
-} with k {
+    end
+end with k do
     | raise Fail n -> k.restart (Retry (n * 6))
-}
+end
 (tmp, a, b)
 "#;
     assert_eq!(
@@ -1436,16 +1444,17 @@ b = handle {
         Data::tuple(vec![Data::Integer(100), Data::Integer(42), Data::Integer(42)])
     );
 
-    // 4. Round 8 (#17): record literals in `match` and `if` heads + union `|` in match arm.
+    // 4. Round 8 (#17): nominal record literals in `match` and `if` heads + union `|` in match arm.
     let ctrl_heads = r#"
-r1 = match { x: 41 } {
-    | { x } -> x + 1
-}
-a = { x: 1 }
-r2 = if a == { x: 1 } then 10 else 20
-f = (v: Int | String) -> match v {
-    | x: Int | String -> if is-int x then x else str-len x
-}
+record Box-X = { x :: Int }
+r1 = match Box-X { x = 41 } do
+    | Box-X { x } -> x + 1
+end
+a = Box-X { x = 1 }
+r2 = if a == Box-X { x = 1 } then 10 else 20
+f = (v :: Int | String) -> match v do
+    | x :: Int | String -> if is-int x then x else str-len x
+end
 (r1, r2, f 7, f "hi")
 "#;
     assert_eq!(
@@ -1461,10 +1470,10 @@ f = (v: Int | String) -> match v {
     // 5. Round 8 (#18): decimal `1.0` inside `handle` pattern resolves to Float cleanly.
     let dec_handle = r#"
 effect Ask
-handle (Ask 1e0) with k {
+handle (Ask 1e0) with k do
     | Ask 1.0 -> k.resume 42
     | Ask _   -> k.resume 0
-}
+end
 "#;
     assert_eq!(host.eval_str(dec_handle).unwrap(), Data::Integer(42));
 }
@@ -1476,36 +1485,36 @@ fn quote_automatic_module_qualification_and_hygiene() {
     // 1. Inline module, nested module, aliased module, caller shadowing immunity,
     //    same-module self-invocation, and module-scoped `effect` auto-qualification.
     let src = r#"
-math-mac = mod {
+math-mac = mod do
     scale = n -> n * 2
     offset = 1
     effect Ask-Bias
 
-    macro affine = [e] -> quote {
+    macro affine = [e] -> quote do
         tmp = scale ($e)
         tmp + offset
-    }
+    end
 
-    macro ask-biased = [e] -> quote {
+    macro ask-biased = [e] -> quote do
         scale ($e) + Ask-Bias ()
-    }
+    end
 
     ; Same-module invocation stays unqualified (`scale` / `offset` directly in scope)
     inside = affine 5
-}
+end
 
-outer = mod {
-    inner = mod {
+outer = mod do
+    inner = mod do
         triple = x -> x * 3
-        macro trip-plus = [x] -> quote { triple ($x) + 1 }
-    }
-}
+        macro trip-plus = [x] -> quote do triple ($x) + 1 end
+    end
+end
 
 use math-mac.{affine, ask-biased}
 use outer.inner.{trip-plus}
 
 alias = math-mac
-use alias.{affine: aliased-affine}
+use alias.{affine as aliased-affine}
 
 ; Caller defines conflicting `scale`, `offset`, and `tmp` — macro MUST still call
 ; `math-mac.scale` and `math-mac.offset`, while caller's `$e` evaluates caller's `scale`
@@ -1517,9 +1526,9 @@ r1 = affine 20
 r2 = affine scale
 r3 = aliased-affine 10
 r4 = trip-plus 13
-r5 = handle (ask-biased 15) with k {
+r5 = handle (ask-biased 15) with k do
     | math-mac.Ask-Bias () -> k.resume 12
-}
+end
 
 (math-mac.inside, r1, r2, r3, r4, r5, tmp, offset)
 "#;
@@ -1546,7 +1555,7 @@ r5 = handle (ask-biased 15) with k {
         Source::new(
             r#"
 double-it = x -> x * 2
-macro wrap-double = [v] -> quote { double-it ($v) + 2 }
+macro wrap-double = [v] -> quote do double-it ($v) + 2 end
 "#,
             &PathBuf::from("src/utils.kk"),
         ),

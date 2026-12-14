@@ -4,7 +4,7 @@
 //! Generates hundreds of randomized programs spanning:
 //! 1. Union `match` exhaustiveness & Castagna structural subtraction across
 //!    flat and nested unions (`(Bool, Bool) | String`, `(Int | (), Bool)`,
-//!    `Maybe (Int | Bool) | String`, `{ a: Int } | { b: String }`, `[Int] | [String]`).
+//!    `Maybe (Int | Bool) | String`, `Rec-A | Rec-B`, `[Int] | [String]`).
 //! 2. Flow-sensitive occurrence narrowing (`is-*`, `not`, `and`) and `mut`
 //!    non-narrowing soundness.
 //! 3. Bidirectional containers (`[U]`, `(U, U)`, `Map String U`, `record-to-map`)
@@ -108,14 +108,14 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
             ],
         },
         Domain {
-            prelude: "",
-            ty: "{ a: Int } | { b: String }",
-            inhabitants: &["{ a: 10 }", "{ b: \"xyz\" }"],
+            prelude: "record Rec-A = { a :: Int }\nrecord Rec-B = { b :: String }\n",
+            ty: "Rec-A | Rec-B",
+            inhabitants: &["Rec-A { a = 10 }", "Rec-B { b = \"xyz\" }"],
             arm_pool: &[
-                "| { a } -> a + 1",
-                "| { b } -> str-len b",
-                "| { a: 0 } -> 0",
-                "| {} -> 1",
+                "| Rec-A { a } -> a + 1",
+                "| Rec-B { b } -> str-len b",
+                "| Rec-A { a = 0 } -> 0",
+                "| Rec-A { a, .. } -> a",
                 "| r if is-record r -> 5",
                 "| _ -> 99",
             ],
@@ -161,7 +161,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
                 .map(|v| format!("f ({})", v))
                 .collect();
             let src = format!(
-                "{}f = (x: {}) -> match x {{\n{}\n}}\n[{}]\n",
+                "{}f = (x :: {}) -> match x do\n{}\nend\n[{}]\n",
                 dom.prelude,
                 dom.ty,
                 chosen_arms.join("\n"),
@@ -242,12 +242,12 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
                 // Attempt to mutate `x` inside condition or body: if `mut`,
                 // occurrence narrowing MUST be disabled.
                 format!(
-                    "f = (init: {}) -> {{\n    mut x: {} = init\n    if {} then {} else {}\n}}\n",
+                    "f = (init :: {}) -> do\n    mut x :: {} = init\n    if {} then {} else {}\nend\n",
                     union_ty, union_ty, cond, then_e, else_e
                 )
             } else {
                 format!(
-                    "f = (x: {}) -> if {} then {} else {}\n",
+                    "f = (x :: {}) -> if {} then {} else {}\n",
                     union_ty, cond, then_e, else_e
                 )
             };
@@ -272,24 +272,24 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
 fn proptest_adt_variance_and_bidirectional_containers_soundness() {
     let strategy = (
         prop_oneof![
-            Just(("Box", "type Box a = | Box a\n", "Box 41", "match dst { | Box v -> to-string v }")),
+            Just(("Box", "type Box a = | Box a\n", "Box 41", "match dst do | Box v -> to-string v end")),
             Just((
                 "Sink",
                 "type Sink a = | Sink (a -> Int)\n",
                 "Sink (n -> n + 1)",
-                "match dst { | Sink g -> g \"boom\" }"
+                "match dst do | Sink g -> g \"boom\" end"
             )),
             Just((
                 "SinkWide",
                 "type Sink a = | Sink (a -> Int)\n",
                 "Sink (x -> if is-int x then x + 1 else str-len x)",
-                "match dst { | Sink g -> g 41 }"
+                "match dst do | Sink g -> g 41 end"
             )),
             Just((
                 "Endo",
                 "type Endo a = | Endo (a -> a)\n",
                 "Endo (n -> n + 1)",
-                "match dst { | Endo g -> g \"boom\" }"
+                "match dst do | Endo g -> g \"boom\" end"
             )),
         ],
         prop_oneof![
@@ -308,7 +308,7 @@ fn proptest_adt_variance_and_bidirectional_containers_soundness() {
         .run(&strategy, |((name, decl, ctor_expr, use_expr), (src_arg, dst_arg))| {
             let adt_name = if name == "SinkWide" { "Sink" } else { name };
             let src = format!(
-                "{}src: {} ({}) = {}\ndst: {} ({}) = src\n{}\n",
+                "{}src :: {} ({}) = {}\ndst :: {} ({}) = src\n{}\n",
                 decl, adt_name, src_arg, ctor_expr, adt_name, dst_arg, use_expr
             );
             if typecheck_with_prelude(Source::source(&src)).is_ok() {
@@ -346,12 +346,12 @@ fn proptest_effect_handle_discharge_soundness() {
         .run(&strategy, |(payload, arm_pat, is_condition)| {
             let src = if is_condition {
                 format!(
-                    "handle {{\n    raise ({})\n}} with {{\n    | raise {} -> 1\n}}\n",
+                    "handle do\n    raise ({})\nend with do\n    | raise {} -> 1\nend\n",
                     payload, arm_pat
                 )
             } else {
                 format!(
-                    "effect Ping\nhandle {{\n    Ping ({})\n}} with k {{\n    | Ping {} -> k.resume 1\n}}\n",
+                    "effect Ping\nhandle do\n    Ping ({})\nend with k do\n    | Ping {} -> k.resume 1\nend\n",
                     payload, arm_pat
                 )
             };
@@ -383,15 +383,16 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
     // Biased adversarial alphabet combining arbitrary Unicode with KikkoScript
     // interpolation, escape, quote, control, and POSIX shell metacharacters.
     let hostile_token = prop_oneof![
-        Just("#{raise (Pwned 1)}".to_string()),
-        Just("#{= 1 + 2 =}".to_string()),
-        Just("\\#{raise (Pwned 2)}".to_string()),
-        Just("\\\\#{raise (Pwned 3)}".to_string()),
-        Just("#{".to_string()),
+        Just("${raise (Pwned 1)}".to_string()),
+        Just("${= 1 + 2 =}".to_string()),
+        Just("\\${raise (Pwned 2)}".to_string()),
+        Just("\\\\${raise (Pwned 3)}".to_string()),
+        Just("${".to_string()),
         Just("}".to_string()),
         Just("\"".to_string()),
         Just("'".to_string()),
         Just("\\".to_string()),
+        Just("$".to_string()),
         Just("#".to_string()),
         Just("\n".to_string()),
         Just("\r".to_string()),
@@ -440,10 +441,10 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
             );
 
             // 2. Single-pass interpolation invariance: splicing a hostile
-            //    string variable into `"..."`, `qq{...}`, and `qq:to/END/` must
-            //    NEVER re-interpolate `#{...}` inside the runtime value.
+            //    string variable into `"..."`, `"""..."""`, and `""""...""""` must
+            //    NEVER re-interpolate `${...}` inside the runtime value.
             let splice_src = format!(
-                "v = {}\n(\n    \"A#{{v}}B\",\n    qq{{A#{{v}}B}},\n    qq:to/END/\n      A#{{v}}B\n      END\n)\n",
+                "v = {}\n(\n    \"A${{v}}B\",\n    \"\"\"\n      A${{v}}B\n      \"\"\",\n    \"\"\"\"\n      A${{v}}B\n      \"\"\"\"\n)\n",
                 lit
             );
             let expected = format!("A{}B", payload);
@@ -466,32 +467,35 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
                 payload
             );
 
-            // 3. `qqx{echo #{v}}` shell-quoting invariant: every spliced string
-            //    must be enclosed in single quotes with every interior `'`
-            //    escaped strictly as `'\''`.
-            let shell_src = format!("v = {}\nqqx{{echo #{{v}}}}\n", lit);
-            let mut captured_cmd = String::new();
+            // 3. Shell-free backtick `` `echo ${v}` `` argv-isolation invariant:
+            //    every spliced string occupies a single exact `argv` slot in
+            //    `Exec-Proc` with zero shell parsing or word splitting.
+            let proc_src = format!("v = {}\n`echo ${{v}}`\n", lit);
+            let mut captured_argv: Vec<String> = Vec::new();
             {
-                let mut sh_host = Host::sandbox(50_000)
-                    .on_effect::<kikkoscript::kernel::ExecShell, String, _>(|cmd| {
-                        captured_cmd = cmd.0;
-                        Ok(String::new())
-                    });
+                let mut sh_host = Host::sandbox(50_000).on_effect::<
+                    kikkoscript::kernel::ExecProc,
+                    Result<kikkoscript::kernel::ProcOutput, kikkoscript::kernel::ProcError>,
+                    _,
+                >(|req| {
+                    captured_argv = req.argv;
+                    Ok(Ok(kikkoscript::kernel::ProcOutput {
+                        stdout: kikkoscript::Bytes(Vec::new()),
+                        stderr: kikkoscript::Bytes(Vec::new()),
+                        exit_code: 0,
+                    }))
+                });
                 prop_assert!(
-                    sh_host.eval_str(&shell_src).is_ok(),
-                    "qqx shell-quote eval failed for {:?}",
+                    sh_host.eval_str(&proc_src).is_ok(),
+                    "backtick Exec-Proc eval failed for {:?}",
                     payload
                 );
             }
-            let expected_cmd = format!(
-                "echo '{}'",
-                payload.replace('\'', "'\\''")
-            );
-            prop_assert_eq!(captured_cmd, expected_cmd);
+            prop_assert_eq!(captured_argv, vec!["echo".to_string(), payload.clone()]);
 
             // 4. Nested interpolation with comments and inner strings containing
-            //    escaped hostile text must never prematurely close `#{...}`.
-            let nested_src = format!("\"X#{{ ; }}\n  \"{}\"\n}}Y\"", escape_kk_string(&payload));
+            //    escaped hostile text must never prematurely close `${...}`.
+            let nested_src = format!("\"X${{ ; }}\n  \"{}\"\n}}Y\"", escape_kk_string(&payload));
             let nested_val = host.eval_str(&nested_src);
             prop_assert_eq!(
                 nested_val.ok(),
@@ -503,7 +507,7 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
             // 5. Raku single-quoted `'...'` round-trip & interpolation nesting:
             //    escaping ONLY `\` -> `\\` and `'` -> `\'` must preserve every
             //    payload verbatim with zero interpolation, both standalone and
-            //    embedded inside `"X#{ '...' }Y"` and `"X#{= '...' =}Y"`.
+            //    embedded inside `"X${ '...' }Y"` and `"X${= '...' =}Y"`.
             let sq_body = payload.replace('\\', "\\\\").replace('\'', "\\'");
             let sq_src = format!("'{}'", sq_body);
             let sq_ty = typecheck_with_prelude(Source::source(&sq_src));
@@ -521,7 +525,7 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
                 payload
             );
             let sq_interp = format!(
-                "(\"X#{{ '{}' }}Y\", \"X#{{= '{}' =}}Y\")",
+                "(\"X${{ '{}' }}Y\", \"X${{= '{}' =}}Y\")",
                 sq_body, sq_body
             );
             let sq_interp_val = host.eval_str(&sq_interp);
@@ -816,17 +820,17 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
             // Property 1: Valid multi-dispatch definition compiles, passes CFG
             // verifier, checks every witness against its exact singleton output
             // type, and evaluates at runtime to those exact outputs.
-            let mut valid_src = format!("multi-fn: {} = x -> match x {{\n", sig);
+            let mut valid_src = format!("multi-fn :: {} = x -> match x do\n", sig);
             for (_, pat, _, out) in &arms {
                 valid_src.push_str(&format!("    | {} -> {}\n", pat, out));
             }
-            valid_src.push_str("}\n");
+            valid_src.push_str("end\n");
             let mut call_names = Vec::new();
             for (idx, (_, _, wit, out)) in arms.iter().enumerate() {
-                valid_src.push_str(&format!("r{}: {} = multi-fn {}\n", idx, out, wit));
+                valid_src.push_str(&format!("r{} :: {} = multi-fn {}\n", idx, out, wit));
                 call_names.push(format!("r{}", idx));
             }
-            valid_src.push_str(&format!("res: [String] = [{}]\nres\n", call_names.join(", ")));
+            valid_src.push_str(&format!("res :: [String] = [{}]\nres\n", call_names.join(", ")));
 
             let compiled = compile_with_prelude_checked(Source::source(&valid_src));
             prop_assert!(
@@ -847,7 +851,7 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
             // Property 2: Adversarial mutation of any arm MUST be rejected and
             // pinpoint that exact intersection arm (`Intersection arm (bad+1) of n`).
             let bad_idx = spec.mutate_arm % n;
-            let mut mutated_src = format!("multi-fn: {} = x -> match x {{\n", sig);
+            let mut mutated_src = format!("multi-fn :: {} = x -> match x do\n", sig);
             for (idx, (_, pat, _, out)) in arms.iter().enumerate() {
                 if idx == bad_idx {
                     if spec.delete_arm_mutation && bad_idx + 1 < n {
@@ -861,7 +865,7 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
                     mutated_src.push_str(&format!("    | {} -> {}\n", pat, out));
                 }
             }
-            mutated_src.push_str("}\n");
+            mutated_src.push_str("end\n");
 
             let mut_err = typecheck_with_prelude(Source::source(&mutated_src));
             prop_assert!(
@@ -882,11 +886,11 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
             );
 
             // Property 3: Out-of-domain call (`()`) MUST be rejected statically.
-            let mut bad_call_src = format!("multi-fn: {} = x -> match x {{\n", sig);
+            let mut bad_call_src = format!("multi-fn :: {} = x -> match x do\n", sig);
             for (_, pat, _, out) in &arms {
                 bad_call_src.push_str(&format!("    | {} -> {}\n", pat, out));
             }
-            bad_call_src.push_str("}\nmulti-fn ()\n");
+            bad_call_src.push_str("end\nmulti-fn ()\n");
             let dom_err = typecheck_with_prelude(Source::source(&bad_call_src));
             prop_assert!(
                 dom_err.is_err(),
@@ -940,9 +944,9 @@ fn proptest_mut_destructuring_concurrency_and_effects_soundness() {
             let mut total_swaps = 0usize;
             let mut expected_task_locals = Vec::with_capacity(tasks.len());
 
-            src.push_str("locals = scope (s -> {\n");
+            src.push_str("locals = scope (s -> do\n");
             for (idx, &(delta, yields, do_swap)) in tasks.iter().enumerate() {
-                src.push_str(&format!("    t{} = fork s do {{\n", idx));
+                src.push_str(&format!("    t{} = fork s (-> do\n", idx));
                 src.push_str("        defer (defers := defers + 1)\n");
                 src.push_str(&format!("        mut mine = {}\n", idx as i64));
                 src.push_str(&format!("        total := total + ({})\n", delta));
@@ -962,7 +966,7 @@ fn proptest_mut_destructuring_concurrency_and_effects_soundness() {
                     expected_total += bump;
                 }
                 src.push_str("        mine\n");
-                src.push_str("    }\n");
+                src.push_str("    end)\n");
                 expected_defers += 1;
                 expected_task_locals.push(mine);
             }
@@ -970,26 +974,26 @@ fn proptest_mut_destructuring_concurrency_and_effects_soundness() {
                 .map(|i| format!("await s t{}", i))
                 .collect();
             src.push_str(&format!("    [{}]\n", awaits.join(", ")));
-            src.push_str("})\n");
+            src.push_str("end)\n");
 
             if trigger_restart {
                 src.push_str(
                     r#"
-recovered = {
-    on-raise err {
-        | Needs-Patch n -> {
+recovered = do
+    on-raise err do
+        | Needs-Patch n -> do
             total := total + 100
             err.try-restart (Use-Value (n + 1)) 0
-        }
-    }
-    step = v -> {
-        on-restart {
+        end
+    end
+    step = v -> do
+        on-restart do
             | Use-Value fixed -> fixed
-        }
+        end
         raise (Needs-Patch v)
-    }
+    end
     step 7
-}
+end
 "#,
                 );
                 expected_total += 100;
@@ -1058,7 +1062,7 @@ fn proptest_pattern_aliases_field_sections_and_impl_for_soundness() {
                     _ => "'gamma'",
                 };
                 rec_lits.push(format!(
-                    "{{ active: {}, tag: {}, meta: {{ score: {}, pair: ({}, {}) }}, idx: {} }}",
+                    "Item {{ active = {}, tag = {}, meta = Meta {{ score = {}, pair = ({}, {}) }}, idx = {} }}",
                     if active { "True" } else { "False" },
                     tag,
                     score,
@@ -1086,25 +1090,28 @@ fn proptest_pattern_aliases_field_sections_and_impl_for_soundness() {
 
             let src = format!(
                 r#"
-macro read-score = [rec] -> quote {{ $rec.meta.score }}
-macro pick-scores = [xs] -> quote {{ map .meta.score $xs }}
+record Meta = {{ score :: Int, pair :: (Int, Int) }}
+record Item = {{ active :: Bool, tag :: String, meta :: Meta, idx :: Int }}
 
-trait Tag a = {{ tag-of: a -> String }}
+macro read-score = [rec] -> quote do $rec.meta.score end
+macro pick-scores = [xs] -> quote do map .meta.score $xs end
+
+trait Tag a = do tag-of :: a -> String end
 type Box a = | Box a
 
-impl Tag for Int {{
+impl Tag for Int do
     tag-of = n -> "I:" + to-string n
-}}
+end
 
-impl Tag for Box a where Tag a {{
-    tag-of = b -> match b {{
+impl Tag for Box a where Tag a do
+    tag-of = b -> match b do
         | Box inner -> "Box(" + tag-of inner + ")"
-    }}
-}}
+    end
+end
 
-impl Tag for [a] where Tag a {{
+impl Tag for [a] where Tag a do
     tag-of = xs -> "[" + str-join "," (map tag-of xs) + "]"
-}}
+end
 
 items = {list_expr}
 
@@ -1115,18 +1122,18 @@ scores-via-lam = active-items |> map (r -> r.meta.score)
 scores-via-mac = pick-scores active-items
 
 ; Whole-pattern `@` aliases across record, nested tuple, list, lambda, match, and mut
-describe = whole @ {{ meta: m @ {{ score, pair: p @ (s0, b0) }}, ..rest }} ->
+describe = whole @ Item {{ meta = m @ Meta {{ score, pair = p @ (s0, b0) }}, ..rest }} ->
     score + b0 + whole.meta.score + (if m.score == s0 and p == (s0, b0) and rest.idx >= 0 then 0 else 9999)
 
 weighted = active-items |> map describe |> sum
 
-first-score = match items {{
-    | all @ [head @ {{ meta: {{ score }}, .. }}, .._] -> {{
+first-score = match items do
+    | all @ [head @ Item {{ meta = Meta {{ score, .. }}, .. }}, .._] -> do
         m-score = read-score head
         if count all == count items and m-score == score then score else -9999
-    }}
+    end
     | [] -> 0
-}}
+end
 
 lo0 = {lo0}
 hi0 = {hi0}

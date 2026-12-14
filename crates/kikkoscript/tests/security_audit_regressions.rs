@@ -22,13 +22,13 @@ use kikkoscript::{
 #[test]
 fn single_item_unbraced_macro_import_auto_qualifies_module_helpers() {
     let src = r#"
-math-mac = mod {
+math-mac = mod do
     scale = n -> n * 2
-    macro doubled = [e] -> quote {
+    macro doubled = [e] -> quote do
         tmp = scale ($e)
         tmp + 1
-    }
-}
+    end
+end
 use math-mac.doubled
 scale = 20
 doubled scale
@@ -40,27 +40,27 @@ doubled scale
 #[test]
 fn raku_multi_sub_literal_dispatch_in_castagna_intersection() {
     let ok_src = r#"
-a: ([&] ('monday' -> True) ('tuesday' -> False) ('wednesday' -> True)) = day -> match day {
+a :: ([&] ('monday' -> True) ('tuesday' -> False) ('wednesday' -> True)) = day -> match day do
     | 'monday'    -> True
     | 'tuesday'   -> False
     | 'wednesday' -> True
-}
-m: True = a 'monday'
-t: False = a 'tuesday'
-w: True = a 'wednesday'
-d: 'monday' | 'wednesday' = 'monday'
-r: True = a d
+end
+m :: True = a 'monday'
+t :: False = a 'tuesday'
+w :: True = a 'wednesday'
+d :: 'monday' | 'wednesday' = 'monday'
+r :: True = a d
 (m, t, w, r)
 "#;
     let out: (bool, bool, bool, bool) = Host::sandbox(500_000).eval_str_as(ok_src).unwrap();
     assert_eq!(out, (true, false, true, true));
 
     let bad_src = r#"
-a: ([&] ('monday' -> True) ('tuesday' -> False) ('wednesday' -> True)) = day -> match day {
+a :: ([&] ('monday' -> True) ('tuesday' -> False) ('wednesday' -> True)) = day -> match day do
     | 'monday'    -> True
     | 'tuesday'   -> False
     | 'wednesday' -> True
-}
+end
 a 'thursday'
 "#;
     let err = typecheck_with_prelude(Source::source(bad_src)).unwrap_err();
@@ -80,10 +80,10 @@ fn c1_independent_deep_dag_ord_comparison_in_map_and_set_finishes_fast() {
 type Dag =
     | Leaf Int
     | Node (Dag, Dag)
-mk = n -> if n == 0 then Leaf 1 else {
+mk = n -> if n == 0 then Leaf 1 else do
     sub = mk (n - 1)
     Node (sub, sub)
-}
+end
 a = mk 35
 b = mk 35
 m = map-empty () |> map-assoc a 1 |> map-assoc b 2
@@ -100,7 +100,7 @@ fn c2_regex_replace_amplification_halts_at_memory_budget_and_ws_is_budgeted() {
 big = "abcdefghij"
 rep = big + big + big + big + big + big + big + big + big + big
 r1 = rep + rep + rep + rep + rep + rep + rep + rep + rep + rep
-regex-replace rx{""} r1 "01234567890123456789012345678901234567890123456789"
+regex-replace /""/ r1 "01234567890123456789012345678901234567890123456789"
 "#;
     let err = Host::sandbox(500_000)
         .with_memory_budget(8_192)
@@ -140,7 +140,7 @@ fn c3_exponential_type_alias_dag_dnf_intersection_and_clamp_levels_bounded() {
             p = i - 1
         ));
     }
-    src.push_str("f: (T18 -> Int) = _ -> 0\nf\n");
+    src.push_str("f :: (T18 -> Int) = _ -> 0\nf\n");
     let err = typecheck_with_prelude(Source::source(&src)).unwrap_err();
     assert!(
         err.to_string().contains("complexity limit"),
@@ -170,7 +170,7 @@ fn c3_exponential_type_alias_dag_dnf_intersection_and_clamp_levels_bounded() {
     // 3. `mut` binding holding a shared HM DAG must clamp levels fast without hanging.
     let dag_ty_src = r#"
 pair = x -> (x, x)
-f = x -> {
+f = x -> do
     a = pair x
     b = pair a
     c = pair b
@@ -185,7 +185,7 @@ f = x -> {
     m = pair l
     mut box = m
     box
-}
+end
 0
 "#;
     let out: i64 = Host::sandbox(500_000).eval_str_as(dag_ty_src).unwrap();
@@ -257,10 +257,10 @@ fn c5_deep_dag_debug_unhandled_condition_host_error_and_io_stay_bounded() {
 type Dag =
     | Leaf Int
     | Node (Dag, Dag)
-mk = n -> if n == 0 then Leaf 1 else {
+mk = n -> if n == 0 then Leaf 1 else do
     sub = mk (n - 1)
     Node (sub, sub)
-}
+end
 raise (Big-Dag (mk 40))
 "#;
     let err = Host::sandbox(500_000).eval_str(cond_src).unwrap_err();
@@ -300,12 +300,12 @@ raise (Big-Dag (mk 40))
 fn c6_lexer_unclosed_raku_interpolation_bomb_finishes_fast() {
     let mut bomb = String::new();
     for _ in 0..16 {
-        bomb.push_str("qq( #{ ");
+        bomb.push_str("\"\"\" ${ ");
     }
     let err = Host::sandbox(500_000).eval_str(&bomb).unwrap_err();
     assert!(
         matches!(err, HostError::Syntax(_)),
-        "expected clean syntax error on unclosed nested QQ interpolation, got: {:?}",
+        "expected clean syntax error on unclosed nested string interpolation, got: {:?}",
         err
     );
 }
@@ -313,18 +313,18 @@ fn c6_lexer_unclosed_raku_interpolation_bomb_finishes_fast() {
 #[test]
 fn h1_mutually_recursive_closures_inside_map_and_set_do_not_panic() {
     let src = r#"
-make-pair = () -> {
+make-pair = () -> do
     is-even = n -> if n == 0 then True else is-odd (n - 1)
     is-odd  = n -> if n == 0 then False else is-even (n - 1)
     m = map-empty () |> map-assoc "even" is-even |> map-assoc "odd" is-odd
     s = set-empty () |> set-conj is-even |> set-conj is-odd
     (m, set-count s)
-}
+end
 (m, sc) = make-pair ()
-f = match map-get "even" m {
+f = match map-get "even" m do
     | Some g -> g
     | None -> (_ -> False)
-}
+end
 (f 10, f 7, sc)
 "#;
     let out: (bool, bool, i64) = Host::sandbox(500_000).eval_str_as(src).unwrap();
@@ -422,8 +422,8 @@ fn h6_verifier_rejects_not_init_and_compiler_gen_handles_trait_impl() {
 
     // 2. compiler::gen must route through compile_cst so `trait`/`impl` never panics.
     let trait_src = r#"
-trait Showable a = { show: a -> String }
-impl Showable Int = { show = _ -> "int" }
+trait Showable a = do show :: a -> String end
+impl Showable for Int do show = _ -> "int" end
 show 42
 "#;
     let lambda = compiler::gen(Source::source(trait_src)).unwrap();
@@ -448,14 +448,14 @@ fn v1_fiber_drop_reclaims_unreachable_mut_closure_cycles_without_breaking_escapi
     let drops_direct = StdArc::new(AtomicUsize::new(0));
     {
         let src = r#"
-mut f = x -> {
+mut f = x -> do
     _ = sentinel
     x
-}
-f := x -> {
+end
+f := x -> do
     _ = sentinel
     f x
-}
+end
 42
 "#;
         let out: i64 = Host::sandbox(500_000)
@@ -474,22 +474,22 @@ f := x -> {
     let drops_mutual = StdArc::new(AtomicUsize::new(0));
     {
         let src = r#"
-mut a = () -> {
+mut a = () -> do
     _ = sentinel
     1
-}
-mut b = () -> {
+end
+mut b = () -> do
     _ = sentinel
     2
-}
-a := () -> {
+end
+a := () -> do
     _ = (sentinel, b)
     1
-}
-b := () -> {
+end
+b := () -> do
     _ = (sentinel, a)
     2
-}
+end
 99
 "#;
         let out: i64 = Host::sandbox(500_000)
@@ -511,10 +511,10 @@ b := () -> {
         .eval_str(
             r#"
 mut count = 0
-() -> {
+() -> do
     count := count + 1
     count
-}
+end
 "#,
         )
         .unwrap();
@@ -559,7 +559,7 @@ str-replace "a" "b" s4
 #[test]
 fn v1_host_with_macros_false_blocks_user_macros_while_allowing_prelude_macros() {
     let user_mac = r#"
-macro twice = [e] -> quote { $e + $e }
+macro twice = [e] -> quote do $e + $e end
 twice 21
 "#;
     let err = Host::sandbox(500_000)
@@ -573,7 +573,7 @@ twice 21
     );
 
     // Built-in prelude macros (`when`, `unless`) still work when `use_prelude` is true.
-    let prelude_mac = "mut x = 0\nwhen True { x := 42 }\nx";
+    let prelude_mac = "mut x = 0\nwhen True do x := 42 end\nx";
     let out: i64 = Host::sandbox(500_000)
         .with_macros(false)
         .eval_str_as(prelude_mac)
@@ -641,12 +641,14 @@ fn grammar_redteam_round_1_all_p0_p1_p2_regressions() {
     let cps_err = Host::sandbox(5_000_000)
         .eval_str(
             r#"
-g = { top: rx{ [ 'a' | 'b' ]+ } }
+grammar g do
+    regex top { [ 'a' | 'b' ]+ }
+end
 s = str-repeat 2000 "a"
-match grammar-parse-spans-opts { max-depth: 1024, max-steps: 5000000, max-bytes: 100000 } g "top" s {
+match grammar-parse-spans-opts (Grammar-Opts { max-depth = 1024, max-steps = 5000000, max-bytes = 100000 }) g "top" s do
     | Err e -> e.kind
     | Ok _  -> "ok"
-}
+end
 "#,
         )
         .unwrap();
@@ -657,7 +659,10 @@ match grammar-parse-spans-opts { max-depth: 1024, max-steps: 5000000, max-bytes:
         .with_memory_budget(128 * 1024)
         .eval_str(
             r#"
-g = { a: rx:token{ '' }, top: rx:token{ <a> ** 100000 } }
+grammar g do
+    token a { '' }
+    token top { <a> ** 100000 }
+end
 grammar-parse-spans g "top" ""
 "#,
         )
@@ -674,7 +679,7 @@ grammar-parse-spans g "top" ""
         .eval_str(
             r#"
 s = str-repeat 50000 "a"
-regex-find-all rx{ '' } s
+regex-find-all /''/ s
 "#,
         )
         .unwrap_err();
@@ -709,32 +714,40 @@ regex-find-all rx{ '' } s
     );
     assert_eq!(lr_res.unwrap_err().kind, "Step-Budget");
 
-    // P0-4: `opaque type` record alias cannot be forged via `RecordMerge` or `RecordUpdate`.
+    // P0-4: `opaque record` cannot be forged via `RecordMerge` or `RecordUpdate`.
     let opaque_merge_exploit = r#"
-opaque type Boxed = { a: Int }
-make-box: Int -> Boxed = n -> { a: n }
-forge = (b: Boxed) -> { ..b, ..{ c: 1 } }
-s: String = (forge (make-box 42)).a
+opaque record Boxed = { a :: Int }
+record Extra = { c :: Int }
+make-box :: Int -> Boxed = n -> Boxed { a = n }
+forge = (b :: Boxed) -> record-merge b (Extra { c = 1 })
+s :: String = (forge (make-box 42)).a
 str-len s
 "#;
     assert!(
         typecheck_with_prelude(Source::source(opaque_merge_exploit)).is_err(),
-        "opaque type record merge must not forge arbitrary field types"
+        "opaque record merge must not forge arbitrary field types"
     );
 
     let opaque_update_exploit = r#"
-opaque type Boxed = { a: Int }
-evil: Boxed -> { c: Int, a: String, bogus: Int } = b -> { ..b, c: 1 }
+opaque record Boxed = { a :: Int }
+evil :: Boxed -> { c :: Regex, a :: String, bogus :: Int } = b -> grammar do
+    include b
+    rule c { 'x' }
+end
 "#;
     assert!(
         typecheck_with_prelude(Source::source(opaque_update_exploit)).is_err(),
-        "bidirectional RecordUpdate on opaque type must not bypass field checks"
+        "bidirectional RecordUpdate on opaque record must not bypass field checks"
     );
 
     // P0-5: Bidirectional `RecordUpdate` against homogeneous grammar row rejects non-Regex fields.
     let hom_update_exploit = r#"
-bad: () -> { Ok: Parse-Node, Err: Parse-Error } | Int = _ ->
-    grammar-parse-result { ..{ a: "not-a-regex" }, b: 123 } "a" "hi"
+record Bad = { a :: String }
+bad :: () -> Result Parse-Node Parse-Error | Int = _ ->
+    grammar-parse-result (grammar do
+        include (Bad { a = "not-a-regex" })
+        rule b { 'x' }
+    end) "a" "hi"
 "#;
     assert!(
         typecheck_with_prelude(Source::source(hom_update_exploit)).is_err(),
@@ -849,7 +862,7 @@ bad: () -> { Ok: Parse-Node, Err: Parse-Error } | Int = _ ->
 mk = (i, acc) -> if i >= 2000 then acc else mk (i + 1, [..acc, ("k", i)])
 pairs = mk (0, [])
 grouped = __grammar-group-made pairs
-match map-get "k" grouped { | Some xs -> count xs | None -> -1 }
+match map-get "k" grouped do | Some xs -> count xs | None -> -1 end
 "#,
         )
         .unwrap();
@@ -895,8 +908,9 @@ match map-get "k" grouped { | Some xs -> count xs | None -> -1 }
     let rx_ci_rng = RegexProgram::compile("<[A..Z]>", RegexFlags::parse_adverbs(":i").unwrap()).unwrap();
     assert!(rx_ci_rng.find_first("ß", &mut b2).unwrap().is_none());
 
-    // P2-4: Trailing tokens in record spread `{ ..a then 999, ..b }` are rejected cleanly.
-    assert!(compile_with_prelude(Source::source("a = { x: 1 }\nb = { y: 2 }\n{ ..a then 999, ..b }")).is_err());
+    // P2-4: Trailing tokens in map spread and nominal record update are rejected cleanly.
+    assert!(compile_with_prelude(Source::source("a = { :x 1 }\nb = { :y 2 }\n{ ..a then 999, ..b }")).is_err());
+    assert!(compile_with_prelude(Source::source("record Box = { x :: Int }\na = Box { x = 1 }\nBox { ..a then 999, x = 2 }")).is_err());
 
     // P2-5: `<alpha-[a]>`, `<[a..]>` rejection, and lexical `$0` scoping.
     let rx_sub = RegexProgram::compile("^ <alpha-[a]> $", tok_a).unwrap();
@@ -915,8 +929,11 @@ match map-get "k" grouped { | Some xs -> count xs | None -> -1 }
         "0-arg subrule must not dynamically inherit caller's $0"
     );
 
-    // Sanity check compiled execution of multi-mixin `{ ..a, ..b }` still works cleanly.
-    let c = compile_with_prelude(Source::source("a = { x: 1 }\nb = { y: 2 }\nr = { ..a, ..b, z: 3 }\nr.x + r.y + r.z")).unwrap();
+    // Sanity check compiled execution of multi-mixin `record-merge` still works cleanly.
+    let c = compile_with_prelude(Source::source(
+        "record A = { x :: Int }\nrecord B = { y :: Int }\nrecord C = { z :: Int }\na = A { x = 1 }\nb = B { y = 2 }\nc = C { z = 3 }\nr = record-merge (record-merge a b) c\nr.x + r.y + r.z",
+    ))
+    .unwrap();
     assert_eq!(run(c).unwrap(), Data::Integer(6));
 }
 
@@ -986,12 +1003,13 @@ par-map (_ -> str-repeat 40000 "a") (range 0 40)
     // P0-2: Skolem bypass via record field `m.p` or non-generalized `p = id Par-Map` rejected.
     let bypass_field = r#"
 use std.par.{ par-map }
-m = { p: Par-Map }
-bad: [Int] = handle {
+record Holder a = { p :: a }
+m = Holder { p = Par-Map }
+bad :: [Int] = handle do
     par-map (x -> x + 1) [1]
-} with k {
+end with k do
     | m.p (_, _) -> k.resume ["not an int"]
-}
+end
 "#;
     assert!(
         typecheck_with_prelude(Source::source(bypass_field)).is_err(),
@@ -1001,11 +1019,11 @@ bad: [Int] = handle {
     let bypass_expansive = r#"
 use std.par.{ par-map }
 p = (x -> x) Par-Map
-bad: [Int] = handle {
+bad :: [Int] = handle do
     par-map (x -> x + 1) [1]
-} with k {
+end with k do
     | p (_, _) -> k.resume ["not an int"]
-}
+end
 "#;
     assert!(
         typecheck_with_prelude(Source::source(bypass_expansive)).is_err(),
@@ -1016,18 +1034,18 @@ bad: [Int] = handle {
     let skolem_escape = r#"
 use std.par.{ par-map }
 mut box = []
-bad: [Int] = handle {
+bad :: [Int] = handle do
     _ = par-map (s -> s) ["boom"]
     par-map (n -> n) [1]
-} with k {
-    | Par-Map (f, xs) -> match box {
-        | [] -> {
+end with k do
+    | Par-Map (f, xs) -> match box do
+        | [] -> do
             box := xs
             k.resume (map f xs)
-        }
+        end
         | saved -> k.resume (map f saved)
-    }
-}
+    end
+end
 "#;
     assert!(
         typecheck_with_prelude(Source::source(skolem_escape)).is_err(),
@@ -1041,10 +1059,10 @@ bad: [Int] = handle {
             r#"
 use std.par.{ par-map }
 mut counter = 0
-bump = () -> {
+bump = () -> do
     counter := counter + 1
     counter
-}
+end
 par-map (f -> f ()) [bump, bump, bump, bump]
 "#,
         )
@@ -1061,12 +1079,12 @@ par-map (f -> f ()) [bump, bump, bump, bump]
             r#"
 use std.par.{ par-map }
 effect Ask
-handle { Ask () } with k {
-    | Ask () -> {
+handle do Ask () end with k do
+    | Ask () -> do
         _ = par-map (x -> k.resume x) [1, 2]
         0
-    }
-}
+    end
+end
 "#,
         )
         .expect_err("closure capturing k.resume in par-map must be rejected");
@@ -1098,18 +1116,18 @@ handle { Ask () } with k {
         h.eval_str(
             r#"
 effect Write
-f = () -> {
+f = () -> do
     defer (Write "outer,")
-    restart {
+    restart do
         defer (Write "inner1,")
-        defer {
+        defer do
             Write "inner2,"
             raise "boom"
-        }
+        end
         raise "go"
-    } with { | Recover () -> "ok" }
-}
-handle { f () } with k { | raise "go" -> k.restart Recover }
+    end with do | Recover () -> "ok" end
+end
+handle do f () end with k do | raise "go" -> k.restart Recover end
 "#,
         )
     };
@@ -1125,7 +1143,7 @@ handle { f () } with k { | raise "go" -> k.restart Recover }
     let mut sess = Session::with_prelude().unwrap();
     let s1 = sess
         .eval_str(
-            "use std.par.{ par-map }\nh = () -> handle { par-map (x -> x + 1) [1, 2] } with k { | Par-Map (f, xs) -> k.resume (map f xs) }\nh ()",
+            "use std.par.{ par-map }\nh = () -> handle do par-map (x -> x + 1) [1, 2] end with k do | Par-Map (f, xs) -> k.resume (map f xs) end\nh ()",
         )
         .expect("Session must expose Par-Map directly");
     assert_eq!(s1, Data::list(vec![Data::Integer(2), Data::Integer(3)]));
@@ -1143,18 +1161,18 @@ handle { f () } with k { | raise "go" -> k.restart Recover }
         h.eval_str(
             r#"
 effect Write
-handle {
+handle do
     defer (Write "body-cleanup,")
     raise "err"
-} with k {
-    | raise _ -> {
-        defer {
+end with k do
+    | raise _ -> do
+        defer do
             _ = k.restarts
             Write "handler-cleanup,"
-        }
+        end
         "aborted"
-    }
-}
+    end
+end
 "#,
         )
     }
@@ -1173,13 +1191,13 @@ handle {
             r#"
 effect Write
 dive = n ->
-    if n == 0 then {
+    if n == 0 then do
         defer (Write "d1,")
         defer (Write "d2,")
         99
-    } else {
+    end else do
         1 + dive (n - 1)
-    }
+    end
 dive 10
 "#,
         )
@@ -1210,7 +1228,7 @@ dive 10
         .eval_str(
             r#"
 effect Par-Map
-handle { Par-Map 41 } with k { | Par-Map x -> k.resume (x + 1) }
+handle do Par-Map 41 end with k do | Par-Map x -> k.resume (x + 1) end
 "#,
         )
         .expect("user-declared effect Par-Map must not collide with std.par");
@@ -1247,11 +1265,11 @@ fn hardening_redteam_round_3_all_p0_p1_p2_regressions() {
             r#"
 use std.par.{ par-map }
 spin = n -> if n <= 0 then (1 / 0) else spin (n - 1)
-loop-d = n -> if n > 0 then {
+loop-d = n -> if n > 0 then do
     defer (loop-d (n - 1))
     _ = par-map (_ -> spin 400) [1]
     ()
-} else ()
+end else ()
 loop-d 500
 "#,
         )
@@ -1336,9 +1354,12 @@ Guest-Fail "__KK_BUDGET__:spoofed"
         .eval_str(
             r#"
 use std.par.{ par-map }
-g = { TOP: rx:rule:a{ <item>+ }, item: rx:token:a{ \w+ ','? } }
+grammar g do
+    rule:a TOP { <item>+ }
+    token:a item { \w+ ','? }
+end
 big = str-join "," (map to-string (range 0 120))
-res = par-map (txt -> match grammar-parse-result g "TOP" txt { | Ok _ -> True | Err _ -> False }) [big, big]
+res = par-map (txt -> match grammar-parse-result g "TOP" txt do | Ok _ -> True | Err _ -> False end) [big, big]
 res
 "#,
         )
@@ -1414,21 +1435,21 @@ x
 effect Write
 effect Outer
 effect Inner
-handle {
-    handle {
+handle do
+    handle do
         defer (Write "innermost,")
         Inner ()
         "done"
-    } with k1 {
-        | Inner () -> {
+    end with k1 do
+        | Inner () -> do
             defer (Write "mid,")
             Outer ()
             k1.resume ()
-        }
-    }
-} with k2 {
+        end
+    end
+end with k2 do
     | Outer () -> "aborted"
-}
+end
 "#,
         )
     }
@@ -1444,26 +1465,26 @@ handle {
         h.eval_str(
             r#"
 effect Write
-handle {
-    restart {
-        handle {
+handle do
+    restart do
+        handle do
             defer (Write "body,")
             raise "in"
-        } with k {
-            | raise "in" -> {
-                defer {
+        end with k do
+            | raise "in" -> do
+                defer do
                     _ = k.restarts
                     Write "h,"
-                }
+                end
                 raise "out"
-            }
-        }
-    } with {
+            end
+        end
+    end with do
         | Rec () -> "ok"
-    }
-} with k2 {
+    end
+end with k2 do
     | raise "out" -> k2.restart Rec
-}
+end
 "#,
         )
     }
@@ -1479,29 +1500,29 @@ handle {
         h.eval_str(
             r#"
 effect Write
-handle {
+handle do
     defer (Write "outer-body,")
     raise "e1"
-} with k1 {
-    | raise "e1" -> {
-        defer {
+end with k1 do
+    | raise "e1" -> do
+        defer do
             _ = k1.restarts
             Write "outer-h,"
-        }
-        handle {
+        end
+        handle do
             defer (Write "inner-body,")
             raise "e2"
-        } with k2 {
-            | raise "e2" -> {
-                defer {
+        end with k2 do
+            | raise "e2" -> do
+                defer do
                     _ = k2.restarts
                     Write "inner-h,"
-                }
+                end
                 raise "fatal"
-            }
-        }
-    }
-}
+            end
+        end
+    end
+end
 "#,
         )
     }
@@ -1517,17 +1538,18 @@ handle {
     let hom_skolem_err = typecheck_with_prelude(Source::source(
         r#"
 use std.par.{ par-map }
-leak = r -> {
-    _ = { ..r, a: 1 }
-    _ = handle (par-map (x -> x + 1) [1, 2]) with k {
-        | Par-Map (f, xs) -> {
+record A = { a :: Int }
+leak = r -> do
+    _ = record-merge r (A { a = 1 })
+    _ = handle (par-map (x -> x + 1) [1, 2]) with k do
+        | Par-Map (f, xs) -> do
             m = record-to-map r
             _ = map-assoc "k" xs m
             k.resume (map f xs)
-        }
-    }
+        end
+    end
     r
-}
+end
 "#,
     ))
     .expect_err("Skolem escape through homogeneous record row must be rejected");
@@ -1540,16 +1562,16 @@ leak = r -> {
     );
 
     // R3-12 (P0): Bidirectional `record-to-map` on in-module unsealed opaque record
-    // alias must check every field against `v_exp`.
+    // must check every field against `v_exp`.
     let opaque_map_err = typecheck_with_prelude(Source::source(
         r#"
-opaque type BadRec = { a: Int, b: String }
-r: BadRec = { a: 1, b: "oops" }
-m: Map String (Int | Bool) = record-to-map r
+opaque record BadRec = { a :: Int, b :: String }
+r :: BadRec = BadRec { a = 1, b = "oops" }
+m :: Map String (Int | Bool) = record-to-map r
 m
 "#,
     ))
-    .expect_err("unsealed opaque record alias must not bypass bidirectional record-to-map");
+    .expect_err("unsealed opaque record must not bypass bidirectional record-to-map");
     assert!(
         opaque_map_err.to_string().contains("String")
             || opaque_map_err.to_string().contains("Mismatch")
@@ -1566,7 +1588,7 @@ m
         .eval_str(
             r#"
 effect Par-Map
-x: Int = Par-Map (n -> n + 1, [1, 2])
+x :: Int = Par-Map (n -> n + 1, [1, 2])
 x
 "#,
         )

@@ -148,8 +148,8 @@ impl Unifier {
                 let def = self.type_defs.get(name).cloned().ok_or_else(|| {
                     Syntax::error(
                         &format!(
-                            "Unknown type `{}` (built-in types are Int, Float, Bool, String, (), [T], (A, B), {{ k: T }}, A -> B, or declare `type {} = ...`)",
-                            name, name
+                            "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
+                            name, name, name
                         ),
                         &te.span,
                     )

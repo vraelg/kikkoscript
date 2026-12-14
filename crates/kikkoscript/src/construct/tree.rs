@@ -1009,7 +1009,7 @@ impl TypeExpr {
             }
             _ => {
                 return Err((
-                    "Invalid type annotation (expected Int, Float, Bool, String, (), [T], (A, B), { k: T }, or A -> B)"
+                    "Invalid type annotation (expected Int, Float, Bool, String, Keyword, (), [T], (A, B), { k :: T }, or A -> B)"
                         .into(),
                     span,
                 ))
