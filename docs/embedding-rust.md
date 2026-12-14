@@ -96,16 +96,23 @@ Every built-in kernel capability is opt-in and scoped:
 
 | Builder | Granted Effect(s) | Safety Boundary |
 | --- | --- | --- |
-| `with_io(&mut writer)` | `Write` | Redirects script output to any `std::io::Write` sink |
-| `with_seed(u64)` | `Random-Int`, `Random-Float` | Deterministic SplitMix64 PRNG per host |
+| `with_io(&mut writer)` | `Write`, `Show`, `Choice` | Redirects script output to any `std::io::Write` sink |
+| `with_seed(u64)` | `Random` | Deterministic SplitMix64 PRNG per host (not cryptographic) |
+| `with_csprng()` | `Csprng-Bytes` | Verified char-device `/dev/urandom` CSPRNG (capped at 64 KiB per call) |
 | `with_clock()` | `Clock-Now`, `Clock-Monotonic` | Wall-clock UTC epoch ms and monotonic ms |
 | `with_fixed_clock(epoch_ms, mono_ms)` | `Clock-Now`, `Clock-Monotonic` | Deterministic offline clock for tests and replay |
-| `with_env_map(BTreeMap)` | `Env-Get` | Explicit synthetic environment map (never reads process env) |
-| `with_read_root(dir)` / `with_read_root_max_bytes(dir, cap)` | `Read-File` | Canonicalized sandbox root rejecting symlink/traversal escapes and oversized reads |
-| `with_tcp_allowlist(["host:port"])` | `Tcp-Connect`, `Tcp-Write`, `Tcp-Read`, `Tcp-Close` | Exact allowlisted endpoints with non-blocking cooperative polling |
-| `with_exec_allowlist(["git"])` | `Exec` | Direct argv execution without a shell; rejects unlisted binaries |
-| `with_shell()` | `Exec-Shell`, `Exec` | Explicitly enables `qx{...}` / `qqx{...}` shell execution |
-| `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline with concurrent bounded pipe draining |
+| `with_os_uid()` / `with_fixed_uid(uid, euid, umask)` | `Os-Uid`, `Os-Umask` | Fork-free Linux `/proc/self/status` identity/umask inspection (direct `/usr/bin/id` fallback on BSD/macOS without procfs) |
+| `with_env_map(BTreeMap)` | `Read-Env` | Explicit synthetic environment map (never reads process env) |
+| `with_read_root(dir)` / `with_read_root_max_bytes(dir, cap)` | `Read-File`, `Read-Bytes`, `Fs-Lstat` | Jailed root rejecting `..`, absolute paths, ancestor/final symlinks (`O_NOFOLLOW`), FIFOs (`O_NONBLOCK`), and oversized reads |
+| `with_ro_dir(name, dir)` / `with_ro_dir_max_bytes(name, dir, cap)` | `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Lstat`, `Dir-List` | Read-only jailed `Dir-Cap` handle bound as `name`; all mutating `Dir-*` effects fail closed |
+| `with_rw_dir(name, dir)` / `with_rw_dir_max_bytes(name, dir, rcap, wcap)` | All `Dir-*` effects | Read-write jailed `Dir-Cap` handle with atomic `0o600` sibling-temp `Dir-Write-Bytes`, `Dir-Mkdir`, symlink-refusing `Dir-Chmod`, and non-recursive `Dir-Remove` |
+| `with_mktemp_dir(base_dir)` | `Fs-Mktemp-Dir` + `Dir-*` | Atomically creates a `0o700` staging directory with 128-bit CSPRNG suffix under `base_dir`, returning `{ path, dir }` |
+| `with_tcp_allowlist(["host"])` | `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts with DNS-rebinding SSRF checks and non-blocking cooperative polling |
+| `with_forbid_net()` | Denies `Tcp-*` | Explicit fail-closed override blocking all TCP effects |
+| `with_exec_allowlist(["git"])` / `with_exec_proc_allowlist(["git"])` | `Exec`, `Exec-Proc` | Shell-free direct `argv` execution with binary stdin/stdout/stderr and clean `env_clear()` by default; `with_exec_proc_allowlist` explicitly forbids `Exec-Shell` |
+| `with_shell()` | `Exec-Shell`, `Exec`, `Exec-Proc` | Explicitly enables `qx{...}` / `qqx{...}` shell execution and structured subprocesses |
+| `with_forbid_shell()` | Denies `Exec-Shell` | Explicit fail-closed override blocking `qx{...}` / `qqx{...}` even if `with_shell()` was registered earlier |
+| `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline with concurrent deadlock-free 3-pipe streaming |
 | `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Scrubs inherited host environment variables down to an explicit allowlist |
 | `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures |
 | `with_max_parallel_threads(n)` | Worker cap | Caps OS threads spawned by `Host::par_call` and `Host::with_par` (defaults to `available_parallelism()`) |
@@ -156,4 +163,4 @@ Disable default features in `Cargo.toml` for bare-metal, kernel, or `wasm32-unkn
 kikkoscript = { version = "0.1", default-features = false }
 ```
 
-In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `with_seed`, `with_fixed_clock`, `with_env_map`, `on_effect`, `EffectTrace` replay, and `inspect::analyze_document` remain available using only `core` and `alloc`.
+In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `with_seed`, `with_fixed_clock`, `with_fixed_uid`, `with_env_map`, `on_effect`, `EffectTrace` replay, and `inspect::analyze_document` remain available using only `core` and `alloc`.

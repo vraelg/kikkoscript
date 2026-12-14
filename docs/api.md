@@ -183,6 +183,11 @@ assert-eq (f64-dot (f64-from-list [1.0, 2.0]) (f64-from-list [3.0, 4.0])) 11.0
 
 - **Composable handlers**: `with-default fallback thunk`, `try-condition thunk` (returns `Ok v` or `Err cond`), `ignore-warnings thunk`, `strict-warnings thunk`, `collect-warnings thunk` (returns `(val, warnings)`), `then-handle outer inner thunk`.
 - **Pure state effect**: `run-state init thunk` (returns `(val, final-state)`), `get-state ()`, `put-state v`, `modify-state f`.
+- **Capability-gated OS/FS/subprocess effects (sealed by default unless granted on `Host` or `kk run`)**:
+  - Subprocesses: `Exec-Proc` (shell-free `{ argv, cwd, stdin, env } -> Result Proc-Output Proc-Error`), `Exec`, `Exec-Shell` (`qx`/`qqx`).
+  - Jailed reads & `lstat`: `Read-File`, `Read-Bytes`, `Fs-Lstat` (returns `Fs-Stat { kind: Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other, mode, size }`).
+  - Jailed `Dir-Cap` handles: `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Write-Bytes` (atomic `0o600`), `Dir-Lstat`, `Dir-List` (sorted), `Dir-Mkdir`, `Dir-Chmod` (refuses symlinks), `Dir-Remove`.
+  - OS identity, CSPRNG & staging dirs: `Csprng-Bytes`, `Os-Uid`, `Os-Umask`, `Fs-Mktemp-Dir` (atomic `0o700` returning `{ path, dir }`).
 - **Assertions**: `assert cond msg`, `assert-eq actual expected`, `assert-raises thunk msg`.
 
 ```kk

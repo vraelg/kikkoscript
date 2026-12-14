@@ -248,7 +248,7 @@ assert-eq ok True
 - **Always loaded**: `prelude.kk` provides core list/map/set/string/math combinators, `first`, `last`, `map`, `filter`, `fold`, `range`, `assert-eq`, `when`, `unless`, and condition/restart helpers (with zero `mut` bindings).
 - **Lazily loaded on reference**:
   - `std.concurrency`: cooperative structured concurrency (`scope`, `fork`, `await`, `cancel-task`, `race`, `yield`) and bounded queues (`make-queue` returning `{ send, recv, close }`).
-  - `std.json`: RFC 8259 JSON parser (`parse`), serializers (`stringify`, `stringify-pretty`), and typed accessors (`as-string`, `as-int`, `get-field`, `get-index`).
+  - `std.json`: RFC 8259 JSON parser (`parse`), key-sorted serializers (`stringify`, `stringify-pretty`), and typed `Option` accessors (`get-field`, `get-in`, `get-index`, `as-string`, `as-num`, `as-bool`, `as-array`, `as-object`).
 
 ```kk
 encoded = match std.json.parse "{\"ok\":true,\"items\":[1,2,3]}" {
@@ -257,3 +257,14 @@ encoded = match std.json.parse "{\"ok\":true,\"items\":[1,2,3]}" {
 }
 assert-eq encoded "{\"items\":[1,2,3],\"ok\":true}"
 ```
+
+## 12. Capability-Gated Host Effects and `kk run` Confinement
+
+Core KikkoScript runs with zero ambient OS access (`#![forbid(unsafe_code)]`, `#![no_std] + alloc`). Scripts interact with OS resources solely through capability-gated effects granted either on Rust [`Host`](embedding-rust.md) or via `kk run` CLI confinement flags:
+
+- `--forbid-root`: refuses to execute when real or effective UID is `0`.
+- `--forbid-shell`: explicitly forbids `Exec-Shell` (`qx`/`qqx`), rejecting conflicts with `--allow-shell`.
+- `--forbid-net`: forbids all `Tcp-*` effects and disables git dependency fetches for offline execution.
+- `--allow-exec PROG[,PROG...]`: permits shell-free `Exec-Proc` (`{ argv, cwd, stdin: Bytes, env } -> Result Proc-Output Proc-Error`) and `Exec` for allowlisted executables only while keeping `Exec-Shell` forbidden.
+- `--ro-dir [NAME=]PATH` / `--rw-dir [NAME=]PATH`: binds jailed read-only or read-write `Dir-Cap` capabilities enforcing ancestor-symlink checks, kernel `O_NOFOLLOW | O_NONBLOCK`, atomic `0o600` writes, and symlink-refusing `Dir-Chmod`.
+- `--allow-csprng`, `--allow-uid`, `--allow-mktemp DIR`: opt-in grants for `/dev/urandom` `Csprng-Bytes`, fork-free `Os-Uid`/`Os-Umask`, and atomic `0o700` `Fs-Mktemp-Dir`.
