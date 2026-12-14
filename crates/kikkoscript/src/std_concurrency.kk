@@ -14,6 +14,12 @@ std = mod {
             | Coop-Continue
             | Coop-Abort
 
+        type Task-State a e =
+            | Task-Pending
+            | Task-Done a
+            | Task-Cancelled-State
+            | Task-Failed e
+
         type Coop-Step t e =
             | Coop-Step-Done
             | Coop-Step-Aborted
@@ -67,9 +73,6 @@ std = mod {
                         | _               -> go ()
                     }
                 }
-                | _ -> raise (Scope-Error {
-                    message: "Unexpected internal task state in `await`",
-                })
             }
             go ()
         }

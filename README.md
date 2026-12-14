@@ -58,8 +58,8 @@ patterns, and discarding whatever doesn't survive scrutiny.
 ## Core Design Pillars
 
 - **Minimal, immutable-by-default functional core**: Lambda calculus,
-  open structural records (`{ ..user, age: inc user.age }`), open nominal
-  labels, fallible pattern matching, explicit `mut` / `:=`, and universal
+  open structural records (`{ ..user, age: inc user.age }`), declared
+  algebraic data types, fallible pattern matching, explicit `mut` / `:=`, and universal
   `kebab-case` naming (see [`docs/style-guide.md`](./docs/style-guide.md)).
 - **Hygienic syntactic extension**: Token-tree macro expansion (`lex -> read -> expand`)
   before parsing and type inference, with cross-file macro exports.

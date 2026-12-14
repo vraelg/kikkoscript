@@ -248,12 +248,14 @@ bad-map
 
 ## 5. Pattern Matching, Closed ADTs, Modules & Static Traits
 
-Like OCaml, KikkoScript offers both **closed algebraic data types** (`type`,
-checked exhaustively via Maranget's algorithm) and **open nominal tags**
-(`Some`, `None`, `Ok`, `Err` — usable anywhere with zero pre-declaration).
-Polymorphism uses either explicit records of functions or lexically scoped
-**static single-parameter traits** (`trait` / `impl`, elaborated at compile time
-into immutable dictionaries — zero runtime dispatch tables):
+Like OCaml and Rust, KikkoScript requires every data constructor to belong to a
+declared **closed algebraic data type** (`type`, checked exhaustively via
+Maranget's algorithm), eliminating typo bugs statically. Standard ADTs (`Option`,
+`Result`, `Tcp-Read`, `Token-Tree`, `Parse-Node`, `Span-Node`) are declared in
+`prelude.kk`. Polymorphism uses either explicit records of functions or
+lexically scoped **static single-parameter traits** (`trait` / `impl`,
+elaborated at compile time into immutable dictionaries — zero runtime dispatch
+tables):
 
 ```kk
 ; Closed recursive ADT + exhaustive `match`
@@ -785,7 +787,7 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Numbers** | `i8..i128`, `u8..u128`, `f32`, `f64` | 64-bit `Int`, wrapping `u64-*`, `Float`, exact 128-bit `Rat` (`0.1 + 0.2 == 0.3`) |
 | **Type Inference** | Local Hindley-Milner; function signatures require explicit types | Global HM + Leijen/Rémy open rows + Koka effect rows; all annotations optional |
 | **Records / Structs** | Nominal `struct User { ... }` (closed) | Structural open `{ host: "a", .. }` with spread `{ ..r, k: v }` and rest-capture `{ k, ..rest }` |
-| **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Closed `type` ADTs + open nominal tags (`Some`/`Ok`) + opt-in untagged `A \| B` unions + `[&]` intersections |
+| **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Mandatory declared `type` ADTs (`Option`/`Result` in prelude) + opt-in untagged `A \| B` unions + `[&]` intersections |
 | **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` + Nickel/Raku `where` boundary contracts (predicates or `rx{...}`) |
 | **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`on-restart`/`on-raise` (row-typed `<raise Label>`) |
 | **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in pure-by-default effect rows (`A -> B` vs. `A -> B can Eff`) |

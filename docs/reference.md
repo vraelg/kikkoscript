@@ -67,7 +67,7 @@ assert-eq total 42
 - **Lists**: `[1, 2, 3]` (O(1) reference-counted slices with Perceus FBIP copy-on-write mutation when uniquely owned).
 - **Records**: Open structurally typed key-value maps `{ host: "localhost", port: 8080 }` with punning (`{ host, port }`), functional update (`{ ..cfg, port: 9090 }`), row-polymorphic rest-capture destructuring (`{ secret, ..rest }`, statically enforcing Rémy lacks constraints so extracted fields cannot be projected from `rest`), and prefix field-accessor sections (`.host`, `.db.port`).
 - **Maps and Sets**: `Map k v` (`map-empty`, `map-assoc`, `map-get`) and `Set a` (`set-empty`, `set-conj`, `set-has`).
-- **Nominal Variants and ADTs**: Declared with leading `|` arms (`type Result a e = | Ok a | Err e`) or used structurally as `Title-Kebab` labels (`Some 42`, `None`).
+- **Algebraic Data Types (ADTs)**: Every data constructor must belong to a declared `type` with leading `|` arms (`type Shape = | Circle Float | Rect (Float, Float)`), catching typos and mismatched constructors statically. `Option a` (`Some` / `None`), `Result a e` (`Ok` / `Err`), `Tcp-Read`, `Token-Tree`, `Parse-Node`, and `Span-Node` are declared in `prelude.kk`. Open `Title-Kebab` tags remain reserved for condition (`raise`), warning (`warn`), and restart (`on-restart` / `k.restart`) protocols.
 - **Pattern Matching & Aliases**: `match expr { | pat [if guard] -> body }`, plus whole-pattern `@` aliases (`cfg @ { host, .. }`, `xs @ [head, ..tail]`) across `=`, `mut`, `:=`, lambdas, and `match` arms. Exhaustiveness is checked statically via Maranget usefulness matrices.
 
 ```kk

@@ -1947,7 +1947,7 @@ winner
 effect Write
 use std.concurrency.{..}
 
-match try-condition (() -> scope (s -> {
+handle (scope (s -> {
     defer (Write "root-defer,")
     _ = fork s (() -> {
         defer (Write "child-defer,")
@@ -1957,10 +1957,9 @@ match try-condition (() -> scope (s -> {
     yield s
     s.cancel 0
     "never"
-})) {
-    | Err (Task-Cancelled ()) -> "cancelled-cleanly"
-    | Err other               -> "unexpected-err"
-    | Ok _                    -> "unexpected-ok"
+})) with {
+    | raise Task-Cancelled () -> "cancelled-cleanly"
+    | raise _                 -> "unexpected-err"
 }
 "#,
         )
@@ -2116,12 +2115,12 @@ pred-res = (
 opt-res = Some 20
     |> map-option inc
     |> option-and-then (n -> Some (n * 2))
-    |> unwrap-option 0
+    |> option-or 0
 
 res-res = Ok 10
     |> map-ok (n -> n + 5)
     |> result-and-then (n -> Ok (n * 3))
-    |> unwrap-ok (-1)
+    |> ok-or (-1)
 
 or-res = (
     None |> unwrap-or 7,

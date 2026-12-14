@@ -117,14 +117,15 @@ assert-eq (xs, sum xs, list-sort [3, 1, 2]) ([10, 30, 50], 90, [1, 2, 3])
 ## 4. `Option` & `Result` Helpers (`prelude.kk`)
 
 - **Predicates**: `is-some`, `is-none`, `is-ok`, `is-err`.
-- **Unwrapping**: `unwrap-option fallback opt`, `unwrap-ok fallback res`, `unwrap-or fallback val`, `unwrap val` (raises `Unwrap-None` / `Unwrap-Err` offering `Use-Value`).
+- **Unwrapping (pure HM)**: `option-or fallback opt`, `ok-or fallback res`, `option-unwrap opt` (raises `Unwrap-None`), `ok-unwrap res` (raises `Unwrap-Err`).
+- **Unwrapping (polymorphic `[&]`)**: `unwrap-or fallback val` (accepts `Option a` or `Result a e`), `unwrap val` (narrows statically to `can raise Unwrap-None` for `Option a` and `can raise Unwrap-Err` for `Result a e`, offering `Use-Value`).
 - **Mapping & chaining**: `map-option f opt`, `option-and-then f opt`, `map-ok f res`, `result-and-then f res`.
 
 ```kk
 res = Some 20
     |> map-option (n -> n + 1)
     |> option-and-then (n -> Some (n * 2))
-    |> unwrap-option 0
+    |> option-or 0
 assert-eq res 42
 ```
 

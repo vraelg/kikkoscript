@@ -69,8 +69,9 @@ impl Unifier {
 
                 // In hoisted SST, bound labels (such as `effect Write`) have
                 // already been lowered to `Base::Symbol(unique)`, so any
-                // remaining `Base::Label(_, name)` is either a declared ADT
-                // constructor or an unbound open nominal tag.
+                // remaining `Base::Label(_, name)` must be a declared ADT
+                // constructor. (Open condition/warning/restart tags are
+                // accepted only via `infer_open_tag_expr`.)
                 Base::Label(_, name) => {
                     if let Some((payload_ty, adt_ty, is_nullary)) =
                         self.instantiate_adt_ctor(name, span)?
@@ -95,12 +96,13 @@ impl Unifier {
                             });
                         }
                     }
-                    let tail = self.fresh_field_row();
-                    Ok(Ty::Variant(FieldRow::Extend {
-                        label: name.clone(),
-                        ty: Box::new(Ty::Unit),
-                        tail: Box::new(tail),
-                    }))
+                    Err(Syntax::error(
+                        &format!(
+                            "Unknown constructor `{}`: declare it with `type Name = | {} ...`",
+                            name, name
+                        ),
+                        span,
+                    ))
                 }
 
                 Base::Tuple(elems) => {
@@ -375,7 +377,7 @@ impl Unifier {
                 }
 
                 Base::Raise(expr) => {
-                    let expr_ty = self.infer(expr, eff)?;
+                    let expr_ty = self.infer_open_tag_expr(expr, eff)?;
                     for tag in self.infer_signal_tags(expr, &expr_ty, false) {
                         self.add_effect_tag(eff, tag, span)?;
                     }
@@ -383,7 +385,7 @@ impl Unifier {
                 }
 
                 Base::Warn(expr) => {
-                    let expr_ty = self.infer(expr, eff)?;
+                    let expr_ty = self.infer_open_tag_expr(expr, eff)?;
                     for tag in self.infer_signal_tags(expr, &expr_ty, true) {
                         self.add_effect_tag(eff, tag, span)?;
                     }
@@ -1279,11 +1281,7 @@ impl Unifier {
             Builtin::MapGet => {
                 let k = self.fresh_ty_var(VarKind::Any);
                 let v = self.fresh_ty_var(VarKind::Any);
-                let mut fields = BTreeMap::new();
-                fields.insert("Some".to_string(), v.clone());
-                fields.insert("None".to_string(), Ty::Unit);
-                let tail = Some(self.fresh_field_row_var());
-                let opt = Ty::Variant(FieldRow::from_fields(fields, tail));
+                let opt = self.option_ty(v.clone());
                 let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
                 curried_fn(self, vec![k, map_ty], opt, None)
             }
@@ -1441,26 +1439,12 @@ impl Unifier {
             | Builtin::Tan => pure_fn(self, Ty::Float, Ty::Float),
             Builtin::IntToFloat => pure_fn(self, Ty::Int, Ty::Float),
             Builtin::ParseInt => {
-                let mut fields = BTreeMap::new();
-                fields.insert("Ok".to_string(), Ty::Int);
-                fields.insert("Err".to_string(), Ty::String);
-                let tail = Some(self.fresh_field_row_var());
-                pure_fn(
-                    self,
-                    Ty::String,
-                    Ty::Variant(FieldRow::from_fields(fields, tail)),
-                )
+                let res = self.result_ty(Ty::Int, Ty::String);
+                pure_fn(self, Ty::String, res)
             }
             Builtin::ParseFloat => {
-                let mut fields = BTreeMap::new();
-                fields.insert("Ok".to_string(), Ty::Float);
-                fields.insert("Err".to_string(), Ty::String);
-                let tail = Some(self.fresh_field_row_var());
-                pure_fn(
-                    self,
-                    Ty::String,
-                    Ty::Variant(FieldRow::from_fields(fields, tail)),
-                )
+                let res = self.result_ty(Ty::Float, Ty::String);
+                pure_fn(self, Ty::String, res)
             }
             Builtin::BitAnd
             | Builtin::BitOr
@@ -1520,28 +1504,13 @@ impl Unifier {
             Builtin::BytesToList => pure_fn(self, Ty::Bytes, Ty::List(Box::new(Ty::Int))),
             Builtin::BytesFromStr => pure_fn(self, Ty::String, Ty::Bytes),
             Builtin::BytesToStr => {
-                let mut fields = BTreeMap::new();
-                fields.insert("Ok".to_string(), Ty::String);
-                fields.insert("Err".to_string(), Ty::String);
-                let tail = Some(self.fresh_field_row_var());
-                pure_fn(
-                    self,
-                    Ty::Bytes,
-                    Ty::Variant(FieldRow::from_fields(fields, tail)),
-                )
+                let res = self.result_ty(Ty::String, Ty::String);
+                pure_fn(self, Ty::Bytes, res)
             }
             Builtin::BytesLen => pure_fn(self, Ty::Bytes, Ty::Int),
             Builtin::BytesGet => {
-                let mut fields = BTreeMap::new();
-                fields.insert("Some".to_string(), Ty::Int);
-                fields.insert("None".to_string(), Ty::Unit);
-                let tail = Some(self.fresh_field_row_var());
-                curried_fn(
-                    self,
-                    vec![Ty::Int, Ty::Bytes],
-                    Ty::Variant(FieldRow::from_fields(fields, tail)),
-                    None,
-                )
+                let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::Int, Ty::Bytes], opt, None)
             }
             Builtin::BytesSet => {
                 let eff = EffectRow::Extend {
@@ -1574,27 +1543,12 @@ impl Unifier {
             }
             Builtin::BytesToHex => pure_fn(self, Ty::Bytes, Ty::String),
             Builtin::BytesFromHex => {
-                let mut fields = BTreeMap::new();
-                fields.insert("Ok".to_string(), Ty::Bytes);
-                fields.insert("Err".to_string(), Ty::String);
-                let tail = Some(self.fresh_field_row_var());
-                pure_fn(
-                    self,
-                    Ty::String,
-                    Ty::Variant(FieldRow::from_fields(fields, tail)),
-                )
+                let res = self.result_ty(Ty::Bytes, Ty::String);
+                pure_fn(self, Ty::String, res)
             }
             Builtin::BytesReadU32Be | Builtin::BytesReadU64Be => {
-                let mut fields = BTreeMap::new();
-                fields.insert("Some".to_string(), Ty::Int);
-                fields.insert("None".to_string(), Ty::Unit);
-                let tail = Some(self.fresh_field_row_var());
-                curried_fn(
-                    self,
-                    vec![Ty::Int, Ty::Bytes],
-                    Ty::Variant(FieldRow::from_fields(fields, tail)),
-                    None,
-                )
+                let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::Int, Ty::Bytes], opt, None)
             }
             Builtin::BytesWriteU32Be => {
                 let eff = EffectRow::Extend {
@@ -1623,16 +1577,8 @@ impl Unifier {
             Builtin::F64ToList => pure_fn(self, Ty::FloatArray, Ty::List(Box::new(Ty::Float))),
             Builtin::F64Len => pure_fn(self, Ty::FloatArray, Ty::Int),
             Builtin::F64Get => {
-                let mut fields = BTreeMap::new();
-                fields.insert("Some".to_string(), Ty::Float);
-                fields.insert("None".to_string(), Ty::Unit);
-                let tail = Some(self.fresh_field_row_var());
-                curried_fn(
-                    self,
-                    vec![Ty::Int, Ty::FloatArray],
-                    Ty::Variant(FieldRow::from_fields(fields, tail)),
-                    None,
-                )
+                let opt = self.option_ty(Ty::Float);
+                curried_fn(self, vec![Ty::Int, Ty::FloatArray], opt, None)
             }
             Builtin::F64Set => {
                 let eff = EffectRow::Extend {
@@ -1716,16 +1662,8 @@ impl Unifier {
                 );
                 m_fields.insert("pos".to_string(), Ty::List(Box::new(Ty::String)));
                 let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
-                let mut opt_fields = BTreeMap::new();
-                opt_fields.insert("Some".to_string(), match_rec);
-                opt_fields.insert("None".to_string(), Ty::Unit);
-                let opt_tail = Some(self.fresh_field_row_var());
-                curried_fn(
-                    self,
-                    vec![Ty::Regex, Ty::String],
-                    Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail)),
-                    None,
-                )
+                let opt = self.option_ty(match_rec);
+                curried_fn(self, vec![Ty::Regex, Ty::String], opt, None)
             }
             Builtin::RegexFindAll => {
                 let mut m_fields = BTreeMap::new();
@@ -1770,10 +1708,7 @@ impl Unifier {
                     ),
                 );
                 let summary_rec = Ty::Record(FieldRow::from_fields(s_fields, None));
-                let mut opt_fields = BTreeMap::new();
-                opt_fields.insert("Some".to_string(), summary_rec);
-                opt_fields.insert("None".to_string(), Ty::Unit);
-                let opt_tail = Some(self.fresh_field_row_var());
+                let opt = self.option_ty(summary_rec);
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
@@ -1781,21 +1716,18 @@ impl Unifier {
                 curried_fn(
                     self,
                     vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail)),
+                    opt,
                     Some(eff),
                 )
             }
             Builtin::GrammarParseTree => {
                 let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
-                let mut opt_fields = BTreeMap::new();
                 let node_ty = if self.type_defs.contains_key("Parse-Node") {
                     Ty::Named("Parse-Node".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
                 };
-                opt_fields.insert("Some".to_string(), node_ty);
-                opt_fields.insert("None".to_string(), Ty::Unit);
-                let opt_tail = Some(self.fresh_field_row_var());
+                let opt = self.option_ty(node_ty);
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
@@ -1803,7 +1735,7 @@ impl Unifier {
                 curried_fn(
                     self,
                     vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail)),
+                    opt,
                     Some(eff),
                 )
             }
@@ -1824,14 +1756,11 @@ impl Unifier {
                 err_fields.insert("found".to_string(), Ty::String);
                 err_fields.insert("committed".to_string(), Ty::Bool);
                 err_fields.insert("message".to_string(), Ty::String);
-                let mut res_fields = BTreeMap::new();
-                res_fields.insert("Ok".to_string(), node_ty);
-                res_fields.insert("Err".to_string(), Ty::Record(FieldRow::from_fields(err_fields, None)));
-                let res_tail = Some(self.fresh_field_row_var());
+                let res = self.result_ty(node_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
                 curried_fn(
                     self,
                     vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    Ty::Variant(FieldRow::from_fields(res_fields, res_tail)),
+                    res,
                     None,
                 )
             }
@@ -1852,14 +1781,11 @@ impl Unifier {
                 err_fields.insert("found".to_string(), Ty::String);
                 err_fields.insert("committed".to_string(), Ty::Bool);
                 err_fields.insert("message".to_string(), Ty::String);
-                let mut res_fields = BTreeMap::new();
-                res_fields.insert("Ok".to_string(), span_ty);
-                res_fields.insert("Err".to_string(), Ty::Record(FieldRow::from_fields(err_fields, None)));
-                let res_tail = Some(self.fresh_field_row_var());
+                let res = self.result_ty(span_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
                 curried_fn(
                     self,
                     vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    Ty::Variant(FieldRow::from_fields(res_fields, res_tail)),
+                    res,
                     None,
                 )
             }
@@ -1885,14 +1811,11 @@ impl Unifier {
                 err_fields.insert("found".to_string(), Ty::String);
                 err_fields.insert("committed".to_string(), Ty::Bool);
                 err_fields.insert("message".to_string(), Ty::String);
-                let mut res_fields = BTreeMap::new();
-                res_fields.insert("Ok".to_string(), node_ty);
-                res_fields.insert("Err".to_string(), Ty::Record(FieldRow::from_fields(err_fields, None)));
-                let res_tail = Some(self.fresh_field_row_var());
+                let res = self.result_ty(node_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
                 curried_fn(
                     self,
                     vec![opts_rec, Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    Ty::Variant(FieldRow::from_fields(res_fields, res_tail)),
+                    res,
                     None,
                 )
             }
@@ -1918,14 +1841,11 @@ impl Unifier {
                 err_fields.insert("found".to_string(), Ty::String);
                 err_fields.insert("committed".to_string(), Ty::Bool);
                 err_fields.insert("message".to_string(), Ty::String);
-                let mut res_fields = BTreeMap::new();
-                res_fields.insert("Ok".to_string(), span_ty);
-                res_fields.insert("Err".to_string(), Ty::Record(FieldRow::from_fields(err_fields, None)));
-                let res_tail = Some(self.fresh_field_row_var());
+                let res = self.result_ty(span_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
                 curried_fn(
                     self,
                     vec![opts_rec, Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    Ty::Variant(FieldRow::from_fields(res_fields, res_tail)),
+                    res,
                     None,
                 )
             }
@@ -1956,10 +1876,7 @@ impl Unifier {
                     ),
                 );
                 let summary_rec = Ty::Record(FieldRow::from_fields(s_fields, None));
-                let mut opt_fields = BTreeMap::new();
-                opt_fields.insert("Some".to_string(), summary_rec);
-                opt_fields.insert("None".to_string(), Ty::Unit);
-                let opt_tail = Some(self.fresh_field_row_var());
+                let opt = self.option_ty(summary_rec);
                 let mut ev_fields = BTreeMap::new();
                 ev_fields.insert("kind".to_string(), Ty::String);
                 ev_fields.insert("rule".to_string(), Ty::String);
@@ -1979,10 +1896,7 @@ impl Unifier {
                 curried_fn(
                     self,
                     vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    Ty::Tuple(vec![
-                        Ty::Variant(FieldRow::from_fields(opt_fields, opt_tail)),
-                        Ty::List(Box::new(ev_rec)),
-                    ]),
+                    Ty::Tuple(vec![opt, Ty::List(Box::new(ev_rec))]),
                     Some(eff),
                 )
             }
@@ -2012,6 +1926,100 @@ impl Unifier {
                 let out_rec = Ty::Record(self.fresh_field_row());
                 curried_fn(self, vec![Ty::List(Box::new(Ty::String)), in_rec], out_rec, None)
             }
+        }
+    }
+
+    /// Nominal `Option a` when declared in scope (standard prelude), falling back
+    /// to a structural variant only for bare prelude-less compiler unit tests.
+    fn option_ty(&mut self, inner: Ty) -> Ty {
+        if self.type_defs.contains_key("Option") {
+            Ty::Named("Option".to_string(), vec![inner])
+        } else {
+            let mut fields = BTreeMap::new();
+            fields.insert("Some".to_string(), inner);
+            fields.insert("None".to_string(), Ty::Unit);
+            let tail = Some(self.fresh_field_row_var());
+            Ty::Variant(FieldRow::from_fields(fields, tail))
+        }
+    }
+
+    /// Nominal `Result a e` when declared in scope (standard prelude), falling back
+    /// to a structural variant only for bare prelude-less compiler unit tests.
+    fn result_ty(&mut self, ok: Ty, err: Ty) -> Ty {
+        if self.type_defs.contains_key("Result") {
+            Ty::Named("Result".to_string(), vec![ok, err])
+        } else {
+            let mut fields = BTreeMap::new();
+            fields.insert("Ok".to_string(), ok);
+            fields.insert("Err".to_string(), err);
+            let tail = Some(self.fresh_field_row_var());
+            Ty::Variant(FieldRow::from_fields(fields, tail))
+        }
+    }
+
+    /// Infers a condition, warning, or restart tag expression (`raise (Tag x)`,
+    /// `warn (Tag x)`, `k.restart (Use-Value v)`, `k.has-restart Skip`), permitting
+    /// an undeclared open `Title-Kebab` tag at the outer head while strictly
+    /// checking payload subexpressions against declared ADTs.
+    pub(super) fn infer_open_tag_expr(
+        &mut self,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        match &expr.item {
+            SST::Base(Base::Label(_, tag)) if !self.ctor_to_adt.contains_key(tag) => {
+                let tail = self.fresh_field_row();
+                Ok(Ty::Variant(FieldRow::Extend {
+                    label: tag.clone(),
+                    ty: Box::new(Ty::Unit),
+                    tail: Box::new(tail),
+                }))
+            }
+            SST::Base(Base::Call(fun, arg)) => {
+                if let SST::Base(Base::Label(_, tag)) = &fun.item {
+                    if !self.ctor_to_adt.contains_key(tag) {
+                        let arg_ty = self.infer(arg, eff)?;
+                        let tail = self.fresh_field_row();
+                        return Ok(Ty::Variant(FieldRow::Extend {
+                            label: tag.clone(),
+                            ty: Box::new(arg_ty),
+                            tail: Box::new(tail),
+                        }));
+                    }
+                }
+                self.infer(expr, eff)
+            }
+            _ => self.infer(expr, eff),
+        }
+    }
+
+    /// Binds a condition, warning, or restart arm pattern (`| raise Tag p ->`,
+    /// `| warn Tag p ->`, `| Use-Value v ->`), permitting an undeclared open
+    /// `Title-Kebab` tag at the outermost pattern while strictly checking nested
+    /// data patterns against declared ADTs.
+    fn bind_open_tag_pattern(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expected: &Ty,
+        out: &mut Vec<(UniqueSymbol, Ty)>,
+    ) -> Result<(), Syntax> {
+        match &pat.item {
+            Pattern::Label(tag, inner) if !self.ctor_to_adt.contains_key(tag) => {
+                let payload_ty = self.fresh_ty_var(VarKind::Any);
+                let tail = self.fresh_field_row();
+                let variant_ty = Ty::Variant(FieldRow::Extend {
+                    label: tag.clone(),
+                    ty: Box::new(payload_ty.clone()),
+                    tail: Box::new(tail),
+                });
+                self.unify(expected, &variant_ty, &pat.span)?;
+                self.bind_pattern(inner, &payload_ty, out, true)
+            }
+            Pattern::As(sym, inner) => {
+                out.push((sym.item, expected.clone()));
+                self.bind_open_tag_pattern(inner, expected, out)
+            }
+            _ => self.bind_pattern(pat, expected, out, true),
         }
     }
 
@@ -2186,8 +2194,7 @@ impl Unifier {
             }
         }
 
-        // Direct nominal label or declared ADT constructor application:
-        // `Leaf 42`, `Branch [Leaf 1]`, `Some 42`, `Not-Found { item-id: 404 }`
+        // Direct declared ADT constructor application: `Leaf 42`, `Some 42`, `Ok 1`
         if let SST::Base(Base::Label(_, tag)) = &fun.item {
             if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag, span)? {
                 if !is_nullary {
@@ -2212,16 +2219,25 @@ impl Unifier {
                 }
                 return Ok(adt_ty);
             }
-            let arg_ty = self.infer(arg, eff)?;
-            let tail = self.fresh_field_row();
-            return Ok(Ty::Variant(FieldRow::Extend {
-                label: tag.clone(),
-                ty: Box::new(arg_ty),
-                tail: Box::new(tail),
-            }));
+            return Err(Syntax::error(
+                &format!(
+                    "Unknown constructor `{}`: declare it with `type Name = | {} ...`",
+                    tag, tag
+                ),
+                &fun.span,
+            ));
         }
 
+        let is_restart_cap_method = matches!(
+            &fun.item,
+            SST::Base(Base::Field(_, field))
+                if matches!(field.as_str(), "restart" | "has-restart" | "try-restart")
+        );
         let fun_ty = self.infer(fun, eff)?;
+        if is_restart_cap_method {
+            let arg_ty = self.infer_open_tag_expr(arg, eff)?;
+            return self.infer_call_applied_with_arg(fun_ty, arg_ty, &arg.span, eff, span);
+        }
         self.infer_call_applied(fun_ty, arg, eff, span)
     }
 
@@ -2260,8 +2276,26 @@ impl Unifier {
             }
         }
 
-        let arg_ty = self.infer(arg, eff)?;
+        let expects_open_tag = matches!(
+            self.prune_ty(&fun_ty),
+            Ty::Function { ref arg, .. } if matches!(self.prune_ty(arg), Ty::Variant(_))
+        );
+        let arg_ty = if expects_open_tag {
+            self.infer_open_tag_expr(arg, eff)?
+        } else {
+            self.infer(arg, eff)?
+        };
+        self.infer_call_applied_with_arg(fun_ty, arg_ty, &arg.span, eff, span)
+    }
 
+    fn infer_call_applied_with_arg(
+        &mut self,
+        fun_ty: Ty,
+        arg_ty: Ty,
+        arg_span: &Span,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
         // Direct algebraic effect invocation: `Ask x`
         if let Ty::EffectHandle {
             tag,
@@ -2269,7 +2303,7 @@ impl Unifier {
             ret: eff_ret,
         } = self.prune_ty(&fun_ty)
         {
-            self.unify(&arg_ty, &eff_arg, &arg.span)?;
+            self.unify(&arg_ty, &eff_arg, arg_span)?;
             self.add_effect_tag(eff, tag, span)?;
             return Ok(*eff_ret);
         }
@@ -2284,7 +2318,7 @@ impl Unifier {
         {
             if self.ty_needs_bidirectional(&arg_ty) || self.ty_needs_bidirectional(&fn_arg) {
                 let mark = self.begin_trail();
-                if self.check_subtype(&arg_ty, &fn_arg, &arg.span).is_ok() {
+                if self.check_subtype(&arg_ty, &fn_arg, arg_span).is_ok() {
                     self.commit_trail(mark);
                 } else {
                     self.rollback_trail(mark);
@@ -2293,13 +2327,13 @@ impl Unifier {
                     // like `assert-eq t-str True` without losing precision on exact calls.
                     let widened = self.widen_set_types_deep(&arg_ty);
                     if widened != arg_ty {
-                        self.check_subtype(&widened, &fn_arg, &arg.span)?;
+                        self.check_subtype(&widened, &fn_arg, arg_span)?;
                     } else {
-                        self.check_subtype(&arg_ty, &fn_arg, &arg.span)?;
+                        self.check_subtype(&arg_ty, &fn_arg, arg_span)?;
                     }
                 }
             } else {
-                self.unify(&arg_ty, &fn_arg, &arg.span)?;
+                self.unify(&arg_ty, &fn_arg, arg_span)?;
             }
             self.check_effect_subtype(&fn_eff, eff, span)?;
             return Ok(*fn_ret);
@@ -2402,76 +2436,6 @@ impl Unifier {
             None => self.fresh_ty_var(VarKind::Any),
         };
 
-        // Determine whether this `match` dispatches on declared ADT constructors
-        // vs. open nominal labels, and whether a catch-all arm keeps an open
-        // variant row open.
-        let has_declared_adt_arm = arms.iter().any(|a| {
-            matches!(&a.pattern.item, Pattern::Label(tag, _) if self.ctor_to_adt.contains_key(tag))
-        }) || matches!(self.prune_ty(&scrut_ty), Ty::Named(_, _));
-        let has_label_arm = !has_declared_adt_arm
-            && arms
-                .iter()
-                .any(|a| matches!(a.pattern.item, Pattern::Label(_, _)));
-        let has_catch_all = arms
-            .iter()
-            .any(|a| a.guard.is_none() && is_unconditional_wildcard(&a.pattern.item));
-
-        if has_label_arm {
-            let mut variant_fields: BTreeMap<String, Ty> = BTreeMap::new();
-            let mut arm_bindings: Vec<Vec<(UniqueSymbol, Ty)>> = Vec::with_capacity(arms.len());
-
-            for arm in arms {
-                let mut bound = Vec::new();
-                match &arm.pattern.item {
-                    Pattern::Label(tag, inner_pat) => {
-                        let payload_ty = variant_fields
-                            .entry(tag.clone())
-                            .or_insert_with(|| self.fresh_ty_var(VarKind::Any))
-                            .clone();
-                        self.bind_pattern(inner_pat, &payload_ty, &mut bound, true)?;
-                    }
-                    Pattern::Wildcard => {}
-                    Pattern::Symbol(sym) => {
-                        bound.push((*sym, scrut_ty.clone()));
-                    }
-                    _ => {
-                        self.bind_pattern(&arm.pattern, &scrut_ty, &mut bound, true)?;
-                    }
-                }
-                arm_bindings.push(bound);
-            }
-
-            let tail = if has_catch_all {
-                Some(self.fresh_field_row_var())
-            } else {
-                None
-            };
-            let expected_variant = Ty::Variant(FieldRow::from_fields(variant_fields, tail));
-            self.unify(&scrut_ty, &expected_variant, span)?;
-
-            let resolved_scrut = self.resolve_ty(&scrut_ty);
-            exhaust::check_match(arms, &resolved_scrut, span, &mut |name, args| {
-                self.resolve_adt_ctors_for_exhaust(name, args)
-            })?;
-
-            for (arm, bound) in arms.iter().zip(arm_bindings.into_iter()) {
-                for (sym, ty) in bound {
-                    self.env.insert(sym, Scheme::mono(ty));
-                }
-                if let Some(guard) = &arm.guard {
-                    let g_ty = self.infer(guard, eff)?;
-                    self.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                }
-                if let Some(exp) = expected {
-                    self.check_expr(&arm.body, exp, eff)?;
-                } else {
-                    let body_ty = self.infer(&arm.body, eff)?;
-                    self.unify(&result_ty, &body_ty, &arm.body.span)?;
-                }
-            }
-            return Ok(result_ty);
-        }
-
         for arm in arms {
             let mut bound = Vec::new();
             self.bind_pattern(&arm.pattern, &scrut_ty, &mut bound, true)?;
@@ -2522,7 +2486,7 @@ impl Unifier {
         for arm in &sr.arms {
             let arg_ty = self.fresh_ty_var(VarKind::Any);
             let mut bound = Vec::new();
-            self.bind_pattern(&arm.pattern, &arg_ty, &mut bound, true)?;
+            self.bind_open_tag_pattern(&arm.pattern, &arg_ty, &mut bound)?;
             let mut saved = Vec::with_capacity(bound.len());
             for (sym, ty) in bound {
                 saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
@@ -2693,7 +2657,7 @@ impl Unifier {
                 HandleArmMatch::Raise => {
                     let cond_ty = self.fresh_ty_var(VarKind::Any);
                     let mut bound = Vec::new();
-                    self.bind_pattern(&arm.pattern, &cond_ty, &mut bound, true)?;
+                    self.bind_open_tag_pattern(&arm.pattern, &cond_ty, &mut bound)?;
                     let decline_tag = match &arm.pattern.item {
                         Pattern::Label(tag_name, inner) => {
                             let named = EffectTag::condition_named(tag_name.clone());
@@ -2718,7 +2682,7 @@ impl Unifier {
                 HandleArmMatch::Warn => {
                     let warn_ty = self.fresh_ty_var(VarKind::Any);
                     let mut bound = Vec::new();
-                    self.bind_pattern(&arm.pattern, &warn_ty, &mut bound, true)?;
+                    self.bind_open_tag_pattern(&arm.pattern, &warn_ty, &mut bound)?;
                     let decline_tag = match &arm.pattern.item {
                         Pattern::Label(tag_name, inner) => {
                             let named = EffectTag::warning_named(tag_name.clone());
@@ -2945,19 +2909,13 @@ impl Unifier {
                         self.bind_pattern(inner, &payload_ty, out, allow_open_label)
                     }
                 } else {
-                    let payload_ty = self.fresh_ty_var(VarKind::Any);
-                    let tail = if allow_open_label {
-                        self.fresh_field_row()
-                    } else {
-                        FieldRow::Empty
-                    };
-                    let variant_ty = Ty::Variant(FieldRow::Extend {
-                        label: tag.clone(),
-                        ty: Box::new(payload_ty.clone()),
-                        tail: Box::new(tail),
-                    });
-                    self.unify(expected, &variant_ty, span)?;
-                    self.bind_pattern(inner, &payload_ty, out, allow_open_label)
+                    Err(Syntax::error(
+                        &format!(
+                            "Unknown constructor `{}` in pattern: declare it with `type Name = | {} ...`",
+                            tag, tag
+                        ),
+                        span,
+                    ))
                 }
             }
             Pattern::Tuple(elems) => {

@@ -1270,7 +1270,8 @@ impl Unifier {
                 return self.check_expr(expr, &unsealed, eff);
             }
         }
-        let allow_singleton_base_check = matches!(exp, Ty::Int | Ty::Bool | Ty::String)
+        let allow_singleton_base_check = (matches!(exp, Ty::Int | Ty::Bool | Ty::String)
+            || self.intersection_arm_ctx.is_some())
             && matches!(
                 &expr.item,
                 SST::Base(Base::Block(_) | Base::If(..) | Base::Match(..) | Base::List(_))
@@ -1632,6 +1633,24 @@ impl Unifier {
                 Ok(())
             }
             // Label / ADT constructor checking (e.g. `Some (if flag then 1 else "x") : Option (Int | String)`).
+            (SST::Base(Base::Label(_, tag)), Ty::Variant(row)) => {
+                let (fields, tail) = self.flatten_field_row(row);
+                if let Some(payload_exp) = fields.get(tag) {
+                    self.check_subtype(&Ty::Unit, payload_exp, &expr.span)
+                } else if tail.is_some() {
+                    let actual = self.infer_open_tag_expr(expr, eff)?;
+                    self.check_subtype(&actual, &exp, &expr.span)
+                } else {
+                    Err(Syntax::error(
+                        &format!(
+                            "Variant label `{}` is not permitted by `{}`",
+                            tag,
+                            self.resolve_ty(&exp)
+                        ),
+                        &expr.span,
+                    ))
+                }
+            }
             (SST::Base(Base::Call(fun, arg)), Ty::Variant(row))
                 if matches!(&fun.item, SST::Base(Base::Label(_, _))) =>
             {
@@ -1642,7 +1661,7 @@ impl Unifier {
                 if let Some(payload_exp) = fields.get(tag) {
                     self.check_expr(arg, payload_exp, eff)
                 } else if tail.is_some() {
-                    let actual = self.infer(expr, eff)?;
+                    let actual = self.infer_open_tag_expr(expr, eff)?;
                     self.check_subtype(&actual, &exp, &expr.span)
                 } else {
                     Err(Syntax::error(
@@ -1990,7 +2009,7 @@ impl Unifier {
         let mut arm_specs: Vec<(Ty, Ty, EffectRow)> = Vec::with_capacity(arms.len());
         for arm in arms {
             if let Ty::Function { arg, ret, effect } = self.prune_ty(arm) {
-                arm_specs.push((self.resolve_ty(&arg), self.resolve_ty(&ret), effect));
+                arm_specs.push((*arg, *ret, effect));
             }
         }
         if arm_specs.is_empty() {
@@ -2001,61 +2020,86 @@ impl Unifier {
         }
 
         // Case 1: One or more arms contain `arg_ty` outright (`arg_ty <: arm_arg`).
-        let mut containing_rets: Vec<Ty> = Vec::new();
-        let mut containing_effs: Vec<EffectRow> = Vec::new();
-        for (a_arg, a_ret, a_eff) in &arm_specs {
-            let contained = matches!(Ty::subtract(&resolved_arg, a_arg), Ty::Never) || {
-                let mark = self.begin_trail();
-                let ok = self.check_subtype(&resolved_arg, a_arg, arg_span).is_ok();
-                self.rollback_trail(mark);
-                ok
-            };
-            if contained {
-                containing_rets.push(a_ret.clone());
-                containing_effs.push(a_eff.clone());
-            }
-        }
-        if !containing_rets.is_empty() {
-            // Soundness: an intersection function satisfies EVERY containing arm's
-            // effect contract, so it suffices that at least one containing arm's
-            // effect row fits `call_eff`.
-            let mut eff_ok = false;
-            let mut first_eff_err: Option<Syntax> = None;
-            for eff in &containing_effs {
-                let mark = self.begin_trail();
-                match self.check_effect_subtype(eff, call_eff, call_span) {
-                    Ok(()) => {
-                        self.commit_trail(mark);
-                        eff_ok = true;
-                        break;
+        // Skip Case 1 when `arg_ty` is an unconstrained type variable so multi-arm
+        // intersections do not arbitrarily specialize it to whichever arm is listed first.
+        if !matches!(resolved_arg, Ty::Var(_)) {
+            let case1_mark = self.begin_trail();
+            let mut containing_indices: Vec<usize> = Vec::new();
+            for (idx, (a_arg, _, _)) in arm_specs.iter().enumerate() {
+                let a_arg_res = self.resolve_ty(a_arg);
+                if matches!(Ty::subtract(&resolved_arg, &a_arg_res), Ty::Never) {
+                    containing_indices.push(idx);
+                } else {
+                    let arm_mark = self.begin_trail();
+                    if self.check_subtype(&resolved_arg, &a_arg_res, arg_span).is_ok() {
+                        // Commit winning arm unification bindings (e.g. `?a := Int`
+                        // when matching `Option Int` against `Option ?a -> ?a`).
+                        self.commit_trail(arm_mark);
+                        containing_indices.push(idx);
+                    } else {
+                        self.rollback_trail(arm_mark);
                     }
-                    Err(err) => {
-                        self.rollback_trail(mark);
-                        if first_eff_err.is_none() {
-                            first_eff_err = Some(err);
+                }
+            }
+            if !containing_indices.is_empty() {
+                // Soundness: an intersection function satisfies EVERY containing arm's
+                // effect contract, so it suffices that at least one containing arm's
+                // effect row fits `call_eff`.
+                let mut eff_ok = false;
+                let mut first_eff_err: Option<Syntax> = None;
+                for &idx in &containing_indices {
+                    let eff = &arm_specs[idx].2;
+                    let mark = self.begin_trail();
+                    match self.check_effect_subtype(eff, call_eff, call_span) {
+                        Ok(()) => {
+                            self.commit_trail(mark);
+                            eff_ok = true;
+                            break;
+                        }
+                        Err(err) => {
+                            self.rollback_trail(mark);
+                            if first_eff_err.is_none() {
+                                first_eff_err = Some(err);
+                            }
                         }
                     }
                 }
-            }
-            if !eff_ok {
-                if let Some(err) = first_eff_err {
-                    return Err(err);
+                if !eff_ok {
+                    self.rollback_trail(case1_mark);
+                    if let Some(err) = first_eff_err {
+                        return Err(err);
+                    }
                 }
+                self.commit_trail(case1_mark);
+                let containing_rets: Vec<Ty> = containing_indices
+                    .iter()
+                    .map(|&idx| self.resolve_ty(&arm_specs[idx].1))
+                    .collect();
+                return Ok(Ty::intersection(containing_rets));
             }
-            return Ok(Ty::intersection(containing_rets));
+            self.rollback_trail(case1_mark);
         }
 
         // Case 2: `arg_ty` splits across multiple arms (e.g. `String` across
-        // `"a"` and `String & not "a"`). Verify full domain coverage first.
-        let total_domain = Ty::union(arm_specs.iter().map(|(a, _, _)| a.clone()).collect());
+        // `"a"` and `String & not "a"`, or `Option Int | Result Int String`
+        // across polymorphic `Option ?a` and `Result ?a ?e`). Verify full domain
+        // coverage first and preserve polymorphic domain bindings on success.
+        let total_domain = Ty::union(
+            arm_specs
+                .iter()
+                .map(|(a, _, _)| self.resolve_ty(a))
+                .collect(),
+        );
         let uncovered = Ty::subtract(&resolved_arg, &total_domain);
         if !matches!(uncovered, Ty::Never) {
             let mark = self.begin_trail();
             let covered_by_subtype = self
                 .check_subtype(&resolved_arg, &total_domain, arg_span)
                 .is_ok();
-            self.rollback_trail(mark);
-            if !covered_by_subtype {
+            if covered_by_subtype {
+                self.commit_trail(mark);
+            } else {
+                self.rollback_trail(mark);
                 let detail = if uncovered != resolved_arg {
                     format!(" (uncovered slice: `{}`)", uncovered)
                 } else {
@@ -2071,15 +2115,17 @@ impl Unifier {
             }
         }
 
+        let resolved_arg = self.resolve_ty(arg_ty);
         let mut overlap_rets: Vec<Ty> = Vec::new();
         for (a_arg, a_ret, a_eff) in &arm_specs {
+            let a_arg_res = self.resolve_ty(a_arg);
             let disjoint = matches!(
-                Ty::intersection(vec![resolved_arg.clone(), a_arg.clone()]),
+                Ty::intersection(vec![resolved_arg.clone(), a_arg_res]),
                 Ty::Never
             );
             if !disjoint {
                 self.check_effect_subtype(a_eff, call_eff, call_span)?;
-                overlap_rets.push(a_ret.clone());
+                overlap_rets.push(self.resolve_ty(a_ret));
             }
         }
         if overlap_rets.is_empty() {
@@ -2954,8 +3000,9 @@ impl Unifier {
         };
         let in_inter = self.intersection_arm_ctx.is_some();
         let mut inter_inferred_outputs: Vec<Ty> = Vec::new();
+        let mut covered_structural: Vec<usize> = Vec::new();
 
-        for arm in arms {
+        for (arm_idx, arm) in arms.iter().enumerate() {
             if matches!(remaining, Ty::Never) {
                 if in_inter {
                     continue;
@@ -3362,8 +3409,33 @@ impl Unifier {
                     self.unify(&result_ty, &body_ty, &arm.body.span)?;
                 }
             }
-            if arm.guard.is_none() && self.is_irrefutable_for_ty(&arm.pattern.item, &target_ty) {
-                remaining = Ty::subtract(&remaining, &target_ty);
+            if arm.guard.is_none() {
+                if self.is_irrefutable_for_ty(&arm.pattern.item, &target_ty) {
+                    remaining = Ty::subtract(&remaining, &target_ty);
+                } else {
+                    covered_structural.push(arm_idx);
+                    let rem_members = match &remaining {
+                        Ty::Union(ms) => ms.clone(),
+                        other => vec![other.clone()],
+                    };
+                    let normal_kind = ArmGuardKind::Normal;
+                    let covered_pairs: Vec<(&Pattern<UniqueSymbol>, &ArmGuardKind)> =
+                        covered_structural
+                            .iter()
+                            .map(|&idx| (&arms[idx].pattern.item, &normal_kind))
+                            .collect();
+                    if let Ok(uncovered) = exhaust::uncovered_union_members(
+                        &covered_pairs,
+                        &rem_members,
+                        &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
+                    ) {
+                        remaining = if uncovered.is_empty() {
+                            Ty::Never
+                        } else {
+                            Ty::union(uncovered)
+                        };
+                    }
+                }
             }
         }
 
@@ -3407,7 +3479,11 @@ impl Unifier {
             return Ok(if inter_inferred_outputs.is_empty() {
                 Ty::Never
             } else {
-                Ty::union(inter_inferred_outputs)
+                let resolved: Vec<Ty> = inter_inferred_outputs
+                    .iter()
+                    .map(|t| self.resolve_ty(t))
+                    .collect();
+                Ty::union(resolved)
             });
         }
         Ok(result_ty)

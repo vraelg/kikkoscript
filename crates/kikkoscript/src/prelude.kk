@@ -5,6 +5,31 @@
 ; immutable data, hygienic token-tree macros, algebraic effects, and
 ; Lisp-grade conditions & restarts.
 
+; --- Core Nominal Algebraic Data Types ---------------------------------------
+
+type Option a =
+    | Some a
+    | None
+
+type Result a e =
+    | Ok a
+    | Err e
+
+type Tcp-Read =
+    | Tcp-Data String
+    | Tcp-Eof
+    | Tcp-Would-Block
+    | Tcp-Err String
+
+type Token-Tree =
+    | Block [[Token-Tree]]
+    | List [Token-Tree]
+    | Form [Token-Tree]
+    | Iden String
+    | Label String
+    | Op String
+    | Lit (Int | Float | Rat | String | Bool | () | Regex)
+
 ; --- Standard Hygienic Control & Logic Macros --------------------------------
 
 macro when = [cond, body] -> Form [
@@ -267,23 +292,49 @@ is-err = res -> match res {
     | Ok _  -> False
 }
 
-unwrap-option = fallback opt -> match opt {
+option-or = fallback opt -> match opt {
     | Some inner -> inner
     | None       -> fallback
 }
 
-unwrap-ok = fallback res -> match res {
+ok-or = fallback res -> match res {
     | Ok inner -> inner
     | Err _    -> fallback
 }
 
-unwrap-or = fallback value -> match value {
-    | Some inner -> inner
-    | Ok inner   -> inner
-    | _          -> fallback
+option-unwrap = opt -> {
+    on-restart {
+        | Use-Value replacement -> replacement
+    }
+    match opt {
+        | Some inner -> inner
+        | None       -> raise (Unwrap-None {
+            message: "Called `option-unwrap` on `None`",
+        })
+    }
 }
 
-unwrap = value -> {
+ok-unwrap = res -> {
+    on-restart {
+        | Use-Value replacement -> replacement
+    }
+    match res {
+        | Ok inner   -> inner
+        | Err reason -> raise (Unwrap-Err {
+            error: reason,
+            message: "Called `ok-unwrap` on `Err`",
+        })
+    }
+}
+
+unwrap-or: a -> ([&] (Option a -> a) (Result a e -> a)) = fallback value -> match value {
+    | Some inner -> inner
+    | Ok inner   -> inner
+    | None       -> fallback
+    | Err _      -> fallback
+}
+
+unwrap: ([&] (Option a -> a can raise Unwrap-None) (Result a e -> a can raise Unwrap-Err)) = value -> {
     on-restart {
         | Use-Value replacement -> replacement
     }
@@ -422,7 +473,7 @@ run-state = init thunk -> {
 
 ; --- Immutable Map & Set Helpers ---------------------------------------------
 
-map-get-or = key fallback coll -> unwrap-option fallback (map-get key coll)
+map-get-or = key fallback coll -> option-or fallback (map-get key coll)
 
 map-update = key fallback transform coll ->
     map-assoc key (transform (map-get-or key fallback coll)) coll

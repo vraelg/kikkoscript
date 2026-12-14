@@ -246,7 +246,7 @@ info = Fetch-Pkg { pkg-name: "kikko-core", max-retries: 2, extra-tag: True }
 env-hit = Read-Env "KIKKO_ENV"
 env-miss = Read-Env "SECRET_UNLISTED"
 
-good-file = unwrap-ok "missing" (Read-File "greeting.txt")
+good-file = ok-or "missing" (Read-File "greeting.txt")
 escaped-blocked = is-err (Read-File "../secret.txt")
 abs-blocked = is-err (Read-File "/etc/hostname")
 
@@ -582,7 +582,7 @@ effect Read-Env
 effect Random
 effect Write
 
-env-tag = unwrap-option "dev" (Read-Env "APP_ENV")
+env-tag = option-or "dev" (Read-Env "APP_ENV")
 r1 = Random ()
 r2 = Random ()
 warn (Audit-Note { step: 1 })
@@ -709,6 +709,12 @@ fn platinum_host_ffi_native_fns_userdata_derive_inject_call_fn_bytecode_and_asyn
     // `metrics.prefix`, and returns a derived `ServiceConfig` + `DeployAction`
     // plus reusable exported functions.
     let plugin_src = r#"
+type Deploy-Action =
+    | Noop
+    | Restart String
+    | Scale (String, Int)
+    | Configure { target-env: String, dry-run: Bool }
+
 make-config = name -> {
     host-name: metrics.prefix + "-" + slugify name,
     port-num: 8000 + metrics.bump (metrics.registry, 5),
@@ -1869,7 +1875,7 @@ effect Log-Float
 now  = Clock-Now ()
 t0   = Clock-Monotonic ()
 env  = unwrap-or "none" (Read-Env "APP_ENV")
-file = unwrap-ok "missing" (Read-File "cfg.txt")
+file = ok-or "missing" (Read-File "cfg.txt")
 warn (Audit-Note {{ env }})
 
 ; Interleaved cooperative tasks yielding host effects deterministically

@@ -10,7 +10,7 @@ use alloc::{
 use crate::{
     data::{Bytes, Data, FloatArray, HostFnHandle, UserDataHandle},
     rat::Rat,
-    ty::{EffectRow, FieldRow, RowVarId, Ty, TyVarId},
+    ty::{EffectRow, RowVarId, Ty, TyVarId},
 };
 
 /// Indicates that a Rust data structure can be serialized to KikkoScript data,
@@ -257,10 +257,7 @@ impl<T: Inject> Inject for Option<T> {
     }
 
     fn ty() -> Ty {
-        let mut fields = BTreeMap::new();
-        fields.insert(String::from("Some"), T::ty());
-        fields.insert(String::from("None"), Ty::Unit);
-        Ty::Variant(FieldRow::from_fields(fields, Some(RowVarId(0))))
+        Ty::Named(String::from("Option"), alloc::vec![T::ty()])
     }
 }
 
@@ -291,10 +288,7 @@ impl<T: Inject, E: Inject> Inject for Result<T, E> {
     }
 
     fn ty() -> Ty {
-        let mut fields = BTreeMap::new();
-        fields.insert(String::from("Ok"), T::ty());
-        fields.insert(String::from("Err"), E::ty());
-        Ty::Variant(FieldRow::from_fields(fields, Some(RowVarId(0))))
+        Ty::Named(String::from("Result"), alloc::vec![T::ty(), E::ty()])
     }
 }
 

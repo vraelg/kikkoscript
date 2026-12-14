@@ -158,8 +158,16 @@ odd  = n -> if n == 0 then False else even (n - 1)
 fn remy_open_records_variants_polymorphic_modules_and_mut_soundness() {
     use kikkoscript::{compile_checked, typecheck};
 
-    // 1. Open Rémy structural records + open nominal variants + polymorphic modules
+    // 1. Open Rémy structural records + declared ADTs + polymorphic modules
     let src = r#"
+type Option a =
+    | Some a
+    | None
+
+type Lookup-Status =
+    | Not-Found { item-id: Int, url: String }
+    | Ok-Result Int
+
 get-x = r -> r.x
 
 m = mod {
@@ -190,7 +198,7 @@ opts = [Some 1, None]
     let (closure, inferred) =
         compile_checked(Source::source(src)).expect("open rows & poly modules must type-check");
     assert!(inferred.effects.is_empty());
-    assert!(inferred.to_string().contains("None | Some Int"));
+    assert!(inferred.to_string().contains("[Option Int]"));
     assert!(run(closure).is_ok());
 
     // Open record function prints with Rémy row variable `r`
@@ -208,20 +216,36 @@ opts = [Some 1, None]
         err_field
     );
 
-    // Unhandled variant label caught statically when match has no wildcard `_`
-    let err_var = typecheck(Source::source(
-        "match (Other 1) { | Some x -> x | None -> 0 }",
-    ))
-    .expect_err("unhandled variant must fail static match check");
+    // Undeclared data constructors and patterns are rejected statically (mandatory `type` ADTs).
+    let err_undeclared_ctor = typecheck(Source::source("Som 1"))
+        .expect_err("undeclared constructor must fail static check");
     assert!(
-        err_var.to_string().contains("Unhandled variant"),
+        err_undeclared_ctor.to_string().contains("Unknown constructor `Som`"),
+        "unexpected error:\n{}",
+        err_undeclared_ctor
+    );
+    let err_undeclared_pat = typecheck(Source::source(
+        "match 1 { | Som x -> x | _ -> 0 }",
+    ))
+    .expect_err("undeclared pattern constructor must fail static check");
+    assert!(
+        err_undeclared_pat.to_string().contains("Unknown constructor `Som`"),
+        "unexpected error:\n{}",
+        err_undeclared_pat
+    );
+    // Declared ADT constructors check exhaustiveness strictly unless `_` is provided.
+    let err_var = typecheck(Source::source(
+        "type Choice = | Pick Int | Empty | Other Int\nmatch (Other 1) { | Pick x -> x | Empty -> 0 }",
+    ))
+    .expect_err("non-exhaustive ADT match must fail static check");
+    assert!(
+        err_var.to_string().contains("Non-exhaustive") || err_var.to_string().contains("Other"),
         "unexpected error:\n{}",
         err_var
     );
-    // Adding a wildcard `_` opens the variant row cleanly
     assert_eq!(
         typecheck(Source::source(
-            "match (Other 1) { | Some x -> x | None -> 0 | _ -> -1 }"
+            "type Choice = | Pick Int | Empty | Other Int\nmatch (Other 1) { | Pick x -> x | Empty -> 0 | _ -> -1 }"
         ))
         .unwrap()
         .to_string(),
@@ -387,7 +411,62 @@ handle (
     );
     assert_eq!(
         session.type_of("map Some [1, 2]").unwrap().to_string(),
-        "[[ Some Int | r ]]"
+        "[Option Int]"
+    );
+    // Polymorphic `[&]` `unwrap` & `unwrap-or` narrow return type AND exact condition row per arm,
+    // while pure-HM split helpers (`option-unwrap`, `ok-unwrap`, `option-or`, `ok-or`) work in HOFs.
+    assert_eq!(
+        session.type_of("unwrap (Some 42)").unwrap().to_string(),
+        "Int can raise Unwrap-None"
+    );
+    assert_eq!(
+        session.type_of("unwrap (Ok 42)").unwrap().to_string(),
+        "Int can raise Unwrap-Err"
+    );
+    assert_eq!(
+        session.type_of("unwrap-or 0 (Some 42)").unwrap().to_string(),
+        "Int"
+    );
+    assert_eq!(
+        session.type_of("unwrap-or 0 (Ok 42)").unwrap().to_string(),
+        "Int"
+    );
+    assert_eq!(
+        session.type_of("map option-unwrap [Some 1, Some 2]").unwrap().to_string(),
+        "[Int] can raise Unwrap-None"
+    );
+    assert_eq!(
+        session.type_of("map ok-unwrap [Ok 1, Ok 2]").unwrap().to_string(),
+        "[Int] can raise Unwrap-Err"
+    );
+    assert_eq!(
+        session.type_of("map (option-or 0) [Some 1, None]").unwrap().to_string(),
+        "[Int]"
+    );
+    assert_eq!(
+        session.type_of("map (ok-or 0) [Ok 1, Err 'bad']").unwrap().to_string(),
+        "[Int]"
+    );
+    assert!(
+        session.type_of("unwrap 42").is_err(),
+        "unwrap must reject non-Option/Result arguments statically"
+    );
+    assert!(
+        session.type_of("unwrap-or 0 42").is_err(),
+        "unwrap-or must reject non-Option/Result arguments statically"
+    );
+    assert!(
+        session.type_of("Som 42").is_err(),
+        "typo constructor Som must be rejected statically"
+    );
+    // Split-domain union call `(Option Int | Result Int String)` combines both arms cleanly.
+    let split_unwrap_ty = typecheck_with_prelude(Source::source(
+        "f = (x: Option Int | Result Int String) -> unwrap x\nf",
+    ))
+    .expect("unwrap on explicit Option Int | Result Int String union must typecheck");
+    assert_eq!(
+        split_unwrap_ty.to_string(),
+        "(Option Int | Result Int String) -> Int can (raise Unwrap-Err, raise Unwrap-None)"
     );
 
     // 5. End-to-end checked compile + run with prelude and multi-file module tree
@@ -1350,9 +1429,9 @@ sq = round (sqrt 81.0)
 el = round (ln (exp 4.0))
 tr = round (cos 0.0 + sin 0.0 + tan 0.0)
 conv = float-to-int (int-to-float 19)
-p-ok = unwrap-ok 0 (parse-int " 42 ")
+p-ok = ok-or 0 (parse-int " 42 ")
 p-err = is-err (parse-int "nope")
-pf-ok = round (unwrap-ok 0.0 (parse-float "3.5"))
+pf-ok = round (ok-or 0.0 (parse-float "3.5"))
 bw = (
     bit-and 12 10,
     bit-or 12 10,
@@ -2559,6 +2638,7 @@ arith = 10 |> (x -> x * 2) |> (x -> x + 1)
 rec-up = { name: "Ada", active: False }
     |> (r -> { ..r, active: True })
     |> (r -> r.active)
+type Http-Resp = | Http-Ok { body: String, status: Int }
 wrapped = "ok" |> (b -> Http-Ok { body: b, status: 200 })
 spread = [2, 3] |> (xs -> [1, ..xs])
 matched = Some 7 |> (opt -> match opt {
