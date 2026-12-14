@@ -34,7 +34,7 @@ name = "kikkoscript"
 scope = "source.kikkoscript"
 file-types = ["kk"]
 roots = ["Umibudo.toml", ".git"]
-comment-token = "#"
+comment-token = ";"
 language-servers = ["kk-lsp"]
 auto-format = true
 

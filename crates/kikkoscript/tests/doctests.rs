@@ -119,7 +119,7 @@ fn check_markdown_no_exclamations(label: &str, text: &str, violations: &mut Vec<
         }
         let target = if in_fence {
             let ls = line.trim_start();
-            if ls.starts_with("# ") || ls.starts_with("## ") || ls.starts_with("//") {
+            if ls.starts_with("; ") || ls.starts_with(";; ") || ls.starts_with("# ") || ls.starts_with("## ") || ls.starts_with("//") {
                 Some(ls)
             } else {
                 None
@@ -155,7 +155,7 @@ fn check_source_dir_comments(dir: &Path, violations: &mut Vec<String>) {
         for (idx, line) in contents.lines().enumerate() {
             let comment: Option<&str> = if ext == Some("kk") {
                 let ls = line.trim_start();
-                ls.starts_with('#').then(|| ls.trim_start_matches('#'))
+                ls.starts_with(';').then(|| ls.trim_start_matches(';'))
             } else {
                 let ls = line.trim_start();
                 if ls.starts_with("# ") || ls.starts_with("## ") {

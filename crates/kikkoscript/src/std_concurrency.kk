@@ -1,14 +1,14 @@
-# KikkoScript Standard Concurrency Module (`std.concurrency`)
-#
-# Import with `use std.concurrency.{..}` or `use std.concurrency.{ scope, fork, await, yield, race, make-queue }`.
+; KikkoScript Standard Concurrency Module (`std.concurrency`)
+;
+; Import with `use std.concurrency.{..}` or `use std.concurrency.{ scope, fork, await, yield, race, make-queue }`.
 
 std = mod {
     concurrency = mod {
-        # --- Structured Cooperative Concurrency (Zero-Opcode Algebraic Effects) ------
-        #
-        # Built strictly as a pure KikkoScript library on top of single-stack segmented
-        # continuations (`handle`/`resume`) and LIFO `defer` cleanup — zero new VM
-        # opcodes and zero Go keywords.
+        ; --- Structured Cooperative Concurrency (Zero-Opcode Algebraic Effects) ------
+        ;
+        ; Built strictly as a pure KikkoScript library on top of single-stack segmented
+        ; continuations (`handle`/`resume`) and LIFO `defer` cleanup — zero new VM
+        ; opcodes and zero Go keywords.
 
         type Coop-Sig =
             | Coop-Continue
@@ -25,12 +25,12 @@ std = mod {
             | Coop-Step-Park (Int, Coop-Sig -> Coop-Step t e)
             | Coop-Step-Wake (Int, Bool, () -> Coop-Step t e)
 
-        # Yields control to sibling tasks inside `s` (also a cancellation checkpoint
-        # that unwinds nested `defer` cleanups in LIFO order when cancelled).
+        ; Yields control to sibling tasks inside `s` (also a cancellation checkpoint
+        ; that unwinds nested `defer` cleanups in LIFO order when cancelled).
         yield = s -> s.yield ()
 
-        # Spawns a typed concurrent task inside lexical nursery `s`. Different tasks in
-        # the same `scope` may return completely different types.
+        ; Spawns a typed concurrent task inside lexical nursery `s`. Different tasks in
+        ; the same `scope` may return completely different types.
         fork = s thunk -> {
             mut slot = Task-Pending ()
             tid = s.spawn (do {
@@ -52,7 +52,7 @@ std = mod {
             { id: tid, read: () -> slot }
         }
 
-        # Cooperatively waits for `task` to finish and returns its typed value.
+        ; Cooperatively waits for `task` to finish and returns its typed value.
         await = s task -> {
             go = () -> match task.read () {
                 | Task-Done val           -> val
@@ -60,8 +60,8 @@ std = mod {
                 | Task-Cancelled-State () -> raise (Task-Cancelled ())
                 | Task-Pending ()         -> {
                     s.wait task.id
-                    # If the task finished/cancelled before its body ever started, its
-                    # slot is still `Task-Pending ()` after `s.wait` unblocks.
+                    ; If the task finished/cancelled before its body ever started, its
+                    ; slot is still `Task-Pending ()` after `s.wait` unblocks.
                     match task.read () {
                         | Task-Pending () -> raise (Task-Cancelled ())
                         | _               -> go ()
@@ -74,16 +74,16 @@ std = mod {
             go ()
         }
 
-        # Cooperatively cancels a running, queued, or waiting task inside `s`, firing
-        # its `defer` cleanups in LIFO order. Calling `cancel-task` on the currently
-        # executing task immediately aborts it via `Task-Cancelled ()`.
+        ; Cooperatively cancels a running, queued, or waiting task inside `s`, firing
+        ; its `defer` cleanups in LIFO order. Calling `cancel-task` on the currently
+        ; executing task immediately aborts it via `Task-Cancelled ()`.
         cancel-task = s task -> s.cancel task.id
 
-        # Lexically scoped structured concurrency nursery (Trio ethos).
-        # - No child task can outlive `scope`.
-        # - If any task raises an unhandled condition, all remaining siblings are
-        #   cancelled (running their `defer` cleanups LIFO) before re-raising the error.
-        # - Mutual `await` or empty-queue cycles raise `Scope-Deadlock` after running all `defer`s.
+        ; Lexically scoped structured concurrency nursery (Trio ethos).
+        ; - No child task can outlive `scope`.
+        ; - If any task raises an unhandled condition, all remaining siblings are
+        ;   cancelled (running their `defer` cleanups LIFO) before re-raising the error.
+        ; - Mutual `await` or empty-queue cycles raise `Scope-Deadlock` after running all `defer`s.
         scope = body -> {
             effect Coop-Yield
             effect Coop-Fork
@@ -145,17 +145,17 @@ std = mod {
             }
 
             mut next-id = 1
-            # Two-slice Perceus FIFO queue: `ready-front` advances in O(1) zero-copy via
-            # `ListSlice::slice_from`, while `ready-back` appends in-place in O(1)
-            # amortized via unique-owner `Opcode::Move` at offset 0.
+            ; Two-slice Perceus FIFO queue: `ready-front` advances in O(1) zero-copy via
+            ; `ListSlice::slice_from`, while `ready-back` appends in-place in O(1)
+            ; amortized via unique-owner `Opcode::Move` at offset 0.
             mut ready-front = [(0, sig -> match sig {
                 | Coop-Continue -> run-task root-thunk
                 | Coop-Abort    -> Coop-Step-Aborted
             })]
             mut ready-back = []
             mut waiters = map-empty ()
-            # `-1` represents a task forked during cancellation teardown so awaiting it
-            # unblocks immediately into `Task-Cancelled ()`.
+            ; `-1` represents a task forked during cancellation teardown so awaiting it
+            ; unblocks immediately into `Task-Cancelled ()`.
             mut done-ids = set-conj (-1) (set-empty ())
             mut first-err = None
             mut root-cancelled = False
@@ -299,8 +299,8 @@ std = mod {
                         drain-groups more
                     }
                 }
-                # Loop until both `ready` and `waiters` are empty so any task woken
-                # or enqueued during cancellation teardown is also cancelled.
+                ; Loop until both `ready` and `waiters` are empty so any task woken
+                ; or enqueued during cancellation teardown is also cancelled.
                 drain-until-empty = () -> if ready-is-empty () and map-count waiters == 0 then {
                     ()
                 } else {
@@ -421,12 +421,12 @@ std = mod {
             }
         }
 
-        # Runs two scoped tasks concurrently in an isolated `scope`, returning the first
-        # value produced and cleanly cancelling the slower task (firing its `defer`s LIFO).
-        # Parks on a real waiter signal (zero busy-polling), immediately cancels the
-        # losing branch on first completion so late loser failures cannot poison a won
-        # race, and raises `Task-Cancelled ()` if both branches cancel without producing
-        # a value.
+        ; Runs two scoped tasks concurrently in an isolated `scope`, returning the first
+        ; value produced and cleanly cancelling the slower task (firing its `defer`s LIFO).
+        ; Parks on a real waiter signal (zero busy-polling), immediately cancels the
+        ; losing branch on first completion so late loser failures cannot poison a won
+        ; race, and raises `Task-Cancelled ()` if both branches cancel without producing
+        ; a value.
         race = fn-a fn-b -> scope (s -> {
             done-sig = s.new-signal ()
             mut winner = None
@@ -482,12 +482,12 @@ std = mod {
             wait-winner ()
         })
 
-        # Bounded cooperative backpressure queue scoped to nursery `s`, using real
-        # parked waiter lists (zero busy-polling, automatic `Scope-Deadlock` detection)
-        # and a two-slice Perceus FIFO buffer for O(1) amortized `send` and `recv`.
-        # - `send item` parks while full; raises `Queue-Closed` if closed.
-        # - `recv ()` parks while empty; returns `Some item` or `None` once drained & closed.
-        # - `close ()` marks the queue closed and wakes all waiting senders and receivers.
+        ; Bounded cooperative backpressure queue scoped to nursery `s`, using real
+        ; parked waiter lists (zero busy-polling, automatic `Scope-Deadlock` detection)
+        ; and a two-slice Perceus FIFO buffer for O(1) amortized `send` and `recv`.
+        ; - `send item` parks while full; raises `Queue-Closed` if closed.
+        ; - `recv ()` parks while empty; returns `Some item` or `None` once drained & closed.
+        ; - `close ()` marks the queue closed and wakes all waiting senders and receivers.
         make-queue = s capacity -> {
             cap = max 1 capacity
             not-full = s.new-signal ()

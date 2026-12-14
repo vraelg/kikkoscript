@@ -250,12 +250,12 @@ pub fn span_to_text_range(span: &Span) -> TextRange {
 }
 
 /// Analyzes a single KikkoScript [`Source`] document against the standard
-/// prelude, returning diagnostics, document symbols, `##` doc comments, hover
+/// prelude, returning diagnostics, document symbols, `;;` doc comments, hover
 /// signatures, go-to-definition links, completions, and signature help index.
 pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
     let mut analysis = DocumentAnalysis::default();
 
-    // Extract `##` doc-comment blocks up front so both module docs and
+    // Extract `;;` doc-comment blocks up front so both module docs and
     // declaration-attached docs are available even if later phases fail.
     let (module_doc, doc_by_target_line) = partition_doc_comments(&source.contents);
     analysis.module_doc = module_doc;
@@ -883,8 +883,8 @@ fn syntax_to_diagnostics(err: &Syntax, user_source: &Arc<Source>) -> Vec<Diagnos
     out
 }
 
-/// Splits `##` doc-comment blocks in `contents` into an optional module-level
-/// doc header (leading `##` block separated from declarations by a blank line)
+/// Splits `;;` doc-comment blocks in `contents` into an optional module-level
+/// doc header (leading `;;` block separated from declarations by a blank line)
 /// and a map from 0-based declaration start line to its attached doc Markdown.
 fn partition_doc_comments(contents: &str) -> (Option<String>, HashMap<usize, String>) {
     let blocks = extract_kk_doc_blocks(contents);

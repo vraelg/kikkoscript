@@ -303,13 +303,13 @@ first-item = (xs: Non-Empty-List Int) -> match xs {
     | [] -> 0
 }
 
-# 1. Function parameter & return boundaries
+; 1. Function parameter & return boundaries
 ok1 = connect 8080
 ok2 = make-port 443
 ok3 = curried 80 443
 ok4 = first-item [10, 20]
 
-# 2. Chained contract order: Positive runs before Port on -5, Port fails on 70000
+; 2. Chained contract order: Positive runs before Port on -5, Port fails on 70000
 chain-neg = handle {
     x: Port = -5
     x
@@ -323,7 +323,7 @@ chain-hi = handle {
     | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Port" then 3 else 4))
 }
 
-# 3. `mut` binding reassignment enforces the declared contract
+; 3. `mut` binding reassignment enforces the declared contract
 mut-res = handle {
     mut p: Port = 8080
     p := 99999
@@ -332,7 +332,7 @@ mut-res = handle {
     | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Port" then 8081 else 0))
 }
 
-# 4. Compound destructuring enforces inline typed contracts
+; 4. Compound destructuring enforces inline typed contracts
 destruct-res = handle {
     (a: Port, b: Positive) = (80, -3)
     a + b
@@ -340,7 +340,7 @@ destruct-res = handle {
     | raise Contract-Failed { contract } -> k.restart (Use-Value (if contract == "Positive" then 7 else 0))
 }
 
-# 5. ADT constructor payload (both direct call and first-class `map`)
+; 5. ADT constructor payload (both direct call and first-class `map`)
 ep1 = Endpoint 8080
 ep-bad = handle {
     Endpoint 0
@@ -385,8 +385,8 @@ net = mod {
 }
 use net.{ make, raw }
 
-# External consumer of sealed opaque `Port` is strictly pure `/ {}` because
-# every `Port` was already validated inside `net.make`.
+; External consumer of sealed opaque `Port` is strictly pure `/ {}` because
+; every `Port` was already validated inside `net.make`.
 format-port: (Port -> String / {}) = p -> ":" + to-string (raw p)
 
 p = make 8080
@@ -518,7 +518,7 @@ fn boundary_contracts_persist_across_repl_session_prompts() {
     assert_eq!(ok_p, Data::Integer(8080));
 
     let ok_z = session
-        .eval_str(r#"z: Zip = "94107"; z"#)
+        .eval_str("z: Zip = \"94107\"\nz")
         .expect("valid Zip");
     assert_eq!(ok_z, Data::string("94107"));
 

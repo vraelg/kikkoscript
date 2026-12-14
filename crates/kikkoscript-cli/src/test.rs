@@ -85,7 +85,7 @@ pub fn run_markdown_file(label: &str, markdown: &str) -> Vec<TestCaseResult> {
 /// 3. If top-level `test-*` / `test_*` functions were defined, executes each
 ///    test function independently; otherwise treats the file itself as a single
 ///    test case.
-/// 4. Also executes any `##` doc-comment ```` ```kk ```` doctests in the file.
+/// 4. Also executes any `;;` doc-comment ```` ```kk ```` doctests in the file.
 pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> {
     if let Err(syntax) = typecheck_with_prelude(Arc::clone(&source)) {
         return vec![TestCaseResult {
@@ -196,7 +196,7 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
         }
     }
 
-    // Also run any `##` doc-comment doctests declared in this `.kk` file.
+    // Also run any `;;` doc-comment doctests declared in this `.kk` file.
     for dt in run_kk_doctests(label, &source.contents) {
         results.push(doctest_to_case(dt));
     }
@@ -268,8 +268,8 @@ fn is_markdown_path(path: &Path) -> bool {
 
 /// Discovers and runs KikkoScript tests & doctests for `path`:
 /// - A single `.md` / `.markdown` file -> runs all fenced ```` ```kk ```` doctests.
-/// - A single `.kk` file -> runs `test-*` functions / file assertions + `##` doctests.
-/// - A package directory -> runs `tests/**/*.kk`, `src/**/*-test.kk`, and `##`
+/// - A single `.kk` file -> runs `test-*` functions / file assertions + `;;` doctests.
+/// - A package directory -> runs `tests/**/*.kk`, `src/**/*-test.kk`, and `;;`
 ///   doctests across all `src/**/*.kk` modules.
 /// - A documentation directory (no `Umibudo.toml` / `.kk` tests) -> runs `.md` doctests.
 pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, String> {
@@ -300,7 +300,7 @@ pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, Str
             &mut test_kk_files,
         );
 
-        // Collect `##` doc-tests from all non-test `src/**/*.kk` source files.
+        // Collect `;;` doc-tests from all non-test `src/**/*.kk` source files.
         let mut all_src_kk = Vec::new();
         collect_files_with_ext(&root.join(SOURCE), "kk", None, &mut all_src_kk);
         for src_file in all_src_kk {
@@ -507,11 +507,11 @@ this is skipped intentionally
 
         let kk_with_docs = Source::source(
             r#"
-## Adds 10 to `n`.
-##
-## ```kk
-## assert-eq (add-ten 32) 42
-## ```
+;; Adds 10 to `n`.
+;;
+;; ```kk
+;; assert-eq (add-ten 32) 42
+;; ```
 add-ten = n -> n + 10
 
 test-add-ten = () -> assert-eq (add-ten 0) 10

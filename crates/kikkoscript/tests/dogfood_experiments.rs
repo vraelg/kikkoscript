@@ -29,7 +29,7 @@ line2'
 in-interp = "val=#{ 'a}b' }"
 in-custom-interp = "val=#{= 'a=}b' =}"
 
-# Single-quoted literals also work seamlessly as Castagna singleton types & patterns.
+; Single-quoted literals also work seamlessly as Castagna singleton types & patterns.
 is-ok-tag: ([&] ('ok' -> True) ((String & not 'ok') -> False)) = s -> match s {
     | 'ok' -> True
     | _    -> False
@@ -177,7 +177,7 @@ heredoc = q:to/END/
     line three
     END
 
-# Explicit UTF-8 layers: bytes, scalars, and UAX #29 grapheme clusters.
+; Explicit UTF-8 layers: bytes, scalars, and UAX #29 grapheme clusters.
 family = "👨‍👩‍👧‍👦"
 flags = "🇺🇸🇫🇷"
 accented = "e\u0301"
@@ -227,9 +227,9 @@ fn interpolated_heredocs_raku_quotes_shell_effects_and_custom_interp_delimiters(
 host = "kikko.local"
 port = 8080
 
-# 1. Raku-style interpolated heredoc (`qq:to/DELIM/`) with dedent, unescaped
-#    quotes, and a multi-line `#{ ... }` splice containing a `conf` line that
-#    must NOT terminate the heredoc early.
+; 1. Raku-style interpolated heredoc (`qq:to/DELIM/`) with dedent, unescaped
+;    quotes, and a multi-line `#{ ... }` splice containing a `conf` line that
+;    must NOT terminate the heredoc early.
 tpl = qq:to/conf/
     [server]
     host = "#{host}"
@@ -240,7 +240,7 @@ tpl = qq:to/conf/
     escaped = "\#{literal}"
     conf
 
-# 2. Congruent Raku balanced quotes (`q{...}`, `q(...)`, `q<...>`) and custom `q{={...}=}`
+; 2. Congruent Raku balanced quotes (`q{...}`, `q(...)`, `q<...>`) and custom `q{={...}=}`
 raw-bal = q{ json { "k": "v" } and #{verbatim} }
 raw-par = q(nested (parens))
 raw-ang = q<tag <inner>>
@@ -248,16 +248,16 @@ raw-custom = q{=={
 line with "quotes" and {={nested}=} and #{verbatim}
 }==}
 
-# 3. Interpolated Raku quotes (`qq{...}`, `qq{={...}=}`)
+; 3. Interpolated Raku quotes (`qq{...}`, `qq{={...}=}`)
 interp-bal = qq{ hi #{host} { raw } }
 interp-custom = qq{={
 "#{host}": #{= ({ p: port }).p =}
 }=}
 
-# 4. Custom-delimiter interpolation `#{= expr =}` and `#{== expr ==}` inside normal strings
+; 4. Custom-delimiter interpolation `#{= expr =}` and `#{== expr ==}` inside normal strings
 custom-interp = "a=#{= ({ x: 40 }).x + 2 =}, b=#{== "inner=}" ==}"
 
-# 5. Capability-gated `qx{...}` and injection-safe `qqx{...}` mocked via `handle`
+; 5. Capability-gated `qx{...}` and injection-safe `qqx{...}` mocked via `handle`
 evil = "foo'; echo injected #"
 shell-mock = handle {
     r1 = qx{ git status --short }
@@ -338,19 +338,19 @@ str-trim (qqx{ printf '%s' #{bad} })
 #[test]
 fn quote_quasiquote_splicing_hygiene_and_metacircular_dsl() {
     let code = r#"
-# 1. Clean `quote { ... }` macro with `$var` unquoting & hygiene:
-#    Macro's `tmp` must NEVER capture caller's `tmp`
+; 1. Clean `quote { ... }` macro with `$var` unquoting & hygiene:
+;    Macro's `tmp` must NEVER capture caller's `tmp`
 macro add-via-tmp = [expr] -> quote {
     tmp = $expr
     tmp + 10
 }
 
-# 2. `quote { ... }` with `..$list` token splicing:
+; 2. `quote { ... }` with `..$list` token splicing:
 macro call-with = [fn-tok, ..args] -> quote {
     $fn-tok ..$args
 }
 
-# 3. Tiny metacircular arithmetic/let-binding evaluator + DSL inside `.kk`
+; 3. Tiny metacircular arithmetic/let-binding evaluator + DSL inside `.kk`
 type Expr =
     | ENum Int
     | EVar String
@@ -700,18 +700,18 @@ tag = match v {{
 #[test]
 fn record_pattern_punning_and_inline_macro_positions() {
     let src = r##"
-# 1. All-punned, single-punned, mixed, and open-tail record patterns
+; 1. All-punned, single-punned, mixed, and open-tail record patterns
 { host, port } = { host: "kikko.local", port: 8080, extra: True }
 { only-one } = { only-one: 99, other: "ignored" }
 { kind, amount: qty } = { kind: "gold", amount: 7 }
 { tag, .. } = { tag: "v1", sha: "abc" }
 
-# 2. Punned record literals (mixed with explicit field) and punned record updates
+; 2. Punned record literals (mixed with explicit field) and punned record updates
 bonus = 5
 built = { host, port: port + 1, bonus }
 updated = { ..built, port, extra: False }
 
-# 3. Record pattern punning in lambdas, match arms, and match guards + infix `and`/`or`.
+; 3. Record pattern punning in lambdas, match arms, and match guards + infix `and`/`or`.
 sum-fields = { host, port } -> "#{host}:#{port}"
 classify = rec -> match rec {
     | { target, amount } if amount > 0 and target != "" -> "ok:#{target}:#{amount}"
@@ -719,7 +719,7 @@ classify = rec -> match rec {
     | _ -> "skip"
 }
 
-# 4. Infix `and`/`or` in `if` conditions and inline macros after `else` and `defer`.
+; 4. Infix `and`/`or` in `if` conditions and inline macros after `else` and `defer`.
 mut trace = []
 check-branch = (a, b, c) -> {
     defer when a { trace := [..trace, "cleaned"] }
@@ -730,7 +730,7 @@ check-branch = (a, b, c) -> {
     else if-not c "neither" "unreachable"
 }
 
-# 5. Single-identifier `{ x }` in expression position STILL behaves as a block.
+; 5. Single-identifier `{ x }` in expression position STILL behaves as a block.
 blk-val = if True then { only-one } else 0
 
 (
@@ -784,14 +784,14 @@ blk-val = if True then { only-one } else 0
 #[test]
 fn macro_hygiene_punning_guards_quote_block_splice_and_inline_commas() {
     let src = r#"
-# 1. Record pattern punning `{ target }` inside a macro preserves field name `"target"`
-#    while hygienically renaming the local binder so caller's `target` is untouched.
+; 1. Record pattern punning `{ target }` inside a macro preserves field name `"target"`
+;    while hygienically renaming the local binder so caller's `target` is untouched.
 macro extract-target = [rec-expr] -> quote {
     { target, .. } = $rec-expr
     target + 1
 }
 
-# 2. Match arm guard inside a macro (`| x if is-even x -> ...`) must NOT rename `is-even`
+; 2. Match arm guard inside a macro (`| x if is-even x -> ...`) must NOT rename `is-even`
 macro even-or-zero = [val-expr] -> quote {
     match $val-expr {
         | x if is-even x -> x
@@ -799,7 +799,7 @@ macro even-or-zero = [val-expr] -> quote {
     }
 }
 
-# 3. Multi-line `..$lines` splicing inside `quote { ... }` blocks.
+; 3. Multi-line `..$lines` splicing inside `quote { ... }` blocks.
 macro with-preamble = [extra] -> {
     lines = [
         [Iden "a", Op "=", Lit 10],
@@ -811,8 +811,8 @@ macro with-preamble = [extra] -> {
     }
 }
 
-# 4. Literal `$$` escaping inside `quote` emits `Op "$"` cleanly, and
-#    `quote { ... }` yields `Block` uniformly for both 1-line and multi-line blocks.
+; 4. Literal `$$` escaping inside `quote` emits `Op "$"` cleanly, and
+;    `quote { ... }` yields `Block` uniformly for both 1-line and multi-line blocks.
 dollar-form = quote ($$)
 is-dollar-op = match dollar-form {
     | Form [Op "$"] -> True
@@ -827,7 +827,10 @@ one-line-is-block = match (quote { a = 1 }) {
     | Block [[Iden "a", Op "=", Lit 1]] -> True
     | _ -> False
 }
-two-line-is-block = match (quote { a = 1; b = 2 }) {
+two-line-is-block = match (quote {
+    a = 1
+    b = 2
+}) {
     | Block [[Iden "a", Op "=", Lit 1], [Iden "b", Op "=", Lit 2]] -> True
     | _ -> False
 }
@@ -840,7 +843,7 @@ guard-even = even-or-zero 12
 guard-odd = even-or-zero 7
 spliced = with-preamble 2
 
-# 5. Inline macro expansion stops at `,` inside tuples and works on record field values.
+; 5. Inline macro expansion stops at `,` inside tuples and works on record field values.
 (fn-and, num) = (x -> if-not x False True, 2)
 rec = { a: if-not True True False, b: if-not False True False }
 
@@ -871,7 +874,7 @@ rec = { a: if-not True True False, b: if-not False True False }
 #[test]
 fn raku_style_regexes_composable_record_grammars_actions_trace_and_redos_guard() {
     let code = r###"
-# 1. Raku regexes (`rx{...}`, `:i`, `:r`, `:s`, custom `rx{={...}=}`, `%%` separators)
+; 1. Raku regexes (`rx{...}`, `:i`, `:r`, `:s`, custom `rx{={...}=}`, `%%` separators)
 kv-rx: Regex = rx:s{
     # Comments and insignificant whitespace work just like Raku
     $<key>=<ident> '=' $<nums>=[ [ <digit>+ ]+ %% ',' ]
@@ -893,12 +896,12 @@ all-nums = "a12 b345 c6" |> regex-find-all (rx:r{ <digit>+ }) |> map (m -> m.tex
 replaced = "p=80 q=443" |> regex-replace (rx:r{ <digit>+ }) "X"
 is-rx-ok = is-regex kv-rx and not (is-regex "not-a-regex")
 
-# 2. Composable record grammars + Leijen spread inheritance + pure `Actions`
+; 2. Composable record grammars + Leijen spread inheritance + pure `Actions`
 base-grammar = {
     pair: rx:s{ $<k>=<ident> '=' $<v>=<-[\n]>+ },
     top: rx:s{ ^ <pair>+ $ },
 }
-# Inherit & extend via standard Leijen record spread `{ ..base-grammar, ... }`
+; Inherit & extend via standard Leijen record spread `{ ..base-grammar, ... }`
 ini-grammar = {
     ..base-grammar,
     header: rx:s{ '[' $<name>=<ident> ']' },
@@ -953,12 +956,12 @@ sec-summary = match parsed-ast {
     | _ -> ("err", 0, "err", 0)
 }
 
-# 3. `grammar-trace` records step-by-step rule events for `@jnthn`-style debugging
+; 3. `grammar-trace` records step-by-step rule events for `@jnthn`-style debugging
 (traced-match, trace-events) = grammar-trace ini-grammar "top" ini-input
 traced-ok = match traced-match { | Some _ -> True | None -> False }
 trace-len-ok = count trace-events >= 10
 
-# 4. Static left-recursion check catches zero-consumption cycles as a condition
+; 4. Static left-recursion check catches zero-consumption cycles as a condition
 bad-grammar = {
     expr: rx{ <expr> '+' <digit> },
 }
@@ -1057,7 +1060,10 @@ fn hybrid_b_hardening_soundness_bidirectional_castagna_and_dos_caps() {
     // 2. P0 Soundness #1: reject occurrence narrowing on `mut` union bindings
     let mut_narrow_exploit = r#"
 mut x: Int | String = 42
-clobber = () -> { x := "boom"; () }
+clobber = () -> {
+    x := "boom"
+    ()
+}
 if is-int x then {
     clobber ()
     x + 1
@@ -1072,7 +1078,10 @@ if is-int x then {
     // Immutable snapshot `v = x` narrows soundly even when `x` is mutable
     let mut_snapshot_safe = r#"
 mut x: Int | String = 42
-clobber = () -> { x := "boom"; () }
+clobber = () -> {
+    x := "boom"
+    ()
+}
 v = x
 if is-int v then {
     clobber ()
@@ -1391,7 +1400,7 @@ fn kikko_wave_kk1_nix_security_grammars_policy_and_brick_dogfood() {
     // resource bounds) plus `kikko-brick.janet`'s `# --- config.h ---` sections
     // sharing one audited `nix-tokens` base grammar via `{ ..base, ..mixin }`.
     let code = r###"
-# 1. Shared audited lexical & scalar mixins (`:token:a` strict ASCII, custom `<ws>`)
+; 1. Shared audited lexical & scalar mixins (`:token:a` strict ASCII, custom `<ws>`)
 nix-tokens = {
     ws:      rx:token:a{ [ <[\ \t\n]> | '#' <-[\n\r]>* ]* },
     keyword: rx:token:a{ [ 'import' | 'let' | 'in' | 'inherit' | 'with' | 'rec' | 'assert' | 'or' ] <!before <alnum + [_ -]>> },
@@ -1405,7 +1414,7 @@ nix-scalars = {
     scalar: rx:token:a{ <str> | <bool> | <int> },
 }
 
-# 2. Composed `kikko-options.nix` security grammar (`{ ..nix-tokens, ..nix-scalars, ... }`)
+; 2. Composed `kikko-options.nix` security grammar (`{ ..nix-tokens, ..nix-scalars, ... }`)
 kikko-opts-grammar = {
     ..nix-tokens,
     ..nix-scalars,
@@ -1441,7 +1450,7 @@ kikko-opts-grammar = {
     top:        rx:rule:a{ ^ <let-block>? <attrset> $ },
 }
 
-# 3. Pure post-parse semantic validator (provably PURE under Design 3: zero `can Condition`)
+; 3. Pure post-parse semantic validator (provably PURE under Design 3: zero `can Condition`)
 type Sem-Res =
     | Sem-Ok String
     | Sem-Err String
@@ -1512,8 +1521,8 @@ validate-kikko-options: String -> Sem-Res = src ->
         }
     }
 
-# Valid `kikko-options.nix` with comments, `let-vars`, `inherit`, `lib.mkDefault`,
-# canonical `hasBrick` + `lib.optionalAttrs`, and `packages = p: [ p.* ]`
+; Valid `kikko-options.nix` with comments, `let-vars`, `inherit`, `lib.mkDefault`,
+; canonical `hasBrick` + `lib.optionalAttrs`, and `packages = p: [ p.* ]`
 valid-opts = q:to/END/
 # Kikko options
 let
@@ -1533,7 +1542,7 @@ in
 END
 r-valid = validate-kikko-options valid-opts
 
-# All 4 stub-differential RCE attacks from the Kikko security audit + semantic escapes:
+; All 4 stub-differential RCE attacks from the Kikko security audit + semantic escapes:
 r-rce1 = validate-kikko-options "{ a = lib.id // { x = 1; }; }"
 r-rce2 = validate-kikko-options "{\n  host = lib.mkDefault { __functor = 1; };\n}"
 r-rce3 = validate-kikko-options "{ a = {} // { \"mkIf\" = 1; }; }"
@@ -1565,7 +1574,7 @@ bidi-diag-ok = match r-bidi {
     | Sem-Ok _    -> False
 }
 
-# 4. Configurable resource bounds (`max-depth`, `max-bytes`) returning clean `Parse-Error`
+; 4. Configurable resource bounds (`max-depth`, `max-bytes`) returning clean `Parse-Error`
 deep-g = {
     ..nix-tokens,
     list: rx:token:a{ '[' <list>? ']' },
@@ -1583,7 +1592,7 @@ bytes-kind = match grammar-parse-spans-opts { ..grammar-default-opts, max-bytes:
     | Ok _  -> "ok"
 }
 
-# 5. 1,000-entry Nix attrset parsed zero-copy via `grammar-parse-spans` + `grammar-reduce-spans`
+; 5. 1,000-entry Nix attrset parsed zero-copy via `grammar-parse-spans` + `grammar-reduce-spans`
 mk-big = (i, acc) ->
     if i >= 1000 then acc + "}\n"
     else mk-big (i + 1, acc + "  k_#{i} = #{i};\n")
@@ -1598,7 +1607,7 @@ big-count = match grammar-parse-spans kikko-opts-grammar "top" big-nix {
     | Err _ -> -1
 }
 
-# 6. `kikko-brick.janet` `# --- <section> ---` grammar sharing `nix-tokens`
+; 6. `kikko-brick.janet` `# --- <section> ---` grammar sharing `nix-tokens`
 brick-grammar = {
     ..nix-tokens,
     sec-name: rx:token:a{ <alnum + [_ . -]>+ },

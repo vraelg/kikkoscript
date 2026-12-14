@@ -1,11 +1,11 @@
-# KikkoScript Standard Prelude
-#
-# Pure KikkoScript core library built on universal kebab-case naming,
-# ML-style currying (operation and config first, data subject last),
-# immutable data, hygienic token-tree macros, algebraic effects, and
-# Lisp-grade conditions & restarts.
+; KikkoScript Standard Prelude
+;
+; Pure KikkoScript core library built on universal kebab-case naming,
+; ML-style currying (operation and config first, data subject last),
+; immutable data, hygienic token-tree macros, algebraic effects, and
+; Lisp-grade conditions & restarts.
 
-# --- Standard Hygienic Control & Logic Macros --------------------------------
+; --- Standard Hygienic Control & Logic Macros --------------------------------
 
 macro when = [cond, body] -> Form [
     Iden "if", cond, Iden "then", body, Iden "else", Lit (),
@@ -19,7 +19,7 @@ macro if-not = [cond, then-branch, else-branch] -> Form [
     Iden "if", cond, Iden "then", else-branch, Iden "else", then-branch,
 ]
 
-# --- Core Value Combinators & Numeric Helpers --------------------------------
+; --- Core Value Combinators & Numeric Helpers --------------------------------
 
 identity = value -> value
 
@@ -41,7 +41,7 @@ is-even = n -> n % 2 == 0
 
 is-odd = n -> n % 2 != 0
 
-# --- Immutable Sequence Operations (Vaporized & Tail-Recursive) --------------
+; --- Immutable Sequence Operations (Vaporized & Tail-Recursive) --------------
 
 is-empty = coll -> match coll {
     | [] -> True
@@ -194,7 +194,7 @@ sum = nums -> reduce (acc n -> acc + n) 0 nums
 
 product = nums -> reduce (acc n -> acc * n) 1 nums
 
-# --- Condition-First Partial Accessors (with Named Restarts) -----------------
+; --- Condition-First Partial Accessors (with Named Restarts) -----------------
 
 first = coll -> {
     on-restart {
@@ -245,7 +245,7 @@ nth = index coll -> {
         go (index, coll)
 }
 
-# --- Option & Result Predicates & Helpers ------------------------------------
+; --- Option & Result Predicates & Helpers ------------------------------------
 
 is-some = opt -> match opt {
     | Some _ -> True
@@ -320,7 +320,7 @@ result-and-then = transform res -> match res {
     | Err reason -> Err reason
 }
 
-# Stable pure O(N log N) merge sort parameterized by a curried `<=` predicate `a -> a -> Bool`.
+; Stable pure O(N log N) merge sort parameterized by a curried `<=` predicate `a -> a -> Bool`.
 list-sort-by = lte coll -> {
     merge = (xs, ys, acc) -> match (xs, ys) {
         | ([], _)                -> acc + ys
@@ -342,13 +342,13 @@ list-sort-by = lte coll -> {
     sort coll
 }
 
-# Stable ascending sort over numeric lists (`Num a => [a] -> [a]`).
+; Stable ascending sort over numeric lists (`Num a => [a] -> [a]`).
 list-sort = coll -> list-sort-by (a b -> a <= b) coll
 
-# --- Condition & Warning Combinators -----------------------------------------
+; --- Condition & Warning Combinators -----------------------------------------
 
-# Runs `thunk ()`; if any condition is signaled, invokes its `Use-Value`
-# restart with `fallback` when available, or returns `fallback` directly.
+; Runs `thunk ()`; if any condition is signaled, invokes its `Use-Value`
+; restart with `fallback` when available, or returns `fallback` directly.
 with-default = fallback thunk -> {
     on-raise err {
         | _ -> err.try-restart (Use-Value fallback) fallback
@@ -356,7 +356,7 @@ with-default = fallback thunk -> {
     thunk ()
 }
 
-# Evaluates `thunk ()` and converts any signaled condition into `Err cond`.
+; Evaluates `thunk ()` and converts any signaled condition into `Err cond`.
 try-condition = thunk -> {
     on-raise {
         | cond -> Err cond
@@ -364,7 +364,7 @@ try-condition = thunk -> {
     Ok (thunk ())
 }
 
-# Silences advisory warnings without interfering with serious conditions.
+; Silences advisory warnings without interfering with serious conditions.
 ignore-warnings = thunk -> {
     on-warn w {
         | _ -> w.resume ()
@@ -372,7 +372,7 @@ ignore-warnings = thunk -> {
     thunk ()
 }
 
-# Promotes every advisory `warn` into a serious `raise` condition.
+; Promotes every advisory `warn` into a serious `raise` condition.
 strict-warnings = thunk -> {
     on-warn {
         | warning -> raise warning
@@ -380,12 +380,12 @@ strict-warnings = thunk -> {
     thunk ()
 }
 
-# Composes an inner handler with an outer handler in data-last pipeline order:
-# `inner |> then-handle outer` runs a thunk inside `inner`, wrapped by `outer`.
+; Composes an inner handler with an outer handler in data-last pipeline order:
+; `inner |> then-handle outer` runs a thunk inside `inner`, wrapped by `outer`.
 then-handle = outer inner thunk -> outer (do { inner thunk })
 
-# Evaluates `thunk ()`, returning `(result, collected-warnings)` purely with
-# zero mutable variables via delimited-continuation state passing.
+; Evaluates `thunk ()`, returning `(result, collected-warnings)` purely with
+; zero mutable variables via delimited-continuation state passing.
 collect-warnings = thunk -> {
     runner = {
         on-warn w {
@@ -397,7 +397,7 @@ collect-warnings = thunk -> {
     runner []
 }
 
-# --- Pure Algebraic State Combinator -----------------------------------------
+; --- Pure Algebraic State Combinator -----------------------------------------
 
 effect State-Get
 effect State-Put
@@ -406,8 +406,8 @@ get-state = () -> State-Get ()
 put-state = next-state -> State-Put next-state
 modify-state = update -> State-Put (update (State-Get ()))
 
-# Runs a pure stateful computation `run-state init thunk` with zero `mut`
-# bindings, returning `(result, final-state)`.
+; Runs a pure stateful computation `run-state init thunk` with zero `mut`
+; bindings, returning `(result, final-state)`.
 run-state = init thunk -> {
     runner = {
         on-effect k {
@@ -420,7 +420,7 @@ run-state = init thunk -> {
     runner init
 }
 
-# --- Immutable Map & Set Helpers ---------------------------------------------
+; --- Immutable Map & Set Helpers ---------------------------------------------
 
 map-get-or = key fallback coll -> unwrap-option fallback (map-get key coll)
 
@@ -438,13 +438,13 @@ map-select-keys = keys coll -> reduce (
     }
 ) (map-empty ()) keys
 
-# Returns True when every element of `candidate` is in `superset`
-# (`candidate |> set-is-subset superset`).
+; Returns True when every element of `candidate` is in `superset`
+; (`candidate |> set-is-subset superset`).
 set-is-subset = superset candidate -> all (item -> set-has item superset) (set-to-list candidate)
 
-# Data-driven boundary map selector (Clojure 1.13 `:select` / `:missing` / `:excess`):
-# `spec` is `{ required: [k], defaults: Map k v }` and `coll` is `Map k v`.
-# Returns `{ selected: Map k v, missing: [k], excess: Map k v }`.
+; Data-driven boundary map selector (Clojure 1.13 `:select` / `:missing` / `:excess`):
+; `spec` is `{ required: [k], defaults: Map k v }` and `coll` is `Map k v`.
+; Returns `{ selected: Map k v, missing: [k], excess: Map k v }`.
 select-map = spec coll -> {
     default-keys = map-keys spec.defaults
     allowed = set-union (set-from default-keys) (set-from spec.required)
@@ -459,16 +459,16 @@ select-map = spec coll -> {
     { selected: selected, missing: missing, excess: excess }
 }
 
-# Data-driven open map selector (Clojure 1.13 `:all` / `:missing`):
-# Retains every key in `coll`, fills absent defaults from `spec.defaults`, and
-# lists any missing keys from `spec.required`.
+; Data-driven open map selector (Clojure 1.13 `:all` / `:missing`):
+; Retains every key in `coll`, fills absent defaults from `spec.defaults`, and
+; lists any missing keys from `spec.required`.
 select-all-map = spec coll -> {
     merged = map-merge coll spec.defaults
     missing = filter (key -> not (map-has key merged)) spec.required
     { selected: merged, missing: missing }
 }
 
-# --- Pure UTF-8 String Helpers -----------------------------------------------
+; --- Pure UTF-8 String Helpers -----------------------------------------------
 
 str-is-empty = text -> str-len text == 0
 
@@ -493,9 +493,9 @@ str-repeat = count text -> {
     go (count, "")
 }
 
-# --- Condition-Powered Testing Assertions ------------------------------------
+; --- Condition-Powered Testing Assertions ------------------------------------
 
-# Signals `Assertion-Failed` (with a `Continue` restart) if `cond` is `False`.
+; Signals `Assertion-Failed` (with a `Continue` restart) if `cond` is `False`.
 assert = cond message -> when (not cond) {
     on-restart {
         | Continue -> ()
@@ -503,8 +503,8 @@ assert = cond message -> when (not cond) {
     raise (Assertion-Failed { message: message })
 }
 
-# Signals `Assertion-Failed` with structured `actual` / `expected` fields when
-# `actual != expected`.
+; Signals `Assertion-Failed` with structured `actual` / `expected` fields when
+; `actual != expected`.
 assert-eq = actual expected -> when (actual != expected) {
     on-restart {
         | Continue -> ()
@@ -516,8 +516,8 @@ assert-eq = actual expected -> when (actual != expected) {
     })
 }
 
-# Asserts that evaluating `thunk ()` signals a condition (useful for testing
-# custom conditions and error paths).
+; Asserts that evaluating `thunk ()` signals a condition (useful for testing
+; custom conditions and error paths).
 assert-raises = thunk message -> {
     caught = {
         on-raise {
@@ -529,21 +529,21 @@ assert-raises = thunk message -> {
     assert caught message
 }
 
-# --- Capability-Gated Subprocess Shell & Exec Effects ------------------------
-# Core KikkoScript is `#![no_std]` with zero ambient OS access. `qx{...}` and
-# `qqx{...}` desugar into `Exec-Shell`, which remains sealed in `Host::sandbox`
-# unless explicitly granted via `Host::with_shell()` or mocked with `handle`.
+; --- Capability-Gated Subprocess Shell & Exec Effects ------------------------
+; Core KikkoScript is `#![no_std]` with zero ambient OS access. `qx{...}` and
+; `qqx{...}` desugar into `Exec-Shell`, which remains sealed in `Host::sandbox`
+; unless explicitly granted via `Host::with_shell()` or mocked with `handle`.
 
 effect Exec-Shell
 effect Exec
 
-# POSIX-safe single-quoting helper used automatically by `qqx{...}` splices so
-# interpolated values cannot inject shell metacharacters.
+; POSIX-safe single-quoting helper used automatically by `qqx{...}` splices so
+; interpolated values cannot inject shell metacharacters.
 __shell-quote = raw -> "'" + str-replace "'" "'\\''" raw + "'"
 
-# --- Composable Record Grammars & Pure `Actions` Reduction -------------------
-# Structured parse tree node returned by `grammar-parse-tree`,
-# `grammar-parse-result`, and `grammar-parse-opts`.
+; --- Composable Record Grammars & Pure `Actions` Reduction -------------------
+; Structured parse tree node returned by `grammar-parse-tree`,
+; `grammar-parse-result`, and `grammar-parse-opts`.
 type Parse-Node =
     | Parse-Node {
         rule: String,
@@ -554,8 +554,8 @@ type Parse-Node =
         children: [Parse-Node],
     }
 
-# Zero-copy parse tree node returned by `grammar-parse-spans` and
-# `grammar-parse-spans-opts` (stores UTF-8 byte offsets instead of substrings).
+; Zero-copy parse tree node returned by `grammar-parse-spans` and
+; `grammar-parse-spans-opts` (stores UTF-8 byte offsets instead of substrings).
 type Span-Node =
     | Span-Node {
         rule: String,
@@ -565,9 +565,9 @@ type Span-Node =
         children: [Span-Node],
     }
 
-# Structured farthest-failure and resource-bound diagnostic returned as
-# `Err err` by `grammar-parse-result`, `grammar-parse-spans`,
-# `grammar-parse-opts`, and `grammar-parse-spans-opts`.
+; Structured farthest-failure and resource-bound diagnostic returned as
+; `Err err` by `grammar-parse-result`, `grammar-parse-spans`,
+; `grammar-parse-opts`, and `grammar-parse-spans-opts`.
 type Parse-Error = {
     kind: String,
     offset: Int,
@@ -580,21 +580,21 @@ type Parse-Error = {
     message: String,
 }
 
-# Default resource bounds record for `grammar-parse-opts` and
-# `grammar-parse-spans-opts` (override selectively via
-# `{ ..grammar-default-opts, max-depth: 64, max-bytes: 65536 }`).
+; Default resource bounds record for `grammar-parse-opts` and
+; `grammar-parse-spans-opts` (override selectively via
+; `{ ..grammar-default-opts, max-depth: 64, max-bytes: 65536 }`).
 grammar-default-opts = {
     max-depth: 96,
     max-steps: 5000000,
     max-bytes: 16777216,
 }
 
-# O(1) UTF-8 byte-slice text extraction for a zero-copy `Span-Node`.
+; O(1) UTF-8 byte-slice text extraction for a zero-copy `Span-Node`.
 span-text = input node -> match node {
     | Span-Node info -> str-byte-slice info.start info.end input
 }
 
-# O(1) UTF-8 byte-slice named capture extraction for a zero-copy `Span-Node`.
+; O(1) UTF-8 byte-slice named capture extraction for a zero-copy `Span-Node`.
 span-capture = input key node -> match node {
     | Span-Node info -> match map-get key info.captures {
         | Some (s, e) -> Some (str-byte-slice s e input)
@@ -602,9 +602,9 @@ span-capture = input key node -> match node {
     }
 }
 
-# Internal FBIP helper grouping ordered `(rule, val)` pairs by rule name in
-# O(N log K) without quadratic list copying (uses an uncurried 2-tuple loop so
-# `acc` is moved via `Opcode::Move` into `map-dissoc` at `strong_count == 1`).
+; Internal FBIP helper grouping ordered `(rule, val)` pairs by rule name in
+; O(N log K) without quadratic list copying (uses an uncurried 2-tuple loop so
+; `acc` is moved via `Opcode::Move` into `map-dissoc` at `strong_count == 1`).
 __grammar-group-made = children-made -> {
     go = (acc, remaining) -> match remaining {
         | [] -> acc
@@ -620,11 +620,11 @@ __grammar-group-made = children-made -> {
     go (map-empty (), children-made)
 }
 
-# Pure KikkoScript corollary to Raku `Actions`: runs a record of pure
-# rule-reduction functions bottom-up over the matched `Parse-Node` tree.
-# Each action receives `{ rule, text, start, end, captures, made, children-made }`
-# where `made: Map String [a]` groups reduced children by rule name and
-# `children-made: [(String, a)]` preserves exact heterogeneous source order.
+; Pure KikkoScript corollary to Raku `Actions`: runs a record of pure
+; rule-reduction functions bottom-up over the matched `Parse-Node` tree.
+; Each action receives `{ rule, text, start, end, captures, made, children-made }`
+; where `made: Map String [a]` groups reduced children by rule name and
+; `children-made: [(String, a)]` preserves exact heterogeneous source order.
 grammar-parse-with = grammar start-rule actions fallback input -> {
     action-map = record-to-map actions
     reduce-node = node -> match node {
@@ -654,9 +654,9 @@ grammar-parse-with = grammar start-rule actions fallback input -> {
     }
 }
 
-# Pure `Result`-returning corollary to `grammar-parse-with`: parses with
-# `grammar-parse-result` (zero `Condition` effect) and returns either
-# `Ok reduced` or `Err Parse-Error` with farthest-failure / `::` cut details.
+; Pure `Result`-returning corollary to `grammar-parse-with`: parses with
+; `grammar-parse-result` (zero `Condition` effect) and returns either
+; `Ok reduced` or `Err Parse-Error` with farthest-failure / `::` cut details.
 grammar-parse-with-result = grammar start-rule actions fallback input -> {
     action-map = record-to-map actions
     reduce-node = node -> match node {
@@ -686,8 +686,8 @@ grammar-parse-with-result = grammar start-rule actions fallback input -> {
     }
 }
 
-# Pure zero-copy bottom-up `Actions` reducer over a `Span-Node` CST returned by
-# `grammar-parse-spans` / `grammar-parse-spans-opts`.
+; Pure zero-copy bottom-up `Actions` reducer over a `Span-Node` CST returned by
+; `grammar-parse-spans` / `grammar-parse-spans-opts`.
 grammar-reduce-spans = actions fallback root -> {
     action-map = record-to-map actions
     reduce-node = node -> match node {
@@ -713,10 +713,10 @@ grammar-reduce-spans = actions fallback root -> {
     reduce-node root
 }
 
-# Pure top-down + bottom-up contextual walker over a `Parse-Node` CST:
-# `enter env info` derives an immutable child environment (e.g. a `let-vars`
-# symbol table) before descending, and each action in `actions` receives
-# `{ env, rule, text, start, end, captures, made, children-made }`.
+; Pure top-down + bottom-up contextual walker over a `Parse-Node` CST:
+; `enter env info` derives an immutable child environment (e.g. a `let-vars`
+; symbol table) before descending, and each action in `actions` receives
+; `{ env, rule, text, start, end, captures, made, children-made }`.
 grammar-walk-with = env0 enter actions fallback root -> {
     action-map = record-to-map actions
     walk-node = env node -> match node {

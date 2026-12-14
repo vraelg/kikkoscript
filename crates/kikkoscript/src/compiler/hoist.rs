@@ -1285,21 +1285,21 @@ mod test_super {
 
     #[test]
     fn use_before() {
-        assert!(test_source("x; x = 0").not());
+        assert!(test_source("x\nx = 0").not());
     }
 
     #[test]
     fn use_capture_after() {
-        assert!(test_source("() -> x; x = 7"));
+        assert!(test_source("() -> x\nx = 7"));
     }
 
     #[test]
     fn use_before_capture_after() {
-        assert!(test_source("x; () -> x; x = 0").not());
+        assert!(test_source("x\n() -> x\nx = 0").not());
     }
 
     #[test]
     fn nested_capture() {
-        assert!(test_source("_ -> { x = _ -> pi; pi = 3 }; pi = 3.14"));
+        assert!(test_source("_ -> {\n x = _ -> pi\n pi = 3\n}\npi = 3.14"));
     }
 }

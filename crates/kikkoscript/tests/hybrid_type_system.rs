@@ -432,7 +432,7 @@ pure-inc: (Int -> Int / {}) = x -> x + 1
 pure-alt: (Int -> Int / <>) = x -> x + 2
 run-pure = (f: (() -> Int / {})) -> f ()
 
-# Calling pure `/ {}` functions inside effectful blocks succeeds covariantly:
+; Calling pure `/ {}` functions inside effectful blocks succeeds covariantly:
 with-ask = () -> {
     a = Ask ()
     pure-inc a + pure-alt 0 + run-pure (do { 10 })
@@ -484,7 +484,10 @@ open-ask = (f: (() -> Int / <Ask | e>)) -> handle (f ()) with k {
 pure-cb: (() -> Int / {}) = () -> 1
 a = only-ask pure-cb
 b = only-ask (do { Ask () })
-c = handle (open-ask (do { Write "hi"; Ask () })) with k {
+c = handle (open-ask (do {
+    Write "hi"
+    Ask ()
+})) with k {
     | Write _ -> k.resume ()
 }
 a + b + c
@@ -500,7 +503,10 @@ effect Write
 only-ask = (f: (() -> Int / <Ask>)) -> handle (f ()) with k {
     | Ask () -> k.resume 10
 }
-only-ask (do { Write "extra"; Ask () })
+only-ask (do {
+    Write "extra"
+    Ask ()
+})
 "#;
     assert!(
         typecheck_with_prelude(src(exact_rejects_extra)).is_err(),

@@ -1,5 +1,5 @@
-# action: run
-# outcome: syntax
+; action: run
+; outcome: syntax
 
 x
 x = 0

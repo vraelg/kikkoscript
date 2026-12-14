@@ -91,7 +91,7 @@ impl Reader {
                     let span = self.exit_group(Spanned::new(delim, span))?;
                     break span;
                 }
-                Token::Sep | Token::Semi => continue,
+                Token::Sep => continue,
 
                 // Trivial conversion
                 other => Spanned::new(Self::trivial(other).unwrap(), span),
@@ -133,30 +133,26 @@ impl Reader {
                     after_sep = true;
                     continue;
                 }
-                Token::Semi => {
-                    // Explicit `;` is a hard statement boundary: never merge
-                    // leading operators such as `-5` into the prior statement.
-                    if !line.is_empty() {
-                        let line_span = Spanned::build(&line).unwrap();
-                        lines.push(Spanned::new(line, line_span));
-                        line = vec![];
-                    }
-                    after_sep = false;
-                    after_op = false;
-                    after_kw_cont = false;
-                    in_eff_angle = false;
-                    continue;
-                }
 
                 Token::Op(op) => {
-                    // Prefix quasiquote operators (`$`, `..$`, `$$`) and leading
-                    // field-accessor sections (`.field`) begin a new statement line
-                    // rather than continuing a binary expression across a newline.
+                    // Prefix quasiquote operators (`$`, `..$`, `$$`), leading
+                    // field-accessor sections (`.field`), and attached unary
+                    // negation (`-5`, `-x`, `-(...)` with no space after `-`)
+                    // begin a new statement line rather than continuing a
+                    // binary expression across a newline.
+                    let is_attached_unary_minus = op == "-"
+                        && span
+                            .source()
+                            .contents
+                            .get(span.end()..)
+                            .and_then(|rest| rest.chars().next())
+                            .is_some_and(|c| !c.is_whitespace() && c != ';');
                     if after_sep
                         && !after_op
                         && !after_kw_cont
                         && !line.is_empty()
-                        && matches!(op.as_str(), "$" | "..$" | "$$" | ".")
+                        && (matches!(op.as_str(), "$" | "..$" | "$$" | ".")
+                            || is_attached_unary_minus)
                     {
                         let line_span = Spanned::build(&line).unwrap();
                         lines.push(Spanned::new(line, line_span));
@@ -296,7 +292,6 @@ mod test {
                 Token::Open(_) => "{",
                 Token::Close(_) => "}",
                 Token::Sep => "\n",
-                Token::Semi => ";",
                 Token::Iden(_) => " x ",
                 Token::Label(_) => " X ",
                 Token::Op(_) => " + ",

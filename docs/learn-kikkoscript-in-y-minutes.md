@@ -19,47 +19,47 @@ kk test docs/learn-kikkoscript-in-y-minutes.md
 ## 1. Comments, Numbers, Booleans & Strings
 
 ```kk
-# Line comments start with `#`. Doc-comments start with `##`.
-# Values and record keys use `kebab-case`; types, labels, and effects use `Title-Kebab`.
+; Line comments start with `;`. Doc-comments start with `;;`.
+; Values and record keys use `kebab-case`; types, labels, and effects use `Title-Kebab`.
 
-# Numbers: 64-bit `Int`, IEEE-754 `Float`, and Raku-inspired exact `Rat`.
-# Decimal literals (`0.1`) default to exact `Rat` and unify with `Float` APIs.
+; Numbers: 64-bit `Int`, IEEE-754 `Float`, and Raku-inspired exact `Rat`.
+; Decimal literals (`0.1`) default to exact `Rat` and unify with `Float` APIs.
 assert-eq (40 + 2) 42
 assert-eq (0.1 + 0.2) 0.3
 assert-eq (round (sqrt 81.0)) 9
 
-# `/` on `Int` is truncating integer division (`0`) so `/` stays unambiguous in
-# infix math. Use `rat n d` or decimal `Rat` for exact rational division:
+; `/` on `Int` is truncating integer division (`0`) so `/` stays unambiguous in
+; infix math. Use `rat n d` or decimal `Rat` for exact rational division:
 assert-eq (1 / 3 + 1 / 6) 0
 assert-eq (rat 1 3 + rat 1 6) 0.5
 assert-eq (1.0 / 3.0 + 1.0 / 6.0) 0.5
 
-# Booleans and built-in short-circuiting infix `and` / `or`
+; Booleans and built-in short-circuiting infix `and` / `or`
 assert-eq (False and (1 / 0 == 0)) False
 assert-eq (True or (1 / 0 == 0)) True
 
-# Strings: `"..."` supports recursive `#{expr}` / `#{= expr =}` interpolation,
-# plus `\xHH` and `\u{...}` escapes.
-# Raku-style `'...'` is verbatim (zero interpolation; only `\'` and `\\` escape).
+; Strings: `"..."` supports recursive `#{expr}` / `#{= expr =}` interpolation,
+; plus `\xHH` and `\u{...}` escapes.
+; Raku-style `'...'` is verbatim (zero interpolation; only `\'` and `\\` escape).
 host = 'kikko'
 port = 8080
 assert-eq "#{host}:#{port + 1}" 'kikko:8081'
 assert-eq "v=#{= ({ n: 40 }).n + 2 =}" 'v=42'
 assert-eq 'don\'t interpolate #{host} or \n' "don't interpolate \#{host} or \\n"
 
-# Raku-style quoting: indented raw `q:to/DELIM/` and interpolated `qq:to/DELIM/`
-# strip the closing delimiter's leading indentation.
+; Raku-style quoting: indented raw `q:to/DELIM/` and interpolated `qq:to/DELIM/`
+; strip the closing delimiter's leading indentation.
 conf = qq:to/CONF/
     host = "#{host}"
       port = #{port}
     CONF
 assert-eq conf "host = \"kikko\"\n  port = 8080"
 
-# Balanced `q{...}` / `q(...)` / `q<...>` and arbitrary `q{={...}=}` delimiters
-# work uniformly across `q`, `qq`, `qx`, `qqx`, and `rx`.
+; Balanced `q{...}` / `q(...)` / `q<...>` and arbitrary `q{={...}=}` delimiters
+; work uniformly across `q`, `qq`, `qx`, `qqx`, and `rx`.
 assert-eq q{={ "raw" {nested} #{verbatim} }=} " \"raw\" {nested} \#{verbatim} "
 
-# Explicit UTF-8 layers (no ambiguous `.len()`): bytes, scalars, UAX #29 graphemes.
+; Explicit UTF-8 layers (no ambiguous `.len()`): bytes, scalars, UAX #29 graphemes.
 family = "👨‍👩‍👧‍👦"
 assert-eq (count (str-scalars family), count (str-graphemes family)) (7, 1)
 ```
@@ -72,24 +72,24 @@ Everything is an expression. Bindings are immutable by default (no `let`
 keyword), and local mutation must be opt-in with `mut` and `:=`.
 
 ```kk
-# Immutable binding (shadowing creates a new lexical binding)
+; Immutable binding (shadowing creates a new lexical binding)
 greeting = 'hello'
 greeting = "#{greeting}, world"
 assert-eq greeting 'hello, world'
 
-# Explicit local mutability (`mut` + `:=`), including destructuring swaps
+; Explicit local mutability (`mut` + `:=`), including destructuring swaps
 mut retries = 0
 retries := retries + 1
 mut (lo, hi) = (10, 20)
 (lo, hi) := (hi, lo)
 assert-eq (retries, lo, hi) (1, 20, 10)
 
-# ML-style `if ... then ... else ...` plus prelude helpers (`when`, `unless`, `if-not`)
+; ML-style `if ... then ... else ...` plus prelude helpers (`when`, `unless`, `if-not`)
 label = if retries > 0 then 'retried' else 'first-try'
 assert-eq label 'retried'
 assert-eq (if-not (retries == 0) 'has-retries' 'none') 'has-retries'
 
-# Blocks `{ ... }` evaluate statements sequentially and return the final expression
+; Blocks `{ ... }` evaluate statements sequentially and return the final expression
 total = {
     base = 10
     bonus = base * 3
@@ -123,15 +123,15 @@ signature into compiler-checked documentation. Annotated function arrows are
 - `A -> B can (Eff-A, raise Err-B, ..e)` — performs `Eff-A`, may raise `Err-B`, plus any caller effects `e`.
 
 ```kk
-# Identical functions without vs. with explicit type annotations.
-# `.active` and `.name` are field-accessor sections (shorthand for `u -> u.active`).
-# Unannotated (inferred automatically):
+; Identical functions without vs. with explicit type annotations.
+; `.active` and `.name` are field-accessor sections (shorthand for `u -> u.active`).
+; Unannotated (inferred automatically):
 add = a b -> a + b
 active-names = users -> users |> filter .active |> map .name
 
-# Annotated (identical implementation, now self-documenting and compiler-enforced):
-# `{ active: Bool, name: String, .. }` accepts any record with at least those two fields.
-# No `can` clause means strictly pure by default.
+; Annotated (identical implementation, now self-documenting and compiler-enforced):
+; `{ active: Bool, name: String, .. }` accepts any record with at least those two fields.
+; No `can` clause means strictly pure by default.
 add-int: Int -> Int -> Int = a b -> a + b
 active-names-typed: [{ active: Bool, name: String, .. }] -> [String] =
     users -> users |> filter .active |> map .name
@@ -141,12 +141,12 @@ assert-eq (add-ten 32, add-int 10 32) (42, 42)
 assert-eq (active-names [{ name: 'Ada', active: True }, { name: 'Bob', active: False }]) ['Ada']
 assert-eq (active-names-typed [{ name: 'Ada', active: True, role: 'admin' }]) ['Ada']
 
-# Multi-parameter currying & partial application
+; Multi-parameter currying & partial application
 linear = m b x -> b + m * x
 scale-ten = linear 10 0
 assert-eq (scale-ten 4) 40
 
-# Pure curried data-last `|>` pipelines (`x |> f` === `f x`)
+; Pure curried data-last `|>` pipelines (`x |> f` === `f x`)
 score = range 1 7
     |> filter is-even
     |> map scale-ten
@@ -161,7 +161,7 @@ slug = '  Hello World  '
     |> str-join '-'
 assert-eq slug 'hello-world'
 
-# `do { ... }` is concise sugar for a zero-argument thunk `() -> { ... }`
+; `do { ... }` is concise sugar for a zero-argument thunk `() -> { ... }`
 lazy-answer = do { 6 * 7 }
 assert-eq (lazy-answer ()) 42
 ```
@@ -179,12 +179,12 @@ read the old copy again, it automatically reuses the memory in place, so
 immutable code stays fast without extra copies.
 
 ```kk
-# Lists (O(1) slices) and tuples
+; Lists (O(1) slices) and tuples
 [first-item, ..tail-items] = [10, 20, 30]
 assert-eq (first-item, tail-items, nth 1 tail-items) (10, [20, 30], 30)
 
-# Open structural records (no struct declaration required).
-# `{ ..r, k: v }` extends or overrides fields polymorphically (Leijen Scoped Labels).
+; Open structural records (no struct declaration required).
+; `{ ..r, k: v }` extends or overrides fields polymorphically (Leijen Scoped Labels).
 with-tls = cfg -> { ..cfg, tls: True, port: 443 }
 with-fw = cfg -> { ..cfg, open: if cfg.tls then [cfg.port] else [80] }
 
@@ -192,9 +192,9 @@ host = 'kikko.local'
 prod = { host, port: 80, workers: 4 } |> with-tls |> with-fw
 assert-eq (prod.host, prod.workers, prod.open) ('kikko.local', 4, [443])
 
-# Row-polymorphic record rest-capture (`{ field, ..rest }`) & whole-pattern `@` aliases:
-# `strip-secret` strips `secret` statically via Rémy lacks constraints; `whole @ { ... }`
-# binds both the full value and its destructured fields in one step.
+; Row-polymorphic record rest-capture (`{ field, ..rest }`) & whole-pattern `@` aliases:
+; `strip-secret` strips `secret` statically via Rémy lacks constraints; `whole @ { ... }`
+; binds both the full value and its destructured fields in one step.
 strip-secret = { secret, ..rest } -> rest
 redact = { secret, ..rest } -> { ..rest, secret: 'REDACTED' }
 cfg @ { host: h, ..without-host } = { host: 'db.local', port: 5432, tls: True }
@@ -205,7 +205,7 @@ assert-eq (public-cfg.host, public-cfg.port, record-keys public-cfg) ('db.local'
 assert-eq (redacted.secret, redacted.host) ('REDACTED', 'api.local')
 assert-eq (cfg.host, h, without-host.port) ('db.local', 'db.local', 5432)
 
-# Persistent ordered `Map` and `Set`, plus data-driven `select-map`
+; Persistent ordered `Map` and `Set`, plus data-driven `select-map`
 schema = {
     required: ['host', 'db'],
     defaults: map-from [('port', '5432')],
@@ -216,7 +216,7 @@ assert-eq (sel.selected |> map-get 'port' |> unwrap-or '') '5432'
 assert-eq sel.missing ['db']
 assert-eq (map-keys sel.excess) ['extra']
 
-# Record <-> Map bridge (statically requires homogeneous values unless union-typed)
+; Record <-> Map bridge (statically requires homogeneous values unless union-typed)
 env-map = record-to-map { host: 'db.local', user: 'admin' }
 assert-eq (map-get 'user' env-map) (Some 'admin')
 ```
@@ -229,7 +229,7 @@ under a safe value, return `{ ..rest, secret: 'REDACTED' }` as shown above):
 ```kk,compile_fail
 strip-secret = { secret, ..rest } -> rest
 public-cfg = strip-secret { secret: 'tok', host: 'db.local' }
-# Compile error: `public-cfg` has type `{ host: String }` and is missing field `secret`
+; Compile error: `public-cfg` has type `{ host: String }` and is missing field `secret`
 public-cfg.secret
 ```
 
@@ -239,7 +239,7 @@ unless you opt into an explicit union value type like `Map String (Int | String)
 (covered in Section 6):
 
 ```kk,compile_fail
-# Compile error: `host` is `String` while `port` is `Int`, so `Map String v` cannot unify `v`
+; Compile error: `host` is `String` while `port` is `Int`, so `Map String v` cannot unify `v`
 bad-map = record-to-map { host: 'localhost', port: 5432 }
 bad-map
 ```
@@ -256,7 +256,7 @@ Polymorphism uses either explicit records of functions or lexically scoped
 into immutable dictionaries — zero runtime dispatch tables):
 
 ```kk
-# Closed recursive ADT + exhaustive `match`
+; Closed recursive ADT + exhaustive `match`
 type Expr =
     | Num Int
     | Add (Expr, Expr)
@@ -269,7 +269,7 @@ eval = e -> match e {
 }
 assert-eq (eval (Mul (Num 6, Add (Num 3, Num 4)))) 42
 
-# Modules (`mod` / `use`) and static single-parameter traits (`trait` / `impl`)
+; Modules (`mod` / `use`) and static single-parameter traits (`trait` / `impl`)
 fmt = mod {
     trait Show a { show: a -> String }
     impl Show for Int { show = n -> "Int(#{n})" }
@@ -281,11 +281,11 @@ impl Show for [a] where Show a {
     show = xs -> "[" + str-join ', ' (map show xs) + "]"
 }
 
-# Explicit constrained signatures (`Show a => ...`) are optional
+; Explicit constrained signatures (`Show a => ...`) are optional
 shout: (Show a => a -> String) = x -> str-upper (show x)
 assert-eq (shout [1, 2]) '[INT(1), INT(2)]'
 
-# Or pass a plain record-of-functions dictionary explicitly (zero trait machinery)
+; Or pass a plain record-of-functions dictionary explicitly (zero trait machinery)
 wrap-with = dict x -> "<#{dict.render x}>"
 assert-eq (wrap-with { render: n -> "v=#{n}" } 7) '<v=7>'
 ```
@@ -310,10 +310,10 @@ takes **Scala 3 (Dotty)'s** middle path (**Hybrid B**):
 - Annotating a union `A | B` opts into **untagged set-theoretic unions** (open heterogeneous data without wrapper enums), narrowed safely via flow-sensitive `is-*` occurrence typing and Castagna subtraction.
 
 ```kk
-# Heterogeneous config map with zero nominal wrapper boilerplate
+; Heterogeneous config map with zero nominal wrapper boilerplate
 type Fact-Val = Bool | Int | String | [String]
 
-# Bidirectional checking lifts a heterogeneous record straight into `Map String Fact-Val`
+; Bidirectional checking lifts a heterogeneous record straight into `Map String Fact-Val`
 cfg: Map String Fact-Val = record-to-map {
     host: 'kikko.local',
     port: 443,
@@ -321,8 +321,8 @@ cfg: Map String Fact-Val = record-to-map {
     tags: ['nix', 'edge'],
 }
 
-# Flow-sensitive narrowing (`is-*`, `not`, `and`) + Castagna structural subtraction:
-# no dummy `_` catch-all needed because the checker proves every union member is handled.
+; Flow-sensitive narrowing (`is-*`, `not`, `and`) + Castagna structural subtraction:
+; no dummy `_` catch-all needed because the checker proves every union member is handled.
 render-fact = (v: Fact-Val) -> match v {
     | True             -> 'true'
     | False            -> 'false'
@@ -334,7 +334,7 @@ render-fact = (v: Fact-Val) -> match v {
 assert-eq (cfg |> map-get 'port' |> map-option render-fact) (Some '443')
 assert-eq (cfg |> map-get 'tags' |> map-option render-fact) (Some 'nix,edge')
 
-# Conjunctive `and` / `not` occurrence narrowing in `if`
+; Conjunctive `and` / `not` occurrence narrowing in `if`
 score-val = (x: Int | String) ->
     if is-string x and str-len x > 0 then str-len x
     else if not (is-string x) then x + 1
@@ -364,15 +364,15 @@ pair with `opaque type` module sealing and lower to recoverable
 `Contract-Failed` conditions (with a `Use-Value` restart and zero new VM opcodes):
 
 ```kk
-# Like Raku `subset Port of Int where 1..65535`, sealed inside a module:
-# validated once at `make`, so external consumers stay strictly pure (`Port -> Int`).
-# Annotated arrows are pure by default; `can Condition` marks the validation boundary.
+; Like Raku `subset Port of Int where 1..65535`, sealed inside a module:
+; validated once at `make`, so external consumers stay strictly pure (`Port -> Int`).
+; Annotated arrows are pure by default; `can Condition` marks the validation boundary.
 net = mod {
     opaque type Port = Int where n -> n >= 1 and n <= 65535
-    # Takes an Int, validates the `where` range contract to produce a sealed Port,
-    # and may raise `Condition` (`Contract-Failed`) if `n` is out of range.
+    ; Takes an Int, validates the `where` range contract to produce a sealed Port,
+    ; and may raise `Condition` (`Contract-Failed`) if `n` is out of range.
     make: Int -> Port can Condition = n -> n
-    # Takes an already-validated Port and unwraps its Int; no `can` guarantees zero effects.
+    ; Takes an already-validated Port and unwraps its Int; no `can` guarantees zero effects.
     raw: Port -> Int = p -> p + 0
 }
 use net.{ make, raw }
@@ -380,7 +380,7 @@ use net.{ make, raw }
 fmt-port: Port -> String = p -> ":#{raw p}"
 assert-eq (fmt-port (make 8080)) ':8080'
 
-# Regex contracts (`where rx{...}`) + recoverable `Use-Value` restart
+; Regex contracts (`where rx{...}`) + recoverable `Use-Value` restart
 type Zip = String where rx{ ^ \d ** 5 $ }
 
 recovered = {
@@ -460,9 +460,9 @@ one mechanism: **a typed, resumable exception**.
 5. The type checker tracks every unhandled effect in the function's **effect row** (`() -> String can Ask-Config` vs. pure `() -> String`). Handling an effect removes it from the row. Reusable effect groups can be named structurally with `effect Net-IO = (Tcp-Open, Tcp-Write, Tcp-Close)`.
 
 ```kk
-# 1. Dependency injection & capability mocking:
-# Use `on-effect k { ... }` at the top of a block for one-off handling, or
-# `handler k { ... }` when you want a reusable first-class handler value for `|>`.
+; 1. Dependency injection & capability mocking:
+; Use `on-effect k { ... }` at the top of a block for one-off handling, or
+; `handler k { ... }` when you want a reusable first-class handler value for `|>`.
 effect Ask-Config
 
 build-url: () -> String can Ask-Config = do {
@@ -478,9 +478,15 @@ with-prod-cfg = handler k {
 }
 assert-eq (build-url |> with-prod-cfg) 'https://api.kikko.dev:443'
 
-# 2. Generative isolation: `m1.Read` and `m2.Read` never collide
-m1 = mod { effect Read; get = () -> Read () }
-m2 = mod { effect Read; get = () -> Read () }
+; 2. Generative isolation: `m1.Read` and `m2.Read` never collide
+m1 = mod {
+    effect Read
+    get = () -> Read ()
+}
+m2 = mod {
+    effect Read
+    get = () -> Read ()
+}
 
 both = {
     on-effect k { | m2.Read () -> k.resume 32 }
@@ -489,7 +495,7 @@ both = {
 }
 assert-eq both 42
 
-# 3. Pure state with zero `mut` via prelude's `run-state` + `do { ... }` thunk
+; 3. Pure state with zero `mut` via prelude's `run-state` + `do { ... }` thunk
 (total, final-state) = run-state 10 do {
     a = get-state ()
     modify-state (s -> s * 3)
@@ -499,8 +505,8 @@ assert-eq both 42
 }
 assert-eq (total, final-state) (40, 31)
 
-# 4. Shell quoting (`qx`, `qqx`) desugars to the `Exec-Shell` effect — sealed by
-# default in `Host::sandbox`, trivially mockable via `on-effect`, and auto-quoting `#{...}`
+; 4. Shell quoting (`qx`, `qqx`) desugars to the `Exec-Shell` effect — sealed by
+; default in `Host::sandbox`, trivially mockable via `on-effect`, and auto-quoting `#{...}`
 arg = "a'b; echo injected"
 cmd = {
     on-effect k { | Exec-Shell s -> k.resume s }
@@ -525,9 +531,9 @@ Like **Go**, `defer` runs cleanups in LIFO order — even when a handler aborts
 or invokes a restart:
 
 ```kk
-# Low-level parser declares recovery mechanisms flat at the top of its block.
-# Multiple conditions list as `can raise (Empty-Input, Invalid-Port)`,
-# or `can (raise Invalid-Port, ..e)` when polymorphic over additional outer effects.
+; Low-level parser declares recovery mechanisms flat at the top of its block.
+; Multiple conditions list as `can raise (Empty-Input, Invalid-Port)`,
+; or `can (raise Invalid-Port, ..e)` when polymorphic over additional outer effects.
 parse-port: String -> Int can raise Invalid-Port = raw -> {
     on-restart {
         | Use-Value fallback -> fallback
@@ -539,7 +545,7 @@ parse-port: String -> Int can raise Invalid-Port = raw -> {
     }
 }
 
-# Policy 1: patch bad entries in place without unwinding `map`
+; Policy 1: patch bad entries in place without unwinding `map`
 defaulted = {
     on-raise err {
         | Invalid-Port _ -> err.try-restart (Use-Value 8080) []
@@ -548,7 +554,7 @@ defaulted = {
 }
 assert-eq defaulted [80, 8080, 443]
 
-# Policy 2: skip bad entries with a nullary nominal restart, then filter sentinels
+; Policy 2: skip bad entries with a nullary nominal restart, then filter sentinels
 skipped = {
     on-raise err {
         | Invalid-Port _ -> err.restart Skip
@@ -557,7 +563,7 @@ skipped = {
 } |> filter (p -> p >= 0)
 assert-eq skipped [80, 443]
 
-# Prelude handler + `do { ... }` thunk + LIFO `defer` on abort
+; Prelude handler + `do { ... }` thunk + LIFO `defer` on abort
 assert-eq (do { first [] } |> with-default 99) 99
 
 mut log = []
@@ -592,23 +598,41 @@ lexical `scope`:
 ```kk
 use std.concurrency.{ scope, fork, await, yield, race, make-queue }
 
-# Heterogeneous typed `fork` / `await`
+; Heterogeneous typed `fork` / `await`
 (n, msg) = scope (s -> {
-    t-num = fork s do { yield s; 40 + 2 }
-    t-str = fork s do { yield s; 'ready' }
+    t-num = fork s do {
+        yield s
+        40 + 2
+    }
+    t-str = fork s do {
+        yield s
+        'ready'
+    }
     (await s t-num, await s t-str)
 })
 assert-eq (n, msg) (42, 'ready')
 
-# `race`: faster branch wins; loser is cancelled and runs its `defer`s LIFO
+; `race`: faster branch wins; loser is cancelled and runs its `defer`s LIFO
 mut cleanup = []
-winner = race (s -> { defer (cleanup := [..cleanup, 'closed']); yield s; yield s; 'slow' }) (s -> { yield s; 'fast' })
+winner = race (s -> {
+    defer (cleanup := [..cleanup, 'closed'])
+    yield s
+    yield s
+    'slow'
+}) (s -> {
+    yield s
+    'fast'
+})
 assert-eq (winner, cleanup) ('fast', ['closed'])
 
-# Bounded backpressure queue + real deadlock detection
+; Bounded backpressure queue + real deadlock detection
 items = scope (s -> {
     q = make-queue s 2
-    _ = fork s do { q.send 10; q.send 20; q.close () }
+    _ = fork s do {
+        q.send 10
+        q.send 20
+        q.close ()
+    }
     reader = fork s do {
         drain = acc -> match q.recv () { | Some v -> drain [..acc, v] | None -> acc }
         drain []
@@ -626,9 +650,9 @@ Two more facilities are built straight into the language when you need DSLs or
 structured text parsing:
 
 ```kk
-# Hygienic token-tree macros (`lex -> read -> expand -> parse -> typecheck`):
-# `tmp` inside `quote` never captures the caller's `tmp`, `..$args` splices tokens,
-# and free helper references inside module macros auto-qualify like Clojure.
+; Hygienic token-tree macros (`lex -> read -> expand -> parse -> typecheck`):
+; `tmp` inside `quote` never captures the caller's `tmp`, `..$args` splices tokens,
+; and free helper references inside module macros auto-qualify like Clojure.
 macro add-ten = [expr] -> quote {
     tmp = $expr
     tmp + 10
@@ -639,9 +663,9 @@ assert-eq tmp 32
 ```
 
 ```kk
-# Zero-dep Raku regexes (`rx:rule:a{}` / `rx:token:a{}` ratchet + sigspace +
-# strict ASCII, S05 LTM `|` vs. `||`, `::` cuts, custom `<ws>`, parameterized
-# rules), multi-mixin grammars via `{ ..base, ..mixin, ... }`, and pure `Actions`.
+; Zero-dep Raku regexes (`rx:rule:a{}` / `rx:token:a{}` ratchet + sigspace +
+; strict ASCII, S05 LTM `|` vs. `||`, `::` cuts, custom `<ws>`, parameterized
+; rules), multi-mixin grammars via `{ ..base, ..mixin, ... }`, and pure `Actions`.
 base = { pair: rx:rule:a{ $<k>=<ident> '=' :: $<v>=<digit>+ }, top: rx:rule:a{ ^ <pair>+ $ } }
 hdr-mixin = { hdr: rx:rule:a{ '[' $<name>=<ident> ']' } }
 ini = { ..base, ..hdr-mixin, top: rx:rule:a{ ^ <hdr> <pair>+ $ } }
@@ -722,8 +746,8 @@ dev mode or prod mode is driving its restarts:
 effect Fetch-Secret
 type Port = Int where n -> n >= 1 and n <= 65535
 
-# In dev (`strict_prod = false`), Rust's `.on_condition` catches `Contract-Failed`
-# and invokes `Use-Value 8080` in place; in prod, this aborts cleanly.
+; In dev (`strict_prod = false`), Rust's `.on_condition` catches `Contract-Failed`
+; and invokes `Use-Value 8080` in place; in prod, this aborts cleanly.
 port: Port = 99999
 token = Fetch-Secret { key-name: "edge-api" }
 { service-name: slugify "Edge-Gateway", listen-port: port, secret-uri: token }

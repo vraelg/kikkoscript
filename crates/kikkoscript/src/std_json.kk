@@ -1,8 +1,8 @@
-# KikkoScript Standard JSON Module (`std.json`)
-#
-# Lazily loaded only when referenced (`std.json` or `use std.json.{..}`).
-# Pure KikkoScript RFC 8259 JSON parser and serializer — zero VM opcodes,
-# zero external dependencies, zero `mut`, and depth-capped against DoS.
+; KikkoScript Standard JSON Module (`std.json`)
+;
+; Lazily loaded only when referenced (`std.json` or `use std.json.{..}`).
+; Pure KikkoScript RFC 8259 JSON parser and serializer — zero VM opcodes,
+; zero external dependencies, zero `mut`, and depth-capped against DoS.
 
 type Json =
     | Json-Null

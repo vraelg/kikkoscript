@@ -1,5 +1,5 @@
-# action: read
-# outcome: success
+; action: read
+; outcome: success
 
 x = 0
 x = 0.0
@@ -17,7 +17,7 @@ macro define = [signature, ..body] -> {
         if args::is-empty { args = [()] }
         quote {
             $name = ..$args -> {
-                ..($body;)
+                ..($body)
             }
         } 
         |> Result.Ok

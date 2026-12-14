@@ -19,11 +19,11 @@
       "patterns": [
         {
           "name": "comment.line.documentation.kikkoscript",
-          "match": "##.*$"
+          "match": ";;.*$"
         },
         {
-          "name": "comment.line.number-sign.kikkoscript",
-          "match": "#.*$"
+          "name": "comment.line.semicolon.kikkoscript",
+          "match": ";.*$"
         }
       ]
     },

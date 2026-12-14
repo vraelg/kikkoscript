@@ -1,18 +1,18 @@
-# Example 3: Kikko OS Declarative Privacy & Security Policy (Two-Layer Pattern)
-#
-# Demonstrates the Isaac-Clayton-faithful architecture for Kikko security/privacy
-# controls WITHOUT hardcoding OS/hardware flags into KikkoScript's `#![no_std]`
-# core standard library:
-#
-#   Layer 1 (Pure Data + Contracts): Typed ADTs and Nickel-style `where`
-#   boundary contracts model MAC randomization, hardware kill-switches, RAM wipe
-#   on shutdown, and OpenBSD-style `pledge` promise sets — directly deserializable
-#   by Rust via `#[derive(Inject)]` or serializable as JSON via `std.json`.
-#
-#   Layer 2 (Host-Defined Algebraic Effects): Imperative enforcement actions
-#   (`Pledge`, `Apply-Privacy-Policy`) are host-granted capabilities — static in
-#   the script's effect row, denied by default on `Host::sandbox`, and 100%
-#   mockable in pure unit tests via `handle`.
+; Example 3: Kikko OS Declarative Privacy & Security Policy (Two-Layer Pattern)
+;
+; Demonstrates the Isaac-Clayton-faithful architecture for Kikko security/privacy
+; controls WITHOUT hardcoding OS/hardware flags into KikkoScript's `#![no_std]`
+; core standard library:
+;
+;   Layer 1 (Pure Data + Contracts): Typed ADTs and Nickel-style `where`
+;   boundary contracts model MAC randomization, hardware kill-switches, RAM wipe
+;   on shutdown, and OpenBSD-style `pledge` promise sets — directly deserializable
+;   by Rust via `#[derive(Inject)]` or serializable as JSON via `std.json`.
+;
+;   Layer 2 (Host-Defined Algebraic Effects): Imperative enforcement actions
+;   (`Pledge`, `Apply-Privacy-Policy`) are host-granted capabilities — static in
+;   the script's effect row, denied by default on `Host::sandbox`, and 100%
+;   mockable in pure unit tests via `handle`.
 
 use std.json.{stringify-pretty}
 

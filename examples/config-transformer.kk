@@ -1,11 +1,11 @@
-# Example 1: Pure-KikkoScript CSV + JSON + Nix Configuration Transformer
-#
-# Demonstrates:
-# - Pure-`.kk` lazy `std.json` parsing & serialization (zero external deps)
-# - Pure-`.kk` CSV parsing without bloating the language prelude
-# - Nickel-style `where` boundary contracts for valid ports and hostnames
-# - Castagna `[&]` singleton tier dispatch (`'prod' | 'staging' | 'dev'`)
-# - Emitting both canonical JSON and declarative Nix attrset output
+; Example 1: Pure-KikkoScript CSV + JSON + Nix Configuration Transformer
+;
+; Demonstrates:
+; - Pure-`.kk` lazy `std.json` parsing & serialization (zero external deps)
+; - Pure-`.kk` CSV parsing without bloating the language prelude
+; - Nickel-style `where` boundary contracts for valid ports and hostnames
+; - Castagna `[&]` singleton tier dispatch (`'prod' | 'staging' | 'dev'`)
+; - Emitting both canonical JSON and declarative Nix attrset output
 
 use std.json.{parse, stringify-pretty, get-field, as-string, as-num}
 

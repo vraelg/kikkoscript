@@ -19,7 +19,7 @@ module.exports = grammar({
   rules: {
     source_file: $ => repeat($._statement),
 
-    comment: $ => token(seq('#', /.*/)),
+    comment: $ => token(seq(';', /.*/)),
 
     _statement: $ => choice(
       $.type_declaration,

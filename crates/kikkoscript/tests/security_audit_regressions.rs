@@ -24,7 +24,10 @@ fn single_item_unbraced_macro_import_auto_qualifies_module_helpers() {
     let src = r#"
 math-mac = mod {
     scale = n -> n * 2
-    macro doubled = [e] -> quote { tmp = scale ($e); tmp + 1 }
+    macro doubled = [e] -> quote {
+        tmp = scale ($e)
+        tmp + 1
+    }
 }
 use math-mac.doubled
 scale = 20
@@ -445,8 +448,14 @@ fn v1_fiber_drop_reclaims_unreachable_mut_closure_cycles_without_breaking_escapi
     let drops_direct = StdArc::new(AtomicUsize::new(0));
     {
         let src = r#"
-mut f = x -> { _ = sentinel; x }
-f := x -> { _ = sentinel; f x }
+mut f = x -> {
+    _ = sentinel
+    x
+}
+f := x -> {
+    _ = sentinel
+    f x
+}
 42
 "#;
         let out: i64 = Host::sandbox(500_000)
@@ -465,10 +474,22 @@ f := x -> { _ = sentinel; f x }
     let drops_mutual = StdArc::new(AtomicUsize::new(0));
     {
         let src = r#"
-mut a = () -> { _ = sentinel; 1 }
-mut b = () -> { _ = sentinel; 2 }
-a := () -> { _ = (sentinel, b); 1 }
-b := () -> { _ = (sentinel, a); 2 }
+mut a = () -> {
+    _ = sentinel
+    1
+}
+mut b = () -> {
+    _ = sentinel
+    2
+}
+a := () -> {
+    _ = (sentinel, b)
+    1
+}
+b := () -> {
+    _ = (sentinel, a)
+    2
+}
 99
 "#;
         let out: i64 = Host::sandbox(500_000)
@@ -1020,7 +1041,10 @@ bad: [Int] = handle {
             r#"
 use std.par.{ par-map }
 mut counter = 0
-bump = () -> { counter := counter + 1; counter }
+bump = () -> {
+    counter := counter + 1
+    counter
+}
 par-map (f -> f ()) [bump, bump, bump, bump]
 "#,
         )
@@ -1223,7 +1247,11 @@ fn hardening_redteam_round_3_all_p0_p1_p2_regressions() {
             r#"
 use std.par.{ par-map }
 spin = n -> if n <= 0 then (1 / 0) else spin (n - 1)
-loop-d = n -> if n > 0 then { defer (loop-d (n - 1)); _ = par-map (_ -> spin 400) [1]; () } else ()
+loop-d = n -> if n > 0 then {
+    defer (loop-d (n - 1))
+    _ = par-map (_ -> spin 400) [1]
+    ()
+} else ()
 loop-d 500
 "#,
         )

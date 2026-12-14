@@ -4,7 +4,7 @@ This manual is the concise, normative reference for KikkoScript syntax, static s
 
 ## 1. Lexical Structure
 
-- **Comments**: Line comments begin with `#`. Doc comments begin with `##`, may contain fenced `kk` doctests executed by `kk test`, and are extracted alongside inferred/annotated signatures into Markdown by `kk doc` (and displayed in `kk lsp` hovers and signature help).
+- **Comments**: Line comments begin with `;` (Lisp-style, keeping `#` completely free outside strings). Doc comments begin with `;;`, may contain fenced `kk` doctests executed by `kk test`, and are extracted alongside inferred/annotated signatures into Markdown by `kk doc` (and displayed in `kk lsp` hovers and signature help).
 - **Identifiers**: Lowercase or Unicode kebab-case (`parse-json`, `user-id`, `π`). Internal hyphens are part of an identifier when bordered by identifier characters (`a-b` is one identifier; `a - b` is subtraction).
 - **Nominal Labels & Type Names**: `Title-Kebab` identifiers beginning with an uppercase letter (`Ok`, `Err`, `Use-Value`, `Empty-List`, `Int`, `String`).
 - **Numbers**:
@@ -57,7 +57,7 @@ total := total + 32
 assert-eq total 42
 ```
 
-- Blocks `{ stmt1; stmt2; expr }` (newline-delimited) evaluate statements sequentially and yield the value of the final expression.
+- Blocks `{ ... }` (newline-delimited) evaluate statements sequentially and yield the value of the final expression.
 - `defer expr` schedules `expr` to run in LIFO order when the enclosing block exits normally or aborts through an unhandled condition or effect.
 
 ## 4. Data Types and Structural Patterns
@@ -129,7 +129,7 @@ impl Describe for [a] where Describe a {
 
 assert-eq (describe [7, 8]) "[int:7, int:8]"
 
-# Effect-parameterized trait: omitting `can` on an `impl` means pure by default.
+; Effect-parameterized trait: omitting `can` on an `impl` means pure by default.
 effect Ask-Prefix
 type Tagged = | Tagged String
 

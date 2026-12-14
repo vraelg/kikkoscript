@@ -1,4 +1,4 @@
-# action: parse
-# outcome: success
+; action: parse
+; outcome: success
 
 a {}

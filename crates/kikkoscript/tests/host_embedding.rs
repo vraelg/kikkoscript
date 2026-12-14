@@ -240,7 +240,7 @@ Write "booting\n"
 Log { level: "info", message: "starting-kikko" }
 warn (Deprecated-Flag { flag: "old-mode" })
 
-# Open record passed into `Fetch-Pkg` (extra `extra-tag` field tolerated)
+; Open record passed into `Fetch-Pkg` (extra `extra-tag` field tolerated)
 info = Fetch-Pkg { pkg-name: "kikko-core", max-retries: 2, extra-tag: True }
 
 env-hit = Read-Env "KIKKO_ENV"
@@ -250,7 +250,7 @@ good-file = unwrap-ok "missing" (Read-File "greeting.txt")
 escaped-blocked = is-err (Read-File "../secret.txt")
 abs-blocked = is-err (Read-File "/etc/hostname")
 
-# Unhandled `first []` bubbles out to Rust `.on_condition`, which invokes `use-value 777`
+; Unhandled `first []` bubbles out to Rust `.on_condition`, which invokes `use-value 777`
 recovered = first []
 
 (
@@ -1872,7 +1872,7 @@ env  = unwrap-or "none" (Read-Env "APP_ENV")
 file = unwrap-ok "missing" (Read-File "cfg.txt")
 warn (Audit-Note {{ env }})
 
-# Interleaved cooperative tasks yielding host effects deterministically
+; Interleaved cooperative tasks yielding host effects deterministically
 pair = scope (s -> {{
     a = fork s (do {{
         r = Random ()
@@ -1889,17 +1889,17 @@ pair = scope (s -> {{
     (await s a, await s b)
 }})
 
-# NaN float payload tests canonical NaN equality in replay verification
+; NaN float payload tests canonical NaN equality in replay verification
 nan-val = sqrt (-1.0)
 Log-Float nan-val
 
-# Live condition + host restart invocation
+; Live condition + host restart invocation
 patched = {{
     on-restart {{ | Use-Value v -> v }}
     raise (Need-Fix {{ key: "port" }})
 }}
 
-# Live TCP UserData handle (`ManagedTcpSocket`) round-tripped inside EffectTrace
+; Live TCP UserData handle (`ManagedTcpSocket`) round-tripped inside EffectTrace
 tcp-reply = match Tcp-Open {{ host: "127.0.0.1", port: {tcp_port} }} {{
     | Err e -> "err:" + e
     | Ok sock -> {{

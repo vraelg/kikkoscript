@@ -3,7 +3,7 @@
 //! Extracts and executes fenced ```` ```kk ```` / ```` ```kikkoscript ````
 //! code blocks from:
 //! - Standalone Markdown files (e.g., `kk test docs/learn-kikkoscript-in-y-minutes.md`), and
-//! - `##` doc-comment blocks inside `.kk` source files (running each doc-test
+//! - `;;` doc-comment blocks inside `.kk` source files (running each doc-test
 //!   against the definitions declared in that `.kk` file).
 //!
 //! Supported Rustdoc-style fence attributes (comma- or space-separated):
@@ -229,16 +229,16 @@ pub fn extract_markdown_doctests(markdown: &str) -> Vec<DocTest> {
     extract_from_numbered_lines(&numbered)
 }
 
-/// A contiguous block of `##` doc-comment lines extracted from a `.kk` source
-/// file (skipping any `##` appearing inside multi-line strings, Raku quotes,
+/// A contiguous block of `;;` doc-comment lines extracted from a `.kk` source
+/// file (skipping any `;;` appearing inside multi-line strings, Raku quotes,
 /// or heredocs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocCommentBlock {
-    /// 0-based first line of the `##` block.
+    /// 0-based first line of the `;;` block.
     pub start_line: usize,
-    /// 0-based last line (inclusive) of the `##` block.
+    /// 0-based last line (inclusive) of the `;;` block.
     pub end_line: usize,
-    /// Markdown lines with leading `##` and at most one following space stripped.
+    /// Markdown lines with leading `;;` and at most one following space stripped.
     pub lines: Vec<String>,
 }
 
@@ -249,8 +249,8 @@ impl DocCommentBlock {
     }
 }
 
-/// Extracts every contiguous `##` doc-comment block inside a `.kk` source file,
-/// skipping any `##` lines appearing inside multi-line strings, Raku quotes
+/// Extracts every contiguous `;;` doc-comment block inside a `.kk` source file,
+/// skipping any `;;` lines appearing inside multi-line strings, Raku quotes
 /// (`q{...}`, `q{={...}=}`, `qq{...}`, `qx{...}`, `qqx{...}`, `q(...)`,
 /// `q<...>`), or heredocs (`q:to/DELIM/`, `qq:to/DELIM/`) via the shared lexer
 /// quote scanner.
@@ -265,7 +265,7 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
     let bytes = source.as_bytes();
     let mut line_no = 0usize; // 0-based line index
     let mut pos = 0usize;
-    // Persist string state across lines so `##` lines inside multi-line `"..."`
+    // Persist string state across lines so `;;` lines inside multi-line `"..."`
     // literals are never misread as doc comments.
     let mut in_str = false;
     let mut escaped = false;
@@ -281,7 +281,7 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
             .unwrap_or(&source[line_start..line_end]);
         let trimmed = raw_line.trim_start_matches([' ', '\t']);
 
-        if !in_str && trimmed.starts_with("##") && !trimmed.starts_with("###") {
+        if !in_str && trimmed.starts_with(";;") && !trimmed.starts_with(";;;") {
             let after = &trimmed[2..];
             let stripped = after.strip_prefix(' ').unwrap_or(after);
             if block_start.is_none() {
@@ -360,7 +360,7 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
                     }
                 }
             }
-            if ch == '#' {
+            if ch == ';' {
                 break;
             }
             if let Some(end_opt) = scan_raku_quote_span(source, i) {
@@ -412,7 +412,7 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
 }
 
 /// Extracts all fenced ```` ```kk ```` documentation tests from contiguous
-/// `##` doc-comment blocks inside a `.kk` source file.
+/// `;;` doc-comment blocks inside a `.kk` source file.
 pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
     let mut out = Vec::new();
     for block in extract_kk_doc_blocks(source) {
@@ -499,7 +499,7 @@ fn execute_doctest_source(
         .map_err(|e| e.to_string())
 }
 
-/// Runs a single [`DocTest`], optionally preceded by `preamble` (for `##`
+/// Runs a single [`DocTest`], optionally preceded by `preamble` (for `;;`
 /// doc-comments embedded inside a `.kk` source file so examples can reference
 /// items defined in that file).
 pub fn run_doctest(label: &str, test: &DocTest, preamble: Option<&str>) -> DocTestResult {
@@ -590,7 +590,7 @@ pub fn run_markdown_doctests(label: &str, markdown: &str) -> Vec<DocTestResult> 
         .collect()
 }
 
-/// Extracts and runs every `##` doc-comment doctest inside a `.kk` source file,
+/// Extracts and runs every `;;` doc-comment doctest inside a `.kk` source file,
 /// evaluating each snippet with that file's definitions in scope.
 pub fn run_kk_doctests(label: &str, source: &str) -> Vec<DocTestResult> {
     let tests = extract_kk_doc_comment_tests(source);
@@ -694,22 +694,22 @@ broken syntax (((
     #[test]
     fn extracts_and_runs_kk_doc_comment_tests_against_file_definitions() {
         let kk = r#"
-## Doubles an integer.
-##
-## ```kk
-## assert-eq (double 21) 42
-## ```
-##
-## Passing a String is rejected statically:
-##
-## ```kk,compile_fail
-## double "nope"
-## ```
+;; Doubles an integer.
+;;
+;; ```kk
+;; assert-eq (double 21) 42
+;; ```
+;;
+;; Passing a String is rejected statically:
+;;
+;; ```kk,compile_fail
+;; double "nope"
+;; ```
 double = n: Int -> n * 2
 
-# Regular comment with a heredoc containing Markdown `##` must NOT be mistaken for a doctest:
+; Regular comment with a heredoc containing Markdown `;;` must NOT be mistaken for a doctest:
 doc-str = q:to/MD/
-    ## Not a doc-comment
+    ;; Not a doc-comment
     ```kk
     1 + "ignored-inside-heredoc"
     ```
@@ -749,22 +749,22 @@ doc-str = q:to/MD/
     #[test]
     fn kk_doctest_extractor_handles_multiline_strings_and_multibyte_utf8() {
         let kk = r#"
-## Computes π double.
-##
-## ```kk
-## assert-eq (double-π 2) 6
-## ```
+;; Computes π double.
+;;
+;; ```kk
+;; assert-eq (double-π 2) 6
+;; ```
 double-π = n: Int -> n * 3
 
 msg = "first line with π
-## not a doc comment
+;; not a doc comment
 ```kk
 1 + \"bad\"
 ```
 last line"
 
 raw-msg = 'single-quoted line
-## also not a doc comment
+;; also not a doc comment
 ```kk
 1 + "bad-single"
 ```

@@ -36,9 +36,6 @@ pub enum Token {
     Open(Delim),
     Close(Delim),
     Sep,
-    /// Explicit semicolon statement separator (`;`), never merged with leading
-    /// operators on the next statement.
-    Semi,
 
     // Leafs
     Iden(String),

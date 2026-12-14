@@ -491,7 +491,7 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
 
             // 4. Nested interpolation with comments and inner strings containing
             //    escaped hostile text must never prematurely close `#{...}`.
-            let nested_src = format!("\"X#{{ # }}\n  \"{}\"\n}}Y\"", escape_kk_string(&payload));
+            let nested_src = format!("\"X#{{ ; }}\n  \"{}\"\n}}Y\"", escape_kk_string(&payload));
             let nested_val = host.eval_str(&nested_src);
             prop_assert_eq!(
                 nested_val.ok(),
@@ -1108,13 +1108,13 @@ impl Tag for [a] where Tag a {{
 
 items = {list_expr}
 
-# Prefix `.field` and chained `.a.b` sections
+; Prefix `.field` and chained `.a.b` sections
 active-items = items |> filter .active
 scores-via-sec = active-items |> map .meta.score
 scores-via-lam = active-items |> map (r -> r.meta.score)
 scores-via-mac = pick-scores active-items
 
-# Whole-pattern `@` aliases across record, nested tuple, list, lambda, match, and mut
+; Whole-pattern `@` aliases across record, nested tuple, list, lambda, match, and mut
 describe = whole @ {{ meta: m @ {{ score, pair: p @ (s0, b0) }}, ..rest }} ->
     score + b0 + whole.meta.score + (if m.score == s0 and p == (s0, b0) and rest.idx >= 0 then 0 else 9999)
 

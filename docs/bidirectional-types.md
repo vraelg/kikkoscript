@@ -97,10 +97,10 @@ and checks `S <: T`):
     synthesize component-wise union bindings cleanly.
 
 ```kk
-# Live-verified check of key bidirectional & Castagna rules
+; Live-verified check of key bidirectional & Castagna rules
 type Val = Bool | Int | String
 
-# Bidirectional checking across handle, list +, and record-to-map
+; Bidirectional checking across handle, list +, and record-to-map
 effect Flag
 chosen: Val = handle {
     if Flag () then 42 else "from-body"
@@ -110,7 +110,7 @@ chosen: Val = handle {
 items: [Val] = [1] + ["two"] + [True]
 cfg: Map String Val = record-to-map { port: 443, host: "kikko", tls: True }
 
-# Occurrence narrowing with `and` / `not` and multi-member structural match
+; Occurrence narrowing with `and` / `not` and multi-member structural match
 describe-val = (v: Val) -> match v {
     | True  -> "true"
     | False -> "false"
@@ -129,7 +129,7 @@ assert-eq (map-count cfg) 3
 assert-eq (pair-sum (10, 32)) 42
 assert-eq (pair-sum (10, "hi")) 12
 
-# `opaque type` module sealing and Nickel-style `where` boundary contracts
+; `opaque type` module sealing and Nickel-style `where` boundary contracts
 net = mod {
     opaque type Port = Int where n -> n >= 1 and n <= 65535
     make: (Int -> Port / <Condition>) = n -> n

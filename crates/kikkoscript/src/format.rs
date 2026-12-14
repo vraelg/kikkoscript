@@ -2,7 +2,7 @@
 //!
 //! Enforces canonical 4-space indentation, single spaces around operators,
 //! idiomatic record/list/tuple/block spacing, collapsed blank lines, and
-//! deterministic trailing newlines while preserving `#` comments and literal
+//! deterministic trailing newlines while preserving `;` comments and literal
 //! spellings verbatim.
 
 use crate::{
@@ -31,7 +31,6 @@ enum GapEvent {
 
 #[derive(Debug, Clone, Default)]
 struct ParsedGap {
-    inline_semi: bool,
     inline_comment: Option<String>,
     has_newline: bool,
     events: Vec<GapEvent>,
@@ -96,7 +95,7 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
     let lexed_items: Vec<_> = lexed
         .item
         .into_iter()
-        .filter(|t| !matches!(t.item, Token::Sep | Token::Semi))
+        .filter(|t| !matches!(t.item, Token::Sep))
         .collect();
     let mut raw_tokens: Vec<RawToken<'_>> = Vec::with_capacity(lexed_items.len());
     let mut i = 0;
@@ -167,13 +166,7 @@ fn parse_gap(gap: &str, has_prev: bool, has_next: bool) -> ParsedGap {
 
     let start_idx = if has_prev {
         let first = lines[0];
-        let (before_hash, comment_part) = match first.find('#') {
-            Some(idx) => (&first[..idx], Some(first[idx..].trim_end())),
-            None => (first, None),
-        };
-        if !parsed.has_newline && has_next && before_hash.contains(';') {
-            parsed.inline_semi = true;
-        }
+        let comment_part = first.find(';').map(|idx| first[idx..].trim_end());
         if let Some(c) = comment_part {
             parsed.inline_comment = Some(c.to_string());
         }
@@ -196,7 +189,7 @@ fn parse_gap(gap: &str, has_prev: bool, has_next: bool) -> ParsedGap {
             if !matches!(parsed.events.last(), Some(GapEvent::BlankLine)) {
                 parsed.events.push(GapEvent::BlankLine);
             }
-        } else if trimmed.starts_with('#') {
+        } else if trimmed.starts_with(';') {
             parsed.events.push(GapEvent::Comment(trimmed.to_string()));
         }
     }
@@ -290,16 +283,6 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
         };
 
         if idx > 0 {
-            if gap.inline_semi {
-                out.push(';');
-                prev_on_line = None;
-                prev_was_unary_minus = false;
-                prev_token_in_expr = None;
-                // Add a space before next token on the same line unless it closes a paren/square.
-                if !matches!(tok.token, Token::Close(Delim::Paren | Delim::Square)) {
-                    out.push(' ');
-                }
-            }
             if let Some(ref comment) = gap.inline_comment {
                 out.push(' ');
                 out.push_str(comment);
@@ -673,13 +656,13 @@ mod tests {
     #[test]
     fn formats_spacing_and_indentation_idempotently() {
         let messy = r#"
-# Header comment
-  # Sub comment
+; Header comment
+  ; Sub comment
 
 
 add=(a,b)->{
 x=a+b
-  y = x - 1 # inline note
+  y = x - 1 ; inline note
     y + (-2)
 }
 
@@ -688,12 +671,12 @@ upd = {..rec,port:9090}
 lst=[1,2,3]
 "#;
         let expected = "\
-# Header comment
-# Sub comment
+; Header comment
+; Sub comment
 
 add = (a, b) -> {
     x = a + b
-    y = x - 1 # inline note
+    y = x - 1 ; inline note
     y + (-2)
 }
 

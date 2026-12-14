@@ -58,7 +58,7 @@ fn is_balanced(input: &str) -> bool {
             }
         }
 
-        if ch == '#' {
+        if ch == ';' {
             // Skip line comment up to '\n'.
             if let Some(nl_off) = input[i..].find('\n') {
                 i += nl_off + 1;
@@ -358,7 +358,7 @@ mod tests {
         assert!(!is_balanced("f = x -> {"));
         assert!(is_balanced("f = x -> {\n  x + 1\n}"));
         assert!(is_balanced("\"unclosed { inside string\""));
-        assert!(is_balanced("1 # { in comment\n"));
+        assert!(is_balanced("1 ; { in comment\n"));
         // Nested string interpolation quotes & braces
         assert!(is_balanced("\"hello #{\"world\"}\""));
         assert!(!is_balanced("\"hello #{\"world\""));

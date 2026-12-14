@@ -1,10 +1,10 @@
-# Example 2: Cooperative Multi-Endpoint TCP Health Checker CLI
-#
-# Demonstrates:
-# - Zero-opcode structured concurrency (`std.concurrency.scope`, `fork`, `await`, `yield`)
-# - Capability-gated non-blocking TCP sockets (`Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close`)
-# - Capability-gated monotonic latency timing (`Clock-Monotonic`)
-# - Combining `std.concurrency` AND `std.json` seamlessly in one module
+; Example 2: Cooperative Multi-Endpoint TCP Health Checker CLI
+;
+; Demonstrates:
+; - Zero-opcode structured concurrency (`std.concurrency.scope`, `fork`, `await`, `yield`)
+; - Capability-gated non-blocking TCP sockets (`Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close`)
+; - Capability-gated monotonic latency timing (`Clock-Monotonic`)
+; - Combining `std.concurrency` AND `std.json` seamlessly in one module
 
 use std.concurrency.{scope, fork, await, yield}
 use std.json.{stringify}

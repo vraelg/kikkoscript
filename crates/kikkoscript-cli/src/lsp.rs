@@ -4,7 +4,7 @@
 //! - Live diagnostics on `didOpen` / `didChange` / `didClose` (including
 //!   macro-expansion provenance frames)
 //! - `textDocument/hover` showing inferred Hindley-Milner / Castagna types,
-//!   Koka effect rows, built-in condition docs, and attached `##` doc comments
+//!   Koka effect rows, built-in condition docs, and attached `;;` doc comments
 //! - `textDocument/definition` jumping from references, `mod.member` fields,
 //!   `use` imports, `:=` targets, `type`/`trait` names, and macros to their
 //!   declarations
@@ -1289,15 +1289,15 @@ mod tests {
     #[test]
     fn lsp_expanded_definitions_signature_help_and_doc_hovers() {
         let doc = concat!(
-            "## Renderable trait.\n",                                       // line 0
+            ";; Renderable trait.\n",                                       // line 0
             "trait Show a = { show: a -> String }\n",                       // line 1
-            "## Validated TCP port.\n",                                     // line 2
+            ";; Validated TCP port.\n",                                     // line 2
             "type Port = Int where n -> n >= 1 and n <= 65535\n",           // line 3
             "impl Show for Port {\n",                                       // line 4
             "    show = p -> to-string p\n",                                // line 5
             "}\n",                                                          // line 6
             "net = mod {\n",                                                // line 7
-            "    ## Builds a port.\n",                                      // line 8
+            "    ;; Builds a port.\n",                                      // line 8
             "    make: (Int -> Port / <Condition>) = n -> n\n",             // line 9
             "}\n",                                                          // line 10
             "use net.{ make }\n",                                           // line 11
@@ -1348,7 +1348,7 @@ mod tests {
         input.push_str(&frame(
             r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":18,"character":9}}}"#,
         ));
-        // id 8: hover on `make` in `p1 = net.make 8080` (line 13, col 11) -> includes `##` doc
+        // id 8: hover on `make` in `p1 = net.make 8080` (line 13, col 11) -> includes `;;` doc
         input.push_str(&frame(
             r#"{"jsonrpc":"2.0","id":8,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":13,"character":11}}}"#,
         ));
@@ -1411,7 +1411,7 @@ mod tests {
         assert_eq!(def_line(&msgs[6]), 15, "`:=` LHS `counter` should jump to line 15");
         assert_eq!(def_line(&msgs[7]), 17, "`@` alias `whole` should jump to line 17");
 
-        // 8: hover on `net.make` includes attached `##` doc comment
+        // 8: hover on `net.make` includes attached `;;` doc comment
         let hover_val = msgs[8]
             .get("result")
             .and_then(|r| r.get("contents"))

@@ -143,9 +143,9 @@ impl Lexer {
                 remaining.next();
             }
 
-            // Strip single line comment
-            if let Some('#') = remaining.next() {
-                // the comment `#` length
+            // Strip single line comment (`; ...` to end of line, freeing `#` outside strings)
+            if let Some(';') = remaining.next() {
+                // the comment `;` length
                 new_index += 1;
                 // eat comment until the end of the line
                 for c in remaining {
@@ -1249,9 +1249,6 @@ impl Lexer {
         let mut remaining = self.remaining().peekable();
 
         let (token, len) = match remaining.next().unwrap() {
-            // Explicit hard statement separator `;` (never merges across lines)
-            ';' => (Token::Semi, 1),
-
             // Soft newline separator
             '\n' => self.take_while(
                 &mut once('\n').chain(remaining).peekable(),
@@ -1586,7 +1583,7 @@ fn find_interpolation_close_inner(
                         }
                         None => return Err((0, 2)),
                     },
-                    '#' => in_comment = true,
+                    ';' => in_comment = true,
                     '{' => depth += 1,
                     '}' => depth -= 1,
                     _ => {}
@@ -1664,7 +1661,7 @@ fn find_interpolation_close_inner(
                     }
                     None => return Err((eq_count, 2 + eq_count)),
                 },
-                '#' => in_comment = true,
+                ';' => in_comment = true,
                 _ => {}
             }
             cur += c.len_utf8();
