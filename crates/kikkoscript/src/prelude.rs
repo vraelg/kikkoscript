@@ -71,6 +71,11 @@ pub const STD_GRAMMAR_SOURCE: &str = include_str!("std_grammar.kk");
 /// `std.map` or map selector types.
 pub const STD_MAP_SOURCE: &str = include_str!("std_map.kk");
 
+/// Source code of KikkoScript's built-in pure-KikkoScript OTP-inspired
+/// supervision tree module (`std.supervisor`), lazily loaded (together with
+/// `std.concurrency`) when a script references `std.supervisor`.
+pub const STD_SUPERVISOR_SOURCE: &str = include_str!("std_supervisor.kk");
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
     Source::builtin_std(PRELUDE_SOURCE, "<prelude>")
@@ -124,6 +129,11 @@ pub fn std_map_source() -> Arc<Source> {
     Source::builtin_std(STD_MAP_SOURCE, "<std.map>")
 }
 
+/// Returns a [`Source`] pointing to `<std.supervisor>` containing [`STD_SUPERVISOR_SOURCE`].
+pub fn std_supervisor_source() -> Arc<Source> {
+    Source::builtin_std(STD_SUPERVISOR_SOURCE, "<std.supervisor>")
+}
+
 /// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
 pub(crate) fn is_std_source_path(path: &str) -> bool {
     path == "<std>" || (path.starts_with("<std.") && path.ends_with('>'))
@@ -141,9 +151,19 @@ pub(crate) struct StdNeeds {
     pub net: bool,
     pub grammar: bool,
     pub map: bool,
+    pub supervisor: bool,
 }
 
 impl StdNeeds {
+    /// Expands transitive dependencies between `std.*` submodules (for example,
+    /// `std.supervisor` requires `std.concurrency`).
+    pub(crate) fn with_transitive(mut self) -> Self {
+        if self.supervisor {
+            self.concurrency = true;
+        }
+        self
+    }
+
     pub(crate) fn any(self) -> bool {
         self.concurrency
             || self.json
@@ -154,6 +174,7 @@ impl StdNeeds {
             || self.net
             || self.grammar
             || self.map
+            || self.supervisor
     }
 
     pub(crate) fn difference(self, loaded: Self) -> Self {
@@ -167,6 +188,7 @@ impl StdNeeds {
             net: self.net && !loaded.net,
             grammar: self.grammar && !loaded.grammar,
             map: self.map && !loaded.map,
+            supervisor: self.supervisor && !loaded.supervisor,
         }
     }
 
@@ -181,10 +203,11 @@ impl StdNeeds {
             net: self.net || other.net,
             grammar: self.grammar || other.grammar,
             map: self.map || other.map,
+            supervisor: self.supervisor || other.supervisor,
         }
     }
 
-    pub(crate) fn singles(self) -> [(bool, Self); 9] {
+    pub(crate) fn singles(self) -> [(bool, Self); 10] {
         [
             (self.concurrency, Self { concurrency: true, ..Self::default() }),
             (self.json, Self { json: true, ..Self::default() }),
@@ -195,6 +218,14 @@ impl StdNeeds {
             (self.net, Self { net: true, ..Self::default() }),
             (self.grammar, Self { grammar: true, ..Self::default() }),
             (self.map, Self { map: true, ..Self::default() }),
+            (
+                self.supervisor,
+                Self {
+                    concurrency: true,
+                    supervisor: true,
+                    ..Self::default()
+                },
+            ),
         ]
     }
 
@@ -209,6 +240,7 @@ impl StdNeeds {
             | (u32::from(self.net) << 6)
             | (u32::from(self.grammar) << 7)
             | (u32::from(self.map) << 8)
+            | (u32::from(self.supervisor) << 9)
     }
 }
 
@@ -323,6 +355,30 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
         .item
         .iter()
         .any(|t| matches!(&t.item, Token::Label(l) if l == "Ord-Spec"));
+    let uses_supervisor_type = tokens.item.iter().any(|t| {
+        matches!(
+            &t.item,
+            Token::Label(l)
+                if matches!(
+                    l.as_str(),
+                    "Restart-Strategy"
+                        | "One-For-One"
+                        | "One-For-All"
+                        | "Rest-For-One"
+                        | "Child-Policy"
+                        | "Permanent"
+                        | "Transient"
+                        | "Temporary"
+                        | "Child-Spec"
+                        | "Supervisor-Opts"
+                        | "Child-Outcome"
+                        | "Child-Ok"
+                        | "Child-Failed"
+                        | "Child-Cancelled"
+                        | "Supervisor-Report"
+                )
+        )
+    });
     StdNeeds {
         concurrency: tokens_reference_std_submod(tokens, "concurrency"),
         json: tokens_reference_std_submod(tokens, "json"),
@@ -333,7 +389,9 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
         net: tokens_reference_std_submod(tokens, "net") || uses_net_type_or_effect,
         grammar: tokens_reference_std_submod(tokens, "grammar") || uses_grammar_type_or_kw,
         map: tokens_reference_std_submod(tokens, "map") || uses_map_type,
+        supervisor: tokens_reference_std_submod(tokens, "supervisor") || uses_supervisor_type,
     }
+    .with_transitive()
 }
 
 fn module_std_needs(module: &Module) -> StdNeeds {
@@ -364,6 +422,7 @@ fn split_std_mod_source(src: &str) -> (&str, &str) {
 }
 
 pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
+    let needs = needs.with_transitive();
     let mut sources: Vec<&str> = Vec::new();
     if needs.concurrency {
         sources.push(STD_CONCURRENCY_SOURCE);
@@ -392,6 +451,9 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     if needs.map {
         sources.push(STD_MAP_SOURCE);
     }
+    if needs.supervisor {
+        sources.push(STD_SUPERVISOR_SOURCE);
+    }
     if sources.len() == 1 {
         if needs.concurrency {
             return std_concurrency_source();
@@ -417,7 +479,10 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
         if needs.grammar {
             return std_grammar_source();
         }
-        return std_map_source();
+        if needs.map {
+            return std_map_source();
+        }
+        return std_supervisor_source();
     }
     let mut prefixes = String::new();
     let mut bodies = String::new();

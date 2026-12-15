@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use core::fmt::{Debug, Formatter, Result};
 
 use crate::common::{
@@ -7,7 +7,7 @@ use crate::common::{
     sync::lock_unpoisoned,
 };
 
-/// Represents a suspended closure.
+/// Represents a suspended caller frame stored inline in [`Stack::suspended`](crate::vm::stack::Stack).
 #[derive(Debug, Clone)]
 pub struct Suspend {
     pub ip: usize,
@@ -17,10 +17,9 @@ pub struct Suspend {
 /// Represents the value a slot on the VM stack can take.
 #[derive(Clone)]
 pub enum Slot {
-    /// The topmost frame is stored in the VM.
+    /// Call-frame boundary marker (suspended caller metadata lives inline in
+    /// `Stack::suspended` with zero per-call heap allocation).
     Frame,
-    /// All other frames are suspended (boxed so `size_of::<Slot>() <= 32`).
-    Suspend(Box<Suspend>),
 
     /// Inline value (integers, floats, booleans, unit, and O(1) Arc collections).
     Data(Data),
@@ -51,7 +50,7 @@ impl Slot {
                 .expect("expected initialized data in capture cell"),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(&group, slot)
                 .expect("expected initialized closure in RecGroup slot"),
-            Slot::Frame | Slot::Suspend(_) | Slot::NotInit => {
+            Slot::Frame | Slot::NotInit => {
                 unreachable!("expected data on top of stack, found {:?}", self)
             }
         }
@@ -84,7 +83,7 @@ impl Slot {
                 let upvalue = Upvalue::Strong(Arc::clone(&r));
                 (Slot::Ref(r), upvalue, true)
             }
-            Slot::Frame | Slot::Suspend(_) => {
+            Slot::Frame => {
                 unreachable!("expected local slot to capture, found {:?}", self)
             }
         }
@@ -95,7 +94,6 @@ impl Debug for Slot {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
             Slot::Frame => write!(f, "Frame"),
-            Slot::Suspend(s) => write!(f, "Suspend({})", s.ip),
             Slot::Data(d) => write!(f, "Data({:?})", d),
             Slot::Ref(_) => write!(f, "Ref(...)"),
             Slot::RecSlot { slot, .. } => write!(f, "RecSlot({})", slot),

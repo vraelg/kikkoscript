@@ -2279,3 +2279,357 @@ is-err (tcp-open "127.0.0.1" {})
         "MED-3: different port on same host must be denied"
     );
 }
+
+#[test]
+fn wave_4_vm_perf_json_concurrency_par_and_supervisor_regressions() {
+    use kikkoscript::{compile_with_prelude, Session};
+
+    // 1. Static TailCall / CallSelf / TailCallSelf emission & CFG verifier hardening.
+    let compiled = compile_with_prelude(Source::source(
+        r#"
+fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
+sum-down = (n, acc) -> if n == 0 then acc else sum-down (n - 1, acc + n)
+(fib 10, sum-down (5000, 0))
+"#,
+    ))
+    .expect("compile self-recursive functions");
+    assert!(
+        compiled.lambda.count_opcode(Opcode::CallSelf) >= 2,
+        "non-tail self-recursion must emit Opcode::CallSelf"
+    );
+    assert!(
+        compiled.lambda.count_opcode(Opcode::TailCallSelf) >= 1,
+        "tail self-recursion must emit Opcode::TailCallSelf"
+    );
+    let val: (i64, i64) = Host::new()
+        .eval_str_as(
+            r#"
+fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
+sum-down = (n, acc) -> if n == 0 then acc else sum-down (n - 1, acc + n)
+(fib 10, sum-down (5000, 0))
+"#,
+        )
+        .unwrap();
+    assert_eq!(val, (55, 12_502_500));
+
+    // Crafted TailCall in root lambda MUST be rejected by `verify_detailed`.
+    let mut bad_root = Lambda::empty();
+    bad_root.constants.push(Data::Integer(1));
+    bad_root.emit(Opcode::Con);
+    bad_root.emit_bytes(&mut kikkoscript::common::number::split_number(0));
+    bad_root.emit(Opcode::Con);
+    bad_root.emit_bytes(&mut kikkoscript::common::number::split_number(0));
+    bad_root.emit(Opcode::TailCall);
+    bad_root.emit_bytes(&mut kikkoscript::common::number::split_number(0));
+    assert!(
+        bad_root.verify_detailed().is_err(),
+        "TailCall in root lambda must be rejected by verifier"
+    );
+
+    // 2. O(1) `list-len` / `count` and tail-recursive `reduce-right` on 2500-element list
+    //    (exceeds `max_frames = 1024`, proving zero stack growth).
+    let rr: (i64, i64) = Host::sandbox(2_000_000)
+        .eval_str_as(
+            r#"
+xs = range 0 2500
+(count xs, reduce-right (x acc -> acc + x) 0 xs)
+"#,
+        )
+        .expect("tail-recursive reduce-right and O(1) count must run on 2500 items");
+    assert_eq!(rr, (2500, 2499 * 2500 / 2));
+
+    // 3. RFC 8259 native `#![no_std]` `std.json`: \uXXXX + UTF-16 surrogate pairs,
+    //    control char rejection & escaping, leading-zero rejection, lossless `parse-exact` `Json-Int`.
+    let json_checks: Vec<bool> = Host::sandbox(1_000_000)
+        .eval_str_as(
+            r#"
+use std.json.{ parse, parse-exact, stringify, stringify-pretty, as-string, as-int, get-field }
+
+; Surrogate pair `\uD83D\uDE00` -> U+1F600 grinning face + `\u0041` -> "A"
+emoji-ok = match parse "\"\\u0041\\uD83D\\uDE00\"" do
+    | Ok (Json-Str s) -> s == "A😀"
+    | _ -> False
+end
+
+; Lone high/low surrogates, unescaped control char, leading zero rejected.
+lone-hi-err = is-err (parse "\"\\uD83D\"")
+lone-lo-err = is-err (parse "\"\\uDE00\"")
+ctrl-err = is-err (parse "\"a\x01b\"")
+lead-zero-err = is-err (parse "01")
+trailing-comma-err = is-err (parse "[1, 2,]")
+
+; Control chars below 0x20 serialized as valid RFC 8259 escapes and round-trip.
+ctrl-rt = match parse (stringify (Json-Str "a\x01\x08\x0c\n\r\tb")) do
+    | Ok (Json-Str s) -> s == "a\x01\x08\x0c\n\r\tb"
+    | _ -> False
+end
+
+; Lossless 64-bit integer via `parse-exact` (precision beyond 2^53).
+big-int-ok = match parse-exact "{\"id\": 9007199254740993, \"f\": 1.5}" do
+    | Ok doc -> match (get-field "id" doc |> option-and-then as-int, get-field "f" doc) do
+        | (Some 9007199254740993, Some (Json-Num 1.5)) ->
+            str-contains "9007199254740993" (stringify doc)
+            and str-contains "9007199254740993" (stringify-pretty doc)
+        | _ -> False
+    end
+    | Err _ -> False
+end
+
+[emoji-ok, lone-hi-err, lone-lo-err, ctrl-err, lead-zero-err, trailing-comma-err, ctrl-rt, big-int-ok]
+"#,
+        )
+        .expect("RFC 8259 std.json verification must pass");
+    assert_eq!(json_checks, vec![true; 8]);
+
+    // 4. `std.ord` IEEE-safe `NaN` total ordering (`NaN == NaN`, `NaN > +Inf`).
+    let nan_ord: Vec<bool> = Host::sandbox(500_000)
+        .eval_str_as(
+            r#"
+use std.ord.{ compare-float, compare-num, sort-with }
+nan = sqrt (-1.0)
+c1 = compare-float nan nan == 0
+c2 = compare-float 999999.0 nan == -1
+c3 = compare-float nan 999999.0 == 1
+c4 = compare-num nan 0.0 == 1
+sorted = sort-with compare-float [3.0, nan, 1.0, 2.0]
+c5 = match sorted do
+    | [1.0, 2.0, 3.0, last] -> not (last <= last)
+    | _ -> False
+end
+[c1, c2, c3, c4, c5]
+"#,
+        )
+        .expect("std.ord NaN total ordering test must pass");
+    assert_eq!(nan_ord, vec![true; 5]);
+
+    // 5. HIGH-4: `std.concurrency` isolated `race` child-tree cancellation,
+    //    `race-all`, `await-all`, `try-send`/`try-recv`, and queue cancel no-lost-wakeup.
+    let conc_checks: Vec<bool> = Host::sandbox(2_000_000)
+        .eval_str_as(
+            r#"
+use std.concurrency.{
+    scope, sub-scope, fork, await, await-all, yield, cancel-task,
+    race, race-all, make-queue, try-send, try-recv
+}
+
+; (a) `race` cancels losing branch AND all child tasks spawned by losing branch (LIFO defer).
+mut child-cleaned = False
+winner = race (sa -> do
+    _ = fork sa (-> do
+        defer do child-cleaned := True end
+        yield sa
+        yield sa
+        yield sa
+        "loser-child"
+    end)
+    yield sa
+    yield sa
+    yield sa
+    "slow"
+end) (sb -> do
+    yield sb
+    "fast"
+end)
+
+; (b) `race-all` + `await-all` + `try-send`/`try-recv`.
+ra = race-all [
+    (s -> do
+        yield s
+        yield s
+        1
+    end),
+    (s -> 2),
+    (s -> do
+        yield s
+        3
+    end),
+]
+(aa, q-ok) = scope (s -> do
+    ts = [fork s (-> 10), fork s (-> 20), fork s (-> 30)]
+    vals = await-all s ts
+    q = make-queue s 1
+    t1 = try-send q 42
+    t2 = try-send q 99
+    r1 = try-recv q
+    r2 = try-recv q
+    q.close ()
+    t3 = try-send q 100
+    (vals, t1 and not t2 and r1 == Some 42 and is-none r2 and not t3)
+end)
+
+; (c) Queue cancel no-lost-wakeup: Sender A parked & woken then cancelled must hand off to Sender B.
+handoff = scope (s -> do
+    q = make-queue s 1
+    q.send 1
+    sa = fork s (-> q.send 2)
+    sb = fork s (-> q.send 3)
+    yield s
+    ; Both sa and sb are parked on full queue. Pop 1 -> wakes sa, then cancel sa before it runs.
+    v1 = q.recv ()
+    cancel-task s sa
+    v2 = q.recv ()
+    await s sb
+    (v1, v2)
+end)
+
+[winner == "fast", child-cleaned, ra == 2, aa == [10, 20, 30], q-ok, handoff == (Some 1, Some 3)]
+"#,
+        )
+        .expect("std.concurrency Wave 4 hardening test must pass");
+    assert_eq!(conc_checks, vec![true; 6]);
+
+    // 6. HIGH-5 / MED-1 / MED-2: `Host::par_call` panic isolation, spawn penalty,
+    //    and fair atomic regex step leases without T-fold overspend.
+    let par_host = Host::sandbox(20_000).with_par().with_max_parallel_threads(4);
+    let panic_fn = Data::host_fn("panic-worker", |v: Data| -> Result<Data, String> {
+        if v == Data::Integer(2) || v == Data::Integer(4) {
+            panic!("simulated double worker panic");
+        }
+        Ok(v)
+    });
+    let panic_res: Result<Vec<i64>, HostError> = par_host.par_call(&panic_fn, vec![1i64, 2, 3, 4]);
+    assert!(
+        panic_res.is_err(),
+        "HIGH-5: double worker panic must return clean HostError without aborting host"
+    );
+
+    // MED-1: tiny step budget (< 4 * 256 spawn penalty) rejects multi-thread spawn cleanly.
+    let mut tiny_par = Host::sandbox(500).with_par().with_max_parallel_threads(4);
+    let id_fn = tiny_par.eval_str("x -> x").unwrap();
+    let spawn_err: Result<Vec<i64>, HostError> = tiny_par.par_call(&id_fn, vec![1i64, 2, 3, 4]);
+    assert!(
+        spawn_err
+            .expect_err("MED-1: tiny step budget must fail thread spawn penalty")
+            .to_string()
+            .contains("Budget"),
+        "expected Budget error on spawn penalty"
+    );
+
+    // MED-2: parallel regex workers share a tight step budget atomically without T-fold overspend.
+    let mut rx_par = Host::sandbox(10_000).with_par().with_max_parallel_threads(4);
+    let rx_err = rx_par
+        .eval_str(
+            r#"
+use std.par.{ par-map }
+evil = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaX"
+par-map (s -> regex-match /(a+)+b/ s) [evil, evil, evil, evil]
+"#,
+        )
+        .expect_err("MED-2: pathological parallel regex must halt cleanly at shared budget");
+    assert!(
+        rx_err.to_string().contains("Budget") || rx_err.to_string().contains("step budget"),
+        "expected Budget error, got: {}",
+        rx_err
+    );
+
+    // 7. New pure-`.kk` `std.supervisor` (OTP One-For-One, One-For-All, Rest-For-One,
+    //    Transient/Temporary/Permanent policies, sliding-window intensity breaker, and Session loading).
+    let sup_checks: Vec<bool> = Host::sandbox(3_000_000)
+        .eval_str_as(
+            r#"
+use std.supervisor.{
+    supervise, supervise-strict, default-supervisor-opts, child-spec,
+}
+use std.concurrency.{ yield }
+
+; (a) One-For-One + Transient worker fails twice then succeeds on 3rd attempt.
+mut tries-a = 0
+mut b-starts = 0
+rep1 = supervise default-supervisor-opts [
+    child-spec "flaky" Transient (s -> do
+        tries-a := tries-a + 1
+        yield s
+        if tries-a < 3 then raise :worker/boom "retry" else "ok-3"
+    end),
+    child-spec "steady" Temporary (s -> do
+        b-starts := b-starts + 1
+        yield s
+        "steady-ok"
+    end),
+]
+ok1 = not rep1.intensity-exceeded
+    and rep1.restarts == 2
+    and b-starts == 1
+    and map-get "flaky" rep1.results == Some (Child-Ok "ok-3")
+    and map-get "steady" rep1.results == Some (Child-Ok "steady-ok")
+
+; (b) Rest-For-One: when child 1 fails, child 0 stays untouched while child 2 restarts.
+mut c0-runs = 0
+mut c1-runs = 0
+mut c2-runs = 0
+mut c2-defers = 0
+rep2 = supervise (Supervisor-Opts { strategy = Rest-For-One, max-restarts = 3, window-ticks = 10 }) [
+    child-spec "c0" Transient (s -> do
+        c0-runs := c0-runs + 1
+        yield s
+        yield s
+        yield s
+        0
+    end),
+    child-spec "c1" Transient (s -> do
+        c1-runs := c1-runs + 1
+        yield s
+        if c1-runs == 1 then raise :worker/crash "first" else 1
+    end),
+    child-spec "c2" Transient (s -> do
+        defer do c2-defers := c2-defers + 1 end
+        c2-runs := c2-runs + 1
+        yield s
+        yield s
+        yield s
+        2
+    end),
+]
+ok2 = not rep2.intensity-exceeded
+    and rep2.restarts == 1
+    and c0-runs == 1
+    and c1-runs == 2
+    and c2-runs == 2
+    and c2-defers == 2
+
+; (c) Intensity breaker trips when Permanent/Transient child exceeds max-restarts in window.
+rep3 = supervise (Supervisor-Opts { strategy = One-For-All, max-restarts = 2, window-ticks = 10 }) [
+    child-spec "always-crash" Transient (s -> do
+        yield s
+        raise :worker/fatal "boom"
+    end),
+]
+ok3 = rep3.intensity-exceeded and rep3.restarts == 2
+
+; (d) `supervise-strict` raises `:std/supervisor-intensity-exceeded`.
+ok4 = handle do
+    _ = supervise-strict (Supervisor-Opts { strategy = One-For-One, max-restarts = 1, window-ticks = 5 }) [
+        child-spec "perm" Permanent (s -> do
+            yield s
+            "done"
+        end),
+    ]
+    False
+end with do
+    | raise :std/supervisor-intensity-exceeded _ -> True
+end
+
+[ok1, ok2, ok3, ok4]
+"#,
+        )
+        .expect("std.supervisor OTP suite must pass");
+    assert_eq!(sup_checks, vec![true, true, true, true]);
+
+    // Verify `Session` incremental loading of `std.concurrency` followed by `std.supervisor`
+    // preserves already-loaded `std.concurrency` cleanly.
+    let mut sess = Session::with_prelude().unwrap();
+    sess.eval_str("use std.concurrency.{ scope }").unwrap();
+    let s_res = sess
+        .eval_str(
+            r#"
+use std.supervisor.{ supervise, default-supervisor-opts, child-spec }
+r = supervise default-supervisor-opts [child-spec "one" Temporary (_ -> 7)]
+map-get "one" r.results
+"#,
+        )
+        .expect("Session must load std.supervisor cleanly after std.concurrency");
+    assert_eq!(
+        s_res,
+        Data::label("Some", Data::label("Child-Ok", Data::Integer(7)))
+    );
+}

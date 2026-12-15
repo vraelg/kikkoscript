@@ -1,12 +1,16 @@
-; KikkoScript Standard JSON Module (`std.json`)
-;
-; Lazily loaded only when referenced (`std.json` or `use std.json.{..}`).
-; Pure KikkoScript RFC 8259 JSON parser and serializer — zero VM opcodes,
-; zero external dependencies, zero `mut`, and depth-capped against DoS.
+;;;; KikkoScript Standard JSON Module (`std.json`).
+;;;;
+;;;; Lazily loaded only when referenced (`std.json` or `use std.json.{..}`).
+;;;; Backed by `#![no_std]` native RFC 8259 JSON builtins (`json-parse`,
+;;;; `json-parse-exact`, `json-stringify`, `json-stringify-pretty`) with full
+;;;; `\uXXXX` and UTF-16 surrogate pair decoding, control-character escaping,
+;;;; lossless 64-bit integer support (`Json-Int`), zero `mut`, and a strict
+;;;; nesting depth cap (64) plus fiber step and memory budget enforcement.
 
 type Json =
     | Json-Null
     | Json-Bool Bool
+    | Json-Int Int
     | Json-Num Float
     | Json-Str String
     | Json-Arr [Json]
@@ -14,181 +18,39 @@ type Json =
 
 std = mod do
     json = mod do
-        is-ws = c -> c == " " or c == "\n" or c == "\r" or c == "\t"
+        @pub {
+            parse, parse-exact, stringify, stringify-pretty,
+            get-field, get-index, get-in,
+            as-string, as-int, as-num, as-bool, as-array, as-object,
+        }
 
-        skip-ws = cs -> match cs do
-            | [c, ..rest] if is-ws c -> skip-ws rest
-            | _ -> cs
-        end
+        ;;; Parses an RFC 8259 JSON string into a `Json` value, decoding numbers
+        ;;; as `Json-Num Float` for uniform numeric handling.
+        parse :: String -> Result Json String
+        parse = input -> json-parse input
 
-        is-digit = c ->
-            c == "0" or c == "1" or c == "2" or c == "3" or c == "4"
-            or c == "5" or c == "6" or c == "7" or c == "8" or c == "9"
+        ;;; Parses an RFC 8259 JSON string into a `Json` value, preserving exact
+        ;;; 64-bit integer tokens (without decimal point or exponent) as `Json-Int Int`.
+        parse-exact :: String -> Result Json String
+        parse-exact = input -> json-parse-exact input
 
-        is-num-char = c ->
-            is-digit c or c == "-" or c == "+" or c == "." or c == "e" or c == "E"
+        ;;; Serializes a `Json` value into compact RFC 8259 JSON text.
+        stringify :: Json -> String
+        stringify = val -> json-stringify val
 
-        escape-char = c -> match c do
-            | "\\" -> "\\\\"
-            | "\"" -> "\\\""
-            | "\n" -> "\\n"
-            | "\r" -> "\\r"
-            | "\t" -> "\\t"
-            | other -> other
-        end
+        ;;; Serializes a `Json` value into 2-space indented RFC 8259 JSON text.
+        stringify-pretty :: Json -> String
+        stringify-pretty = val -> json-stringify-pretty val
 
-        escape-str = s ->
-            str-chars s
-                |> map escape-char
-                |> str-join ""
-
-        quote-str = s -> "\"" + escape-str s + "\""
-
-        parse-string-loop = acc cs -> match cs do
-            | [] -> Err "Unterminated JSON string literal"
-            | ["\"", ..rest] -> Ok (str-join "" (list-reverse acc), rest)
-            | ["\\", esc, ..rest] -> match esc do
-                | "\"" -> parse-string-loop (["\""] + acc) rest
-                | "\\" -> parse-string-loop (["\\"] + acc) rest
-                | "/"  -> parse-string-loop (["/"] + acc) rest
-                | "n"  -> parse-string-loop (["\n"] + acc) rest
-                | "r"  -> parse-string-loop (["\r"] + acc) rest
-                | "t"  -> parse-string-loop (["\t"] + acc) rest
-                | "b"  -> parse-string-loop (["\x08"] + acc) rest
-                | "f"  -> parse-string-loop (["\x0c"] + acc) rest
-                | bad  -> Err ("Unsupported JSON escape sequence \\" + bad)
-            end
-            | ["\\"] -> Err "Unterminated JSON escape sequence"
-            | [c, ..rest] -> parse-string-loop ([c] + acc) rest
-        end
-
-        collect-num = acc cs -> match cs do
-            | [c, ..rest] if is-num-char c -> collect-num ([c] + acc) rest
-            | _ -> (str-join "" (list-reverse acc), cs)
-        end
-
-        parse-value = depth cs ->
-            if depth > 64 then Err "JSON nesting depth limit (64) exceeded"
-            else match skip-ws cs do
-                | [] -> Err "Unexpected end of JSON input"
-                | ["\"", ..rest] -> match parse-string-loop [] rest do
-                    | Ok (s, rem) -> Ok (Json-Str s, rem)
-                    | Err e -> Err e
-                end
-                | ["[", ..rest] -> parse-array (depth + 1) rest
-                | ["{", ..rest] -> parse-object (depth + 1) rest
-                | ["t", "r", "u", "e", ..rest] -> Ok (Json-Bool True, rest)
-                | ["f", "a", "l", "s", "e", ..rest] -> Ok (Json-Bool False, rest)
-                | ["n", "u", "l", "l", ..rest] -> Ok (Json-Null, rest)
-                | [c, .._] if c == "-" or is-digit c -> do
-                    (raw, rem) = collect-num [] (skip-ws cs)
-                    match parse-float raw do
-                        | Ok n -> Ok (Json-Num n, rem)
-                        | Err e -> Err ("Invalid JSON number `" + raw + "`: " + e)
-                    end
-                end
-                | [c, .._] -> Err ("Unexpected character `" + c + "` in JSON input")
-            end
-
-        parse-array = depth cs -> match skip-ws cs do
-            | ["]", ..rest] -> Ok (Json-Arr [], rest)
-            | items -> parse-array-elems depth [] items
-        end
-
-        parse-array-elems = depth acc cs -> match parse-value depth cs do
-            | Err e -> Err e
-            | Ok (val, rem) -> do
-                next-acc = [val] + acc
-                match skip-ws rem do
-                    | [",", ..after-comma] -> parse-array-elems depth next-acc after-comma
-                    | ["]", ..after-close] -> Ok (Json-Arr (list-reverse next-acc), after-close)
-                    | _ -> Err "Expected `,` or `]` in JSON array"
-                end
-            end
-        end
-
-        parse-object = depth cs -> match skip-ws cs do
-            | ["}", ..rest] -> Ok (Json-Obj {}, rest)
-            | pairs -> parse-object-entries depth {} pairs
-        end
-
-        parse-object-entries = depth acc cs -> match skip-ws cs do
-            | ["\"", ..after-q] -> match parse-string-loop [] after-q do
-                | Err e -> Err e
-                | Ok (key, after-key) -> match skip-ws after-key do
-                    | [":", ..after-colon] -> match parse-value depth after-colon do
-                        | Err e -> Err e
-                        | Ok (val, rem) -> do
-                            next-acc = map-assoc key val acc
-                            match skip-ws rem do
-                                | [",", ..after-comma] -> parse-object-entries depth next-acc after-comma
-                                | ["}", ..after-close] -> Ok (Json-Obj next-acc, after-close)
-                                | _ -> Err "Expected `,` or `}` in JSON object"
-                            end
-                        end
-                    end
-                    | _ -> Err ("Expected `:` after JSON object key `" + key + "`")
-                end
-            end
-            | _ -> Err "Expected string key in JSON object"
-        end
-
-        parse = input -> match parse-value 0 (str-chars input) do
-            | Err e -> Err e
-            | Ok (val, rem) -> match skip-ws rem do
-                | [] -> Ok val
-                | [c, .._] -> Err ("Trailing character `" + c + "` after JSON value")
-            end
-        end
-
-        stringify = val -> match val do
-            | Json-Null -> "null"
-            | Json-Bool True -> "true"
-            | Json-Bool False -> "false"
-            | Json-Num n -> to-string n
-            | Json-Str s -> quote-str s
-            | Json-Arr xs -> "[" + str-join "," (map stringify xs) + "]"
-            | Json-Obj m ->
-                "{"
-                    + str-join "," (map ((k, v) -> quote-str k + ":" + stringify v) (map-entries m))
-                    + "}"
-        end
-
-        repeat-indent = n ->
-            if n <= 0 then ""
-            else "  " + repeat-indent (n - 1)
-
-        stringify-pretty-at = level val -> match val do
-            | Json-Null -> "null"
-            | Json-Bool True -> "true"
-            | Json-Bool False -> "false"
-            | Json-Num n -> to-string n
-            | Json-Str s -> quote-str s
-            | Json-Arr [] -> "[]"
-            | Json-Arr xs -> do
-                pad = repeat-indent (level + 1)
-                close-pad = repeat-indent level
-                rendered = map (item -> pad + stringify-pretty-at (level + 1) item) xs
-                "[\n" + str-join ",\n" rendered + "\n" + close-pad + "]"
-            end
-            | Json-Obj m ->
-                if map-count m == 0 then "{}"
-                else do
-                    pad = repeat-indent (level + 1)
-                    close-pad = repeat-indent level
-                    rendered = map-entries m
-                        |> map ((k, v) -> pad + quote-str k + ": " + stringify-pretty-at (level + 1) v)
-                    "{\n" + str-join ",\n" rendered + "\n" + close-pad + "}"
-                end
-        end
-
-        stringify-pretty = val -> stringify-pretty-at 0 val
-
+        ;;; Looks up a single field `key` in a `Json-Obj`, returning `None` for non-objects.
+        get-field :: String -> Json -> Option Json
         get-field = key val -> match val do
             | Json-Obj m -> map-get key m
             | _ -> None
         end
 
+        ;;; Looks up element `idx` in a `Json-Arr`, returning `None` when out of bounds.
+        get-index :: Int -> Json -> Option Json
         get-index = idx val -> match val do
             | Json-Arr xs -> do
                 go = (i, rem) -> match rem do
@@ -200,6 +62,8 @@ std = mod do
             | _ -> None
         end
 
+        ;;; Navigates a nested path of object keys inside a `Json` value.
+        get-in :: [String] -> Json -> Option Json
         get-in = path val -> match path do
             | [] -> Some val
             | [k, ..rest] -> match get-field k val do
@@ -208,26 +72,54 @@ std = mod do
             end
         end
 
+        ;;; Extracts a `String` from `Json-Str`.
+        as-string :: Json -> Option String
         as-string = val -> match val do
             | Json-Str s -> Some s
             | _ -> None
         end
 
-        as-num = val -> match val do
-            | Json-Num n -> Some n
+        ;;; Extracts an `Int` from `Json-Int` (or an exact integral `Json-Num`).
+        as-int :: Json -> Option Int
+        as-int = val -> match val do
+            | Json-Int n -> Some n
+            | Json-Num f ->
+                if not (f <= f) then None
+                else match float-to-int-opt f do
+                    | Some n if int-to-float n == f -> Some n
+                    | _ -> None
+                end
             | _ -> None
         end
 
+        float-to-int-opt = f -> handle (Some (float-to-int f)) with do
+            | raise _ -> None
+        end
+
+        ;;; Extracts a `Float` from `Json-Num` or `Json-Int`.
+        as-num :: Json -> Option Float
+        as-num = val -> match val do
+            | Json-Num n -> Some n
+            | Json-Int n -> Some (int-to-float n)
+            | _ -> None
+        end
+
+        ;;; Extracts a `Bool` from `Json-Bool`.
+        as-bool :: Json -> Option Bool
         as-bool = val -> match val do
             | Json-Bool b -> Some b
             | _ -> None
         end
 
+        ;;; Extracts a `[Json]` list from `Json-Arr`.
+        as-array :: Json -> Option [Json]
         as-array = val -> match val do
             | Json-Arr xs -> Some xs
             | _ -> None
         end
 
+        ;;; Extracts a `Map String Json` from `Json-Obj`.
+        as-object :: Json -> Option (Map String Json)
         as-object = val -> match val do
             | Json-Obj m -> Some m
             | _ -> None

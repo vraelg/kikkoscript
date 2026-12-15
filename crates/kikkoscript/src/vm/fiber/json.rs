@@ -1,0 +1,716 @@
+//! `#![no_std]` + `alloc` RFC 8259 JSON parser and serializer backing `std.json`.
+//!
+//! - Complete RFC 8259 syntax: `\uXXXX` + UTF-16 surrogate pairs, strict control-char
+//!   rejection (`0x00..=0x1F`), strict number grammar (no leading zeros, no `+1`,
+//!   no trailing `.`), no trailing commas, no trailing tokens.
+//! - Lossless 64-bit integer support (`Json-Int`) when `exact_ints = true`, and
+//!   backwards-compatible `Json-Num Float` by default.
+//! - Hard nesting depth cap (`64`), iterative serializer (zero native stack
+//!   overflow), proportional step counting, and pre-allocation byte limits.
+
+use core::fmt::Write as _;
+
+use crate::{common::data::Data, compat::*};
+
+/// Maximum JSON container nesting depth permitted by [`parse_json`].
+pub const MAX_JSON_DEPTH: usize = 64;
+
+/// Failure mode for native JSON parsing/serialization.
+pub enum JsonError {
+    /// Syntax or domain error surfaced as `Err msg` from `std.json.parse`.
+    Syntax(String),
+    /// Fiber memory budget exceeded (surfaced as a fatal `Resource` trace).
+    MemoryLimit(usize),
+    /// Invalid runtime value passed to `json-stringify` (not a `Json` ADT).
+    Type(String),
+}
+
+struct JsonParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+    exact_ints: bool,
+    max_depth: usize,
+    max_bytes: usize,
+    used_bytes: usize,
+    steps: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str, exact_ints: bool, max_depth: usize, max_bytes: usize) -> Self {
+        Self {
+            src: input.as_bytes(),
+            pos: 0,
+            exact_ints,
+            max_depth,
+            max_bytes,
+            used_bytes: 0,
+            steps: 0,
+        }
+    }
+
+    #[inline]
+    fn charge(&mut self, bytes: usize) -> Result<(), JsonError> {
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        if self.used_bytes > self.max_bytes {
+            return Err(JsonError::MemoryLimit(self.max_bytes));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() {
+            match self.src[self.pos] {
+                b' ' | b'\n' | b'\r' | b'\t' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<Data, JsonError> {
+        self.steps = self.steps.saturating_add(1);
+        if depth > self.max_depth {
+            return Err(JsonError::Syntax(format!(
+                "JSON nesting depth limit ({}) exceeded",
+                self.max_depth
+            )));
+        }
+        self.skip_ws();
+        let Some(b) = self.peek() else {
+            return Err(JsonError::Syntax("Unexpected end of JSON input".into()));
+        };
+        match b {
+            b'"' => {
+                let s = self.parse_string()?;
+                self.charge(core::mem::size_of::<Data>() + 16)?;
+                Ok(Data::label("Json-Str", Data::string(s)))
+            }
+            b'[' => self.parse_array(depth + 1),
+            b'{' => self.parse_object(depth + 1),
+            b't' => self.parse_literal(b"true", Data::label("Json-Bool", Data::Boolean(true))),
+            b'f' => self.parse_literal(b"false", Data::label("Json-Bool", Data::Boolean(false))),
+            b'n' => self.parse_literal(b"null", Data::label("Json-Null", Data::Unit)),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            other => {
+                let ch = self.char_at(self.pos).unwrap_or(other as char);
+                Err(JsonError::Syntax(format!(
+                    "Unexpected character `{}` in JSON input",
+                    ch
+                )))
+            }
+        }
+    }
+
+    fn char_at(&self, pos: usize) -> Option<char> {
+        core::str::from_utf8(self.src.get(pos..)?).ok()?.chars().next()
+    }
+
+    fn parse_literal(&mut self, expected: &[u8], val: Data) -> Result<Data, JsonError> {
+        if self.src.get(self.pos..self.pos + expected.len()) == Some(expected) {
+            self.pos += expected.len();
+            self.charge(core::mem::size_of::<Data>())?;
+            Ok(val)
+        } else {
+            Err(JsonError::Syntax(format!(
+                "Invalid JSON token at byte offset {}",
+                self.pos
+            )))
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, JsonError> {
+        if self.pos + 4 > self.src.len() {
+            return Err(JsonError::Syntax(
+                "Incomplete \\uXXXX Unicode escape in JSON string".into(),
+            ));
+        }
+        let mut val: u16 = 0;
+        for i in 0..4 {
+            let b = self.src[self.pos + i];
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => {
+                    return Err(JsonError::Syntax(format!(
+                        "Invalid hex digit `{}` in \\uXXXX JSON escape",
+                        b as char
+                    )));
+                }
+            };
+            val = (val << 4) | digit;
+        }
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, JsonError> {
+        debug_assert_eq!(self.peek(), Some(b'"'));
+        self.pos += 1;
+        let mut out = String::new();
+        let mut chunk_start = self.pos;
+
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b == b'"' {
+                let tail = core::str::from_utf8(&self.src[chunk_start..self.pos])
+                    .map_err(|_| JsonError::Syntax("Invalid UTF-8 in JSON string".into()))?;
+                self.charge(tail.len())?;
+                out.push_str(tail);
+                self.steps = self.steps.saturating_add(out.len());
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return Err(JsonError::Syntax(format!(
+                    "Unescaped control character 0x{:02x} in JSON string",
+                    b
+                )));
+            }
+            if b == b'\\' {
+                let chunk = core::str::from_utf8(&self.src[chunk_start..self.pos])
+                    .map_err(|_| JsonError::Syntax("Invalid UTF-8 in JSON string".into()))?;
+                self.charge(chunk.len())?;
+                out.push_str(chunk);
+                self.pos += 1;
+                let Some(esc) = self.peek() else {
+                    return Err(JsonError::Syntax(
+                        "Unterminated JSON escape sequence".into(),
+                    ));
+                };
+                self.pos += 1;
+                match esc {
+                    b'"' => {
+                        self.charge(1)?;
+                        out.push('"');
+                    }
+                    b'\\' => {
+                        self.charge(1)?;
+                        out.push('\\');
+                    }
+                    b'/' => {
+                        self.charge(1)?;
+                        out.push('/');
+                    }
+                    b'b' => {
+                        self.charge(1)?;
+                        out.push('\x08');
+                    }
+                    b'f' => {
+                        self.charge(1)?;
+                        out.push('\x0c');
+                    }
+                    b'n' => {
+                        self.charge(1)?;
+                        out.push('\n');
+                    }
+                    b'r' => {
+                        self.charge(1)?;
+                        out.push('\r');
+                    }
+                    b't' => {
+                        self.charge(1)?;
+                        out.push('\t');
+                    }
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        let ch = if (0xD800..=0xDBFF).contains(&code) {
+                            // High surrogate: must be immediately followed by `\u` + low surrogate.
+                            if self.src.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err(JsonError::Syntax(format!(
+                                    "Unpaired high UTF-16 surrogate \\u{:04X} in JSON string",
+                                    code
+                                )));
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(JsonError::Syntax(format!(
+                                    "Invalid low UTF-16 surrogate \\u{:04X} following \\u{:04X}",
+                                    low, code
+                                )));
+                            }
+                            let cp = 0x10000
+                                + (((code as u32) - 0xD800) << 10)
+                                + ((low as u32) - 0xDC00);
+                            char::from_u32(cp).ok_or_else(|| {
+                                JsonError::Syntax("Invalid Unicode surrogate pair".into())
+                            })?
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(JsonError::Syntax(format!(
+                                "Unpaired low UTF-16 surrogate \\u{:04X} in JSON string",
+                                code
+                            )));
+                        } else {
+                            char::from_u32(code as u32).ok_or_else(|| {
+                                JsonError::Syntax(format!(
+                                    "Invalid Unicode scalar \\u{:04X} in JSON string",
+                                    code
+                                ))
+                            })?
+                        };
+                        self.charge(ch.len_utf8())?;
+                        out.push(ch);
+                    }
+                    other => {
+                        return Err(JsonError::Syntax(format!(
+                            "Unsupported JSON escape sequence \\{}",
+                            other as char
+                        )));
+                    }
+                }
+                chunk_start = self.pos;
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err(JsonError::Syntax("Unterminated JSON string literal".into()))
+    }
+
+    fn parse_number(&mut self) -> Result<Data, JsonError> {
+        let start = self.pos;
+        let mut has_frac_or_exp = false;
+
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(JsonError::Syntax(
+                        "Invalid JSON number: leading zeros are not permitted".into(),
+                    ));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(JsonError::Syntax(format!(
+                    "Invalid JSON number at byte offset {}",
+                    start
+                )));
+            }
+        }
+        if self.peek() == Some(b'.') {
+            has_frac_or_exp = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(JsonError::Syntax(
+                    "Invalid JSON number: expected digits after decimal point".into(),
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            has_frac_or_exp = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(JsonError::Syntax(
+                    "Invalid JSON number: expected digits in exponent".into(),
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+
+        let raw = core::str::from_utf8(&self.src[start..self.pos])
+            .map_err(|_| JsonError::Syntax("Invalid UTF-8 in JSON number".into()))?;
+        self.steps = self.steps.saturating_add(raw.len());
+        self.charge(core::mem::size_of::<Data>() + 16)?;
+
+        if self.exact_ints && !has_frac_or_exp {
+            if let Ok(n) = raw.parse::<i64>() {
+                return Ok(Data::label("Json-Int", Data::Integer(n)));
+            }
+        }
+        match raw.parse::<f64>() {
+            Ok(f) if f.is_finite() => Ok(Data::label("Json-Num", Data::Float(f))),
+            Ok(_) => Err(JsonError::Syntax(format!(
+                "JSON number `{}` overflows finite IEEE 754 Float range",
+                raw
+            ))),
+            Err(_) => Err(JsonError::Syntax(format!("Invalid JSON number `{}`", raw))),
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<Data, JsonError> {
+        debug_assert_eq!(self.peek(), Some(b'['));
+        self.pos += 1;
+        if depth > self.max_depth {
+            return Err(JsonError::Syntax(format!(
+                "JSON nesting depth limit ({}) exceeded",
+                self.max_depth
+            )));
+        }
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.charge(core::mem::size_of::<Data>() + 16)?;
+            return Ok(Data::label("Json-Arr", Data::list(Vec::new())));
+        }
+        let mut items = Vec::new();
+        loop {
+            let val = self.parse_value(depth)?;
+            self.charge(core::mem::size_of::<Data>())?;
+            items.push(val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    self.charge(core::mem::size_of::<Data>() + 16)?;
+                    return Ok(Data::label("Json-Arr", Data::list(items)));
+                }
+                _ => {
+                    return Err(JsonError::Syntax(
+                        "Expected `,` or `]` in JSON array".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<Data, JsonError> {
+        debug_assert_eq!(self.peek(), Some(b'{'));
+        self.pos += 1;
+        if depth > self.max_depth {
+            return Err(JsonError::Syntax(format!(
+                "JSON nesting depth limit ({}) exceeded",
+                self.max_depth
+            )));
+        }
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.charge(core::mem::size_of::<Data>() + 16)?;
+            return Ok(Data::label("Json-Obj", Data::map(BTreeMap::new())));
+        }
+        let mut map = BTreeMap::new();
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(JsonError::Syntax(
+                    "Expected string key in JSON object".into(),
+                ));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(JsonError::Syntax(format!(
+                    "Expected `:` after JSON object key `{}`",
+                    key
+                )));
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            self.charge(core::mem::size_of::<Data>() * 2 + 24)?;
+            map.insert(Data::string(key), val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.charge(core::mem::size_of::<Data>() + 16)?;
+                    return Ok(Data::label("Json-Obj", Data::map(map)));
+                }
+                _ => {
+                    return Err(JsonError::Syntax(
+                        "Expected `,` or `}` in JSON object".into(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Parses an RFC 8259 JSON string into a KikkoScript `Json` ADT value,
+/// returning `(value, steps, bytes_used)`.
+pub(super) fn parse_json(
+    input: &str,
+    exact_ints: bool,
+    max_depth: usize,
+    max_bytes: usize,
+) -> Result<(Data, usize, usize), JsonError> {
+    let mut parser = JsonParser::new(input, exact_ints, max_depth, max_bytes);
+    let val = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos < parser.src.len() {
+        let ch = parser.char_at(parser.pos).unwrap_or('?');
+        return Err(JsonError::Syntax(format!(
+            "Trailing character `{}` after JSON value",
+            ch
+        )));
+    }
+    Ok((val, parser.steps.max(input.len()), parser.used_bytes))
+}
+
+fn push_checked(out: &mut String, s: &str, max_bytes: usize) -> Result<(), JsonError> {
+    if out.len().saturating_add(s.len()) > max_bytes {
+        return Err(JsonError::MemoryLimit(max_bytes));
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+fn push_escaped_json_str(out: &mut String, s: &str, max_bytes: usize) -> Result<(), JsonError> {
+    push_checked(out, "\"", max_bytes)?;
+    let bytes = s.as_bytes();
+    let mut chunk_start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            if idx > chunk_start {
+                push_checked(out, &s[chunk_start..idx], max_bytes)?;
+            }
+            match b {
+                b'"' => push_checked(out, "\\\"", max_bytes)?,
+                b'\\' => push_checked(out, "\\\\", max_bytes)?,
+                0x08 => push_checked(out, "\\b", max_bytes)?,
+                0x0C => push_checked(out, "\\f", max_bytes)?,
+                b'\n' => push_checked(out, "\\n", max_bytes)?,
+                b'\r' => push_checked(out, "\\r", max_bytes)?,
+                b'\t' => push_checked(out, "\\t", max_bytes)?,
+                ctrl => {
+                    let esc = format!("\\u{:04x}", ctrl);
+                    push_checked(out, &esc, max_bytes)?;
+                }
+            }
+            chunk_start = idx + 1;
+        }
+    }
+    if chunk_start < s.len() {
+        push_checked(out, &s[chunk_start..], max_bytes)?;
+    }
+    push_checked(out, "\"", max_bytes)
+}
+
+fn push_indent(out: &mut String, level: usize, max_bytes: usize) -> Result<(), JsonError> {
+    let spaces = level.saturating_mul(2);
+    if out.len().saturating_add(spaces) > max_bytes {
+        return Err(JsonError::MemoryLimit(max_bytes));
+    }
+    for _ in 0..spaces {
+        out.push(' ');
+    }
+    Ok(())
+}
+
+/// Iteratively serializes a KikkoScript `Json` ADT value into RFC 8259 JSON
+/// (compact or 2-space pretty-printed), returning `(json_string, steps)`.
+pub(super) fn stringify_json(
+    root: &Data,
+    pretty: bool,
+    max_bytes: usize,
+) -> Result<(String, usize), JsonError> {
+    enum Task<'a> {
+        Val(&'a Data, usize),
+        Literal(&'static str),
+        NewlineIndent(usize),
+        KeyPrefix(&'a str, usize),
+    }
+
+    let mut out = String::new();
+    let mut stack: Vec<Task<'_>> = vec![Task::Val(root, 0)];
+    let mut steps: usize = 0;
+
+    while let Some(task) = stack.pop() {
+        steps = steps.saturating_add(1);
+        match task {
+            Task::Literal(lit) => push_checked(&mut out, lit, max_bytes)?,
+            Task::NewlineIndent(level) => {
+                push_checked(&mut out, "\n", max_bytes)?;
+                push_indent(&mut out, level, max_bytes)?;
+            }
+            Task::KeyPrefix(key, level) => {
+                if pretty {
+                    push_indent(&mut out, level, max_bytes)?;
+                    push_escaped_json_str(&mut out, key, max_bytes)?;
+                    push_checked(&mut out, ": ", max_bytes)?;
+                } else {
+                    push_escaped_json_str(&mut out, key, max_bytes)?;
+                    push_checked(&mut out, ":", max_bytes)?;
+                }
+            }
+            Task::Val(val, level) => {
+                let Data::Label(lbl) = val else {
+                    return Err(JsonError::Type(format!(
+                        "`json-stringify` expects a `Json` value, found '{}'",
+                        val.format_preview(128)
+                    )));
+                };
+                match lbl.0.as_str() {
+                    "Json-Null" => push_checked(&mut out, "null", max_bytes)?,
+                    "Json-Bool" => match lbl.1 {
+                        Data::Boolean(true) => push_checked(&mut out, "true", max_bytes)?,
+                        Data::Boolean(false) => push_checked(&mut out, "false", max_bytes)?,
+                        ref other => {
+                            return Err(JsonError::Type(format!(
+                                "`Json-Bool` expects a Bool payload, found '{}'",
+                                other.format_preview(128)
+                            )));
+                        }
+                    },
+                    "Json-Int" => match lbl.1 {
+                        Data::Integer(n) => {
+                            let mut buf = String::new();
+                            let _ = write!(buf, "{}", n);
+                            push_checked(&mut out, &buf, max_bytes)?;
+                        }
+                        ref other => {
+                            return Err(JsonError::Type(format!(
+                                "`Json-Int` expects an Int payload, found '{}'",
+                                other.format_preview(128)
+                            )));
+                        }
+                    },
+                    "Json-Num" => match lbl.1 {
+                        Data::Float(f) => {
+                            if !f.is_finite() {
+                                push_checked(&mut out, "null", max_bytes)?;
+                            } else if f == 0.0 {
+                                push_checked(&mut out, "0", max_bytes)?;
+                            } else {
+                                let mut buf = String::new();
+                                let _ = write!(buf, "{}", f);
+                                push_checked(&mut out, &buf, max_bytes)?;
+                            }
+                        }
+                        Data::Integer(n) => {
+                            let mut buf = String::new();
+                            let _ = write!(buf, "{}", n);
+                            push_checked(&mut out, &buf, max_bytes)?;
+                        }
+                        ref other => {
+                            return Err(JsonError::Type(format!(
+                                "`Json-Num` expects a Float payload, found '{}'",
+                                other.format_preview(128)
+                            )));
+                        }
+                    },
+                    "Json-Str" => match &lbl.1 {
+                        Data::String(s) => {
+                            steps = steps.saturating_add(s.len());
+                            push_escaped_json_str(&mut out, s.as_str(), max_bytes)?;
+                        }
+                        other => {
+                            return Err(JsonError::Type(format!(
+                                "`Json-Str` expects a String payload, found '{}'",
+                                other.format_preview(128)
+                            )));
+                        }
+                    },
+                    "Json-Arr" => match &lbl.1 {
+                        Data::List(xs) => {
+                            if xs.is_empty() {
+                                push_checked(&mut out, "[]", max_bytes)?;
+                            } else {
+                                push_checked(&mut out, "[", max_bytes)?;
+                                if pretty {
+                                    push_checked(&mut out, "\n", max_bytes)?;
+                                    stack.push(Task::Literal("]"));
+                                    stack.push(Task::NewlineIndent(level));
+                                    for (idx, item) in xs.iter().enumerate().rev() {
+                                        stack.push(Task::Val(item, level + 1));
+                                        if idx > 0 {
+                                            stack.push(Task::NewlineIndent(level + 1));
+                                            stack.push(Task::Literal(","));
+                                        } else {
+                                            push_indent(&mut out, level + 1, max_bytes)?;
+                                        }
+                                    }
+                                } else {
+                                    stack.push(Task::Literal("]"));
+                                    for (idx, item) in xs.iter().enumerate().rev() {
+                                        stack.push(Task::Val(item, level + 1));
+                                        if idx > 0 {
+                                            stack.push(Task::Literal(","));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(JsonError::Type(format!(
+                                "`Json-Arr` expects a List payload, found '{}'",
+                                other.format_preview(128)
+                            )));
+                        }
+                    },
+                    "Json-Obj" => match &lbl.1 {
+                        Data::Map(m) => {
+                            if m.is_empty() {
+                                push_checked(&mut out, "{}", max_bytes)?;
+                            } else {
+                                push_checked(&mut out, "{", max_bytes)?;
+                                let entries: Vec<(&str, &Data)> = m
+                                    .iter()
+                                    .map(|(k, v)| match k {
+                                        Data::String(ks) => Ok((ks.as_str(), v)),
+                                        other => Err(JsonError::Type(format!(
+                                            "`Json-Obj` expects String keys, found '{}'",
+                                            other.format_preview(128)
+                                        ))),
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                if pretty {
+                                    push_checked(&mut out, "\n", max_bytes)?;
+                                    stack.push(Task::Literal("}"));
+                                    stack.push(Task::NewlineIndent(level));
+                                    for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
+                                        stack.push(Task::Val(v, level + 1));
+                                        stack.push(Task::KeyPrefix(k, level + 1));
+                                        if idx > 0 {
+                                            stack.push(Task::Literal(",\n"));
+                                        }
+                                    }
+                                } else {
+                                    stack.push(Task::Literal("}"));
+                                    for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
+                                        stack.push(Task::Val(v, level + 1));
+                                        stack.push(Task::KeyPrefix(k, level + 1));
+                                        if idx > 0 {
+                                            stack.push(Task::Literal(","));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(JsonError::Type(format!(
+                                "`Json-Obj` expects a Map payload, found '{}'",
+                                other.format_preview(128)
+                            )));
+                        }
+                    },
+                    other => {
+                        return Err(JsonError::Type(format!(
+                            "`json-stringify` encountered unknown `Json` constructor `{}`",
+                            other
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let total_steps = steps.max(out.len());
+    Ok((out, total_steps))
+}

@@ -167,26 +167,29 @@ impl Compiler {
         return nested;
     }
 
-    /// Walks an SST to generate bytecode.
-    /// At this stage, the SST should've been verified, pruned, typechecked,
-    /// etc. A malformed SST will cause a panic, as SSTs should be correct
-    /// at this stage, and for them to be incorrect is an error in the
-    /// compiler itself.
+    /// Walks an SST to generate bytecode in non-tail position.
+    #[inline]
     fn walk(&mut self, sst: &Spanned<SST>) -> Result<(), Syntax> {
+        self.walk_expr(sst, false)
+    }
+
+    /// Walks an SST to generate bytecode, emitting static `TailCall` /
+    /// `TailCallSelf` opcodes when `in_tail` is `true` inside a callable frame.
+    fn walk_expr(&mut self, sst: &Spanned<SST>, in_tail: bool) -> Result<(), Syntax> {
         // TODO: move this to a better spot
         self.lambda.decls = self.scope.locals.len();
 
         // the entire span of the current node
         self.lambda.emit_span(&sst.span);
 
-        // push left, push right, push center
-        return match sst.item.clone() {
+        // push left, push right, push center (borrow `&sst.item` with zero AST cloning)
+        match &sst.item {
             SST::Base(Base::Wildcard) => unreachable!("wildcards are rejected during hoisting"),
             SST::Base(Base::Lit(lit)) => Ok(self.lit_spanned(lit, &sst.span)),
-            SST::Base(Base::Symbol(unique)) => Ok(self.symbol_from_walk(unique)),
-            SST::Base(Base::Block(block)) => self.block(block),
+            SST::Base(Base::Symbol(unique)) => Ok(self.symbol_from_walk(*unique)),
+            SST::Base(Base::Block(block)) => self.block(block, in_tail),
             SST::Base(Base::Label(_, name)) => {
-                let index = self.lambda.index_data(Data::label(name, Data::Unit));
+                let index = self.lambda.index_data(Data::label(name.clone(), Data::Unit));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(index));
                 Ok(())
@@ -196,36 +199,38 @@ impl Compiler {
             SST::Base(Base::Record(fields) | Base::NominalRecord(_, fields)) => self.record(fields),
             SST::Base(
                 Base::RecordUpdate(base, fields) | Base::NominalRecordUpdate(_, base, fields),
-            ) => self.record_update(*base, fields, &sst.span),
-            SST::Base(Base::Field(rec, name)) => self.field(*rec, name, &sst.span),
-            SST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, *expression),
+            ) => self.record_update(base, fields, &sst.span),
+            SST::Base(Base::Field(rec, name)) => self.field(rec, name, &sst.span),
+            SST::Base(Base::Assign(pattern, expression)) => self.assign(pattern, expression),
             SST::Base(Base::DeclareMut(_, _) | Base::MutAssign(_, _)) => {
                 unreachable!("mutable declarations and mutations are lowered to Assign during hoisting")
             }
-            SST::ScopedLambda(ScopedLambda { arg, body, scope }) => self.lambda(arg, *body, scope),
+            SST::ScopedLambda(ScopedLambda { arg, body, scope }) => {
+                self.lambda(arg, body, scope.clone())
+            }
             SST::ScopedModule(ScopedModule {
                 body,
                 scope,
                 exports,
                 ..
-            }) => self.module(*body, scope, exports, &sst.span),
+            }) => self.module(body, scope.clone(), exports, &sst.span),
             SST::ScopedHandle(handle) => self.handle(handle, &sst.span),
             SST::ScopedRestart(restart) => self.restart(restart, &sst.span),
             SST::ScopedDefer(defer_thunk) => {
-                self.lambda(defer_thunk.arg, *defer_thunk.body, defer_thunk.scope)?;
+                self.lambda(&defer_thunk.arg, &defer_thunk.body, defer_thunk.scope.clone())?;
                 self.lambda.emit_span(&sst.span);
                 self.lambda.emit(Opcode::Defer);
                 self.lit(Lit::Unit);
                 Ok(())
             }
-            SST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg),
-            SST::Base(Base::BinOp(op, left, right)) => self.binop(op, *left, *right),
-            SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(op, *expr),
+            SST::Base(Base::Call(fun, arg)) => self.call(fun, arg, in_tail),
+            SST::Base(Base::BinOp(op, left, right)) => self.binop(*op, left, right),
+            SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(*op, expr),
             SST::Base(Base::If(cond, then_branch, else_branch)) => {
-                self.if_expr(*cond, *then_branch, *else_branch)
+                self.if_expr(cond, then_branch, else_branch, in_tail)
             }
             SST::Base(Base::Match(scrutinee, arms)) => {
-                self.match_expr(*scrutinee, arms, &sst.span)
+                self.match_expr(scrutinee, arms, &sst.span, in_tail)
             }
             SST::Base(Base::Module(_, _)) => {
                 unreachable!("modules are lowered to ScopedModule during hoisting")
@@ -250,13 +255,13 @@ impl Compiler {
                 unreachable!("defer blocks are lowered to ScopedDefer during hoisting")
             }
             SST::Base(Base::Raise(expr)) => {
-                self.walk(&expr)?;
+                self.walk(expr)?;
                 self.lambda.emit_span(&sst.span);
                 self.lambda.emit(Opcode::Raise);
                 Ok(())
             }
             SST::Base(Base::Warn(expr)) => {
-                self.walk(&expr)?;
+                self.walk(expr)?;
                 self.lambda.emit_span(&sst.span);
                 self.lambda.emit(Opcode::Warn);
                 Ok(())
@@ -264,29 +269,31 @@ impl Compiler {
             SST::Base(Base::Effect(symbol, name)) => {
                 if sst.span.source().is_builtin_std() {
                     if let Some(reserved_id) =
-                        crate::common::effect::builtin_std_effect_id(&name)
+                        crate::common::effect::builtin_std_effect_id(name)
                     {
-                        let index = self.lambda.index_data(Data::effect(reserved_id, name));
+                        let index = self
+                            .lambda
+                            .index_data(Data::effect(reserved_id, name.clone()));
                         self.lambda.emit(Opcode::Con);
                         self.lambda.emit_bytes(&mut split_number(index));
                     } else {
-                        let index = self.lambda.index_data(Data::string(name));
+                        let index = self.lambda.index_data(Data::string(name.clone()));
                         self.lambda.emit(Opcode::Con);
                         self.lambda.emit_bytes(&mut split_number(index));
                         self.lambda.emit(Opcode::Effect);
                     }
                 } else {
-                    let index = self.lambda.index_data(Data::string(name));
+                    let index = self.lambda.index_data(Data::string(name.clone()));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(index));
                     self.lambda.emit(Opcode::Effect);
                 }
-                self.resolve_assign(symbol);
+                self.resolve_assign(*symbol);
                 self.lit(Lit::Unit);
                 Ok(())
             }
             SST::Base(Base::Builtin(builtin)) => {
-                let index = self.lambda.index_data(Data::Builtin(builtin));
+                let index = self.lambda.index_data(Data::Builtin(*builtin));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(index));
                 Ok(())
@@ -300,8 +307,8 @@ impl Compiler {
             SST::Base(Base::Trait(_) | Base::Impl(_)) => {
                 unreachable!("trait and impl declarations are elaborated before bytecode compilation")
             }
-            SST::Base(Base::TypeAscribe(expr, _)) => self.walk(&expr),
-        };
+            SST::Base(Base::TypeAscribe(expr, _)) => self.walk_expr(expr, in_tail),
+        }
     }
 
     // TODO: closures are just lambdas + records
@@ -364,7 +371,7 @@ impl Compiler {
     /// Lowers a spanned literal, honoring Option B `VarKind::Fractional`
     /// resolution for `Lit::Decimal` (`Data::Float` when float-constrained,
     /// exact `Data::Rat` otherwise).
-    fn lit_spanned(&mut self, lit: Lit, span: &Span) {
+    fn lit_spanned(&mut self, lit: &Lit, span: &Span) {
         let data = match lit {
             Lit::Decimal(pair) => {
                 if self.decimal_float_spans.contains(&span.key()) {
@@ -373,7 +380,7 @@ impl Compiler {
                     Data::rat(pair.0)
                 }
             }
-            other => other.to_data(),
+            other => other.clone().to_data(),
         };
         self.lambda.emit(Opcode::Con);
         let mut split = split_number(self.lambda.index_data(data));
@@ -381,31 +388,32 @@ impl Compiler {
     }
 
     /// A block is a series of expressions where the last is returned.
-    /// Each sup-expression is walked, the last value is left on the stack.
-    fn block(&mut self, children: Vec<Spanned<SST>>) -> Result<(), Syntax> {
+    /// Each sub-expression is walked, the last value is left on the stack.
+    fn block(&mut self, children: &[Spanned<SST>], in_tail: bool) -> Result<(), Syntax> {
         if children.is_empty() {
             self.lit(Lit::Unit);
             return Ok(());
         }
 
-        for child in children {
-            self.walk(&child)?;
-            self.lambda.emit(Opcode::Del);
+        let last_idx = children.len() - 1;
+        for (idx, child) in children.iter().enumerate() {
+            let is_last = idx == last_idx;
+            self.walk_expr(child, is_last && in_tail)?;
+            if !is_last {
+                self.lambda.emit(Opcode::Del);
+            }
         }
-
-        // remove the last delete instruction
-        self.lambda.demit();
         Ok(())
     }
 
     /// Generates a Tuple construction
     /// that loads all fields in the tuple
     /// then rips them off the stack into a vec.
-    fn tuple(&mut self, tuple: Vec<Spanned<SST>>) -> Result<(), Syntax> {
+    fn tuple(&mut self, tuple: &[Spanned<SST>]) -> Result<(), Syntax> {
         let length = tuple.len();
 
-        for item in tuple.into_iter() {
-            self.walk(&item)?;
+        for item in tuple.iter() {
+            self.walk(item)?;
         }
 
         self.lambda.emit(Opcode::Tuple);
@@ -413,23 +421,23 @@ impl Compiler {
         Ok(())
     }
 
-    fn list(&mut self, items: Vec<Spanned<SST>>) -> Result<(), Syntax> {
+    fn list(&mut self, items: &[Spanned<SST>]) -> Result<(), Syntax> {
         let length = items.len();
         for item in items {
-            self.walk(&item)?;
+            self.walk(item)?;
         }
         self.lambda.emit(Opcode::List);
         self.lambda.emit_bytes(&mut split_number(length));
         Ok(())
     }
 
-    fn record(&mut self, fields: Vec<(String, Spanned<SST>)>) -> Result<(), Syntax> {
+    fn record(&mut self, fields: &[(String, Spanned<SST>)]) -> Result<(), Syntax> {
         let count = fields.len();
         for (name, value) in fields {
-            let key_index = self.lambda.index_data(Data::string(name));
+            let key_index = self.lambda.index_data(Data::string(name.clone()));
             self.lambda.emit(Opcode::Con);
             self.lambda.emit_bytes(&mut split_number(key_index));
-            self.walk(&value)?;
+            self.walk(value)?;
         }
         self.lambda.emit(Opcode::Record);
         self.lambda.emit_bytes(&mut split_number(count));
@@ -441,26 +449,26 @@ impl Compiler {
     /// and then moves `user` via `Opcode::Move` for zero-copy in-place update.
     fn record_update(
         &mut self,
-        base: Spanned<SST>,
-        fields: Vec<(String, Spanned<SST>)>,
+        base: &Spanned<SST>,
+        fields: &[(String, Spanned<SST>)],
         span: &Span,
     ) -> Result<(), Syntax> {
         let count = fields.len();
         for (name, value) in fields {
-            let key_index = self.lambda.index_data(Data::string(name));
+            let key_index = self.lambda.index_data(Data::string(name.clone()));
             self.lambda.emit(Opcode::Con);
             self.lambda.emit_bytes(&mut split_number(key_index));
-            self.walk(&value)?;
+            self.walk(value)?;
         }
-        self.walk(&base)?;
+        self.walk(base)?;
         self.lambda.emit_span(span);
         self.lambda.emit(Opcode::RecordUpdate);
         self.lambda.emit_bytes(&mut split_number(count));
         Ok(())
     }
 
-    fn field(&mut self, record: Spanned<SST>, name: String, span: &Span) -> Result<(), Syntax> {
-        self.walk(&record)?;
+    fn field(&mut self, record: &Spanned<SST>, name: &str, span: &Span) -> Result<(), Syntax> {
+        self.walk(record)?;
         let key_index = self.lambda.index_data(Data::string(name));
         self.lambda.emit(Opcode::Con);
         self.lambda.emit_bytes(&mut split_number(key_index));
@@ -474,9 +482,9 @@ impl Compiler {
     /// top-level bindings.
     fn module(
         &mut self,
-        body: Spanned<SST>,
+        body: &Spanned<SST>,
         scope: Scope,
-        exports: Vec<(String, UniqueSymbol)>,
+        exports: &[(String, UniqueSymbol)],
         span: &Span,
     ) -> Result<(), Syntax> {
         let mut captures = vec![];
@@ -497,20 +505,20 @@ impl Compiler {
             self.lambda.captures = captures;
             // Discard unit arg passed to module thunk.
             self.lambda.emit(Opcode::Del);
-            self.setup_scope_recursion(&body);
+            self.setup_scope_recursion(body);
             let export_syms: Vec<UniqueSymbol> = exports.iter().map(|(_, u)| *u).collect();
-            self.move_plan = analyze_scope_moves(&body, &self.scope, &export_syms);
-            self.walk(&body)?;
+            self.move_plan = analyze_scope_moves(body, &self.scope, &export_syms);
+            self.walk(body)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             // Discard body's final value; module evaluates to its export record.
             self.lambda.emit(Opcode::Del);
 
             let export_count = exports.len();
             for (name, unique) in exports {
-                let key_index = self.lambda.index_data(Data::string(name));
+                let key_index = self.lambda.index_data(Data::string(name.clone()));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(key_index));
-                self.symbol(unique);
+                self.symbol(*unique);
             }
             self.lambda.emit(Opcode::Record);
             self.lambda.emit_bytes(&mut split_number(export_count));
@@ -563,16 +571,16 @@ impl Compiler {
     ///    arm matches, the fallthrough emits `resume (raised_eff payload)`,
     ///    transparently forwarding the effect to any enclosing `handle` block
     ///    or Rust host scheduler.
-    fn handle(&mut self, handle: ScopedHandle<Spanned<SST>>, span: &Span) -> Result<(), Syntax> {
+    fn handle(&mut self, handle: &ScopedHandle<Spanned<SST>>, span: &Span) -> Result<(), Syntax> {
         // 1. Compile body thunk: `() -> <body>`
         let body_captures = self.capture_nonlocals(&handle.body_scope);
-        self.enter_scope(handle.body_scope);
+        self.enter_scope(handle.body_scope.clone());
         {
             self.lambda.captures = body_captures;
             self.lambda.emit(Opcode::Del); // discard unit arg
             self.setup_scope_recursion(&handle.body);
             self.move_plan = analyze_scope_moves(&handle.body, &self.scope, &[]);
-            self.walk(&handle.body)?;
+            self.walk_expr(&handle.body, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             self.lambda.emit(Opcode::Return);
             self.lambda
@@ -586,7 +594,7 @@ impl Compiler {
         // 2. Compile dispatch closure:
         //    `(raised_eff, payload, cap_record, internal_decline) -> ...`
         let dispatch_captures = self.capture_nonlocals(&handle.dispatch_scope);
-        self.enter_scope(handle.dispatch_scope);
+        self.enter_scope(handle.dispatch_scope.clone());
         {
             self.lambda.captures = dispatch_captures;
             let mut arm_exprs: Vec<Spanned<SST>> = Vec::with_capacity(handle.arms.len() * 2);
@@ -621,11 +629,11 @@ impl Compiler {
 
             self.lambda.emit(Opcode::Del);
 
-            for arm in handle.arms {
-                let eff_mismatch = match arm.matcher {
+            for arm in &handle.arms {
+                let eff_mismatch = match &arm.matcher {
                     HandleArmMatch::Effect(eff_expr) => {
                         self.symbol(handle.raised_eff_sym);
-                        self.walk(&eff_expr)?;
+                        self.walk(eff_expr)?;
                         self.lambda.emit(Opcode::Equal);
                         self.lambda.emit_jump(Opcode::JumpIfFalse)
                     }
@@ -648,17 +656,17 @@ impl Compiler {
 
                 self.symbol(handle.payload_sym);
                 let mut pat_fails = Vec::new();
-                self.destructure_fallible(arm.pattern, &mut pat_fails);
+                self.destructure_fallible(&arm.pattern, &mut pat_fails);
 
-                let guard_fail = if let Some(guard_expr) = arm.guard {
-                    self.walk(&guard_expr)?;
+                let guard_fail = if let Some(guard_expr) = &arm.guard {
+                    self.walk(guard_expr)?;
                     Some(self.lambda.emit_jump(Opcode::JumpIfFalse))
                 } else {
                     None
                 };
 
                 // Matched. Evaluate arm body and tail-return directly.
-                self.walk(&arm.body)?;
+                self.walk_expr(&arm.body, true)?;
                 self.lambda.emit(Opcode::Return);
                 self.lambda.emit_bytes(&mut split_number(locals_count));
 
@@ -698,18 +706,18 @@ impl Compiler {
     /// recovery dispatch closure onto the stack, followed by `Opcode::Restart`.
     fn restart(
         &mut self,
-        restart: ScopedRestart<Spanned<SST>>,
+        restart: &ScopedRestart<Spanned<SST>>,
         span: &Span,
     ) -> Result<(), Syntax> {
         // 1. Body thunk: `() -> <body>`
         let body_captures = self.capture_nonlocals(&restart.body_scope);
-        self.enter_scope(restart.body_scope);
+        self.enter_scope(restart.body_scope.clone());
         {
             self.lambda.captures = body_captures;
             self.lambda.emit(Opcode::Del);
             self.setup_scope_recursion(&restart.body);
             self.move_plan = analyze_scope_moves(&restart.body, &self.scope, &[]);
-            self.walk(&restart.body)?;
+            self.walk_expr(&restart.body, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             self.lambda.emit(Opcode::Return);
             self.lambda
@@ -734,7 +742,7 @@ impl Compiler {
 
         // 3. Recovery dispatch closure: `(name, arg) -> ...`
         let dispatch_captures = self.capture_nonlocals(&restart.dispatch_scope);
-        self.enter_scope(restart.dispatch_scope);
+        self.enter_scope(restart.dispatch_scope.clone());
         {
             self.lambda.captures = dispatch_captures;
             let arm_bodies: Vec<Spanned<SST>> = restart.arms.iter().map(|a| a.body.clone()).collect();
@@ -750,9 +758,9 @@ impl Compiler {
             self.resolve_assign(restart.arg_sym);
             self.lambda.emit(Opcode::Del);
 
-            for arm in restart.arms {
+            for arm in &restart.arms {
                 self.symbol(restart.name_sym);
-                let name_idx = self.lambda.index_data(Data::string(arm.name));
+                let name_idx = self.lambda.index_data(Data::string(arm.name.clone()));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(name_idx));
                 self.lambda.emit(Opcode::Equal);
@@ -760,9 +768,9 @@ impl Compiler {
 
                 self.symbol(restart.arg_sym);
                 let mut pat_fails = Vec::new();
-                self.destructure_fallible(arm.pattern, &mut pat_fails);
+                self.destructure_fallible(&arm.pattern, &mut pat_fails);
 
-                self.walk(&arm.body)?;
+                self.walk_expr(&arm.body, true)?;
                 self.lambda.emit(Opcode::Return);
                 self.lambda.emit_bytes(&mut split_number(locals_count));
 
@@ -806,26 +814,26 @@ impl Compiler {
 
     /// Destructures an irrefutable pattern into a series of unpack and assign
     /// instructions. Consumes the topmost stack value.
-    fn destructure(&mut self, pattern: Spanned<Pattern<UniqueSymbol>>, redeclare: bool) {
+    fn destructure(&mut self, pattern: &Spanned<Pattern<UniqueSymbol>>, redeclare: bool) {
         self.lambda.emit_span(&pattern.span);
 
-        match pattern.item {
+        match &pattern.item {
             Pattern::Wildcard => {
                 self.lambda.emit(Opcode::Del);
             }
             Pattern::Symbol(unique_symbol) => {
-                self.resolve_assign(unique_symbol);
+                self.resolve_assign(*unique_symbol);
             }
             Pattern::Lit(expected) => {
                 self.lit_spanned(expected, &pattern.span);
                 self.lambda.emit(Opcode::UnData);
             }
-            Pattern::Label(name, pattern) => {
-                let kind_index = self.lambda.index_data(Data::kind(name));
+            Pattern::Label(name, inner) => {
+                let kind_index = self.lambda.index_data(Data::kind(name.clone()));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(kind_index));
                 self.lambda.emit(Opcode::UnLabel);
-                self.destructure(*pattern, redeclare);
+                self.destructure(inner, redeclare);
             }
             Pattern::Tuple(tuple) => {
                 // Verify exact tuple arity so `(a, b) = (1, 2, 3)` raises
@@ -838,7 +846,7 @@ impl Compiler {
                 self.lambda.emit(Opcode::MatchFail);
                 self.lambda.patch_jump(ok);
 
-                for (index, sub_pattern) in tuple.into_iter().enumerate() {
+                for (index, sub_pattern) in tuple.iter().enumerate() {
                     self.lambda.emit(Opcode::UnTuple);
                     self.lambda.emit_bytes(&mut split_number(index));
                     self.destructure(sub_pattern, redeclare);
@@ -861,7 +869,7 @@ impl Compiler {
                 self.lambda.emit(Opcode::MatchFail);
                 self.lambda.patch_jump(ok);
 
-                for (index, sub_pattern) in head.into_iter().enumerate() {
+                for (index, sub_pattern) in head.iter().enumerate() {
                     self.lambda.emit(Opcode::UnList);
                     self.lambda.emit_bytes(&mut split_number(index));
                     self.destructure(sub_pattern, redeclare);
@@ -869,13 +877,13 @@ impl Compiler {
                 if let Some(rest_pat) = rest {
                     self.lambda.emit(Opcode::UnListSlice);
                     self.lambda.emit_bytes(&mut split_number(head_len));
-                    self.destructure(*rest_pat, redeclare);
+                    self.destructure(rest_pat, redeclare);
                 }
                 self.lambda.emit(Opcode::Del);
             }
             Pattern::Record { fields, .. } => {
                 for (name, sub_pattern) in fields {
-                    let key_index = self.lambda.index_data(Data::string(name));
+                    let key_index = self.lambda.index_data(Data::string(name.clone()));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(key_index));
                     self.lambda.emit(Opcode::UnRecord);
@@ -883,11 +891,11 @@ impl Compiler {
                 }
                 self.lambda.emit(Opcode::Del);
             }
-            Pattern::Typed(inner, _) => self.destructure(*inner, redeclare),
+            Pattern::Typed(inner, _) => self.destructure(inner, redeclare),
             Pattern::As(alias, inner) => {
                 self.lambda.emit(Opcode::Copy);
                 self.resolve_assign(alias.item);
-                self.destructure(*inner, redeclare);
+                self.destructure(inner, redeclare);
             }
         }
     }
@@ -898,35 +906,35 @@ impl Compiler {
     /// `fail_jumps` targeting the caller's failure handler.
     fn destructure_fallible(
         &mut self,
-        pattern: Spanned<Pattern<UniqueSymbol>>,
+        pattern: &Spanned<Pattern<UniqueSymbol>>,
         fail_jumps: &mut Vec<usize>,
     ) {
         self.lambda.emit_span(&pattern.span);
 
-        match pattern.item {
+        match &pattern.item {
             Pattern::Wildcard => {
                 self.lambda.emit(Opcode::Del);
             }
             Pattern::Symbol(unique_symbol) => {
-                self.resolve_assign(unique_symbol);
+                self.resolve_assign(*unique_symbol);
             }
             Pattern::Lit(expected) => {
                 self.lit_spanned(expected, &pattern.span);
                 fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnData));
             }
             Pattern::Label(name, inner) => {
-                let kind_index = self.lambda.index_data(Data::kind(name));
+                let kind_index = self.lambda.index_data(Data::kind(name.clone()));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(kind_index));
                 fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnLabel));
-                self.destructure_fallible(*inner, fail_jumps);
+                self.destructure_fallible(inner, fail_jumps);
             }
             Pattern::Tuple(elems) => {
                 let len = elems.len();
                 fail_jumps.push(self.lambda.emit_try_tuple_len(len));
 
                 let mut inner_fails = Vec::new();
-                for (index, sub_pattern) in elems.into_iter().enumerate() {
+                for (index, sub_pattern) in elems.iter().enumerate() {
                     self.lambda.emit(Opcode::UnTuple);
                     self.lambda.emit_bytes(&mut split_number(index));
                     self.destructure_fallible(sub_pattern, &mut inner_fails);
@@ -951,7 +959,7 @@ impl Compiler {
                 fail_jumps.push(self.lambda.emit_try_list_len(head_len, exact));
 
                 let mut inner_fails = Vec::new();
-                for (index, sub_pattern) in head.into_iter().enumerate() {
+                for (index, sub_pattern) in head.iter().enumerate() {
                     self.lambda.emit(Opcode::UnList);
                     self.lambda.emit_bytes(&mut split_number(index));
                     self.destructure_fallible(sub_pattern, &mut inner_fails);
@@ -959,7 +967,7 @@ impl Compiler {
                 if let Some(rest_pat) = rest {
                     self.lambda.emit(Opcode::UnListSlice);
                     self.lambda.emit_bytes(&mut split_number(head_len));
-                    self.destructure_fallible(*rest_pat, &mut inner_fails);
+                    self.destructure_fallible(rest_pat, &mut inner_fails);
                 }
                 self.lambda.emit(Opcode::Del);
 
@@ -987,7 +995,7 @@ impl Compiler {
                     inner_fails.push(self.lambda.emit_jump(Opcode::JumpIfFalse));
                 }
                 for (name, sub_pattern) in fields {
-                    let key_index = self.lambda.index_data(Data::string(name));
+                    let key_index = self.lambda.index_data(Data::string(name.clone()));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(key_index));
                     inner_fails.push(self.lambda.emit_jump(Opcode::TryRecordField));
@@ -1005,43 +1013,43 @@ impl Compiler {
                     self.lambda.patch_jump(skip_cleanup);
                 }
             }
-            Pattern::Typed(inner, _) => self.destructure_fallible(*inner, fail_jumps),
+            Pattern::Typed(inner, _) => self.destructure_fallible(inner, fail_jumps),
             Pattern::As(alias, inner) => {
                 self.lambda.emit(Opcode::Copy);
                 self.resolve_assign(alias.item);
-                self.destructure_fallible(*inner, fail_jumps);
+                self.destructure_fallible(inner, fail_jumps);
             }
         }
     }
 
     fn match_expr(
         &mut self,
-        scrutinee: Spanned<SST>,
-        arms: Vec<MatchArm<Spanned<SST>, UniqueSymbol>>,
+        scrutinee: &Spanned<SST>,
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
         match_span: &Span,
+        in_tail: bool,
     ) -> Result<(), Syntax> {
-        self.walk(&scrutinee)?;
+        self.walk(scrutinee)?;
 
         let mut end_jumps = Vec::with_capacity(arms.len());
 
         for arm in arms {
             self.lambda.emit(Opcode::Copy);
             let mut fail_jumps = Vec::new();
-            self.destructure_fallible(arm.pattern, &mut fail_jumps);
+            self.destructure_fallible(&arm.pattern, &mut fail_jumps);
 
             // Optional boolean guard (`| pat if cond -> body`): if False,
             // fall through to the next arm with the preserved scrutinee intact.
-            if let Some(guard) = arm.guard {
-                let guard_span = guard.span.clone();
-                self.walk(&guard)?;
-                self.lambda.emit_span(&guard_span);
+            if let Some(guard) = &arm.guard {
+                self.walk(guard)?;
+                self.lambda.emit_span(&guard.span);
                 fail_jumps.push(self.lambda.emit_jump(Opcode::JumpIfFalse));
             }
 
             // Pattern (and optional guard) succeeded: drop the preserved
             // scrutinee and evaluate the arm body.
             self.lambda.emit(Opcode::Del);
-            self.walk(&arm.body)?;
+            self.walk_expr(&arm.body, in_tail)?;
             end_jumps.push(self.lambda.emit_jump(Opcode::Jump));
 
             // Pattern failed: stack still holds `[..., scrutinee]` for the next arm.
@@ -1064,30 +1072,26 @@ impl Compiler {
     /// Assign a value to a variable.
     fn assign(
         &mut self,
-        pattern: Spanned<Pattern<UniqueSymbol>>,
-        expression: Spanned<SST>,
+        pattern: &Spanned<Pattern<UniqueSymbol>>,
+        expression: &Spanned<SST>,
     ) -> Result<(), Syntax> {
         if let Some(target_sym) = unwrap_typed_symbol(&pattern.item) {
             if self.load_self_candidates.contains(&target_sym) {
                 let mut unwrapped = expression;
-                while let SST::Base(Base::TypeAscribe(inner, _)) = unwrapped.item {
-                    unwrapped = *inner;
+                while let SST::Base(Base::TypeAscribe(inner, _)) = &unwrapped.item {
+                    unwrapped = inner;
                 }
-                if let SST::ScopedLambda(ScopedLambda {
-                    arg,
-                    body,
-                    mut scope,
-                }) = unwrapped.item
-                {
+                if let SST::ScopedLambda(ScopedLambda { arg, body, scope }) = &unwrapped.item {
                     // Tier 1 cycle elimination: drop self from captures and
-                    // emit `Opcode::LoadSelf` inside the lambda body.
-                    scope.nonlocals.remove(&target_sym);
-                    self.lambda_with_self(arg, *body, scope, Some(target_sym))?;
+                    // emit `Opcode::LoadSelf`/`CallSelf`/`TailCallSelf` inside the lambda body.
+                    let mut trimmed_scope = scope.clone();
+                    trimmed_scope.nonlocals.remove(&target_sym);
+                    self.lambda_with_self(arg, body, trimmed_scope, Some(target_sym))?;
                     self.destructure(pattern, false);
                     self.lit(Lit::Unit);
                     return Ok(());
                 }
-                self.walk(&unwrapped)?;
+                self.walk(unwrapped)?;
                 self.destructure(pattern, false);
                 self.lit(Lit::Unit);
                 return Ok(());
@@ -1095,7 +1099,7 @@ impl Compiler {
         }
 
         // eval the expression
-        self.walk(&expression)?;
+        self.walk(expression)?;
         self.destructure(pattern, false);
         self.lit(Lit::Unit);
         Ok(())
@@ -1104,8 +1108,8 @@ impl Compiler {
     /// Recursively compiles a lambda declaration in a new scope.
     fn lambda(
         &mut self,
-        pattern: Spanned<Pattern<UniqueSymbol>>,
-        expression: Spanned<SST>,
+        pattern: &Spanned<Pattern<UniqueSymbol>>,
+        expression: &Spanned<SST>,
         scope: Scope,
     ) -> Result<(), Syntax> {
         self.lambda_with_self(pattern, expression, scope, None)
@@ -1113,8 +1117,8 @@ impl Compiler {
 
     fn lambda_with_self(
         &mut self,
-        pattern: Spanned<Pattern<UniqueSymbol>>,
-        expression: Spanned<SST>,
+        pattern: &Spanned<Pattern<UniqueSymbol>>,
+        expression: &Spanned<SST>,
         scope: Scope,
         self_symbol: Option<UniqueSymbol>,
     ) -> Result<(), Syntax> {
@@ -1129,11 +1133,11 @@ impl Compiler {
             self.destructure(pattern, true);
 
             // Analyze nested recursive closures and last-use move sites
-            self.setup_scope_recursion(&expression);
-            self.move_plan = analyze_scope_moves(&expression, &self.scope, &[]);
+            self.setup_scope_recursion(expression);
+            self.move_plan = analyze_scope_moves(expression, &self.scope, &[]);
 
-            // Walk the function body
-            self.walk(&expression)?;
+            // Walk the function body in tail position
+            self.walk_expr(expression, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
 
             // Return the result
@@ -1156,25 +1160,50 @@ impl Compiler {
     }
 
     /// When a function is called, the top two items are taken off the stack,
-    /// The topmost item is expected to be a function.
-    fn call(&mut self, fun: Spanned<SST>, arg: Spanned<SST>) -> Result<(), Syntax> {
-        self.walk(&arg)?;
-        self.walk(&fun)?;
+    /// The topmost item is expected to be a function. Emits static
+    /// `CallSelf` / `TailCallSelf` for direct self-recursion and `TailCall`
+    /// for general tail calls.
+    fn call(&mut self, fun: &Spanned<SST>, arg: &Spanned<SST>, in_tail: bool) -> Result<(), Syntax> {
+        if let SST::Base(Base::Symbol(sym)) = &fun.item {
+            if self.self_symbol == Some(*sym) {
+                self.walk(arg)?;
+                // Preserve exact preorder `Base::Symbol` site index parity with `vaporize.rs`.
+                self.sym_visit_count += 1;
+                self.lambda.emit_span(&Span::combine(&fun.span, &arg.span));
+                if in_tail {
+                    self.lambda.emit(Opcode::TailCallSelf);
+                    self.lambda
+                        .emit_bytes(&mut split_number(self.scope.locals.len()));
+                } else {
+                    self.lambda.emit(Opcode::CallSelf);
+                }
+                return Ok(());
+            }
+        }
+
+        self.walk(arg)?;
+        self.walk(fun)?;
 
         self.lambda.emit_span(&Span::combine(&fun.span, &arg.span));
-        self.lambda.emit(Opcode::Call);
+        if in_tail {
+            self.lambda.emit(Opcode::TailCall);
+            self.lambda
+                .emit_bytes(&mut split_number(self.scope.locals.len()));
+        } else {
+            self.lambda.emit(Opcode::Call);
+        }
         Ok(())
     }
 
     fn binop(
         &mut self,
         op: BinOp,
-        left: Spanned<SST>,
-        right: Spanned<SST>,
+        left: &Spanned<SST>,
+        right: &Spanned<SST>,
     ) -> Result<(), Syntax> {
         let span = Span::combine(&left.span, &right.span);
-        self.walk(&left)?;
-        self.walk(&right)?;
+        self.walk(left)?;
+        self.walk(right)?;
         self.lambda.emit_span(&span);
         let opcode = match op {
             BinOp::Add => Opcode::Add,
@@ -1194,10 +1223,9 @@ impl Compiler {
         Ok(())
     }
 
-    fn unary_op(&mut self, op: UnaryOp, expr: Spanned<SST>) -> Result<(), Syntax> {
-        let span = expr.span.clone();
-        self.walk(&expr)?;
-        self.lambda.emit_span(&span);
+    fn unary_op(&mut self, op: UnaryOp, expr: &Spanned<SST>) -> Result<(), Syntax> {
+        self.walk(expr)?;
+        self.lambda.emit_span(&expr.span);
         match op {
             UnaryOp::Neg => self.lambda.emit(Opcode::Neg),
         }
@@ -1206,20 +1234,20 @@ impl Compiler {
 
     fn if_expr(
         &mut self,
-        cond: Spanned<SST>,
-        then_branch: Spanned<SST>,
-        else_branch: Spanned<SST>,
+        cond: &Spanned<SST>,
+        then_branch: &Spanned<SST>,
+        else_branch: &Spanned<SST>,
+        in_tail: bool,
     ) -> Result<(), Syntax> {
-        let cond_span = cond.span.clone();
-        self.walk(&cond)?;
-        self.lambda.emit_span(&cond_span);
+        self.walk(cond)?;
+        self.lambda.emit_span(&cond.span);
         let jump_to_else = self.lambda.emit_jump(Opcode::JumpIfFalse);
 
-        self.walk(&then_branch)?;
+        self.walk_expr(then_branch, in_tail)?;
         let jump_to_end = self.lambda.emit_jump(Opcode::Jump);
 
         self.lambda.patch_jump(jump_to_else);
-        self.walk(&else_branch)?;
+        self.walk_expr(else_branch, in_tail)?;
         self.lambda.patch_jump(jump_to_end);
         Ok(())
     }

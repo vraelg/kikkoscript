@@ -152,8 +152,14 @@ pub enum Builtin {
     F64Dot,
     F64Add,
     F64Scale,
-    // O(N) Vaporized list reversal
+    // O(N) Vaporized list reversal and O(1) list length
     ListReverse,
+    ListLen,
+    // RFC 8259 native no_std JSON parser and serializer
+    JsonParse,
+    JsonParseExact,
+    JsonStringify,
+    JsonStringifyPretty,
     // Wrapping unsigned 64-bit (`u64`) arithmetic & bit rotation over `Int` bit patterns
     U64Add,
     U64Sub,
@@ -317,6 +323,11 @@ impl Builtin {
             "f64-add" => Builtin::F64Add,
             "f64-scale" => Builtin::F64Scale,
             "list-reverse" => Builtin::ListReverse,
+            "list-len" => Builtin::ListLen,
+            "json-parse" => Builtin::JsonParse,
+            "json-parse-exact" => Builtin::JsonParseExact,
+            "json-stringify" => Builtin::JsonStringify,
+            "json-stringify-pretty" => Builtin::JsonStringifyPretty,
             "u64-add" => Builtin::U64Add,
             "u64-sub" => Builtin::U64Sub,
             "u64-mul" => Builtin::U64Mul,
@@ -466,6 +477,11 @@ impl Builtin {
             Builtin::F64Add => "f64-add",
             Builtin::F64Scale => "f64-scale",
             Builtin::ListReverse => "list-reverse",
+            Builtin::ListLen => "list-len",
+            Builtin::JsonParse => "json-parse",
+            Builtin::JsonParseExact => "json-parse-exact",
+            Builtin::JsonStringify => "json-stringify",
+            Builtin::JsonStringifyPretty => "json-stringify-pretty",
             Builtin::U64Add => "u64-add",
             Builtin::U64Sub => "u64-sub",
             Builtin::U64Mul => "u64-mul",
@@ -649,6 +665,11 @@ impl Builtin {
             | Builtin::F64Len
             | Builtin::F64Sum
             | Builtin::ListReverse
+            | Builtin::ListLen
+            | Builtin::JsonParse
+            | Builtin::JsonParseExact
+            | Builtin::JsonStringify
+            | Builtin::JsonStringifyPretty
             | Builtin::U64ToString
             | Builtin::IsUnit
             | Builtin::IsInt
@@ -1370,19 +1391,18 @@ impl ListSlice {
     }
 
     /// Consumes `self` into an owned `Vec<Data>` (zero-copy when uniquely owned
-    /// at offset `0`).
+    /// at offset `0`, with zero dummy `Arc` allocation).
     pub fn into_vec(mut self) -> Vec<Data> {
         let off = self.offset;
-        let data = core::mem::replace(&mut self.data, Arc::new(Vec::new()));
-        self.offset = 0;
-        match Arc::try_unwrap(data) {
-            Ok(mut v) => {
-                if off > 0 {
-                    v.drain(..off);
-                }
-                v
+        if Arc::strong_count(&self.data) == 1 {
+            let mut v = core::mem::take(Arc::make_mut(&mut self.data));
+            self.offset = 0;
+            if off > 0 {
+                v.drain(..off);
             }
-            Err(shared) => shared[off..].to_vec(),
+            v
+        } else {
+            self.data[off..].to_vec()
         }
     }
 
@@ -1502,10 +1522,10 @@ impl SharedTuple {
     }
 
     pub fn into_vec(mut self) -> Vec<Data> {
-        let arc = core::mem::replace(&mut self.0, Arc::new(Vec::new()));
-        match Arc::try_unwrap(arc) {
-            Ok(v) => v,
-            Err(shared) => (*shared).clone(),
+        if Arc::strong_count(&self.0) == 1 {
+            core::mem::take(Arc::make_mut(&mut self.0))
+        } else {
+            (*self.0).clone()
         }
     }
 }
@@ -1596,10 +1616,10 @@ impl SharedMap {
     }
 
     pub fn into_btree_map(mut self) -> BTreeMap<Data, Data> {
-        let arc = core::mem::replace(&mut self.0, Arc::new(BTreeMap::new()));
-        match Arc::try_unwrap(arc) {
-            Ok(m) => m,
-            Err(shared) => (*shared).clone(),
+        if Arc::strong_count(&self.0) == 1 {
+            core::mem::take(Arc::make_mut(&mut self.0))
+        } else {
+            (*self.0).clone()
         }
     }
 }
@@ -1658,10 +1678,10 @@ impl SharedSet {
     }
 
     pub fn into_btree_set(mut self) -> BTreeSet<Data> {
-        let arc = core::mem::replace(&mut self.0, Arc::new(BTreeSet::new()));
-        match Arc::try_unwrap(arc) {
-            Ok(s) => s,
-            Err(shared) => (*shared).clone(),
+        if Arc::strong_count(&self.0) == 1 {
+            core::mem::take(Arc::make_mut(&mut self.0))
+        } else {
+            (*self.0).clone()
         }
     }
 }

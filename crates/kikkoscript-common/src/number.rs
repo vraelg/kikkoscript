@@ -39,7 +39,19 @@ pub fn split_number(n: usize) -> Vec<u8> {
 /// Note that this function tries to build a number no matter what,
 /// even if the byte stream does not have a number, is empty, or ends after a
 /// continue bit is set.
+#[inline]
 pub fn build_number(bytes: &[u8]) -> (usize, usize) /* (index, eaten) */ {
+    if let Some(&first) = bytes.first() {
+        if first >= 0b1000_0000 {
+            return ((first & 0b0111_1111) as usize, 1);
+        }
+    }
+    build_number_slow(bytes)
+}
+
+#[cold]
+#[inline(never)]
+fn build_number_slow(bytes: &[u8]) -> (usize, usize) {
     let mut i: usize = 0;
     let mut e = 0;
     let chunk: u8 = 0b1000_0000;
@@ -64,7 +76,12 @@ pub fn build_number(bytes: &[u8]) -> (usize, usize) /* (index, eaten) */ {
 
 /// Strictly decodes a 7-bit varint, returning `None` if `bytes` is empty,
 /// lacks a high-bit terminator byte, or overflows `usize`.
+#[inline]
 pub fn build_number_safe(bytes: &[u8]) -> Option<(usize, usize)> {
+    let first = *bytes.first()?;
+    if first >= 0b1000_0000 {
+        return Some(((first & 0b0111_1111) as usize, 1));
+    }
     let mut i: usize = 0;
     let mut e = 0usize;
     let chunk: u8 = 0b1000_0000;

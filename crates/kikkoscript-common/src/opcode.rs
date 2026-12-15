@@ -119,8 +119,19 @@ pub enum Opcode {
     /// current frame exits (normal return, runtime error, or aborted
     /// continuation / restart drop).
     Defer = 53,
+    /// Static tail-position call (`TailCall <locals>`): reuses the active frame
+    /// directly without bytecode lookahead when no `defer` or prompt is anchored
+    /// on the current frame.
+    TailCall = 54,
+    /// Direct non-tail self-recursive call (`CallSelf`): calls `self.closure`
+    /// with top-of-stack argument without allocating a `Box<Closure>` via `LoadSelf`.
+    CallSelf = 55,
+    /// Direct tail-position self-recursive call (`TailCallSelf <locals>`):
+    /// reuses the active frame and `self.closure` in place with zero cloning or
+    /// frame allocation when no `defer` or prompt is anchored on the current frame.
+    TailCallSelf = 56,
     /// Does nothing. Must always be last.
-    Noop = 54,
+    Noop = 57,
 }
 
 impl Opcode {
@@ -190,7 +201,10 @@ impl Opcode {
             51 => Opcode::Move,
             52 => Opcode::RecordUpdate,
             53 => Opcode::Defer,
-            54 => Opcode::Noop,
+            54 => Opcode::TailCall,
+            55 => Opcode::CallSelf,
+            56 => Opcode::TailCallSelf,
+            57 => Opcode::Noop,
             _ => return None,
         })
     }

@@ -19,8 +19,9 @@ use std::{
     path::PathBuf,
 };
 
-use colored::Colorize;
 use kikkoscript::{compile_with_prelude, run, Data, Source};
+
+use crate::status;
 
 /// Single decoded trace event returned by `grammar-trace`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,34 +72,20 @@ pub fn render_debug_frame_with_stack(
     let safe_rule = sanitize_terminal_text(&ev.rule);
     let safe_detail = sanitize_terminal_text(&ev.detail);
     let badge = match ev.kind.as_str() {
-        "enter" => format!("-> {}", safe_rule).yellow().bold().to_string(),
-        "match" => format!("OK {} [{}..{}]", safe_rule, ev.offset, ev.end)
-            .green()
-            .bold()
-            .to_string(),
+        "enter" => status::yellow_bold(&format!("-> {}", safe_rule)),
+        "match" => status::green_bold(&format!("OK {} [{}..{}]", safe_rule, ev.offset, ev.end)),
         "fail" => {
             if safe_detail.is_empty() {
-                format!("FAIL {} @ {}..{}", safe_rule, ev.offset, ev.end)
-                    .red()
-                    .bold()
-                    .to_string()
+                status::red_bold(&format!("FAIL {} @ {}..{}", safe_rule, ev.offset, ev.end))
             } else {
-                format!(
+                status::red_bold(&format!(
                     "FAIL {} @ {}..{} ({})",
                     safe_rule, ev.offset, ev.end, safe_detail
-                )
-                .red()
-                .bold()
-                .to_string()
+                ))
             }
         }
-        "ltm" => format!("LTM {} ({})", safe_rule, safe_detail)
-            .cyan()
-            .bold()
-            .to_string(),
-        "backtrack" => format!("BACKTRACK {} ({})", safe_rule, safe_detail)
-            .red()
-            .to_string(),
+        "ltm" => status::cyan_bold(&format!("LTM {} ({})", safe_rule, safe_detail)),
+        "backtrack" => status::red(&format!("BACKTRACK {} ({})", safe_rule, safe_detail)),
         other => format!("{} {}", sanitize_terminal_text(other), safe_rule),
     };
 
@@ -133,15 +120,15 @@ pub fn render_debug_frame_with_stack(
 
     let cursor_line = format!(
         "{}{}{}",
-        matched_prefix.green(),
+        status::green(&matched_prefix),
         if ev.kind == "fail" || ev.kind == "backtrack" {
-            active_span.red().underline().bold()
+            status::red_underline_bold(&active_span)
         } else if ev.kind == "ltm" {
-            active_span.cyan().underline().bold()
+            status::cyan_underline_bold(&active_span)
         } else {
-            active_span.yellow().underline().bold()
+            status::yellow_underline_bold(&active_span)
         },
-        remainder.dimmed()
+        status::dimmed(&remainder)
     );
 
     let prefix = &input[..safe_off];
@@ -159,7 +146,10 @@ pub fn render_debug_frame_with_stack(
     );
     if !call_stack.is_empty() {
         let safe_stack: Vec<String> = call_stack.iter().map(|s| sanitize_terminal_text(s)).collect();
-        out.push_str(&format!("  stack:    {}\n", safe_stack.join(" > ").dimmed()));
+        out.push_str(&format!(
+            "  stack:    {}\n",
+            status::dimmed(&safe_stack.join(" > "))
+        ));
     }
     out.push_str(&format!("  input:    {}\n", cursor_line));
     if !ev.captures.is_empty() {
@@ -174,7 +164,10 @@ pub fn render_debug_frame_with_stack(
                 )
             })
             .collect();
-        out.push_str(&format!("  captures: {}\n", caps.join(", ").cyan()));
+        out.push_str(&format!(
+            "  captures: {}\n",
+            status::cyan(&caps.join(", "))
+        ));
     }
     out
 }
@@ -442,9 +435,9 @@ pub fn run_debugger_loop<R: BufRead, W: Write>(
         writer,
         "Parse finished: {}",
         if matched {
-            "MATCHED".green().bold()
+            status::green_bold("MATCHED")
         } else {
-            "NO MATCH".red().bold()
+            status::red_bold("NO MATCH")
         }
     )?;
     if !matched {

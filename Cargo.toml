@@ -18,3 +18,8 @@ authors = [
     "Gavriel Aela <aela@tuta.com>",
     "Isaac Clayton (slightknack) <slightknack@gmail.com>",
 ]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -14,14 +14,33 @@ std = mod do
     ord = mod do
         ; --- Primitive Comparators -------------------------------------------
 
-        ; Polymorphic numeric comparator across `Int`, `Float`, and `Rat`.
-        compare-num = a b -> if a < b then -1 else if a > b then 1 else 0
+        ; Polymorphic numeric comparator across `Int`, `Float`, and `Rat` with
+        ; IEEE-safe `NaN` total ordering (`NaN == NaN` and `NaN > +Inf`).
+        compare-num = a b -> do
+            a-nan = not (a <= a)
+            b-nan = not (b <= b)
+            if a-nan and b-nan then 0
+            else if a-nan then 1
+            else if b-nan then -1
+            else if a < b then -1
+            else if a > b then 1
+            else 0
+        end
 
         compare-int :: Int -> Int -> Int
         compare-int = a b -> if a < b then -1 else if a > b then 1 else 0
 
         compare-float :: Float -> Float -> Int
-        compare-float = a b -> if a < b then -1 else if a > b then 1 else 0
+        compare-float = a b -> do
+            a-nan = not (a <= a)
+            b-nan = not (b <= b)
+            if a-nan and b-nan then 0
+            else if a-nan then 1
+            else if b-nan then -1
+            else if a < b then -1
+            else if a > b then 1
+            else 0
+        end
 
         compare-rat :: Rat -> Rat -> Int
         compare-rat = a b -> if a < b then -1 else if a > b then 1 else 0

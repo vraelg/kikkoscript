@@ -8,12 +8,10 @@ authors.workspace = true
 description = "The KikkoScript CLI (`kk`) and Umibudo package manager."
 
 [dependencies]
-colored   = "2"
-
 kikkoscript = { version = "0.1.0", path = "../kikkoscript" }
 
 [features]
-no_color = ["colored/no-color"]
+no_color = []
 
 [[bin]]
 name = "kk"

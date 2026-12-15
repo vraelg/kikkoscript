@@ -1913,6 +1913,27 @@ impl Unifier {
                 let list = Ty::List(Box::new(a));
                 pure_fn(self, list.clone(), list)
             }
+            Builtin::ListLen => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::List(Box::new(a)), Ty::Int)
+            }
+            Builtin::JsonParse | Builtin::JsonParseExact => {
+                let json_ty = if self.type_defs.contains_key("Json") {
+                    Ty::Named("Json".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                let res = self.result_ty(json_ty, Ty::String);
+                pure_fn(self, Ty::String, res)
+            }
+            Builtin::JsonStringify | Builtin::JsonStringifyPretty => {
+                let json_ty = if self.type_defs.contains_key("Json") {
+                    Ty::Named("Json".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                pure_fn(self, json_ty, Ty::String)
+            }
             Builtin::U64Add
             | Builtin::U64Sub
             | Builtin::U64Mul

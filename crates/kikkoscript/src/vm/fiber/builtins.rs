@@ -21,6 +21,30 @@ pub(super) enum BuiltinOutcome {
     Condition(Effect),
 }
 
+#[inline]
+fn hrtb_str_ref<F: for<'a> Fn(&'a Data, &str) -> Result<&'a str, Trace>>(f: F) -> F {
+    f
+}
+
+fn expect_str_ref_with_span<'a>(
+    d: &'a Data,
+    op: &str,
+    span: &crate::common::span::Span,
+) -> Result<&'a str, Trace> {
+    match d {
+        Data::String(s) => Ok(s.as_str()),
+        other => Err(Trace::error(
+            "Type",
+            &format!(
+                "`{}` expects a String, found '{}'",
+                op,
+                other.format_preview(256)
+            ),
+            vec![span.clone()],
+        )),
+    }
+}
+
 fn simple_condition(tag: &str, op: &str, message: impl Into<String>) -> Effect {
     let mut fields = BTreeMap::new();
     fields.insert("op".into(), Data::string(op));
@@ -457,6 +481,7 @@ impl Fiber {
                 ))),
             }
         };
+        let expect_str_ref = hrtb_str_ref(|d, op| expect_str_ref_with_span(d, op, &span));
         let expect_str = |d: Data, op: &str| -> Result<String, Trace> {
             match d {
                 Data::String(s) => Ok(s.into_string()),
@@ -598,11 +623,11 @@ impl Fiber {
                         rx_data.format_preview(256)
                     )));
                 };
-                let text = expect_str(txt_data, "regex-match")?;
+                let text = expect_str_ref(&txt_data, "regex-match")?;
                 let (_, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-                let res = rx.find_first_bounded(&text, &mut budget, max_out);
+                let res = rx.find_first_bounded(text, &mut budget, max_out);
                 self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(Some(m)) => {
@@ -622,11 +647,11 @@ impl Fiber {
                         rx_data.format_preview(256)
                     )));
                 };
-                let text = expect_str(txt_data, "regex-find-all")?;
+                let text = expect_str_ref(&txt_data, "regex-find-all")?;
                 let (_, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-                let res = rx.find_all_bounded(&text, &mut budget, max_out);
+                let res = rx.find_all_bounded(text, &mut budget, max_out);
                 self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(ms) => {
@@ -646,12 +671,12 @@ impl Fiber {
                         rx_data.format_preview(256)
                     )));
                 };
-                let rep = expect_str(rep_data, "regex-replace")?;
-                let text = expect_str(txt_data, "regex-replace")?;
+                let rep = expect_str_ref(&rep_data, "regex-replace")?;
+                let text = expect_str_ref(&txt_data, "regex-replace")?;
                 let (_, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-                let res = rx.replace_all_bounded(&text, &rep, &mut budget, max_out);
+                let res = rx.replace_all_bounded(text, rep, &mut budget, max_out);
                 self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(out) => {
@@ -664,8 +689,8 @@ impl Fiber {
             Builtin::GrammarParse => {
                 let (g_data, start_data, txt_data) = expect_tuple3(arg, "grammar-parse")?;
                 let grammar = extract_grammar_map(g_data, "grammar-parse", &type_err)?;
-                let start_rule = expect_str(start_data, "grammar-parse")?;
-                let text = expect_str(txt_data, "grammar-parse")?;
+                let start_rule = expect_str_ref(&start_data, "grammar-parse")?;
+                let text = expect_str_ref(&txt_data, "grammar-parse")?;
                 let (_, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
@@ -676,12 +701,12 @@ impl Fiber {
                     max_alloc_bytes: max_out,
                 };
                 let (res, _) =
-                    parse_grammar_spans(&grammar, &start_rule, &text, opts, &mut budget, false);
+                    parse_grammar_spans(&grammar, start_rule, text, opts, &mut budget, false);
                 self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(node) => {
                         let summary =
-                            span_node_to_summary_data(&node, &text, max_out, "grammar-parse", &span)?;
+                            span_node_to_summary_data(&node, text, max_out, "grammar-parse", &span)?;
                         let out = Data::label("Some", summary);
                         self.charge_host_value(&out)?;
                         Ok(BuiltinOutcome::Value(out))
@@ -726,8 +751,8 @@ impl Fiber {
             Builtin::GrammarParseTree => {
                 let (g_data, start_data, txt_data) = expect_tuple3(arg, "grammar-parse-tree")?;
                 let grammar = extract_grammar_map(g_data, "grammar-parse-tree", &type_err)?;
-                let start_rule = expect_str(start_data, "grammar-parse-tree")?;
-                let text = expect_str(txt_data, "grammar-parse-tree")?;
+                let start_rule = expect_str_ref(&start_data, "grammar-parse-tree")?;
+                let text = expect_str_ref(&txt_data, "grammar-parse-tree")?;
                 let (_, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
@@ -738,13 +763,13 @@ impl Fiber {
                     max_alloc_bytes: max_out,
                 };
                 let (res, _) =
-                    parse_grammar_spans(&grammar, &start_rule, &text, opts, &mut budget, false);
+                    parse_grammar_spans(&grammar, start_rule, text, opts, &mut budget, false);
                 self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(node) => {
                         let adt = span_node_to_parse_adt_data(
                             node,
-                            &text,
+                            text,
                             max_out,
                             "grammar-parse-tree",
                             &span,
@@ -794,8 +819,8 @@ impl Fiber {
                 let op = builtin.name();
                 let (g_data, start_data, txt_data) = expect_tuple3(arg, op)?;
                 let grammar = extract_grammar_map(g_data, op, &type_err)?;
-                let start_rule = expect_str(start_data, op)?;
-                let text = expect_str(txt_data, op)?;
+                let start_rule = expect_str_ref(&start_data, op)?;
+                let text = expect_str_ref(&txt_data, op)?;
                 let (outer_cap, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
@@ -804,14 +829,14 @@ impl Fiber {
                     ..GrammarOptions::default()
                 };
                 let (res, _) =
-                    parse_grammar_spans(&grammar, &start_rule, &text, opts, &mut budget, false);
+                    parse_grammar_spans(&grammar, start_rule, text, opts, &mut budget, false);
                 self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(node) => {
                         let inner = if builtin == Builtin::GrammarParseSpans {
                             span_node_to_adt_data(node, max_out, op, &span)?
                         } else {
-                            span_node_to_parse_adt_data(node, &text, max_out, op, &span)?
+                            span_node_to_parse_adt_data(node, text, max_out, op, &span)?
                         };
                         let out = Data::label("Ok", inner);
                         self.charge_host_value(&out)?;
@@ -846,21 +871,21 @@ impl Fiber {
                 let (opts_data, g_data, start_data, txt_data) = expect_tuple4(arg, op)?;
                 let mut opts = extract_grammar_opts(opts_data, op, &type_err)?;
                 let grammar = extract_grammar_map(g_data, op, &type_err)?;
-                let start_rule = expect_str(start_data, op)?;
-                let text = expect_str(txt_data, op)?;
+                let start_rule = expect_str_ref(&start_data, op)?;
+                let text = expect_str_ref(&txt_data, op)?;
                 let (outer_cap, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
                 opts.max_alloc_bytes = max_out;
                 let (res, _) =
-                    parse_grammar_spans(&grammar, &start_rule, &text, opts, &mut budget, false);
+                    parse_grammar_spans(&grammar, start_rule, text, opts, &mut budget, false);
                 self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(node) => {
                         let inner = if builtin == Builtin::GrammarParseSpansOpts {
                             span_node_to_adt_data(node, max_out, op, &span)?
                         } else {
-                            span_node_to_parse_adt_data(node, &text, max_out, op, &span)?
+                            span_node_to_parse_adt_data(node, text, max_out, op, &span)?
                         };
                         let out = Data::label("Ok", inner);
                         self.charge_host_value(&out)?;
@@ -893,8 +918,8 @@ impl Fiber {
             Builtin::GrammarTrace => {
                 let (g_data, start_data, txt_data) = expect_tuple3(arg, "grammar-trace")?;
                 let grammar = extract_grammar_map(g_data, "grammar-trace", &type_err)?;
-                let start_rule = expect_str(start_data, "grammar-trace")?;
-                let text = expect_str(txt_data, "grammar-trace")?;
+                let start_rule = expect_str_ref(&start_data, "grammar-trace")?;
+                let text = expect_str_ref(&txt_data, "grammar-trace")?;
                 let (_, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
@@ -905,12 +930,12 @@ impl Fiber {
                     max_alloc_bytes: max_out,
                 };
                 let (res, events) =
-                    parse_grammar_spans(&grammar, &start_rule, &text, opts, &mut budget, true);
+                    parse_grammar_spans(&grammar, start_rule, text, opts, &mut budget, true);
                 self.commit_op_step_budget(init_budget, budget);
                 match res {
                     Ok(n) => {
                         let summary =
-                            span_node_to_summary_data(&n, &text, max_out, "grammar-trace", &span)?;
+                            span_node_to_summary_data(&n, text, max_out, "grammar-trace", &span)?;
                         let node_val = Data::label("Some", summary);
                         let ev_list: Vec<Data> =
                             events.into_iter().map(trace_event_to_data).collect();
@@ -1155,7 +1180,7 @@ impl Fiber {
                 Ok(BuiltinOutcome::Value(Data::string(hex)))
             }
             Builtin::BytesFromHex => {
-                let s = expect_str(arg, "bytes-from-hex")?;
+                let s = expect_str_ref(&arg, "bytes-from-hex")?;
                 let raw = s.trim().as_bytes();
                 if raw.len() % 2 != 0 {
                     return Ok(BuiltinOutcome::Value(Data::label(
@@ -1494,16 +1519,7 @@ impl Fiber {
                 ))),
             }
         };
-        let expect_str = |d: Data, op: &str| -> Result<String, Trace> {
-            match d {
-                Data::String(s) => Ok(s.into_string()),
-                other => Err(type_err(&format!(
-                    "`{}` expects a String, found '{}'",
-                    op,
-                    other.format_preview(256)
-                ))),
-            }
-        };
+        let expect_str_ref = hrtb_str_ref(|d, op| expect_str_ref_with_span(d, op, &span));
         let expect_int = |d: Data, op: &str| -> Result<i64, Trace> {
             match d {
                 Data::Integer(n) => Ok(n),
@@ -1880,19 +1896,19 @@ impl Fiber {
                 Ok(Data::list(s.iter().cloned().collect()))
             }
             Builtin::StrLen => {
-                let s = expect_str(arg, "str-len")?;
+                let s = expect_str_ref(&arg, "str-len")?;
                 self.charge_work_steps(s.len())?;
                 Ok(Data::Integer(s.chars().count() as i64))
             }
             Builtin::StrSplit => {
                 let (delim_data, s_data) = expect_tuple2(arg, "str-split")?;
-                let delim = expect_str(delim_data, "str-split")?;
-                let s = expect_str(s_data, "str-split")?;
+                let delim = expect_str_ref(&delim_data, "str-split")?;
+                let s = expect_str_ref(&s_data, "str-split")?;
                 self.charge_work_steps(s.len())?;
                 let count = if delim.is_empty() {
                     s.chars().count()
                 } else {
-                    s.matches(&delim).count() + 1
+                    s.matches(delim).count() + 1
                 };
                 self.charge_bytes(
                     s.len()
@@ -1901,7 +1917,7 @@ impl Fiber {
                 let parts: Vec<Data> = if delim.is_empty() {
                     s.chars().map(|c| Data::string(c.to_string())).collect()
                 } else {
-                    s.split(&delim)
+                    s.split(delim)
                         .map(|part| Data::string(part))
                         .collect()
                 };
@@ -1909,7 +1925,7 @@ impl Fiber {
             }
             Builtin::StrJoin => {
                 let (sep_data, list_data) = expect_tuple2(arg, "str-join")?;
-                let sep = expect_str(sep_data, "str-join")?;
+                let sep = expect_str_ref(&sep_data, "str-join")?;
                 let items = match list_data {
                     Data::List(items) => items,
                     other => {
@@ -1941,10 +1957,10 @@ impl Fiber {
                 }
                 self.charge_work_steps(total_bytes)?;
                 self.charge_bytes(total_bytes)?;
-                Ok(Data::string(parts.join(&sep)))
+                Ok(Data::string(parts.join(sep)))
             }
             Builtin::StrTrim => {
-                let s = expect_str(arg, "str-trim")?;
+                let s = expect_str_ref(&arg, "str-trim")?;
                 let trimmed = s.trim();
                 self.charge_work_steps(s.len())?;
                 self.charge_bytes(trimmed.len())?;
@@ -1952,17 +1968,17 @@ impl Fiber {
             }
             Builtin::StrContains => {
                 let (sub_data, s_data) = expect_tuple2(arg, "str-contains")?;
-                let sub = expect_str(sub_data, "str-contains")?;
-                let s = expect_str(s_data, "str-contains")?;
+                let sub = expect_str_ref(&sub_data, "str-contains")?;
+                let s = expect_str_ref(&s_data, "str-contains")?;
                 self.charge_work_steps(s.len())?;
-                Ok(Data::Boolean(s.contains(&sub)))
+                Ok(Data::Boolean(s.contains(sub)))
             }
             Builtin::StrCompare => {
                 let (a_data, b_data) = expect_tuple2(arg, "str-compare")?;
-                let a = expect_str(a_data, "str-compare")?;
-                let b = expect_str(b_data, "str-compare")?;
+                let a = expect_str_ref(&a_data, "str-compare")?;
+                let b = expect_str_ref(&b_data, "str-compare")?;
                 self.charge_work_steps(a.len().min(b.len()))?;
-                let ord = match a.cmp(&b) {
+                let ord = match a.cmp(b) {
                     core::cmp::Ordering::Less => -1,
                     core::cmp::Ordering::Equal => 0,
                     core::cmp::Ordering::Greater => 1,
@@ -1971,26 +1987,26 @@ impl Fiber {
             }
             Builtin::StrStartsWith => {
                 let (pre_data, s_data) = expect_tuple2(arg, "str-starts-with")?;
-                let pre = expect_str(pre_data, "str-starts-with")?;
-                let s = expect_str(s_data, "str-starts-with")?;
-                Ok(Data::Boolean(s.starts_with(&pre)))
+                let pre = expect_str_ref(&pre_data, "str-starts-with")?;
+                let s = expect_str_ref(&s_data, "str-starts-with")?;
+                Ok(Data::Boolean(s.starts_with(pre)))
             }
             Builtin::StrEndsWith => {
                 let (suf_data, s_data) = expect_tuple2(arg, "str-ends-with")?;
-                let suf = expect_str(suf_data, "str-ends-with")?;
-                let s = expect_str(s_data, "str-ends-with")?;
-                Ok(Data::Boolean(s.ends_with(&suf)))
+                let suf = expect_str_ref(&suf_data, "str-ends-with")?;
+                let s = expect_str_ref(&s_data, "str-ends-with")?;
+                Ok(Data::Boolean(s.ends_with(suf)))
             }
             Builtin::StrReplace => {
                 let (from_data, to_data, s_data) = expect_tuple3(arg, "str-replace")?;
-                let from = expect_str(from_data, "str-replace")?;
-                let to = expect_str(to_data, "str-replace")?;
-                let s = expect_str(s_data, "str-replace")?;
+                let from = expect_str_ref(&from_data, "str-replace")?;
+                let to = expect_str_ref(&to_data, "str-replace")?;
+                let s = expect_str_ref(&s_data, "str-replace")?;
                 self.charge_work_steps(s.len())?;
                 let matches = if from.is_empty() {
                     s.chars().count().saturating_add(1)
                 } else {
-                    s.matches(&from).count()
+                    s.matches(from).count()
                 };
                 let out_bytes = s
                     .len()
@@ -1998,16 +2014,16 @@ impl Fiber {
                     .saturating_add(matches.saturating_mul(to.len()));
                 self.charge_work_steps(out_bytes)?;
                 self.charge_bytes(out_bytes)?;
-                Ok(Data::string(s.replace(&from, &to)))
+                Ok(Data::string(s.replace(from, to)))
             }
             Builtin::StrUpper => {
-                let s = expect_str(arg, "str-upper")?;
+                let s = expect_str_ref(&arg, "str-upper")?;
                 self.charge_work_steps(s.len())?;
                 self.charge_bytes(s.len())?;
                 Ok(Data::string(s.to_uppercase()))
             }
             Builtin::StrLower => {
-                let s = expect_str(arg, "str-lower")?;
+                let s = expect_str_ref(&arg, "str-lower")?;
                 self.charge_work_steps(s.len())?;
                 self.charge_bytes(s.len())?;
                 Ok(Data::string(s.to_lowercase()))
@@ -2018,7 +2034,7 @@ impl Fiber {
                 } else {
                     "str-scalars"
                 };
-                let s = expect_str(arg, name)?;
+                let s = expect_str_ref(&arg, name)?;
                 self.charge_work_steps(s.len())?;
                 let n = s.chars().count();
                 self.charge_bytes(s.len().saturating_add(n.saturating_mul(core::mem::size_of::<Data>())))?;
@@ -2026,18 +2042,18 @@ impl Fiber {
                 Ok(Data::list(chars))
             }
             Builtin::StrBytes => {
-                let s = expect_str(arg, "str-bytes")?;
+                let s = expect_str_ref(&arg, "str-bytes")?;
                 self.charge_work_steps(s.len())?;
                 self.charge_bytes(s.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 let bytes: Vec<Data> = s.bytes().map(|b| Data::Integer(b as i64)).collect();
                 Ok(Data::list(bytes))
             }
             Builtin::StrGraphemes => {
-                let s = expect_str(arg, "str-graphemes")?;
+                let s = expect_str_ref(&arg, "str-graphemes")?;
                 self.charge_work_steps(s.len())?;
                 // Pre-charge input bytes before running UAX #29 segmentation.
                 self.charge_bytes(s.len())?;
-                let clusters = super::grapheme::split_graphemes(&s);
+                let clusters = super::grapheme::split_graphemes(s);
                 self.charge_bytes(clusters.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 Ok(Data::list(clusters.into_iter().map(Data::string).collect()))
             }
@@ -2045,7 +2061,7 @@ impl Fiber {
                 let (start_data, end_data, s_data) = expect_tuple3(arg, "str-slice")?;
                 let start = expect_int(start_data, "str-slice")?;
                 let end = expect_int(end_data, "str-slice")?;
-                let s = expect_str(s_data, "str-slice")?;
+                let s = expect_str_ref(&s_data, "str-slice")?;
                 self.charge_work_steps(s.len())?;
                 let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
                 let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
@@ -2079,7 +2095,7 @@ impl Fiber {
                 let (start_data, end_data, s_data) = expect_tuple3(arg, "str-byte-slice")?;
                 let start = expect_int(start_data, "str-byte-slice")?;
                 let end = expect_int(end_data, "str-byte-slice")?;
-                let s = expect_str(s_data, "str-byte-slice")?;
+                let s = expect_str_ref(&s_data, "str-byte-slice")?;
                 let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX).min(s.len());
                 let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX).min(s.len());
                 if lo >= hi || !s.is_char_boundary(lo) || !s.is_char_boundary(hi) {
@@ -2241,14 +2257,14 @@ impl Fiber {
                 ))),
             },
             Builtin::ParseInt => {
-                let s = expect_str(arg, "parse-int")?;
+                let s = expect_str_ref(&arg, "parse-int")?;
                 match s.trim().parse::<i64>() {
                     Ok(n) => Ok(Data::label("Ok", Data::Integer(n))),
                     Err(e) => Ok(Data::label("Err", Data::string(e.to_string()))),
                 }
             }
             Builtin::ParseFloat => {
-                let s = expect_str(arg, "parse-float")?;
+                let s = expect_str_ref(&arg, "parse-float")?;
                 match s.trim().parse::<f64>() {
                     Ok(f) if f.is_finite() => Ok(Data::label("Ok", Data::Float(f))),
                     Ok(_) => Ok(Data::label(
@@ -2296,9 +2312,9 @@ impl Fiber {
             },
             Builtin::RecordHas => {
                 let (k_data, r_data) = expect_tuple2(arg, "record-has")?;
-                let key = expect_str(k_data, "record-has")?;
+                let key = expect_str_ref(&k_data, "record-has")?;
                 match r_data {
-                    Data::Record(rec) => Ok(Data::Boolean(rec.contains_key(&key))),
+                    Data::Record(rec) => Ok(Data::Boolean(rec.contains_key(key))),
                     other => Err(type_err(&format!(
                         "`record-has` expects a Record, found '{}'",
                         other.format_preview(256)
@@ -2357,6 +2373,73 @@ impl Fiber {
                     other.format_preview(256)
                 ))),
             },
+            Builtin::ListLen => match arg {
+                Data::List(list) => Ok(Data::Integer(list.len() as i64)),
+                other => Err(type_err(&format!(
+                    "`list-len` expects a List, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::JsonParse | Builtin::JsonParseExact => {
+                let op = builtin.name();
+                let exact_ints = builtin == Builtin::JsonParseExact;
+                let s = expect_str_ref(&arg, op)?;
+                let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                match super::json::parse_json(s, exact_ints, super::json::MAX_JSON_DEPTH, max_bytes)
+                {
+                    Ok((val, steps, used_bytes)) => {
+                        self.charge_work_steps(steps)?;
+                        self.charge_bytes(used_bytes)?;
+                        Ok(Data::label("Ok", val))
+                    }
+                    Err(super::json::JsonError::Syntax(msg)) => {
+                        self.charge_work_steps(s.len())?;
+                        self.charge_bytes(msg.len())?;
+                        Ok(Data::label("Err", Data::string(msg)))
+                    }
+                    Err(super::json::JsonError::MemoryLimit(limit)) => {
+                        if let Some(budget) = self.memory_budget {
+                            self.charge_bytes(budget.saturating_add(1))?;
+                        }
+                        Err(Trace::error(
+                            "Resource",
+                            &format!(
+                                "`{}` output exceeded memory budget limit ({} bytes)",
+                                op, limit
+                            ),
+                            vec![span.clone()],
+                        ))
+                    }
+                    Err(super::json::JsonError::Type(msg)) => Err(type_err(&msg)),
+                }
+            }
+            Builtin::JsonStringify | Builtin::JsonStringifyPretty => {
+                let op = builtin.name();
+                let pretty = builtin == Builtin::JsonStringifyPretty;
+                let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                match super::json::stringify_json(&arg, pretty, max_bytes) {
+                    Ok((rendered, steps)) => {
+                        self.charge_work_steps(steps)?;
+                        self.charge_bytes(rendered.len())?;
+                        Ok(Data::string(rendered))
+                    }
+                    Err(super::json::JsonError::MemoryLimit(limit)) => {
+                        if let Some(budget) = self.memory_budget {
+                            self.charge_bytes(budget.saturating_add(1))?;
+                        }
+                        Err(Trace::error(
+                            "Resource",
+                            &format!(
+                                "`{}` output exceeded memory budget limit ({} bytes)",
+                                op, limit
+                            ),
+                            vec![span.clone()],
+                        ))
+                    }
+                    Err(super::json::JsonError::Type(msg)) => Err(type_err(&msg)),
+                    Err(super::json::JsonError::Syntax(msg)) => Err(type_err(&msg)),
+                }
+            }
             Builtin::U64Add => {
                 let (a, b) = expect_tuple2(arg, "u64-add")?;
                 let x = expect_int(a, "u64-add")? as u64;

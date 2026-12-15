@@ -272,6 +272,7 @@ impl Session {
                 net: rec.contains_key("net"),
                 grammar: rec.contains_key("grammar"),
                 map: rec.contains_key("map"),
+                supervisor: rec.contains_key("supervisor"),
             },
             _ => StdNeeds::default(),
         }
@@ -522,7 +523,9 @@ impl Session {
                     let cached = Self::cached_std_session(single_need);
                     if let Some(Data::Record(std_rec)) = cached.values.get("std") {
                         for (sub_k, sub_v) in std_rec.iter() {
-                            merged_std_fields.insert(sub_k.clone(), sub_v.clone());
+                            merged_std_fields
+                                .entry(sub_k.clone())
+                                .or_insert_with(|| sub_v.clone());
                         }
                     }
                     for (k, v) in &cached.values {
@@ -581,7 +584,9 @@ impl Session {
                     )?;
                     if let Some(Data::Record(std_rec)) = isolated.values.get("std") {
                         for (sub_k, sub_v) in std_rec.iter() {
-                            merged_std_fields.insert(sub_k.clone(), sub_v.clone());
+                            merged_std_fields
+                                .entry(sub_k.clone())
+                                .or_insert_with(|| sub_v.clone());
                         }
                     }
                     for (k, v) in &isolated.values {

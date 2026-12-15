@@ -3876,7 +3876,8 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                      chunk: Vec<Data>,
                      s_steps: Option<&Arc<AtomicUsize>>,
                      s_mem: Option<&Arc<AtomicUsize>>,
-                     cancel_flag: &Arc<AtomicBool>|
+                     cancel_flag: &Arc<AtomicBool>,
+                     worker_count: usize|
      -> Result<Vec<R>, HostError> {
         let mut local_out = Vec::with_capacity(chunk.len());
         for arg in chunk {
@@ -3895,7 +3896,11 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                     if let Some(sm) = s_mem {
                         fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
                     }
-                    match fiber.eval_shared_budget(s_steps.cloned(), Arc::clone(cancel_flag)) {
+                    match fiber.eval_shared_budget(
+                        s_steps.cloned(),
+                        Arc::clone(cancel_flag),
+                        worker_count,
+                    ) {
                         Ok(v) => v,
                         Err(t) => {
                             cancel_flag.store(true, Ordering::Release);
@@ -3910,7 +3915,11 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                     if let Some(sm) = s_mem {
                         fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
                     }
-                    match fiber.eval_shared_budget(s_steps.cloned(), Arc::clone(cancel_flag)) {
+                    match fiber.eval_shared_budget(
+                        s_steps.cloned(),
+                        Arc::clone(cancel_flag),
+                        worker_count,
+                    ) {
                         Ok(v) => v,
                         Err(t) => {
                             cancel_flag.store(true, Ordering::Release);
@@ -3925,7 +3934,11 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                     if let Some(sm) = s_mem {
                         fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
                     }
-                    match fiber.eval_shared_budget(s_steps.cloned(), Arc::clone(cancel_flag)) {
+                    match fiber.eval_shared_budget(
+                        s_steps.cloned(),
+                        Arc::clone(cancel_flag),
+                        worker_count,
+                    ) {
                         Ok(v) => v,
                         Err(t) => {
                             cancel_flag.store(true, Ordering::Release);
@@ -3971,6 +3984,9 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
 
     // Cap OS worker count to <= 256 and execute inline when workers == 1 (zero spawn cost).
     let workers = max_threads.clamp(1, 256).min(serialized.len());
+    // MED-1: Charge an explicit step penalty per spawned OS worker thread so
+    // repeated tiny `Par-Map` loops cannot amplify OS thread-creation CPU cost.
+    const THREAD_SPAWN_STEP_PENALTY: usize = 256;
     let res: Result<Vec<R>, HostError> = if workers == 1 {
         run_chunk(
             func,
@@ -3978,107 +3994,160 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
             shared_steps.as_ref(),
             shared_mem.as_ref(),
             &cancel,
+            1,
         )
     } else {
-        let chunk_size = serialized.len().div_ceil(workers);
-        let mut chunks: Vec<Vec<Data>> = Vec::with_capacity(workers);
-        let mut iter = serialized.into_iter();
-        while chunks.len() < workers {
-            let chunk: Vec<Data> = iter.by_ref().take(chunk_size).collect();
-            if chunk.is_empty() {
-                break;
-            }
-            chunks.push(chunk);
-        }
-
-        enum ChunkTask<'s, R> {
-            Spawned(std::thread::ScopedJoinHandle<'s, Result<Vec<R>, HostError>>),
-            Inline(Result<Vec<R>, HostError>),
-        }
-
-        std::thread::scope(|s| {
-            let mut tasks: Vec<ChunkTask<'_, R>> = Vec::with_capacity(chunks.len());
-            for chunk in chunks {
-                let func_clone = func.clone();
-                let s_steps = shared_steps.clone();
-                let s_mem = shared_mem.clone();
-                let cancel_flag = Arc::clone(&cancel);
-                let builder = std::thread::Builder::new();
-                // Move `chunk` only if thread creation succeeds; on OS thread
-                // limit (EAGAIN/ENOMEM), run inline instead of panicking host.
-                let fallback_box = Arc::new(std::sync::Mutex::new(Some(chunk)));
-                let worker_box = Arc::clone(&fallback_box);
-                let func_for_thread = func_clone.clone();
-                let s_steps_t = s_steps.clone();
-                let s_mem_t = s_mem.clone();
-                let cancel_t = Arc::clone(&cancel_flag);
-                match builder.spawn_scoped(s, move || {
-                    let my_chunk = worker_box
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                        .unwrap_or_default();
-                    run_chunk(
-                        &func_for_thread,
-                        my_chunk,
-                        s_steps_t.as_ref(),
-                        s_mem_t.as_ref(),
-                        &cancel_t,
-                    )
-                }) {
-                    Ok(handle) => tasks.push(ChunkTask::Spawned(handle)),
-                    Err(_) => {
-                        let my_chunk = fallback_box
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
-                            .unwrap_or_default();
-                        tasks.push(ChunkTask::Inline(run_chunk(
-                            &func_clone,
-                            my_chunk,
-                            s_steps.as_ref(),
-                            s_mem.as_ref(),
-                            &cancel_flag,
-                        )));
-                    }
+        let spawn_cost = workers.saturating_mul(THREAD_SPAWN_STEP_PENALTY);
+        let spawn_budget_ok = if let Some(ref ss) = shared_steps {
+            let mut cur = ss.load(Ordering::Acquire);
+            loop {
+                if cur < spawn_cost {
+                    break false;
+                }
+                match ss.compare_exchange_weak(
+                    cur,
+                    cur - spawn_cost,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break true,
+                    Err(actual) => cur = actual,
                 }
             }
-            let mut out = Vec::new();
-            let mut first_err: Option<HostError> = None;
-            for task in tasks {
-                let part = match task {
-                    ChunkTask::Spawned(h) => h.join().map_err(|_| {
-                        HostError::Runtime(Trace::error(
-                            "Parallel",
-                            "Worker thread panicked during parallel worker execution",
-                            vec![],
-                        ))
-                    })?,
-                    ChunkTask::Inline(r) => r,
-                };
-                match part {
-                    Ok(v) if first_err.is_none() => out.extend(v),
-                    Ok(_) => {}
-                    Err(e) => {
-                        // Prefer Budget/Resource errors over secondary sibling cancellation errors.
-                        let is_cancel = matches!(
-                            &e,
-                            HostError::Runtime(t) if t.kind() == "Parallel" && t.to_string().contains("cancelled")
-                        );
-                        if first_err.is_none()
-                            || (!is_cancel
-                                && matches!(&first_err, Some(HostError::Runtime(t)) if t.kind() == "Parallel"))
-                        {
-                            first_err = Some(e);
+        } else {
+            true
+        };
+        if !spawn_budget_ok {
+            Err(HostError::Runtime(Trace::error(
+                "Budget",
+                "Parallel thread-spawn step budget exceeded",
+                vec![],
+            )))
+        } else {
+            let chunk_size = serialized.len().div_ceil(workers);
+            let mut chunks: Vec<Vec<Data>> = Vec::with_capacity(workers);
+            let mut iter = serialized.into_iter();
+            while chunks.len() < workers {
+                let chunk: Vec<Data> = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks.push(chunk);
+            }
+            let actual_workers = chunks.len().max(1);
+
+            enum ChunkTask<'s, R> {
+                Spawned(std::thread::ScopedJoinHandle<'s, Result<Vec<R>, HostError>>),
+                Inline(Result<Vec<R>, HostError>),
+            }
+
+            std::thread::scope(|s| {
+                let mut tasks: Vec<ChunkTask<'_, R>> = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let func_clone = func.clone();
+                    let s_steps = shared_steps.clone();
+                    let s_mem = shared_mem.clone();
+                    let cancel_flag = Arc::clone(&cancel);
+                    let builder = std::thread::Builder::new();
+                    // Move `chunk` only if thread creation succeeds; on OS thread
+                    // limit (EAGAIN/ENOMEM), run inline instead of panicking host.
+                    let fallback_box = Arc::new(std::sync::Mutex::new(Some(chunk)));
+                    let worker_box = Arc::clone(&fallback_box);
+                    let func_for_thread = func_clone.clone();
+                    let s_steps_t = s_steps.clone();
+                    let s_mem_t = s_mem.clone();
+                    let cancel_t = Arc::clone(&cancel_flag);
+                    match builder.spawn_scoped(s, move || {
+                        // HIGH-5: Catch any worker panic inside the thread so
+                        // `std::thread::scope` never re-panics or double-panics
+                        // the host process when multiple workers fail.
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let my_chunk = worker_box
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .unwrap_or_default();
+                            run_chunk(
+                                &func_for_thread,
+                                my_chunk,
+                                s_steps_t.as_ref(),
+                                s_mem_t.as_ref(),
+                                &cancel_t,
+                                actual_workers,
+                            )
+                        })) {
+                            Ok(res) => res,
+                            Err(_) => {
+                                cancel_t.store(true, Ordering::Release);
+                                Err(HostError::Runtime(Trace::error(
+                                    "Parallel",
+                                    "Worker thread panicked during parallel worker execution",
+                                    vec![],
+                                )))
+                            }
+                        }
+                    }) {
+                        Ok(handle) => tasks.push(ChunkTask::Spawned(handle)),
+                        Err(_) => {
+                            let my_chunk = fallback_box
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .unwrap_or_default();
+                            tasks.push(ChunkTask::Inline(run_chunk(
+                                &func_clone,
+                                my_chunk,
+                                s_steps.as_ref(),
+                                s_mem.as_ref(),
+                                &cancel_flag,
+                                actual_workers,
+                            )));
                         }
                     }
                 }
-            }
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-            Ok(out)
-        })
+                let mut out = Vec::new();
+                let mut first_err: Option<HostError> = None;
+                // HIGH-5: Always join EVERY spawned worker before returning
+                // so no unjoined panicked handle can trigger a scope abort.
+                for task in tasks {
+                    let part = match task {
+                        ChunkTask::Spawned(h) => match h.join() {
+                            Ok(r) => r,
+                            Err(_) => {
+                                cancel.store(true, Ordering::Release);
+                                Err(HostError::Runtime(Trace::error(
+                                    "Parallel",
+                                    "Worker thread panicked during parallel worker execution",
+                                    vec![],
+                                )))
+                            }
+                        },
+                        ChunkTask::Inline(r) => r,
+                    };
+                    match part {
+                        Ok(v) if first_err.is_none() => out.extend(v),
+                        Ok(_) => {}
+                        Err(e) => {
+                            // Prefer Budget/Resource errors over secondary sibling cancellation errors.
+                            let is_cancel = matches!(
+                                &e,
+                                HostError::Runtime(t) if t.kind() == "Parallel" && t.to_string().contains("cancelled")
+                            );
+                            if first_err.is_none()
+                                || (!is_cancel
+                                    && matches!(&first_err, Some(HostError::Runtime(t)) if t.kind() == "Parallel"))
+                            {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(out)
+            })
+        }
     };
 
     // Always report consumed steps & bytes (on BOTH Ok and Err) so failing

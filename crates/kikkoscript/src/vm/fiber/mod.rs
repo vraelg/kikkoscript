@@ -18,6 +18,7 @@ use crate::{
 mod builtins;
 mod effects;
 mod grapheme;
+mod json;
 mod ops;
 
 /// Default maximum non-tail call-frame depth before a [`Fiber`] raises a clean
@@ -100,6 +101,7 @@ struct StackSegment {
     closure: Closure,
     ip: usize,
     frames: Vec<usize>,
+    suspended: Vec<crate::vm::slot::Suspend>,
     slots: Vec<Slot>,
     frame_exits: Vec<FrameExit>,
     prompts: Vec<Prompt>,
@@ -225,6 +227,14 @@ pub struct Fiber {
     /// builtins can claim steps beyond a single 2,048-step quantum.
     #[cfg(feature = "std")]
     shared_step_budget: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Number of sibling worker threads sharing `shared_step_budget` (used to
+    /// size atomic regex/grammar step leases fairly without T-fold overspend).
+    #[cfg(feature = "std")]
+    shared_step_workers: usize,
+    /// Steps atomically leased from `shared_step_budget` for an active
+    /// regex/grammar builtin op, refunded immediately upon completion.
+    #[cfg(feature = "std")]
+    active_op_lease: usize,
     /// Optional shared cancellation flag set when a sibling parallel worker fails.
     #[cfg(feature = "std")]
     shared_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -253,22 +263,6 @@ fn claim_atomic_steps(budget: &std::sync::atomic::AtomicUsize, want: usize) -> u
     }
 }
 
-#[cfg(feature = "std")]
-fn debit_atomic_steps_saturating(budget: &std::sync::atomic::AtomicUsize, amount: usize) {
-    use std::sync::atomic::Ordering;
-    if amount == 0 {
-        return;
-    }
-    let mut cur = budget.load(Ordering::Acquire);
-    loop {
-        let next = cur.saturating_sub(amount);
-        match budget.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return,
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
 // Core interpreter loop, initialization, and helper functions.
 impl Fiber {
     /// Initialize a new Fiber.
@@ -289,6 +283,10 @@ impl Fiber {
             shared_mem_budget: None,
             #[cfg(feature = "std")]
             shared_step_budget: None,
+            #[cfg(feature = "std")]
+            shared_step_workers: 1,
+            #[cfg(feature = "std")]
+            active_op_lease: 0,
             #[cfg(feature = "std")]
             shared_cancel: None,
             allocated_upvalues: Vec::new(),
@@ -373,32 +371,54 @@ impl Fiber {
     }
 
     /// Returns `(has_outer_cap, step_budget)` for a bounded builtin matcher
-    /// (`regex-*` / `grammar-*`), pooling local quantum + shared parallel steps.
+    /// (`regex-*` / `grammar-*`). Under parallel shared budgets, atomically
+    /// leases a fair chunk from `shared_step_budget` upfront so `T` concurrent
+    /// workers can never multiply the shared step budget by `T`.
     #[inline]
-    pub(super) fn take_op_step_budget(&self, default: usize) -> (bool, usize) {
-        match self.remaining_step_budget() {
+    pub(super) fn take_op_step_budget(&mut self, default: usize) -> (bool, usize) {
+        #[cfg(feature = "std")]
+        if let Some(ref shared) = self.shared_step_budget {
+            let local = self.step_budget.unwrap_or(0);
+            let rem_shared = shared.load(std::sync::atomic::Ordering::Acquire);
+            let workers = self.shared_step_workers.max(1);
+            let want = (rem_shared / workers)
+                .max(2048)
+                .min(rem_shared)
+                .min(default.saturating_sub(local));
+            let leased = if want > 0 {
+                claim_atomic_steps(shared, want)
+            } else {
+                0
+            };
+            let total = local.saturating_add(leased);
+            self.step_budget = Some(total);
+            self.active_op_lease = leased;
+            return (true, total);
+        }
+        match self.step_budget {
             Some(rem) => (true, rem),
             None => (false, default),
         }
     }
 
     /// Commits steps spent by a bounded builtin matcher (`initial - after`)
-    /// back to local and (when active) shared parallel step budgets.
+    /// back to local budget and immediately refunds any unused atomic lease
+    /// back to `shared_step_budget`.
     #[inline]
     pub(super) fn commit_op_step_budget(&mut self, initial: usize, after: usize) {
         let spent = initial.saturating_sub(after);
         if let Some(ref mut local) = self.step_budget {
-            if *local >= spent {
-                *local -= spent;
-            } else {
-                let overflow = spent - *local;
-                *local = 0;
-                #[cfg(feature = "std")]
+            *local = local.saturating_sub(spent);
+            #[cfg(feature = "std")]
+            if self.active_op_lease > 0 {
                 if let Some(ref shared) = self.shared_step_budget {
-                    debit_atomic_steps_saturating(shared, overflow);
+                    let refund = (*local).min(self.active_op_lease);
+                    *local -= refund;
+                    if refund > 0 {
+                        shared.fetch_add(refund, std::sync::atomic::Ordering::AcqRel);
+                    }
                 }
-                #[cfg(not(feature = "std"))]
-                let _ = overflow;
+                self.active_op_lease = 0;
             }
         }
     }
@@ -734,15 +754,18 @@ impl Fiber {
         self.ip >= self.closure.lambda.code.len()
     }
 
-    /// Builds the next number in the bytecode stream.
-    /// See `utils::number` for more.
+    /// Builds the next number in the bytecode stream (with inline 1-byte fast path).
     #[inline]
     fn next_number(&mut self) -> usize {
-        self.next();
-        let remaining = &self.closure.lambda.code[self.ip..];
-        let (index, eaten) = build_number(remaining);
+        self.ip += 1;
+        let code = &self.closure.lambda.code;
+        let b = code[self.ip];
+        if b >= 0b1000_0000 {
+            return (b & 0b0111_1111) as usize;
+        }
+        let (index, eaten) = build_number(&code[self.ip..]);
         self.ip += eaten - 1; // ip left on next op
-        return index;
+        index
     }
 
     #[inline]
@@ -770,6 +793,9 @@ impl Fiber {
             Opcode::Move => self.move_local().map(|()| Tick::Continue),
             Opcode::LoadCap => self.load_cap().map(|()| Tick::Continue),
             Opcode::Call => self.call(),
+            Opcode::TailCall => self.tail_call(),
+            Opcode::CallSelf => self.call_self(),
+            Opcode::TailCallSelf => self.tail_call_self(),
             Opcode::Return => self.return_val(),
             Opcode::Closure => self.closure().map(|()| Tick::Continue),
             Opcode::Tuple => self.tuple().map(|()| Tick::Continue),
@@ -1089,6 +1115,7 @@ impl Fiber {
         // clones (and `seg.closure` drops on return) before any `AbortedCont`
         // item inside `exec_order` is checked for `strong_count == 1`.
         seg.slots.clear();
+        seg.suspended.clear();
         seg.frames.clear();
         Self::drain_exits_and_prompts(&mut seg.frame_exits, &mut seg.prompts, exec_order);
     }
@@ -1252,11 +1279,13 @@ impl Fiber {
         mut self,
         shared_steps: Option<Arc<std::sync::atomic::AtomicUsize>>,
         cancel: Arc<std::sync::atomic::AtomicBool>,
+        worker_count: usize,
     ) -> Result<Data, Trace> {
         use std::sync::atomic::Ordering;
         const STEP_QUANTUM: usize = 2048;
 
         self.shared_step_budget = shared_steps.clone();
+        self.shared_step_workers = worker_count.max(1);
         self.shared_cancel = Some(Arc::clone(&cancel));
         if shared_steps.is_some() && self.step_budget.is_none() {
             self.step_budget = Some(0);
@@ -1659,6 +1688,12 @@ impl Fiber {
 
 impl Drop for Fiber {
     fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        if let (Some(ss), Some(rem)) = (self.shared_step_budget.take(), self.step_budget.take()) {
+            if rem > 0 {
+                ss.fetch_add(rem, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
         if self.allocated_upvalues.is_empty() {
             return;
         }
@@ -1668,6 +1703,7 @@ impl Drop for Fiber {
         self.prompts.clear();
         self.frame_exits.clear();
         self.stack.stack.clear();
+        self.stack.suspended.clear();
         self.stack.frames.clear();
         self.closure = Closure::wrap(Arc::new(Lambda::empty()));
 

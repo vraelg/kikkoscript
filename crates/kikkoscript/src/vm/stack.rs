@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use core::mem;
 
 use crate::{
@@ -17,11 +17,14 @@ use crate::{
 /// FV...V...F V...T... ...
 /// ```
 /// Each active frame marker `F` is followed by its declared local slots `V` and
-/// temporary expression values `T`. Storing [`Slot`] directly avoids heap-boxing
-/// integers on every push and keeps the entire VM 100% safe and portable.
+/// temporary expression values `T`. Suspended caller metadata (`ip`, `closure`)
+/// lives in the contiguous side stack `suspended` (invariant:
+/// `suspended.len() + 1 == frames.len()`), eliminating per-call `Box<Suspend>`
+/// heap allocations while keeping `size_of::<Slot>() <= 32`.
 #[derive(Debug)]
 pub struct Stack {
     pub frames: Vec<usize>,
+    pub suspended: Vec<Suspend>,
     pub stack: Vec<Slot>,
 }
 
@@ -30,6 +33,7 @@ impl Stack {
     pub fn init() -> Stack {
         Stack {
             frames: vec![0],
+            suspended: Vec::new(),
             stack: vec![Slot::Frame],
         }
     }
@@ -113,28 +117,25 @@ impl Stack {
         }
 
         self.frames.pop();
-        let old_slot = self.swap(self.frame_index(), Slot::Frame);
-
-        if let Slot::Suspend(s) = old_slot {
-            *s
-        } else {
-            unreachable!("Expected suspended frame on stack");
-        }
+        self.suspended
+            .pop()
+            .expect("Expected suspended frame on stack")
     }
 
-    /// Pushes a new stack frame onto the `Stack`.
+    /// Pushes a new stack frame onto the `Stack` with zero heap allocation.
     #[inline]
     pub fn push_frame(&mut self, suspend: Suspend) {
-        let frame_index = self.frame_index();
-        self.stack[frame_index] = Slot::Suspend(Box::new(suspend));
+        self.suspended.push(suspend);
         self.frames.push(self.stack.len());
         self.stack.push(Slot::Frame);
     }
 
     /// Detaches all frames strictly above `base_frame_idx` into a 0-based,
-    /// relocatable continuation segment `(caller_suspend, seg_frames, seg_slots)`,
-    /// restoring `Slot::Frame` at `base_frame_idx`.
-    pub fn split_segment(&mut self, base_frame_idx: usize) -> (Suspend, Vec<usize>, Vec<Slot>) {
+    /// relocatable continuation segment `(caller_suspend, seg_frames, seg_suspended, seg_slots)`.
+    pub fn split_segment(
+        &mut self,
+        base_frame_idx: usize,
+    ) -> (Suspend, Vec<usize>, Vec<Suspend>, Vec<Slot>) {
         debug_assert!(base_frame_idx + 1 < self.frames.len());
         let cut_slot = self.frames[base_frame_idx + 1];
         let seg_slots = self.stack.split_off(cut_slot);
@@ -142,13 +143,12 @@ impl Stack {
         for f in &mut seg_frames {
             *f -= cut_slot;
         }
-        let caller_frame_slot = self.frames[base_frame_idx];
-        let old_slot = self.swap(caller_frame_slot, Slot::Frame);
-        let caller_suspend = match old_slot {
-            Slot::Suspend(s) => *s,
-            other => unreachable!("Expected suspended caller frame at prompt boundary, found {:?}", other),
-        };
-        (caller_suspend, seg_frames, seg_slots)
+        let seg_suspended = self.suspended.split_off(base_frame_idx + 1);
+        let caller_suspend = self
+            .suspended
+            .pop()
+            .expect("Expected suspended caller frame at prompt boundary");
+        (caller_suspend, seg_frames, seg_suspended, seg_slots)
     }
 
     /// Splices a previously detached continuation segment directly onto the top
@@ -157,28 +157,27 @@ impl Stack {
         &mut self,
         caller_suspend: Suspend,
         seg_frames: Vec<usize>,
+        seg_suspended: Vec<Suspend>,
         seg_slots: Vec<Slot>,
     ) {
-        let frame_index = self.frame_index();
-        self.stack[frame_index] = Slot::Suspend(Box::new(caller_suspend));
+        self.suspended.push(caller_suspend);
+        self.suspended.extend(seg_suspended);
         let base_slot = self.stack.len();
         self.frames.extend(seg_frames.into_iter().map(|f| f + base_slot));
         self.stack.extend(seg_slots);
     }
 
     /// Truncates and discards all frames strictly above `base_frame_idx`,
-    /// restoring `Slot::Frame` at `base_frame_idx` and returning its `Suspend`.
+    /// returning the `Suspend` of `base_frame_idx`.
     pub fn truncate_to_frame(&mut self, base_frame_idx: usize) -> Suspend {
         debug_assert!(base_frame_idx + 1 < self.frames.len());
         let cut_slot = self.frames[base_frame_idx + 1];
         self.stack.truncate(cut_slot);
         self.frames.truncate(base_frame_idx + 1);
-        let caller_frame_slot = self.frames[base_frame_idx];
-        let old_slot = self.swap(caller_frame_slot, Slot::Frame);
-        match old_slot {
-            Slot::Suspend(s) => *s,
-            other => unreachable!("Expected suspended frame at truncate boundary, found {:?}", other),
-        }
+        self.suspended.truncate(base_frame_idx + 1);
+        self.suspended
+            .pop()
+            .expect("Expected suspended frame at truncate boundary")
     }
 
     /// Shortcut for pushing `Slot::NotInit` on top of the stack.
@@ -249,7 +248,7 @@ impl Stack {
             Slot::Ref(r) => lock_unpoisoned(&r.slot).clone(),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(group, *slot),
             Slot::NotInit => None,
-            Slot::Frame | Slot::Suspend(_) => {
+            Slot::Frame => {
                 unreachable!("expected data slot at local index {}", index)
             }
         }
@@ -269,7 +268,7 @@ impl Stack {
             Slot::Ref(r) => lock_unpoisoned(&r.slot).clone(),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(group, *slot),
             Slot::NotInit => None,
-            Slot::Frame | Slot::Suspend(_) => {
+            Slot::Frame => {
                 unreachable!("expected data slot at local index {}", index)
             }
         }
@@ -303,9 +302,6 @@ impl Stack {
                 slot
             }
             Slot::Frame => unreachable!("Expected data, found frame"),
-            Slot::Suspend(_) => {
-                unreachable!("Expected data, found *suspended* frame buried deep in the stack")
-            }
         };
 
         self.stack[local_index] = replacement;

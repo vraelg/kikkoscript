@@ -107,6 +107,9 @@ impl Lambda {
             Opcode::Move => vec![self.decls],
             Opcode::LoadCap => vec![self.captures.len()],
             Opcode::Call => vec![],
+            Opcode::TailCall => vec![self.decls + 1],
+            Opcode::CallSelf => vec![],
+            Opcode::TailCallSelf => vec![self.decls + 1],
             Opcode::Return => vec![self.decls + 1],
             Opcode::Closure => vec![self.constants.len()],
             Opcode::Handler => vec![],
@@ -744,6 +747,60 @@ impl Lambda {
                             pc, h
                         ));
                     }
+                }
+                Opcode::TailCall => {
+                    if is_root {
+                        return Err(alloc::format!(
+                            "Opcode::TailCall is not permitted in root lambda at pc {}",
+                            pc
+                        ));
+                    }
+                    if op.operand != self.decls {
+                        return Err(alloc::format!(
+                            "TailCall at pc {} discards {} locals but frame declares {}",
+                            pc, op.operand, self.decls
+                        ));
+                    }
+                    if h != 2 {
+                        return Err(alloc::format!(
+                            "TailCall at pc {} has stack height {} (expected 2)",
+                            pc, h
+                        ));
+                    }
+                    push_edge(op.next_pc, 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::CallSelf => {
+                    if is_root {
+                        return Err(alloc::format!(
+                            "Opcode::CallSelf is not permitted in root lambda at pc {}",
+                            pc
+                        ));
+                    }
+                    if h < 1 {
+                        return underflow(1);
+                    }
+                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::TailCallSelf => {
+                    if is_root {
+                        return Err(alloc::format!(
+                            "Opcode::TailCallSelf is not permitted in root lambda at pc {}",
+                            pc
+                        ));
+                    }
+                    if op.operand != self.decls {
+                        return Err(alloc::format!(
+                            "TailCallSelf at pc {} discards {} locals but frame declares {}",
+                            pc, op.operand, self.decls
+                        ));
+                    }
+                    if h != 1 {
+                        return Err(alloc::format!(
+                            "TailCallSelf at pc {} has stack height {} (expected 1)",
+                            pc, h
+                        ));
+                    }
+                    push_edge(op.next_pc, 1, &mut heights, &mut worklist, &mut max_height)?;
                 }
             }
         }

@@ -147,9 +147,10 @@ pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
     compile_with_prelude_checked, prelude_source, std_concurrency_source, std_grammar_source,
     std_json_source, std_map_source, std_net_source, std_ord_source, std_os_source,
-    std_par_source, std_stream_source, typecheck_module_with_prelude, typecheck_with_prelude,
-    PRELUDE_SOURCE, STD_CONCURRENCY_SOURCE, STD_GRAMMAR_SOURCE, STD_JSON_SOURCE, STD_MAP_SOURCE,
-    STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE, STD_STREAM_SOURCE,
+    std_par_source, std_stream_source, std_supervisor_source, typecheck_module_with_prelude,
+    typecheck_with_prelude, PRELUDE_SOURCE, STD_CONCURRENCY_SOURCE, STD_GRAMMAR_SOURCE,
+    STD_JSON_SOURCE, STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE,
+    STD_PAR_SOURCE, STD_STREAM_SOURCE, STD_SUPERVISOR_SOURCE,
 };
 pub use session::{Session, SessionError};
 pub use vm::{

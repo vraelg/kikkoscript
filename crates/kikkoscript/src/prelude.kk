@@ -99,13 +99,7 @@ is-empty = coll -> match coll do
     | _  -> False
 end
 
-count = coll -> do
-    go = (total, remaining) -> match remaining do
-        | []               -> total
-        | [_, ..tail-items] -> go (total + 1, tail-items)
-    end
-    go (0, coll)
-end
+count = coll -> list-len coll
 
 reverse = coll -> list-reverse coll
 
@@ -117,13 +111,7 @@ reduce = step init coll -> do
     go (init, coll)
 end
 
-reduce-right = step init coll -> do
-    go = remaining -> match remaining do
-        | []                   -> init
-        | [item, ..tail-items] -> step item (go tail-items)
-    end
-    go coll
-end
+reduce-right = step init coll -> reduce (acc item -> step item acc) init (list-reverse coll)
 
 map = transform coll -> do
     go = (acc, remaining) -> match remaining do

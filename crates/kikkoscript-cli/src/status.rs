@@ -1,4 +1,84 @@
-use colored::*;
+use std::io::IsTerminal;
+
+/// Returns `true` when ANSI color styling should be emitted to stderr/stdout.
+/// Respects the `no_color` Cargo feature, the standard `NO_COLOR` environment
+/// variable (<https://no-color.org/>), `CLICOLOR=0`, `TERM=dumb`, and TTY
+/// detection (overridable via `CLICOLOR_FORCE=1`).
+pub fn color_enabled() -> bool {
+    if cfg!(feature = "no_color") {
+        return false;
+    }
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if std::env::var("CLICOLOR").ok().as_deref() == Some("0") {
+        return false;
+    }
+    if std::env::var("CLICOLOR_FORCE")
+        .ok()
+        .is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        return true;
+    }
+    if std::env::var("TERM").ok().as_deref() == Some("dumb") {
+        return false;
+    }
+    std::io::stderr().is_terminal() || std::io::stdout().is_terminal()
+}
+
+/// Wraps `text` with an ANSI SGR sequence (`\x1b[<code>m...\x1b[0m`) when
+/// color output is active; returns `text` verbatim otherwise.
+pub fn style(code: &str, text: &str) -> String {
+    if color_enabled() && !text.is_empty() {
+        format!("\x1b[{}m{}\x1b[0m", code, text)
+    } else {
+        text.to_string()
+    }
+}
+
+pub fn green(text: &str) -> String {
+    style("32", text)
+}
+
+pub fn green_bold(text: &str) -> String {
+    style("1;32", text)
+}
+
+pub fn yellow_bold(text: &str) -> String {
+    style("1;33", text)
+}
+
+pub fn yellow_underline_bold(text: &str) -> String {
+    style("1;4;33", text)
+}
+
+pub fn red(text: &str) -> String {
+    style("31", text)
+}
+
+pub fn red_bold(text: &str) -> String {
+    style("1;31", text)
+}
+
+pub fn red_underline_bold(text: &str) -> String {
+    style("1;4;31", text)
+}
+
+pub fn cyan(text: &str) -> String {
+    style("36", text)
+}
+
+pub fn cyan_bold(text: &str) -> String {
+    style("1;36", text)
+}
+
+pub fn cyan_underline_bold(text: &str) -> String {
+    style("1;4;36", text)
+}
+
+pub fn dimmed(text: &str) -> String {
+    style("2", text)
+}
 
 pub enum Kind {
     Success,
@@ -16,18 +96,16 @@ impl Status {
         Status(Kind::Fatal, "Fatal")
     }
 
-    fn tag(&self) -> ColoredString {
+    fn tag(&self) -> String {
         match self.0 {
-            Kind::Success => self.1.green(),
-            Kind::Warn => self.1.yellow(),
-            Kind::Fatal => self.1.red(),
+            Kind::Success => green_bold(self.1),
+            Kind::Warn => yellow_bold(self.1),
+            Kind::Fatal => red_bold(self.1),
         }
-        .bold()
     }
 
     fn multiline(&self, lines: Vec<&str>) {
         eprint!("\n{} ", self.tag());
-        // let blank   = " ".repeat(tag.len()).hidden();
         for line in lines {
             eprintln!("{}", line);
         }
@@ -40,7 +118,8 @@ impl Status {
         if lines.len() > 1 {
             self.multiline(lines);
         } else {
-            eprintln!("{:>12} {}", self.tag(), message);
+            let pad = 12usize.saturating_sub(self.1.len());
+            eprintln!("{}{} {}", " ".repeat(pad), self.tag(), message);
         }
     }
 }

@@ -105,7 +105,7 @@ impl Fiber {
         };
         let base_frame_offset = self.stack.frame_depth();
         self.stack
-            .splice_segment(caller_suspend, seg.frames, seg.slots);
+            .splice_segment(caller_suspend, seg.frames, seg.suspended, seg.slots);
         for e in &mut seg.frame_exits {
             e.frame_depth += base_frame_offset;
         }
@@ -183,7 +183,7 @@ impl Fiber {
                         _ => unreachable!(),
                     };
 
-                    let (caller_suspend, seg_frames, seg_slots) =
+                    let (caller_suspend, seg_frames, seg_suspended, seg_slots) =
                         self.stack.split_segment(base_frame);
                     let split_exit_idx = self
                         .frame_exits
@@ -201,6 +201,11 @@ impl Fiber {
                     let seg_bytes = seg_frames
                         .len()
                         .saturating_mul(core::mem::size_of::<usize>())
+                        .saturating_add(
+                            seg_suspended
+                                .len()
+                                .saturating_mul(core::mem::size_of::<Suspend>()),
+                        )
                         .saturating_add(seg_slots.len().saturating_mul(core::mem::size_of::<crate::vm::slot::Slot>()));
                     self.charge_bytes(seg_bytes)?;
 
@@ -208,6 +213,7 @@ impl Fiber {
                         closure: seg_closure,
                         ip: seg_ip,
                         frames: seg_frames,
+                        suspended: seg_suspended,
                         slots: seg_slots,
                         frame_exits: seg_exits,
                         prompts: inner_prompts,
@@ -457,13 +463,14 @@ impl Fiber {
         self.tail_return_locals()
     }
 
-    pub(super) fn tail_return_locals(&self) -> Option<usize> {
+    #[inline]
+    fn can_tail_reuse_current_frame(&self) -> bool {
         let cur_frame = self.stack.frame_depth() - 1;
         if let Some(exit) = self.frame_exits.last() {
             if exit.frame_depth == cur_frame
                 && (!exit.defers.is_empty() || exit.owned_cont.is_some())
             {
-                return None;
+                return false;
             }
         }
         if self
@@ -471,6 +478,13 @@ impl Fiber {
             .last()
             .is_some_and(|p| p.base_frame == cur_frame)
         {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn tail_return_locals(&self) -> Option<usize> {
+        if !self.can_tail_reuse_current_frame() {
             return None;
         }
         let code = &self.closure.lambda.code;
@@ -507,13 +521,62 @@ impl Fiber {
     /// Transitions this fiber into calling `fun(arg)`, reusing the current
     /// frame when `tail_locals` is `Some(locals)`. Expects `self.ip` to already
     /// point past the invoking opcode.
+    #[inline]
     pub(super) fn enter_closure(
         &mut self,
         fun: Closure,
         arg: Data,
         tail_locals: Option<usize>,
     ) -> Result<(), Trace> {
-        if tail_locals.is_none() && self.stack.frame_depth() >= self.max_frames {
+        if let Some(locals) = tail_locals {
+            self.stack.discard(locals);
+            self.closure = fun;
+            self.ip = 0;
+        } else {
+            if self.stack.frame_depth() >= self.max_frames {
+                return Err(Trace::error(
+                    "StackOverflow",
+                    &format!(
+                        "Maximum call stack depth ({}) exceeded",
+                        self.max_frames
+                    ),
+                    vec![self.current_span()],
+                ));
+            }
+            let old_closure = mem::replace(&mut self.closure, fun);
+            let old_ip = mem::replace(&mut self.ip, 0);
+            self.stack.push_frame(Suspend {
+                ip: old_ip,
+                closure: old_closure,
+            });
+        }
+
+        // set up the stack for the function call
+        self.stack.declare(self.closure.lambda.decls);
+        self.stack.push_data(arg);
+        Ok(())
+    }
+
+    /// Non-tail call (`Opcode::Call`).
+    #[inline]
+    pub(super) fn call(&mut self) -> Result<Tick, Trace> {
+        self.call_impl(None)
+    }
+
+    /// Static tail-position call (`Opcode::TailCall <locals>`).
+    #[inline]
+    pub(super) fn tail_call(&mut self) -> Result<Tick, Trace> {
+        let locals = self.next_number();
+        self.call_impl(Some(locals))
+    }
+
+    /// Direct non-tail self-recursive call (`Opcode::CallSelf`): avoids
+    /// `LoadSelf` + `Box<Closure>` allocation completely.
+    #[inline]
+    pub(super) fn call_self(&mut self) -> Result<Tick, Trace> {
+        let arg = self.stack.pop_data();
+        self.next();
+        if self.stack.frame_depth() >= self.max_frames {
             return Err(Trace::error(
                 "StackOverflow",
                 &format!(
@@ -523,38 +586,41 @@ impl Fiber {
                 vec![self.current_span()],
             ));
         }
-
-        // clear the stack if there's a tail call
-        // we must do this before we suspend the calling context
-        if let Some(locals) = tail_locals {
-            self.stack.discard(locals);
-        }
-
-        // suspend the calling context
-        let old_closure = mem::replace(&mut self.closure, fun);
-        let old_ip = mem::replace(&mut self.ip, 0);
         let suspend = Suspend {
-            ip: old_ip,
-            closure: old_closure,
+            ip: self.ip,
+            closure: self.closure.clone(),
         };
-
-        // if there's a tail call, we don't bother pushing a new frame
-        // the topmost frame doesn't carry any context;
-        // that context is intrinsic to the Fiber itself.
-        if tail_locals.is_none() {
-            self.stack.push_frame(suspend);
-        }
-
-        // set up the stack for the function call
+        self.stack.push_frame(suspend);
+        self.ip = 0;
         self.stack.declare(self.closure.lambda.decls);
         self.stack.push_data(arg);
-        Ok(())
+        Ok(Tick::Continue)
+    }
+
+    /// Direct tail-position self-recursive call (`Opcode::TailCallSelf <locals>`):
+    /// reuses both the active frame and `self.closure` in place with zero
+    /// cloning or allocation when no `defer` or prompt is anchored on the frame.
+    #[inline]
+    pub(super) fn tail_call_self(&mut self) -> Result<Tick, Trace> {
+        let locals = self.next_number();
+        let arg = self.stack.pop_data();
+        if self.can_tail_reuse_current_frame() {
+            self.stack.discard(locals);
+            self.ip = 0;
+            self.stack.declare(self.closure.lambda.decls);
+            self.stack.push_data(arg);
+            return Ok(Tick::Continue);
+        }
+        self.next();
+        let fun = self.closure.clone();
+        self.enter_closure(fun, arg, None)?;
+        Ok(Tick::Continue)
     }
 
     /// Call a function, label constructor, algebraic effect, or delimited
     /// continuation on the top of the stack, passing the next value as an
     /// argument.
-    pub(super) fn call(&mut self) -> Result<Tick, Trace> {
+    fn call_impl(&mut self, static_tail_locals: Option<usize>) -> Result<Tick, Trace> {
         // get the callable and argument
         let callee = self.stack.pop_data();
         let arg = self.stack.pop_data();
@@ -859,10 +925,8 @@ impl Fiber {
                 }
         };
 
-        // TODO: make all programs end in return,
-        // so bounds check (i.e. is_terminated) is never required
         self.next();
-        let tail_locals = self.tail_return_locals();
+        let tail_locals = static_tail_locals.filter(|_| self.can_tail_reuse_current_frame());
 
         self.enter_closure(fun, arg, tail_locals)?;
         Ok(Tick::Continue)
