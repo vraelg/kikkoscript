@@ -1,0 +1,256 @@
+;;;; Pure zero-`mut` POSIX path manipulation library (`std.path`).
+;;;;
+;;;; Import with `use std.path.{..}` or `use std.path.{ join, dirname, basename, ext, normalize, relative, is-abs }`.
+;;;; Lazily loaded when a script references `std.path`.
+
+std = mod do
+    path = mod do
+        @pub {
+            is-abs, path-is-abs,
+            normalize, path-normalize,
+            join, path-join,
+            join-all, path-join-all,
+            split, path-split,
+            dirname, path-dirname,
+            basename, path-basename,
+            ext, path-ext,
+            stem, path-stem,
+            with-ext, path-with-ext,
+            relative, path-relative,
+        }
+
+        ;;; Returns `True` when `p` begins with `/` (an absolute POSIX path).
+        is-abs :: String -> Bool
+        is-abs = p -> str-starts-with "/" p
+
+        ;;; Alias for `is-abs`.
+        path-is-abs :: String -> Bool
+        path-is-abs = is-abs
+
+        ; Internal helper collapsing `.` and `..` segments cleanly.
+        collapse-segments = (abs, segs) -> do
+            step = (remaining, stack) -> match remaining do
+                | [] -> list-reverse stack
+                | ["", ..rest] -> step (rest, stack)
+                | [".", ..rest] -> step (rest, stack)
+                | ["..", ..rest] -> match stack do
+                    | [] -> if abs then step (rest, []) else step (rest, [".."])
+                    | ["..", .._] -> step (rest, ["..", ..stack])
+                    | [_, ..tail] -> step (rest, tail)
+                end
+                | [seg, ..rest] -> step (rest, [seg, ..stack])
+            end
+            step (segs, [])
+        end
+
+        ;;; Normalizes a POSIX path by collapsing duplicate `/` separators and
+        ;;; resolving `.` and `..` segments purely lexically (no filesystem IO).
+        normalize :: String -> String
+        normalize = p -> if str-is-empty p then
+            "."
+        else do
+            abs = is-abs p
+            segs = collapse-segments (abs, str-split "/" p)
+            joined = str-join "/" segs
+            if abs then
+                "/" ~ joined
+            else if str-is-empty joined then
+                "."
+            else
+                joined
+        end
+
+        ;;; Alias for `normalize`.
+        path-normalize :: String -> String
+        path-normalize = normalize
+
+        ;;; Joins two POSIX path segments (`a` and `b`) and normalizes the result.
+        ;;; If `b` is absolute, returns `normalize b`.
+        join :: String -> String -> String
+        join = a b -> if is-abs b then
+            normalize b
+        else if str-is-empty a then
+            normalize b
+        else if str-is-empty b then
+            normalize a
+        else
+            normalize (a ~ "/" ~ b)
+
+        ;;; Alias for `join`.
+        path-join :: String -> String -> String
+        path-join = join
+
+        ;;; Joins a list of POSIX path segments left-to-right and normalizes the result.
+        join-all :: [String] -> String
+        join-all = parts -> match parts do
+            | [] -> "."
+            | [first, ..rest] -> reduce (acc seg -> join acc seg) (normalize first) rest
+        end
+
+        ;;; Alias for `join-all`.
+        path-join-all :: [String] -> String
+        path-join-all = join-all
+
+        ; Internal helper finding the last `/` index in `p` via grapheme-free char split.
+        last-slash-index = p -> do
+            chars = str-chars p
+            go = (idx, last-idx, rem) -> match rem do
+                | [] -> last-idx
+                | ["/", ..rest] -> go (idx + 1, Some idx, rest)
+                | [_, ..rest] -> go (idx + 1, last-idx, rest)
+            end
+            go (0, None, chars)
+        end
+
+        ; Strips trailing `/` characters except when the entire path is `/`.
+        strip-trailing-slashes = p -> do
+            go = s -> if str-len s > 1 and str-ends-with "/" s then
+                go (str-slice 0 (str-len s - 1) s)
+            else
+                s
+            go p
+        end
+
+        ;;; Splits a POSIX path into `(dirname, basename)`.
+        split :: String -> (String, String)
+        split = p -> if str-is-empty p then
+            (".", "")
+        else do
+            cleaned = strip-trailing-slashes p
+            if cleaned == "/" then
+                ("/", "")
+            else match last-slash-index cleaned do
+                | None -> (".", cleaned)
+                | Some 0 -> ("/", str-slice 1 (str-len cleaned) cleaned)
+                | Some idx -> (
+                    str-slice 0 idx cleaned,
+                    str-slice (idx + 1) (str-len cleaned) cleaned,
+                )
+            end
+        end
+
+        ;;; Alias for `split`.
+        path-split :: String -> (String, String)
+        path-split = split
+
+        ;;; Returns the parent directory component of `p`.
+        dirname :: String -> String
+        dirname = p -> do
+            (d, _) = split p
+            d
+        end
+
+        ;;; Alias for `dirname`.
+        path-dirname :: String -> String
+        path-dirname = dirname
+
+        ;;; Returns the final file or directory name component of `p`.
+        basename :: String -> String
+        basename = p -> do
+            (_, b) = split p
+            b
+        end
+
+        ;;; Alias for `basename`.
+        path-basename :: String -> String
+        path-basename = basename
+
+        ; Internal helper finding the last `.` index in a basename (`> 0`).
+        last-dot-index = name -> do
+            chars = str-chars name
+            go = (idx, last-idx, rem) -> match rem do
+                | [] -> last-idx
+                | [".", ..rest] -> go (idx + 1, Some idx, rest)
+                | [_, ..rest] -> go (idx + 1, last-idx, rest)
+            end
+            match go (0, None, chars) do
+                | Some 0 -> None
+                | other  -> other
+            end
+        end
+
+        ;;; Returns the file extension of `p` including the leading `.` (e.g. `Some ".kk"`),
+        ;;; or `None` when the basename has no extension (including dotfiles like `.bashrc`).
+        ext :: String -> Option String
+        ext = p -> do
+            b = basename p
+            match last-dot-index b do
+                | Some idx -> Some (str-slice idx (str-len b) b)
+                | None     -> None
+            end
+        end
+
+        ;;; Alias for `ext`.
+        path-ext :: String -> Option String
+        path-ext = ext
+
+        ;;; Returns the basename of `p` without its final extension.
+        stem :: String -> String
+        stem = p -> do
+            b = basename p
+            match last-dot-index b do
+                | Some idx -> str-slice 0 idx b
+                | None     -> b
+            end
+        end
+
+        ;;; Alias for `stem`.
+        path-stem :: String -> String
+        path-stem = stem
+
+        ;;; Replaces or appends extension `new-ext` on `p` (automatically adds a
+        ;;; leading `.` when `new-ext` is non-empty and omits it).
+        with-ext :: String -> String -> String
+        with-ext = new-ext p -> do
+            (d, b) = split p
+            base-stem = stem b
+            suffix = if str-is-empty new-ext then
+                ""
+            else if str-starts-with "." new-ext then
+                new-ext
+            else
+                "." ~ new-ext
+            file = base-stem ~ suffix
+            if d == "." and not (str-starts-with "./" p) then
+                file
+            else if d == "/" then
+                "/" ~ file
+            else
+                d ~ "/" ~ file
+        end
+
+        ;;; Alias for `with-ext`.
+        path-with-ext :: String -> String -> String
+        path-with-ext = with-ext
+
+        ; Drops common leading segments from two normalized segment lists.
+        drop-common-prefix = (xs, ys) -> match (xs, ys) do
+            | ([a, ..ra], [b, ..rb]) if a == b -> drop-common-prefix (ra, rb)
+            | _                                -> (xs, ys)
+        end
+
+        ;;; Computes a lexical relative POSIX path from `base` to `target`.
+        ;;; When one path is absolute and the other is relative, returns `normalize target`.
+        relative :: String -> String -> String
+        relative = base target -> do
+            nb = normalize base
+            nt = normalize target
+            if is-abs nb != is-abs nt then
+                nt
+            else do
+                to-segs = p -> if p == "/" or p == "." then
+                    []
+                else
+                    filter (s -> not (str-is-empty s)) (str-split "/" p)
+                (rem-base, rem-target) = drop-common-prefix (to-segs nb, to-segs nt)
+                ups = map (_ -> "..") rem-base
+                all-segs = ups + rem-target
+                if is-empty all-segs then "." else str-join "/" all-segs
+            end
+        end
+
+        ;;; Alias for `relative`.
+        path-relative :: String -> String -> String
+        path-relative = relative
+    end
+end

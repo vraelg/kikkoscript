@@ -76,6 +76,23 @@ pub const STD_MAP_SOURCE: &str = include_str!("std_map.kk");
 /// `std.concurrency`) when a script references `std.supervisor`.
 pub const STD_SUPERVISOR_SOURCE: &str = include_str!("std_supervisor.kk");
 
+/// Source code of KikkoScript's built-in standard I/O, TTY, and `defer`-unwinding
+/// exit module (`std.io`), lazily loaded when a script references `std.io`.
+pub const STD_IO_SOURCE: &str = include_str!("std_io.kk");
+
+/// Source code of KikkoScript's built-in pure-KikkoScript declarative CLI parser
+/// and help generator (`std.cli`), lazily loaded (together with `std.os`) when a
+/// script references `std.cli`.
+pub const STD_CLI_SOURCE: &str = include_str!("std_cli.kk");
+
+/// Source code of KikkoScript's built-in capability-gated terminal and TUI
+/// toolkit (`std.term`), lazily loaded when a script references `std.term`.
+pub const STD_TERM_SOURCE: &str = include_str!("std_term.kk");
+
+/// Source code of KikkoScript's built-in pure-KikkoScript POSIX path manipulation
+/// module (`std.path`), lazily loaded when a script references `std.path`.
+pub const STD_PATH_SOURCE: &str = include_str!("std_path.kk");
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
     Source::builtin_std(PRELUDE_SOURCE, "<prelude>")
@@ -134,6 +151,26 @@ pub fn std_supervisor_source() -> Arc<Source> {
     Source::builtin_std(STD_SUPERVISOR_SOURCE, "<std.supervisor>")
 }
 
+/// Returns a [`Source`] pointing to `<std.io>` containing [`STD_IO_SOURCE`].
+pub fn std_io_source() -> Arc<Source> {
+    Source::builtin_std(STD_IO_SOURCE, "<std.io>")
+}
+
+/// Returns a [`Source`] pointing to `<std.cli>` containing [`STD_CLI_SOURCE`].
+pub fn std_cli_source() -> Arc<Source> {
+    Source::builtin_std(STD_CLI_SOURCE, "<std.cli>")
+}
+
+/// Returns a [`Source`] pointing to `<std.term>` containing [`STD_TERM_SOURCE`].
+pub fn std_term_source() -> Arc<Source> {
+    Source::builtin_std(STD_TERM_SOURCE, "<std.term>")
+}
+
+/// Returns a [`Source`] pointing to `<std.path>` containing [`STD_PATH_SOURCE`].
+pub fn std_path_source() -> Arc<Source> {
+    Source::builtin_std(STD_PATH_SOURCE, "<std.path>")
+}
+
 /// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
 pub(crate) fn is_std_source_path(path: &str) -> bool {
     path == "<std>" || (path.starts_with("<std.") && path.ends_with('>'))
@@ -152,14 +189,22 @@ pub(crate) struct StdNeeds {
     pub grammar: bool,
     pub map: bool,
     pub supervisor: bool,
+    pub io: bool,
+    pub cli: bool,
+    pub term: bool,
+    pub path: bool,
 }
 
 impl StdNeeds {
     /// Expands transitive dependencies between `std.*` submodules (for example,
-    /// `std.supervisor` requires `std.concurrency`).
+    /// `std.supervisor` requires `std.concurrency`, and `std.cli` requires
+    /// `std.os` for `Os-Args`).
     pub(crate) fn with_transitive(mut self) -> Self {
         if self.supervisor {
             self.concurrency = true;
+        }
+        if self.cli {
+            self.os = true;
         }
         self
     }
@@ -175,6 +220,10 @@ impl StdNeeds {
             || self.grammar
             || self.map
             || self.supervisor
+            || self.io
+            || self.cli
+            || self.term
+            || self.path
     }
 
     pub(crate) fn difference(self, loaded: Self) -> Self {
@@ -189,6 +238,10 @@ impl StdNeeds {
             grammar: self.grammar && !loaded.grammar,
             map: self.map && !loaded.map,
             supervisor: self.supervisor && !loaded.supervisor,
+            io: self.io && !loaded.io,
+            cli: self.cli && !loaded.cli,
+            term: self.term && !loaded.term,
+            path: self.path && !loaded.path,
         }
     }
 
@@ -204,10 +257,14 @@ impl StdNeeds {
             grammar: self.grammar || other.grammar,
             map: self.map || other.map,
             supervisor: self.supervisor || other.supervisor,
+            io: self.io || other.io,
+            cli: self.cli || other.cli,
+            term: self.term || other.term,
+            path: self.path || other.path,
         }
     }
 
-    pub(crate) fn singles(self) -> [(bool, Self); 10] {
+    pub(crate) fn singles(self) -> [(bool, Self); 14] {
         [
             (self.concurrency, Self { concurrency: true, ..Self::default() }),
             (self.json, Self { json: true, ..Self::default() }),
@@ -226,6 +283,17 @@ impl StdNeeds {
                     ..Self::default()
                 },
             ),
+            (self.io, Self { io: true, ..Self::default() }),
+            (
+                self.cli,
+                Self {
+                    os: true,
+                    cli: true,
+                    ..Self::default()
+                },
+            ),
+            (self.term, Self { term: true, ..Self::default() }),
+            (self.path, Self { path: true, ..Self::default() }),
         ]
     }
 
@@ -241,6 +309,10 @@ impl StdNeeds {
             | (u32::from(self.grammar) << 7)
             | (u32::from(self.map) << 8)
             | (u32::from(self.supervisor) << 9)
+            | (u32::from(self.io) << 10)
+            | (u32::from(self.cli) << 11)
+            | (u32::from(self.term) << 12)
+            | (u32::from(self.path) << 13)
     }
 }
 
@@ -292,6 +364,9 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                         | "Dir-Path"
                         | "Dir-Write-Req"
                         | "Dir-Mode-Req"
+                        | "Interactive-Proc-Req"
+                        | "Dir-Symlink-Req"
+                        | "Dir-Rename-Req"
                 )
         )
     });
@@ -379,6 +454,60 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 )
         )
     });
+    let uses_cli_type = tokens.item.iter().any(|t| {
+        matches!(
+            &t.item,
+            Token::Label(l)
+                if matches!(
+                    l.as_str(),
+                    "Flag-Spec"
+                        | "Opt-Spec"
+                        | "Arg-Spec"
+                        | "Cmd-Info"
+                        | "Cmd-Spec"
+                        | "Parsed-Cli"
+                        | "Cli-Outcome"
+                        | "Cli-Ok"
+                        | "Cli-Help"
+                        | "Cli-Version"
+                        | "Cli-Err"
+                )
+        )
+    });
+    let uses_term_type = tokens.item.iter().any(|t| {
+        matches!(
+            &t.item,
+            Token::Label(l)
+                if matches!(
+                    l.as_str(),
+                    "Term-Key"
+                        | "Term-Event"
+                        | "Key-Char"
+                        | "Key-Enter"
+                        | "Key-Esc"
+                        | "Key-Tab"
+                        | "Key-Backtab"
+                        | "Key-Backspace"
+                        | "Key-Delete"
+                        | "Key-Up"
+                        | "Key-Down"
+                        | "Key-Left"
+                        | "Key-Right"
+                        | "Key-Home"
+                        | "Key-End"
+                        | "Key-Page-Up"
+                        | "Key-Page-Down"
+                        | "Key-Ctrl"
+                        | "Key-Alt"
+                        | "Key-F"
+                        | "Key-Unknown"
+                        | "Ev-Key"
+                        | "Ev-Resize"
+                        | "Ev-Timeout"
+                        | "Ev-Eof"
+                )
+        )
+    });
     StdNeeds {
         concurrency: tokens_reference_std_submod(tokens, "concurrency"),
         json: tokens_reference_std_submod(tokens, "json"),
@@ -390,6 +519,10 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
         grammar: tokens_reference_std_submod(tokens, "grammar") || uses_grammar_type_or_kw,
         map: tokens_reference_std_submod(tokens, "map") || uses_map_type,
         supervisor: tokens_reference_std_submod(tokens, "supervisor") || uses_supervisor_type,
+        io: tokens_reference_std_submod(tokens, "io"),
+        cli: tokens_reference_std_submod(tokens, "cli") || uses_cli_type,
+        term: tokens_reference_std_submod(tokens, "term") || uses_term_type,
+        path: tokens_reference_std_submod(tokens, "path"),
     }
     .with_transitive()
 }
@@ -454,6 +587,18 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     if needs.supervisor {
         sources.push(STD_SUPERVISOR_SOURCE);
     }
+    if needs.io {
+        sources.push(STD_IO_SOURCE);
+    }
+    if needs.cli {
+        sources.push(STD_CLI_SOURCE);
+    }
+    if needs.term {
+        sources.push(STD_TERM_SOURCE);
+    }
+    if needs.path {
+        sources.push(STD_PATH_SOURCE);
+    }
     if sources.len() == 1 {
         if needs.concurrency {
             return std_concurrency_source();
@@ -482,7 +627,19 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
         if needs.map {
             return std_map_source();
         }
-        return std_supervisor_source();
+        if needs.supervisor {
+            return std_supervisor_source();
+        }
+        if needs.io {
+            return std_io_source();
+        }
+        if needs.cli {
+            return std_cli_source();
+        }
+        if needs.term {
+            return std_term_source();
+        }
+        return std_path_source();
     }
     let mut prefixes = String::new();
     let mut bodies = String::new();

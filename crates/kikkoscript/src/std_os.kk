@@ -1,26 +1,36 @@
-;;;; Optional host-backed OS, filesystem, CSPRNG, jailed `Dir-Cap`, and
-;;;; shell-free subprocess module (`std.os`).
+;;;; Optional host-backed OS, filesystem, clock, env, CSPRNG, jailed `Dir-Cap`,
+;;;; and shell-free subprocess module (`std.os`).
 ;;;;
 ;;;; Lazily loaded only when a script explicitly references `std.os`
-;;;; (`use std.os.{ ... }` or `std.os.*`) or backtick `Exec-Proc` syntax. All
-;;;; effects declared here remain sealed by default in `Host::new` and
-;;;; `Host::sandbox` unless explicitly granted by the Rust `Host` or `kk run`
-;;;; confinement flags, or mocked locally with `on-effect` for deterministic
-;;;; testing.
+;;;; (`use std.os.{ ... }` or `std.os.*`), `std.cli`, or backtick `Exec-Proc`
+;;;; syntax. All effects declared here remain sealed by default in `Host::new`
+;;;; and `Host::sandbox` unless explicitly granted by the Rust `Host` or `kk run`
+;;;; confinement flags, or mocked locally with `on-effect` for deterministic testing.
 
+;;; Shell-free subprocess invocation request (`exec-proc`).
 record Proc-Req = {
     argv :: [String],
     cwd :: Option String,
     stdin :: Bytes,
     env :: Option (Map String String),
+    timeout-ms :: Option Int,
 }
 
+;;; Interactive stdio-inheriting shell-free subprocess request (`exec-interactive`).
+record Interactive-Proc-Req = {
+    argv :: [String],
+    cwd :: Option String,
+    env :: Option (Map String String),
+}
+
+;;; Captured output from `exec-proc`.
 record Proc-Output = {
     stdout :: Bytes,
     stderr :: Bytes,
     exit-code :: Int,
 }
 
+;;; Structured subprocess failure ADT returned by `exec-proc` / `exec-interactive`.
 type Proc-Error =
     | Proc-Denied String
     | Proc-Spawn-Failed String
@@ -28,6 +38,7 @@ type Proc-Error =
     | Proc-Output-Limit String
     | Proc-Io-Error String
 
+;;; POSIX filesystem entry kind returned by `lstat` and `dir-lstat`.
 type Fs-Entry-Kind =
     | Fs-File
     | Fs-Dir
@@ -38,27 +49,34 @@ type Fs-Entry-Kind =
     | Fs-Block-Dev
     | Fs-Other
 
+;;; Symlink-safe POSIX file metadata record (`lstat` / `dir-lstat`).
 record Fs-Stat = {
     kind :: Fs-Entry-Kind,
     mode :: Int,
     size :: Int,
+    uid :: Int,
+    gid :: Int,
 }
 
+;;; Real and effective POSIX user IDs returned by `uid`.
 record Os-Uid-Info = {
     uid :: Int,
     euid :: Int,
 }
 
+;;; Staging directory result returned by `mktemp-dir`.
 record Mktemp-Dir = {
     path :: String,
     dir :: UserData,
 }
 
+;;; Jailed `Dir-Cap` path argument record.
 record Dir-Path = {
     dir :: UserData,
     path :: String,
 }
 
+;;; Jailed `Dir-Cap` atomic byte-write request record.
 record Dir-Write-Req = {
     dir :: UserData,
     path :: String,
@@ -66,15 +84,39 @@ record Dir-Write-Req = {
     mode :: Option Int,
 }
 
+;;; Jailed `Dir-Cap` mode-bearing directory/chmod request record.
 record Dir-Mode-Req = {
     dir :: UserData,
     path :: String,
     mode :: Int,
 }
 
+;;; Jailed `Dir-Cap` symlink creation request record.
+record Dir-Symlink-Req = {
+    dir :: UserData,
+    target :: String,
+    link-path :: String,
+}
+
+;;; Jailed `Dir-Cap` atomic rename request record.
+record Dir-Rename-Req = {
+    dir :: UserData,
+    from :: String,
+    to :: String,
+}
+
 effect Exec-Proc
 effect Exec-Shell
 effect Exec
+effect Exec-Interactive
+effect Read-Env
+effect Clock-Now
+effect Clock-Monotonic
+effect Clock-Sleep
+effect Os-Args
+effect Os-Pid
+effect Os-Cwd
+effect Os-Which
 effect Read-File
 effect Read-Bytes
 effect Fs-Lstat
@@ -88,11 +130,30 @@ effect Dir-Write-Bytes
 effect Dir-Lstat
 effect Dir-List
 effect Dir-Mkdir
+effect Dir-Mkdir-All
 effect Dir-Chmod
 effect Dir-Remove
+effect Dir-Remove-All
+effect Dir-Path-Query
+effect Dir-Symlink
+effect Dir-Readlink
+effect Dir-Rename
 
 std = mod do
     os = mod do
+        @pub {
+            default-proc, default-interactive-proc,
+            exec-proc, exec-shell, exec, exec-interactive,
+            env, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,
+            args, pid, cwd, which,
+            read-file, read-bytes, lstat, csprng-bytes, uid, umask, mktemp-dir,
+            dir-path, dir-read-file, dir-read-bytes,
+            dir-write-bytes, dir-write-bytes-mode, dir-write-file,
+            dir-lstat, dir-list, dir-mkdir, dir-mkdir-all,
+            dir-chmod, dir-remove, dir-remove-all,
+            dir-symlink, dir-readlink, dir-rename,
+        }
+
         ;;; Default shell-free subprocess request record (override selectively
         ;;; via `Proc-Req { ..default-proc, argv = ["rg", pat] }`).
         default-proc :: Proc-Req
@@ -101,12 +162,21 @@ std = mod do
             cwd = None,
             stdin = bytes-empty (),
             env = None,
+            timeout-ms = None,
+        }
+
+        ;;; Default interactive stdio-inheriting subprocess request record.
+        default-interactive-proc :: Interactive-Proc-Req
+        default-interactive-proc = Interactive-Proc-Req {
+            argv = [],
+            cwd = None,
+            env = None,
         }
 
         ;;; Runs a shell-free subprocess directly via `argv` (zero `/bin/sh -c`),
-        ;;; with optional `cwd`, raw binary `stdin`, and clean `env_clear()` by
-        ;;; default. Non-zero exit codes return `Ok Proc-Output` with captured
-        ;;; `stdout`, `stderr`, and `exit-code`.
+        ;;; with optional `cwd`, raw binary `stdin`, clean `env_clear()` by
+        ;;; default, and optional per-call `timeout-ms`. Non-zero exit codes
+        ;;; return `Ok Proc-Output` with captured `stdout`, `stderr`, and `exit-code`.
         exec-proc :: Proc-Req -> Result Proc-Output Proc-Error can Exec-Proc
         exec-proc = req -> Exec-Proc req
 
@@ -117,6 +187,75 @@ std = mod do
         ;;; Runs an argv vector via the host's explicit `Exec` handler (denied by default).
         exec :: [String] -> String can Exec
         exec = argv -> Exec argv
+
+        ;;; Runs an allowlisted shell-free subprocess inheriting stdin/stdout/stderr
+        ;;; (for interactive tools such as `$EDITOR`), returning `Ok exit-code`.
+        exec-interactive :: Interactive-Proc-Req -> Result Int Proc-Error can Exec-Interactive
+        exec-interactive = req -> Exec-Interactive req
+
+        ;;; Reads an allowlisted environment variable via `Read-Env`.
+        env :: String -> Option String can Read-Env
+        env = key -> Read-Env key
+
+        ;;; Queries Unix epoch wall-clock time in milliseconds via `Clock-Now`.
+        clock-now :: () -> Int can Clock-Now
+        clock-now = () -> Clock-Now ()
+
+        ;;; Queries monotonic elapsed milliseconds via `Clock-Monotonic`.
+        clock-monotonic :: () -> Int can Clock-Monotonic
+        clock-monotonic = () -> Clock-Monotonic ()
+
+        ;;; Sleeps for `ms` milliseconds via capability-gated `Clock-Sleep`.
+        sleep-ms :: Int -> () can Clock-Sleep
+        sleep-ms = ms -> Clock-Sleep ms
+
+        ; Pure Howard Hinnant civil-from-days UTC ISO-8601 formatter (zero `mut`).
+        pad2 = n -> if n < 10 then "0" ~ n else to-string n
+        pad3 = n -> if n < 10 then "00" ~ n else if n < 100 then "0" ~ n else to-string n
+        pad4 = n -> if n < 10 then "000" ~ n else if n < 100 then "00" ~ n else if n < 1000 then "0" ~ n else to-string n
+
+        ;;; Formats Unix epoch milliseconds `epoch-ms` as a UTC RFC 3339 / ISO-8601
+        ;;; timestamp (`"YYYY-MM-DDTHH:MM:SS.sssZ"`), purely with zero `mut`.
+        format-utc-iso8601 :: Int -> String
+        format-utc-iso8601 = epoch-ms -> do
+            floor-div = (a, b) -> if a >= 0 then a / b else -(((-a) + b - 1) / b)
+            ms-day = 86400000
+            days = floor-div (epoch-ms, ms-day)
+            rem-ms = epoch-ms - (days * ms-day)
+            ms = rem-ms % 1000
+            rem-sec = rem-ms / 1000
+            sec = rem-sec % 60
+            rem-min = rem-sec / 60
+            min = rem-min % 60
+            hour = rem-min / 60
+            z = days + 719468
+            era = floor-div (z, 146097)
+            doe = z - (era * 146097)
+            yoe = (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365
+            y0 = yoe + (era * 400)
+            doy = doe - ((365 * yoe) + (yoe / 4) - (yoe / 100))
+            mp = ((5 * doy) + 2) / 153
+            day = doy - (((153 * mp) + 2) / 5) + 1
+            month = if mp < 10 then mp + 3 else mp - 9
+            year = if month <= 2 then y0 + 1 else y0
+            (pad4 year) ~ "-" ~ (pad2 month) ~ "-" ~ (pad2 day) ~ "T" ~ (pad2 hour) ~ ":" ~ (pad2 min) ~ ":" ~ (pad2 sec) ~ "." ~ (pad3 ms) ~ "Z"
+        end
+
+        ;;; Returns the script argument vector forwarded after `--` via `Os-Args`.
+        args :: () -> [String] can Os-Args
+        args = () -> Os-Args ()
+
+        ;;; Queries the current OS process ID (`Os-Pid`).
+        pid :: () -> Int can Os-Pid
+        pid = () -> Os-Pid ()
+
+        ;;; Queries the current working directory (`Os-Cwd`).
+        cwd :: () -> Result String String can Os-Cwd
+        cwd = () -> Os-Cwd ()
+
+        ;;; Resolves an executable name against `PATH` (`Os-Which`).
+        which :: String -> Option String can Os-Which
+        which = program -> Os-Which program
 
         ;;; Reads a UTF-8 file relative to the host's jailed `with_read_root`
         ;;; directory, rejecting symlinks, FIFOs, and path escapes.
@@ -151,6 +290,10 @@ std = mod do
         mktemp-dir :: String -> Result Mktemp-Dir String can Fs-Mktemp-Dir
         mktemp-dir = prefix -> Fs-Mktemp-Dir prefix
 
+        ;;; Returns the canonical root path string of a jailed `Dir-Cap` handle.
+        dir-path :: UserData -> Result String String can Dir-Path-Query
+        dir-path = dir -> Dir-Path-Query dir
+
         ;;; Reads a UTF-8 file inside a jailed `Dir-Cap` handle.
         dir-read-file :: UserData -> String -> Result String String can Dir-Read-File
         dir-read-file = dir path -> Dir-Read-File (Dir-Path { dir = dir, path = path })
@@ -165,6 +308,12 @@ std = mod do
         dir-write-bytes :: UserData -> String -> Bytes -> Result () String can Dir-Write-Bytes
         dir-write-bytes = dir path data ->
             Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = data, mode = None })
+
+        ;;; Atomically writes a UTF-8 string file inside a writable jailed `Dir-Cap`
+        ;;; handle with default `0o600` mode.
+        dir-write-file :: UserData -> String -> String -> Result () String can Dir-Write-Bytes
+        dir-write-file = dir path text ->
+            Dir-Write-Bytes (Dir-Write-Req { dir = dir, path = path, data = bytes-from-str text, mode = None })
 
         ;;; Atomically writes raw bytes inside a writable jailed `Dir-Cap`
         ;;; handle with an explicit POSIX mode in `0..=0o777` (e.g. `420` for
@@ -186,6 +335,11 @@ std = mod do
         dir-mkdir :: Int -> UserData -> String -> Result () String can Dir-Mkdir
         dir-mkdir = mode dir path -> Dir-Mkdir (Dir-Mode-Req { dir = dir, path = path, mode = mode })
 
+        ;;; Recursively creates directories inside a writable jailed `Dir-Cap`
+        ;;; with an atomic POSIX mode in `0..=0o777`.
+        dir-mkdir-all :: Int -> UserData -> String -> Result () String can Dir-Mkdir-All
+        dir-mkdir-all = mode dir path -> Dir-Mkdir-All (Dir-Mode-Req { dir = dir, path = path, mode = mode })
+
         ;;; Applies a POSIX mode (`0..=0o777`) via fd-level `fchmod` to a
         ;;; non-symlink file or directory inside a writable jailed `Dir-Cap`.
         dir-chmod :: Int -> UserData -> String -> Result () String can Dir-Chmod
@@ -195,5 +349,24 @@ std = mod do
         ;;; jailed `Dir-Cap` (non-recursive; never removes capability root).
         dir-remove :: UserData -> String -> Result () String can Dir-Remove
         dir-remove = dir path -> Dir-Remove (Dir-Path { dir = dir, path = path })
+
+        ;;; Recursively removes a non-root file, symlink, or directory tree inside
+        ;;; a writable jailed `Dir-Cap` without following symlinks.
+        dir-remove-all :: UserData -> String -> Result () String can Dir-Remove-All
+        dir-remove-all = dir path -> Dir-Remove-All (Dir-Path { dir = dir, path = path })
+
+        ;;; Creates a symbolic link at `link-path` pointing to `target` inside a
+        ;;; writable jailed `Dir-Cap`.
+        dir-symlink :: UserData -> String -> String -> Result () String can Dir-Symlink
+        dir-symlink = dir target link-path ->
+            Dir-Symlink (Dir-Symlink-Req { dir = dir, target = target, link-path = link-path })
+
+        ;;; Reads the raw target string of a symbolic link inside a jailed `Dir-Cap`.
+        dir-readlink :: UserData -> String -> Result String String can Dir-Readlink
+        dir-readlink = dir path -> Dir-Readlink (Dir-Path { dir = dir, path = path })
+
+        ;;; Atomically renames `from` to `to` within the same writable jailed `Dir-Cap`.
+        dir-rename :: UserData -> String -> String -> Result () String can Dir-Rename
+        dir-rename = dir from to -> Dir-Rename (Dir-Rename-Req { dir = dir, from = from, to = to })
     end
 end

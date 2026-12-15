@@ -1,12 +1,12 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
-    path::Path,
+    path::{Component, Path, PathBuf},
 };
 
 use kikkoscript::{
-    host::{current_os_all_uids, Host},
-    kernel::{Exec, ExecProc, ExecShell, ProcError, ProcOutput},
+    host::{current_os_all_uids, Host, HostError},
+    kernel::{Exec, ExecInteractive, ExecProc, ExecShell, ProcError, ProcOutput},
     Data,
 };
 
@@ -14,6 +14,13 @@ use crate::{cli::RunOpts, deps, manifest::Manifest};
 
 /// Default VM instruction step budget when `kk run --sandbox` is active.
 const CLI_SANDBOX_STEPS: usize = 5_000_000;
+
+/// Result of executing a script or package via [`run_with_streams`].
+#[derive(Debug, PartialEq)]
+pub enum RunOutcome {
+    Value(Data),
+    Exit(i32),
+}
 
 /// Fail-closed `--forbid-root` check rejecting real, effective, saved-set-UID,
 /// or filesystem-UID 0, or any failure to inspect the current process UIDs.
@@ -33,10 +40,11 @@ fn enforce_forbid_root(uids_res: Result<[i64; 4], String>) -> Result<(), String>
     Ok(())
 }
 
-/// Validates that a CLI capability directory argument exists and resolves to a
-/// real directory before any script is read or compiled.
+/// Validates that a CLI capability directory argument exists, is a real
+/// directory (not a symlink), and has no symlink components along its path
+/// before any script is read or compiled.
 fn validate_cli_dir(flag: &str, dir: &Path) -> Result<(), String> {
-    let meta = fs::metadata(dir).map_err(|err| {
+    let lmeta = fs::symlink_metadata(dir).map_err(|err| {
         format!(
             "Invalid directory '{}' for `{}`: {}",
             dir.display(),
@@ -44,26 +52,93 @@ fn validate_cli_dir(flag: &str, dir: &Path) -> Result<(), String> {
             err
         )
     })?;
-    if !meta.is_dir() {
+    if lmeta.file_type().is_symlink() {
+        return Err(format!(
+            "Invalid directory '{}' for `{}`: path cannot be a symlink",
+            dir.display(),
+            flag
+        ));
+    }
+    if !lmeta.is_dir() {
         return Err(format!(
             "Invalid directory '{}' for `{}`: path is not a directory",
             dir.display(),
             flag
         ));
     }
-    Ok(())
-}
-
-pub fn run(opts: RunOpts) -> Result<(), String> {
-    let mut stdout = io::stdout();
-    let result = run_with_writer(opts, &mut stdout)?;
-    if result != Data::Unit {
-        println!("{}", result);
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| format!("Unable to resolve current directory for `{}`: {}", flag, err))?
+            .join(dir)
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            Component::RootDir | Component::CurDir | Component::ParentDir
+        ) {
+            continue;
+        }
+        let m = fs::symlink_metadata(&cur).map_err(|err| {
+            format!(
+                "Invalid directory '{}' for `{}`: component '{}' unavailable: {}",
+                dir.display(),
+                flag,
+                cur.display(),
+                err
+            )
+        })?;
+        if m.file_type().is_symlink() {
+            return Err(format!(
+                "Invalid directory '{}' for `{}`: ancestor component '{}' cannot be a symlink",
+                dir.display(),
+                flag,
+                cur.display()
+            ));
+        }
     }
     Ok(())
 }
 
+pub fn run(opts: RunOpts) -> Result<i32, String> {
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    let stdin = io::stdin();
+    let mut stdin_lock = stdin.lock();
+    let stdin_opt: Option<&mut dyn io::BufRead> = if opts.allow_stdin {
+        Some(&mut stdin_lock)
+    } else {
+        None
+    };
+    match run_with_streams(opts, &mut stdout, &mut stderr, stdin_opt)? {
+        RunOutcome::Value(result) => {
+            if result != Data::Unit {
+                println!("{}", result);
+            }
+            Ok(0)
+        }
+        RunOutcome::Exit(code) => Ok(code),
+    }
+}
+
 pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data, String> {
+    let mut stderr = Vec::new();
+    match run_with_streams(opts, writer, &mut stderr, None)? {
+        RunOutcome::Value(val) => Ok(val),
+        RunOutcome::Exit(0) => Ok(Data::Unit),
+        RunOutcome::Exit(code) => Err(format!("Process exited with status {}", code)),
+    }
+}
+
+pub fn run_with_streams<'a>(
+    opts: RunOpts,
+    writer: &'a mut dyn io::Write,
+    err_writer: &'a mut dyn io::Write,
+    stdin_reader: Option<&'a mut dyn io::BufRead>,
+) -> Result<RunOutcome, String> {
     if opts.forbid_root {
         enforce_forbid_root(current_os_all_uids())?;
     }
@@ -73,12 +148,59 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
     } else {
         Host::new()
     };
-    host = host.with_io(writer);
+    if let Some(budget) = opts.step_budget {
+        host = host.with_step_budget(budget);
+    }
+    if let Some(mem) = opts.memory_budget {
+        host = host.with_memory_budget(mem);
+    }
+    if let Some(frames) = opts.max_frames {
+        host = host.with_max_frames(frames);
+    }
+    host = host
+        .with_io(writer)
+        .with_stderr(err_writer)
+        .with_real_tty()
+        .with_args(opts.script_args.iter().cloned());
+
+    if let Some(reader) = stdin_reader {
+        host = host.with_stdin(reader);
+    }
+    if opts.allow_term {
+        host = host.with_posix_term();
+    }
+    if !opts.allow_env.is_empty() {
+        let mut env_map = BTreeMap::new();
+        for key in &opts.allow_env {
+            if let Ok(val) = std::env::var(key) {
+                env_map.insert(key.clone(), val);
+            }
+        }
+        host = host.with_env_map(env_map);
+    }
+    if opts.allow_clock {
+        host = host.with_clock().with_clock_sleep();
+    }
+    if opts.allow_pid {
+        host = host.with_os_pid();
+    }
+    if opts.allow_cwd {
+        host = host.with_os_cwd();
+    }
+    if opts.allow_which {
+        host = host.with_os_which();
+    }
+    if let Some(threads) = opts.max_par_threads {
+        host = host.with_max_parallel_threads(threads);
+    }
+    if opts.allow_par {
+        host = host.with_par();
+    }
 
     // Validate and register jailed read-only and read-write `Dir-Cap` capabilities
     // (strictly decoupled from ambient `Read-File`/`Read-Bytes` read-root).
     let mut bound_names: BTreeSet<String> = BTreeSet::new();
-    let mut allowed_cwd_roots: Vec<std::path::PathBuf> = Vec::new();
+    let mut allowed_cwd_roots: Vec<PathBuf> = Vec::new();
     for (opt_name, dir_path) in &opts.ro_dirs {
         validate_cli_dir("--ro-dir", dir_path)?;
         let binding = opt_name.clone().unwrap_or_else(|| "ro-dir".to_string());
@@ -136,11 +258,16 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
             })
             .on_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(|_| {
                 Err("Subprocess effect `Exec-Proc` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
+            })
+            .on_effect::<ExecInteractive, Result<i64, ProcError>, _>(|_| {
+                Err("Subprocess effect `Exec-Interactive` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
             });
     }
 
     if opts.forbid_net {
         host = host.with_forbid_net();
+    } else if !opts.allow_tcp.is_empty() {
+        host = host.with_tcp_host_port_allowlist(opts.allow_tcp.iter().cloned());
     }
 
     if !opts.path.exists() {
@@ -148,18 +275,22 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
     }
 
     let allow_fetch = !opts.sandbox && !opts.forbid_net;
-    let result = if opts.path.is_file() {
-        host.eval_file(&opts.path).map_err(|e| e.to_string())?
+    let eval_res = if opts.path.is_file() {
+        host.eval_file(&opts.path)
     } else {
         let (manifest, root) = Manifest::package(&opts.path)?;
         if let Some(ref ed) = manifest.package.edition {
             host = host.with_edition(kikkoscript::Edition::parse(ed)?);
         }
         let module = deps::load_package_module(root, &manifest, allow_fetch)?;
-        host.eval_module(&module).map_err(|e| e.to_string())?
+        host.eval_module(&module)
     };
 
-    Ok(result)
+    match eval_res {
+        Ok(val) => Ok(RunOutcome::Value(val)),
+        Err(HostError::Exit(code)) => Ok(RunOutcome::Exit(code)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -272,6 +403,7 @@ end
             allow_csprng: true,
             allow_uid: true,
             allow_mktemp: Some(tmp_base.clone()),
+            ..RunOpts::default()
         };
 
         let mut sink = Vec::new();
@@ -352,5 +484,67 @@ end
         assert!(enforce_forbid_root(Ok([1000, 1000, 1000, 0])).is_err());
         assert!(enforce_forbid_root(Err("procfs unavailable".to_string())).is_err());
         assert!(enforce_forbid_root(Ok([1000, 1000, 1000, 1000])).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_run_supports_wave6_flags_args_exit_code_and_symlink_dir_rejection() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_dir("wave6");
+        let real_dir = base.join("real");
+        let nested_dir = real_dir.join("sub");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let sym_dir = base.join("sym");
+        symlink(&real_dir, &sym_dir).unwrap();
+
+        // Direct symlink and ancestor symlink must both be rejected by `validate_cli_dir`.
+        assert!(validate_cli_dir("--ro-dir", &sym_dir).is_err());
+        assert!(validate_cli_dir("--ro-dir", &sym_dir.join("sub")).is_err());
+        assert!(validate_cli_dir("--ro-dir", &nested_dir).is_ok());
+
+        // End-to-end test of script args, allow-clock, allow-pid, allow-cwd, allow-which,
+        // allow-stdin, stderr, and clean `Exit(42)` propagation with `defer` cleanup.
+        let script = base.join("cli_app.kk");
+        fs::write(
+            &script,
+            r#"#!/usr/bin/env kk run
+use std.io.{ println, eprintln, read-line, exit }
+use std.os.{ args, pid, cwd, which, clock-now }
+
+defer (eprintln "cleanup-ran")
+line = option-or "" (read-line ())
+a = args ()
+ok = pid () > 0 and is-ok (cwd ()) and is-some (which "sh") and clock-now () > 1700000000000
+println (line ~ ":" ~ (str-join "," a) ~ ":" ~ ok)
+exit 42
+"#,
+        )
+        .unwrap();
+
+        let opts = RunOpts {
+            path: script,
+            allow_clock: true,
+            allow_pid: true,
+            allow_cwd: true,
+            allow_which: true,
+            allow_stdin: true,
+            step_budget: Some(1_000_000),
+            script_args: vec!["--mode".to_string(), "fast".to_string()],
+            ..RunOpts::default()
+        };
+        let mut out = Vec::new();
+        let mut err_out = Vec::new();
+        let mut input = io::Cursor::new(b"hello-stdin\n".to_vec());
+        let outcome = run_with_streams(opts, &mut out, &mut err_out, Some(&mut input))
+            .expect("script must exit cleanly with status 42");
+        assert_eq!(outcome, RunOutcome::Exit(42));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "hello-stdin:--mode,fast:True\n"
+        );
+        assert_eq!(String::from_utf8(err_out).unwrap(), "cleanup-ran\n");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

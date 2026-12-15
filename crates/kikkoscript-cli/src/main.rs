@@ -44,7 +44,11 @@ fn main() {
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check),
         Cli::Doc(opts) => doc::doc(opts.path, opts.output),
         Cli::Test(package) => test::test(package.path),
-        Cli::Run(opts) => run::run(opts),
+        Cli::Run(opts) => match run::run(opts) {
+            Ok(0) => Ok(()),
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
         Cli::Repl(opts) => repl::repl(opts.sandbox, opts.allow_shell),
         Cli::Lsp => lsp::lsp(),
         Cli::DebugGrammar(opts) => debug_grammar::debug_grammar(opts),

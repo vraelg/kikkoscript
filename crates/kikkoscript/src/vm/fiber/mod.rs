@@ -1074,6 +1074,33 @@ impl Fiber {
         self.drive_loop(Some(trace))
     }
 
+    /// Cleanly terminates the fiber (for `std.io.exit`), unwinding all live
+    /// frames and running every registered `defer` cleanup LIFO (yielding any
+    /// cleanup effects such as `Term-Exit-Raw` / `Flush` to the host) before
+    /// returning `Ok(Step::Done(value))`.
+    pub fn exit_with_defers(&mut self, value: Data) -> Result<Step, Trace> {
+        self.awaiting_effect = false;
+        while self.stack.unwind_frame() {
+            self.unwind();
+        }
+        let mut exec_order = Vec::new();
+        self.drain_all_defers(&mut exec_order);
+        self.frame_exits.clear();
+        if exec_order.is_empty() {
+            return Ok(Step::Done(value));
+        }
+        exec_order.reverse();
+        match self.start_cleanup_queue(exec_order, CleanupFinish::CompleteRoot(value)) {
+            Ok(Tick::Continue) => self.drive_loop(None),
+            Ok(Tick::Done(val)) => Ok(Step::Done(val)),
+            Ok(Tick::Yield(effect)) => {
+                self.awaiting_effect = true;
+                Ok(Step::Effect(effect))
+            }
+            Err(trace) => Err(trace),
+        }
+    }
+
     /// Drains sparse `exits` and `prompts` (both ascending by frame index) in
     /// exact innermost-first LIFO execution order.
     fn drain_exits_and_prompts(

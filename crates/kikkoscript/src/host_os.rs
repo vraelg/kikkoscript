@@ -334,7 +334,7 @@ fn resolve_jailed_target_pinned(
 pub(crate) fn metadata_to_fs_stat(meta: &fs::Metadata) -> FsStat {
     let ft = meta.file_type();
     #[cfg(unix)]
-    let (kind, mode) = {
+    let (kind, mode, uid, gid) = {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let kind = if ft.is_symlink() {
             FsEntryKind::Symlink
@@ -353,10 +353,15 @@ pub(crate) fn metadata_to_fs_stat(meta: &fs::Metadata) -> FsStat {
         } else {
             FsEntryKind::Other
         };
-        (kind, (meta.mode() & 0o7777) as i64)
+        (
+            kind,
+            (meta.mode() & 0o7777) as i64,
+            meta.uid() as i64,
+            meta.gid() as i64,
+        )
     };
     #[cfg(not(unix))]
-    let (kind, mode) = {
+    let (kind, mode, uid, gid) = {
         let kind = if ft.is_symlink() {
             FsEntryKind::Symlink
         } else if ft.is_dir() {
@@ -366,12 +371,19 @@ pub(crate) fn metadata_to_fs_stat(meta: &fs::Metadata) -> FsStat {
         } else {
             FsEntryKind::Other
         };
-        (kind, if meta.permissions().readonly() { 0o444 } else { 0o644 })
+        (
+            kind,
+            if meta.permissions().readonly() { 0o444 } else { 0o644 },
+            0i64,
+            0i64,
+        )
     };
     FsStat {
         kind,
         mode,
         size: meta.len().min(i64::MAX as u64) as i64,
+        uid,
+        gid,
     }
 }
 
@@ -819,6 +831,237 @@ pub(crate) fn remove_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), String>
     } else {
         fs::remove_file(&target)
             .map_err(|err| format!("Unable to remove '{}': {}", rel, err))
+    }
+}
+
+/// Recursively creates directories inside a writable jailed directory with an
+/// explicit POSIX mode in `0..=0o777`, validating every intermediate component
+/// against symlink traversal and root swaps.
+pub(crate) fn mkdir_all_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(), String> {
+    if !cap.writable {
+        return Err("Permission denied: directory capability is read-only".to_string());
+    }
+    let validated = validate_sandbox_mode(mode)?;
+    if rel.bytes().any(|b| b == 0) {
+        return Err("Access denied: path contains NUL byte".to_string());
+    }
+    let (canonical_root, _, _) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, ".", true)?;
+    let mut cur = canonical_root;
+    let mut partial = String::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if !partial.is_empty() {
+                    partial.push('/');
+                }
+                partial.push_str(&s);
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            return Err(format!(
+                                "Access denied: '{}' already exists and is not a real directory",
+                                partial
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        mkdir_jailed(cap, &partial, validated as i64)?;
+                    }
+                    Err(err) => {
+                        return Err(format!("Unable to inspect '{}': {}", partial, err));
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "Access denied: path '{}' must stay inside directory capability",
+                    rel
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Maximum entries removed by a single `remove_all_jailed` call (DoS guard).
+const MAX_REMOVE_ALL_ENTRIES: usize = 65_536;
+/// Maximum directory depth for `remove_all_jailed` (stack safety guard).
+const MAX_REMOVE_ALL_DEPTH: usize = 64;
+
+/// Recursively removes a non-root file, symlink, or directory tree inside a
+/// writable jailed directory without ever following symlinks.
+pub(crate) fn remove_all_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), String> {
+    if !cap.writable {
+        return Err("Permission denied: directory capability is read-only".to_string());
+    }
+    let (_, target, is_root) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
+    if is_root {
+        return Err("Access denied: cannot remove directory capability root".to_string());
+    }
+    let mut count = 0usize;
+    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(target, 0, false)];
+    while let Some((path, depth, visited)) = stack.pop() {
+        count += 1;
+        if count > MAX_REMOVE_ALL_ENTRIES {
+            return Err(format!(
+                "Directory removal exceeded maximum entry limit ({})",
+                MAX_REMOVE_ALL_ENTRIES
+            ));
+        }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| format!("Unable to inspect '{}': {}", path.display(), err))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            fs::remove_file(&path)
+                .map_err(|err| format!("Unable to remove '{}': {}", path.display(), err))?;
+            continue;
+        }
+        if visited {
+            fs::remove_dir(&path)
+                .map_err(|err| format!("Unable to remove directory '{}': {}", path.display(), err))?;
+            continue;
+        }
+        if depth >= MAX_REMOVE_ALL_DEPTH {
+            return Err(format!(
+                "Directory removal exceeded maximum nesting depth ({})",
+                MAX_REMOVE_ALL_DEPTH
+            ));
+        }
+        stack.push((path.clone(), depth, true));
+        let entries = fs::read_dir(&path)
+            .map_err(|err| format!("Unable to read directory '{}': {}", path.display(), err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("Unable to read entry: {}", err))?;
+            stack.push((entry.path(), depth + 1, false));
+        }
+    }
+    Ok(())
+}
+
+/// Creates a symbolic link inside a writable jailed directory without following
+/// intermediate symlinks.
+pub(crate) fn symlink_jailed(
+    cap: &JailedDirCap,
+    target: &str,
+    link_rel: &str,
+) -> Result<(), String> {
+    if !cap.writable {
+        return Err("Permission denied: directory capability is read-only".to_string());
+    }
+    if target.is_empty() || target.contains('\0') {
+        return Err("Invalid symlink target: must be non-empty without NUL bytes".to_string());
+    }
+    let (_, link_path, is_root) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, link_rel, false)?;
+    if is_root {
+        return Err("Access denied: cannot create symlink at directory capability root".to_string());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, &link_path)
+            .map_err(|err| format!("Unable to create symlink '{}': {}", link_rel, err))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = link_path;
+        Err("Symbolic links are only supported on Unix hosts".to_string())
+    }
+}
+
+/// Reads the raw target of a symbolic link inside a jailed directory without
+/// following intermediate symlinks.
+pub(crate) fn readlink_jailed(cap: &JailedDirCap, rel: &str) -> Result<String, String> {
+    let (_, link_path, is_root) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
+    if is_root {
+        return Err("Access denied: capability root is not a symlink".to_string());
+    }
+    let dest = fs::read_link(&link_path)
+        .map_err(|err| format!("Unable to read symlink '{}': {}", rel, err))?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+/// Atomically renames `from_rel` to `to_rel` strictly within the same writable
+/// jailed directory (rejecting root renames and symlink ancestor escapes).
+pub(crate) fn rename_jailed(
+    cap: &JailedDirCap,
+    from_rel: &str,
+    to_rel: &str,
+) -> Result<(), String> {
+    if !cap.writable {
+        return Err("Permission denied: directory capability is read-only".to_string());
+    }
+    let (_, from_path, from_root) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, from_rel, false)?;
+    if from_root {
+        return Err("Access denied: cannot rename directory capability root".to_string());
+    }
+    let (_, to_path, to_root) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, to_rel, false)?;
+    if to_root {
+        return Err("Access denied: cannot overwrite directory capability root".to_string());
+    }
+    fs::rename(&from_path, &to_path).map_err(|err| {
+        format!(
+            "Unable to rename '{}' to '{}': {}",
+            from_rel, to_rel, err
+        )
+    })
+}
+
+/// Searches the current process `PATH` for an executable file named `program`,
+/// returning its full path if found (pure safe Rust, zero subprocess forks).
+pub fn os_which(program: &str) -> Option<String> {
+    if program.is_empty() || program.contains('\0') {
+        return None;
+    }
+    let is_executable = |p: &Path| -> bool {
+        let Ok(meta) = fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o111) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    if program.contains('/') || program.contains('\\') {
+        let p = Path::new(program);
+        return is_executable(p).then(|| p.to_string_lossy().into_owned());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(program);
+        if is_executable(&cand) {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Checks whether `:stdin`, `:stdout`, or `:stderr` is attached to an
+/// interactive terminal using Rust's safe `std::io::IsTerminal`.
+pub fn is_stream_tty(stream: &str) -> Result<bool, String> {
+    use std::io::IsTerminal;
+    match stream {
+        "stdin" => Ok(io::stdin().is_terminal()),
+        "stdout" => Ok(io::stdout().is_terminal()),
+        "stderr" => Ok(io::stderr().is_terminal()),
+        other => Err(format!(
+            "`Is-Tty` expects `:stdin`, `:stdout`, or `:stderr`, found `{}`",
+            other
+        )),
     }
 }
 

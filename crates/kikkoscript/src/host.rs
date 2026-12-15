@@ -55,7 +55,9 @@ use crate::{
     compiler::{
         compile_ast, compile_ast_checked_with_globals_and_effects, syntax::Syntax,
     },
-    kernel::{ClockMonotonic, ClockNow, OsUid, OsUidInfo, OsUmask, Random, ReadEnv},
+    kernel::{
+        ClockMonotonic, ClockNow, Exit, IsTty, OsArgs, OsUid, OsUidInfo, OsUmask, Random, ReadEnv,
+    },
     prelude::{build_module_ast_with_full_options, build_source_ast_with_full_options},
     vm::{
         fiber::{Fiber, ResumeSignal, Step, DEFAULT_MAX_FRAMES},
@@ -70,11 +72,15 @@ pub use crate::host_os::{
 #[cfg(feature = "std")]
 use crate::{
     host_os,
+    host_term::{PosixTermDriver, TermDriver},
     kernel::{
-        self, CsprngBytes, DirChmod, DirList, DirLstat, DirMkdir, DirReadBytes, DirReadFile,
-        DirRemove, DirWriteBytes, Exec, ExecProc, ExecShell, FsLstat, FsMktempDir, FsStat,
-        MktempDirResult, ParMap, ProcError, ProcOutput, ReadBytes, ReadFile, TcpClose, TcpOpen,
-        TcpTryRead, TcpWrite,
+        self, ClockSleep, CsprngBytes, DirChmod, DirList, DirLstat, DirMkdir, DirMkdirAll,
+        DirPathQuery, DirReadBytes, DirReadFile, DirReadlink, DirRemove, DirRemoveAll, DirRename,
+        DirSymlink, DirWriteBytes, Exec, ExecInteractive, ExecProc, ExecShell, Flush, FsLstat,
+        FsMktempDir, FsStat, MktempDirResult, OsCwd, OsPid, OsWhich, ParMap, ProcError, ProcOutput,
+        ReadBytes, ReadFile, ReadLine, ReadStdin, ReadStdinBytes, TcpClose, TcpOpen, TcpTryRead,
+        TcpWrite, TermEnterAlt, TermEnterRaw, TermEvent, TermExitAlt, TermExitRaw, TermHideCursor,
+        TermReadEvent, TermShowCursor, TermSize, TermWrite, WriteErr,
     },
 };
 
@@ -112,6 +118,9 @@ pub enum HostError {
         expected: Vec<String>,
         actual: Vec<String>,
     },
+    /// Script cleanly terminated via `Exit` (`std.io.exit`) after unwinding all
+    /// active lexical `defer` cleanups in LIFO order.
+    Exit(i32),
 }
 
 /// Pre-compiled immutable bytecode paired with the exact sorted host global
@@ -396,6 +405,7 @@ impl fmt::Display for HostError {
                 "Host bytecode global mismatch: compiled with globals {:?} but host provides {:?}",
                 expected, actual
             ),
+            HostError::Exit(code) => write!(f, "Process exited with status {}", code),
         }
     }
 }
@@ -409,7 +419,8 @@ impl Error for HostError {
             HostError::Io(err) => Some(err),
             HostError::TypeMismatch { .. }
             | HostError::ReplayDivergence(_)
-            | HostError::GlobalMismatch { .. } => None,
+            | HostError::GlobalMismatch { .. }
+            | HostError::Exit(_) => None,
         }
     }
 }
@@ -650,13 +661,163 @@ fn exec_proc_with_policy(
     } else {
         apply_exec_env(&mut c, &policy.env, false);
     }
+    const MAX_GUEST_PROC_TIMEOUT_MS: u64 = 600_000;
+    let effective_timeout = match req.timeout_ms {
+        Some(ms) if ms <= 0 => {
+            return Err(ProcError::Denied(
+                "Exec-Proc timeout-ms must be positive".to_string(),
+            ));
+        }
+        Some(ms) => {
+            let guest_dur =
+                std::time::Duration::from_millis((ms as u64).min(MAX_GUEST_PROC_TIMEOUT_MS));
+            Some(match policy.timeout {
+                Some(host_max) => host_max.min(guest_dur),
+                None => guest_dur,
+            })
+        }
+        None => policy.timeout,
+    };
     crate::kernel::run_proc_bounded_with_timeout(
         &mut c,
         &format!("Exec-Proc `{}`", prog),
         req.stdin.0.as_slice(),
         SANDBOX_MAX_READ_BYTES,
-        policy.timeout,
+        effective_timeout,
     )
+}
+
+#[cfg(feature = "std")]
+fn exec_interactive_with_policy(
+    req: ExecInteractive,
+    allowlist: Option<&BTreeSet<String>>,
+    policy: &ExecPolicy,
+) -> Result<i64, ProcError> {
+    use std::process::{Command, Stdio};
+
+    let Some((prog, args)) = req.argv.split_first() else {
+        return Err(ProcError::Denied(
+            "Exec-Interactive expects a non-empty argv list `[program, ...]`".to_string(),
+        ));
+    };
+    if req.argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
+        return Err(ProcError::Denied(
+            "Exec-Interactive argv contains NUL byte".to_string(),
+        ));
+    }
+    if let Some(allow) = allowlist {
+        if !allow.contains(prog) {
+            return Err(ProcError::Denied(format!(
+                "Exec-Interactive access denied: program '{}' is not in allowlist",
+                prog
+            )));
+        }
+    }
+    let mut c = Command::new(prog);
+    c.args(args);
+    if let Some(ref cwd) = req.cwd {
+        if cwd.bytes().any(|b| b == 0) {
+            return Err(ProcError::Denied(
+                "Exec-Interactive cwd contains NUL byte".to_string(),
+            ));
+        }
+        let cwd_path = Path::new(cwd);
+        let lmeta = match fs::symlink_metadata(cwd_path) {
+            Ok(m) => m,
+            Err(err) => {
+                return Err(ProcError::SpawnFailed(format!(
+                    "Exec-Interactive cwd '{}' unavailable: {}",
+                    cwd, err
+                )));
+            }
+        };
+        if lmeta.file_type().is_symlink() {
+            return Err(ProcError::Denied(format!(
+                "Exec-Interactive cwd '{}' cannot be a symlink",
+                cwd
+            )));
+        }
+        if !lmeta.file_type().is_dir() {
+            return Err(ProcError::SpawnFailed(format!(
+                "Exec-Interactive cwd '{}' is not a directory",
+                cwd
+            )));
+        }
+        let canon_cwd = fs::canonicalize(cwd_path).map_err(|err| {
+            ProcError::SpawnFailed(format!(
+                "Exec-Interactive cwd '{}' unavailable: {}",
+                cwd, err
+            ))
+        })?;
+        if let Some(ref roots) = policy.allowed_cwd_roots {
+            let permitted = roots.iter().any(|root| {
+                fs::canonicalize(root)
+                    .map(|canon_root| canon_cwd.starts_with(&canon_root))
+                    .unwrap_or(false)
+            });
+            if !permitted {
+                return Err(ProcError::Denied(format!(
+                    "Exec-Interactive cwd '{}' is outside allowed working directory roots",
+                    cwd
+                )));
+            }
+        }
+        c.current_dir(&canon_cwd);
+    }
+    if let Some(ref explicit_env) = req.env {
+        match &policy.env {
+            ExecEnvPolicy::ExplicitMap(_) => {
+                return Err(ProcError::Denied(
+                    "Exec-Interactive script env overrides are forbidden when host locks an explicit env map"
+                        .to_string(),
+                ));
+            }
+            ExecEnvPolicy::AllowKeys(allowed) => {
+                for k in explicit_env.keys() {
+                    if !allowed.contains(k) {
+                        return Err(ProcError::Denied(format!(
+                            "Exec-Interactive env key '{}' is not in host allowlist",
+                            k
+                        )));
+                    }
+                }
+            }
+            ExecEnvPolicy::Clear | ExecEnvPolicy::Inherit => {}
+        }
+        for (k, v) in explicit_env {
+            if k.is_empty()
+                || k.contains('=')
+                || k.bytes().any(|b| b == 0)
+                || v.bytes().any(|b| b == 0)
+            {
+                return Err(ProcError::Denied(format!(
+                    "Exec-Interactive env entry '{}' is invalid",
+                    k
+                )));
+            }
+            if is_forbidden_exec_env_key(k) {
+                return Err(ProcError::Denied(format!(
+                    "Exec-Interactive env key '{}' is forbidden by security policy",
+                    k
+                )));
+            }
+        }
+        c.env_clear();
+        for (k, v) in explicit_env {
+            c.env(k, v);
+        }
+    } else {
+        apply_exec_env(&mut c, &policy.env, false);
+    }
+    let status = c
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|err| {
+            ProcError::SpawnFailed(format!("Exec-Interactive `{}` failed to spawn: {}", prog, err))
+        })?;
+    Ok(status.code().unwrap_or(-1) as i64)
 }
 
 #[cfg(feature = "std")]
@@ -731,6 +892,28 @@ impl core::fmt::Display for Edition {
     }
 }
 
+#[cfg(feature = "std")]
+struct HostStreams<'a> {
+    stdout_writer: Option<&'a mut dyn io::Write>,
+    stderr_writer: Option<&'a mut dyn io::Write>,
+    stdin_reader: Option<&'a mut dyn io::BufRead>,
+    stdin_max_bytes: usize,
+    term_driver: Option<Box<dyn TermDriver + 'a>>,
+}
+
+#[cfg(feature = "std")]
+impl<'a> Default for HostStreams<'a> {
+    fn default() -> Self {
+        Self {
+            stdout_writer: None,
+            stderr_writer: None,
+            stdin_reader: None,
+            stdin_max_bytes: SANDBOX_MAX_READ_BYTES,
+            term_driver: None,
+        }
+    }
+}
+
 /// Capability-based KikkoScript embedding host and sandbox.
 pub struct Host<'a> {
     edition: Edition,
@@ -738,6 +921,10 @@ pub struct Host<'a> {
     typecheck: bool,
     strict_effects: bool,
     io_registered: bool,
+    stderr_registered: bool,
+    stdin_registered: bool,
+    term_registered: bool,
+    exit_registered: bool,
     allow_macros: bool,
     max_frames: usize,
     step_budget: Option<usize>,
@@ -748,6 +935,8 @@ pub struct Host<'a> {
     par_policy: Arc<std::sync::Mutex<ParPolicy>>,
     #[cfg(feature = "std")]
     exec_policy: Arc<std::sync::Mutex<ExecPolicy>>,
+    #[cfg(feature = "std")]
+    streams: Option<Box<HostStreams<'a>>>,
     /// Native host functions, values, `UserData`, and `HostModule`s bound in
     /// lexical scope for every compiled script (sorted deterministically).
     globals: BTreeMap<String, Data>,
@@ -760,7 +949,7 @@ pub struct Host<'a> {
     effect_sigs: BTreeMap<String, (Ty, Ty)>,
     /// O(1) direct dispatch table for typed `#[derive(Effect)]` handlers.
     named_effect_handlers: HashMap<&'static str, EffectHandler<'a>>,
-    /// Fallback handlers covering multiple effects (e.g. `with_io`).
+    /// Fallback handlers covering multiple effects.
     fallback_effect_handlers: Vec<EffectHandler<'a>>,
     condition_handlers: Vec<ConditionHandler<'a>>,
     warning_handler: Option<WarningHandler<'a>>,
@@ -783,6 +972,10 @@ impl<'a> Host<'a> {
             typecheck: true,
             strict_effects: false,
             io_registered: false,
+            stderr_registered: false,
+            stdin_registered: false,
+            term_registered: false,
+            exit_registered: false,
             allow_macros: true,
             max_frames: DEFAULT_MAX_FRAMES,
             step_budget: None,
@@ -793,6 +986,8 @@ impl<'a> Host<'a> {
             par_policy: Arc::new(std::sync::Mutex::new(ParPolicy::default())),
             #[cfg(feature = "std")]
             exec_policy: Arc::new(std::sync::Mutex::new(ExecPolicy::default())),
+            #[cfg(feature = "std")]
+            streams: None,
             globals: BTreeMap::new(),
             global_tys: BTreeMap::new(),
             effect_sigs: BTreeMap::new(),
@@ -801,6 +996,12 @@ impl<'a> Host<'a> {
             condition_handlers: Vec::new(),
             warning_handler: None,
         }
+    }
+
+    #[cfg(feature = "std")]
+    fn streams_mut(&mut self) -> &mut HostStreams<'a> {
+        self.streams
+            .get_or_insert_with(|| Box::new(HostStreams::default()))
     }
 
     /// Creates a resource-bounded [`Host`] suitable for running untrusted or
@@ -857,6 +1058,35 @@ impl<'a> Host<'a> {
         if self.io_registered {
             out.insert("Show".to_string());
             out.insert("Write".to_string());
+            out.insert("Flush".to_string());
+            out.insert("Exit".to_string());
+        }
+        if self.stderr_registered {
+            out.insert("Write-Err".to_string());
+            out.insert("Flush".to_string());
+        }
+        if self.stdin_registered {
+            out.insert("Read-Line".to_string());
+            out.insert("Read-Stdin".to_string());
+            out.insert("Read-Stdin-Bytes".to_string());
+        }
+        if self.term_registered {
+            for name in [
+                "Term-Enter-Raw",
+                "Term-Exit-Raw",
+                "Term-Enter-Alt",
+                "Term-Exit-Alt",
+                "Term-Hide-Cursor",
+                "Term-Show-Cursor",
+                "Term-Size",
+                "Term-Write",
+                "Term-Read-Event",
+            ] {
+                out.insert(name.to_string());
+            }
+        }
+        if self.exit_registered {
+            out.insert("Exit".to_string());
         }
         out
     }
@@ -1091,11 +1321,12 @@ impl<'a> Host<'a> {
         self
     }
 
-    /// Grants the standard kernel IO effects (`Write`, `Show`, `Choice`),
-    /// routing `Write` payloads into `writer`.
+    /// Grants the standard kernel IO effects (`Write`, `Show`, `Choice`,
+    /// `Flush`), routing `Write` payloads into `writer`.
     #[cfg(feature = "std")]
     pub fn with_io(mut self, writer: &'a mut dyn io::Write) -> Self {
         self.io_registered = true;
+        self.streams_mut().stdout_writer = Some(writer);
         self.effect_sigs
             .insert(String::from("Write"), (Data::ty(), Ty::Unit));
         self.effect_sigs
@@ -1104,15 +1335,168 @@ impl<'a> Host<'a> {
             String::from("Choice"),
             (crate::kernel::Choice::ty(), Data::ty()),
         );
-        self.fallback_effect_handlers.push(Box::new(move |effect| {
-            // Leave warnings to `warning_handler` so host warning hooks work
-            // even when `with_io` is installed.
-            if effect.is_warning() {
-                return None;
-            }
-            kernel::handle_io(effect, writer).map(|res| res.map(ResumeSignal::Value))
-        }));
         self
+    }
+
+    /// Grants standard error output (`Write-Err`) and `Flush` routing into
+    /// `writer` (bounded per write by `MAX_EXEC_OUTPUT_BYTES`).
+    #[cfg(feature = "std")]
+    pub fn with_stderr(mut self, writer: &'a mut dyn io::Write) -> Self {
+        self.stderr_registered = true;
+        self.streams_mut().stderr_writer = Some(writer);
+        self
+    }
+
+    /// Grants bounded standard input reading (`Read-Line`, `Read-Stdin`,
+    /// `Read-Stdin-Bytes`), capped at [`SANDBOX_MAX_READ_BYTES`] bytes per read.
+    #[cfg(feature = "std")]
+    pub fn with_stdin(self, reader: &'a mut dyn io::BufRead) -> Self {
+        self.with_stdin_max_bytes(reader, SANDBOX_MAX_READ_BYTES)
+    }
+
+    /// Like [`Host::with_stdin`], with an explicit per-read byte cap.
+    #[cfg(feature = "std")]
+    pub fn with_stdin_max_bytes(
+        mut self,
+        reader: &'a mut dyn io::BufRead,
+        max_bytes: usize,
+    ) -> Self {
+        self.stdin_registered = true;
+        let s = self.streams_mut();
+        s.stdin_reader = Some(reader);
+        s.stdin_max_bytes = max_bytes;
+        self
+    }
+
+    /// Explicitly marks `Exit` as an allowed top-level effect when
+    /// `with_strict_effects(true)` is enabled.
+    pub fn with_exit(mut self) -> Self {
+        self.exit_registered = true;
+        self
+    }
+
+    /// Grants the script argument vector (`Os-Args`, backing `std.os.args` and
+    /// `std.cli.parse-env-args`). Works in both `std` and `#![no_std]` hosts.
+    pub fn with_args<I, S>(self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let argv: Vec<String> = args.into_iter().map(Into::into).collect();
+        self.on_builtin_effect::<OsArgs, Vec<String>, _>(
+            crate::common::effect::OS_ARGS_EFFECT_ID,
+            move |OsArgs(())| Ok(argv.clone()),
+        )
+    }
+
+    /// Grants deterministic `Is-Tty` responses (`:stdin`, `:stdout`, `:stderr`)
+    /// for offline CLI/TUI testing (works in both `std` and `#![no_std]`).
+    pub fn with_is_tty(self, stdin: bool, stdout: bool, stderr: bool) -> Self {
+        self.on_builtin_effect::<IsTty, bool, _>(
+            crate::common::effect::IS_TTY_EFFECT_ID,
+            move |IsTty(stream)| match stream {
+                Data::Keyword(ref k) if k.as_str() == "stdin" => Ok(stdin),
+                Data::Keyword(ref k) if k.as_str() == "stdout" => Ok(stdout),
+                Data::Keyword(ref k) if k.as_str() == "stderr" => Ok(stderr),
+                other => Err(format!(
+                    "Is-Tty expects `:stdin`, `:stdout`, or `:stderr`, found `{}`",
+                    other.format_preview(64)
+                )),
+            },
+        )
+    }
+
+    /// Grants live TTY detection (`Is-Tty`) using `std::io::IsTerminal`.
+    #[cfg(feature = "std")]
+    pub fn with_real_tty(self) -> Self {
+        self.on_builtin_effect::<IsTty, bool, _>(
+            crate::common::effect::IS_TTY_EFFECT_ID,
+            |IsTty(stream)| match stream {
+                Data::Keyword(ref k) => host_os::is_stream_tty(k.as_str()),
+                other => Err(format!(
+                    "Is-Tty expects `:stdin`, `:stdout`, or `:stderr`, found `{}`",
+                    other.format_preview(64)
+                )),
+            },
+        )
+    }
+
+    /// Grants capability-gated bounded wall-clock sleep (`Clock-Sleep`), capped
+    /// at 60,000 ms (60 seconds) per call.
+    #[cfg(feature = "std")]
+    pub fn with_clock_sleep(self) -> Self {
+        self.with_clock_sleep_max_ms(60_000)
+    }
+
+    /// Like [`Host::with_clock_sleep`], with an explicit per-call maximum sleep
+    /// duration in milliseconds.
+    #[cfg(feature = "std")]
+    pub fn with_clock_sleep_max_ms(self, max_ms: u64) -> Self {
+        self.on_builtin_effect::<ClockSleep, (), _>(
+            crate::common::effect::CLOCK_SLEEP_EFFECT_ID,
+            move |ClockSleep(ms)| {
+                if ms <= 0 {
+                    return Ok(());
+                }
+                let req = ms as u64;
+                if req > max_ms {
+                    return Err(format!(
+                        "Clock-Sleep duration {} ms exceeds host maximum of {} ms",
+                        req, max_ms
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(req));
+                Ok(())
+            },
+        )
+    }
+
+    /// Grants process ID inspection (`Os-Pid`, backing `std.os.pid`).
+    #[cfg(feature = "std")]
+    pub fn with_os_pid(self) -> Self {
+        self.on_builtin_effect::<OsPid, i64, _>(
+            crate::common::effect::OS_PID_EFFECT_ID,
+            |OsPid(())| Ok(std::process::id() as i64),
+        )
+    }
+
+    /// Grants current working directory queries (`Os-Cwd`, backing `std.os.cwd`).
+    #[cfg(feature = "std")]
+    pub fn with_os_cwd(self) -> Self {
+        self.on_builtin_effect::<OsCwd, Result<String, String>, _>(
+            crate::common::effect::OS_CWD_EFFECT_ID,
+            |OsCwd(())| {
+                Ok(std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .map_err(|e| format!("Os-Cwd error: {}", e)))
+            },
+        )
+    }
+
+    /// Grants `PATH` executable lookups (`Os-Which`, backing `std.os.which`).
+    #[cfg(feature = "std")]
+    pub fn with_os_which(self) -> Self {
+        self.on_builtin_effect::<OsWhich, Option<String>, _>(
+            crate::common::effect::OS_WHICH_EFFECT_ID,
+            |OsWhich(prog)| Ok(host_os::os_which(&prog)),
+        )
+    }
+
+    /// Grants terminal/TUI capabilities (`Term-*`, backing `std.term`) using an
+    /// explicit [`TermDriver`] backend (such as [`MockTermDriver`](crate::MockTermDriver)
+    /// for headless deterministic testing or [`PosixTermDriver`] for real TTYs).
+    #[cfg(feature = "std")]
+    pub fn with_term_driver(mut self, driver: Box<dyn TermDriver + 'a>) -> Self {
+        self.term_registered = true;
+        self.streams_mut().term_driver = Some(driver);
+        self
+    }
+
+    /// Grants live POSIX terminal/TUI capabilities (`Term-*`, backing `std.term`)
+    /// via the zero-dependency safe-Rust [`PosixTermDriver`].
+    #[cfg(feature = "std")]
+    pub fn with_posix_term(self) -> Self {
+        self.with_term_driver(Box::new(PosixTermDriver::new()))
     }
 
     /// Grants a deterministic seedable `Random` host capability (`effect Random`;
@@ -1338,6 +1722,73 @@ impl<'a> Host<'a> {
                     Err(e) => return Ok(Err(e)),
                 };
                 Ok(host_os::remove_jailed(cap, &path))
+            },
+        )
+        .on_builtin_effect::<DirPathQuery, Result<String, String>, _>(
+            eff_ids::DIR_PATH_QUERY_EFFECT_ID,
+            |DirPathQuery(dir)| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                match fs::canonicalize(&cap.root) {
+                    Ok(p) => Ok(Ok(p.to_string_lossy().into_owned())),
+                    Err(_) => Ok(Ok(cap.root.to_string_lossy().into_owned())),
+                }
+            },
+        )
+        .on_builtin_effect::<DirMkdirAll, Result<(), String>, _>(
+            eff_ids::DIR_MKDIR_ALL_EFFECT_ID,
+            |DirMkdirAll { dir, path, mode }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::mkdir_all_jailed(cap, &path, mode))
+            },
+        )
+        .on_builtin_effect::<DirRemoveAll, Result<(), String>, _>(
+            eff_ids::DIR_REMOVE_ALL_EFFECT_ID,
+            |DirRemoveAll { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::remove_all_jailed(cap, &path))
+            },
+        )
+        .on_builtin_effect::<DirSymlink, Result<(), String>, _>(
+            eff_ids::DIR_SYMLINK_EFFECT_ID,
+            |DirSymlink {
+                 dir,
+                 target,
+                 link_path,
+             }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::symlink_jailed(cap, &target, &link_path))
+            },
+        )
+        .on_builtin_effect::<DirReadlink, Result<String, String>, _>(
+            eff_ids::DIR_READLINK_EFFECT_ID,
+            |DirReadlink { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::readlink_jailed(cap, &path))
+            },
+        )
+        .on_builtin_effect::<DirRename, Result<(), String>, _>(
+            eff_ids::DIR_RENAME_EFFECT_ID,
+            |DirRename { dir, from, to }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::rename_jailed(cap, &from, &to))
             },
         )
     }
@@ -1843,6 +2294,7 @@ impl<'a> Host<'a> {
         let pol_shell = Arc::clone(&self.exec_policy);
         let pol_exec = Arc::clone(&self.exec_policy);
         let pol_proc = Arc::clone(&self.exec_policy);
+        let pol_inter = Arc::clone(&self.exec_policy);
 
         self.on_effect::<ExecShell, String, _>(move |ExecShell(cmd)| {
             let policy = pol_shell.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1878,14 +2330,23 @@ impl<'a> Host<'a> {
                 Ok(exec_proc_with_policy(req, None, &policy))
             },
         )
+        .on_builtin_effect::<ExecInteractive, Result<i64, ProcError>, _>(
+            crate::common::effect::EXEC_INTERACTIVE_EFFECT_ID,
+            move |req| {
+                let policy = pol_inter.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                Ok(exec_interactive_with_policy(req, None, &policy))
+            },
+        )
     }
 
-    /// Grants structured shell-free subprocess execution (`Exec` and
-    /// `Exec-Proc`) strictly restricted to executable names in
-    /// `allowed_programs` (zero `/bin/sh -c`; `Exec-Shell` remains forbidden).
+    /// Grants structured shell-free subprocess execution (`Exec`,
+    /// `Exec-Proc`, and `Exec-Interactive`) strictly restricted to executable
+    /// names in `allowed_programs` (zero `/bin/sh -c`; `Exec-Shell` remains
+    /// forbidden).
     ///
-    /// For both `Exec` and `Exec-Proc`, environments are cleared (`env_clear`)
-    /// by default so ambient host secrets are never inherited accidentally.
+    /// For `Exec`, `Exec-Proc`, and `Exec-Interactive`, environments are
+    /// cleared (`env_clear`) by default so ambient host secrets are never
+    /// inherited accidentally.
     #[cfg(feature = "std")]
     pub fn with_exec_allowlist<I, S>(self, allowed_programs: I) -> Self
     where
@@ -1896,8 +2357,10 @@ impl<'a> Host<'a> {
 
         let allow: BTreeSet<String> = allowed_programs.into_iter().map(Into::into).collect();
         let allow_proc = allow.clone();
+        let allow_inter = allow.clone();
         let pol_exec = Arc::clone(&self.exec_policy);
         let pol_proc = Arc::clone(&self.exec_policy);
+        let pol_inter = Arc::clone(&self.exec_policy);
         self.on_effect::<Exec, String, _>(move |Exec(argv)| {
             let Some((prog, args)) = argv.split_first() else {
                 return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
@@ -1924,6 +2387,13 @@ impl<'a> Host<'a> {
             move |req| {
                 let policy = pol_proc.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 Ok(exec_proc_with_policy(req, Some(&allow_proc), &policy))
+            },
+        )
+        .on_builtin_effect::<ExecInteractive, Result<i64, ProcError>, _>(
+            crate::common::effect::EXEC_INTERACTIVE_EFFECT_ID,
+            move |req| {
+                let policy = pol_inter.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                Ok(exec_interactive_with_policy(req, Some(&allow_inter), &policy))
             },
         )
     }
@@ -2432,6 +2902,182 @@ impl<'a> Host<'a> {
         )
     }
 
+    #[cfg(feature = "std")]
+    #[inline(never)]
+    fn dispatch_builtin_stream_and_term(
+        &mut self,
+        effect: &mut RaisedEffect,
+    ) -> Option<Result<ResumeSignal, String>> {
+        use crate::common::effect as eff_ids;
+        use std::io::Read as _;
+
+        let streams = self.streams.as_deref_mut()?;
+
+        // Flush flushes every registered output stream atomically.
+        if effect.matches_builtin::<Flush>(eff_ids::FLUSH_EFFECT_ID).is_some()
+            && (streams.stdout_writer.is_some() || streams.stderr_writer.is_some())
+        {
+            if let Some(out) = streams.stdout_writer.as_deref_mut() {
+                if let Err(e) = out.flush() {
+                    return Some(Err(format!("Flush stdout error: {}", e)));
+                }
+            }
+            if let Some(err) = streams.stderr_writer.as_deref_mut() {
+                if let Err(e) = err.flush() {
+                    return Some(Err(format!("Flush stderr error: {}", e)));
+                }
+            }
+            return Some(Ok(ResumeSignal::Value(Data::Unit)));
+        }
+
+        // Write-Err routes bounded payloads to stderr.
+        if let Some(err_writer) = streams.stderr_writer.as_deref_mut() {
+            if let Some(WriteErr(data)) =
+                effect.matches_builtin::<WriteErr>(eff_ids::WRITE_ERR_EFFECT_ID)
+            {
+                let res = match data.format_bounded(crate::kernel::MAX_EXEC_OUTPUT_BYTES) {
+                    Ok(rendered) => err_writer
+                        .write_all(rendered.as_bytes())
+                        .map(|()| ResumeSignal::Value(Data::Unit))
+                        .map_err(|e| format!("Write-Err IO error: {}", e)),
+                    Err(()) => Err(format!(
+                        "Write-Err output exceeded maximum limit of {} bytes",
+                        crate::kernel::MAX_EXEC_OUTPUT_BYTES
+                    )),
+                };
+                return Some(res);
+            }
+        }
+
+        // Standard kernel IO (`Write`, `Show`, `Choice`).
+        if let Some(out_writer) = streams.stdout_writer.as_deref_mut() {
+            if !effect.is_warning() {
+                if let Some(res) = kernel::handle_io(effect, out_writer) {
+                    return Some(res.map(ResumeSignal::Value));
+                }
+            }
+        }
+
+        // Bounded stdin capabilities (`Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`).
+        if let Some(reader) = streams.stdin_reader.as_deref_mut() {
+            let max_bytes = streams.stdin_max_bytes;
+            if effect
+                .matches_builtin::<ReadLine>(eff_ids::READ_LINE_EFFECT_ID)
+                .is_some()
+            {
+                let res = read_bounded_line(reader, max_bytes)
+                    .map(|opt| ResumeSignal::Value(Option::<String>::serialize(opt)));
+                return Some(res);
+            }
+            if effect
+                .matches_builtin::<ReadStdin>(eff_ids::READ_STDIN_EFFECT_ID)
+                .is_some()
+            {
+                let mut buf = Vec::new();
+                let limit = max_bytes as u64;
+                let res = match reader.take(limit.saturating_add(1)).read_to_end(&mut buf) {
+                    Ok(_) if buf.len() as u64 > limit => Ok(Err(format!(
+                        "Read-Stdin exceeded maximum limit of {} bytes",
+                        max_bytes
+                    ))),
+                    Ok(_) => match String::from_utf8(buf) {
+                        Ok(text) => Ok(Ok(text)),
+                        Err(e) => Ok(Err(format!("Read-Stdin invalid UTF-8: {}", e))),
+                    },
+                    Err(e) => Ok(Err(format!("Read-Stdin IO error: {}", e))),
+                };
+                return Some(
+                    res.map(|r| ResumeSignal::Value(Result::<String, String>::serialize(r))),
+                );
+            }
+            if effect
+                .matches_builtin::<ReadStdinBytes>(eff_ids::READ_STDIN_BYTES_EFFECT_ID)
+                .is_some()
+            {
+                let mut buf = Vec::new();
+                let limit = max_bytes as u64;
+                let res = match reader.take(limit.saturating_add(1)).read_to_end(&mut buf) {
+                    Ok(_) if buf.len() as u64 > limit => Ok(Err(format!(
+                        "Read-Stdin-Bytes exceeded maximum limit of {} bytes",
+                        max_bytes
+                    ))),
+                    Ok(_) => Ok(Ok(crate::common::data::Bytes(buf))),
+                    Err(e) => Ok(Err(format!("Read-Stdin-Bytes IO error: {}", e))),
+                };
+                return Some(res.map(|r| {
+                    ResumeSignal::Value(Result::<crate::common::data::Bytes, String>::serialize(r))
+                }));
+            }
+        }
+
+        // Terminal driver effects (`Term-*`).
+        if let Some(driver) = streams.term_driver.as_deref_mut() {
+            if effect
+                .matches_builtin::<TermEnterRaw>(eff_ids::TERM_ENTER_RAW_EFFECT_ID)
+                .is_some()
+            {
+                return Some(driver.enter_raw().map(|()| ResumeSignal::Value(Data::Unit)));
+            }
+            if effect
+                .matches_builtin::<TermExitRaw>(eff_ids::TERM_EXIT_RAW_EFFECT_ID)
+                .is_some()
+            {
+                return Some(driver.exit_raw().map(|()| ResumeSignal::Value(Data::Unit)));
+            }
+            if effect
+                .matches_builtin::<TermEnterAlt>(eff_ids::TERM_ENTER_ALT_EFFECT_ID)
+                .is_some()
+            {
+                return Some(driver.enter_alt().map(|()| ResumeSignal::Value(Data::Unit)));
+            }
+            if effect
+                .matches_builtin::<TermExitAlt>(eff_ids::TERM_EXIT_ALT_EFFECT_ID)
+                .is_some()
+            {
+                return Some(driver.exit_alt().map(|()| ResumeSignal::Value(Data::Unit)));
+            }
+            if effect
+                .matches_builtin::<TermHideCursor>(eff_ids::TERM_HIDE_CURSOR_EFFECT_ID)
+                .is_some()
+            {
+                return Some(driver.hide_cursor().map(|()| ResumeSignal::Value(Data::Unit)));
+            }
+            if effect
+                .matches_builtin::<TermShowCursor>(eff_ids::TERM_SHOW_CURSOR_EFFECT_ID)
+                .is_some()
+            {
+                return Some(driver.show_cursor().map(|()| ResumeSignal::Value(Data::Unit)));
+            }
+            if effect
+                .matches_builtin::<TermSize>(eff_ids::TERM_SIZE_EFFECT_ID)
+                .is_some()
+            {
+                return Some(
+                    driver
+                        .size()
+                        .map(|sz| ResumeSignal::Value(<(i64, i64)>::serialize(sz))),
+                );
+            }
+            if let Some(TermWrite(frame)) =
+                effect.matches_builtin::<TermWrite>(eff_ids::TERM_WRITE_EFFECT_ID)
+            {
+                return Some(driver.write(&frame).map(|()| ResumeSignal::Value(Data::Unit)));
+            }
+            if let Some(TermReadEvent(timeout_ms)) =
+                effect.matches_builtin::<TermReadEvent>(eff_ids::TERM_READ_EVENT_EFFECT_ID)
+            {
+                return Some(
+                    driver
+                        .read_event(timeout_ms)
+                        .map(|ev| ResumeSignal::Value(TermEvent::serialize(ev))),
+                );
+            }
+        }
+
+        None
+    }
+
+    #[inline(never)]
     fn dispatch_sync_effect(
         &mut self,
         effect: &mut RaisedEffect,
@@ -2458,6 +3104,10 @@ impl<'a> Host<'a> {
                     return Some(res);
                 }
             }
+            #[cfg(feature = "std")]
+            if let Some(res) = self.dispatch_builtin_stream_and_term(effect) {
+                return Some(res);
+            }
             for handler in self.fallback_effect_handlers.iter_mut() {
                 if let Some(res) = handler(effect) {
                     return Some(res);
@@ -2467,22 +3117,22 @@ impl<'a> Host<'a> {
         }
     }
 
+    #[inline(never)]
     fn run_fiber_inner(
         &mut self,
         mut fiber: Fiber,
         mut record: Option<&mut EffectTrace>,
     ) -> Result<Data, HostError> {
-        let named_effect_handlers = &mut self.named_effect_handlers;
-        let fallback_effect_handlers = &mut self.fallback_effect_handlers;
-        let condition_handlers = &mut self.condition_handlers;
-        let warning_handler = &mut self.warning_handler;
-        #[cfg(feature = "std")]
-        let par_policy = Arc::clone(&self.par_policy);
-
+        let mut pending_exit: Option<i32> = None;
         let mut step = fiber.resume_signal(None)?;
         loop {
             match step {
-                Step::Done(val) => return Ok(val),
+                Step::Done(val) => {
+                    if let Some(code) = pending_exit {
+                        return Err(HostError::Exit(code));
+                    }
+                    return Ok(val);
+                }
                 Step::Effect(mut effect) => {
                     let meta = record.as_ref().map(|_| {
                         (
@@ -2500,7 +3150,7 @@ impl<'a> Host<'a> {
                     let is_par_map = effect.id() == crate::common::effect::PAR_MAP_EFFECT_ID;
                     #[cfg(feature = "std")]
                     if is_par_map {
-                        if let Ok(mut p) = par_policy.lock() {
+                        if let Ok(mut p) = self.par_policy.lock() {
                             p.active_step_budget = Some(fiber.remaining_step_budget());
                             p.active_memory_budget = Some(fiber.remaining_memory_budget());
                             p.consumed_steps = 0;
@@ -2509,49 +3159,21 @@ impl<'a> Host<'a> {
                         }
                     }
 
-                    let outcome = if effect.is_warning() {
-                        if let Some(handler) = warning_handler.as_mut() {
-                            Some(handler(&mut effect))
-                        } else {
-                            Some(Ok(ResumeSignal::Value(Data::Unit)))
-                        }
-                    } else if effect.is_condition() {
-                        let mut handled = None;
-                        for handler in condition_handlers.iter_mut() {
-                            if let Some(res) = handler(&mut effect) {
-                                handled = Some(res);
-                                break;
-                            }
-                        }
-                        handled
-                    } else {
-                        let mut handled = None;
-                        if let Some(handler) = named_effect_handlers.get_mut(effect.name()) {
-                            handled = handler(&mut effect);
-                        }
-                        if handled.is_none() {
-                            for handler in fallback_effect_handlers.iter_mut() {
-                                if let Some(res) = handler(&mut effect) {
-                                    handled = Some(res);
-                                    break;
-                                }
-                            }
-                        }
-                        handled
-                    };
+                    let outcome = self.dispatch_sync_effect(&mut effect, true);
 
                     #[cfg(feature = "std")]
                     let par_failure_kind: Option<&'static str> = if is_par_map {
-                        let (used_steps, used_bytes, kind) = if let Ok(mut p) = par_policy.lock() {
-                            p.active_step_budget = None;
-                            p.active_memory_budget = None;
-                            let s = core::mem::take(&mut p.consumed_steps);
-                            let b = core::mem::take(&mut p.consumed_bytes);
-                            let k = p.failure_kind.take();
-                            (s, b, k)
-                        } else {
-                            (0, 0, None)
-                        };
+                        let (used_steps, used_bytes, kind) =
+                            if let Ok(mut p) = self.par_policy.lock() {
+                                p.active_step_budget = None;
+                                p.active_memory_budget = None;
+                                let s = core::mem::take(&mut p.consumed_steps);
+                                let b = core::mem::take(&mut p.consumed_bytes);
+                                let k = p.failure_kind.take();
+                                (s, b, k)
+                            } else {
+                                (0, 0, None)
+                            };
                         fiber.debit_parent_budgets(used_steps, used_bytes);
                         kind
                     } else {
@@ -2559,6 +3181,29 @@ impl<'a> Host<'a> {
                     };
                     #[cfg(not(feature = "std"))]
                     let par_failure_kind: Option<&'static str> = None;
+
+                    if outcome.is_none()
+                        && (effect.id() == crate::common::effect::EXIT_EFFECT_ID
+                            || effect.name() == "Exit")
+                    {
+                        if let Some(Exit(raw_code)) = effect.matches::<Exit>() {
+                            pending_exit.get_or_insert_with(|| normalize_exit_code(raw_code));
+                            step = fiber.exit_with_defers(Data::Unit)?;
+                            continue;
+                        } else {
+                            let spans = vec![fiber
+                                .closure
+                                .lambda
+                                .index_span(fiber.ip.saturating_sub(1))];
+                            let trace = Trace::error(
+                                "Effect",
+                                "Exit expects an Int exit code",
+                                spans,
+                            );
+                            step = fiber.abort_with_defers(trace)?;
+                            continue;
+                        }
+                    }
 
                     if let (
                         Some(trace),
@@ -2633,10 +3278,16 @@ impl<'a> Host<'a> {
         Fut: Future<Output = Option<Result<ResumeSignal, String>>>,
     {
         let mut fiber = self.build_fiber(closure, true)?;
+        let mut pending_exit: Option<i32> = None;
         let mut step = fiber.resume_signal(None)?;
         loop {
             match step {
-                Step::Done(val) => return Ok(val),
+                Step::Done(val) => {
+                    if let Some(code) = pending_exit {
+                        return Err(HostError::Exit(code));
+                    }
+                    return Ok(val);
+                }
                 Step::Effect(mut effect) => {
                     #[cfg(feature = "std")]
                     let is_par_map = effect.id() == crate::common::effect::PAR_MAP_EFFECT_ID;
@@ -2678,6 +3329,25 @@ impl<'a> Host<'a> {
                         Some(res) => Some(res),
                         None => async_handler(effect.clone()).await,
                     };
+                    if outcome.is_none()
+                        && (effect.id() == crate::common::effect::EXIT_EFFECT_ID
+                            || effect.name() == "Exit")
+                    {
+                        if let Some(Exit(raw_code)) = effect.matches::<Exit>() {
+                            pending_exit.get_or_insert_with(|| normalize_exit_code(raw_code));
+                            step = fiber.exit_with_defers(Data::Unit)?;
+                            continue;
+                        } else {
+                            let span = fiber.closure.lambda.index_span(fiber.ip.saturating_sub(1));
+                            let trace = Trace::error(
+                                "Effect",
+                                "Exit expects an Int exit code",
+                                vec![span],
+                            );
+                            step = fiber.abort_with_defers(trace)?;
+                            continue;
+                        }
+                    }
                     match outcome {
                         Some(Ok(signal)) => {
                             step = fiber.resume_signal(Some(signal))?;
@@ -2935,6 +3605,63 @@ impl<'a> Host<'a> {
         let data = self.eval_module_dir(dir)?;
         deserialize_as::<T>(data)
     }
+}
+
+fn normalize_exit_code(code: i64) -> i32 {
+    if code == 0 {
+        0
+    } else if (1..=255).contains(&code) {
+        code as i32
+    } else {
+        1
+    }
+}
+
+#[cfg(feature = "std")]
+fn read_bounded_line(
+    reader: &mut dyn io::BufRead,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Read-Line IO error: {}", e)),
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(nl) > max_bytes {
+                return Err(format!(
+                    "Read-Line exceeded maximum limit of {} bytes",
+                    max_bytes
+                ));
+            }
+            buf.extend_from_slice(&available[..nl]);
+            reader.consume(nl + 1);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(format!(
+                "Read-Line exceeded maximum limit of {} bytes",
+                max_bytes
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| format!("Read-Line invalid UTF-8: {}", e))
 }
 
 fn deserialize_as<T: Inject>(data: Data) -> Result<T, HostError> {

@@ -273,6 +273,10 @@ impl Session {
                 grammar: rec.contains_key("grammar"),
                 map: rec.contains_key("map"),
                 supervisor: rec.contains_key("supervisor"),
+                io: rec.contains_key("io"),
+                cli: rec.contains_key("cli"),
+                term: rec.contains_key("term"),
+                path: rec.contains_key("path"),
             },
             _ => StdNeeds::default(),
         }

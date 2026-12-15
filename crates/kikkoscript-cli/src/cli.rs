@@ -85,7 +85,7 @@ pub struct RunOpts {
     pub path: PathBuf,
     /// Run inside a resource-bounded sandbox (step/frame/memory caps, no shell, no user macros)
     pub sandbox: bool,
-    /// Explicitly grant `Exec-Shell` (`qx`/`qqx`), `Exec`, and `Exec-Proc` subprocess execution
+    /// Explicitly grant `Exec-Shell` (`qx`/`qqx`), `Exec`, `Exec-Proc`, and `Exec-Interactive`
     pub allow_shell: bool,
     /// Refuse to execute when running as UID 0 or EUID 0
     pub forbid_root: bool,
@@ -93,7 +93,7 @@ pub struct RunOpts {
     pub forbid_shell: bool,
     /// Explicitly forbid TCP network effects and offline-lock package dependency resolution
     pub forbid_net: bool,
-    /// Allowlisted executables for shell-free `Exec-Proc` / `Exec` (leaves `Exec-Shell` forbidden)
+    /// Allowlisted executables for shell-free `Exec-Proc` / `Exec-Interactive` / `Exec` (leaves `Exec-Shell` forbidden)
     pub allow_exec: Vec<String>,
     /// Jailed read-only directory capabilities (`--ro-dir [NAME=]PATH`)
     pub ro_dirs: Vec<(Option<String>, PathBuf)>,
@@ -105,6 +105,34 @@ pub struct RunOpts {
     pub allow_uid: bool,
     /// Explicitly grant atomic `0o700` `Fs-Mktemp-Dir` strictly confined under this base directory
     pub allow_mktemp: Option<PathBuf>,
+    /// Allowlisted environment variable names exposed via `Read-Env` (`--allow-env KEY[,KEY...]`)
+    pub allow_env: Vec<String>,
+    /// Explicitly grant wall-clock, monotonic clock, and bounded sleep (`Clock-Now`, `Clock-Monotonic`, `Clock-Sleep`)
+    pub allow_clock: bool,
+    /// Allowlisted outbound TCP `(host, port)` endpoints (`--allow-tcp HOST:PORT[,...]`)
+    pub allow_tcp: Vec<(String, u16)>,
+    /// Explicitly grant bounded stdin reading (`Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`)
+    pub allow_stdin: bool,
+    /// Explicitly grant POSIX terminal / TUI driver (`Term-*`)
+    pub allow_term: bool,
+    /// Explicitly grant process ID inspection (`Os-Pid`)
+    pub allow_pid: bool,
+    /// Explicitly grant current working directory lookup (`Os-Cwd`)
+    pub allow_cwd: bool,
+    /// Explicitly grant `PATH` executable lookup (`Os-Which`)
+    pub allow_which: bool,
+    /// Explicitly grant multi-core pure data parallelism (`Par-Map` / `std.par`)
+    pub allow_par: bool,
+    /// Optional worker thread cap for `std.par` (`--max-par-threads N`)
+    pub max_par_threads: Option<usize>,
+    /// Optional VM instruction step budget override (`--step-budget N`)
+    pub step_budget: Option<usize>,
+    /// Optional VM cumulative heap memory budget override in bytes (`--memory-budget N`)
+    pub memory_budget: Option<usize>,
+    /// Optional VM call-stack frame limit override (`--max-frames N`)
+    pub max_frames: Option<usize>,
+    /// Script arguments passed after `--` (exposed to scripts via `Os-Args` / `std.os.args` / `std.cli`)
+    pub script_args: Vec<String>,
 }
 
 impl Default for RunOpts {
@@ -122,6 +150,20 @@ impl Default for RunOpts {
             allow_csprng: false,
             allow_uid: false,
             allow_mktemp: None,
+            allow_env: Vec::new(),
+            allow_clock: false,
+            allow_tcp: Vec::new(),
+            allow_stdin: false,
+            allow_term: false,
+            allow_pid: false,
+            allow_cwd: false,
+            allow_which: false,
+            allow_par: false,
+            max_par_threads: None,
+            step_budget: None,
+            memory_budget: None,
+            max_frames: None,
+            script_args: Vec::new(),
         }
     }
 }
@@ -178,7 +220,7 @@ SUBCOMMANDS:
     fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
     doc [--output FILE] [PATH]               Generates Markdown docs from `;;;`/`;;;;` comments & signatures
     test [PATH]                              Runs tests & doctests (`.kk`, `;;;` docs, `.md`, or package)
-    run [RUN-OPTIONS] [PATH]                 Runs the specified `.kk` file or package (shell off by default)
+    run [RUN-OPTIONS] [PATH] [-- ARGS...]    Runs the specified `.kk` file or package (shell off by default)
     repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
     lsp                                      Starts the Language Server Protocol server on stdio
     debug-grammar [OPTS] FILE GRAMMAR RULE [INPUT]
@@ -186,16 +228,30 @@ SUBCOMMANDS:
 
 RUN OPTIONS (`kk run`):
     --sandbox                        Bounded steps/memory, no shell, no user macros
-    --allow-shell                    Grant `Exec-Shell` (`qx`/`qqx`), `Exec`, and `Exec-Proc`
+    --allow-shell                    Grant `Exec-Shell` (`qx`/`qqx`), `Exec`, `Exec-Proc`, `Exec-Interactive`
     --forbid-root                    Refuse execution when real or effective UID is 0
     --forbid-shell                   Explicitly forbid `Exec-Shell` (`qx`/`qqx`)
     --forbid-net                     Explicitly forbid TCP network effects and git fetches
-    --allow-exec PROG[,PROG...]      Allowlist executables for shell-free `Exec-Proc` / `Exec`
+    --allow-exec PROG[,PROG...]      Allowlist executables for shell-free `Exec-Proc` / `Exec-Interactive`
     --ro-dir [NAME=]PATH             Bind jailed read-only `Dir-Cap` (default name: `ro-dir`)
     --rw-dir [NAME=]PATH             Bind jailed read-write `Dir-Cap` (default name: `rw-dir`)
     --allow-csprng                   Grant OS CSPRNG (`Csprng-Bytes`)
     --allow-uid                      Grant fork-free `Os-Uid` and `Os-Umask`
     --allow-mktemp DIR               Grant atomic `0o700` `Fs-Mktemp-Dir` under `DIR`
+    --allow-env KEY[,KEY...]         Allowlist environment variable names for `Read-Env`
+    --allow-clock                    Grant `Clock-Now`, `Clock-Monotonic`, and bounded `Clock-Sleep`
+    --allow-tcp HOST:PORT[,...]      Allowlist outbound TCP `(host, port)` endpoints
+    --allow-stdin                    Grant bounded stdin (`Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`)
+    --allow-term                     Grant POSIX terminal/TUI driver (`Term-*`)
+    --allow-pid                      Grant process ID inspection (`Os-Pid`)
+    --allow-cwd                      Grant current working directory lookup (`Os-Cwd`)
+    --allow-which                    Grant `PATH` executable lookup (`Os-Which`)
+    --allow-par                      Grant multi-core pure data parallelism (`std.par`)
+    --max-par-threads N              Cap worker threads for `std.par`
+    --step-budget N                  Set VM instruction step budget
+    --memory-budget BYTES            Set VM cumulative heap memory budget in bytes
+    --max-frames N                   Set VM call-stack frame limit
+    -- ARGS...                       Pass remaining arguments to the script via `Os-Args`
 
 FLAGS:
     -h, --help                       Prints help information
@@ -477,6 +533,72 @@ fn push_allow_exec(dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn push_csv_nonempty(flag: &str, dst: &mut Vec<String>, raw: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err(format!("Expected at least one value for `{}`", flag));
+    }
+    if raw.bytes().any(|b| b == 0) {
+        return Err(format!("Entry in `{}` contains NUL byte", flag));
+    }
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(format!("Empty entry in `{}`", flag));
+        }
+        dst.push(trimmed.to_string());
+    }
+    Ok(())
+}
+
+fn push_allow_tcp(dst: &mut Vec<(String, u16)>, raw: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err("Expected `HOST:PORT` endpoint(s) for `--allow-tcp`".to_string());
+    }
+    if raw.bytes().any(|b| b == 0) {
+        return Err("Endpoint in `--allow-tcp` contains NUL byte".to_string());
+    }
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        let Some((host_raw, port_raw)) = trimmed.rsplit_once(':') else {
+            return Err(format!(
+                "Invalid `--allow-tcp` endpoint `{}` (expected `HOST:PORT`)",
+                trimmed
+            ));
+        };
+        let host = host_raw.trim_start_matches('[').trim_end_matches(']').trim();
+        if host.is_empty() {
+            return Err(format!(
+                "Invalid `--allow-tcp` endpoint `{}`: empty host",
+                trimmed
+            ));
+        }
+        let port: u16 = port_raw.parse().map_err(|_| {
+            format!(
+                "Invalid port `{}` in `--allow-tcp` endpoint `{}` (expected 1..=65535)",
+                port_raw, trimmed
+            )
+        })?;
+        if port == 0 {
+            return Err(format!(
+                "Invalid port `0` in `--allow-tcp` endpoint `{}` (expected 1..=65535)",
+                trimmed
+            ));
+        }
+        dst.push((host.to_string(), port));
+    }
+    Ok(())
+}
+
+fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("Expected positive integer for `{}`, got `{}`", flag, raw))?;
+    if val == 0 {
+        return Err(format!("Value for `{}` must be greater than 0", flag));
+    }
+    Ok(val)
+}
+
 fn parse_run(args: &[String]) -> Result<Cli, String> {
     let mut opts = RunOpts::default();
     let mut path: Option<String> = None;
@@ -485,13 +607,14 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
     while i < args.len() {
         let arg = args[i].as_str();
         if end_of_flags {
-            if arg.bytes().any(|b| b == 0) {
-                return Err("Script path for `kk run` contains NUL byte".to_string());
+            if path.is_none() {
+                if arg.bytes().any(|b| b == 0) {
+                    return Err("Script path for `kk run` contains NUL byte".to_string());
+                }
+                path = Some(arg.to_string());
+            } else {
+                opts.script_args.push(arg.to_string());
             }
-            if path.is_some() {
-                return Err(format!("Unexpected extra argument `{}` for `kk run`", arg));
-            }
-            path = Some(arg.to_string());
             i += 1;
             continue;
         }
@@ -507,6 +630,13 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
             "--forbid-net" => opts.forbid_net = true,
             "--allow-csprng" => opts.allow_csprng = true,
             "--allow-uid" => opts.allow_uid = true,
+            "--allow-clock" => opts.allow_clock = true,
+            "--allow-stdin" => opts.allow_stdin = true,
+            "--allow-term" => opts.allow_term = true,
+            "--allow-pid" => opts.allow_pid = true,
+            "--allow-cwd" => opts.allow_cwd = true,
+            "--allow-which" => opts.allow_which = true,
+            "--allow-par" => opts.allow_par = true,
             "--allow-exec" => {
                 let Some(next) = args.get(i + 1) else {
                     return Err("Expected executable name(s) after `--allow-exec`".to_string());
@@ -517,6 +647,84 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
             }
             s if s.starts_with("--allow-exec=") => {
                 push_allow_exec(&mut opts.allow_exec, &s["--allow-exec=".len()..])?;
+            }
+            "--allow-env" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("Expected environment variable name(s) after `--allow-env`".to_string());
+                };
+                push_csv_nonempty("--allow-env", &mut opts.allow_env, next)?;
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--allow-env=") => {
+                push_csv_nonempty("--allow-env", &mut opts.allow_env, &s["--allow-env=".len()..])?;
+            }
+            "--allow-tcp" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("Expected `HOST:PORT` endpoint(s) after `--allow-tcp`".to_string());
+                };
+                push_allow_tcp(&mut opts.allow_tcp, next)?;
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--allow-tcp=") => {
+                push_allow_tcp(&mut opts.allow_tcp, &s["--allow-tcp=".len()..])?;
+            }
+            "--max-par-threads" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("Expected positive integer after `--max-par-threads`".to_string());
+                };
+                opts.max_par_threads = Some(parse_positive_usize("--max-par-threads", next)?);
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--max-par-threads=") => {
+                opts.max_par_threads = Some(parse_positive_usize(
+                    "--max-par-threads",
+                    &s["--max-par-threads=".len()..],
+                )?);
+            }
+            "--step-budget" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("Expected positive integer after `--step-budget`".to_string());
+                };
+                opts.step_budget = Some(parse_positive_usize("--step-budget", next)?);
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--step-budget=") => {
+                opts.step_budget = Some(parse_positive_usize(
+                    "--step-budget",
+                    &s["--step-budget=".len()..],
+                )?);
+            }
+            "--memory-budget" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("Expected positive integer after `--memory-budget`".to_string());
+                };
+                opts.memory_budget = Some(parse_positive_usize("--memory-budget", next)?);
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--memory-budget=") => {
+                opts.memory_budget = Some(parse_positive_usize(
+                    "--memory-budget",
+                    &s["--memory-budget=".len()..],
+                )?);
+            }
+            "--max-frames" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("Expected positive integer after `--max-frames`".to_string());
+                };
+                opts.max_frames = Some(parse_positive_usize("--max-frames", next)?);
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--max-frames=") => {
+                opts.max_frames = Some(parse_positive_usize(
+                    "--max-frames",
+                    &s["--max-frames=".len()..],
+                )?);
             }
             "--ro-dir" => {
                 let Some(next) = args.get(i + 1) else {
@@ -595,6 +803,9 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
     }
     if opts.allow_shell && !opts.allow_exec.is_empty() {
         return Err("Cannot combine `--allow-shell` with `--allow-exec` on `kk run`".to_string());
+    }
+    if opts.forbid_net && !opts.allow_tcp.is_empty() {
+        return Err("Cannot combine `--forbid-net` with `--allow-tcp` on `kk run`".to_string());
     }
     opts.path = package_dir(OsStr::new(path.as_deref().unwrap_or(".")));
     Ok(Cli::Run(opts))
@@ -774,6 +985,7 @@ mod tests {
                 allow_csprng: true,
                 allow_uid: true,
                 allow_mktemp: Some(PathBuf::from("/tmp")),
+                ..RunOpts::default()
             })
         );
         assert!(Cli::parse_args(&s(&["run", "--sandbox", "--allow-shell", "app.kk"])).is_err());
@@ -792,6 +1004,50 @@ mod tests {
                 ..RunOpts::default()
             })
         );
+        assert_eq!(
+            Cli::parse_args(&s(&[
+                "run",
+                "--allow-env=HOME,USER",
+                "--allow-clock",
+                "--allow-tcp=127.0.0.1:8080",
+                "--allow-stdin",
+                "--allow-term",
+                "--allow-pid",
+                "--allow-cwd",
+                "--allow-which",
+                "--allow-par",
+                "--max-par-threads=2",
+                "--step-budget=50000",
+                "--memory-budget=1048576",
+                "--max-frames=128",
+                "app.kk",
+                "--",
+                "--flag",
+                "val",
+            ]))
+            .unwrap(),
+            Cli::Run(RunOpts {
+                path: PathBuf::from("app.kk"),
+                allow_env: vec!["HOME".to_string(), "USER".to_string()],
+                allow_clock: true,
+                allow_tcp: vec![("127.0.0.1".to_string(), 8080)],
+                allow_stdin: true,
+                allow_term: true,
+                allow_pid: true,
+                allow_cwd: true,
+                allow_which: true,
+                allow_par: true,
+                max_par_threads: Some(2),
+                step_budget: Some(50_000),
+                memory_budget: Some(1_048_576),
+                max_frames: Some(128),
+                script_args: vec!["--flag".to_string(), "val".to_string()],
+                ..RunOpts::default()
+            })
+        );
+        assert!(Cli::parse_args(&s(&["run", "--forbid-net", "--allow-tcp=127.0.0.1:80", "a.kk"])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--allow-tcp=127.0.0.1:0", "a.kk"])).is_err());
+        assert!(Cli::parse_args(&s(&["run", "--step-budget=0", "a.kk"])).is_err());
         assert_eq!(
             Cli::parse_args(&s(&["fmt", "--check", "src/main.kk"])).unwrap(),
             Cli::Fmt(FmtOpts {

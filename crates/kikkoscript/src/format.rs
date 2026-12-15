@@ -87,6 +87,20 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
         input
     };
 
+    if src_str.starts_with("#!") {
+        if let Some(nl) = src_str.find('\n') {
+            let shebang = &src_str[..nl];
+            let body = &src_str[nl + 1..];
+            let formatted_body = format_source(body)?;
+            if formatted_body.trim().is_empty() {
+                return Ok(format!("{}\n", shebang));
+            }
+            return Ok(format!("{}\n{}", shebang, formatted_body));
+        } else {
+            return Ok(format!("{}\n", src_str));
+        }
+    }
+
     let source = Source::named(src_str, "<format>");
     let lexed = Lexer::lex(Arc::clone(&source))?;
     // Ensure all delimiters are balanced before formatting.

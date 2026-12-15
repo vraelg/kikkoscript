@@ -123,6 +123,7 @@ pub struct ExecProc {
     pub cwd: Option<String>,
     pub stdin: Bytes,
     pub env: Option<BTreeMap<String, String>>,
+    pub timeout_ms: Option<i64>,
 }
 
 /// Captured structured output returned as `Ok Proc-Output` by `Exec-Proc`
@@ -183,6 +184,8 @@ pub struct FsStat {
     pub kind: FsEntryKind,
     pub mode: i64,
     pub size: i64,
+    pub uid: i64,
+    pub gid: i64,
 }
 
 /// Sandboxed `lstat` capability (`effect Fs-Lstat`; inspects entry type and
@@ -294,6 +297,226 @@ pub struct DirChmod {
 pub struct DirRemove {
     pub dir: UserDataHandle,
     pub path: String,
+}
+
+/// Jailed directory capability (`Dir-Cap`): returns the canonical root path string of `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Path-Query")]
+pub struct DirPathQuery(pub UserDataHandle);
+
+/// Jailed directory capability (`Dir-Cap`): recursively creates directories inside writable `dir`
+/// with an atomic POSIX mode (`0..=0o777`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Mkdir-All")]
+pub struct DirMkdirAll {
+    pub dir: UserDataHandle,
+    pub path: String,
+    pub mode: i64,
+}
+
+/// Jailed directory capability (`Dir-Cap`): recursively removes an entry inside writable `dir`
+/// without following symlinks (never removes capability root).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Remove-All")]
+pub struct DirRemoveAll {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+
+/// Jailed directory capability (`Dir-Cap`): creates a symlink inside writable `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Symlink")]
+pub struct DirSymlink {
+    pub dir: UserDataHandle,
+    pub target: String,
+    pub link_path: String,
+}
+
+/// Jailed directory capability (`Dir-Cap`): reads the raw symlink target inside `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Readlink")]
+pub struct DirReadlink {
+    pub dir: UserDataHandle,
+    pub path: String,
+}
+
+/// Jailed directory capability (`Dir-Cap`): atomically renames `from` to `to` within the same writable `dir`.
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Dir-Rename")]
+pub struct DirRename {
+    pub dir: UserDataHandle,
+    pub from: String,
+    pub to: String,
+}
+
+/// Process argument vector capability (`effect Os-Args`; `() -> [String]`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Os-Args")]
+pub struct OsArgs(pub ());
+
+/// Capability-gated bounded wall-clock sleep (`effect Clock-Sleep`; `Int -> ()` milliseconds).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Clock-Sleep")]
+pub struct ClockSleep(pub i64);
+
+/// Current process ID inspection capability (`effect Os-Pid`; `() -> Int`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Os-Pid")]
+pub struct OsPid(pub ());
+
+/// Current working directory query capability (`effect Os-Cwd`; `() -> Result String String`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Os-Cwd")]
+pub struct OsCwd(pub ());
+
+/// Executable `PATH` lookup capability (`effect Os-Which`; `String -> Option String`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Os-Which")]
+pub struct OsWhich(pub String);
+
+/// Interactive stdio-inheriting shell-free subprocess execution (`effect Exec-Interactive`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Exec-Interactive")]
+pub struct ExecInteractive {
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+/// Standard error write effect (`effect Write-Err`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Write-Err")]
+pub struct WriteErr(pub Data);
+
+/// Flush stdout/stderr streams (`effect Flush`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Flush")]
+pub struct Flush(pub ());
+
+/// Read a single UTF-8 line from stdin (`effect Read-Line`; `() -> Option String`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Read-Line")]
+pub struct ReadLine(pub ());
+
+/// Read entire UTF-8 stdin up to configured byte limit (`effect Read-Stdin`; `() -> Result String String`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Read-Stdin")]
+pub struct ReadStdin(pub ());
+
+/// Read entire raw stdin bytes up to configured byte limit (`effect Read-Stdin-Bytes`; `() -> Result Bytes String`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Read-Stdin-Bytes")]
+pub struct ReadStdinBytes(pub ());
+
+/// Inspect whether `:stdin`, `:stdout`, or `:stderr` is attached to a TTY (`effect Is-Tty`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Is-Tty")]
+pub struct IsTty(pub Data);
+
+/// Clean process termination effect unwinding all active `defer` blocks LIFO (`effect Exit`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Exit")]
+pub struct Exit(pub i64);
+
+/// Terminal raw-mode enter effect (`effect Term-Enter-Raw`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Term-Enter-Raw")]
+pub struct TermEnterRaw(pub ());
+
+/// Terminal raw-mode exit effect (`effect Term-Exit-Raw`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Term-Exit-Raw")]
+pub struct TermExitRaw(pub ());
+
+/// Terminal alternate-screen enter effect (`effect Term-Enter-Alt`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Term-Enter-Alt")]
+pub struct TermEnterAlt(pub ());
+
+/// Terminal alternate-screen exit effect (`effect Term-Exit-Alt`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Term-Exit-Alt")]
+pub struct TermExitAlt(pub ());
+
+/// Hide terminal cursor (`effect Term-Hide-Cursor`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Term-Hide-Cursor")]
+pub struct TermHideCursor(pub ());
+
+/// Show terminal cursor (`effect Term-Show-Cursor`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Term-Show-Cursor")]
+pub struct TermShowCursor(pub ());
+
+/// Query terminal dimensions `(cols, rows)` (`effect Term-Size`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Term-Size")]
+pub struct TermSize(pub ());
+
+/// Write raw ANSI frame buffer to terminal and flush (`effect Term-Write`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Term-Write")]
+pub struct TermWrite(pub String);
+
+/// Read next terminal event with millisecond timeout (`effect Term-Read-Event`).
+#[derive(Effect, Debug, Clone, PartialEq)]
+#[effect(name = "Term-Read-Event")]
+pub struct TermReadEvent(pub i64);
+
+/// Decoded terminal keyboard input key matching `std.term.Term-Key`.
+#[derive(Inject, Debug, Clone, PartialEq, Eq)]
+pub enum TermKey {
+    #[inject(name = "Key-Char")]
+    Char(String),
+    #[inject(name = "Key-Enter")]
+    Enter,
+    #[inject(name = "Key-Esc")]
+    Esc,
+    #[inject(name = "Key-Tab")]
+    Tab,
+    #[inject(name = "Key-Backtab")]
+    Backtab,
+    #[inject(name = "Key-Backspace")]
+    Backspace,
+    #[inject(name = "Key-Delete")]
+    Delete,
+    #[inject(name = "Key-Up")]
+    Up,
+    #[inject(name = "Key-Down")]
+    Down,
+    #[inject(name = "Key-Left")]
+    Left,
+    #[inject(name = "Key-Right")]
+    Right,
+    #[inject(name = "Key-Home")]
+    Home,
+    #[inject(name = "Key-End")]
+    End,
+    #[inject(name = "Key-Page-Up")]
+    PageUp,
+    #[inject(name = "Key-Page-Down")]
+    PageDown,
+    #[inject(name = "Key-Ctrl")]
+    Ctrl(String),
+    #[inject(name = "Key-Alt")]
+    Alt(String),
+    #[inject(name = "Key-F")]
+    F(i64),
+    #[inject(name = "Key-Unknown")]
+    Unknown(String),
+}
+
+/// Decoded terminal event matching `std.term.Term-Event`.
+#[derive(Inject, Debug, Clone, PartialEq, Eq)]
+pub enum TermEvent {
+    #[inject(name = "Ev-Key")]
+    Key(TermKey),
+    #[inject(name = "Ev-Resize")]
+    Resize(i64, i64),
+    #[inject(name = "Ev-Timeout")]
+    Timeout,
+    #[inject(name = "Ev-Eof")]
+    Eof,
 }
 
 /// Capability-gated host-backed data-parallel map effect (`effect Par-Map`),

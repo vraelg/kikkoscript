@@ -72,6 +72,15 @@ impl Lexer {
             grammar_depths: vec![],
         };
 
+        // Skip POSIX `#!...` executable script shebang on line 1.
+        if lexer.index == 0
+            && lexer.depth == 0
+            && lexer.source.contents[..lexer.end].starts_with("#!")
+        {
+            let rest = &lexer.source.contents[..lexer.end];
+            lexer.index = rest.find('\n').map(|nl| nl + 1).unwrap_or(lexer.end);
+        }
+
         lexer.strip();
 
         while lexer.index < lexer.end {
@@ -1320,8 +1329,13 @@ impl Lexer {
             Token::Close(Delim::Square),
             close_span.clone(),
         ));
-        // , cwd = None, stdin = (bytes-empty ()), env = None
-        for (field, is_bytes) in [("cwd", false), ("stdin", true), ("env", false)] {
+        // , cwd = None, stdin = (bytes-empty ()), env = None, timeout-ms = None
+        for (field, is_bytes) in [
+            ("cwd", false),
+            ("stdin", true),
+            ("env", false),
+            ("timeout-ms", false),
+        ] {
             self.tokens.push(Spanned::new(
                 Token::Op(",".to_string()),
                 close_span.clone(),
