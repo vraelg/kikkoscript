@@ -1246,3 +1246,144 @@ end
         assert!(!has_mut_stmt, "`{}` must contain zero `mut` bindings", name);
     }
 }
+
+#[test]
+fn v2_1_phase5_unused_variable_linter_and_formatter() {
+    use kikkoscript::{
+        analyze_document,
+        inspect::lint_module_with_prelude,
+        Module,
+    };
+
+    // 1. Nominal record pattern punning warns with `field = _` hint, while explicit discard / `_` prefix is clean.
+    let pun_src = r#"
+record Secret-Cfg = { secret :: String, host :: String }
+host-of = match do
+    | Secret-Cfg { secret, host } -> host
+end
+host-of (Secret-Cfg { secret = "pw", host = "db.local" })
+"#;
+    let pun_analysis = analyze_document(Source::named(pun_src, "pun.kk"));
+    assert!(pun_analysis.diagnostics.is_empty(), "{:?}", pun_analysis.diagnostics);
+    assert_eq!(pun_analysis.warnings.len(), 1, "{:?}", pun_analysis.warnings);
+    assert!(pun_analysis.warnings[0].message.contains("`secret`"));
+    assert!(pun_analysis.warnings[0]
+        .hint
+        .as_deref()
+        .is_some_and(|h| h.contains("secret = _")));
+
+    let clean_pun_src = r#"
+record Secret-Cfg = { secret :: String, host :: String }
+host-of = match do
+    | Secret-Cfg { secret = _, host } -> host
+end
+alt-host = (Secret-Cfg { secret = _secret, host }) -> host
+(host-of (Secret-Cfg { secret = "pw", host = "a" }), alt-host (Secret-Cfg { secret = "pw", host = "b" }))
+"#;
+    let clean_pun = analyze_document(Source::named(clean_pun_src, "clean_pun.kk"));
+    assert!(clean_pun.diagnostics.is_empty(), "{:?}", clean_pun.diagnostics);
+    assert!(clean_pun.warnings.is_empty(), "{:?}", clean_pun.warnings);
+
+    // 2. Unused lambda param, dead local `mut` (written but never read), unused `as` alias, and unused handler cap/arm binding.
+    let local_warn_src = r#"
+fn-dead = x unused-param -> do
+    on-raise unused-cap do
+        | :std/zero-div unused-info -> 0
+    end
+    mut dead-mut = 0
+    dead-mut := 1
+    [h, .._] as unused-whole = [x]
+    h + 1
+end
+fn-dead 41 0
+"#;
+    let local_analysis = analyze_document(Source::named(local_warn_src, "local.kk"));
+    assert!(local_analysis.diagnostics.is_empty(), "{:?}", local_analysis.diagnostics);
+    let local_msgs: Vec<&str> = local_analysis
+        .warnings
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect();
+    for expected in [
+        "`unused-param`",
+        "`dead-mut`",
+        "`unused-whole`",
+        "`unused-cap`",
+        "`unused-info`",
+    ] {
+        assert!(
+            local_msgs.iter().any(|m| m.contains(expected)),
+            "expected warning for {}, got {:?}",
+            expected,
+            local_msgs
+        );
+    }
+
+    // 3. `@pub` file catches dead private bindings while leaving `@pub` exports and `_`-prefixed names clean.
+    let pub_src = r#"
+@pub { api, alias-out as renamed }
+@pub use std.map.{ map-get-in }
+
+live-helper = x -> x + 1
+dead-private = 99
+_silenced = 100
+api = x -> live-helper x
+alias-out = 42
+"#;
+    let pub_analysis = analyze_document(Source::named(pub_src, "lib.kk"));
+    assert!(pub_analysis.diagnostics.is_empty(), "{:?}", pub_analysis.diagnostics);
+    assert_eq!(pub_analysis.warnings.len(), 1, "{:?}", pub_analysis.warnings);
+    assert!(pub_analysis.warnings[0].message.contains("`dead-private`"));
+
+    // 4. Open inline `mod do ... end` exports are not flagged, while dead locals inside its functions are.
+    let open_mod_src = r#"
+m = mod do
+    pub-val = 10
+    fn-with-dead = x dead-arg -> x + pub-val
+end
+m.fn-with-dead 32 0
+"#;
+    let open_mod = analyze_document(Source::named(open_mod_src, "open_mod.kk"));
+    assert!(open_mod.diagnostics.is_empty(), "{:?}", open_mod.diagnostics);
+    assert_eq!(open_mod.warnings.len(), 1, "{:?}", open_mod.warnings);
+    assert!(open_mod.warnings[0].message.contains("`dead-arg`"));
+
+    // 5. Multi-file package linter flags dead private binding inside child `src/db.kk`.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("kk_v2_1_phase5_lint_{}", nanos));
+    let src_dir = dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        src_dir.join("db.kk"),
+        "@pub { port }\ndead-secret = 'hidden'\nport = 5432\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src_dir.join("main.kk"),
+        "use db.{ port }\nscript-val = port\nscript-val\n",
+    )
+    .unwrap();
+    let pkg = Module::new_from_dir(&src_dir).expect("load package");
+    let pkg_warnings = lint_module_with_prelude(&pkg);
+    assert_eq!(pkg_warnings.len(), 1, "{:?}", pkg_warnings);
+    assert!(pkg_warnings[0].0.ends_with("db.kk"), "{:?}", pkg_warnings[0]);
+    assert!(pkg_warnings[0].1.message.contains("`dead-secret`"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 6. Completions include v2.1 builtins & `@pub`.
+    let labels: Vec<&str> = clean_pun
+        .completions
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    for expected in ["keyword-ns", "keyword-name", "is-keyword", "str-compare", "@pub"] {
+        assert!(
+            labels.contains(&expected),
+            "expected completion `{}` in static/document completions",
+            expected
+        );
+    }
+}

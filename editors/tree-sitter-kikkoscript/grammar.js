@@ -1,4 +1,4 @@
-// Tree-sitter grammar for KikkoScript (.kk) v2
+// Tree-sitter grammar for KikkoScript (.kk) v2.1
 // Build with `tree-sitter generate` inside this directory.
 
 module.exports = grammar({
@@ -21,6 +21,7 @@ module.exports = grammar({
     comment: $ => token(seq(';', /.*/)),
 
     _statement: $ => choice(
+      $.pub_declaration,
       $.type_declaration,
       $.record_declaration,
       $.grammar_declaration,
@@ -35,6 +36,11 @@ module.exports = grammar({
       $.assignment,
       $.mut_assignment,
       $._expression,
+    ),
+
+    pub_declaration: $ => choice(
+      seq('@pub', '{', repeat(seq($.use_item, optional(','))), '}'),
+      seq('@pub', $.use_statement),
     ),
 
     block_phaser: $ => choice(
@@ -127,7 +133,8 @@ module.exports = grammar({
     use_statement: $ => seq(
       'use',
       $.identifier,
-      repeat1(seq('.', choice($.identifier, $.label, $.use_list))),
+      repeat(seq('.', choice($.identifier, $.label, $.use_list))),
+      optional(seq('as', $.identifier)),
     ),
 
     use_list: $ => seq(
@@ -200,7 +207,7 @@ module.exports = grammar({
 
     match_expression: $ => seq(
       'match',
-      $._expression,
+      optional($._expression),
       'do',
       repeat($.match_arm),
       'end',
@@ -291,6 +298,7 @@ module.exports = grammar({
       $.backtick_command,
       $.regex_literal,
       $.list_literal,
+      $.set_literal,
       $.map_literal,
       $.tuple_or_group,
       $.block,
@@ -308,6 +316,13 @@ module.exports = grammar({
       '[',
       repeat(seq($._expression, optional(','))),
       ']',
+    ),
+
+    set_literal: $ => seq(
+      '#{',
+      optional(seq('..', $._expression, optional(','))),
+      repeat(seq($._expression, optional(','))),
+      '}',
     ),
 
     map_literal: $ => seq(
@@ -335,8 +350,8 @@ module.exports = grammar({
       $.number,
       $.string,
       $.single_string,
-      prec.right(2, seq($.identifier, '@', $.pattern)),
-      seq($.label, '{', repeat(seq($.identifier, optional(seq('=', $.pattern)), optional(','))), optional(seq('..', optional($.pattern))), '}'),
+      prec.left(2, seq($.pattern, 'as', $.identifier)),
+      seq($.label, '{', repeat(seq($.identifier, optional(seq('=', $.pattern)), optional(','))), optional('..'), '}'),
       seq($.label, optional($.pattern)),
       seq('(', optional(seq($.pattern, repeat(seq(',', $.pattern)))), ')'),
       seq('[', optional(seq($.pattern, repeat(seq(',', $.pattern)), optional(seq('..', $.pattern)))), ']'),
@@ -361,7 +376,7 @@ module.exports = grammar({
       $.identifier,
       '..',
       seq('..', $.identifier),
-      seq(choice('raise', 'warn'), choice($.label, seq('(', $.label, repeat(seq(',', $.label)), optional(','), ')'))),
+      seq(choice('raise', 'warn'), choice($.keyword, seq('(', $.keyword, repeat(seq(',', $.keyword)), optional(','), ')'))),
       seq('(', optional(seq($._effect_row, repeat(seq(',', $._effect_row)), optional(','))), ')'),
     ),
 
@@ -382,7 +397,7 @@ module.exports = grammar({
 
     boolean: _ => choice('True', 'False'),
 
-    keyword: _ => token(seq(':', /[a-zA-Z_][a-zA-Z0-9_-]*/)),
+    keyword: _ => token(seq(':', /[a-zA-Z_][a-zA-Z0-9_.-]*(?:\/[a-zA-Z_][a-zA-Z0-9_-]*)?/)),
 
     number: _ => token(choice(
       /0[xX][0-9a-fA-F_]+/,

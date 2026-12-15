@@ -7,9 +7,11 @@ This directory contains first-party editor syntax grammars and Language Server P
 `kk lsp` runs a zero-dependency JSON-RPC 2.0 language server over `stdio` backed directly by the KikkoScript compiler front-end (`kikkoscript::inspect::analyze_document`).
 
 Supported LSP capabilities:
-- Live diagnostics (`textDocument/publishDiagnostics`), including nested macro-expansion provenance frames
-- Hover (`textDocument/hover`) displaying inferred Hindley-Milner / Castagna types and Koka effect rows
-- Go-to-definition (`textDocument/definition`) resolved across hoisted lexical scopes
+- Live diagnostics (`textDocument/publishDiagnostics`), including nested macro-expansion provenance frames and unused-variable warnings (marked with `DiagnosticTag.Unnecessary`)
+- Hover (`textDocument/hover`) displaying inferred Hindley-Milner / Castagna types, Koka effect rows, built-in `:keyword` conditions/restarts, and `;;;` doc comments
+- Go-to-definition (`textDocument/definition`) resolved across hoisted lexical scopes, `use` imports, traits, and types
+- Completion (`textDocument/completion`) for document symbols, prelude/std bindings, built-in primitives, `:keyword` conditions/restarts, and `@pub` / core keywords
+- Signature help (`textDocument/signatureHelp`) for curried applications, pipelines, and tuple calls
 - Document outline (`textDocument/documentSymbol`) covering functions, variables, modules, types, traits, effects, and macros
 - Format on save (`textDocument/formatting`) using canonical `kikkoscript::format_source`
 

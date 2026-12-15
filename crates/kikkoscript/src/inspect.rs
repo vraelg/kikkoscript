@@ -16,17 +16,20 @@ use crate::{
         data::Builtin,
         span::Span,
         ty::{FieldRow, Scheme, Ty},
-        Source, Spanned,
+        Module, Source, Spanned,
     },
     compat::*,
-    compiler::{syntax::Syntax, Lexer, Reader, Unifier},
+    compiler::{syntax::Syntax, Desugarer, Hoister, Lexer, Reader, Unifier},
     construct::{
         symbol::UniqueSymbol,
         token::TokenTree,
         tree::{Base, HandleArmMatch, Pattern, TypeDeclBody, TypeExpr, SST},
     },
     doctest::extract_kk_doc_blocks,
-    prelude::{inspect_user_tree_with_prelude, tokens_std_needs},
+    prelude::{
+        build_module_ast_with_options, inspect_user_tree_with_prelude, is_std_source_path,
+        tokens_std_needs,
+    },
 };
 
 /// 0-based UTF-16 line/column span paired with UTF-8 byte offsets, matching
@@ -158,6 +161,7 @@ pub struct SignatureHelpResult {
 pub struct DocumentAnalysis {
     pub module_doc: Option<String>,
     pub diagnostics: Vec<DiagnosticInfo>,
+    pub warnings: Vec<DiagnosticInfo>,
     pub symbols: Vec<DocumentSymbolInfo>,
     pub hovers: Vec<HoverEntry>,
     pub definitions: Vec<DefinitionLink>,
@@ -304,6 +308,10 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         );
     }
 
+    // Collect `@pub { ... }` / `@pub use ...` directives before macro expansion
+    // so unused-variable linting treats `@pub`-exported top-level bindings as live.
+    let (doc_has_pub, doc_pub_locals) = extract_raw_top_level_pub(&user_tree);
+
     let pipeline = match inspect_user_tree_with_prelude(user_tree, std_needs) {
         Ok(out) => out,
         Err(err) => {
@@ -317,6 +325,13 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
     match &pipeline.result {
         Ok(inferred) => {
             analysis.document_type = Some(inferred.to_string());
+            analysis.warnings = collect_unused_binding_warnings_for_source(
+                &pipeline.sst,
+                &source,
+                &pipeline.meta.symbol_names,
+                doc_has_pub,
+                &doc_pub_locals,
+            );
         }
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(err, &source);
@@ -516,7 +531,8 @@ const BUILTIN_CONDITION_DOCS: &[(&str, CompletionKind, &str, &str)] = &[
 ];
 
 /// Returns formatted Markdown hover documentation for a built-in condition or
-/// standard restart label (`Contract-Failed`, `Empty-List`, `Use-Value`, etc.).
+/// standard restart keyword (`:std/contract-failed`, `:std/empty-list`,
+/// `:use-value`, etc.).
 pub fn builtin_condition_hover(name: &str) -> Option<String> {
     BUILTIN_CONDITION_DOCS.iter().find_map(|(n, kind, sig, doc)| {
         if *n == name {
@@ -536,24 +552,24 @@ const PUBLIC_BUILTIN_NAMES: &[&str] = &[
     "map-count", "map-keys", "map-vals", "map-entries", "set-empty", "set-from", "set-conj",
     "set-disj", "set-has", "set-count", "set-union", "set-intersect", "set-diff", "set-to-list",
     "str-len", "str-split", "str-join", "str-trim", "str-contains", "str-starts-with",
-    "str-ends-with", "str-replace", "str-upper", "str-lower", "str-chars", "str-bytes",
-    "str-scalars", "str-graphemes", "str-slice", "str-byte-slice", "to-string", "abs", "min", "max", "clamp",
-    "floor", "ceil", "round", "sqrt", "exp", "ln", "sin", "cos", "tan", "int-to-float",
-    "float-to-int", "parse-int", "parse-float", "bit-and", "bit-or", "bit-xor", "bit-not",
-    "bit-shl", "bit-shr", "record-keys", "record-has", "record-to-map", "rat", "rat-from-int",
-    "rat-num", "rat-den", "rat-to-float", "bytes-empty", "bytes-from-list", "bytes-to-list",
-    "bytes-from-str", "bytes-to-str", "bytes-len", "bytes-get", "bytes-set", "bytes-push",
-    "bytes-slice", "bytes-xor", "bytes-to-hex", "bytes-from-hex", "bytes-read-u32-be",
-    "bytes-write-u32-be", "bytes-read-u64-be", "bytes-write-u64-be", "sha256-bytes", "sha256-hex",
-    "f64-zeros", "f64-from-list",
-    "f64-to-list", "f64-len", "f64-get", "f64-set", "f64-push", "f64-slice", "f64-sum", "f64-dot",
-    "f64-add", "f64-scale", "list-reverse", "u64-add", "u64-sub", "u64-mul", "u64-div", "u64-rem",
-    "u64-lt", "u64-le", "u64-shr", "u64-rotl", "u64-rotr", "u64-to-string", "regex-match",
-    "regex-find-all", "regex-replace", "grammar-parse", "grammar-parse-tree",
-    "grammar-parse-result", "grammar-parse-spans", "grammar-parse-opts",
-    "grammar-parse-spans-opts", "grammar-trace",
+    "str-ends-with", "str-compare", "str-replace", "str-upper", "str-lower", "str-chars",
+    "str-bytes", "str-scalars", "str-graphemes", "str-slice", "str-byte-slice", "to-string",
+    "abs", "min", "max", "clamp", "floor", "ceil", "round", "sqrt", "exp", "ln", "sin", "cos",
+    "tan", "int-to-float", "float-to-int", "parse-int", "parse-float", "bit-and", "bit-or",
+    "bit-xor", "bit-not", "bit-shl", "bit-shr", "record-keys", "record-has", "record-to-map",
+    "rat", "rat-from-int", "rat-num", "rat-den", "rat-to-float", "bytes-empty", "bytes-from-list",
+    "bytes-to-list", "bytes-from-str", "bytes-to-str", "bytes-len", "bytes-get", "bytes-set",
+    "bytes-push", "bytes-slice", "bytes-xor", "bytes-to-hex", "bytes-from-hex",
+    "bytes-read-u32-be", "bytes-write-u32-be", "bytes-read-u64-be", "bytes-write-u64-be",
+    "sha256-bytes", "sha256-hex", "f64-zeros", "f64-from-list", "f64-to-list", "f64-len",
+    "f64-get", "f64-set", "f64-push", "f64-slice", "f64-sum", "f64-dot", "f64-add", "f64-scale",
+    "list-reverse", "u64-add", "u64-sub", "u64-mul", "u64-div", "u64-rem", "u64-lt", "u64-le",
+    "u64-shr", "u64-rotl", "u64-rotr", "u64-to-string", "regex-match", "regex-find-all",
+    "regex-replace", "grammar-parse", "grammar-parse-tree", "grammar-parse-result",
+    "grammar-parse-spans", "grammar-parse-opts", "grammar-parse-spans-opts", "grammar-trace",
     "is-unit", "is-int", "is-float", "is-rat", "is-bool", "is-string", "is-list", "is-record",
-    "is-map", "is-set", "is-bytes", "is-f64-array", "is-regex",
+    "is-map", "is-set", "is-bytes", "is-f64-array", "is-regex", "is-keyword", "keyword-name",
+    "keyword-ns",
 ];
 
 /// Returns static completion candidates for built-in conditions, restarts,
@@ -585,8 +601,8 @@ pub fn static_completion_entries() -> Vec<CompletionEntry> {
     for kw in [
         "if", "then", "else", "match", "type", "record", "opaque", "trait", "impl", "for", "where",
         "effect", "can", "on-restart", "on-raise", "on-warn", "on-effect", "handle", "handler",
-        "restart", "raise", "warn", "defer", "do", "end", "mod", "use", "as", "mut", "macro",
-        "quote", "grammar", "include",
+        "restart", "raise", "warn", "defer", "do", "end", "mod", "use", "as", "@pub", "mut",
+        "macro", "quote", "grammar", "include",
     ] {
         out.push(CompletionEntry {
             label: kw.to_string(),
@@ -721,7 +737,7 @@ fn build_completion_entries(
                 label: name.clone(),
                 kind,
                 detail: Some(ty_str.clone()),
-                documentation: Some(format!("```kk\n{}: {}\n```", name, ty_str)),
+                documentation: Some(format!("```kk\n{} :: {}\n```", name, ty_str)),
             });
         }
     }
@@ -1016,11 +1032,33 @@ fn is_use_import_span(span: &Span, user_source: &Arc<Source>) -> bool {
     if !is_user_span(span, user_source) {
         return false;
     }
-    let contents = &user_source.contents;
+    span_starts_with_use(span)
+}
+
+fn span_starts_with_use(span: &Span) -> bool {
+    let contents = &span.source().contents;
     let start = span.start().min(contents.len());
     let end = span.end().min(contents.len());
     let slice = contents.get(start..end).unwrap_or("").trim_start();
     slice.starts_with("use ") || slice.starts_with("use\t")
+}
+
+fn span_starts_with_pub_use(span: &Span) -> bool {
+    let contents = &span.source().contents;
+    let start = span.start().min(contents.len());
+    let end = span.end().min(contents.len());
+    let slice = contents.get(start..end).unwrap_or("").trim_start();
+    if let Some(rest) = slice.strip_prefix("@pub") {
+        let trimmed = rest.trim_start();
+        trimmed.starts_with("use ") || trimmed.starts_with("use\t")
+    } else {
+        false
+    }
+}
+
+fn is_any_use_import_span(span: &Span, user_source: &Arc<Source>) -> bool {
+    is_use_import_span(span, user_source)
+        || (is_user_span(span, user_source) && span_starts_with_pub_use(span))
 }
 
 fn extract_raw_macro_symbols(
@@ -1274,7 +1312,7 @@ fn collect_defs_and_symbols(
                 // `use mod.{ a, b }` lowers to `Assign(Record { ... }, Symbol(mod_sym))`.
                 // Link imported names directly to their definitions inside the module
                 // without creating duplicate outline entries.
-                if is_use_import_span(&node.span, user_source) {
+                if is_any_use_import_span(&node.span, user_source) {
                     if let Some(mod_sym) = resolve_module_sym(rhs, index) {
                         if let Pattern::Record { fields, .. } = &pat.item {
                             for (field_name, fpat) in fields {
@@ -2664,7 +2702,7 @@ fn collect_hovers_and_refs(
                     hovers.push(HoverEntry {
                         range: span_to_text_range(&node.span),
                         contents: format!(
-                            "```kk\n{}: {}\n```\n\nBuilt-in VM primitive.",
+                            "```kk\n{} :: {}\n```\n\nBuilt-in VM primitive.",
                             b.name(),
                             sig
                         ),
@@ -3164,7 +3202,7 @@ fn compute_signature_params(signature: &str, ctx: &CallContext) -> (Vec<String>,
         return (curried, active);
     }
 
-    // Condition / restart payload form (e.g. `Use-Value replacement` or `Contract-Failed { ... }`).
+    // Condition / restart payload form (e.g. `:use-value replacement` or `:std/contract-failed ...`).
     let mut rest = signature.trim();
     if let Some((_, payload)) = rest.split_once(' ') {
         rest = payload.trim();
@@ -3258,4 +3296,1017 @@ fn split_top_level_tuple(param: &str) -> Option<Vec<String>> {
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Unused lexical binding linter (`kk check`, `kk lsp`, `analyze_document`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LintScope {
+    /// Top-level statements in a script/REPL file without `@pub`.
+    TopScript,
+    /// Top-level statements in a file containing `@pub` directives.
+    TopPubModule,
+    /// Top-level statements inside a `@pub`-encapsulated `ScopedModule`.
+    PubModBody,
+    /// Top-level statements inside an open inline `mod do ... end`.
+    OpenModBody,
+    /// Local lexical scope (function body, `do ... end`, arm body, `impl`, `defer`).
+    Local,
+}
+
+struct CandidateBinding {
+    sym: UniqueSymbol,
+    name: String,
+    file: String,
+    range: TextRange,
+    is_record_punning: bool,
+}
+
+fn extract_raw_top_level_pub(tree: &Spanned<TokenTree>) -> (bool, HashSet<String>) {
+    let mut has_pub = false;
+    let mut exported_locals = HashSet::new();
+    if let TokenTree::Block(lines) = &tree.item {
+        for line in lines {
+            if line.item.len() >= 3
+                && matches!(&line.item[0].item, TokenTree::Op(op) if op == "@")
+                && matches!(&line.item[1].item, TokenTree::Iden(kw) if kw == "pub")
+            {
+                has_pub = true;
+                if let TokenTree::Brace(brace_lines) = &line.item[2].item {
+                    for bline in brace_lines {
+                        for chunk in bline
+                            .item
+                            .split(|t| matches!(&t.item, TokenTree::Op(op) if op == ","))
+                        {
+                            if let Some(first) = chunk.first() {
+                                match &first.item {
+                                    TokenTree::Iden(name) | TokenTree::Label(name) => {
+                                        exported_locals.insert(name.clone());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (has_pub, exported_locals)
+}
+
+fn should_skip_lint_name(name: &str) -> bool {
+    name.is_empty() || name.starts_with('_') || name.contains('#')
+}
+
+fn is_ident_boundary_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '-'
+}
+
+fn find_cap_ident_subrange(span: &Span, ident: &str) -> TextRange {
+    let contents = &span.source().contents;
+    let start = span.start().min(contents.len());
+    let end = span.end().min(contents.len());
+    if let Some(slice) = contents.get(start..end) {
+        for kw in ["on-raise", "on-warn", "on-effect", "handler", "with"] {
+            let mut search_from = 0usize;
+            while let Some(pos) = slice[search_from..].find(kw) {
+                let kw_abs = search_from + pos;
+                let before_ok = kw_abs == 0
+                    || !slice[..kw_abs]
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_ident_boundary_char);
+                let after_kw = kw_abs + kw.len();
+                let rest = &slice[after_kw..];
+                let ws_len = rest
+                    .bytes()
+                    .take_while(|b| *b == b' ' || *b == b'\t')
+                    .count();
+                if before_ok && ws_len > 0 {
+                    let candidate_start = after_kw + ws_len;
+                    let after_ws = &slice[candidate_start..];
+                    if after_ws.starts_with(ident) {
+                        let after_ident = &after_ws[ident.len()..];
+                        let after_ok = !after_ident
+                            .chars()
+                            .next()
+                            .is_some_and(is_ident_boundary_char);
+                        if after_ok {
+                            let sub =
+                                Span::new(span.source(), start + candidate_start, ident.len());
+                            return span_to_text_range(&sub);
+                        }
+                    }
+                }
+                search_from = after_kw;
+            }
+        }
+    }
+    find_ident_subrange(span, ident)
+}
+
+fn collect_used_symbols(node: &Spanned<SST>, used: &mut HashSet<UniqueSymbol>) {
+    match &node.item {
+        SST::Base(base) => match base {
+            Base::Symbol(sym) => {
+                used.insert(*sym);
+            }
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    collect_used_symbols(x, used);
+                }
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                for (_, v) in fs {
+                    collect_used_symbols(v, used);
+                }
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                collect_used_symbols(b, used);
+                for (_, v) in fs {
+                    collect_used_symbols(v, used);
+                }
+            }
+            Base::Assign(_, rhs)
+            | Base::DeclareMut(_, rhs)
+            | Base::MutAssign(_, rhs)
+            | Base::Field(rhs, _)
+            | Base::UnaryOp(_, rhs)
+            | Base::Module(rhs, _)
+            | Base::Raise(rhs)
+            | Base::Warn(rhs)
+            | Base::Defer(rhs)
+            | Base::TypeAscribe(rhs, _) => {
+                collect_used_symbols(rhs, used);
+            }
+            Base::TypeUse(tu) => {
+                collect_used_symbols(&tu.0, used);
+            }
+            Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                collect_used_symbols(l, used);
+                collect_used_symbols(r, used);
+            }
+            Base::If(c, t, e) => {
+                collect_used_symbols(c, used);
+                collect_used_symbols(t, used);
+                collect_used_symbols(e, used);
+            }
+            Base::Match(s, arms) => {
+                collect_used_symbols(s, used);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        collect_used_symbols(g, used);
+                    }
+                    collect_used_symbols(&arm.body, used);
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                collect_used_symbols(body, used);
+                for arm in arms {
+                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &arm.kind {
+                        collect_used_symbols(eff, used);
+                    }
+                    if let Some(g) = &arm.guard {
+                        collect_used_symbols(g, used);
+                    }
+                    collect_used_symbols(&arm.body, used);
+                }
+            }
+            Base::Restart { body, arms } => {
+                collect_used_symbols(body, used);
+                for arm in arms {
+                    collect_used_symbols(&arm.body, used);
+                }
+            }
+            Base::TypeDecl(td) => match &td.body {
+                TypeDeclBody::Contract { predicate, .. } => {
+                    collect_used_symbols(predicate, used);
+                }
+                TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    collect_used_symbols(&c.predicate, used);
+                }
+                _ => {}
+            },
+            Base::Impl(imp) => {
+                for (_, _, body) in &imp.methods {
+                    collect_used_symbols(body, used);
+                }
+            }
+            Base::Wildcard
+            | Base::Label(_, _)
+            | Base::Lit(_)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Trait(_)
+            | Base::Use(_)
+            | Base::Pub(_) => {}
+        },
+        SST::ScopedLambda(sl) => {
+            collect_used_symbols(&sl.body, used);
+        }
+        SST::ScopedModule(sm) => {
+            for (_, sym) in &sm.exports {
+                used.insert(*sym);
+            }
+            collect_used_symbols(&sm.body, used);
+        }
+        SST::ScopedHandle(sh) => {
+            collect_used_symbols(&sh.body, used);
+            for arm in &sh.arms {
+                if let HandleArmMatch::Effect(eff) = &arm.matcher {
+                    collect_used_symbols(eff, used);
+                }
+                if let Some(g) = &arm.guard {
+                    collect_used_symbols(g, used);
+                }
+                collect_used_symbols(&arm.body, used);
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            collect_used_symbols(&sr.body, used);
+            for arm in &sr.arms {
+                collect_used_symbols(&arm.body, used);
+            }
+        }
+        SST::ScopedDefer(sd) => {
+            collect_used_symbols(&sd.body, used);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_pattern_candidates(
+    pat: &Spanned<Pattern<UniqueSymbol>>,
+    in_nominal_record_field: Option<&str>,
+    skip_capitalized: bool,
+    skip_names: Option<&HashSet<String>>,
+    source_filter: &dyn Fn(&Span) -> bool,
+    names: &HashMap<UniqueSymbol, String>,
+    out: &mut Vec<CandidateBinding>,
+) {
+    match &pat.item {
+        Pattern::Symbol(sym) => {
+            if !source_filter(&pat.span) {
+                return;
+            }
+            let Some(name) = names.get(sym) else {
+                return;
+            };
+            if should_skip_lint_name(name) {
+                return;
+            }
+            if skip_capitalized && name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                return;
+            }
+            if skip_names.is_some_and(|s| s.contains(name)) {
+                return;
+            }
+            let is_record_punning = in_nominal_record_field == Some(name.as_str());
+            out.push(CandidateBinding {
+                sym: *sym,
+                name: name.clone(),
+                file: pat.span.source().path_display(),
+                range: span_to_text_range(&pat.span),
+                is_record_punning,
+            });
+        }
+        Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
+            record_pattern_candidates(
+                inner,
+                None,
+                skip_capitalized,
+                skip_names,
+                source_filter,
+                names,
+                out,
+            );
+        }
+        Pattern::As(alias, inner) => {
+            if source_filter(&alias.span) {
+                if let Some(name) = names.get(&alias.item) {
+                    if !should_skip_lint_name(name)
+                        && !(skip_capitalized
+                            && name.chars().next().is_some_and(|c| c.is_uppercase()))
+                        && !skip_names.is_some_and(|s| s.contains(name))
+                    {
+                        out.push(CandidateBinding {
+                            sym: alias.item,
+                            name: name.clone(),
+                            file: alias.span.source().path_display(),
+                            range: span_to_text_range(&alias.span),
+                            is_record_punning: false,
+                        });
+                    }
+                }
+            }
+            record_pattern_candidates(
+                inner,
+                None,
+                skip_capitalized,
+                skip_names,
+                source_filter,
+                names,
+                out,
+            );
+        }
+        Pattern::Tuple(items) => {
+            for item in items {
+                record_pattern_candidates(
+                    item,
+                    None,
+                    skip_capitalized,
+                    skip_names,
+                    source_filter,
+                    names,
+                    out,
+                );
+            }
+        }
+        Pattern::List { head, rest } => {
+            for item in head {
+                record_pattern_candidates(
+                    item,
+                    None,
+                    skip_capitalized,
+                    skip_names,
+                    source_filter,
+                    names,
+                    out,
+                );
+            }
+            if let Some(r) = rest {
+                record_pattern_candidates(
+                    r,
+                    None,
+                    skip_capitalized,
+                    skip_names,
+                    source_filter,
+                    names,
+                    out,
+                );
+            }
+        }
+        Pattern::Record {
+            name: rec_name,
+            fields,
+            rest,
+        } => {
+            for (fname, fpat) in fields {
+                let pun_field = if rec_name.is_some() {
+                    Some(fname.as_str())
+                } else {
+                    None
+                };
+                record_pattern_candidates(
+                    fpat,
+                    pun_field,
+                    skip_capitalized,
+                    skip_names,
+                    source_filter,
+                    names,
+                    out,
+                );
+            }
+            if let Some(r) = rest {
+                record_pattern_candidates(
+                    r,
+                    None,
+                    skip_capitalized,
+                    skip_names,
+                    source_filter,
+                    names,
+                    out,
+                );
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+    }
+}
+
+fn is_wildcard_use_pattern(pat: &Spanned<Pattern<UniqueSymbol>>, stmt_span: &Span) -> bool {
+    if let Pattern::Record {
+        name: None, fields, ..
+    } = &pat.item
+    {
+        !fields.is_empty() && fields.iter().all(|(_, fpat)| fpat.span == *stmt_span)
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_candidate_bindings(
+    node: &Spanned<SST>,
+    scope_mode: LintScope,
+    is_root_block: bool,
+    doc_pub_locals: &HashSet<String>,
+    source_filter: &dyn Fn(&Span) -> bool,
+    names: &HashMap<UniqueSymbol, String>,
+    out: &mut Vec<CandidateBinding>,
+) {
+    match &node.item {
+        SST::Base(base) => match base {
+            Base::Block(stmts) => {
+                let child_scope = if is_root_block
+                    || span_starts_with_use(&node.span)
+                    || span_starts_with_pub_use(&node.span)
+                {
+                    scope_mode
+                } else {
+                    LintScope::Local
+                };
+                for stmt in stmts {
+                    collect_candidate_bindings(
+                        stmt,
+                        child_scope,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+            }
+            Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
+                // Walk RHS first (scoped modules establish their own top-level scope).
+                collect_candidate_bindings(
+                    rhs,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+
+                if span_starts_with_pub_use(&node.span) {
+                    return;
+                }
+                let is_use = span_starts_with_use(&node.span);
+                if is_use && is_wildcard_use_pattern(pat, &node.span) {
+                    return;
+                }
+
+                match scope_mode {
+                    LintScope::TopScript | LintScope::OpenModBody => {}
+                    LintScope::TopPubModule => {
+                        record_pattern_candidates(
+                            pat,
+                            None,
+                            is_use,
+                            Some(doc_pub_locals),
+                            source_filter,
+                            names,
+                            out,
+                        );
+                    }
+                    LintScope::PubModBody | LintScope::Local => {
+                        record_pattern_candidates(
+                            pat,
+                            None,
+                            is_use,
+                            None,
+                            source_filter,
+                            names,
+                            out,
+                        );
+                    }
+                }
+            }
+            Base::MutAssign(_, rhs)
+            | Base::Field(rhs, _)
+            | Base::UnaryOp(_, rhs)
+            | Base::Module(rhs, _)
+            | Base::Raise(rhs)
+            | Base::Warn(rhs)
+            | Base::Defer(rhs)
+            | Base::TypeAscribe(rhs, _) => {
+                collect_candidate_bindings(
+                    rhs,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+            }
+            Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    collect_candidate_bindings(
+                        x,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                for (_, v) in fs {
+                    collect_candidate_bindings(
+                        v,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                collect_candidate_bindings(
+                    b,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+                for (_, v) in fs {
+                    collect_candidate_bindings(
+                        v,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+            }
+            Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                collect_candidate_bindings(
+                    l,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+                collect_candidate_bindings(
+                    r,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+            }
+            Base::If(c, t, e) => {
+                collect_candidate_bindings(
+                    c,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+                collect_candidate_bindings(
+                    t,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+                collect_candidate_bindings(
+                    e,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+            }
+            Base::Match(s, arms) => {
+                collect_candidate_bindings(
+                    s,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+                for arm in arms {
+                    record_pattern_candidates(
+                        &arm.pattern,
+                        None,
+                        false,
+                        None,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                    if let Some(g) = &arm.guard {
+                        collect_candidate_bindings(
+                            g,
+                            LintScope::Local,
+                            false,
+                            doc_pub_locals,
+                            source_filter,
+                            names,
+                            out,
+                        );
+                    }
+                    collect_candidate_bindings(
+                        &arm.body,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                collect_candidate_bindings(
+                    body,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+                for arm in arms {
+                    record_pattern_candidates(
+                        &arm.pattern,
+                        None,
+                        false,
+                        None,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                    if let Some(g) = &arm.guard {
+                        collect_candidate_bindings(
+                            g,
+                            LintScope::Local,
+                            false,
+                            doc_pub_locals,
+                            source_filter,
+                            names,
+                            out,
+                        );
+                    }
+                    collect_candidate_bindings(
+                        &arm.body,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+            }
+            Base::Restart { body, arms } => {
+                collect_candidate_bindings(
+                    body,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+                for arm in arms {
+                    record_pattern_candidates(
+                        &arm.pattern,
+                        None,
+                        false,
+                        None,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                    collect_candidate_bindings(
+                        &arm.body,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+            }
+            Base::TypeDecl(td) => match &td.body {
+                TypeDeclBody::Contract { predicate, .. } => {
+                    collect_candidate_bindings(
+                        predicate,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+                TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    collect_candidate_bindings(
+                        &c.predicate,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+                _ => {}
+            },
+            Base::Impl(imp) => {
+                for (_, _, body) in &imp.methods {
+                    collect_candidate_bindings(
+                        body,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+            }
+            Base::Wildcard
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Lit(_)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Trait(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
+        },
+        SST::ScopedLambda(sl) => {
+            record_pattern_candidates(&sl.arg, None, false, None, source_filter, names, out);
+            collect_candidate_bindings(
+                &sl.body,
+                LintScope::Local,
+                false,
+                doc_pub_locals,
+                source_filter,
+                names,
+                out,
+            );
+        }
+        SST::ScopedModule(sm) => {
+            let mod_scope = if sm.type_exports.is_some() {
+                LintScope::PubModBody
+            } else {
+                LintScope::OpenModBody
+            };
+            collect_candidate_bindings(
+                &sm.body,
+                mod_scope,
+                true,
+                doc_pub_locals,
+                source_filter,
+                names,
+                out,
+            );
+        }
+        SST::ScopedHandle(sh) => {
+            if let Some(cap_sym) = sh.cap_sym {
+                if source_filter(&node.span) {
+                    if let Some(cap_name) = names.get(&cap_sym) {
+                        if !should_skip_lint_name(cap_name) {
+                            out.push(CandidateBinding {
+                                sym: cap_sym,
+                                name: cap_name.clone(),
+                                file: node.span.source().path_display(),
+                                range: find_cap_ident_subrange(&node.span, cap_name),
+                                is_record_punning: false,
+                            });
+                        }
+                    }
+                }
+            }
+            collect_candidate_bindings(
+                &sh.body,
+                LintScope::Local,
+                false,
+                doc_pub_locals,
+                source_filter,
+                names,
+                out,
+            );
+            for arm in &sh.arms {
+                if let HandleArmMatch::Effect(eff) = &arm.matcher {
+                    collect_candidate_bindings(
+                        eff,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+                record_pattern_candidates(
+                    &arm.pattern,
+                    None,
+                    false,
+                    None,
+                    source_filter,
+                    names,
+                    out,
+                );
+                if let Some(g) = &arm.guard {
+                    collect_candidate_bindings(
+                        g,
+                        LintScope::Local,
+                        false,
+                        doc_pub_locals,
+                        source_filter,
+                        names,
+                        out,
+                    );
+                }
+                collect_candidate_bindings(
+                    &arm.body,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            collect_candidate_bindings(
+                &sr.body,
+                LintScope::Local,
+                false,
+                doc_pub_locals,
+                source_filter,
+                names,
+                out,
+            );
+            for arm in &sr.arms {
+                record_pattern_candidates(
+                    &arm.pattern,
+                    None,
+                    false,
+                    None,
+                    source_filter,
+                    names,
+                    out,
+                );
+                collect_candidate_bindings(
+                    &arm.body,
+                    LintScope::Local,
+                    false,
+                    doc_pub_locals,
+                    source_filter,
+                    names,
+                    out,
+                );
+            }
+        }
+        SST::ScopedDefer(sd) => {
+            collect_candidate_bindings(
+                &sd.body,
+                LintScope::Local,
+                false,
+                doc_pub_locals,
+                source_filter,
+                names,
+                out,
+            );
+        }
+    }
+}
+
+#[inline(never)]
+fn collect_unused_binding_warnings_with_filter(
+    sst: &Spanned<SST>,
+    names: &HashMap<UniqueSymbol, String>,
+    doc_has_pub: bool,
+    doc_pub_locals: &HashSet<String>,
+    source_filter: &dyn Fn(&Span) -> bool,
+) -> Vec<(String, DiagnosticInfo)> {
+    let mut used: HashSet<UniqueSymbol> = HashSet::new();
+    collect_used_symbols(sst, &mut used);
+
+    let initial_scope = if doc_has_pub {
+        LintScope::TopPubModule
+    } else {
+        LintScope::TopScript
+    };
+    let mut candidates = Vec::new();
+    collect_candidate_bindings(
+        sst,
+        initial_scope,
+        true,
+        doc_pub_locals,
+        source_filter,
+        names,
+        &mut candidates,
+    );
+
+    let mut seen: HashSet<UniqueSymbol> = HashSet::new();
+    let mut warnings = Vec::new();
+    for cand in candidates {
+        if used.contains(&cand.sym) || !seen.insert(cand.sym) {
+            continue;
+        }
+        let hint = if cand.is_record_punning {
+            format!(
+                "Replace `{}` with `{} = _` to discard it, or bind `{} = _{}`",
+                cand.name, cand.name, cand.name, cand.name
+            )
+        } else {
+            format!("Prefix with `_{}` or replace with `_`", cand.name)
+        };
+        warnings.push((
+            cand.file,
+            DiagnosticInfo {
+                message: format!("Unused variable `{}`", cand.name),
+                range: cand.range,
+                hint: Some(hint),
+                macro_trace: Vec::new(),
+            },
+        ));
+    }
+
+    warnings.sort_by(|(fa, da), (fb, db)| {
+        fa.cmp(fb)
+            .then_with(|| da.range.start_byte.cmp(&db.range.start_byte))
+            .then_with(|| da.range.end_byte.cmp(&db.range.end_byte))
+    });
+    warnings
+}
+
+fn collect_unused_binding_warnings_for_source(
+    sst: &Spanned<SST>,
+    user_source: &Arc<Source>,
+    names: &HashMap<UniqueSymbol, String>,
+    doc_has_pub: bool,
+    doc_pub_locals: &HashSet<String>,
+) -> Vec<DiagnosticInfo> {
+    let filter = |span: &Span| is_user_span(span, user_source);
+    collect_unused_binding_warnings_with_filter(sst, names, doc_has_pub, doc_pub_locals, &filter)
+        .into_iter()
+        .map(|(_, diag)| diag)
+        .collect()
+}
+
+/// Runs the unused lexical binding linter across an entire multi-file
+/// [`Module`] package, returning `(file_path, DiagnosticInfo)` warning pairs.
+pub fn lint_module_with_prelude(module: &Module) -> Vec<(String, DiagnosticInfo)> {
+    let (doc_has_pub, doc_pub_locals) = Lexer::lex(Arc::clone(module.source()))
+        .ok()
+        .and_then(|toks| Reader::read(toks).ok())
+        .map(|tree| extract_raw_top_level_pub(&tree))
+        .unwrap_or_default();
+
+    let Ok((ast, symbols)) = build_module_ast_with_options(module, true, &[]) else {
+        return Vec::new();
+    };
+    let Ok(cst) = Desugarer::desugar(ast) else {
+        return Vec::new();
+    };
+    let Ok((sst, _, meta)) = Hoister::hoist_with_meta(cst, symbols) else {
+        return Vec::new();
+    };
+
+    let filter = |span: &Span| {
+        if span.macro_origin().is_some() {
+            return false;
+        }
+        let path = span.source().path_display();
+        path != "<prelude>" && !is_std_source_path(&path)
+    };
+    collect_unused_binding_warnings_with_filter(
+        &sst,
+        &meta.symbol_names,
+        doc_has_pub,
+        &doc_pub_locals,
+        &filter,
+    )
 }

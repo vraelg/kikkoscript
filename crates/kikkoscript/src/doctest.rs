@@ -454,7 +454,7 @@ pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
 }
 
 /// Formats a rich failure message for unhandled conditions (rendering
-/// structured `actual` / `expected` diffs for `Assertion-Failed`).
+/// structured `actual` / `expected` diffs for `:std/assertion-failed`).
 pub fn format_condition_failure(effect: &RaisedEffect) -> String {
     if let Some(Data::Tuple(elems)) = effect.data() {
         if elems.len() == 2 {

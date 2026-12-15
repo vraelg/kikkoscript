@@ -4,11 +4,13 @@
   },
   "brackets": [
     ["do", "end"],
+    ["#{", "}"],
     ["{", "}"],
     ["[", "]"],
     ["(", ")"]
   ],
   "autoClosingPairs": [
+    { "open": "#{", "close": "}" },
     { "open": "{", "close": "}" },
     { "open": "[", "close": "]" },
     { "open": "(", "close": ")" },

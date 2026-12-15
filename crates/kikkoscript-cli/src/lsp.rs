@@ -163,7 +163,7 @@ impl LspServer {
                 "textDocument/didClose" => {
                     if let Some(uri) = extract_doc_uri(params) {
                         self.docs.remove(&uri);
-                        publish_diagnostics(writer, &uri, &[])?;
+                        publish_diagnostics(writer, &uri, &[], &[])?;
                     }
                 }
                 "textDocument/hover" => {
@@ -225,7 +225,7 @@ impl LspServer {
         let display_path = uri_to_display_path(uri);
         let source = Source::named(&text, &display_path);
         let analysis = analyze_document(source);
-        publish_diagnostics(writer, uri, &analysis.diagnostics)?;
+        publish_diagnostics(writer, uri, &analysis.diagnostics, &analysis.warnings)?;
         self.docs
             .insert(uri.to_string(), OpenDocument { text, analysis });
         Ok(())
@@ -451,7 +451,12 @@ fn word_prefix_at(text: &str, target_line: usize, target_col_utf16: usize) -> St
         .char_indices()
         .rev()
         .take_while(|&(_, ch)| {
-            ch.is_alphanumeric() || ch == '-' || ch == '_' || ch == ':' || ch == '/'
+            ch.is_alphanumeric()
+                || ch == '-'
+                || ch == '_'
+                || ch == ':'
+                || ch == '/'
+                || ch == '@'
         })
         .last()
         .map(|(idx, _)| idx)
@@ -517,8 +522,9 @@ fn publish_diagnostics<W: Write>(
     writer: &mut W,
     uri: &str,
     diags: &[kikkoscript::inspect::DiagnosticInfo],
+    warnings: &[kikkoscript::inspect::DiagnosticInfo],
 ) -> Result<(), String> {
-    let items: Vec<Json> = diags
+    let mut items: Vec<Json> = diags
         .iter()
         .map(|d| {
             json_obj(vec![
@@ -529,6 +535,20 @@ fn publish_diagnostics<W: Write>(
             ])
         })
         .collect();
+    for w in warnings {
+        let mut message = w.message.clone();
+        if let Some(ref hint) = w.hint {
+            message.push_str("\nhint: ");
+            message.push_str(hint);
+        }
+        items.push(json_obj(vec![
+            ("range", range_to_json(w.range)),
+            ("severity", Json::Int(2)),
+            ("tags", Json::Array(vec![Json::Int(1)])),
+            ("source", Json::Str("kikkoscript".to_string())),
+            ("message", Json::Str(message)),
+        ]));
+    }
     let msg = json_obj(vec![
         ("jsonrpc", Json::Str("2.0".to_string())),
         (
@@ -1493,6 +1513,93 @@ mod tests {
                 .any(|c| c.get("name").and_then(Json::as_str) == Some("make")),
             "expected `make` child under `net`, got {:?}",
             children
+        );
+    }
+
+    #[test]
+    fn lsp_publishes_unused_variable_warnings_and_respects_underscore() {
+        let uri_warn = "file:///workspace/warn.kk";
+        let doc_warn = concat!(
+            "@pub { host-of }\n",
+            "record Secret-Cfg = { secret :: String, host :: String }\n",
+            "dead-private = 123\n",
+            "host-of = cfg -> match cfg do\n",
+            "    | Secret-Cfg { secret, host } -> host\n",
+            "end\n",
+        );
+        let uri_clean = "file:///workspace/clean.kk";
+        let doc_clean = concat!(
+            "@pub { host-of }\n",
+            "record Secret-Cfg = { secret :: String, host :: String }\n",
+            "_ignored-private = 123\n",
+            "host-of = cfg -> match cfg do\n",
+            "    | Secret-Cfg { secret = _, host } -> host\n",
+            "end\n",
+        );
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri_warn,
+            Json::Str(doc_warn.to_string()).to_string_compact()
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri_clean,
+            Json::Str(doc_clean.to_string()).to_string_compact()
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+
+        let msgs = decode_all_messages(&output);
+        let warn_diags = msgs[1]
+            .get("params")
+            .and_then(|p| p.get("diagnostics"))
+            .and_then(Json::as_array)
+            .expect("warn diagnostics");
+        assert_eq!(warn_diags.len(), 2, "expected 2 warnings, got {:?}", warn_diags);
+        for d in warn_diags {
+            assert_eq!(d.get("severity"), Some(&Json::Int(2)));
+            assert_eq!(d.get("tags"), Some(&Json::Array(vec![Json::Int(1)])));
+        }
+        let warn_msgs: Vec<&str> = warn_diags
+            .iter()
+            .filter_map(|d| d.get("message").and_then(Json::as_str))
+            .collect();
+        assert!(
+            warn_msgs.iter().any(|m| m.contains("`dead-private`")),
+            "expected dead-private warning: {:?}",
+            warn_msgs
+        );
+        assert!(
+            warn_msgs
+                .iter()
+                .any(|m| m.contains("`secret`") && m.contains("secret = _")),
+            "expected record-punning hint for secret: {:?}",
+            warn_msgs
+        );
+
+        let clean_diags = msgs[2]
+            .get("params")
+            .and_then(|p| p.get("diagnostics"))
+            .and_then(Json::as_array)
+            .expect("clean diagnostics");
+        assert!(
+            clean_diags.is_empty(),
+            "expected zero diagnostics on clean file, got {:?}",
+            clean_diags
         );
     }
 }

@@ -125,7 +125,7 @@
       "patterns": [
         {
           "name": "constant.other.symbol.kikkoscript",
-          "match": "(?<!:):[a-zA-Z_][a-zA-Z0-9_-]*"
+          "match": "(?<!:):[a-zA-Z_][a-zA-Z0-9_.-]*(?:/[a-zA-Z_][a-zA-Z0-9_-]*)?"
         }
       ]
     },
@@ -156,6 +156,10 @@
     "keywords": {
       "patterns": [
         {
+          "name": "keyword.declaration.directive.kikkoscript",
+          "match": "@pub\\b"
+        },
+        {
           "name": "keyword.control.kikkoscript",
           "match": "\\b(?:if|then|else|when|unless|match|with|handle|handler|restart|on-restart|on-raise|on-warn|on-effect|raise|warn|defer|while|for|in|do|end)\\b"
         },
@@ -179,7 +183,7 @@
     },
     "operators": {
       "name": "keyword.operator.kikkoscript",
-      "match": "(?:\\|>|->|=>|:=|==|!=|<=|>=|\\.\\.|::|[+\\-*/%&|^~<>:=])"
+      "match": "(?:#\\{|\\|>|->|=>|:=|==|!=|<=|>=|\\.\\.|::|[+\\-*/%&|^~<>:=])"
     },
     "identifiers": {
       "name": "variable.other.kikkoscript",

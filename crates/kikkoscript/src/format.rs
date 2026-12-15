@@ -931,4 +931,39 @@ doc = '''
         assert_eq!(set_once, set_twice);
         assert_eq!(set_once, set_src);
     }
+
+    #[test]
+    fn formats_v2_1_modules_keywords_sets_patterns_and_conditions_idempotently() {
+        let src = "\
+@pub { fetch-user, User as Public-User }
+@pub use std.map.{ map-get-in, map-assoc-in }
+
+envs = #{:env/dev, :env/prod}
+is-allowed = match do
+    | :env/dev -> True
+    | :env/prod -> True
+    | _ -> False
+end
+
+fact 0 = 1
+fact n = n * fact (n - 1)
+
+safe-div :: Int -> Int -> Int can raise :std/zero-div
+safe-div = a b -> do
+    on-restart do
+        | :use-value v -> v
+    end
+    if b == 0 then raise :std/zero-div { :op \"div\" } else a / b
+end
+
+peek = match do
+    | [h, .._] as whole -> (h, count whole)
+    | [] -> (0, 0)
+end
+";
+        let once = format_source(src).expect("format v2.1 source");
+        let twice = format_source(&once).expect("reformat v2.1 source");
+        assert_eq!(once, twice, "v2.1 formatting must be idempotent");
+        assert_eq!(once, src, "canonical v2.1 source must round-trip verbatim");
+    }
 }

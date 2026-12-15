@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use kikkoscript::{
-    compiler::syntax::Syntax, typecheck_module_with_prelude, typecheck_with_prelude, Source,
+    analyze_document,
+    compiler::syntax::Syntax,
+    inspect::{lint_module_with_prelude, DiagnosticInfo},
+    typecheck_module_with_prelude, typecheck_with_prelude, Source,
 };
 
 use crate::{deps, manifest::Manifest};
@@ -11,19 +14,32 @@ enum CheckFailure {
     Io(String),
 }
 
-fn run_check(path: &PathBuf, strict_effects: bool) -> Result<String, CheckFailure> {
-    let (inferred, source_for_err) = if path.is_file() {
+struct CheckSuccess {
+    rendered_type: String,
+    warnings: Vec<(String, DiagnosticInfo)>,
+}
+
+fn run_check(path: &PathBuf, strict_effects: bool) -> Result<CheckSuccess, CheckFailure> {
+    let (inferred, source_for_err, warnings) = if path.is_file() {
         let source = Source::path(path).map_err(|_| {
             CheckFailure::Io(format!("Could not find source file '{}'", path.display()))
         })?;
         let inf = typecheck_with_prelude(std::sync::Arc::clone(&source))
             .map_err(CheckFailure::Syntax)?;
-        (inf, source)
+        let analysis = analyze_document(std::sync::Arc::clone(&source));
+        let display_path = source.path_display();
+        let ws = analysis
+            .warnings
+            .into_iter()
+            .map(|w| (display_path.clone(), w))
+            .collect();
+        (inf, source, ws)
     } else {
         let (manifest, root) = Manifest::package(path).map_err(CheckFailure::Io)?;
         let module = deps::load_package_module(root, &manifest, true).map_err(CheckFailure::Io)?;
         let inf = typecheck_module_with_prelude(&module).map_err(CheckFailure::Syntax)?;
-        (inf, std::sync::Arc::clone(module.source()))
+        let ws = lint_module_with_prelude(&module);
+        (inf, std::sync::Arc::clone(module.source()), ws)
     };
     if strict_effects {
         let unhandled: Vec<&str> = inferred
@@ -42,7 +58,10 @@ fn run_check(path: &PathBuf, strict_effects: bool) -> Result<String, CheckFailur
             )));
         }
     }
-    Ok(inferred.to_string())
+    Ok(CheckSuccess {
+        rendered_type: inferred.to_string(),
+        warnings,
+    })
 }
 
 fn json_escape(s: &str) -> String {
@@ -70,6 +89,43 @@ fn format_json_ok(checker: &str, ty: &str) -> String {
         "{{\"ok\":true,\"checker\":{},\"type\":{}}}",
         json_escape(checker),
         json_escape(ty)
+    )
+}
+
+fn format_json_ok_with_warnings(
+    checker: &str,
+    ty: &str,
+    warnings: &[(String, DiagnosticInfo)],
+) -> String {
+    if warnings.is_empty() {
+        return format_json_ok(checker, ty);
+    }
+    let mut items = String::from("[");
+    for (idx, (file, w)) in warnings.iter().enumerate() {
+        if idx > 0 {
+            items.push(',');
+        }
+        let hint_json = match &w.hint {
+            Some(h) => json_escape(h),
+            None => "null".to_string(),
+        };
+        items.push_str(&format!(
+            "{{\"file\":{},\"line\":{},\"col\":{},\"end_line\":{},\"end_col\":{},\"message\":{},\"hint\":{}}}",
+            json_escape(file),
+            w.range.start_line + 1,
+            w.range.start_col + 1,
+            w.range.end_line + 1,
+            w.range.end_col + 1,
+            json_escape(&w.message),
+            hint_json
+        ));
+    }
+    items.push(']');
+    format!(
+        "{{\"ok\":true,\"checker\":{},\"type\":{},\"warnings\":{}}}",
+        json_escape(checker),
+        json_escape(ty),
+        items
     )
 }
 
@@ -137,11 +193,26 @@ fn format_json_err(checker: &str, failure: &CheckFailure) -> String {
 pub fn check(path: PathBuf, json: bool, strict_effects: bool) -> Result<(), String> {
     let checker = "hybrid";
     match run_check(&path, strict_effects) {
-        Ok(rendered) => {
+        Ok(ok) => {
             if json {
-                println!("{}", format_json_ok(checker, &rendered));
+                println!(
+                    "{}",
+                    format_json_ok_with_warnings(checker, &ok.rendered_type, &ok.warnings)
+                );
             } else {
-                println!("ok: {}", rendered);
+                for (file, w) in &ok.warnings {
+                    eprintln!(
+                        "warning: {}:{}:{}: {}",
+                        file,
+                        w.range.start_line + 1,
+                        w.range.start_col + 1,
+                        w.message
+                    );
+                    if let Some(ref hint) = w.hint {
+                        eprintln!("  hint: {}", hint);
+                    }
+                }
+                println!("ok: {}", ok.rendered_type);
             }
             Ok(())
         }
@@ -210,6 +281,53 @@ mod tests {
         assert!(run_check(&eff_file, false).is_ok());
         assert!(run_check(&eff_file, true).is_err());
         assert!(run_check(&pure_file, true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unused_variable_warnings_surface_in_check_and_json() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kk_unused_warn_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let warn_file = dir.join("warn.kk");
+        std::fs::write(
+            &warn_file,
+            "record Secret-Cfg = { secret :: String, host :: String }\n\
+             host-of = cfg -> match cfg do\n\
+                 | Secret-Cfg { secret, host } -> host\n\
+             end\n\
+             host-of (Secret-Cfg { secret = 'pw', host = 'db' })\n",
+        )
+        .unwrap();
+        let res = run_check(&warn_file, false).unwrap_or_else(|_| panic!("expected ok"));
+        assert_eq!(res.warnings.len(), 1, "expected 1 warning: {:?}", res.warnings);
+        assert!(res.warnings[0].1.message.contains("`secret`"));
+        assert!(res.warnings[0]
+            .1
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("secret = _")));
+        let json = format_json_ok_with_warnings("hybrid", &res.rendered_type, &res.warnings);
+        assert!(json.contains("\"warnings\":[{"), "got:\n{}", json);
+        assert!(json.contains("Unused variable `secret`"), "got:\n{}", json);
+
+        let clean_file = dir.join("clean.kk");
+        std::fs::write(
+            &clean_file,
+            "record Secret-Cfg = { secret :: String, host :: String }\n\
+             host-of = cfg -> match cfg do\n\
+                 | Secret-Cfg { secret = _, host } -> host\n\
+             end\n\
+             host-of (Secret-Cfg { secret = 'pw', host = 'db' })\n",
+        )
+        .unwrap();
+        let clean = run_check(&clean_file, false).unwrap_or_else(|_| panic!("expected ok"));
+        assert!(clean.warnings.is_empty(), "expected 0 warnings: {:?}", clean.warnings);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

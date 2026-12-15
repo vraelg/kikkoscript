@@ -420,6 +420,12 @@ mod tests {
         assert!(is_balanced("s = 'don\\'t close { brace'"));
         assert!(is_balanced("s = 'trailing backslash \\\\'"));
         assert!(is_balanced("s = \"interp=${ 'a}b' }\""));
+        // v2.1 set literals, qualified keywords, `@pub`, and point-free `match do`
+        assert!(!is_balanced("envs = #{:env/dev,\n"));
+        assert!(is_balanced("envs = #{:env/dev,\n :env/prod}"));
+        assert!(!is_balanced("f = match do\n  | :ok -> 1\n"));
+        assert!(is_balanced("f = match do\n  | :ok -> 1\nend"));
+        assert!(is_balanced("@pub { foo, bar as baz }"));
     }
 
     #[test]
