@@ -624,7 +624,15 @@ impl Fiber {
         // get the callable and argument
         let callee = self.stack.pop_data();
         let arg = self.stack.pop_data();
+        self.call_callee_arg(callee, arg, static_tail_locals)
+    }
 
+    fn call_callee_arg(
+        &mut self,
+        callee: Data,
+        arg: Data,
+        static_tail_locals: Option<usize>,
+    ) -> Result<Tick, Trace> {
         let fun = match callee {
             Data::Closure(c) => *c,
             Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
@@ -635,6 +643,88 @@ impl Fiber {
                 return Ok(Tick::Continue);
             }
             Data::Builtin(builtin) => {
+                if builtin == crate::common::data::Builtin::SmartMatch {
+                    let (lhs, rhs) = match arg {
+                        Data::Tuple(elems) if elems.len() == 2 => {
+                            let mut elems = elems.into_vec();
+                            let r = elems.pop().unwrap();
+                            let l = elems.pop().unwrap();
+                            (l, r)
+                        }
+                        other => {
+                            return Err(Trace::error(
+                                "Type",
+                                &format!(
+                                    "`~~` expects a 2-tuple operand, found '{}'",
+                                    other.format_preview(256)
+                                ),
+                                vec![self.current_span()],
+                            ));
+                        }
+                    };
+                    match rhs {
+                        Data::Regex(rx) => {
+                            let matched = match lhs {
+                                Data::String(s) => {
+                                    let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                                    let mut budget = init_budget;
+                                    let max_out =
+                                        self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                                    let res = rx.find_first_bounded(s.as_str(), &mut budget, max_out);
+                                    self.commit_op_step_budget(init_budget, budget);
+                                    match res {
+                                        Ok(opt) => opt.is_some(),
+                                        Err(e) => {
+                                            let span = self.current_span();
+                                            match super::builtins::regex_err_to_outcome(e, "~~", &span)? {
+                                                super::builtins::BuiltinOutcome::Value(v) => {
+                                                    self.stack.push_data(v);
+                                                    self.next();
+                                                    return Ok(Tick::Continue);
+                                                }
+                                                super::builtins::BuiltinOutcome::Condition(cond) => {
+                                                    self.next();
+                                                    return Ok(Tick::Yield(cond));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => false,
+                            };
+                            self.stack.push_data(Data::Boolean(matched));
+                            self.next();
+                            return Ok(Tick::Continue);
+                        }
+                        Data::Closure(_)
+                        | Data::Lambda(_)
+                        | Data::HostFn(_)
+                        | Data::Builtin(_)
+                        | Data::PartialBuiltin(_)
+                        | Data::Continuation(_)
+                        | Data::Effect(_) => {
+                            return self.call_callee_arg(rhs, lhs, static_tail_locals);
+                        }
+                        Data::Set(set) => {
+                            let found = set.0.contains(&lhs);
+                            self.stack.push_data(Data::Boolean(found));
+                            self.next();
+                            return Ok(Tick::Continue);
+                        }
+                        Data::Map(map) => {
+                            let found = map.0.contains_key(&lhs);
+                            self.stack.push_data(Data::Boolean(found));
+                            self.next();
+                            return Ok(Tick::Continue);
+                        }
+                        other_rhs => {
+                            let eq = self.eq_bounded(&lhs, &other_rhs)?;
+                            self.stack.push_data(Data::Boolean(eq));
+                            self.next();
+                            return Ok(Tick::Continue);
+                        }
+                    }
+                }
                 let arity = builtin.arity();
                 if arity > 1 {
                     self.charge_bytes(core::mem::size_of::<Data>())?;
@@ -912,6 +1002,44 @@ impl Fiber {
                     self.stack.push_data(Data::Boolean(found));
                     self.next();
                     return Ok(Tick::Continue);
+                }
+                Data::Regex(rx) => {
+                    let Data::String(s) = arg else {
+                        return Err(Trace::error(
+                            "Type",
+                            &format!(
+                                "Callable Regex expects a String argument, found '{}'",
+                                arg.format_preview(256)
+                            ),
+                            vec![self.current_span()],
+                        ));
+                    };
+                    let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                    let mut budget = init_budget;
+                    let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                    let res = rx.find_first_bounded(s.as_str(), &mut budget, max_out);
+                    self.commit_op_step_budget(init_budget, budget);
+                    match res {
+                        Ok(opt) => {
+                            self.stack.push_data(Data::Boolean(opt.is_some()));
+                            self.next();
+                            return Ok(Tick::Continue);
+                        }
+                        Err(e) => {
+                            let span = self.current_span();
+                            match super::builtins::regex_err_to_outcome(e, "regex-call", &span)? {
+                                super::builtins::BuiltinOutcome::Value(v) => {
+                                    self.stack.push_data(v);
+                                    self.next();
+                                    return Ok(Tick::Continue);
+                                }
+                                super::builtins::BuiltinOutcome::Condition(cond) => {
+                                    self.next();
+                                    return Ok(Tick::Yield(cond));
+                                }
+                            }
+                        }
+                    }
                 }
                 o => {
                     return Err(Trace::error(

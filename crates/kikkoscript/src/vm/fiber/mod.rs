@@ -3,11 +3,12 @@ use alloc::sync::Weak;
 use crate::{
     common::{
         closure::{Closure, Upvalue, UpvalueCell},
-        data::{drain_drop_stack, ContinuationHandle, Data},
+        data::{drain_drop_stack, ContinuationHandle, Data, RecordData},
         effect::Effect,
         lambda::{Captured, Lambda},
         number::{build_number, split_number},
         opcode::Opcode,
+        regex::{RegexProgram, RegexRuntimeError},
         span::Span,
         sync::lock_unpoisoned,
     },
@@ -245,6 +246,13 @@ pub struct Fiber {
     /// Watermark triggering lazy compaction of dead `Weak<UpvalueCell>` entries
     /// in `allocated_upvalues` so long-running fibers stay bounded in memory.
     upvalue_compact_threshold: usize,
+    /// Bounded per-fiber weak cache of verified immutable grammar records ->
+    /// extracted rule maps + left-recursion check results (O(1) hit, zero ABA).
+    grammar_lr_cache: Vec<(
+        Weak<RecordData>,
+        Arc<BTreeMap<String, Arc<RegexProgram>>>,
+        Result<(), RegexRuntimeError>,
+    )>,
 }
 
 #[cfg(feature = "std")]
@@ -291,6 +299,7 @@ impl Fiber {
             shared_cancel: None,
             allocated_upvalues: Vec::new(),
             upvalue_compact_threshold: 256,
+            grammar_lr_cache: Vec::new(),
         };
         fiber.stack.declare(fiber.closure.lambda.decls);
         return fiber;
@@ -824,6 +833,7 @@ impl Fiber {
             Opcode::Greater => self.greater().map(|()| Tick::Continue),
             Opcode::LessEqual => self.less_equal().map(|()| Tick::Continue),
             Opcode::GreaterEqual => self.greater_equal().map(|()| Tick::Continue),
+            Opcode::StrConcat => self.str_concat().map(|()| Tick::Continue),
             Opcode::Jump => self.jump().map(|()| Tick::Continue),
             Opcode::JumpIfFalse => self.jump_if_false().map(|()| Tick::Continue),
             Opcode::TryUnData => self.try_un_data().map(|()| Tick::Continue),

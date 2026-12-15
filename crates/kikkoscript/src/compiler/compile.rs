@@ -34,6 +34,7 @@ use crate::{
         number::split_number,
         opcode::Opcode,
         span::{Span, Spanned},
+        data::Builtin,
         Data,
     },
     compat::*,
@@ -224,7 +225,7 @@ impl Compiler {
                 Ok(())
             }
             SST::Base(Base::Call(fun, arg)) => self.call(fun, arg, in_tail),
-            SST::Base(Base::BinOp(op, left, right)) => self.binop(*op, left, right),
+            SST::Base(Base::BinOp(op, left, right)) => self.binop(*op, left, right, in_tail),
             SST::Base(Base::UnaryOp(op, expr)) => self.unary_op(*op, expr),
             SST::Base(Base::If(cond, then_branch, else_branch)) => {
                 self.if_expr(cond, then_branch, else_branch, in_tail)
@@ -1200,8 +1201,27 @@ impl Compiler {
         op: BinOp,
         left: &Spanned<SST>,
         right: &Spanned<SST>,
+        in_tail: bool,
     ) -> Result<(), Syntax> {
         let span = Span::combine(&left.span, &right.span);
+        if op == BinOp::SmartMatch {
+            self.walk(left)?;
+            self.walk(right)?;
+            self.lambda.emit_span(&span);
+            self.lambda.emit(Opcode::Tuple);
+            self.lambda.emit_bytes(&mut split_number(2));
+            let idx = self.lambda.index_data(Data::Builtin(Builtin::SmartMatch));
+            self.lambda.emit(Opcode::Con);
+            self.lambda.emit_bytes(&mut split_number(idx));
+            if in_tail {
+                self.lambda.emit(Opcode::TailCall);
+                self.lambda
+                    .emit_bytes(&mut split_number(self.scope.locals.len()));
+            } else {
+                self.lambda.emit(Opcode::Call);
+            }
+            return Ok(());
+        }
         self.walk(left)?;
         self.walk(right)?;
         self.lambda.emit_span(&span);
@@ -1218,6 +1238,8 @@ impl Compiler {
             BinOp::Greater => Opcode::Greater,
             BinOp::LessEqual => Opcode::LessEqual,
             BinOp::GreaterEqual => Opcode::GreaterEqual,
+            BinOp::StrConcat => Opcode::StrConcat,
+            BinOp::SmartMatch => unreachable!(),
         };
         self.lambda.emit(opcode);
         Ok(())

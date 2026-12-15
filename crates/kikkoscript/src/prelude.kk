@@ -516,26 +516,7 @@ set-is-subset = superset candidate -> all (item -> set-has item superset) (set-t
 
 str-is-empty = text -> str-len text == 0
 
-str-lines = text -> if str-len text == 0 then [] else str-split "\n" text
-
-str-words = text -> do
-    go = (remaining, cur, acc) -> match remaining do
-        | [] -> if str-len cur > 0 then [..acc, cur] else acc
-        | [ch, ..rest] -> if str-len (str-trim ch) == 0 then
-            if str-len cur > 0 then go (rest, "", [..acc, cur]) else go (rest, "", acc)
-        else
-            go (rest, cur + ch, acc)
-    end
-    go (str-chars text, "", [])
-end
-
-str-repeat = count text -> do
-    go = (remaining, acc) -> if remaining <= 0 then
-        acc
-    else
-        go (remaining - 1, acc + text)
-    go (count, "")
-end
+str-lines = text -> if str-len text == 0 then [] else str-split "\n" (str-replace "\r\n" "\n" text)
 
 ; --- Condition-Powered Testing Assertions ------------------------------------
 

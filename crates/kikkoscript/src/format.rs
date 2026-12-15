@@ -601,6 +601,8 @@ fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
                     | "<="
                     | ">"
                     | ">="
+                    | "~"
+                    | "~~"
             )
     ) || matches!(&tok.token, Token::Iden(kw) if matches!(kw.as_str(), "then" | "else" | "and" | "or" | "with"))
 }

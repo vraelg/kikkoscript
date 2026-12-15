@@ -458,7 +458,7 @@ impl Parser {
         let lhs_tokens = &tokens[1..eq_idx];
         let if_rel = lhs_tokens
             .iter()
-            .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if"));
+            .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"));
         let (pat_slice, guard_slice) = match if_rel {
             Some(rel) => {
                 if rel == 0 || rel + 1 >= lhs_tokens.len() {
@@ -1753,6 +1753,12 @@ impl Parser {
                 GreaterEqual => self.binop(left, trees, trees_idx, true, GreaterEqual, |l, r| {
                     AST::Base(Base::binop(BinOp::GreaterEqual, l, r))
                 }),
+                StrConcat => self.binop(left, trees, trees_idx, true, StrConcat, |l, r| {
+                    AST::Base(Base::binop(BinOp::StrConcat, l, r))
+                }),
+                SmartMatch => self.binop(left, trees, trees_idx, true, SmartMatch, |l, r| {
+                    AST::Base(Base::binop(BinOp::SmartMatch, l, r))
+                }),
             },
 
             TokenTree::Iden(name) if self.in_type_expr && name == "can" => {
@@ -2160,7 +2166,7 @@ impl Parser {
             ResOp::Compose => Prec::Compose,
             ResOp::Is => Prec::Is,
 
-            ResOp::Add | ResOp::Sub => Prec::AddSub,
+            ResOp::Add | ResOp::Sub | ResOp::StrConcat => Prec::AddSub,
             ResOp::Mul | ResOp::Div | ResOp::Rem => Prec::MulDiv,
 
             ResOp::Equal
@@ -2168,7 +2174,8 @@ impl Parser {
             | ResOp::Less
             | ResOp::Greater
             | ResOp::LessEqual
-            | ResOp::GreaterEqual => Prec::Logic,
+            | ResOp::GreaterEqual
+            | ResOp::SmartMatch => Prec::Logic,
             ResOp::Pow => Prec::Pow,
         }
     }

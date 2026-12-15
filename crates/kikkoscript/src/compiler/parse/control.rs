@@ -181,15 +181,15 @@ impl Parser {
                     continue;
                 }
 
-                // Check for a `match` guard (`| pat if cond -> body`): a top-level
-                // `if` keyword appearing strictly before the first top-level `->`.
+                // Check for a `match` guard (`| pat if cond -> body` or `| pat where cond -> body`):
+                // a top-level `if` or `where` keyword appearing strictly before the first top-level `->`.
                 let arrow_pos = slice
                     .iter()
                     .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "->"));
                 let if_pos = arrow_pos.and_then(|arrow| {
                     slice[..arrow]
                         .iter()
-                        .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if"))
+                        .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
                 });
                 if let (Some(if_idx), Some(arrow_idx)) = (if_pos, arrow_pos) {
                     if if_idx == 0 {
@@ -451,10 +451,10 @@ impl Parser {
                     ));
                 }
 
-                // Optional `if <guard>` strictly before `->` (symmetric with `match` guards).
+                // Optional `if <guard>` or `where <guard>` strictly before `->` (symmetric with `match` guards).
                 let (head_slice, guard) = if let Some(if_idx) = lhs
                     .iter()
-                    .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if"))
+                    .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
                 {
                     if if_idx == 0 {
                         return Err(Syntax::error(
@@ -985,10 +985,10 @@ impl Parser {
                     ));
                 }
 
-                // Optional `if <guard>` strictly before `->`.
+                // Optional `if <guard>` or `where <guard>` strictly before `->`.
                 let (pat_slice, guard) = if let Some(if_idx) = lhs
                     .iter()
-                    .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if"))
+                    .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
                 {
                     if if_idx == 0 {
                         return Err(Syntax::error(

@@ -506,9 +506,120 @@ const SPACING_MARK_RANGES: &[(u32, u32)] = &[
     (0x17B6, 0x17B6),
     (0x17BE, 0x17C5),
     (0x17C7, 0x17C8),
+    (0x1923, 0x1926),
+    (0x1929, 0x192B),
+    (0x1930, 0x1931),
+    (0x1933, 0x1938),
+    (0x1A19, 0x1A1A),
+    (0x1A55, 0x1A55),
+    (0x1A57, 0x1A57),
+    (0x1A6D, 0x1A72),
+    (0x1B04, 0x1B04),
+    (0x1B35, 0x1B35),
+    (0x1B3B, 0x1B3B),
+    (0x1B3D, 0x1B41),
+    (0x1B43, 0x1B44),
+    (0x1B82, 0x1B82),
+    (0x1BA1, 0x1BA1),
+    (0x1BA6, 0x1BA7),
+    (0x1BAA, 0x1BAA),
+    (0x1BE7, 0x1BE7),
+    (0x1BEA, 0x1BEC),
+    (0x1BEE, 0x1BEE),
+    (0x1BF2, 0x1BF3),
+    (0x1C24, 0x1C2B),
+    (0x1C34, 0x1C35),
+    (0x1CE1, 0x1CE1),
+    (0x1CF7, 0x1CF7),
+    (0xA823, 0xA824),
+    (0xA827, 0xA827),
+    (0xA880, 0xA881),
+    (0xA8B4, 0xA8C3),
+    (0xA952, 0xA953),
+    (0xA983, 0xA983),
+    (0xA9B4, 0xA9B5),
+    (0xA9BA, 0xA9BB),
+    (0xA9BD, 0xA9C0),
+    (0xAA2F, 0xAA30),
+    (0xAA33, 0xAA34),
+    (0xAA4D, 0xAA4D),
+    (0xAAEB, 0xAAEB),
+    (0xAAEE, 0xAAEF),
+    (0xAAF5, 0xAAF5),
+    (0xABE3, 0xABE4),
+    (0xABE6, 0xABE7),
+    (0xABE9, 0xABEA),
+    (0xABEC, 0xABEC),
+    (0x11000, 0x11000),
+    (0x11002, 0x11002),
+    (0x11082, 0x11082),
+    (0x110B0, 0x110B2),
+    (0x110B7, 0x110B8),
+    (0x1112C, 0x1112C),
+    (0x11145, 0x11146),
+    (0x11182, 0x11182),
+    (0x111B3, 0x111B5),
+    (0x111BF, 0x111C0),
+    (0x111CE, 0x111CE),
+    (0x1122C, 0x1122E),
+    (0x11232, 0x11233),
+    (0x11235, 0x11235),
+    (0x112E0, 0x112E2),
+    (0x11302, 0x11303),
+    (0x1133F, 0x1133F),
+    (0x11341, 0x11344),
+    (0x11347, 0x11348),
+    (0x1134B, 0x1134D),
+    (0x11362, 0x11363),
+    (0x11435, 0x11437),
+    (0x11440, 0x11441),
+    (0x11445, 0x11445),
+    (0x114B1, 0x114B2),
+    (0x114B9, 0x114B9),
+    (0x114BB, 0x114BC),
+    (0x114BE, 0x114BE),
+    (0x114C1, 0x114C1),
+    (0x115B0, 0x115B1),
+    (0x115B8, 0x115BB),
+    (0x115BE, 0x115BE),
+    (0x11630, 0x11632),
+    (0x1163B, 0x1163C),
+    (0x1163E, 0x1163E),
+    (0x116AC, 0x116AC),
+    (0x116AE, 0x116AF),
+    (0x116B6, 0x116B6),
+    (0x11720, 0x11721),
+    (0x11726, 0x11726),
+    (0x1182C, 0x1182E),
+    (0x11838, 0x11838),
+    (0x11931, 0x11935),
+    (0x11937, 0x11938),
+    (0x1193D, 0x1193D),
+    (0x11940, 0x11940),
+    (0x11942, 0x11942),
+    (0x119D1, 0x119D3),
+    (0x119DC, 0x119DF),
+    (0x119E4, 0x119E4),
+    (0x11A39, 0x11A39),
+    (0x11A57, 0x11A58),
+    (0x11A97, 0x11A97),
+    (0x11C2F, 0x11C2F),
+    (0x11C3E, 0x11C3E),
+    (0x11CA9, 0x11CA9),
+    (0x11CB1, 0x11CB1),
+    (0x11CB4, 0x11CB4),
+    (0x11D8A, 0x11D8E),
+    (0x11D93, 0x11D94),
+    (0x11D96, 0x11D96),
+    (0x11EF5, 0x11EF6),
+    (0x11F03, 0x11F03),
+    (0x11F34, 0x11F35),
+    (0x11F3E, 0x11F3F),
+    (0x11F41, 0x11F41),
 ];
 
-/// Unicode `Extended_Pictographic` ranges (for GB11 ZWJ emoji sequences).
+/// Exact Unicode 15.1 `Extended_Pictographic` ranges (for GB11 ZWJ emoji
+/// sequences; excludes Regional Indicators `1F1E6..=1F1FF` and non-pictographic gaps).
 const EXTENDED_PICTOGRAPHIC_RANGES: &[(u32, u32)] = &[
     (0x00A9, 0x00A9),
     (0x00AE, 0x00AE),
@@ -529,7 +640,28 @@ const EXTENDED_PICTOGRAPHIC_RANGES: &[(u32, u32)] = &[
     (0x25B6, 0x25B6),
     (0x25C0, 0x25C0),
     (0x25FB, 0x25FE),
-    (0x2600, 0x27BF),
+    (0x2600, 0x2605),
+    (0x2607, 0x2612),
+    (0x2614, 0x2685),
+    (0x2690, 0x2705),
+    (0x2708, 0x2712),
+    (0x2714, 0x2714),
+    (0x2716, 0x2716),
+    (0x271D, 0x271D),
+    (0x2721, 0x2721),
+    (0x2728, 0x2728),
+    (0x2733, 0x2734),
+    (0x2744, 0x2744),
+    (0x2747, 0x2747),
+    (0x274C, 0x274C),
+    (0x274E, 0x274E),
+    (0x2753, 0x2755),
+    (0x2757, 0x2757),
+    (0x2763, 0x2767),
+    (0x2795, 0x2797),
+    (0x27A1, 0x27A1),
+    (0x27B0, 0x27B0),
+    (0x27BF, 0x27BF),
     (0x2934, 0x2935),
     (0x2B05, 0x2B07),
     (0x2B1B, 0x2B1C),
@@ -539,7 +671,33 @@ const EXTENDED_PICTOGRAPHIC_RANGES: &[(u32, u32)] = &[
     (0x303D, 0x303D),
     (0x3297, 0x3297),
     (0x3299, 0x3299),
-    (0x1F000, 0x1FAFF),
+    (0x1F000, 0x1F0FF),
+    (0x1F10D, 0x1F10F),
+    (0x1F12F, 0x1F12F),
+    (0x1F16C, 0x1F171),
+    (0x1F17E, 0x1F17F),
+    (0x1F18E, 0x1F18E),
+    (0x1F191, 0x1F19A),
+    (0x1F1AD, 0x1F1E5),
+    (0x1F201, 0x1F20F),
+    (0x1F21A, 0x1F21A),
+    (0x1F22F, 0x1F22F),
+    (0x1F232, 0x1F23A),
+    (0x1F23C, 0x1F23F),
+    (0x1F249, 0x1F3FA),
+    (0x1F400, 0x1F53D),
+    (0x1F546, 0x1F64F),
+    (0x1F680, 0x1F6FF),
+    (0x1F774, 0x1F77F),
+    (0x1F7D5, 0x1F7FF),
+    (0x1F80C, 0x1F80F),
+    (0x1F848, 0x1F84F),
+    (0x1F85A, 0x1F85F),
+    (0x1F888, 0x1F88F),
+    (0x1F8AE, 0x1F8FF),
+    (0x1F90C, 0x1F93A),
+    (0x1F93C, 0x1F945),
+    (0x1F947, 0x1FAFF),
     (0x1FC00, 0x1FFFD),
 ];
 
@@ -649,84 +807,76 @@ fn classify_incb(c: char, gcb: Gcb) -> Incb {
     }
 }
 
-/// Splits `s` into UAX #29 Extended Grapheme Clusters.
-pub(super) fn split_graphemes(s: &str) -> Vec<String> {
-    if s.is_empty() {
-        return Vec::new();
+/// Zero-allocation iterator yielding `(byte_offset, &str)` for every UAX #29
+/// Extended Grapheme Cluster in `s`.
+pub(super) struct GraphemeIndices<'a> {
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> GraphemeIndices<'a> {
+    pub(super) fn new(s: &'a str) -> Self {
+        Self { s, pos: 0 }
     }
+}
 
-    let mut out = Vec::new();
-    let mut iter = s.char_indices();
-    let (mut cluster_start, first_char) = match iter.next() {
-        Some(pair) => pair,
-        None => return out,
-    };
+impl<'a> Iterator for GraphemeIndices<'a> {
+    type Item = (usize, &'a str);
 
-    let mut prev_gcb = classify_gcb(first_char);
-    let mut ri_odd = prev_gcb == Gcb::RegionalIndicator;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.s.len() {
+            return None;
+        }
+        let start = self.pos;
+        let rest = &self.s[start..];
+        let mut iter = rest.char_indices();
+        let (_, first_char) = iter.next()?;
 
-    // GB11 state: 0 = idle, 1 = saw ExtPict (+ Extend*), 2 = saw ExtPict Extend* ZWJ
-    let mut gb11_state: u8 = if is_extended_pictographic(first_char) {
-        1
-    } else {
-        0
-    };
-
-    // GB9c state: 0 = idle, 1 = saw Consonant (+ Extend*), 2 = saw Consonant ... Linker ...
-    let mut gb9c_state: u8 = if classify_incb(first_char, prev_gcb) == Incb::Consonant {
-        1
-    } else {
-        0
-    };
-
-    for (idx, c) in iter {
-        let cur_gcb = classify_gcb(c);
-        let cur_ext_pic = is_extended_pictographic(c);
-        let cur_incb = classify_incb(c, cur_gcb);
-
-        let should_break = match (prev_gcb, cur_gcb) {
-            // GB3: CR × LF
-            (Gcb::Cr, Gcb::Lf) => false,
-            // GB4: (Control | CR | LF) ÷
-            (Gcb::Control | Gcb::Cr | Gcb::Lf, _) => true,
-            // GB5: ÷ (Control | CR | LF)
-            (_, Gcb::Control | Gcb::Cr | Gcb::Lf) => true,
-            // GB6: L × (L | V | LV | LVT)
-            (Gcb::L, Gcb::L | Gcb::V | Gcb::Lv | Gcb::Lvt) => false,
-            // GB7: (LV | V) × (V | T)
-            (Gcb::Lv | Gcb::V, Gcb::V | Gcb::T) => false,
-            // GB8: (LVT | T) × T
-            (Gcb::Lvt | Gcb::T, Gcb::T) => false,
-            // GB9: × (Extend | ZWJ)
-            (_, Gcb::Extend | Gcb::Zwj) => false,
-            // GB9a: × SpacingMark
-            (_, Gcb::SpacingMark) => false,
-            // GB9b: Prepend ×
-            (Gcb::Prepend, _) => false,
-            // GB9c: InCB=Consonant [InCB=Extend InCB=Linker]* InCB=Linker [InCB=Extend InCB=Linker]* × InCB=Consonant
-            _ if gb9c_state == 2 && cur_incb == Incb::Consonant => false,
-            // GB11: Extended_Pictographic Extend* ZWJ × Extended_Pictographic
-            _ if gb11_state == 2 && cur_ext_pic => false,
-            // GB12 / GB13: odd Regional_Indicator × Regional_Indicator
-            (Gcb::RegionalIndicator, Gcb::RegionalIndicator) if ri_odd => false,
-            // GB999: Any ÷ Any
-            _ => true,
+        let mut prev_gcb = classify_gcb(first_char);
+        let mut ri_odd = prev_gcb == Gcb::RegionalIndicator;
+        let mut gb11_state: u8 = if is_extended_pictographic(first_char) {
+            1
+        } else {
+            0
+        };
+        let mut gb9c_state: u8 = if classify_incb(first_char, prev_gcb) == Incb::Consonant {
+            1
+        } else {
+            0
         };
 
-        if should_break {
-            out.push(s[cluster_start..idx].to_string());
-            cluster_start = idx;
-            ri_odd = cur_gcb == Gcb::RegionalIndicator;
-            gb11_state = if cur_ext_pic { 1 } else { 0 };
-            gb9c_state = if cur_incb == Incb::Consonant { 1 } else { 0 };
-        } else {
+        for (rel_idx, c) in iter {
+            let cur_gcb = classify_gcb(c);
+            let cur_ext_pic = is_extended_pictographic(c);
+            let cur_incb = classify_incb(c, cur_gcb);
+
+            let should_break = match (prev_gcb, cur_gcb) {
+                (Gcb::Cr, Gcb::Lf) => false,
+                (Gcb::Control | Gcb::Cr | Gcb::Lf, _) => true,
+                (_, Gcb::Control | Gcb::Cr | Gcb::Lf) => true,
+                (Gcb::L, Gcb::L | Gcb::V | Gcb::Lv | Gcb::Lvt) => false,
+                (Gcb::Lv | Gcb::V, Gcb::V | Gcb::T) => false,
+                (Gcb::Lvt | Gcb::T, Gcb::T) => false,
+                (_, Gcb::Extend | Gcb::Zwj) => false,
+                (_, Gcb::SpacingMark) => false,
+                (Gcb::Prepend, _) => false,
+                _ if gb9c_state == 2 && cur_incb == Incb::Consonant => false,
+                _ if gb11_state == 2 && cur_ext_pic => false,
+                (Gcb::RegionalIndicator, Gcb::RegionalIndicator) if ri_odd => false,
+                _ => true,
+            };
+
+            if should_break {
+                self.pos = start + rel_idx;
+                return Some((start, &self.s[start..self.pos]));
+            }
+
             if cur_gcb == Gcb::RegionalIndicator {
                 ri_odd = !ri_odd;
             } else {
                 ri_odd = false;
             }
 
-            // Advance GB11 state machine
             gb11_state = match gb11_state {
                 1 => match cur_gcb {
                     Gcb::Extend => 1,
@@ -750,7 +900,6 @@ pub(super) fn split_graphemes(s: &str) -> Vec<String> {
                 }
             };
 
-            // Advance GB9c state machine
             gb9c_state = match (gb9c_state, cur_incb) {
                 (_, Incb::Consonant) => 1,
                 (1 | 2, Incb::Linker) => 2,
@@ -758,18 +907,203 @@ pub(super) fn split_graphemes(s: &str) -> Vec<String> {
                 (2, Incb::Extend) => 2,
                 _ => 0,
             };
+
+            prev_gcb = cur_gcb;
         }
 
-        prev_gcb = cur_gcb;
+        self.pos = self.s.len();
+        Some((start, &self.s[start..]))
     }
+}
 
-    out.push(s[cluster_start..].to_string());
+/// Splits `s` into UAX #29 Extended Grapheme Clusters.
+pub(super) fn split_graphemes(s: &str) -> Vec<String> {
+    GraphemeIndices::new(s).map(|(_, g)| g.to_string()).collect()
+}
+
+/// Counts UAX #29 Extended Grapheme Clusters in `s` with zero heap allocation.
+pub(super) fn grapheme_len(s: &str) -> usize {
+    GraphemeIndices::new(s).count()
+}
+
+/// Returns the `idx`-th UAX #29 Extended Grapheme Cluster in `s`.
+pub(super) fn grapheme_at(s: &str, idx: usize) -> Option<&str> {
+    GraphemeIndices::new(s).nth(idx).map(|(_, g)| g)
+}
+
+/// Slices `s` by `[start..end)` UAX #29 Extended Grapheme Cluster indices.
+pub(super) fn grapheme_slice(s: &str, start: usize, end: usize) -> &str {
+    if start >= end {
+        return "";
+    }
+    let mut byte_start = s.len();
+    let mut byte_end = s.len();
+    let mut found_start = false;
+    for (gi, (boff, g)) in GraphemeIndices::new(s).enumerate() {
+        if gi == start {
+            byte_start = boff;
+            found_start = true;
+        }
+        if gi + 1 == end {
+            byte_end = boff + g.len();
+            break;
+        }
+    }
+    if !found_start || byte_start >= byte_end {
+        ""
+    } else {
+        &s[byte_start..byte_end]
+    }
+}
+
+/// East Asian Wide / Fullwidth Unicode ranges (UAX #11) for terminal cell width.
+const WIDE_RANGES: &[(u32, u32)] = &[
+    (0x1100, 0x115F),
+    (0x2329, 0x232A),
+    (0x2E80, 0x303E),
+    (0x3040, 0xA4CF),
+    (0xAC00, 0xD7A3),
+    (0xF900, 0xFAFF),
+    (0xFE10, 0xFE19),
+    (0xFE30, 0xFE6F),
+    (0xFF00, 0xFF60),
+    (0xFFE0, 0xFFE6),
+    (0x1B000, 0x1B001),
+    (0x1F200, 0x1F251),
+    (0x20000, 0x3FFFD),
+];
+
+/// Computes terminal display column width (wcwidth) of `s` across UAX #29
+/// grapheme clusters, accounting for ANSI control stripping, zero-width
+/// combining marks, East Asian Wide/Fullwidth characters, and wide Emoji.
+pub(super) fn display_width(s: &str) -> usize {
+    let clean = scrub_ansi(s);
+    let mut total = 0usize;
+    for (_, cluster) in GraphemeIndices::new(&clean) {
+        let mut chars = cluster.chars();
+        let Some(first) = chars.next() else {
+            continue;
+        };
+        let cp = first as u32;
+        if first.is_control()
+            || in_ranges(cp, CONTROL_RANGES)
+            || in_ranges(cp, EXTEND_RANGES)
+            || cp == 0x200D
+        {
+            continue;
+        }
+        // Regional Indicator pair (flag), ZWJ emoji, explicit VS16 emoji presentation,
+        // Extended_Pictographic emoji in SMP, or East Asian Wide / Fullwidth -> width 2.
+        let has_vs16 = cluster.contains('\u{FE0F}');
+        let has_vs15 = cluster.contains('\u{FE0E}');
+        let is_flag = (0x1F1E6..=0x1F1FF).contains(&cp);
+        let is_wide_emoji = !has_vs15
+            && (has_vs16
+                || is_flag
+                || (cp >= 0x1F000 && is_extended_pictographic(first))
+                || matches!(cp, 0x231A..=0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD..=0x25FE | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA..=0x26AB | 0x26BD..=0x26BE | 0x26C4..=0x26C5 | 0x26CE | 0x26D4 | 0x26EA | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A..=0x270B | 0x2728 | 0x274C | 0x274E | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55));
+        if is_wide_emoji || in_ranges(cp, WIDE_RANGES) {
+            total += 2;
+        } else {
+            total += 1;
+        }
+    }
+    total
+}
+
+/// Unicode full case folding (`CaseFolding.txt` C+F mappings for common multi-scalar
+/// folds plus standard lowercase folding).
+pub(super) fn fold_case_unicode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"), // ß / ẞ
+            '\u{0130}' => out.push_str("i\u{0307}"),       // İ
+            '\u{03C2}' => out.push('\u{03C3}'),            // final sigma ς -> σ
+            '\u{0149}' => out.push_str("\u{02BC}n"),
+            '\u{01F0}' => out.push_str("j\u{030C}"),
+            '\u{0390}' => out.push_str("\u{03B9}\u{0308}\u{0301}"),
+            '\u{03B0}' => out.push_str("\u{03C5}\u{0308}\u{0301}"),
+            '\u{0587}' => out.push_str("\u{0565}\u{0582}"),
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Strips ANSI CSI (`ESC [ ...`), OSC (`ESC ] ... BEL/ST`), and 2-byte ESC
+/// terminal escape sequences from `s`.
+pub(super) fn scrub_ansi(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            if i > chunk_start {
+                out.push_str(&s[chunk_start..i]);
+            }
+            i += 1;
+            if i < bytes.len() {
+                match bytes[i] {
+                    b'[' => {
+                        // CSI: parameter bytes 0x30..=0x3F, intermediate 0x20..=0x2F, final 0x40..=0x7E
+                        i += 1;
+                        while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                    }
+                    b']' => {
+                        // OSC: terminated by BEL (0x07) or ST (`ESC \`)
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        // 2-byte ESC sequence
+                        i += 1;
+                    }
+                }
+            }
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if chunk_start < s.len() {
+        out.push_str(&s[chunk_start..]);
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::split_graphemes;
+    use super::{
+        display_width, fold_case_unicode, grapheme_at, grapheme_len, grapheme_slice,
+        is_extended_pictographic, scrub_ansi, split_graphemes,
+    };
 
     #[test]
     fn uax29_rules_gb3_through_gb13() {
@@ -795,5 +1129,36 @@ mod tests {
 
         // GB12/GB13: Regional Indicator flag pairs + odd third flag
         assert_eq!(split_graphemes("🇺🇸🇯🇵🇺"), vec!["🇺🇸", "🇯🇵", "🇺"]);
+    }
+
+    #[test]
+    fn grapheme_indices_width_casefold_and_ansi_helpers() {
+        let s = "a\u{0301}👨‍👩‍👧‍👦🇺🇸z";
+        assert_eq!(grapheme_len(s), 4);
+        assert_eq!(grapheme_at(s, 0), Some("a\u{0301}"));
+        assert_eq!(grapheme_at(s, 1), Some("👨‍👩‍👧‍👦"));
+        assert_eq!(grapheme_at(s, 2), Some("🇺🇸"));
+        assert_eq!(grapheme_at(s, 3), Some("z"));
+        assert_eq!(grapheme_at(s, 4), None);
+        assert_eq!(grapheme_slice(s, 1, 3), "👨‍👩‍👧‍👦🇺🇸");
+        assert_eq!(grapheme_slice(s, 3, 2), "");
+
+        // Regional Indicators U+1F1E6..=U+1F1FF are NOT Extended_Pictographic.
+        assert!(!is_extended_pictographic('\u{1F1FA}'));
+        assert!(!is_extended_pictographic('\u{1F1F8}'));
+        assert!(is_extended_pictographic('🦀'));
+
+        // Display width handles ASCII, combining marks, CJK, emoji, and ANSI escapes.
+        assert_eq!(display_width("hello"), 5);
+        assert_eq!(display_width("e\u{0301}"), 1);
+        assert_eq!(display_width("日本"), 4);
+        assert_eq!(display_width("👨‍👩‍👧‍👦"), 2);
+        assert_eq!(display_width("\x1b[31mhi\x1b[0m"), 2);
+        assert_eq!(scrub_ansi("\x1b[1;32mok\x1b[0m\x1b]0;title\x07."), "ok.");
+
+        // Full Unicode case folding
+        assert_eq!(fold_case_unicode("Straße"), "strasse");
+        assert_eq!(fold_case_unicode("ﬁle"), "file");
+        assert_eq!(fold_case_unicode("ὈΔΥΣΣΕΎΣ"), "ὀδυσσεύσ");
     }
 }

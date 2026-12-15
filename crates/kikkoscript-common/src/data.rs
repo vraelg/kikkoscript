@@ -185,6 +185,27 @@ pub enum Builtin {
     GrammarTrace,
     // O(1) UTF-8-boundary-safe byte-offset string slicing (pairs with `Span-Node`)
     StrByteSlice,
+    // Complete UTF-8 / UAX #29 grapheme / UAX #11 display-width / Unicode helpers
+    StrByteLen,
+    StrGraphemeLen,
+    StrGraphemeAt,
+    StrGraphemeSlice,
+    StrDisplayWidth,
+    StrIndexOf,
+    StrTrimStart,
+    StrTrimEnd,
+    StrCodepoints,
+    StrFromCodepoints,
+    StrFoldCase,
+    StrScrubAnsi,
+    StrRepeat,
+    StrWords,
+    IntToHex,
+    ParseIntRadix,
+    /// Raku-inspired coercing string concatenation (`a ~ b` / `str-concat a b`).
+    StrConcat,
+    /// Internal target for Raku-inspired typed smartmatch (`lhs ~~ rhs`).
+    SmartMatch,
     // Static Leijen Scoped Labels multi-mixin record merge (`{ ..a, ..b, k: v }`)
     RecordMerge,
     // Runtime type predicates (enabling flow-sensitive occurrence typing)
@@ -350,6 +371,23 @@ impl Builtin {
             "grammar-parse-spans-opts" => Builtin::GrammarParseSpansOpts,
             "grammar-trace" => Builtin::GrammarTrace,
             "str-byte-slice" => Builtin::StrByteSlice,
+            "str-byte-len" => Builtin::StrByteLen,
+            "str-grapheme-len" => Builtin::StrGraphemeLen,
+            "str-grapheme-at" => Builtin::StrGraphemeAt,
+            "str-grapheme-slice" => Builtin::StrGraphemeSlice,
+            "str-display-width" => Builtin::StrDisplayWidth,
+            "str-index-of" => Builtin::StrIndexOf,
+            "str-trim-start" => Builtin::StrTrimStart,
+            "str-trim-end" => Builtin::StrTrimEnd,
+            "str-codepoints" => Builtin::StrCodepoints,
+            "str-from-codepoints" => Builtin::StrFromCodepoints,
+            "str-fold-case" => Builtin::StrFoldCase,
+            "str-scrub-ansi" => Builtin::StrScrubAnsi,
+            "str-repeat" => Builtin::StrRepeat,
+            "str-words" => Builtin::StrWords,
+            "int-to-hex" => Builtin::IntToHex,
+            "parse-int-radix" => Builtin::ParseIntRadix,
+            "str-concat" => Builtin::StrConcat,
             "record-merge" => Builtin::RecordMerge,
             "is-unit" => Builtin::IsUnit,
             "is-int" => Builtin::IsInt,
@@ -504,6 +542,24 @@ impl Builtin {
             Builtin::GrammarParseSpansOpts => "grammar-parse-spans-opts",
             Builtin::GrammarTrace => "grammar-trace",
             Builtin::StrByteSlice => "str-byte-slice",
+            Builtin::StrByteLen => "str-byte-len",
+            Builtin::StrGraphemeLen => "str-grapheme-len",
+            Builtin::StrGraphemeAt => "str-grapheme-at",
+            Builtin::StrGraphemeSlice => "str-grapheme-slice",
+            Builtin::StrDisplayWidth => "str-display-width",
+            Builtin::StrIndexOf => "str-index-of",
+            Builtin::StrTrimStart => "str-trim-start",
+            Builtin::StrTrimEnd => "str-trim-end",
+            Builtin::StrCodepoints => "str-codepoints",
+            Builtin::StrFromCodepoints => "str-from-codepoints",
+            Builtin::StrFoldCase => "str-fold-case",
+            Builtin::StrScrubAnsi => "str-scrub-ansi",
+            Builtin::StrRepeat => "str-repeat",
+            Builtin::StrWords => "str-words",
+            Builtin::IntToHex => "int-to-hex",
+            Builtin::ParseIntRadix => "parse-int-radix",
+            Builtin::StrConcat => "str-concat",
+            Builtin::SmartMatch => "__smart-match",
             Builtin::RecordMerge => "record-merge",
             Builtin::IsUnit => "is-unit",
             Builtin::IsInt => "is-int",
@@ -543,6 +599,7 @@ impl Builtin {
             | Builtin::StrReplace
             | Builtin::StrSlice
             | Builtin::StrByteSlice
+            | Builtin::StrGraphemeSlice
             | Builtin::Clamp
             | Builtin::BytesSet
             | Builtin::BytesSlice
@@ -574,6 +631,11 @@ impl Builtin {
             | Builtin::StrStartsWith
             | Builtin::StrEndsWith
             | Builtin::StrCompare
+            | Builtin::StrGraphemeAt
+            | Builtin::StrIndexOf
+            | Builtin::StrRepeat
+            | Builtin::ParseIntRadix
+            | Builtin::StrConcat
             | Builtin::Min
             | Builtin::Max
             | Builtin::BitAnd
@@ -618,13 +680,25 @@ impl Builtin {
             | Builtin::SetCount
             | Builtin::SetToList
             | Builtin::StrLen
+            | Builtin::StrByteLen
+            | Builtin::StrGraphemeLen
+            | Builtin::StrDisplayWidth
             | Builtin::StrTrim
+            | Builtin::StrTrimStart
+            | Builtin::StrTrimEnd
             | Builtin::StrUpper
             | Builtin::StrLower
             | Builtin::StrChars
             | Builtin::StrBytes
             | Builtin::StrScalars
             | Builtin::StrGraphemes
+            | Builtin::StrCodepoints
+            | Builtin::StrFromCodepoints
+            | Builtin::StrFoldCase
+            | Builtin::StrScrubAnsi
+            | Builtin::StrWords
+            | Builtin::IntToHex
+            | Builtin::SmartMatch
             | Builtin::ToString
             | Builtin::Abs
             | Builtin::Floor

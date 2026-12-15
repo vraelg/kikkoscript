@@ -1648,7 +1648,10 @@ impl Unifier {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, Ty::Set(Box::new(a.clone())), Ty::List(Box::new(a)))
             }
-            Builtin::StrLen => pure_fn(self, Ty::String, Ty::Int),
+            Builtin::StrLen
+            | Builtin::StrByteLen
+            | Builtin::StrGraphemeLen
+            | Builtin::StrDisplayWidth => pure_fn(self, Ty::String, Ty::Int),
             Builtin::StrSplit => curried_fn(
                 self,
                 vec![Ty::String, Ty::String],
@@ -1661,25 +1664,59 @@ impl Unifier {
                 Ty::String,
                 None,
             ),
-            Builtin::StrTrim | Builtin::StrUpper | Builtin::StrLower => {
-                pure_fn(self, Ty::String, Ty::String)
-            }
+            Builtin::StrTrim
+            | Builtin::StrTrimStart
+            | Builtin::StrTrimEnd
+            | Builtin::StrUpper
+            | Builtin::StrLower
+            | Builtin::StrFoldCase
+            | Builtin::StrScrubAnsi => pure_fn(self, Ty::String, Ty::String),
             Builtin::StrContains | Builtin::StrStartsWith | Builtin::StrEndsWith => {
                 curried_fn(self, vec![Ty::String, Ty::String], Ty::Bool, None)
             }
             Builtin::StrCompare => curried_fn(self, vec![Ty::String, Ty::String], Ty::Int, None),
+            Builtin::StrIndexOf => {
+                let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::String, Ty::String], opt, None)
+            }
+            Builtin::StrGraphemeAt => {
+                let opt = self.option_ty(Ty::String);
+                curried_fn(self, vec![Ty::Int, Ty::String], opt, None)
+            }
             Builtin::StrReplace => curried_fn(
                 self,
                 vec![Ty::String, Ty::String, Ty::String],
                 Ty::String,
                 None,
             ),
-            Builtin::StrChars | Builtin::StrScalars | Builtin::StrGraphemes => {
-                pure_fn(self, Ty::String, Ty::List(Box::new(Ty::String)))
+            Builtin::StrChars
+            | Builtin::StrScalars
+            | Builtin::StrGraphemes
+            | Builtin::StrWords => pure_fn(self, Ty::String, Ty::List(Box::new(Ty::String))),
+            Builtin::StrBytes | Builtin::StrCodepoints => {
+                pure_fn(self, Ty::String, Ty::List(Box::new(Ty::Int)))
             }
-            Builtin::StrBytes => pure_fn(self, Ty::String, Ty::List(Box::new(Ty::Int))),
-            Builtin::StrSlice | Builtin::StrByteSlice => {
+            Builtin::StrFromCodepoints => {
+                let res = self.result_ty(Ty::String, Ty::String);
+                pure_fn(self, Ty::List(Box::new(Ty::Int)), res)
+            }
+            Builtin::StrSlice | Builtin::StrByteSlice | Builtin::StrGraphemeSlice => {
                 curried_fn(self, vec![Ty::Int, Ty::Int, Ty::String], Ty::String, None)
+            }
+            Builtin::StrRepeat => curried_fn(self, vec![Ty::Int, Ty::String], Ty::String, None),
+            Builtin::IntToHex => pure_fn(self, Ty::Int, Ty::String),
+            Builtin::ParseIntRadix => {
+                let res = self.result_ty(Ty::Int, Ty::String);
+                curried_fn(self, vec![Ty::Int, Ty::String], res, None)
+            }
+            Builtin::StrConcat => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let b = self.fresh_ty_var(VarKind::Any);
+                curried_fn(self, vec![a, b], Ty::String, None)
+            }
+            Builtin::SmartMatch => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Tuple(vec![a.clone(), a]), Ty::Bool)
             }
             Builtin::ToString => {
                 let a = self.fresh_ty_var(VarKind::Any);
@@ -2997,6 +3034,13 @@ impl Unifier {
             return Ok(Ty::Bool);
         }
 
+        // First-class callable regex predicate: `/pat/ str -> Bool`
+        if matches!(self.prune_ty(&fun_ty), Ty::Regex) {
+            let w_arg = self.widen_singleton_or_refinement(&arg_ty);
+            self.unify(&w_arg, &Ty::String, arg_span)?;
+            return Ok(Ty::Bool);
+        }
+
         // Known function call: apply covariant effect-row checking so pure `/ {}`
         // and exact `/ <Eff>` functions compose cleanly inside wider effect rows.
         if let Ty::Function {
@@ -3072,6 +3116,46 @@ impl Unifier {
                 let w_lt = self.widen_singleton_or_refinement(&lt);
                 let w_rt = self.widen_singleton_or_refinement(&rt);
                 self.unify(&w_lt, &w_rt, span)?;
+                Ok(Ty::Bool)
+            }
+            BinOp::StrConcat => Ok(Ty::String),
+            BinOp::SmartMatch => {
+                let pruned_rt = self.prune_ty(&rt);
+                match pruned_rt {
+                    Ty::Regex => {
+                        let w_lt = self.widen_singleton_or_refinement(&lt);
+                        self.unify(&w_lt, &Ty::String, &left.span)?;
+                    }
+                    Ty::Function { arg, ret, effect } => {
+                        if self.ty_needs_bidirectional(&lt) || self.ty_needs_bidirectional(&arg) {
+                            let mark = self.begin_trail();
+                            if self.check_subtype(&lt, &arg, &left.span).is_ok() {
+                                self.commit_trail(mark);
+                            } else {
+                                self.rollback_trail(mark);
+                                let widened = self.widen_set_types_deep(&lt);
+                                self.check_subtype(&widened, &arg, &left.span)?;
+                            }
+                        } else {
+                            self.unify(&lt, &arg, &left.span)?;
+                        }
+                        self.unify(&ret, &Ty::Bool, &right.span)?;
+                        self.check_effect_subtype(&effect, eff, &right.span)?;
+                    }
+                    Ty::Set(elem) => {
+                        let w_lt = self.widen_singleton_or_refinement(&lt);
+                        self.unify(&w_lt, &elem, &left.span)?;
+                    }
+                    Ty::Map(k, _) => {
+                        let w_lt = self.widen_singleton_or_refinement(&lt);
+                        self.unify(&w_lt, &k, &left.span)?;
+                    }
+                    _ => {
+                        let w_lt = self.widen_singleton_or_refinement(&lt);
+                        let w_rt = self.widen_singleton_or_refinement(&rt);
+                        self.unify(&w_lt, &w_rt, span)?;
+                    }
+                }
                 Ok(Ty::Bool)
             }
         }

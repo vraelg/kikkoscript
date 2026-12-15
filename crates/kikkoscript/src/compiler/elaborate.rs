@@ -164,6 +164,7 @@ fn build_contract_check_stmt(
     val_sym: UniqueSymbol,
     contract_name: &str,
     check_access: &DictAccess,
+    recheck_prefix: &[(String, DictAccess)],
     next_sym: &mut usize,
     span: &Span,
 ) -> Spanned<SST> {
@@ -209,57 +210,63 @@ fn build_contract_check_stmt(
     let arg_sym = alloc_sym(next_sym);
     let fixed_sym = alloc_sym(next_sym);
 
-    let recheck_cond = Spanned::new(
-        SST::Base(Base::call(
-            build_access_sst(check_access, span),
-            Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
-        )),
-        span.clone(),
-    );
-    let reject_rec = Spanned::new(
-        SST::Base(Base::Record(vec![
-            (
-                "contract".to_string(),
-                Spanned::new(
-                    SST::Base(Base::Lit(Lit::String(contract_name.to_string()))),
-                    span.clone(),
-                ),
-            ),
-            (
-                "value".to_string(),
+    // Re-verify the entire contract prefix `recheck_prefix` (base contracts
+    // through this contract) so `:use-value` cannot bypass an earlier base
+    // `where` predicate in a nested contract chain like `type Pos-Even = Even where ...`.
+    let mut verified_fixed = Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone());
+    for (req_name, req_access) in recheck_prefix.iter().rev() {
+        let recheck_cond = Spanned::new(
+            SST::Base(Base::call(
+                build_access_sst(req_access, span),
                 Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
-            ),
-            (
-                "message".to_string(),
+            )),
+            span.clone(),
+        );
+        let reject_rec = Spanned::new(
+            SST::Base(Base::Record(vec![
+                (
+                    "contract".to_string(),
+                    Spanned::new(
+                        SST::Base(Base::Lit(Lit::String(req_name.clone()))),
+                        span.clone(),
+                    ),
+                ),
+                (
+                    "value".to_string(),
+                    Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
+                ),
+                (
+                    "message".to_string(),
+                    Spanned::new(
+                        SST::Base(Base::Lit(Lit::String(format!(
+                            "Contract `:use-value` replacement failed `{}`",
+                            req_name
+                        )))),
+                        span.clone(),
+                    ),
+                ),
+            ])),
+            span.clone(),
+        );
+        let reject_cond_val = Spanned::new(
+            SST::Base(Base::Tuple(vec![
                 Spanned::new(
-                    SST::Base(Base::Lit(Lit::String(format!(
-                        "Contract `:use-value` replacement failed `{}`",
-                        contract_name
-                    )))),
+                    SST::Base(Base::Lit(Lit::Keyword("std/contract-failed".to_string()))),
                     span.clone(),
                 ),
-            ),
-        ])),
-        span.clone(),
-    );
-    let reject_cond_val = Spanned::new(
-        SST::Base(Base::Tuple(vec![
-            Spanned::new(
-                SST::Base(Base::Lit(Lit::Keyword("std/contract-failed".to_string()))),
-                span.clone(),
-            ),
-            reject_rec,
-        ])),
-        span.clone(),
-    );
-    let verified_fixed = Spanned::new(
-        SST::Base(Base::if_expr(
-            recheck_cond,
-            Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
-            Spanned::new(SST::Base(Base::Raise(Box::new(reject_cond_val))), span.clone()),
-        )),
-        span.clone(),
-    );
+                reject_rec,
+            ])),
+            span.clone(),
+        );
+        verified_fixed = Spanned::new(
+            SST::Base(Base::if_expr(
+                recheck_cond,
+                verified_fixed,
+                Spanned::new(SST::Base(Base::Raise(Box::new(reject_cond_val))), span.clone()),
+            )),
+            span.clone(),
+        );
+    }
 
     let restart_expr = Spanned::new(
         SST::ScopedRestart(ScopedRestart {
@@ -309,9 +316,14 @@ fn wrap_contract_checks(
         )),
         span.clone(),
     ));
-    for (cname, access) in checks {
+    for (idx, (cname, access)) in checks.iter().enumerate() {
         stmts.push(build_contract_check_stmt(
-            val_sym, cname, access, next_sym, span,
+            val_sym,
+            cname,
+            access,
+            &checks[..=idx],
+            next_sym,
+            span,
         ));
     }
     stmts.push(Spanned::new(SST::Base(Base::Symbol(val_sym)), span.clone()));
@@ -565,9 +577,14 @@ fn rewrite_assign(
     let mut post_checks = Vec::new();
     for sym in pat_syms {
         if let Some(checks) = plan.contract_param_checks.get(&sym) {
-            for (cname, access) in checks {
+            for (idx, (cname, access)) in checks.iter().enumerate() {
                 post_checks.push(build_contract_check_stmt(
-                    sym, cname, access, next_sym, &span,
+                    sym,
+                    cname,
+                    access,
+                    &checks[..=idx],
+                    next_sym,
+                    &span,
                 ));
             }
         }
@@ -639,9 +656,14 @@ fn rewrite_lambda(
     let mut pre_checks = Vec::new();
     for sym in arg_syms {
         if let Some(checks) = plan.contract_param_checks.get(&sym) {
-            for (cname, access) in checks {
+            for (idx, (cname, access)) in checks.iter().enumerate() {
                 pre_checks.push(build_contract_check_stmt(
-                    sym, cname, access, next_sym, &span,
+                    sym,
+                    cname,
+                    access,
+                    &checks[..=idx],
+                    next_sym,
+                    &span,
                 ));
             }
         }

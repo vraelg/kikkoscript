@@ -47,9 +47,7 @@ fn main() {
         Cli::Run(opts) => run::run(opts),
         Cli::Repl(opts) => repl::repl(opts.sandbox, opts.allow_shell),
         Cli::Lsp => lsp::lsp(),
-        Cli::DebugGrammar(opts) => {
-            debug_grammar::debug_grammar(opts.path, opts.grammar_expr, opts.start_rule, opts.input)
-        }
+        Cli::DebugGrammar(opts) => debug_grammar::debug_grammar(opts),
         Cli::Help => {
             println!("{}", HELP_TEXT);
             Ok(())

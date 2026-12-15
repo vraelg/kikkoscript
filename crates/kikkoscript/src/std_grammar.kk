@@ -4,32 +4,36 @@
 ;;;; Lazily loaded when a script references `std.grammar`, declares a `grammar`
 ;;;; block, invokes `grammar-*` builtins, or mentions grammar CST types.
 
-; Structured parse tree node returned by `grammar-parse-tree`,
-; `grammar-parse-result`, and `grammar-parse-opts`.
+;;; Structured parse tree node returned by `grammar-parse-tree`,
+;;; `grammar-parse-result`, and `grammar-parse-opts`.
 type Parse-Node =
     | Parse-Node {
         rule :: String,
+        alias :: Option String,
         text :: String,
         start :: Int,
         end :: Int,
         captures :: Map String String,
+        captures-all :: Map String [String],
         children :: [Parse-Node],
     }
 
-; Zero-copy parse tree node returned by `grammar-parse-spans` and
-; `grammar-parse-spans-opts` (stores UTF-8 byte offsets instead of substrings).
+;;; Zero-copy parse tree node returned by `grammar-parse-spans` and
+;;; `grammar-parse-spans-opts` (stores UTF-8 byte offsets instead of substrings).
 type Span-Node =
     | Span-Node {
         rule :: String,
+        alias :: Option String,
         start :: Int,
         end :: Int,
         captures :: Map String (Int, Int),
+        captures-all :: Map String [(Int, Int)],
         children :: [Span-Node],
     }
 
-; Structured farthest-failure and resource-bound diagnostic returned as
-; `Err err` by `grammar-parse-result`, `grammar-parse-spans`,
-; `grammar-parse-opts`, and `grammar-parse-spans-opts`.
+;;; Structured farthest-failure and resource-bound diagnostic returned as
+;;; `Err err` by `grammar-parse-result`, `grammar-parse-spans`,
+;;; `grammar-parse-opts`, and `grammar-parse-spans-opts`.
 record Parse-Error = {
     kind :: String,
     offset :: Int,
@@ -42,14 +46,15 @@ record Parse-Error = {
     message :: String,
 }
 
-; Resource bounds record for `grammar-parse-opts` and `grammar-parse-spans-opts`
-; (override selectively via `Grammar-Opts { ..default-grammar-opts, max-depth = 64 }`).
+;;; Resource bounds record for `grammar-parse-opts` and `grammar-parse-spans-opts`
+;;; (override selectively via `Grammar-Opts { ..default-grammar-opts, max-depth = 64 }`).
 record Grammar-Opts = {
     max-depth :: Int,
     max-steps :: Int,
     max-bytes :: Int,
 }
 
+;;; Bottom-up action context passed to each rule reducer over `Parse-Node` trees.
 record Action-Ctx a = {
     rule :: String,
     text :: String,
@@ -60,6 +65,7 @@ record Action-Ctx a = {
     children-made :: [(String, a)],
 }
 
+;;; Zero-copy bottom-up action context passed to each rule reducer over `Span-Node` trees.
 record Span-Action-Ctx a = {
     rule :: String,
     start :: Int,
@@ -69,6 +75,7 @@ record Span-Action-Ctx a = {
     children-made :: [(String, a)],
 }
 
+;;; Top-down + bottom-up contextual action context passed to `grammar-walk-with` reducers.
 record Action-Env-Ctx e a = {
     env :: e,
     rule :: String,
@@ -81,8 +88,7 @@ record Action-Env-Ctx e a = {
 }
 
 ; Internal FBIP helper grouping ordered `(rule, val)` pairs by rule name in
-; O(N log K) without quadratic list copying (uses an uncurried 2-tuple loop so
-; `acc` is moved via `Opcode::Move` into `map-dissoc` at `strong_count == 1`).
+; O(N log K) without quadratic list copying.
 __grammar-group-made = children-made -> do
     go = (acc, remaining) -> match remaining do
         | [] -> acc
@@ -98,8 +104,43 @@ __grammar-group-made = children-made -> do
     go ({}, children-made)
 end
 
+; Internal FBIP helper grouping ordered `(rule, alias, val)` entries into a
+; `Map String [a]` keyed by both `rule` and optional `$<alias>=<rule>` name.
+__grammar-group-made-aliased = entries -> do
+    push-key = (acc, key, val) -> do
+        prev = match map-get key acc do
+            | Some vs -> vs
+            | None    -> []
+        end
+        acc2 = map-dissoc key acc
+        map-assoc key [..prev, val] acc2
+    end
+    go = (acc, remaining) -> match remaining do
+        | [] -> acc
+        | [(kr, alias-opt, kv), ..rest] -> do
+            acc1 = push-key (acc, kr, kv)
+            acc2 = match alias-opt do
+                | Some a if a != kr -> push-key (acc1, a, kv)
+                | _                 -> acc1
+            end
+            go (acc2, rest)
+        end
+    end
+    go ({}, entries)
+end
+
 std = mod do
     grammar = mod do
+        @pub {
+            default-grammar-opts, default-opts, span-text, span-capture,
+            grammar-reduce-tree, reduce-tree,
+            grammar-parse-with, parse-with,
+            grammar-parse-with-result, parse-with-result,
+            grammar-parse-with-opts, parse-with-opts,
+            grammar-reduce-spans, reduce-spans,
+            grammar-walk-with, walk-with,
+        }
+
         ;;; Default resource bounds for `grammar-parse-opts` and
         ;;; `grammar-parse-spans-opts`.
         default-grammar-opts = Grammar-Opts {
@@ -108,6 +149,7 @@ std = mod do
             max-bytes = 16777216,
         }
 
+        ;;; Short alias for `default-grammar-opts`.
         default-opts = default-grammar-opts
 
         ;;; O(1) UTF-8 byte-slice text extraction for a zero-copy `Span-Node`.
@@ -123,93 +165,25 @@ std = mod do
             end
         end
 
-        ;;; Pure KikkoScript corollary to Raku `Actions`: runs a record of pure
-        ;;; rule-reduction functions bottom-up over the matched `Parse-Node` tree.
-        grammar-parse-with = grammar start-rule actions fallback input -> do
+        ;;; Pure bottom-up `Actions` reducer over an already-parsed `Parse-Node` CST.
+        grammar-reduce-tree = actions fallback root -> do
             action-map = record-to-map actions
             reduce-node = node -> match node do
                 | Parse-Node info -> do
-                    children-made = map (kid -> do
-                        kr = match kid do
-                            | Parse-Node k -> k.rule
+                    aliased = map (kid -> do
+                        (kr, ka) = match kid do
+                            | Parse-Node k -> (k.rule, k.alias)
                         end
-                        (kr, reduce-node kid)
+                        (kr, ka, reduce-node kid)
                     end) info.children
+                    children-made = map ((kr, _, kv) -> (kr, kv)) aliased
                     ctx = Action-Ctx {
                         rule = info.rule,
                         text = info.text,
                         start = info.start,
                         end = info.end,
                         captures = info.captures,
-                        made = __grammar-group-made children-made,
-                        children-made = children-made,
-                    }
-                    match map-get info.rule action-map do
-                        | Some act -> act ctx
-                        | None     -> fallback ctx
-                    end
-                end
-            end
-            match grammar-parse-tree grammar start-rule input do
-                | Some root -> Some (reduce-node root)
-                | None      -> None
-            end
-        end
-
-        parse-with = grammar-parse-with
-
-        ;;; Pure `Result`-returning corollary to `grammar-parse-with`: parses
-        ;;; with `grammar-parse-result` and returns `Ok reduced` or `Err Parse-Error`.
-        grammar-parse-with-result = grammar start-rule actions fallback input -> do
-            action-map = record-to-map actions
-            reduce-node = node -> match node do
-                | Parse-Node info -> do
-                    children-made = map (kid -> do
-                        kr = match kid do
-                            | Parse-Node k -> k.rule
-                        end
-                        (kr, reduce-node kid)
-                    end) info.children
-                    ctx = Action-Ctx {
-                        rule = info.rule,
-                        text = info.text,
-                        start = info.start,
-                        end = info.end,
-                        captures = info.captures,
-                        made = __grammar-group-made children-made,
-                        children-made = children-made,
-                    }
-                    match map-get info.rule action-map do
-                        | Some act -> act ctx
-                        | None     -> fallback ctx
-                    end
-                end
-            end
-            match grammar-parse-result grammar start-rule input do
-                | Ok root -> Ok (reduce-node root)
-                | Err err -> Err err
-            end
-        end
-
-        parse-with-result = grammar-parse-with-result
-
-        ;;; Pure zero-copy bottom-up `Actions` reducer over a `Span-Node` CST.
-        grammar-reduce-spans = actions fallback root -> do
-            action-map = record-to-map actions
-            reduce-node = node -> match node do
-                | Span-Node info -> do
-                    children-made = map (kid -> do
-                        kr = match kid do
-                            | Span-Node k -> k.rule
-                        end
-                        (kr, reduce-node kid)
-                    end) info.children
-                    ctx = Span-Action-Ctx {
-                        rule = info.rule,
-                        start = info.start,
-                        end = info.end,
-                        captures = info.captures,
-                        made = __grammar-group-made children-made,
+                        made = __grammar-group-made-aliased aliased,
                         children-made = children-made,
                     }
                     match map-get info.rule action-map do
@@ -221,6 +195,72 @@ std = mod do
             reduce-node root
         end
 
+        ;;; Short alias for `grammar-reduce-tree`.
+        reduce-tree = grammar-reduce-tree
+
+        ;;; Pure KikkoScript corollary to Raku `Actions`: runs a record of pure
+        ;;; rule-reduction functions bottom-up over the matched `Parse-Node` tree.
+        grammar-parse-with = grammar start-rule actions fallback input ->
+            match grammar-parse-tree grammar start-rule input do
+                | Some root -> Some (grammar-reduce-tree actions fallback root)
+                | None      -> None
+            end
+
+        ;;; Short alias for `grammar-parse-with`.
+        parse-with = grammar-parse-with
+
+        ;;; Pure `Result`-returning corollary to `grammar-parse-with`: parses
+        ;;; with `grammar-parse-result` and returns `Ok reduced` or `Err Parse-Error`.
+        grammar-parse-with-result = grammar start-rule actions fallback input ->
+            match grammar-parse-result grammar start-rule input do
+                | Ok root -> Ok (grammar-reduce-tree actions fallback root)
+                | Err err -> Err err
+            end
+
+        ;;; Short alias for `grammar-parse-with-result`.
+        parse-with-result = grammar-parse-with-result
+
+        ;;; Bounded `Result`-returning corollary to `grammar-parse-with`: parses
+        ;;; with `grammar-parse-opts opts` and reduces the `Parse-Node` tree bottom-up.
+        grammar-parse-with-opts = opts grammar start-rule actions fallback input ->
+            match grammar-parse-opts opts grammar start-rule input do
+                | Ok root -> Ok (grammar-reduce-tree actions fallback root)
+                | Err err -> Err err
+            end
+
+        ;;; Short alias for `grammar-parse-with-opts`.
+        parse-with-opts = grammar-parse-with-opts
+
+        ;;; Pure zero-copy bottom-up `Actions` reducer over a `Span-Node` CST.
+        grammar-reduce-spans = actions fallback root -> do
+            action-map = record-to-map actions
+            reduce-node = node -> match node do
+                | Span-Node info -> do
+                    aliased = map (kid -> do
+                        (kr, ka) = match kid do
+                            | Span-Node k -> (k.rule, k.alias)
+                        end
+                        (kr, ka, reduce-node kid)
+                    end) info.children
+                    children-made = map ((kr, _, kv) -> (kr, kv)) aliased
+                    ctx = Span-Action-Ctx {
+                        rule = info.rule,
+                        start = info.start,
+                        end = info.end,
+                        captures = info.captures,
+                        made = __grammar-group-made-aliased aliased,
+                        children-made = children-made,
+                    }
+                    match map-get info.rule action-map do
+                        | Some act -> act ctx
+                        | None     -> fallback ctx
+                    end
+                end
+            end
+            reduce-node root
+        end
+
+        ;;; Short alias for `grammar-reduce-spans`.
         reduce-spans = grammar-reduce-spans
 
         ;;; Pure top-down + bottom-up contextual walker over a `Parse-Node` CST.
@@ -229,12 +269,13 @@ std = mod do
             walk-node = env node -> match node do
                 | Parse-Node info -> do
                     child-env = enter env info
-                    children-made = map (kid -> do
-                        kr = match kid do
-                            | Parse-Node k -> k.rule
+                    aliased = map (kid -> do
+                        (kr, ka) = match kid do
+                            | Parse-Node k -> (k.rule, k.alias)
                         end
-                        (kr, walk-node child-env kid)
+                        (kr, ka, walk-node child-env kid)
                     end) info.children
+                    children-made = map ((kr, _, kv) -> (kr, kv)) aliased
                     ctx = Action-Env-Ctx {
                         env = child-env,
                         rule = info.rule,
@@ -242,7 +283,7 @@ std = mod do
                         start = info.start,
                         end = info.end,
                         captures = info.captures,
-                        made = __grammar-group-made children-made,
+                        made = __grammar-group-made-aliased aliased,
                         children-made = children-made,
                     }
                     match map-get info.rule action-map do
@@ -254,6 +295,7 @@ std = mod do
             walk-node env0 root
         end
 
+        ;;; Short alias for `grammar-walk-with`.
         walk-with = grammar-walk-with
     end
 end

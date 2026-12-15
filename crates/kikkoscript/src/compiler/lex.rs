@@ -831,11 +831,34 @@ impl Lexer {
         Ok((Token::Lit(Lit::Regex(Arc::new(compiled))), close_end - start))
     }
 
-    /// Lexes one `token[:adverbs] name { ... }`, `rule[:adverbs] name { ... }`,
-    /// or `regex[:adverbs] name { ... }` declaration inside a `grammar ... do ... end` body.
+    /// Lexes one `[proto|multi] token|rule|regex[:adverbs] name[:sym<...>] { ... }`
+    /// declaration inside a `grammar ... do ... end` body.
     fn lex_grammar_rule(&mut self) -> Result<(), Syntax> {
         let start = self.index;
-        let rest = &self.source.contents[start..self.end];
+        let bytes = self.source.contents.as_bytes();
+        let mut pos = start;
+
+        // Optional Raku `proto` or `multi` dispatch modifier.
+        let mut is_multi = false;
+        let rest_initial = &self.source.contents[pos..self.end];
+        if let Some(after) = rest_initial.strip_prefix("proto") {
+            if after.starts_with(' ') || after.starts_with('\t') {
+                pos += 5;
+                while pos < self.end && matches!(bytes[pos], b' ' | b'\t') {
+                    pos += 1;
+                }
+            }
+        } else if let Some(after) = rest_initial.strip_prefix("multi") {
+            if after.starts_with(' ') || after.starts_with('\t') {
+                is_multi = true;
+                pos += 5;
+                while pos < self.end && matches!(bytes[pos], b' ' | b'\t') {
+                    pos += 1;
+                }
+            }
+        }
+
+        let rest = &self.source.contents[pos..self.end];
 
         let (kind, kw_len, base_flags) = if rest.starts_with("token") {
             (
@@ -860,8 +883,7 @@ impl Lexer {
             ("regex", 5usize, RegexFlags::default())
         };
 
-        let mut pos = start + kw_len;
-        let bytes = self.source.contents.as_bytes();
+        pos += kw_len;
 
         // Parse optional attached `:adverb` flags (`token:a`, `rule:i:a`, etc.).
         let adv_start = pos;
@@ -908,10 +930,45 @@ impl Lexer {
                 &Span::point(&self.source, pos),
             ));
         }
+        let name_start = pos;
         let name_len = take_ident_len_at(&self.source.contents, pos, self.end, first_ch);
-        let rule_name = self.source.contents[pos..pos + name_len].to_string();
-        let name_span = Span::new(&self.source, pos, name_len);
+        let mut rule_name = self.source.contents[pos..pos + name_len].to_string();
         pos += name_len;
+
+        // Optional Raku `:sym<variant>` suffix (e.g., `multi token term:sym<num> { ... }`).
+        let mut sym_lit: Option<String> = None;
+        if self.source.contents[pos..self.end].starts_with(":sym<") {
+            let sym_open = pos + 5;
+            let mut sym_end = sym_open;
+            while sym_end < self.end && bytes[sym_end] != b'>' && bytes[sym_end] != b'\n' {
+                sym_end += 1;
+            }
+            if sym_end >= self.end || bytes[sym_end] != b'>' {
+                return Err(Syntax::error(
+                    &format!("Unterminated `:sym<...>` on `{} {}`", kind, rule_name),
+                    &Span::new(&self.source, pos, (sym_end - pos).max(1)),
+                ));
+            }
+            let sym_val = self.source.contents[sym_open..sym_end].to_string();
+            if sym_val.is_empty() {
+                return Err(Syntax::error(
+                    &format!("Empty `:sym<>` variant on `{} {}`", kind, rule_name),
+                    &Span::new(&self.source, pos, sym_end + 1 - pos),
+                ));
+            }
+            rule_name.push_str(&self.source.contents[pos..=sym_end]);
+            sym_lit = Some(sym_val);
+            pos = sym_end + 1;
+        } else if is_multi {
+            return Err(Syntax::error(
+                &format!(
+                    "`multi {} {}` requires a `:sym<...>` variant suffix (e.g. `multi {} {}:sym<name> {{ ... }}`)",
+                    kind, rule_name, kind, rule_name
+                ),
+                &Span::new(&self.source, name_start, pos - name_start),
+            ));
+        }
+        let name_span = Span::new(&self.source, name_start, pos - name_start);
 
         // Skip horizontal whitespace before `{`.
         while pos < self.end && matches!(bytes[pos], b' ' | b'\t') {
@@ -938,12 +995,13 @@ impl Lexer {
         };
 
         let pattern = self.source.contents[body_start..body_end].replace("\r\n", "\n");
-        let compiled = RegexProgram::compile(&pattern, flags).map_err(|msg| {
-            Syntax::error(
-                &format!("Invalid regex in `{} {}`: {}", kind, rule_name, msg),
-                &Span::new(&self.source, body_open, close_end - body_open),
-            )
-        })?;
+        let compiled =
+            RegexProgram::compile_with_sym(&pattern, flags, sym_lit.as_deref()).map_err(|msg| {
+                Syntax::error(
+                    &format!("Invalid regex in `{} {}`: {}", kind, rule_name, msg),
+                    &Span::new(&self.source, body_open, close_end - body_open),
+                )
+            })?;
 
         self.tokens
             .push(Spanned::new(Token::Iden(kind.to_string()), kw_span));
@@ -1622,8 +1680,17 @@ fn take_ident_len_at(contents: &str, start: usize, end: usize, first: char) -> u
 }
 
 fn looks_like_grammar_rule(rest: &str) -> bool {
+    let mut s = rest;
+    for prefix in ["proto", "multi"] {
+        if let Some(after) = s.strip_prefix(prefix) {
+            if after.starts_with(' ') || after.starts_with('\t') {
+                s = after.trim_start_matches([' ', '\t']);
+                break;
+            }
+        }
+    }
     for kw in ["token", "rule", "regex"] {
-        if let Some(after) = rest.strip_prefix(kw) {
+        if let Some(after) = s.strip_prefix(kw) {
             if let Some(next) = after.chars().next() {
                 if next == ':' || next == ' ' || next == '\t' {
                     return true;

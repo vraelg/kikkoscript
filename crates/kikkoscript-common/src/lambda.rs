@@ -146,6 +146,7 @@ impl Lambda {
             | Opcode::Greater
             | Opcode::LessEqual
             | Opcode::GreaterEqual
+            | Opcode::StrConcat
             | Opcode::LoadSelf
             | Opcode::InitRecGroup
             | Opcode::Raise
@@ -616,7 +617,8 @@ impl Lambda {
                 | Opcode::Less
                 | Opcode::Greater
                 | Opcode::LessEqual
-                | Opcode::GreaterEqual => {
+                | Opcode::GreaterEqual
+                | Opcode::StrConcat => {
                     if h < 2 {
                         return underflow(2);
                     }

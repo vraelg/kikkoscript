@@ -306,6 +306,8 @@ pub enum BinOp {
     Greater,
     LessEqual,
     GreaterEqual,
+    StrConcat,
+    SmartMatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

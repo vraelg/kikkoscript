@@ -130,8 +130,11 @@ pub enum Opcode {
     /// reuses the active frame and `self.closure` in place with zero cloning or
     /// frame allocation when no `defer` or prompt is anchored on the current frame.
     TailCallSelf = 56,
+    /// Pops `right` and `left`, coerces both to UTF-8 strings with memory
+    /// budgeting, and pushes their concatenation (`left ~ right`).
+    StrConcat = 57,
     /// Does nothing. Must always be last.
-    Noop = 57,
+    Noop = 58,
 }
 
 impl Opcode {
@@ -204,7 +207,8 @@ impl Opcode {
             54 => Opcode::TailCall,
             55 => Opcode::CallSelf,
             56 => Opcode::TailCallSelf,
-            57 => Opcode::Noop,
+            57 => Opcode::StrConcat,
+            58 => Opcode::Noop,
             _ => return None,
         })
     }

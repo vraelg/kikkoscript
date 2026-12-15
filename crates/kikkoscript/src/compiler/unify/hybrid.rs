@@ -310,6 +310,18 @@ impl Unifier {
                     Ty::Intersection(members)
                 }
             }
+            Ty::Union(members) if !members.is_empty() => {
+                let first = self.widen_singleton_or_refinement(&members[0]);
+                if matches!(first, Ty::Int | Ty::String | Ty::Bool | Ty::Keyword)
+                    && members[1..]
+                        .iter()
+                        .all(|m| self.widen_singleton_or_refinement(m) == first)
+                {
+                    first
+                } else {
+                    Ty::Union(members)
+                }
+            }
             other => other,
         }
     }
@@ -347,6 +359,18 @@ impl Unifier {
                     .map(|(k, v)| (k, self.widen_set_types_deep(&v)))
                     .collect();
                 Ty::Record(FieldRow::from_fields(mapped, tail))
+            }
+            Ty::Union(members) if !members.is_empty() => {
+                let first = self.widen_singleton_or_refinement(&members[0]);
+                if matches!(first, Ty::Int | Ty::String | Ty::Bool | Ty::Keyword)
+                    && members[1..]
+                        .iter()
+                        .all(|m| self.widen_singleton_or_refinement(m) == first)
+                {
+                    first
+                } else {
+                    Ty::Union(members)
+                }
             }
             other => other,
         }
@@ -2481,8 +2505,8 @@ impl Unifier {
         Ok(Some((guard.sym, orig_scheme)))
     }
 
-    /// Extracts an equality/inequality singleton guard (`x == <lit>` or `x != <lit>`
-    /// or `<lit> == x`) for flow-sensitive narrowing in `if` and `match`.
+    /// Extracts an equality/inequality singleton guard (`x == <lit>`, `x != <lit>`,
+    /// `<lit> == x`, or `not (x == <lit>)`) for flow-sensitive narrowing in `if` and `match`.
     fn extract_eq_literal_guard(&self, cond: &Spanned<SST>) -> Option<(UniqueSymbol, Ty, bool)> {
         match &cond.item {
             SST::Base(Base::BinOp(op @ (BinOp::Equal | BinOp::NotEqual), left, right)) => {
@@ -2499,6 +2523,18 @@ impl Unifier {
                     None
                 }
             }
+            SST::Base(Base::Call(fun, arg))
+                if matches!(&fun.item, SST::Base(Base::Symbol(fn_sym)) if self.prelude_not_sym == Some(*fn_sym)) =>
+            {
+                let (sym, lit_ty, negated) = self.extract_eq_literal_guard(arg)?;
+                Some((sym, lit_ty, !negated))
+            }
+            SST::Base(Base::If(inner, then_b, else_b))
+                if is_bool_lit(&then_b.item, false) && is_bool_lit(&else_b.item, true) =>
+            {
+                let (sym, lit_ty, negated) = self.extract_eq_literal_guard(inner)?;
+                Some((sym, lit_ty, !negated))
+            }
             SST::Base(Base::Block(stmts)) if stmts.len() == 1 => {
                 self.extract_eq_literal_guard(&stmts[0])
             }
@@ -2506,8 +2542,29 @@ impl Unifier {
         }
     }
 
+    fn collect_conjunctive_eq_guards(
+        &self,
+        cond: &Spanned<SST>,
+        out: &mut Vec<(UniqueSymbol, Ty, bool)>,
+    ) {
+        if let Some(eq_g) = self.extract_eq_literal_guard(cond) {
+            out.push(eq_g);
+            return;
+        }
+        match &cond.item {
+            SST::Base(Base::If(c1, c2, else_b)) if is_bool_lit(&else_b.item, false) => {
+                self.collect_conjunctive_eq_guards(c1, out);
+                self.collect_conjunctive_eq_guards(c2, out);
+            }
+            SST::Base(Base::Block(stmts)) if stmts.len() == 1 => {
+                self.collect_conjunctive_eq_guards(&stmts[0], out);
+            }
+            _ => {}
+        }
+    }
+
     /// Applies flow-sensitive occurrence narrowing from a `match` / `handle`
-    /// guard (`| Some v if is-keyword v -> ...`, `| Ok s if is-string s and ...`)
+    /// guard (`| Some v if is-keyword v -> ...`, `| Ok s if is-string s and s == "ok" -> ...`)
     /// to any immutable union-typed variables in `self.env`, returning saved
     /// entries to restore after checking the arm body.
     pub(super) fn apply_guard_narrowing_for_arm(
@@ -2525,6 +2582,30 @@ impl Unifier {
                             self.env.insert(sym, old);
                         }
                         return Err(err);
+                    }
+                }
+            }
+        }
+        let mut eq_guards = Vec::new();
+        self.collect_conjunctive_eq_guards(guard, &mut eq_guards);
+        for (sym, lit_ty, negated) in eq_guards {
+            if self.mutable_symbols.contains(&sym) {
+                continue;
+            }
+            if let Some(orig_scheme) = self.env.get(&sym).cloned() {
+                let orig_ty = self.resolve_ty(&orig_scheme.ty);
+                let set_mode =
+                    self.intersection_arm_ctx.is_some() || self.ty_contains_union(&orig_ty);
+                if set_mode {
+                    let narrowed = if negated {
+                        Ty::subtract(&orig_ty, &lit_ty)
+                    } else {
+                        Ty::intersection(vec![orig_ty.clone(), lit_ty.clone()])
+                    };
+                    if !matches!(narrowed, Ty::Never) {
+                        if let Some(old) = self.env.insert(sym, Scheme::mono(narrowed)) {
+                            saved.push((sym, old));
+                        }
                     }
                 }
             }

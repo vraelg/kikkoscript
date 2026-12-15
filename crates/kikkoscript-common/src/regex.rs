@@ -173,7 +173,7 @@ impl BuiltinClass {
         }
         match eff {
             BuiltinClass::Alpha => ch.is_alphabetic(),
-            BuiltinClass::Digit => ch.is_ascii_digit(),
+            BuiltinClass::Digit => is_unicode_decimal_digit(ch),
             BuiltinClass::Alnum => ch.is_alphanumeric(),
             BuiltinClass::XDigit => ch.is_ascii_hexdigit(),
             BuiltinClass::Space => ch.is_whitespace(),
@@ -188,15 +188,210 @@ impl BuiltinClass {
                 ch,
                 '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
             ),
-            BuiltinClass::Blank => ch == ' ' || ch == '\t',
+            BuiltinClass::Blank => is_unicode_blank(ch),
             BuiltinClass::Upper => ch.is_uppercase(),
             BuiltinClass::Lower => ch.is_lowercase(),
             BuiltinClass::Word => ch.is_alphanumeric() || ch == '_',
             BuiltinClass::Print => !ch.is_control(),
             BuiltinClass::Graph => !ch.is_control() && !ch.is_whitespace(),
-            BuiltinClass::Punct => ch.is_ascii_punctuation(),
+            BuiltinClass::Punct => is_unicode_punct(ch),
             BuiltinClass::Cntrl => ch.is_control(),
             BuiltinClass::Ws | BuiltinClass::Ident => false,
+        }
+    }
+}
+
+#[inline]
+fn in_cp_ranges(cp: u32, table: &[(u32, u32)]) -> bool {
+    table
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                core::cmp::Ordering::Greater
+            } else if cp > hi {
+                core::cmp::Ordering::Less
+            } else {
+                core::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Unicode General Category `Nd` (Decimal_Number) ranges (UCD 15.1).
+const UNICODE_ND_RANGES: &[(u32, u32)] = &[
+    (0x0030, 0x0039),
+    (0x0660, 0x0669),
+    (0x06F0, 0x06F9),
+    (0x07C0, 0x07C9),
+    (0x0966, 0x096F),
+    (0x09E6, 0x09EF),
+    (0x0A66, 0x0A6F),
+    (0x0AE6, 0x0AEF),
+    (0x0B66, 0x0B6F),
+    (0x0BE6, 0x0BEF),
+    (0x0C66, 0x0C6F),
+    (0x0CE6, 0x0CEF),
+    (0x0D66, 0x0D6F),
+    (0x0DE6, 0x0DEF),
+    (0x0E50, 0x0E59),
+    (0x0ED0, 0x0ED9),
+    (0x0F20, 0x0F29),
+    (0x1040, 0x1049),
+    (0x1090, 0x1099),
+    (0x17E0, 0x17E9),
+    (0x1810, 0x1819),
+    (0x1946, 0x194F),
+    (0x19D0, 0x19D9),
+    (0x1A80, 0x1A89),
+    (0x1A90, 0x1A99),
+    (0x1B50, 0x1B59),
+    (0x1BB0, 0x1BB9),
+    (0x1C40, 0x1C49),
+    (0x1C50, 0x1C59),
+    (0xA620, 0xA629),
+    (0xA8D0, 0xA8D9),
+    (0xA900, 0xA909),
+    (0xA9D0, 0xA9D9),
+    (0xA9F0, 0xA9F9),
+    (0xAA50, 0xAA59),
+    (0xABF0, 0xABF9),
+    (0xFF10, 0xFF19),
+    (0x104A0, 0x104A9),
+    (0x10D30, 0x10D39),
+    (0x11066, 0x1106F),
+    (0x110F0, 0x110F9),
+    (0x11136, 0x1113F),
+    (0x111D0, 0x111D9),
+    (0x112F0, 0x112F9),
+    (0x11450, 0x11459),
+    (0x114D0, 0x114D9),
+    (0x11650, 0x11659),
+    (0x116C0, 0x116C9),
+    (0x11730, 0x11739),
+    (0x118E0, 0x118E9),
+    (0x11950, 0x11959),
+    (0x11C50, 0x11C59),
+    (0x11D50, 0x11D59),
+    (0x11DA0, 0x11DA9),
+    (0x11F50, 0x11F59),
+    (0x16A60, 0x16A69),
+    (0x16AC0, 0x16AC9),
+    (0x16B50, 0x16B59),
+    (0x1D7CE, 0x1D7FF),
+    (0x1E140, 0x1E149),
+    (0x1E2F0, 0x1E2F9),
+    (0x1E4F0, 0x1E4F9),
+    (0x1E950, 0x1E959),
+    (0x1FBF0, 0x1FBF9),
+];
+
+/// Unicode General + CJK Punctuation ranges (`\p{P}` core blocks).
+const UNICODE_PUNCT_RANGES: &[(u32, u32)] = &[
+    (0x00A1, 0x00A1),
+    (0x00A7, 0x00A7),
+    (0x00AB, 0x00AB),
+    (0x00B6, 0x00B7),
+    (0x00BB, 0x00BB),
+    (0x00BF, 0x00BF),
+    (0x037E, 0x037E),
+    (0x0387, 0x0387),
+    (0x055A, 0x055F),
+    (0x0589, 0x058A),
+    (0x05BE, 0x05BE),
+    (0x05C0, 0x05C0),
+    (0x05C3, 0x05C3),
+    (0x05C6, 0x05C6),
+    (0x05F3, 0x05F4),
+    (0x0609, 0x060A),
+    (0x060C, 0x060D),
+    (0x061B, 0x061B),
+    (0x061E, 0x061F),
+    (0x066A, 0x066D),
+    (0x06D4, 0x06D4),
+    (0x0964, 0x0965),
+    (0x2010, 0x2027),
+    (0x2030, 0x2043),
+    (0x2045, 0x2051),
+    (0x2053, 0x205E),
+    (0x2E00, 0x2E5D),
+    (0x3001, 0x3003),
+    (0x3008, 0x3011),
+    (0x3014, 0x301F),
+    (0x3030, 0x3030),
+    (0x303D, 0x303D),
+    (0x30A0, 0x30A0),
+    (0x30FB, 0x30FB),
+    (0xFE10, 0xFE19),
+    (0xFE30, 0xFE52),
+    (0xFE54, 0xFE61),
+    (0xFE63, 0xFE63),
+    (0xFE68, 0xFE68),
+    (0xFE6A, 0xFE6B),
+    (0xFF01, 0xFF03),
+    (0xFF05, 0xFF0A),
+    (0xFF0C, 0xFF0F),
+    (0xFF1A, 0xFF1B),
+    (0xFF1F, 0xFF20),
+    (0xFF3B, 0xFF3D),
+    (0xFF3F, 0xFF3F),
+    (0xFF5B, 0xFF5B),
+    (0xFF5D, 0xFF5D),
+    (0xFF5F, 0xFF65),
+];
+
+#[inline]
+fn is_unicode_decimal_digit(ch: char) -> bool {
+    if ch.is_ascii() {
+        ch.is_ascii_digit()
+    } else {
+        in_cp_ranges(ch as u32, UNICODE_ND_RANGES)
+    }
+}
+
+#[inline]
+fn is_unicode_punct(ch: char) -> bool {
+    if ch.is_ascii() {
+        ch.is_ascii_punctuation()
+    } else {
+        in_cp_ranges(ch as u32, UNICODE_PUNCT_RANGES)
+    }
+}
+
+#[inline]
+fn is_unicode_blank(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+    )
+}
+
+/// Pushes Unicode full case-folding (C+F) of `ch` onto `out`.
+#[inline]
+fn push_unicode_casefold(ch: char, out: &mut String) {
+    match ch {
+        '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"),
+        '\u{0130}' => out.push_str("i\u{0307}"),
+        '\u{03C2}' => out.push('\u{03C3}'),
+        '\u{0149}' => out.push_str("\u{02BC}n"),
+        '\u{01F0}' => out.push_str("j\u{030C}"),
+        '\u{0390}' => out.push_str("\u{03B9}\u{0308}\u{0301}"),
+        '\u{03B0}' => out.push_str("\u{03C5}\u{0308}\u{0301}"),
+        '\u{0587}' => out.push_str("\u{0565}\u{0582}"),
+        '\u{FB00}' => out.push_str("ff"),
+        '\u{FB01}' => out.push_str("fi"),
+        '\u{FB02}' => out.push_str("fl"),
+        '\u{FB03}' => out.push_str("ffi"),
+        '\u{FB04}' => out.push_str("ffl"),
+        '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+        _ => {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
         }
     }
 }
@@ -299,7 +494,7 @@ impl CompositeCharClass {
     }
 }
 
-/// Anchor assertions (`^`, `$`, `^^`, `$$`, `\b`).
+/// Anchor assertions (`^`, `$`, `^^`, `$$`, `\b`, `\B`, `<<`, `>>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Anchor {
     StartOfString,
@@ -307,6 +502,9 @@ pub enum Anchor {
     StartOfLine,
     EndOfLine,
     WordBoundary,
+    NonWordBoundary,
+    LeftWordBoundary,
+    RightWordBoundary,
 }
 
 /// Quantifier greediness / backtracking mode.
@@ -352,6 +550,27 @@ pub enum RxNode {
         positive: bool,
         body: Box<RxNode>,
     },
+    /// Zero-width positive (`<?after ...>`) or negative (`<!after ...>`) lookbehind.
+    Lookbehind {
+        positive: bool,
+        body: Box<RxNode>,
+    },
+    /// Logical newline (`\R`: `\r\n` or single vertical whitespace char).
+    LogicalNewline,
+    /// Non-newline (`\N`: any scalar except vertical whitespace).
+    NotNewline,
+    /// Inline flag override group (`[:i ...]`, `[:!i ...]`, `[:s ...]`, `[:r ...]`, `[:a ...]`).
+    WithFlags {
+        flags: RegexFlags,
+        body: Box<RxNode>,
+    },
+    /// Raku capture-start marker `<(` overriding returned match start offset.
+    CaptureStart,
+    /// Raku capture-end marker `)>` overriding returned match end offset.
+    CaptureEnd,
+    /// Raku proto dispatch placeholder `<*>` invoking all `<rule>:sym<...>`
+    /// candidates in the grammar ranked by Longest-Token Matching.
+    ProtoDispatch,
     /// Matches the literal string passed as rule parameter `$0`, `$1`, ...
     ParamRef(usize),
     /// Pure zero-width equality guard `<?eq($0, 'val')>` / `<!eq($0, 'val')>`.
@@ -442,9 +661,11 @@ pub struct RegexMatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpanNode {
     pub rule: String,
+    pub alias: Option<String>,
     pub start: usize,
     pub end: usize,
     pub captures: BTreeMap<String, (usize, usize)>,
+    pub captures_all: BTreeMap<String, Vec<(usize, usize)>>,
     pub children: Vec<SpanNode>,
 }
 
@@ -466,9 +687,11 @@ impl SpanNode {
     pub fn materialize(self, input: &str) -> ParseNode {
         struct Frame {
             rule: String,
+            alias: Option<String>,
             start: usize,
             end: usize,
             captures: BTreeMap<String, (usize, usize)>,
+            captures_all: BTreeMap<String, Vec<(usize, usize)>>,
             pending: Vec<SpanNode>,
             built: Vec<ParseNode>,
         }
@@ -477,9 +700,11 @@ impl SpanNode {
             kids.reverse();
             Frame {
                 rule: core::mem::take(&mut node.rule),
+                alias: node.alias.take(),
                 start: node.start,
                 end: node.end,
                 captures: core::mem::take(&mut node.captures),
+                captures_all: core::mem::take(&mut node.captures_all),
                 pending: kids,
                 built: Vec::new(),
             }
@@ -500,12 +725,27 @@ impl SpanNode {
                 .into_iter()
                 .map(|(k, (s, e))| (k, input.get(s..e).unwrap_or("").to_string()))
                 .collect();
+            let captures_all = frame
+                .captures_all
+                .into_iter()
+                .map(|(k, spans)| {
+                    (
+                        k,
+                        spans
+                            .into_iter()
+                            .map(|(s, e)| input.get(s..e).unwrap_or("").to_string())
+                            .collect(),
+                    )
+                })
+                .collect();
             let built = ParseNode {
                 rule: frame.rule,
+                alias: frame.alias,
                 text,
                 start: frame.start,
                 end: frame.end,
                 captures,
+                captures_all,
                 children: frame.built,
             };
             if let Some(parent) = stack.last_mut() {
@@ -523,10 +763,12 @@ impl SpanNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseNode {
     pub rule: String,
+    pub alias: Option<String>,
     pub text: String,
     pub start: usize,
     pub end: usize,
     pub captures: BTreeMap<String, String>,
+    pub captures_all: BTreeMap<String, Vec<String>>,
     pub children: Vec<ParseNode>,
 }
 
@@ -760,11 +1002,23 @@ fn format_found_at(input: &str, offset: usize) -> String {
 impl RegexProgram {
     /// Parses and compiles a Raku-style regex pattern with optional adverbs.
     pub fn compile(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
+        Self::compile_with_sym(pattern, flags, None)
+    }
+
+    /// Parses and compiles a Raku-style regex pattern with optional `:sym<...>`
+    /// literal binding for `<sym>` inside `multi` grammar rules.
+    pub fn compile_with_sym(
+        pattern: &str,
+        flags: RegexFlags,
+        sym_literal: Option<&str>,
+    ) -> Result<Self, String> {
         let mut parser = RxParser {
             src: pattern,
             pos: 0,
             flags,
             depth: 0,
+            sym_literal,
+            in_capture_markers: 0,
         };
         let root = parser.parse_alt(None)?;
         parser.skip_ws_and_comments();
@@ -812,7 +1066,8 @@ impl RegexProgram {
                 "<regex>",
             );
             if let MatchSignal::Matched(end) = engine.match_top(&self.root, pos)? {
-                let mut total_bytes = end - pos;
+                let (m_start, m_end) = engine.effective_match_bounds(pos, end);
+                let mut total_bytes = m_end.saturating_sub(m_start);
                 for (k, s, e) in &engine.cap_trail {
                     total_bytes = total_bytes.saturating_add(k.len() + (*e - *s) + 48);
                 }
@@ -833,9 +1088,9 @@ impl RegexProgram {
                     .map(|(s, e)| input[s..e].to_string())
                     .collect();
                 return Ok(Some(RegexMatch {
-                    text: input[pos..end].to_string(),
-                    start: pos,
-                    end,
+                    text: input[m_start..m_end].to_string(),
+                    start: m_start,
+                    end: m_end,
                     captures,
                     pos: pos_caps,
                 }));
@@ -881,7 +1136,8 @@ impl RegexProgram {
                 "<regex>",
             );
             if let MatchSignal::Matched(end) = engine.match_top(&self.root, pos)? {
-                let mut item_bytes = (end - pos).saturating_add(128);
+                let (m_start, m_end) = engine.effective_match_bounds(pos, end);
+                let mut item_bytes = m_end.saturating_sub(m_start).saturating_add(128);
                 for (k, s, e) in &engine.cap_trail {
                     item_bytes = item_bytes.saturating_add(k.len() + (*e - *s) + 48);
                 }
@@ -903,14 +1159,15 @@ impl RegexProgram {
                     .map(|(s, e)| input[s..e].to_string())
                     .collect();
                 out.push(RegexMatch {
-                    text: input[pos..end].to_string(),
-                    start: pos,
-                    end,
+                    text: input[m_start..m_end].to_string(),
+                    start: m_start,
+                    end: m_end,
                     captures,
                     pos: pos_caps,
                 });
-                if end > pos {
-                    pos = end;
+                let advance = end.max(m_end);
+                if advance > pos {
+                    pos = advance;
                 } else if pos < input.len() {
                     pos += input[pos..].chars().next().unwrap().len_utf8();
                 } else {
@@ -935,8 +1192,9 @@ impl RegexProgram {
         self.replace_all_bounded(input, replacement, step_budget, usize::MAX)
     }
 
-    /// Replaces all non-overlapping matches in `input` with `replacement`,
-    /// failing before allocating past `max_output_bytes`.
+    /// Replaces all non-overlapping matches in `input` with `replacement`
+    /// (expanding `$0`, `$1`, ..., `$<name>`, and `$$`), failing before
+    /// allocating past `max_output_bytes`.
     pub fn replace_all_bounded(
         &self,
         input: &str,
@@ -961,19 +1219,25 @@ impl RegexProgram {
                 "<regex>",
             );
             if let MatchSignal::Matched(end) = engine.match_top(&self.root, pos)? {
-                let prefix_len = pos.saturating_sub(cursor);
-                let next_len = out
-                    .len()
-                    .saturating_add(prefix_len)
-                    .saturating_add(replacement.len());
-                if next_len > max_output_bytes {
+                let (m_start, m_end) = engine.effective_match_bounds(pos, end);
+                let replace_start = m_start.max(cursor);
+                let prefix_len = replace_start.saturating_sub(cursor);
+                if out.len().saturating_add(prefix_len) > max_output_bytes {
                     return Err(RegexRuntimeError::OutputLimitExceeded(max_output_bytes));
                 }
-                out.push_str(&input[cursor..pos]);
-                out.push_str(replacement);
-                cursor = end;
-                if end > pos {
-                    pos = end;
+                out.push_str(&input[cursor..replace_start]);
+                append_expanded_replacement(
+                    &mut out,
+                    replacement,
+                    input,
+                    &engine.pos_trail,
+                    &engine.cap_trail,
+                    max_output_bytes,
+                )?;
+                cursor = m_end.max(replace_start);
+                let advance = end.max(m_end);
+                if advance > pos {
+                    pos = advance;
                 } else if pos < input.len() {
                     pos += input[pos..].chars().next().unwrap().len_utf8();
                 } else {
@@ -992,6 +1256,83 @@ impl RegexProgram {
         out.push_str(&input[cursor..]);
         Ok(out)
     }
+}
+
+/// Expands `$0`, `$1`, ..., `$<name>`, and `$$` in a `regex-replace` template
+/// while strictly bounding `out.len() <= max_output_bytes`.
+fn append_expanded_replacement(
+    out: &mut String,
+    template: &str,
+    input: &str,
+    pos_trail: &[(usize, usize)],
+    cap_trail: &[(String, usize, usize)],
+    max_output_bytes: usize,
+) -> Result<(), RegexRuntimeError> {
+    let push_checked = |out: &mut String, piece: &str| -> Result<(), RegexRuntimeError> {
+        if out.len().saturating_add(piece.len()) > max_output_bytes {
+            return Err(RegexRuntimeError::OutputLimitExceeded(max_output_bytes));
+        }
+        out.push_str(piece);
+        Ok(())
+    };
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i > lit_start {
+                push_checked(out, &template[lit_start..i])?;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                push_checked(out, "$")?;
+                i += 2;
+                lit_start = i;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if let Ok(idx) = template[i + 1..j].parse::<usize>() {
+                    if let Some(&(s, e)) = pos_trail.get(idx) {
+                        push_checked(out, &input[s..e])?;
+                    }
+                }
+                i = j;
+                lit_start = i;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i + 1] == b'<' {
+                if let Some(rel_close) = template[i + 2..].find('>') {
+                    let name = &template[i + 2..i + 2 + rel_close];
+                    if !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                    {
+                        if let Some((_, s, e)) = cap_trail.iter().rev().find(|(k, _, _)| k == name)
+                        {
+                            push_checked(out, &input[*s..*e])?;
+                        }
+                        i = i + 2 + rel_close + 1;
+                        lit_start = i;
+                        continue;
+                    }
+                }
+            }
+            // Literal `$` when not followed by `$`, digit, or valid `<name>`
+            push_checked(out, "$")?;
+            i += 1;
+            lit_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if lit_start < template.len() {
+        push_checked(out, &template[lit_start..])?;
+    }
+    Ok(())
 }
 
 /// Checks the grammar's static left-call graph for zero-consumption left-recursion
@@ -1152,7 +1493,9 @@ fn node_has_empty_arg(node: &RxNode, step_budget: &mut usize) -> Result<bool, Re
         }
         RxNode::PosCapture(inner)
         | RxNode::NamedCapture(_, inner)
-        | RxNode::Lookahead { body: inner, .. } => node_has_empty_arg(inner, step_budget)?,
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookahead { body: inner, .. }
+        | RxNode::Lookbehind { body: inner, .. } => node_has_empty_arg(inner, step_budget)?,
         _ => false,
     })
 }
@@ -1170,7 +1513,10 @@ fn node_nullable(
         | RxNode::Anchor(_)
         | RxNode::Commit
         | RxNode::CommitRule
+        | RxNode::CaptureStart
+        | RxNode::CaptureEnd
         | RxNode::Lookahead { .. }
+        | RxNode::Lookbehind { .. }
         | RxNode::ParamEq { .. } => true,
         RxNode::ParamRef(_) => has_empty_arg,
         RxNode::Literal(s) => s.is_empty(),
@@ -1190,10 +1536,13 @@ fn node_nullable(
             }
         }
         RxNode::AnyChar
+        | RxNode::LogicalNewline
+        | RxNode::NotNewline
         | RxNode::CharBuiltin(_)
         | RxNode::NegBuiltin(_)
         | RxNode::Class(_)
         | RxNode::CompositeClass(_) => false,
+        RxNode::ProtoDispatch => false,
         RxNode::Seq(xs) => {
             for x in xs {
                 if !node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
@@ -1224,7 +1573,9 @@ fn node_nullable(
                 true
             }
         }
-        RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. } => {
             node_nullable(inner, nullable_rules, defined_rules, has_empty_arg, step_budget)?
         }
         RxNode::Subrule {
@@ -1357,7 +1708,9 @@ fn collect_left_calls(
                 }
             }
         }
-        RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. } => {
             collect_left_calls(
                 current_rule,
                 inner,
@@ -1368,6 +1721,14 @@ fn collect_left_calls(
                 out,
                 step_budget,
             )?;
+        }
+        RxNode::ProtoDispatch => {
+            let prefix = format!("{}:sym<", current_rule);
+            for &name in defined_rules {
+                if name.starts_with(&prefix) && name.ends_with('>') {
+                    out.insert(name.to_string());
+                }
+            }
         }
         _ => {}
     }
@@ -1385,6 +1746,48 @@ pub fn parse_grammar_spans(
     options: GrammarOptions,
     step_budget: &mut usize,
     record_trace: bool,
+) -> (Result<SpanNode, ParseError>, Vec<TraceEvent>) {
+    parse_grammar_spans_inner(
+        grammar,
+        start_rule,
+        input,
+        options,
+        step_budget,
+        record_trace,
+        false,
+    )
+}
+
+/// Same as [`parse_grammar_spans`], skipping the static left-recursion pass
+/// when the caller has already verified and cached `check_grammar_left_recursion_budgeted`
+/// for this immutable grammar instance.
+pub fn parse_grammar_spans_prechecked(
+    grammar: &BTreeMap<String, Arc<RegexProgram>>,
+    start_rule: &str,
+    input: &str,
+    options: GrammarOptions,
+    step_budget: &mut usize,
+    record_trace: bool,
+) -> (Result<SpanNode, ParseError>, Vec<TraceEvent>) {
+    parse_grammar_spans_inner(
+        grammar,
+        start_rule,
+        input,
+        options,
+        step_budget,
+        record_trace,
+        true,
+    )
+}
+
+fn parse_grammar_spans_inner(
+    grammar: &BTreeMap<String, Arc<RegexProgram>>,
+    start_rule: &str,
+    input: &str,
+    options: GrammarOptions,
+    step_budget: &mut usize,
+    record_trace: bool,
+    lr_prechecked: bool,
 ) -> (Result<SpanNode, ParseError>, Vec<TraceEvent>) {
     if input.len() > options.max_bytes {
         return (
@@ -1412,15 +1815,17 @@ pub fn parse_grammar_spans(
     let initial_outer = *step_budget;
     let mut effective_budget = initial_outer.min(options.max_steps);
 
-    if let Err(err) = check_grammar_left_recursion_budgeted(grammar, &mut effective_budget) {
-        let consumed = initial_outer
-            .min(options.max_steps)
-            .saturating_sub(effective_budget);
-        *step_budget = initial_outer.saturating_sub(consumed);
-        return (
-            Err(runtime_err_to_parse_error(&err, start_rule, input, 0)),
-            Vec::new(),
-        );
+    if !lr_prechecked {
+        if let Err(err) = check_grammar_left_recursion_budgeted(grammar, &mut effective_budget) {
+            let consumed = initial_outer
+                .min(options.max_steps)
+                .saturating_sub(effective_budget);
+            *step_budget = initial_outer.saturating_sub(consumed);
+            return (
+                Err(runtime_err_to_parse_error(&err, start_rule, input, 0)),
+                Vec::new(),
+            );
+        }
     }
     let Some(root_prog) = grammar.get(start_rule) else {
         let consumed = initial_outer
@@ -1465,8 +1870,11 @@ pub fn parse_grammar_spans(
 
     match res {
         Ok(MatchSignal::Matched(end)) => {
+            let (m_start, m_end) = matcher.effective_match_bounds(0, end);
             let mut captures = BTreeMap::new();
+            let mut captures_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
             for (k, s, e) in matcher.cap_trail {
+                captures_all.entry(k.clone()).or_default().push((s, e));
                 captures.insert(k, (s, e));
             }
             if record_trace {
@@ -1478,17 +1886,19 @@ pub fn parse_grammar_spans(
                     kind: "match",
                     rule: start_rule.to_string(),
                     depth: 0,
-                    offset: 0,
-                    end,
-                    detail: input[0..end].to_string(),
+                    offset: m_start,
+                    end: m_end,
+                    detail: input[m_start..m_end].to_string(),
                     captures: mat_caps,
                 });
             }
             let node = SpanNode {
                 rule: start_rule.to_string(),
-                start: 0,
-                end,
+                alias: None,
+                start: m_start,
+                end: m_end,
                 captures,
+                captures_all,
                 children: matcher.child_trail,
             };
             (Ok(node), matcher.trace)
@@ -1571,6 +1981,7 @@ pub fn parse_grammar(
             "Step-Budget" => Err(RegexRuntimeError::StepBudgetExceeded),
             "Output-Limit" => Err(RegexRuntimeError::OutputLimitExceeded(opts.max_alloc_bytes)),
             "Max-Depth" => Err(RegexRuntimeError::MaxDepthExceeded),
+            "Input-Too-Large" => Err(RegexRuntimeError::InputTooLarge(opts.max_bytes)),
             "Missing-Rule" => Err(RegexRuntimeError::MissingRule(err.rule)),
             "Left-Recursion" => {
                 // Re-extract cycle list from formatted message cleanly.
@@ -1599,6 +2010,8 @@ struct RxParser<'a> {
     pos: usize,
     flags: RegexFlags,
     depth: usize,
+    sym_literal: Option<&'a str>,
+    in_capture_markers: usize,
 }
 
 impl<'a> RxParser<'a> {
@@ -1687,7 +2100,19 @@ impl<'a> RxParser<'a> {
             let Some(ch) = self.peek() else {
                 break;
             };
-            if Some(ch) == stop || ch == '|' {
+            if Some(ch) == stop {
+                if ch == ')' && self.in_capture_markers > 0 && self.rest().starts_with(")>") {
+                    // `)>` closes a `<( ... )>` capture marker, not an enclosing `(...)`.
+                } else if ch == '>'
+                    && self.rest().starts_with(">>")
+                    && self.rest()[2..].trim_start().starts_with('>')
+                {
+                    // `>>` is a right word boundary before the closing `>` of `<?before ...>`.
+                } else {
+                    break;
+                }
+            }
+            if ch == '|' {
                 break;
             }
             // In `:s` / `:rule` mode, whitespace between items inserts `SigSpace`.
@@ -1898,11 +2323,67 @@ impl<'a> RxParser<'a> {
             '\\' => self.parse_escape_atom(),
             '[' => {
                 self.bump();
-                let inner = self.parse_alt(Some(']'))?;
+                let saved_flags = self.flags;
+                let mut group_flags = saved_flags;
+                let mut had_inline_adverb = false;
+                loop {
+                    let save_pos = self.pos;
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(':') && !self.rest().starts_with("::") {
+                        self.bump(); // ':'
+                        let negated = if self.peek() == Some('!') {
+                            self.bump();
+                            true
+                        } else {
+                            false
+                        };
+                        let name_start = self.pos;
+                        while let Some(c) = self.peek() {
+                            if c.is_ascii_alphabetic() {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        let adv = &self.src[name_start..self.pos];
+                        match adv {
+                            "i" | "ignorecase" => group_flags.ignore_case = !negated,
+                            "r" | "ratchet" | "token" => group_flags.ratchet = !negated,
+                            "s" | "sigspace" => group_flags.sigspace = !negated,
+                            "a" | "ascii" => group_flags.ascii = !negated,
+                            "rule" => {
+                                group_flags.ratchet = !negated;
+                                group_flags.sigspace = !negated;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "Unknown inline regex adverb `:{}{}` inside `[...]` group",
+                                    if negated { "!" } else { "" },
+                                    other
+                                ));
+                            }
+                        }
+                        had_inline_adverb = true;
+                    } else {
+                        self.pos = save_pos;
+                        break;
+                    }
+                }
+                self.flags = group_flags;
+                let inner_res = self.parse_alt(Some(']'));
+                self.flags = saved_flags;
+                let inner = inner_res?;
                 if self.bump() != Some(']') {
                     return Err("Unclosed `[` group in regex".to_string());
                 }
-                Ok(inner)
+                if had_inline_adverb && group_flags != saved_flags {
+                    Ok(RxNode::WithFlags {
+                        flags: group_flags,
+                        body: Box::new(inner),
+                    })
+                } else {
+                    Ok(inner)
+                }
             }
             '(' => {
                 self.bump();
@@ -1911,6 +2392,19 @@ impl<'a> RxParser<'a> {
                     return Err("Unclosed `(` capture group in regex".to_string());
                 }
                 Ok(RxNode::PosCapture(Box::new(inner)))
+            }
+            ')' if self.in_capture_markers > 0 && self.rest().starts_with(")>") => {
+                self.pos += 2;
+                self.in_capture_markers -= 1;
+                Ok(RxNode::CaptureEnd)
+            }
+            '>' if self.rest().starts_with(">>") => {
+                self.pos += 2;
+                Ok(RxNode::Anchor(Anchor::RightWordBoundary))
+            }
+            '<' if self.rest().starts_with("<<") => {
+                self.pos += 2;
+                Ok(RxNode::Anchor(Anchor::LeftWordBoundary))
             }
             '<' => self.parse_angle_assertion(),
             c if c.is_alphanumeric() || c == '_' => {
@@ -2032,6 +2526,9 @@ impl<'a> RxParser<'a> {
             'v' => RxNode::CharBuiltin(BuiltinClass::VSpace),
             'V' => RxNode::NegBuiltin(BuiltinClass::VSpace),
             'b' => RxNode::Anchor(Anchor::WordBoundary),
+            'B' => RxNode::Anchor(Anchor::NonWordBoundary),
+            'N' => RxNode::NotNewline,
+            'R' => RxNode::LogicalNewline,
             'n' => RxNode::Literal("\n".to_string()),
             'r' => RxNode::Literal("\r".to_string()),
             't' => RxNode::Literal("\t".to_string()),
@@ -2092,7 +2589,25 @@ impl<'a> RxParser<'a> {
 
     fn parse_angle_assertion_inner(&mut self) -> Result<RxNode, String> {
         self.bump(); // '<'
+
+        // Raku capture-start marker `<(`
+        if self.peek() == Some('(') {
+            self.bump();
+            self.in_capture_markers += 1;
+            return Ok(RxNode::CaptureStart);
+        }
+
         self.skip_ws_and_comments();
+
+        // Raku proto dispatch `<*>`
+        if self.peek() == Some('*') {
+            self.bump();
+            self.skip_ws_and_comments();
+            if self.bump() != Some('>') {
+                return Err("Expected closing `>` in `<*>` proto dispatch".to_string());
+            }
+            return Ok(RxNode::ProtoDispatch);
+        }
 
         // Zero-width assertions & silent/negated subrules: `<?...>`, `<!...>`
         if matches!(self.peek(), Some('?' | '!')) {
@@ -2120,6 +2635,19 @@ impl<'a> RxParser<'a> {
                     return Err("Expected closing `>` in `<?before ...>` / `<!before ...>`".to_string());
                 }
                 return Ok(RxNode::Lookahead {
+                    positive,
+                    body: Box::new(body),
+                });
+            }
+            if kw == "after" {
+                self.skip_ws_and_comments();
+                let prev_sigspace = self.flags.sigspace;
+                let body = self.parse_alt(Some('>'))?;
+                self.flags.sigspace = prev_sigspace;
+                if self.bump() != Some('>') {
+                    return Err("Expected closing `>` in `<?after ...>` / `<!after ...>`".to_string());
+                }
+                return Ok(RxNode::Lookbehind {
                     positive,
                     body: Box::new(body),
                 });
@@ -2295,6 +2823,14 @@ impl<'a> RxParser<'a> {
             return Err(format!("Expected closing `>` after `<{}`", name));
         }
 
+        if args.is_empty() && name == "sym" && !negated {
+            if let Some(sym_lit) = self.sym_literal {
+                return Ok(RxNode::NamedCapture(
+                    "sym".to_string(),
+                    Box::new(RxNode::Literal(sym_lit.to_string())),
+                ));
+            }
+        }
         if args.is_empty() {
             if let Some(cls) = BuiltinClass::from_name(&name) {
                 if negated {
@@ -2534,6 +3070,8 @@ struct Mark {
     cap_len: usize,
     pos_len: usize,
     child_len: usize,
+    cap_start_override: Option<usize>,
+    cap_end_override: Option<usize>,
 }
 
 /// Control-flow signal returned by matcher operations so `::` and `:::` cut
@@ -2581,7 +3119,7 @@ impl LtmScore {
 /// so matching never walks ASTs dynamically.
 fn node_has_internal_backtracking(node: &RxNode) -> bool {
     match node {
-        RxNode::AltOrdered(_) | RxNode::AltLongest(_) => true,
+        RxNode::AltOrdered(_) | RxNode::AltLongest(_) | RxNode::ProtoDispatch => true,
         RxNode::Quant {
             mode,
             body_backtracks,
@@ -2589,9 +3127,9 @@ fn node_has_internal_backtracking(node: &RxNode) -> bool {
             ..
         } => *mode != QuantMode::Ratchet || *body_backtracks || *sep_backtracks,
         RxNode::Seq(xs) => xs.iter().any(node_has_internal_backtracking),
-        RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
-            node_has_internal_backtracking(inner)
-        }
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. } => node_has_internal_backtracking(inner),
         _ => false,
     }
 }
@@ -2600,6 +3138,8 @@ fn describe_expected_atom(node: &RxNode) -> Option<String> {
     match node {
         RxNode::Literal(s) => Some(format!("'{}'", s)),
         RxNode::AnyChar => Some(".".to_string()),
+        RxNode::LogicalNewline => Some("\\R".to_string()),
+        RxNode::NotNewline => Some("\\N".to_string()),
         RxNode::Anchor(a) => Some(
             match a {
                 Anchor::StartOfString => "^",
@@ -2607,6 +3147,9 @@ fn describe_expected_atom(node: &RxNode) -> Option<String> {
                 Anchor::StartOfLine => "^^",
                 Anchor::EndOfLine => "$$",
                 Anchor::WordBoundary => "\\b",
+                Anchor::NonWordBoundary => "\\B",
+                Anchor::LeftWordBoundary => "<<",
+                Anchor::RightWordBoundary => ">>",
             }
             .to_string(),
         ),
@@ -2674,6 +3217,9 @@ struct Matcher<'a> {
     cap_trail: Vec<(String, usize, usize)>,
     pos_trail: Vec<(usize, usize)>,
     child_trail: Vec<SpanNode>,
+    /// Optional `<(` / `)>` capture boundary overrides for the active rule.
+    cap_start_override: Option<usize>,
+    cap_end_override: Option<usize>,
     /// Active rule parameter stack (for parameterized rules `<val('lambda')>`).
     param_stack: Vec<Vec<String>>,
     /// Always-on farthest-failure diagnostic tracking.
@@ -2714,6 +3260,8 @@ impl<'a> Matcher<'a> {
             cap_trail: Vec::new(),
             pos_trail: Vec::new(),
             child_trail: Vec::new(),
+            cap_start_override: None,
+            cap_end_override: None,
             param_stack: Vec::new(),
             current_rule: start_rule.to_string(),
             furthest_pos: 0,
@@ -2779,6 +3327,8 @@ impl<'a> Matcher<'a> {
             cap_len: self.cap_trail.len(),
             pos_len: self.pos_trail.len(),
             child_len: self.child_trail.len(),
+            cap_start_override: self.cap_start_override,
+            cap_end_override: self.cap_end_override,
         }
     }
 
@@ -2787,6 +3337,79 @@ impl<'a> Matcher<'a> {
         self.cap_trail.truncate(m.cap_len);
         self.pos_trail.truncate(m.pos_len);
         self.child_trail.truncate(m.child_len);
+        self.cap_start_override = m.cap_start_override;
+        self.cap_end_override = m.cap_end_override;
+    }
+
+    #[inline]
+    fn effective_match_bounds(&self, start: usize, end: usize) -> (usize, usize) {
+        let s = self.cap_start_override.unwrap_or(start).clamp(start, end);
+        let e = self.cap_end_override.unwrap_or(end).clamp(s, end);
+        (s, e)
+    }
+
+    /// Evaluates a zero-width lookbehind `<?after body>` / `<!after body>` at `pos`
+    /// by checking whether `body` matches any suffix of `&self.input[..pos]`.
+    fn match_lookbehind(
+        &mut self,
+        body: &RxNode,
+        pos: usize,
+        depth: usize,
+    ) -> Result<bool, RegexRuntimeError> {
+        let prefix = &self.input[..pos];
+        let mut rem_alloc = self.alloc_budget.saturating_sub(self.alloc_used);
+        let max_depth = self.max_depth.saturating_sub(depth).max(1);
+        // Fast path for a literal lookbehind when case-sensitive: check exact suffix.
+        if !self.flags.ignore_case {
+            if let RxNode::Literal(lit) = body {
+                self.tick()?;
+                return Ok(prefix.ends_with(lit.as_str()));
+            }
+        }
+        // Scan backwards over UTF-8 char boundaries from `pos` down to `0` so
+        // nearby matches succeed in O(suffix_len) without scanning the whole prefix.
+        let mut starts = Vec::new();
+        starts.push(pos);
+        for (idx, _) in prefix.char_indices().rev() {
+            starts.push(idx);
+        }
+        for start in starts {
+            self.tick()?;
+            let mut sub = Matcher::new(
+                prefix,
+                self.grammar,
+                self.flags,
+                self.step_budget,
+                max_depth,
+                rem_alloc,
+                false,
+                &self.current_rule,
+            );
+            sub.param_stack = self.param_stack.clone();
+            sub.suppress_failures = 1;
+            let sig = sub.match_with_k(body, start, 0, &mut |_, end| {
+                if end == pos {
+                    Ok(MatchSignal::Matched(end))
+                } else {
+                    Ok(MatchSignal::Fail)
+                }
+            })?;
+            rem_alloc = rem_alloc.saturating_sub(sub.alloc_used);
+            if matches!(sig, MatchSignal::Matched(e) if e == pos) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Collects all `<current_rule>:sym<...>` candidate rule names in the grammar.
+    fn proto_candidates(&self) -> Vec<String> {
+        let prefix = format!("{}:sym<", self.current_rule);
+        self.grammar
+            .keys()
+            .filter(|k| k.starts_with(&prefix) && k.ends_with('>'))
+            .cloned()
+            .collect()
     }
 
     #[inline]
@@ -2960,6 +3583,63 @@ impl<'a> Matcher<'a> {
                 }
                 Ok(MatchSignal::Matched(pos + ch.len_utf8()))
             }
+            RxNode::LogicalNewline => {
+                let rest = &self.input[pos..];
+                if rest.starts_with("\r\n") {
+                    Ok(MatchSignal::Matched(pos + 2))
+                } else if let Some(ch) = rest.chars().next() {
+                    if BuiltinClass::VSpace.matches_char(ch, false, self.flags.ascii) {
+                        Ok(MatchSignal::Matched(pos + ch.len_utf8()))
+                    } else {
+                        self.note_failure(pos, node);
+                        Ok(MatchSignal::Fail)
+                    }
+                } else {
+                    self.note_failure(pos, node);
+                    Ok(MatchSignal::Fail)
+                }
+            }
+            RxNode::NotNewline => {
+                let rest = &self.input[pos..];
+                let Some(ch) = rest.chars().next() else {
+                    self.note_failure(pos, node);
+                    return Ok(MatchSignal::Fail);
+                };
+                if !BuiltinClass::VSpace.matches_char(ch, false, self.flags.ascii) {
+                    Ok(MatchSignal::Matched(pos + ch.len_utf8()))
+                } else {
+                    self.note_failure(pos, node);
+                    Ok(MatchSignal::Fail)
+                }
+            }
+            RxNode::CaptureStart => {
+                self.cap_start_override = Some(pos);
+                Ok(MatchSignal::Matched(pos))
+            }
+            RxNode::CaptureEnd => {
+                self.cap_end_override = Some(pos);
+                Ok(MatchSignal::Matched(pos))
+            }
+            RxNode::WithFlags { flags, body } => {
+                let prev = self.flags;
+                self.flags = *flags;
+                let res = self.match_node(body, pos, depth);
+                self.flags = prev;
+                res
+            }
+            RxNode::Lookbehind { positive, body } => {
+                let matched = self.match_lookbehind(body, pos, depth)?;
+                if matched == *positive {
+                    Ok(MatchSignal::Matched(pos))
+                } else {
+                    Ok(MatchSignal::Fail)
+                }
+            }
+            RxNode::ProtoDispatch => {
+                self.match_with_k(node, pos, depth, &mut |_, end| {
+                    Ok(MatchSignal::Matched(end))
+                })
+            }
             RxNode::Anchor(anchor) => {
                 if self.check_anchor(*anchor, pos) {
                     Ok(MatchSignal::Matched(pos))
@@ -3098,6 +3778,11 @@ impl<'a> Matcher<'a> {
                 let m = self.mark();
                 match self.match_node(inner, pos, depth)? {
                     MatchSignal::Matched(end) => {
+                        for child in &mut self.child_trail[m.child_len..] {
+                            if child.alias.is_none() {
+                                child.alias = Some(name.clone());
+                            }
+                        }
                         self.push_cap(name.clone(), pos, end)?;
                         Ok(MatchSignal::Matched(end))
                     }
@@ -3197,6 +3882,8 @@ impl<'a> Matcher<'a> {
 
         let sub_mark = self.mark();
         let prev_flags = self.flags;
+        let prev_cap_start = self.cap_start_override.take();
+        let prev_cap_end = self.cap_end_override.take();
         let prev_rule = core::mem::replace(&mut self.current_rule, rule_name.to_string());
         let outer_furthest_pos = self.furthest_pos;
         let outer_furthest_rule = core::mem::take(&mut self.furthest_rule);
@@ -3216,12 +3903,16 @@ impl<'a> Matcher<'a> {
         }
 
         let sub_res = self.match_node(&prog.root, pos, depth + 1);
+        let sub_cap_start = self.cap_start_override;
+        let sub_cap_end = self.cap_end_override;
 
         if negated {
             self.suppress_failures -= 1;
         }
         self.param_stack.pop();
         self.flags = prev_flags;
+        self.cap_start_override = prev_cap_start;
+        self.cap_end_override = prev_cap_end;
         self.current_rule = prev_rule;
 
         let sub_furthest_pos = self.furthest_pos;
@@ -3289,8 +3980,12 @@ impl<'a> Matcher<'a> {
                     self.rewind(sub_mark);
                     return Ok(MatchSignal::Matched(end));
                 }
+                let node_start = sub_cap_start.unwrap_or(pos).clamp(pos, end);
+                let node_end = sub_cap_end.unwrap_or(end).clamp(node_start, end);
                 let mut sub_caps = BTreeMap::new();
+                let mut sub_caps_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
                 for (k, s, e) in self.cap_trail.drain(sub_mark.cap_len..) {
+                    sub_caps_all.entry(k.clone()).or_default().push((s, e));
                     sub_caps.insert(k, (s, e));
                 }
                 self.pos_trail.truncate(sub_mark.pos_len);
@@ -3306,18 +4001,20 @@ impl<'a> Matcher<'a> {
                         kind: "match",
                         rule: rule_name.to_string(),
                         depth: depth + 1,
-                        offset: pos,
-                        end,
-                        detail: self.input[pos..end].to_string(),
+                        offset: node_start,
+                        end: node_end,
+                        detail: self.input[node_start..node_end].to_string(),
                         captures: mat_caps,
                     })?;
                 }
-                self.push_cap(rule_name.to_string(), pos, end)?;
+                self.push_cap(rule_name.to_string(), node_start, node_end)?;
                 self.push_child(SpanNode {
                     rule: rule_name.to_string(),
-                    start: pos,
-                    end,
+                    alias: None,
+                    start: node_start,
+                    end: node_end,
                     captures: sub_caps,
+                    captures_all: sub_caps_all,
                     children: sub_children,
                 })?;
                 Ok(MatchSignal::Matched(end))
@@ -3398,10 +4095,22 @@ impl<'a> Matcher<'a> {
                 let m = self.mark();
                 let res = self.match_with_k(inner, pos, depth, &mut |eng, mid| {
                     let cap_mark = eng.mark();
+                    let mut tagged_indices = Vec::new();
+                    for (idx, child) in eng.child_trail[m.child_len..].iter_mut().enumerate() {
+                        if child.alias.is_none() {
+                            child.alias = Some(name.clone());
+                            tagged_indices.push(m.child_len + idx);
+                        }
+                    }
                     eng.push_cap(name.clone(), start, mid)?;
                     let r = k(eng, mid)?;
                     if !matches!(r, MatchSignal::Matched(_)) {
                         eng.rewind(cap_mark);
+                        for idx in tagged_indices {
+                            if let Some(child) = eng.child_trail.get_mut(idx) {
+                                child.alias = None;
+                            }
+                        }
                     }
                     Ok(r)
                 })?;
@@ -3409,6 +4118,109 @@ impl<'a> Matcher<'a> {
                     self.rewind(m);
                 }
                 Ok(res)
+            }
+            RxNode::WithFlags { flags, body } => {
+                let prev = self.flags;
+                let new_flags = *flags;
+                self.flags = new_flags;
+                let res = self.match_with_k(body, pos, depth, &mut |eng, mid| {
+                    eng.flags = prev;
+                    let r = k(eng, mid)?;
+                    if !matches!(r, MatchSignal::Matched(_)) {
+                        eng.flags = new_flags;
+                    }
+                    Ok(r)
+                });
+                self.flags = prev;
+                res
+            }
+            RxNode::ProtoDispatch => {
+                let cands = self.proto_candidates();
+                if cands.is_empty() {
+                    return Ok(MatchSignal::Fail);
+                }
+                let prev_trace = self.record_trace;
+                let saved_furthest_pos = self.furthest_pos;
+                let saved_furthest_rule = self.furthest_rule.clone();
+                let saved_furthest_expected = self.furthest_expected.clone();
+                let saved_committed = self.committed_fail.clone();
+                self.record_trace = false;
+
+                let mut ranked: Vec<(usize, usize, usize)> = Vec::with_capacity(cands.len());
+                let probe_res: Result<(), RegexRuntimeError> = (|| {
+                    for (ci, cname) in cands.iter().enumerate() {
+                        let Some(prog) = self.grammar.get(cname).cloned() else {
+                            continue;
+                        };
+                        let pm = self.mark();
+                        let prev_flags = self.flags;
+                        let prev_rule =
+                            core::mem::replace(&mut self.current_rule, cname.clone());
+                        self.flags = prog.flags;
+                        self.param_stack.push(Vec::new());
+                        let probed = self.probe_declarative_prefix(
+                            &prog.root,
+                            pos,
+                            depth + 1,
+                            LtmScore::zero(),
+                        );
+                        self.param_stack.pop();
+                        self.flags = prev_flags;
+                        self.current_rule = prev_rule;
+                        self.rewind(pm);
+                        if let Some((_, score)) = probed? {
+                            ranked.push((score.decl_len, score.lit_prefix, ci));
+                        }
+                    }
+                    Ok(())
+                })();
+                self.record_trace = prev_trace;
+                probe_res?;
+
+                if ranked.is_empty() {
+                    self.committed_fail = saved_committed;
+                    return Ok(MatchSignal::Fail);
+                }
+                self.furthest_pos = saved_furthest_pos;
+                self.furthest_rule = saved_furthest_rule;
+                self.furthest_expected = saved_furthest_expected;
+                self.committed_fail = saved_committed.clone();
+
+                ranked.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+
+                let m = self.mark();
+                for &(_, _, ci) in &ranked {
+                    let cname = &cands[ci];
+                    let sig = self.match_subrule(cname, false, false, false, &[], pos, depth)?;
+                    match sig {
+                        MatchSignal::Matched(mid) => {
+                            let r = k(self, mid)?;
+                            if matches!(r, MatchSignal::Matched(_)) {
+                                return Ok(r);
+                            }
+                            self.rewind(m);
+                            if self.flags.ratchet {
+                                return Ok(MatchSignal::Fail);
+                            }
+                        }
+                        MatchSignal::CutAlt => {
+                            self.rewind(m);
+                            return Ok(MatchSignal::Fail);
+                        }
+                        MatchSignal::CutRule => {
+                            self.rewind(m);
+                            return Ok(MatchSignal::CutRule);
+                        }
+                        MatchSignal::Fail => {
+                            self.rewind(m);
+                        }
+                    }
+                }
+                Ok(MatchSignal::Fail)
             }
             RxNode::AltOrdered(branches) => {
                 let m = self.mark();
@@ -3612,7 +4424,7 @@ impl<'a> Matcher<'a> {
     ) -> Result<Option<(usize, LtmScore)>, RegexRuntimeError> {
         self.tick()?;
         match node {
-            RxNode::Empty => Ok(Some((pos, score))),
+            RxNode::Empty | RxNode::CaptureStart | RxNode::CaptureEnd => Ok(Some((pos, score))),
             RxNode::Commit | RxNode::CommitRule => Ok(Some((
                 pos,
                 LtmScore {
@@ -3654,6 +4466,53 @@ impl<'a> Matcher<'a> {
                 } else {
                     Ok(None)
                 }
+            }
+            RxNode::Lookbehind { positive, body } => {
+                let matched = self.match_lookbehind(body, pos, depth)?;
+                if matched == *positive {
+                    Ok(Some((pos, score)))
+                } else {
+                    Ok(None)
+                }
+            }
+            RxNode::WithFlags { flags, body } => {
+                let prev = self.flags;
+                self.flags = *flags;
+                let res = self.probe_declarative_prefix(body, pos, depth, score);
+                self.flags = prev;
+                res
+            }
+            RxNode::ProtoDispatch => {
+                let cands = self.proto_candidates();
+                let mut best: Option<(usize, LtmScore)> = None;
+                let mut match_count = 0usize;
+                for cname in &cands {
+                    let Some(prog) = self.grammar.get(cname).cloned() else {
+                        continue;
+                    };
+                    let prev_flags = self.flags;
+                    let prev_rule =
+                        core::mem::replace(&mut self.current_rule, cname.clone());
+                    self.flags = prog.flags;
+                    self.param_stack.push(Vec::new());
+                    let cand = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
+                    self.param_stack.pop();
+                    self.flags = prev_flags;
+                    self.current_rule = prev_rule;
+                    if let Some(c) = cand? {
+                        match_count += 1;
+                        if best.is_none_or(|(_, cur)| c.1.key() > cur.key()) {
+                            best = Some(c);
+                        }
+                    }
+                }
+                if match_count > 1 {
+                    if let Some((end, mut s)) = best {
+                        s.terminated = true;
+                        return Ok(Some((end, s)));
+                    }
+                }
+                Ok(best)
             }
             RxNode::Literal(lit) => match self.match_literal(lit, pos)? {
                 Some(end) => {
@@ -3707,6 +4566,8 @@ impl<'a> Matcher<'a> {
                 res
             }
             RxNode::AnyChar
+            | RxNode::LogicalNewline
+            | RxNode::NotNewline
             | RxNode::Builtin(_)
             | RxNode::CharBuiltin(_)
             | RxNode::NegBuiltin(_)
@@ -3893,11 +4754,13 @@ impl<'a> Matcher<'a> {
                     }
                 }
                 let prev_flags = self.flags;
+                let prev_rule = core::mem::replace(&mut self.current_rule, name.clone());
                 self.flags = prog.flags;
                 self.param_stack.push(eval_args);
                 let res = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
                 self.param_stack.pop();
                 self.flags = prev_flags;
+                self.current_rule = prev_rule;
                 res
             }
         }
@@ -4593,7 +5456,7 @@ impl<'a> Matcher<'a> {
                 i = end;
             }
             Ok(Some(pos + lit.len()))
-        } else {
+        } else if self.flags.ascii {
             let mut r_chars = rest.chars();
             let mut consumed = 0usize;
             let mut checked = 0usize;
@@ -4605,12 +5468,44 @@ impl<'a> Matcher<'a> {
                 let Some(rc) = r_chars.next() else {
                     return Ok(None);
                 };
-                if !eq_char(rc, lc, true, self.flags.ascii) {
+                if !eq_char(rc, lc, true, true) {
                     return Ok(None);
                 }
                 consumed += rc.len_utf8();
             }
             Ok(Some(pos + consumed))
+        } else {
+            // Full Unicode multi-scalar case folding (`ß` <-> `ss`, `ﬁ` <-> `fi`, etc.).
+            let mut folded_lit = String::with_capacity(lit.len());
+            for lc in lit.chars() {
+                push_unicode_casefold(lc, &mut folded_lit);
+            }
+            let target = folded_lit.as_str();
+            if target.is_empty() {
+                return Ok(Some(pos));
+            }
+            let mut matched = 0usize;
+            let mut consumed = 0usize;
+            let mut checked = 0usize;
+            let mut ch_buf = String::with_capacity(8);
+            for rc in rest.chars() {
+                checked += 1;
+                if checked & 63 == 0 {
+                    self.tick()?;
+                }
+                ch_buf.clear();
+                push_unicode_casefold(rc, &mut ch_buf);
+                let rem = &target[matched..];
+                if !rem.starts_with(ch_buf.as_str()) {
+                    return Ok(None);
+                }
+                matched += ch_buf.len();
+                consumed += rc.len_utf8();
+                if matched == target.len() {
+                    return Ok(Some(pos + consumed));
+                }
+            }
+            Ok(None)
         }
     }
 
@@ -4630,6 +5525,39 @@ impl<'a> Matcher<'a> {
                     .next()
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 before != after
+            }
+            Anchor::NonWordBoundary => {
+                let before = self.input[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                let after = self.input[pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                before == after
+            }
+            Anchor::LeftWordBoundary => {
+                let before = self.input[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                let after = self.input[pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                !before && after
+            }
+            Anchor::RightWordBoundary => {
+                let before = self.input[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                let after = self.input[pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                before && !after
             }
         }
     }

@@ -72,7 +72,12 @@ pub struct DebugGrammarOpts {
     pub path: PathBuf,
     pub grammar_expr: String,
     pub start_rule: String,
-    pub input: String,
+    pub input: Option<String>,
+    pub input_file: Option<PathBuf>,
+    pub why: bool,
+    pub profile: bool,
+    pub trace: bool,
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,7 +181,8 @@ SUBCOMMANDS:
     run [RUN-OPTIONS] [PATH]                 Runs the specified `.kk` file or package (shell off by default)
     repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
     lsp                                      Starts the Language Server Protocol server on stdio
-    debug-grammar FILE GRAMMAR RULE INPUT    Steps through a record grammar in a color TUI
+    debug-grammar [OPTS] FILE GRAMMAR RULE [INPUT]
+                                             Debugs a grammar (--input-file, --why, --profile, --trace, --json)
 
 RUN OPTIONS (`kk run`):
     --sandbox                        Bounded steps/memory, no shell, no user macros
@@ -238,29 +244,85 @@ impl Cli {
             "check" => parse_check(rest),
             "fmt" => parse_fmt(rest),
             "doc" => parse_doc(rest),
-            "debug-grammar" => {
-                if rest.iter().any(|a| a == "-h" || a == "--help") {
-                    return Ok(Cli::Help);
-                }
-                if rest.len() != 4 {
-                    return Err(
-                        "Usage: `kk debug-grammar <file.kk> <grammar-expr> <start-rule> <input>`"
-                            .to_string(),
-                    );
-                }
-                Ok(Cli::DebugGrammar(DebugGrammarOpts {
-                    path: PathBuf::from(&rest[0]),
-                    grammar_expr: rest[1].clone(),
-                    start_rule: rest[2].clone(),
-                    input: rest[3].clone(),
-                }))
-            }
+            "debug-grammar" => parse_debug_grammar(rest),
             other => Err(format!(
                 "Unknown subcommand `{}` (run `kk --help` for usage)",
                 other
             )),
         }
     }
+}
+
+fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
+    let mut input_file: Option<PathBuf> = None;
+    let mut why = false;
+    let mut profile = false;
+    let mut trace = false;
+    let mut json = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "--why" => why = true,
+            "--profile" => profile = true,
+            "--trace" => trace = true,
+            "--json" => json = true,
+            "--input-file" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    return Err("`--input-file` requires a file path (or `-` for stdin)".to_string());
+                };
+                input_file = Some(PathBuf::from(p));
+            }
+            s if s.starts_with("--input-file=") => {
+                let p = &s["--input-file=".len()..];
+                if p.is_empty() {
+                    return Err("`--input-file=` requires a non-empty path (or `-` for stdin)".to_string());
+                }
+                input_file = Some(PathBuf::from(p));
+            }
+            "--" => {
+                positionals.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown flag `{}` for `kk debug-grammar`", s));
+            }
+            _ => positionals.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    if positionals.len() < 3 || positionals.len() > 4 {
+        return Err(
+            "Usage: `kk debug-grammar [--input-file PATH|-] [--why] [--profile] [--trace] [--json] <file.kk> <grammar-expr> <start-rule> [input]`"
+                .to_string(),
+        );
+    }
+    if positionals.len() == 4 && input_file.is_some() {
+        return Err(
+            "Provide either positional `<input>` or `--input-file <path>`, not both".to_string(),
+        );
+    }
+    if positionals.len() == 3 && input_file.is_none() {
+        return Err(
+            "Missing `<input>` (pass positional input string or `--input-file <path>` / `--input-file -`)"
+                .to_string(),
+        );
+    }
+    Ok(Cli::DebugGrammar(DebugGrammarOpts {
+        path: PathBuf::from(&positionals[0]),
+        grammar_expr: positionals[1].clone(),
+        start_rule: positionals[2].clone(),
+        input: positionals.get(3).cloned(),
+        input_file,
+        why,
+        profile,
+        trace,
+        json,
+    }))
 }
 
 fn parse_new(args: &[String]) -> Result<Cli, String> {
