@@ -64,7 +64,8 @@ use crate::{
 };
 #[cfg(feature = "std")]
 pub use crate::host_os::{
-    current_os_uid, current_os_umask, read_os_csprng_bytes, JailedDirCap, MAX_CSPRNG_BYTES,
+    current_os_all_uids, current_os_uid, current_os_umask, read_os_csprng_bytes, JailedDirCap,
+    MAX_CSPRNG_BYTES,
 };
 #[cfg(feature = "std")]
 use crate::{
@@ -441,7 +442,11 @@ type WarningHandler<'a> = Box<dyn FnMut(&RaisedEffect) -> Result<ResumeSignal, S
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Default)]
 enum ExecEnvPolicy {
+    /// Default-clean environment (`Command::env_clear`); `Exec-Shell` forwards
+    /// only `PATH` while `Exec` and `Exec-Proc` pass zero ambient variables.
     #[default]
+    Clear,
+    /// Explicitly inherit the full host environment (`Host::with_exec_env_inherit`).
     Inherit,
     AllowKeys(BTreeSet<String>),
     ExplicitMap(BTreeMap<String, String>),
@@ -452,11 +457,62 @@ enum ExecEnvPolicy {
 struct ExecPolicy {
     timeout: Option<std::time::Duration>,
     env: ExecEnvPolicy,
+    /// Optional set of canonical root directories that `Exec-Proc` `cwd` is
+    /// confined within (`None` = unrestricted real non-symlink directories;
+    /// `Some(vec)` = must be strictly inside one of the allowed roots).
+    allowed_cwd_roots: Option<Vec<PathBuf>>,
+}
+
+/// Returns `true` for dynamic-linker, shell-startup, or runtime code-injection
+/// environment variable names that scripts must never supply via `Exec-Proc`.
+#[cfg(feature = "std")]
+pub(crate) fn is_forbidden_exec_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_FUNC_")
+        || matches!(
+            upper.as_str(),
+            "BASH_ENV"
+                | "ENV"
+                | "IFS"
+                | "CDPATH"
+                | "GLOBIGNORE"
+                | "PS4"
+                | "SHELLOPTS"
+                | "BASHOPTS"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "PYTHONSTARTUP"
+                | "PYTHONPATH"
+                | "RUBYOPT"
+                | "NODE_OPTIONS"
+                | "GCONV_PATH"
+                | "LOCPATH"
+                | "HOSTALIASES"
+                | "RES_OPTIONS"
+                | "GIT_SSH_COMMAND"
+                | "GIT_EXEC_PATH"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+        )
 }
 
 #[cfg(feature = "std")]
-fn apply_exec_env(cmd: &mut std::process::Command, policy: &ExecEnvPolicy) {
+fn apply_exec_env(
+    cmd: &mut std::process::Command,
+    policy: &ExecEnvPolicy,
+    keep_path_for_shell: bool,
+) {
     match policy {
+        ExecEnvPolicy::Clear => {
+            cmd.env_clear();
+            if keep_path_for_shell {
+                if let Some(path) = std::env::var_os("PATH") {
+                    cmd.env("PATH", path);
+                }
+            }
+        }
         ExecEnvPolicy::Inherit => {}
         ExecEnvPolicy::AllowKeys(keys) => {
             cmd.env_clear();
@@ -510,23 +566,44 @@ fn exec_proc_with_policy(
             ));
         }
         let cwd_path = Path::new(cwd);
-        match fs::metadata(cwd_path) {
-            Ok(m) if m.is_dir() => {
-                c.current_dir(cwd_path);
-            }
-            Ok(_) => {
-                return Err(ProcError::SpawnFailed(format!(
-                    "Exec-Proc cwd '{}' is not a directory",
-                    cwd
-                )));
-            }
+        let lmeta = match fs::symlink_metadata(cwd_path) {
+            Ok(m) => m,
             Err(err) => {
                 return Err(ProcError::SpawnFailed(format!(
                     "Exec-Proc cwd '{}' unavailable: {}",
                     cwd, err
                 )));
             }
+        };
+        if lmeta.file_type().is_symlink() {
+            return Err(ProcError::Denied(format!(
+                "Exec-Proc cwd '{}' cannot be a symlink",
+                cwd
+            )));
         }
+        if !lmeta.file_type().is_dir() {
+            return Err(ProcError::SpawnFailed(format!(
+                "Exec-Proc cwd '{}' is not a directory",
+                cwd
+            )));
+        }
+        let canon_cwd = fs::canonicalize(cwd_path).map_err(|err| {
+            ProcError::SpawnFailed(format!("Exec-Proc cwd '{}' unavailable: {}", cwd, err))
+        })?;
+        if let Some(ref roots) = policy.allowed_cwd_roots {
+            let permitted = roots.iter().any(|root| {
+                fs::canonicalize(root)
+                    .map(|canon_root| canon_cwd.starts_with(&canon_root))
+                    .unwrap_or(false)
+            });
+            if !permitted {
+                return Err(ProcError::Denied(format!(
+                    "Exec-Proc cwd '{}' is outside allowed working directory roots",
+                    cwd
+                )));
+            }
+        }
+        c.current_dir(&canon_cwd);
     }
     if let Some(ref explicit_env) = req.env {
         match &policy.env {
@@ -546,7 +623,7 @@ fn exec_proc_with_policy(
                     }
                 }
             }
-            ExecEnvPolicy::Inherit => {}
+            ExecEnvPolicy::Clear | ExecEnvPolicy::Inherit => {}
         }
         for (k, v) in explicit_env {
             if k.is_empty()
@@ -559,21 +636,19 @@ fn exec_proc_with_policy(
                     k
                 )));
             }
+            if is_forbidden_exec_env_key(k) {
+                return Err(ProcError::Denied(format!(
+                    "Exec-Proc env key '{}' is forbidden by security policy",
+                    k
+                )));
+            }
         }
         c.env_clear();
         for (k, v) in explicit_env {
             c.env(k, v);
         }
     } else {
-        match &policy.env {
-            ExecEnvPolicy::Inherit => {
-                // Clean environment by default for `Exec-Proc` so ambient
-                // credentials (`LD_PRELOAD`, `NIX_CONFIG`, `GIT_CONFIG_PARAMETERS`,
-                // etc.) are never leaked implicitly.
-                c.env_clear();
-            }
-            other => apply_exec_env(&mut c, other),
-        }
+        apply_exec_env(&mut c, &policy.env, false);
     }
     crate::kernel::run_proc_bounded_with_timeout(
         &mut c,
@@ -1114,10 +1189,11 @@ impl<'a> Host<'a> {
         max_bytes: usize,
     ) -> Self {
         let root_str: PathBuf = root_dir.as_ref().to_path_buf();
+        let pinned_root = host_os::pin_root_dev_ino(&root_str);
         let root_bytes: PathBuf = root_str.clone();
         let root_lstat: PathBuf = root_str.clone();
         self.on_effect::<ReadFile, Result<String, String>, _>(move |ReadFile(rel)| {
-            match host_os::read_jailed_bytes(&root_str, &rel, max_bytes) {
+            match host_os::read_jailed_bytes_pinned(&root_str, pinned_root, &rel, max_bytes) {
                 Ok(buf) => match String::from_utf8(buf) {
                     Ok(contents) => Ok(Ok(contents)),
                     Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", rel, err))),
@@ -1127,14 +1203,16 @@ impl<'a> Host<'a> {
         })
         .on_builtin_effect::<ReadBytes, Result<crate::common::data::Bytes, String>, _>(
             crate::common::effect::READ_BYTES_EFFECT_ID,
-            move |ReadBytes(rel)| match host_os::read_jailed_bytes(&root_bytes, &rel, max_bytes) {
-                Ok(buf) => Ok(Ok(crate::common::data::Bytes(buf))),
-                Err(msg) => Ok(Err(msg)),
+            move |ReadBytes(rel)| {
+                match host_os::read_jailed_bytes_pinned(&root_bytes, pinned_root, &rel, max_bytes) {
+                    Ok(buf) => Ok(Ok(crate::common::data::Bytes(buf))),
+                    Err(msg) => Ok(Err(msg)),
+                }
             },
         )
         .on_builtin_effect::<FsLstat, Result<FsStat, String>, _>(
             crate::common::effect::FS_LSTAT_EFFECT_ID,
-            move |FsLstat(rel)| Ok(host_os::lstat_jailed(&root_lstat, &rel)),
+            move |FsLstat(rel)| Ok(host_os::lstat_jailed_pinned(&root_lstat, pinned_root, &rel)),
         )
     }
 
@@ -1152,7 +1230,12 @@ impl<'a> Host<'a> {
                     Ok(c) => c,
                     Err(e) => return Ok(Err(e)),
                 };
-                match host_os::read_jailed_bytes(&cap.root, &path, cap.max_read_bytes) {
+                match host_os::read_jailed_bytes_pinned(
+                    &cap.root,
+                    cap.root_dev_ino,
+                    &path,
+                    cap.max_read_bytes,
+                ) {
                     Ok(buf) => match String::from_utf8(buf) {
                         Ok(s) => Ok(Ok(s)),
                         Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", path, err))),
@@ -1168,7 +1251,12 @@ impl<'a> Host<'a> {
                     Ok(c) => c,
                     Err(e) => return Ok(Err(e)),
                 };
-                match host_os::read_jailed_bytes(&cap.root, &path, cap.max_read_bytes) {
+                match host_os::read_jailed_bytes_pinned(
+                    &cap.root,
+                    cap.root_dev_ino,
+                    &path,
+                    cap.max_read_bytes,
+                ) {
                     Ok(buf) => Ok(Ok(crate::common::data::Bytes(buf))),
                     Err(e) => Ok(Err(e)),
                 }
@@ -1201,7 +1289,11 @@ impl<'a> Host<'a> {
                     Ok(c) => c,
                     Err(e) => return Ok(Err(e)),
                 };
-                Ok(host_os::lstat_jailed(&cap.root, &path))
+                Ok(host_os::lstat_jailed_pinned(
+                    &cap.root,
+                    cap.root_dev_ino,
+                    &path,
+                ))
             },
         )
         .on_builtin_effect::<DirList, Result<Vec<String>, String>, _>(
@@ -1211,7 +1303,11 @@ impl<'a> Host<'a> {
                     Ok(c) => c,
                     Err(e) => return Ok(Err(e)),
                 };
-                Ok(host_os::list_jailed_dir(&cap.root, &path))
+                Ok(host_os::list_jailed_dir_pinned(
+                    &cap.root,
+                    cap.root_dev_ino,
+                    &path,
+                ))
             },
         )
         .on_builtin_effect::<DirMkdir, Result<(), String>, _>(
@@ -1335,19 +1431,35 @@ impl<'a> Host<'a> {
 
     /// Grants atomic `0o700` temporary directory creation (`Fs-Mktemp-Dir`)
     /// strictly confined under `base_dir`, returning `{ path, dir }` with a
-    /// live jailed read-write `Dir-Cap` handle.
+    /// live jailed read-write `Dir-Cap` handle. Capped at 64 created temp dirs
+    /// per [`Host`] to prevent disk/inode exhaustion.
     #[cfg(feature = "std")]
     pub fn with_mktemp_dir(self, base_dir: impl AsRef<Path>) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const MAX_MKTEMP_DIRS_PER_HOST: usize = 64;
         let base = base_dir.as_ref().to_path_buf();
+        let created = Arc::new(AtomicUsize::new(0));
         self.on_builtin_effect::<FsMktempDir, Result<MktempDirResult, String>, _>(
             crate::common::effect::FS_MKTEMP_DIR_EFFECT_ID,
             move |FsMktempDir(prefix)| {
-                Ok(host_os::create_mktemp_dir(
+                let prev = created.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_MKTEMP_DIRS_PER_HOST {
+                    created.fetch_sub(1, Ordering::AcqRel);
+                    return Ok(Err(format!(
+                        "Fs-Mktemp-Dir limit ({}) exceeded on this host",
+                        MAX_MKTEMP_DIRS_PER_HOST
+                    )));
+                }
+                let res = host_os::create_mktemp_dir(
                     &base,
                     &prefix,
                     SANDBOX_MAX_READ_BYTES,
                     SANDBOX_MAX_READ_BYTES,
-                ))
+                );
+                if res.is_err() {
+                    created.fetch_sub(1, Ordering::AcqRel);
+                }
+                Ok(res)
             },
         )
         .with_dir_cap_handlers()
@@ -1408,18 +1520,45 @@ impl<'a> Host<'a> {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        self.with_tcp_policy(
+            allowed_hosts
+                .into_iter()
+                .map(|h| (h.into().trim().to_ascii_lowercase(), None))
+                .collect(),
+        )
+    }
+
+    /// Like [`Host::with_tcp_allowlist`], restricting outbound TCP connections
+    /// to explicit `(host, port)` allowlist pairs.
+    #[cfg(feature = "std")]
+    pub fn with_tcp_host_port_allowlist<I, S>(self, allowed_endpoints: I) -> Self
+    where
+        I: IntoIterator<Item = (S, u16)>,
+        S: Into<String>,
+    {
+        self.with_tcp_policy(
+            allowed_endpoints
+                .into_iter()
+                .map(|(h, p)| (h.into().trim().to_ascii_lowercase(), Some(p)))
+                .collect(),
+        )
+    }
+
+    #[cfg(feature = "std")]
+    fn with_tcp_policy(self, allowed_rules: Vec<(String, Option<u16>)>) -> Self {
         use crate::common::data::UserDataHandle;
         use std::{
             io::{Read, Write},
             net::{TcpStream, ToSocketAddrs},
             sync::{
                 atomic::{AtomicBool, AtomicUsize, Ordering},
-                Mutex,
+                mpsc, Mutex,
             },
             time::Duration,
         };
 
         const MAX_SOCKETS: usize = 64;
+        const DNS_TIMEOUT: Duration = Duration::from_secs(2);
         const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
         const MAX_READ_CHUNK: usize = 65_536;
 
@@ -1494,29 +1633,28 @@ impl<'a> Host<'a> {
             }
         }
 
-        let allow: Arc<BTreeSet<String>> = Arc::new(
-            allowed_hosts
-                .into_iter()
-                .map(|h| h.into().trim().to_ascii_lowercase())
-                .collect(),
-        );
+        let rules: Arc<Vec<(String, Option<u16>)>> = Arc::new(allowed_rules);
         let active_sockets: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 
-        let allow_open = Arc::clone(&allow);
+        let allow_open = Arc::clone(&rules);
         let active_open = Arc::clone(&active_sockets);
 
         let mut host = self
             .on_effect::<TcpOpen, Result<UserDataHandle, String>, _>(
             move |TcpOpen { host, port }| {
-                let norm = host.trim().to_ascii_lowercase();
-                if !allow_open.contains(&norm) {
-                    return Ok(Err(format!(
-                        "TCP access denied: host '{}' is not in allowlist",
-                        host
-                    )));
-                }
                 if !(1..=65535).contains(&port) {
                     return Ok(Err(format!("Invalid TCP port {}", port)));
+                }
+                let port_u16 = port as u16;
+                let norm = host.trim().to_ascii_lowercase();
+                let permitted = allow_open.iter().any(|(h, p_opt)| {
+                    *h == norm && p_opt.is_none_or(|allowed_p| allowed_p == port_u16)
+                });
+                if !permitted {
+                    return Ok(Err(format!(
+                        "TCP access denied: '{}:{}' is not in allowlist",
+                        host, port
+                    )));
                 }
                 // Reserve a concurrent-socket slot atomically before DNS/connect
                 // so no mutex is held across blocking network I/O and failed
@@ -1527,11 +1665,25 @@ impl<'a> Host<'a> {
                         MAX_SOCKETS
                     )));
                 };
-                let addrs: Vec<std::net::SocketAddr> = match (norm.as_str(), port as u16)
-                    .to_socket_addrs()
-                {
-                    Ok(it) => it.collect(),
-                    Err(_) => return Ok(Err(format!("Could not resolve '{}:{}'", host, port))),
+                // Resolve DNS with a strict wall-clock timeout so a stalled
+                // resolver cannot hang the host indefinitely.
+                let norm_for_dns = norm.clone();
+                let (dns_tx, dns_rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let res = (norm_for_dns.as_str(), port_u16)
+                        .to_socket_addrs()
+                        .map(|it| it.collect::<Vec<std::net::SocketAddr>>());
+                    let _ = dns_tx.send(res);
+                });
+                let addrs: Vec<std::net::SocketAddr> = match dns_rx.recv_timeout(DNS_TIMEOUT) {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(_)) => return Ok(Err(format!("Could not resolve '{}:{}'", host, port))),
+                    Err(_) => {
+                        return Ok(Err(format!(
+                            "DNS resolution timed out for '{}:{}'",
+                            host, port
+                        )))
+                    }
                 };
                 if addrs.is_empty() {
                     return Ok(Err(format!("Could not resolve '{}:{}'", host, port)));
@@ -1653,6 +1805,33 @@ impl<'a> Host<'a> {
         self
     }
 
+    /// Explicitly opts into inheriting the full ambient host environment for
+    /// subprocesses spawned by [`Host::with_shell`] or [`Host::with_exec_allowlist`].
+    /// By default, subprocess environments are cleared (`ExecEnvPolicy::Clear`).
+    #[cfg(feature = "std")]
+    pub fn with_exec_env_inherit(self) -> Self {
+        let mut guard = self.exec_policy.lock().unwrap_or_else(|e| e.into_inner());
+        guard.env = ExecEnvPolicy::Inherit;
+        drop(guard);
+        self
+    }
+
+    /// Confines `Exec-Proc` working directory (`cwd`) requests to directories
+    /// strictly within `allowed_roots`. Passing an empty iterator forbids all
+    /// explicit `cwd` overrides.
+    #[cfg(feature = "std")]
+    pub fn with_exec_cwd_roots<I, P>(self, allowed_roots: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        let roots: Vec<PathBuf> = allowed_roots.into_iter().map(Into::into).collect();
+        let mut guard = self.exec_policy.lock().unwrap_or_else(|e| e.into_inner());
+        guard.allowed_cwd_roots = Some(roots);
+        drop(guard);
+        self
+    }
+
     /// Grants subprocess shell (`Exec-Shell`, backing `qx{...}` / `qqx{...}`),
     /// structured argv (`Exec`), and shell-free `Exec-Proc` execution
     /// capabilities on `std` hosts. Never enabled by default on `Host::new()`
@@ -1669,7 +1848,7 @@ impl<'a> Host<'a> {
             let policy = pol_shell.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut c = Command::new("/bin/sh");
             c.arg("-c").arg(&cmd);
-            apply_exec_env(&mut c, &policy.env);
+            apply_exec_env(&mut c, &policy.env, true);
             crate::kernel::run_command_bounded_with_timeout(
                 &mut c,
                 &format!("Exec-Shell `{}`", cmd),
@@ -1684,7 +1863,7 @@ impl<'a> Host<'a> {
             let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut c = Command::new(prog);
             c.args(args);
-            apply_exec_env(&mut c, &policy.env);
+            apply_exec_env(&mut c, &policy.env, false);
             crate::kernel::run_command_bounded_with_timeout(
                 &mut c,
                 &format!("Exec `{}`", prog),
@@ -1705,13 +1884,8 @@ impl<'a> Host<'a> {
     /// `Exec-Proc`) strictly restricted to executable names in
     /// `allowed_programs` (zero `/bin/sh -c`; `Exec-Shell` remains forbidden).
     ///
-    /// For `Exec-Proc`:
-    /// - `env: Some map` clears the environment (`env_clear`) and passes only
-    ///   `map`.
-    /// - `env: None` applies the host `ExecEnvPolicy` when configured via
-    ///   `with_exec_env_allowlist` / `with_exec_env_map`, or clears the
-    ///   environment (`env_clear`) by default so ambient host secrets are never
-    ///   inherited accidentally.
+    /// For both `Exec` and `Exec-Proc`, environments are cleared (`env_clear`)
+    /// by default so ambient host secrets are never inherited accidentally.
     #[cfg(feature = "std")]
     pub fn with_exec_allowlist<I, S>(self, allowed_programs: I) -> Self
     where
@@ -1737,7 +1911,7 @@ impl<'a> Host<'a> {
             let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut c = Command::new(prog);
             c.args(args);
-            apply_exec_env(&mut c, &policy.env);
+            apply_exec_env(&mut c, &policy.env, false);
             crate::kernel::run_command_bounded_with_timeout(
                 &mut c,
                 &format!("Exec `{}`", prog),
@@ -2797,8 +2971,17 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
                 return is_non_global_ip(std::net::IpAddr::V4(v4));
             }
             let seg = v6.segments();
-            // Deprecated IPv4-compatible `::a.b.c.d` and NAT64 well-known prefix `64:ff9b::/96`.
-            if seg[0..6] == [0; 6] || (seg[0] == 0x0064 && seg[1] == 0xff9b) {
+            // Deprecated IPv4-compatible `::a.b.c.d`, SIIT `::ffff:0:a.b.c.d`,
+            // NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`), 6to4 (`2002::/16`),
+            // Teredo (`2001::/32`), Discard-Only (`100::/64`), and Benchmarking (`2001:2::/48`).
+            if seg[0..6] == [0; 6]
+                || (seg[0..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+                || seg[0] == 0x2002
+                || (seg[0] == 0x2001 && seg[1] == 0x0000)
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+            {
                 return true;
             }
             v6.is_loopback()
@@ -3932,6 +4115,14 @@ mod tcp_ssrf_tests {
         assert!(!tcp_resolved_ip_permitted("evil.example", parse("fc00::1")));
         assert!(!tcp_resolved_ip_permitted("evil.example", parse("::ffff:127.0.0.1")));
         assert!(!tcp_resolved_ip_permitted("evil.example", parse("::ffff:169.254.169.254")));
+        // MED-3: IPv6 tunnel / translation / discard / benchmark / SIIT prefixes blocked.
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("2002:7f00:0001::1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("2001:0000::1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("64:ff9b::7f00:1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("64:ff9b:1::1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("100::1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("2001:2::1")));
+        assert!(!tcp_resolved_ip_permitted("evil.example", parse("::ffff:0:127.0.0.1")));
         // Global IPs are permitted for allowlisted domains.
         assert!(tcp_resolved_ip_permitted("api.example", parse("93.184.216.34")));
         assert!(tcp_resolved_ip_permitted("api.example", parse("2606:2800:220:1::1")));

@@ -42,7 +42,7 @@ fn run_check(path: &PathBuf, strict_effects: bool) -> Result<CheckSuccess, Check
         (inf, source, ws)
     } else {
         let (manifest, root) = Manifest::package(path).map_err(CheckFailure::Io)?;
-        let module = deps::load_package_module(root, &manifest, true).map_err(CheckFailure::Io)?;
+        let module = deps::load_package_module(root, &manifest, false).map_err(CheckFailure::Io)?;
         let inf = typecheck_module_with_prelude(&module).map_err(CheckFailure::Syntax)?;
         let ws = lint_module_with_prelude(&module);
         (inf, std::sync::Arc::clone(module.source()), ws)

@@ -202,9 +202,23 @@ sh-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["/bin/sh", "-c
     _ -> False
 end
 
+;; 6. CRIT-3: Escaping `cwd` outside granted dir roots and dangerous `LD_PRELOAD`/`BASH_ENV` env keys are denied.
+cwd-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{ls}"], cwd = Some "/" }})) do
+    Err (Proc-Denied _) -> True
+    _ -> False
+end
+ld-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env = Some {{ "LD_PRELOAD" "/tmp/evil.so" }} }})) do
+    Err (Proc-Denied _) -> True
+    _ -> False
+end
+bash-env-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env = Some {{ "BASH_ENV" "/tmp/evil.sh" }} }})) do
+    Err (Proc-Denied _) -> True
+    _ -> False
+end
+
 assert-eq ambient ""
 assert-eq explicit "KIKKO_ONLY=1"
-assert-eq (false-ok and ls-stderr and cat-ok and sh-denied) True
+assert-eq (false-ok and ls-stderr and cat-ok and sh-denied and cwd-denied and ld-denied and bash-env-denied) True
 "AUDIT_OK"
 "#,
             env = env_bin,
@@ -226,6 +240,7 @@ assert-eq (false-ok and ls-stderr and cat-ok and sh-denied) True
             "--forbid-root",
             "--forbid-net",
             "--forbid-shell",
+            &format!("--ro-dir=work={}", dir.display()),
             &format!("--allow-exec={}", allow_list),
         ])
         .arg(&script)
@@ -393,6 +408,26 @@ assert-eq fifo-check True
     assert_eq!(
         fs::read_to_string(outside.join("secret.txt")).unwrap(),
         "do-not-read-or-clobber"
+    );
+
+    // CRIT-3: `--ro-dir` MUST NOT implicitly enable ambient `Read-File` capability.
+    let read_file_probe = base.join("ambient_read_probe.kk");
+    fs::write(
+        &read_file_probe,
+        "use std.os.{ read-file }\nread-file \"data.bin\"\n",
+    )
+    .unwrap();
+    let out_rf = Command::new(kk_bin())
+        .args([
+            "run",
+            &format!("--ro-dir=repo={}", repo.display()),
+        ])
+        .arg(&read_file_probe)
+        .output()
+        .expect("spawn kk");
+    assert!(
+        !out_rf.status.success(),
+        "CRIT-3: --ro-dir must not implicitly install ambient Read-File handler"
     );
 
     let _ = fs::remove_dir_all(&base);

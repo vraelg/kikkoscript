@@ -31,6 +31,9 @@ use crate::{
 /// Maximum bytes readable in a single `Csprng-Bytes` invocation (64 KiB).
 pub const MAX_CSPRNG_BYTES: usize = 64 * 1024;
 
+/// Maximum directory entries returned by a single `Dir-List` invocation.
+pub const MAX_DIR_LIST_ENTRIES: usize = 16_384;
+
 /// Maximum `Fs-Mktemp-Dir` collision retry attempts.
 const MAX_MKTEMP_ATTEMPTS: usize = 8;
 
@@ -38,16 +41,17 @@ const MAX_MKTEMP_ATTEMPTS: usize = 8;
 /// (verified by unit test `o_nofollow_rejects_symlinks_without_following`).
 #[cfg(unix)]
 pub(crate) fn platform_o_nofollow() -> i32 {
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-        0x0000_8000 // 0o100000 on Linux ARM/AArch64
-    }
     #[cfg(all(
         target_os = "linux",
-        any(target_arch = "powerpc", target_arch = "powerpc64")
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
     ))]
     {
-        0x0001_0000 // 0o200000 on Linux PowerPC
+        0x0000_8000 // 0o100000 on Linux ARM/AArch64/PowerPC
     }
     #[cfg(all(
         target_os = "linux",
@@ -59,11 +63,13 @@ pub(crate) fn platform_o_nofollow() -> i32 {
             target_arch = "loongarch64",
             target_arch = "s390x",
             target_arch = "mips",
-            target_arch = "mips64"
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
         )
     ))]
     {
-        0x0002_0000 // 0o400000 on Linux x86_64/x86/riscv/s390x/loongarch/mips
+        0x0002_0000 // 0o400000 on Linux x86_64/x86/riscv/s390x/loongarch/mips/sparc
     }
     #[cfg(any(
         target_os = "freebsd",
@@ -90,7 +96,9 @@ pub(crate) fn platform_o_nofollow() -> i32 {
                 target_arch = "loongarch64",
                 target_arch = "s390x",
                 target_arch = "mips",
-                target_arch = "mips64"
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
             )
         ),
         target_os = "freebsd",
@@ -100,7 +108,9 @@ pub(crate) fn platform_o_nofollow() -> i32 {
         target_os = "macos"
     )))]
     {
-        0
+        compile_error!(
+            "Unsupported Unix target: verify platform O_NOFOLLOW constant explicitly"
+        )
     }
 }
 
@@ -125,6 +135,14 @@ pub(crate) fn platform_o_nonblock() -> i32 {
     {
         0x0000_0800
     }
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        0x0000_0080
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "sparc", target_arch = "sparc64")))]
+    {
+        0x0000_4000
+    }
     #[cfg(any(
         target_os = "freebsd",
         target_os = "openbsd",
@@ -148,7 +166,11 @@ pub(crate) fn platform_o_nonblock() -> i32 {
                 target_arch = "loongarch64",
                 target_arch = "powerpc",
                 target_arch = "powerpc64",
-                target_arch = "s390x"
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
             )
         ),
         target_os = "freebsd",
@@ -158,17 +180,42 @@ pub(crate) fn platform_o_nonblock() -> i32 {
         target_os = "macos"
     )))]
     {
-        0
+        compile_error!(
+            "Unsupported Unix target: verify platform O_NONBLOCK constant explicitly"
+        )
+    }
+}
+
+/// Captures `(dev, ino)` for `root` at capability-grant time so any later
+/// concurrent root swap is detected and rejected fail-closed.
+pub(crate) fn pin_root_dev_ino(root: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let canonical = fs::canonicalize(root).ok()?;
+        let meta = fs::symlink_metadata(&canonical).ok()?;
+        if meta.file_type().is_dir() {
+            Some((meta.dev(), meta.ino()))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        None
     }
 }
 
 /// Opaque jailed directory capability handle stored inside [`UserDataHandle`].
 ///
 /// Separate read-only (`Read-Dir`) and read-write (`Write-Dir`) capabilities
-/// structurally enforce least privilege across `Dir-*` effects.
+/// structurally enforce least privilege across `Dir-*` effects and pin the
+/// root directory's `(dev, ino)` identity against concurrent root swaps.
 #[derive(Debug, Clone)]
 pub struct JailedDirCap {
     pub(crate) root: PathBuf,
+    pub(crate) root_dev_ino: Option<(u64, u64)>,
     pub(crate) writable: bool,
     pub(crate) max_read_bytes: usize,
     pub(crate) max_write_bytes: usize,
@@ -176,8 +223,10 @@ pub struct JailedDirCap {
 
 impl JailedDirCap {
     pub fn read_only(root: PathBuf, max_read_bytes: usize) -> Self {
+        let root_dev_ino = pin_root_dev_ino(&root);
         JailedDirCap {
             root,
+            root_dev_ino,
             writable: false,
             max_read_bytes,
             max_write_bytes: 0,
@@ -185,8 +234,10 @@ impl JailedDirCap {
     }
 
     pub fn read_write(root: PathBuf, max_read_bytes: usize, max_write_bytes: usize) -> Self {
+        let root_dev_ino = pin_root_dev_ino(&root);
         JailedDirCap {
             root,
+            root_dev_ino,
             writable: true,
             max_read_bytes,
             max_write_bytes,
@@ -196,11 +247,12 @@ impl JailedDirCap {
 
 /// Validates `rel` as a safe relative path strictly inside `root` and walks
 /// every ancestor component with `symlink_metadata`, rejecting NUL bytes,
-/// absolute paths, `..`, and any intermediate symlink.
+/// absolute paths, `..`, root `(dev, ino)` swaps, and any intermediate symlink.
 ///
 /// Returns `(canonical_root, target_path, is_root)`.
-fn resolve_jailed_target(
+fn resolve_jailed_target_pinned(
     root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
     rel: &str,
     allow_root: bool,
 ) -> Result<(PathBuf, PathBuf, bool), String> {
@@ -221,6 +273,15 @@ fn resolve_jailed_target(
     if !root_meta.file_type().is_dir() {
         return Err("Invalid sandbox root: not a directory".to_string());
     }
+    #[cfg(unix)]
+    if let Some((exp_dev, exp_ino)) = pinned_dev_ino {
+        use std::os::unix::fs::MetadataExt;
+        if root_meta.dev() != exp_dev || root_meta.ino() != exp_ino {
+            return Err("Access denied: sandbox root directory identity changed concurrently".to_string());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pinned_dev_ino;
 
     let mut components: Vec<&std::ffi::OsStr> = Vec::new();
     for comp in rel_path.components() {
@@ -315,23 +376,34 @@ pub(crate) fn metadata_to_fs_stat(meta: &fs::Metadata) -> FsStat {
 }
 
 /// Performs jailed `lstat` on `rel` inside `root` without following the final
-/// component (while rejecting any intermediate symlink traversal).
-pub(crate) fn lstat_jailed(root: &Path, rel: &str) -> Result<FsStat, String> {
-    let (_, target, _) = resolve_jailed_target(root, rel, true)?;
+/// component (while rejecting any intermediate symlink traversal or root swap).
+pub(crate) fn lstat_jailed_pinned(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+) -> Result<FsStat, String> {
+    let (_, target, _) = resolve_jailed_target_pinned(root, pinned_dev_ino, rel, true)?;
     let meta = fs::symlink_metadata(&target)
         .map_err(|err| format!("Unable to lstat '{}': {}", rel, err))?;
     Ok(metadata_to_fs_stat(&meta))
 }
 
+#[cfg(test)]
+pub(crate) fn lstat_jailed(root: &Path, rel: &str) -> Result<FsStat, String> {
+    lstat_jailed_pinned(root, None, rel)
+}
+
 /// Opens and reads raw bytes of a regular file jailed inside `root`, rejecting
 /// symlinks, FIFOs, sockets, devices, directories, ancestor-symlink escapes,
-/// and oversized files (`> max_bytes`).
-pub(crate) fn read_jailed_bytes(
+/// root `(dev, ino)` swaps, and oversized files (`> max_bytes`).
+pub(crate) fn read_jailed_bytes_pinned(
     root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
     rel: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let (canonical_root, target, _) = resolve_jailed_target(root, rel, false)?;
+    let (canonical_root, target, _) =
+        resolve_jailed_target_pinned(root, pinned_dev_ino, rel, false)?;
 
     // Pre-check file type without following symlinks so FIFOs, symlinks,
     // sockets, and devices fail immediately before `open(2)`.
@@ -408,9 +480,13 @@ pub(crate) fn read_jailed_bytes(
 }
 
 /// Lists sorted directory entry names inside a jailed directory without
-/// following symlinks.
-pub(crate) fn list_jailed_dir(root: &Path, rel: &str) -> Result<Vec<String>, String> {
-    let (_, target, _) = resolve_jailed_target(root, rel, true)?;
+/// following symlinks, capped at [`MAX_DIR_LIST_ENTRIES`].
+pub(crate) fn list_jailed_dir_pinned(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+    rel: &str,
+) -> Result<Vec<String>, String> {
+    let (_, target, _) = resolve_jailed_target_pinned(root, pinned_dev_ino, rel, true)?;
     let meta = fs::symlink_metadata(&target)
         .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -420,6 +496,12 @@ pub(crate) fn list_jailed_dir(root: &Path, rel: &str) -> Result<Vec<String>, Str
     let entries = fs::read_dir(&target)
         .map_err(|err| format!("Unable to list '{}': {}", rel, err))?;
     for entry in entries {
+        if names.len() >= MAX_DIR_LIST_ENTRIES {
+            return Err(format!(
+                "Access denied: directory listing '{}' exceeded maximum entry limit ({})",
+                rel, MAX_DIR_LIST_ENTRIES
+            ));
+        }
         let entry = entry.map_err(|err| format!("Unable to read dir entry in '{}': {}", rel, err))?;
         let name = entry.file_name().into_string().map_err(|_| {
             format!(
@@ -470,7 +552,8 @@ pub(crate) fn write_jailed_bytes(
             cap.max_write_bytes
         ));
     }
-    let (_, target, _) = resolve_jailed_target(&cap.root, rel, false)?;
+    let (_, target, _) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
     let parent = target
         .parent()
         .ok_or_else(|| format!("Invalid destination path '{}'", rel))?;
@@ -552,7 +635,8 @@ pub(crate) fn write_jailed_bytes(
 
     // Re-verify ancestor chain, temp-file inode stability, and destination
     // file type immediately prior to atomic `rename`.
-    let (_, rechecked_target, _) = match resolve_jailed_target(&cap.root, rel, false) {
+    let (_, rechecked_target, _) =
+        match resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false) {
         Ok(v) => v,
         Err(err) => {
             let _ = fs::remove_file(&tmp_path);
@@ -612,7 +696,8 @@ pub(crate) fn mkdir_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
         return Err("Permission denied: directory capability is read-only".to_string());
     }
     let validated = validate_sandbox_mode(mode)?;
-    let (_, target, _) = resolve_jailed_target(&cap.root, rel, false)?;
+    let (_, target, _) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -623,7 +708,24 @@ pub(crate) fn mkdir_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
     let _ = validated;
     builder
         .create(&target)
-        .map_err(|err| format!("Unable to create directory '{}': {}", rel, err))
+        .map_err(|err| format!("Unable to create directory '{}': {}", rel, err))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // `mkdir(2)` masks the requested mode with the process `umask`. If
+        // `umask` stripped requested bits (for example `0o770` becoming
+        // `0o750`), apply the exact validated mode via fd-level `chmod_jailed`
+        // so callers get deterministic permissions without touching `umask`.
+        let actual_mode = fs::symlink_metadata(&target)
+            .map_err(|err| format!("Unable to inspect created directory '{}': {}", rel, err))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if actual_mode != validated {
+            chmod_jailed(cap, rel, mode)?;
+        }
+    }
+    Ok(())
 }
 
 /// Applies POSIX mode bits (`0..=0o777`; setuid/setgid/sticky bits forbidden)
@@ -635,7 +737,8 @@ pub(crate) fn chmod_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
         return Err("Permission denied: directory capability is read-only".to_string());
     }
     let validated = validate_sandbox_mode(mode)?;
-    let (canonical_root, target, _) = resolve_jailed_target(&cap.root, rel, true)?;
+    let (canonical_root, target, _) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, true)?;
     let pre_meta = fs::symlink_metadata(&target)
         .map_err(|err| format!("Unable to inspect '{}': {}", rel, err))?;
     if pre_meta.file_type().is_symlink() {
@@ -703,7 +806,8 @@ pub(crate) fn remove_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), String>
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
-    let (_, target, is_root) = resolve_jailed_target(&cap.root, rel, false)?;
+    let (_, target, is_root) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
     if is_root {
         return Err("Access denied: cannot remove directory capability root".to_string());
     }
@@ -844,6 +948,42 @@ fn random_hex_suffix(num_bytes: usize) -> Result<String, String> {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     Ok(out)
+}
+
+/// Queries all four Linux process UIDs `[real, effective, saved-set-UID,
+/// filesystem-UID]` (falling back to `[real, effective, effective, effective]`
+/// on non-Linux Unix) so `--forbid-root` fails closed if ANY privilege slot is 0.
+pub fn current_os_all_uids() -> Result<[i64; 4], String> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string("/proc/self/status")
+            .map_err(|err| format!("Unable to read /proc/self/status: {}", err))?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut parts = rest.split_whitespace();
+                let mut vals = [0i64; 4];
+                for slot in &mut vals {
+                    *slot = parts
+                        .next()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .ok_or_else(|| "Malformed 4-field Uid line in /proc/self/status".to_string())?;
+                }
+                return Ok(vals);
+            }
+        }
+        Err("Missing Uid entry in /proc/self/status".to_string())
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let info = current_os_uid()?;
+        Ok([info.uid, info.euid, info.euid, info.euid])
+    }
+
+    #[cfg(not(unix))]
+    {
+        Err("Os-Uid is only available on Unix platforms".to_string())
+    }
 }
 
 /// Queries the current process real and effective user IDs (`uid`, `euid`)

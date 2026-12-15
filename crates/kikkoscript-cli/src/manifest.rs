@@ -136,11 +136,16 @@ impl Manifest {
     /// entry uses either a local `path` or an exact 40-hex commit-pinned `git`
     /// `rev` (rejecting floating refs and unsupported registry version strings).
     pub fn validate(&self) -> Result<(), String> {
-        if self.package.name.trim().is_empty() {
-            return Err("Package `name` in manifest cannot be empty".to_string());
+        if !is_valid_dep_name(&self.package.name) {
+            return Err(format!(
+                "Invalid package `name` `{}` in manifest: expected a lowercase kebab-case identifier",
+                self.package.name
+            ));
         }
-        if self.package.version.trim().is_empty() {
-            return Err("Package `version` in manifest cannot be empty".to_string());
+        if self.package.version.trim().is_empty()
+            || self.package.version.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err("Package `version` in manifest cannot be empty or contain control characters".to_string());
         }
         if let Some(ref edition) = self.package.edition {
             kikkoscript::Edition::parse(edition)?;
@@ -154,20 +159,20 @@ impl Manifest {
             }
             match spec {
                 DependencySpec::Path { path } => {
-                    if path.trim().is_empty() {
+                    if path.trim().is_empty() || path.bytes().any(|b| b == 0) {
                         return Err(format!(
-                            "Dependency `{}` has an empty `path` in manifest",
+                            "Dependency `{}` has an empty or NUL-containing `path` in manifest",
                             dep_name
                         ));
                     }
                 }
                 DependencySpec::Git { git, rev } => {
-                    if git.trim().is_empty() || git.starts_with('-') {
-                        return Err(format!(
-                            "Dependency `{}` has an invalid `git` URL `{}`",
-                            dep_name, git
-                        ));
-                    }
+                    validate_git_url(git, true).map_err(|reason| {
+                        format!(
+                            "Dependency `{}` has an invalid `git` URL `{}`: {}",
+                            dep_name, git, reason
+                        )
+                    })?;
                     if !is_valid_git_rev(rev) {
                         return Err(format!(
                             "Dependency `{}` must pin an exact 40-character hexadecimal git commit SHA in `rev` (got `{}`)",
@@ -204,6 +209,8 @@ impl Manifest {
         let mut license: Option<String> = None;
         let mut repository: Option<String> = None;
         let mut documentation: Option<String> = None;
+        let mut seen_pkg_keys: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut dependencies: BTreeMap<String, DependencySpec> = BTreeMap::new();
 
         for (idx, raw_line) in source.lines().enumerate() {
@@ -255,25 +262,38 @@ impl Manifest {
                         key, line_no
                     ));
                 }
-                Section::Package => match key {
-                    "name" => name = Some(parse_toml_string(val, line_no)?),
-                    "version" => version = Some(parse_toml_string(val, line_no)?),
-                    "edition" => edition = Some(parse_toml_string(val, line_no)?),
-                    "authors" => authors = parse_toml_string_array(val, line_no)?,
-                    "readme" => readme = Some(parse_toml_string(val, line_no)?),
-                    "license" => license = Some(parse_toml_string(val, line_no)?),
-                    "repository" => repository = Some(parse_toml_string(val, line_no)?),
-                    "documentation" => documentation = Some(parse_toml_string(val, line_no)?),
-                    other => {
+                Section::Package => {
+                    if !seen_pkg_keys.insert(key.to_string()) {
                         return Err(format!(
-                            "Could not parse manifest file: unknown `[package]` key `{}` on line {}",
-                            other, line_no
-                        ))
+                            "Could not parse manifest file: duplicate `[package]` key `{}` on line {}",
+                            key, line_no
+                        ));
                     }
-                },
+                    match key {
+                        "name" => name = Some(parse_toml_string(val, line_no)?),
+                        "version" => version = Some(parse_toml_string(val, line_no)?),
+                        "edition" => edition = Some(parse_toml_string(val, line_no)?),
+                        "authors" => authors = parse_toml_string_array(val, line_no)?,
+                        "readme" => readme = Some(parse_toml_string(val, line_no)?),
+                        "license" => license = Some(parse_toml_string(val, line_no)?),
+                        "repository" => repository = Some(parse_toml_string(val, line_no)?),
+                        "documentation" => documentation = Some(parse_toml_string(val, line_no)?),
+                        other => {
+                            return Err(format!(
+                                "Could not parse manifest file: unknown `[package]` key `{}` on line {}",
+                                other, line_no
+                            ))
+                        }
+                    }
+                }
                 Section::Dependencies => {
                     let spec = parse_dependency_spec(key, val, line_no)?;
-                    dependencies.insert(key.to_string(), spec);
+                    if dependencies.insert(key.to_string(), spec).is_some() {
+                        return Err(format!(
+                            "Could not parse manifest file: duplicate dependency `{}` on line {}",
+                            key, line_no
+                        ));
+                    }
                 }
             }
         }
@@ -467,6 +487,73 @@ pub fn is_valid_dep_name(name: &str) -> bool {
 
 pub fn is_valid_git_rev(rev: &str) -> bool {
     rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates a Git dependency URL against Umibudo's protocol allowlist.
+///
+/// Permits `https://`, `ssh://`, SCP-style `git@<host>:<path>`, and (only when
+/// `allow_file_scheme` is `true`, i.e. top-level local manifests) `file://`.
+/// Explicitly rejects `ext::`, `fd::`, cleartext `http://` / `git://`, leading
+/// `-` flags, whitespace, NUL, and ASCII control characters.
+///
+/// Returns `Ok(true)` iff the URL uses the `file://` scheme.
+pub fn validate_git_url(url: &str, allow_file_scheme: bool) -> Result<bool, String> {
+    if url.is_empty() {
+        return Err("URL cannot be empty".to_string());
+    }
+    if url.starts_with('-') {
+        return Err("URL cannot start with `-`".to_string());
+    }
+    if url
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'\0')
+    {
+        return Err("URL contains whitespace or control characters".to_string());
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.starts_with("fd::") {
+        return Err("dangerous git remote helper protocol (`ext::`/`fd::`) is forbidden".to_string());
+    }
+    if lower.starts_with("http://") || lower.starts_with("git://") {
+        return Err("unencrypted git protocol (`http://`/`git://`) is forbidden; use `https://` or `ssh://`".to_string());
+    }
+    if lower.starts_with("https://") {
+        if url.len() <= "https://".len() {
+            return Err("missing host in `https://` URL".to_string());
+        }
+        return Ok(false);
+    }
+    if lower.starts_with("ssh://") {
+        if url.len() <= "ssh://".len() {
+            return Err("missing host in `ssh://` URL".to_string());
+        }
+        return Ok(false);
+    }
+    if lower.starts_with("file://") {
+        if !allow_file_scheme {
+            return Err("`file://` git URLs are forbidden inside remote Git dependencies".to_string());
+        }
+        if url.len() <= "file://".len() {
+            return Err("missing path in `file://` URL".to_string());
+        }
+        return Ok(true);
+    }
+    // SCP-style SSH: `git@host:owner/repo.git`
+    if let Some(rest) = url.strip_prefix("git@") {
+        if let Some((host, path)) = rest.split_once(':') {
+            let host_ok = !host.is_empty()
+                && !host.starts_with('-')
+                && !host.contains('/')
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            let path_ok = !path.is_empty() && !path.starts_with('-');
+            if host_ok && path_ok {
+                return Ok(false);
+            }
+        }
+    }
+    Err("unsupported git URL scheme (expected `https://`, `ssh://`, `git@host:path`, or top-level `file://`)".to_string())
 }
 
 fn parse_dependency_spec(name: &str, val: &str, line_no: usize) -> Result<DependencySpec, String> {

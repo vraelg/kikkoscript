@@ -2069,3 +2069,213 @@ end
         ])
     );
 }
+
+#[test]
+fn wave_3_host_os_exec_net_hardening_regressions() {
+    use kikkoscript::host::current_os_all_uids;
+    use std::time::{Duration, Instant};
+
+    // 1. HIGH-8: `current_os_all_uids` returns 4 non-negative UIDs on Unix.
+    #[cfg(unix)]
+    {
+        let uids = current_os_all_uids().expect("current_os_all_uids must succeed on Unix");
+        assert!(uids.iter().all(|&u| u >= 0));
+    }
+
+    // 2. CRIT-3: `with_exec` defaults to `ExecEnvPolicy::Clear` (zero ambient env leakage),
+    //    `Exec-Proc` rejects dangerous env keys (`LD_PRELOAD`, `BASH_ENV`, `IFS`),
+    //    and `with_exec_cwd_roots` confines `cwd` + rejects symlinks.
+    #[cfg(unix)]
+    {
+        let env_bin = ["/usr/bin/env", "/bin/env"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .map(String::from)
+            .or_else(|| {
+                std::env::var("PATH").ok().and_then(|p| {
+                    std::env::split_paths(&p)
+                        .map(|d| d.join("env"))
+                        .find(|f| f.is_file())
+                        .map(|f| f.to_string_lossy().into_owned())
+                })
+            })
+            .expect("env binary");
+
+        let out_str: String = Host::new()
+            .with_shell()
+            .eval_str_as(&format!("str-trim (Exec [\"{}\"])", env_bin))
+            .expect("Exec with default Clear env policy must succeed");
+        assert!(
+            out_str.is_empty(),
+            "CRIT-3: default Exec policy must clear ambient environment, got: {:?}",
+            out_str
+        );
+
+        let tmp = std::env::temp_dir().join(format!("kk_w3_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let jail = tmp.join("jail");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&jail).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, jail.join("sym")).unwrap();
+
+        let src = format!(
+            r#"
+use std.os.{{ exec-proc, default-proc }}
+ok-cwd = is-ok (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], cwd = Some "{jail}" }}))
+esc-cwd = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], cwd = Some "{outside}" }}))
+sym-cwd = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], cwd = Some "{sym}" }}))
+ld-err = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env = Some {{ "LD_PRELOAD" "/tmp/pwn.so" }} }}))
+ifs-err = is-err (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env = Some {{ "IFS" "/" }} }}))
+[ok-cwd, esc-cwd, sym-cwd, ld-err, ifs-err]
+"#,
+            env = env_bin,
+            jail = jail.display(),
+            outside = outside.display(),
+            sym = jail.join("sym").display()
+        );
+        let checks: Vec<bool> = Host::new()
+            .with_exec_cwd_roots([&jail])
+            .with_exec_proc_allowlist([&env_bin])
+            .eval_str_as(&src)
+            .expect("CRIT-3 exec-proc confinement test must run");
+        assert_eq!(checks, vec![true, true, true, true, true]);
+
+        // 3. HIGH-8 & LOW-2: `dir-mkdir` applies exact mode despite `umask`,
+        //    pinned root `(dev, ino)` detects directory swap, and `mktemp-dir` caps at 64 dirs.
+        use std::os::unix::fs::MetadataExt;
+        let rw_dir = tmp.join("rw");
+        std::fs::create_dir_all(&rw_dir).unwrap();
+        let mkdir_ok: bool = Host::new()
+            .with_rw_dir("out", &rw_dir)
+            .eval_str_as(
+                r#"
+use std.os.{ dir-mkdir }
+is-ok (dir-mkdir 504 out "exact-mode")
+"#,
+            )
+            .unwrap();
+        assert!(mkdir_ok);
+        let actual_mode = std::fs::symlink_metadata(rw_dir.join("exact-mode"))
+            .unwrap()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            actual_mode, 0o770,
+            "LOW-2: dir-mkdir must apply exact mode 0o770 regardless of umask"
+        );
+
+        // Pinning check: construct host with `with_ro_dir`, then swap the directory on disk.
+        let swap_dir = tmp.join("swap_target");
+        let swap_old = tmp.join("swap_old");
+        let swap_new = tmp.join("swap_new");
+        std::fs::create_dir_all(&swap_dir).unwrap();
+        std::fs::create_dir_all(&swap_new).unwrap();
+        std::fs::write(swap_dir.join("a.txt"), "orig").unwrap();
+        std::fs::write(swap_new.join("a.txt"), "swapped").unwrap();
+        let mut pinned_host = Host::new().with_ro_dir("cap", &swap_dir);
+        std::fs::rename(&swap_dir, &swap_old).unwrap();
+        std::fs::rename(&swap_new, &swap_dir).unwrap();
+        let swap_err: bool = pinned_host
+            .eval_str_as(
+                r#"
+use std.os.{ dir-read-file }
+match (dir-read-file cap "a.txt") do
+    | Err msg -> str-contains "changed concurrently" msg
+    | Ok _ -> False
+end
+"#,
+            )
+            .unwrap();
+        assert!(
+            swap_err,
+            "HIGH-8: swapped capability root directory must be detected via pinned (dev, ino)"
+        );
+
+        // `mktemp-dir` 64-directory creation cap.
+        let mk_base = tmp.join("mkcap");
+        std::fs::create_dir_all(&mk_base).unwrap();
+        let cap_hit: bool = Host::new()
+            .with_mktemp_dir(&mk_base)
+            .eval_str_as(
+                r#"
+use std.os.{ mktemp-dir }
+loop = n -> if n == 0 then
+    match (mktemp-dir "over") do
+        | Err msg -> str-contains "limit" msg
+        | Ok _ -> False
+    end
+else do
+    _ = mktemp-dir "ok"
+    loop (n - 1)
+end
+loop 64
+"#,
+            )
+            .unwrap();
+        assert!(cap_hit, "HIGH-8: mktemp-dir must fail closed after 64 directories");
+
+        // 4. HIGH-7: Exec timeout returns promptly even when a background grandchild keeps stdout open.
+        let t0 = Instant::now();
+        let timeout_res = Host::new()
+            .with_shell()
+            .with_exec_timeout(Duration::from_millis(250))
+            .eval_str(r#"Exec-Shell "(sleep 15) & sleep 15""#);
+        let elapsed = t0.elapsed();
+        assert!(timeout_res.is_err(), "timed-out shell command must fail");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "HIGH-7: timed-out command with grandchild holding stdout hung for {:?}",
+            elapsed
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // 5. MED-3: `with_tcp_host_port_allowlist` permits exact `(host, port)` and blocks other ports.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral tcp");
+    let allowed_port = listener.local_addr().unwrap().port();
+    let other_port = if allowed_port == 65535 {
+        allowed_port - 1
+    } else {
+        allowed_port + 1
+    };
+    let accept_thread = std::thread::spawn(move || {
+        let _ = listener.accept();
+    });
+    let mut tcp_host = Host::new().with_tcp_host_port_allowlist([("127.0.0.1", allowed_port)]);
+    let open_ok: Result<bool, HostError> = tcp_host.eval_str_as(&format!(
+        r#"
+use std.net.{{ tcp-open, tcp-close }}
+match tcp-open "127.0.0.1" {} do
+    | Ok h -> do
+        _ = tcp-close h
+        True
+    end
+    | Err _ -> False
+end
+"#,
+        allowed_port
+    ));
+    assert_eq!(
+        open_ok.as_ref().ok(),
+        Some(&true),
+        "MED-3: allowed (host, port) must connect, got: {:?}",
+        open_ok
+    );
+    let _ = accept_thread.join();
+
+    let open_denied: bool = tcp_host
+        .eval_str_as(&format!(
+            r#"
+use std.net.{{ tcp-open }}
+is-err (tcp-open "127.0.0.1" {})
+"#,
+            other_port
+        ))
+        .expect("denied port check must evaluate to Err Result");
+    assert!(
+        open_denied,
+        "MED-3: different port on same host must be denied"
+    );
+}

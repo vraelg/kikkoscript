@@ -5,8 +5,8 @@ use std::{
 };
 
 use kikkoscript::{
-    host::{current_os_uid, Host},
-    kernel::{Exec, ExecProc, ExecShell, OsUidInfo, ProcError, ProcOutput},
+    host::{current_os_all_uids, Host},
+    kernel::{Exec, ExecProc, ExecShell, ProcError, ProcOutput},
     Data,
 };
 
@@ -15,18 +15,18 @@ use crate::{cli::RunOpts, deps, manifest::Manifest};
 /// Default VM instruction step budget when `kk run --sandbox` is active.
 const CLI_SANDBOX_STEPS: usize = 5_000_000;
 
-/// Fail-closed `--forbid-root` check rejecting real UID 0, effective UID 0, or
-/// any failure to inspect the current process UID.
-fn enforce_forbid_root(uid_res: Result<OsUidInfo, String>) -> Result<(), String> {
-    let info = uid_res.map_err(|err| {
+/// Fail-closed `--forbid-root` check rejecting real, effective, saved-set-UID,
+/// or filesystem-UID 0, or any failure to inspect the current process UIDs.
+fn enforce_forbid_root(uids_res: Result<[i64; 4], String>) -> Result<(), String> {
+    let uids = uids_res.map_err(|err| {
         format!(
             "Unable to verify non-root identity for `--forbid-root`: {}",
             err
         )
     })?;
-    if info.uid == 0 || info.euid == 0 {
+    if uids.iter().any(|&u| u == 0) {
         return Err(
-            "Refusing to execute as root (real or effective UID is 0 under `--forbid-root`)"
+            "Refusing to execute as root (real, effective, saved, or filesystem UID is 0 under `--forbid-root`)"
                 .to_string(),
         );
     }
@@ -65,7 +65,7 @@ pub fn run(opts: RunOpts) -> Result<(), String> {
 
 pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data, String> {
     if opts.forbid_root {
-        enforce_forbid_root(current_os_uid())?;
+        enforce_forbid_root(current_os_all_uids())?;
     }
 
     let mut host = if opts.sandbox {
@@ -75,9 +75,10 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
     };
     host = host.with_io(writer);
 
-    // Validate and register jailed read-only and read-write `Dir-Cap` capabilities.
+    // Validate and register jailed read-only and read-write `Dir-Cap` capabilities
+    // (strictly decoupled from ambient `Read-File`/`Read-Bytes` read-root).
     let mut bound_names: BTreeSet<String> = BTreeSet::new();
-    let mut read_root_installed = false;
+    let mut allowed_cwd_roots: Vec<std::path::PathBuf> = Vec::new();
     for (opt_name, dir_path) in &opts.ro_dirs {
         validate_cli_dir("--ro-dir", dir_path)?;
         let binding = opt_name.clone().unwrap_or_else(|| "ro-dir".to_string());
@@ -87,10 +88,7 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
                 binding
             ));
         }
-        if !read_root_installed {
-            host = host.with_read_root(dir_path);
-            read_root_installed = true;
-        }
+        allowed_cwd_roots.push(dir_path.clone());
         host = host.with_ro_dir(binding, dir_path);
     }
     for (opt_name, dir_path) in &opts.rw_dirs {
@@ -102,6 +100,7 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
                 binding
             ));
         }
+        allowed_cwd_roots.push(dir_path.clone());
         host = host.with_rw_dir(binding, dir_path);
     }
 
@@ -113,15 +112,18 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
     }
     if let Some(ref mktemp_base) = opts.allow_mktemp {
         validate_cli_dir("--allow-mktemp", mktemp_base)?;
+        allowed_cwd_roots.push(mktemp_base.clone());
         host = host.with_mktemp_dir(mktemp_base);
     }
 
     // Configure subprocess policy (default-deny; `--allow-exec` allows only
-    // shell-free allowlisted programs while forbidding `Exec-Shell`).
+    // shell-free allowlisted programs with cwd confined to granted dir roots).
     if opts.allow_shell {
         host = host.with_shell();
     } else if !opts.allow_exec.is_empty() {
-        host = host.with_exec_proc_allowlist(opts.allow_exec.iter().cloned());
+        host = host
+            .with_exec_cwd_roots(allowed_cwd_roots)
+            .with_exec_proc_allowlist(opts.allow_exec.iter().cloned());
     } else if opts.forbid_shell {
         host = host.with_forbid_shell();
     } else {
@@ -342,15 +344,13 @@ end
     }
 
     #[test]
-    fn forbid_root_rejects_uid0_euid0_and_uid_lookup_errors() {
-        assert!(enforce_forbid_root(Ok(OsUidInfo { uid: 0, euid: 0 })).is_err());
-        assert!(enforce_forbid_root(Ok(OsUidInfo { uid: 0, euid: 1000 })).is_err());
-        assert!(enforce_forbid_root(Ok(OsUidInfo { uid: 1000, euid: 0 })).is_err());
+    fn forbid_root_rejects_uid0_euid0_suid0_fsuid0_and_uid_lookup_errors() {
+        assert!(enforce_forbid_root(Ok([0, 0, 0, 0])).is_err());
+        assert!(enforce_forbid_root(Ok([0, 1000, 1000, 1000])).is_err());
+        assert!(enforce_forbid_root(Ok([1000, 0, 1000, 1000])).is_err());
+        assert!(enforce_forbid_root(Ok([1000, 1000, 0, 1000])).is_err());
+        assert!(enforce_forbid_root(Ok([1000, 1000, 1000, 0])).is_err());
         assert!(enforce_forbid_root(Err("procfs unavailable".to_string())).is_err());
-        assert!(enforce_forbid_root(Ok(OsUidInfo {
-            uid: 1000,
-            euid: 1000,
-        }))
-        .is_ok());
+        assert!(enforce_forbid_root(Ok([1000, 1000, 1000, 1000])).is_ok());
     }
 }

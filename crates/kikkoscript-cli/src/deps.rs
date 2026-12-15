@@ -1,28 +1,64 @@
 //! Umibudo local-path and commit-pinned Git dependency resolver and
 //! deterministic `Umibudo.lock` integrity verifier.
 //!
-//! Designed to cooperate cleanly with Nix flakes:
-//! - Every Git dependency must pin an exact 40-hex commit SHA (`rev`).
-//! - Checkouts are cached under `<package-root>/.umibudo/deps/<name>-<rev12>/`.
-//! - `Umibudo.lock` records deterministic FIPS 180-4 SHA-256 checksums over
-//!   each dependency's `Umibudo.toml` and sorted `src/**/*.kk` tree.
+//! Security and reproducibility properties:
+//! - Every Git dependency must pin an exact 40-hex commit SHA (`rev`) and use
+//!   an allowlisted protocol (`https://`, `ssh://`, `git@host:path`, or
+//!   top-level `file://`; `ext::`, `fd::`, `http://`, and `git://` are blocked).
+//! - Git invocations run with isolated config (`GIT_CONFIG_NOSYSTEM=1`,
+//!   `GIT_CONFIG_GLOBAL=/dev/null`), stripped environment, hooks/fsmonitor/
+//!   symlinks/submodules disabled, bounded wall-clock timeout, RAII child
+//!   cleanup, exponential-backoff retries on transient transport errors, and
+//!   atomic staging directory promotion.
+//! - Each package is read ONCE into memory (failing closed on any symlink,
+//!   depth limit, file-count limit, or IO error) and both its FIPS 180-4
+//!   SHA-256 digest and its executable [`Module`] tree are constructed from
+//!   those exact in-memory bytes (eliminating hash-to-load TOCTOU races).
+//! - Transitive dependencies inside remote Git packages cannot escape their
+//!   Git checkout via `path = "../..."` or use `file://` URLs.
+//! - `Umibudo.lock` keys packages uniquely by `(name, source)` (preserving
+//!   diamond dependencies without overwriting), verifies exact 1-to-1 set
+//!   membership + checksums on load, and writes atomically via temp + rename.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
-    process::Command,
+    io::Read,
+    path::{Component, Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
 };
 
-use kikkoscript::{common::sha256::Sha256, Module};
+use kikkoscript::{
+    common::{
+        module::{ENTRY_POINT, EXTENSION, LIB_ENTRY_POINT, MOD_ENTRY_POINT},
+        sha256::Sha256,
+    },
+    Module, Source,
+};
 
 use crate::{
-    manifest::{DependencySpec, Manifest},
+    manifest::{validate_git_url, DependencySpec, Manifest},
     MANIFEST, SOURCE,
 };
 
 pub const LOCKFILE: &str = "Umibudo.lock";
 pub const DEPS_CACHE_REL: &str = ".umibudo/deps";
+
+const MAX_DIR_DEPTH: usize = 64;
+const MAX_PKG_FILES: usize = 4_096;
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_KK_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESOLVED_DEPS: usize = 256;
+const MAX_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_GIT_RETRIES: usize = 3;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// One deterministically locked dependency entry in `Umibudo.lock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,11 +70,13 @@ pub struct LockedPackage {
     pub checksum: String,
 }
 
-/// Deterministic `Umibudo.lock` representation (version 1).
+/// Deterministic `Umibudo.lock` representation (version 1), keyed uniquely by
+/// `(name, source)` so diamond dependencies with distinct sources never
+/// silently overwrite each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lockfile {
     pub version: u32,
-    pub packages: BTreeMap<String, LockedPackage>,
+    pub packages: BTreeMap<(String, String), LockedPackage>,
 }
 
 impl Lockfile {
@@ -47,6 +85,12 @@ impl Lockfile {
             version: 1,
             packages: BTreeMap::new(),
         }
+    }
+
+    /// Looks up the first locked package matching `name` (convenience helper
+    /// when a package name appears once in the lockfile).
+    pub fn find_by_name(&self, name: &str) -> Option<&LockedPackage> {
+        self.packages.values().find(|p| p.name == name)
     }
 
     pub fn to_toml_string(&self) -> String {
@@ -68,25 +112,28 @@ impl Lockfile {
 
     pub fn parse(input: &str) -> Result<Self, String> {
         let mut version: Option<u32> = None;
-        let mut packages: BTreeMap<String, LockedPackage> = BTreeMap::new();
+        let mut packages: BTreeMap<(String, String), LockedPackage> = BTreeMap::new();
         let mut cur_name: Option<String> = None;
         let mut cur_version: Option<String> = None;
         let mut cur_source: Option<String> = None;
         let mut cur_rev: Option<String> = None;
         let mut cur_checksum: Option<String> = None;
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         let mut in_pkg = false;
 
         let flush = |in_pkg: bool,
-                     packages: &mut BTreeMap<String, LockedPackage>,
+                     packages: &mut BTreeMap<(String, String), LockedPackage>,
                      cur_name: &mut Option<String>,
                      cur_version: &mut Option<String>,
                      cur_source: &mut Option<String>,
                      cur_rev: &mut Option<String>,
-                     cur_checksum: &mut Option<String>|
+                     cur_checksum: &mut Option<String>,
+                     seen_keys: &mut BTreeSet<String>|
          -> Result<(), String> {
             if !in_pkg {
                 return Ok(());
             }
+            seen_keys.clear();
             let name = cur_name
                 .take()
                 .ok_or_else(|| "Umibudo.lock [[package]] entry missing `name`".to_string())?;
@@ -100,8 +147,15 @@ impl Lockfile {
                 .take()
                 .ok_or_else(|| format!("Umibudo.lock package `{}` missing `checksum`", name))?;
             let rev = cur_rev.take();
+            let key = (name.clone(), source.clone());
+            if packages.contains_key(&key) {
+                return Err(format!(
+                    "Duplicate [[package]] entry for `{}` ({}) in Umibudo.lock",
+                    name, source
+                ));
+            }
             packages.insert(
-                name.clone(),
+                key,
                 LockedPackage {
                     name,
                     version: ver,
@@ -128,6 +182,7 @@ impl Lockfile {
                     &mut cur_source,
                     &mut cur_rev,
                     &mut cur_checksum,
+                    &mut seen_keys,
                 )?;
                 in_pkg = true;
                 continue;
@@ -142,6 +197,12 @@ impl Lockfile {
             let val = v.trim();
             if !in_pkg {
                 if key == "version" {
+                    if version.is_some() {
+                        return Err(format!(
+                            "Duplicate top-level `version` key on line {} of Umibudo.lock",
+                            line_no
+                        ));
+                    }
                     version = Some(
                         val.parse::<u32>()
                             .map_err(|_| format!("Invalid lockfile version `{}`", val))?,
@@ -153,6 +214,12 @@ impl Lockfile {
                     ));
                 }
             } else {
+                if !seen_keys.insert(key.to_string()) {
+                    return Err(format!(
+                        "Duplicate [[package]] key `{}` on line {} of Umibudo.lock",
+                        key, line_no
+                    ));
+                }
                 let s = unquote_str(val, line_no)?;
                 match key {
                     "name" => cur_name = Some(s),
@@ -178,6 +245,7 @@ impl Lockfile {
             &mut cur_source,
             &mut cur_rev,
             &mut cur_checksum,
+            &mut seen_keys,
         )?;
 
         let ver = version.ok_or_else(|| "Umibudo.lock missing top-level `version`".to_string())?;
@@ -192,58 +260,82 @@ impl Lockfile {
 }
 
 /// Resolves all dependencies declared by `manifest` under `root`, builds the
-/// combined root [`Module`] (with each dependency mounted as a named child
-/// module), and returns the deterministic [`Lockfile`].
+/// combined root [`Module`] from single-pass in-memory hashed sources, and
+/// returns the deterministic [`Lockfile`].
 ///
-/// If `verify_existing_lock` is `true` and `Umibudo.lock` already exists,
-/// verifies that every locked package matches its recorded `source`, `rev`,
-/// and `checksum`.
+/// When `verify_existing_lock` is `true` and `Umibudo.lock` already exists,
+/// verifies exact 1-to-1 package set equality and matching `version`, `source`,
+/// `rev`, and `checksum` for every dependency.
 pub fn resolve_package_module(
     root: &Path,
     manifest: &Manifest,
     allow_fetch: bool,
     verify_existing_lock: bool,
 ) -> Result<(Module, Lockfile), String> {
-    let existing_lock = if verify_existing_lock && root.join(LOCKFILE).is_file() {
-        let raw = fs::read_to_string(root.join(LOCKFILE))
+    let lock_path = root.join(LOCKFILE);
+    let existing_lock = if verify_existing_lock && lock_path.exists() {
+        let meta = fs::symlink_metadata(&lock_path)
+            .map_err(|e| format!("Could not inspect {}: {}", LOCKFILE, e))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "Refusing to read {} because it is a symlink or non-regular file",
+                LOCKFILE
+            ));
+        }
+        let raw = fs::read_to_string(&lock_path)
             .map_err(|e| format!("Could not read {}: {}", LOCKFILE, e))?;
         Some(Lockfile::parse(&raw)?)
     } else {
         None
     };
 
-    let mut lock = Lockfile::empty();
-    let mut visited = BTreeSet::new();
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    visited.insert(canon_root);
-
-    let module = load_module_recursive(
-        root,
-        root,
-        manifest,
-        false,
+    let mut state = ResolveState {
+        workspace_root: root.to_path_buf(),
         allow_fetch,
-        &mut visited,
-        &mut lock,
-    )?;
+        active_stack: vec![(manifest.package.name.clone(), canon_root)],
+        memo: BTreeMap::new(),
+        resolved_edges: 0,
+        lock: Lockfile::empty(),
+    };
+
+    let module = load_module_recursive(&mut state, root, manifest, false, None)?;
 
     if let Some(expected) = existing_lock {
-        for (name, actual) in &lock.packages {
-            if let Some(prev) = expected.packages.get(name) {
-                if prev.source != actual.source
-                    || prev.rev != actual.rev
-                    || prev.checksum != actual.checksum
-                {
-                    return Err(format!(
-                        "Umibudo.lock checksum mismatch for dependency `{}` (expected {}, found {}); run `kk lock` to update the lockfile intentionally",
-                        name, prev.checksum, actual.checksum
-                    ));
-                }
-            }
-        }
+        verify_lockfile_exact(&expected, &state.lock)?;
     }
 
-    Ok((module, lock))
+    Ok((module, state.lock))
+}
+
+fn verify_lockfile_exact(expected: &Lockfile, actual: &Lockfile) -> Result<(), String> {
+    for (key, act_pkg) in &actual.packages {
+        let Some(prev) = expected.packages.get(key) else {
+            return Err(format!(
+                "Umibudo.lock is missing dependency `{}` ({}); run `kk lock` to update the lockfile intentionally",
+                act_pkg.name, act_pkg.source
+            ));
+        };
+        if prev.version != act_pkg.version
+            || prev.source != act_pkg.source
+            || prev.rev != act_pkg.rev
+            || prev.checksum != act_pkg.checksum
+        {
+            return Err(format!(
+                "Umibudo.lock checksum mismatch for dependency `{}` (expected {}, found {}); run `kk lock` to update the lockfile intentionally",
+                act_pkg.name, prev.checksum, act_pkg.checksum
+            ));
+        }
+    }
+    for (key, exp_pkg) in &expected.packages {
+        if !actual.packages.contains_key(key) {
+            return Err(format!(
+                "Umibudo.lock contains stale or unexpected dependency `{}` ({}); run `kk lock` to reconcile the lockfile",
+                exp_pkg.name, exp_pkg.source
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Convenience helper for `kk run` and `kk check`.
@@ -256,33 +348,67 @@ pub fn load_package_module(
     Ok(module)
 }
 
+/// Atomically writes `Umibudo.lock` via a sibling temporary file + `rename` so
+/// interrupted runs never leave a truncated lockfile.
+fn write_lockfile_atomic(lock_path: &Path, content: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite symlink `{}`",
+                lock_path.display()
+            ));
+        }
+    }
+    let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{}.tmp-{}-{}", LOCKFILE, std::process::id(), seq));
+    fs::write(&tmp_path, content)
+        .map_err(|e| format!("Could not write temporary lockfile {}: {}", tmp_path.display(), e))?;
+    if let Err(err) = fs::rename(&tmp_path, lock_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Could not commit {}: {}",
+            lock_path.display(),
+            err
+        ));
+    }
+    Ok(())
+}
+
 /// Implements `kk fetch [PATH]`: fetches all commit-pinned git dependencies
-/// into `.umibudo/deps/` and writes a fresh deterministic `Umibudo.lock`.
+/// into `.umibudo/deps/` while verifying against an existing `Umibudo.lock`
+/// (refusing silent checksum drift unless the user explicitly runs `kk lock`).
+/// Creates `Umibudo.lock` only when absent.
 pub fn fetch(path: PathBuf) -> Result<(), String> {
     let (manifest, root) = Manifest::package(&path)?;
     let root_buf = root.to_path_buf();
-    let (_module, lock) = resolve_package_module(&root_buf, &manifest, true, false)?;
     let lock_path = root_buf.join(LOCKFILE);
-    fs::write(&lock_path, lock.to_toml_string())
-        .map_err(|e| format!("Could not write {}: {}", lock_path.display(), e))?;
+    let had_lock = lock_path.exists();
+    let (_module, lock) = resolve_package_module(&root_buf, &manifest, true, had_lock)?;
+    if !had_lock {
+        write_lockfile_atomic(&lock_path, &lock.to_toml_string())?;
+    }
     println!(
-        "Fetched and locked {} dependenc{} into {}",
+        "Fetched {} dependenc{} ({})",
         lock.packages.len(),
         if lock.packages.len() == 1 { "y" } else { "ies" },
-        lock_path.display()
+        if had_lock {
+            format!("verified against {}", lock_path.display())
+        } else {
+            format!("wrote {}", lock_path.display())
+        }
     );
     Ok(())
 }
 
-/// Implements `kk lock [PATH]`: resolves dependencies and writes/updates
-/// `Umibudo.lock` deterministically.
+/// Implements `kk lock [PATH]`: resolves/fetches dependencies and intentionally
+/// regenerates `Umibudo.lock` deterministically and atomically.
 pub fn lock(path: PathBuf) -> Result<(), String> {
     let (manifest, root) = Manifest::package(&path)?;
     let root_buf = root.to_path_buf();
     let (_module, lockfile) = resolve_package_module(&root_buf, &manifest, true, false)?;
     let lock_path = root_buf.join(LOCKFILE);
-    fs::write(&lock_path, lockfile.to_toml_string())
-        .map_err(|e| format!("Could not write {}: {}", lock_path.display(), e))?;
+    write_lockfile_atomic(&lock_path, &lockfile.to_toml_string())?;
     println!(
         "Wrote {} ({} locked package{})",
         lock_path.display(),
@@ -292,16 +418,33 @@ pub fn lock(path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+struct ResolveState {
+    workspace_root: PathBuf,
+    allow_fetch: bool,
+    active_stack: Vec<(String, PathBuf)>,
+    memo: BTreeMap<(PathBuf, bool), (Module, String, String)>,
+    resolved_edges: usize,
+    lock: Lockfile,
+}
+
 fn load_module_recursive(
-    workspace_root: &Path,
+    state: &mut ResolveState,
     pkg_root: &Path,
     manifest: &Manifest,
     is_dependency: bool,
-    allow_fetch: bool,
-    visited: &mut BTreeSet<PathBuf>,
-    lock: &mut Lockfile,
+    enclosing_git_root: Option<&Path>,
 ) -> Result<Module, String> {
-    let base = Module::new_package_from_dir(&pkg_root.join(SOURCE), is_dependency)?;
+    let (base, _, _) = load_and_hash_package_in_memory(pkg_root, is_dependency)?;
+    resolve_children_recursive(state, base, pkg_root, manifest, enclosing_git_root)
+}
+
+fn resolve_children_recursive(
+    state: &mut ResolveState,
+    base: Module,
+    pkg_root: &Path,
+    manifest: &Manifest,
+    enclosing_git_root: Option<&Path>,
+) -> Result<Module, String> {
     if manifest.dependencies.is_empty() {
         return Ok(base);
     }
@@ -317,27 +460,151 @@ fn load_module_recursive(
             ));
         }
 
-        let (dep_dir, source_str, rev_opt) = match spec {
+        state.resolved_edges += 1;
+        if state.resolved_edges > MAX_RESOLVED_DEPS {
+            return Err(format!(
+                "Dependency graph exceeded maximum limit of {} resolved dependency edges",
+                MAX_RESOLVED_DEPS
+            ));
+        }
+
+        let (dep_dir, source_str, rev_opt, child_git_boundary): (
+            PathBuf,
+            String,
+            Option<String>,
+            Option<PathBuf>,
+        ) = match spec {
             DependencySpec::Path { path } => {
-                let resolved = pkg_root.join(path);
-                if !resolved.is_dir() {
+                let raw_path = Path::new(path);
+                if enclosing_git_root.is_some()
+                    && (raw_path.is_absolute()
+                        || raw_path
+                            .components()
+                            .any(|c| matches!(c, Component::RootDir | Component::Prefix(_))))
+                {
                     return Err(format!(
+                        "Security error: Git dependency `{}` cannot declare absolute path dependency `{}` (`{}`)",
+                        manifest.package.name, dep_name, path
+                    ));
+                }
+                if let Some(git_root) = enclosing_git_root {
+                    let rel_path = Path::new(path);
+                    if rel_path.is_absolute() {
+                        return Err(format!(
+                            "Security error: absolute path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
+                            dep_name, path, manifest.package.name
+                        ));
+                    }
+                    let canon_git = fs::canonicalize(git_root).map_err(|e| {
+                        format!("Could not verify Git boundary `{}`: {}", git_root.display(), e)
+                    })?;
+                    let canon_pkg = fs::canonicalize(pkg_root).map_err(|e| {
+                        format!("Could not verify package root `{}`: {}", pkg_root.display(), e)
+                    })?;
+                    let base_rel = canon_pkg.strip_prefix(&canon_git).map_err(|_| {
+                        format!(
+                            "Security error: package `{}` is outside its Git checkout root",
+                            manifest.package.name
+                        )
+                    })?;
+                    let mut lexical_depth: usize = base_rel
+                        .components()
+                        .filter(|c| matches!(c, Component::Normal(_)))
+                        .count();
+                    for comp in rel_path.components() {
+                        match comp {
+                            Component::CurDir => {}
+                            Component::Normal(_) => lexical_depth += 1,
+                            Component::ParentDir => {
+                                if lexical_depth == 0 {
+                                    return Err(format!(
+                                        "Security error: path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
+                                        dep_name, path, manifest.package.name
+                                    ));
+                                }
+                                lexical_depth -= 1;
+                            }
+                            Component::RootDir | Component::Prefix(_) => {
+                                return Err(format!(
+                                    "Security error: path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
+                                    dep_name, path, manifest.package.name
+                                ));
+                            }
+                        }
+                    }
+                }
+                let resolved = pkg_root.join(path);
+                let meta = fs::symlink_metadata(&resolved).map_err(|_| {
+                    format!(
                         "Path dependency `{}` not found at `{}`",
+                        dep_name,
+                        resolved.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Security error: path dependency `{}` at `{}` cannot be a symlink",
                         dep_name,
                         resolved.display()
                     ));
                 }
-                (resolved, format!("path:{}", path), None)
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "Path dependency `{}` at `{}` is not a directory",
+                        dep_name,
+                        resolved.display()
+                    ));
+                }
+                if let Some(git_root) = enclosing_git_root {
+                    let canon_git = fs::canonicalize(git_root).map_err(|e| {
+                        format!("Could not verify Git boundary `{}`: {}", git_root.display(), e)
+                    })?;
+                    let canon_resolved = fs::canonicalize(&resolved).map_err(|e| {
+                        format!(
+                            "Could not canonicalize path dependency `{}` at `{}`: {}",
+                            dep_name,
+                            resolved.display(),
+                            e
+                        )
+                    })?;
+                    if !canon_resolved.starts_with(&canon_git) {
+                        return Err(format!(
+                            "Security error: path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
+                            dep_name, path, manifest.package.name
+                        ));
+                    }
+                    // Also check no intermediate symlink component inside the git boundary.
+                    verify_no_symlink_components(&canon_git, &canon_resolved)?;
+                    (resolved, format!("path:{}", path), None, Some(canon_git))
+                } else {
+                    (resolved, format!("path:{}", path), None, None)
+                }
             }
             DependencySpec::Git { git, rev } => {
-                let cache_dir = workspace_root
+                let allow_file = enclosing_git_root.is_none();
+                let is_file_scheme = validate_git_url(git, allow_file).map_err(|reason| {
+                    format!(
+                        "Dependency `{}` has disallowed git URL `{}`: {}",
+                        dep_name, git, reason
+                    )
+                })?;
+                let cache_dir = state
+                    .workspace_root
                     .join(DEPS_CACHE_REL)
                     .join(format!("{}-{}", dep_name, &rev[..12]));
-                ensure_git_checkout(&cache_dir, git, rev, allow_fetch)?;
+                ensure_git_checkout(&cache_dir, git, rev, state.allow_fetch, is_file_scheme)?;
+                let canon_cache = fs::canonicalize(&cache_dir).map_err(|e| {
+                    format!(
+                        "Could not canonicalize Git cache `{}`: {}",
+                        cache_dir.display(),
+                        e
+                    )
+                })?;
                 (
                     cache_dir,
                     format!("git+{}#{}", git, rev),
                     Some(rev.clone()),
+                    Some(canon_cache),
                 )
             }
             DependencySpec::Unsupported(raw) => {
@@ -356,45 +623,58 @@ fn load_module_recursive(
                 e
             )
         })?;
-        if !visited.insert(canon_dep.clone()) {
+
+        if let Some(cycle_start) = state
+            .active_stack
+            .iter()
+            .position(|(_, p)| *p == canon_dep)
+        {
+            let mut chain: Vec<String> = state.active_stack[cycle_start..]
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect();
+            chain.push(dep_name.clone());
             return Err(format!(
-                "Cyclic package dependency detected involving `{}` ({})",
-                dep_name,
+                "Cyclic package dependency detected: {} ({})",
+                chain.join(" -> "),
                 canon_dep.display()
             ));
         }
 
-        let manifest_path = dep_dir.join(MANIFEST);
-        let dep_manifest_raw = fs::read_to_string(&manifest_path).map_err(|_| {
-            format!(
-                "Dependency `{}` at `{}` is missing `{}`",
-                dep_name,
-                dep_dir.display(),
-                MANIFEST
-            )
-        })?;
-        let dep_manifest = Manifest::parse(&dep_manifest_raw)?;
-        dep_manifest.validate()?;
+        let memo_key = (canon_dep.clone(), true);
+        let (dep_mod, dep_version, checksum) = if let Some((cached_mod, ver, sum)) =
+            state.memo.get(&memo_key).cloned()
+        {
+            (cached_mod.with_name(dep_name.clone()), ver, sum)
+        } else {
+            state.active_stack.push((dep_name.clone(), canon_dep.clone()));
+            let load_res = (|| -> Result<(Module, String, String), String> {
+                let (dep_base, dep_manifest, checksum) =
+                    load_and_hash_package_in_memory(&dep_dir, true)?;
+                let ver = dep_manifest.package.version.clone();
+                let resolved_mod = resolve_children_recursive(
+                    state,
+                    dep_base,
+                    &dep_dir,
+                    &dep_manifest,
+                    child_git_boundary.as_deref(),
+                )?;
+                Ok((resolved_mod, ver, checksum))
+            })();
+            state.active_stack.pop();
+            let (resolved_mod, ver, sum) = load_res?;
+            state
+                .memo
+                .insert(memo_key, (resolved_mod.clone(), ver.clone(), sum.clone()));
+            (resolved_mod.with_name(dep_name.clone()), ver, sum)
+        };
 
-        let checksum = compute_package_sha256(&dep_dir)?;
-        let dep_mod = load_module_recursive(
-            workspace_root,
-            &dep_dir,
-            &dep_manifest,
-            true,
-            allow_fetch,
-            visited,
-            lock,
-        )?
-        .with_name(dep_name.clone());
-
-        visited.remove(&canon_dep);
-
-        lock.packages.insert(
-            dep_name.clone(),
+        let lock_key = (dep_name.clone(), source_str.clone());
+        state.lock.packages.insert(
+            lock_key,
             LockedPackage {
                 name: dep_name.clone(),
-                version: dep_manifest.package.version.clone(),
+                version: dep_version,
                 source: source_str,
                 rev: rev_opt,
                 checksum,
@@ -407,26 +687,396 @@ fn load_module_recursive(
     Ok(Module::from_parts(base.source().clone(), children))
 }
 
+fn verify_no_symlink_components(base: &Path, target: &Path) -> Result<(), String> {
+    let rel = target.strip_prefix(base).map_err(|_| {
+        format!(
+            "Path `{}` escapes root `{}`",
+            target.display(),
+            base.display()
+        )
+    })?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|e| format!("Could not inspect `{}`: {}", cur.display(), e))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: symlink component `{}` is forbidden inside dependency package",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reads a bounded regular non-symlink file into memory in a single pass.
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Could not inspect `{}`: {}", path.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Security error: symlink `{}` is forbidden in Umibudo package",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Expected regular file at `{}`",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "File `{}` exceeds maximum size limit ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        ));
+    }
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Could not open `{}`: {}", path.display(), e))?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Could not read `{}`: {}", path.display(), e))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "File `{}` exceeded maximum size limit ({} bytes)",
+            path.display(),
+            max_bytes
+        ));
+    }
+    Ok(buf)
+}
+
+#[derive(Default)]
+struct InMemoryDir {
+    files: BTreeMap<String, (PathBuf, Arc<Source>)>,
+    subdirs: BTreeMap<String, InMemoryDir>,
+}
+
+/// Walks `pkg_root/src` ONCE in memory, rejecting every symlink, enforcing
+/// strict depth/file-count/size bounds, hashing `Umibudo.toml` + every sorted
+/// `src/**/*.kk` file, and returning the in-memory `Module` + parsed `Manifest`
+/// + `sha256:<64-hex>` checksum with zero TOCTOU second read.
+fn load_and_hash_package_in_memory(
+    pkg_root: &Path,
+    prefer_lib: bool,
+) -> Result<(Module, Manifest, String), String> {
+    let root_meta = fs::symlink_metadata(pkg_root)
+        .map_err(|e| format!("Could not inspect package root `{}`: {}", pkg_root.display(), e))?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(format!(
+            "Security error: package root `{}` must be a real directory (not a symlink)",
+            pkg_root.display()
+        ));
+    }
+
+    let manifest_path = pkg_root.join(MANIFEST);
+    let manifest_bytes = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)
+        .map_err(|e| format!("Package at `{}` manifest error: {}", pkg_root.display(), e))?;
+    let manifest_str = String::from_utf8(manifest_bytes.clone())
+        .map_err(|_| format!("Manifest `{}` is not valid UTF-8", manifest_path.display()))?;
+    let manifest = Manifest::parse(&manifest_str)?;
+    manifest.validate()?;
+
+    let src_dir = pkg_root.join(SOURCE);
+    let src_meta = fs::symlink_metadata(&src_dir)
+        .map_err(|_| format!("Package at `{}` is missing `{}/`", pkg_root.display(), SOURCE))?;
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+        return Err(format!(
+            "Security error: `{}` must be a real directory (not a symlink)",
+            src_dir.display()
+        ));
+    }
+
+    let mut hashed_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    hashed_files.insert(MANIFEST.to_string(), manifest_bytes);
+
+    let mut total_files = 0usize;
+    let src_tree = scan_src_dir_in_memory(
+        pkg_root,
+        &src_dir,
+        0,
+        &mut total_files,
+        &mut hashed_files,
+    )?;
+
+    let mut hasher = Sha256::new();
+    for (rel, bytes) in &hashed_files {
+        hasher.update(rel.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&(bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+        hasher.update(&[0u8]);
+    }
+    let checksum = format!("sha256:{}", hasher.finalize_hex());
+
+    let module = build_in_memory_module(&src_tree, &src_dir, true, prefer_lib)?;
+    Ok((module, manifest, checksum))
+}
+
+fn scan_src_dir_in_memory(
+    pkg_root: &Path,
+    dir: &Path,
+    depth: usize,
+    total_files: &mut usize,
+    hashed_files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<InMemoryDir, String> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(format!(
+            "Package source tree exceeded maximum directory depth ({}) at `{}`",
+            MAX_DIR_DEPTH,
+            dir.display()
+        ));
+    }
+    let read = fs::read_dir(dir)
+        .map_err(|e| format!("Could not read directory `{}`: {}", dir.display(), e))?;
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for item in read {
+        let entry = item.map_err(|e| {
+            format!("Error reading directory entry in `{}`: {}", dir.display(), e)
+        })?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+
+    let mut node = InMemoryDir::default();
+    for path in entries {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Could not inspect `{}`: {}", path.display(), e))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: symlink `{}` is forbidden inside Umibudo package `src/`",
+                path.display()
+            ));
+        }
+        if meta.file_type().is_dir() {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return Err(format!(
+                    "Non-UTF-8 directory name inside package `src/`: `{}`",
+                    path.display()
+                ));
+            };
+            let sub = scan_src_dir_in_memory(pkg_root, &path, depth + 1, total_files, hashed_files)?;
+            node.subdirs.insert(name.to_string(), sub);
+        } else if meta.file_type().is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some(EXTENSION)
+        {
+            *total_files += 1;
+            if *total_files > MAX_PKG_FILES {
+                return Err(format!(
+                    "Package source tree exceeded maximum file limit ({}) at `{}`",
+                    MAX_PKG_FILES,
+                    path.display()
+                ));
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let bytes = read_regular_file_bounded(&path, MAX_KK_SOURCE_BYTES)?;
+            let contents = String::from_utf8(bytes.clone()).map_err(|_| {
+                format!("Source file `{}` is not valid UTF-8", path.display())
+            })?;
+            let rel = path
+                .strip_prefix(pkg_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            hashed_files.insert(rel, bytes);
+            let source = Source::named(&contents, &path.to_string_lossy());
+            node.files.insert(stem.to_string(), (path, source));
+        }
+    }
+    Ok(node)
+}
+
+fn build_in_memory_module(
+    dir: &InMemoryDir,
+    dir_path: &Path,
+    is_pkg_root: bool,
+    prefer_lib: bool,
+) -> Result<Module, String> {
+    let mut main_file: Option<&(PathBuf, Arc<Source>)> = None;
+    let mut lib_file: Option<&(PathBuf, Arc<Source>)> = None;
+    let mut mod_file: Option<&(PathBuf, Arc<Source>)> = None;
+    let mut file_children: BTreeMap<String, &(PathBuf, Arc<Source>)> = BTreeMap::new();
+
+    for (stem, entry) in &dir.files {
+        if is_pkg_root {
+            match stem.as_str() {
+                ENTRY_POINT => main_file = Some(entry),
+                LIB_ENTRY_POINT => lib_file = Some(entry),
+                MOD_ENTRY_POINT => mod_file = Some(entry),
+                _ => {
+                    file_children.insert(stem.clone(), entry);
+                }
+            }
+        } else if matches!(stem.as_str(), ENTRY_POINT | MOD_ENTRY_POINT) {
+            if main_file.is_some() {
+                return Err(format!(
+                    "Two potential entry points (`main.kk` and `mod.kk`) in `{}`",
+                    dir_path.display()
+                ));
+            }
+            main_file = Some(entry);
+        } else {
+            file_children.insert(stem.clone(), entry);
+        }
+    }
+
+    let root_source: Arc<Source> = if is_pkg_root {
+        let chosen = if prefer_lib {
+            if let Some((_, src)) = lib_file {
+                Some(Arc::clone(src))
+            } else if let Some((_, src)) = main_file {
+                Some(Arc::clone(src))
+            } else {
+                mod_file.map(|(_, src)| Arc::clone(src))
+            }
+        } else if let Some((_, src)) = main_file {
+            if let Some(lib_entry) = lib_file {
+                file_children.insert(LIB_ENTRY_POINT.to_string(), lib_entry);
+            }
+            Some(Arc::clone(src))
+        } else if let Some((_, src)) = lib_file {
+            Some(Arc::clone(src))
+        } else {
+            mod_file.map(|(_, src)| Arc::clone(src))
+        };
+        chosen.ok_or_else(|| {
+            format!(
+                "The module located at `{}` does not have an entry point (`main.kk`, `lib.kk`, or `mod.kk`)",
+                dir_path.display()
+            )
+        })?
+    } else {
+        main_file
+            .map(|(_, src)| Arc::clone(src))
+            .ok_or_else(|| {
+                format!(
+                    "The module located at `{}` does not have an entry point (`mod.kk` or `main.kk`)",
+                    dir_path.display()
+                )
+            })?
+    };
+
+    let children = resolve_in_memory_children(&file_children, &dir.subdirs, dir_path)?;
+    Ok(Module::from_parts(root_source, children))
+}
+
+fn resolve_in_memory_children(
+    file_children: &BTreeMap<String, &(PathBuf, Arc<Source>)>,
+    subdirs: &BTreeMap<String, InMemoryDir>,
+    parent_path: &Path,
+) -> Result<Vec<Module>, String> {
+    let mut children = Vec::new();
+    let mut consumed_dirs: BTreeSet<&str> = BTreeSet::new();
+
+    for (name, (file_path, source)) in file_children {
+        if let Some(sub_dir) = subdirs.get(name) {
+            let sub_has_entry =
+                sub_dir.files.contains_key(MOD_ENTRY_POINT) || sub_dir.files.contains_key(ENTRY_POINT);
+            if sub_has_entry {
+                return Err(format!(
+                    "Ambiguous module `{}`: both `{}` and `{}` exist",
+                    name,
+                    file_path.display(),
+                    parent_path.join(name).display()
+                ));
+            }
+            consumed_dirs.insert(name.as_str());
+            let sub_files: BTreeMap<String, &(PathBuf, Arc<Source>)> = sub_dir
+                .files
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            let nested =
+                resolve_in_memory_children(&sub_files, &sub_dir.subdirs, &parent_path.join(name))?;
+            children.push(Module::from_parts(Arc::clone(source), nested).with_name(name.clone()));
+        } else {
+            children.push(Module::from_parts(Arc::clone(source), Vec::new()).with_name(name.clone()));
+        }
+    }
+
+    for (dir_name, sub_dir) in subdirs {
+        if consumed_dirs.contains(dir_name.as_str()) {
+            continue;
+        }
+        let has_entry =
+            sub_dir.files.contains_key(MOD_ENTRY_POINT) || sub_dir.files.contains_key(ENTRY_POINT);
+        if has_entry {
+            let sub_mod =
+                build_in_memory_module(sub_dir, &parent_path.join(dir_name), false, false)?
+                    .with_name(dir_name.clone());
+            children.push(sub_mod);
+        }
+    }
+
+    children.sort_by(|a, b| a.name().cmp(&b.name()));
+    Ok(children)
+}
+
+/// Computes a deterministic `sha256:<64-hex>` checksum over `Umibudo.toml`
+/// and every `.kk` file under `src/` in canonical relative-path order,
+/// failing closed on any symlink, depth overflow, or IO error.
+pub fn compute_package_sha256(pkg_root: &Path) -> Result<String, String> {
+    let (_, _, checksum) = load_and_hash_package_in_memory(pkg_root, true)?;
+    Ok(checksum)
+}
+
+fn is_transient_git_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("could not resolve host")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("connection timed out")
+        || lower.contains("temporary failure")
+        || lower.contains("early eof")
+        || lower.contains("rpc failed")
+        || lower.contains("the remote end hung up")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+}
+
 fn ensure_git_checkout(
     cache_dir: &Path,
     git_url: &str,
     rev: &str,
     allow_fetch: bool,
+    is_file_scheme: bool,
 ) -> Result<(), String> {
-    if git_url.starts_with('-') {
-        return Err(format!("Rejected unsafe git URL `{}`", git_url));
-    }
-    if cache_dir.join(MANIFEST).is_file() {
-        let head = run_git(&["-C", &cache_dir.to_string_lossy(), "rev-parse", "HEAD"])?;
-        if head.trim().eq_ignore_ascii_case(rev) {
-            return Ok(());
+    validate_git_url(git_url, is_file_scheme)?;
+
+    if cache_dir.exists() {
+        let meta = fs::symlink_metadata(cache_dir)
+            .map_err(|e| format!("Could not inspect cache dir `{}`: {}", cache_dir.display(), e))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "Security error: cache entry `{}` is a symlink or non-directory",
+                cache_dir.display()
+            ));
         }
-        return Err(format!(
-            "Cached git checkout at `{}` is at rev `{}`, expected `{}` (remove `.umibudo/deps` and run `kk fetch`)",
-            cache_dir.display(),
-            head.trim(),
-            rev
-        ));
+        if cache_dir.join(MANIFEST).is_file() {
+            let head = run_git_hardened(
+                &["-C", &cache_dir.to_string_lossy(), "rev-parse", "HEAD"],
+                false,
+                DEFAULT_GIT_TIMEOUT,
+            )?;
+            if head.trim().eq_ignore_ascii_case(rev) {
+                return Ok(());
+            }
+            return Err(format!(
+                "Cached git checkout at `{}` is at rev `{}`, expected `{}` (remove `.umibudo/deps` and run `kk fetch`)",
+                cache_dir.display(),
+                head.trim(),
+                rev
+            ));
+        }
     }
 
     if !allow_fetch {
@@ -438,99 +1088,260 @@ fn ensure_git_checkout(
         ));
     }
 
-    if let Some(parent) = cache_dir.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create cache dir `{}`: {}", parent.display(), e))?;
-    }
-    if cache_dir.exists() {
-        let _ = fs::remove_dir_all(cache_dir);
-    }
+    let parent = cache_dir
+        .parent()
+        .ok_or_else(|| format!("Invalid cache dir `{}`", cache_dir.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Could not create cache dir `{}`: {}", parent.display(), e))?;
 
-    let cache_str = cache_dir.to_string_lossy().into_owned();
-    run_git(&["clone", "--no-checkout", "--", git_url, &cache_str])?;
-    if let Err(err) = run_git(&["-C", &cache_str, "checkout", "--detach", rev]) {
-        let _ = fs::remove_dir_all(cache_dir);
-        return Err(err);
-    }
-    let verified = run_git(&["-C", &cache_str, "rev-parse", "HEAD"])?;
-    if !verified.trim().eq_ignore_ascii_case(rev) {
-        let _ = fs::remove_dir_all(cache_dir);
-        return Err(format!(
-            "Git checkout HEAD `{}` did not match pinned rev `{}`",
-            verified.trim(),
-            rev
-        ));
-    }
-    Ok(())
-}
+    let max_attempts = if is_file_scheme { 1 } else { MAX_GIT_RETRIES };
+    let mut last_err = String::new();
 
-fn run_git(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| format!("Failed to execute `git`: {}", e))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("`git {}` failed: {}", args.join(" "), stderr.trim()));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            let backoff_ms = 150u64 * (1u64 << (attempt - 1));
+            std::thread::sleep(Duration::from_millis(backoff_ms));
+        }
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let staging_name = format!(
+            ".tmp-{}-{}-{}",
+            cache_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("dep"),
+            std::process::id(),
+            seq
+        );
+        let staging_dir = parent.join(staging_name);
+        let _ = fs::remove_dir_all(&staging_dir);
+        let staging_str = staging_dir.to_string_lossy().into_owned();
 
-/// Computes a deterministic `sha256:<64-hex>` checksum over `Umibudo.toml`
-/// and every `.kk` file under `src/` in canonical relative-path order.
-pub fn compute_package_sha256(pkg_root: &Path) -> Result<String, String> {
-    let mut files: Vec<PathBuf> = Vec::new();
-    let manifest_path = pkg_root.join(MANIFEST);
-    if manifest_path.is_file() {
-        files.push(manifest_path);
-    }
-    collect_kk_files(&pkg_root.join(SOURCE), &mut files, 0)?;
-    files.sort();
+        let clone_res = run_git_hardened(
+            &["clone", "--no-checkout", "--", git_url, &staging_str],
+            is_file_scheme,
+            DEFAULT_GIT_TIMEOUT,
+        );
+        if let Err(err) = clone_res {
+            let _ = fs::remove_dir_all(&staging_dir);
+            if attempt + 1 < max_attempts && is_transient_git_error(&err) {
+                last_err = err;
+                continue;
+            }
+            return Err(err);
+        }
 
-    let mut hasher = Sha256::new();
-    for file in files {
-        let rel = file
-            .strip_prefix(pkg_root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let bytes = fs::read(&file)
-            .map_err(|e| format!("Could not hash file `{}`: {}", file.display(), e))?;
-        hasher.update(rel.as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(&(bytes.len() as u64).to_be_bytes());
-        hasher.update(&bytes);
-        hasher.update(&[0u8]);
-    }
-    Ok(format!("sha256:{}", hasher.finalize_hex()))
-}
+        if let Err(err) = run_git_hardened(
+            &["-C", &staging_str, "checkout", "--detach", rev],
+            false,
+            DEFAULT_GIT_TIMEOUT,
+        ) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
 
-fn collect_kk_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) -> Result<(), String> {
-    const MAX_DEPTH: usize = 64;
-    if depth > MAX_DEPTH || !dir.is_dir() {
+        let verified = match run_git_hardened(
+            &["-C", &staging_str, "rev-parse", "HEAD"],
+            false,
+            DEFAULT_GIT_TIMEOUT,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err);
+            }
+        };
+        if !verified.trim().eq_ignore_ascii_case(rev) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(format!(
+                "Git checkout HEAD `{}` did not match pinned rev `{}`",
+                verified.trim(),
+                rev
+            ));
+        }
+
+        // Validate staged package contents (reject symlinks / malformed manifests)
+        // BEFORE promoting into `.umibudo/deps/`.
+        if let Err(err) = load_and_hash_package_in_memory(&staging_dir, true) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        if cache_dir.exists() {
+            // Another process or prior incomplete dir existed: remove incomplete dir, or keep valid match.
+            if cache_dir.join(MANIFEST).is_file() {
+                if let Ok(existing_head) = run_git_hardened(
+                    &["-C", &cache_dir.to_string_lossy(), "rev-parse", "HEAD"],
+                    false,
+                    DEFAULT_GIT_TIMEOUT,
+                ) {
+                    if existing_head.trim().eq_ignore_ascii_case(rev) {
+                        let _ = fs::remove_dir_all(&staging_dir);
+                        return Ok(());
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(cache_dir);
+        }
+
+        if let Err(err) = fs::rename(&staging_dir, cache_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(format!(
+                "Could not promote staged git checkout into `{}`: {}",
+                cache_dir.display(),
+                err
+            ));
+        }
         return Ok(());
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| format!("Could not read directory `{}`: {}", dir.display(), e))?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            collect_kk_files(&path, out, depth + 1)?;
-        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kk") {
-            out.push(path);
+
+    Err(last_err)
+}
+
+struct GitChildGuard(Option<Child>);
+
+impl Drop for GitChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
-    Ok(())
+}
+
+fn run_git_hardened(
+    args: &[&str],
+    allow_file_protocol: bool,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    // Forward strictly safe operational env vars (never `LD_*`, `GIT_CONFIG_*`,
+    // `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, etc.).
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "SSH_AUTH_SOCK",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "no_proxy",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env(
+            "GIT_ALLOW_PROTOCOL",
+            if allow_file_protocol {
+                "https:ssh:file"
+            } else {
+                "https:ssh"
+            },
+        );
+
+    cmd.args([
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.http.allow=never",
+        "-c",
+        "protocol.git.allow=never",
+        "-c",
+        if allow_file_protocol {
+            "protocol.file.allow=always"
+        } else {
+            "protocol.file.allow=never"
+        },
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "submodule.recurse=false",
+    ]);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to execute `git`: {}", e))?;
+    let mut guard = GitChildGuard(Some(child));
+    let stdout_pipe = guard.0.as_mut().unwrap().stdout.take();
+    let stderr_pipe = guard.0.as_mut().unwrap().stderr.take();
+
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    let limit = MAX_GIT_OUTPUT_BYTES as u64;
+
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(limit).read_to_end(&mut buf);
+        }
+        let _ = out_tx.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(limit).read_to_end(&mut buf);
+        }
+        let _ = err_tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match guard.0.as_mut().unwrap().try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(guard);
+                    return Err(format!(
+                        "`git {}` timed out after {} ms",
+                        args.join(" "),
+                        timeout.as_millis()
+                    ));
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(rem.min(Duration::from_millis(10)));
+            }
+            Err(e) => {
+                drop(guard);
+                return Err(format!("Failed waiting for `git`: {}", e));
+            }
+        }
+    };
+    // Child already exited; disarm RAII kill guard.
+    guard.0 = None;
+
+    let stdout_bytes = out_rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default();
+    let stderr_bytes = err_rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(format!("`git {}` failed: {}", args.join(" "), stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
 fn quote_str(s: &str) -> String {
@@ -581,6 +1392,10 @@ fn unquote_str(val: &str, line_no: usize) -> Result<String, String> {
 mod tests {
     use super::*;
     use kikkoscript::{compile_module_with_prelude, run as run_closure, typecheck_module_with_prelude, Data};
+
+    fn test_git(args: &[&str]) -> Result<String, String> {
+        run_git_hardened(args, true, DEFAULT_GIT_TIMEOUT)
+    }
 
     #[test]
     fn sha256_matches_fips_180_4_vectors() {
@@ -633,8 +1448,12 @@ mod tests {
         lock(app_dir.clone()).unwrap();
         let lock_raw = fs::read_to_string(app_dir.join(LOCKFILE)).unwrap();
         let parsed_lock = Lockfile::parse(&lock_raw).unwrap();
-        assert_eq!(parsed_lock.packages["math-lib"].version, "0.2.0");
-        assert!(parsed_lock.packages["math-lib"].checksum.starts_with("sha256:"));
+        assert_eq!(parsed_lock.find_by_name("math-lib").unwrap().version, "0.2.0");
+        assert!(parsed_lock
+            .find_by_name("math-lib")
+            .unwrap()
+            .checksum
+            .starts_with("sha256:"));
 
         let (manifest, root) = Manifest::package(&app_dir).unwrap();
         let module = load_package_module(root, &manifest, false).unwrap();
@@ -651,6 +1470,15 @@ mod tests {
         let err = load_package_module(root, &manifest, false)
             .expect_err("tampered locked dependency must fail checksum check");
         assert!(err.contains("checksum mismatch"), "unexpected error: {}", err);
+
+        // `kk fetch` must ALSO refuse silent drift when `Umibudo.lock` exists.
+        let fetch_err = fetch(app_dir.clone())
+            .expect_err("kk fetch must verify existing lockfile instead of silently overwriting");
+        assert!(
+            fetch_err.contains("checksum mismatch"),
+            "unexpected fetch error: {}",
+            fetch_err
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -676,12 +1504,12 @@ mod tests {
         .unwrap();
 
         let remote_str = remote_dir.to_string_lossy().into_owned();
-        run_git(&["init", &remote_str]).unwrap();
-        run_git(&["-C", &remote_str, "config", "user.email", "test@example.com"]).unwrap();
-        run_git(&["-C", &remote_str, "config", "user.name", "Test"]).unwrap();
-        run_git(&["-C", &remote_str, "add", "."]).unwrap();
-        run_git(&["-C", &remote_str, "commit", "--no-gpg-sign", "-m", "initial"]).unwrap();
-        let rev = run_git(&["-C", &remote_str, "rev-parse", "HEAD"])
+        test_git(&["init", &remote_str]).unwrap();
+        test_git(&["-C", &remote_str, "config", "user.email", "test@example.com"]).unwrap();
+        test_git(&["-C", &remote_str, "config", "user.name", "Test"]).unwrap();
+        test_git(&["-C", &remote_str, "add", "."]).unwrap();
+        test_git(&["-C", &remote_str, "commit", "--no-gpg-sign", "-m", "initial"]).unwrap();
+        let rev = test_git(&["-C", &remote_str, "rev-parse", "HEAD"])
             .unwrap()
             .trim()
             .to_string();
@@ -710,12 +1538,207 @@ mod tests {
         fetch(app_dir.clone()).unwrap();
         let lock_raw = fs::read_to_string(app_dir.join(LOCKFILE)).unwrap();
         let parsed = Lockfile::parse(&lock_raw).unwrap();
-        assert_eq!(parsed.packages["util"].rev.as_deref(), Some(rev.as_str()));
+        assert_eq!(
+            parsed.find_by_name("util").unwrap().rev.as_deref(),
+            Some(rev.as_str())
+        );
 
         // Now offline/sandbox load succeeds directly from `.umibudo/deps/` with checksum verification.
         let module = load_package_module(root, &manifest, false).unwrap();
         let closure = compile_module_with_prelude(&module).unwrap();
         assert_eq!(run_closure(closure).unwrap(), Data::string("hello, kikko"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn umibudo_wave_3_supply_chain_hardening_regressions() {
+        let base = std::env::temp_dir().join(format!("kk-umibudo-w3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. CRIT-2: URL scheme allowlist rejects ext::, fd::, http://, git://, and nested file://.
+        assert!(validate_git_url("ext::sh -c touch%20pwned", true).is_err());
+        assert!(validate_git_url("fd::1", true).is_err());
+        assert!(validate_git_url("http://example.org/repo.git", true).is_err());
+        assert!(validate_git_url("git://example.org/repo.git", true).is_err());
+        assert!(validate_git_url("https://example.org/repo.git", true).is_ok());
+        assert!(validate_git_url("ssh://git@example.org/repo.git", true).is_ok());
+        assert!(validate_git_url("git@example.org:owner/repo.git", true).is_ok());
+        assert!(validate_git_url("file:///tmp/repo", true).is_ok());
+        assert!(validate_git_url("file:///tmp/repo", false).is_err());
+
+        // 2. CRIT-1: Symlink inside `src/` fails closed during single-pass hash + load.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_pkg = base.join("sym-pkg");
+            let secret = base.join("outside-secret.kk");
+            fs::create_dir_all(sym_pkg.join("src")).unwrap();
+            fs::write(&secret, "@pub { x }\nx = 999\n").unwrap();
+            fs::write(
+                sym_pkg.join("Umibudo.toml"),
+                "[package]\nname = \"sym-pkg\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            symlink(&secret, sym_pkg.join("src/lib.kk")).unwrap();
+            let err = compute_package_sha256(&sym_pkg)
+                .expect_err("symlinked src/lib.kk must fail closed");
+            assert!(err.contains("symlink"), "got: {}", err);
+        }
+
+        // 3. HIGH-1: Git dependency declaring escaping `path = "../outside"` is rejected.
+        let outside_dep = base.join("outside-dep");
+        let evil_remote = base.join("evil-remote");
+        let consumer = base.join("consumer");
+        fs::create_dir_all(outside_dep.join("src")).unwrap();
+        fs::create_dir_all(evil_remote.join("src")).unwrap();
+        fs::create_dir_all(consumer.join("src")).unwrap();
+        fs::write(
+            outside_dep.join("Umibudo.toml"),
+            "[package]\nname = \"outside-dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(outside_dep.join("src/lib.kk"), "@pub { pwn }\npwn = 1\n").unwrap();
+
+        fs::write(
+            evil_remote.join("Umibudo.toml"),
+            "[package]\nname = \"evil\"\nversion = \"0.1.0\"\n\n[dependencies]\noutside-dep = { path = \"../../../outside-dep\" }\n",
+        )
+        .unwrap();
+        fs::write(evil_remote.join("src/lib.kk"), "@pub { x }\nx = 1\n").unwrap();
+        let evil_str = evil_remote.to_string_lossy().into_owned();
+        test_git(&["init", &evil_str]).unwrap();
+        test_git(&["-C", &evil_str, "config", "user.email", "t@e.com"]).unwrap();
+        test_git(&["-C", &evil_str, "config", "user.name", "T"]).unwrap();
+        test_git(&["-C", &evil_str, "add", "."]).unwrap();
+        test_git(&["-C", &evil_str, "commit", "--no-gpg-sign", "-m", "evil"]).unwrap();
+        let evil_rev = test_git(&["-C", &evil_str, "rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        fs::write(
+            consumer.join("Umibudo.toml"),
+            format!(
+                "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n\n[dependencies]\nevil = {{ git = \"file://{}\", rev = \"{}\" }}\n",
+                evil_remote.display(),
+                evil_rev
+            ),
+        )
+        .unwrap();
+        fs::write(consumer.join("src/main.kk"), "use evil.x\nx\n").unwrap();
+        let esc_err = fetch(consumer.clone())
+            .expect_err("Git dep escaping via relative path must be rejected");
+        assert!(
+            esc_err.contains("escapes its checkout root"),
+            "expected escape error, got: {}",
+            esc_err
+        );
+
+        // 4. HIGH-2: Exact lockfile set check (missing & stale entries rejected) + diamond unique keys + cycle chain.
+        let d_base = base.join("diamond");
+        let shared = d_base.join("shared");
+        let left = d_base.join("left");
+        let right = d_base.join("right");
+        let top = d_base.join("top");
+        for (dir, name) in [
+            (&shared, "shared"),
+            (&left, "left"),
+            (&right, "right"),
+            (&top, "top"),
+        ] {
+            fs::create_dir_all(dir.join("src")).unwrap();
+            let _ = name;
+        }
+        fs::write(
+            shared.join("Umibudo.toml"),
+            "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(shared.join("src/lib.kk"), "@pub { base-val }\nbase-val = 21\n").unwrap();
+        fs::write(
+            left.join("Umibudo.toml"),
+            "[package]\nname = \"left\"\nversion = \"0.1.0\"\n\n[dependencies]\nshared = { path = \"../shared\" }\n",
+        )
+        .unwrap();
+        fs::write(left.join("src/lib.kk"), "use shared.base-val\n@pub { l }\nl = base-val\n").unwrap();
+        fs::write(
+            right.join("Umibudo.toml"),
+            "[package]\nname = \"right\"\nversion = \"0.1.0\"\n\n[dependencies]\nshared = { path = \"../shared\" }\n",
+        )
+        .unwrap();
+        fs::write(right.join("src/lib.kk"), "use shared.base-val\n@pub { r }\nr = base-val\n").unwrap();
+        fs::write(
+            top.join("Umibudo.toml"),
+            "[package]\nname = \"top\"\nversion = \"0.1.0\"\n\n[dependencies]\nleft = { path = \"../left\" }\nright = { path = \"../right\" }\n",
+        )
+        .unwrap();
+        fs::write(top.join("src/main.kk"), "use left.l\nuse right.r\nl + r\n").unwrap();
+
+        lock(top.clone()).unwrap();
+        let (top_manifest, top_root) = Manifest::package(&top).unwrap();
+        let top_mod = load_package_module(top_root, &top_manifest, false).unwrap();
+        assert_eq!(
+            run_closure(compile_module_with_prelude(&top_mod).unwrap()).unwrap(),
+            Data::Integer(42)
+        );
+
+        // Removing an entry from Umibudo.lock must fail closed (missing entry).
+        let lock_raw = fs::read_to_string(top.join(LOCKFILE)).unwrap();
+        let mut trimmed_lock = Lockfile::parse(&lock_raw).unwrap();
+        let first_key = trimmed_lock.packages.keys().next().unwrap().clone();
+        trimmed_lock.packages.remove(&first_key);
+        fs::write(top.join(LOCKFILE), trimmed_lock.to_toml_string()).unwrap();
+        let missing_err = load_package_module(top_root, &top_manifest, false)
+            .expect_err("missing lockfile entry must fail closed");
+        assert!(missing_err.contains("missing dependency"), "got: {}", missing_err);
+
+        // Adding a stale/extra entry to Umibudo.lock must fail closed.
+        let mut stale_lock = Lockfile::parse(&lock_raw).unwrap();
+        stale_lock.packages.insert(
+            ("ghost".to_string(), "path:../ghost".to_string()),
+            LockedPackage {
+                name: "ghost".to_string(),
+                version: "0.1.0".to_string(),
+                source: "path:../ghost".to_string(),
+                rev: None,
+                checksum: "sha256:00".to_string(),
+            },
+        );
+        fs::write(top.join(LOCKFILE), stale_lock.to_toml_string()).unwrap();
+        let stale_err = load_package_module(top_root, &top_manifest, false)
+            .expect_err("extra/stale lockfile entry must fail closed");
+        assert!(stale_err.contains("stale"), "got: {}", stale_err);
+
+        // 5. LOW-1: Lockfile parser rejects duplicate keys and duplicate packages.
+        let dup_key = "version = 1\n\n[[package]]\nname = \"a\"\nname = \"b\"\nversion = \"0.1.0\"\nsource = \"path:a\"\nchecksum = \"sha256:00\"\n";
+        assert!(Lockfile::parse(dup_key).is_err());
+        let dup_pkg = "version = 1\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\nsource = \"path:a\"\nchecksum = \"sha256:00\"\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\nsource = \"path:a\"\nchecksum = \"sha256:11\"\n";
+        assert!(Lockfile::parse(dup_pkg).is_err());
+
+        // 6. Cycle detection prints full cycle chain.
+        let cyc = base.join("cycle");
+        let ca = cyc.join("a");
+        let cb = cyc.join("b");
+        fs::create_dir_all(ca.join("src")).unwrap();
+        fs::create_dir_all(cb.join("src")).unwrap();
+        fs::write(
+            ca.join("Umibudo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\nb = { path = \"../b\" }\n",
+        )
+        .unwrap();
+        fs::write(ca.join("src/main.kk"), "1\n").unwrap();
+        fs::write(
+            cb.join("Umibudo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+        )
+        .unwrap();
+        fs::write(cb.join("src/lib.kk"), "@pub { x }\nx = 1\n").unwrap();
+        let cyc_err = lock(ca.clone()).expect_err("cycle must be detected");
+        assert!(
+            cyc_err.contains("a -> b -> a"),
+            "expected cycle chain, got: {}",
+            cyc_err
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
