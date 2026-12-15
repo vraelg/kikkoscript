@@ -6,7 +6,7 @@ This manual is the concise, normative reference for KikkoScript syntax, static s
 
 - **Comments**: Line comments follow standard Lisp semicolon conventions: `;` for trailing end-of-line comments and `;;` for ordinary standalone line comments (keeping `#` completely free everywhere, including inside strings). Documentation comments use `;;;` (attached to the following declaration) and `;;;;` (file/module-level header comments); both may contain fenced `kk` doctests executed by `kk test`, are extracted alongside inferred/annotated signatures into Markdown by `kk doc`, and appear in `kk lsp` hovers and signature help.
 - **Identifiers**: Lowercase or Unicode kebab-case (`parse-json`, `user-id`, `π`). Internal hyphens are part of an identifier when bordered by identifier characters (`a-b` is one identifier; `a - b` is subtraction). Single-letter and short names such as `q`, `qq`, `qx`, `qqx`, and `rx` are ordinary identifiers.
-- **Nominal Labels, Records, Grammars & Type Names**: `Title-Kebab` identifiers beginning with an uppercase letter (`Ok`, `Err`, `Server-Cfg`, `Use-Value`, `Empty-List`, `Int`, `String`).
+- **Nominal Labels, Records, Grammars & Type Names**: `Title-Kebab` identifiers beginning with an uppercase letter (`Ok`, `Err`, `Server-Cfg`, `Int`, `String`). Every `Title-Kebab` constructor must belong to a declared `type`, `record`, or `effect`.
 - **Keywords**: First-class interned immutable atoms prefixed with `:` (`:host`, `:prod`, `:dev`, `:exit-code`). Type `Keyword`, inspectable via `is-keyword` / `keyword-name`, callable directly as map lookups (`:host m -> Option v`), and exhaustively checkable as singleton types (`:prod | :dev`).
 - **Numbers**:
   - Signed 64-bit integers (`42`, `1000000`, `0xff`, `0b1010`, `0o755`)
@@ -86,7 +86,7 @@ assert-eq (thunk ()) 42
 - **Lists**: `[1, 2, 3]` (newline-optional commas; O(1) reference-counted slices with Perceus FBIP copy-on-write mutation when uniquely owned).
 - **Declared Nominal Records**: Declared via `[opaque] record Name [a ...] = { field :: Type, ... } [where pred]`, constructed with `Name { field = val }` (supporting punning `Name { field }`), updated functionally with Perceus FBIP via `Name { ..base, field = val }`, and destructured via `Name { field, field2 = x, .. }`. Non-opaque declared records satisfy structural open row annotations `{ field :: Type, .. }` and prefix field-accessor sections (`.host`, `.db.port`).
 - **Persistent Maps & Sets**: Bare `{ ... }` in value position is exclusively a persistent `Map k v` literal (`{}`, `{ :host "localhost", :port 8080 }`, `{ ..base, :port 9090 }`, commas inline and optional across newlines). Keywords (`:host`, `:db/host`, `:net.tls/verify`) act as pure lookup functions (`:db/host m -> Option v`). Sets use `#{...}` literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`) and act as callable membership predicates (`envs |> filter #{:dev, :prod}`).
-- **Algebraic Data Types (ADTs)**: Every data constructor must belong to a declared `type` with leading `|` arms (`type Shape = | Circle Float | Rect (Float, Float)`), catching typos and mismatched constructors statically. `Option a` (`Some` / `None`), `Result a e` (`Ok` / `Err`), `Tcp-Read`, `Token-Tree`, `Parse-Node`, `Span-Node`, and standard Choice B records (`Map-Select-Spec`, `Contract-Fail`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, etc.) are declared in `prelude.kk`. Open `Title-Kebab` tags remain reserved for condition (`raise`), warning (`warn`), and restart (`on-restart` / `k.restart`) protocols.
+- **Algebraic Data Types (ADTs)**: Every data constructor must belong to a declared `type` with leading `|` arms (`type Shape = | Circle Float | Rect (Float, Float)`), catching typos and mismatched constructors statically. `Option a` (`Some` / `None`), `Result a e` (`Ok` / `Err`), `Tcp-Read`, `Token-Tree`, `Parse-Node`, `Span-Node`, and standard Choice B records (`Map-Select-Spec`, `Contract-Fail`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, etc.) are declared in `prelude.kk`. Conditions (`raise`), warnings (`warn`), and restarts (`on-restart` / `err.restart`) use first-class `:keyword` / `:ns/name` tags.
 - **Pattern Matching & Aliases**: `match expr do | pat [if guard] -> body end`, point-free `match do | ... end` lambdas, adjacent multi-clause equations (`f pat = body`), and postfix whole-pattern `as` aliases (`Server-Cfg { host, .. } as cfg`, `[head, ..tail] as xs`) across `=`, `mut`, `:=`, lambdas, and `match` arms. Exhaustiveness is checked statically via Maranget usefulness matrices.
 
 ```kk
@@ -186,26 +186,26 @@ assert-eq res '[v1:ok]'
 ## 7. Algebraic Effects, Conditions, and Restarts
 
 - **Effects & Structural Effect Aliases**: Declared with `effect Name` (generative per declaration). Calling `Name arg` yields to the nearest enclosing `on-effect` / `handle` block or to the Rust `Host`. Reusable effect sets can be grouped with zero runtime overhead via `effect Net-IO = (Tcp-Open, Tcp-Write, Tcp-Close)`. Local generative effects declared inside a block cannot escape unhandled without their handle.
-- **Pure-by-Default Effect Rows (`can`)**: Annotated arrows (`A -> B`) are strictly pure by default. Effectful signatures declare what they may perform with `can`: `Int -> Port can Condition`, `String -> Int can raise Invalid-Port`, `String -> Int can raise (Empty-Input, Invalid-Port)`, `String -> Port can (Ask-Config, raise Invalid-Port, ..e)`, or `(a -> b can e) -> [a] -> [b] can e`. Use `kk check --strict-effects` or `Host::with_strict_effects(true)` to require all top-level algebraic effects to be handled or registered on the host.
+- **Pure-by-Default Effect Rows (`can`)**: Annotated arrows (`A -> B`) are strictly pure by default. Effectful signatures declare what they may perform with `can`: `Int -> Port can Condition`, `String -> Int can raise :net/invalid-port`, `String -> Int can raise (:net/empty-input, :net/invalid-port)`, `String -> Port can (Ask-Config, raise :net/invalid-port, ..e)`, or `(a -> b can e) -> [a] -> [b] can e`. Use `kk check --strict-effects` or `Host::with_strict_effects(true)` to require all top-level algebraic effects to be handled or registered on the host.
 - **Top-of-Block Declarative Phasers (Canonical Style)**: Placed strictly at the top of an enclosing `do ... end` block (before regular statements) so the happy path stays flat:
-  - `on-restart do | Restart-Name [pat] -> recovery end` installs named recovery strategies without unwinding the stack.
-  - `on-raise [err] do | pat [if guard] -> ... end` handles signaled `raise` conditions directly without repeating `raise` on every arm.
-  - `on-warn [w] do | pat [if guard] -> ... end` handles advisory `warn` signals (which auto-resume with `()` if unhandled).
+  - `on-restart do | :restart-name [pat] -> recovery end` installs `:keyword` recovery strategies without unwinding the stack.
+  - `on-raise [err] do | :tag [pat] [if guard] -> ... end` handles signaled `raise` conditions directly without repeating `raise` on every arm.
+  - `on-warn [w] do | :tag [pat] [if guard] -> ... end` handles advisory `warn` signals (which auto-resume with `()` if unhandled).
   - `on-effect [k] do | Eff-Name [pat] [if guard] -> ... end` handles custom algebraic effects.
-  - Binding an explicit handle (`err` / `k`) provides `{ resume, restart, try-restart, has-restart, restarts, decline }`. Calling `err.try-restart (Use-Value v) fallback` invokes `Use-Value` if active on the live restart stack, or returns `fallback` without crashing if not active.
+  - Binding an explicit handle (`err` / `k`) provides `{ resume, restart, try-restart, has-restart, restarts, decline }`. Calling `err.try-restart :use-value v fallback` invokes `:use-value` if active on the live restart stack, or returns `fallback` without crashing if not active.
 - **Inline Expression Forms**: `handle <expr> with [k] do ... end`, `handler [k] do ... end`, and `restart <expr> with do ... end` remain available when an inline expression form is preferred.
 
 ```kk
 safe-div = (a, b) -> do
     on-restart do
-        | Use-Value v -> v
+        | :use-value v -> v
     end
-    if b == 0 then raise (Zero-Div a) else a / b
+    if b == 0 then raise :math/zero-div a else a / b
 end
 
 with-fallback = fallback thunk -> do
     on-raise err do
-        | Zero-Div _ -> err.try-restart (Use-Value fallback) fallback
+        | :math/zero-div _ -> err.try-restart :use-value fallback fallback
     end
     thunk ()
 end

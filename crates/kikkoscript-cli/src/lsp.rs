@@ -450,7 +450,9 @@ fn word_prefix_at(text: &str, target_line: usize, target_col_utf16: usize) -> St
     let start = before
         .char_indices()
         .rev()
-        .take_while(|&(_, ch)| ch.is_alphanumeric() || ch == '-' || ch == '_')
+        .take_while(|&(_, ch)| {
+            ch.is_alphanumeric() || ch == '-' || ch == '_' || ch == ':' || ch == '/'
+        })
         .last()
         .map(|(idx, _)| idx)
         .unwrap_or(before.len());
@@ -1178,7 +1180,7 @@ mod tests {
 
     #[test]
     fn lsp_condition_hover_and_completion_for_contract_failed_and_builtins() {
-        let doc = "type Zip = String where /^ \\d ** 5 $/\nrecovered = do\n    on-raise err do\n        | Contract-Failed info -> err.restart (Use-Value '00000')\n    end\n    z :: Zip = 'bad'\n    z\nend\n";
+        let doc = "type Zip = String where /^ \\d ** 5 $/\nrecovered = do\n    on-raise err do\n        | :std/contract-failed info -> err.restart :use-value '00000'\n    end\n    z :: Zip = 'bad'\n    z\nend\n";
         let escaped_doc = doc
             .replace('\\', "\\\\")
             .replace('\n', "\\n")
@@ -1192,17 +1194,17 @@ mod tests {
             r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///contract.kk","languageId":"kikkoscript","version":1,"text":"{}"}}}}}}"#,
             escaped_doc
         )));
-        // Hover over `Contract-Failed` on line 3, col 12.
+        // Hover over `:std/contract-failed` on line 3, col 15.
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":12}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":15}}}"#,
         ));
-        // Hover over `Use-Value` on line 3, col 50.
+        // Hover over `:use-value` on line 3, col 55.
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":50}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":55}}}"#,
         ));
-        // Completion at `Contract-` (line 3, col 19) -> suggests `Contract-Failed`.
+        // Completion at `:std/con` (line 3, col 18) -> suggests `:std/contract-failed`.
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":19}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///contract.kk"},"position":{"line":3,"character":18}}}"#,
         ));
         // Completion on `recovered` prefix (line 1, col 4) -> suggests user symbol `recovered`.
         input.push_str(&frame(
@@ -1228,47 +1230,47 @@ mod tests {
             .and_then(|c| c.get("completionProvider"))
             .is_some());
 
-        // 2: hover on `Contract-Failed`
+        // 2: hover on `:std/contract-failed`
         let cf_hover = msgs[2]
             .get("result")
             .and_then(|r| r.get("contents"))
             .and_then(|c| c.get("value"))
             .and_then(Json::as_str)
-            .expect("hover value for Contract-Failed");
+            .expect("hover value for :std/contract-failed");
         assert!(
-            cf_hover.contains("Contract-Failed") && cf_hover.contains("Use-Value"),
-            "unexpected Contract-Failed hover:\n{}",
+            cf_hover.contains(":std/contract-failed") && cf_hover.contains(":use-value"),
+            "unexpected :std/contract-failed hover:\n{}",
             cf_hover
         );
 
-        // 3: hover on `Use-Value`
+        // 3: hover on `:use-value`
         let uv_hover = msgs[3]
             .get("result")
             .and_then(|r| r.get("contents"))
             .and_then(|c| c.get("value"))
             .and_then(Json::as_str)
-            .expect("hover value for Use-Value");
+            .expect("hover value for :use-value");
         assert!(
-            uv_hover.contains("Use-Value") && uv_hover.contains("restart"),
-            "unexpected Use-Value hover:\n{}",
+            uv_hover.contains(":use-value") && uv_hover.contains("restart"),
+            "unexpected :use-value hover:\n{}",
             uv_hover
         );
 
-        // 4: completion on `Contract-` includes `Contract-Failed` with docs
+        // 4: completion on `:std/con` includes `:std/contract-failed` with docs
         let comp_cf = msgs[4]
             .get("result")
             .and_then(Json::as_array)
             .expect("completion array");
         assert!(
             comp_cf.iter().any(|it| {
-                it.get("label").and_then(Json::as_str) == Some("Contract-Failed")
+                it.get("label").and_then(Json::as_str) == Some(":std/contract-failed")
                     && it
                         .get("documentation")
                         .and_then(|d| d.get("value"))
                         .and_then(Json::as_str)
                         .is_some_and(|v| v.contains("where"))
             }),
-            "expected Contract-Failed completion with markdown docs, got: {:?}",
+            "expected :std/contract-failed completion with markdown docs, got: {:?}",
             comp_cf
         );
 

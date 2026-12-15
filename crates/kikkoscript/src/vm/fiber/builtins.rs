@@ -25,7 +25,7 @@ fn simple_condition(tag: &str, op: &str, message: impl Into<String>) -> Effect {
     let mut fields = BTreeMap::new();
     fields.insert("op".into(), Data::string(op));
     fields.insert("message".into(), Data::string(message.into()));
-    Effect::condition(Data::label(tag, Data::record(fields)))
+    Effect::condition(Data::tuple(vec![Data::keyword(tag), Data::record(fields)]))
 }
 
 fn regex_match_to_data(m: RegexMatch) -> Data {
@@ -375,22 +375,22 @@ fn regex_err_to_outcome(err: RegexRuntimeError, op: &str, span: &crate::common::
             vec![span.clone()],
         )),
         RegexRuntimeError::MaxDepthExceeded => Ok(BuiltinOutcome::Condition(simple_condition(
-            "Grammar-Error",
+            "std/grammar-error",
             op,
             "Grammar rule call depth limit exceeded",
         ))),
         RegexRuntimeError::MissingRule(r) => Ok(BuiltinOutcome::Condition(simple_condition(
-            "Grammar-Error",
+            "std/grammar-error",
             op,
             format!("Grammar has no rule named `{}`", r),
         ))),
         RegexRuntimeError::LeftRecursion(cycle) => Ok(BuiltinOutcome::Condition(simple_condition(
-            "Grammar-Left-Recursion",
+            "std/grammar-left-recursion",
             op,
             format!("Left-recursive grammar cycle detected: {}", cycle.join(" -> ")),
         ))),
         RegexRuntimeError::InputTooLarge(limit) => Ok(BuiltinOutcome::Condition(simple_condition(
-            "Grammar-Error",
+            "std/grammar-error",
             op,
             format!("Grammar input exceeded max_bytes limit ({} bytes)", limit),
         ))),
@@ -527,7 +527,7 @@ impl Fiber {
                         Ok(BuiltinOutcome::Value(Data::rat(r)))
                     }
                     Err(msg) => Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Zero-Div",
+                        "std/zero-div",
                         "rat",
                         msg.to_string(),
                     ))),
@@ -543,7 +543,7 @@ impl Fiber {
                 match i64::try_from(r.num()) {
                     Ok(n) => Ok(BuiltinOutcome::Value(Data::Integer(n))),
                     Err(_) => Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Arithmetic-Overflow",
+                        "std/arithmetic-overflow",
                         "rat-num",
                         format!("Rational numerator {} does not fit in Int (i64)", r.num()),
                     ))),
@@ -554,7 +554,7 @@ impl Fiber {
                 match i64::try_from(r.den()) {
                     Ok(d) => Ok(BuiltinOutcome::Value(Data::Integer(d))),
                     Err(_) => Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Arithmetic-Overflow",
+                        "std/arithmetic-overflow",
                         "rat-den",
                         format!("Rational denominator {} does not fit in Int (i64)", r.den()),
                     ))),
@@ -982,7 +982,7 @@ impl Fiber {
                             Data::Integer(n) if (0..=255).contains(n) => out.push(*n as u8),
                             Data::Integer(n) => {
                                 return Ok(BuiltinOutcome::Condition(simple_condition(
-                                    "Invalid-Byte",
+                                    "std/invalid-byte",
                                     "bytes-from-list",
                                     format!("Byte value {} is outside 0..=255", n),
                                 )));
@@ -1055,21 +1055,21 @@ impl Fiber {
                 let mut buf = expect_bytes(b_data, "bytes-set")?;
                 if !(0..=255).contains(&val) {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Invalid-Byte",
+                        "std/invalid-byte",
                         "bytes-set",
                         format!("Byte value {} is outside 0..=255", val),
                     )));
                 }
                 let Ok(i) = usize::try_from(idx) else {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Index-Out-Of-Bounds",
+                        "std/index-out-of-bounds",
                         "bytes-set",
                         format!("Byte index {} out of bounds for length {}", idx, buf.len()),
                     )));
                 };
                 if i >= buf.len() {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Index-Out-Of-Bounds",
+                        "std/index-out-of-bounds",
                         "bytes-set",
                         format!("Byte index {} out of bounds for length {}", idx, buf.len()),
                     )));
@@ -1086,7 +1086,7 @@ impl Fiber {
                 let mut buf = expect_bytes(b_data, "bytes-push")?;
                 if !(0..=255).contains(&val) {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Invalid-Byte",
+                        "std/invalid-byte",
                         "bytes-push",
                         format!("Byte value {} is outside 0..=255", val),
                     )));
@@ -1118,7 +1118,7 @@ impl Fiber {
                 let b = expect_bytes(b_data, "bytes-xor")?;
                 if a.len() != b.len() {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Length-Mismatch",
+                        "std/length-mismatch",
                         "bytes-xor",
                         format!("Cannot XOR byte buffers of length {} and {}", a.len(), b.len()),
                     )));
@@ -1207,7 +1207,7 @@ impl Fiber {
                 let n = expect_int(arg, "bytes-write-u32-be")?;
                 if !(0..=(u32::MAX as i64)).contains(&n) {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Invalid-Range",
+                        "std/invalid-range",
                         "bytes-write-u32-be",
                         format!("Value {} is outside unsigned 32-bit range 0..=4294967295", n),
                     )));
@@ -1249,7 +1249,7 @@ impl Fiber {
                 let raw_len = expect_int(arg, "f64-zeros")?;
                 if raw_len < 0 {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Invalid-Length",
+                        "std/invalid-length",
                         "f64-zeros",
                         format!("F64Array length {} cannot be negative", raw_len),
                     )));
@@ -1335,14 +1335,14 @@ impl Fiber {
                 let mut vals = expect_f64_arr(v_data, "f64-set")?;
                 let Ok(i) = usize::try_from(idx) else {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Index-Out-Of-Bounds",
+                        "std/index-out-of-bounds",
                         "f64-set",
                         format!("F64Array index {} out of bounds for length {}", idx, vals.len()),
                     )));
                 };
                 if i >= vals.len() {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Index-Out-Of-Bounds",
+                        "std/index-out-of-bounds",
                         "f64-set",
                         format!("F64Array index {} out of bounds for length {}", idx, vals.len()),
                     )));
@@ -1392,7 +1392,7 @@ impl Fiber {
                 let b = expect_f64_arr(b_data, "f64-dot")?;
                 if a.len() != b.len() {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Length-Mismatch",
+                        "std/length-mismatch",
                         "f64-dot",
                         format!(
                             "Cannot take dot product of F64Arrays of length {} and {}",
@@ -1411,7 +1411,7 @@ impl Fiber {
                 let b = expect_f64_arr(b_data, "f64-add")?;
                 if a.len() != b.len() {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Length-Mismatch",
+                        "std/length-mismatch",
                         "f64-add",
                         format!(
                             "Cannot add F64Arrays of length {} and {}",
@@ -1452,7 +1452,7 @@ impl Fiber {
                 const TWO_POW_63: f64 = 9223372036854775808.0;
                 if !v.is_finite() || v < (i64::MIN as f64) || v >= TWO_POW_63 {
                     return Ok(BuiltinOutcome::Condition(simple_condition(
-                        "Invalid-Float",
+                        "std/invalid-float",
                         op,
                         format!(
                             "`{}` cannot convert non-finite or out-of-range Float '{}' to Int (i64)",
@@ -2357,6 +2357,11 @@ impl Fiber {
                     vec![self.current_span()],
                 )),
             },
+            Builtin::InvokeRestart => Err(Trace::error(
+                "Restart",
+                "`restart` may only be invoked via a handler capability record",
+                vec![self.current_span()],
+            )),
             Builtin::TryRestart => Err(Trace::error(
                 "Restart",
                 "`try-restart` may only be invoked via a handler capability record",

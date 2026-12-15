@@ -258,11 +258,11 @@ b = Box { val = if False then 1 else "ok" }
 seg = Range-Span { start = 2, end = 9 }
 seg-len = seg.end - seg.start
 
-; Opaque record contract succeeds on valid input, recovers via Use-Value on invalid input
+; Opaque record contract succeeds on valid input, recovers via `:use-value` on invalid input
 ok-port = vault.value (vault.bump (vault.make 8079))
 patched-port = do
     on-raise err do
-        | Contract-Failed _ -> err.restart (Use-Value (vault.make 443))
+        | :std/contract-failed _ -> err.restart :use-value (vault.make 443)
     end
     vault.value (vault.make 99999)
 end
@@ -691,6 +691,130 @@ labels = [whole-node, Node { id = 8, label = "leaf" }] |> map .label
         assert!(
             compile_with_prelude(Source::source(bad)).is_err(),
             "expected `{}` to fail cleanly",
+            bad
+        );
+    }
+}
+
+#[test]
+fn v2_1_phase2_keyword_conditions_restarts_and_closed_title_kebab() {
+    let mut host = Host::new();
+
+    let src = r#"
+; 1. Namespaced `:ns/name` conditions backed by first-class `(:tag, payload)` pairs
+;    with `can raise (:a, :b)` row-typed precision and `:keyword` restarts.
+parse-port :: String -> Int can raise (:net/empty-port, :net/bad-port)
+parse-port = raw -> do
+    on-restart do
+        | :use-value v -> v
+        | :skip        -> -1
+    end
+    if raw == "" then
+        raise :net/empty-port
+    else match parse-int raw do
+        | Ok n  -> n
+        | Err _ -> raise :net/bad-port { :raw raw }
+    end
+end
+
+; Selective discharge: handle `:net/empty-port` only, leaving `:net/bad-port` in row
+handle-empty-only :: String -> Int can raise :net/bad-port
+handle-empty-only = raw -> do
+    on-raise err do
+        | :net/empty-port -> err.restart :use-value 80
+    end
+    parse-port raw
+end
+
+; Inspect `err.restarts :: [Keyword]`, `err.has-restart`, `err.try-restart`, and `err.restart`
+r-empty = handle-empty-only ""
+r-patched = do
+    on-raise err do
+        | :net/bad-port info -> do
+            has-uv = err.has-restart :use-value
+            has-sk = err.has-restart :skip
+            has-no = err.has-restart :missing
+            if has-uv and has-sk and not has-no and count err.restarts == 2 then
+                err.try-restart :use-value (if :raw info == Some "https" then 443 else 8080) 0
+            else
+                -99
+        end
+    end
+    handle-empty-only "https"
+end
+
+r-skipped = do
+    on-raise err do
+        | :net/bad-port _ -> err.restart :skip ()
+    end
+    parse-port "bad"
+end
+
+; 2. First-class `(:tag, payload)` forwarding & `as whole` aliasing
+forwarded = do
+    on-raise do
+        | :app/deprecated msg -> "caught:" + msg
+    end
+    do
+        on-warn do
+            | w -> raise w
+        end
+        warn :app/deprecated "v1"
+        "ok"
+    end
+end
+
+pair-alias = do
+    on-raise do
+        | (:db/timeout, info) as raw-pair -> do
+            (tag-k, _) = raw-pair
+            (tag-k == :db/timeout, :ms info)
+        end
+    end
+    raise :db/timeout { :ms 250 }
+end
+
+; 3. Built-in `:std/*` conditions & `:use-value` restart
+z-div = do
+    on-raise do
+        | :std/zero-div info -> info.op
+    end
+    10 / 0
+    "ok"
+end
+
+(r-empty, r-patched, r-skipped, forwarded, pair-alias, z-div)
+"#;
+
+    let val = host
+        .eval_str(src)
+        .expect("v2.1 Phase 2 keyword conditions & restarts must pass");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::Integer(80),
+            Data::Integer(443),
+            Data::Integer(-1),
+            Data::string("caught:v1"),
+            Data::tuple(vec![
+                Data::Boolean(true),
+                Data::label("Some", Data::Integer(250)),
+            ]),
+            Data::string("/"),
+        ])
+    );
+
+    // Zero undeclared open `Title-Kebab` tags left anywhere in KK.
+    for bad in [
+        "raise (Ghost-Tag 1)",
+        "warn (Ghost-Warn 1)",
+        "do on-raise do | Ghost-Tag _ -> 0 end\n1 end",
+        "do on-restart do | Use-Value v -> v end\n1 end",
+        "f :: Int -> Int can raise Ghost-Tag\nf = x -> x\nf",
+    ] {
+        assert!(
+            kikkoscript::compile_with_prelude_checked(Source::source(bad)).is_err(),
+            "undeclared Title-Kebab or legacy restart `{}` must be rejected",
             bad
         );
     }

@@ -285,49 +285,49 @@ product = nums -> reduce (acc n -> acc * n) 1 nums
 
 first = coll -> do
     on-restart do
-        | Use-Value value -> value
+        | :use-value value -> value
     end
     match coll do
         | [item, .._] -> item
-        | []          -> raise (Empty-List (Op-Cond {
+        | []          -> raise :std/empty-list (Op-Cond {
             op = "first",
             message = "Cannot take `first` of an empty list",
-        }))
+        })
     end
 end
 
 rest = coll -> do
     on-restart do
-        | Use-Value value -> value
+        | :use-value value -> value
     end
     match coll do
         | [_, ..tail-items] -> tail-items
-        | []                -> raise (Empty-List (Op-Cond {
+        | []                -> raise :std/empty-list (Op-Cond {
             op = "rest",
             message = "Cannot take `rest` of an empty list",
-        }))
+        })
     end
 end
 
 nth = index coll -> do
     on-restart do
-        | Use-Value value -> value
+        | :use-value value -> value
     end
     go = (remaining-idx, remaining) -> match remaining do
-        | [] -> raise (Index-Out-Of-Bounds (Index-Cond {
+        | [] -> raise :std/index-out-of-bounds (Index-Cond {
             index = index,
             message = "List index out of bounds",
-        }))
+        })
         | [item, ..tail-items] -> if remaining-idx == 0 then
             item
         else
             go (remaining-idx - 1, tail-items)
     end
     if index < 0 then
-        raise (Index-Out-Of-Bounds (Index-Cond {
+        raise :std/index-out-of-bounds (Index-Cond {
             index = index,
             message = "List index cannot be negative",
-        }))
+        })
     else
         go (index, coll)
 end
@@ -366,26 +366,26 @@ end
 
 option-unwrap = opt -> do
     on-restart do
-        | Use-Value replacement -> replacement
+        | :use-value replacement -> replacement
     end
     match opt do
         | Some inner -> inner
-        | None       -> raise (Unwrap-None (Cond-Msg {
+        | None       -> raise :std/unwrap-none (Cond-Msg {
             message = "Called `option-unwrap` on `None`",
-        }))
+        })
     end
 end
 
 ok-unwrap = res -> do
     on-restart do
-        | Use-Value replacement -> replacement
+        | :use-value replacement -> replacement
     end
     match res do
         | Ok inner   -> inner
-        | Err reason -> raise (Unwrap-Err (Unwrap-Err-Cond {
+        | Err reason -> raise :std/unwrap-err (Unwrap-Err-Cond {
             error = reason,
             message = "Called `ok-unwrap` on `Err`",
-        }))
+        })
     end
 end
 
@@ -397,21 +397,21 @@ unwrap-or = fallback value -> match value do
     | Err _      -> fallback
 end
 
-unwrap :: ([&] (Option a -> a can raise Unwrap-None) (Result a e -> a can raise Unwrap-Err))
+unwrap :: ([&] (Option a -> a can raise :std/unwrap-none) (Result a e -> a can raise :std/unwrap-err))
 unwrap = value -> do
     on-restart do
-        | Use-Value replacement -> replacement
+        | :use-value replacement -> replacement
     end
     match value do
         | Some inner -> inner
         | Ok inner   -> inner
-        | None       -> raise (Unwrap-None (Cond-Msg {
+        | None       -> raise :std/unwrap-none (Cond-Msg {
             message = "Called `unwrap` on `None`",
-        }))
-        | Err reason -> raise (Unwrap-Err (Unwrap-Err-Cond {
+        })
+        | Err reason -> raise :std/unwrap-err (Unwrap-Err-Cond {
             error = reason,
             message = "Called `unwrap` on `Err`",
-        }))
+        })
     end
 end
 
@@ -462,11 +462,11 @@ list-sort = coll -> list-sort-by (a b -> a <= b) coll
 
 ; --- Condition & Warning Combinators -----------------------------------------
 
-; Runs `thunk ()`; if any condition is signaled, invokes its `Use-Value`
+; Runs `thunk ()`; if any condition is signaled, invokes its `:use-value`
 ; restart with `fallback` when available, or returns `fallback` directly.
 with-default = fallback thunk -> do
     on-raise err do
-        | _ -> err.try-restart (Use-Value fallback) fallback
+        | _ -> err.try-restart :use-value fallback fallback
     end
     thunk ()
 end
@@ -610,25 +610,25 @@ end
 
 ; --- Condition-Powered Testing Assertions ------------------------------------
 
-; Signals `Assertion-Failed` (with a `Continue` restart) if `cond` is `False`.
+; Signals `:std/assertion-failed` (with a `:continue` restart) if `cond` is `False`.
 assert = cond message -> when (not cond) do
     on-restart do
-        | Continue -> ()
+        | :continue -> ()
     end
-    raise (Assertion-Failed (Cond-Msg { message = message }))
+    raise :std/assertion-failed (Cond-Msg { message = message })
 end
 
-; Signals `Assertion-Failed` with structured `actual` / `expected` fields when
+; Signals `:std/assertion-failed` with structured `actual` / `expected` fields when
 ; `actual != expected`.
 assert-eq = actual expected -> when (actual != expected) do
     on-restart do
-        | Continue -> ()
+        | :continue -> ()
     end
-    raise (Assertion-Failed (Assert-Eq-Cond {
+    raise :std/assertion-failed (Assert-Eq-Cond {
         actual = actual,
         expected = expected,
         message = "Assertion failed: values are not equal",
-    }))
+    })
 end
 
 ; Asserts that evaluating `thunk ()` signals a condition (useful for testing

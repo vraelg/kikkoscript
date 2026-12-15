@@ -66,7 +66,7 @@ std = mod do
                 slot := Task-Done res
                 ()
             end with k do
-                | raise Task-Cancelled () -> do
+                | raise :std/task-cancelled -> do
                     slot := Task-Cancelled-State ()
                     k.decline ()
                 end
@@ -83,13 +83,13 @@ std = mod do
             go = -> match task.read () do
                 | Task-Done val           -> val
                 | Task-Failed err         -> raise err
-                | Task-Cancelled-State () -> raise (Task-Cancelled ())
+                | Task-Cancelled-State () -> raise :std/task-cancelled
                 | Task-Pending ()         -> do
                     s.wait task.id
                     ; If the task finished/cancelled before its body ever started, its
                     ; slot is still `Task-Pending ()` after `s.wait` unblocks.
                     match task.read () do
-                        | Task-Pending () -> raise (Task-Cancelled ())
+                        | Task-Pending () -> raise :std/task-cancelled
                         | _               -> go ()
                     end
                 end
@@ -99,14 +99,14 @@ std = mod do
 
         ; Cooperatively cancels a running, queued, or waiting task inside `s`, firing
         ; its `defer` cleanups in LIFO order. Calling `cancel-task` on the currently
-        ; executing task immediately aborts it via `Task-Cancelled ()`.
+        ; executing task immediately aborts it via `:std/task-cancelled`.
         cancel-task = s task -> s.cancel task.id
 
         ; Lexically scoped structured concurrency nursery (Trio ethos).
         ; - No child task can outlive `scope`.
         ; - If any task raises an unhandled condition, all remaining siblings are
         ;   cancelled (running their `defer` cleanups LIFO) before re-raising the error.
-        ; - Mutual `await` or empty-queue cycles raise `Scope-Deadlock` after running all `defer`s.
+        ; - Mutual `await` or empty-queue cycles raise `:std/scope-deadlock` after running all `defer`s.
         scope = body -> do
             effect Coop-Yield
             effect Coop-Fork
@@ -120,8 +120,8 @@ std = mod do
                     thunk ()
                     Coop-Step-Done
                 end with do
-                    | raise Task-Cancelled () -> Coop-Step-Aborted
-                    | raise err               -> Coop-Step-Fail err
+                    | raise :std/task-cancelled -> Coop-Step-Aborted
+                    | raise err                 -> Coop-Step-Fail err
                 end
             end with k do
                 | Coop-Yield ()        -> Coop-Step-Yield (sig -> k.resume sig)
@@ -137,15 +137,15 @@ std = mod do
                 spawn = child -> Coop-Fork child,
                 yield = -> match Coop-Yield () do
                     | Coop-Continue -> ()
-                    | Coop-Abort    -> raise (Task-Cancelled ())
+                    | Coop-Abort    -> raise :std/task-cancelled
                 end,
                 wait = tid -> match Coop-Wait tid do
                     | Coop-Continue -> ()
-                    | Coop-Abort    -> raise (Task-Cancelled ())
+                    | Coop-Abort    -> raise :std/task-cancelled
                 end,
                 cancel = tid -> match Coop-Cancel tid do
                     | Coop-Continue -> ()
-                    | Coop-Abort    -> raise (Task-Cancelled ())
+                    | Coop-Abort    -> raise :std/task-cancelled
                 end,
                 new-signal = -> do
                     sig-id = next-sig
@@ -154,7 +154,7 @@ std = mod do
                 end,
                 park = key -> match Coop-Park key do
                     | Coop-Continue -> ()
-                    | Coop-Abort    -> raise (Task-Cancelled ())
+                    | Coop-Abort    -> raise :std/task-cancelled
                 end,
                 wake = key -> Coop-Wake (key, False),
                 wake-all = key -> Coop-Wake (key, True),
@@ -263,7 +263,7 @@ std = mod do
                 end
             end
             drain-cancel = step -> handle (drain-cancel-loop step) with do
-                | raise Task-Cancelled () -> ()
+                | raise :std/task-cancelled -> ()
             end
 
             cancel-by-id = target-id -> if set-has target-id done-ids then do
@@ -415,9 +415,9 @@ std = mod do
             sched-loop = -> match pop-ready () do
                 | None -> if map-count waiters > 0 then do
                     cancel-all ()
-                    raise (Scope-Deadlock (Cond-Msg {
+                    raise :std/scope-deadlock (Cond-Msg {
                         message = "All remaining tasks in `scope` are mutually blocked on `await` or queues",
-                    }))
+                    })
                 end else do
                     ()
                 end
@@ -434,11 +434,11 @@ std = mod do
                 | None     -> match root-result do
                     | Some val -> val
                     | None     -> if root-cancelled then do
-                        raise (Task-Cancelled ())
+                        raise :std/task-cancelled
                     end else do
-                        raise (Scope-Aborted (Cond-Msg {
+                        raise :std/scope-aborted (Cond-Msg {
                             message = "Structured `scope` exited without producing a value",
-                        }))
+                        })
                     end
                 end
             end
@@ -448,7 +448,7 @@ std = mod do
         ; value produced and cleanly cancelling the slower task (firing its `defer`s LIFO).
         ; Parks on a real waiter signal (zero busy-polling), immediately cancels the
         ; losing branch on first completion so late loser failures cannot poison a won
-        ; race, and raises `Task-Cancelled ()` if both branches cancel without producing
+        ; race, and raises `:std/task-cancelled` if both branches cancel without producing
         ; a value.
         race = fn-a fn-b -> scope (s -> do
             done-sig = s.new-signal ()
@@ -472,7 +472,7 @@ std = mod do
                     end
                     ()
                 end with k do
-                    | raise Task-Cancelled () -> do
+                    | raise :std/task-cancelled -> do
                         cancelled-count := cancelled-count + 1
                         when (cancelled-count >= 2) do
                             s.wake-all done-sig
@@ -496,7 +496,7 @@ std = mod do
                     val
                 end
                 | None -> if cancelled-count >= 2 then do
-                    raise (Task-Cancelled ())
+                    raise :std/task-cancelled
                 end else do
                     s.park done-sig
                     wait-winner ()
@@ -506,9 +506,9 @@ std = mod do
         end)
 
         ; Bounded cooperative backpressure queue scoped to nursery `s`, using real
-        ; parked waiter lists (zero busy-polling, automatic `Scope-Deadlock` detection)
+        ; parked waiter lists (zero busy-polling, automatic `:std/scope-deadlock` detection)
         ; and a two-slice Perceus FIFO buffer for O(1) amortized `send` and `recv`.
-        ; - `send item` parks while full; raises `Queue-Closed` if closed.
+        ; - `send item` parks while full; raises `:std/queue-closed` if closed.
         ; - `recv ()` parks while empty; returns `Some item` or `None` once drained & closed.
         ; - `close ()` marks the queue closed and wakes all waiting senders and receivers.
         make-queue = s capacity -> do
@@ -522,9 +522,9 @@ std = mod do
             Queue {
                 send = item -> do
                     go = -> if closed then do
-                        raise (Queue-Closed (Cond-Msg {
+                        raise :std/queue-closed (Cond-Msg {
                             message = "Cannot send to a closed queue",
-                        }))
+                        })
                     end else if len < cap then do
                         b = back
                         back := []

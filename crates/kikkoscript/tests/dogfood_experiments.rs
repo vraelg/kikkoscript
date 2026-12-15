@@ -442,7 +442,7 @@ strip-quotes = s -> do
     if n >= 2 and str-starts-with "\"" t and str-ends-with "\"" t then
         str-slice 1 (n - 1) t
     else
-        raise (Parse-Error "Expected quoted string: ${t}")
+        raise :parse-error "Expected quoted string: ${t}"
 end
 
 parse-val = raw -> do
@@ -463,7 +463,7 @@ parse-val = raw -> do
         end
         | s -> match parse-int s do
             | Ok n -> TInt n
-            | Err _ -> raise (Parse-Error "Invalid TOML value: ${s}")
+            | Err _ -> raise :parse-error "Invalid TOML value: ${s}"
         end
     end
 end
@@ -492,7 +492,7 @@ parse-toml = text -> do
                                 "${section}.${str-trim k}"
                             go (section, map-assoc key (parse-val v) acc, rest)
                         end
-                        | _ -> raise (Parse-Error "Malformed TOML line: ${s}")
+                        | _ -> raise :parse-error "Malformed TOML line: ${s}"
                     end
                 end
             end
@@ -513,7 +513,7 @@ sample = '''
     '''
 
 parsed = handle (Ok (parse-toml sample)) with do
-    | raise Parse-Error msg -> Err msg
+    | raise :parse-error msg -> Err msg
 end
 
 match parsed do
@@ -1024,7 +1024,7 @@ left-rec-caught = handle do
     _ = grammar-parse bad-grammar "expr" "1+2"
     False
 end with do
-    | raise Grammar-Left-Recursion _ -> True
+    | raise :std/grammar-left-recursion _ -> True
 end
 
 (hit, ci-ok, custom-ok, all-nums, replaced, is-rx-ok, sec-summary, traced-ok, trace-len-ok, left-rec-caught)
@@ -1214,7 +1214,7 @@ end
 restarted :: Int | String = restart do
     42
 end with do
-    | Use-Str s -> "recovered"
+    | :use-str s -> "recovered"
 end
 
 base = Endpoint { host = "localhost", port = 80 }

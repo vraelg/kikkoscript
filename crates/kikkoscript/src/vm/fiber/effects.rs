@@ -217,7 +217,7 @@ impl Fiber {
                     let restarts_vec = effect.restarts().to_vec();
                     let restarts_arc = Arc::new(restarts_vec.clone());
                     let available_restarts =
-                        Data::list(restarts_vec.into_iter().map(Data::string).collect());
+                        Data::list(restarts_vec.into_iter().map(Data::keyword).collect());
                     let raised_eff = Data::effect(effect.id(), effect.name().to_owned());
                     let payload = effect.into_data();
                     let cont = ContinuationHandle(Arc::new(Lock::new(Some(Box::new(
@@ -231,7 +231,13 @@ impl Fiber {
                     let mut cap_fields = BTreeMap::new();
                     cap_fields.insert("decline".into(), Data::Decliner(cont.clone()));
                     cap_fields.insert("has-restart".into(), Data::RestartChecker(restarts_arc.clone()));
-                    cap_fields.insert("restart".into(), Data::RestartInvoker(cont.clone()));
+                    cap_fields.insert(
+                        "restart".into(),
+                        Data::partial_builtin(
+                            crate::common::data::Builtin::InvokeRestart,
+                            vec![Data::RestartInvoker(cont.clone())],
+                        ),
+                    );
                     cap_fields.insert("restarts".into(), available_restarts);
                     cap_fields.insert("resume".into(), Data::Continuation(cont.clone()));
                     cap_fields.insert(
@@ -596,18 +602,45 @@ impl Fiber {
                     self.next();
                     return Ok(Tick::Continue);
                 }
-                if builtin == crate::common::data::Builtin::TryRestart {
-                    let fallback = args.pop().unwrap();
-                    let label_arg = args.pop().unwrap();
-                    let checker = args.pop().unwrap();
+                if builtin == crate::common::data::Builtin::InvokeRestart {
+                    let restart_arg = args.pop().unwrap();
+                    let tag_arg = args.pop().unwrap();
                     let invoker = args.pop().unwrap();
-                    let (restart_name, restart_arg) = match label_arg {
-                        Data::Label(lbl) => lbl.into_parts(),
+                    let restart_name = match tag_arg {
+                        Data::Keyword(k) => k.into_string(),
                         other => {
                             return Err(Trace::error(
                                 "Restart",
                                 &format!(
-                                    "`try-restart` expects a nominal restart label (e.g. `Use-Value 42` or `Skip`), found '{}'",
+                                    "`restart` expects a `:keyword` restart name (e.g. `:use-value`, `:skip`), found '{}'",
+                                    other.format_preview(256)
+                                ),
+                                vec![self.current_span()],
+                            ))
+                        }
+                    };
+                    let Data::RestartInvoker(handle) = invoker else {
+                        return Err(Trace::error(
+                            "Restart",
+                            "Internal `restart` missing restart invoker handle",
+                            vec![self.current_span()],
+                        ));
+                    };
+                    return self.invoke_restart_handle(handle, restart_name, restart_arg);
+                }
+                if builtin == crate::common::data::Builtin::TryRestart {
+                    let fallback = args.pop().unwrap();
+                    let restart_arg = args.pop().unwrap();
+                    let tag_arg = args.pop().unwrap();
+                    let checker = args.pop().unwrap();
+                    let invoker = args.pop().unwrap();
+                    let restart_name = match tag_arg {
+                        Data::Keyword(k) => k.into_string(),
+                        other => {
+                            return Err(Trace::error(
+                                "Restart",
+                                &format!(
+                                    "`try-restart` expects a `:keyword` restart name (e.g. `:use-value`, `:skip`), found '{}'",
                                     other.format_preview(256)
                                 ),
                                 vec![self.current_span()],
@@ -704,12 +737,28 @@ impl Fiber {
                 }
                 Data::RestartInvoker(handle) => {
                     let (restart_name, restart_arg) = match arg {
-                        Data::Label(lbl) => lbl.into_parts(),
+                        Data::Tuple(elems) if elems.len() == 2 => {
+                            let mut v = elems.into_vec();
+                            let payload = v.pop().unwrap();
+                            match v.pop().unwrap() {
+                                Data::Keyword(k) => (k.into_string(), payload),
+                                other => {
+                                    return Err(Trace::error(
+                                        "Restart",
+                                        &format!(
+                                            "Expected a `:keyword` restart name, found '{}'",
+                                            other.format_preview(256)
+                                        ),
+                                        vec![self.current_span()],
+                                    ))
+                                }
+                            }
+                        }
                         other => {
                             return Err(Trace::error(
                                 "Restart",
                                 &format!(
-                                    "Expected a nominal restart label (e.g. `Use-Value 42` or `Skip`), found '{}'",
+                                    "Expected a `:keyword` restart call (`err.restart :use-value 42`), found '{}'",
                                     other.format_preview(256)
                                 ),
                                 vec![self.current_span()],
@@ -720,21 +769,20 @@ impl Fiber {
                 }
                 Data::RestartChecker(names) => {
                     let name = match arg {
-                        Data::Label(lbl) => lbl.into_parts().0,
-                        Data::String(s) => s.into_string(),
+                        Data::Keyword(k) => k,
                         other => {
                             return Err(Trace::error(
                                 "Restart",
                                 &format!(
-                                    "`has-restart` expects a nominal restart label (e.g. `Use-Value`), found '{}'",
-                                    other
+                                    "`has-restart` expects a `:keyword` restart name (e.g. `:use-value`), found '{}'",
+                                    other.format_preview(256)
                                 ),
                                 vec![self.current_span()],
                             ))
                         }
                     };
                     self.stack
-                        .push_data(Data::Boolean(names.iter().any(|n| n == &name)));
+                        .push_data(Data::Boolean(names.iter().any(|n| n.as_str() == name.as_str())));
                     self.next();
                     return Ok(Tick::Continue);
                 }

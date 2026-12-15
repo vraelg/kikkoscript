@@ -151,7 +151,7 @@ res
         .hover_at(5, 19)
         .expect("hover on prelude `first` reference");
     assert!(
-        first_hover.contents.contains("Empty-List"),
+        first_hover.contents.contains(":std/empty-list"),
         "expected effect row on prelude hover: {}",
         first_hover.contents
     );

@@ -261,7 +261,7 @@ mk = n -> if n == 0 then Leaf 1 else do
     sub = mk (n - 1)
     Node (sub, sub)
 end
-raise (Big-Dag (mk 40))
+raise :big-dag (mk 40)
 "#;
     let err = Host::sandbox(500_000).eval_str(cond_src).unwrap_err();
     assert!(
@@ -271,7 +271,7 @@ raise (Big-Dag (mk 40))
     );
     let msg = err.to_string();
     assert!(
-        msg.len() < 2048 && msg.contains("Big-Dag"),
+        msg.len() < 2048 && msg.contains(":big-dag"),
         "Unhandled condition error must bound DAG preview, got len={}, msg={}",
         msg.len(),
         msg
@@ -1125,9 +1125,9 @@ f = () -> do
             raise "boom"
         end
         raise "go"
-    end with do | Recover () -> "ok" end
+    end with do | :recover () -> "ok" end
 end
-handle do f () end with k do | raise "go" -> k.restart Recover end
+handle do f () end with k do | raise "go" -> k.restart :recover () end
 "#,
         )
     };
@@ -1480,10 +1480,10 @@ handle do
             end
         end
     end with do
-        | Rec () -> "ok"
+        | :rec () -> "ok"
     end
 end with k2 do
-    | raise "out" -> k2.restart Rec
+    | raise "out" -> k2.restart :rec ()
 end
 "#,
         )

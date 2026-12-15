@@ -231,8 +231,8 @@ end
 #[test]
 fn conditions_system_restarts_policies_and_introspection() {
     // Classic Common Lisp three-role log parser:
-    //   - `parse-entry` detects bad entries and offers `use-value` + `skip-entry` restarts
-    //   - `parse-all` wraps the batch and offers an outer `abort-batch` restart
+    //   - `parse-entry` detects bad entries and offers `:use-value` + `:skip-entry` restarts
+    //   - `parse-all` wraps the batch and offers an outer `:abort-batch` restart
     //   - High-level callers choose completely different recovery policies without
     //     touching either low-level function.
     let src = r#"
@@ -242,11 +242,11 @@ parse-entry = raw -> restart do
     match raw do
         | "10" -> Ok 10
         | "30" -> Ok 30
-        | other -> raise (Malformed-Entry (Entry-Err { raw = other }))
+        | other -> raise :malformed-entry (Entry-Err { raw = other })
     end
 end with do
-    | Use-Value v -> Ok v
-    | Skip-Entry  -> Skipped
+    | :use-value v -> Ok v
+    | :skip-entry  -> Skipped
 end
 
 parse-all = items -> restart do
@@ -256,24 +256,24 @@ parse-all = items -> restart do
     end
     loop items
 end with do
-    | Abort-Batch reason -> [Aborted reason]
+    | :abort-batch reason -> [Aborted reason]
 end
 
 entries = ["10", "bad", "30"]
 
-; Policy 1: substitute a fallback value via parameterized nominal restart
+; Policy 1: substitute a fallback value via parameterized keyword restart
 with-fallback = handle (parse-all entries) with k do
-    | raise Malformed-Entry _ -> k.restart (Use-Value 0)
+    | raise :malformed-entry _ -> k.restart :use-value 0
 end
 
-; Policy 2: skip malformed entries via nullary nominal restart
+; Policy 2: skip malformed entries via payloadless keyword restart
 with-skip = handle (parse-all entries) with k do
-    | raise Malformed-Entry _ -> k.restart Skip-Entry
+    | raise :malformed-entry _ -> k.restart :skip-entry ()
 end
 
 ; Policy 3: abort the entire batch via the outer `parse-all` restart
 with-abort = handle (parse-all entries) with k do
-    | raise Malformed-Entry (Entry-Err { raw = r }) -> k.restart (Abort-Batch r)
+    | raise :malformed-entry (Entry-Err { raw = r }) -> k.restart :abort-batch r
 end
 
 ; Policy 4: dynamically inspect active restarts (innermost first)
@@ -281,20 +281,20 @@ mut observed-restarts = []
 mut has-skip = False
 mut has-nope = True
 with-introspect = handle (parse-all entries) with k do
-    | raise Malformed-Entry _ -> do
+    | raise :malformed-entry _ -> do
         observed-restarts := k.restarts
-        has-skip := k.has-restart Skip-Entry
-        has-nope := k.has-restart Does-Not-Exist
-        if k.has-restart Use-Value then
-            k.restart (Use-Value 99)
+        has-skip := k.has-restart :skip-entry
+        has-nope := k.has-restart :does-not-exist
+        if k.has-restart :use-value then
+            k.restart :use-value 99
         else
-            k.restart Skip-Entry
+            k.restart :skip-entry ()
     end
 end
 
 ; Policy 5: handler-case style direct abort (omit `with k` completely)
 with-direct-abort = handle (parse-all entries) with do
-    | raise Malformed-Entry (Entry-Err { raw = r }) -> Failed r
+    | raise :malformed-entry (Entry-Err { raw = r }) -> Failed r
 end
 
 (
@@ -325,9 +325,9 @@ end
             ]),
             Data::list(vec![Data::label("Aborted", Data::String("bad".into()))]),
             Data::list(vec![
-                Data::String("Use-Value".into()),
-                Data::String("Skip-Entry".into()),
-                Data::String("Abort-Batch".into()),
+                Data::keyword("use-value"),
+                Data::keyword("skip-entry"),
+                Data::keyword("abort-batch"),
             ]),
             Data::Boolean(true),
             Data::Boolean(false),
@@ -355,35 +355,35 @@ result = handle (
         handle (
             restart do
                 base = Ask ()
-                val = raise (Bad-Input (Seen-Err { seen = base }))
+                val = raise :bad-input (Seen-Err { seen = base })
                 base + val
             end with do
-                | Use-Value v -> v + 100
+                | :use-value v -> v + 100
             end
         ) with k do
             | Ask () -> k.resume 7
         end
     ) with k do
-        | raise Bad-Input (Seen-Err { seen = s }) -> do
+        | raise :bad-input (Seen-Err { seen = s }) -> do
             audit-log := audit-log + [s]
             k.decline ()
         end
     end
 ) with k do
-    | raise Bad-Input (Seen-Err { seen = s }) -> k.restart (Use-Value (s * 2))
+    | raise :bad-input (Seen-Err { seen = s }) -> k.restart :use-value (s * 2)
 end
 
 ; Non-tail `k.decline ()` also wraps the resumed result cleanly
 wrapped = handle (
     handle (
-        restart (raise (Step 5)) with do
-            | Use-Value v -> v
+        restart (raise :step 5) with do
+            | :use-value v -> v
         end
     ) with k do
-        | raise Step _ -> (k.decline ()) + 1000
+        | raise :step _ -> (k.decline ()) + 1000
     end
 ) with k do
-    | raise Step n -> k.restart (Use-Value (n * 2))
+    | raise :step n -> k.restart :use-value (n * 2)
 end
 
 (audit-log, result, wrapped)
@@ -407,7 +407,7 @@ record Dep-Info = { api :: String }
 
 ; Unhandled warning auto-resumes with ()
 unhandled-warn = do
-    warn (Deprecated (Dep-Info { api = "v1" }))
+    warn :deprecated (Dep-Info { api = "v1" })
     42
 end
 
@@ -415,8 +415,8 @@ end
 mut seen-warnings = []
 warning-filter = handle (
     handle do
-        warn (Deprecated (Dep-Info { api = "old-fn" }))
-        raise (Serious 9)
+        warn :deprecated (Dep-Info { api = "old-fn" })
+        raise :serious 9
     end with k do
         | warn w -> do
             seen-warnings := seen-warnings + [w]
@@ -424,30 +424,30 @@ warning-filter = handle (
         end
     end
 ) with k do
-    | raise Serious n -> k.resume (n * 2)
+    | raise :serious n -> k.resume (n * 2)
 end
 
 ; Strict warnings mode: promote `warn` to a serious `raise` condition
 strict-warnings = handle (
     handle do
-        warn (Deprecated (Dep-Info { api = "strict-api" }))
+        warn :deprecated (Dep-Info { api = "strict-api" })
         999
     end with do
         | warn w -> raise w
     end
 ) with do
-    | raise Deprecated (Dep-Info { api = name }) -> name
+    | raise :deprecated (Dep-Info { api = name }) -> name
 end
 
 ; `| raise c -> ...` catches any condition without swallowing `effect Ask`
 catch-all = handle (
     handle do
         a = Ask ()
-        b = raise (Custom-Err a)
+        b = raise :custom-err a
         a + b
     end with k do
         | raise c -> match c do
-            | Custom-Err n -> k.resume (n * 10)
+            | (:custom-err, n) -> k.resume (n * 10)
             | _ -> k.decline ()
         end
     end
@@ -465,7 +465,10 @@ end
         run(closure).unwrap(),
         Data::tuple(vec![
             Data::Integer(42),
-            Data::list(vec![Data::label("Deprecated", Data::record(dep_fields))]),
+            Data::list(vec![Data::tuple(vec![
+                Data::keyword("deprecated"),
+                Data::record(dep_fields),
+            ])]),
             Data::Integer(18),
             Data::String("strict-api".into()),
             Data::Integer(33),
@@ -475,23 +478,23 @@ end
 
 #[test]
 fn conditions_builtin_vm_recovery_and_rust_host_restarts() {
-    // 1. Built-in recoverable VM conditions: Zero-Div (/ and %), Missing-Field, Match-Fail
+    // 1. Built-in recoverable VM conditions: :std/zero-div (/ and %), :std/missing-field, :std/match-fail
     let src_builtin = r#"
 record Host = { host :: String }
 div-rec = handle (10 / 0 + 5) with k do
-    | raise Zero-Div info if info.op == "/" -> k.resume info.dividend
+    | raise :std/zero-div info if info.op == "/" -> k.resume info.dividend
 end
 rem-rec = handle (10 % 0) with k do
-    | raise Zero-Div info if info.op == "%" -> k.resume 0
+    | raise :std/zero-div info if info.op == "%" -> k.resume 0
 end
 fdiv-rec = handle (10.0 / 0.0) with k do
-    | raise Zero-Div _ -> k.resume 1.5
+    | raise :std/zero-div _ -> k.resume 1.5
 end
 field-rec = handle (Host { host = "localhost" }.port) with k do
-    | raise Missing-Field info if info.field == "port" -> k.resume 8080
+    | raise :std/missing-field info if info.field == "port" -> k.resume 8080
 end
 match-rec = handle (match Some 7 do | None -> 0 end) with k do
-    | raise Match-Fail info -> match info.value do
+    | raise :std/match-fail info -> match info.value do
         | Some n -> k.resume (n * 100)
         | _ -> k.resume 0
     end
@@ -515,19 +518,19 @@ end
     let err_unhandled = run(compile(Source::source(
         r#"
 restart (10 / 0) with do
-    | Use-Value v -> v
-    | Use-Zero    -> 0
+    | :use-value v -> v
+    | :use-zero    -> 0
 end
 "#,
     ))
     .unwrap())
-    .expect_err("unhandled Zero-Div must error");
+    .expect_err("unhandled :std/zero-div must error");
     let err_msg = err_unhandled.to_string();
     assert!(
-        err_msg.contains("Zero-Div")
-            && err_msg.contains("Use-Value")
-            && err_msg.contains("Use-Zero"),
-        "expected Zero-Div with available restarts, got:\n{}",
+        err_msg.contains(":std/zero-div")
+            && err_msg.contains(":use-value")
+            && err_msg.contains(":use-zero"),
+        "expected :std/zero-div with available restarts, got:\n{}",
         err_msg
     );
 
@@ -536,12 +539,12 @@ end
 record Config-Key = { key :: String }
 restart do
     restart do
-        raise (Config-Missing (Config-Key { key = "port" }))
+        raise :config-missing (Config-Key { key = "port" })
     end with do
-        | Use-Value v -> v
+        | :use-value v -> v
     end
 end with do
-    | Use-Default -> 3000
+    | :use-default -> 3000
 end
 "#;
     let closure = compile(Source::source(src_host)).unwrap();
@@ -551,7 +554,7 @@ end
         Step::Effect(eff) => {
             assert!(eff.is_condition());
             assert!(!eff.is_warning());
-            assert_eq!(eff.restarts(), &["Use-Value".to_string(), "Use-Default".to_string()]);
+            assert_eq!(eff.restarts(), &["use-value".to_string(), "use-default".to_string()]);
         }
         Step::Done(v) => panic!("expected condition, got {:?}", v),
     }
@@ -560,7 +563,7 @@ end
     let recovered = std::thread::spawn(move || {
         fiber
             .resume_signal(Some(kikkoscript::ResumeSignal::InvokeRestart(
-                "Use-Value".into(),
+                "use-value".into(),
                 Data::Integer(8443),
             )))
             .unwrap()
@@ -572,8 +575,8 @@ end
     // 4. Error guardrails: nonexistent restart & double-consumption after resume
     let err_missing_restart = run(compile(Source::source(
         r#"
-handle (raise (Oops 1)) with k do
-    | raise Oops _ -> k.restart (Nope 0)
+handle (raise :oops 1) with k do
+    | raise :oops _ -> k.restart :nope 0
 end
 "#,
     ))
@@ -581,15 +584,15 @@ end
     .expect_err("nonexistent restart must return crisp Trace error");
     assert!(
         err_missing_restart.to_string().contains("Restart")
-            && err_missing_restart.to_string().contains("Nope"),
+            && err_missing_restart.to_string().contains("nope"),
         "unexpected error:\n{}",
         err_missing_restart
     );
 
     let err_double_use = run(compile(Source::source(
         r#"
-handle (raise (Oops 1)) with k do
-    | raise Oops _ -> do
+handle (raise :oops 1) with k do
+    | raise :oops _ -> do
         a = k.resume 10
         k.decline ()
     end
@@ -786,21 +789,21 @@ h-fallback = with-default 99 (() -> first [])
 a-fallback = with-default (-1) (() -> nth 9 [1, 2])
 u-fallback = with-default "safe" (() -> unwrap None)
 err-caught = match try-condition (() -> unwrap (Err "boom")) do
-    | Err (Unwrap-Err (Unwrap-Err-Cond { error = e, .. })) -> e
+    | Err (:std/unwrap-err, Unwrap-Err-Cond { error = e, .. }) -> e
     | _ -> "unexpected"
 end
 
 ; Warning combinators
 (warn-res, warn-list) = collect-warnings (() -> do
-    warn (Deprecated "old-a")
-    warn (Deprecated "old-b")
+    warn :deprecated "old-a"
+    warn :deprecated "old-b"
     123
 end)
 strict-res = match try-condition (() -> strict-warnings (() -> do
-    warn (Old 1)
+    warn :old 1
     0
 end)) do
-    | Err (Old n) -> n
+    | Err (:old, n) -> n
     | _ -> -1
 end
 
@@ -1091,12 +1094,12 @@ aborted = handle do
     defer (Write "handle-outer,")
     inner = () -> do
         defer (Write "handle-inner,")
-        raise (Boom "stop")
+        raise :boom "stop"
         Write "unreachable,"
     end
     inner ()
 end with do
-    | raise Boom msg -> do
+    | raise :boom msg -> do
         Write "handler-arm,"
         msg
     end
@@ -1107,22 +1110,22 @@ end
 restarted = handle do
     restart do
         defer (Write "restart-defer,")
-        raise (Need-Fix 1)
+        raise :need-fix 1
     end with do
-        | Recover v -> do
+        | :recover v -> do
             Write "restart-arm,"
             v + 40
         end
     end
 end with k do
-    | raise Need-Fix n -> k.restart (Recover (n + 1))
+    | raise :need-fix n -> k.restart :recover (n + 1)
 end
 
 ; Resuming continuation normally runs `defer` only once at normal exit.
 resumed = handle do
     defer (Write "resumed-defer,")
-    v = handle (raise (Ask-Val ())) with k do
-        | raise Ask-Val () -> k.resume "ok"
+    v = handle (raise :ask-val) with k do
+        | raise :ask-val () -> k.resume "ok"
     end
     Write "resumed-after,"
     v
@@ -1264,11 +1267,11 @@ fail-caught = handle (scope (s -> do
     _ = fork s (() -> do
         defer (cancel-log := [..cancel-log, "crasher-defer"])
         yield s
-        raise (Worker-Crash "db-down")
+        raise :worker-crash "db-down"
     end)
     ()
 end)) with do
-    | raise Worker-Crash msg -> msg
+    | raise :worker-crash msg -> msg
 end
 
 ; 5. `race` returns faster winner and cancels slower loser (firing loser's `defer`s LIFO)
@@ -1339,7 +1342,7 @@ queue-items = scope (s -> do
     await s consumer
 end)
 
-; 7. Deadlock detection: circular `await` fires BOTH tasks' `defer`s and raises `Scope-Deadlock`
+; 7. Deadlock detection: circular `await` fires BOTH tasks' `defer`s and raises `:std/scope-deadlock`
 mut dl-log = []
 deadlock-caught = handle (scope (s -> do
     mut t2-box = None
@@ -1359,7 +1362,7 @@ deadlock-caught = handle (scope (s -> do
     _ = (await s t1, await s t2)
     "unreachable"
 end)) with do
-    | raise Scope-Deadlock _ -> "deadlock-detected"
+    | raise :std/scope-deadlock _ -> "deadlock-detected"
 end
 
 (
@@ -1456,10 +1459,10 @@ end
 fn trio_concurrency_edge_cases_and_session_defer_and_type_history() {
     use kikkoscript::{Host, ResumeSignal, Session};
 
-    // 1. Cancel-before-start -> `await` raises `Task-Cancelled ()` (no hang),
+    // 1. Cancel-before-start -> `await` raises `:std/task-cancelled` (no hang),
     //    self-cancellation aborts immediately & fires `defer`,
-    //    blocked empty `make-queue` triggers `Scope-Deadlock` cleanly (no busy-poll),
-    //    dual-cancelled `race` raises `Task-Cancelled ()`,
+    //    blocked empty `make-queue` triggers `:std/scope-deadlock` cleanly (no busy-poll),
+    //    dual-cancelled `race` raises `:std/task-cancelled`,
     //    and `fork` inside `defer` during cancel does not hang `await`.
     let src = r#"
 use std.concurrency.{..}
@@ -1474,7 +1477,7 @@ cancel-before-start = handle (scope (s -> do
     cancel-task s t
     await s t
 end)) with do
-    | raise Task-Cancelled () -> "cancelled-before-start"
+    | raise :std/task-cancelled () -> "cancelled-before-start"
 end
 
 ; (b) Self-cancellation (`cancel-task s self`) aborts immediately and fires `defer`
@@ -1494,28 +1497,28 @@ self-cancel = handle (scope (s -> do
     self-box := Some t
     await s t
 end)) with do
-    | raise Task-Cancelled () -> "self-cancelled"
+    | raise :std/task-cancelled () -> "self-cancelled"
 end
 
-; (c) Blocked empty `make-queue` with zero producers parks & detects `Scope-Deadlock`
+; (c) Blocked empty `make-queue` with zero producers parks & detects `:std/scope-deadlock`
 queue-deadlock = handle (scope (s -> do
     q = make-queue s 2
     t = fork s (() -> q.recv ())
     await s t
     "unreachable"
 end)) with do
-    | raise Scope-Deadlock _ -> "queue-deadlock"
+    | raise :std/scope-deadlock _ -> "queue-deadlock"
 end
 
-; (d) Dual-cancelled `race` raises `Task-Cancelled ()` cleanly
+; (d) Dual-cancelled `race` raises `:std/task-cancelled` cleanly
 dual-cancel-race = handle (race (s -> do
-    raise (Task-Cancelled ())
+    raise :std/task-cancelled
     "a"
 end) (s -> do
-    raise (Task-Cancelled ())
+    raise :std/task-cancelled
     "b"
 end)) with do
-    | raise Task-Cancelled () -> "both-cancelled"
+    | raise :std/task-cancelled () -> "both-cancelled"
 end
 
 ; (e) `fork` inside `defer` during sibling crash cancellation cleans up cleanly
@@ -1533,11 +1536,11 @@ defer-fork = handle (scope (s -> do
     end)
     _ = fork s (() -> do
         yield s
-        raise (Boom "err")
+        raise :boom "err"
     end)
     "ok"
 end)) with do
-    | raise Boom m -> m
+    | raise :boom m -> m
 end
 
 (
@@ -1747,7 +1750,7 @@ effect Tcp-Open
 effect Tcp-Close
 
 match (Tcp-Open (Tcp-Target {{ host = "127.0.0.1", port = {port} }})) do
-    | Err reason -> raise (Open-Failed reason)
+    | Err reason -> raise :open-failed reason
     | Ok fd -> do
         defer (Tcp-Close fd)
         spin = n -> spin (n + 1)
@@ -1864,16 +1867,16 @@ end
 use std.concurrency.{..}
 
 r1 = try-condition (-> do
-    warn (Deprecated "old-flag")
+    warn :deprecated "old-flag"
     42
 end)
 r2 = with-default 0 (-> do
-    warn (Deprecated "still-ok")
+    warn :deprecated "still-ok"
     7
 end)
 r3 = scope (s -> do
     t = fork s (-> do
-        warn (Deprecated "in-task")
+        warn :deprecated "in-task"
         10
     end)
     await s t + 1
@@ -1883,11 +1886,11 @@ end)
     let (_, inferred_pure) = compile_with_prelude_checked(Source::source(
         r#"
 r1 = try-condition (-> do
-    warn (Deprecated "old-flag")
+    warn :deprecated "old-flag"
     42
 end)
 r2 = with-default 0 (-> do
-    warn (Deprecated "still-ok")
+    warn :deprecated "still-ok"
     7
 end)
 (r1, r2)
@@ -1936,7 +1939,7 @@ winner = race (s -> do
 end) (s -> do
     defer (Write "loser-defer,")
     yield s
-    raise (Late-Failure "should-never-poison-winner")
+    raise :late-failure "should-never-poison-winner"
 end)
 winner
 "#,
@@ -1947,8 +1950,8 @@ winner
     assert_eq!(String::from_utf8(race_log).unwrap(), "loser-defer,");
 
     // 2. Root self-cancel (`s.cancel 0`): cancels all forked child tasks, fires
-    //    both root and child `defer`s LIFO, and raises `Task-Cancelled ()`
-    //    rather than `Scope-Aborted`.
+    //    both root and child `defer`s LIFO, and raises `:std/task-cancelled`
+    //    rather than `:std/scope-aborted`.
     let mut cancel_log = Vec::new();
     let cancel_outcome = {
         let mut host = Host::new().with_io(&mut cancel_log);
@@ -1968,12 +1971,12 @@ handle (scope (s -> do
     s.cancel 0
     "never"
 end)) with do
-    | raise Task-Cancelled () -> "cancelled-cleanly"
-    | raise _                 -> "unexpected-err"
+    | raise :std/task-cancelled () -> "cancelled-cleanly"
+    | raise _                      -> "unexpected-err"
 end
 "#,
         )
-        .expect("root self-cancel should be caught as Task-Cancelled")
+        .expect("root self-cancel should be caught as :std/task-cancelled")
     };
     assert_eq!(cancel_outcome, Data::string("cancelled-cleanly"));
     assert_eq!(
@@ -2003,7 +2006,7 @@ scope (s -> do
             | Some v -> if v == expected then
                 recv-all (expected + 1, acc + v)
             else
-                raise (Out-Of-Order (expected, v))
+                raise :out-of-order (expected, v)
         end
         recv-all (0, 0)
     end)
@@ -2216,7 +2219,7 @@ fn unified_symmetry_thunks_first_class_handlers_explicit_caps_nominal_restarts_a
     // 1. End-to-end showcase: `-> do ... end` thunks, first-class composable `handler`,
     //    explicit capability record `k` passed to row-polymorphic helpers, `if` guards
     //    on `handle`/`handler` arms, zero magic shadowing when `k` is omitted,
-    //    nominal `Title-Kebab` restarts, and row-typed `<raise Label>` / `<warn Label>`.
+    //    `:keyword` restarts, and row-typed `raise :tag` / `warn :tag`.
     let src = r#"
 effect Ask
 record Port-Err = { raw :: String }
@@ -2225,7 +2228,7 @@ record Kw-Rec = { do :: Int, with :: Int }
 
 ; First-class row-polymorphic helper operating directly on capability record `k`
 try-use = (k, fallback) ->
-    if k.has-restart Use-Value then k.restart (Use-Value fallback) else fallback
+    if k.has-restart :use-value then k.restart :use-value fallback else fallback
 
 ; First-class polymorphic handlers composed via `|>` and `compose`
 with-ask = v -> handler k do
@@ -2234,24 +2237,24 @@ with-ask = v -> handler k do
 end
 
 recover-port = fallback -> handler k do
-    | raise Invalid-Port (Port-Err { raw }) if raw == "http" -> try-use (k, 80)
-    | raise Invalid-Port _                                   -> try-use (k, fallback)
+    | raise :invalid-port (Port-Err { raw }) if raw == "http" -> try-use (k, 80)
+    | raise :invalid-port _                                   -> try-use (k, fallback)
 end
 
 silence-dep = handler k do
-    | warn Deprecated _ -> k.resume ()
+    | warn :deprecated _ -> k.resume ()
 end
 
-parse-port :: (String -> Int can (raise Invalid-Port, warn Deprecated)) = raw -> restart do
+parse-port :: (String -> Int can (raise :invalid-port, warn :deprecated)) = raw -> restart do
     if raw == "8080" then do
-        warn (Deprecated (Dep-Flag { flag = "plain-8080" }))
+        warn :deprecated (Dep-Flag { flag = "plain-8080" })
         8080
     end else do
-        raise (Invalid-Port (Port-Err { raw = raw }))
+        raise :invalid-port (Port-Err { raw = raw })
     end
 end with do
-    | Use-Value p -> p
-    | Skip        -> -1
+    | :use-value p -> p
+    | :skip        -> -1
 end
 
 ; Composed handler pipeline using `then-handle` and `-> do ... end` thunks
@@ -2281,8 +2284,8 @@ r4 = (-> to-string (Ask 1) + "-ok") |> with-ask 7
 ; Zero magic shadowing: omitting `k` leaves local `resume` and `decline` untouched
 resume = "local-resume"
 decline = "local-decline"
-r5 = handle (raise (Oops 1)) with do
-    | raise Oops -> resume + ":" + decline
+r5 = handle (raise :oops 1) with do
+    | raise :oops -> resume + ":" + decline
 end
 
 ; Context-sensitive `do` and `with` remain valid record keys and variable names
@@ -2290,26 +2293,27 @@ rec = Kw-Rec { do = 10, with = 32 }
 r6 = rec.do + rec.with
 
 ; Destructuring capability record `k` (aliasing keyword field `restart`) and
-; checking nullary + payloaded nominal restarts
+; checking payloadless + payloaded `:keyword` restarts
 r7 = handle (restart do
-    raise (Need-Fix 1)
+    raise :need-fix 1
 end with do
-    | Use-Value n -> n
-    | Skip        -> 99
+    | :use-value n -> n
+    | :skip        -> 99
 end) with k do
-    | raise Need-Fix _ -> do
+    | raise :need-fix n if n == 0 -> k.restart :use-value 0
+    | raise :need-fix _ -> do
         use k.{ restart as invoke, has-restart, restarts }
-        if has-restart Skip and count restarts == 2 then
-            invoke Skip
+        if has-restart :skip and count restarts == 2 then
+            invoke :skip ()
         else
-            invoke (Use-Value 0)
+            0
     end
 end
 
-; Multi-line `handle ... with do ... end` continuation and bare `| raise Label -> ...`
+; Multi-line `handle ... with do ... end` continuation and bare `| raise :tag -> ...`
 r8 = handle (first [])
     with do
-        | raise Empty-List -> 77
+        | raise :std/empty-list -> 77
     end
 
 (r1, r2, r3, r4, r5, r6, r7, r8)
@@ -2331,16 +2335,16 @@ r8 = handle (first [])
             Data::string("7-ok"),                   // "7-ok"
             Data::string("local-resume:local-decline"),
             Data::Integer(42),                      // 10 + 32
-            Data::Integer(99),                      // Skip restart
-            Data::Integer(77),                      // Empty-List bare arm
+            Data::Integer(99),                      // :skip restart
+            Data::Integer(77),                      // :std/empty-list bare arm
         ])
     );
 
     // 2. Row-typed condition & warning precision, selective discharge, and subsumption.
     let two_conds = r#"
-both = flag -> if flag then raise (Invalid-Port "x") else first []
+both = flag -> if flag then raise :invalid-port "x" else first []
 only-port-handled = flag -> handle (both flag) with do
-    | raise Invalid-Port -> 80
+    | raise :invalid-port -> 80
 end
 only-port-handled
 "#;
@@ -2348,15 +2352,15 @@ only-port-handled
         .expect("selective condition discharge must typecheck");
     assert_eq!(
         partial_ty.to_string(),
-        "Bool -> Int can raise Empty-List",
-        "handling Invalid-Port must discharge ONLY Invalid-Port, leaving Empty-List"
+        "Bool -> Int can raise :std/empty-list",
+        "handling :invalid-port must discharge ONLY :invalid-port, leaving :std/empty-list"
     );
 
     let both_handled = r#"
-both = flag -> if flag then raise (Invalid-Port "x") else first []
+both = flag -> if flag then raise :invalid-port "x" else first []
 handle (both True) with do
-    | raise Invalid-Port -> 80
-    | raise Empty-List   -> 0
+    | raise :invalid-port   -> 80
+    | raise :std/empty-list -> 0
 end
 "#;
     let pure_ty = typecheck_with_prelude(Source::source(both_handled))
@@ -2364,66 +2368,69 @@ end
     assert_eq!(pure_ty.to_string(), "Int");
     assert!(pure_ty.effects.is_empty());
 
-    // Guarded arm must NOT discharge `<raise Empty-List>`.
+    // Guarded arm must NOT discharge `raise :std/empty-list`.
     let guarded_undischarged = r#"
 f = flag -> handle (first []) with do
-    | raise Empty-List if flag -> 0
+    | raise :std/empty-list if flag -> 0
 end
 f
 "#;
     let guarded_ty = typecheck_with_prelude(Source::source(guarded_undischarged)).unwrap();
-    assert_eq!(guarded_ty.to_string(), "Bool -> Int can raise Empty-List");
+    assert_eq!(guarded_ty.to_string(), "Bool -> Int can raise :std/empty-list");
 
-    // Subsumption: `can raise Invalid-Port <: can Condition` and `can warn Deprecated <: can Warning` succeed.
+    // Subsumption: `can raise :invalid-port <: can Condition` and `can warn :deprecated <: can Warning` succeed.
     let subsumption_ok = r#"
-f :: (Int -> Int can Condition) = n -> if n == 0 then raise (Invalid-Port n) else n
+f :: (Int -> Int can Condition) = n -> if n == 0 then raise :invalid-port n else n
 g :: (Int -> Int can Warning) = n -> do
-    warn (Deprecated n)
+    warn :deprecated n
     n
 end
 (f, g)
 "#;
     assert!(typecheck_with_prelude(Source::source(subsumption_ok)).is_ok());
 
-    // Reverse subsumption must be rejected statically: `can Condition` cannot satisfy `can raise Invalid-Port`,
-    // and raising an undeclared `Other-Err` cannot satisfy `can raise Invalid-Port`.
+    // Reverse subsumption must be rejected statically: `can Condition` cannot satisfy `can raise :invalid-port`,
+    // and raising an undeclared `:other-err` cannot satisfy `can raise :invalid-port`.
     let narrow_rejects_broad = r#"
 broad :: (Int -> Int can Condition) = n -> raise n
-narrow :: (Int -> Int can raise Invalid-Port) = n -> broad n
+narrow :: (Int -> Int can raise :invalid-port) = n -> broad n
 narrow
 "#;
     assert!(
         typecheck_with_prelude(Source::source(narrow_rejects_broad)).is_err(),
-        "broad `can Condition` must NOT satisfy narrow `can raise Invalid-Port`"
+        "broad `can Condition` must NOT satisfy narrow `can raise :invalid-port`"
     );
 
     let wrong_cond_rejected = r#"
-only-port :: (Int -> Int can raise Invalid-Port) = n -> raise (Other-Err n)
+only-port :: (Int -> Int can raise :invalid-port) = n -> raise :other-err n
 only-port
 "#;
     assert!(
         typecheck_with_prelude(Source::source(wrong_cond_rejected)).is_err(),
-        "raising `Other-Err` must be rejected by `can raise Invalid-Port`"
+        "raising `:other-err` must be rejected by `can raise :invalid-port`"
     );
 
     let wrong_warn_rejected = r#"
-only-dep :: (Int -> () can warn Deprecated) = n -> warn (Other-Warn n)
+only-dep :: (Int -> () can warn :deprecated) = n -> warn :other-warn n
 only-dep
 "#;
     assert!(
         typecheck_with_prelude(Source::source(wrong_warn_rejected)).is_err(),
-        "warning `Other-Warn` must be rejected by `can warn Deprecated`"
+        "warning `:other-warn` must be rejected by `can warn :deprecated`"
     );
 
     // 3. Static & syntax rejection of removed/invalid legacy patterns.
     for (desc, bad_src) in [
         ("missing `with` in `handle`", "handle (first []) do | raise _ -> 0 end"),
-        ("missing `with` in `restart`", "restart 1 do | Use-Value v -> v end"),
+        ("missing `with` in `restart`", "restart 1 do | :use-value v -> v end"),
+        ("Title-Kebab restart arm name", "restart 1 with do | Use-Value v -> v end"),
         ("lowercase restart arm name", "restart 1 with do | use-value v -> v end"),
         ("bare magic `resume` without `with k`", "effect Ask\nhandle (Ask ()) with do | Ask () -> resume 1 end"),
-        ("stringly-typed `k.restart`", "handle (raise (Bad 1)) with k do | raise Bad _ -> k.restart \"Use-Value\" end"),
-        ("stringly-typed `k.has-restart`", "handle (raise (Bad 1)) with k do | raise Bad _ -> if k.has-restart \"Use-Value\" then 1 else 0 end"),
-        ("bare condition label without `raise`", "handle (raise (Bad 1)) with do | Bad _ -> 0 end"),
+        ("stringly-typed `k.restart`", "handle (raise :bad 1) with k do | raise :bad _ -> k.restart \"use-value\" () end"),
+        ("stringly-typed `k.has-restart`", "handle (raise :bad 1) with k do | raise :bad _ -> if k.has-restart \"use-value\" then 1 else 0 end"),
+        ("bare condition keyword without `raise`", "handle (raise :bad 1) with do | :bad _ -> 0 end"),
+        ("undeclared open Title-Kebab constructor", "Unknown-Tag 1"),
+        ("legacy Title-Kebab raise annotation", "f :: Int -> Int can raise Invalid-Port = n -> n\nf"),
     ] {
         assert!(
             typecheck_with_prelude(Source::source(bad_src)).is_err(),
@@ -2453,17 +2460,17 @@ record Phaser-Rec = { on-raise :: Int, on-restart :: Int }
 
 parse-port = (service, raw-port, env) -> do
     on-restart do
-        | Use-Port replacement -> replacement
+        | :use-port replacement -> replacement
     end
     match parse-int raw-port do
         | Ok n if n >= 1 and n <= 65535 -> n
-        | _ -> raise (Invalid-Port (Port-Err { service, raw = raw-port, env }))
+        | _ -> raise :invalid-port (Port-Err { service, raw = raw-port, env })
     end
 end
 
 parse-line = (line-no, raw) -> do
     on-restart do
-        | Skip-Row -> None
+        | :skip-row -> None
     end
     match str-split ":" raw do
         | [name, raw-port, env] if env == "dev" or env == "prod" -> do
@@ -2471,7 +2478,7 @@ parse-line = (line-no, raw) -> do
             Some (Config-Entry { name = name, port = port, env = env })
         end
         | _ -> do
-            raise (Malformed-Line (Line-Err { line-no = line-no, raw = raw }))
+            raise :malformed-line (Line-Err { line-no = line-no, raw = raw })
             None
         end
     end
@@ -2498,29 +2505,29 @@ sample-lines = [
 
 dev-result = do
     on-raise err do
-        | Invalid-Port (Port-Err { env = "dev", .. }) -> err.restart (Use-Port 3000)
-        | Invalid-Port (Port-Err { env = "prod", .. }) -> err.restart Skip-Row
-        | Malformed-Line (Line-Err { line-no, .. }) if line-no > 1 -> err.restart Skip-Row
-        | Malformed-Line (Line-Err { line-no, raw }) -> Err "invalid header on line ${line-no}: ${raw}"
+        | :invalid-port (Port-Err { env = "dev", .. }) -> err.restart :use-port 3000
+        | :invalid-port (Port-Err { env = "prod", .. }) -> err.restart :skip-row ()
+        | :malformed-line (Line-Err { line-no, .. }) if line-no > 1 -> err.restart :skip-row ()
+        | :malformed-line (Line-Err { line-no, raw }) -> Err "invalid header on line ${line-no}: ${raw}"
     end
     Ok (load-config sample-lines)
 end
 
 strict-result = do
     on-raise do
-        | Invalid-Port (Port-Err { service, raw, env }) ->
+        | :invalid-port (Port-Err { service, raw, env }) ->
             Err "strict mode: ${env} service '${service}' has invalid port '${raw}'"
-        | Malformed-Line (Line-Err { line-no, raw }) ->
+        | :malformed-line (Line-Err { line-no, raw }) ->
             Err "strict mode: malformed syntax on line ${line-no}: '${raw}'"
     end
     Ok (load-config sample-lines)
 end
 
 ; `err.try-restart` returns fallback cleanly when the requested restart
-; (`FUBAR`) is not offered anywhere on the live stack.
+; (`:fubar`) is not offered anywhere on the live stack.
 fubar-fallback = do
     on-raise err do
-        | _ -> err.try-restart FUBAR 777
+        | _ -> err.try-restart :fubar () 777
     end
     parse-port ("svc", "nope", "dev")
 end
@@ -2531,13 +2538,13 @@ stacked = do
         | _ -> w.resume ()
     end
     on-raise err do
-        | Bad-Input _ -> err.try-restart (Use-Value 42) 0
+        | :bad-input _ -> err.try-restart :use-value 42 0
     end
     on-restart do
-        | Use-Value v -> v
+        | :use-value v -> v
     end
-    warn (Deprecated "old")
-    raise (Bad-Input "x")
+    warn :deprecated "old"
+    raise :bad-input "x"
 end
 
 ; `on-effect` for custom algebraic effects.
@@ -2553,7 +2560,7 @@ end
 macro safe-or = [fallback, body] -> quote do
     do
         on-raise err do
-            | _ -> err.try-restart (Use-Value $fallback) $fallback
+            | _ -> err.try-restart :use-value $fallback $fallback
         end
         $body
     end
@@ -2596,25 +2603,25 @@ end
         ])
     );
 
-    // 2. Invoking an unhandled restart (`FUBAR`) via `err.restart` fails cleanly
-    //    with a descriptive `Restart` trace naming `FUBAR`.
+    // 2. Invoking an unhandled restart (`:fubar`) via `err.restart` fails cleanly
+    //    with a descriptive `Restart` trace naming `fubar`.
     let unhandled_fubar = r#"
 do
     on-raise err do
-        | _ -> err.restart FUBAR
+        | _ -> err.restart :fubar ()
     end
     on-restart do
-        | Use-Port replacement -> replacement
+        | :use-port replacement -> replacement
     end
-    raise (Bad-Port 0)
+    raise :bad-port 0
 end
 "#;
     let (cl_fubar, _) = compile_with_prelude_checked(Source::source(unhandled_fubar))
         .expect("unhandled restart call still typechecks");
-    let trace_err = run(cl_fubar).expect_err("invoking unregistered restart FUBAR must fail");
+    let trace_err = run(cl_fubar).expect_err("invoking unregistered restart :fubar must fail");
     assert!(
-        trace_err.to_string().contains("No active restart named `FUBAR`"),
-        "unexpected FUBAR error:\n{}",
+        trace_err.to_string().contains("No active restart named `fubar`"),
+        "unexpected fubar error:\n{}",
         trace_err
     );
 
@@ -2627,7 +2634,7 @@ end
         ),
         (
             "mid-block on-restart",
-            "do\n    x = 1\n    on-restart do | Use-Value v -> v end\n    x\nend",
+            "do\n    x = 1\n    on-restart do | :use-value v -> v end\n    x\nend",
             "must appear at the top of its enclosing",
         ),
         (
@@ -2647,12 +2654,12 @@ end
         ),
         (
             "redundant `raise` inside `on-raise`",
-            "do\n    on-raise do | raise Empty-List -> 0 end\n    first []\nend",
+            "do\n    on-raise do | raise :std/empty-list -> 0 end\n    first []\nend",
             "without repeating `raise`",
         ),
         (
             "redundant `warn` inside `on-warn`",
-            "do\n    on-warn w do | warn _ -> w.resume () end\n    warn (Old 1)\nend",
+            "do\n    on-warn w do | warn _ -> w.resume () end\n    warn :old 1\nend",
             "without repeating `warn`",
         ),
         (
@@ -2758,24 +2765,24 @@ nested-res = scope (outer -> do
     (inner-val, inner-count)
 end)
 
-; (c) `mut` + `on-restart` / `on-raise` / `defer`: pre-raise mutations stick and `Use-Value` recovers
+; (c) `mut` + `on-restart` / `on-raise` / `defer`: pre-raise mutations stick and `:use-value` recovers
 mut steps = []
 restart-res = do
     on-raise err do
-        | Bad-Step n -> do
+        | :bad-step n -> do
             steps := [..steps, "handler"]
-            err.try-restart (Use-Value (n * 10)) (-1)
+            err.try-restart :use-value (n * 10) (-1)
         end
     end
     run-step = x -> do
         on-restart do
-            | Use-Value v -> do
+            | :use-value v -> do
                 steps := [..steps, "restarted"]
                 v
             end
         end
         steps := [..steps, "before-raise"]
-        if x < 0 then raise (Bad-Step x) else x
+        if x < 0 then raise :bad-step x else x
     end
     run-step (-4)
 end
@@ -2787,8 +2794,8 @@ mut p-single :: Port = 80
 mut tag = "http"
 tuple-contract-res = do
     on-raise err do
-        | Contract-Failed (Contract-Fail { contract, .. }) ->
-            err.try-restart (Use-Value (if contract == "Port" then 443 else 1)) (0, "")
+        | :std/contract-failed (Contract-Fail { contract, .. }) ->
+            err.try-restart :use-value (if contract == "Port" then 443 else 1) (0, "")
     end
     (p-single, tag) := (99999, "https")
     (p-single, tag)
@@ -2797,7 +2804,7 @@ end
 mut (p-a :: Port, p-b :: Port) = (80, 443)
 scalar-contract-res = do
     on-raise err do
-        | Contract-Failed _ -> err.try-restart (Use-Value 8080) (0, 0)
+        | :std/contract-failed _ -> err.try-restart :use-value 8080 (0, 0)
     end
     p-a := 0
     (p-a, p-b)
@@ -3051,7 +3058,7 @@ effect Tcp-Close
 effect Clock-Now
 
 effect Net-IO = (Tcp-Open, Tcp-Write, Tcp-Close)
-effect App-IO = (Net-IO, Clock-Now, raise Invalid-Port)
+effect App-IO = (Net-IO, Clock-Now, raise :invalid-port)
 
 record Port-Raw = { raw :: String }
 
@@ -3062,21 +3069,21 @@ net = mod do
 end
 use net.{ make, raw }
 
-parse-port :: String -> Int can raise Invalid-Port = raw-str -> do
+parse-port :: String -> Int can raise :invalid-port = raw-str -> do
     on-restart do
-        | Use-Value fallback -> fallback
-        | Skip               -> -1
+        | :use-value fallback -> fallback
+        | :skip               -> -1
     end
     match parse-int raw-str do
         | Ok n  -> n
-        | Err _ -> raise (Invalid-Port (Port-Raw { raw = raw-str }))
+        | Err _ -> raise :invalid-port (Port-Raw { raw = raw-str })
     end
 end
 
-parse-strict :: String -> Int can raise (Empty-Input, Invalid-Port) = raw-str ->
-    if raw-str == '' then raise (Empty-Input ()) else parse-port raw-str
+parse-strict :: String -> Int can raise (:empty-input, :invalid-port) = raw-str ->
+    if raw-str == '' then raise :empty-input else parse-port raw-str
 
-fetch-port :: String -> Port can (Ask-Config, raise Invalid-Port, Condition, ..e) = key -> do
+fetch-port :: String -> Port can (Ask-Config, raise :invalid-port, Condition, ..e) = key -> do
     raw-str = Ask-Config key
     n = parse-port raw-str
     make n
@@ -3102,13 +3109,13 @@ probe :: String -> Int can App-IO = host -> do
     sock = Tcp-Open host
     _ = Tcp-Write sock
     _ = Tcp-Close sock
-    if host == '' then raise (Invalid-Port host) else 200
+    if host == '' then raise :invalid-port host else 200
 end
 
-; Partial discharge on an alias: handling Clock-Now and Invalid-Port leaves ONLY Net-IO tags.
+; Partial discharge on an alias: handling Clock-Now and :invalid-port leaves ONLY Net-IO tags.
 net-only = host -> do
     on-effect k do | Clock-Now () -> k.resume 0 end
-    on-raise do | Invalid-Port _ -> 400 end
+    on-raise do | :invalid-port _ -> 400 end
     probe host
 end
 
@@ -3130,7 +3137,7 @@ net-only
             && rendered.contains("Tcp-Open")
             && rendered.contains("Tcp-Write")
             && !rendered.contains("Clock-Now")
-            && !rendered.contains("Invalid-Port"),
+            && !rendered.contains(":invalid-port"),
         "expected partial discharge of App-IO to leave only Net-IO tags, got: {}",
         rendered
     );
@@ -3276,7 +3283,7 @@ net-only
     );
     assert!(
         strict_sandbox
-            .check_str("warn (Audit-Note 'ok')\n42")
+            .check_str("warn :audit-note 'ok'\n42")
             .is_ok(),
         "advisory warning must pass strict effects check"
     );

@@ -357,7 +357,7 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
             eprintln!("Condition: {}", eff.format_unhandled());
             eprintln!("Available restarts:");
             for (i, name) in eff.restarts().iter().enumerate() {
-                eprintln!("  [{}] {}", i, name);
+                eprintln!("  [{}] :{}", i, name);
             }
             eprintln!("  [a] abort");
             loop {
@@ -461,14 +461,14 @@ mod tests {
         // Unhandled `warn` auto-resumes with `()` and does not break the session,
         // while unhandled conditions report their structured message + restarts.
         assert_eq!(
-            session.eval("warn (Deprecated \"old\")", &mut out2).unwrap(),
+            session.eval("warn :deprecated \"old\"", &mut out2).unwrap(),
             None
         );
         let err = session
-            .eval("restart (10 / 0) with do | Use-Zero _ -> 0 end", &mut out2)
-            .expect_err("unhandled Zero-Div should format cleanly in REPL");
+            .eval("restart (10 / 0) with do | :use-zero _ -> 0 end", &mut out2)
+            .expect_err("unhandled :std/zero-div should format cleanly in REPL");
         assert!(
-            err.contains("Zero-Div") && err.contains("Use-Zero"),
+            err.contains(":std/zero-div") && err.contains(":use-zero"),
             "unexpected REPL condition error:\n{}",
             err
         );
@@ -480,12 +480,12 @@ mod tests {
         let mut out = Vec::new();
 
         // Define a session binding `fallback = 40` and trigger prelude `first []`
-        // (which signals `Empty-List` offering the `Use-Value` restart).
+        // (which signals `:std/empty-list` offering the `:use-value` restart).
         assert_eq!(session.eval("fallback = 40", &mut out).unwrap(), None);
 
         let recovered = session
             .eval_interactive("first [] + 2", &mut out, |eff, snap| {
-                assert_eq!(eff.restarts(), &["Use-Value".to_string()]);
+                assert_eq!(eff.restarts(), &["use-value".to_string()]);
                 // Simulate the user typing `0 fallback` at the `restart>` prompt.
                 parse_restart_choice("0 fallback", eff.restarts(), snap).unwrap()
             })
@@ -511,7 +511,7 @@ mod tests {
         assert_eq!(session.type_of("count").unwrap(), "[a] -> Int");
         assert_eq!(
             session.type_of("first").unwrap(),
-            "[a] -> a can raise Empty-List"
+            "[a] -> a can raise :std/empty-list"
         );
 
         assert_eq!(session.eval("double = x -> x * 2", &mut out).unwrap(), None);

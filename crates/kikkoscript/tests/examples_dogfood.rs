@@ -27,7 +27,7 @@ use std.json.{parse, stringify, stringify-pretty, get-field, get-in, get-index, 
 raw = "{\"name\":\"Kikko\\nScript\",\"ok\":true,\"count\":42,\"tags\":[\"ml\",\"effects\"],\"nested\":{\"rev\":\"deadbeef\"},\"empty\":null}"
 doc = match parse raw do
     | Ok j  -> j
-    | Err e -> raise (Parse-Fail e)
+    | Err e -> raise :json/parse-fail e
 end
 
 name = get-field "name" doc |> option-and-then as-string |> option-or ""

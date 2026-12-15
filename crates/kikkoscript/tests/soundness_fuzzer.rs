@@ -14,7 +14,7 @@
 //!
 //! Core Progress & Preservation invariant: every generated program accepted by
 //! `typecheck_with_prelude` MUST compile cleanly and evaluate across ALL runtime
-//! inhabitants without EVER hitting `Match-Failure` or a runtime type error.
+//! inhabitants without EVER hitting `:std/match-fail` or a runtime type error.
 
 use kikkoscript::{
     compile_with_prelude, format_source, run, typecheck_with_prelude, Data, Host, Source,
@@ -383,10 +383,10 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
     // Biased adversarial alphabet combining arbitrary Unicode with KikkoScript
     // interpolation, escape, quote, control, and POSIX shell metacharacters.
     let hostile_token = prop_oneof![
-        Just("${raise (Pwned 1)}".to_string()),
+        Just("${raise :pwned 1}".to_string()),
         Just("${= 1 + 2 =}".to_string()),
-        Just("\\${raise (Pwned 2)}".to_string()),
-        Just("\\\\${raise (Pwned 3)}".to_string()),
+        Just("\\${raise :pwned 2}".to_string()),
+        Just("\\\\${raise :pwned 3}".to_string()),
         Just("${".to_string()),
         Just("}".to_string()),
         Just("\"".to_string()),
@@ -981,16 +981,16 @@ fn proptest_mut_destructuring_concurrency_and_effects_soundness() {
                     r#"
 recovered = do
     on-raise err do
-        | Needs-Patch n -> do
+        | :needs-patch n -> do
             total := total + 100
-            err.try-restart (Use-Value (n + 1)) 0
+            err.try-restart :use-value (n + 1) 0
         end
     end
     step = v -> do
         on-restart do
-            | Use-Value fixed -> fixed
+            | :use-value fixed -> fixed
         end
-        raise (Needs-Patch v)
+        raise :needs-patch v
     end
     step 7
 end

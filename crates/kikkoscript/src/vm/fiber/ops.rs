@@ -321,7 +321,10 @@ impl Fiber {
                 "Division by zero".into()
             }),
         );
-        Effect::condition(Data::label("Zero-Div", Data::record(fields)))
+        Effect::condition(Data::tuple(vec![
+            Data::keyword("std/zero-div"),
+            Data::record(fields),
+        ]))
     }
 
     pub(super) fn div(&mut self) -> Result<Tick, Trace> {
@@ -687,10 +690,10 @@ impl Fiber {
         fields.insert("value".into(), unmatched);
         fields.insert("message".into(), Data::string(message));
         self.next();
-        Ok(Tick::Yield(Effect::condition(Data::label(
-            "Match-Fail",
+        Ok(Tick::Yield(Effect::condition(Data::tuple(vec![
+            Data::keyword("std/match-fail"),
             Data::record(fields),
-        ))))
+        ]))))
     }
 
     #[inline]
@@ -909,10 +912,10 @@ impl Fiber {
             fields.insert("record".into(), record);
             fields.insert("message".into(), Data::string(message));
             self.next();
-            Ok(Tick::Yield(Effect::condition(Data::label(
-                "Missing-Field",
+            Ok(Tick::Yield(Effect::condition(Data::tuple(vec![
+                Data::keyword("std/missing-field"),
                 Data::record(fields),
-            ))))
+            ]))))
         }
     }
 

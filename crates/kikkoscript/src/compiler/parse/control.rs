@@ -483,25 +483,8 @@ impl Parser {
                         };
                         let pattern = if head_slice.len() == 1 {
                             Spanned::new(Pattern::Wildcard, head_slice[0].span.clone())
-                        } else if head_slice.len() == 2 {
-                            if let TokenTree::Label(label_name) = &head_slice[1].item {
-                                Spanned::new(
-                                    Pattern::Label(
-                                        label_name.clone(),
-                                        Box::new(Spanned::new(
-                                            Pattern::Wildcard,
-                                            head_slice[1].span.clone(),
-                                        )),
-                                    ),
-                                    head_slice[1].span.clone(),
-                                )
-                            } else {
-                                let pat_ast = self.expr(&head_slice[1..], &mut 0, Prec::None)?;
-                                self.ast_to_pattern(pat_ast)?
-                            }
                         } else {
-                            let pat_ast = self.expr(&head_slice[1..], &mut 0, Prec::None)?;
-                            self.ast_to_pattern(pat_ast)?
+                            self.parse_condition_pattern(&head_slice[1..])?
                         };
                         (kind, pattern)
                     }
@@ -630,7 +613,41 @@ impl Parser {
         ))
     }
 
-    /// Parses `raise <expr>` or `warn <expr>` condition signaling expressions.
+    /// Parses a condition/warning arm pattern:
+    /// - `:tag` -> `(:tag, _)`
+    /// - `:tag pat` -> `(:tag, pat)`
+    /// - any other pattern (`_`, `err`, `(:tag, pat) as whole`, ...) -> parsed normally.
+    fn parse_condition_pattern(
+        &mut self,
+        pat_slice: &[Spanned<TokenTree>],
+    ) -> Result<Spanned<Pattern<SharedSymbol>>, Syntax> {
+        if let TokenTree::Lit(Lit::Keyword(tag)) = &pat_slice[0].item {
+            let tag_span = pat_slice[0].span.clone();
+            let tag_pat = Spanned::new(Pattern::Lit(Lit::Keyword(tag.clone())), tag_span.clone());
+            if pat_slice.len() == 1 {
+                let wild = Spanned::new(Pattern::Wildcard, tag_span.clone());
+                return Ok(Spanned::new(Pattern::Tuple(vec![tag_pat, wild]), tag_span));
+            }
+            let mut idx = 0;
+            let payload_ast = self.expr(&pat_slice[1..], &mut idx, Prec::None)?;
+            if idx < pat_slice.len() - 1 {
+                return Err(Syntax::error(
+                    "Unexpected trailing token in condition pattern",
+                    &pat_slice[1 + idx].span,
+                ));
+            }
+            let payload_pat = self.ast_to_pattern(payload_ast)?;
+            let full_span = Span::combine(&tag_span, &payload_pat.span);
+            return Ok(Spanned::new(
+                Pattern::Tuple(vec![tag_pat, payload_pat]),
+                full_span,
+            ));
+        }
+        let pat_ast = self.expr(pat_slice, &mut 0, Prec::None)?;
+        self.ast_to_pattern(pat_ast)
+    }
+
+    /// Parses `raise :tag [payload]` / `raise <expr>` or `warn :tag [payload]` / `warn <expr>`.
     pub(super) fn parse_raise(
         &mut self,
         trees: &[Spanned<TokenTree>],
@@ -646,7 +663,37 @@ impl Parser {
                 &kw_span,
             ));
         }
-        let expr = self.expr(trees, trees_idx, Prec::Lambda)?;
+        let expr = if let TokenTree::Lit(Lit::Keyword(tag)) = &trees[*trees_idx].item {
+            let tag_span = trees[*trees_idx].span.clone();
+            let tag_ast = Spanned::new(
+                AST::Base(Base::Lit(Lit::Keyword(tag.clone()))),
+                tag_span.clone(),
+            );
+            *trees_idx += 1;
+            let has_payload = trees.get(*trees_idx).is_some_and(|next| match &next.item {
+                TokenTree::Lit(_)
+                | TokenTree::Label(_)
+                | TokenTree::Form(_)
+                | TokenTree::List(_)
+                | TokenTree::Brace(_)
+                | TokenTree::Set(_)
+                | TokenTree::Block(_) => true,
+                TokenTree::Iden(s) => {
+                    !matches!(s.as_str(), "then" | "else" | "and" | "or" | "with" | "as")
+                }
+                TokenTree::Op(op) => op == "-" || op == ".",
+            });
+            if has_payload {
+                let payload = self.expr(trees, trees_idx, Prec::Lambda)?;
+                let tuple_span = Span::combine(&tag_span, &payload.span);
+                Spanned::new(AST::Base(Base::Tuple(vec![tag_ast, payload])), tuple_span)
+            } else {
+                let unit = Spanned::new(AST::Base(Base::Lit(Lit::Unit)), tag_span.clone());
+                Spanned::new(AST::Base(Base::Tuple(vec![tag_ast, unit])), tag_span)
+            }
+        } else {
+            self.expr(trees, trees_idx, Prec::Lambda)?
+        };
         let span = Span::combine(&kw_span, &expr.span);
         let node = if is_warning {
             AST::Base(Base::Warn(Box::new(expr)))
@@ -967,30 +1014,14 @@ impl Parser {
                 if matches!(&pat_slice[0].item, TokenTree::Iden(s) if s == redundant_kw) {
                     return Err(Syntax::error(
                         &format!(
-                            "Inside `{}`, match the condition pattern directly without repeating `{}` (e.g. `| Empty-List -> ...`)",
+                            "Inside `{}`, match the condition pattern directly without repeating `{}` (e.g. `| :std/empty-list -> ...`)",
                             form_name, redundant_kw
                         ),
                         &pat_slice[0].span,
                     ));
                 }
 
-                let pattern = if pat_slice.len() == 1 {
-                    if let TokenTree::Label(label_name) = &pat_slice[0].item {
-                        Spanned::new(
-                            Pattern::Label(
-                                label_name.clone(),
-                                Box::new(Spanned::new(Pattern::Wildcard, pat_slice[0].span.clone())),
-                            ),
-                            pat_slice[0].span.clone(),
-                        )
-                    } else {
-                        let pat_ast = self.expr(pat_slice, &mut 0, Prec::None)?;
-                        self.ast_to_pattern(pat_ast)?
-                    }
-                } else {
-                    let pat_ast = self.expr(pat_slice, &mut 0, Prec::None)?;
-                    self.ast_to_pattern(pat_ast)?
-                };
+                let pattern = self.parse_condition_pattern(pat_slice)?;
 
                 let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
                 arms.push(HandleArm {
@@ -1062,11 +1093,11 @@ impl Parser {
                 }
 
                 let name = match &lhs[0].item {
-                    TokenTree::Label(s) => s.clone(),
+                    TokenTree::Lit(Lit::Keyword(s)) => s.clone(),
                     other => {
                         return Err(Syntax::error(
                             &format!(
-                                "Restart names must use capitalized Title-Kebab labels (e.g. `Use-Value`, `Skip`), found {}",
+                                "Restart names must be `:keyword` literals (e.g. `:use-value`, `:skip`), found {}",
                                 other
                             ),
                             &lhs[0].span,

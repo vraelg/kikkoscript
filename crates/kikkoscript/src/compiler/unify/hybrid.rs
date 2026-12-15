@@ -1853,7 +1853,7 @@ impl Unifier {
                 if let Some(payload_exp) = fields.get(tag) {
                     self.check_subtype(&Ty::Unit, payload_exp, &expr.span)
                 } else if tail.is_some() {
-                    let actual = self.infer_open_tag_expr(expr, eff)?;
+                    let actual = self.infer(expr, eff)?;
                     self.check_subtype(&actual, &exp, &expr.span)
                 } else {
                     Err(Syntax::error(
@@ -1876,7 +1876,7 @@ impl Unifier {
                 if let Some(payload_exp) = fields.get(tag) {
                     self.check_expr(arg, payload_exp, eff)
                 } else if tail.is_some() {
-                    let actual = self.infer_open_tag_expr(expr, eff)?;
+                    let actual = self.infer(expr, eff)?;
                     self.check_subtype(&actual, &exp, &expr.span)
                 } else {
                     Err(Syntax::error(

@@ -456,20 +456,26 @@ pub fn extract_kk_doc_comment_tests(source: &str) -> Vec<DocTest> {
 /// Formats a rich failure message for unhandled conditions (rendering
 /// structured `actual` / `expected` diffs for `Assertion-Failed`).
 pub fn format_condition_failure(effect: &RaisedEffect) -> String {
-    if let Some(Data::Label(lbl)) = effect.data() {
-        let (tag, inner) = lbl.as_ref();
-        if tag == "Assertion-Failed" {
-            if let Data::Record(fields) = inner {
-                let msg = fields
-                    .get("message")
-                    .map(|d| d.to_string())
-                    .unwrap_or_else(|| "Assertion failed".to_string());
-                if let (Some(actual), Some(expected)) =
-                    (fields.get("actual"), fields.get("expected"))
-                {
-                    return format!("{}\n    actual:   {}\n    expected: {}", msg, actual, expected);
+    if let Some(Data::Tuple(elems)) = effect.data() {
+        if elems.len() == 2 {
+            if let Data::Keyword(tag) = &elems[0] {
+                if tag.as_str() == "std/assertion-failed" {
+                    if let Data::Record(fields) = &elems[1] {
+                        let msg = fields
+                            .get("message")
+                            .map(|d| d.to_string())
+                            .unwrap_or_else(|| "Assertion failed".to_string());
+                        if let (Some(actual), Some(expected)) =
+                            (fields.get("actual"), fields.get("expected"))
+                        {
+                            return format!(
+                                "{}\n    actual:   {}\n    expected: {}",
+                                msg, actual, expected
+                            );
+                        }
+                        return msg;
+                    }
                 }
-                return msg;
             }
         }
     }

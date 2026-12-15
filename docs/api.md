@@ -14,48 +14,47 @@ kk test docs/api.md
 
 ## 1. Built-In Conditions & Standard Restarts
 
-Built-in conditions are signaled with `raise` and tracked in function effect
-rows (`can raise Empty-List`, `can Condition`). Handle them flat at the top of
-any `do ... end` block via `on-raise [err] do ... end`, and hover or
-autocomplete them directly via `kk lsp`.
+Built-in conditions are signaled with `raise :ns/name payload` (backing first-class
+`(:tag, payload)` pairs) and tracked in function effect rows (`can raise :std/empty-list`,
+`can Condition`). Handle them flat at the top of any `do ... end` block via
+`on-raise [err] do ... end`, and hover or autocomplete them directly via `kk lsp`.
 
-| Label | Payload Shape | Raised By | Offered Restarts |
+| Tag | Payload Shape | Raised By | Offered Restarts |
 |---|---|---|---|
-| `Contract-Failed` | `Contract-Fail { contract :: String, value :: a }` | Any `where` boundary contract failure | `Use-Value` |
-| `Empty-List` | `Op-Cond { op :: String, message :: String }` | `first []`, `rest []` | `Use-Value` |
-| `Index-Out-Of-Bounds` | `Index-Cond { index :: Int, message :: String }` (or `{ op :: String, index :: Int, message :: String }` in byte/f64 builtins) | `nth`, `bytes-set`, `f64-set` | `Use-Value` (`nth`) |
-| `Unwrap-None` | `Cond-Msg { message :: String }` | `unwrap None`, `option-unwrap None` | `Use-Value` |
-| `Unwrap-Err` | `Unwrap-Err-Cond { error :: e, message :: String }` | `unwrap (Err reason)`, `ok-unwrap (Err reason)` | `Use-Value` |
-| `Assertion-Failed` | `Cond-Msg { message :: String }` or `Assert-Eq-Cond { actual :: a, expected :: a, message :: String }` | `assert`, `assert-eq`, `assert-raises` | `Continue` |
-| `Zero-Div` | `{ op :: String, message :: String }` | `/ 0`, `% 0`, `rat n 0`, `u64-div`/`u64-rem` by `0` | — |
-| `Arithmetic-Overflow` | `{ op :: String, message :: String }` | `rat-num`, `rat-den` outside signed 64-bit `Int` | — |
-| `Invalid-Float` | `{ op :: String, message :: String }` | `floor`, `ceil`, `round`, `float-to-int` on NaN/Inf/out-of-range | — |
-| `Invalid-Byte` | `{ op :: String, message :: String }` | `bytes-from-list`, `bytes-set`, `bytes-push` outside `0..=255` | — |
-| `Invalid-Range` | `{ op :: String, message :: String }` | `bytes-write-u32-be` outside `0..=4294967295` | — |
-| `Invalid-Length` | `{ op :: String, message :: String }` | `f64-zeros` on negative or oversized length | — |
-| `Length-Mismatch` | `{ op :: String, message :: String }` | `bytes-xor`, `f64-dot`, `f64-add` on unequal lengths | — |
-| `Match-Fail` | `{ message :: String }` | Refutable pattern mismatch at runtime | — |
-| `Missing-Field` | `{ field :: String, message :: String }` | Dynamic record field miss | — |
-| `Grammar-Error` | `{ op :: String, message :: String }` | `grammar-parse*` missing rule or recursion limit | — |
-| `Grammar-Left-Recursion` | `{ op :: String, message :: String }` | `grammar-parse*` left-recursive rule cycle | — |
-| `Scope-Deadlock` | `Cond-Msg { message :: String }` | `std.concurrency.scope` circular `await` or empty-queue stall | — |
-| `Scope-Aborted` | `Cond-Msg { message :: String }` | `std.concurrency.scope` sibling abort propagation | — |
-| `Scope-Error` | `Cond-Msg { message :: String }` | `std.concurrency` invalid task handle or scope misuse | — |
-| `Task-Cancelled` | `()` | Awaiting a cancelled task or dual-cancelled `race` | — |
-| `Queue-Closed` | `Cond-Msg { message :: String }` | `q.send` on a closed bounded queue | — |
+| `:std/contract-failed` | `Contract-Fail { contract :: String, value :: a }` | Any `where` boundary contract failure | `:use-value` |
+| `:std/empty-list` | `Op-Cond { op :: String, message :: String }` | `first []`, `rest []` | `:use-value` |
+| `:std/index-out-of-bounds` | `Index-Cond { index :: Int, message :: String }` (or `{ op :: String, message :: String }` in byte/f64 builtins) | `nth`, `bytes-set`, `f64-set` | `:use-value` (`nth`) |
+| `:std/unwrap-none` | `Cond-Msg { message :: String }` | `unwrap None`, `option-unwrap None` | `:use-value` |
+| `:std/unwrap-err` | `Unwrap-Err-Cond { error :: e, message :: String }` | `unwrap (Err reason)`, `ok-unwrap (Err reason)` | `:use-value` |
+| `:std/assertion-failed` | `Cond-Msg { message :: String }` or `Assert-Eq-Cond { actual :: a, expected :: a, message :: String }` | `assert`, `assert-eq`, `assert-raises` | `:continue` |
+| `:std/zero-div` | `{ op :: String, message :: String }` | `/ 0`, `% 0`, `rat n 0`, `u64-div`/`u64-rem` by `0` | — |
+| `:std/arithmetic-overflow` | `{ op :: String, message :: String }` | `rat-num`, `rat-den` outside signed 64-bit `Int` | — |
+| `:std/invalid-float` | `{ op :: String, message :: String }` | `floor`, `ceil`, `round`, `float-to-int` on NaN/Inf/out-of-range | — |
+| `:std/invalid-byte` | `{ op :: String, message :: String }` | `bytes-from-list`, `bytes-set`, `bytes-push` outside `0..=255` | — |
+| `:std/invalid-range` | `{ op :: String, message :: String }` | `bytes-write-u32-be` outside `0..=4294967295` | — |
+| `:std/invalid-length` | `{ op :: String, message :: String }` | `f64-zeros` on negative or oversized length | — |
+| `:std/length-mismatch` | `{ op :: String, message :: String }` | `bytes-xor`, `f64-dot`, `f64-add` on unequal lengths | — |
+| `:std/match-fail` | `{ message :: String }` | Refutable pattern mismatch at runtime | — |
+| `:std/missing-field` | `{ field :: String, message :: String }` | Dynamic record field miss | — |
+| `:std/grammar-error` | `{ op :: String, message :: String }` | `grammar-parse*` missing rule or recursion limit | — |
+| `:std/grammar-left-recursion` | `{ op :: String, message :: String }` | `grammar-parse*` left-recursive rule cycle | — |
+| `:std/scope-deadlock` | `Cond-Msg { message :: String }` | `std.concurrency.scope` circular `await` or empty-queue stall | — |
+| `:std/scope-aborted` | `Cond-Msg { message :: String }` | `std.concurrency.scope` sibling abort propagation | — |
+| `:std/task-cancelled` | `()` | Awaiting a cancelled task or dual-cancelled `race` | — |
+| `:std/queue-closed` | `Cond-Msg { message :: String }` | `q.send` on a closed bounded queue | — |
 
 **Standard Restart Conventions**:
-- `Use-Value replacement` — substitutes `replacement` at the signaling site without unwinding.
-- `Skip` — nullary convention for skipping a bad element in batch parsers.
-- `Continue` — nullary convention offered by `assert` and `assert-eq`.
+- `:use-value replacement` — substitutes `replacement` at the signaling site without unwinding (`err.restart :use-value v`).
+- `:skip ()` — convention for skipping a bad element in batch parsers (`err.restart :skip ()`).
+- `:continue ()` — convention offered by `assert` and `assert-eq` (`err.restart :continue ()`).
 
 ```kk
 type Port = Int where n -> n >= 1 and n <= 65535
 
 recovered = do
     on-raise err do
-        | Contract-Failed (Contract-Fail { contract, .. }) ->
-            err.try-restart (Use-Value (if contract == 'Port' then 8080 else 1)) 0
+        | :std/contract-failed (Contract-Fail { contract, .. }) ->
+            err.try-restart :use-value (if contract == 'Port' then 8080 else 1) 0
     end
     p :: Port = 99999
     p
@@ -90,9 +89,9 @@ plug straight into `|>` pipelines:
 | `is-empty` | `[a] -> Bool` |
 | `count` | `[a] -> Int` |
 | `reverse` / `list-reverse` | `[a] -> [a]` (O(N)) |
-| `first` | `[a] -> a can raise Empty-List` (offers `Use-Value`) |
-| `rest` | `[a] -> [a] can raise Empty-List` (offers `Use-Value`) |
-| `nth` | `Int -> [a] -> a can raise Index-Out-Of-Bounds` (offers `Use-Value`) |
+| `first` | `[a] -> a can raise :std/empty-list` (offers `:use-value`) |
+| `rest` | `[a] -> [a] can raise :std/empty-list` (offers `:use-value`) |
+| `nth` | `Int -> [a] -> a can raise :std/index-out-of-bounds` (offers `:use-value`) |
 | `map` | `(a -> b can e) -> [a] -> [b] can e` |
 | `filter` / `remove` | `(a -> Bool can e) -> [a] -> [a] can e` |
 | `keep` | `(a -> Option b can e) -> [a] -> [b] can e` |
@@ -119,7 +118,7 @@ assert-eq (xs, sum xs, list-sort [3, 1, 2]) ([10, 30, 50], 90, [1, 2, 3])
 
 - **Predicates**: `is-some`, `is-none`, `is-ok`, `is-err`.
 - **Unwrapping (pure HM)**: `option-or fallback opt`, `ok-or fallback res`, `option-unwrap opt` (raises `Unwrap-None`), `ok-unwrap res` (raises `Unwrap-Err`).
-- **Unwrapping (polymorphic `[&]`)**: `unwrap-or fallback val` (accepts `Option a` or `Result a e`), `unwrap val` (narrows statically to `can raise Unwrap-None` for `Option a` and `can raise Unwrap-Err` for `Result a e`, offering `Use-Value`).
+- **Unwrapping (polymorphic `[&]`)**: `unwrap-or fallback val` (accepts `Option a` or `Result a e`), `unwrap val` (narrows statically to `can raise :std/unwrap-none` for `Option a` and `can raise :std/unwrap-err` for `Result a e`, offering `:use-value`).
 - **Mapping & chaining**: `map-option f opt`, `option-and-then f opt`, `map-ok f res`, `result-and-then f res`.
 
 ```kk

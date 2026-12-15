@@ -370,148 +370,148 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
 /// completion. Entries are `(name, kind, payload_sig, doc_summary)`.
 const BUILTIN_CONDITION_DOCS: &[(&str, CompletionKind, &str, &str)] = &[
     (
-        "Contract-Failed",
+        ":std/contract-failed",
         CompletionKind::Condition,
-        "Contract-Failed (Contract-Fail { contract :: String, value :: a })",
-        "Raised when a `where` boundary contract fails. Offers restart `Use-Value`.",
+        ":std/contract-failed (Contract-Fail { contract :: String, value :: a })",
+        "Raised when a `where` boundary contract fails. Offers restart `:use-value`.",
     ),
     (
-        "Empty-List",
+        ":std/empty-list",
         CompletionKind::Condition,
-        "Empty-List (Op-Cond { op :: String, message :: String })",
-        "Raised by `first` or `rest` on an empty list `[]`. Offers restart `Use-Value`.",
+        ":std/empty-list (Op-Cond { op :: String, message :: String })",
+        "Raised by `first` or `rest` on an empty list `[]`. Offers restart `:use-value`.",
     ),
     (
-        "Index-Out-Of-Bounds",
+        ":std/index-out-of-bounds",
         CompletionKind::Condition,
-        "Index-Out-Of-Bounds (Index-Cond { op :: String, index :: Int, message :: String })",
-        "Raised by `nth`, `bytes-set`, or `f64-set` when an index is out of bounds. `nth` offers restart `Use-Value`.",
+        ":std/index-out-of-bounds (Index-Cond { index :: Int, message :: String })",
+        "Raised by `nth`, `bytes-set`, or `f64-set` when an index is out of bounds. `nth` offers restart `:use-value`.",
     ),
     (
-        "Unwrap-None",
+        ":std/unwrap-none",
         CompletionKind::Condition,
-        "Unwrap-None (Op-Cond { op :: String, message :: String })",
-        "Raised by `unwrap None`. Offers restart `Use-Value`.",
+        ":std/unwrap-none (Cond-Msg { message :: String })",
+        "Raised by `unwrap None`. Offers restart `:use-value`.",
     ),
     (
-        "Unwrap-Err",
+        ":std/unwrap-err",
         CompletionKind::Condition,
-        "Unwrap-Err (Unwrap-Err-Cond { op :: String, reason :: e, message :: String })",
-        "Raised by `unwrap (Err reason)`. Offers restart `Use-Value`.",
+        ":std/unwrap-err (Unwrap-Err-Cond { error :: e, message :: String })",
+        "Raised by `unwrap (Err reason)`. Offers restart `:use-value`.",
     ),
     (
-        "Assertion-Failed",
+        ":std/assertion-failed",
         CompletionKind::Condition,
-        "Assertion-Failed (Cond-Msg { message :: String } | Assert-Eq-Cond { message :: String, actual :: a, expected :: b })",
-        "Raised by `assert`, `assert-eq`, or `assert-raises` on test failure.",
+        ":std/assertion-failed (Cond-Msg { message :: String } | Assert-Eq-Cond { message :: String, actual :: a, expected :: b })",
+        "Raised by `assert`, `assert-eq`, or `assert-raises` on test failure. Offers restart `:continue`.",
     ),
     (
-        "Zero-Div",
+        ":std/zero-div",
         CompletionKind::Condition,
-        "Zero-Div { op :: String, message :: String }",
+        ":std/zero-div { op :: String, message :: String }",
         "Raised on division or remainder by zero, or `rat n 0`.",
     ),
     (
-        "Arithmetic-Overflow",
+        ":std/arithmetic-overflow",
         CompletionKind::Condition,
-        "Arithmetic-Overflow { op :: String, message :: String }",
+        ":std/arithmetic-overflow { op :: String, message :: String }",
         "Raised when exact `Rat` numerator or denominator exceeds signed 64-bit `Int` range.",
     ),
     (
-        "Invalid-Float",
+        ":std/invalid-float",
         CompletionKind::Condition,
-        "Invalid-Float { op :: String, message :: String }",
+        ":std/invalid-float { op :: String, message :: String }",
         "Raised by `floor`, `ceil`, `round`, or `float-to-int` on NaN, Infinity, or out-of-range floats.",
     ),
     (
-        "Invalid-Byte",
+        ":std/invalid-byte",
         CompletionKind::Condition,
-        "Invalid-Byte { op :: String, message :: String }",
+        ":std/invalid-byte { op :: String, message :: String }",
         "Raised by `bytes-from-list`, `bytes-set`, or `bytes-push` for integers outside `0..=255`.",
     ),
     (
-        "Invalid-Range",
+        ":std/invalid-range",
         CompletionKind::Condition,
-        "Invalid-Range { op :: String, message :: String }",
+        ":std/invalid-range { op :: String, message :: String }",
         "Raised by `bytes-write-u32-be` when an integer is outside `0..=4294967295`.",
     ),
     (
-        "Invalid-Length",
+        ":std/invalid-length",
         CompletionKind::Condition,
-        "Invalid-Length { op :: String, message :: String }",
+        ":std/invalid-length { op :: String, message :: String }",
         "Raised by `f64-zeros` on negative or oversized length.",
     ),
     (
-        "Length-Mismatch",
+        ":std/length-mismatch",
         CompletionKind::Condition,
-        "Length-Mismatch { op :: String, message :: String }",
+        ":std/length-mismatch { op :: String, message :: String }",
         "Raised by `bytes-xor`, `f64-dot`, or `f64-add` when operand lengths differ.",
     ),
     (
-        "Match-Fail",
+        ":std/match-fail",
         CompletionKind::Condition,
-        "Match-Fail { message :: String }",
+        ":std/match-fail { message :: String }",
         "Raised when a refutable pattern match fails at runtime.",
     ),
     (
-        "Missing-Field",
+        ":std/missing-field",
         CompletionKind::Condition,
-        "Missing-Field { field :: String, message :: String }",
+        ":std/missing-field { field :: String, message :: String }",
         "Raised when a record projection encounters a missing field at runtime.",
     ),
     (
-        "Grammar-Error",
+        ":std/grammar-error",
         CompletionKind::Condition,
-        "Grammar-Error { op :: String, message :: String }",
+        ":std/grammar-error { op :: String, message :: String }",
         "Raised by `grammar-parse*` on a missing rule name or exceeded rule recursion depth.",
     ),
     (
-        "Grammar-Left-Recursion",
+        ":std/grammar-left-recursion",
         CompletionKind::Condition,
-        "Grammar-Left-Recursion { op :: String, message :: String }",
+        ":std/grammar-left-recursion { op :: String, message :: String }",
         "Raised by `grammar-parse*` when a grammar contains a left-recursive rule cycle.",
     ),
     (
-        "Scope-Deadlock",
+        ":std/scope-deadlock",
         CompletionKind::Condition,
-        "Scope-Deadlock (Cond-Msg { message :: String })",
+        ":std/scope-deadlock (Cond-Msg { message :: String })",
         "Raised by `std.concurrency.scope` when all runnable tasks are blocked on mutual `await` or empty queues.",
     ),
     (
-        "Scope-Aborted",
+        ":std/scope-aborted",
         CompletionKind::Condition,
-        "Scope-Aborted (Cond-Msg { message :: String })",
+        ":std/scope-aborted (Cond-Msg { message :: String })",
         "Raised inside `std.concurrency.scope` when a sibling task aborts.",
     ),
     (
-        "Scope-Error",
+        ":std/task-cancelled",
         CompletionKind::Condition,
-        "Scope-Error (Cond-Msg { message :: String })",
-        "Raised by `std.concurrency` on invalid task handle or scope misuse.",
-    ),
-    (
-        "Task-Cancelled",
-        CompletionKind::Condition,
-        "Task-Cancelled ()",
+        ":std/task-cancelled ()",
         "Raised when awaiting a cancelled task or when all branches of `race` are cancelled.",
     ),
     (
-        "Queue-Closed",
+        ":std/queue-closed",
         CompletionKind::Condition,
-        "Queue-Closed (Cond-Msg { message :: String })",
+        ":std/queue-closed (Cond-Msg { message :: String })",
         "Raised when calling `q.send` on a closed `std.concurrency.make-queue`.",
     ),
     (
-        "Use-Value",
+        ":use-value",
         CompletionKind::Restart,
-        "Use-Value replacement",
-        "Standard nominal restart offered by `where` contracts, `first`, `rest`, `nth`, and `unwrap` to substitute a recovery value without unwinding.",
+        ":use-value replacement",
+        "Standard keyword restart offered by `where` contracts, `first`, `rest`, `nth`, and `unwrap` to substitute a recovery value without unwinding.",
     ),
     (
-        "Skip",
+        ":skip",
         CompletionKind::Restart,
-        "Skip",
-        "Standard nullary nominal restart convention to skip a failing item and continue.",
+        ":skip ()",
+        "Standard keyword restart convention to skip a failing item and continue.",
+    ),
+    (
+        ":continue",
+        CompletionKind::Restart,
+        ":continue ()",
+        "Standard keyword restart offered by `assert` and `assert-eq` to continue past a failing check.",
     ),
 ];
 
@@ -2096,6 +2096,17 @@ fn collect_pattern_hovers(
             );
             collect_type_expr_refs(ty_expr, user_source, index, hovers, definitions);
         }
+        Pattern::Lit(crate::common::lit::Lit::Keyword(kw)) => {
+            if is_user_span(&pat.span, user_source) {
+                let full = format!(":{}", kw);
+                if let Some(doc) = builtin_condition_hover(&full) {
+                    hovers.push(HoverEntry {
+                        range: span_to_text_range(&pat.span),
+                        contents: doc,
+                    });
+                }
+            }
+        }
         Pattern::Label(label_name, inner) => {
             if is_user_span(&pat.span, user_source) {
                 if let Some(doc) = builtin_condition_hover(label_name) {
@@ -2661,6 +2672,17 @@ fn collect_hovers_and_refs(
             Base::Label(_, label_name) => {
                 if is_user_span(&node.span, user_source) {
                     if let Some(doc) = builtin_condition_hover(label_name) {
+                        hovers.push(HoverEntry {
+                            range: span_to_text_range(&node.span),
+                            contents: doc,
+                        });
+                    }
+                }
+            }
+            Base::Lit(crate::common::lit::Lit::Keyword(kw)) => {
+                if is_user_span(&node.span, user_source) {
+                    let full = format!(":{}", kw);
+                    if let Some(doc) = builtin_condition_hover(&full) {
                         hovers.push(HoverEntry {
                             range: span_to_text_range(&node.span),
                             contents: doc,

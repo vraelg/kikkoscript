@@ -219,9 +219,9 @@ fn host_sandbox_typed_effects_kebab_records_and_restarts() {
                 Ok(ResumeSignal::Value(Data::Unit))
             })
             .on_condition(|eff| {
-                if eff.restarts().iter().any(|r| r == "Use-Value") {
+                if eff.restarts().iter().any(|r| r == "use-value") {
                     Some(Ok(ResumeSignal::InvokeRestart(
-                        "Use-Value".into(),
+                        "use-value".into(),
                         Data::Integer(777),
                     )))
                 } else {
@@ -242,7 +242,7 @@ record Fetch-Req = { pkg-name :: String, max-retries :: Int, extra-tag :: Bool }
 
 Write "booting\n"
 Log (Log-Entry { level = "info", message = "starting-kikko" })
-warn (Deprecated-Flag (Dep-Flag { flag = "old-mode" }))
+warn :deprecated-flag (Dep-Flag { flag = "old-mode" })
 
 ; Nominal record with extra field passed into `Fetch-Pkg` (extra `extra-tag` tolerated by Inject)
 info = Fetch-Pkg (Fetch-Req { pkg-name = "kikko-core", max-retries = 2, extra-tag = True })
@@ -254,7 +254,7 @@ good-file = ok-or "missing" (Read-File "greeting.txt")
 escaped-blocked = is-err (Read-File "../secret.txt")
 abs-blocked = is-err (Read-File "/etc/hostname")
 
-; Unhandled `first []` bubbles out to Rust `.on_condition`, which invokes `use-value 777`
+; Unhandled `first []` bubbles out to Rust `.on_condition`, which invokes `:use-value 777`
 recovered = first []
 
 (
@@ -307,7 +307,7 @@ recovered = first []
         }]
     );
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("Deprecated-Flag"));
+    assert!(warnings[0].contains(":deprecated-flag"));
 
     // 3. Direct typed deserialization (`eval_str_as`, `eval_module_dir_as`) and
     //    `HostError::TypeMismatch`.
@@ -437,7 +437,7 @@ str-replace "x" big big
         ),
         (
             "macro raising unhandled condition",
-            "macro evil = [] -> do\n    raise (Boom 1)\n    Lit 1\nend\nevil\n",
+            "macro evil = [] -> do\n    raise :boom 1\n    Lit 1\nend\nevil\n",
         ),
         (
             "macro heap OOM allocation bomb",
@@ -592,9 +592,9 @@ record Rate-Key = { key :: String }
 env-tag = option-or "dev" (Read-Env "APP_ENV")
 r1 = Random ()
 r2 = Random ()
-warn (Audit-Note (Audit-Step { step = 1 }))
-recovered = restart (raise (Missing-Rate (Rate-Key { key = "usd" }))) with do
-    | Use-Value v -> v
+warn :audit-note (Audit-Step { step = 1 })
+recovered = restart (raise :missing-rate (Rate-Key { key = "usd" })) with do
+    | :use-value v -> v
 end
 Write (env-tag + ":" + to-string recovered)
 (env-tag, r1, r2, recovered)
@@ -611,9 +611,9 @@ Write (env-tag + ":" + to-string recovered)
             .with_seed(1337)
             .with_io(&mut out)
             .on_condition(|eff| {
-                if eff.restarts().iter().any(|r| r == "Use-Value") {
+                if eff.restarts().iter().any(|r| r == "use-value") {
                     Some(Ok(ResumeSignal::InvokeRestart(
-                        "Use-Value".into(),
+                        "use-value".into(),
                         Data::Integer(99),
                     )))
                 } else {
@@ -935,9 +935,9 @@ build (500, map-empty ())
     let numeric_guards = r#"
 nan-val = sqrt (-1.0)
 clamped-nan = clamp 0.0 1.0 nan-val
-f-rec = handle do floor nan-val end with do | raise Invalid-Float _ -> -1 end
-u32-rec = handle do bytes-write-u32-be (-5) end with do | raise Invalid-Range _ -> bytes-empty () end
-z-rec = handle do f64-zeros (-3) end with do | raise Invalid-Length _ -> f64-zeros 0 end
+f-rec = handle do floor nan-val end with do | raise :std/invalid-float _ -> -1 end
+u32-rec = handle do bytes-write-u32-be (-5) end with do | raise :std/invalid-range _ -> bytes-empty () end
+z-rec = handle do f64-zeros (-3) end with do | raise :std/invalid-length _ -> f64-zeros 0 end
 (clamped-nan != 0.0, f-rec, bytes-len u32-rec, f64-len z-rec)
 "#;
     assert_eq!(
@@ -1314,7 +1314,7 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
     let mut async_host = Host::new();
     let saw_warning = std::sync::Arc::new(AtomicBool::new(false));
     let saw_clone = std::sync::Arc::clone(&saw_warning);
-    let fut = async_host.eval_str_async("warn (Note \"async-seen\")\n42", move |eff| {
+    let fut = async_host.eval_str_async("warn :note \"async-seen\"\n42", move |eff| {
         let is_w = eff.is_warning();
         let flag = std::sync::Arc::clone(&saw_clone);
         async move {
@@ -1414,9 +1414,9 @@ a = bump 10
 SyncTag "sync-1"
 b = AsyncFetch "first"
 c = restart do
-    raise (Need-Fix "bad-input")
+    raise :need-fix "bad-input"
 end with do
-    | Repair v -> v + bump 5
+    | :repair v -> v + bump 5
 end
 d = AsyncFetch "second"
 (a, b, c, d)
@@ -1439,7 +1439,7 @@ d = AsyncFetch "second"
                 .push(format!("{}:{}", seq, eff.name()));
             if eff.is_condition() {
                 Some(Ok(ResumeSignal::InvokeRestart(
-                    "Repair".into(),
+                    "repair".into(),
                     Data::Integer(100),
                 )))
             } else if eff.name() == "AsyncFetch" {
@@ -1478,7 +1478,7 @@ d = AsyncFetch "second"
 effect AsyncLog
 defer (AsyncLog "outer-cleanup")
 defer (AsyncLog "inner-fails")
-raise (Trigger 1)
+raise :trigger 1
 "#;
     let (err, _) = drive_to_ready(defer_host.eval_str_async(defer_script, move |eff| {
         let log_c = Arc::clone(&defer_log_cb);
@@ -1516,7 +1516,7 @@ raise (Trigger 1)
     // 3. Rejecting an advisory `Warning` in `async_handler` tags Trace as `"Warning"`.
     let mut warn_host = Host::new();
     let (warn_res, _) = drive_to_ready(warn_host.eval_str_async(
-        "warn (Deprecated \"old-api\")\n1",
+        "warn :deprecated \"old-api\"\n1",
         |eff| async move {
             if eff.is_warning() {
                 Some(Err("warnings are fatal".into()))
@@ -1799,9 +1799,9 @@ fn learn_x_in_y_minutes_rust_crate_condition_restart_example() {
             .on_effect::<FetchSecret, String, _>(|req| Ok(format!("vault://{}", req.key_name)))
             .on_warning(|_eff| Ok(ResumeSignal::Value(Data::Unit)))
             .on_condition(move |eff| {
-                if !strict_prod && eff.restarts().iter().any(|r| r == "Use-Value") {
+                if !strict_prod && eff.restarts().iter().any(|r| r == "use-value") {
                     Some(Ok(ResumeSignal::InvokeRestart(
-                        "Use-Value".into(),
+                        "use-value".into(),
                         Data::Integer(8080),
                     )))
                 } else {
@@ -1823,7 +1823,7 @@ token = Fetch-Secret (Secret-Req { key-name = "edge-api" })
 Service-Spec { service-name = slugify "Edge-Gateway", listen-port = port, secret-uri = token }
 "#;
 
-    let dev = eval_policy(script, false).expect("dev mode must patch port in place via use-value");
+    let dev = eval_policy(script, false).expect("dev mode must patch port in place via :use-value");
     assert_eq!(
         dev,
         ServiceSpec {
@@ -1835,8 +1835,8 @@ Service-Spec { service-name = slugify "Edge-Gateway", listen-port = port, secret
 
     let prod_err = eval_policy(script, true).expect_err("strict prod mode must abort on bad port");
     assert!(
-        prod_err.to_string().contains("Contract-Failed"),
-        "expected Contract-Failed in strict prod mode, got: {}",
+        prod_err.to_string().contains(":std/contract-failed"),
+        "expected :std/contract-failed in strict prod mode, got: {}",
         prod_err
     );
 }
@@ -1896,7 +1896,7 @@ now  = Clock-Now ()
 t0   = Clock-Monotonic ()
 env  = unwrap-or "none" (Read-Env "APP_ENV")
 file = ok-or "missing" (Read-File "cfg.txt")
-warn (Audit-Note (Audit-Env {{ env = env }}))
+warn :audit-note (Audit-Env {{ env = env }})
 
 ; Interleaved cooperative tasks yielding host effects deterministically
 pair = scope (s -> do
@@ -1921,8 +1921,8 @@ Log-Float nan-val
 
 ; Live condition + host restart invocation
 patched = do
-    on-restart do | Use-Value v -> v end
-    raise (Need-Fix (Fix-Key {{ key = "port" }}))
+    on-restart do | :use-value v -> v end
+    raise :need-fix (Fix-Key {{ key = "port" }})
 end
 
 ; Live TCP UserData handle (`ManagedTcpSocket`) round-tripped inside EffectTrace
@@ -1971,9 +1971,9 @@ t1 = Clock-Monotonic ()
             .on_effect::<LogFloat, (), _>(|_lf| Ok(()))
             .on_warning(|_| Ok(ResumeSignal::Value(Data::Unit)))
             .on_condition(|eff| {
-                if eff.restarts().iter().any(|r| r == "Use-Value") {
+                if eff.restarts().iter().any(|r| r == "use-value") {
                     Some(Ok(ResumeSignal::InvokeRestart(
-                        "Use-Value".into(),
+                        "use-value".into(),
                         Data::Integer(8443),
                     )))
                 } else {
@@ -2062,10 +2062,10 @@ t1 = Clock-Monotonic ()
     // 2e. Kind mismatch (warning vs condition with identical payload)
     let (_, warn_trace) = Host::sandbox(100_000)
         .on_warning(|_| Ok(ResumeSignal::Value(Data::Unit)))
-        .eval_str_recorded("warn (Tag 1)\n()")
+        .eval_str_recorded("warn :tag 1\n()")
         .unwrap();
     let err_kind = bare
-        .replay_str("raise (Tag 1)\n()", &warn_trace)
+        .replay_str("raise :tag 1\n()", &warn_trace)
         .unwrap_err();
     assert!(
         matches!(err_kind, HostError::ReplayDivergence(ref m) if m.contains("diverged")),

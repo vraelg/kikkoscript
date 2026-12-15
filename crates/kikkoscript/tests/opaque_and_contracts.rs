@@ -237,18 +237,18 @@ recovered = handle do
     bad :: Port = 70000
     bad
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, value }) ->
+    | raise :std/contract-failed (Contract-Fail { contract, value }) ->
         if contract == "Port" and value == 70000 then
-            k.restart (Use-Value 443)
+            k.restart :use-value 443
         else
-            k.restart (Use-Value 80)
+            k.restart :use-value 80
 end
 
 recovered-zip = handle do
     ("nope" :: Zip)
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, value }) ->
-        k.restart (Use-Value (contract + ":" + value))
+    | raise :std/contract-failed (Contract-Fail { contract, value }) ->
+        k.restart :use-value (contract + ":" + value)
 end
 
 (p + 1, z, c, rng.hi - rng.lo, recovered, recovered-zip)
@@ -271,17 +271,17 @@ end
         ])
     );
 
-    // Unhandled violation raises Contract-Failed condition.
+    // Unhandled violation raises :std/contract-failed condition.
     let unhandled_code = r#"
 type Code = String where /\h+ \d+ '.'/
 bad :: Code = "abc"
 bad
 "#;
     let err = eval_with_prelude(unhandled_code)
-        .expect_err("violating regex contract without handler must raise Contract-Failed");
+        .expect_err("violating regex contract without handler must raise :std/contract-failed");
     assert!(
-        err.contains("Contract-Failed") && err.contains("Code"),
-        "expected Contract-Failed for Code, got: {}",
+        err.contains(":std/contract-failed") && err.contains("Code"),
+        "expected :std/contract-failed for Code, got: {}",
         err
     );
 }
@@ -314,13 +314,13 @@ chain-neg = handle do
     x :: Port = -5
     x
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Positive" then 1 else 2))
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Positive" then 1 else 2)
 end
 chain-hi = handle do
     x :: Port = 70000
     x
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then 3 else 4))
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" then 3 else 4)
 end
 
 ; 3. `mut` binding reassignment enforces the declared contract
@@ -329,7 +329,7 @@ mut-res = handle do
     p := 99999
     p
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then 8081 else 0))
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" then 8081 else 0)
 end
 
 ; 4. Compound destructuring enforces inline typed contracts
@@ -337,7 +337,7 @@ destruct-res = handle do
     (a :: Port, b :: Positive) = (80, -3)
     a + b
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Positive" then 7 else 0))
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Positive" then 7 else 0)
 end
 
 ; 5. ADT constructor payload (both direct call and first-class `map`)
@@ -345,12 +345,12 @@ ep1 = Endpoint 8080
 ep-bad = handle do
     Endpoint 0
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Positive" then 443 else 0))
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Positive" then 443 else 0)
 end
 ep-mapped = handle do
     map Endpoint [80, 70000]
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then 443 else 0))
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" then 443 else 0)
 end
 
 ep-num = e -> match e do | Endpoint n -> n end
@@ -393,7 +393,7 @@ p = make 8080
 bad-fallback = handle do
     make 99999
 end with do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) ->
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) ->
         if contract == "Port" then make 443 else make 80
 end
 (format-port p, format-port bad-fallback)
@@ -430,7 +430,7 @@ recovered = handle do
     bad :: Port = 0
     bad
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then net.default-port else 1))
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" then net.default-port else 1)
 end
 recovered
 "#;
@@ -532,7 +532,7 @@ handle do
     bad :: Port = 70000
     bad
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then 443 else 0))
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" then 443 else 0)
 end
 "#,
         )
@@ -611,7 +611,7 @@ use-port = (p :: Port) -> p + 1
 recovered = handle do
     use-port 70000
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value (if contract == "Port" then 443 else 0))
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value (if contract == "Port" then 443 else 0)
 end
 z :: Zip = "94107"
 (use-port 8080, recovered, z)

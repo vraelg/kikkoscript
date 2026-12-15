@@ -197,7 +197,10 @@ pub enum Builtin {
     /// Returns the optional namespace prefix of a `:keyword` atom as `Option String`
     /// (`keyword-ns :db/host` -> `Some "db"`, `keyword-ns :host` -> `None`).
     KeywordNs,
-    /// Internal curried helper backing `err.try-restart <Label> <fallback>` on
+    /// Internal curried helper backing `err.restart :name payload` on
+    /// handler capability records (pre-bound with invoker handle).
+    InvokeRestart,
+    /// Internal curried helper backing `err.try-restart :name payload fallback` on
     /// handler capability records (pre-bound with invoker + restart checker).
     TryRestart,
     /// Internal curried helper backing record rest-capture patterns (`{ a, ..rest }`):
@@ -496,6 +499,7 @@ impl Builtin {
             Builtin::IsKeyword => "is-keyword",
             Builtin::KeywordName => "keyword-name",
             Builtin::KeywordNs => "keyword-ns",
+            Builtin::InvokeRestart => "restart",
             Builtin::TryRestart => "try-restart",
             Builtin::RecordRest => "record-rest",
         }
@@ -505,13 +509,15 @@ impl Builtin {
     #[inline]
     pub const fn arity(self) -> usize {
         match self {
+            // Arity 5 (curried)
+            Builtin::TryRestart => 5,
+
             // Arity 4 (curried)
-            Builtin::TryRestart
-            | Builtin::GrammarParseOpts
-            | Builtin::GrammarParseSpansOpts => 4,
+            Builtin::GrammarParseOpts | Builtin::GrammarParseSpansOpts => 4,
 
             // Arity 3 (curried data-last)
-            Builtin::MapAssoc
+            Builtin::InvokeRestart
+            | Builtin::MapAssoc
             | Builtin::StrReplace
             | Builtin::StrSlice
             | Builtin::StrByteSlice

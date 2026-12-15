@@ -157,7 +157,7 @@ fixed-zip = handle do
     bad :: Zip = "abc"
     bad
 end with k do
-    | raise Contract-Failed (Contract-Fail { contract, .. }) -> k.restart (Use-Value contract)
+    | raise :std/contract-failed (Contract-Fail { contract, .. }) -> k.restart :use-value contract
 end
 assert-eq (ok-zip, fixed-zip) ("94107", "Zip")
 ```

@@ -185,13 +185,13 @@ fn build_contract_check_stmt(
         span.clone(),
     );
     let cond_val = Spanned::new(
-        SST::Base(Base::call(
+        SST::Base(Base::Tuple(vec![
             Spanned::new(
-                SST::Base(Base::Label(UniqueSymbol(0), "Contract-Failed".to_string())),
+                SST::Base(Base::Lit(Lit::Keyword("std/contract-failed".to_string()))),
                 span.clone(),
             ),
             payload_rec,
-        )),
+        ])),
         span.clone(),
     );
     let raise_body = Spanned::new(SST::Base(Base::Raise(Box::new(cond_val))), span.clone());
@@ -204,7 +204,7 @@ fn build_contract_check_stmt(
             body: Box::new(raise_body),
             body_scope: Scope::new(),
             arms: vec![RestartArm {
-                name: "Use-Value".to_string(),
+                name: "use-value".to_string(),
                 pattern: Spanned::new(Pattern::Symbol(fixed_sym), span.clone()),
                 body: Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
             }],

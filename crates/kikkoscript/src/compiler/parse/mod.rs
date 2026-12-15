@@ -2048,8 +2048,8 @@ impl Parser {
         *idx += 1;
         match trees.get(*idx) {
             Some(tok) => match &tok.item {
-                TokenTree::Label(label) => {
-                    tags.push(format!("{} {}", kw, label));
+                TokenTree::Lit(Lit::Keyword(kw_tag)) => {
+                    tags.push(format!("{} :{}", kw, kw_tag));
                     let sp = tok.span.clone();
                     *idx += 1;
                     Ok(sp)
@@ -2060,15 +2060,15 @@ impl Parser {
                     let mut j = 0usize;
                     while j < inner.len() {
                         match &inner[j].item {
-                            TokenTree::Label(label) => {
-                                tags.push(format!("{} {}", kw, label));
+                            TokenTree::Lit(Lit::Keyword(kw_tag)) => {
+                                tags.push(format!("{} :{}", kw, kw_tag));
                                 j += 1;
                             }
                             other => {
                                 return Err(Syntax::error(
                                     &format!(
-                                        "Expected a capitalized label inside `{} (...)`, found {}",
-                                        kw, other
+                                        "Expected a `:keyword` condition tag inside `{} (...)` (e.g. `{} (:db/timeout, :net/reset)`), found {}",
+                                        kw, kw, other
                                     ),
                                     &inner[j].span,
                                 ))
@@ -2080,7 +2080,7 @@ impl Parser {
                             } else {
                                 return Err(Syntax::error(
                                     &format!(
-                                        "Expected `,` between labels inside `{} (...)`, found {}",
+                                        "Expected `,` between condition tags inside `{} (...)`, found {}",
                                         kw, inner[j].item
                                     ),
                                     &inner[j].span,
@@ -2092,15 +2092,15 @@ impl Parser {
                 }
                 other => Err(Syntax::error(
                     &format!(
-                        "Expected a capitalized label or `(Label1, Label2)` after `{}`, found {}",
-                        kw, other
+                        "Expected a `:keyword` condition tag or `(:tag1, :tag2)` after `{}` (e.g. `{} :std/empty-list`), found {}",
+                        kw, kw, other
                     ),
                     &tok.span,
                 )),
             },
             None => Err(Syntax::error(
                 &format!(
-                    "Expected a capitalized label after `{}` (e.g. `{} Invalid-Port`)",
+                    "Expected a `:keyword` condition tag after `{}` (e.g. `{} :std/empty-list`)",
                     kw, kw
                 ),
                 &kw_span,

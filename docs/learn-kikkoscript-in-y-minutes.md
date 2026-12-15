@@ -137,7 +137,7 @@ declaration into compiler-checked documentation. Annotated function arrows are
 
 - `A -> B` — takes `A`, returns `B`, and is **strictly pure** (zero effects).
 - `A -> B can Eff` — takes `A`, returns `B`, and may perform `Eff`.
-- `A -> B can (Eff-A, raise Err-B, ..e)` — performs `Eff-A`, may raise `Err-B`, plus any caller effects `e`.
+- `A -> B can (Eff-A, raise :err/bad, ..e)` — performs `Eff-A`, may raise `:err/bad`, plus any caller effects `e`.
 
 ```kk
 ; Declare a nominal record for structured user values
@@ -451,8 +451,8 @@ pick = flag -> if flag then 42 else "oops"
 **Nickel** attaches runtime contracts to data schemas; **Raku** defines refined
 subsets (`subset Port of Int where 1..65535`). KikkoScript's `where` contracts
 work on both `type` aliases and declared `record`s, pair with `opaque type` /
-`opaque record` module sealing, and lower to recoverable `Contract-Failed`
-conditions (carrying `Contract-Fail { contract, value }` with a `Use-Value`
+`opaque record` module sealing, and lower to recoverable `:std/contract-failed`
+conditions (carrying `Contract-Fail { contract, value }` with a `:use-value`
 restart and zero new VM opcodes):
 
 ```kk
@@ -463,7 +463,7 @@ net = mod do
     opaque type Port = Int where n -> n >= 1 and n <= 65535
 
     ; Takes an Int, validates the `where` range contract to produce a sealed Port,
-    ; and may raise `Condition` (`Contract-Failed`) if `n` is out of range.
+    ; and may raise `Condition` (`:std/contract-failed`) if `n` is out of range.
     make :: Int -> Port can Condition
     make = n -> n
 
@@ -482,13 +482,13 @@ record Port-Range = { lo :: Int, hi :: Int } where r -> r.lo <= r.hi
 valid-range = Port-Range { lo = 8000, hi = 9000 }
 assert-eq (valid-range.lo, valid-range.hi) (8000, 9000)
 
-; Ad-hoc regex contracts (`where /.../`) + recoverable `Use-Value` restart
+; Ad-hoc regex contracts (`where /.../`) + recoverable `:use-value` restart
 type Zip = String where /^ \d ** 5 $/
 
 recovered = do
     on-raise err do
-        | Contract-Failed (Contract-Fail { contract, .. }) ->
-            err.restart (Use-Value (if contract == 'Zip' then '00000' else ''))
+        | :std/contract-failed (Contract-Fail { contract, .. }) ->
+            err.restart :use-value (if contract == 'Zip' then '00000' else '')
     end
     z :: Zip = 'not-a-zip'
     z
@@ -632,46 +632,45 @@ assert-eq argv ['echo', "a'b; echo injected"]
 
 Exceptions unwind the stack *before* the caller can inspect the problem.
 Like **Common Lisp** (`restart-case` / `handler-bind`), KikkoScript separates
-low-level **mechanism** (`on-restart do | Name ... end` offers nominal
-`Title-Kebab` recovery strategies; `raise` and advisory `warn` signal problems
-tracked individually in the effect row as `can raise Label` / `can warn Label`)
-from high-level **policy** (`on-raise [err] do | ... end` at the top of a
-`do ... end` block chooses `err.restart`, `err.try-restart`, `err.decline ()`,
-or direct abort, with full `if` guard support and zero wrapper nesting).
+low-level **mechanism** (`on-restart do | :name ... end` offers `:keyword`
+recovery strategies; `raise :ns/name payload` and advisory `warn :ns/name payload`
+signal first-class `(:tag, payload)` conditions tracked individually in the effect
+row as `can raise :ns/name` / `can warn :ns/name`) from high-level **policy**
+(`on-raise [err] do | ... end` at the top of a `do ... end` block chooses
+`err.restart`, `err.try-restart`, `err.decline ()`, or direct abort, with full
+`if` guard support and zero wrapper nesting).
 Like **Go**, `defer` runs cleanups in LIFO order — even when a handler aborts
 or invokes a restart:
 
 ```kk
-record Bad-Port = { raw :: String }
-
 ; Low-level parser declares recovery mechanisms flat at the top of its block.
-; Multiple conditions list as `can raise (Empty-Input, Invalid-Port)`,
-; or `can (raise Invalid-Port, ..e)` when polymorphic over additional outer effects.
-parse-port :: String -> Int can raise Invalid-Port
+; Multiple conditions list as `can raise (:net/empty-input, :net/invalid-port)`,
+; or `can (raise :net/invalid-port, ..e)` when polymorphic over additional outer effects.
+parse-port :: String -> Int can raise :net/invalid-port
 parse-port = raw -> do
     on-restart do
-        | Use-Value fallback -> fallback
-        | Skip               -> -1
+        | :use-value fallback -> fallback
+        | :skip               -> -1
     end
     match parse-int raw do
         | Ok n  -> n
-        | Err _ -> raise (Invalid-Port (Bad-Port { raw }))
+        | Err _ -> raise :net/invalid-port { :raw raw }
     end
 end
 
 ; Policy 1: patch bad entries in place without unwinding `map`
 defaulted = do
     on-raise err do
-        | Invalid-Port _ -> err.try-restart (Use-Value 8080) []
+        | :net/invalid-port _ -> err.try-restart :use-value 8080 []
     end
     map parse-port ['80', 'oops', '443']
 end
 assert-eq defaulted [80, 8080, 443]
 
-; Policy 2: skip bad entries with a nullary nominal restart, then filter sentinels
+; Policy 2: skip bad entries with a `:skip` restart, then filter sentinels
 skipped = do
     on-raise err do
-        | Invalid-Port _ -> err.restart Skip
+        | :net/invalid-port _ -> err.restart :skip ()
     end
     map parse-port ['80', 'oops', '443']
 end |> filter (p -> p >= 0)
@@ -683,12 +682,12 @@ assert-eq ((-> first []) |> with-default 99) 99
 mut log = []
 caught = do
     on-raise do
-        | Stop msg -> msg
+        | :demo/stop msg -> msg
     end
     defer do log := [..log, 'outer'] end
     inner = -> do
         defer do log := [..log, 'inner'] end
-        raise (Stop 'halted')
+        raise :demo/stop 'halted'
         'unreachable'
     end
     inner ()
@@ -861,12 +860,12 @@ pub fn eval_policy(script: &str, strict_prod: bool) -> Result<ServiceSpec, kikko
             Ok(ResumeSignal::Value(Data::Unit))
         })
         // Rust host crate hooks directly into KikkoScript's condition & restart protocol:
-        // when a `where` contract or `first []` raises a condition offering `Use-Value`,
+        // when a `where` contract or `first []` raises a condition offering `:use-value`,
         // dev mode patches the port in place without unwinding the script; prod aborts.
         .on_condition(move |eff| {
-            if !strict_prod && eff.restarts().iter().any(|r| r == "Use-Value") {
+            if !strict_prod && eff.restarts().iter().any(|r| r == "use-value") {
                 Some(Ok(ResumeSignal::InvokeRestart(
-                    "Use-Value".into(),
+                    "use-value".into(),
                     Data::Integer(8080),
                 )))
             } else {
@@ -891,8 +890,8 @@ record Service-Spec = {
     secret-uri :: String,
 }
 
-; In dev (`strict_prod = false`), Rust's `.on_condition` catches `Contract-Failed`
-; and invokes `Use-Value 8080` in place; in prod, this aborts cleanly.
+; In dev (`strict_prod = false`), Rust's `.on_condition` catches `:std/contract-failed`
+; and invokes `:use-value 8080` in place; in prod, this aborts cleanly.
 port :: Port = 99999
 token = Fetch-Secret (Secret-Req { key-name = "edge-api" })
 Service-Spec { service-name = slugify "Edge-Gateway", listen-port = port, secret-uri = token }
@@ -929,10 +928,10 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Bindings & Mutability** | `let x = 1;`, `let mut y = 2; y = 3;` | `x = 1`, `mut y = 2`, `y := 3` |
 | **Numbers** | `i8..i128`, `u8..u128`, `f32`, `f64` | 64-bit `Int`, wrapping `u64-*`, `Float`, exact 128-bit `Rat` (`0.1 + 0.2 == 0.3`) |
 | **Type Inference** | Local Hindley-Milner; function signatures require explicit types | Global HM + Leijen/Rémy open rows + Koka effect rows; optional standalone `::` signatures |
-| **Records / Maps** | Nominal `struct User { ... }` (closed) + `BTreeMap` | Declared nominal `record Name = { ... }` with FBIP `Name { ..r, k = v }` and `Name { k, ..rest }`, plus `:keywords` and bare `{ :k v }` persistent `Map`s |
+| **Records / Maps** | Nominal `struct User { ... }` (closed) + `BTreeMap` | Declared nominal `record Name = { ... }` with FBIP `Name { ..r, k = v }` and `Name { k, .. }`, plus `:ns/name` keywords, `#{...}` sets, and `{ :k v }` persistent `Map`s |
 | **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Mandatory declared `type` ADTs (`Option`/`Result` in prelude) + opt-in untagged `A \| B` unions + `:prod \| :dev` singletons + `[&]` intersections |
 | **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` / `opaque record` + Nickel/Raku `where` boundary contracts (predicates or `/regex/`) |
-| **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`on-restart`/`on-raise` (row-typed `can raise Label`) |
+| **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`on-restart`/`on-raise` (`:ns/name` conditions, `:keyword` restarts, row-typed `can raise :tag`) |
 | **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in pure-by-default effect rows (`A -> B` vs. `A -> B can Eff`) + shell-free backticks |
 | **Polymorphism** | Multi-param `trait`, associated types, global coherence + orphan rules | First-class records of functions + lexical static single-parameter `trait`/`impl` |
 | **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | First-class `mod do ... end` records + `use ... as ...`; `opaque type` / `opaque record` seals representation across module boundaries |

@@ -31,10 +31,10 @@ In ML syntax, leading uppercase distinguishes constructors, types, records, gram
 |---|---|---|
 | Nominal labels, ADTs & records | `Some`, `None`, `Ok`, `Err`, `Server-Cfg`, `Proc-Req`, `Token-Tree` | `TokenTree`, `TOKEN_TREE` |
 | Raku `grammar` blocks | `grammar Ini-Grammar do ... end`, `grammar Nix-Tokens do ... end` | `iniGrammar`, `INI_GRAMMAR` |
-| Conditions & warnings | `Empty-List`, `Not-Found`, `Index-Out-Of-Bounds`, `Assertion-Failed`, `Zero-Div`, `Missing-Field`, `Match-Fail` | `EmptyList`, `not_found` |
-| Nominal restart names | `\| Use-Value v -> ...`, `\| Skip-Entry -> ...`, `\| Continue -> ...` | `use-value`, `use_value`, `useValue` |
+| Conditions & warnings | `:std/empty-list`, `:db/timeout`, `:net/bad-port`, `:app/deprecated` | `Empty-List`, `not_found` |
+| Restart names | `\| :use-value v -> ...`, `\| :skip -> ...`, `\| :continue -> ...` | `Use-Value`, `use_value`, `useValue` |
 | Algebraic effects | `Write`, `Show`, `State-Get`, `State-Put`, `Read-Env`, `Exec-Proc` | `state_get`, `StateGet` |
-| Type & effect annotations | `Int`, `Float`, `Bool`, `String`, `Keyword`, `Condition`, `Warning`, `can raise Empty-List` | `int`, `str` |
+| Type & effect annotations | `Int`, `Float`, `Bool`, `String`, `Keyword`, `Condition`, `Warning`, `can raise :std/empty-list` | `int`, `str` |
 
 By convention, structured conditions wrap a **declared nominal record** with kebab-cased fields (including a human-readable `message` field):
 

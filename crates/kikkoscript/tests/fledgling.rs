@@ -1417,7 +1417,7 @@ rx = /:a \d+/
     );
 
     // 3. Round 8 (#16): macro hygiene on typed bindings (`tmp :: Int = ...`) and
-    //    `restart` / `handle` arm heads (`| Retry x -> ...`).
+    //    `restart` / `handle` arm heads (`| :retry x -> ...`).
     let macro_hyg = r#"
 macro with-tmp = [expr] -> quote do
     tmp :: Int = $expr
@@ -1425,17 +1425,17 @@ macro with-tmp = [expr] -> quote do
 end
 macro with-retry = [body] -> quote do
     restart $body with do
-        | Retry v -> v
+        | :retry v -> v
     end
 end
 tmp = 100
 a = with-tmp 41
 b = handle do
     with-retry do
-        raise (Fail 7)
+        raise :fail 7
     end
 end with k do
-    | raise Fail n -> k.restart (Retry (n * 6))
+    | raise :fail n -> k.restart :retry (n * 6)
 end
 (tmp, a, b)
 "#;

@@ -353,47 +353,47 @@ map Ask [1, 2, 3]
         ho_eff
     );
 
-    // 3. Row-typed conditions, warnings, and nominal restarts in the type/effect system
-    let cond_res = typecheck(Source::source("raise (Bad 1)")).unwrap();
-    assert!(cond_res.effects.iter().any(|t| t.name == "raise Bad" && t.is_condition()));
+    // 3. Row-typed conditions, warnings, and keyword restarts in the type/effect system
+    let cond_res = typecheck(Source::source("raise :bad 1")).unwrap();
+    assert!(cond_res.effects.iter().any(|t| t.name == "raise :bad" && t.is_condition()));
 
-    let warn_res = typecheck(Source::source("warn (Old 1)")).unwrap();
-    assert_eq!(warn_res.to_string(), "() can warn Old");
+    let warn_res = typecheck(Source::source("warn :old 1")).unwrap();
+    assert_eq!(warn_res.to_string(), "() can warn :old");
 
     // Restart arm return type mismatch caught statically
     assert!(typecheck(Source::source(
-        "restart (1 + 2) with do | Use-Str s -> \"wrong\" end"
+        "restart (1 + 2) with do | :use-str s -> \"wrong\" end"
     ))
     .is_err());
 
-    // `k.restart` accepts both nullary (`Skip`) and payloaded (`Use-Value 42`)
-    // nominal restarts in the SAME handler arm, while rejecting invalid types
+    // `k.restart` accepts both payloadless (`:skip ()`) and payloaded (`:use-value 42`)
+    // keyword restarts in the SAME handler arm, while rejecting invalid tag types
     // such as `Int` or stringly-typed `"Use-Value"`.
     let ok_restarts = typecheck(Source::source(
         r#"
 handle (
-    restart (raise (Bad 1)) with do
-        | Use-Value v -> v
-        | Skip        -> 0
+    restart (raise :bad 1) with do
+        | :use-value v -> v
+        | :skip        -> 0
     end
 ) with k do
-    | raise Bad _ -> if k.has-restart Use-Value then
-        k.restart (Use-Value 42)
+    | raise :bad _ -> if k.has-restart :use-value then
+        k.restart :use-value 42
     else
-        k.restart Skip
+        k.restart :skip ()
 end
 "#,
     ))
-    .expect("both nominal restart forms must type-check in one arm");
+    .expect("both keyword restart forms must type-check in one arm");
     assert_eq!(ok_restarts.to_string(), "Int");
     assert!(ok_restarts.effects.is_empty());
 
     assert!(typecheck(Source::source(
-        "handle (raise (Bad 1)) with k do | raise Bad _ -> k.restart 123 end"
+        "handle (raise :bad 1) with k do | raise :bad _ -> k.restart 123 () end"
     ))
     .is_err());
     assert!(typecheck(Source::source(
-        "handle (raise (Bad 1)) with k do | raise Bad _ -> k.restart \"Use-Value\" end"
+        "handle (raise :bad 1) with k do | raise :bad _ -> k.restart \"Use-Value\" () end"
     ))
     .is_err());
 
@@ -415,7 +415,7 @@ end
     );
     assert_eq!(
         session.type_of("first").unwrap().to_string(),
-        "[a] -> a can raise Empty-List"
+        "[a] -> a can raise :std/empty-list"
     );
     assert_eq!(
         session.type_of("run-state").unwrap().to_string(),
@@ -433,11 +433,11 @@ end
     // while pure-HM split helpers (`option-unwrap`, `ok-unwrap`, `option-or`, `ok-or`) work in HOFs.
     assert_eq!(
         session.type_of("unwrap (Some 42)").unwrap().to_string(),
-        "Int can raise Unwrap-None"
+        "Int can raise :std/unwrap-none"
     );
     assert_eq!(
         session.type_of("unwrap (Ok 42)").unwrap().to_string(),
-        "Int can raise Unwrap-Err"
+        "Int can raise :std/unwrap-err"
     );
     assert_eq!(
         session.type_of("unwrap-or 0 (Some 42)").unwrap().to_string(),
@@ -449,11 +449,11 @@ end
     );
     assert_eq!(
         session.type_of("map option-unwrap [Some 1, Some 2]").unwrap().to_string(),
-        "[Int] can raise Unwrap-None"
+        "[Int] can raise :std/unwrap-none"
     );
     assert_eq!(
         session.type_of("map ok-unwrap [Ok 1, Ok 2]").unwrap().to_string(),
-        "[Int] can raise Unwrap-Err"
+        "[Int] can raise :std/unwrap-err"
     );
     assert_eq!(
         session.type_of("map (option-or 0) [Some 1, None]").unwrap().to_string(),
@@ -482,7 +482,7 @@ end
     .expect("unwrap on explicit Option Int | Result Int String union must typecheck");
     assert_eq!(
         split_unwrap_ty.to_string(),
-        "(Option Int | Result Int String) -> Int can (raise Unwrap-Err, raise Unwrap-None)"
+        "(Option Int | Result Int String) -> Int can (raise :std/unwrap-err, raise :std/unwrap-none)"
     );
 
     // 5. End-to-end checked compile + run with prelude and multi-file module tree
@@ -603,7 +603,7 @@ end
     .is_err());
     // Prelude assertion helpers also type-check cleanly
     let assert_ty = typecheck_with_prelude(Source::source("assert-eq 1 1")).unwrap();
-    assert_eq!(assert_ty.to_string(), "() can raise Assertion-Failed");
+    assert_eq!(assert_ty.to_string(), "() can raise :std/assertion-failed");
 }
 
 #[test]
@@ -1576,7 +1576,7 @@ neg-abs = abs (-prod) == prod
 clamped = clamp (rat 0 1) (rat 2 1) (rat 5 2)
 ord-ok = rat 1 3 < rat 1 2 and rat 2 3 >= rat 4 6
 zero-recovered = handle (rat 1 0) with do
-    | raise Zero-Div _ -> rat-from-int 0
+    | raise :std/zero-div _ -> rat-from-int 0
 end
 
 ; 2. Immutable `Bytes` with binary framing, hex, XOR, UTF-8, and Vaporized `+`
@@ -1711,7 +1711,7 @@ mapped = map (x -> x + 1) evens
         ])
     );
 
-    // 2. Exact `Rat` `%` (Euclidean remainder) and `**` (integer exponentiation + Zero-Div)
+    // 2. Exact `Rat` `%` (Euclidean remainder) and `**` (integer exponentiation + :std/zero-div)
     let rat_ops = r#"
 a = rat 7 4
 b = 0.5
@@ -1721,7 +1721,7 @@ p1 = rat 2 3 ** rat 3 1
 p2 = rat 2 3 ** rat (-2) 1
 p0 = rat 5 7 ** rat 0 1
 zdiv = handle do rat 0 1 ** rat (-1) 1 end with do
-    | raise Zero-Div _ -> rat 0 1
+    | raise :std/zero-div _ -> rat 0 1
 end
 (
     r1 == 0.25,
@@ -2029,7 +2029,7 @@ h = u64-mul (u64-add max-u64 42) fnv-prime
 half-max = u64-div max-u64 2
 rem-max = u64-rem max-u64 10
 div-zero = handle (u64-div 10 0) with do
-    | raise Zero-Div _ -> 0
+    | raise :std/zero-div _ -> 0
 end
 unsigned-ord = u64-lt 1 max-u64 and u64-le half-max max-u64
 logical-shr = u64-shr max-u64 60

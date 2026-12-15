@@ -410,10 +410,10 @@ f /'bar'/
         "single regex pattern arm must NOT mark match over Regex exhaustive"
     );
 
-    // 7. Refutable `| raise () -> ...` arm MUST NOT discharge `raise Div-Zero`.
+    // 7. Refutable `| raise () -> ...` arm MUST NOT discharge `raise :div-zero`.
     let refutable_cond_handle = r#"
 handle do
-    raise (Div-Zero 1)
+    raise :div-zero 1
 end with do
     | raise () -> 0
 end

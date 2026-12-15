@@ -156,6 +156,48 @@ impl Effect {
     pub fn format_unhandled(&self) -> String {
         if self.is_condition() {
             let mut msg = match self.data() {
+                Some(Data::Tuple(elems)) if elems.len() == 2 => {
+                    if let Data::Keyword(tag) = &elems[0] {
+                        let inner = &elems[1];
+                        match inner {
+                            Data::Record(fields) => {
+                                if let Some(Data::String(m)) = fields.get("message") {
+                                    format!("{} (:{})", m, tag.as_str())
+                                } else {
+                                    format!(
+                                        "Unhandled condition: :{} {}",
+                                        tag.as_str(),
+                                        inner.format_preview(256)
+                                    )
+                                }
+                            }
+                            Data::Map(fields) => {
+                                if let Some(Data::String(m)) =
+                                    fields.0.get(&Data::keyword("message"))
+                                {
+                                    format!("{} (:{})", m, tag.as_str())
+                                } else {
+                                    format!(
+                                        "Unhandled condition: :{} {}",
+                                        tag.as_str(),
+                                        inner.format_preview(256)
+                                    )
+                                }
+                            }
+                            Data::Unit => format!("Unhandled condition: :{}", tag.as_str()),
+                            _ => format!(
+                                "Unhandled condition: :{} {}",
+                                tag.as_str(),
+                                inner.format_preview(256)
+                            ),
+                        }
+                    } else {
+                        format!(
+                            "Unhandled condition: {}",
+                            self.data().unwrap().format_preview(256)
+                        )
+                    }
+                }
                 Some(Data::Label(lbl)) => {
                     let (tag, inner) = lbl.as_ref();
                     if let Data::Record(fields) = inner {
@@ -172,10 +214,9 @@ impl Effect {
                 None => "Unhandled condition".to_string(),
             };
             if !self.restarts.is_empty() {
-                msg.push_str(&format!(
-                    " (available restarts: {})",
-                    self.restarts.join(", ")
-                ));
+                let names: alloc::vec::Vec<String> =
+                    self.restarts.iter().map(|r| format!(":{}", r)).collect();
+                msg.push_str(&format!(" (available restarts: {})", names.join(", ")));
             }
             msg
         } else {

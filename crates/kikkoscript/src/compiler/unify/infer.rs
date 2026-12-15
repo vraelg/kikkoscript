@@ -494,7 +494,7 @@ impl Unifier {
                 }
 
                 Base::Raise(expr) => {
-                    let expr_ty = self.infer_open_tag_expr(expr, eff)?;
+                    let expr_ty = self.infer(expr, eff)?;
                     for tag in self.infer_signal_tags(expr, &expr_ty, false) {
                         self.add_effect_tag(eff, tag, span)?;
                     }
@@ -502,7 +502,7 @@ impl Unifier {
                 }
 
                 Base::Warn(expr) => {
-                    let expr_ty = self.infer_open_tag_expr(expr, eff)?;
+                    let expr_ty = self.infer(expr, eff)?;
                     for tag in self.infer_signal_tags(expr, &expr_ty, true) {
                         self.add_effect_tag(eff, tag, span)?;
                     }
@@ -2061,10 +2061,15 @@ impl Unifier {
                 let opt_str = self.option_ty(Ty::String);
                 pure_fn(self, Ty::Keyword, opt_str)
             }
-            Builtin::TryRestart => {
+            Builtin::InvokeRestart => {
+                let arg = self.fresh_ty_var(VarKind::Any);
                 let ret = self.fresh_ty_var(VarKind::Any);
-                let label = Ty::Variant(self.fresh_field_row());
-                curried_fn(self, vec![label, ret.clone()], ret, None)
+                curried_fn(self, vec![Ty::Keyword, arg], ret, None)
+            }
+            Builtin::TryRestart => {
+                let arg = self.fresh_ty_var(VarKind::Any);
+                let ret = self.fresh_ty_var(VarKind::Any);
+                curried_fn(self, vec![Ty::Keyword, arg, ret.clone()], ret, None)
             }
             Builtin::RecordRest => {
                 let in_rec = Ty::Record(self.fresh_field_row());
@@ -2099,72 +2104,6 @@ impl Unifier {
             fields.insert("Err".to_string(), err);
             let tail = Some(self.fresh_field_row_var());
             Ty::Variant(FieldRow::from_fields(fields, tail))
-        }
-    }
-
-    /// Infers a condition, warning, or restart tag expression (`raise (Tag x)`,
-    /// `warn (Tag x)`, `k.restart (Use-Value v)`, `k.has-restart Skip`), permitting
-    /// an undeclared open `Title-Kebab` tag at the outer head while strictly
-    /// checking payload subexpressions against declared ADTs.
-    pub(super) fn infer_open_tag_expr(
-        &mut self,
-        expr: &Spanned<SST>,
-        eff: &EffectRow,
-    ) -> Result<Ty, Syntax> {
-        match &expr.item {
-            SST::Base(Base::Label(_, tag)) if !self.ctor_to_adt.contains_key(tag) => {
-                let tail = self.fresh_field_row();
-                Ok(Ty::Variant(FieldRow::Extend {
-                    label: tag.clone(),
-                    ty: Box::new(Ty::Unit),
-                    tail: Box::new(tail),
-                }))
-            }
-            SST::Base(Base::Call(fun, arg)) => {
-                if let SST::Base(Base::Label(_, tag)) = &fun.item {
-                    if !self.ctor_to_adt.contains_key(tag) {
-                        let arg_ty = self.infer(arg, eff)?;
-                        let tail = self.fresh_field_row();
-                        return Ok(Ty::Variant(FieldRow::Extend {
-                            label: tag.clone(),
-                            ty: Box::new(arg_ty),
-                            tail: Box::new(tail),
-                        }));
-                    }
-                }
-                self.infer(expr, eff)
-            }
-            _ => self.infer(expr, eff),
-        }
-    }
-
-    /// Binds a condition, warning, or restart arm pattern (`| raise Tag p ->`,
-    /// `| warn Tag p ->`, `| Use-Value v ->`), permitting an undeclared open
-    /// `Title-Kebab` tag at the outermost pattern while strictly checking nested
-    /// data patterns against declared ADTs.
-    fn bind_open_tag_pattern(
-        &mut self,
-        pat: &Spanned<Pattern<UniqueSymbol>>,
-        expected: &Ty,
-        out: &mut Vec<(UniqueSymbol, Ty)>,
-    ) -> Result<(), Syntax> {
-        match &pat.item {
-            Pattern::Label(tag, inner) if !self.ctor_to_adt.contains_key(tag) => {
-                let payload_ty = self.fresh_ty_var(VarKind::Any);
-                let tail = self.fresh_field_row();
-                let variant_ty = Ty::Variant(FieldRow::Extend {
-                    label: tag.clone(),
-                    ty: Box::new(payload_ty.clone()),
-                    tail: Box::new(tail),
-                });
-                self.unify(expected, &variant_ty, &pat.span)?;
-                self.bind_pattern(inner, &payload_ty, out, true)
-            }
-            Pattern::As(sym, inner) => {
-                out.push((sym.item, expected.clone()));
-                self.bind_open_tag_pattern(inner, expected, out)
-            }
-            _ => self.bind_pattern(pat, expected, out, true),
         }
     }
 
@@ -2384,16 +2323,7 @@ impl Unifier {
             ));
         }
 
-        let is_restart_cap_method = matches!(
-            &fun.item,
-            SST::Base(Base::Field(_, field))
-                if matches!(field.as_str(), "restart" | "has-restart" | "try-restart")
-        );
         let fun_ty = self.infer(fun, eff)?;
-        if is_restart_cap_method {
-            let arg_ty = self.infer_open_tag_expr(arg, eff)?;
-            return self.infer_call_applied_with_arg(fun_ty, arg_ty, &arg.span, eff, span);
-        }
         self.infer_call_applied(fun_ty, arg, eff, span)
     }
 
@@ -2432,15 +2362,7 @@ impl Unifier {
             }
         }
 
-        let expects_open_tag = matches!(
-            self.prune_ty(&fun_ty),
-            Ty::Function { ref arg, .. } if matches!(self.prune_ty(arg), Ty::Variant(_))
-        );
-        let arg_ty = if expects_open_tag {
-            self.infer_open_tag_expr(arg, eff)?
-        } else {
-            self.infer(arg, eff)?
-        };
+        let arg_ty = self.infer(arg, eff)?;
         self.infer_call_applied_with_arg(fun_ty, arg_ty, &arg.span, eff, span)
     }
 
@@ -2674,7 +2596,7 @@ impl Unifier {
         for arm in &sr.arms {
             let arg_ty = self.fresh_ty_var(VarKind::Any);
             let mut bound = Vec::new();
-            self.bind_open_tag_pattern(&arm.pattern, &arg_ty, &mut bound)?;
+            self.bind_pattern(&arm.pattern, &arg_ty, &mut bound, true)?;
             let mut saved = Vec::with_capacity(bound.len());
             for (sym, ty) in bound {
                 saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
@@ -2710,21 +2632,22 @@ impl Unifier {
         self.infer_handle_with_expected(sh, None, outer_eff, span)
     }
 
-    /// Extracts static named condition/warning tags (`<raise Label>` /
-    /// `<warn Label>`) when a `raise` or `warn` expression statically constructs
-    /// a nominal label or has a closed structural variant type, falling back to
-    /// the broad `<Condition>` / `<Warning>` supertag for dynamic values.
+    /// Extracts static named condition/warning tags (`raise :tag` / `warn :tag`)
+    /// when a `raise` or `warn` expression statically constructs a `(:tag, payload)`
+    /// pair or has a singleton keyword-tagged tuple type, falling back to the broad
+    /// `Condition` / `Warning` supertag for dynamic values.
     fn infer_signal_tags(
         &self,
         expr: &Spanned<SST>,
         expr_ty: &Ty,
         is_warn: bool,
     ) -> Vec<EffectTag> {
-        let make_named = |lbl: &str| {
+        let make_named = |kw: &str| {
+            let formatted = format!(":{}", kw);
             if is_warn {
-                EffectTag::warning_named(lbl)
+                EffectTag::warning_named(formatted)
             } else {
-                EffectTag::condition_named(lbl)
+                EffectTag::condition_named(formatted)
             }
         };
         let make_broad = || {
@@ -2739,19 +2662,18 @@ impl Unifier {
         while let SST::Base(Base::TypeAscribe(inner, _)) = &cur.item {
             cur = inner;
         }
-        match &cur.item {
-            SST::Base(Base::Label(_, tag)) => return vec![make_named(tag)],
-            SST::Base(Base::Call(fun, _)) => {
-                if let SST::Base(Base::Label(_, tag)) = &fun.item {
+        if let SST::Base(Base::Tuple(elems)) = &cur.item {
+            if elems.len() == 2 {
+                if let SST::Base(Base::Lit(Lit::Keyword(tag))) = &elems[0].item {
                     return vec![make_named(tag)];
                 }
             }
-            _ => {}
         }
-        if let Ty::Variant(row) = self.prune_ty(expr_ty) {
-            let (fields, tail) = self.flatten_field_row(&row);
-            if tail.is_none() && !fields.is_empty() {
-                return fields.keys().map(|lbl| make_named(lbl)).collect();
+        if let Ty::Tuple(elems) = self.prune_ty(expr_ty) {
+            if elems.len() == 2 {
+                if let Ty::Singleton(SingletonTy::Keyword(tag)) = self.prune_ty(&elems[0]) {
+                    return vec![make_named(&tag)];
+                }
             }
         }
         vec![make_broad()]
@@ -2845,11 +2767,22 @@ impl Unifier {
                 HandleArmMatch::Raise => {
                     let cond_ty = self.fresh_ty_var(VarKind::Any);
                     let mut bound = Vec::new();
-                    self.bind_open_tag_pattern(&arm.pattern, &cond_ty, &mut bound)?;
-                    let decline_tag = match &arm.pattern.item {
-                        Pattern::Label(tag_name, inner) => {
-                            let named = EffectTag::condition_named(tag_name.clone());
-                            if arm.guard.is_none() && is_unconditional_wildcard(&inner.item) {
+                    self.bind_pattern(&arm.pattern, &cond_ty, &mut bound, true)?;
+                    let decline_tag = match unwrap_as_typed(&arm.pattern.item) {
+                        Pattern::Tuple(elems)
+                            if elems.len() == 2
+                                && matches!(
+                                    unwrap_as_typed(&elems[0].item),
+                                    Pattern::Lit(Lit::Keyword(_))
+                                ) =>
+                        {
+                            let Pattern::Lit(Lit::Keyword(tag_name)) =
+                                unwrap_as_typed(&elems[0].item)
+                            else {
+                                unreachable!()
+                            };
+                            let named = EffectTag::condition_named(format!(":{}", tag_name));
+                            if arm.guard.is_none() && is_unconditional_wildcard(&elems[1].item) {
                                 discharged.insert(named.clone());
                             }
                             named
@@ -2870,11 +2803,22 @@ impl Unifier {
                 HandleArmMatch::Warn => {
                     let warn_ty = self.fresh_ty_var(VarKind::Any);
                     let mut bound = Vec::new();
-                    self.bind_open_tag_pattern(&arm.pattern, &warn_ty, &mut bound)?;
-                    let decline_tag = match &arm.pattern.item {
-                        Pattern::Label(tag_name, inner) => {
-                            let named = EffectTag::warning_named(tag_name.clone());
-                            if arm.guard.is_none() && is_unconditional_wildcard(&inner.item) {
+                    self.bind_pattern(&arm.pattern, &warn_ty, &mut bound, true)?;
+                    let decline_tag = match unwrap_as_typed(&arm.pattern.item) {
+                        Pattern::Tuple(elems)
+                            if elems.len() == 2
+                                && matches!(
+                                    unwrap_as_typed(&elems[0].item),
+                                    Pattern::Lit(Lit::Keyword(_))
+                                ) =>
+                        {
+                            let Pattern::Lit(Lit::Keyword(tag_name)) =
+                                unwrap_as_typed(&elems[0].item)
+                            else {
+                                unreachable!()
+                            };
+                            let named = EffectTag::warning_named(format!(":{}", tag_name));
+                            if arm.guard.is_none() && is_unconditional_wildcard(&elems[1].item) {
                                 discharged.insert(named.clone());
                             }
                             named
@@ -2899,8 +2843,10 @@ impl Unifier {
                 saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
             }
 
+            let mut saved_cap_schemes: Option<(UniqueSymbol, Option<HashMap<String, Scheme>>)> = None;
             if let Some(cap_sym) = sh.cap_sym {
                 let mut cap_fields = BTreeMap::new();
+                let mut cap_schemes = HashMap::new();
                 cap_fields.insert(
                     "decline".to_string(),
                     Ty::Function {
@@ -2912,20 +2858,49 @@ impl Unifier {
                 cap_fields.insert(
                     "has-restart".to_string(),
                     Ty::Function {
-                        arg: Box::new(Ty::Variant(self.fresh_field_row())),
+                        arg: Box::new(Ty::Keyword),
                         ret: Box::new(Ty::Bool),
                         effect: self.fresh_effect_row(),
                     },
                 );
+                let restart_arg_ty = self.fresh_ty_var(VarKind::Any);
                 cap_fields.insert(
                     "restart".to_string(),
                     Ty::Function {
-                        arg: Box::new(Ty::Variant(self.fresh_field_row())),
-                        ret: Box::new(handle_ret.clone()),
-                        effect: outer_eff.clone(),
+                        arg: Box::new(Ty::Keyword),
+                        ret: Box::new(Ty::Function {
+                            arg: Box::new(restart_arg_ty),
+                            ret: Box::new(handle_ret.clone()),
+                            effect: outer_eff.clone(),
+                        }),
+                        effect: self.fresh_effect_row(),
                     },
                 );
-                cap_fields.insert("restarts".to_string(), Ty::List(Box::new(Ty::String)));
+                let poly_restart_arg_id = match self.fresh_ty_var(VarKind::Any) {
+                    Ty::Var(id) => id,
+                    _ => unreachable!(),
+                };
+                let poly_restart_eff_id = self.fresh_effect_row_var();
+                cap_schemes.insert(
+                    "restart".to_string(),
+                    Scheme {
+                        ty_vars: vec![(poly_restart_arg_id, VarKind::Any)],
+                        row_vars: vec![poly_restart_eff_id],
+                        homogeneous_rows: Vec::new(),
+                        lacks_rows: Vec::new(),
+                        trait_bounds: Vec::new(),
+                        ty: Ty::Function {
+                            arg: Box::new(Ty::Keyword),
+                            ret: Box::new(Ty::Function {
+                                arg: Box::new(Ty::Var(poly_restart_arg_id)),
+                                ret: Box::new(handle_ret.clone()),
+                                effect: outer_eff.clone(),
+                            }),
+                            effect: EffectRow::Var(poly_restart_eff_id),
+                        },
+                    },
+                );
+                cap_fields.insert("restarts".to_string(), Ty::List(Box::new(Ty::Keyword)));
                 cap_fields.insert(
                     "resume".to_string(),
                     Ty::Function {
@@ -2934,20 +2909,55 @@ impl Unifier {
                         effect: self.fresh_effect_row(),
                     },
                 );
+                let try_restart_arg_ty = self.fresh_ty_var(VarKind::Any);
                 cap_fields.insert(
                     "try-restart".to_string(),
                     Ty::Function {
-                        arg: Box::new(Ty::Variant(self.fresh_field_row())),
+                        arg: Box::new(Ty::Keyword),
                         ret: Box::new(Ty::Function {
-                            arg: Box::new(handle_ret.clone()),
-                            ret: Box::new(handle_ret.clone()),
-                            effect: outer_eff.clone(),
+                            arg: Box::new(try_restart_arg_ty),
+                            ret: Box::new(Ty::Function {
+                                arg: Box::new(handle_ret.clone()),
+                                ret: Box::new(handle_ret.clone()),
+                                effect: outer_eff.clone(),
+                            }),
+                            effect: self.fresh_effect_row(),
                         }),
                         effect: self.fresh_effect_row(),
                     },
                 );
+                let poly_try_arg_id = match self.fresh_ty_var(VarKind::Any) {
+                    Ty::Var(id) => id,
+                    _ => unreachable!(),
+                };
+                let poly_try_eff1 = self.fresh_effect_row_var();
+                let poly_try_eff2 = self.fresh_effect_row_var();
+                cap_schemes.insert(
+                    "try-restart".to_string(),
+                    Scheme {
+                        ty_vars: vec![(poly_try_arg_id, VarKind::Any)],
+                        row_vars: vec![poly_try_eff1, poly_try_eff2],
+                        homogeneous_rows: Vec::new(),
+                        lacks_rows: Vec::new(),
+                        trait_bounds: Vec::new(),
+                        ty: Ty::Function {
+                            arg: Box::new(Ty::Keyword),
+                            ret: Box::new(Ty::Function {
+                                arg: Box::new(Ty::Var(poly_try_arg_id)),
+                                ret: Box::new(Ty::Function {
+                                    arg: Box::new(handle_ret.clone()),
+                                    ret: Box::new(handle_ret.clone()),
+                                    effect: outer_eff.clone(),
+                                }),
+                                effect: EffectRow::Var(poly_try_eff2),
+                            }),
+                            effect: EffectRow::Var(poly_try_eff1),
+                        },
+                    },
+                );
                 let cap_record = Ty::Record(FieldRow::from_fields(cap_fields, None));
                 saved.push((cap_sym, self.env.insert(cap_sym, Scheme::mono(cap_record))));
+                saved_cap_schemes = Some((cap_sym, self.module_schemes.insert(cap_sym, cap_schemes)));
             }
 
             let arm_res = (|| -> Result<(), Syntax> {
@@ -2963,6 +2973,17 @@ impl Unifier {
                     }
                 }
             })();
+
+            if let Some((cap_sym, prev_schemes)) = saved_cap_schemes {
+                match prev_schemes {
+                    Some(old) => {
+                        self.module_schemes.insert(cap_sym, old);
+                    }
+                    None => {
+                        self.module_schemes.remove(&cap_sym);
+                    }
+                }
+            }
 
             for (sym, prev) in saved.into_iter().rev() {
                 match prev {
@@ -3432,6 +3453,15 @@ fn single_pattern_sym(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
         Pattern::Symbol(sym) => Some(*sym),
         Pattern::Typed(inner, _) => single_pattern_sym(&inner.item),
         _ => None,
+    }
+}
+
+fn unwrap_as_typed(mut pat: &Pattern<UniqueSymbol>) -> &Pattern<UniqueSymbol> {
+    loop {
+        match pat {
+            Pattern::Typed(inner, _) | Pattern::As(_, inner) => pat = &inner.item,
+            _ => return pat,
+        }
     }
 }
 

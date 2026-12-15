@@ -47,11 +47,11 @@ build-service = row -> match row do
         host :: Host-Name = raw-host
         port :: Port = match parse-int raw-port do
             | Ok p  -> p
-            | Err _ -> raise (Invalid-Port raw-port)
+            | Err _ -> raise :config/invalid-port raw-port
         end
         Service-Spec { name = name, host = host, port = port }
     end
-    | _ -> raise (Malformed-Csv-Row row)
+    | _ -> raise :config/malformed-csv-row row
 end
 
 service-to-json = replicas svc -> Json-Obj {
@@ -67,7 +67,7 @@ service-to-nix = replicas svc ->
 render-config = raw-csv base-json -> do
     base = match parse base-json do
         | Ok j  -> j
-        | Err e -> raise (Bad-Base-Json e)
+        | Err e -> raise :config/bad-base-json e
     end
     env-name = match get-field "env" base |> option-and-then as-string do
         | Some s -> s
