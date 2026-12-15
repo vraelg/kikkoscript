@@ -13,19 +13,19 @@ Use lowercase `kebab-case` everywhere an identifier or keyword begins with a low
 | Variables & bindings | `line-count`, `user-record`, `is-ready` | `line_count`, `lineCount` |
 | Functions & parameters | `flat-map`, `unwrap-or`, `first-item` | `flat_map`, `flatMap` |
 | Record field names | `record Person = { first-name :: String, birth-year :: Int }` | `{ first_name :: String }` |
-| Keywords (`:kebab-case`) | `:first-name`, `:exit-code`, `:prod`, `:dev` | `:first_name`, `:firstName` |
+| Keywords (`:kebab-case`, `:ns/name`) | `:first-name`, `:db/host`, `:net.tls/verify`, `:prod`, `:dev` | `:first_name`, `:firstName` |
 | Macros | `macro do-twice = ...`, `macro if-not = ...` | `macro do_twice` |
 | Test functions (`kk test`) | `test-record-update = -> ...` | `test_record_update` |
-| Source files & modules | `src/my-math.kk`, `tests/odd-even.kk` | `src/my_math.kk` |
+| Source files & modules | `src/lib.kk`, `src/my-math.kk`, `tests/odd-even.kk` | `src/my_math.kk` |
 
-- **Underscore `_` is reserved for wildcard patterns** (`_ -> ...`, `[_, ..rest] -> ...`). Do not use underscores inside multi-word identifiers.
+- **Underscore `_` for wildcards and intentionally unused bindings**: Use `_` in discard patterns (`_ -> ...`, `[_, ..rest] -> ...`, `Secret-Cfg { secret = _, host }`) and a leading `_` prefix (`_unused`) to silence unused-variable warnings in `kk check` and `kk lsp`. Do not use underscores inside multi-word identifiers.
 - **Spaces around subtraction `-`**: Because internal hyphens continue identifiers (`my-var`, `utf-8`), always put spaces around binary subtraction (`x - y`, `n - 1`).
 
 ---
 
-## 2. `Title-Kebab` (`Pascal-Kebab`) for Types, Records, Grammars, Labels, Conditions, Restarts, and Effects
+## 2. `Title-Kebab` for Types, Records, Grammars, Labels, and Effects; `:keyword` for Conditions and Restarts
 
-In ML syntax, leading uppercase distinguishes constructors, types, records, grammars, restarts, and algebraic effects from lowercase values. KikkoScript uses **`Title-Kebab`** for all capitalized nominal items:
+In ML syntax, leading uppercase distinguishes constructors, types, records, grammars, and algebraic effects from lowercase values, while conditions, warnings, and restarts use first-class `:keyword` / `:ns/name` atoms:
 
 | Construct | Canonical Style | Avoid |
 |---|---|---|
@@ -36,7 +36,7 @@ In ML syntax, leading uppercase distinguishes constructors, types, records, gram
 | Algebraic effects | `Write`, `Show`, `State-Get`, `State-Put`, `Read-Env`, `Exec-Proc` | `state_get`, `StateGet` |
 | Type & effect annotations | `Int`, `Float`, `Bool`, `String`, `Keyword`, `Condition`, `Warning`, `can raise :std/empty-list` | `int`, `str` |
 
-By convention, structured conditions wrap a **declared nominal record** with kebab-cased fields (including a human-readable `message` field):
+By convention, structured conditions pair a namespaced `:ns/name` tag with a **declared nominal record** (or open `{ :key val }` map) carrying a human-readable `message` field:
 
 ```kk,ignore
 record Not-Found-Info = {
@@ -44,10 +44,10 @@ record Not-Found-Info = {
     message :: String,
 }
 
-raise (Not-Found (Not-Found-Info {
+raise :app/not-found (Not-Found-Info {
     key = target-key,
     message = "Requested key was not present",
-}))
+})
 ```
 
 ---
@@ -58,7 +58,7 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 
 | Clojure Convention | KikkoScript (ML Translation) | Rationale |
 |---|---|---|
-| Keywords & persistent maps (`:host`, `{:host "db" :port 5432}`) | First-class `:keyword` atoms (`:host`, `:prod`), callable lookup (`:host cfg -> Option v`), and bare `{ ... }` persistent `Map` literals (`{ :host "db", :port 5432 }`, `{ ..base, :port 8443 }`) | Code blocks use `do ... end`, leaving bare `{ ... }` exclusively for immutable persistent maps while fixed-schema domain records use explicit `record Name = { ... }` declarations. |
+| Keywords, sets & persistent maps (`:db/host`, `#{:dev :prod}`, `{:host "db"}`) | First-class `:keyword` / `:ns/name` atoms (`:db/host`, `:prod`), callable lookup (`:db/host cfg -> Option v`), `#{...}` callable sets (`envs \|> filter #{:dev, :prod}`), and bare `{ ... }` persistent `Map` literals (`{ :db/host "db", :db/port 5432 }`, `{ ..base, :db/port 8443 }`) with `std.map.{ select-map, map-get-in, map-assoc-in, map-update-in }` | Code blocks use `do ... end`, leaving bare `{ ... }` exclusively for immutable persistent maps and `#{...}` for callable sets, while fixed-schema domain records use explicit `record Name = { ... }` declarations. |
 | Trailing `?` predicates (`empty?`, `some?`, `even?`, `contains?`) | `is-*` / `has-*` prefixes (`is-empty`, `is-some`, `is-even`, `is-keyword`, `has-restart`) and `all` / `any` | Keeps `?` and `!` free for ML operator syntax (`!=`, future `?` operators) while reading naturally in prefix application (`if is-empty items then ... else ...`) and avoiding any collision between `some` and the `Some` constructor. |
 | Trailing `!` for mutation / side effects (`swap!`, `reset!`) | Grammar-level `mut` / `:=` for local mutation; uppercase `Effect` tags for host IO (`Write`, `State-Put`, `Exec-Proc`) | Mutability and effects are enforced by the compiler and effect-row type system rather than relying only on naming discipline. |
 | `*earmuffs*` for dynamic variables (`*out*`, `*state*`) | Algebraic effects (`Write`, `State-Get`, `State-Put`) and `on-effect` / `handle` / `on-restart` scopes | Delimited effect handlers give lexically composable dynamic context with static effect rows and zero hidden global state. |
@@ -75,7 +75,8 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 - **Prefer nominal `record`s for fixed domain schemas, bare `{ :k v }` `Map`s for open key-value data**: Declare `record Name = { ... }` (optionally `opaque` and/or `where pred`) whenever a value has a fixed set of typed fields, and reserve `{ :k v }` persistent maps for dynamic dictionaries, configuration tables, and keyword-indexed data.
 - **Prefer readable domain names over cryptic abbreviations**: Use `items`, `coll`, `acc`, `rest-items`, `fallback`, and `pred` over opaque one-letter names except in short generic combinators (`x -> x`, `f g x -> ...`).
 - **Keep `::` signatures optional and intentional**: Let Hindley-Milner + row inference handle local code; add standalone signature lines (`name :: A -> B can Eff` above `name = ...`) or inline parameter annotations (`(user :: { name :: String, .. }) -> String`) at public boundaries, module interfaces, or where you want compiler-checked documentation.
-- **Prefer `use path.{ a, b as alias }`** for concise, readable module imports.
+- **Prefer explicit `@pub { ... }` / `@pub use ...` exports and explicit `use`** (`use db`, `use net.http as web`, `use path.{ a, b as alias }`): keep file module exports gathered in one clear `@pub` interface block and reserve inline `mod do ... end` for value-level functors and single-file opaque vaults.
+- **Prefer point-free `match do | ... end` and multi-clause equations** for concise pattern-dispatching helpers instead of repeating dummy parameter names (`x -> match x do ... end`).
 
 ---
 

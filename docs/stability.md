@@ -12,7 +12,7 @@ This document specifies what KikkoScript freezes at `v1.0.0`, how evolution work
 
 Frozen across `1.x`:
 - **Hybrid B + Castagna Static Type System**: Strict Hindley-Milner inference, declared nominal `record`s with Leijen Scoped Labels row projection, opt-in `A | B` unions, `A & B` function intersections, `not A` negation, first-class `:keyword` and singleton literals, flow-sensitive occurrence typing, Maranget pattern exhaustiveness, static single-parameter `trait` / `impl` dictionary elaboration, `opaque type` / `opaque record` module sealing, and `where` boundary contracts.
-- **Koka Effect Rows and Conditions**: Closed (`can ()`, `can Eff`) and open (`can Eff | e`) effect rows, `effect`, `handle ... with [k] do ... end`, `handler [k] do ... end`, `on-effect`, `on-raise`, `on-warn`, `on-restart`, `restart ... with do ... end`, `raise`, `warn`, `defer`, and nominal `Title-Kebab` restarts (`k.restart`, `k.has-restart`, `k.resume`, `k.decline`).
+- **Koka Effect Rows and Conditions**: Closed (`can ()`, `can Eff`) and open (`can (Eff, ..e)`) effect rows, `effect`, `handle ... with [k] do ... end`, `handler [k] do ... end`, `on-effect`, `on-raise`, `on-warn`, `on-restart`, `restart ... with do ... end`, `raise`, `warn`, `defer`, and `:keyword` conditions & restarts (`:ns/name`, `:use-value`, `err.restart`, `err.try-restart`, `err.has-restart`, `err.restarts`, `k.resume`, `k.decline`).
 - **Evaluation Model**: Strict left-to-right call-by-value, immutable-by-default bindings with explicit `mut` / `:=`, hygienic token-tree `macro` / `quote`, and deterministic `Fiber` drop reclamation of `mut` upvalue cycles.
 - **Memory Layout Invariants**: `size_of::<Data>() <= 24` bytes and `size_of::<Slot>() <= 32` bytes (enforced by tests and benchmarks).
 
@@ -20,7 +20,7 @@ Frozen across `1.x`:
 
 Following Isaac Clayton's Passerine minimalism, KikkoScript keeps its core standard library intentionally lean:
 - **`prelude.kk`**: Frozen signatures and zero-`mut` purity across `1.x`. Additive functions may appear in minor `1.x` releases, subject to shadowing immunity in user modules; existing names and curried data-last parameter orders will not change incompatibly.
-- **Lazy `std` modules (`std.concurrency`, `std.json`)**: Loaded on demand when referenced. Existing exports and return shapes (`Ok`/`Err`, `Some`/`None`) remain backwards-compatible across `1.x`.
+- **Lazy `std` modules (`std.concurrency`, `std.json`, `std.par`, `std.os`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`)**: Loaded on demand when referenced. Existing exports and return shapes (`Ok`/`Err`, `Some`/`None`) remain backwards-compatible across `1.x`.
 - **Higher-level libraries**: Domain packages (HTTP, CSV, SQL, OS/hardware policy schemas) live outside core `kikkoscript` as Rust `HostModule` / `#[derive(Effect)]` adapters or commit-pinned `umibudo` packages.
 
 ## 4. Rust FFI and SemVer Policy

@@ -49,20 +49,22 @@ patterns, and discarding whatever doesn't survive scrutiny.
 > + Dotty-style opt-in `A | B` unions + occurrence typing + unified Maranget/Castagna
 > exhaustiveness + automatic ADT variance + static single-parameter `trait`/`impl` dictionaries
 > + `opaque type`/`opaque record` module sealing + Nickel-style `where` boundary contracts),
-> first-class `:keyword` atoms and bare `{ :k v }` persistent maps,
+> first-class `:keyword` / `:ns/name` atoms, bare `{ :k v }` persistent maps, `#{...}` callable sets,
+> postfix `pat as whole` aliases, point-free `match do | ... end`, multi-clause function equations,
+> private-by-default `@pub` modules with Rust-native `src/lib.kk` layout and zero ambient siblings,
 > zero-dep Raku regexes (`/regex/`) & composable `grammar Name do ... end`,
 > shell-free backticks (`` `cmd ${arg}` `` via `Exec-Proc`),
-> hygienic token-tree macros (`quote do ... end` / `quote { ... }`), Lisp-grade conditions & restarts,
-> zero-opcode structured concurrency (`std.concurrency`: `scope`/`fork`/`await`/`race`/`make-queue`),
-> exact `Rat` / `Bytes` / `F64Array`, static last-use Vaporization, and the `kk` CLI
+> hygienic token-tree macros (`quote do ... end` / `quote { ... }`), Lisp-grade `:keyword` conditions & restarts,
+> 9 lazy `std` modules (`std.concurrency`, `std.json`, `std.par`, `std.os`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`),
+> exact `Rat` / `Bytes` / `F64Array`, static last-use Vaporization, unused-variable linting, and the `kk` CLI
 > (`new`, `run`, `check`, `test`, `fmt`, `doc`, `repl`, `lsp`, `debug-grammar`, `fetch`, `lock`).
 
 ## Core Design Pillars
 
 - **Minimal, immutable-by-default functional core**: Lambda calculus, `do ... end` blocks,
   declared nominal records (`User { ..user, age = inc user.age }`), bare `{ :key val }`
-  persistent maps with first-class `:keyword` atoms, declared algebraic data types,
-  fallible pattern matching, explicit `mut` / `:=`, and universal
+  persistent maps with first-class `:ns/name` keywords, `#{...}` callable sets, declared algebraic data types,
+  fallible pattern matching, explicit `mut` / `:=`, private-by-default `@pub` modules, and universal
   `kebab-case` naming (see [`docs/style-guide.md`](./docs/style-guide.md)).
 - **Hygienic syntactic extension**: Token-tree macro expansion (`lex -> read -> expand`)
   before parsing and type inference, with cross-file macro exports.
@@ -81,8 +83,8 @@ patterns, and discarding whatever doesn't survive scrutiny.
 | Source file extension | `.kk` |
 | CLI binary | `kk` (`kk new`, `kk run`, `kk check`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`) |
 | Package manifest | `Umibudo.toml` |
-| Entrypoint | `src/main.kk` |
-| Naming style | `kebab-case` values/keys/files; `Title-Kebab` labels/types/effects ([Style Guide](./docs/style-guide.md)) |
+| Entrypoints | `src/lib.kk` (library `@pub` root) and `src/main.kk` (binary entrypoint) |
+| Naming style | `kebab-case` values/keys/files; `Title-Kebab` labels/types/effects; `:ns/name` keywords/conditions ([Style Guide](./docs/style-guide.md)) |
 | License | MIT |
 
 ## Workspace Layout

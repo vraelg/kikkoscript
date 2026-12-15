@@ -107,10 +107,10 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_ro_dir(name, dir)` / `with_ro_dir_max_bytes(name, dir, cap)` | `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Lstat`, `Dir-List` | Read-only jailed `Dir-Cap` handle bound as `name`; all mutating `Dir-*` effects fail closed |
 | `with_rw_dir(name, dir)` / `with_rw_dir_max_bytes(name, dir, rcap, wcap)` | All `std.os` `Dir-*` effects | Read-write jailed `Dir-Cap` with sibling `create_new` + `O_NOFOLLOW \| O_NONBLOCK` + fd-level `fchmod` atomic `Dir-Write-Bytes` (`0o600` default or explicit `0..=0o777`, setuid/setgid/sticky forbidden), `Dir-Mkdir`, fd-level `Dir-Chmod`, and non-recursive `Dir-Remove` |
 | `with_mktemp_dir(base_dir)` | `Fs-Mktemp-Dir` + `Dir-*` | Atomically creates a `0o700` staging directory with 128-bit CSPRNG suffix under `base_dir`, returning `Mktemp-Dir { path, dir }` |
-| `with_tcp_allowlist(["host"])` | `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts with DNS-rebinding SSRF checks and non-blocking cooperative polling (`Tcp-Target`, `Tcp-Write-Req`, `Tcp-Read-Req`) |
+| `with_tcp_allowlist(["host"])` | `std.net` `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts with DNS-rebinding SSRF checks and non-blocking cooperative polling (`std.net`: `Tcp-Target`, `Tcp-Write-Req`, `Tcp-Read-Req`, `Tcp-Read`) |
 | `with_forbid_net()` | Denies `Tcp-*` | Explicit fail-closed override blocking all TCP effects |
-| `with_exec_allowlist(["git"])` / `with_exec_proc_allowlist(["git"])` | `Exec`, `std.os` `Exec-Proc` | Shell-free direct `argv` execution backing both `std.os.exec-proc` and backtick `` `git status` `` syntax (`Proc-Req -> Result Proc-Output Proc-Error`, binary stdin/stdout/stderr, clean `env_clear()` by default, non-zero exit codes as `Ok Proc-Output`); `with_exec_proc_allowlist` explicitly forbids `Exec-Shell` |
-| `with_shell()` | `Exec-Shell`, `Exec`, `Exec-Proc` | Explicitly enables legacy `Exec-Shell` and structured subprocesses |
+| `with_exec_allowlist(["git"])` / `with_exec_proc_allowlist(["git"])` | `std.os` `Exec`, `Exec-Proc` | Shell-free direct `argv` execution backing both `std.os.exec-proc` and backtick `` `git status` `` syntax (`Proc-Req -> Result Proc-Output Proc-Error`, binary stdin/stdout/stderr, clean `env_clear()` by default, non-zero exit codes as `Ok Proc-Output`); `with_exec_proc_allowlist` explicitly forbids `Exec-Shell` |
+| `with_shell()` | `std.os` `Exec-Shell`, `Exec`, `Exec-Proc` | Explicitly enables legacy `Exec-Shell` and structured subprocesses |
 | `with_forbid_shell()` | Denies `Exec-Shell` | Explicit fail-closed override blocking `Exec-Shell` even if `with_shell()` was registered earlier (shell-free backticks and `std.os.exec-proc` stay governed by `with_exec_proc_allowlist`) |
 | `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline with concurrent deadlock-free 3-pipe streaming |
 | `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Scrubs inherited host env vars and acts as an upper bound over guest `Exec-Proc` `env` requests |
@@ -163,4 +163,4 @@ Disable default features in `Cargo.toml` for bare-metal, kernel, or `wasm32-unkn
 kikkoscript = { version = "0.1", default-features = false }
 ```
 
-In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `with_seed`, `with_fixed_clock`, `with_fixed_uid`, `with_env_map`, `on_effect`, `EffectTrace` replay, and `inspect::analyze_document` remain available using only `core` and `alloc`.
+In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `with_seed`, `with_fixed_clock`, `with_fixed_uid`, `with_env_map`, `on_effect`, `EffectTrace` replay, `inspect::analyze_document`, and `inspect::lint_module_with_prelude` remain available using only `core` and `alloc`.

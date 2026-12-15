@@ -2736,19 +2736,31 @@ impl Unifier {
                             self.unify(&resolved_fb, &resolved_leaf, &fallback_expr.span)?;
                             self.resolve_ty(&resolved_leaf)
                         };
-                        let transform_ty = self.infer(transform_expr, eff)?;
-                        let out_leaf = self.fresh_ty_var(VarKind::Any);
-                        let fn_eff = self.fresh_effect_row();
-                        self.unify(
-                            &transform_ty,
-                            &Ty::Function {
-                                arg: Box::new(in_ty),
-                                ret: Box::new(out_leaf.clone()),
+                        let (out_leaf, fn_eff) = if matches!(in_ty, Ty::Union(_)) {
+                            let fn_eff = self.fresh_effect_row();
+                            let expected_fn = Ty::Function {
+                                arg: Box::new(in_ty.clone()),
+                                ret: Box::new(in_ty.clone()),
                                 effect: fn_eff.clone(),
-                            },
-                            &transform_expr.span,
-                        )?;
-                        self.unify_effect_row(&fn_eff, eff, span)?;
+                            };
+                            self.check_expr(transform_expr, &expected_fn, eff)?;
+                            (in_ty, fn_eff)
+                        } else {
+                            let transform_ty = self.infer(transform_expr, eff)?;
+                            let out_leaf = self.fresh_ty_var(VarKind::Any);
+                            let fn_eff = self.fresh_effect_row();
+                            self.unify(
+                                &transform_ty,
+                                &Ty::Function {
+                                    arg: Box::new(in_ty),
+                                    ret: Box::new(out_leaf.clone()),
+                                    effect: fn_eff.clone(),
+                                },
+                                &transform_expr.span,
+                            )?;
+                            (out_leaf, fn_eff)
+                        };
+                        self.check_effect_subtype(&fn_eff, eff, span)?;
                         return Ok(Some(self.widen_nested_map_ty(
                             &coll_ty,
                             path_len,
@@ -3073,16 +3085,22 @@ impl Unifier {
             for (sym, ty) in bound {
                 self.env.insert(sym, Scheme::mono(ty));
             }
+            let mut narrowed = Vec::new();
             if let Some(guard) = &arm.guard {
                 let g_ty = self.infer(guard, eff)?;
                 self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                narrowed = self.apply_guard_narrowing_for_arm(guard)?;
             }
-            if let Some(exp) = expected {
-                self.check_expr(&arm.body, exp, eff)?;
+            let arm_res = if let Some(exp) = expected {
+                self.check_expr(&arm.body, exp, eff)
             } else {
                 let body_ty = self.infer(&arm.body, eff)?;
-                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                self.unify(&result_ty, &body_ty, &arm.body.span)
+            };
+            for (sym, old) in narrowed.into_iter().rev() {
+                self.env.insert(sym, old);
             }
+            arm_res?;
         }
 
         let resolved_scrut = self.resolve_ty(&scrut_ty);
@@ -3482,17 +3500,23 @@ impl Unifier {
             }
 
             let arm_res = (|| -> Result<(), Syntax> {
+                let mut narrowed = Vec::new();
                 if let Some(guard) = &arm.guard {
                     let g_ty = self.infer(guard, outer_eff)?;
                     self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                    narrowed = self.apply_guard_narrowing_for_arm(guard)?;
                 }
-                match expected {
+                let res = match expected {
                     Some(exp) => self.check_expr(&arm.body, exp, outer_eff),
                     None => {
                         let arm_ty = self.infer(&arm.body, outer_eff)?;
                         self.unify(&handle_ret, &arm_ty, &arm.body.span)
                     }
+                };
+                for (sym, old) in narrowed.into_iter().rev() {
+                    self.env.insert(sym, old);
                 }
+                res
             })();
 
             if let Some((cap_sym, prev_schemes)) = saved_cap_schemes {

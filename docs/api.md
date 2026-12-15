@@ -117,7 +117,7 @@ assert-eq (xs, sum xs, list-sort [3, 1, 2]) ([10, 30, 50], 90, [1, 2, 3])
 ## 4. `Option` & `Result` Helpers (`prelude.kk`)
 
 - **Predicates**: `is-some`, `is-none`, `is-ok`, `is-err`.
-- **Unwrapping (pure HM)**: `option-or fallback opt`, `ok-or fallback res`, `option-unwrap opt` (raises `Unwrap-None`), `ok-unwrap res` (raises `Unwrap-Err`).
+- **Unwrapping (pure HM)**: `option-or fallback opt`, `ok-or fallback res`, `option-unwrap opt` (raises `:std/unwrap-none`), `ok-unwrap res` (raises `:std/unwrap-err`).
 - **Unwrapping (polymorphic `[&]`)**: `unwrap-or fallback val` (accepts `Option a` or `Result a e`), `unwrap val` (narrows statically to `can raise :std/unwrap-none` for `Option a` and `can raise :std/unwrap-err` for `Result a e`, offering `:use-value`).
 - **Mapping & chaining**: `map-option f opt`, `option-and-then f opt`, `map-ok f res`, `result-and-then f res`.
 
@@ -133,17 +133,16 @@ assert-eq res 42
 
 ## 5. Nominal Records, `:keywords`, Persistent `Map`, `Set` & Data Selectors
 
-- **Nominal Records**: Declare `[opaque] record Name = { field :: Type, ... } [where pred]`, construct `Name { field = val }`, update via FBIP `Name { ..base, field = val }`, destructure `Name { field, ..rest }`, and inspect with `record-keys rec`, `record-has key rec`, `record-to-map rec`.
-- **Keywords (`Keyword`)**: First-class interned `:keyword` literals (`:host`, `:prod`), `is-keyword k`, `keyword-name k`, and callable map lookup `:key m -> Option v`.
-- **Persistent `Map k v`**: Bare `{ ... }` map literals (`{}`, `{ :a 1, :b 2 }`, `{ ..base, :c 3 }`), `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `map-dissoc key m`, `map-merge overrides base`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `map-select-keys keys m`.
-- **Clojure 1.13-style runtime map selection**: `select-map spec m` (takes `Map-Select-Spec { required, defaults }`, returns `Map-Selected { selected, missing, excess }`), `select-all-map spec m` (returns `Map-Selected-All { selected, missing }`).
-- **Persistent `Set a`**: `set-empty ()`, `set-from xs`, `set-conj x s`, `set-disj x s`, `set-has x s`, `set-count s`, `set-union a b`, `set-intersect a b`, `set-diff a b`, `set-to-list s`, `set-is-subset superset candidate`.
+- **Nominal Records**: Declare `[opaque] record Name = { field :: Type, ... } [where pred]`, construct `Name { field = val }`, update via FBIP `Name { ..base, field = val }`, destructure `Name { field, .. }` (`..` discards remaining fields), and inspect with `record-keys rec`, `record-has key rec`, `record-to-map rec`.
+- **Keywords (`Keyword`)**: First-class interned `:keyword` and namespaced `:ns/name` literals (`:host`, `:db/host`, `:net.tls/verify`), `is-keyword k`, `keyword-ns k` (`Keyword -> Option String`), `keyword-name k` (`Keyword -> String`, local segment after `/`), and callable map lookup `:key m -> Option v`.
+- **Persistent `Map k v`**: Bare `{ ... }` map literals (`{}`, `{ :a 1, :b 2 }`, `{ ..base, :c 3 }`), `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `map-dissoc key m`, `map-merge overrides base`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `map-select-keys keys m`. Nested path helpers (`map-get-in`, `map-assoc-in`, `map-update-in`) and schema selectors (`select-map`, `select-all-map`, `Map-Select-Spec`, `Map-Selected`, `Map-Selected-All`) live in lazy `std.map`.
+- **Persistent `Set a`**: `#{...}` set literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`, callable as `Set a :: a -> Bool` membership predicates), `set-empty ()`, `set-from xs`, `set-conj x s`, `set-disj x s`, `set-has x s`, `set-count s`, `set-union a b`, `set-intersect a b`, `set-diff a b`, `set-to-list s`, `set-is-subset superset candidate`.
 
 ```kk
-m = { :a 1, :b 2 } |> map-assoc :c 3 |> map-map (v -> v * 10)
-m2 = { ..m, :d 40 }
-s = set-union (set-from [1, 2]) (set-from [2, 3])
-assert-eq (:c m |> option-or 0, :d m2, keyword-name :c, set-count s) (30, Some 40, 'c', 3)
+m = { :cfg/a 1, :cfg/b 2 } |> map-assoc :cfg/c 3 |> map-map (v -> v * 10)
+m2 = { ..m, :cfg/d 40 }
+s = set-union #{1, 2} #{2, 3}
+assert-eq (:cfg/c m |> option-or 0, :cfg/d m2, keyword-ns :cfg/c, keyword-name :cfg/c, set-count s, s 2) (30, Some 40, Some 'cfg', 'c', 3, True)
 ```
 
 ---
@@ -152,7 +151,7 @@ assert-eq (:c m |> option-or 0, :d m2, keyword-name :c, set-count s) (30, Some 4
 
 - **Strings**: `str-len`, `str-is-empty`, `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-compare a b`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-slice start end s`, `str-byte-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`, `to-string v`.
 - **Explicit UTF-8 layers**: `str-bytes s` (`[Int]`), `str-chars s` / `str-scalars s` (`[String]`), `str-graphemes s` (UAX #29 extended grapheme clusters `[String]`).
-- **Ad-hoc `/regex/` & Raku `grammar` blocks**: `regex-match rx s`, `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `default-grammar-opts` / `grammar-default-opts` (`Grammar-Opts { max-depth, max-steps, max-bytes }`), `Parse-Error`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`, `span-text s node`, `span-capture s key node`, `grammar-parse-with g rule actions fallback s`, `grammar-parse-with-result g rule actions fallback s`, `grammar-reduce-spans actions fallback root`, `grammar-walk-with env0 enter actions fallback root`, `grammar-trace g rule s`.
+- **Ad-hoc `/regex/` & Raku `grammar` builtins**: `regex-match rx s`, `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-trace g rule s`. CST/action types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` helpers (`default-grammar-opts`, `span-text`, `span-capture`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with`) live in lazy `std.grammar`.
 
 ```kk
 assert-eq ('  a,b,c  ' |> str-trim |> str-split ',' |> str-join '-') 'a-b-c'
@@ -183,11 +182,11 @@ assert-eq (f64-dot (f64-from-list [1.0, 2.0]) (f64-from-list [3.0, 4.0])) 11.0
 
 ---
 
-## 8. Effects, Conditions, State, TCP Records & Testing (`prelude.kk`)
+## 8. Effects, Conditions, State, Macro AST & Testing (`prelude.kk`)
 
 - **Composable handlers**: `with-default fallback thunk`, `try-condition thunk` (returns `Ok v` or `Err cond`), `ignore-warnings thunk`, `strict-warnings thunk`, `collect-warnings thunk` (returns `(val, warnings)`), `then-handle outer inner thunk`.
 - **Pure state effect**: `run-state init thunk` (returns `(val, final-state)`), `get-state ()`, `put-state v`, `modify-state f`.
-- **Core TCP & Macro types**: `Tcp-Target { host, port }`, `Tcp-Write-Req { handle, data }`, `Tcp-Read-Req { handle, max-bytes }`, `Tcp-Read` (`Tcp-Data | Tcp-Eof | Tcp-Would-Block | Tcp-Err`), and `Token-Tree` (`Block | Brace | List | Form | Iden | Label | Op | Lit`).
+- **Macro token-tree ADT**: `Token-Tree` (`Block | Brace | List | Form | Iden | Label | Op | Lit`).
 - **Assertions**: `assert cond msg`, `assert-eq actual expected`, `assert-raises thunk msg`.
 
 ```kk
@@ -217,11 +216,20 @@ Loaded automatically on first reference with zero startup cost when unused:
   - `par-map f xs` — `(a -> b) -> [a] -> [b] can Par-Map`; evaluates pure `f` across bounded worker threads in exact input order.
   - `par-filter pred xs` — `(a -> Bool) -> [a] -> [a] can Par-Map`.
   - `par-flat-map f xs` — `(a -> [b]) -> [a] -> [b] can Par-Map`.
-- **`std.os`** (opt-in host-backed OS, filesystem, CSPRNG, jailed `Dir-Cap`, and shell-free subprocess capabilities; sealed by default unless granted on `Host` or `kk run`; also auto-loaded by shell-free backticks `` `cmd ${arg}` ``):
-  - Subprocesses: `exec-proc` (`Exec-Proc`, shell-free `Proc-Req { argv, cwd, stdin, env } -> Result Proc-Output Proc-Error` with `default-proc`; clean `env_clear()` by default; non-zero exit codes return `Ok (Proc-Output { stdout, stderr, exit-code })`). Backticks `` `rg ${pat} ${file}` `` desugar directly to `Exec-Proc (Proc-Req { ... })`.
+- **`std.os`** (opt-in host-backed OS, filesystem, CSPRNG, jailed `Dir-Cap`, and subprocess capabilities; sealed by default unless granted on `Host` or `kk run`; also auto-loaded by shell-free backticks `` `cmd ${arg}` ``):
+  - Subprocesses: `exec-proc` (`Exec-Proc`, shell-free `Proc-Req { argv, cwd, stdin, env } -> Result Proc-Output Proc-Error` with `default-proc`; clean `env_clear()` by default; non-zero exit codes return `Ok (Proc-Output { stdout, stderr, exit-code })`), plus legacy `exec` (`Exec`) and `exec-shell` (`Exec-Shell`). Backticks `` `rg ${pat} ${file}` `` desugar directly to `Exec-Proc (Proc-Req { ... })`.
   - Jailed reads & `lstat`: `read-file`, `read-bytes`, `lstat` (`Fs-Stat { kind, mode, size }` with `Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other`).
   - Jailed `Dir-Cap` operations (`Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`): `dir-read-file`, `dir-read-bytes`, `dir-write-bytes` (atomic `0o600`), `dir-write-bytes-mode` (atomic explicit `0..=0o777` via `fchmod` before `rename`, e.g. `420` = `0o644` or `493` = `0o755`; setuid/setgid/sticky forbidden), `dir-lstat`, `dir-list` (sorted, fails closed on non-UTF-8), `dir-mkdir`, `dir-chmod` (fd-level `fchmod`, refuses symlinks), `dir-remove`.
   - Identity, CSPRNG & staging dirs: `csprng-bytes` (`/dev/urandom`, capped 64 KiB), `uid` (`Os-Uid-Info { uid, euid }`), `umask`, `mktemp-dir` (atomic `0o700` returning `Mktemp-Dir { path, dir }`).
+- **`std.net`** (opt-in host-backed non-blocking TCP networking via `Host::with_tcp_allowlist`, forbidden under `--forbid-net` / `Host::with_forbid_net()`):
+  - Effects & curried wrappers: `Tcp-Open` (`tcp-open host port`), `Tcp-Write` (`tcp-write data conn`), `Tcp-Try-Read` (`tcp-try-read max-bytes conn`), `Tcp-Close` (`tcp-close conn`).
+  - Types: `Tcp-Read` (`Tcp-Data | Tcp-Eof | Tcp-Would-Block | Tcp-Err`), `Tcp-Target { host, port }`, `Tcp-Write-Req { handle, data }`, `Tcp-Read-Req { handle, max-bytes }`.
+- **`std.grammar`** (pure-KikkoScript grammar CST types and `Actions` reducers; auto-loaded whenever `std.grammar`, `grammar`, or grammar types/builtins are referenced):
+  - Types: `Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts { max-depth, max-steps, max-bytes }`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`.
+  - Helpers: `default-grammar-opts` / `default-opts`, `span-text s node`, `span-capture s key node`, `grammar-parse-with` / `parse-with`, `grammar-parse-with-result` / `parse-with-result`, `grammar-reduce-spans` / `reduce-spans`, `grammar-walk-with` / `walk-with`.
+- **`std.map`** (pure-KikkoScript open-map selectors and nested-path operations):
+  - Data selection: `Map-Select-Spec { required, defaults }`, `Map-Selected { selected, missing, excess }`, `Map-Selected-All { selected, missing }`, `select-map spec m`, `select-all-map spec m`.
+  - Nested paths: `map-get-in path m` (`[k] -> Map -> Option v`), `map-assoc-in path val m`, `map-update-in path fallback f m`.
 - **`std.stream`** (pure zero-allocation push-fold transducers & composable `Sink` records; zero `mut`, zero lazy thunks, works across lists and `std.concurrency` queues):
   - Step & composition: `Stream-Step` (`Continue a | Reduced a`), `reduced`, `is-reduced`, `unreduced`, `then-flow`.
   - Transducers: `mapping`, `filtering`, `keeping`, `flat-mapping`, `taking`, `dropping`, `taking-while`, `dropping-while`, `dedupe`, `chunk`.
@@ -233,7 +241,8 @@ Loaded automatically on first reference with zero startup cost when unused:
   - Functor (`Ord-Spec { compare }` or any `{ compare :: a -> a -> Int can e | r }` `mod`): `make-ops spec` returning `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`, plus pre-built `int-ops`, `str-ops`, and `keyword-ops`.
 
 ```kk
-use std.json.{ parse, stringify, get-field, get-in, get-index, as-string }
+use std.json.{ parse, get-field, get-in, get-index, as-string }
+use std.map.{ map-get-in, map-assoc-in, map-update-in }
 use std.stream.{ collect, then-flow, filtering, mapping, taking, sink-both, to-list, to-sum }
 use std.ord.{ compare-str, compare-int, compare-by, then-ord, make-ops, str-ops }
 
@@ -241,6 +250,10 @@ doc = unwrap (parse '{"nodes":{"nixpkgs":{"locked":{"rev":"abc123"}}},"tags":["e
 rev = doc |> get-in ['nodes', 'nixpkgs', 'locked', 'rev'] |> option-and-then as-string |> option-or ''
 tag1 = doc |> get-field 'tags' |> option-and-then (get-index 1) |> option-and-then as-string |> option-or ''
 assert-eq (rev, tag1) ('abc123', 'prod')
+
+nested :: Map Keyword (Map Keyword Int) = { :db { :port 5432 } }
+nested2 = nested |> map-assoc-in [:db, :pool] 8 |> map-update-in [:db, :port] 0 (p -> p + 1)
+assert-eq (map-get-in [:db, :port] nested2, map-get-in [:db, :pool] nested2) (Some 5433, Some 8)
 
 pipe = filtering is-even |> then-flow (mapping (n -> n * 10)) |> then-flow (taking 3)
 assert-eq (collect (sink-both to-list to-sum) pipe (range 1 50)) ([20, 40, 60], 120)

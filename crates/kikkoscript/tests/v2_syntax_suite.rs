@@ -1387,3 +1387,68 @@ m.fn-with-dead 32 0
         );
     }
 }
+
+#[test]
+fn v2_1_phase6_match_guard_narrowing_and_map_update_in_unions() {
+    let mut host = Host::new();
+    let src = r#"
+use std.map.{ map-get-in, map-assoc-in, map-update-in }
+
+type Leaf = Int | String | Keyword
+type Cfg = Map Keyword (Map Keyword Leaf)
+
+extract-kw = (opt :: Option Leaf) -> match opt do
+    | Some k if is-keyword k -> keyword-name k
+    | Some s if is-string s  -> s
+    | Some n if is-int n     -> to-string (n + 1)
+    | _                      -> "none"
+end
+
+assert-eq (extract-kw (Some :net/tls), extract-kw (Some "raw"), extract-kw (Some 41), extract-kw None) ("tls", "raw", "42", "none")
+
+cfg :: Cfg = {
+    :db { :db/pool 16, :db/host "pg.local" }
+}
+pure-double :: Leaf -> Leaf
+pure-double = match do
+    | n if is-int n -> n * 2
+    | other         -> other
+end
+
+updated = cfg
+    |> map-assoc-in [:db, :db/env] :env/prod
+    |> map-update-in [:db, :db/pool] 4 (match do
+        | n if is-int n -> n + 4
+        | _             -> 4
+    end)
+    |> map-update-in [:db, :db/pool] 4 pure-double
+
+(map-get-in [:db, :db/pool] updated, map-get-in [:db, :db/env] updated)
+"#;
+    let val = host
+        .eval_str(src)
+        .expect("nested match guard narrowing + map-update-in union callbacks must succeed");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::label("Some", Data::Integer(40)),
+            Data::label("Some", Data::keyword("env/prod")),
+        ])
+    );
+
+    // Soundness: mutable outer variable referenced in a match guard must NOT be narrowed.
+    let mut_guard_src = r#"
+mut x :: Int | String = 1
+match Some () do
+    | Some () if is-int x -> do
+        x := "swapped"
+        x + 1
+    end
+    | _ -> 0
+end
+"#;
+    assert!(
+        kikkoscript::typecheck_with_prelude(Source::source(mut_guard_src)).is_err(),
+        "mutable variable must never be narrowed in match arm guards"
+    );
+}

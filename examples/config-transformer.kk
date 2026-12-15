@@ -7,7 +7,7 @@
 ; - Castagna `[&]` singleton tier dispatch (`'prod' | 'staging' | 'dev'`)
 ; - Emitting both canonical JSON and declarative Nix attrset output
 
-use std.json.{ parse, stringify-pretty, get-field, as-string, as-num }
+use std.json.{ parse, stringify-pretty, get-field, as-string }
 
 type Port = Int where (p -> p >= 1 and p <= 65535)
 type Host-Name = String where /^ <[a..z0..9.-]>+ $/
@@ -26,7 +26,7 @@ record Transformed-Config = {
 }
 
 tier-replicas :: [&] ('prod' -> 3) ('staging' -> 2) ('dev' -> 1)
-tier-replicas = tier -> match tier do
+tier-replicas = match do
     | 'prod'    -> 3
     | 'staging' -> 2
     | 'dev'     -> 1

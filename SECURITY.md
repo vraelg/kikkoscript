@@ -94,9 +94,10 @@ runtimes).
 5. **Host Callbacks (`with_fn` / `with_raw_fn` / `on_effect`)**: The VM cannot
    preempt unbounded CPU or heap work performed inside Rust callbacks you
    register. Keep host callbacks bounded and avoid panics.
-6. **Shell Interpolation (`qqx{...}`)**: `Exec-Shell` passes interpolated
+6. **Legacy Shell Execution (`std.os.exec-shell` / `Exec-Shell`)**: `Exec-Shell` passes
    strings to `/bin/sh -c`. Never enable `with_shell()` for untrusted scripts;
-   prefer structured argv `Exec` with `with_exec_allowlist` plus
+   prefer shell-free backticks (`` `prog ${arg}` ``) and structured `argv`
+   `std.os.exec-proc` (`Exec-Proc`) with `with_exec_proc_allowlist` plus
    `with_exec_timeout` and `with_exec_env_allowlist`.
 
 ---

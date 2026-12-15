@@ -47,6 +47,7 @@ function types). Otherwise:
 | `U-Right` | `A <: (B1 \| ... \| Bn)` iff there exists `j` with `A <: Bj` (two-pass non-polluting probe + transactional WAM undo-trail rollback, capped at backtracking depth `12`) |
 | `Fn` | `(A1 -> R1 can E1) <: (A2 -> R2 can E2)` iff `A2 <: A1` (contravariant), `R1 <: R2` (covariant), and `E1 <: E2` (covariant closed-effect subtyping) |
 | `Keyword-Fn` | `:key <: Map Keyword v -> Option v` (first-class callable keyword lookup) and `:key <: Keyword` |
+| `Set-Fn` | `Set A <: A -> Bool` (first-class callable set membership predicate, e.g. `envs \|> filter #{:dev, :prod}`) |
 | `Containers` | `[A] <: [B]`, `Set A <: Set B`, `Map K1 V1 <: Map K2 V2`, `(A1, ..., An) <: (B1, ..., Bn)`, and variants `[Tag A \| r]` are checked covariantly; declared ADTs (`Adt A1... <: Adt B1...`) check each type parameter by computed variance (`Covariant`, `Contravariant`, `Invariant`, or `Bivariant`) |
 | `Record` | `{ f :: Ai, .. } <: { f :: Bi, .. }` checks shared fields covariantly (`Ai <: Bi`), forbids extra fields when the target row is closed, and requires all fields of the target row; non-opaque `record Name` unifies structurally with `{ f :: T, .. }`, while `opaque record Name` stays sealed (`Ty::Named`) outside its defining module |
 
@@ -67,7 +68,8 @@ and checks `S <: T`):
 | `[e1, ...] <= [A]` | Checks each `ei <= A` |
 | `l + r <= [A]` | Checks `l <= [A]` and `r <= [A]` |
 | `(e1, ..., en) <= (A1, ..., An)` | Checks each `ei <= Ai` |
-| `{ :k v, ... } <= Map K V` | Desugars through `map-from`; spine checking propagates `K` and `V` into every key-value pair |
+| `{ :k v, ... } <= Map K V` | Desugars through `map-from` / `map-assoc`; direct bidirectional checking propagates `K` and `V` (including nested maps and union values) into every key-value pair |
+| `#{ e1, ... } <= Set A` | Desugars through `set-from` / `set-union`; checks each element `ei <= A` |
 | `Name { f = v, ... } <= T` / `Name { ..base, f = v } <= T` | Instantiates declared `record Name`, checks each field against its declared type (running any `where` contract under `can Condition`), and checks `Name <: T` |
 | `Ctor e <= Adt A...` / `Tag e <= [Tag A \| r]` | Instantiates constructor payload type `P`, checks `e <= P` |
 | `record-to-map r <= Map String V` | Checks every known field of `r` satisfies `Fi <: V` and attaches homogeneous `V` constraint to any open row tail |

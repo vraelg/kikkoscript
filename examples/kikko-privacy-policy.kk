@@ -54,12 +54,12 @@ mac-policy-to-json = pol -> match pol do
     }
 end
 
-switch-to-json = sw -> match sw do
+switch-to-json = match do
     | Hardware-Blocked -> Json-Str "blocked"
     | Hardware-Allowed -> Json-Str "allowed"
 end
 
-ram-wipe-to-json = mode -> match mode do
+ram-wipe-to-json = match do
     | No-Ram-Wipe      -> Json-Str "none"
     | Zero-On-Shutdown -> Json-Str "zero-on-shutdown"
 end

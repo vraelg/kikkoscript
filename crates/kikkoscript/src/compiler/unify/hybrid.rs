@@ -2511,6 +2511,32 @@ impl Unifier {
         }
     }
 
+    /// Applies flow-sensitive occurrence narrowing from a `match` / `handle`
+    /// guard (`| Some v if is-keyword v -> ...`, `| Ok s if is-string s and ...`)
+    /// to any immutable union-typed variables in `self.env`, returning saved
+    /// entries to restore after checking the arm body.
+    pub(super) fn apply_guard_narrowing_for_arm(
+        &mut self,
+        guard: &Spanned<SST>,
+    ) -> Result<Vec<(UniqueSymbol, Scheme)>, Syntax> {
+        let mut saved = Vec::new();
+        if let Some(narrowing) = self.extract_guard_narrowing(guard) {
+            for (g, g_span) in &narrowing.then_guards {
+                match self.apply_atomic_guard(*g, g_span) {
+                    Ok(Some(prev)) => saved.push(prev),
+                    Ok(None) => {}
+                    Err(err) => {
+                        for (sym, old) in saved.into_iter().rev() {
+                            self.env.insert(sym, old);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(saved)
+    }
+
     /// Hybrid B `if` inference with flow-sensitive occurrence typing on
     /// `is-* x`, `not (is-* x)`, `and (is-* x) cond2`, and singleton `x == lit` /
     /// `x != lit` guards, plus dead-branch skipping inside Castagna intersection arms.
