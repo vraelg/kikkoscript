@@ -139,20 +139,24 @@ impl Parser {
             }
             scrut_end += 1;
         }
-        if scrut_end == scrut_start {
-            return Err(Syntax::error(
-                "Expected a value to match on after `match`",
-                &kw_span,
-            ));
-        }
         if scrut_end >= trees.len() {
+            let err_span = if scrut_end == scrut_start {
+                &kw_span
+            } else {
+                &trees[scrut_end - 1].span
+            };
             return Err(Syntax::error(
                 "Expected a `do ... end` block of match arms",
-                &trees[scrut_end - 1].span,
+                err_span,
             ));
         }
 
-        let scrutinee = self.expr(&trees[scrut_start..scrut_end], &mut 0, Prec::None)?;
+        let is_point_free = scrut_end == scrut_start;
+        let scrutinee_opt = if is_point_free {
+            None
+        } else {
+            Some(self.expr(&trees[scrut_start..scrut_end], &mut 0, Prec::None)?)
+        };
         let block_tree = &trees[scrut_end];
         let block_span = block_tree.span.clone();
         let lines = match &block_tree.item {
@@ -259,10 +263,25 @@ impl Parser {
             ));
         }
 
-        Ok(Spanned::new(
-            AST::Base(Base::match_expr(scrutinee, arms)),
-            Span::combine(&kw_span, &block_span),
-        ))
+        let full_span = Span::combine(&kw_span, &block_span);
+        if let Some(scrutinee) = scrutinee_opt {
+            Ok(Spanned::new(
+                AST::Base(Base::match_expr(scrutinee, arms)),
+                full_span,
+            ))
+        } else {
+            let param_sym = self.intern_symbol("__match_arg");
+            let scrutinee = Spanned::new(AST::Base(Base::Symbol(param_sym)), kw_span.clone());
+            let match_node = Spanned::new(
+                AST::Base(Base::match_expr(scrutinee, arms)),
+                full_span.clone(),
+            );
+            let pat = Spanned::new(Pattern::Symbol(param_sym), kw_span);
+            Ok(Spanned::new(
+                AST::Lambda(Lambda::new(pat, match_node)),
+                full_span,
+            ))
+        }
     }
 
     /// Parses a first-class composable handler value `handler [k] do | ... end`,

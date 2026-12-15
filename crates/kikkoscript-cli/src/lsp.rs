@@ -1298,7 +1298,7 @@ mod tests {
             "end\n",                                                        // line 6
             "net = mod do\n",                                               // line 7
             "    ;;; Builds a port.\n",                                     // line 8
-            "    make :: (Int -> Port / <Condition>) = n -> n\n",           // line 9
+            "    make :: (Int -> Port can Condition) = n -> n\n",           // line 9
             "end\n",                                                        // line 10
             "use net.{ make }\n",                                           // line 11
             "pair-add = (a, b) -> a + b\n",                                 // line 12
@@ -1307,7 +1307,7 @@ mod tests {
             "mut counter = 0\n",                                            // line 15
             "counter := counter + 1\n",                                     // line 16
             "record Db = { host :: String, port :: Int }\n",                // line 17
-            "whole @ Db { host, .. } = Db { host = 'db', port = 5432 }\n",  // line 18
+            "Db { host, .. } as whole = Db { host = 'db', port = 5432 }\n", // line 18
             "seen = whole.host\n",                                          // line 19
             "total = reduce (acc x -> acc + x) 0 [1, 2, 3]\n",              // line 20
             "sum2 = pair-add (10, 20)\n",                                   // line 21

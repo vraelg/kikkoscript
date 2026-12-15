@@ -105,6 +105,15 @@ impl Unifier {
                 self.check_effect_subtype(&EffectRow::Empty, &effect, span)
             }
 
+            // First-class callable sets: `Set a` acts as a pure membership predicate
+            // `a -> Bool` when passed to higher-order functions like `filter #{:dev, :prod}`.
+            (Ty::Set(elem_ty), Ty::Function { arg, ret, effect })
+            | (Ty::Function { arg, ret, effect }, Ty::Set(elem_ty)) => {
+                self.unify(&arg, &elem_ty, span)?;
+                self.unify(&ret, &Ty::Bool, span)?;
+                self.check_effect_subtype(&EffectRow::Empty, &effect, span)
+            }
+
             (Ty::Record(r1), Ty::Record(r2)) => self.unify_field_row(&r1, &r2, false, span),
             (Ty::Variant(r1), Ty::Variant(r2)) => self.unify_field_row(&r1, &r2, true, span),
 

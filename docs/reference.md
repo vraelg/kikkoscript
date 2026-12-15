@@ -54,7 +54,7 @@ Listed from **lowest** to **highest** precedence (matching the Pratt parser in `
 | 11 | `::` | Right | Type ascription (`expr :: Type`) and binding annotations |
 | 12 | `\|` (type exprs) | Left | Hybrid B union type (`Int \| String`) |
 | 13 | `&` (type exprs) | Left | Castagna intersection / negation (`String & not ""`) |
-| 14 | `@` | Right | Whole-pattern alias (`cfg @ Server-Cfg { host, .. }`) |
+| 14 | `as` | Left | Postfix whole-pattern alias (`Server-Cfg { host, .. } as cfg`) |
 | 15 | juxtaposition | Left | Function application (`f x y` parses as `(f x) y`) |
 | 16 | `.` | Left | Record / module field projection (`rec.field`) and prefix `.field` section |
 
@@ -84,33 +84,32 @@ assert-eq (thunk ()) 42
 - **Primitives**: `Unit` (`()`), `Bool` (`True`, `False`), `Int`, `Rat`, `Float`, `String`, `Keyword` (`:host`), `Bytes`, `FloatArray`, `Regex`.
 - **Tuples**: `(a, b, c)`.
 - **Lists**: `[1, 2, 3]` (newline-optional commas; O(1) reference-counted slices with Perceus FBIP copy-on-write mutation when uniquely owned).
-- **Declared Nominal Records**: Declared via `[opaque] record Name [a ...] = { field :: Type, ... } [where pred]`, constructed with `Name { field = val }` (supporting punning `Name { field }`), updated functionally with Perceus FBIP via `Name { ..base, field = val }`, and destructured via `Name { field, field2 = x, .. }` or `Name { secret, ..rest }` (statically enforcing Rémy lacks constraints so stripped fields cannot be projected from `rest`). Non-opaque declared records satisfy structural open row annotations `{ field :: Type, .. }` and prefix field-accessor sections (`.host`, `.db.port`).
-- **Persistent Maps & Sets**: Bare `{ ... }` in value position is exclusively a persistent `Map k v` literal (`{}`, `{ :host "localhost", :port 8080 }`, `{ ..base, :port 9090 }`, commas inline and optional across newlines). Keywords act as pure lookup functions (`:host m -> Option v`). Sets use `Set a` (`set-empty`, `set-from`, `set-conj`, `set-has`).
+- **Declared Nominal Records**: Declared via `[opaque] record Name [a ...] = { field :: Type, ... } [where pred]`, constructed with `Name { field = val }` (supporting punning `Name { field }`), updated functionally with Perceus FBIP via `Name { ..base, field = val }`, and destructured via `Name { field, field2 = x, .. }`. Non-opaque declared records satisfy structural open row annotations `{ field :: Type, .. }` and prefix field-accessor sections (`.host`, `.db.port`).
+- **Persistent Maps & Sets**: Bare `{ ... }` in value position is exclusively a persistent `Map k v` literal (`{}`, `{ :host "localhost", :port 8080 }`, `{ ..base, :port 9090 }`, commas inline and optional across newlines). Keywords (`:host`, `:db/host`, `:net.tls/verify`) act as pure lookup functions (`:db/host m -> Option v`). Sets use `#{...}` literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`) and act as callable membership predicates (`envs |> filter #{:dev, :prod}`).
 - **Algebraic Data Types (ADTs)**: Every data constructor must belong to a declared `type` with leading `|` arms (`type Shape = | Circle Float | Rect (Float, Float)`), catching typos and mismatched constructors statically. `Option a` (`Some` / `None`), `Result a e` (`Ok` / `Err`), `Tcp-Read`, `Token-Tree`, `Parse-Node`, `Span-Node`, and standard Choice B records (`Map-Select-Spec`, `Contract-Fail`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, etc.) are declared in `prelude.kk`. Open `Title-Kebab` tags remain reserved for condition (`raise`), warning (`warn`), and restart (`on-restart` / `k.restart`) protocols.
-- **Pattern Matching & Aliases**: `match expr do | pat [if guard] -> body end`, plus whole-pattern `@` aliases (`cfg @ Server-Cfg { host, .. }`, `xs @ [head, ..tail]`) across `=`, `mut`, `:=`, lambdas, and `match` arms. Exhaustiveness is checked statically via Maranget usefulness matrices.
+- **Pattern Matching & Aliases**: `match expr do | pat [if guard] -> body end`, point-free `match do | ... end` lambdas, adjacent multi-clause equations (`f pat = body`), and postfix whole-pattern `as` aliases (`Server-Cfg { host, .. } as cfg`, `[head, ..tail] as xs`) across `=`, `mut`, `:=`, lambdas, and `match` arms. Exhaustiveness is checked statically via Maranget usefulness matrices.
 
 ```kk
 type Shape =
     | Circle Float
     | Rect (Float, Float)
 
-area = s -> match s do
+area = match do
     | Circle r    -> 3.14159 * r * r
     | Rect (w, h) -> w * h
 end
 
 record Db-Cfg = { host :: String, port :: Int }
-record Secret-Cfg = { secret :: String, host :: String, port :: Int }
 
-strip-secret = Secret-Cfg { secret, ..rest } -> rest
-whole @ Db-Cfg { host, ..pub } = Db-Cfg { host = 'db.local', port = 5432 }
-stripped = strip-secret (Secret-Cfg { secret = 'tok', host = 'db.local', port = 5432 })
+Db-Cfg { host, .. } as whole = Db-Cfg { host = 'db.local', port = 5432 }
 ports = [Db-Cfg { host = 'a', port = 80 }, Db-Cfg { host = 'b', port = 443 }] |> map .port
-env = { :host 'db.local', :port '5432' }
+env = { :db/host 'db.local', :db/port '5432' }
+pub-env = map-dissoc :db/port env
+allowed = #{:dev, :prod}
 
 assert-eq (area (Rect (3.0, 4.0))) 12.0
-assert-eq (whole.host, host, pub.port, :port env) ('db.local', 'db.local', 5432, Some '5432')
-assert-eq (stripped.host, stripped.port, record-keys stripped, ports) ('db.local', 5432, ['host', 'port'], [80, 443])
+assert-eq (whole.host, host, whole.port, :db/port env, map-has :db/port pub-env) ('db.local', 'db.local', 5432, Some '5432', False)
+assert-eq (ports, [:dev, :qa, :prod] |> filter allowed) ([80, 443], [:dev, :prod])
 ```
 
 ## 5. Type System (Hybrid B + Castagna)

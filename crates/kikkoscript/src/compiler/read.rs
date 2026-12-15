@@ -273,7 +273,6 @@ impl Reader {
         let mut after_sep = false;
         let mut after_op = false;
         let mut after_kw_cont = false;
-        let mut in_eff_angle = false;
 
         let entire_span = loop {
             let token = match self.next_token() {
@@ -324,33 +323,14 @@ impl Reader {
                         let line_span = Spanned::build(&line).unwrap();
                         lines.push(Spanned::new(line, line_span));
                         line = vec![];
-                        in_eff_angle = false;
                     }
-                    let prev_is_div = line
-                        .last()
-                        .is_some_and(|t| matches!(&t.item, TokenTree::Op(p) if p == "/"));
-                    let closes_eff_row = if prev_is_div && op == "<>" {
-                        true
-                    } else if prev_is_div && op == "<" {
-                        in_eff_angle = true;
-                        false
-                    } else if in_eff_angle && op == ">" {
-                        in_eff_angle = false;
-                        true
-                    } else {
-                        false
-                    };
                     let is_comma = op == ",";
                     let spanned = Spanned::new(TokenTree::Op(op), span);
                     line.push(spanned);
                     after_sep = false;
                     // Inside `{ ... }` braces, a trailing comma at end-of-line
                     // terminates the entry rather than joining the next line.
-                    after_op = if is_brace && is_comma {
-                        false
-                    } else {
-                        !closes_eff_row
-                    };
+                    after_op = !(is_brace && is_comma);
                     after_kw_cont = false;
                     continue;
                 }
@@ -417,6 +397,7 @@ impl Reader {
         let tree = match delim.item {
             Delim::DoEnd => self.block(false)?,
             Delim::Curly => self.block(true)?,
+            Delim::Set => self.list()?.map(TokenTree::Set),
             Delim::Paren => self.form()?.map(TokenTree::Form),
             Delim::Square => self.list()?.map(TokenTree::List),
         };
@@ -432,7 +413,9 @@ impl Reader {
             )
         })?;
 
-        if opening_delim.item == closing_delim.item {
+        if opening_delim.item == closing_delim.item
+            || (opening_delim.item == Delim::Set && closing_delim.item == Delim::Curly)
+        {
             return Ok(Span::combine(&opening_delim.span, &closing_delim.span));
         }
 

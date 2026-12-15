@@ -133,8 +133,17 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
             continue;
         }
         if name.starts_with("test-") || name.starts_with("test_") {
-            if let Data::Closure(closure) = val {
-                test_fns.push((name.clone(), (**closure).clone()));
+            match val {
+                Data::Closure(closure) => {
+                    test_fns.push((name.clone(), (**closure).clone()));
+                }
+                Data::Lambda(lambda) if lambda.captures.is_empty() => {
+                    test_fns.push((
+                        name.clone(),
+                        kikkoscript::common::closure::Closure::wrap(std::sync::Arc::clone(lambda)),
+                    ));
+                }
+                _ => {}
             }
         }
     }

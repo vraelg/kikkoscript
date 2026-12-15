@@ -435,6 +435,18 @@ impl Lambda {
                     ));
                 }
                 closure_children.push(operand);
+            } else if opcode == Opcode::Con {
+                if let Some(Data::Lambda(child)) = self.constants.get(operand) {
+                    if !child.captures.is_empty() {
+                        return Err(alloc::format!(
+                            "Con operand {} at pc {} references a Data::Lambda with {} captures",
+                            operand,
+                            op_pc,
+                            child.captures.len()
+                        ));
+                    }
+                    closure_children.push(operand);
+                }
             }
             index += consumed;
             decoded.insert(

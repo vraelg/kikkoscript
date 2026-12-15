@@ -368,7 +368,9 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             let tight_eff_angle = in_eff_angle
                 && (matches!(&prev.token, Token::Op(op) if op == "<")
                     || matches!(&tok.token, Token::Op(op) if op == ">"));
-            if !tight_eff_angle && needs_space_between(prev, tok, prev_was_unary_minus) {
+            if !tight_eff_angle
+                && needs_space_between(prev, tok, prev_was_unary_minus, delim_stack.last())
+            {
                 out.push(' ');
             }
         }
@@ -686,7 +688,12 @@ fn is_prefix_position(prev: Option<&RawToken<'_>>) -> bool {
     }
 }
 
-fn needs_space_between(prev: &RawToken<'_>, curr: &RawToken<'_>, prev_was_unary_minus: bool) -> bool {
+fn needs_space_between(
+    prev: &RawToken<'_>,
+    curr: &RawToken<'_>,
+    prev_was_unary_minus: bool,
+    enclosing: Option<&OpenDelim>,
+) -> bool {
     // Never glue two adjacent operator tokens together (except `,`), because
     // concatenating `: :`, `- >`, `. .`, or `$ $` would re-lex as a single
     // merged operator (`::`, `->`, `..`, `$$`) and break formatter idempotency.
@@ -701,18 +708,23 @@ fn needs_space_between(prev: &RawToken<'_>, curr: &RawToken<'_>, prev_was_unary_
         return false;
     }
 
-    // Empty braces `{}` have no interior space.
-    if matches!(prev.token, Token::Open(Delim::Curly))
+    // Empty braces `{}` and empty set literals `#{}` have no interior space.
+    if matches!(prev.token, Token::Open(Delim::Curly | Delim::Set))
         && matches!(curr.token, Token::Close(Delim::Curly))
     {
         return false;
     }
 
-    // No interior padding for `(...)` and `[...]`.
-    if matches!(prev.token, Token::Open(Delim::Paren | Delim::Square)) {
+    // No interior padding for `(...)`, `[...]`, and `#{...}`.
+    if matches!(prev.token, Token::Open(Delim::Paren | Delim::Square | Delim::Set)) {
         return false;
     }
     if matches!(curr.token, Token::Close(Delim::Paren | Delim::Square)) {
+        return false;
+    }
+    if matches!(curr.token, Token::Close(Delim::Curly))
+        && enclosing.is_some_and(|d| d.delim == Delim::Set)
+    {
         return false;
     }
 
@@ -891,16 +903,22 @@ doc = '''
         assert!(s_once.contains("..$xs"), "got: {}", s_once);
         assert!(s_once.contains("$$y"), "got: {}", s_once);
 
-        let eff = "type Pure = Int -> Int / {}\ntype Exact = () -> Int / <Ask, Write>\ntype Open = () -> Int / <Ask | e>\n";
+        let eff = "type Pure = Int -> Int can ()\ntype Exact = () -> Int can (Ask, Write)\ntype Open = () -> Int can (Ask, ..e)\n";
         let e_once = format_source(eff).expect("format effect rows");
         let e_twice = format_source(&e_once).expect("reformat effect rows");
         assert_eq!(e_once, e_twice);
         assert_eq!(e_once, eff);
 
-        let tr = "trait Describe a = do\n    describe :: a -> String / {}\nend\nimpl Describe a => Describe [a] = do\n    describe = xs -> str-join ', ' (map describe xs)\nend\nshout :: Describe a => a -> String\nshout = x -> str-upper (describe x)\n";
+        let tr = "trait Describe a do\n    describe :: a -> String can ()\nend\nimpl Describe for [a] where Describe a do\n    describe = xs -> str-join ', ' (map describe xs)\nend\nshout :: Describe a => a -> String\nshout = x -> str-upper (describe x)\n";
         let t_once = format_source(tr).expect("format static traits");
         let t_twice = format_source(&t_once).expect("reformat static traits");
         assert_eq!(t_once, t_twice);
         assert_eq!(t_once, tr);
+
+        let set_src = "allowed = #{:dev, :prod}\nempty = #{}\n";
+        let set_once = format_source(set_src).expect("format set literals");
+        let set_twice = format_source(&set_once).expect("reformat set literals");
+        assert_eq!(set_once, set_twice);
+        assert_eq!(set_once, set_src);
     }
 }

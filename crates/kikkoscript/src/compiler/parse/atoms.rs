@@ -146,22 +146,14 @@ impl Parser {
         Ok(Spanned::new(make_ast(left, right), combined))
     }
 
-    /// Parses a lambda definition (`p0 p1 ... -> body`, desugaring multi-parameter
-    /// curried lambdas right-to-left into nested unary lambdas `p0 -> p1 -> ... -> body`)
-    /// or a type-level function arrow (`Int -> Int -> Int`, `Map String Int -> Int`),
-    /// associating right.
-    pub(super) fn lambda(
-        &mut self,
+    /// Splits a lambda parameter AST (or multi-clause function LHS) into one
+    /// or more curried parameter patterns, preserving constructor-application
+    /// patterns (`Some x`, `Some Ok x`) while separating subsequent parameters.
+    pub(super) fn extract_lambda_params(
+        &self,
         left: Spanned<AST>,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
-    ) -> Result<Spanned<AST>, Syntax> {
-        if self.in_type_expr {
-            return self.binop(left, trees, trees_idx, false, ResOp::Lambda, |l, r| {
-                AST::Sugar(Sugar::Arrow(Box::new(l), Box::new(r)))
-            });
-        }
-        let params: Vec<Spanned<Pattern<SharedSymbol>>> = match left.item {
+    ) -> Result<Vec<Spanned<Pattern<SharedSymbol>>>, Syntax> {
+        match left.item {
             AST::Sugar(Sugar::Form(form)) => {
                 let mut pats = Vec::with_capacity(form.len());
                 let mut iter = form.into_iter();
@@ -181,18 +173,37 @@ impl Parser {
                             pats.push(self.ast_to_pattern(chain.pop().unwrap())?);
                         } else {
                             let sp = Spanned::build(&chain).unwrap();
-                            pats.push(
-                                self.ast_to_pattern(Spanned::new(AST::Sugar(Sugar::Form(chain)), sp))?,
-                            );
+                            pats.push(self.ast_to_pattern(Spanned::new(
+                                AST::Sugar(Sugar::Form(chain)),
+                                sp,
+                            ))?);
                         }
                     } else {
                         pats.push(self.ast_to_pattern(item)?);
                     }
                 }
-                pats
+                Ok(pats)
             }
-            other => vec![self.ast_to_pattern(Spanned::new(other, left.span))?],
-        };
+            other => Ok(vec![self.ast_to_pattern(Spanned::new(other, left.span))?]),
+        }
+    }
+
+    /// Parses a lambda definition (`p0 p1 ... -> body`, desugaring multi-parameter
+    /// curried lambdas right-to-left into nested unary lambdas `p0 -> p1 -> ... -> body`)
+    /// or a type-level function arrow (`Int -> Int -> Int`, `Map String Int -> Int`),
+    /// associating right.
+    pub(super) fn lambda(
+        &mut self,
+        left: Spanned<AST>,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        if self.in_type_expr {
+            return self.binop(left, trees, trees_idx, false, ResOp::Lambda, |l, r| {
+                AST::Sugar(Sugar::Arrow(Box::new(l), Box::new(r)))
+            });
+        }
+        let params = self.extract_lambda_params(left)?;
         *trees_idx += 1; // move past `->`
         // Allow boolean chains and pipelines inside unparenthesized lambda bodies
         // (`n -> n >= 1 and n <= 65535`, `x -> x |> f |> g`) while still terminating

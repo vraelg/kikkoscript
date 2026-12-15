@@ -329,6 +329,7 @@ impl Fiber {
     pub(super) fn restart(&mut self) -> Result<Tick, Trace> {
         let dispatch = match self.stack.pop_data() {
             Data::Closure(c) => *c,
+            Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
             other => {
                 return Err(Trace::error(
                     "Bytecode",
@@ -364,6 +365,7 @@ impl Fiber {
         };
         let body_thunk = match self.stack.pop_data() {
             Data::Closure(c) => *c,
+            Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
             other => {
                 return Err(Trace::error(
                     "Bytecode",
@@ -387,6 +389,7 @@ impl Fiber {
     pub(super) fn handler(&mut self) -> Result<Tick, Trace> {
         let dispatch = match self.stack.pop_data() {
             Data::Closure(c) => *c,
+            Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
             other => {
                 return Err(Trace::error(
                     "Bytecode",
@@ -397,6 +400,7 @@ impl Fiber {
         };
         let body_thunk = match self.stack.pop_data() {
             Data::Closure(c) => *c,
+            Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
             other => {
                 return Err(Trace::error(
                     "Bytecode",
@@ -553,6 +557,7 @@ impl Fiber {
 
         let fun = match callee {
             Data::Closure(c) => *c,
+            Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
             Data::Label(lbl) if lbl.1 == Data::Unit => {
                 // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
                 self.stack.push_data(Data::label(lbl.into_parts().0, arg));
@@ -788,6 +793,12 @@ impl Fiber {
                     self.next();
                     return Ok(Tick::Continue);
                 }
+                Data::Set(set) => {
+                    let found = set.0.contains(&arg);
+                    self.stack.push_data(Data::Boolean(found));
+                    self.next();
+                    return Ok(Tick::Continue);
+                }
                 o => {
                     return Err(Trace::error(
                         "Call",
@@ -815,6 +826,7 @@ impl Fiber {
     pub(super) fn register_defer(&mut self) -> Result<(), Trace> {
         let closure = match self.stack.pop_data() {
             Data::Closure(c) => *c,
+            Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
             other => {
                 return Err(Trace::error(
                     "Bytecode",

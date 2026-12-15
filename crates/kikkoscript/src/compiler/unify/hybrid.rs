@@ -714,6 +714,12 @@ impl Unifier {
                 self.check_subtype(&opt_ty, &ret, span)?;
                 self.check_effect_subtype(&EffectRow::Empty, &effect, span)
             }
+            // Callable set subtyping: `Set a <: a -> Bool / eff`.
+            (Ty::Set(elem_ty), Ty::Function { arg, ret, effect }) => {
+                self.check_subtype(&arg, &elem_ty, span)?;
+                self.check_subtype(&Ty::Bool, &ret, span)?;
+                self.check_effect_subtype(&EffectRow::Empty, &effect, span)
+            }
 
             // Contravariant negation: `not A <: not B` iff `B <: A`.
             (Ty::Neg(a), Ty::Neg(b)) => self.check_subtype(&b, &a, span),

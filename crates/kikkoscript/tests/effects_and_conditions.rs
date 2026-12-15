@@ -2242,7 +2242,7 @@ silence-dep = handler k do
     | warn Deprecated _ -> k.resume ()
 end
 
-parse-port :: (String -> Int / <raise Invalid-Port, warn Deprecated>) = raw -> restart do
+parse-port :: (String -> Int can (raise Invalid-Port, warn Deprecated)) = raw -> restart do
     if raw == "8080" then do
         warn (Deprecated (Dep-Flag { flag = "plain-8080" }))
         8080
@@ -2374,10 +2374,10 @@ f
     let guarded_ty = typecheck_with_prelude(Source::source(guarded_undischarged)).unwrap();
     assert_eq!(guarded_ty.to_string(), "Bool -> Int can raise Empty-List");
 
-    // Subsumption: `<raise Invalid-Port> <: <Condition>` and `<warn Deprecated> <: <Warning>` succeed.
+    // Subsumption: `can raise Invalid-Port <: can Condition` and `can warn Deprecated <: can Warning` succeed.
     let subsumption_ok = r#"
-f :: (Int -> Int / <Condition>) = n -> if n == 0 then raise (Invalid-Port n) else n
-g :: (Int -> Int / <Warning>) = n -> do
+f :: (Int -> Int can Condition) = n -> if n == 0 then raise (Invalid-Port n) else n
+g :: (Int -> Int can Warning) = n -> do
     warn (Deprecated n)
     n
 end
@@ -2385,34 +2385,34 @@ end
 "#;
     assert!(typecheck_with_prelude(Source::source(subsumption_ok)).is_ok());
 
-    // Reverse subsumption must be rejected statically: `<Condition>` cannot satisfy `<raise Invalid-Port>`,
-    // and raising an undeclared `Other-Err` cannot satisfy `/ <raise Invalid-Port>`.
+    // Reverse subsumption must be rejected statically: `can Condition` cannot satisfy `can raise Invalid-Port`,
+    // and raising an undeclared `Other-Err` cannot satisfy `can raise Invalid-Port`.
     let narrow_rejects_broad = r#"
-broad :: (Int -> Int / <Condition>) = n -> raise n
-narrow :: (Int -> Int / <raise Invalid-Port>) = n -> broad n
+broad :: (Int -> Int can Condition) = n -> raise n
+narrow :: (Int -> Int can raise Invalid-Port) = n -> broad n
 narrow
 "#;
     assert!(
         typecheck_with_prelude(Source::source(narrow_rejects_broad)).is_err(),
-        "broad `<Condition>` must NOT satisfy narrow `<raise Invalid-Port>`"
+        "broad `can Condition` must NOT satisfy narrow `can raise Invalid-Port`"
     );
 
     let wrong_cond_rejected = r#"
-only-port :: (Int -> Int / <raise Invalid-Port>) = n -> raise (Other-Err n)
+only-port :: (Int -> Int can raise Invalid-Port) = n -> raise (Other-Err n)
 only-port
 "#;
     assert!(
         typecheck_with_prelude(Source::source(wrong_cond_rejected)).is_err(),
-        "raising `Other-Err` must be rejected by `/ <raise Invalid-Port>`"
+        "raising `Other-Err` must be rejected by `can raise Invalid-Port`"
     );
 
     let wrong_warn_rejected = r#"
-only-dep :: (Int -> () / <warn Deprecated>) = n -> warn (Other-Warn n)
+only-dep :: (Int -> () can warn Deprecated) = n -> warn (Other-Warn n)
 only-dep
 "#;
     assert!(
         typecheck_with_prelude(Source::source(wrong_warn_rejected)).is_err(),
-        "warning `Other-Warn` must be rejected by `/ <warn Deprecated>`"
+        "warning `Other-Warn` must be rejected by `can warn Deprecated`"
     );
 
     // 3. Static & syntax rejection of removed/invalid legacy patterns.
@@ -2803,10 +2803,10 @@ scalar-contract-res = do
     (p-a, p-b)
 end
 
-; (e) Record rest-capture `mut` declaration & reassignment
+; (e) Nominal record `mut` destructuring (`Name { field, .. } as whole`) & reassignment
 record Rest-Entry = { head-key :: Int, x :: Int, y :: Int }
-mut Rest-Entry { head-key, ..rest-rec } = Rest-Entry { head-key = 1, x = 2, y = 3 }
-Rest-Entry { head-key, ..rest-rec } := Rest-Entry { head-key = 10, x = 20, y = 30 }
+mut Rest-Entry { head-key, .. } as rest-rec = Rest-Entry { head-key = 1, x = 2, y = 3 }
+Rest-Entry { head-key, .. } as rest-rec := Rest-Entry { head-key = 10, x = 20, y = 30 }
 
 (
     shared-total,

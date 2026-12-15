@@ -2057,6 +2057,10 @@ impl Unifier {
                 pure_fn(self, a, Ty::Bool)
             }
             Builtin::KeywordName => pure_fn(self, Ty::Keyword, Ty::String),
+            Builtin::KeywordNs => {
+                let opt_str = self.option_ty(Ty::String);
+                pure_fn(self, Ty::Keyword, opt_str)
+            }
             Builtin::TryRestart => {
                 let ret = self.fresh_ty_var(VarKind::Any);
                 let label = Ty::Variant(self.fresh_field_row());
@@ -2469,6 +2473,27 @@ impl Unifier {
             let map_ty = Ty::Map(Box::new(Ty::Keyword), Box::new(val_ty.clone()));
             self.unify(&arg_ty, &map_ty, arg_span)?;
             return Ok(self.option_ty(val_ty));
+        }
+
+        // First-class callable set membership predicate: `set elem -> Bool`
+        if let Ty::Set(elem_ty) = self.prune_ty(&fun_ty) {
+            if self.ty_needs_bidirectional(&arg_ty) || self.ty_needs_bidirectional(&elem_ty) {
+                let mark = self.begin_trail();
+                if self.check_subtype(&arg_ty, &elem_ty, arg_span).is_ok() {
+                    self.commit_trail(mark);
+                } else {
+                    self.rollback_trail(mark);
+                    let widened = self.widen_set_types_deep(&arg_ty);
+                    if widened != arg_ty {
+                        self.check_subtype(&widened, &elem_ty, arg_span)?;
+                    } else {
+                        self.check_subtype(&arg_ty, &elem_ty, arg_span)?;
+                    }
+                }
+            } else {
+                self.unify(&arg_ty, &elem_ty, arg_span)?;
+            }
+            return Ok(Ty::Bool);
         }
 
         // Known function call: apply covariant effect-row checking so pure `/ {}`

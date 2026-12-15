@@ -1453,6 +1453,11 @@ impl Lexer {
                 (Token::Lit(Lit::Unit), 2)
             }
 
+            '#' if remaining.peek().copied() == Some('{') => {
+                remaining.next();
+                (Token::Open(Delim::Set), 2)
+            }
+
             '(' => (Token::Open(Delim::Paren), 1),
             '{' => (Token::Open(Delim::Curly), 1),
             '[' => (Token::Open(Delim::Square), 1),
@@ -1461,18 +1466,74 @@ impl Lexer {
             ']' => (Token::Close(Delim::Square), 1),
             ',' => (Token::Op(",".to_string()), 1),
 
-            // First-class `:keyword` literal (`:host`, `:exit-code`, `:GET`),
-            // keeping `::` (type signature) and `:=` (mutation) as operators.
+            // First-class `:keyword` and qualified `:ns/name` / `:net.tls/verify`
+            // literals, keeping `::` (type signature) and `:=` (mutation) as operators.
             ':' if remaining
                 .peek()
                 .is_some_and(|c| c.is_alphabetic() || *c == '_') =>
             {
                 let first_kw = remaining.next().unwrap();
-                let name_len =
+                let mut total =
                     take_ident_len_at(&self.source.contents, self.index + 1, self.end, first_kw);
-                let name = self.source.contents[self.index + 1..self.index + 1 + name_len]
+                let after_first = self.index + 1 + total;
+
+                let mut scan = after_first;
+                let mut found_slash = false;
+                loop {
+                    let tail = &self.source.contents[scan..self.end];
+                    if tail.starts_with('/') {
+                        found_slash = true;
+                        break;
+                    }
+                    if let Some(after_dot) = tail.strip_prefix('.') {
+                        if let Some(ch) = after_dot.chars().next() {
+                            if ch.is_alphabetic() || ch == '_' {
+                                let seg_len = take_ident_len_at(
+                                    &self.source.contents,
+                                    scan + 1,
+                                    self.end,
+                                    ch,
+                                );
+                                scan += 1 + seg_len;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                if found_slash {
+                    let slash_pos = scan;
+                    let after_slash = &self.source.contents[slash_pos + 1..self.end];
+                    let Some(first_local) = after_slash
+                        .chars()
+                        .next()
+                        .filter(|c| c.is_alphabetic() || *c == '_')
+                    else {
+                        return Err(Syntax::error(
+                            "Expected a keyword name after `/` in qualified keyword (e.g. `:db/host`)",
+                            &Span::new(&self.source, self.index, (slash_pos + 1) - self.index),
+                        ));
+                    };
+                    let local_len = take_ident_len_at(
+                        &self.source.contents,
+                        slash_pos + 1,
+                        self.end,
+                        first_local,
+                    );
+                    let end_pos = slash_pos + 1 + local_len;
+                    if self.source.contents[end_pos..self.end].starts_with('/') {
+                        return Err(Syntax::error(
+                            "Qualified keyword may contain at most one `/` separator (use dots for nested namespaces, e.g. `:net.tls/verify`)",
+                            &Span::new(&self.source, self.index, (end_pos + 1) - self.index),
+                        ));
+                    }
+                    total = end_pos - (self.index + 1);
+                }
+
+                let name = self.source.contents[self.index + 1..self.index + 1 + total]
                     .to_string();
-                (Token::Lit(Lit::Keyword(name)), 1 + name_len)
+                (Token::Lit(Lit::Keyword(name)), 1 + total)
             }
 
             // Label (PascalCase / Title-Kebab, e.g. `Some`, `Zero-Div`, `Server-Cfg`)

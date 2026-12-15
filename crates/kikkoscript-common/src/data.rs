@@ -191,8 +191,12 @@ pub enum Builtin {
     IsFloatArray,
     IsRegex,
     IsKeyword,
-    /// Returns the name of a `:keyword` atom as a `String` (`keyword-name :host` -> `"host"`).
+    /// Returns the local name of a `:keyword` atom as a `String`
+    /// (`keyword-name :host` -> `"host"`, `keyword-name :db/host` -> `"host"`).
     KeywordName,
+    /// Returns the optional namespace prefix of a `:keyword` atom as `Option String`
+    /// (`keyword-ns :db/host` -> `Some "db"`, `keyword-ns :host` -> `None`).
+    KeywordNs,
     /// Internal curried helper backing `err.try-restart <Label> <fallback>` on
     /// handler capability records (pre-bound with invoker + restart checker).
     TryRestart,
@@ -344,6 +348,7 @@ impl Builtin {
             "is-regex" => Builtin::IsRegex,
             "is-keyword" => Builtin::IsKeyword,
             "keyword-name" => Builtin::KeywordName,
+            "keyword-ns" => Builtin::KeywordNs,
             _ => return None,
         })
     }
@@ -490,6 +495,7 @@ impl Builtin {
             Builtin::IsRegex => "is-regex",
             Builtin::IsKeyword => "is-keyword",
             Builtin::KeywordName => "keyword-name",
+            Builtin::KeywordNs => "keyword-ns",
             Builtin::TryRestart => "try-restart",
             Builtin::RecordRest => "record-rest",
         }
@@ -646,7 +652,8 @@ impl Builtin {
             | Builtin::IsFloatArray
             | Builtin::IsRegex
             | Builtin::IsKeyword
-            | Builtin::KeywordName => 1,
+            | Builtin::KeywordName
+            | Builtin::KeywordNs => 1,
         }
     }
 }
@@ -2042,8 +2049,7 @@ impl Data {
                         push_str("]", out)?;
                     }
                     Data::Regex(rx) => push_str(&format!("{}", rx), out)?,
-                    Data::Lambda(_) => push_str("Lambda", out)?,
-                    Data::Closure(_) => push_str("Function", out)?,
+                    Data::Lambda(_) | Data::Closure(_) => push_str("Function", out)?,
                     Data::Builtin(b) => push_str(&format!("Builtin({})", b.name()), out)?,
                     Data::PartialBuiltin(pb) => {
                         push_str(&format!("Builtin({})", pb.0.builtin.name()), out)?

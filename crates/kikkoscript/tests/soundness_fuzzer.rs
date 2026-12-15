@@ -1121,14 +1121,14 @@ scores-via-sec = active-items |> map .meta.score
 scores-via-lam = active-items |> map (r -> r.meta.score)
 scores-via-mac = pick-scores active-items
 
-; Whole-pattern `@` aliases across record, nested tuple, list, lambda, match, and mut
-describe = whole @ Item {{ meta = m @ Meta {{ score, pair = p @ (s0, b0) }}, ..rest }} ->
-    score + b0 + whole.meta.score + (if m.score == s0 and p == (s0, b0) and rest.idx >= 0 then 0 else 9999)
+; Postfix whole-pattern `as` aliases across record, nested tuple, list, lambda, match, and mut
+describe = Item {{ meta = Meta {{ score, pair = (s0, b0) as p }} as m, idx, .. }} as whole ->
+    score + b0 + whole.meta.score + (if m.score == s0 and p == (s0, b0) and idx >= 0 then 0 else 9999)
 
 weighted = active-items |> map describe |> sum
 
 first-score = match items do
-    | all @ [head @ Item {{ meta = Meta {{ score, .. }}, .. }}, .._] -> do
+    | [Item {{ meta = Meta {{ score, .. }}, .. }} as head, .._] as all -> do
         m-score = read-score head
         if count all == count items and m-score == score then score else -9999
     end
@@ -1137,7 +1137,7 @@ end
 
 lo0 = {lo0}
 hi0 = {hi0}
-mut span-pair @ (lo, hi) = (lo0, hi0)
+mut (lo, hi) as span-pair = (lo0, hi0)
 (lo, hi) := (hi, lo)
 swapped-ok = lo == hi0 and hi == lo0 and span-pair == (lo0, hi0)
 

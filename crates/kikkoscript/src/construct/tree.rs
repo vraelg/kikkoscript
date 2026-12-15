@@ -433,16 +433,16 @@ pub enum Sugar<T> {
     Form(Vec<T>),
     Keyword(ResIden),
     Spread(Box<T>),        // `..rest` inside list patterns
-    At(Box<T>, Box<T>),    // `name @ pattern` whole-pattern alias
-    OpenRecord(Vec<(String, T)>, Option<Box<T>>), // `{ x :: Int, .. }` or `{ x, ..rest }`
-    NominalOpenRecord(String, Vec<(String, T)>, Option<Box<T>>), // `Cfg { host, .. }` or `Cfg { host, ..rest }`
+    As(Box<T>, Box<T>),    // `pattern as name` whole-pattern alias
+    OpenRecord(Vec<(String, T)>, Option<Box<T>>), // `{ x :: Int, .. }`
+    NominalOpenRecord(String, Vec<(String, T)>), // `Cfg { host, .. }`
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
     TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
     TypeIntersection(Box<T>, Box<T>), // `A & B` in type annotation position
     TypeNot(Box<T>), // `not A` in type annotation position
     TypeReduce(bool), // `[&]` (`true`) or `[|]` (`false`) prefix reduction in type position
     TypeConstrained(Box<T>, Box<T>), // `Trait a => Ty` in type annotation position
-    EffectRow(TypeEffectRow),  // `/ {}`, `/ <>`, `/ <Ask>`, `/ <Ask | e>` in type position
+    EffectRow(TypeEffectRow),  // `can ()`, `can Ask`, `can (Ask, ..e)` in type position
     Is(Box<T>, Box<T>),    // expr, type
     Comp(Box<T>, Box<T>),  // arg, function
     Field(Box<T>, Box<T>), // struct, field
@@ -615,24 +615,20 @@ impl Pattern<SharedSymbol> {
                     rest,
                 }
             }
-            AST::Sugar(Sugar::NominalOpenRecord(rec_name, fields, rest_ast)) => {
+            AST::Sugar(Sugar::NominalOpenRecord(rec_name, fields)) => {
                 let mut pats = Vec::with_capacity(fields.len());
                 for (fname, val) in fields {
                     pats.push((fname, Pattern::try_from_spanned_with(val, resolve_name)?));
                 }
-                let rest = match rest_ast {
-                    Some(r) => Some(Box::new(Pattern::try_from_spanned_with(*r, resolve_name)?)),
-                    None => None,
-                };
                 Pattern::Record {
                     name: Some(rec_name),
                     fields: pats,
-                    rest,
+                    rest: None,
                 }
             }
             AST::Base(Base::RecordUpdate(_, _) | Base::NominalRecordUpdate(_, _, _)) => {
                 return Err((
-                    "Record rest pattern `..rest` must be the last entry in `Name { ... }` (e.g. `Name { a, ..rest }`)"
+                    "Record spread `..base` is only valid in expressions; use `Name { field, .. }` to ignore remaining fields in patterns"
                         .into(),
                     span,
                 ));
@@ -725,19 +721,19 @@ impl Pattern<SharedSymbol> {
                 let ty = TypeExpr::try_from_ast(*rhs)?;
                 Pattern::Typed(Box::new(pat), ty)
             }
-            AST::Sugar(Sugar::At(lhs, rhs)) => {
-                let alias_sym = match lhs.item {
+            AST::Sugar(Sugar::As(pat_ast, alias_ast)) => {
+                let alias_sym = match alias_ast.item {
                     AST::Base(Base::Symbol(sym)) => sym,
                     _ => {
                         return Err((
-                            "Expected a variable name before `@` in pattern alias (e.g. `cfg @ { host, .. }`)"
+                            "Expected a variable name after `as` in pattern alias (e.g. `Db-Cfg { host, .. } as cfg`)"
                                 .into(),
-                            lhs.span,
+                            alias_ast.span,
                         ))
                     }
                 };
-                let inner = Pattern::try_from_spanned_with(*rhs, resolve_name)?;
-                Pattern::As(Spanned::new(alias_sym, lhs.span), Box::new(inner))
+                let inner = Pattern::try_from_spanned_with(*pat_ast, resolve_name)?;
+                Pattern::As(Spanned::new(alias_sym, alias_ast.span), Box::new(inner))
             }
             _ => return Err(("Unexpected construct inside pattern".into(), span)),
         };
@@ -867,9 +863,9 @@ impl TypeExpr {
                     open: false,
                 }
             }
-            AST::Sugar(Sugar::At(_, _)) => {
+            AST::Sugar(Sugar::As(_, _)) => {
                 return Err((
-                    "Pattern alias `@` is only valid in destructuring patterns, not in type annotations"
+                    "Pattern alias `as` is only valid in destructuring patterns, not in type annotations"
                         .into(),
                     span,
                 ))

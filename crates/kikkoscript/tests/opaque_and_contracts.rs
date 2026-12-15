@@ -380,14 +380,14 @@ fn opaque_boundary_contract_enforces_at_mod_boundary_and_keeps_external_consumer
     let code = r#"
 net = mod do
     opaque type Port = Int where n -> n >= 1 and n <= 65535
-    make :: (Int -> Port / <Condition>) = n -> n
-    raw :: (Port -> Int / {}) = p -> p + 0
+    make :: (Int -> Port can Condition) = n -> n
+    raw :: (Port -> Int can ()) = p -> p + 0
 end
 use net.{ make, raw }
 
-; External consumer of sealed opaque `Port` is strictly pure `/ {}` because
+; External consumer of sealed opaque `Port` is strictly pure `can ()` because
 ; every `Port` was already validated inside `net.make`.
-format-port :: (Port -> String / {}) = p -> ":" + to-string (raw p)
+format-port :: (Port -> String can ()) = p -> ":" + to-string (raw p)
 
 p = make 8080
 bad-fallback = handle do
@@ -410,7 +410,7 @@ end
     let bad_forge = r#"
 net = mod do
     opaque type Port = Int where n -> n >= 1 and n <= 65535
-    make :: (Int -> Port / <Condition>) = n -> n
+    make :: (Int -> Port can Condition) = n -> n
 end
 bad :: Port = 8080
 bad
@@ -479,14 +479,14 @@ end
         err
     );
 
-    // 4. Function taking transparent contract claiming closed-pure `/ {}`.
+    // 4. Function taking transparent contract claiming closed-pure `can ()`.
     let bad_pure = r#"
 type Port = Int where n -> n > 0
-f :: (Port -> Int / {}) = p -> p + 1
+f :: (Port -> Int can ()) = p -> p + 1
 f
 "#;
     let err = typecheck_source(src(bad_pure))
-        .expect_err("transparent contract boundary requires Condition and cannot claim `/ {}`");
+        .expect_err("transparent contract boundary requires Condition and cannot claim `can ()`");
     assert!(
         err.to_string().contains("Condition"),
         "expected Condition effect mismatch, got: {}",
@@ -550,7 +550,7 @@ fn format_source_handles_opaque_type_and_where_contracts_idempotently() {
     let raw = r#"net = mod do
 opaque type Port = Int where n -> n >= 1 and n <= 65535
 type Zip = String where /^ \d ** 5 $/
-make :: (Int -> Port / <Condition>) = n -> n
+make :: (Int -> Port can Condition) = n -> n
 end
 "#;
     let once = format_source(raw).expect("format_source must succeed");

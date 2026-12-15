@@ -1248,7 +1248,7 @@ fn compiler_fuzz_never_panics_and_verifies_recursively() {
     for bad in [
         "(-)",
         "x :: Int",
-        "a b = 1",
+        "1 2 = 3",
         "type Foo",
         "x = effect",
         "raise",

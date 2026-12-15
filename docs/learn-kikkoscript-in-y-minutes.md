@@ -241,24 +241,21 @@ base-cfg = Server-Cfg { host, port = 80, tls = False, workers = 4 }
 prod = base-cfg |> with-tls
 assert-eq (prod.host, prod.port, prod.tls, prod.workers) ('kikko.local', 443, True, 4)
 
-; Record destructuring (`Name { field, ..rest }`) & whole-pattern `@` aliases:
-; `strip-secret` strips `secret` statically via Rémy lacks constraints; `whole @ Name { ... }`
-; binds both the full value and its destructured fields in one step.
+; Record destructuring (`Name { field, .. }`) & postfix whole-pattern `as` aliases:
+; `Name { host, .. } as cfg` binds both the full value and its destructured fields
+; in one step; use `{ :key val }` maps with `map-dissoc` when stripping arbitrary keys.
 record Secret-Cfg = {
     secret :: String,
     host :: String,
     port :: Int,
 }
 
-strip-secret = Secret-Cfg { secret, ..rest } -> rest
 redact = cfg -> Secret-Cfg { ..cfg, secret = 'REDACTED' }
-cfg @ Server-Cfg { host = h, ..without-host } = prod
+Server-Cfg { host = h, port = p, .. } as cfg = prod
 
-public-cfg = strip-secret (Secret-Cfg { secret = 'tok-99', host = 'db.local', port = 5432 })
 redacted = redact (Secret-Cfg { secret = 'tok-99', host = 'api.local', port = 443 })
-assert-eq (public-cfg.host, public-cfg.port, record-keys public-cfg) ('db.local', 5432, ['host', 'port'])
 assert-eq (redacted.secret, redacted.host) ('REDACTED', 'api.local')
-assert-eq (cfg.host, h, without-host.port) ('kikko.local', 'kikko.local', 443)
+assert-eq (cfg.host, h, p) ('kikko.local', 'kikko.local', 443)
 
 ; First-class `:keyword` atoms and bare `{ ... }` persistent `Map` literals
 ; (commas inline, optional across newlines, spread via `{ ..base, :k v }`).

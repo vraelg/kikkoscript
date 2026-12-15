@@ -37,7 +37,7 @@ std = mod do
         compare-str = a b -> str-compare a b
 
         compare-keyword :: Keyword -> Keyword -> Int
-        compare-keyword = a b -> str-compare (keyword-name a) (keyword-name b)
+        compare-keyword = a b -> str-compare (to-string a) (to-string b)
 
         ; --- Comparator Combinators ------------------------------------------
 

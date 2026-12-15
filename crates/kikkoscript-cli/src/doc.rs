@@ -177,11 +177,11 @@ net = mod do
     opaque type Port = Int where n -> n >= 1 and n <= 65535
 
     ;;; Constructs a validated `Port`.
-    make :: Int -> Port / <Condition>
+    make :: Int -> Port can Condition
     make = n -> n
 
     ;;; Unwraps a validated `Port` back to `Int`.
-    raw :: Port -> Int / {}
+    raw :: Port -> Int can ()
     raw = p -> p + 0
 end
 
@@ -308,11 +308,11 @@ net = mod do
     opaque type Port = Int where n -> n >= 1 and n <= 65535
 
     ;;; Constructs a validated `Port`.
-    make :: Int -> Port / <Condition>
+    make :: Int -> Port can Condition
     make = n -> n
 
     ;;; Extracts the raw integer port.
-    raw :: Port -> Int / {}
+    raw :: Port -> Int can ()
     raw = p -> p + 0
 end
 

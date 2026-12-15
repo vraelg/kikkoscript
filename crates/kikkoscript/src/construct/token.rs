@@ -12,6 +12,7 @@ use crate::{
 pub enum Delim {
     Paren,
     Curly,
+    Set,
     Square,
     DoEnd,
 }
@@ -21,6 +22,7 @@ impl Display for Delim {
         let name = match self {
             Delim::Paren => "parenthesis",
             Delim::Curly => "curly brackets",
+            Delim::Set => "set literal (`#{ ... }`)",
             Delim::Square => "square brackets",
             Delim::DoEnd => "`do ... end` block",
         };
@@ -57,6 +59,7 @@ pub enum TokenTree {
     // Grouping
     Block(Vec<Spanned<TokenTrees>>),
     Brace(Vec<Spanned<TokenTrees>>),
+    Set(TokenTrees),
     List(TokenTrees),
     Form(TokenTrees),
 
@@ -75,6 +78,7 @@ impl Display for TokenTree {
         let message = match self {
             Block(_) => "code block (`do ... end`)".to_string(),
             Brace(_) => "tokens grouped by curly brackets".to_string(),
+            Set(_) => "set literal (`#{ ... }`)".to_string(),
             List(_) => "tokens grouped by square brackets".to_string(),
             Form(_) => "a group of tokens".to_string(),
             Iden(i) => format!("identifier `{}`", i),
@@ -149,7 +153,6 @@ pub enum ResOp {
     Compose,
     Field,
     Is,
-    At,
     Pair,
     Add,
     Sub,
@@ -175,7 +178,6 @@ impl ResOp {
             "|>" => Compose,
             "." => Field,
             "::" => Is,
-            "@" => At,
             "," => Pair,
             "+" => Add,
             "-" => Sub,

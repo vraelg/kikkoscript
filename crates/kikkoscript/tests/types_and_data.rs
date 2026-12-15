@@ -536,7 +536,7 @@ origin :: { x :: Int, y :: Int } = Point { x = 0, y = 0 }
 
 ; Higher-order function parameter annotation + effect row annotation
 apply-twice = (f :: (Int -> Int), n :: Int) -> f (f n)
-safe-run = (f :: (() -> Int / Condition)) -> with-default 0 f
+safe-run = (f :: (() -> Int can Condition)) -> with-default 0 f
 
 ; Unparenthesized typed parameter (`x :: Int -> ...`) & recursive signature annotation
 inc = x :: Int -> x + 1
@@ -1318,8 +1318,8 @@ type Db-Pool = | Db-Pool Db-Cfg
 type Http-Server = | Http-Server Http-Cfg
 
 trait Lifecycle a = do
-    start :: a -> a / Write
-    stop :: a -> () / Write
+    start :: a -> a can Write
+    stop :: a -> () can Write
 end
 
 impl Lifecycle Db-Pool = do
@@ -2373,11 +2373,11 @@ to :: "other" = sign-tag 7
     );
 
     // 9. Stress Test 6 — Effect-sensitive Castagna intersection arms:
-    //    pure arm `"a"` must not perform `Log`; calling `f "a"` in `/ {}` passes,
-    //    calling `f "b"` in `/ {}` fails with unhandled `<Log>`.
+    //    pure arm `"a"` must not perform `Log`; calling `f "a"` in `can ()` passes,
+    //    calling `f "b"` in `can ()` fails with unhandled `Log`.
     let eff_inter_ok = r#"
 effect Log
-f :: ([&] ("a" -> True / {}) ((String & not "a") -> False / <Log>)) = s ->
+f :: ([&] ("a" -> True can ()) ((String & not "a") -> False can Log)) = s ->
     match s do
         | "a" -> True
         | other -> do
@@ -2385,15 +2385,15 @@ f :: ([&] ("a" -> True / {}) ((String & not "a") -> False / <Log>)) = s ->
             False
         end
     end
-pure-caller :: (() -> True / {}) = () -> f "a"
+pure-caller :: (() -> True can ()) = () -> f "a"
 pure-caller ()
 "#;
     typecheck_with_prelude(Source::source(eff_inter_ok))
-        .expect("pure arm call inside / {} must pass");
+        .expect("pure arm call inside can () must pass");
 
     let eff_inter_bad_call = r#"
 effect Log
-f :: ([&] ("a" -> True / {}) ((String & not "a") -> False / <Log>)) = s ->
+f :: ([&] ("a" -> True can ()) ((String & not "a") -> False can Log)) = s ->
     match s do
         | "a" -> True
         | other -> do
@@ -2401,11 +2401,11 @@ f :: ([&] ("a" -> True / {}) ((String & not "a") -> False / <Log>)) = s ->
             False
         end
     end
-pure-caller :: (() -> False / {}) = () -> f "b"
+pure-caller :: (() -> False can ()) = () -> f "b"
 pure-caller ()
 "#;
     let eff_err = typecheck_with_prelude(Source::source(eff_inter_bad_call))
-        .expect_err("effectful arm call inside / {} must fail")
+        .expect_err("effectful arm call inside can () must fail")
         .to_string();
     assert!(
         eff_err.contains("Log"),
@@ -2415,7 +2415,7 @@ pure-caller ()
 
     let eff_inter_bad_arm = r#"
 effect Log
-f :: ([&] ("a" -> True / {}) ((String & not "a") -> False / <Log>)) = s -> do
+f :: ([&] ("a" -> True can ()) ((String & not "a") -> False can Log)) = s -> do
     _ = Log s
     match s do
         | "a" -> True
@@ -3097,7 +3097,7 @@ clamp-pct = clamp 0 100
 mask-digits = regex-replace (/:r <digit>+/) 'X'
 
 ; Partial application of a Condition-raising builtin is PURE until saturated
-pure-partial :: (Bytes -> Bytes / <Condition>) = bytes-set 0 65
+pure-partial :: (Bytes -> Bytes can Condition) = bytes-set 0 65
 bs-updated = pure-partial (bytes-from-str 'hi')
 
 ; Zero-`_` curried data-last pipelines
@@ -3213,293 +3213,106 @@ cfg-res = map-empty ()
 }
 
 #[test]
-fn record_rest_capture_row_polymorphism_match_hygiene_and_formatting() {
-    // 1. Core nominal record rest-capture `Name { secret, ..rest }` extraction, renaming,
-    //    empty remainder, reconstruction, nested rest-capture, pure `Name { ..all }`,
-    //    wildcard `Name { a, .._ }`, and fallible `match` over Hybrid B unions.
+fn nominal_record_discard_open_maps_and_rest_rejection() {
+    // 1. 2-concept model: nominal records support `Name { field, .. }` discard and
+    //    `Name { ..base, field = val }` update; open `{ :key val }` maps handle dynamic
+    //    key stripping via `map-dissoc`.
     let src = r##"
 record Db-Cfg = { secret :: String, host :: String, port :: Int, tls :: Bool }
-record Only-Secret = { secret :: String }
 record Api-Cfg = { secret :: Int, host :: String }
 record Redacted-Api = { secret :: String, host :: String }
-record Rebuilt-Meta = { secret :: String, host :: String, tls :: Bool }
-record Quad = { a :: Int, b :: Int, c :: Int, d :: Int }
-record Tail3 = { b :: Int, c :: Int, d :: Int }
-record Point = { x :: Int, y :: Int }
 record Tagged-Payload = { tag :: String, code :: Int, extra :: Bool }
 record Raw-Payload = { raw :: String }
 
-strip-secret = Db-Cfg { secret, ..rest } -> rest
-strip-only = Only-Secret { secret, ..rest } -> rest
-
-redact-secret = Api-Cfg { secret, ..rest } -> Redacted-Api { secret = "REDACTED", host = rest.host }
-
+redact-secret = Api-Cfg { host, .. } -> Redacted-Api { secret = "REDACTED", host }
 cfg = Db-Cfg { secret = "tok-99", host = "db.local", port = 5432, tls = True }
-pub-cfg = strip-secret cfg
-only-secret = strip-only (Only-Secret { secret = "only" })
 redacted = redact-secret (Api-Cfg { secret = 12345, host = "api.local" })
 
-; Explicit rename + punning + rest capture in let binding
-Db-Cfg { host = h, port, ..meta } = cfg
-rebuilt = Rebuilt-Meta { secret = meta.secret, host = h, tls = meta.tls }
+; Explicit rename + punning + discard `..` in let binding
+Db-Cfg { host = h, port, .. } = cfg
 
-; Nested record rest-capture `Quad { a, ..Tail3 { b, ..more } }`
-extract-nested = Quad { a, ..Tail3 { b, ..more } } -> (a, b, more)
-nested-res = extract-nested (Quad { a = 1, b = 2, c = 3, d = 4 })
+; Open map stripping with `map-dissoc`
+open-cfg = { :db/secret "tok-99", :db/host "db.local", :db/port "5432" }
+pub-map = map-dissoc :db/secret open-cfg
 
-; Pure rest capture `Point { ..cloned }` and wildcard rest `Db-Cfg { host = h2, .._ }`
-Point { ..cloned } = Point { x = 10, y = 20 }
-Db-Cfg { host = h2, .._ } = cfg
-
-; Fallible `match` over a Hybrid B union with `Name { a, ..rest }` and `Name { ..rest }`
+; Fallible `match` over a Hybrid B union with `Name { field, .. }`
 type Payload = Int | Tagged-Payload | Raw-Payload
 
 describe :: (Payload -> String) = p -> match p do
-    | Tagged-Payload { tag, ..rest } -> "${tag}:${rest.code}:${rest.extra}"
-    | Raw-Payload { ..rest }         -> "other:${rest.raw}"
-    | n                              -> "num:${n}"
+    | Tagged-Payload { tag, code, .. } -> "${tag}:${code}"
+    | Raw-Payload { raw }              -> "other:${raw}"
+    | n                                -> "num:${n}"
 end
 
 (
-    pub-cfg.host,
-    pub-cfg.port,
-    pub-cfg.tls,
-    record-keys pub-cfg,
-    record-keys only-secret,
+    h,
+    port,
     redacted.secret,
     redacted.host,
-    port,
-    record-keys meta,
-    rebuilt.host,
-    rebuilt.tls,
-    nested-res,
-    cloned.x + cloned.y,
-    h2,
+    map-has :db/secret pub-map,
+    :db/host pub-map,
     describe (Tagged-Payload { tag = "ok", code = 200, extra = True }),
     describe (Raw-Payload { raw = "hello" }),
     describe 42,
 )
 "##;
     let (closure, _) = compile_with_prelude_checked(Source::source(src))
-        .expect("record rest-capture program must typecheck");
+        .expect("2-concept record discard + open map program must typecheck");
     assert!(closure.lambda.verify_detailed().is_ok());
-
-    let mut expected_more = std::collections::BTreeMap::new();
-    expected_more.insert("c".to_string(), Data::Integer(3));
-    expected_more.insert("d".to_string(), Data::Integer(4));
 
     assert_eq!(
         run(closure).unwrap(),
         Data::tuple(vec![
             Data::string("db.local"),
             Data::Integer(5432),
-            Data::Boolean(true),
-            Data::list(vec![
-                Data::string("host"),
-                Data::string("port"),
-                Data::string("tls"),
-            ]),
-            Data::list(vec![]),
             Data::string("REDACTED"),
             Data::string("api.local"),
-            Data::Integer(5432),
-            Data::list(vec![Data::string("secret"), Data::string("tls")]),
-            Data::string("db.local"),
-            Data::Boolean(true),
-            Data::tuple(vec![
-                Data::Integer(1),
-                Data::Integer(2),
-                Data::record(expected_more),
-            ]),
-            Data::Integer(30),
-            Data::string("db.local"),
-            Data::string("ok:200:True"),
+            Data::Boolean(false),
+            Data::label("Some", Data::string("db.local")),
+            Data::string("ok:200"),
             Data::string("other:hello"),
             Data::string("num:42"),
         ])
     );
 
-    // 2. Compile-time row-subtraction safety: removed field must NOT exist on `rest`.
-    let missing_removed = compile_with_prelude_checked(Source::source(
-        r#"
-record Secret-Cfg = { secret :: String, host :: String }
-strip-secret = Secret-Cfg { secret, ..rest } -> rest
-pub-cfg = strip-secret (Secret-Cfg { secret = "x", host = "db" })
-pub-cfg.secret
-"#,
-    ));
-    let err = missing_removed
-        .expect_err("accessing stripped field on rest must fail at compile time")
-        .to_string();
-    assert!(
-        err.contains("secret"),
-        "expected missing-field error mentioning `secret`, got: {}",
-        err
-    );
+    // 2. Nominal record `..rest` capture is explicitly rejected with a clear diagnostic.
+    for bad in [
+        "record Secret-Cfg = { secret :: String, host :: String }\nstrip = Secret-Cfg { secret, ..rest } -> rest\nstrip",
+        "record Point = { x :: Int, y :: Int }\nPoint { ..cloned } = Point { x = 1, y = 2 }\ncloned",
+        "record Db-Cfg = { secret :: String, host :: String }\nDb-Cfg { secret, .._ } = Db-Cfg { secret = 'x', host = 'h' }\nsecret",
+    ] {
+        let err = compile_with_prelude_checked(Source::source(bad))
+            .expect_err("nominal record `..rest` capture must be rejected")
+            .to_string();
+        assert!(
+            err.contains("does not support `..rest`"),
+            "expected clear 2-concept diagnostic, got: {}",
+            err
+        );
+    }
 
-    // Calling or defining a function that illegally reads `rest.a` from `Pair-Ab { a, ..rest }`
-    // must fail statically (even before any call site).
-    let self_read = compile_with_prelude_checked(Source::source(
-        r#"
-record Pair-Ab = { a :: Int, b :: Int }
-bad = Pair-Ab { a, ..rest } -> rest.a
-bad (Pair-Ab { a = 1, b = 2 })
-"#,
-    ));
-    let self_read_err = self_read
-        .expect_err("reading extracted field `a` from `rest` must be rejected statically")
-        .to_string();
-    assert!(
-        self_read_err.contains("removed") || self_read_err.contains("a"),
-        "expected lacks diagnostic, got: {}",
-        self_read_err
-    );
-
-    // Stripped remainder constraint preserved through a polymorphic wrapper.
-    assert!(
-        compile_with_prelude_checked(Source::source(
-            "record Pair-Ab a b = { a :: a, b :: b }\nstrip-a = Pair-Ab { a, ..rest } -> rest\nf = r -> (strip-a r).a\nf",
-        ))
-        .is_err(),
-        "polymorphic rest subtraction must reject accessing removed field `a`"
-    );
-
-    // Unifying original record `r` with its stripped `rest` must be rejected statically.
-    assert!(
-        compile_with_prelude_checked(Source::source(
-            "record Pair-Ab a b = { a :: a, b :: b }\nf = r -> do\n    Pair-Ab { a, ..rest } = r\n    if True then r else rest\nend\nf",
-        ))
-        .is_err(),
-        "unifying record with its stripped rest must be rejected"
-    );
-
-    // Extracting the same field twice via nested rest must be rejected statically.
-    assert!(
-        compile_with_prelude_checked(Source::source(
-            "record Rec-Abc = { a :: Int, b :: Int, c :: Int }\nrecord Rec-Ab = { a :: Int, b :: Int }\nf = Rec-Abc { a, ..Rec-Ab { a = b, ..more } } -> (a, b, more)\nf",
-        ))
-        .is_err(),
-        "nested rest extracting already-removed field must be rejected"
-    );
-
-    // Multi-record union match with `Name { a, ..rest }` must reject projecting missing fields.
-    assert!(
-        compile_with_prelude_checked(Source::source(
-            "record Rec-Ab = { a :: Int, b :: String }\nrecord Rec-Ac = { a :: Int, c :: Bool }\ntype U = Rec-Ab | Rec-Ac\nf :: (U -> String) = x -> match x do\n    | Rec-Ab { a, ..rest } -> rest.c\n    | Rec-Ac { a, ..rest } -> rest.b\nend\nf",
-        ))
-        .is_err(),
-        "union rest capture must reject projecting a field absent from the matched record"
-    );
-
-    // 3. Exhaustiveness check on refutable nested rest pattern `Rec-Ab { a, ..Rec-B { b = True } }`.
-    let non_exhaustive = compile_with_prelude_checked(Source::source(
-        r#"
-record Rec-Ab = { a :: Int, b :: Bool }
-record Rec-B = { b :: Bool }
-f = r -> match r do
-    | Rec-Ab { a, ..Rec-B { b = True } } -> a
-end
-f (Rec-Ab { a = 1, b = False })
-"#,
-    ));
-    let exh_err = non_exhaustive
-        .expect_err("refutable nested rest pattern without catch-all must fail exhaustiveness")
-        .to_string();
-    assert!(
-        exh_err.to_lowercase().contains("exhaustive") || exh_err.contains("False"),
-        "expected exhaustiveness diagnostic, got: {}",
-        exh_err
-    );
-
-    // 4. Clean syntax errors for misplaced `..rest` in pattern, expression, and type positions.
+    // 3. Misplaced `..base` in pattern, expression, and type positions still fail cleanly.
     let bad_pattern_order = compile_with_prelude_checked(Source::source(
-        "record Rec-Ab = { a :: Int, b :: Int }\nRec-Ab { ..rest, a = x } = Rec-Ab { a = 1, b = 2 }\nrest",
+        "record Rec-Ab = { a :: Int, b :: Int }\nRec-Ab { ..rest, a = x } = Rec-Ab { a = 1, b = 2 }\nx",
     ));
-    let err_pat = bad_pattern_order
-        .expect_err("`Rec-Ab { ..rest, a = x }` pattern must be rejected")
-        .to_string();
-    assert!(
-        err_pat.contains("last entry"),
-        "expected clear order diagnostic, got: {}",
-        err_pat
-    );
+    assert!(bad_pattern_order.is_err());
 
     let bad_expr_pos = compile_with_prelude_checked(Source::source(
         "record Rec-Ab = { a :: Int, b :: Int }\nbase = Rec-Ab { a = 0, b = 2 }\nRec-Ab { a = 1, ..base }",
     ));
-    let err_expr = bad_expr_pos
-        .expect_err("`Rec-Ab { a = 1, ..base }` expression must be rejected")
-        .to_string();
-    assert!(
-        err_expr.contains("destructuring patterns"),
-        "expected clear expression-position diagnostic, got: {}",
-        err_expr
-    );
+    assert!(bad_expr_pos.is_err());
 
     let bad_type_pos = compile_with_prelude_checked(Source::source(
         "record Rec-A = { a :: Int }\nf :: ({ a :: Int, ..rest } -> Int) = r -> r.a\nf (Rec-A { a = 1 })",
     ));
-    let err_ty = bad_type_pos
-        .expect_err("`{ a :: Int, ..rest }` type annotation must be rejected")
-        .to_string();
-    assert!(
-        err_ty.contains("record type annotation") || err_ty.contains("destructuring patterns"),
-        "expected clear type-annotation diagnostic, got: {}",
-        err_ty
-    );
+    assert!(bad_type_pos.is_err());
 
-    // 5. Hygienic `quote do ... end` macro using `Secret-Cfg { secret, ..rest }` without capturing caller's `rest`.
-    let macro_src = r#"
-record Secret-Cfg = { secret :: String, host :: String, port :: Int }
-
-macro drop-secret = [rec] -> quote do
-    Secret-Cfg { secret, ..rest } = $rec
-    rest
-end
-
-rest = "caller-binding"
-cleaned = drop-secret (Secret-Cfg { secret = "pw", host = "box", port = 80 })
-(rest, cleaned.host, cleaned.port, record-keys cleaned)
-"#;
-    let (macro_closure, _) = compile_with_prelude_checked(Source::source(macro_src))
-        .expect("hygienic macro with `Secret-Cfg { secret, ..rest }` must compile");
-    assert_eq!(
-        run(macro_closure).unwrap(),
-        Data::tuple(vec![
-            Data::string("caller-binding"),
-            Data::string("box"),
-            Data::Integer(80),
-            Data::list(vec![Data::string("host"), Data::string("port")]),
-        ])
-    );
-
-    // 6. Formatter idempotency on `Name { secret, ..rest }`, `Name { ..cloned }`, and nested rest.
-    let formatted = format_source(src).expect("format record rest-capture source");
+    // 4. Formatter idempotency on `Name { field, .. }`.
+    let formatted = format_source(src).expect("format nominal record discard source");
     assert_eq!(
         format_source(&formatted).unwrap(),
         formatted,
-        "formatting record rest-capture syntax must be idempotent"
-    );
-
-    // 7. LSP inspection hover reports the inferred remainder record type on `rest`.
-    let analysis = inspect::analyze_document(Source::source(
-        "record Secret-Cfg = { secret :: String, host :: String, port :: Int }\ncfg = Secret-Cfg { secret = \"x\", host = \"db\", port = 5432 }\nSecret-Cfg { secret, ..rest } = cfg\nrest",
-    ));
-    assert!(
-        analysis.diagnostics.is_empty(),
-        "LSP analysis must have zero diagnostics, got: {:?}",
-        analysis.diagnostics
-    );
-    let has_rest_hover = analysis.hovers.iter().any(|h| {
-        h.contents.contains("rest")
-            && h.contents.contains("host")
-            && h.contents.contains("port")
-            && !h.contents.contains("secret")
-    });
-    assert!(
-        has_rest_hover,
-        "LSP hover for `rest` should show inferred remainder record without `secret`, got: {:?}",
-        analysis.hovers
+        "formatting nominal record discard syntax must be idempotent"
     );
 }
 
@@ -3512,29 +3325,29 @@ record Db-Endpoint = { host :: String, port :: Int }
 record User-Db = { name :: String, active :: Bool, db :: Db-Endpoint }
 record Port-Host = { port :: Int, host :: String }
 
-; 1. Whole-pattern aliases (`name @ pattern`) across `=`, `mut`, `:=`, lambdas, and `match`
-cfg @ Db-Cfg { secret, ..pub-cfg } = Db-Cfg { secret = 'tok', host = 'db.local', port = 5432 }
-xs @ [head, ..tail] = [10, 20, 30]
-pair @ (p0, p1) = ('a', 'b')
-res @ Ok unwrapped = Ok 42
+; 1. Postfix whole-pattern aliases (`pattern as name`) across `=`, `mut`, `:=`, lambdas, and `match`
+Db-Cfg { secret, host = cfg-host, .. } as cfg = Db-Cfg { secret = 'tok', host = 'db.local', port = 5432 }
+[head, ..tail] as xs = [10, 20, 30]
+(p0, p1) as pair = ('a', 'b')
+Ok unwrapped as res = Ok 42
 
 ; Nested record alias + lambda parameter alias
-audit = whole @ Db-Cfg { host, port, .. } -> "${whole.host}:${port}"
+audit = Db-Cfg { host, port, .. } as whole -> "${whole.host}:${port}"
 audit-res = audit cfg
 
-; Hybrid B union match + occurrence narrowing + Maranget exhaustiveness with `@`
+; Hybrid B union match + occurrence narrowing + Maranget exhaustiveness with `as`
 type Event = Int | Tag-Event | [Int]
 
 describe-event :: (Event -> String) = ev -> match ev do
-    | whole @ Tag-Event { tag, ..rest } -> "${tag}:${whole.code}:${rest.code}"
-    | all @ [h, .._]                    -> "list:${h}:len=${count all}"
-    | empty @ []                        -> "empty:${count empty}"
-    | n                                 -> "int:${n}"
+    | Tag-Event { tag, .. } as whole -> "${tag}:${whole.code}"
+    | [h, .._] as all                -> "list:${h}:len=${count all}"
+    | [] as empty                    -> "empty:${count empty}"
+    | n                              -> "int:${n}"
 end
 
 ; `mut` whole-pattern alias + `:=` reassignment
-mut whole-pair @ (lo, hi) = (1, 9)
-whole-pair @ (lo, hi) := (hi, lo)
+mut (lo, hi) as whole-pair = (1, 9)
+(lo, hi) as whole-pair := (hi, lo)
 
 ; 2. Field-accessor sections (`.field` and chained `.a.b`) in pipelines and direct calls
 users = [
@@ -3571,7 +3384,7 @@ shown-strs = show ['a', 'b']
 
 (
     cfg.secret,
-    pub-cfg.host,
+    cfg-host,
     head,
     count xs,
     count tail,
@@ -3613,7 +3426,7 @@ shown-strs = show ['a', 'b']
             Data::label("Ok", Data::Integer(42)),
             Data::Integer(42),
             Data::string("db.local:5432"),
-            Data::string("ok:200:200"),
+            Data::string("ok:200"),
             Data::string("list:7:len=3"),
             Data::string("empty:0"),
             Data::string("int:5"),
@@ -3628,40 +3441,37 @@ shown-strs = show ['a', 'b']
         ])
     );
 
-    // 4. Static safety checks for `@` and `impl`:
-    //    - `pub-cfg` still lacks `secret` while `cfg` keeps `secret`.
+    // 4. Static safety checks for `as`, removed `@`, and `impl`:
+    //    - Removed `@` is rejected cleanly.
     assert!(
-        compile_with_prelude_checked(Source::source(
-            "record Db-Cfg = { secret :: String, host :: String }\ncfg @ Db-Cfg { secret, ..pub-cfg } = Db-Cfg { secret = 'x', host = 'db' }\npub-cfg.secret",
-        ))
-        .is_err(),
-        "stripped rest inside `@` alias must still reject accessing removed field"
+        compile_with_prelude_checked(Source::source("x @ y = 1\nx")).is_err(),
+        "removed `@` pattern alias must fail"
     );
-    //    - `@` outside pattern position is rejected cleanly.
-    let bad_at_expr = compile_with_prelude_checked(Source::source("x = 1\ny = x @ 2\ny"))
-        .expect_err("`@` in expression position must fail")
+    //    - `as` outside pattern position is rejected cleanly.
+    let bad_as_expr = compile_with_prelude_checked(Source::source("x = 1\ny = x as z\ny"))
+        .expect_err("`as` in expression position must fail")
         .to_string();
     assert!(
-        bad_at_expr.contains("destructuring patterns"),
-        "expected pattern-only diagnostic for `@`, got: {}",
-        bad_at_expr
+        bad_as_expr.contains("destructuring patterns"),
+        "expected pattern-only diagnostic for `as`, got: {}",
+        bad_as_expr
     );
-    //    - Invalid LHS before `@` is rejected cleanly.
-    let bad_at_lhs = compile_with_prelude_checked(Source::source("1 @ x = 1\nx"))
-        .expect_err("non-variable before `@` must fail")
+    //    - Invalid RHS after `as` is rejected cleanly.
+    let bad_as_rhs = compile_with_prelude_checked(Source::source("x as 1 = 1\nx"))
+        .expect_err("non-variable after `as` must fail")
         .to_string();
     assert!(
-        bad_at_lhs.contains("variable name before `@`"),
-        "expected variable-name diagnostic before `@`, got: {}",
-        bad_at_lhs
+        bad_as_rhs.contains("variable name after `as`"),
+        "expected variable-name diagnostic after `as`, got: {}",
+        bad_as_rhs
     );
-    //    - Refutable pattern under `@` without catch-all still fails Maranget exhaustiveness.
+    //    - Refutable pattern under `as` without catch-all still fails Maranget exhaustiveness.
     assert!(
         compile_with_prelude_checked(Source::source(
-            "type Bit = | Zero | One\nf = b -> match b do | whole @ Zero -> whole end\nf Zero",
+            "type Bit = | Zero | One\nf = b -> match b do | Zero as whole -> whole end\nf Zero",
         ))
         .is_err(),
-        "`@` must remain transparent to Maranget exhaustiveness"
+        "`as` must remain transparent to Maranget exhaustiveness"
     );
     //    - Mixing both `=>` and `where` in `impl` fails cleanly.
     assert!(
@@ -3673,14 +3483,14 @@ shown-strs = show ['a', 'b']
     );
 
     // 5. Hygienic `quote` macros using `$rec.field` (postfix) vs `$fn .field` (prefix section)
-    //    and `whole @ ...` (never capturing caller's `whole`).
+    //    and `... as whole` (never capturing caller's `whole`).
     let macro_src = r#"
 record Host-Cfg = { host :: String, port :: Int }
 record Person = { name :: String }
 
 macro read-host = [rec] -> quote do $rec.host end
 macro map-names = [xs] -> quote do
-    whole @ [first-item, .._] = $xs
+    [first-item, .._] as whole = $xs
     (count whole, map .name $xs, first-item.name)
 end
 
@@ -3691,7 +3501,7 @@ names-res = map-names [Person { name = "Ada" }, Person { name = "Lin" }]
 (whole, h, names-res)
 "#;
     let (m_closure, _) = compile_with_prelude_checked(Source::source(macro_src))
-        .expect("hygienic macros with `$rec.field`, `.name`, and `whole @ ...` must compile");
+        .expect("hygienic macros with `$rec.field`, `.name`, and `... as whole` must compile");
     assert_eq!(
         run(m_closure).unwrap(),
         Data::tuple(vec![
@@ -3705,8 +3515,8 @@ names-res = map-names [Person { name = "Ada" }, Person { name = "Lin" }]
         ])
     );
 
-    // 6. Formatter idempotency preserves `filter .active |> map .db.port` and `cfg @ Db-Cfg { ... }`.
-    let formatted = format_source(src).expect("format source with @, .field, and impl for");
+    // 6. Formatter idempotency preserves `filter .active |> map .db.port` and `Db-Cfg { ... } as cfg`.
+    let formatted = format_source(src).expect("format source with as, .field, and impl for");
     assert!(
         formatted.contains("filter .active |> map .name"),
         "formatter must preserve space before prefix `.active` / `.name`, got:\n{}",
@@ -3718,23 +3528,23 @@ names-res = map-names [Person { name = "Ada" }, Person { name = "Lin" }]
         formatted
     );
     assert!(
-        formatted.contains("cfg @ Db-Cfg { secret, ..pub-cfg }"),
-        "formatter must space `@` cleanly, got:\n{}",
+        formatted.contains("Db-Cfg { secret, host = cfg-host, .. } as cfg"),
+        "formatter must space `as` cleanly, got:\n{}",
         formatted
     );
     assert_eq!(
         format_source(&formatted).unwrap(),
         formatted,
-        "formatting @, .field, and impl-for must be idempotent"
+        "formatting as, .field, and impl-for must be idempotent"
     );
 
     // 7. LSP hover reports full inferred record type on `cfg` alias.
     let analysis = inspect::analyze_document(Source::source(
-        "record Db-Cfg = { secret :: String, host :: String, port :: Int }\ncfg @ Db-Cfg { secret, ..pub-cfg } = Db-Cfg { secret = 'tok', host = 'db', port = 5432 }\ncfg",
+        "record Db-Cfg = { secret :: String, host :: String, port :: Int }\nDb-Cfg { secret, .. } as cfg = Db-Cfg { secret = 'tok', host = 'db', port = 5432 }\ncfg",
     ));
     assert!(
         analysis.diagnostics.is_empty(),
-        "LSP analysis on `@` pattern must have zero diagnostics, got: {:?}",
+        "LSP analysis on `as` pattern must have zero diagnostics, got: {:?}",
         analysis.diagnostics
     );
     let has_cfg_hover = analysis.hovers.iter().any(|h| {

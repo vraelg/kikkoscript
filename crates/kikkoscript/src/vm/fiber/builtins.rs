@@ -2323,13 +2323,35 @@ impl Fiber {
             Builtin::IsKeyword => Ok(Data::Boolean(matches!(arg, Data::Keyword(_)))),
             Builtin::KeywordName => match arg {
                 Data::Keyword(k) => {
-                    self.charge_bytes(k.len())?;
-                    Ok(Data::String(k))
+                    let local = k
+                        .as_str()
+                        .rsplit_once('/')
+                        .map(|(_, name)| name)
+                        .unwrap_or(k.as_str());
+                    self.charge_bytes(local.len())?;
+                    Ok(Data::string(local))
                 }
                 other => Err(Trace::error(
                     "Type",
                     &format!(
                         "`keyword-name` expects a Keyword, found '{}'",
+                        other.format_preview(256)
+                    ),
+                    vec![self.current_span()],
+                )),
+            },
+            Builtin::KeywordNs => match arg {
+                Data::Keyword(k) => match k.as_str().split_once('/') {
+                    Some((ns, _)) => {
+                        self.charge_bytes(ns.len())?;
+                        Ok(Data::label("Some", Data::string(ns)))
+                    }
+                    None => Ok(Data::label("None", Data::Unit)),
+                },
+                other => Err(Trace::error(
+                    "Type",
+                    &format!(
+                        "`keyword-ns` expects a Keyword, found '{}'",
                         other.format_preview(256)
                     ),
                     vec![self.current_span()],

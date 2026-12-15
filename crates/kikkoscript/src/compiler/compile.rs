@@ -510,8 +510,13 @@ impl Compiler {
 
         // Immediately call the module closure with `()`.
         self.lit(Lit::Unit);
+        let is_zero_cap = lambda.captures.is_empty();
         let lambda_index = self.lambda.index_data(Data::Lambda(Arc::new(lambda)));
-        self.lambda.emit(Opcode::Closure);
+        if is_zero_cap {
+            self.lambda.emit(Opcode::Con);
+        } else {
+            self.lambda.emit(Opcode::Closure);
+        }
         self.lambda.emit_bytes(&mut split_number(lambda_index));
         self.lambda.emit_span(span);
         self.lambda.emit(Opcode::Call);
@@ -1167,8 +1172,13 @@ impl Compiler {
         }
         let lambda = self.exit_scope().lambda;
 
+        let is_zero_cap = lambda.captures.is_empty();
         let lambda_index = self.lambda.index_data(Data::Lambda(Arc::new(lambda)));
-        self.lambda.emit(Opcode::Closure);
+        if is_zero_cap {
+            self.lambda.emit(Opcode::Con);
+        } else {
+            self.lambda.emit(Opcode::Closure);
+        }
         self.lambda.emit_bytes(&mut split_number(lambda_index));
 
         Ok(())

@@ -324,11 +324,11 @@ impl Desugarer {
                     .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
                 Ok(CST::Base(Base::TypeAscribe(Box::new(desugared), ty)))
             }
-            Sugar::OpenRecord(_, Some(_)) | Sugar::NominalOpenRecord(_, _, Some(_)) => Err(Syntax::error(
-                "Record rest-capture `..rest` is only valid in destructuring patterns; for record updates put `..base` first: `Name { ..base, field = val }`",
+            Sugar::OpenRecord(_, Some(_)) => Err(Syntax::error(
+                "Record rest-capture `..rest` is not permitted; use `Name { field, .. }` in patterns or `{ :key val }` maps with `map-dissoc`",
                 span,
             )),
-            Sugar::OpenRecord(_, None) | Sugar::NominalOpenRecord(_, _, None) => Err(Syntax::error(
+            Sugar::OpenRecord(_, None) | Sugar::NominalOpenRecord(_, _) => Err(Syntax::error(
                 "Open record row `..` is only valid in type annotations or patterns (e.g. `Name { host, .. }` or `{ host :: String, .. }`)",
                 span,
             )),
@@ -361,7 +361,7 @@ impl Desugarer {
                 &lhs.span,
             )),
             Sugar::EffectRow(_) => Err(Syntax::error(
-                "Effect row syntax (`/ {}`, `/ <Ask>`, `/ <Ask | e>`) is only valid inside type annotations",
+                "Effect row syntax (`can ()`, `can Ask`, `can (Ask, ..e)`) is only valid inside type annotations",
                 span,
             )),
             Sugar::Comp(arg, fun) => {
@@ -372,11 +372,11 @@ impl Desugarer {
                 span,
             )),
             Sugar::Spread(_) => Err(Syntax::error(
-                "Spread `..` is only valid inside list literals and list patterns",
+                "Spread `..` is only valid inside list, set, or map literals and list patterns",
                 span,
             )),
-            Sugar::At(_, _) => Err(Syntax::error(
-                "Pattern alias `@` is only valid in destructuring patterns (e.g. `cfg @ { host, .. }`)",
+            Sugar::As(_, _) => Err(Syntax::error(
+                "Pattern alias `as` is only valid in destructuring patterns (e.g. `Db-Cfg { host, .. } as cfg`)",
                 span,
             )),
             Sugar::Keyword(kw) => Err(Syntax::error(

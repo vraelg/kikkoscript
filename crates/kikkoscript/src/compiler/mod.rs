@@ -509,19 +509,21 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             | crate::construct::tree::Sugar::TypeNot(e) => {
                 ast_contains_trait_or_impl(&e.item)
             }
-            crate::construct::tree::Sugar::OpenRecord(fs, rest)
-            | crate::construct::tree::Sugar::NominalOpenRecord(_, fs, rest) => {
+            crate::construct::tree::Sugar::OpenRecord(fs, rest) => {
                 fs.iter().any(|(_, v)| ast_contains_trait_or_impl(&v.item))
                     || rest
                         .as_ref()
                         .is_some_and(|r| ast_contains_trait_or_impl(&r.item))
+            }
+            crate::construct::tree::Sugar::NominalOpenRecord(_, fs) => {
+                fs.iter().any(|(_, v)| ast_contains_trait_or_impl(&v.item))
             }
             crate::construct::tree::Sugar::Arrow(a, b)
             | crate::construct::tree::Sugar::TypeUnion(a, b)
             | crate::construct::tree::Sugar::TypeIntersection(a, b)
             | crate::construct::tree::Sugar::TypeConstrained(a, b)
             | crate::construct::tree::Sugar::Is(a, b)
-            | crate::construct::tree::Sugar::At(a, b)
+            | crate::construct::tree::Sugar::As(a, b)
             | crate::construct::tree::Sugar::Comp(a, b)
             | crate::construct::tree::Sugar::Field(a, b) => {
                 ast_contains_trait_or_impl(&a.item) || ast_contains_trait_or_impl(&b.item)

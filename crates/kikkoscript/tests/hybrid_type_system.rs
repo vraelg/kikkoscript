@@ -432,17 +432,17 @@ end
 
 #[test]
 fn effect_row_polymorphism_challenge_scenarios() {
-    // 1. Closed-pure (`/ {}` and `/ <>`), exact (`/ <Ask>`), and open (`/ <Ask | e>`)
+    // 1. Closed-pure (`can ()`), exact (`can Ask`), and open (`can (Ask, ..e)`)
     //    effect rows plus covariant effect-row subtyping.
     let closed_pure_ok = r#"
 effect Ask
 effect Write
 
-pure-inc :: (Int -> Int / {}) = x -> x + 1
-pure-alt :: (Int -> Int / <>) = x -> x + 2
-run-pure = (f :: (() -> Int / {})) -> f ()
+pure-inc :: (Int -> Int can ()) = x -> x + 1
+pure-alt :: (Int -> Int) = x -> x + 2
+run-pure = (f :: (() -> Int can ())) -> f ()
 
-; Calling pure `/ {}` functions inside effectful blocks succeeds covariantly:
+; Calling pure `can ()` functions inside effectful blocks succeeds covariantly:
 with-ask = () -> do
     a = Ask ()
     pure-inc a + pure-alt 0 + run-pure (-> 10)
@@ -452,15 +452,15 @@ handle (with-ask ()) with k do
 end
 "#;
     let inferred_pure = typecheck_with_prelude(src(closed_pure_ok))
-        .expect("closed-pure `/ {}` and `/ <>` annotations must typecheck");
+        .expect("closed-pure `can ()` annotations must typecheck");
     assert!(inferred_pure.effects.is_empty());
     let mut host = Host::new();
     assert_eq!(host.eval_str(closed_pure_ok).unwrap(), Data::Integer(42));
 
-    // Rejects effectful body annotated `/ {}`:
+    // Rejects effectful body annotated `can ()`:
     let impure_body_rejected = r#"
 effect Ask
-bad :: (Int -> Int / {}) = x -> do
+bad :: (Int -> Int can ()) = x -> do
     Ask ()
     x
 end
@@ -468,33 +468,33 @@ bad 1
 "#;
     assert!(
         typecheck_with_prelude(src(impure_body_rejected)).is_err(),
-        "effectful body annotated `/ {{}}` must be rejected statically"
+        "effectful body annotated `can ()` must be rejected statically"
     );
 
-    // Rejects passing effectful callback where `/ {}` is required:
+    // Rejects passing effectful callback where `can ()` is required:
     let impure_arg_rejected = r#"
 effect Ask
-run-pure = (f :: (() -> Int / {})) -> f ()
+run-pure = (f :: (() -> Int can ())) -> f ()
 run-pure (-> Ask ())
 "#;
     assert!(
         typecheck_with_prelude(src(impure_arg_rejected)).is_err(),
-        "effectful callback passed to `/ {{}}` parameter must be rejected statically"
+        "effectful callback passed to `can ()` parameter must be rejected statically"
     );
 
-    // Exact `/ <Ask>` accepts pure `() -> 42` AND `() -> Ask ()`, rejects `() -> do Ask (); Write "x" end`:
+    // Exact `can Ask` accepts pure `() -> 42` AND `() -> Ask ()`, rejects `() -> do Ask (); Write "x" end`:
     let exact_vs_open = r#"
 effect Ask
 effect Write
 
-only-ask = (f :: (() -> Int / <Ask>)) -> handle (f ()) with k do
+only-ask = (f :: (() -> Int can Ask)) -> handle (f ()) with k do
     | Ask () -> k.resume 10
 end
-open-ask = (f :: (() -> Int / <Ask | e>)) -> handle (f ()) with k do
+open-ask = (f :: (() -> Int can (Ask, ..e))) -> handle (f ()) with k do
     | Ask () -> k.resume 20
 end
 
-pure-cb :: (() -> Int / {}) = () -> 1
+pure-cb :: (() -> Int can ()) = () -> 1
 a = only-ask pure-cb
 b = only-ask (-> Ask ())
 c = handle (open-ask (-> do
@@ -506,14 +506,14 @@ end
 a + b + c
 "#;
     let inferred_exact = typecheck_with_prelude(src(exact_vs_open))
-        .expect("exact `/ <Ask>` and open `/ <Ask | e>` must compose cleanly");
+        .expect("exact `can Ask` and open `can (Ask, ..e)` must compose cleanly");
     assert!(inferred_exact.effects.is_empty());
     assert_eq!(host.eval_str(exact_vs_open).unwrap(), Data::Integer(31));
 
     let exact_rejects_extra = r#"
 effect Ask
 effect Write
-only-ask = (f :: (() -> Int / <Ask>)) -> handle (f ()) with k do
+only-ask = (f :: (() -> Int can Ask)) -> handle (f ()) with k do
     | Ask () -> k.resume 10
 end
 only-ask (-> do
@@ -523,31 +523,31 @@ end)
 "#;
     assert!(
         typecheck_with_prelude(src(exact_rejects_extra)).is_err(),
-        "exact `/ <Ask>` must reject a callback that also performs `Write`"
+        "exact `can Ask` must reject a callback that also performs `Write`"
     );
 
-    // Shared named row variable `(((Int -> Int / e), Int) -> Int / e)`:
+    // Shared named row variable `(((Int -> Int can e), Int) -> Int can e)`:
     let named_row_var = r#"
 effect Ask
-apply-eff :: (((Int -> Int / e), Int) -> Int / e) = (f, x) -> f x
+apply-eff :: (((Int -> Int can e), Int) -> Int can e) = (f, x) -> f x
 handle (apply-eff (n -> n + Ask (), 20)) with k do
     | Ask () -> k.resume 22
 end
 "#;
     let inferred_named = typecheck_with_prelude(src(named_row_var))
-        .expect("named effect row variable `/ e` must typecheck");
+        .expect("named effect row variable `can e` must typecheck");
     assert!(inferred_named.effects.is_empty());
     assert_eq!(host.eval_str(named_row_var).unwrap(), Data::Integer(42));
 
     // 2. Challenge 1 addressed: monomorphic callbacks with exact closed rows
-    //    do NOT get polluted when placed into a wider `[() -> Int / <Eff-A, Eff-B>]`
-    //    list (covariant effect subtyping leaves `a`'s own row `<Eff-A>` intact).
+    //    do NOT get polluted when placed into a wider `[() -> Int can (Eff-A, Eff-B)]`
+    //    list (covariant effect subtyping leaves `a`'s own row `can Eff-A` intact).
     let no_monomorphic_pollution = r#"
 effect Eff-A
 effect Eff-B
 
-use-pair = (a :: (() -> Int / <Eff-A>), b :: (() -> Int / <Eff-B>)) -> do
-    _callbacks :: [() -> Int / <Eff-A, Eff-B>] = [a, b]
+use-pair = (a :: (() -> Int can Eff-A), b :: (() -> Int can Eff-B)) -> do
+    _callbacks :: [() -> Int can (Eff-A, Eff-B)] = [a, b]
     a ()
 end
 
@@ -601,8 +601,8 @@ end
 effect Eff-A
 effect Eff-B
 
-type Cb-A = () -> Int / <Eff-A>
-type Cb-B = () -> Int / <Eff-B>
+type Cb-A = () -> Int can Eff-A
+type Cb-B = () -> Int can Eff-B
 
 use-cb = (cb :: Cb-B) -> do
     u :: Cb-A | Cb-B = cb
@@ -628,8 +628,8 @@ end
 effect Eff-A
 effect Eff-B
 
-type Open-A = () -> Int / <Eff-A | e>
-type Open-B = () -> Int / <Eff-B | e>
+type Open-A = () -> Int can (Eff-A, ..e)
+type Open-B = () -> Int can (Eff-B, ..e)
 
 use-open = (cb :: Open-B) -> do
     u :: Open-A | Open-B = cb

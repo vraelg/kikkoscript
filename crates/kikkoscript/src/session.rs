@@ -876,6 +876,7 @@ impl Session {
         )?;
         let wrapper_closure = match Fiber::init(Closure::wrap(outer_lambda)).eval()? {
             Data::Closure(c) => *c,
+            Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
             other => unreachable!("Expected compiled REPL wrapper Closure, found {:?}", other),
         };
 

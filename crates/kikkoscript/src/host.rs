@@ -1656,6 +1656,7 @@ impl<'a> Host<'a> {
                 }
                 let wrapper_fn = match boot.eval()? {
                     Data::Closure(c) => *c,
+                    Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
                     other => {
                         return Err(HostError::TypeMismatch {
                             expected: "Compiled global-wrapper Closure",
@@ -1803,7 +1804,19 @@ impl<'a> Host<'a> {
                 }
                 self.run_fiber_inner(fiber, None)
             }
-            Data::Builtin(_) | Data::PartialBuiltin(_) | Data::Keyword(_) => {
+            Data::Lambda(l) if l.captures.is_empty() => {
+                let span = l.index_span(0);
+                let mut fiber = Fiber::init_call(Closure::wrap(Arc::clone(l)), arg, span)
+                    .with_max_frames(self.max_frames);
+                if let Some(budget) = self.step_budget {
+                    fiber = fiber.with_step_budget(budget);
+                }
+                if let Some(mem_budget) = self.memory_budget {
+                    fiber = fiber.with_memory_budget(mem_budget);
+                }
+                self.run_fiber_inner(fiber, None)
+            }
+            Data::Builtin(_) | Data::PartialBuiltin(_) | Data::Keyword(_) | Data::Set(_) => {
                 let span = Span::point(&Source::source("<host>"), 0);
                 let mut fiber = Fiber::init_call_value(func.clone(), arg, span)
                     .with_max_frames(self.max_frames);
@@ -3252,7 +3265,27 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                 return (Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![]))), 0, 0);
             }
         }
-        Data::HostFn(_) | Data::Builtin(_) | Data::PartialBuiltin(_) | Data::Keyword(_) => {}
+        Data::Lambda(l) => {
+            if !l.captures.is_empty() {
+                return (
+                    Err(HostError::Runtime(Trace::error(
+                        "Bytecode",
+                        "Expected zero-capture Lambda",
+                        vec![],
+                    ))),
+                    0,
+                    0,
+                );
+            }
+            if let Err(msg) = l.verify_callable_detailed(0) {
+                return (Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![]))), 0, 0);
+            }
+        }
+        Data::HostFn(_)
+        | Data::Builtin(_)
+        | Data::PartialBuiltin(_)
+        | Data::Keyword(_)
+        | Data::Set(_) => {}
         Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {}
         other => {
             return (
@@ -3335,7 +3368,22 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                         }
                     }
                 }
-                Data::Builtin(_) | Data::PartialBuiltin(_) | Data::Keyword(_) => {
+                Data::Lambda(l) if l.captures.is_empty() => {
+                    let span = l.index_span(0);
+                    let mut fiber = Fiber::init_call(Closure::wrap(Arc::clone(l)), arg, span)
+                        .with_max_frames(max_frames);
+                    if let Some(sm) = s_mem {
+                        fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
+                    }
+                    match fiber.eval_shared_budget(s_steps.cloned(), Arc::clone(cancel_flag)) {
+                        Ok(v) => v,
+                        Err(t) => {
+                            cancel_flag.store(true, Ordering::Release);
+                            return Err(HostError::Runtime(t));
+                        }
+                    }
+                }
+                Data::Builtin(_) | Data::PartialBuiltin(_) | Data::Keyword(_) | Data::Set(_) => {
                     let span = Span::point(&Source::source("<host>"), 0);
                     let mut fiber = Fiber::init_call_value(func_clone.clone(), arg, span)
                         .with_max_frames(max_frames);

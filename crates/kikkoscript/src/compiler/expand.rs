@@ -89,6 +89,7 @@ const MAX_MACRO_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 enum RawKind {
     Block(Vec<Spanned<Vec<RawTree>>>),
     Brace(Vec<Spanned<Vec<RawTree>>>),
+    Set(Vec<RawTree>),
     List(Vec<RawTree>),
     Form(Vec<RawTree>),
     Iden { name: String, is_macro_origin: bool },
@@ -334,6 +335,14 @@ impl Expander {
                 Ok(Spanned::new(TokenTree::Brace(out_lines), span))
             }
             TokenTree::Form(form) => self.expand_form(form, span, depth),
+            TokenTree::Set(trees) => {
+                let lowered = self.lower_quotes_in_tokens(trees)?;
+                let mut out = Vec::with_capacity(lowered.len());
+                for tree in lowered {
+                    out.push(self.walk(tree, depth)?);
+                }
+                Ok(Spanned::new(TokenTree::Set(out), span))
+            }
             TokenTree::List(trees) => {
                 let lowered = self.lower_quotes_in_tokens(trees)?;
                 let mut out = Vec::with_capacity(lowered.len());
@@ -838,6 +847,7 @@ impl Expander {
                     &tokens[i + 1].item,
                     TokenTree::Block(_)
                         | TokenTree::Brace(_)
+                        | TokenTree::Set(_)
                         | TokenTree::Form(_)
                         | TokenTree::List(_)
                 )
@@ -940,6 +950,23 @@ impl Expander {
                     name,
                     MacroEntry {
                         closure: *closure,
+                        def_module_exports,
+                        def_module_id,
+                        qualify_path: Vec::new(),
+                    },
+                );
+                Ok(())
+            }
+            Data::Lambda(lambda) if lambda.captures.is_empty() => {
+                let (def_module_id, def_module_exports) = self
+                    .module_stack
+                    .last()
+                    .map(|(id, ex)| (*id, Arc::clone(ex)))
+                    .unwrap_or_else(|| (0, Arc::new(HashSet::new())));
+                self.define(
+                    name,
+                    MacroEntry {
+                        closure: Closure::wrap(lambda),
                         def_module_exports,
                         def_module_id,
                         qualify_path: Vec::new(),
@@ -1073,7 +1100,7 @@ fn stamp_macro_origin(node: &mut Spanned<TokenTree>, origin: &Arc<MacroOrigin>) 
                 }
             }
         }
-        TokenTree::List(items) | TokenTree::Form(items) => {
+        TokenTree::Set(items) | TokenTree::List(items) | TokenTree::Form(items) => {
             for item in items {
                 stamp_macro_origin(item, origin);
             }
@@ -1119,6 +1146,15 @@ fn encode_spanned_tree(tree: &Spanned<TokenTree>, span_table: &mut Vec<Span>) ->
                                 .collect(),
                         )
                     })
+                    .collect(),
+            ),
+        ),
+        TokenTree::Set(items) => Data::label(
+            "Set",
+            Data::list(
+                items
+                    .iter()
+                    .map(|tok| encode_spanned_tree(tok, span_table))
                     .collect(),
             ),
         ),
@@ -1291,6 +1327,20 @@ fn decode_raw_tree(
                         span: call_span.clone(),
                     })
                 }
+                "Set" => {
+                    let items = decode_raw_list(
+                        inner,
+                        "Set",
+                        span_table,
+                        call_span,
+                        remaining_nodes,
+                        depth + 1,
+                    )?;
+                    Ok(RawTree {
+                        kind: RawKind::Set(items),
+                        span: call_span.clone(),
+                    })
+                }
                 "List" => {
                     let items = decode_raw_list(
                         inner,
@@ -1458,8 +1508,10 @@ fn raw_span_union(nodes: &[RawTree], fallback: &Span) -> Span {
 }
 
 fn is_non_renameable(name: &str) -> bool {
-    matches!(name, "_" | "then" | "else" | "and" | "or" | "with" | "do" | "end")
-        || ResIden::try_new(name).is_some()
+    matches!(
+        name,
+        "_" | "then" | "else" | "and" | "or" | "with" | "do" | "end" | "as"
+    ) || ResIden::try_new(name).is_some()
 }
 
 /// Collects every macro-origin identifier that is introduced as a binding
@@ -1481,7 +1533,7 @@ fn collect_macro_binders(tree: &RawTree, binders: &mut HashSet<String>) {
                 }
             }
         }
-        RawKind::List(items) => {
+        RawKind::Set(items) | RawKind::List(items) => {
             for item in items {
                 collect_macro_binders(item, binders);
             }
@@ -1762,7 +1814,7 @@ fn collect_surface_pat_names(pat: &[Spanned<TokenTree>], out: &mut HashSet<Strin
             TokenTree::Iden(name) if !is_non_renameable(name) => {
                 out.insert(name.clone());
             }
-            TokenTree::Form(inner) | TokenTree::List(inner) => {
+            TokenTree::Form(inner) | TokenTree::List(inner) | TokenTree::Set(inner) => {
                 collect_surface_pat_names(inner, out);
             }
             TokenTree::Brace(lines) => {
@@ -1874,7 +1926,7 @@ fn collect_pattern_binders(
             } if !after_dot && !is_non_renameable(name) => {
                 binders.insert(name.clone());
             }
-            RawKind::Form(inner) | RawKind::List(inner) => {
+            RawKind::Form(inner) | RawKind::List(inner) | RawKind::Set(inner) => {
                 collect_pattern_binders(inner, binders, false);
             }
             RawKind::Brace(lines) => {
@@ -1918,6 +1970,13 @@ fn apply_hygiene(
         }
         RawKind::Brace(lines) => TokenTree::Brace(apply_hygiene_brace(
             lines,
+            binders,
+            expansion_id,
+            in_pattern,
+            qualify,
+        )),
+        RawKind::Set(items) => TokenTree::Set(apply_hygiene_seq(
+            items,
             binders,
             expansion_id,
             in_pattern,
@@ -2285,6 +2344,10 @@ fn lower_quote_root(arg: &Spanned<TokenTree>, span: &Span) -> Result<Spanned<Tok
             let seq_expr = lower_quote_seq(items, &arg.span)?;
             Ok(make_tag_app("Form", seq_expr, span))
         }
+        TokenTree::Set(items) => {
+            let seq_expr = lower_quote_seq(items, &arg.span)?;
+            Ok(make_tag_app("Set", seq_expr, span))
+        }
         TokenTree::List(items) => {
             let seq_expr = lower_quote_seq(items, &arg.span)?;
             Ok(make_tag_app("List", seq_expr, span))
@@ -2475,6 +2538,10 @@ fn lower_quote_node(node: &Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syn
         TokenTree::Form(items) => {
             let seq = lower_quote_seq(items, sp)?;
             Ok(make_tag_app("Form", seq, sp))
+        }
+        TokenTree::Set(items) => {
+            let seq = lower_quote_seq(items, sp)?;
+            Ok(make_tag_app("Set", seq, sp))
         }
         TokenTree::List(items) => {
             let seq = lower_quote_seq(items, sp)?;

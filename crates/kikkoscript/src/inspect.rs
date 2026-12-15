@@ -1095,7 +1095,7 @@ fn collect_raw_macro_refs(
                 }
             }
         }
-        TokenTree::List(items) | TokenTree::Form(items) => {
+        TokenTree::Set(items) | TokenTree::List(items) | TokenTree::Form(items) => {
             for item in items {
                 collect_raw_macro_refs(item, user_source, macro_defs, hovers, definitions);
             }

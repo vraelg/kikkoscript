@@ -534,3 +534,164 @@ end
     let _ = BTreeMap::<String, String>::new();
     let _ = compile_with_prelude(Source::source("1")).unwrap();
 }
+
+#[test]
+fn v2_1_phase1_keywords_sets_match_clauses_and_zero_cap_hoisting() {
+    let mut host = Host::new();
+
+    let src = r#"
+; 1. Namespaced keywords (`:ns/name`, `:net.tls/verify`) + `keyword-ns` / `keyword-name`
+k-plain = :host
+k-db = :db/host
+k-tls = :net.tls/verify-peer
+cfg = {
+    :db/host "pg.local"
+    :net.tls/verify-peer "strict"
+}
+kw-res = (
+    keyword-ns k-plain,
+    keyword-name k-plain,
+    keyword-ns k-db,
+    keyword-name k-db,
+    keyword-ns k-tls,
+    keyword-name k-tls,
+    :db/host cfg,
+    :net.tls/verify-peer cfg,
+    to-string k-tls,
+)
+
+; 2. `#{...}` set literals (empty, multi-line newline-optional commas, spread) + callable `Set a :: a -> Bool`
+empty-s = #{}
+base-s = #{
+    :dev
+    :staging
+}
+allowed = #{ ..base-s, :prod }
+envs = [:dev, :qa, :prod, :staging, :local]
+kept-envs = envs |> filter allowed
+direct-hit = #{1, 2, 3} 2
+direct-miss = #{1, 2, 3} 9
+
+; 3. Point-free `match do | ... end` lambda + Castagna intersection signature
+classify-env :: (:dev -> 8080) & (:prod -> 443)
+classify-env = match do
+    | :dev  -> 8080
+    | :prod -> 443
+end
+point-free-mapped = [Some 10, None, Some 32] |> map (match do
+    | Some x -> x
+    | None   -> 0
+end)
+
+; 4. Adjacent multi-clause & guarded function equations (1-arg, 2-arg, recursive, Castagna-typed)
+tier-port :: (:dev -> 8080) & (:prod -> 443)
+tier-port :dev  = 8080
+tier-port :prod = 443
+
+fib 0 = 0
+fib 1 = 1
+fib n = fib (n - 1) + fib (n - 2)
+
+ack 0 n = n + 1
+ack m 0 = ack (m - 1) 1
+ack m n = ack (m - 1) (ack m (n - 1))
+
+abs-val n if n < 0 = -n
+abs-val n          = n
+
+add-two a b = a + b
+
+; 5. Postfix `pat as whole` + zero-capture `.field` closure hoisting
+record Node = { id :: Int, label :: String }
+Node { id, .. } as whole-node = Node { id = 7, label = "root" }
+labels = [whole-node, Node { id = 8, label = "leaf" }] |> map .label
+
+(
+    kw-res,
+    (set-count empty-s, count kept-envs, direct-hit, direct-miss),
+    (classify-env :dev, classify-env :prod, point-free-mapped),
+    (tier-port :dev, tier-port :prod, fib 7, ack 2 3, abs-val (-9), abs-val 4, add-two 19 23),
+    (id, whole-node.label, labels),
+)
+"#;
+
+    let val = host
+        .eval_str(src)
+        .expect("v2.1 Phase 1 suite must typecheck and run");
+    let expected = Data::tuple(vec![
+        Data::tuple(vec![
+            Data::label("None", Data::Unit),
+            Data::string("host"),
+            Data::label("Some", Data::string("db")),
+            Data::string("host"),
+            Data::label("Some", Data::string("net.tls")),
+            Data::string("verify-peer"),
+            Data::label("Some", Data::string("pg.local")),
+            Data::label("Some", Data::string("strict")),
+            Data::string(":net.tls/verify-peer"),
+        ]),
+        Data::tuple(vec![
+            Data::Integer(0),
+            Data::Integer(3),
+            Data::Boolean(true),
+            Data::Boolean(false),
+        ]),
+        Data::tuple(vec![
+            Data::Integer(8080),
+            Data::Integer(443),
+            Data::list(vec![Data::Integer(10), Data::Integer(0), Data::Integer(32)]),
+        ]),
+        Data::tuple(vec![
+            Data::Integer(8080),
+            Data::Integer(443),
+            Data::Integer(13),
+            Data::Integer(9),
+            Data::Integer(9),
+            Data::Integer(4),
+            Data::Integer(42),
+        ]),
+        Data::tuple(vec![
+            Data::Integer(7),
+            Data::string("root"),
+            Data::list(vec![Data::string("root"), Data::string("leaf")]),
+        ]),
+    ]);
+    assert_eq!(val, expected);
+
+    // Zero-capture `.field` section must hoist to a `Data::Lambda` constant (zero `Closure` allocation).
+    let section_val = host
+        .eval_str("record P = { x :: Int }\n.x")
+        .expect("standalone `.x` section must evaluate");
+    assert!(
+        matches!(section_val, Data::Lambda(ref l) if l.captures.is_empty()),
+        "expected zero-capture `.x` section to hoist as Data::Lambda, got {:?}",
+        section_val
+    );
+
+    // Callable set works via `Host::call_fn`.
+    let set_val = host.eval_str("#{:dev, :prod}").unwrap();
+    assert_eq!(
+        host.call_fn(&set_val, Data::keyword("prod")).unwrap(),
+        Data::Boolean(true)
+    );
+    assert_eq!(
+        host.call_fn(&set_val, Data::keyword("qa")).unwrap(),
+        Data::Boolean(false)
+    );
+
+    // Qualified keyword lex errors, removed legacy syntax errors, and arity mismatch errors.
+    for bad in [
+        ":db/",
+        ":db//host",
+        ":a/b/c",
+        "f :: Int -> Int / {}\nf = x -> x\nf",
+        "f :: Int -> Int can {}\nf = x -> x\nf",
+        "f 0 = 1\nf 1 2 = 3\nf",
+    ] {
+        assert!(
+            compile_with_prelude(Source::source(bad)).is_err(),
+            "expected `{}` to fail cleanly",
+            bad
+        );
+    }
+}
