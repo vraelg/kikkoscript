@@ -559,6 +559,21 @@ fn apply_exec_env(
     }
 }
 
+/// Resolves a bare executable name against the host process `PATH` prior to
+/// `Command::env_clear()`, so allowlisted programs work on NixOS and hermetic
+/// sandboxes (where binaries live outside `/usr/bin`) without leaking the
+/// host `PATH` into the child or allowing guest `env` overrides to hijack
+/// binary lookup.
+#[cfg(feature = "std")]
+fn resolve_exec_program(prog: &str) -> PathBuf {
+    if !prog.contains('/') && !prog.contains('\\') {
+        if let Some(resolved) = crate::host_os::os_which(prog) {
+            return PathBuf::from(resolved);
+        }
+    }
+    PathBuf::from(prog)
+}
+
 #[cfg(feature = "std")]
 fn exec_proc_with_policy(
     req: ExecProc,
@@ -585,7 +600,7 @@ fn exec_proc_with_policy(
             )));
         }
     }
-    let mut c = Command::new(prog);
+    let mut c = Command::new(resolve_exec_program(prog));
     c.args(args);
     if let Some(ref cwd) = req.cwd {
         if cwd.bytes().any(|b| b == 0) {
@@ -730,7 +745,7 @@ fn exec_interactive_with_policy(
             )));
         }
     }
-    let mut c = Command::new(prog);
+    let mut c = Command::new(resolve_exec_program(prog));
     c.args(args);
     if let Some(ref cwd) = req.cwd {
         if cwd.bytes().any(|b| b == 0) {
@@ -2330,7 +2345,7 @@ impl<'a> Host<'a> {
                 return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
             };
             let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut c = Command::new(prog);
+            let mut c = Command::new(resolve_exec_program(prog));
             c.args(args);
             apply_exec_env(&mut c, &policy.env, false);
             crate::kernel::run_command_bounded_with_timeout(
@@ -2389,7 +2404,7 @@ impl<'a> Host<'a> {
                 ));
             }
             let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut c = Command::new(prog);
+            let mut c = Command::new(resolve_exec_program(prog));
             c.args(args);
             apply_exec_env(&mut c, &policy.env, false);
             crate::kernel::run_command_bounded_with_timeout(

@@ -30,7 +30,9 @@
             fileset = fs.unions [
               ./Cargo.toml
               ./Cargo.lock
+              ./README.md
               ./SECURITY.md
+              ./TODO.md
               ./crates
               ./docs
               ./editors
@@ -50,12 +52,16 @@
             nativeCheckInputs = [ pkgs.git ];
 
             cargoBuildFlags = [ "-p" "kikkoscript-cli" ];
+            # Run workspace tests in debug profile (enabling overflow/debug assertions
+            # while avoiding redundant ThinLTO across 15+ test binaries; `buildPhase`
+            # still builds the ThinLTO stripped release `kk` binary).
+            checkType = "debug";
             cargoTestFlags = [ "--workspace" ];
 
             postCheck = ''
               RUSTFLAGS="-D warnings" cargo check --offline -p kikkoscript-common --no-default-features
               RUSTFLAGS="-D warnings" cargo check --offline -p kikkoscript --no-default-features
-              RUSTFLAGS="-D warnings" cargo bench --offline --no-run -p kikkoscript
+              RUSTFLAGS="-D warnings" cargo check --offline --benches -p kikkoscript
             '';
 
             meta = {
