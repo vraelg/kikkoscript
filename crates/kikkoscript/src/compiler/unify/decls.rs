@@ -1137,9 +1137,8 @@ pub(super) fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<Unique
             head.iter().any(|x| pattern_has_mut(&x.item, muts))
                 || rest.as_ref().is_some_and(|r| pattern_has_mut(&r.item, muts))
         }
-        Pattern::Record { fields, rest, .. } => {
+        Pattern::Record { fields, .. } => {
             fields.iter().any(|(_, p)| pattern_has_mut(&p.item, muts))
-                || rest.as_ref().is_some_and(|r| pattern_has_mut(&r.item, muts))
         }
         Pattern::Typed(inner, _) => pattern_has_mut(&inner.item, muts),
         Pattern::As(alias, inner) => {
@@ -1175,12 +1174,9 @@ pub(super) fn collect_bound_schemes(
                 collect_bound_schemes(r, unifier, out);
             }
         }
-        Pattern::Record { fields, rest, .. } => {
+        Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 collect_bound_schemes(p, unifier, out);
-            }
-            if let Some(r) = rest {
-                collect_bound_schemes(r, unifier, out);
             }
         }
         Pattern::Typed(inner, _) => collect_bound_schemes(inner, unifier, out),

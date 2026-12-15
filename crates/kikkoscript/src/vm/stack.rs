@@ -218,12 +218,6 @@ impl Stack {
         self.stack.len() > self.frame_index() + 1 + decls
     }
 
-    /// Returns a copy of the `Slot` of a local variable on the stack.
-    pub fn local_slot(&self, index: usize) -> Slot {
-        let local_index = self.frame_index() + index + 1;
-        self.stack[local_index].clone()
-    }
-
     /// Installs a cycle-free [`RecGroup`] across the given local indices in
     /// the active stack frame.
     pub fn init_rec_group(&mut self, local_indices: &[usize]) {

@@ -240,6 +240,20 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                         | "Proc-Req"
                         | "Proc-Output"
                         | "Proc-Error"
+                        | "Proc-Denied"
+                        | "Proc-Spawn-Failed"
+                        | "Proc-Timeout"
+                        | "Proc-Output-Limit"
+                        | "Proc-Io-Error"
+                        | "Fs-Entry-Kind"
+                        | "Fs-File"
+                        | "Fs-Dir"
+                        | "Fs-Symlink"
+                        | "Fs-Fifo"
+                        | "Fs-Socket"
+                        | "Fs-Char-Dev"
+                        | "Fs-Block-Dev"
+                        | "Fs-Other"
                         | "Fs-Stat"
                         | "Os-Uid-Info"
                         | "Mktemp-Dir"
@@ -323,31 +337,9 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
 }
 
 fn module_std_needs(module: &Module) -> StdNeeds {
-    let contents = &module.source().contents;
-    let mut needs = StdNeeds {
-        concurrency: contents.contains("std.concurrency"),
-        json: contents.contains("std.json"),
-        par: contents.contains("std.par"),
-        os: contents.contains("std.os")
-            || contents.contains('`')
-            || contents.contains("Exec-Proc")
-            || contents.contains("Exec-Shell")
-            || contents.contains("Exec "),
-        stream: contents.contains("std.stream"),
-        ord: contents.contains("std.ord"),
-        net: contents.contains("std.net")
-            || contents.contains("Tcp-Target")
-            || contents.contains("Tcp-Read")
-            || contents.contains("Tcp-Write-Req"),
-        grammar: contents.contains("std.grammar")
-            || contents.contains("grammar ")
-            || contents.contains("grammar-parse")
-            || contents.contains("Parse-Node")
-            || contents.contains("Span-Node")
-            || contents.contains("Grammar-Opts"),
-        map: contents.contains("std.map")
-            || contents.contains("Map-Select-Spec")
-            || contents.contains("Map-Selected"),
+    let mut needs = match Lexer::lex(Arc::clone(module.source())) {
+        Ok(tokens) => tokens_std_needs(&tokens),
+        Err(_) => StdNeeds::default(),
     };
     for child in module.children() {
         needs = needs.union(module_std_needs(child));

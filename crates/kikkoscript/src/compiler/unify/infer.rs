@@ -900,7 +900,6 @@ impl Unifier {
         if let Pattern::Record {
             name: None,
             fields: ref field_pats,
-            rest: None,
         } = pat.item
         {
             let mod_map = match &expr.item {
@@ -2211,11 +2210,6 @@ impl Unifier {
                 let arg = self.fresh_ty_var(VarKind::Any);
                 let ret = self.fresh_ty_var(VarKind::Any);
                 curried_fn(self, vec![Ty::Keyword, arg, ret.clone()], ret, None)
-            }
-            Builtin::RecordRest => {
-                let in_rec = Ty::Record(self.fresh_field_row());
-                let out_rec = Ty::Record(self.fresh_field_row());
-                curried_fn(self, vec![Ty::List(Box::new(Ty::String)), in_rec], out_rec, None)
             }
         }
     }
@@ -3728,7 +3722,7 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Pattern::Record { name, fields, rest } => {
+            Pattern::Record { name, fields } => {
                 if let Some(rec_name) = name {
                     let (expected_fields, _struct_ty, rec_ty, _checks) =
                         self.instantiate_record_def(rec_name, span)?;
@@ -3738,7 +3732,6 @@ impl Unifier {
                     } else {
                         self.unify(expected, &rec_ty, span)?;
                     }
-                    let mut seen = HashSet::new();
                     let mut pairs = Vec::with_capacity(fields.len());
                     for (fname, sub) in fields {
                         let Some(fty) = expected_fields.get(fname) else {
@@ -3754,19 +3747,10 @@ impl Unifier {
                                 &sub.span,
                             ));
                         };
-                        seen.insert(fname.as_str());
                         pairs.push((sub, fty.clone()));
                     }
                     for (sub, ty) in pairs {
                         self.bind_pattern(sub, &ty, out, allow_open_label)?;
-                    }
-                    if let Some(rest_pat) = rest {
-                        let remaining: BTreeMap<String, Ty> = expected_fields
-                            .into_iter()
-                            .filter(|(k, _)| !seen.contains(k.as_str()))
-                            .collect();
-                        let rest_ty = Ty::Record(FieldRow::from_fields(remaining, None));
-                        self.bind_pattern(rest_pat, &rest_ty, out, allow_open_label)?;
                     }
                     return Ok(());
                 }
@@ -3778,18 +3762,10 @@ impl Unifier {
                     pairs.push((sub, fty));
                 }
                 let tail_var = self.fresh_field_row_var();
-                if rest.is_some() && !field_tys.is_empty() {
-                    let lacks: BTreeSet<String> = field_tys.keys().cloned().collect();
-                    self.attach_lacks(tail_var, &lacks, span)?;
-                }
                 let rec_ty = Ty::Record(FieldRow::from_fields(field_tys, Some(tail_var)));
                 self.unify(expected, &rec_ty, span)?;
                 for (sub, ty) in pairs {
                     self.bind_pattern(sub, &ty, out, allow_open_label)?;
-                }
-                if let Some(rest_pat) = rest {
-                    let rest_ty = Ty::Record(FieldRow::Var(tail_var));
-                    self.bind_pattern(rest_pat, &rest_ty, out, allow_open_label)?;
                 }
                 Ok(())
             }
@@ -3927,12 +3903,9 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Pattern::Record { fields, rest, .. } => {
+            Pattern::Record { fields, .. } => {
                 for (_, p) in fields {
                     self.attach_pattern_typed_contracts(p, eff)?;
-                }
-                if let Some(r) = rest {
-                    self.attach_pattern_typed_contracts(r, eff)?;
                 }
                 Ok(())
             }

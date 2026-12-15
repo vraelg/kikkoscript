@@ -621,8 +621,44 @@ impl Default for ParPolicy {
     }
 }
 
+/// Language edition selector for forward-compatible syntax and semantics
+/// (`[package] edition = "2026"` in `Umibudo.toml` or [`Host::with_edition`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Edition {
+    /// KikkoScript 2026 edition (current v2.x surface syntax and semantics).
+    #[default]
+    E2026,
+}
+
+impl Edition {
+    /// Parses a manifest edition string (currently `"2026"`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "2026" => Ok(Edition::E2026),
+            other => Err(format!(
+                "Unsupported KikkoScript edition `{}` (supported editions: \"2026\")",
+                other
+            )),
+        }
+    }
+
+    /// Returns the canonical string name of this edition.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Edition::E2026 => "2026",
+        }
+    }
+}
+
+impl core::fmt::Display for Edition {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Capability-based KikkoScript embedding host and sandbox.
 pub struct Host<'a> {
+    edition: Edition,
     use_prelude: bool,
     typecheck: bool,
     strict_effects: bool,
@@ -667,6 +703,7 @@ impl<'a> Host<'a> {
     /// host capabilities.
     pub fn new() -> Self {
         Host {
+            edition: Edition::default(),
             use_prelude: true,
             typecheck: true,
             strict_effects: false,
@@ -699,6 +736,17 @@ impl<'a> Host<'a> {
             .with_max_frames(SANDBOX_MAX_FRAMES)
             .with_step_budget(step_budget)
             .with_memory_budget(SANDBOX_MEMORY_BUDGET)
+    }
+
+    /// Selects the KikkoScript language [`Edition`] used by this host.
+    pub fn with_edition(mut self, edition: Edition) -> Self {
+        self.edition = edition;
+        self
+    }
+
+    /// Returns the currently configured KikkoScript [`Edition`].
+    pub fn edition(&self) -> Edition {
+        self.edition
     }
 
     /// Enables or disables automatic injection of KikkoScript's standard

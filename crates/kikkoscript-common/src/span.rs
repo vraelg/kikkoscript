@@ -87,15 +87,6 @@ impl Span {
         self.length
     }
 
-    /// Attaches a macro expansion provenance frame to a copy of this `Span`.
-    pub fn with_macro_origin(&self, macro_name: impl Into<String>, call_site: Span) -> Span {
-        let origin = Arc::new(MacroOrigin {
-            macro_name: macro_name.into(),
-            call_site,
-        });
-        self.with_shared_macro_origin(&origin)
-    }
-
     /// Attaches a shared [`MacroOrigin`] provenance frame to a copy of this
     /// `Span`, avoiding duplicate chain links when an inner macro expands
     /// within an outer macro's call site while preserving nested inner-first
@@ -149,11 +140,6 @@ impl Span {
     /// Returns `true` if both spans originate from the same [`Source`].
     pub fn same_source(&self, other: &Span) -> bool {
         self.source == other.source
-    }
-
-    /// Returns the display path/name of this span's originating [`Source`].
-    pub fn source_name(&self) -> String {
-        self.source.path_display()
     }
 
     /// Creates a new `Span` which spans the space of the
@@ -469,11 +455,6 @@ impl<T> Spanned<T> {
             .map(|s| s.span.clone())
             .collect::<Vec<Span>>();
         Span::join(spans)
-    }
-
-    /// Applies a function a `Spanned`'s item.
-    pub fn try_map<B, E>(self, f: fn(T) -> Result<B, E>) -> Result<Spanned<B>, E> {
-        Ok(Spanned::new(f(self.item)?, self.span))
     }
 
     pub fn map<B>(self, f: fn(T) -> B) -> Spanned<B> {

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -6,14 +7,22 @@ use std::{
 };
 
 use kikkoscript::{
+    compile_module_with_prelude,
+    compiler::{Lexer, Reader},
+    construct::token::TokenTree,
     doctest::{
         format_condition_failure, run_kk_doctests, run_markdown_doctests, DocTestOutcome,
         DocTestResult,
     },
-    kernel, typecheck_with_prelude, Data, Fiber, ResumeSignal, Session, Source, Step,
+    kernel, typecheck_module_with_prelude, typecheck_with_prelude, Closure, Data, Fiber, Module,
+    ResumeSignal, Session, Source, Step,
 };
 
-use crate::{manifest::Manifest, SOURCE};
+use crate::{
+    doc::{load_candidate_sibling_modules, select_referenced_siblings},
+    manifest::Manifest,
+    SOURCE,
+};
 
 /// Outcome of a single discovered test or doctest case.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +222,246 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
     results
 }
 
+/// Discovers top-level `test-*` / `test_*` binding names declared in `source`.
+fn discover_top_level_test_names(source: &Arc<Source>) -> Vec<String> {
+    let Ok(tokens) = Lexer::lex(Arc::clone(source)) else {
+        return Vec::new();
+    };
+    let Ok(tree) = Reader::read(tokens) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    if let TokenTree::Block(lines) = &tree.item {
+        for line in lines {
+            if line.item.len() >= 2 {
+                if let TokenTree::Iden(name) = &line.item[0].item {
+                    let is_test = name.starts_with("test-") || name.starts_with("test_");
+                    let is_def = line.item[1..].iter().any(|t| {
+                        matches!(&t.item, TokenTree::Op(op) if op == "=")
+                    });
+                    if is_test && is_def && !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+fn run_test_closure(
+    case_name: String,
+    closure: Closure,
+    span: kikkoscript::Span,
+) -> TestCaseResult {
+    let mut fiber = Fiber::init_call(closure, Data::Unit, span)
+        .with_step_budget(2_000_000)
+        .with_max_frames(256);
+    let mut out = Vec::new();
+    let mut input: Option<ResumeSignal> = None;
+
+    let outcome = loop {
+        match fiber.resume_signal(input) {
+            Ok(Step::Done(_)) => break Ok(()),
+            Ok(Step::Effect(mut eff)) => {
+                if let Some(res) = kernel::handle_io(&mut eff, &mut out) {
+                    match res {
+                        Ok(val) => {
+                            input = Some(ResumeSignal::Value(val));
+                            continue;
+                        }
+                        Err(msg) => break Err(msg),
+                    }
+                }
+                break Err(format_condition_failure(&eff));
+            }
+            Err(trace) => break Err(trace.to_string()),
+        }
+    };
+
+    match outcome {
+        Ok(()) => TestCaseResult {
+            name: case_name,
+            passed: true,
+            ignored: false,
+            detail: None,
+        },
+        Err(detail) => TestCaseResult {
+            name: case_name,
+            passed: false,
+            ignored: false,
+            detail: Some(detail),
+        },
+    }
+}
+
+fn run_test_source_with_siblings(
+    label: &str,
+    source: Arc<Source>,
+    siblings: Vec<Module>,
+) -> Vec<TestCaseResult> {
+    if siblings.is_empty() {
+        return run_test_source(label, source);
+    }
+
+    let test_mod = Module::from_parts(Arc::clone(&source), siblings.clone());
+    if let Err(syntax) = typecheck_module_with_prelude(&test_mod) {
+        return vec![TestCaseResult {
+            name: label.to_string(),
+            passed: false,
+            ignored: false,
+            detail: Some(syntax.to_string()),
+        }];
+    }
+
+    let test_names = discover_top_level_test_names(&source);
+    let mut results = Vec::new();
+    let span = kikkoscript::Span::point(&source, 0);
+
+    if test_names.is_empty() {
+        let closure = match compile_module_with_prelude(&test_mod) {
+            Ok(c) => c,
+            Err(syntax) => {
+                return vec![TestCaseResult {
+                    name: label.to_string(),
+                    passed: false,
+                    ignored: false,
+                    detail: Some(syntax.to_string()),
+                }]
+            }
+        };
+        let mut fiber = Fiber::init(closure)
+            .with_step_budget(2_000_000)
+            .with_max_frames(256);
+        let mut out = Vec::new();
+        let mut input: Option<ResumeSignal> = None;
+        let outcome = loop {
+            match fiber.resume_signal(input) {
+                Ok(Step::Done(_)) => break Ok(()),
+                Ok(Step::Effect(mut eff)) => {
+                    if let Some(res) = kernel::handle_io(&mut eff, &mut out) {
+                        match res {
+                            Ok(val) => {
+                                input = Some(ResumeSignal::Value(val));
+                                continue;
+                            }
+                            Err(msg) => break Err(msg),
+                        }
+                    }
+                    break Err(format_condition_failure(&eff));
+                }
+                Err(trace) => break Err(trace.to_string()),
+            }
+        };
+        results.push(match outcome {
+            Ok(()) => TestCaseResult {
+                name: label.to_string(),
+                passed: true,
+                ignored: false,
+                detail: None,
+            },
+            Err(detail) => TestCaseResult {
+                name: label.to_string(),
+                passed: false,
+                ignored: false,
+                detail: Some(detail),
+            },
+        });
+    } else {
+        let tail = if test_names.len() == 1 {
+            test_names[0].clone()
+        } else {
+            format!("({})", test_names.join(", "))
+        };
+        let wrapped_contents = format!("{}\n{}\n", source.contents, tail);
+        let wrapped_src = Source::named(&wrapped_contents, &source.path_display());
+        let wrapped_mod = Module::from_parts(wrapped_src, siblings);
+        let init_closure = match compile_module_with_prelude(&wrapped_mod) {
+            Ok(c) => c,
+            Err(syntax) => {
+                return vec![TestCaseResult {
+                    name: label.to_string(),
+                    passed: false,
+                    ignored: false,
+                    detail: Some(syntax.to_string()),
+                }]
+            }
+        };
+        let mut fiber = Fiber::init(init_closure)
+            .with_step_budget(2_000_000)
+            .with_max_frames(256);
+        let mut out = Vec::new();
+        let mut input: Option<ResumeSignal> = None;
+        let eval_res = loop {
+            match fiber.resume_signal(input) {
+                Ok(Step::Done(val)) => break Ok(val),
+                Ok(Step::Effect(mut eff)) => {
+                    if let Some(res) = kernel::handle_io(&mut eff, &mut out) {
+                        match res {
+                            Ok(val) => {
+                                input = Some(ResumeSignal::Value(val));
+                                continue;
+                            }
+                            Err(msg) => break Err(msg),
+                        }
+                    }
+                    break Err(format_condition_failure(&eff));
+                }
+                Err(trace) => break Err(trace.to_string()),
+            }
+        };
+        let collected = match eval_res {
+            Ok(val) => {
+                if test_names.len() == 1 {
+                    vec![val]
+                } else if let Data::Tuple(elems) = val {
+                    elems.into_vec()
+                } else {
+                    vec![]
+                }
+            }
+            Err(detail) => {
+                return vec![TestCaseResult {
+                    name: label.to_string(),
+                    passed: false,
+                    ignored: false,
+                    detail: Some(detail),
+                }]
+            }
+        };
+        let mut ran_any = false;
+        for (fn_name, val) in test_names.into_iter().zip(collected.into_iter()) {
+            let closure = match val {
+                Data::Closure(c) => Some((*c).clone()),
+                Data::Lambda(l) if l.captures.is_empty() => Some(Closure::wrap(l)),
+                _ => None,
+            };
+            if let Some(c) = closure {
+                ran_any = true;
+                results.push(run_test_closure(
+                    format!("{}::{}", label, fn_name),
+                    c,
+                    span.clone(),
+                ));
+            }
+        }
+        if !ran_any {
+            results.push(TestCaseResult {
+                name: label.to_string(),
+                passed: true,
+                ignored: false,
+                detail: None,
+            });
+        }
+    }
+
+    for dt in run_kk_doctests(label, &source.contents) {
+        results.push(doctest_to_case(dt));
+    }
+    results
+}
+
 fn collect_files_with_ext(
     dir: &Path,
     ext: &str,
@@ -248,7 +497,7 @@ fn collect_files_with_ext_depth(
         }
         if meta.is_dir() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if matches!(name, ".git" | "target" | "result" | "node_modules") {
+                if matches!(name, ".git" | ".umibudo" | "target" | "result" | "node_modules") {
                     continue;
                 }
             }
@@ -282,23 +531,35 @@ fn is_markdown_path(path: &Path) -> bool {
 ///   doctests across all `src/**/*.kk` modules.
 /// - A documentation directory (no `Umibudo.toml` / `.kk` tests) -> runs `.md` doctests.
 pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, String> {
+    if !path.exists() {
+        return Err(format!("Path '{}' does not exist", path.display()));
+    }
+
     let mut test_kk_files = Vec::new();
     let mut doc_kk_files = Vec::new();
     let mut md_files = Vec::new();
     let display_base: PathBuf;
+    let pkg_ctx: Option<(Manifest, PathBuf)>;
 
     if path.is_file() {
         display_base = path.parent().unwrap_or(Path::new("")).to_path_buf();
+        pkg_ctx = path
+            .parent()
+            .and_then(|p| Manifest::package(p).ok())
+            .map(|(m, r)| (m, r.to_path_buf()));
         if is_markdown_path(path) {
             md_files.push(path.to_path_buf());
         } else {
             test_kk_files.push(path.to_path_buf());
         }
     } else {
-        let is_pkg = Manifest::package(path).is_ok();
-        let root = match Manifest::package(path) {
-            Ok((_, r)) => r.to_path_buf(),
-            Err(_) => path.to_path_buf(),
+        pkg_ctx = Manifest::package(path)
+            .ok()
+            .map(|(m, r)| (m, r.to_path_buf()));
+        let is_pkg = pkg_ctx.is_some();
+        let root = match &pkg_ctx {
+            Some((_, r)) => r.clone(),
+            None => path.to_path_buf(),
         };
         display_base = root.clone();
         collect_files_with_ext(&root.join("tests"), "kk", None, &mut test_kk_files);
@@ -332,6 +593,11 @@ pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, Str
         return Ok(TestRunSummary { cases: Vec::new() });
     }
 
+    let empty_overrides = BTreeMap::new();
+    let pkg_candidates = pkg_ctx.as_ref().map(|(manifest, root)| {
+        load_candidate_sibling_modules(&root.join(SOURCE), Some((root, manifest)), &empty_overrides)
+    });
+
     let mut all_cases = Vec::new();
 
     for file in test_kk_files {
@@ -342,7 +608,13 @@ pub fn run_tests(path: &Path, out: &mut dyn Write) -> Result<TestRunSummary, Str
             .unwrap_or(&file)
             .display()
             .to_string();
-        all_cases.extend(run_test_source(&label, source));
+        let siblings = if let Some(ref cands) = pkg_candidates {
+            let self_stem = file.file_stem().and_then(|s| s.to_str());
+            select_referenced_siblings(&source, self_stem, cands)
+        } else {
+            Vec::new()
+        };
+        all_cases.extend(run_test_source_with_siblings(&label, source, siblings));
     }
 
     for file in doc_kk_files {
@@ -534,5 +806,50 @@ test-add-ten = () -> assert-eq (add-ten 0) 10
             .cases
             .iter()
             .any(|c| c.name.contains("doctest line 4")));
+    }
+
+    #[test]
+    fn kk_test_supports_multi_file_packages_skips_umibudo_and_rejects_missing_path() {
+        let base = std::env::temp_dir().join(format!("kk_test_pkg_multi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("tests")).unwrap();
+        fs::create_dir_all(base.join(".umibudo/deps/broken/src")).unwrap();
+
+        fs::write(
+            base.join("Umibudo.toml"),
+            "[package]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("src/math.kk"),
+            "@pub { add }\nadd :: Int -> Int -> Int\nadd = a b -> a + b\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("src/lib.kk"),
+            "use math.{ add }\n@pub { add-ten }\nadd-ten :: Int -> Int\nadd-ten = x -> add 10 x\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("tests/math-test.kk"),
+            "use math.{ add }\nuse demo-pkg.{ add-ten }\n\ntest-add = () -> assert-eq (add 20 22) 42\ntest-pkg = () -> assert-eq (add-ten 32) 42\n",
+        )
+        .unwrap();
+        // Deliberately invalid file under `.umibudo/` must be ignored.
+        fs::write(base.join(".umibudo/deps/broken/src/bad.kk"), "((( broken").unwrap();
+
+        let mut out = Vec::new();
+        let summary = run_tests(&base, &mut out).expect("multi-file package tests must run");
+        assert_eq!(summary.passed(), 2, "cases: {:?}", summary.cases);
+        assert_eq!(summary.failed(), 0, "cases: {:?}", summary.cases);
+
+        // Missing explicit path inside an existing package must error, not silently fall back.
+        let missing = base.join("does-not-exist.kk");
+        let missing_err = run_tests(&missing, &mut out)
+            .expect_err("nonexistent explicit path must error cleanly");
+        assert!(missing_err.contains("does not exist"), "got: {}", missing_err);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

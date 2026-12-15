@@ -692,7 +692,7 @@ impl Parser {
         }
 
         let node = if is_open_tail {
-            AST::Sugar(Sugar::OpenRecord(fields, None))
+            AST::Sugar(Sugar::OpenRecord(fields))
         } else {
             AST::Base(Base::Record(fields))
         };

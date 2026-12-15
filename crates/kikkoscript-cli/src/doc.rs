@@ -2,13 +2,160 @@
 //! packages.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use kikkoscript::{
-    extract_module_doc, render_module_markdown, render_package_markdown, ModuleDoc, Source,
+    compiler::Lexer,
+    construct::token::Token,
+    extract_module_doc, extract_module_doc_in_module, render_module_markdown,
+    render_package_markdown, Module, ModuleDoc, Source,
 };
+
+use crate::{deps, manifest::Manifest, SOURCE};
+
+/// Extracts module names referenced by `source` via `use <mod>...` or
+/// `<mod>.<member>` (excluding built-in `std`).
+pub(crate) fn referenced_module_names(source: &Arc<Source>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Ok(tokens) = Lexer::lex(Arc::clone(source)) else {
+        return names;
+    };
+    let toks = &tokens.item;
+    for i in 0..toks.len() {
+        if matches!(&toks[i].item, Token::Iden(kw) if kw == "use") {
+            if let Some(Token::Iden(mod_name)) = toks.get(i + 1).map(|t| &t.item) {
+                if mod_name != "std" {
+                    names.insert(mod_name.clone());
+                }
+            }
+        } else if let Token::Iden(mod_name) = &toks[i].item {
+            if mod_name != "std"
+                && matches!(toks.get(i + 1).map(|t| &t.item), Some(Token::Op(op)) if op == ".")
+                && matches!(
+                    toks.get(i + 2).map(|t| &t.item),
+                    Some(Token::Iden(_) | Token::Label(_))
+                )
+            {
+                names.insert(mod_name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// Selects the transitive closure of sibling/dependency modules referenced by
+/// `target_source` from `candidates` (excluding `exclude_name` to prevent
+/// self-import cycles).
+pub(crate) fn select_referenced_siblings(
+    target_source: &Arc<Source>,
+    exclude_name: Option<&str>,
+    candidates: &BTreeMap<String, Module>,
+) -> Vec<Module> {
+    let mut selected: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<String> = referenced_module_names(target_source).into_iter().collect();
+    while let Some(name) = queue.pop() {
+        if exclude_name == Some(name.as_str()) || !selected.insert(name.clone()) {
+            continue;
+        }
+        if let Some(m) = candidates.get(&name) {
+            for dep in referenced_module_names(m.source()) {
+                if !selected.contains(&dep) && exclude_name != Some(dep.as_str()) {
+                    queue.push(dep);
+                }
+            }
+        }
+    }
+    selected
+        .into_iter()
+        .filter_map(|name| candidates.get(&name).cloned())
+        .collect()
+}
+
+/// Loads available sibling modules in `dir` (non-symlink `.kk` files) plus any
+/// offline Umibudo package dependencies when `pkg_root` is provided.
+pub(crate) fn load_candidate_sibling_modules(
+    dir: &Path,
+    pkg_context: Option<(&Path, &Manifest)>,
+    overrides: &BTreeMap<PathBuf, Arc<Source>>,
+) -> BTreeMap<String, Module> {
+    let mut candidates: BTreeMap<String, Module> = BTreeMap::new();
+
+    if let Some((root, manifest)) = pkg_context {
+        if let Ok(pkg_mod) = deps::load_package_module(root, manifest, false) {
+            for child in pkg_mod.children() {
+                if let Some(name) = child.name() {
+                    candidates.insert(name, child.clone());
+                }
+            }
+            let src_lib = root.join(SOURCE).join("lib.kk");
+            if src_lib.is_file() {
+                if let Ok(lib_src) = Source::path(&src_lib) {
+                    let lib_mod = Module::from_parts(lib_src, Vec::new());
+                    candidates
+                        .entry("lib".to_string())
+                        .or_insert_with(|| lib_mod.clone().with_name("lib"));
+                    if manifest.package.name != "lib" {
+                        candidates
+                            .entry(manifest.package.name.clone())
+                            .or_insert_with(|| lib_mod.with_name(manifest.package.name.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if p.extension().and_then(|e| e.to_str()) != Some("kk") {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem == "main" || stem.ends_with("-test") || stem.ends_with("_test") {
+                continue;
+            }
+            let src = if let Some(ov) = overrides.get(&p) {
+                Arc::clone(ov)
+            } else if let Ok(loaded) = Source::path(&p) {
+                loaded
+            } else {
+                continue;
+            };
+            candidates
+                .entry(stem.to_string())
+                .or_insert_with(|| Module::from_parts(src, Vec::new()).with_name(stem));
+        }
+    }
+
+    // Apply in-memory overrides (e.g. unsaved LSP buffers) on top of disk files.
+    for (p, src) in overrides {
+        if p.parent() == Some(dir) {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if stem != "main" {
+                    candidates.insert(
+                        stem.to_string(),
+                        Module::from_parts(Arc::clone(src), Vec::new()).with_name(stem),
+                    );
+                }
+            }
+        }
+    }
+
+    candidates
+}
 
 /// Collects `.kk` source files from `target` (either a single file or a
 /// directory tree, skipping symlinks, `.git`, `.umibudo`, `target`, and
@@ -93,13 +240,29 @@ pub fn generate_markdown(path: &Path) -> Result<String, String> {
         ));
     }
 
+    let pkg_ctx = Manifest::package(path).ok();
+    let empty_overrides = BTreeMap::new();
+    let mut dir_cache: BTreeMap<PathBuf, BTreeMap<String, Module>> = BTreeMap::new();
+
     let mut modules: Vec<ModuleDoc> = Vec::with_capacity(files.len());
     for file in &files {
         let contents = fs::read_to_string(file)
             .map_err(|e| format!("Could not read '{}': {}", file.display(), e))?;
         let display_path = file.display().to_string();
         let src = Source::named(&contents, &display_path);
-        let doc = extract_module_doc(src);
+        let parent_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let candidates = dir_cache.entry(parent_dir.clone()).or_insert_with(|| {
+            let ctx_ref = pkg_ctx.as_ref().map(|(m, r)| (*r, m));
+            load_candidate_sibling_modules(&parent_dir, ctx_ref, &empty_overrides)
+        });
+        let self_stem = file.file_stem().and_then(|s| s.to_str());
+        let siblings = select_referenced_siblings(&src, self_stem, candidates);
+        let doc = if siblings.is_empty() {
+            extract_module_doc(src)
+        } else {
+            let mod_tree = Module::from_parts(src, siblings);
+            extract_module_doc_in_module(&mod_tree)
+        };
         if !doc.diagnostics.is_empty() {
             let first = &doc.diagnostics[0];
             return Err(format!(
@@ -395,6 +558,39 @@ offset-port = base delta -> base + delta
             "expected all live doctests to pass, got {:?}",
             executed
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doc_respects_pub_visibility_and_resolves_multi_file_siblings() {
+        let base = std::env::temp_dir().join(format!("kk_doc_pub_multi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            base.join("Umibudo.toml"),
+            "[package]\nname = \"doc-demo\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("util.kk"),
+            ";;;; Utility module.\n\n@pub { twice }\n\nsecret-util = x -> x * 99\n\n;;; Doubles an integer.\ntwice :: Int -> Int\ntwice = x -> x * 2\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("math.kk"),
+            ";;;; Math module.\n\nuse util.{ twice }\n\n@pub { quad, ops }\n\ninternal-quad = x -> twice (twice x)\n\n;;; Multiplies by four.\nquad :: Int -> Int\nquad = x -> internal-quad x\n\n;;; Nested module with @pub.\nops = mod do\n    @pub { bump }\n    hidden-inc = n -> n + 1\n    ;;; Increments `n`.\n    bump :: Int -> Int\n    bump = n -> hidden-inc n\nend\n",
+        )
+        .unwrap();
+
+        let md = generate_markdown(&base).expect("multi-file kk doc must succeed");
+        assert!(md.contains("twice :: Int -> Int"), "missing twice:\n{}", md);
+        assert!(md.contains("quad :: Int -> Int"), "missing quad:\n{}", md);
+        assert!(md.contains("ops.bump :: Int -> Int"), "missing ops.bump:\n{}", md);
+        assert!(!md.contains("secret-util"), "private util leaked:\n{}", md);
+        assert!(!md.contains("internal-quad"), "private math fn leaked:\n{}", md);
+        assert!(!md.contains("hidden-inc"), "private mod member leaked:\n{}", md);
 
         let _ = fs::remove_dir_all(&base);
     }

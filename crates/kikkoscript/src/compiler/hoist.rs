@@ -697,13 +697,12 @@ impl Hoister {
                     .collect(),
                 rest: rest.map(|r| Box::new(self.walk_pattern(*r, is_mut, always_fresh))),
             },
-            Pattern::Record { name, fields, rest } => Pattern::Record {
+            Pattern::Record { name, fields } => Pattern::Record {
                 name,
                 fields: fields
                     .into_iter()
                     .map(|(k, p)| (k, self.walk_pattern(p, is_mut, always_fresh)))
                     .collect(),
-                rest: rest.map(|r| Box::new(self.walk_pattern(*r, is_mut, always_fresh))),
             },
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_pattern(*inner, is_mut, always_fresh)), ty)
@@ -779,16 +778,12 @@ impl Hoister {
                     None => None,
                 },
             },
-            Pattern::Record { name, fields, rest } => Pattern::Record {
+            Pattern::Record { name, fields } => Pattern::Record {
                 name,
                 fields: fields
                     .into_iter()
                     .map(|(k, p)| Ok((k, self.walk_mut_pattern(p)?)))
                     .collect::<Result<Vec<_>, Syntax>>()?,
-                rest: match rest {
-                    Some(r) => Some(Box::new(self.walk_mut_pattern(*r)?)),
-                    None => None,
-                },
             },
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_mut_pattern(*inner)?), ty)
@@ -861,13 +856,12 @@ impl Hoister {
                     .collect(),
                 rest: rest.map(|r| Box::new(self.walk_match_pattern(*r))),
             },
-            Pattern::Record { name, fields, rest } => Pattern::Record {
+            Pattern::Record { name, fields } => Pattern::Record {
                 name,
                 fields: fields
                     .into_iter()
                     .map(|(k, p)| (k, self.walk_match_pattern(p)))
                     .collect(),
-                rest: rest.map(|r| Box::new(self.walk_match_pattern(*r))),
             },
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_match_pattern(*inner)), ty)
@@ -1150,7 +1144,6 @@ impl Hoister {
                         Pattern::Record {
                             name: None,
                             fields: record_pats,
-                            rest: None,
                         },
                         span.clone(),
                     ),
@@ -1230,7 +1223,6 @@ impl Hoister {
                         Pattern::Record {
                             name: None,
                             fields: record_pats,
-                            rest: None,
                         },
                         span.clone(),
                     ),
@@ -1727,15 +1719,51 @@ impl Hoister {
 
     /// Walks a function definition. Lambda parameters always introduce fresh
     /// immutable bindings shadowing any outer names.
+    fn is_synthetic_wrapper_pattern(&self, pat: &Pattern<SharedSymbol>) -> bool {
+        let is_synth_sym = |sym: &SharedSymbol| {
+            self.shared_names.get(sym).is_some_and(|name| {
+                name == "__repl_env"
+                    || name.starts_with(crate::prelude::HOST_GLOBAL_PARAM_PREFIX)
+            })
+        };
+        match pat {
+            Pattern::Symbol(sym) => is_synth_sym(sym),
+            Pattern::Tuple(elems) if !elems.is_empty() => elems.iter().all(|e| {
+                matches!(&e.item, Pattern::Symbol(sym) if is_synth_sym(sym))
+            }),
+            _ => false,
+        }
+    }
+
     fn lambda(
         &mut self,
         pattern: Spanned<Pattern<SharedSymbol>>,
         expression: Spanned<CST>,
     ) -> Result<SST, Syntax> {
+        let is_top_wrapper =
+            self.scopes.len() == 1 && self.is_synthetic_wrapper_pattern(&pattern.item);
         self.enter_scope();
+        if is_top_wrapper {
+            let depth = self.scopes.len();
+            self.module_pub_stack.push(ModulePubContext {
+                scope_depth: depth,
+                ..ModulePubContext::default()
+            });
+        }
         let arg = self.walk_pattern(pattern, false, true);
-        let body = Box::new(self.walk(expression)?);
+        let walk_res = self.walk(expression);
+        let pub_ctx = if is_top_wrapper {
+            self.module_pub_stack.pop()
+        } else {
+            None
+        };
         let scope = self.exit_scope().unwrap();
+        let body = Box::new(walk_res?);
+        if let Some(ctx) = pub_ctx {
+            if ctx.has_pub {
+                self.validate_module_pub_entries(&scope, &ctx)?;
+            }
+        }
 
         return Ok(SST::ScopedLambda(ScopedLambda { arg, body, scope }));
     }

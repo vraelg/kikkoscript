@@ -594,8 +594,7 @@ impl Unifier {
 
     /// Type-checks `sst` from a fresh [`Unifier`] and returns both the final
     /// result (or error) and every resolved symbol scheme inferred up to that
-    /// point (used by `#![no_std]` document inspection).
-    #[cfg(not(feature = "std"))]
+    /// point (used by `#![no_std]` and multi-file document inspection).
     pub(crate) fn check_for_inspect(
         sst: &Spanned<SST>,
         meta: &HoistMeta,

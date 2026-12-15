@@ -3032,33 +3032,11 @@ impl Unifier {
             Pattern::Record {
                 name: pat_rec_name,
                 fields: pat_fields,
-                rest,
             } => {
-                fn collect_req_fields<'a>(
-                    fields: &'a [(String, Spanned<Pattern<UniqueSymbol>>)],
-                    rest: &'a Option<Box<Spanned<Pattern<UniqueSymbol>>>>,
-                    out: &mut Vec<(&'a str, &'a Pattern<UniqueSymbol>)>,
-                ) {
-                    for (k, p) in fields {
-                        out.push((k.as_str(), &p.item));
-                    }
-                    if let Some(r) = rest {
-                        let mut cur = &r.item;
-                        while let Pattern::Typed(inner, _) | Pattern::As(_, inner) = cur {
-                            cur = &inner.item;
-                        }
-                        if let Pattern::Record {
-                            fields: inner_fields,
-                            rest: inner_rest,
-                            ..
-                        } = cur
-                        {
-                            collect_req_fields(inner_fields, inner_rest, out);
-                        }
-                    }
-                }
-                let mut req_fields = Vec::new();
-                collect_req_fields(pat_fields, rest, &mut req_fields);
+                let req_fields: Vec<(&str, &Pattern<UniqueSymbol>)> = pat_fields
+                    .iter()
+                    .map(|(k, p)| (k.as_str(), &p.item))
+                    .collect();
                 let matched = remaining
                     .iter()
                     .filter(|m| match self.prune_ty(m) {
@@ -3151,7 +3129,6 @@ impl Unifier {
         match pat {
             Pattern::Record {
                 fields: pat_fields,
-                rest,
                 ..
             } => {
                 let mut combined_fields = BTreeMap::new();
@@ -3171,36 +3148,8 @@ impl Unifier {
                         combined_fields.insert(k.clone(), Ty::union(vals));
                     }
                 }
-                if rest.is_some() {
-                    // Soundly intersect remaining fields present across ALL matched
-                    // record members and close the row tail so `rest` can never project
-                    // fields absent from one of the matched union variants.
-                    let member_maps: Vec<BTreeMap<String, Ty>> = matched
-                        .iter()
-                        .filter_map(|m| match self.prune_ty(m) {
-                            Ty::Record(row) => Some(self.flatten_field_row(&row).0),
-                            _ => None,
-                        })
-                        .collect();
-                    if let Some(first_map) = member_maps.first() {
-                        for k in first_map.keys() {
-                            if combined_fields.contains_key(k) {
-                                continue;
-                            }
-                            if member_maps[1..].iter().all(|m| m.contains_key(k)) {
-                                let vals: Vec<Ty> = member_maps
-                                    .iter()
-                                    .filter_map(|m| m.get(k).cloned())
-                                    .collect();
-                                combined_fields.insert(k.clone(), Ty::union(vals));
-                            }
-                        }
-                    }
-                    Ty::Record(FieldRow::from_fields(combined_fields, None))
-                } else {
-                    let tail = Some(self.fresh_field_row_var());
-                    Ty::Record(FieldRow::from_fields(combined_fields, tail))
-                }
+                let tail = Some(self.fresh_field_row_var());
+                Ty::Record(FieldRow::from_fields(combined_fields, tail))
             }
             Pattern::Tuple(elems) => {
                 let mut slots = Vec::with_capacity(elems.len());
@@ -3796,29 +3745,15 @@ impl Unifier {
             },
             Pattern::Record {
                 fields: pat_fields,
-                rest,
                 ..
             } => match pruned {
                 Ty::Record(row) => {
-                    let (rec_fields, tail) = self.flatten_field_row(&row);
-                    let fields_ok = pat_fields.iter().all(|(k, p)| {
+                    let (rec_fields, _) = self.flatten_field_row(&row);
+                    pat_fields.iter().all(|(k, p)| {
                         rec_fields
                             .get(k)
                             .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
-                    });
-                    if !fields_ok {
-                        return false;
-                    }
-                    if let Some(rp) = rest {
-                        let mut rem = rec_fields;
-                        for (k, _) in pat_fields {
-                            rem.remove(k);
-                        }
-                        let rem_ty = Ty::Record(FieldRow::from_fields(rem, tail));
-                        self.is_irrefutable_for_ty(&rp.item, &rem_ty)
-                    } else {
-                        true
-                    }
+                    })
                 }
                 _ => false,
             },

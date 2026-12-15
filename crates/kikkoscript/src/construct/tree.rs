@@ -176,12 +176,11 @@ pub enum Pattern<S> {
         rest: Option<Box<Spanned<Self>>>,
     },
     /// Record destructuring pattern (`Server-Cfg { host = h, port }`,
-    /// `Server-Cfg { host, .. }`, `Server-Cfg { host, ..rest }`, or internal
-    /// unnamed module-import destructuring `{ a, b }`).
+    /// `Server-Cfg { host, .. }`, or internal unnamed module-import
+    /// destructuring `{ a, b }`).
     Record {
         name: Option<String>,
         fields: Vec<(String, Spanned<Self>)>,
-        rest: Option<Box<Spanned<Self>>>,
     },
     /// Optional inline type annotation on a pattern (`x: Int`, `(a: Int, b: Int)`).
     Typed(Box<Spanned<Self>>, Spanned<TypeExpr>),
@@ -450,7 +449,7 @@ pub enum Sugar<T> {
     Keyword(ResIden),
     Spread(Box<T>),        // `..rest` inside list patterns
     As(Box<T>, Box<T>),    // `pattern as name` whole-pattern alias
-    OpenRecord(Vec<(String, T)>, Option<Box<T>>), // `{ x :: Int, .. }`
+    OpenRecord(Vec<(String, T)>), // `{ x :: Int, .. }`
     NominalOpenRecord(String, Vec<(String, T)>), // `Cfg { host, .. }`
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
     TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
@@ -461,7 +460,6 @@ pub enum Sugar<T> {
     EffectRow(TypeEffectRow),  // `can ()`, `can Ask`, `can (Ask, ..e)` in type position
     Is(Box<T>, Box<T>),    // expr, type
     Comp(Box<T>, Box<T>),  // arg, function
-    Field(Box<T>, Box<T>), // struct, field
 }
 
 impl<T> Sugar<T> {
@@ -475,10 +473,6 @@ impl<T> Sugar<T> {
 
     pub fn comp(arg: T, fun: T) -> Self {
         Sugar::Comp(Box::new(arg), Box::new(fun))
-    }
-
-    pub fn field(record: T, name: T) -> Self {
-        Sugar::Field(Box::new(record), Box::new(name))
     }
 }
 
@@ -602,7 +596,6 @@ impl Pattern<SharedSymbol> {
                 Pattern::Record {
                     name: None,
                     fields: pats,
-                    rest: None,
                 }
             }
             AST::Base(Base::NominalRecord(rec_name, fields)) => {
@@ -613,22 +606,16 @@ impl Pattern<SharedSymbol> {
                 Pattern::Record {
                     name: Some(rec_name),
                     fields: pats,
-                    rest: None,
                 }
             }
-            AST::Sugar(Sugar::OpenRecord(fields, rest_ast)) => {
+            AST::Sugar(Sugar::OpenRecord(fields)) => {
                 let mut pats = Vec::with_capacity(fields.len());
                 for (name, val) in fields {
                     pats.push((name, Pattern::try_from_spanned_with(val, resolve_name)?));
                 }
-                let rest = match rest_ast {
-                    Some(r) => Some(Box::new(Pattern::try_from_spanned_with(*r, resolve_name)?)),
-                    None => None,
-                };
                 Pattern::Record {
                     name: None,
                     fields: pats,
-                    rest,
                 }
             }
             AST::Sugar(Sugar::NominalOpenRecord(rec_name, fields)) => {
@@ -639,7 +626,6 @@ impl Pattern<SharedSymbol> {
                 Pattern::Record {
                     name: Some(rec_name),
                     fields: pats,
-                    rest: None,
                 }
             }
             AST::Base(Base::RecordUpdate(_, _) | Base::NominalRecordUpdate(_, _, _)) => {
@@ -702,7 +688,6 @@ impl Pattern<SharedSymbol> {
                 Pattern::Record {
                     name: None,
                     fields: pats,
-                    rest: None,
                 }
             }
             AST::Sugar(Sugar::Form(mut form)) => {
@@ -886,14 +871,7 @@ impl TypeExpr {
                     span,
                 ))
             }
-            AST::Sugar(Sugar::OpenRecord(fields, rest)) => {
-                if let Some(r) = rest {
-                    return Err((
-                        "Named row capture `..rest` is only valid in destructuring patterns; use `{ field: Type, .. }` for open record types"
-                            .into(),
-                        r.span,
-                    ));
-                }
+            AST::Sugar(Sugar::OpenRecord(fields)) => {
                 let mut out = Vec::with_capacity(fields.len());
                 for (name, val) in fields {
                     out.push((name, TypeExpr::try_from_ast(val)?));
@@ -1068,7 +1046,7 @@ impl TypeExpr {
                 let inner = TypeExpr::try_from_pattern(head.pop().unwrap())?;
                 TypeExpr::List(Box::new(inner))
             }
-            Pattern::Record { fields, rest, .. } if rest.is_none() => {
+            Pattern::Record { fields, .. } => {
                 let mut out = Vec::with_capacity(fields.len());
                 for (name, sub) in fields {
                     out.push((name, TypeExpr::try_from_pattern(sub)?));
@@ -1175,42 +1153,8 @@ fn parse_effect_list(ast: Spanned<AST>) -> Result<TypeEffectRow, (String, Span)>
     match ast.item {
         AST::Sugar(Sugar::Group(inner)) => parse_effect_list(*inner),
         AST::Sugar(Sugar::EffectRow(row)) => Ok(row),
-        AST::Base(Base::Block(stmts)) if stmts.is_empty() => Ok(TypeEffectRow {
-            tags: Vec::new(),
-            tail: TypeEffectTail::Closed,
-        }),
-        AST::Base(Base::Record(fields)) if fields.is_empty() => Ok(TypeEffectRow {
-            tags: Vec::new(),
-            tail: TypeEffectTail::Closed,
-        }),
-        AST::Base(Base::Label(_, name)) => Ok(TypeEffectRow {
-            tags: vec![name],
-            tail: TypeEffectTail::Closed,
-        }),
-        AST::Base(Base::Symbol(sym)) => Ok(TypeEffectRow {
-            tags: Vec::new(),
-            tail: TypeEffectTail::OpenVar(sym),
-        }),
-        AST::Base(Base::Tuple(elems)) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for elem in elems {
-                match elem.item {
-                    AST::Base(Base::Label(_, name)) => out.push(name),
-                    _ => {
-                        return Err((
-                            "Expected a capitalized effect name inside effect row".into(),
-                            elem.span,
-                        ))
-                    }
-                }
-            }
-            Ok(TypeEffectRow {
-                tags: out,
-                tail: TypeEffectTail::Closed,
-            })
-        }
         _ => Err((
-            "Expected an effect row (e.g. `{}`, `<>`, `<Ask>`, `<Ask, Write | e>`, `Condition`, or `e`)"
+            "Expected a `can` effect clause (e.g. `can ()`, `can Condition`, `can Ask`, or `can (Ask, ..e)`)"
                 .into(),
             ast.span,
         )),

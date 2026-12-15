@@ -690,34 +690,6 @@ impl Fiber {
         Fiber::init(Closure::wrap(Arc::new(trampoline)))
     }
 
-    /// Invokes a compiled [`Closure`] with a single argument inside a fresh,
-    /// pure [`Fiber`].
-    pub fn call_closure(callee: Closure, arg: Data, call_span: Span) -> Result<Data, Trace> {
-        Fiber::init_call(callee, arg, call_span).eval()
-    }
-
-    /// Invokes a compiled [`Closure`] inside a resource-bounded pure [`Fiber`].
-    /// Used by compile-time macro expansion (`Expander`) so untrusted macros
-    /// cannot hang or OOM the compiler host.
-    pub fn call_closure_bounded(
-        callee: Closure,
-        arg: Data,
-        call_span: Span,
-        max_frames: usize,
-        step_budget: usize,
-        memory_budget: usize,
-    ) -> Result<Data, Trace> {
-        Self::call_closure_bounded_with_steps(
-            callee,
-            arg,
-            call_span,
-            max_frames,
-            step_budget,
-            memory_budget,
-        )
-        .map(|(val, _)| val)
-    }
-
     /// Invokes `callee` with `arg` under strict frame, step, and memory caps,
     /// returning both the result value and the number of VM steps consumed.
     pub fn call_closure_bounded_with_steps(
@@ -800,7 +772,6 @@ impl Fiber {
             Opcode::Call => self.call(),
             Opcode::Return => self.return_val(),
             Opcode::Closure => self.closure().map(|()| Tick::Continue),
-            Opcode::Label => self.label().map(|()| Tick::Continue),
             Opcode::Tuple => self.tuple().map(|()| Tick::Continue),
             Opcode::Effect => self.effect().map(|()| Tick::Continue),
             Opcode::Handler => self.handler(),

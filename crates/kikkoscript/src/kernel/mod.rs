@@ -655,10 +655,12 @@ pub(crate) fn run_proc_bounded_with_timeout(
     })
 }
 
-/// Handles `Exec-Shell` (via `/bin/sh -c`) and `Exec` (direct argv, zero shell)
-/// when a `std` host or CLI script explicitly grants subprocess capability.
+/// Handles `Exec-Shell` (via `/bin/sh -c`), `Exec` (direct argv, zero shell),
+/// and `Exec-Proc` (backtick / structured shell-free subprocesses) when a `std`
+/// host or CLI session explicitly grants subprocess capability.
 #[cfg(feature = "std")]
 pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
+    use crate::common::Inject as _;
     use std::process::Command;
 
     if let Some(ExecShell(cmd)) = effect.matches::<ExecShell>() {
@@ -680,6 +682,43 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
             run_command_bounded(&mut c, &format!("Exec `{}`", prog), MAX_EXEC_OUTPUT_BYTES)
                 .map(Data::string),
         );
+    }
+
+    if let Some(req) =
+        effect.matches_builtin::<ExecProc>(crate::common::effect::EXEC_PROC_EFFECT_ID)
+    {
+        let res = match req.argv.split_first() {
+            None => Err(ProcError::Denied(
+                "Exec-Proc expects a non-empty argv list `[program, ...]`".to_string(),
+            )),
+            Some((prog, args)) => {
+                if prog.is_empty() || prog.contains('\0') {
+                    Err(ProcError::Denied(
+                        "Exec-Proc program name cannot be empty or contain NUL".to_string(),
+                    ))
+                } else {
+                    let mut c = Command::new(prog);
+                    c.args(args);
+                    if let Some(ref cwd) = req.cwd {
+                        c.current_dir(cwd);
+                    }
+                    if let Some(ref env_map) = req.env {
+                        c.env_clear();
+                        for (k, v) in env_map {
+                            c.env(k, v);
+                        }
+                    }
+                    run_proc_bounded_with_timeout(
+                        &mut c,
+                        &format!("Exec-Proc `{}`", prog),
+                        &req.stdin.0,
+                        MAX_EXEC_OUTPUT_BYTES,
+                        None,
+                    )
+                }
+            }
+        };
+        return Some(Ok(Result::<ProcOutput, ProcError>::serialize(res)));
     }
 
     None

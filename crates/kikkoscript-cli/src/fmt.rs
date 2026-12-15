@@ -6,7 +6,7 @@ use std::{
 use kikkoscript::format_source;
 
 /// Collects `.kk` source files from `target` (either a single file or a
-/// directory tree, skipping symlinks, `.git`, `target`, and `result` directories).
+/// directory tree, skipping symlinks, `.git`, `.umibudo`, `target`, and `result` directories).
 fn collect_kk_files(target: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     collect_kk_files_depth(target, out, 0)
 }
@@ -59,7 +59,7 @@ fn collect_kk_files_depth(
         }
         if entry_meta.is_dir() {
             if let Some(name) = entry.file_name().and_then(|n| n.to_str()) {
-                if matches!(name, ".git" | "target" | "result") {
+                if matches!(name, ".git" | ".umibudo" | "target" | "result") {
                     continue;
                 }
             }
@@ -158,6 +158,12 @@ mod tests {
 
         // --check now passes
         fmt(file.clone(), true).unwrap();
+
+        // `.umibudo/` directories must be skipped by `kk fmt`.
+        let umibudo_bad = dir.join(".umibudo/deps/dep/src/unformatted.kk");
+        fs::create_dir_all(umibudo_bad.parent().unwrap()).unwrap();
+        fs::write(&umibudo_bad, "x=1+2\n").unwrap();
+        fmt(dir.clone(), true).expect("kk fmt --check must skip .umibudo/");
 
         let _ = fs::remove_dir_all(&dir);
     }

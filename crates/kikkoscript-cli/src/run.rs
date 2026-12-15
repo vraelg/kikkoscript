@@ -141,11 +141,18 @@ pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data
         host = host.with_forbid_net();
     }
 
+    if !opts.path.exists() {
+        return Err(format!("Path '{}' does not exist", opts.path.display()));
+    }
+
     let allow_fetch = !opts.sandbox && !opts.forbid_net;
     let result = if opts.path.is_file() {
         host.eval_file(&opts.path).map_err(|e| e.to_string())?
     } else {
         let (manifest, root) = Manifest::package(&opts.path)?;
+        if let Some(ref ed) = manifest.package.edition {
+            host = host.with_edition(kikkoscript::Edition::parse(ed)?);
+        }
         let module = deps::load_package_module(root, &manifest, allow_fetch)?;
         host.eval_module(&module).map_err(|e| e.to_string())?
     };

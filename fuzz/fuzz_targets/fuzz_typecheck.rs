@@ -1,5 +1,6 @@
 #![no_main]
-#![forbid(unsafe_code)]
+// Note: `libfuzzer_sys::fuzz_target!` expands an `unsafe extern "C"` FFI entry point;
+// the `kikkoscript` library itself remains strictly `#![forbid(unsafe_code)]`.
 
 use libfuzzer_sys::fuzz_target;
 use kikkoscript::{host::Host, Source};

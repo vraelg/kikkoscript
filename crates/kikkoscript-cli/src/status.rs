@@ -1,7 +1,6 @@
 use colored::*;
 
 pub enum Kind {
-    Info,
     Success,
     Warn,
     Fatal,
@@ -19,7 +18,6 @@ impl Status {
 
     fn tag(&self) -> ColoredString {
         match self.0 {
-            Kind::Info => self.1.blue(),
             Kind::Success => self.1.green(),
             Kind::Warn => self.1.yellow(),
             Kind::Fatal => self.1.red(),

@@ -104,6 +104,7 @@ pub use common::{
     effect::{Effect as RaisedEffect, CONDITION_EFFECT_ID, WARNING_EFFECT_ID},
     lambda::Lambda,
     rat::Rat,
+    span::{MacroOrigin, Span},
     ty::{EffectRow, EffectTag, FieldRow, InferredType, Scheme, Ty, VarKind},
     Data, EffectType, Inject, Module, Source,
 };
@@ -129,25 +130,26 @@ pub use compiler::{
 };
 pub use format::{escape_kk_string, format_kk_string_literal, format_source};
 pub use host::{
-    EffectEvent, EffectTrace, Host, HostBytecode, HostError, HostModule, SANDBOX_MAX_FRAMES,
-    SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
+    Edition, EffectEvent, EffectTrace, Host, HostBytecode, HostError, HostModule,
+    SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
 };
 pub use docgen::{
-    extract_module_doc, render_module_markdown, render_package_markdown, ModuleDoc,
+    extract_module_doc, extract_module_doc_in_module, render_module_markdown,
+    render_package_markdown, ModuleDoc,
 };
 pub use inspect::{
-    analyze_document, CompletionEntry, CompletionKind, DefinitionLink, DiagnosticInfo,
-    DocumentAnalysis, DocumentSymbolInfo, DocumentSymbolKind, HoverEntry, MacroTraceFrame,
-    SignatureEntry, SignatureHelpResult, TextRange,
+    analyze_document, analyze_module_document, CompletionEntry, CompletionKind, DefinitionLink,
+    DiagnosticInfo, DocumentAnalysis, DocumentSymbolInfo, DocumentSymbolKind, HoverEntry,
+    MacroTraceFrame, SignatureEntry, SignatureHelpResult, TextRange,
 };
 pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
-    compile_with_prelude_checked, prelude_source, std_grammar_source, std_map_source,
-    std_net_source, std_ord_source, std_os_source, std_par_source, std_stream_source,
-    typecheck_module_with_prelude, typecheck_with_prelude, PRELUDE_SOURCE, STD_GRAMMAR_SOURCE,
-    STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE,
-    STD_STREAM_SOURCE,
+    compile_with_prelude_checked, prelude_source, std_concurrency_source, std_grammar_source,
+    std_json_source, std_map_source, std_net_source, std_ord_source, std_os_source,
+    std_par_source, std_stream_source, typecheck_module_with_prelude, typecheck_with_prelude,
+    PRELUDE_SOURCE, STD_CONCURRENCY_SOURCE, STD_GRAMMAR_SOURCE, STD_JSON_SOURCE, STD_MAP_SOURCE,
+    STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE, STD_STREAM_SOURCE,
 };
 pub use session::{Session, SessionError};
 pub use vm::{

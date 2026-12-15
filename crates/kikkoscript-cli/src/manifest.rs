@@ -28,6 +28,7 @@ pub struct Manifest {
 pub struct Package {
     pub name: String,
     pub version: String,
+    pub edition: Option<String>,
     pub authors: Vec<String>,
     pub readme: Option<String>,
     pub license: Option<String>,
@@ -41,6 +42,7 @@ impl Manifest {
             package: Package {
                 name,
                 version: "0.1.0".to_string(),
+                edition: Some(kikkoscript::Edition::default().as_str().to_string()),
                 authors: vec![],
                 readme: None,
                 license: None,
@@ -60,6 +62,9 @@ impl Manifest {
             "version = {}\n",
             toml_quote(&self.package.version)
         ));
+        if let Some(ref edition) = self.package.edition {
+            out.push_str(&format!("edition = {}\n", toml_quote(edition)));
+        }
         if !self.package.authors.is_empty() {
             let items: Vec<String> = self.package.authors.iter().map(|a| toml_quote(a)).collect();
             out.push_str(&format!("authors = [{}]\n", items.join(", ")));
@@ -137,6 +142,9 @@ impl Manifest {
         if self.package.version.trim().is_empty() {
             return Err("Package `version` in manifest cannot be empty".to_string());
         }
+        if let Some(ref edition) = self.package.edition {
+            kikkoscript::Edition::parse(edition)?;
+        }
         for (dep_name, spec) in &self.dependencies {
             if !is_valid_dep_name(dep_name) {
                 return Err(format!(
@@ -190,6 +198,7 @@ impl Manifest {
         let mut section = Section::Root;
         let mut name: Option<String> = None;
         let mut version: Option<String> = None;
+        let mut edition: Option<String> = None;
         let mut authors: Vec<String> = Vec::new();
         let mut readme: Option<String> = None;
         let mut license: Option<String> = None;
@@ -249,6 +258,7 @@ impl Manifest {
                 Section::Package => match key {
                     "name" => name = Some(parse_toml_string(val, line_no)?),
                     "version" => version = Some(parse_toml_string(val, line_no)?),
+                    "edition" => edition = Some(parse_toml_string(val, line_no)?),
                     "authors" => authors = parse_toml_string_array(val, line_no)?,
                     "readme" => readme = Some(parse_toml_string(val, line_no)?),
                     "license" => license = Some(parse_toml_string(val, line_no)?),
@@ -279,6 +289,7 @@ impl Manifest {
             package: Package {
                 name,
                 version,
+                edition,
                 authors,
                 readme,
                 license,
@@ -649,5 +660,17 @@ util = { git = "https://example.org/util.git", rev = "deadbeef" }
 
         let bad_single = "[package]\nname = 'a'b'\nversion = '0.1.0'\n";
         assert!(Manifest::parse(bad_single).is_err());
+    }
+
+    #[test]
+    fn validates_optional_package_edition() {
+        let ok = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+        let m = Manifest::parse(ok).unwrap();
+        assert_eq!(m.package.edition.as_deref(), Some("2026"));
+        m.validate().expect("edition 2026 must validate");
+
+        let bad = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2099\"\n";
+        let m_bad = Manifest::parse(bad).unwrap();
+        assert!(m_bad.validate().is_err());
     }
 }

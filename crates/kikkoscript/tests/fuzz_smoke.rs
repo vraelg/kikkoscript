@@ -206,7 +206,6 @@ fn fuzz_smoke_structured_verified_bytecode_sequences_never_panic_vm() {
         Opcode::Greater,
         Opcode::LessEqual,
         Opcode::GreaterEqual,
-        Opcode::Label,
         Opcode::UnData,
         Opcode::UnLabel,
         Opcode::Call,

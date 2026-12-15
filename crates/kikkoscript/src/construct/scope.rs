@@ -150,10 +150,6 @@ impl Scope {
         self.locals.contains(&unique_symbol)
     }
 
-    pub fn is_nonlocal(&self, unique_symbol: UniqueSymbol) -> bool {
-        self.nonlocals.contains(&unique_symbol)
-    }
-
     pub fn local_index(&self, unique_symbol: UniqueSymbol) -> Option<usize> {
         self.locals.index_of(&unique_symbol)
     }

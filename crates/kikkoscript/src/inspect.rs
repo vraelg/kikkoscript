@@ -102,6 +102,10 @@ pub struct DocumentSymbolInfo {
     pub range: TextRange,
     pub selection_range: TextRange,
     pub children: Vec<DocumentSymbolInfo>,
+    /// `true` when this declaration is part of the module's public API (all
+    /// declarations in modules without `@pub`, or only `@pub`-exported items
+    /// when `@pub` encapsulation is active).
+    pub is_public: bool,
 }
 
 /// Hover documentation bound to a source span.
@@ -111,12 +115,14 @@ pub struct HoverEntry {
     pub contents: String,
 }
 
-/// Same-document go-to-definition mapping from an identifier reference span to
-/// its declaration span.
+/// Go-to-definition mapping from an identifier reference span to its
+/// declaration span (in the same document when `target_path` is `None`, or in
+/// a sibling module file when `target_path` is `Some`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefinitionLink {
     pub origin: TextRange,
     pub target: TextRange,
+    pub target_path: Option<String>,
 }
 
 /// Classification of a completion candidate returned by static inspection.
@@ -357,6 +363,11 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
     analysis
         .symbols
         .sort_by_key(|s| (s.range.start_byte, s.selection_range.start_byte));
+    if doc_has_pub {
+        for sym in &mut analysis.symbols {
+            sym.is_public = doc_pub_locals.contains(&sym.name);
+        }
+    }
 
     collect_hovers_and_refs(
         &pipeline.sst,
@@ -376,6 +387,154 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         &analysis.symbols,
         &pipeline.meta.symbol_names,
         &pipeline.env_schemes,
+    );
+
+    analysis
+}
+
+/// Analyzes the root [`Source`] of a multi-file [`Module`] tree with all
+/// sibling/child modules in scope, resolving cross-module `use` imports,
+/// hover signatures, and cross-file go-to-definition links.
+pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
+    if module.children().is_empty() {
+        return analyze_document(Arc::clone(module.source()));
+    }
+    let source = Arc::clone(module.source());
+    let mut analysis = DocumentAnalysis::default();
+
+    let (module_doc, doc_by_target_line) = partition_doc_comments(&source.contents);
+    analysis.module_doc = module_doc;
+
+    let tokens = match Lexer::lex(Arc::clone(&source)) {
+        Ok(toks) => toks,
+        Err(err) => {
+            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
+            analysis.completions = static_completion_entries();
+            analysis.signatures = static_signature_entries();
+            return analysis;
+        }
+    };
+    let user_tree = match Reader::read(tokens) {
+        Ok(tree) => tree,
+        Err(err) => {
+            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
+            analysis.completions = static_completion_entries();
+            analysis.signatures = static_signature_entries();
+            return analysis;
+        }
+    };
+
+    let (macro_symbols, macro_defs) =
+        extract_raw_macro_symbols(&user_tree, &source, &doc_by_target_line);
+    analysis.symbols.extend(macro_symbols);
+    let mut macro_def_map: HashMap<String, (TextRange, Option<String>)> = HashMap::new();
+    for (mname, mrange, mdoc) in &macro_defs {
+        macro_def_map.insert(mname.clone(), (*mrange, mdoc.clone()));
+        analysis.hovers.push(HoverEntry {
+            range: *mrange,
+            contents: format_sig_hover(mname, "macro", mdoc.as_deref()),
+        });
+    }
+    if !macro_def_map.is_empty() {
+        collect_raw_macro_refs(
+            &user_tree,
+            &source,
+            &macro_def_map,
+            &mut analysis.hovers,
+            &mut analysis.definitions,
+        );
+    }
+
+    let (doc_has_pub, doc_pub_locals) = extract_raw_top_level_pub(&user_tree);
+
+    let (ast, symbols) = match build_module_ast_with_options(module, true, &[]) {
+        Ok(pair) => pair,
+        Err(err) => {
+            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
+            analysis.completions = static_completion_entries();
+            analysis.signatures = static_signature_entries();
+            return analysis;
+        }
+    };
+    let cst = match Desugarer::desugar(ast) {
+        Ok(c) => c,
+        Err(err) => {
+            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
+            analysis.completions = static_completion_entries();
+            analysis.signatures = static_signature_entries();
+            return analysis;
+        }
+    };
+    let (sst, _scope, meta) = match Hoister::hoist_with_meta(cst, symbols) {
+        Ok(triple) => triple,
+        Err(err) => {
+            analysis.diagnostics = syntax_to_diagnostics(&err, &source);
+            analysis.completions = static_completion_entries();
+            analysis.signatures = static_signature_entries();
+            return analysis;
+        }
+    };
+
+    let (result, env_schemes) = Unifier::check_for_inspect(&sst, &meta);
+    match &result {
+        Ok(inferred) => {
+            analysis.document_type = Some(inferred.to_string());
+            analysis.warnings = collect_unused_binding_warnings_for_source(
+                &sst,
+                &source,
+                &meta.symbol_names,
+                doc_has_pub,
+                &doc_pub_locals,
+            );
+        }
+        Err(err) => {
+            analysis.diagnostics = syntax_to_diagnostics(err, &source);
+        }
+    }
+
+    let mut index = DefIndex {
+        doc_by_target_line,
+        ..DefIndex::default()
+    };
+    index_sibling_module_defs(&sst, &source, &meta.symbol_names, &env_schemes, &mut index);
+    collect_defs_and_symbols(
+        &sst,
+        true,
+        None,
+        &source,
+        &meta.symbol_names,
+        &env_schemes,
+        &mut index,
+        &mut analysis.symbols,
+        &mut analysis.definitions,
+    );
+    analysis
+        .symbols
+        .sort_by_key(|s| (s.range.start_byte, s.selection_range.start_byte));
+    if doc_has_pub {
+        for sym in &mut analysis.symbols {
+            sym.is_public = doc_pub_locals.contains(&sym.name);
+        }
+    }
+
+    collect_hovers_and_refs(
+        &sst,
+        &source,
+        &meta.symbol_names,
+        &env_schemes,
+        &index,
+        &mut analysis.hovers,
+        &mut analysis.definitions,
+    );
+    analysis.completions = build_completion_entries(
+        &analysis.symbols,
+        &meta.symbol_names,
+        &env_schemes,
+    );
+    analysis.signatures = build_signature_entries(
+        &analysis.symbols,
+        &meta.symbol_names,
+        &env_schemes,
     );
 
     analysis
@@ -953,12 +1112,107 @@ fn partition_doc_comments(contents: &str) -> (Option<String>, HashMap<usize, Str
 #[derive(Default)]
 struct DefIndex {
     sym_defs: HashMap<UniqueSymbol, TextRange>,
+    sym_def_paths: HashMap<UniqueSymbol, String>,
     sym_docs: HashMap<UniqueSymbol, String>,
     type_defs: HashMap<String, (TextRange, String, Option<String>)>,
     trait_defs: HashMap<String, (TextRange, String, Option<String>)>,
     module_members: HashMap<(UniqueSymbol, String), (TextRange, Option<String>, Option<String>)>,
+    module_member_paths: HashMap<(UniqueSymbol, String), String>,
     module_aliases: HashMap<UniqueSymbol, UniqueSymbol>,
     doc_by_target_line: HashMap<usize, String>,
+}
+
+fn is_sibling_module_source(src: &Arc<Source>, user_source: &Arc<Source>) -> bool {
+    if Arc::ptr_eq(src, user_source) {
+        return false;
+    }
+    let path = src.path_display();
+    path != "<prelude>" && !is_std_source_path(&path)
+}
+
+/// Indexes top-level sibling module declarations (e.g. `math = mod do ... end`
+/// lowered from `src/math.kk`) into `index` so `use math.{...}` and `math.fn`
+/// in `user_source` resolve hover docs and cross-file go-to-definition links.
+fn index_sibling_module_defs(
+    node: &Spanned<SST>,
+    user_source: &Arc<Source>,
+    names: &HashMap<UniqueSymbol, String>,
+    schemes: &HashMap<UniqueSymbol, Scheme>,
+    index: &mut DefIndex,
+) {
+    let SST::Base(Base::Block(stmts)) = &node.item else {
+        return;
+    };
+    for stmt in stmts {
+        if let SST::Base(Base::Assign(pat, rhs)) = &stmt.item {
+            if let SST::ScopedModule(sm) = &rhs.item {
+                let sib_src = sm.body.span.source();
+                if !is_sibling_module_source(sib_src, user_source) {
+                    continue;
+                }
+                let sib_path = sib_src.path_display();
+                let (_, sib_docs) = partition_doc_comments(&sib_src.contents);
+                if let Some(mod_sym) = pattern_primary_sym(&pat.item) {
+                    let mod_range = span_to_text_range(&Span::point(sib_src, 0));
+                    index.sym_defs.entry(mod_sym).or_insert(mod_range);
+                    index
+                        .sym_def_paths
+                        .entry(mod_sym)
+                        .or_insert_with(|| sib_path.clone());
+                    let mut member_spans: HashMap<UniqueSymbol, (TextRange, Option<String>)> =
+                        HashMap::new();
+                    collect_sibling_body_spans(&sm.body, sib_src, &sib_docs, &mut member_spans);
+                    for (export_name, sym) in &sm.exports {
+                        let (target, doc) = member_spans
+                            .get(sym)
+                            .cloned()
+                            .unwrap_or((mod_range, None));
+                        let detail = schemes.get(sym).map(format_user_scheme);
+                        index.module_members.insert(
+                            (mod_sym, export_name.clone()),
+                            (target, detail, doc),
+                        );
+                        index
+                            .module_member_paths
+                            .insert((mod_sym, export_name.clone()), sib_path.clone());
+                    }
+                    // Also index nested submodules inside `sm.body`.
+                    index_sibling_module_defs(&sm.body, user_source, names, schemes, index);
+                }
+            }
+        }
+    }
+}
+
+fn collect_sibling_body_spans(
+    node: &Spanned<SST>,
+    sib_src: &Arc<Source>,
+    sib_docs: &HashMap<usize, String>,
+    out: &mut HashMap<UniqueSymbol, (TextRange, Option<String>)>,
+) {
+    let SST::Base(Base::Block(stmts)) = &node.item else {
+        return;
+    };
+    for stmt in stmts {
+        if !Arc::ptr_eq(stmt.span.source(), sib_src) {
+            continue;
+        }
+        let full_range = span_to_text_range(&stmt.span);
+        let doc = sib_docs.get(&full_range.start_line).cloned();
+        match &stmt.item {
+            SST::Base(Base::Assign(pat, _) | Base::DeclareMut(pat, _)) => {
+                if let Some(sym) = pattern_primary_sym(&pat.item) {
+                    let sel = span_to_text_range(&pat.span);
+                    out.entry(sym).or_insert((sel, doc));
+                }
+            }
+            SST::Base(Base::Effect(sym, name)) => {
+                let sel = find_ident_subrange(&stmt.span, name);
+                out.entry(*sym).or_insert((sel, doc));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn find_ident_subrange(span: &Span, ident: &str) -> TextRange {
@@ -1090,6 +1344,7 @@ fn extract_raw_macro_symbols(
                             range: full,
                             selection_range: sel,
                             children: Vec::new(),
+                            is_public: true,
                         });
                         defs.push((name.clone(), sel, doc));
                     }
@@ -1146,6 +1401,7 @@ fn collect_raw_macro_refs(
                         definitions.push(DefinitionLink {
                             origin,
                             target: *target,
+                            target_path: None,
                         });
                         hovers.push(HoverEntry {
                             range: origin,
@@ -1206,6 +1462,7 @@ fn collect_pattern_defs(
                                 range: s.full_range,
                                 selection_range: sel,
                                 children: core::mem::take(&mut s.children),
+                                is_public: true,
                             });
                         }
                     }
@@ -1247,6 +1504,7 @@ fn collect_pattern_defs(
                                 range: s.full_range,
                                 selection_range: sel,
                                 children: core::mem::take(&mut s.children),
+                                is_public: true,
                             });
                         }
                     }
@@ -1267,12 +1525,9 @@ fn collect_pattern_defs(
                 collect_pattern_defs(r, user_source, index, sink);
             }
         }
-        Pattern::Record { fields, rest, .. } => {
+        Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 collect_pattern_defs(p, user_source, index, sink.as_deref_mut());
-            }
-            if let Some(r) = rest {
-                collect_pattern_defs(r, user_source, index, sink);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}
@@ -1319,14 +1574,22 @@ fn collect_defs_and_symbols(
                                 if let Some((target, _, member_doc)) =
                                     index.module_members.get(&(mod_sym, field_name.clone())).cloned()
                                 {
+                                    let target_path = index
+                                        .module_member_paths
+                                        .get(&(mod_sym, field_name.clone()))
+                                        .cloned();
                                     if is_user_span(&fpat.span, user_source) {
                                         definitions.push(DefinitionLink {
                                             origin: span_to_text_range(&fpat.span),
                                             target,
+                                            target_path: target_path.clone(),
                                         });
                                     }
                                     if let Some(local_sym) = pattern_primary_sym(&fpat.item) {
                                         index.sym_defs.insert(local_sym, target);
+                                        if let Some(p) = target_path {
+                                            index.sym_def_paths.insert(local_sym, p);
+                                        }
                                         if let Some(d) = member_doc {
                                             index.sym_docs.insert(local_sym, d);
                                         }
@@ -1371,6 +1634,20 @@ fn collect_defs_and_symbols(
                         &mut mod_children,
                         definitions,
                     );
+                    if let Some(ref type_exports) = sm.type_exports {
+                        let mut pub_locals: HashSet<&str> = HashSet::new();
+                        for (_, sym) in &sm.exports {
+                            if let Some(local_name) = names.get(sym) {
+                                pub_locals.insert(local_name.as_str());
+                            }
+                        }
+                        for (_, local_type) in type_exports.iter() {
+                            pub_locals.insert(local_type.as_str());
+                        }
+                        for child in &mut mod_children {
+                            child.is_public = pub_locals.contains(child.name.as_str());
+                        }
+                    }
                 }
 
                 if is_top_level && is_user_span(&node.span, user_source) {
@@ -1442,6 +1719,7 @@ fn collect_defs_and_symbols(
                             range,
                             selection_range: sel,
                             children: Vec::new(),
+                            is_public: true,
                         });
                     }
                 }
@@ -1466,6 +1744,7 @@ fn collect_defs_and_symbols(
                             range,
                             selection_range: sel,
                             children: Vec::new(),
+                            is_public: true,
                         });
                     }
                 }
@@ -1504,6 +1783,7 @@ fn collect_defs_and_symbols(
                             range,
                             selection_range: sel,
                             children: Vec::new(),
+                            is_public: true,
                         });
                     }
                 }
@@ -1581,6 +1861,7 @@ fn collect_defs_and_symbols(
                                 range: mrange,
                                 selection_range: mrange,
                                 children: Vec::new(),
+                                is_public: true,
                             });
                         }
                     }
@@ -1603,6 +1884,7 @@ fn collect_defs_and_symbols(
                             range,
                             selection_range: sel,
                             children: method_children,
+                            is_public: true,
                         });
                     }
                 }
@@ -2039,6 +2321,7 @@ fn collect_type_expr_refs(
                     definitions.push(DefinitionLink {
                         origin,
                         target: *target,
+                        target_path: None,
                     });
                     hovers.push(HoverEntry {
                         range: origin,
@@ -2075,6 +2358,7 @@ fn collect_type_expr_refs(
                         definitions.push(DefinitionLink {
                             origin,
                             target: *target,
+                            target_path: None,
                         });
                         hovers.push(HoverEntry {
                             range: origin,
@@ -2118,7 +2402,11 @@ fn collect_pattern_hovers(
                 let origin = span_to_text_range(&pat.span);
                 if let Some(&target) = index.sym_defs.get(sym) {
                     if is_mut_target || target != origin {
-                        definitions.push(DefinitionLink { origin, target });
+                        definitions.push(DefinitionLink {
+                            origin,
+                            target,
+                            target_path: index.sym_def_paths.get(sym).cloned(),
+                        });
                     }
                 }
             }
@@ -2183,7 +2471,11 @@ fn collect_pattern_hovers(
                 let origin = span_to_text_range(&alias.span);
                 if let Some(&target) = index.sym_defs.get(&alias.item) {
                     if is_mut_target || target != origin {
-                        definitions.push(DefinitionLink { origin, target });
+                        definitions.push(DefinitionLink {
+                            origin,
+                            target,
+                            target_path: index.sym_def_paths.get(&alias.item).cloned(),
+                        });
                     }
                 }
             }
@@ -2238,22 +2530,10 @@ fn collect_pattern_hovers(
                 );
             }
         }
-        Pattern::Record { fields, rest, .. } => {
+        Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 collect_pattern_hovers(
                     p,
-                    is_mut_target,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    hovers,
-                    definitions,
-                );
-            }
-            if let Some(r) = rest {
-                collect_pattern_hovers(
-                    r,
                     is_mut_target,
                     user_source,
                     names,
@@ -2286,6 +2566,7 @@ fn collect_hovers_and_refs(
                         definitions.push(DefinitionLink {
                             origin: span_to_text_range(&node.span),
                             target,
+                            target_path: index.sym_def_paths.get(sym).cloned(),
                         });
                     }
                 }
@@ -2397,6 +2678,7 @@ fn collect_hovers_and_refs(
                         definitions.push(DefinitionLink {
                             origin,
                             target: *target,
+                            target_path: None,
                         });
                         hovers.push(HoverEntry {
                             range: origin,
@@ -2411,6 +2693,7 @@ fn collect_hovers_and_refs(
                             definitions.push(DefinitionLink {
                                 origin,
                                 target: *target,
+                                target_path: None,
                             });
                             hovers.push(HoverEntry {
                                 range: origin,
@@ -2496,6 +2779,7 @@ fn collect_hovers_and_refs(
                             definitions.push(DefinitionLink {
                                 origin: range,
                                 target: *target,
+                                target_path: None,
                             });
                         }
                     }
@@ -2538,6 +2822,7 @@ fn collect_hovers_and_refs(
                             definitions.push(DefinitionLink {
                                 origin: range,
                                 target: *target,
+                                target_path: None,
                             });
                         }
                     }
@@ -2569,6 +2854,10 @@ fn collect_hovers_and_refs(
                             definitions.push(DefinitionLink {
                                 origin,
                                 target: *target,
+                                target_path: index
+                                    .module_member_paths
+                                    .get(&(mod_sym, field_name.clone()))
+                                    .cloned(),
                             });
                             if let Some(ref d) = detail {
                                 let mod_name =
@@ -3350,6 +3639,42 @@ fn extract_raw_top_level_pub(tree: &Spanned<TokenTree>) -> (bool, HashSet<String
                             }
                         }
                     }
+                } else if matches!(&line.item[2].item, TokenTree::Iden(kw) if kw == "use") {
+                    if let Some(TokenTree::Brace(brace_lines)) =
+                        line.item.last().map(|t| &t.item)
+                    {
+                        for bline in brace_lines {
+                            for chunk in bline
+                                .item
+                                .split(|t| matches!(&t.item, TokenTree::Op(op) if op == ","))
+                            {
+                                if chunk.len() >= 3
+                                    && matches!(&chunk[1].item, TokenTree::Iden(kw) if kw == "as")
+                                {
+                                    match &chunk[2].item {
+                                        TokenTree::Iden(name) | TokenTree::Label(name) => {
+                                            exported_locals.insert(name.clone());
+                                        }
+                                        _ => {}
+                                    }
+                                } else if let Some(first) = chunk.first() {
+                                    match &first.item {
+                                        TokenTree::Iden(name) | TokenTree::Label(name) => {
+                                            exported_locals.insert(name.clone());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(last) = line.item.last() {
+                        match &last.item {
+                            TokenTree::Iden(name) | TokenTree::Label(name) => {
+                                exported_locals.insert(name.clone());
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
@@ -3655,7 +3980,6 @@ fn record_pattern_candidates(
         Pattern::Record {
             name: rec_name,
             fields,
-            rest,
         } => {
             for (fname, fpat) in fields {
                 let pun_field = if rec_name.is_some() {
@@ -3666,17 +3990,6 @@ fn record_pattern_candidates(
                 record_pattern_candidates(
                     fpat,
                     pun_field,
-                    skip_capitalized,
-                    skip_names,
-                    source_filter,
-                    names,
-                    out,
-                );
-            }
-            if let Some(r) = rest {
-                record_pattern_candidates(
-                    r,
-                    None,
                     skip_capitalized,
                     skip_names,
                     source_filter,

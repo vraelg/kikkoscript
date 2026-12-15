@@ -5,7 +5,7 @@ use kikkoscript::{kernel, Data, RaisedEffect, ResumeSignal, Session, Source};
 fn is_balanced(input: &str) -> bool {
     use kikkoscript::compiler::lex::{
         scan_ad_hoc_regex_span, scan_backtick_end, scan_double_quoted_string_end,
-        scan_single_quoted_string_end,
+        scan_grammar_rule_body_end, scan_single_quoted_string_end,
     };
 
     let bytes = input.as_bytes();
@@ -14,19 +14,38 @@ fn is_balanced(input: &str) -> bool {
     let mut i = 0usize;
     let mut prev_non_ws: Option<char> = None;
     let mut prev_word: Option<&str> = None;
+    let mut expect_grammar_body = false;
 
     while i < bytes.len() {
         let ch = input[i..].chars().next().unwrap();
         let cl = ch.len_utf8();
 
+        if ch == '\n' {
+            expect_grammar_body = false;
+            i += cl;
+            continue;
+        }
         if ch == ';' {
             // Skip line comment up to '\n'.
+            expect_grammar_body = false;
             if let Some(nl_off) = input[i..].find('\n') {
                 i += nl_off + 1;
             } else {
                 break;
             }
             continue;
+        }
+        if ch == '{' && expect_grammar_body {
+            match scan_grammar_rule_body_end(input, i) {
+                Some(end_off) => {
+                    i = end_off;
+                    expect_grammar_body = false;
+                    prev_non_ws = Some('}');
+                    prev_word = None;
+                    continue;
+                }
+                None => return false,
+            }
         }
         if ch == '"' {
             match scan_double_quoted_string_end(input, i, bytes.len()) {
@@ -86,8 +105,11 @@ fn is_balanced(input: &str) -> bool {
                 }
             }
             let word = &input[start..i];
+            let after_dot = prev_non_ws == Some('.');
+            if !after_dot && matches!(word, "token" | "rule" | "regex") {
+                expect_grammar_body = true;
+            }
             if word == "do" || word == "end" {
-                let after_dot = prev_non_ws == Some('.');
                 let rest = input[i..].trim_start_matches([' ', '\t']);
                 let after_rule_kw = matches!(prev_word, Some("token" | "rule" | "regex"))
                     && rest.starts_with('{');
@@ -138,11 +160,15 @@ struct ReplSession {
 }
 
 impl ReplSession {
-    fn new(allow_shell: bool) -> Result<Self, String> {
-        let session = Session::with_prelude().map_err(|e| e.to_string())?;
+    fn new(sandbox: bool, allow_shell: bool) -> Result<Self, String> {
+        let session = if sandbox {
+            Session::sandbox().map_err(|e| e.to_string())?
+        } else {
+            Session::with_prelude().map_err(|e| e.to_string())?
+        };
         Ok(ReplSession {
             session,
-            allow_shell,
+            allow_shell: allow_shell && !sandbox,
         })
     }
 
@@ -206,7 +232,7 @@ impl ReplSession {
                     if let Some(res) = kernel::handle_shell(&mut eff) {
                         return res.map(ResumeSignal::Value);
                     }
-                } else if eff.name() == "Exec-Shell" || eff.name() == "Exec" {
+                } else if matches!(eff.name(), "Exec-Shell" | "Exec" | "Exec-Proc") {
                     return Err(format!(
                         "Subprocess effect `{}` is disabled by default in `kk repl` (start with `kk repl --allow-shell` to grant subprocess execution)",
                         eff.name()
@@ -269,7 +295,7 @@ fn parse_restart_choice(
 
 pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
     let mode_note = if sandbox {
-        "sandbox mode (no shell)"
+        "sandbox mode (bounded steps/memory, no shell, no user macros)"
     } else if allow_shell {
         "shell enabled"
     } else {
@@ -284,7 +310,7 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut reader = stdin.lock();
-    let mut session = ReplSession::new(allow_shell && !sandbox)?;
+    let mut session = ReplSession::new(sandbox, allow_shell)?;
     let mut buffer = String::new();
 
     loop {
@@ -430,7 +456,7 @@ mod tests {
 
     #[test]
     fn repl_session_persists_definitions_without_replaying_io() {
-        let mut session = ReplSession::new(false).unwrap();
+        let mut session = ReplSession::new(false, false).unwrap();
         let mut out = Vec::new();
 
         assert_eq!(session.eval("effect Write", &mut out).unwrap(), None);
@@ -482,7 +508,7 @@ mod tests {
 
     #[test]
     fn repl_interactive_condition_debugger_invokes_restart_with_evaluated_arg() {
-        let mut session = ReplSession::new(false).unwrap();
+        let mut session = ReplSession::new(false, false).unwrap();
         let mut out = Vec::new();
 
         // Define a session binding `fallback = 40` and trigger prelude `first []`
@@ -511,7 +537,7 @@ mod tests {
 
     #[test]
     fn repl_type_command_infers_prelude_user_bindings_and_catches_errors() {
-        let mut session = ReplSession::new(false).unwrap();
+        let mut session = ReplSession::new(false, false).unwrap();
         let mut out = Vec::new();
 
         assert_eq!(session.type_of("count").unwrap(), "[a] -> Int");
@@ -537,7 +563,7 @@ mod tests {
 
     #[test]
     fn repl_live_redefinition_rebinds_dependents_without_replaying_io_and_formats_env() {
-        let mut session = ReplSession::new(false).unwrap();
+        let mut session = ReplSession::new(false, false).unwrap();
         let mut out = Vec::new();
 
         session.eval("effect Write", &mut out).unwrap();
@@ -561,5 +587,80 @@ mod tests {
             "prelude bindings should not appear in :env: {:?}",
             env_lines
         );
+    }
+
+    #[test]
+    fn repl_sandbox_enforces_budgets_and_forbids_macros_even_after_reset() {
+        let mut session = ReplSession::new(true, false).unwrap();
+        let mut out = Vec::new();
+
+        // User macros must be forbidden in `--sandbox` mode.
+        let mac_err = session
+            .eval("macro m = [x] -> x", &mut out)
+            .expect_err("user macro must be rejected in REPL sandbox");
+        assert!(
+            mac_err.to_ascii_lowercase().contains("macro"),
+            "expected macro rejection, got: {}",
+            mac_err
+        );
+
+        // Step budget must catch runaway recursion in `--sandbox` mode.
+        session
+            .eval("spin = n -> spin (n + 1)", &mut out)
+            .unwrap();
+        let step_err = session
+            .eval("spin 0", &mut out)
+            .expect_err("infinite recursion must hit step budget in REPL sandbox");
+        assert!(
+            step_err.contains("Budget"),
+            "expected Budget error, got: {}",
+            step_err
+        );
+
+        // Backtick `Exec-Proc` must be rejected cleanly in `--sandbox` mode.
+        let proc_err = session
+            .eval("`echo nope`", &mut out)
+            .expect_err("backtick Exec-Proc must be denied in REPL sandbox");
+        assert!(
+            proc_err.contains("Exec-Proc"),
+            "expected Exec-Proc denial, got: {}",
+            proc_err
+        );
+
+        // Resetting the session (`:reset`) must NOT escape sandbox restrictions.
+        session.clear().unwrap();
+        assert!(
+            session.eval("macro m2 = [x] -> x", &mut out).is_err(),
+            "sandbox macro restriction must persist across :reset"
+        );
+    }
+
+    #[test]
+    fn repl_backtick_exec_proc_and_grammar_rule_balance() {
+        // Grammar rule with Raku negated character class containing `"` must balance cleanly.
+        assert!(is_balanced(
+            "grammar Q = do\n    token TOP { '\"' <-[\"]>* '\"' }\nend"
+        ));
+        assert!(!is_balanced(
+            "grammar Q = do\n    token TOP { '\"' <-[\"]>*"
+        ));
+
+        // Default REPL denies `Exec-Proc` backticks clearly.
+        let mut restricted = ReplSession::new(false, false).unwrap();
+        let mut out = Vec::new();
+        let err = restricted
+            .eval("`echo hello`", &mut out)
+            .expect_err("backticks must be denied without --allow-shell");
+        assert!(err.contains("Exec-Proc"), "got: {}", err);
+
+        // `--allow-shell` REPL handles `Exec-Proc` backticks end-to-end.
+        #[cfg(unix)]
+        {
+            let mut shell_repl = ReplSession::new(false, true).unwrap();
+            let res = shell_repl
+                .eval("match `echo ok` do | Ok o -> unwrap (bytes-to-str o.stdout) | Err _ -> \"err\" end", &mut out)
+                .expect("backtick Exec-Proc must succeed under --allow-shell");
+            assert_eq!(res, Some(Data::string("ok\n")));
+        }
     }
 }

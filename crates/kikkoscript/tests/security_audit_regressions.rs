@@ -1982,3 +1982,90 @@ x
         eq_budget_err
     );
 }
+
+#[test]
+fn wave_2_orphaned_codepaths_session_macros_edition_and_std_needs_regressions() {
+    use kikkoscript::{
+        Edition, MacroOrigin, Module, Session, Source, Span, STD_CONCURRENCY_SOURCE,
+        STD_JSON_SOURCE,
+    };
+
+    // 1. Crate-root re-exports for STD_*_SOURCE, Span, MacroOrigin, Edition.
+    assert!(STD_CONCURRENCY_SOURCE.contains("std = mod do"));
+    assert!(STD_JSON_SOURCE.contains("std = mod do"));
+    let _span_check: Span = Span::point(&Source::source("1"), 0);
+    let _origin_ty: Option<MacroOrigin> = None;
+    let host_ed = Host::new().with_edition(Edition::E2026);
+    assert_eq!(host_ed.edition(), Edition::E2026);
+    assert_eq!(Edition::parse("2026").unwrap(), Edition::E2026);
+    assert!(Edition::parse("1999").is_err());
+
+    // 2. `prelude.kk` `type Token-Tree` covers `Set [Token-Tree]` emitted for `#{ ... }`.
+    let set_macro_val: i64 = Host::new()
+        .eval_str_as(
+            r#"
+macro is-set-tree = [tree] -> match tree.item do
+    | Set _ -> Lit 1
+    | _ -> Lit 0
+end
+check-tree :: Token-Tree -> Int
+check-tree = t -> match t do
+    | Set elems -> count elems
+    | _ -> 0
+end
+(is-set-tree #{10, 20, 30}) + check-tree (Set [Lit 1, Lit 2])
+"#,
+        )
+        .expect("macro and Token-Tree annotation matching `Set` must type-check and run");
+    assert_eq!(set_macro_val, 3);
+
+    // 3. LOW-3: `module_std_needs` lexes tokens instead of naive substring `.contains()`,
+    //    so `"std.os"` or `` `cmd` `` inside comments/strings does not trigger `std.os` load.
+    let child_src = Source::named(
+        "; mention std.os and `echo hi` in comment\n@pub { note }\nnote = \"std.os and grammar \"\n",
+        "child.kk",
+    );
+    let root_src = Source::named("use child.{ note }\nstr-len note\n", "main.kk");
+    let mod_tree = Module::from_parts(root_src, vec![Module::from_parts(child_src, vec![])]);
+    let mod_res: i64 = Host::new()
+        .eval_module_as(&mod_tree)
+        .expect("module with std.os only in strings/comments must evaluate cleanly");
+    assert_eq!(mod_res, 19);
+
+    // 4. `Session`: memory budget, macro toggle, and `infer_session_env_ty` for Map/Set + traits.
+    let mut sess = Session::with_prelude()
+        .unwrap()
+        .with_memory_budget(64 * 1024)
+        .with_allow_macros(false);
+    assert!(
+        sess.eval_str("macro bad = [x] -> x").is_err(),
+        "Session::with_allow_macros(false) must reject user macros"
+    );
+    let mem_err = sess
+        .eval_str("grow = n s -> if n == 0 then s else grow (n - 1) (s + s)\ngrow 18 \"x\"")
+        .expect_err("Session::with_memory_budget must catch exponential string growth");
+    assert!(
+        mem_err.to_string().contains("Memory budget exceeded"),
+        "expected Memory budget exceeded error, got: {}",
+        mem_err
+    );
+
+    let mut trait_sess = Session::with_prelude().unwrap();
+    trait_sess
+        .eval_str("m = { :a 1, :b 2 }\ns = #{1, 2, 3}")
+        .unwrap();
+    trait_sess
+        .eval_str("trait Tag a = do\n    tag :: a -> String\nend\nimpl Tag (Map Keyword Int) = do\n    tag = _ -> \"kw-map\"\nend\nimpl Tag (Set Int) = do\n    tag = _ -> \"int-set\"\nend")
+        .unwrap();
+    let res = trait_sess
+        .eval_str("(tag m, tag s, map inc [1, 2])")
+        .expect("Session trait dispatch on persisted Map/Set and curried prelude map must work");
+    assert_eq!(
+        res,
+        Data::tuple(vec![
+            Data::string("kw-map"),
+            Data::string("int-set"),
+            Data::list(vec![Data::Integer(2), Data::Integer(3)]),
+        ])
+    );
+}

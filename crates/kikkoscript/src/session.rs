@@ -16,7 +16,7 @@ use crate::{
         data::Data,
         effect::Effect as RaisedEffect,
         lit::Lit,
-        ty::{EffectRow, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId},
+        ty::{FieldRow, InferredType, Scheme, Ty, TyVarId},
         Source, Spanned,
     },
     compat::*,
@@ -67,9 +67,12 @@ impl From<Trace> for SessionError {
     }
 }
 
+/// Default VM instruction step budget used by [`Session::sandbox`].
+pub const SESSION_SANDBOX_STEPS: usize = 5_000_000;
+
 /// Persistent incremental evaluation environment holding evaluated top-level
 /// bindings, explicit `mut` tracking, and compiled compile-time macros.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Session {
     values: BTreeMap<String, Data>,
     mutable_names: HashSet<String>,
@@ -104,12 +107,80 @@ pub struct Session {
     /// Re-entrancy guard while rebinding dependent functions after a live
     /// function redefinition.
     rebind_in_progress: bool,
+    /// Optional per-prompt VM instruction step budget.
+    step_budget: Option<usize>,
+    /// Optional per-prompt VM call-frame depth cap.
+    max_frames: Option<usize>,
+    /// Optional per-prompt VM heap allocation byte budget.
+    memory_budget: Option<usize>,
+    /// Whether user-defined compile-time `macro` declarations are permitted.
+    allow_user_macros: bool,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Session {
+            values: BTreeMap::new(),
+            mutable_names: HashSet::new(),
+            macros: MacroModule::default(),
+            decl_sources: Vec::new(),
+            adt_ctors: HashMap::new(),
+            trait_bound_names: HashSet::new(),
+            constrained_fn_names: HashSet::new(),
+            has_persisted_contracts: false,
+            env_schemes: HashMap::new(),
+            type_history: Vec::new(),
+            prelude_names: HashSet::new(),
+            live_fn_defs: Vec::new(),
+            rebind_in_progress: false,
+            step_budget: None,
+            max_frames: None,
+            memory_budget: None,
+            allow_user_macros: true,
+        }
+    }
 }
 
 impl Session {
     /// Creates an empty [`Session`] without the standard prelude.
     pub fn new() -> Self {
         Session::default()
+    }
+
+    /// Creates a resource-bounded prelude [`Session`] suitable for sandboxed
+    /// REPLs and interactive untrusted hosts, enforcing step, frame, and heap
+    /// memory budgets while forbidding user-defined compile-time macros.
+    pub fn sandbox() -> Result<Self, SessionError> {
+        Ok(Session::with_prelude()?
+            .with_step_budget(SESSION_SANDBOX_STEPS)
+            .with_max_frames(crate::host::SANDBOX_MAX_FRAMES)
+            .with_memory_budget(crate::host::SANDBOX_MEMORY_BUDGET)
+            .with_allow_macros(false))
+    }
+
+    /// Caps VM instruction steps executed per prompt evaluation.
+    pub fn with_step_budget(mut self, steps: usize) -> Self {
+        self.step_budget = Some(steps);
+        self
+    }
+
+    /// Caps VM call-stack frame depth per prompt evaluation.
+    pub fn with_max_frames(mut self, frames: usize) -> Self {
+        self.max_frames = Some(frames);
+        self
+    }
+
+    /// Caps VM heap allocation growth (in bytes) per prompt evaluation.
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget = Some(bytes);
+        self
+    }
+
+    /// Controls whether user-defined compile-time `macro` declarations are
+    /// allowed in subsequent prompts (built-in prelude macros remain usable).
+    pub fn with_allow_macros(mut self, allow: bool) -> Self {
+        self.allow_user_macros = allow;
+        self
     }
 
     /// Creates a [`Session`] with KikkoScript's built-in standard prelude
@@ -223,9 +294,18 @@ impl Session {
         self.rebind_in_progress = false;
     }
 
-    /// Resets this session back to a clean standard prelude environment.
+    /// Resets this session back to a clean standard prelude environment while
+    /// preserving any configured resource budgets and macro policy.
     pub fn reset_with_prelude(&mut self) -> Result<(), SessionError> {
+        let step_budget = self.step_budget;
+        let max_frames = self.max_frames;
+        let memory_budget = self.memory_budget;
+        let allow_user_macros = self.allow_user_macros;
         *self = Session::with_prelude()?;
+        self.step_budget = step_budget;
+        self.max_frames = max_frames;
+        self.memory_budget = memory_budget;
+        self.allow_user_macros = allow_user_macros;
         Ok(())
     }
 
@@ -354,7 +434,8 @@ impl Session {
             }
         }
         let expr_tree = Reader::read(expr_toks)?;
-        let (expr_expanded, _) = Expander::expand_with_env(expr_tree, &macro_env)?;
+        let (expr_expanded, _) =
+            Expander::expand_with_options(expr_tree, &macro_env, false, self.allow_user_macros)?;
         let expr_ast = Parser::parse_with_symbols(expr_expanded, &mut symbols)?;
         let expr_span = expr_ast.span.clone();
         match expr_ast.item {
@@ -566,7 +647,9 @@ impl Session {
         on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     ) -> Result<Data, SessionError> {
         let tree = Reader::read(tokens)?;
-        let (expanded, new_macros) = Expander::expand_with_env(tree, &self.macros)?;
+        let allow_macros = self.allow_user_macros || source.is_builtin_std();
+        let (expanded, new_macros) =
+            Expander::expand_with_options(tree, &self.macros, false, allow_macros)?;
 
         let mut symbols: HashMap<String, SharedSymbol> = HashMap::new();
         let user_ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
@@ -897,10 +980,16 @@ impl Session {
             Data::record(self.values.clone()),
             user_span.clone(),
         );
-        if let Some((step_budget, max_frames)) = limits {
-            fiber = fiber
-                .with_step_budget(step_budget)
-                .with_max_frames(max_frames);
+        let eff_steps = limits.map(|(s, _)| s).or(self.step_budget);
+        let eff_frames = limits.map(|(_, f)| f).or(self.max_frames);
+        if let Some(step_budget) = eff_steps {
+            fiber = fiber.with_step_budget(step_budget);
+        }
+        if let Some(max_frames) = eff_frames {
+            fiber = fiber.with_max_frames(max_frames);
+        }
+        if let Some(memory_budget) = self.memory_budget {
+            fiber = fiber.with_memory_budget(memory_budget);
         }
         let mut step = fiber.resume_signal(None)?;
         let final_val = loop {
@@ -1110,12 +1199,9 @@ fn collect_pattern_names(
                 collect_pattern_names(&r.item, sym_to_name, is_mut, out);
             }
         }
-        Pattern::Record { fields, rest, .. } => {
+        Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 collect_pattern_names(&p.item, sym_to_name, is_mut, out);
-            }
-            if let Some(r) = rest {
-                collect_pattern_names(&r.item, sym_to_name, is_mut, out);
             }
         }
         Pattern::Typed(inner, _) => collect_pattern_names(&inner.item, sym_to_name, is_mut, out),
@@ -1140,59 +1226,16 @@ fn merge_macro_module(target: &mut MacroModule, incoming: MacroModule) {
 
 /// Derives a template `Ty::Record` describing persisted [`Session`] bindings so
 /// static trait resolution works seamlessly on previously bound values (such as
-/// `Int`, `String`, records, lists, and declared ADT values) and standard
-/// prelude higher-order functions (`map`, `filter`, `fold`, etc.).
+/// `Int`, `String`, records, lists, maps, sets, and declared ADT values).
+/// Polymorphic prelude function schemes are provided separately by
+/// `Session::env_schemes`.
 fn infer_session_env_ty(
     values: &BTreeMap<String, Data>,
     adt_ctors: &HashMap<String, String>,
 ) -> Ty {
     let mut fields = BTreeMap::new();
     for (name, val) in values {
-        let ty = match name.as_str() {
-            "map" => {
-                let a = Ty::Var(TyVarId(1));
-                let b = Ty::Var(TyVarId(2));
-                let f = Ty::Function {
-                    arg: Box::new(a.clone()),
-                    ret: Box::new(b.clone()),
-                    effect: EffectRow::Var(RowVarId(1)),
-                };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![f, Ty::List(Box::new(a))])),
-                    ret: Box::new(Ty::List(Box::new(b))),
-                    effect: EffectRow::Var(RowVarId(1)),
-                }
-            }
-            "filter" => {
-                let a = Ty::Var(TyVarId(1));
-                let p = Ty::Function {
-                    arg: Box::new(a.clone()),
-                    ret: Box::new(Ty::Bool),
-                    effect: EffectRow::Var(RowVarId(1)),
-                };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![p, Ty::List(Box::new(a.clone()))])),
-                    ret: Box::new(Ty::List(Box::new(a))),
-                    effect: EffectRow::Var(RowVarId(1)),
-                }
-            }
-            "fold" => {
-                let acc = Ty::Var(TyVarId(1));
-                let a = Ty::Var(TyVarId(2));
-                let step = Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![acc.clone(), a.clone()])),
-                    ret: Box::new(acc.clone()),
-                    effect: EffectRow::Var(RowVarId(1)),
-                };
-                Ty::Function {
-                    arg: Box::new(Ty::Tuple(vec![acc.clone(), step, Ty::List(Box::new(a))])),
-                    ret: Box::new(acc),
-                    effect: EffectRow::Var(RowVarId(1)),
-                }
-            }
-            _ => infer_data_template_ty(val, adt_ctors),
-        };
-        fields.insert(name.clone(), ty);
+        fields.insert(name.clone(), infer_data_template_ty(val, adt_ctors));
     }
     Ty::Record(FieldRow::from_fields(fields, None))
 }
@@ -1221,6 +1264,27 @@ fn infer_data_template_ty(data: &Data, adt_ctors: &HashMap<String, String>) -> T
                 .map(|e| infer_data_template_ty(e, adt_ctors))
                 .unwrap_or(Ty::Var(TyVarId(0)));
             Ty::List(Box::new(elem_ty))
+        }
+        Data::Map(entries) => {
+            let (k_ty, v_ty) = entries
+                .iter()
+                .next()
+                .map(|(k, v)| {
+                    (
+                        infer_data_template_ty(k, adt_ctors),
+                        infer_data_template_ty(v, adt_ctors),
+                    )
+                })
+                .unwrap_or((Ty::Var(TyVarId(0)), Ty::Var(TyVarId(0))));
+            Ty::Map(Box::new(k_ty), Box::new(v_ty))
+        }
+        Data::Set(elems) => {
+            let elem_ty = elems
+                .iter()
+                .next()
+                .map(|e| infer_data_template_ty(e, adt_ctors))
+                .unwrap_or(Ty::Var(TyVarId(0)));
+            Ty::Set(Box::new(elem_ty))
         }
         Data::Record(map) => {
             let fields = map

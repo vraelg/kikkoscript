@@ -1,10 +1,12 @@
 #![no_main]
-#![forbid(unsafe_code)]
+// Note: `libfuzzer_sys::fuzz_target!` expands to an `unsafe extern "C"` entry point,
+// so `#![forbid(unsafe_code)]` cannot be placed on the fuzz harness binary itself
+// (the `kikkoscript` and `kikkoscript-common` crates remain strictly `#![forbid(unsafe_code)]`).
 
-use std::sync::Arc;
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 use kikkoscript::{
-    common::{closure::Closure, data::Data, lambda::Lambda},
+    common::{closure::Closure, data::{Bytes, Data, FloatArray}, lambda::Lambda, rat::Rat},
     vm::fiber::Fiber,
 };
 use libfuzzer_sys::fuzz_target;
@@ -15,6 +17,13 @@ fuzz_target!(|data: &[u8]| {
     }
     let decls = (data[0] as usize) % 16;
     let code = data[1..].to_vec();
+
+    let mut sample_map = BTreeMap::new();
+    sample_map.insert(Data::keyword("k"), Data::Integer(1));
+    let mut sample_set = BTreeSet::new();
+    sample_set.insert(Data::keyword("k"));
+    let mut sample_rec = BTreeMap::new();
+    sample_rec.insert("x".to_string(), Data::Integer(1));
 
     let mut lambda = Lambda::empty();
     lambda.decls = decls;
@@ -27,10 +36,17 @@ fuzz_target!(|data: &[u8]| {
         Data::Integer(1),
         Data::Integer(-1),
         Data::Float(1.5),
+        Data::Rat(Rat::new(3, 4).unwrap()),
         Data::string("x"),
+        Data::keyword("tag"),
         Data::kind("Tag"),
+        Data::bytes(Bytes(vec![1, 2, 3])),
+        Data::float_array(FloatArray(vec![1.0, 2.0])),
         Data::list(vec![Data::Integer(1), Data::Integer(2)]),
         Data::tuple(vec![Data::Integer(1), Data::Integer(2)]),
+        Data::map(sample_map),
+        Data::set(sample_set),
+        Data::record(sample_rec),
     ];
 
     if lambda.verify_detailed().is_ok() {

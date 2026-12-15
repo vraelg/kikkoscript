@@ -37,7 +37,7 @@ fn main() {
     };
 
     let result = match subcommand {
-        Cli::New(package) => new::new(package.path),
+        Cli::New(opts) => new::new(opts),
         Cli::Fetch(package) => deps::fetch(package.path),
         Cli::Lock(package) => deps::lock(package.path),
         Cli::Check(opts) => check::check(opts.path, opts.json, opts.strict_effects),

@@ -197,16 +197,6 @@ impl Expander {
         Self::expand_with_env_impl(token_tree, env, false, true)
     }
 
-    /// Expands a file module's `token_tree` with automatic module-export
-    /// tracking so macros exported from the file module auto-qualify references
-    /// to sibling helpers when invoked in importing modules.
-    pub fn expand_module_with_env(
-        token_tree: Spanned<TokenTree>,
-        env: &MacroModule,
-    ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
-        Self::expand_with_env_impl(token_tree, env, true, true)
-    }
-
     /// Expands `token_tree` with explicit control over module qualification and
     /// whether user-defined `macro` declarations are permitted (`Host::with_macros`).
     pub fn expand_with_options(

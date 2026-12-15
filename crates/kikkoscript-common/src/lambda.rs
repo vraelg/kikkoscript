@@ -111,7 +111,6 @@ impl Lambda {
             Opcode::Closure => vec![self.constants.len()],
             Opcode::Handler => vec![],
             Opcode::Effect => vec![],
-            Opcode::Label => vec![],
             Opcode::Tuple => vec![usize::MAX], // TODO: stricter bounds
             Opcode::List => vec![usize::MAX],
             Opcode::Record => vec![usize::MAX],
@@ -601,7 +600,6 @@ impl Lambda {
                 // -1 (requires 2: pops 2, pushes 1)
                 Opcode::Call
                 | Opcode::Handler
-                | Opcode::Label
                 | Opcode::UnLabel
                 | Opcode::Field
                 | Opcode::Add

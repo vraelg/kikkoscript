@@ -20,6 +20,12 @@ struct CheckSuccess {
 }
 
 fn run_check(path: &PathBuf, strict_effects: bool) -> Result<CheckSuccess, CheckFailure> {
+    if !path.exists() {
+        return Err(CheckFailure::Io(format!(
+            "Path '{}' does not exist",
+            path.display()
+        )));
+    }
     let (inferred, source_for_err, warnings) = if path.is_file() {
         let source = Source::path(path).map_err(|_| {
             CheckFailure::Io(format!("Could not find source file '{}'", path.display()))

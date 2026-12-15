@@ -36,6 +36,15 @@ pub struct Package {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOpts {
+    pub path: PathBuf,
+    /// Scaffold a library package (`src/lib.kk` with `@pub`) instead of `src/main.kk`
+    pub lib: bool,
+    /// Override the generated `[package].name` in `Umibudo.toml`
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckOpts {
     pub path: PathBuf,
     /// Emit machine-readable JSON diagnostics to stdout instead of human text
@@ -123,7 +132,7 @@ pub struct ReplOpts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cli {
     /// Creates a new KikkoScript package
-    New(Package),
+    New(NewOpts),
     /// Fetches pinned Git/path dependencies into `.umibudo/deps/` and writes `Umibudo.lock`
     Fetch(Package),
     /// Resolves dependencies and writes deterministic `Umibudo.lock`
@@ -157,7 +166,7 @@ USAGE:
     kk <SUBCOMMAND> [OPTIONS] [PATH]
 
 SUBCOMMANDS:
-    new [PATH]                               Creates a new KikkoScript package
+    new [--lib] [--name NAME] [PATH]         Creates a new KikkoScript package
     fetch [PATH]                             Fetches pinned dependencies and updates Umibudo.lock
     lock [PATH]                              Resolves dependencies and writes Umibudo.lock
     check [--json] [--strict-effects] [PATH] Statically type-checks a `.kk` file or package
@@ -202,10 +211,7 @@ impl Cli {
         match cmd {
             "-h" | "--help" | "help" => Ok(Cli::Help),
             "-V" | "--version" => Ok(Cli::Version),
-            "new" => match parse_package("new", rest)? {
-                Some(pkg) => Ok(Cli::New(pkg)),
-                None => Ok(Cli::Help),
-            },
+            "new" => parse_new(rest),
             "fetch" => match parse_package("fetch", rest)? {
                 Some(pkg) => Ok(Cli::Fetch(pkg)),
                 None => Ok(Cli::Help),
@@ -255,6 +261,52 @@ impl Cli {
             )),
         }
     }
+}
+
+fn parse_new(args: &[String]) -> Result<Cli, String> {
+    let mut lib = false;
+    let mut name: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "--lib" => lib = true,
+            "--name" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("Expected a package name after `--name` for `kk new`".to_string());
+                };
+                if next.trim().is_empty() {
+                    return Err("Package name for `--name` cannot be empty".to_string());
+                }
+                name = Some(next.clone());
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--name=") => {
+                let val = &s["--name=".len()..];
+                if val.trim().is_empty() {
+                    return Err("Package name for `--name=` cannot be empty".to_string());
+                }
+                name = Some(val.to_string());
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown flag `{}` for `kk new`", s));
+            }
+            p => {
+                if path.is_some() {
+                    return Err(format!("Unexpected extra argument `{}` for `kk new`", p));
+                }
+                path = Some(p.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok(Cli::New(NewOpts {
+        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
+        lib,
+        name,
+    }))
 }
 
 fn parse_package(cmd: &str, args: &[String]) -> Result<Option<Package>, String> {
@@ -717,6 +769,23 @@ mod tests {
             })
         );
         assert_eq!(Cli::parse_args(&s(&["new", "--help"])).unwrap(), Cli::Help);
+        assert_eq!(
+            Cli::parse_args(&s(&["new", "--lib", "--name", "my-lib", "dir"])).unwrap(),
+            Cli::New(NewOpts {
+                path: PathBuf::from("dir"),
+                lib: true,
+                name: Some("my-lib".to_string()),
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["new", "--name=custom", "dir"])).unwrap(),
+            Cli::New(NewOpts {
+                path: PathBuf::from("dir"),
+                lib: false,
+                name: Some("custom".to_string()),
+            })
+        );
+        assert!(Cli::parse_args(&s(&["new", "--name"])).is_err());
         assert_eq!(Cli::parse_args(&s(&["run", "--help"])).unwrap(), Cli::Help);
         assert_eq!(Cli::parse_args(&s(&["test", "-h"])).unwrap(), Cli::Help);
         assert!(Cli::parse_args(&s(&["bogus"])).is_err());

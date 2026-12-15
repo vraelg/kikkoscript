@@ -32,24 +32,6 @@ impl Fiber {
     }
 
     #[inline]
-    pub(super) fn label(&mut self) -> Result<(), Trace> {
-        let kind = match self.stack.pop_data() {
-            Data::Kind(name) => name,
-            other => {
-                return Err(Trace::error(
-                    "Bytecode",
-                    &format!("Expected label kind for Label opcode, found '{}'", other.format_preview(128)),
-                    vec![self.current_span()],
-                ))
-            }
-        };
-        let data = self.stack.pop_data();
-        self.charge_bytes(core::mem::size_of::<(String, Data)>().saturating_add(kind.len()))?;
-        self.stack.push_data(Data::label(kind, data));
-        self.done()
-    }
-
-    #[inline]
     pub(super) fn tuple(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
         self.charge_bytes(index.saturating_mul(core::mem::size_of::<Data>()))?;

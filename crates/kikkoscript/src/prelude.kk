@@ -49,6 +49,7 @@ type Token-Tree =
     | Block [[Token-Tree]]
     | Brace [[Token-Tree]]
     | List [Token-Tree]
+    | Set [Token-Tree]
     | Form [Token-Tree]
     | Iden String
     | Label String

@@ -13,7 +13,7 @@
 use crate::{
     common::{
         lit::Lit,
-        span::{Span, Spanned},
+        span::Span,
         ty::{FieldRow, SingletonTy, Ty},
     },
     compat::*,
@@ -373,32 +373,11 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
             }
             acc
         }
-        Pattern::Record { fields, rest, .. } => {
+        Pattern::Record { fields, .. } => {
             let mut sorted: BTreeMap<String, Pat> = BTreeMap::new();
-            fn collect_rec_fields(
-                fields: &[(String, Spanned<Pattern<UniqueSymbol>>)],
-                rest: &Option<Box<Spanned<Pattern<UniqueSymbol>>>>,
-                sorted: &mut BTreeMap<String, Pat>,
-            ) {
-                for (k, sub) in fields {
-                    sorted.entry(k.clone()).or_insert_with(|| lower_pattern(&sub.item));
-                }
-                if let Some(r) = rest {
-                    let mut cur = &r.item;
-                    while let Pattern::Typed(inner, _) | Pattern::As(_, inner) = cur {
-                        cur = &inner.item;
-                    }
-                    if let Pattern::Record {
-                        fields: inner_fields,
-                        rest: inner_rest,
-                        ..
-                    } = cur
-                    {
-                        collect_rec_fields(inner_fields, inner_rest, sorted);
-                    }
-                }
+            for (k, sub) in fields {
+                sorted.entry(k.clone()).or_insert_with(|| lower_pattern(&sub.item));
             }
-            collect_rec_fields(fields, rest, &mut sorted);
             let keys: Vec<String> = sorted.keys().cloned().collect();
             let args: Vec<Pat> = sorted.into_values().collect();
             Pat::Ctor {

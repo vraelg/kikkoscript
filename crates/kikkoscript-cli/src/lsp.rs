@@ -19,15 +19,22 @@
 use std::{
     collections::{BTreeMap, HashMap},
     io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use kikkoscript::{
-    analyze_document, format_source,
+    analyze_document, analyze_module_document, format_source,
     inspect::{
         byte_to_utf16_line_col, CompletionKind, DocumentAnalysis, DocumentSymbolInfo,
         DocumentSymbolKind, TextRange,
     },
-    Source,
+    Module, Source,
+};
+
+use crate::{
+    doc::{load_candidate_sibling_modules, select_referenced_siblings},
+    manifest::Manifest,
 };
 
 /// Maximum incoming LSP message payload size (16 MiB).
@@ -120,6 +127,7 @@ impl LspServer {
                                             Json::Array(vec![
                                                 Json::Str("-".to_string()),
                                                 Json::Str(".".to_string()),
+                                                Json::Str(":".to_string()),
                                             ]),
                                         )]),
                                     ),
@@ -224,11 +232,45 @@ impl LspServer {
     ) -> Result<(), String> {
         let display_path = uri_to_display_path(uri);
         let source = Source::named(&text, &display_path);
-        let analysis = analyze_document(source);
+        let analysis = self.analyze_with_siblings(uri, &display_path, source);
         publish_diagnostics(writer, uri, &analysis.diagnostics, &analysis.warnings)?;
         self.docs
             .insert(uri.to_string(), OpenDocument { text, analysis });
         Ok(())
+    }
+
+    fn analyze_with_siblings(
+        &self,
+        uri: &str,
+        display_path: &str,
+        source: Arc<Source>,
+    ) -> DocumentAnalysis {
+        let file_path = Path::new(display_path);
+        let Some(parent_dir) = file_path.parent() else {
+            return analyze_document(source);
+        };
+        let mut overrides: BTreeMap<PathBuf, Arc<Source>> = BTreeMap::new();
+        for (open_uri, open_doc) in &self.docs {
+            if open_uri == uri {
+                continue;
+            }
+            let open_path = PathBuf::from(uri_to_display_path(open_uri));
+            if open_path.parent() == Some(parent_dir) {
+                let open_disp = open_path.display().to_string();
+                overrides.insert(open_path, Source::named(&open_doc.text, &open_disp));
+            }
+        }
+        let pkg_ctx = Manifest::package(parent_dir).ok();
+        let pkg_ref = pkg_ctx.as_ref().map(|(m, r)| (*r, m));
+        let candidates = load_candidate_sibling_modules(parent_dir, pkg_ref, &overrides);
+        let self_stem = file_path.file_stem().and_then(|s| s.to_str());
+        let siblings = select_referenced_siblings(&source, self_stem, &candidates);
+        if siblings.is_empty() {
+            analyze_document(source)
+        } else {
+            let mod_tree = Module::from_parts(source, siblings);
+            analyze_module_document(&mod_tree)
+        }
     }
 
     fn handle_hover(&self, params: Option<&Json>) -> Json {
@@ -263,8 +305,12 @@ impl LspServer {
         let Some(link) = doc.analysis.definition_at(line, col) else {
             return Json::Null;
         };
+        let target_uri = match &link.target_path {
+            Some(path) => path_to_file_uri(path),
+            None => uri,
+        };
         json_obj(vec![
-            ("uri", Json::Str(uri)),
+            ("uri", Json::Str(target_uri)),
             ("range", range_to_json(link.target)),
         ])
     }
@@ -470,6 +516,24 @@ fn uri_to_display_path(uri: &str) -> String {
     } else {
         uri.to_string()
     }
+}
+
+fn path_to_file_uri(path: &str) -> String {
+    if path.starts_with("file://") {
+        return path.to_string();
+    }
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1601,5 +1665,101 @@ mod tests {
             "expected zero diagnostics on clean file, got {:?}",
             clean_diags
         );
+    }
+
+    #[test]
+    fn lsp_advertises_colon_trigger_and_resolves_sibling_modules_and_cross_file_goto_def() {
+        let uri_math = "file:///virtual-pkg/src/math.kk";
+        let doc_math = concat!(
+            "@pub { double }\n",
+            ";;; Doubles an integer.\n",
+            "double :: Int -> Int\n",
+            "double = x -> x * 2\n",
+        );
+        let uri_main = "file:///virtual-pkg/src/main.kk";
+        let doc_main = "use math.{ double }\ndouble 21\n";
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri_math,
+            Json::Str(doc_math.to_string()).to_string_compact()
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri_main,
+            Json::Str(doc_main.to_string()).to_string_compact()
+        )));
+        // Hover & goto-definition on `double` at line 1, col 2 in main.kk.
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":1,"character":2}}}}}}"#,
+            uri_main
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":1,"character":2}}}}}}"#,
+            uri_main
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+
+        let msgs = decode_all_messages(&output);
+        // 1. Initialize advertises `:` in completion triggerCharacters.
+        let triggers = msgs[0]
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("completionProvider"))
+            .and_then(|cp| cp.get("triggerCharacters"))
+            .and_then(Json::as_array)
+            .expect("triggerCharacters");
+        assert!(
+            triggers.contains(&Json::Str(":".to_string())),
+            "expected `:` trigger character: {:?}",
+            triggers
+        );
+
+        // 2. main.kk has zero diagnostics when importing sibling `math.kk`.
+        let main_diags = msgs[2]
+            .get("params")
+            .and_then(|p| p.get("diagnostics"))
+            .and_then(Json::as_array)
+            .expect("main diagnostics");
+        assert!(
+            main_diags.is_empty(),
+            "expected zero diagnostics on main.kk importing math.kk, got {:?}",
+            main_diags
+        );
+
+        // 3. Hover on `double` includes type and sibling doc comment.
+        let hover_val = msgs[3]
+            .get("result")
+            .and_then(|r| r.get("contents"))
+            .and_then(|c| c.get("value"))
+            .and_then(Json::as_str)
+            .expect("hover value");
+        assert!(
+            hover_val.contains("Int -> Int") && hover_val.contains("Doubles an integer."),
+            "unexpected hover:\n{}",
+            hover_val
+        );
+
+        // 4. Go-to-definition jumps cross-file to `file:///virtual-pkg/src/math.kk`.
+        let def_uri = msgs[4]
+            .get("result")
+            .and_then(|r| r.get("uri"))
+            .and_then(Json::as_str)
+            .expect("definition uri");
+        assert_eq!(def_uri, uri_math);
     }
 }

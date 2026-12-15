@@ -10,10 +10,11 @@
 use core::fmt::Write as _;
 
 use crate::{
-    common::Source,
+    common::{Module, Source},
     compat::*,
     inspect::{
-        analyze_document, DiagnosticInfo, DocumentSymbolInfo, DocumentSymbolKind,
+        analyze_document, analyze_module_document, DiagnosticInfo, DocumentSymbolInfo,
+        DocumentSymbolKind,
     },
 };
 
@@ -38,8 +39,24 @@ fn source_path_string(source: &Source) -> String {
     }
 }
 
-/// Extracts module-level and symbol-level documentation plus inferred and
-/// annotated type/effect signatures from a KikkoScript [`Source`].
+fn filter_public_symbols(symbols: Vec<DocumentSymbolInfo>) -> Vec<DocumentSymbolInfo> {
+    symbols
+        .into_iter()
+        .filter(|sym| sym.is_public)
+        .map(|mut sym| {
+            if !sym.children.is_empty() {
+                sym.children = filter_public_symbols(sym.children);
+            }
+            sym
+        })
+        .collect()
+}
+
+/// Extracts module-level and public symbol-level documentation plus inferred
+/// and annotated type/effect signatures from a KikkoScript [`Source`].
+///
+/// When a file or nested `mod do ... end` declares `@pub`, private helpers are
+/// omitted from the extracted API documentation.
 pub fn extract_module_doc(source: Arc<Source>) -> ModuleDoc {
     let path = source_path_string(&source);
     let title = derive_module_title(&path);
@@ -48,7 +65,23 @@ pub fn extract_module_doc(source: Arc<Source>) -> ModuleDoc {
         title,
         path,
         module_doc: analysis.module_doc,
-        symbols: analysis.symbols,
+        symbols: filter_public_symbols(analysis.symbols),
+        diagnostics: analysis.diagnostics,
+    }
+}
+
+/// Extracts public API documentation for the root [`Source`] of a multi-file
+/// [`Module`] tree with all sibling/dependency modules in scope so cross-module
+/// `use` imports resolve cleanly.
+pub fn extract_module_doc_in_module(module: &Module) -> ModuleDoc {
+    let path = source_path_string(module.source());
+    let title = derive_module_title(&path);
+    let analysis = analyze_module_document(module);
+    ModuleDoc {
+        title,
+        path,
+        module_doc: analysis.module_doc,
+        symbols: filter_public_symbols(analysis.symbols),
         diagnostics: analysis.diagnostics,
     }
 }

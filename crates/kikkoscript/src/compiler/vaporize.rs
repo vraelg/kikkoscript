@@ -540,12 +540,9 @@ fn kill_pattern_symbols(pat: &Pattern<UniqueSymbol>, live: &mut HashSet<UniqueSy
                 kill_pattern_symbols(&r.item, live);
             }
         }
-        Pattern::Record { fields, rest, .. } => {
+        Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 kill_pattern_symbols(&p.item, live);
-            }
-            if let Some(r) = rest {
-                kill_pattern_symbols(&r.item, live);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}

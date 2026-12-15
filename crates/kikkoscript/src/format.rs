@@ -270,9 +270,6 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
     let mut prev_was_unary_minus = false;
     let mut prev_line_last_tok: Option<&RawToken<'_>> = None;
     let mut prev_token_in_expr: Option<&RawToken<'_>> = None;
-    let mut in_eff_angle = false;
-    let mut prev_tok_closed_eff_angle = false;
-    let mut prev_line_closed_eff_angle = false;
 
     for (idx, tok) in tokens.iter().enumerate() {
         let mut gap = if idx > 0 && tokens[idx - 1].end <= tok.start {
@@ -289,7 +286,6 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             if gap.has_newline {
                 // Record the last token of the finishing line for continuation heuristics.
                 prev_line_last_tok = Some(&tokens[idx - 1]);
-                prev_line_closed_eff_angle = prev_tok_closed_eff_angle;
                 let delim_just_opened_on_prev_line = matches!(tokens[idx - 1].token, Token::Open(_))
                     || is_do_open_token(
                         tokens,
@@ -349,14 +345,12 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 delim_stack.get(target_idx).map_or(0, |d| d.close_indent)
             } else {
                 let mut indent = delim_stack.last().map_or(0, |d| d.inner_indent);
-                if !prev_line_closed_eff_angle
-                    && should_continuation_indent(
-                        prev_line_last_tok,
-                        tok,
-                        tokens.get(idx + 1),
-                        &delim_stack,
-                    )
-                {
+                if should_continuation_indent(
+                    prev_line_last_tok,
+                    tok,
+                    tokens.get(idx + 1),
+                    &delim_stack,
+                ) {
                     indent += 1;
                 }
                 indent
@@ -365,27 +359,9 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             push_indent(&mut out, current_line_indent);
             at_line_start = false;
         } else if let Some(prev) = prev_on_line {
-            let tight_eff_angle = in_eff_angle
-                && (matches!(&prev.token, Token::Op(op) if op == "<")
-                    || matches!(&tok.token, Token::Op(op) if op == ">"));
-            if !tight_eff_angle
-                && needs_space_between(prev, tok, prev_was_unary_minus, delim_stack.last())
-            {
+            if needs_space_between(prev, tok, prev_was_unary_minus, delim_stack.last()) {
                 out.push(' ');
             }
-        }
-
-        // Track `/ <Ask, Write | e>` effect-row angle brackets so `<` and `>` stay tight.
-        prev_tok_closed_eff_angle = false;
-        if matches!(&tok.token, Token::Op(op) if op == "<")
-            && prev_on_line.is_some_and(|p| matches!(&p.token, Token::Op(op) if op == "/"))
-        {
-            in_eff_angle = true;
-        } else if in_eff_angle && matches!(&tok.token, Token::Op(op) if op == ">") {
-            in_eff_angle = false;
-            prev_tok_closed_eff_angle = true;
-        } else if gap.has_newline {
-            in_eff_angle = false;
         }
 
         // Determine whether this token is a unary `-` (for spacing with the following token).

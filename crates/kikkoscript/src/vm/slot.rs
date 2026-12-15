@@ -57,18 +57,6 @@ impl Slot {
         }
     }
 
-    pub fn try_data(self) -> Option<Data> {
-        match self {
-            Slot::Data(d) => Some(d),
-            Slot::Ref(r) => lock_unpoisoned(&r.slot).clone(),
-            Slot::RecSlot { group, slot } => RecGroup::load_with_owner(&group, slot),
-            Slot::NotInit => None,
-            Slot::Frame | Slot::Suspend(_) => {
-                unreachable!("expected data slot, found {:?}", self)
-            }
-        }
-    }
-
     /// Promotes this slot to a heap-captured [`Upvalue`], returning
     /// `(preserved_slot, upvalue, newly_allocated)` where `newly_allocated` is
     /// `true` iff a fresh [`UpvalueCell`] was heap-allocated.

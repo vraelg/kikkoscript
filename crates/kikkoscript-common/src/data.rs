@@ -208,9 +208,6 @@ pub enum Builtin {
     /// Internal curried helper backing `err.try-restart :name payload fallback` on
     /// handler capability records (pre-bound with invoker + restart checker).
     TryRestart,
-    /// Internal curried helper backing record rest-capture patterns (`{ a, ..rest }`):
-    /// takes `(excluded_key_list, record)` and returns a sub-record omitting those keys.
-    RecordRest,
 }
 
 impl Builtin {
@@ -510,7 +507,6 @@ impl Builtin {
             Builtin::KeywordNs => "keyword-ns",
             Builtin::InvokeRestart => "restart",
             Builtin::TryRestart => "try-restart",
-            Builtin::RecordRest => "record-rest",
         }
     }
 
@@ -592,8 +588,7 @@ impl Builtin {
             | Builtin::U64Rotl
             | Builtin::U64Rotr
             | Builtin::RegexMatch
-            | Builtin::RegexFindAll
-            | Builtin::RecordRest => 2,
+            | Builtin::RegexFindAll => 2,
 
             // Arity 1
             Builtin::MapEmpty
