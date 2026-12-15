@@ -57,6 +57,20 @@ pub const STD_STREAM_SOURCE: &str = include_str!("std_stream.kk");
 /// a script references `std.ord`.
 pub const STD_ORD_SOURCE: &str = include_str!("std_ord.kk");
 
+/// Source code of KikkoScript's built-in optional host-backed TCP networking
+/// module (`std.net`), lazily loaded when a script references `std.net` or TCP types.
+pub const STD_NET_SOURCE: &str = include_str!("std_net.kk");
+
+/// Source code of KikkoScript's built-in pure-KikkoScript grammar CST and
+/// `Actions` reducer module (`std.grammar`), lazily loaded when a script uses
+/// `std.grammar` or grammar declarations/builtins.
+pub const STD_GRAMMAR_SOURCE: &str = include_str!("std_grammar.kk");
+
+/// Source code of KikkoScript's built-in pure-KikkoScript open-map selector
+/// and nested-path module (`std.map`), lazily loaded when a script references
+/// `std.map` or map selector types.
+pub const STD_MAP_SOURCE: &str = include_str!("std_map.kk");
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
     Source::named(PRELUDE_SOURCE, "<prelude>")
@@ -95,6 +109,21 @@ pub fn std_ord_source() -> Arc<Source> {
     Source::named(STD_ORD_SOURCE, "<std.ord>")
 }
 
+/// Returns a [`Source`] pointing to `<std.net>` containing [`STD_NET_SOURCE`].
+pub fn std_net_source() -> Arc<Source> {
+    Source::named(STD_NET_SOURCE, "<std.net>")
+}
+
+/// Returns a [`Source`] pointing to `<std.grammar>` containing [`STD_GRAMMAR_SOURCE`].
+pub fn std_grammar_source() -> Arc<Source> {
+    Source::named(STD_GRAMMAR_SOURCE, "<std.grammar>")
+}
+
+/// Returns a [`Source`] pointing to `<std.map>` containing [`STD_MAP_SOURCE`].
+pub fn std_map_source() -> Arc<Source> {
+    Source::named(STD_MAP_SOURCE, "<std.map>")
+}
+
 /// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
 pub(crate) fn is_std_source_path(path: &str) -> bool {
     path == "<std>" || (path.starts_with("<std.") && path.ends_with('>'))
@@ -109,11 +138,22 @@ pub(crate) struct StdNeeds {
     pub os: bool,
     pub stream: bool,
     pub ord: bool,
+    pub net: bool,
+    pub grammar: bool,
+    pub map: bool,
 }
 
 impl StdNeeds {
     pub(crate) fn any(self) -> bool {
-        self.concurrency || self.json || self.par || self.os || self.stream || self.ord
+        self.concurrency
+            || self.json
+            || self.par
+            || self.os
+            || self.stream
+            || self.ord
+            || self.net
+            || self.grammar
+            || self.map
     }
 
     pub(crate) fn difference(self, loaded: Self) -> Self {
@@ -124,6 +164,9 @@ impl StdNeeds {
             os: self.os && !loaded.os,
             stream: self.stream && !loaded.stream,
             ord: self.ord && !loaded.ord,
+            net: self.net && !loaded.net,
+            grammar: self.grammar && !loaded.grammar,
+            map: self.map && !loaded.map,
         }
     }
 
@@ -135,10 +178,13 @@ impl StdNeeds {
             os: self.os || other.os,
             stream: self.stream || other.stream,
             ord: self.ord || other.ord,
+            net: self.net || other.net,
+            grammar: self.grammar || other.grammar,
+            map: self.map || other.map,
         }
     }
 
-    pub(crate) fn singles(self) -> [(bool, Self); 6] {
+    pub(crate) fn singles(self) -> [(bool, Self); 9] {
         [
             (self.concurrency, Self { concurrency: true, ..Self::default() }),
             (self.json, Self { json: true, ..Self::default() }),
@@ -146,6 +192,9 @@ impl StdNeeds {
             (self.os, Self { os: true, ..Self::default() }),
             (self.stream, Self { stream: true, ..Self::default() }),
             (self.ord, Self { ord: true, ..Self::default() }),
+            (self.net, Self { net: true, ..Self::default() }),
+            (self.grammar, Self { grammar: true, ..Self::default() }),
+            (self.map, Self { map: true, ..Self::default() }),
         ]
     }
 
@@ -157,6 +206,9 @@ impl StdNeeds {
             | (u32::from(self.os) << 3)
             | (u32::from(self.stream) << 4)
             | (u32::from(self.ord) << 5)
+            | (u32::from(self.net) << 6)
+            | (u32::from(self.grammar) << 7)
+            | (u32::from(self.map) << 8)
     }
 }
 
@@ -183,6 +235,8 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 if matches!(
                     l.as_str(),
                     "Exec-Proc"
+                        | "Exec-Shell"
+                        | "Exec"
                         | "Proc-Req"
                         | "Proc-Output"
                         | "Proc-Error"
@@ -192,6 +246,56 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                         | "Dir-Path"
                         | "Dir-Write-Req"
                         | "Dir-Mode-Req"
+                )
+        )
+    });
+    let uses_net_type_or_effect = tokens.item.iter().any(|t| {
+        matches!(
+            &t.item,
+            Token::Label(l)
+                if matches!(
+                    l.as_str(),
+                    "Tcp-Read"
+                        | "Tcp-Data"
+                        | "Tcp-Eof"
+                        | "Tcp-Would-Block"
+                        | "Tcp-Err"
+                        | "Tcp-Target"
+                        | "Tcp-Write-Req"
+                        | "Tcp-Read-Req"
+                )
+        )
+    });
+    let uses_grammar_type_or_kw = tokens.item.iter().any(|t| {
+        matches!(
+            &t.item,
+            Token::Label(l)
+                if matches!(
+                    l.as_str(),
+                    "Parse-Node"
+                        | "Span-Node"
+                        | "Parse-Error"
+                        | "Grammar-Opts"
+                        | "Action-Ctx"
+                        | "Span-Action-Ctx"
+                        | "Action-Env-Ctx"
+                )
+        ) || matches!(
+            &t.item,
+            Token::Iden(id)
+                if id == "grammar"
+                    || id.starts_with("grammar-parse")
+                    || id == "grammar-trace"
+                    || id == "__grammar-group-made"
+        )
+    });
+    let uses_map_type = tokens.item.iter().any(|t| {
+        matches!(
+            &t.item,
+            Token::Label(l)
+                if matches!(
+                    l.as_str(),
+                    "Map-Select-Spec" | "Map-Selected" | "Map-Selected-All"
                 )
         )
     });
@@ -212,6 +316,9 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
         os: tokens_reference_std_submod(tokens, "os") || uses_os_type_or_effect,
         stream: tokens_reference_std_submod(tokens, "stream") || uses_stream_type,
         ord: tokens_reference_std_submod(tokens, "ord") || uses_ord_type,
+        net: tokens_reference_std_submod(tokens, "net") || uses_net_type_or_effect,
+        grammar: tokens_reference_std_submod(tokens, "grammar") || uses_grammar_type_or_kw,
+        map: tokens_reference_std_submod(tokens, "map") || uses_map_type,
     }
 }
 
@@ -223,9 +330,24 @@ fn module_std_needs(module: &Module) -> StdNeeds {
         par: contents.contains("std.par"),
         os: contents.contains("std.os")
             || contents.contains('`')
-            || contents.contains("Exec-Proc"),
+            || contents.contains("Exec-Proc")
+            || contents.contains("Exec-Shell")
+            || contents.contains("Exec "),
         stream: contents.contains("std.stream"),
         ord: contents.contains("std.ord"),
+        net: contents.contains("std.net")
+            || contents.contains("Tcp-Target")
+            || contents.contains("Tcp-Read")
+            || contents.contains("Tcp-Write-Req"),
+        grammar: contents.contains("std.grammar")
+            || contents.contains("grammar ")
+            || contents.contains("grammar-parse")
+            || contents.contains("Parse-Node")
+            || contents.contains("Span-Node")
+            || contents.contains("Grammar-Opts"),
+        map: contents.contains("std.map")
+            || contents.contains("Map-Select-Spec")
+            || contents.contains("Map-Selected"),
     };
     for child in module.children() {
         needs = needs.union(module_std_needs(child));
@@ -269,6 +391,15 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     if needs.ord {
         sources.push(STD_ORD_SOURCE);
     }
+    if needs.net {
+        sources.push(STD_NET_SOURCE);
+    }
+    if needs.grammar {
+        sources.push(STD_GRAMMAR_SOURCE);
+    }
+    if needs.map {
+        sources.push(STD_MAP_SOURCE);
+    }
     if sources.len() == 1 {
         if needs.concurrency {
             return std_concurrency_source();
@@ -285,7 +416,16 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
         if needs.stream {
             return std_stream_source();
         }
-        return std_ord_source();
+        if needs.ord {
+            return std_ord_source();
+        }
+        if needs.net {
+            return std_net_source();
+        }
+        if needs.grammar {
+            return std_grammar_source();
+        }
+        return std_map_source();
     }
     let mut prefixes = String::new();
     let mut bodies = String::new();

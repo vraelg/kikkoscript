@@ -267,6 +267,7 @@ grammar Kv do
     rule:a  top { ^ $<k>=<ident> '=' :: $<v>=<val> $ }
 end
 
+use std.grammar.{ span-capture }
 parsed = grammar-parse-spans Kv "top" "# comment\nport = 8080\n"
 ok = match parsed do
     | Ok root -> span-capture "# comment\nport = 8080\n" "v" root == Some "8080"

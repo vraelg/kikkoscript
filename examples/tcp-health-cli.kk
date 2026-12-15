@@ -8,11 +8,8 @@
 
 use std.concurrency.{ scope, fork, await, yield }
 use std.json.{ stringify }
+use std.net.{ Tcp-Open, Tcp-Write, Tcp-Try-Read, Tcp-Close }
 
-effect Tcp-Open
-effect Tcp-Write
-effect Tcp-Try-Read
-effect Tcp-Close
 effect Clock-Monotonic
 
 record Health-Result = {

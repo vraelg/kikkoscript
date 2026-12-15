@@ -2140,6 +2140,7 @@ or-res = (
     Ok 9 |> unwrap-or 7,
 )
 
+use std.map.{ select-map, select-all-map }
 schema = Map-Select-Spec {
     required = ["host"],
     defaults = map-from [("port", "443")],

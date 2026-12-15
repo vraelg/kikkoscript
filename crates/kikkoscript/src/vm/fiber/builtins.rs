@@ -1583,6 +1583,31 @@ impl Fiber {
                     None => Ok(Data::label("None", Data::Unit)),
                 }
             }
+            Builtin::MapGetIn => {
+                let (path_data, m_data) = expect_tuple2(arg, "map-get-in")?;
+                let path = match path_data {
+                    Data::List(xs) => xs,
+                    other => {
+                        return Err(type_err(&format!(
+                            "`map-get-in` expects a key path list, found '{}'",
+                            other.format_preview(256)
+                        )))
+                    }
+                };
+                let m = expect_map(m_data, "map-get-in")?;
+                self.charge_work_steps(path.len())?;
+                let mut cur = Data::Map(m);
+                for key in path.iter() {
+                    match cur {
+                        Data::Map(ref inner) => match inner.get(key) {
+                            Some(next) => cur = next.clone(),
+                            None => return Ok(Data::label("None", Data::Unit)),
+                        },
+                        _ => return Ok(Data::label("None", Data::Unit)),
+                    }
+                }
+                Ok(Data::label("Some", cur))
+            }
             Builtin::MapAssoc => {
                 let (key, val, m_data) = expect_tuple3(arg, "map-assoc")?;
                 let mut m = expect_map(m_data, "map-assoc")?;
@@ -1595,6 +1620,68 @@ impl Fiber {
                 self.charge_bytes(needed)?;
                 m.make_mut().insert(key, val);
                 Ok(Data::Map(m))
+            }
+            Builtin::MapAssocIn => {
+                const MAX_ASSOC_IN_DEPTH: usize = 256;
+                let (path_data, val, m_data) = expect_tuple3(arg, "map-assoc-in")?;
+                let path = match path_data {
+                    Data::List(xs) => xs,
+                    other => {
+                        return Err(type_err(&format!(
+                            "`map-assoc-in` expects a key path list, found '{}'",
+                            other.format_preview(256)
+                        )))
+                    }
+                };
+                let root = expect_map(m_data, "map-assoc-in")?;
+                if path.is_empty() {
+                    return Ok(Data::Map(root));
+                }
+                if path.len() > MAX_ASSOC_IN_DEPTH {
+                    return Err(type_err(&format!(
+                        "`map-assoc-in` path depth {} exceeds maximum {}",
+                        path.len(),
+                        MAX_ASSOC_IN_DEPTH
+                    )));
+                }
+                self.charge_work_steps(path.len())?;
+                let entry_bytes = core::mem::size_of::<Data>() * 2 + 24;
+                let mut trail: Vec<(SharedMap, Data)> = Vec::with_capacity(path.len() - 1);
+                let mut cur = root;
+                for key in &path[..path.len() - 1] {
+                    let next = match cur.get(key) {
+                        Some(Data::Map(sub)) => sub.clone(),
+                        None => SharedMap::new(BTreeMap::new()),
+                        Some(other) => {
+                            return Err(type_err(&format!(
+                                "`map-assoc-in` cannot traverse through non-map value '{}' at key '{}'",
+                                other.format_preview(128),
+                                key.format_preview(64)
+                            )));
+                        }
+                    };
+                    trail.push((cur, key.clone()));
+                    cur = next;
+                }
+                let leaf_key = path[path.len() - 1].clone();
+                let needed = if cur.strong_count() == 1 {
+                    entry_bytes
+                } else {
+                    cur.len().saturating_add(1).saturating_mul(entry_bytes)
+                };
+                self.charge_bytes(needed)?;
+                cur.make_mut().insert(leaf_key, val);
+                while let Some((mut parent, key)) = trail.pop() {
+                    let needed = if parent.strong_count() == 1 {
+                        entry_bytes
+                    } else {
+                        parent.len().saturating_add(1).saturating_mul(entry_bytes)
+                    };
+                    self.charge_bytes(needed)?;
+                    parent.make_mut().insert(key, Data::Map(cur));
+                    cur = parent;
+                }
+                Ok(Data::Map(cur))
             }
             Builtin::MapDissoc => {
                 let (key, m_data) = expect_tuple2(arg, "map-dissoc")?;

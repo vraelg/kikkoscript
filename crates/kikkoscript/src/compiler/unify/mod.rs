@@ -185,6 +185,9 @@ pub struct Unifier {
     module_schemes: HashMap<UniqueSymbol, HashMap<String, Scheme>>,
     /// Nested submodule export schemes (`outer.inner`).
     nested_module_schemes: HashMap<UniqueSymbol, HashMap<String, HashMap<String, Scheme>>>,
+    /// `std.map` nested-path combinator symbols (`1 = map-get-in`, `2 = map-assoc-in`,
+    /// `3 = map-update-in`) for sound static nested-map peeling in `infer_call`.
+    std_map_path_fns: HashMap<UniqueSymbol, u8>,
     /// Symbols explicitly declared mutable with `mut` (never generalized).
     mutable_symbols: HashSet<UniqueSymbol>,
     /// Human-readable source names for diagnostics.
@@ -292,6 +295,7 @@ impl Unifier {
             env: HashMap::new(),
             module_schemes: HashMap::new(),
             nested_module_schemes: HashMap::new(),
+            std_map_path_fns: HashMap::new(),
             mutable_symbols: meta.mutable_symbols.clone(),
             symbol_names: meta.symbol_names.clone(),
             ann_var_scopes: vec![HashMap::new()],

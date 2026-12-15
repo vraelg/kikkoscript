@@ -1005,6 +1005,7 @@ ini-input = '''
     pool = 16
     '''
 
+use std.grammar.{ grammar-parse-with }
 parsed-ast = ini-input |> grammar-parse-with ini-grammar "top" ini-actions (ctx -> A-Text ctx.text)
 sec-summary = match parsed-ast do
     | Some (A-Doc [A-Section (s1, p1), A-Section (s2, p2)]) -> (s1, count p1, s2, count p2)
@@ -1603,7 +1604,7 @@ validate-kikko-options :: String -> Sem-Res = src ->
                 end,
             }
             fallback = ctx -> first-err (map ((_, v) -> v) ctx.children-made)
-            grammar-walk-with env0 enter actions fallback root
+            std.grammar.grammar-walk-with env0 enter actions fallback root
         end
     end
 
@@ -1669,6 +1670,7 @@ mk-deep = (n, pre, post) ->
     if n <= 0 then pre + post
     else mk-deep (n - 1, pre + "[", post + "]")
 deep-src = mk-deep (80, "", "")
+use std.grammar.{ default-grammar-opts, grammar-reduce-spans }
 depth-kind = match grammar-parse-spans-opts (Grammar-Opts { ..default-grammar-opts, max-depth = 24 }) deep-g "list" deep-src do
     | Err e -> e.kind
     | Ok _  -> "ok"
@@ -1771,6 +1773,7 @@ merge-open = (a, b) -> record-merge a b
     let redos_opts_err = kikkoscript::Host::sandbox(5_000)
         .eval_str(
             r#"
+use std.grammar.{ default-grammar-opts }
 grammar g do
     regex top { ^ 'a'* 'a'* 'a'* 'a'* 'a'* 'b' $ }
 end

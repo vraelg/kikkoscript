@@ -143,9 +143,11 @@ pub use inspect::{
 pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
-    compile_with_prelude_checked, prelude_source, std_ord_source, std_os_source, std_par_source,
-    std_stream_source, typecheck_module_with_prelude, typecheck_with_prelude, PRELUDE_SOURCE,
-    STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE, STD_STREAM_SOURCE,
+    compile_with_prelude_checked, prelude_source, std_grammar_source, std_map_source,
+    std_net_source, std_ord_source, std_os_source, std_par_source, std_stream_source,
+    typecheck_module_with_prelude, typecheck_with_prelude, PRELUDE_SOURCE, STD_GRAMMAR_SOURCE,
+    STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE,
+    STD_STREAM_SOURCE,
 };
 pub use session::{Session, SessionError};
 pub use vm::{

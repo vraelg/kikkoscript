@@ -911,6 +911,20 @@ impl Unifier {
                         if let Pattern::Symbol(local_sym) = sub_pat.item {
                             let scheme = schemes[field].clone();
                             self.env.insert(local_sym, scheme);
+                            if self.is_std_map_module_expr(expr) {
+                                match field.as_str() {
+                                    "map-get-in" => {
+                                        self.std_map_path_fns.insert(local_sym, 1);
+                                    }
+                                    "map-assoc-in" => {
+                                        self.std_map_path_fns.insert(local_sym, 2);
+                                    }
+                                    "map-update-in" => {
+                                        self.std_map_path_fns.insert(local_sym, 3);
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if let Some(ref mt) = mod_traits_opt {
                                 if let Some(tdef) = mt.traits.get(field) {
                                     self.trait_defs.insert(tdef.name.clone(), tdef.clone());
@@ -1494,11 +1508,30 @@ impl Unifier {
                 let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
                 curried_fn(self, vec![k, map_ty], opt, None)
             }
+            Builtin::MapGetIn => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let r = self.fresh_ty_var(VarKind::Any);
+                let opt = self.option_ty(r);
+                let path_ty = Ty::List(Box::new(k.clone()));
+                let map_ty = Ty::Map(Box::new(k), Box::new(v));
+                curried_fn(self, vec![path_ty, map_ty], opt, None)
+            }
             Builtin::MapAssoc => {
                 let k = self.fresh_ty_var(VarKind::Any);
                 let v = self.fresh_ty_var(VarKind::Any);
                 let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v.clone()));
                 curried_fn(self, vec![k, v, map_ty.clone()], map_ty, None)
+            }
+            Builtin::MapAssocIn => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v_in = self.fresh_ty_var(VarKind::Any);
+                let v_val = self.fresh_ty_var(VarKind::Any);
+                let v_out = self.fresh_ty_var(VarKind::Any);
+                let path_ty = Ty::List(Box::new(k.clone()));
+                let in_map = Ty::Map(Box::new(k.clone()), Box::new(v_in));
+                let out_map = Ty::Map(Box::new(k), Box::new(v_out));
+                curried_fn(self, vec![path_ty, v_val, in_map], out_map, None)
             }
             Builtin::MapDissoc => {
                 let k = self.fresh_ty_var(VarKind::Any);
@@ -2388,6 +2421,348 @@ impl Unifier {
         ))
     }
 
+    fn is_std_map_module_expr(&self, expr: &Spanned<SST>) -> bool {
+        match &expr.item {
+            SST::Base(Base::Field(outer, seg)) if seg == "map" => {
+                if let SST::Base(Base::Symbol(sym)) = &outer.item {
+                    self.symbol_names.get(sym).is_some_and(|n| n == "std")
+                } else {
+                    false
+                }
+            }
+            SST::Base(Base::Symbol(sym)) => self.module_schemes.get(sym).is_some_and(|m| {
+                m.contains_key("map-get-in")
+                    && m.contains_key("map-assoc-in")
+                    && m.contains_key("map-update-in")
+            }),
+            _ => false,
+        }
+    }
+
+    fn classify_std_map_path_callee(&self, expr: &Spanned<SST>) -> Option<u8> {
+        match &expr.item {
+            SST::Base(Base::Builtin(Builtin::MapGetIn)) => Some(1),
+            SST::Base(Base::Builtin(Builtin::MapAssocIn)) => Some(2),
+            SST::Base(Base::Symbol(sym)) => self.std_map_path_fns.get(sym).copied(),
+            SST::Base(Base::Field(outer, field)) if self.is_std_map_module_expr(outer) => {
+                match field.as_str() {
+                    "map-get-in" => Some(1),
+                    "map-assoc-in" => Some(2),
+                    "map-update-in" => Some(3),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_map_members(&self, ty: &Ty) -> Vec<(Ty, Ty)> {
+        let resolved = self.resolve_ty(ty);
+        match resolved {
+            Ty::Map(k, v) => vec![(*k, *v)],
+            Ty::Union(members) => {
+                let mut out = Vec::new();
+                for m in members {
+                    if let Ty::Map(k, v) = self.resolve_ty(&m) {
+                        out.push((*k, *v));
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn collect_reachable_map_values(&self, ty: &Ty, depth: usize, out: &mut Vec<Ty>) {
+        if depth > 16 {
+            return;
+        }
+        let resolved = self.resolve_ty(ty);
+        match resolved {
+            Ty::Map(_, v) => {
+                out.push(self.resolve_ty(&v));
+                self.collect_reachable_map_values(&v, depth + 1, out);
+            }
+            Ty::Union(members) => {
+                for m in members {
+                    let rm = self.resolve_ty(&m);
+                    out.push(rm.clone());
+                    if matches!(rm, Ty::Map(_, _)) {
+                        self.collect_reachable_map_values(&rm, depth + 1, out);
+                    }
+                }
+            }
+            other => {
+                out.push(other);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn peel_nested_map_value(
+        &mut self,
+        map_ty: &Ty,
+        path_len: Option<usize>,
+        span: &Span,
+    ) -> Result<(Ty, Ty), Syntax> {
+        let k0 = self.fresh_ty_var(VarKind::Any);
+        let v0 = self.fresh_ty_var(VarKind::Any);
+        self.unify(map_ty, &Ty::Map(Box::new(k0.clone()), Box::new(v0.clone())), span)?;
+        let mut key_ty = self.resolve_ty(&k0);
+        let mut cur = self.resolve_ty(&v0);
+        match path_len {
+            Some(0) => Ok((key_ty, self.resolve_ty(map_ty))),
+            Some(n) => {
+                for _ in 1..n {
+                    let maps = self.extract_map_members(&cur);
+                    if !maps.is_empty() {
+                        let mut next_vals = Vec::with_capacity(maps.len());
+                        for (ki, vi) in maps {
+                            let _ = self.unify(&key_ty, &ki, span);
+                            key_ty = self.resolve_ty(&key_ty);
+                            next_vals.push(self.resolve_ty(&vi));
+                        }
+                        cur = if next_vals.len() == 1 {
+                            next_vals.into_iter().next().unwrap()
+                        } else {
+                            Ty::union(next_vals)
+                        };
+                    } else if matches!(self.resolve_ty(&cur), Ty::Var(_)) {
+                        let next_v = self.fresh_ty_var(VarKind::Any);
+                        self.unify(
+                            &cur,
+                            &Ty::Map(Box::new(key_ty.clone()), Box::new(next_v.clone())),
+                            span,
+                        )?;
+                        cur = next_v;
+                    } else {
+                        // Path traverses past leaf values; runtime `map-get-in` returns `None`.
+                        cur = self.fresh_ty_var(VarKind::Any);
+                        break;
+                    }
+                }
+                Ok((key_ty, self.resolve_ty(&cur)))
+            }
+            None => {
+                let mut reachable = Vec::new();
+                self.collect_reachable_map_values(&cur, 0, &mut reachable);
+                let leaf = if reachable.is_empty() {
+                    cur
+                } else if reachable.len() == 1 {
+                    reachable.into_iter().next().unwrap()
+                } else {
+                    Ty::union(reachable)
+                };
+                Ok((key_ty, leaf))
+            }
+        }
+    }
+
+    fn widen_ty_with(&self, existing: Ty, added: Ty) -> Ty {
+        let e = self.resolve_ty(&existing);
+        let a = self.resolve_ty(&added);
+        if e == a {
+            return e;
+        }
+        if let Ty::Union(ref members) = e {
+            if members.iter().any(|m| self.resolve_ty(m) == a) {
+                return e;
+            }
+        }
+        Ty::union(vec![e, a])
+    }
+
+    fn widen_nested_map_ty(
+        &self,
+        map_ty: &Ty,
+        depth: Option<usize>,
+        key_ty: &Ty,
+        val_ty: &Ty,
+    ) -> Ty {
+        let resolved = self.resolve_ty(map_ty);
+        let Ty::Map(k, v) = resolved else {
+            return resolved;
+        };
+        let k = self.resolve_ty(&k);
+        let v = self.resolve_ty(&v);
+        match depth {
+            Some(0) => Ty::Map(Box::new(k), Box::new(v)),
+            Some(1) => Ty::Map(Box::new(k), Box::new(self.widen_ty_with(v, val_ty.clone()))),
+            Some(n) => {
+                let next_v = match v {
+                    Ty::Map(_, _) => {
+                        self.widen_nested_map_ty(&v, Some(n - 1), key_ty, val_ty)
+                    }
+                    Ty::Union(members) => {
+                        let mut found_map = false;
+                        let mut out_members = Vec::with_capacity(members.len() + 1);
+                        for m in members {
+                            let rm = self.resolve_ty(&m);
+                            if matches!(rm, Ty::Map(_, _)) {
+                                found_map = true;
+                                out_members.push(self.widen_nested_map_ty(
+                                    &rm,
+                                    Some(n - 1),
+                                    key_ty,
+                                    val_ty,
+                                ));
+                            } else {
+                                out_members.push(rm);
+                            }
+                        }
+                        if !found_map {
+                            let mut nested = self.resolve_ty(val_ty);
+                            for _ in 1..n {
+                                nested = Ty::Map(Box::new(self.resolve_ty(key_ty)), Box::new(nested));
+                            }
+                            out_members.push(nested);
+                        }
+                        Ty::union(out_members)
+                    }
+                    other => {
+                        let mut nested = self.resolve_ty(val_ty);
+                        for _ in 1..n {
+                            nested = Ty::Map(Box::new(self.resolve_ty(key_ty)), Box::new(nested));
+                        }
+                        self.widen_ty_with(other, nested)
+                    }
+                };
+                Ty::Map(Box::new(k), Box::new(next_v))
+            }
+            None => {
+                // Dynamic path may update at level 1 or any nested map level.
+                let nested_val = Ty::Map(
+                    Box::new(self.resolve_ty(key_ty)),
+                    Box::new(self.resolve_ty(val_ty)),
+                );
+                let widened = self.widen_ty_with(v, val_ty.clone());
+                Ty::Map(Box::new(k), Box::new(self.widen_ty_with(widened, nested_val)))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn try_infer_std_map_path_call(
+        &mut self,
+        fun: &Spanned<SST>,
+        arg: &Spanned<SST>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Option<Ty>, Syntax> {
+        // 1. `map-get-in path coll`
+        if let SST::Base(Base::Call(callee, path_expr)) = &fun.item {
+            if self.classify_std_map_path_callee(callee) == Some(1) {
+                let path_ty = self.infer(path_expr, eff)?;
+                let key_elem = self.fresh_ty_var(VarKind::Any);
+                self.unify(
+                    &path_ty,
+                    &Ty::List(Box::new(key_elem.clone())),
+                    &path_expr.span,
+                )?;
+                let coll_ty = self.infer(arg, eff)?;
+                let path_len = match &path_expr.item {
+                    SST::Base(Base::List(xs)) => Some(xs.len()),
+                    _ => None,
+                };
+                let (map_key, leaf_ty) = self.peel_nested_map_value(&coll_ty, path_len, &arg.span)?;
+                self.unify(&key_elem, &map_key, &path_expr.span)?;
+                return Ok(Some(self.option_ty(leaf_ty)));
+            }
+        }
+
+        // 2. `map-assoc-in path val coll`
+        if let SST::Base(Base::Call(f1, val_expr)) = &fun.item {
+            if let SST::Base(Base::Call(callee, path_expr)) = &f1.item {
+                if self.classify_std_map_path_callee(callee) == Some(2) {
+                    let path_ty = self.infer(path_expr, eff)?;
+                    let key_elem = self.fresh_ty_var(VarKind::Any);
+                    self.unify(
+                        &path_ty,
+                        &Ty::List(Box::new(key_elem.clone())),
+                        &path_expr.span,
+                    )?;
+                    let val_ty = self.infer(val_expr, eff)?;
+                    let coll_ty = self.infer(arg, eff)?;
+                    let map_k = self.fresh_ty_var(VarKind::Any);
+                    let map_v = self.fresh_ty_var(VarKind::Any);
+                    self.unify(
+                        &coll_ty,
+                        &Ty::Map(Box::new(map_k.clone()), Box::new(map_v)),
+                        &arg.span,
+                    )?;
+                    self.unify(&key_elem, &map_k, &path_expr.span)?;
+                    let path_len = match &path_expr.item {
+                        SST::Base(Base::List(xs)) => Some(xs.len()),
+                        _ => None,
+                    };
+                    return Ok(Some(self.widen_nested_map_ty(
+                        &coll_ty,
+                        path_len,
+                        &key_elem,
+                        &val_ty,
+                    )));
+                }
+            }
+        }
+
+        // 3. `map-update-in path fallback transform coll`
+        if let SST::Base(Base::Call(f2, transform_expr)) = &fun.item {
+            if let SST::Base(Base::Call(f1, fallback_expr)) = &f2.item {
+                if let SST::Base(Base::Call(callee, path_expr)) = &f1.item {
+                    if self.classify_std_map_path_callee(callee) == Some(3) {
+                        let path_ty = self.infer(path_expr, eff)?;
+                        let key_elem = self.fresh_ty_var(VarKind::Any);
+                        self.unify(
+                            &path_ty,
+                            &Ty::List(Box::new(key_elem.clone())),
+                            &path_expr.span,
+                        )?;
+                        let fallback_ty = self.infer(fallback_expr, eff)?;
+                        let coll_ty = self.infer(arg, eff)?;
+                        let path_len = match &path_expr.item {
+                            SST::Base(Base::List(xs)) => Some(xs.len()),
+                            _ => None,
+                        };
+                        let (map_key, leaf_ty) =
+                            self.peel_nested_map_value(&coll_ty, path_len, &arg.span)?;
+                        self.unify(&key_elem, &map_key, &path_expr.span)?;
+                        let resolved_leaf = self.resolve_ty(&leaf_ty);
+                        let resolved_fb = self.resolve_ty(&fallback_ty);
+                        let in_ty = if matches!(resolved_leaf, Ty::Union(_))
+                            || matches!(resolved_fb, Ty::Union(_))
+                        {
+                            self.widen_ty_with(resolved_leaf, resolved_fb)
+                        } else {
+                            self.unify(&resolved_fb, &resolved_leaf, &fallback_expr.span)?;
+                            self.resolve_ty(&resolved_leaf)
+                        };
+                        let transform_ty = self.infer(transform_expr, eff)?;
+                        let out_leaf = self.fresh_ty_var(VarKind::Any);
+                        let fn_eff = self.fresh_effect_row();
+                        self.unify(
+                            &transform_ty,
+                            &Ty::Function {
+                                arg: Box::new(in_ty),
+                                ret: Box::new(out_leaf.clone()),
+                                effect: fn_eff.clone(),
+                            },
+                            &transform_expr.span,
+                        )?;
+                        self.unify_effect_row(&fn_eff, eff, span)?;
+                        return Ok(Some(self.widen_nested_map_ty(
+                            &coll_ty,
+                            path_len,
+                            &key_elem,
+                            &out_leaf,
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
     pub(super) fn infer_call(
         &mut self,
         fun: &Spanned<SST>,
@@ -2428,6 +2803,11 @@ impl Unifier {
                 }
                 return Ok(Ty::Record(FieldRow::from_fields(merged, lhs_tail)));
             }
+        }
+
+        // Sound nested-map path typing for `std.map.{ map-get-in, map-assoc-in, map-update-in }`:
+        if let Some(ty) = self.try_infer_std_map_path_call(fun, arg, eff, span)? {
+            return Ok(ty);
         }
 
         // Direct declared ADT constructor application: `Leaf 42`, `Some 42`, `Ok 1`

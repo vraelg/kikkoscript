@@ -268,7 +268,8 @@ overridden = { ..defaults, :port '6432', :user 'admin' }
 assert-eq (:port overridden, :missing overridden) (Some '6432', None)
 assert-eq ([defaults, overridden] |> map :port) [Some '5432', Some '6432']
 
-; Data-driven `select-map` with prelude's `Map-Select-Spec` record
+; Data-driven `select-map` from `std.map` with `Map-Select-Spec`
+use std.map.{ select-map }
 schema = Map-Select-Spec {
     required = [:host, :db],
     defaults = { :port '5432' },
@@ -812,6 +813,7 @@ actions = Ini-Actions {
     hdr = ctx -> '[' + (ctx.captures |> map-get 'name' |> unwrap-or '') + ']',
     top = ctx -> ctx.children-made |> map ((_, v) -> v) |> str-join ' ',
 }
+use std.grammar.{ grammar-parse-with-result }
 parsed = "[net]\nport = 443" |> grammar-parse-with-result Ini 'top' actions (_ -> '')
 assert-eq parsed (Ok '[net] port=443')
 ```

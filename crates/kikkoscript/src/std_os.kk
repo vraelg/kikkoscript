@@ -73,6 +73,8 @@ record Dir-Mode-Req = {
 }
 
 effect Exec-Proc
+effect Exec-Shell
+effect Exec
 effect Read-File
 effect Read-Bytes
 effect Fs-Lstat
@@ -107,6 +109,12 @@ std = mod do
         ;;; `stdout`, `stderr`, and `exit-code`.
         exec-proc :: Proc-Req -> Result Proc-Output Proc-Error can Exec-Proc
         exec-proc = req -> Exec-Proc req
+
+        ;;; Runs a command via the host's explicit `Exec-Shell` handler (denied by default).
+        exec-shell = cmd -> Exec-Shell cmd
+
+        ;;; Runs an argv vector via the host's explicit `Exec` handler (denied by default).
+        exec = argv -> Exec argv
 
         ;;; Reads a UTF-8 file relative to the host's jailed `with_read_root`
         ;;; directory, rejecting symlinks, FIFOs, and path escapes.

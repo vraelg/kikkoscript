@@ -412,6 +412,7 @@ ident-hit = match regex-match Config-Grammar.ident "hello-world 123" do
 end
 
 ; Parse full document with custom `Grammar-Opts`
+use std.grammar.{ default-grammar-opts }
 opts = Grammar-Opts { ..default-grammar-opts, max-depth = 48 }
 parsed-count = match grammar-parse-spans-opts opts Config-Grammar "top" "port = 8080; # comment\nworkers = 4;\nEND" do
     | Ok (Span-Node info) -> count info.children
@@ -1069,4 +1070,179 @@ use mylib.{ web, timeout-ms }
     assert!(fmt1.contains("@pub use net.http as web"), "got:\n{}", fmt1);
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v2_1_phase4_prelude_reorg_and_std_map_paths() {
+    let mut host = Host::new();
+
+    // 1. `std.map`: `select-map`, `select-all-map`, `map-get-in`, `map-assoc-in`, `map-update-in`
+    let map_src = r#"
+use std.map.{ select-map, select-all-map, map-get-in, map-assoc-in, map-update-in }
+
+; Homogeneous nested maps (2-level and 3-level)
+counts = { :us { :east 10, :west 20 } }
+east-v = counts |> map-get-in [:us, :east] |> option-or 0
+missing-v = counts |> map-get-in [:eu, :north] |> option-or (-1)
+counts2 = counts |> map-assoc-in [:eu, :north] 5
+counts3 = counts2 |> map-update-in [:us, :east] 0 (n -> n + 7)
+counts4 = counts3 |> map-update-in [:ap, :south] 100 (n -> n + 1)
+
+deep = { :a { :b { :c 42 } } }
+deep-v = map-get-in [:a, :b, :c] deep |> option-or 0
+
+; Open heterogeneous nested maps with `:ns/name` qualified keywords (explicit Hybrid B union)
+cfg :: Map Keyword (Map Keyword (String | Int) | Keyword)
+cfg = {
+    :db { :db/host "db.local", :db/port 5432 },
+    :app/env :prod,
+}
+db-host = cfg |> map-get-in [:db, :db/host]
+cfg2 = cfg |> map-assoc-in [:db, :db/port] 6432
+new-port = cfg2 |> map-get-in [:db, :db/port]
+cfg3 = cfg2 |> map-assoc-in [:cache, :cache/ttl] 60
+cache-ttl = cfg3 |> map-get-in [:cache, :cache/ttl]
+
+; `select-map` and `select-all-map`
+schema = Map-Select-Spec { required = [:db/host], defaults = { :db/port "5432" } }
+sel = { :db/host "a", :extra "x" } |> select-map schema
+sel-all = { :db/host "a", :extra "x" } |> select-all-map schema
+
+; Prelude assertions still present without imports
+assert (east-v == 10) "east-v"
+assert-eq deep-v 42
+
+(
+    east-v,
+    missing-v,
+    counts3 |> map-get-in [:us, :east] |> option-or 0,
+    counts4 |> map-get-in [:ap, :south] |> option-or 0,
+    db-host,
+    new-port,
+    cache-ttl,
+    map-keys sel.excess,
+    map-count sel-all.selected,
+)
+"#;
+    let map_val = host
+        .eval_str(map_src)
+        .expect("v2.1 Phase 4 std.map operations must succeed");
+    assert_eq!(
+        map_val,
+        Data::tuple(vec![
+            Data::Integer(10),
+            Data::Integer(-1),
+            Data::Integer(17),
+            Data::Integer(101),
+            Data::label("Some", Data::string("db.local")),
+            Data::label("Some", Data::Integer(6432)),
+            Data::label("Some", Data::Integer(60)),
+            Data::list(vec![Data::keyword("extra")]),
+            Data::Integer(3),
+        ])
+    );
+
+    // Soundness: `map-get-in` must NOT silently unify `String` with `Int`.
+    let bad_map = r#"
+use std.map.{ map-get-in }
+1 + option-or 0 (map-get-in [:db, :host] { :db { :host "hi" } })
+"#;
+    assert!(
+        kikkoscript::compile_with_prelude_checked(Source::source(bad_map)).is_err(),
+        "nested map-get-in must preserve static leaf type soundness"
+    );
+
+    // 2. `std.net`, `std.os`, and `std.grammar` lazy modules work cleanly together.
+    let multi_std_src = r#"
+use std.net.{ Tcp-Open, Tcp-Close, tcp-open }
+use std.os.{ exec-shell }
+use std.grammar.{ default-grammar-opts, span-text, grammar-reduce-spans }
+
+net-res = do
+    on-effect k do
+        | Tcp-Open target -> k.resume (Err ("mock:" + target.host + ":" + to-string target.port))
+        | Tcp-Close _     -> k.resume ()
+    end
+    tcp-open "example.com" 443
+end
+
+os-res = do
+    on-effect k do
+        | Exec-Shell cmd -> k.resume ("ran:" + cmd)
+    end
+    exec-shell "echo hi"
+end
+
+grammar Pair-G do
+    token:a word { <alpha>+ }
+    token:a top  { ^ <word> ':' <word> $ }
+end
+
+record Word-Actions = {
+    word :: Span-Action-Ctx [String] -> [String],
+    top  :: Span-Action-Ctx [String] -> [String],
+}
+
+input = "alpha:beta"
+opts = Grammar-Opts { ..default-grammar-opts, max-depth = 32 }
+g-res = match grammar-parse-spans-opts opts Pair-G "top" input do
+    | Ok root -> grammar-reduce-spans (Word-Actions {
+        word = ctx -> [str-byte-slice ctx.start ctx.end input],
+        top  = ctx -> ctx.made |> map-get "word" |> unwrap-or [] |> reduce (a b -> a + b) [],
+    }) (_ -> []) root
+    | Err _ -> []
+end
+span-head = match grammar-parse-spans Pair-G "top" input do
+    | Ok root -> span-text input root
+    | Err _   -> ""
+end
+
+(net-res, os-res, g-res, span-head)
+"#;
+    let multi_val = host
+        .eval_str(multi_std_src)
+        .expect("std.net + std.os + std.grammar combined must succeed");
+    assert_eq!(
+        multi_val,
+        Data::tuple(vec![
+            Data::label("Err", Data::string("mock:example.com:443")),
+            Data::string("ran:echo hi"),
+            Data::list(vec![Data::string("alpha"), Data::string("beta")]),
+            Data::string("alpha:beta"),
+        ])
+    );
+
+    // 3. Moved helpers & dropped duplicate alias are no longer ambient in raw prelude.
+    for removed in [
+        "grammar-default-opts",
+        "select-map",
+        "select-all-map",
+        "grammar-parse-with",
+        "default-grammar-opts",
+        "span-text",
+    ] {
+        assert!(
+            kikkoscript::compile_with_prelude_checked(Source::source(removed)).is_err(),
+            "`{}` must live in its `std.*` module, not ambient prelude",
+            removed
+        );
+    }
+
+    // 4. Zero `mut` in prelude and all pure stdlib modules.
+    for (name, src) in [
+        ("prelude.kk", kikkoscript::PRELUDE_SOURCE),
+        ("std_net.kk", kikkoscript::STD_NET_SOURCE),
+        ("std_os.kk", kikkoscript::STD_OS_SOURCE),
+        ("std_grammar.kk", kikkoscript::STD_GRAMMAR_SOURCE),
+        ("std_map.kk", kikkoscript::STD_MAP_SOURCE),
+        ("std_stream.kk", kikkoscript::STD_STREAM_SOURCE),
+        ("std_ord.kk", kikkoscript::STD_ORD_SOURCE),
+        ("std_par.kk", kikkoscript::STD_PAR_SOURCE),
+    ] {
+        let has_mut_stmt = src.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with(';') && (trimmed.starts_with("mut ") || trimmed.contains(" mut "))
+        });
+        assert!(!has_mut_stmt, "`{}` must contain zero `mut` bindings", name);
+    }
 }

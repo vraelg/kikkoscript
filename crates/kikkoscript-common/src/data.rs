@@ -41,7 +41,9 @@ pub enum Builtin {
     MapEmpty,
     MapFrom,
     MapGet,
+    MapGetIn,
     MapAssoc,
+    MapAssocIn,
     MapDissoc,
     MapMerge,
     MapHas,
@@ -215,7 +217,9 @@ impl Builtin {
             "map-empty" => Builtin::MapEmpty,
             "map-from" => Builtin::MapFrom,
             "map-get" => Builtin::MapGet,
+            "__map-get-in" => Builtin::MapGetIn,
             "map-assoc" => Builtin::MapAssoc,
+            "__map-assoc-in" => Builtin::MapAssocIn,
             "map-dissoc" => Builtin::MapDissoc,
             "map-merge" => Builtin::MapMerge,
             "map-has" => Builtin::MapHas,
@@ -362,7 +366,9 @@ impl Builtin {
             Builtin::MapEmpty => "map-empty",
             Builtin::MapFrom => "map-from",
             Builtin::MapGet => "map-get",
+            Builtin::MapGetIn => "__map-get-in",
             Builtin::MapAssoc => "map-assoc",
+            Builtin::MapAssocIn => "__map-assoc-in",
             Builtin::MapDissoc => "map-dissoc",
             Builtin::MapMerge => "map-merge",
             Builtin::MapHas => "map-has",
@@ -518,6 +524,7 @@ impl Builtin {
             // Arity 3 (curried data-last)
             Builtin::InvokeRestart
             | Builtin::MapAssoc
+            | Builtin::MapAssocIn
             | Builtin::StrReplace
             | Builtin::StrSlice
             | Builtin::StrByteSlice
@@ -535,6 +542,7 @@ impl Builtin {
 
             // Arity 2 (curried)
             Builtin::MapGet
+            | Builtin::MapGetIn
             | Builtin::MapDissoc
             | Builtin::MapMerge
             | Builtin::MapHas

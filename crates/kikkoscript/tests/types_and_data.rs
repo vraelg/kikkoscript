@@ -1469,7 +1469,8 @@ bw = (
     bit-not 0,
 )
 
-; 2. Record <-> Map bridges & Clojure 1.13-style data-driven `select-map` / `select-all-map`
+; 2. Record <-> Map bridges & Clojure 1.13-style data-driven `std.map.{ select-map, select-all-map }`
+use std.map.{ select-map, select-all-map }
 record Cfg-Rec = { host :: String, user :: String }
 cfg-rec = Cfg-Rec { host = "localhost", user = "admin" }
 r-keys = record-keys cfg-rec

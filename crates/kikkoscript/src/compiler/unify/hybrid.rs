@@ -1917,6 +1917,45 @@ impl Unifier {
                     self.check_subtype(&actual, &exp, &expr.span)
                 }
             }
+            // Bidirectional map literal checking (`{ :k v, ... }` / `map-from [...]`
+            // and `{ ..base, :k v }` / `map-assoc k v base`) against `Map K V`
+            // so arbitrarily nested union-typed open maps check cleanly without
+            // premature homogeneous unification.
+            (SST::Base(Base::Call(fun, arg)), Ty::Map(k_exp, v_exp))
+                if matches!(&fun.item, SST::Base(Base::Builtin(Builtin::MapFrom))) =>
+            {
+                let entry_ty = Ty::Tuple(vec![(**k_exp).clone(), (**v_exp).clone()]);
+                self.check_expr(arg, &Ty::List(Box::new(entry_ty)), eff)
+            }
+            (SST::Base(Base::Call(f2, base_expr)), Ty::Map(k_exp, v_exp))
+                if matches!(
+                    &f2.item,
+                    SST::Base(Base::Call(f1, _))
+                        if matches!(
+                            &f1.item,
+                            SST::Base(Base::Call(callee, _))
+                                if matches!(&callee.item, SST::Base(Base::Builtin(Builtin::MapAssoc)))
+                        )
+                ) =>
+            {
+                if let SST::Base(Base::Call(f1, val_expr)) = &f2.item {
+                    if let SST::Base(Base::Call(_, key_expr)) = &f1.item {
+                        self.check_expr(key_expr, k_exp, eff)?;
+                        self.check_expr(val_expr, v_exp, eff)?;
+                        return self.check_expr(
+                            base_expr,
+                            &Ty::Map(k_exp.clone(), v_exp.clone()),
+                            eff,
+                        );
+                    }
+                }
+                unreachable!()
+            }
+            (SST::Base(Base::Call(fun, arg)), Ty::Set(elem_exp))
+                if matches!(&fun.item, SST::Base(Base::Builtin(Builtin::SetFrom))) =>
+            {
+                self.check_expr(arg, &Ty::List(elem_exp.clone()), eff)
+            }
             // Structural `record-to-map` lifts heterogeneous closed records OR
             // homogeneously constrained open rows into `Map String (T1 | T2 | ...)`.
             (SST::Base(Base::Call(fun, arg)), Ty::Map(k_exp, v_exp))
@@ -1960,7 +1999,8 @@ impl Unifier {
             // propagate backwards through `map-from`, `map-assoc`, `set-conj`, `set-from`,
             // `id`, and user-defined curried polymorphic functions before checking args.
             (SST::Base(Base::Call(fun, arg)), _)
-                if !matches!(
+                if !matches!(exp, Ty::Union(_))
+                    && !matches!(
                     &fun.item,
                     SST::Base(Base::Builtin(Builtin::RecordToMap | Builtin::RecordMerge))
                         | SST::Base(Base::Label(_, _))

@@ -198,6 +198,9 @@ impl Session {
                 os: rec.contains_key("os"),
                 stream: rec.contains_key("stream"),
                 ord: rec.contains_key("ord"),
+                net: rec.contains_key("net"),
+                grammar: rec.contains_key("grammar"),
+                map: rec.contains_key("map"),
             },
             _ => StdNeeds::default(),
         }
