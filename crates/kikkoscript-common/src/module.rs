@@ -5,7 +5,10 @@ use alloc::{
     vec::Vec,
 };
 #[cfg(feature = "std")]
-use alloc::{collections::BTreeSet, format, vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format, vec,
+};
 #[cfg(feature = "std")]
 use std::{
     fs,
@@ -22,6 +25,8 @@ pub struct Module {
 }
 
 pub const ENTRY_POINT: &str = "main";
+pub const LIB_ENTRY_POINT: &str = "lib";
+pub const MOD_ENTRY_POINT: &str = "mod";
 pub const EXTENSION: &str = "kk";
 
 impl Module {
@@ -53,7 +58,8 @@ impl Module {
 
     /// Derives this module's identifier from its explicit override or source path:
     /// - An explicit [`Module::with_name`] override takes precedence.
-    /// - A directory entrypoint `<dir>/main.kk` is named `<dir>`.
+    /// - A directory entrypoint `<dir>/main.kk`, `<dir>/mod.kk`, or `<dir>/lib.kk`
+    ///   is named `<dir>`.
     /// - A file module `<name>.kk` is named `<name>`.
     pub fn name(&self) -> Option<String> {
         if let Some(ref explicit) = self.name_override {
@@ -62,7 +68,7 @@ impl Module {
         #[cfg(feature = "std")]
         {
             let stem = self.source.path.file_stem()?.to_str()?;
-            if stem == ENTRY_POINT {
+            if matches!(stem, ENTRY_POINT | MOD_ENTRY_POINT | LIB_ENTRY_POINT) {
                 self.source
                     .path
                     .parent()
@@ -84,7 +90,7 @@ impl Module {
             if stem.is_empty() {
                 return None;
             }
-            if stem == ENTRY_POINT {
+            if matches!(stem, ENTRY_POINT | MOD_ENTRY_POINT | LIB_ENTRY_POINT) {
                 let p = parent?;
                 let dir = p.rsplit(['/', '\\']).find(|s| !s.is_empty())?;
                 Some(dir.to_owned())
@@ -94,19 +100,33 @@ impl Module {
         }
     }
 
+    /// Loads a module tree from `entry_path` (preferring `main.kk` over
+    /// `lib.kk` at the package root).
     #[cfg(feature = "std")]
     pub fn new_from_dir(entry_path: &Path) -> Result<Module, String> {
+        Self::new_package_from_dir(entry_path, false)
+    }
+
+    /// Loads a package module tree from `entry_path`.
+    ///
+    /// When `prefer_lib` is `true` (external `Umibudo.toml` dependencies),
+    /// `lib.kk` is preferred over `main.kk` (and `main.kk` is not mounted as a
+    /// submodule when `lib.kk` is present). When `prefer_lib` is `false`
+    /// (binary entrypoint), `main.kk` is preferred over `lib.kk` (and when
+    /// both exist, `lib.kk` is mounted as sibling module `lib`).
+    #[cfg(feature = "std")]
+    pub fn new_package_from_dir(entry_path: &Path, prefer_lib: bool) -> Result<Module, String> {
         let mut visited = BTreeSet::new();
         let mut total_dirs = 0usize;
-        Self::new_from_dir_visited(entry_path, &mut visited, &mut total_dirs)
+        Self::new_from_dir_visited(entry_path, true, prefer_lib, &mut visited, &mut total_dirs)
     }
 
     #[cfg(feature = "std")]
-    fn new_from_dir_visited(
+    fn enter_dir(
         entry_path: &Path,
         visited: &mut BTreeSet<PathBuf>,
         total_dirs: &mut usize,
-    ) -> Result<Module, String> {
+    ) -> Result<PathBuf, String> {
         const MAX_MODULE_DIRS: usize = 4_096;
         *total_dirs += 1;
         if *total_dirs > MAX_MODULE_DIRS {
@@ -128,81 +148,136 @@ impl Module {
                 entry_path.display()
             ));
         }
+        Ok(canonical)
+    }
 
-        // grab the entries in the directory
-        let paths = fs::read_dir(entry_path).map_err(|_| {
+    #[cfg(feature = "std")]
+    fn subdir_entry_point(dir: &Path) -> Option<PathBuf> {
+        let mod_path = dir.join(format!("{}.{}", MOD_ENTRY_POINT, EXTENSION));
+        if mod_path.is_file() {
+            return Some(mod_path);
+        }
+        let main_path = dir.join(format!("{}.{}", ENTRY_POINT, EXTENSION));
+        if main_path.is_file() {
+            return Some(main_path);
+        }
+        None
+    }
+
+    /// Scans a Rust 2018 companion directory (`src/net/` paired with
+    /// `src/net.kk`) for child modules without requiring `mod.kk`/`main.kk`.
+    #[cfg(feature = "std")]
+    fn scan_companion_children(
+        dir_path: &Path,
+        visited: &mut BTreeSet<PathBuf>,
+        total_dirs: &mut usize,
+    ) -> Result<Vec<Module>, String> {
+        let canonical = Self::enter_dir(dir_path, visited, total_dirs)?;
+        let res = Self::scan_children_entries(dir_path, visited, total_dirs, false);
+        visited.remove(&canonical);
+        res.map(|(_, children)| children)
+    }
+
+    #[cfg(feature = "std")]
+    fn scan_children_entries(
+        dir_path: &Path,
+        visited: &mut BTreeSet<PathBuf>,
+        total_dirs: &mut usize,
+        allow_entry_points: bool,
+    ) -> Result<(Option<(PathBuf, Arc<Source>)>, Vec<Module>), String> {
+        let paths = fs::read_dir(dir_path).map_err(|_| {
             format!(
                 "The path `{}` could not be read as a directory",
-                entry_path.display()
+                dir_path.display()
             )
         })?;
 
-        // incrementally build up the struct
-        let entry_point_name = format!("{}.{}", ENTRY_POINT, EXTENSION);
-        let mut entry: Option<Arc<Source>> = None;
-        let mut children = vec![];
+        let mut entry: Option<(PathBuf, Arc<Source>)> = None;
+        let mut file_children: BTreeMap<String, (PathBuf, Arc<Source>)> = BTreeMap::new();
+        let mut subdirs: BTreeMap<String, PathBuf> = BTreeMap::new();
 
-        for path in paths {
-            // get an actual entry
-            let path = path
+        for item in paths {
+            let path = item
                 .map_err(|_| {
                     format!(
                         "Err while scanning the module located at `{}`",
-                        entry_path.display()
+                        dir_path.display()
                     )
                 })?
                 .path();
 
-            // classify the entry
-            let is_source_file = path.extension().map(|x| x == EXTENSION).unwrap_or(false);
-            let is_entry_point = path.file_stem().map(|x| x == ENTRY_POINT).unwrap_or(false);
-
-            // grab the module at the given path
-            let module = if path.is_dir() {
-                if path.join(&entry_point_name).exists() {
-                    Module::new_from_dir_visited(&path, visited, total_dirs)?
-                } else {
-                    continue;
+            if path.is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    subdirs.insert(name.to_owned(), path);
                 }
-            } else if path.is_file() && is_source_file {
+            } else if path.is_file()
+                && path.extension().and_then(|x| x.to_str()) == Some(EXTENSION)
+            {
+                let Some(stem) = path.file_stem().and_then(|x| x.to_str()) else {
+                    continue;
+                };
                 let source = Source::path(&path)
                     .map_err(|_| format!("Could not read source file `{}`", path.display()))?;
-
-                if is_entry_point {
-                    if let Some(other_path) = entry {
+                if allow_entry_points && matches!(stem, ENTRY_POINT | MOD_ENTRY_POINT) {
+                    if let Some((ref other_path, _)) = entry {
                         return Err(format!(
                             "Two potential entry points (`{}` and `{}`) for a single module",
-                            other_path.path.display(),
+                            other_path.display(),
                             path.display(),
                         ));
-                    } else {
-                        entry = Some(source);
                     }
-                    continue;
+                    entry = Some((path, source));
                 } else {
-                    Module {
-                        source,
-                        children: Vec::new(),
-                        name_override: None,
-                    }
+                    file_children.insert(stem.to_owned(), (path, source));
                 }
-            } else {
-                continue;
-            };
-
-            // append the module to the list of child modules
-            children.push(module);
+            }
         }
 
-        visited.remove(&canonical);
+        let children = Self::resolve_child_modules(file_children, subdirs, visited, total_dirs)?;
+        Ok((entry, children))
+    }
 
-        let source = entry.ok_or_else(|| {
-            format!(
-                "No entry point (e.g. `{}`) in the directory for the module `{}`",
-                entry_point_name,
-                entry_path.display()
-            )
-        })?;
+    #[cfg(feature = "std")]
+    fn resolve_child_modules(
+        file_children: BTreeMap<String, (PathBuf, Arc<Source>)>,
+        mut subdirs: BTreeMap<String, PathBuf>,
+        visited: &mut BTreeSet<PathBuf>,
+        total_dirs: &mut usize,
+    ) -> Result<Vec<Module>, String> {
+        let mut children = vec![];
+
+        for (name, (file_path, source)) in file_children {
+            if let Some(sub_dir) = subdirs.remove(&name) {
+                if let Some(dup_entry) = Self::subdir_entry_point(&sub_dir) {
+                    return Err(format!(
+                        "Duplicate child module `{}` (found both `{}` and `{}`)",
+                        name,
+                        file_path.display(),
+                        dup_entry.display(),
+                    ));
+                }
+                let nested = Self::scan_companion_children(&sub_dir, visited, total_dirs)?;
+                children.push(Module {
+                    source,
+                    children: nested,
+                    name_override: None,
+                });
+            } else {
+                children.push(Module {
+                    source,
+                    children: Vec::new(),
+                    name_override: None,
+                });
+            }
+        }
+
+        for (_name, sub_dir) in subdirs {
+            if Self::subdir_entry_point(&sub_dir).is_some() {
+                children.push(Self::new_from_dir_visited(
+                    &sub_dir, false, false, visited, total_dirs,
+                )?);
+            }
+        }
 
         children.sort_by(|a, b| a.name().cmp(&b.name()));
         for pair in children.windows(2) {
@@ -217,11 +292,141 @@ impl Module {
                 }
             }
         }
-        Ok(Module {
-            source,
-            children,
-            name_override: None,
-        })
+        Ok(children)
+    }
+
+    #[cfg(feature = "std")]
+    fn new_from_dir_visited(
+        entry_path: &Path,
+        is_package_root: bool,
+        prefer_lib: bool,
+        visited: &mut BTreeSet<PathBuf>,
+        total_dirs: &mut usize,
+    ) -> Result<Module, String> {
+        let canonical = Self::enter_dir(entry_path, visited, total_dirs)?;
+
+        let result = if is_package_root {
+            let paths = fs::read_dir(entry_path).map_err(|_| {
+                format!(
+                    "The path `{}` could not be read as a directory",
+                    entry_path.display()
+                )
+            })?;
+
+            let mut main_entry: Option<(PathBuf, Arc<Source>)> = None;
+            let mut lib_entry: Option<(PathBuf, Arc<Source>)> = None;
+            let mut file_children: BTreeMap<String, (PathBuf, Arc<Source>)> = BTreeMap::new();
+            let mut subdirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+
+            for item in paths {
+                let path = item
+                    .map_err(|_| {
+                        format!(
+                            "Err while scanning the module located at `{}`",
+                            entry_path.display()
+                        )
+                    })?
+                    .path();
+
+                if path.is_dir() {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        subdirs.insert(name.to_owned(), path);
+                    }
+                } else if path.is_file()
+                    && path.extension().and_then(|x| x.to_str()) == Some(EXTENSION)
+                {
+                    let Some(stem) = path.file_stem().and_then(|x| x.to_str()) else {
+                        continue;
+                    };
+                    let source = Source::path(&path)
+                        .map_err(|_| format!("Could not read source file `{}`", path.display()))?;
+                    if stem == ENTRY_POINT {
+                        main_entry = Some((path, source));
+                    } else if stem == LIB_ENTRY_POINT {
+                        lib_entry = Some((path, source));
+                    } else {
+                        file_children.insert(stem.to_owned(), (path, source));
+                    }
+                }
+            }
+
+            let source = if prefer_lib {
+                if let Some((_, src)) = lib_entry {
+                    src
+                } else if let Some((_, src)) = main_entry {
+                    src
+                } else {
+                    return Err(format!(
+                        "No entry point (e.g. `{}.{}` or `{}.{}`) in the directory for the module `{}`",
+                        LIB_ENTRY_POINT,
+                        EXTENSION,
+                        ENTRY_POINT,
+                        EXTENSION,
+                        entry_path.display()
+                    ));
+                }
+            } else if let Some((_, src)) = main_entry {
+                if let Some((lib_path, lib_src)) = lib_entry {
+                    file_children.insert(LIB_ENTRY_POINT.to_owned(), (lib_path, lib_src));
+                }
+                src
+            } else if let Some((_, src)) = lib_entry {
+                src
+            } else {
+                return Err(format!(
+                    "No entry point (e.g. `{}.{}` or `{}.{}`) in the directory for the module `{}`",
+                    ENTRY_POINT,
+                    EXTENSION,
+                    LIB_ENTRY_POINT,
+                    EXTENSION,
+                    entry_path.display()
+                ));
+            };
+
+            let mut children =
+                Self::resolve_child_modules(file_children, subdirs, visited, total_dirs)?;
+            // If `lib.kk` was mounted as a sibling of `main.kk`, give it the
+            // explicit import name `"lib"` rather than deriving the parent dir name.
+            for child in &mut children {
+                if child.name_override.is_none()
+                    && child
+                        .source
+                        .path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        == Some(LIB_ENTRY_POINT)
+                {
+                    child.name_override = Some(LIB_ENTRY_POINT.to_owned());
+                }
+            }
+            children.sort_by(|a, b| a.name().cmp(&b.name()));
+            Ok(Module {
+                source,
+                children,
+                name_override: None,
+            })
+        } else {
+            let (entry, children) =
+                Self::scan_children_entries(entry_path, visited, total_dirs, true)?;
+            let (_, source) = entry.ok_or_else(|| {
+                format!(
+                    "No entry point (e.g. `{}.{}` or `{}.{}`) in the directory for the module `{}`",
+                    MOD_ENTRY_POINT,
+                    EXTENSION,
+                    ENTRY_POINT,
+                    EXTENSION,
+                    entry_path.display()
+                )
+            })?;
+            Ok(Module {
+                source,
+                children,
+                name_override: None,
+            })
+        };
+
+        visited.remove(&canonical);
+        result
     }
 }
 
@@ -249,6 +454,62 @@ mod tests {
             "unexpected error: {}",
             err
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn supports_lib_kk_rust_2018_submodules_and_mod_kk() {
+        let base = std::env::temp_dir().join(format!(
+            "kk-mod-rust2018-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("net")).unwrap();
+        fs::create_dir_all(base.join("auth")).unwrap();
+        fs::write(base.join("lib.kk"), "@pub use net\n").unwrap();
+        fs::write(base.join("main.kk"), "use lib\n1\n").unwrap();
+        fs::write(base.join("net.kk"), "@pub use http\n").unwrap();
+        fs::write(base.join("net").join("http.kk"), "@pub { get }\nget = x -> x\n").unwrap();
+        fs::write(base.join("auth").join("mod.kk"), "@pub { check }\ncheck = x -> x\n").unwrap();
+
+        // `prefer_lib = true` picks `lib.kk` and ignores `main.kk`.
+        let lib_mod = Module::new_package_from_dir(&base, true).unwrap();
+        assert!(lib_mod.source().path_display().ends_with("lib.kk"));
+        let child_names: Vec<String> = lib_mod
+            .children()
+            .iter()
+            .filter_map(|c| c.name())
+            .collect();
+        assert_eq!(child_names, vec!["auth", "net"]);
+        let net_mod = lib_mod
+            .children()
+            .iter()
+            .find(|c| c.name().as_deref() == Some("net"))
+            .unwrap();
+        assert!(net_mod.source().path_display().ends_with("net.kk"));
+        let net_children: Vec<String> = net_mod
+            .children()
+            .iter()
+            .filter_map(|c| c.name())
+            .collect();
+        assert_eq!(net_children, vec!["http"]);
+
+        // `prefer_lib = false` picks `main.kk` and exposes `lib.kk` as sibling `lib`.
+        let bin_mod = Module::new_package_from_dir(&base, false).unwrap();
+        assert!(bin_mod.source().path_display().ends_with("main.kk"));
+        let bin_children: Vec<String> = bin_mod
+            .children()
+            .iter()
+            .filter_map(|c| c.name())
+            .collect();
+        assert_eq!(bin_children, vec!["auth", "lib", "net"]);
+
+        // Collision: `net.kk` + `net/mod.kk` must be rejected.
+        fs::write(base.join("net").join("mod.kk"), "42\n").unwrap();
+        let err = Module::new_package_from_dir(&base, true)
+            .expect_err("net.kk + net/mod.kk must collide");
+        assert!(err.contains("Duplicate child module `net`"), "err: {}", err);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -818,18 +818,18 @@ fn multi_file_module_tree_loading_and_cycle_detection() {
     // `a.kk` depends at top-level on `b.kk` even though `a` < `b` alphabetically.
     fs::write(
         src_dir.join("a.kk"),
-        "use b.{base}\ncomputed = base * 2\n",
+        "@pub { computed }\nuse b.{base}\ncomputed = base * 2\n",
     )
     .unwrap();
-    fs::write(src_dir.join("b.kk"), "base = 21\n").unwrap();
+    fs::write(src_dir.join("b.kk"), "@pub { base }\nbase = 21\n").unwrap();
     fs::write(
         geom_dir.join("constants.kk"),
-        "pi = 3\n",
+        "@pub { pi }\npi = 3\n",
     )
     .unwrap();
     fs::write(
         geom_dir.join("main.kk"),
-        "use constants.{pi}\nuse a.{computed}\narea = r -> pi * r * r\nfrom_a = computed\n",
+        "@pub { area, from_a }\n@pub use constants\nuse constants.{pi}\nuse a.{computed}\narea = r -> pi * r * r\nfrom_a = computed\n",
     )
     .unwrap();
     fs::write(
@@ -860,8 +860,8 @@ use geom.constants.{..}
     // Runtime Trace inside a child file preserves the child file's path
     let boom_root = root.join("boom_pkg");
     fs::create_dir_all(&boom_root).unwrap();
-    fs::write(boom_root.join("boom.kk"), "fail = () -> 1 / 0\n").unwrap();
-    fs::write(boom_root.join("main.kk"), "boom.fail ()\n").unwrap();
+    fs::write(boom_root.join("boom.kk"), "@pub { fail }\nfail = () -> 1 / 0\n").unwrap();
+    fs::write(boom_root.join("main.kk"), "use boom\nboom.fail ()\n").unwrap();
     let boom_mod = Module::new_from_dir(&boom_root).unwrap();
     let boom_err = run(compile_module(&boom_mod).unwrap()).expect_err("must raise Trace");
     assert!(
@@ -873,9 +873,9 @@ use geom.constants.{..}
     // Circular top-level `use` imports are rejected cleanly at compile time
     let cyc_root = root.join("cyc_pkg");
     fs::create_dir_all(&cyc_root).unwrap();
-    fs::write(cyc_root.join("x.kk"), "use y.{b}\na = b + 1\n").unwrap();
-    fs::write(cyc_root.join("y.kk"), "use x.{a}\nb = a + 1\n").unwrap();
-    fs::write(cyc_root.join("main.kk"), "x.a\n").unwrap();
+    fs::write(cyc_root.join("x.kk"), "@pub { a }\nuse y.{b}\na = b + 1\n").unwrap();
+    fs::write(cyc_root.join("y.kk"), "@pub { b }\nuse x.{a}\nb = a + 1\n").unwrap();
+    fs::write(cyc_root.join("main.kk"), "use x\nx.a\n").unwrap();
     let cyc_mod = Module::new_from_dir(&cyc_root).unwrap();
     let cyc_err = compile_module(&cyc_mod).expect_err("circular imports must fail");
     assert!(
@@ -1311,6 +1311,7 @@ end
     let ctrl_mod = Module::from_parts(
         Source::new(
             r#"
+@pub { when, or-else }
 macro when = [cond, body] -> Form [
     Iden "if", cond, Iden "then", body, Iden "else", Lit (),
 ]
@@ -1325,6 +1326,7 @@ macro or-else = [a, b] -> Form [
     let logic_mod = Module::from_parts(
         Source::new(
             r#"
+@pub { add-ten, bump-if }
 use ctrl.{when, or-else}
 
 macro add-ten = [expr] -> Form [expr, Op "+", Lit 10]
@@ -1554,6 +1556,7 @@ end
     let utils_mod = Module::from_parts(
         Source::new(
             r#"
+@pub { double-it, wrap-double }
 double-it = x -> x * 2
 macro wrap-double = [v] -> quote do double-it ($v) + 2 end
 "#,

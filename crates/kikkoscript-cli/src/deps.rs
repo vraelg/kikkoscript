@@ -221,6 +221,7 @@ pub fn resolve_package_module(
         root,
         root,
         manifest,
+        false,
         allow_fetch,
         &mut visited,
         &mut lock,
@@ -295,11 +296,12 @@ fn load_module_recursive(
     workspace_root: &Path,
     pkg_root: &Path,
     manifest: &Manifest,
+    is_dependency: bool,
     allow_fetch: bool,
     visited: &mut BTreeSet<PathBuf>,
     lock: &mut Lockfile,
 ) -> Result<Module, String> {
-    let base = Module::new_from_dir(&pkg_root.join(SOURCE))?;
+    let base = Module::new_package_from_dir(&pkg_root.join(SOURCE), is_dependency)?;
     if manifest.dependencies.is_empty() {
         return Ok(base);
     }
@@ -379,6 +381,7 @@ fn load_module_recursive(
             workspace_root,
             &dep_dir,
             &dep_manifest,
+            true,
             allow_fetch,
             visited,
             lock,
@@ -610,7 +613,11 @@ mod tests {
             "[package]\nname = \"math-lib\"\nversion = \"0.2.0\"\n",
         )
         .unwrap();
-        fs::write(lib_dir.join("src/main.kk"), "triple = x -> x * 3\n").unwrap();
+        fs::write(
+            lib_dir.join("src/lib.kk"),
+            "@pub { triple }\nsecret-factor = 3\ntriple = x -> x * secret-factor\n",
+        )
+        .unwrap();
 
         fs::write(
             app_dir.join("Umibudo.toml"),
@@ -636,7 +643,11 @@ mod tests {
         assert_eq!(run_closure(closure).unwrap(), Data::Integer(42));
 
         // Tampering with the dependency after locking triggers a checksum mismatch.
-        fs::write(lib_dir.join("src/main.kk"), "triple = x -> x * 4\n").unwrap();
+        fs::write(
+            lib_dir.join("src/lib.kk"),
+            "@pub { triple }\ntriple = x -> x * 4\n",
+        )
+        .unwrap();
         let err = load_package_module(root, &manifest, false)
             .expect_err("tampered locked dependency must fail checksum check");
         assert!(err.contains("checksum mismatch"), "unexpected error: {}", err);
@@ -659,8 +670,8 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            remote_dir.join("src/main.kk"),
-            "greet = who -> \"hello, ${who}\"\n",
+            remote_dir.join("src/lib.kk"),
+            "@pub { greet }\ngreet = who -> \"hello, ${who}\"\n",
         )
         .unwrap();
 

@@ -272,17 +272,21 @@ pub struct ImplDecl<T, S> {
 /// What bindings a `use` import brings into the current lexical scope.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UseItems<S> {
+    /// `use path` or `use path as alias` — bind the target module directly.
+    Whole(Spanned<S>),
     /// `use path.{..}` — import every exported binding of a statically known module.
     Wildcard,
-    /// `use path.{a, b: alias}` or `use path.a` — import specific fields
+    /// `use path.{a, b as alias}` or `use path.a` — import specific fields
     /// `(source_field_name, local_binding_symbol)`.
     Named(Vec<(String, Spanned<S>)>),
 }
 
-/// A module/record import declaration such as `use math.{pi, square: sq}`,
-/// `use math.square`, or `use math.{..}`.
+/// A module/record import declaration such as `use db`, `use db as database`,
+/// `use math.{pi, square as sq}`, `use math.square`, `use math.{..}`, or
+/// `@pub use db.{ fetch-user, User }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UseImport<S> {
+    pub is_pub: bool,
     pub root_name: String,
     pub root: Spanned<S>,
     pub path: Vec<Spanned<String>>,
@@ -330,8 +334,16 @@ pub enum Base<T, S> {
     /// Declared nominal record update (`Server-Cfg { ..base, port = 443 }`).
     NominalRecordUpdate(String, Box<T>, Vec<(String, T)>),
     Field(Box<T>, String),
-    Module(Box<T>),
-    Use(UseImport<S>),
+    /// `mod do ... end` (`private_by_default = false`) or a compiled file module
+    /// (`private_by_default = true`, exporting only items declared via `@pub`).
+    Module(Box<T>, bool),
+    Use(Box<UseImport<S>>),
+    /// Explicit module export directive: `@pub { Name, local as exported, ... }`.
+    Pub(Box<Vec<(Spanned<String>, Spanned<String>)>>),
+    /// Lowered compile-time type/record/opaque/contract import emitted by `Hoister`
+    /// for `use m.{ User, Conn-Token as Token }` so `Unifier` brings exported types
+    /// into scope with zero runtime cost.
+    TypeUse(Box<(T, Vec<(String, String)>)>),
 
     Block(Vec<T>),
     Call(Box<T>, Box<T>), // fun, arg
@@ -419,7 +431,11 @@ impl<T, S> Base<T, S> {
     }
 
     pub fn module(module: T) -> Self {
-        Base::Module(Box::new(module))
+        Base::Module(Box::new(module), false)
+    }
+
+    pub fn file_module(module: T) -> Self {
+        Base::Module(Box::new(module), true)
     }
 
     pub fn field(record: T, name: String) -> Self {
@@ -1229,6 +1245,10 @@ pub struct ScopedModule<T> {
     pub body: Box<T>,
     pub scope: Scope,
     pub exports: Vec<(String, UniqueSymbol)>,
+    /// Exported type/record/opaque/contract declarations `(exported_name, local_name)`.
+    /// `Some` when `@pub` encapsulation is active (file modules or inline `mod`
+    /// blocks using `@pub`); `None` for legacy inline `mod do ... end` blocks.
+    pub type_exports: Option<Box<Vec<(String, String)>>>,
 }
 
 /// How a hoisted `handle` arm matches a raised effect, condition, or warning.

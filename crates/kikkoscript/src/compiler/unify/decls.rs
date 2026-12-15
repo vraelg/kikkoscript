@@ -1191,7 +1191,9 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
-            | Base::Use(_) => {}
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
             Base::TypeDecl(td) => match &td.body {
                 TypeDeclBody::Contract { predicate, .. } => {
                     collect_sst_refs(predicate, refs);
@@ -1228,7 +1230,7 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
                 }
             }
             Base::Field(r, _)
-            | Base::Module(r)
+            | Base::Module(r, _)
             | Base::UnaryOp(_, r)
             | Base::TypeAscribe(r, _)
             | Base::Raise(r)

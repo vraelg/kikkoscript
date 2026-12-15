@@ -1233,21 +1233,142 @@ impl Parser {
         ))
     }
 
-    /// Parses `use` module/record imports:
+    /// Parses `@pub { Name, local as exported, ... }` or `@pub use ...`.
+    pub(super) fn parse_pub(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        trees_idx: &mut usize,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let at_span = trees[*trees_idx].span.clone();
+        let pub_span = trees[*trees_idx + 1].span.clone();
+        let head_span = Span::combine(&at_span, &pub_span);
+        *trees_idx += 2;
+
+        if *trees_idx >= trees.len() {
+            return Err(Syntax::error(
+                "Expected `{ Name, ... }` or `use ...` after `@pub`",
+                &head_span,
+            ));
+        }
+
+        if matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "use") {
+            let mut parsed = self.parse_use(trees, trees_idx, true)?;
+            parsed.span = Span::combine(&head_span, &parsed.span);
+            return Ok(parsed);
+        }
+
+        if let TokenTree::Brace(lines) = &trees[*trees_idx].item {
+            let brace_span = trees[*trees_idx].span.clone();
+            *trees_idx += 1;
+            let entries = self.parse_pub_block(lines, &brace_span)?;
+            return Ok(Spanned::new(
+                AST::Base(Base::Pub(Box::new(entries))),
+                Span::combine(&head_span, &brace_span),
+            ));
+        }
+
+        Err(Syntax::error(
+            "Use `@pub { Name, ... }` or `@pub use ...` to declare module exports (do not attach `@pub` directly to a declaration)",
+            &Span::combine(&head_span, &trees[*trees_idx].span),
+        ))
+    }
+
+    fn parse_pub_block(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        block_span: &Span,
+    ) -> Result<Vec<(Spanned<String>, Spanned<String>)>, Syntax> {
+        let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
+        for line in lines {
+            let tokens = &line.item;
+            let mut start = 0;
+            for (idx, tok) in tokens.iter().enumerate() {
+                if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                    if idx > start {
+                        entries.push(&tokens[start..idx]);
+                    }
+                    start = idx + 1;
+                }
+            }
+            if start < tokens.len() {
+                entries.push(&tokens[start..]);
+            }
+        }
+
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                [tok] => {
+                    let name = match &tok.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!("Expected an export name in `@pub {{ ... }}`, found {}", other),
+                                &tok.span,
+                            ))
+                        }
+                    };
+                    out.push((
+                        Spanned::new(name.clone(), tok.span.clone()),
+                        Spanned::new(name, tok.span.clone()),
+                    ));
+                }
+                [local_tok, as_tok, exp_tok]
+                    if matches!(&as_tok.item, TokenTree::Iden(kw) if kw == "as") =>
+                {
+                    let local_name = match &local_tok.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!("Expected a local name before `as` in `@pub {{ ... }}`, found {}", other),
+                                &local_tok.span,
+                            ))
+                        }
+                    };
+                    let exp_name = match &exp_tok.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!("Expected an exported alias after `as` in `@pub {{ ... }}`, found {}", other),
+                                &exp_tok.span,
+                            ))
+                        }
+                    };
+                    out.push((
+                        Spanned::new(local_name, local_tok.span.clone()),
+                        Spanned::new(exp_name, exp_tok.span.clone()),
+                    ));
+                }
+                _ => {
+                    let span = Spanned::build(entry).unwrap_or_else(|| block_span.clone());
+                    return Err(Syntax::error(
+                        "Invalid `@pub` export entry; expected `name` or `local as exported`",
+                        &span,
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parses `use` (and `@pub use`) module/record imports:
+    /// - `use db` / `use db as database`
+    /// - `use net.http` / `use net.http as web`
     /// - `use math.square`
-    /// - `use outer.inner.{pi, square: sq}`
+    /// - `use outer.inner.{pi, square as sq}`
     /// - `use math.{..}`
     pub(super) fn parse_use(
         &mut self,
         trees: &[Spanned<TokenTree>],
         trees_idx: &mut usize,
+        is_pub: bool,
     ) -> Result<Spanned<AST>, Syntax> {
         let kw_span = trees[*trees_idx].span.clone();
         *trees_idx += 1;
 
         if *trees_idx >= trees.len() {
             return Err(Syntax::error(
-                "Expected a module path after `use` (e.g. `use math.{pi, square}`)",
+                "Expected a module path after `use` (e.g. `use db` or `use math.{pi, square}`)",
                 &kw_span,
             ));
         }
@@ -1309,25 +1430,61 @@ impl Parser {
             }
         }
 
+        // Optional trailing `as <alias>` for `use db as database` or `use net.http as web`.
+        let trailing_alias = if block_items.is_none()
+            && *trees_idx < trees.len()
+            && matches!(&trees[*trees_idx].item, TokenTree::Iden(kw) if kw == "as")
+        {
+            let as_span = trees[*trees_idx].span.clone();
+            *trees_idx += 1;
+            if *trees_idx >= trees.len() {
+                return Err(Syntax::error(
+                    "Expected an alias identifier after `as` in `use` import",
+                    &as_span,
+                ));
+            }
+            let alias_tok = &trees[*trees_idx];
+            let alias_name = match &alias_tok.item {
+                TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                other => {
+                    return Err(Syntax::error(
+                        &format!("Expected an alias identifier after `as`, found {}", other),
+                        &alias_tok.span,
+                    ))
+                }
+            };
+            last_span = alias_tok.span.clone();
+            *trees_idx += 1;
+            let alias_sym = self.intern_symbol(&alias_name);
+            Some(Spanned::new(alias_sym, alias_tok.span.clone()))
+        } else {
+            None
+        };
+
         let items = if let Some(items) = block_items {
             items
         } else if let Some(leaf) = path.pop() {
-            let local_sym = self.intern_symbol(&leaf.item);
-            UseItems::Named(vec![(leaf.item, Spanned::new(local_sym, leaf.span))])
+            let local_sym = match trailing_alias {
+                Some(alias) => alias,
+                None => Spanned::new(self.intern_symbol(&leaf.item), leaf.span),
+            };
+            UseItems::Named(vec![(leaf.item, local_sym)])
         } else {
-            return Err(Syntax::error(
-                "Expected `.item` or `.{ ... }` in `use` import (e.g. `use math.{..}`)",
-                &Span::combine(&kw_span, &last_span),
-            ));
+            let local_sym = match trailing_alias {
+                Some(alias) => alias,
+                None => root.clone(),
+            };
+            UseItems::Whole(local_sym)
         };
 
         Ok(Spanned::new(
-            AST::Base(Base::Use(UseImport {
+            AST::Base(Base::Use(Box::new(UseImport {
+                is_pub,
                 root_name,
                 root,
                 path,
                 items,
-            })),
+            }))),
             Span::combine(&kw_span, &last_span),
         ))
     }

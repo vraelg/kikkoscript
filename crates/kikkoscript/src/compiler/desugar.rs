@@ -156,8 +156,15 @@ impl Desugarer {
                     .collect::<Result<Vec<_>, Syntax>>()?,
             ),
             Base::Field(rec, name) => Base::field(self.walk(*rec)?, name),
-            Base::Module(m) => Base::module(self.walk(*m)?),
+            Base::Module(m, private_by_default) => {
+                Base::Module(Box::new(self.walk(*m)?), private_by_default)
+            }
             Base::Use(spec) => Base::Use(spec),
+            Base::Pub(entries) => Base::Pub(entries),
+            Base::TypeUse(tu) => {
+                let (module_expr, imports) = *tu;
+                Base::TypeUse(Box::new((self.walk(module_expr)?, imports)))
+            }
             Base::Block(b) => Base::Block(
                 b.into_iter()
                     .map(|x| self.walk(x))

@@ -819,3 +819,254 @@ end
         );
     }
 }
+
+#[test]
+fn v2_1_phase3_strict_pub_modules_and_zero_ambient_siblings() {
+    use kikkoscript::{
+        compile_module_with_prelude_checked, format_source, run, Module,
+    };
+    use std::fs;
+    use std::path::PathBuf;
+
+    // 1. Build a Rust-native package on disk with `src/lib.kk`, `src/main.kk`,
+    //    Rust 2018 `src/net.kk` + `src/net/{http,tls}.kk`, and `src/db.kk`.
+    let base = std::env::temp_dir().join(format!(
+        "kk-v21-phase3-modules-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    fs::create_dir_all(src.join("net")).unwrap();
+
+    fs::write(
+        src.join("config.kk"),
+        "@pub { base-url }\nbase-url = \"https://api.local\"\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("net/tls.kk"),
+        "@pub { wrap }\nwrap = s -> \"tls:\" + s\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("net/http.kk"),
+        r#"
+@pub { get }
+use config.{ base-url }
+use tls.{ wrap }
+get = path -> wrap (base-url + path)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("net.kk"),
+        r#"
+@pub use http
+use tls
+internal-net-tag = tls.wrap "hidden"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("db.kk"),
+        r#"
+@pub {
+    User,
+    Conn-Token,
+    Db-Query,
+    make-token,
+    read-token,
+    fetch-user,
+    default-ms as timeout-ms,
+    double-it,
+    with-double,
+}
+
+record Internal-Row = { raw :: Int }
+record User = { id :: Int, name :: String }
+opaque record Conn-Token = { secret :: String }
+effect Db-Query
+
+connect-raw = id -> Internal-Row { raw = id }
+default-ms = 5000
+make-token = s -> Conn-Token { secret = s }
+read-token = Conn-Token { secret } -> secret
+double-it = n -> n * 2
+macro private-mac = [x] -> quote do $x + 100 end
+macro with-double = [x] -> quote do double-it ($x) + 1 end
+
+fetch-user = id -> do
+    row = connect-raw id
+    prefix = Db-Query row.raw
+    User { id = row.raw, name = prefix }
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("script-only.kk"),
+        "private-num = 99\nprivate-num + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("lib.kk"),
+        r#"
+@pub use net
+@pub use net.http as web
+@pub use db.{ fetch-user, User, Conn-Token, Db-Query, make-token, read-token, timeout-ms, double-it, with-double }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.kk"),
+        r#"
+use lib.{ web, fetch-user, User, Db-Query, make-token, read-token, timeout-ms, with-double }
+
+user = do
+    on-effect k do
+        | Db-Query n -> k.resume ("u#" + to-string n)
+    end
+    fetch-user 7
+end
+
+u2 = User { id = 8, name = "ada" }
+tok = make-token "xyz"
+doubled = with-double 20
+(
+    web.get "/health",
+    user.name,
+    u2.id,
+    read-token tok,
+    timeout-ms,
+    doubled,
+)
+"#,
+    )
+    .unwrap();
+
+    // Run package binary entrypoint (`src/main.kk`).
+    let bin_mod = Module::new_package_from_dir(&src, false).expect("load package bin");
+    let (cl, _ty) = compile_module_with_prelude_checked(&bin_mod)
+        .expect("v2.1 @pub package must typecheck and compile");
+    assert_eq!(
+        run(cl).unwrap(),
+        Data::tuple(vec![
+            Data::string("tls:https://api.local/health"),
+            Data::string("u#7"),
+            Data::Integer(8),
+            Data::string("xyz"),
+            Data::Integer(5000),
+            Data::Integer(41),
+        ])
+    );
+
+    // 2. External consumer mounting `src/lib.kk` as dependency `mylib`:
+    //    sees ONLY `lib.kk`'s `@pub` exports, never internal `config`, `db`, or `net.tls`.
+    let dep_mod = Module::new_package_from_dir(&src, true)
+        .expect("load package lib")
+        .with_name("mylib");
+    let consumer_ok = Module::from_parts(
+        Source::new(
+            r#"
+use mylib as m
+use mylib.{ web, timeout-ms }
+(m.timeout-ms, web.get "/ok", timeout-ms)
+"#,
+            &PathBuf::from("app/src/main.kk"),
+        ),
+        vec![dep_mod.clone()],
+    );
+    let (dep_cl, _) = compile_module_with_prelude_checked(&consumer_ok)
+        .expect("external consumer must import @pub exports from lib.kk");
+    assert_eq!(
+        run(dep_cl).unwrap(),
+        Data::tuple(vec![
+            Data::Integer(5000),
+            Data::string("tls:https://api.local/ok"),
+            Data::Integer(5000),
+        ])
+    );
+
+    // 3. Negative encapsulation & zero-ambient-sibling checks.
+    let private_cases = [
+        // Ambient sibling access without `use mylib` must fail.
+        "mylib.timeout-ms\n",
+        // Selective import `use mylib.{ timeout-ms }` must NOT leak `mylib`.
+        "use mylib.{ timeout-ms }\nmylib.web.get \"/x\"\n",
+        // Internal `config` module of `mylib` must NOT be exposed.
+        "use mylib.config\n1\n",
+        // Private `tls` submodule inside `net` must NOT be exposed.
+        "use mylib.net.tls\n1\n",
+        // Private helper `connect-raw` inside `db` must NOT be exported.
+        "use mylib.{ connect-raw }\n1\n",
+        // Private `Internal-Row` record must NOT leak into outer type scope.
+        "use mylib.{ User }\nInternal-Row { raw = 1 }\n",
+        // Sealed opaque record `Conn-Token` cannot be constructed outside `db.kk`.
+        "use mylib.{ Conn-Token }\nConn-Token { secret = \"forged\" }\n",
+    ];
+    for bad_main in private_cases {
+        let bad_pkg = Module::from_parts(
+            Source::new(bad_main, &PathBuf::from("app/src/main.kk")),
+            vec![dep_mod.clone()],
+        );
+        assert!(
+            compile_module_with_prelude_checked(&bad_pkg).is_err(),
+            "encapsulation violation must be rejected:\n{}",
+            bad_main
+        );
+    }
+
+    // 4. File without `@pub` exports nothing, private macros are hidden,
+    //    and renamed exports hide their unaliased internal name.
+    let db_only = Module::from_parts(
+        Source::path(&src.join("db.kk")).unwrap(),
+        vec![],
+    );
+    let script_only = Module::from_parts(
+        Source::path(&src.join("script-only.kk")).unwrap(),
+        vec![],
+    );
+    for bad in [
+        "use script-only.{ private-num }\nprivate-num\n",
+        "use db.{ default-ms }\ndefault-ms\n",
+        "use db.{ connect-raw }\nconnect-raw 1\n",
+        "use db.{ private-mac }\nprivate-mac 1\n",
+        "db.timeout-ms\n",
+    ] {
+        let pkg = Module::from_parts(
+            Source::new(bad, &PathBuf::from("src/main.kk")),
+            vec![db_only.clone(), script_only.clone()],
+        );
+        assert!(
+            compile_module_with_prelude_checked(&pkg).is_err(),
+            "private / unexported item must be rejected:\n{}",
+            bad
+        );
+    }
+
+    // 5. Invalid `@pub` and bare `pub` syntax diagnostics.
+    for bad in [
+        "pub x = 1\nx\n",
+        "pub record Foo = { x :: Int }\n1\n",
+        "pub use db\n1\n",
+        "@pub x = 1\nx\n",
+        "@pub { ghost }\nx = 1\nx\n",
+        "@pub { a, b as a }\na = 1\nb = 2\na\n",
+    ] {
+        assert!(
+            kikkoscript::compile_with_prelude_checked(Source::source(bad)).is_err(),
+            "invalid `@pub` / bare `pub` syntax must be rejected:\n{}",
+            bad
+        );
+    }
+
+    // 6. Formatter preserves `@pub { ... }` and `@pub use ...` idempotently.
+    let fmt_src = "@pub { User, default-ms as timeout-ms }\n@pub use net.http as web\nx = 1\n";
+    let fmt1 = format_source(fmt_src).expect("format @pub");
+    let fmt2 = format_source(&fmt1).expect("reformat @pub");
+    assert_eq!(fmt1, fmt2);
+    assert!(fmt1.contains("@pub { User, default-ms as timeout-ms }"), "got:\n{}", fmt1);
+    assert!(fmt1.contains("@pub use net.http as web"), "got:\n{}", fmt1);
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -902,7 +902,7 @@ end)
     // Multi-file package with prelude: both child modules and main get prelude.
     let util = Module::from_parts(
         Source::new(
-            "sum-evens = xs -> xs |> filter (x -> x % 2 == 0) |> reduce (a b -> a + b) 0\n",
+            "@pub { sum-evens }\nsum-evens = xs -> xs |> filter (x -> x % 2 == 0) |> reduce (a b -> a + b) 0\n",
             &PathBuf::from("src/util.kk"),
         ),
         vec![],

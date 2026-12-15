@@ -30,12 +30,14 @@ use crate::{
 // integer 2. Build up a table of which symbols are
 // accessible in what scopes.
 
-/// Compile-time export layout of a statically known `mod { ... }` binding,
-/// enabling wildcard imports (`use math.{..}`, `use outer.inner.{..}`) and
-/// re-exported submodules while preserving 100% static lexical scoping.
+/// Compile-time export layout of a statically known `mod do ... end` or file
+/// module binding, enabling wildcard imports (`use math.{..}`), type-only
+/// imports (`use db.{ User }`), and re-exported submodules with 100% static
+/// lexical scoping.
 #[derive(Debug, Clone)]
 struct ModuleShape {
     exports: Vec<(String, SharedSymbol, Option<ModuleShape>)>,
+    type_exports: BTreeSet<String>,
 }
 
 impl ModuleShape {
@@ -45,6 +47,26 @@ impl ModuleShape {
             .find(|(field, _, _)| field == name)
             .and_then(|(_, _, sub)| sub.clone())
     }
+
+    fn has_runtime_export(&self, name: &str) -> bool {
+        self.exports.iter().any(|(field, _, _)| field == name)
+    }
+
+    fn has_type_export(&self, name: &str) -> bool {
+        self.type_exports.contains(name)
+    }
+}
+
+/// Per-module export tracking for `@pub { ... }` and `@pub use ...`.
+#[derive(Debug, Clone, Default)]
+struct ModulePubContext {
+    scope_depth: usize,
+    has_pub: bool,
+    pub_entries: Vec<(Spanned<String>, Spanned<String>)>,
+    declared_types: BTreeSet<String>,
+    imported_types: HashMap<String, String>,
+    contract_fields: HashMap<String, (String, UniqueSymbol)>,
+    impl_dicts: Vec<(String, UniqueSymbol)>,
 }
 
 /// Metadata produced alongside a hoisted [`SST`] for downstream static
@@ -72,10 +94,15 @@ pub struct Hoister {
     /// representation of symbol.
     symbol_table: SymbolTable,
     /// Reverse lookup from `SharedSymbol` to its original source name (used
-    /// for exporting named bindings from `mod { ... }` scopes).
+    /// for exporting named bindings from `mod do ... end` scopes).
     shared_names: HashMap<SharedSymbol, String>,
+    /// Forward lookup from source name to interned `SharedSymbol` (used to
+    /// resolve hidden `<name>#mod` sibling module bindings in `use` statements).
+    name_to_shared: HashMap<String, SharedSymbol>,
     /// Static export layouts of known module bindings (used for `use m.{..}`).
     module_shapes: HashMap<UniqueSymbol, ModuleShape>,
+    /// Active stack of module-level `@pub` contexts (root + nested modules).
+    module_pub_stack: Vec<ModulePubContext>,
     /// Bindings explicitly declared mutable via `mut pattern = expr`.
     mutable_symbols: HashSet<UniqueSymbol>,
     /// Keeps track of variables that were referenced before
@@ -87,12 +114,19 @@ impl Hoister {
     /// Creates a new hoister in a root scope.
     /// Note that the hoister will always have a root scope.
     fn new(symbols: HashMap<String, SharedSymbol>) -> Hoister {
+        let name_to_shared = symbols.clone();
         let shared_names = symbols.into_iter().map(|(k, v)| (v, k)).collect();
+        let root_pub = ModulePubContext {
+            scope_depth: 1,
+            ..ModulePubContext::default()
+        };
         Hoister {
             scopes: vec![Scope::new()],
             symbol_table: SymbolTable::new(),
             shared_names,
+            name_to_shared,
             module_shapes: HashMap::new(),
+            module_pub_stack: vec![root_pub],
             mutable_symbols: HashSet::new(),
             unresolved_hoists: HashMap::new(),
         }
@@ -122,6 +156,10 @@ impl Hoister {
 
         let sst = hoister.walk(tree)?;
         let scope = hoister.scopes.pop().unwrap();
+        let root_pub = hoister.module_pub_stack.pop().unwrap_or_default();
+        if root_pub.has_pub {
+            hoister.validate_module_pub_entries(&scope, &root_pub)?;
+        }
 
         if !hoister.unresolved_hoists.is_empty() {
             let num_unresolved = hoister.unresolved_hoists.len();
@@ -192,9 +230,17 @@ impl Hoister {
         symbols: HashMap<String, SharedSymbol>,
     ) -> Result<(Spanned<SST>, HoistMeta), Syntax> {
         for (name, shared) in symbols {
+            self.name_to_shared.entry(name.clone()).or_insert(shared);
             self.shared_names.entry(shared).or_insert(name);
         }
         let sst = self.walk(tree)?;
+        if let Some(root_pub) = self.module_pub_stack.last() {
+            if root_pub.has_pub {
+                let scope = self.scopes.first().unwrap().clone();
+                let root_pub_clone = root_pub.clone();
+                self.validate_module_pub_entries(&scope, &root_pub_clone)?;
+            }
+        }
         self.check_unresolved()?;
         let meta = self.snapshot_meta();
         Ok((sst, meta))
@@ -346,8 +392,12 @@ impl Hoister {
                 self.hoist_if(*cond, *then_branch, *else_branch)?
             }
             CST::Base(Base::Match(scrutinee, arms)) => self.match_expr(*scrutinee, arms)?,
-            CST::Base(Base::Module(body)) => self.module(*body)?,
+            CST::Base(Base::Module(body, private_by_default)) => {
+                self.module(body, private_by_default)?
+            }
             CST::Base(Base::Use(spec)) => self.use_import(spec, tree.span.clone())?,
+            CST::Base(Base::Pub(entries)) => self.pub_decl(entries, tree.span.clone())?,
+            CST::Base(Base::TypeUse(tu)) => self.hoist_type_use(tu)?,
             CST::Base(Base::Effect(symbol, name)) => {
                 let unique = self.resolve_bind(symbol, false, false);
                 SST::Base(Base::Effect(unique, name))
@@ -501,6 +551,7 @@ impl Hoister {
         &mut self,
         td: TypeDecl<Spanned<CST>, SharedSymbol>,
     ) -> Result<SST, Syntax> {
+        let mut contract_entry: Option<(String, UniqueSymbol)> = None;
         let body = match td.body {
             TypeDeclBody::Adt(vs) => TypeDeclBody::Adt(vs),
             TypeDeclBody::Alias(te) => TypeDeclBody::Alias(te),
@@ -512,6 +563,7 @@ impl Hoister {
             } => {
                 let pred_sst = self.walk(*predicate)?;
                 let check_unique = self.resolve_bind(check_sym, false, false);
+                contract_entry = Some((check_field_name.clone(), check_unique));
                 TypeDeclBody::Contract {
                     base,
                     predicate: Box::new(pred_sst),
@@ -524,6 +576,7 @@ impl Hoister {
                     Some(c) => {
                         let pred_sst = self.walk(*c.predicate)?;
                         let check_unique = self.resolve_bind(c.check_sym, false, false);
+                        contract_entry = Some((c.check_field_name.clone(), check_unique));
                         Some(Box::new(crate::construct::tree::RecordContract {
                             predicate: Box::new(pred_sst),
                             check_sym: check_unique,
@@ -535,6 +588,15 @@ impl Hoister {
                 TypeDeclBody::Record { fields, contract }
             }
         };
+        let depth = self.scopes.len();
+        if let Some(ctx) = self.module_pub_stack.last_mut() {
+            if depth == ctx.scope_depth {
+                ctx.declared_types.insert(td.name.clone());
+                if let Some(ce) = contract_entry {
+                    ctx.contract_fields.insert(td.name.clone(), ce);
+                }
+            }
+        }
         Ok(SST::Base(Base::TypeDecl(Box::new(TypeDecl {
             name: td.name,
             params: td.params,
@@ -568,6 +630,13 @@ impl Hoister {
     #[inline(never)]
     fn hoist_impl(&mut self, decl: ImplDecl<Spanned<CST>, SharedSymbol>) -> Result<SST, Syntax> {
         let dict_unique = self.resolve_bind(decl.dict_sym, false, false);
+        let depth = self.scopes.len();
+        if let Some(ctx) = self.module_pub_stack.last_mut() {
+            if depth == ctx.scope_depth {
+                ctx.impl_dicts
+                    .push((decl.dict_field_name.clone(), dict_unique));
+            }
+        }
         let mut sst_methods = Vec::with_capacity(decl.methods.len());
         for (m_name, m_span, m_expr) in decl.methods {
             sst_methods.push((m_name, m_span, self.walk(m_expr)?));
@@ -815,9 +884,66 @@ impl Hoister {
         Spanned::new(item, pattern.span)
     }
 
+    /// Interns or looks up a `SharedSymbol` for `name` (used when expanding
+    /// renamed exports via wildcard `use m.{..}`).
+    fn intern_shared_name(&mut self, name: &str) -> SharedSymbol {
+        if let Some(&shared) = self.name_to_shared.get(name) {
+            shared
+        } else {
+            let shared = SharedSymbol(self.shared_names.len());
+            self.shared_names.insert(shared, name.to_string());
+            self.name_to_shared.insert(name.to_string(), shared);
+            shared
+        }
+    }
+
+    /// Checks whether `name` is currently bound in `scope` (ignoring expired
+    /// match-arm locals).
+    fn scope_has_symbol(&self, scope: &Scope, name: SharedSymbol) -> bool {
+        if scope.lookup_arm_shadow(name).is_some() {
+            return true;
+        }
+        for local in scope.locals.items().iter().rev() {
+            if scope.is_expired_arm_local(*local) {
+                continue;
+            }
+            if self.symbol_table.name(local) == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolves the root identifier of a `use` import. Walks lexical scopes
+    /// innermost-to-outermost, preferring an explicit local binding `name` at a
+    /// given scope over a compiler-injected hidden sibling module `<name>#mod`.
+    fn resolve_use_root(
+        &mut self,
+        root_name: &str,
+        root_shared: SharedSymbol,
+        span: Span,
+    ) -> UniqueSymbol {
+        let hidden_shared = self
+            .name_to_shared
+            .get(&crate::compiler::hidden_mod_name(root_name))
+            .copied();
+        if let Some(hs) = hidden_shared {
+            for scope in self.scopes.iter().rev() {
+                if self.scope_has_symbol(scope, root_shared) {
+                    return self.resolve_symbol(root_shared, span);
+                }
+                if self.scope_has_symbol(scope, hs) {
+                    return self.resolve_symbol(hs, span);
+                }
+            }
+        }
+        self.resolve_symbol(root_shared, span)
+    }
+
     /// Computes the compile-time [`ModuleShape`] of a hoisted expression when
-    /// it refers to a statically known `mod { ... }` (directly, via an alias,
-    /// or via nested field projections such as `outer.inner`).
+    /// it refers to a statically known `mod do ... end` or file module
+    /// (directly, via an alias, or via nested field projections such as
+    /// `outer.inner`).
     fn shape_of_sst(&self, sst: &SST) -> Option<ModuleShape> {
         match sst {
             SST::ScopedModule(module) => {
@@ -830,7 +956,15 @@ impl Hoister {
                         (name.clone(), shared, sub)
                     })
                     .collect();
-                Some(ModuleShape { exports })
+                let type_exports = module
+                    .type_exports
+                    .as_ref()
+                    .map(|ts| ts.iter().map(|(exp, _)| exp.clone()).collect())
+                    .unwrap_or_default();
+                Some(ModuleShape {
+                    exports,
+                    type_exports,
+                })
             }
             SST::Base(Base::Symbol(unique)) => self.module_shapes.get(unique).cloned(),
             SST::Base(Base::Field(rec, field)) => {
@@ -858,16 +992,62 @@ impl Hoister {
         }
     }
 
-    /// Lowers a `use` import into a local structural record destructuring
-    /// (`Base::Assign(Pattern::Record(...), target_expr)`).
-    ///
-    /// Imported names are always bound locally via `resolve_assign_module_local`
-    /// so `use` inside a function or `mod { ... }` never mutates an identically
-    /// named binding in an enclosing scope. Wildcard imports (`use m.{..}`)
-    /// expand against `self.module_shapes` at hoist time, requiring zero runtime
-    /// dynamic scope lookup.
-    fn use_import(&mut self, spec: UseImport<SharedSymbol>, span: Span) -> Result<SST, Syntax> {
-        let root_unique = self.resolve_symbol(spec.root.item, spec.root.span.clone());
+    #[inline(never)]
+    fn hoist_type_use(
+        &mut self,
+        tu: Box<(Spanned<CST>, Vec<(String, String)>)>,
+    ) -> Result<SST, Syntax> {
+        let (module_expr, imports) = *tu;
+        Ok(SST::Base(Base::TypeUse(Box::new((
+            self.walk(module_expr)?,
+            imports,
+        )))))
+    }
+
+    #[inline(never)]
+    fn pub_decl(
+        &mut self,
+        entries: Box<Vec<(Spanned<String>, Spanned<String>)>>,
+        span: Span,
+    ) -> Result<SST, Syntax> {
+        let depth = self.scopes.len();
+        let ctx = self.module_pub_stack.last_mut().ok_or_else(|| {
+            Syntax::error("`@pub` export directives are only allowed at module top level", &span)
+        })?;
+        if depth != ctx.scope_depth {
+            return Err(Syntax::error(
+                "`@pub` export directives are only allowed at module top level",
+                &span,
+            ));
+        }
+        ctx.has_pub = true;
+        ctx.pub_entries.extend(*entries);
+        Ok(SST::Base(Base::Lit(crate::common::lit::Lit::Unit)))
+    }
+
+    /// Lowers a `use` (or `@pub use`) import into a local lexical binding,
+    /// structural record destructuring, and/or compile-time [`Base::TypeUse`].
+    #[inline(never)]
+    fn use_import(&mut self, spec: Box<UseImport<SharedSymbol>>, span: Span) -> Result<SST, Syntax> {
+        let spec = *spec;
+        if spec.is_pub {
+            let depth = self.scopes.len();
+            let valid_depth = self
+                .module_pub_stack
+                .last()
+                .is_some_and(|ctx| ctx.scope_depth == depth);
+            if !valid_depth {
+                return Err(Syntax::error(
+                    "`@pub use` is only allowed at module top level",
+                    &span,
+                ));
+            }
+            if let Some(ctx) = self.module_pub_stack.last_mut() {
+                ctx.has_pub = true;
+            }
+        }
+
+        let root_unique = self.resolve_use_root(&spec.root_name, spec.root.item, spec.root.span.clone());
         let mut target = Spanned::new(SST::Base(Base::Symbol(root_unique)), spec.root.span);
         for seg in spec.path {
             let combined = Span::combine(&target.span, &seg.span);
@@ -875,31 +1055,118 @@ impl Hoister {
         }
 
         let target_shape = self.shape_of_sst(&target.item);
+        let depth = self.scopes.len();
 
         match spec.items {
-            UseItems::Named(entries) => {
-                let mut record_pats = Vec::with_capacity(entries.len());
-                for (field_name, local_sym) in entries {
-                    let unique = self.resolve_bind(local_sym.item, false, false);
-                    if let Some(sub) = target_shape
-                        .as_ref()
-                        .and_then(|s| s.find_field(&field_name))
-                    {
-                        self.module_shapes.insert(unique, sub);
+            UseItems::Whole(local_sym) => {
+                let unique = self.resolve_bind(local_sym.item, false, false);
+                if let Some(shape) = target_shape {
+                    self.module_shapes.insert(unique, shape);
+                }
+                if spec.is_pub {
+                    if let Some(local_name) = self.shared_names.get(&local_sym.item).cloned() {
+                        if let Some(ctx) = self.module_pub_stack.last_mut() {
+                            ctx.pub_entries.push((
+                                Spanned::new(local_name.clone(), local_sym.span.clone()),
+                                Spanned::new(local_name, local_sym.span.clone()),
+                            ));
+                        }
                     }
-                    record_pats.push((field_name, Spanned::new(Pattern::Symbol(unique), local_sym.span)));
                 }
                 Ok(SST::Base(Base::assign(
+                    Spanned::new(Pattern::Symbol(unique), local_sym.span),
+                    target,
+                )))
+            }
+            UseItems::Named(entries) => {
+                let mut record_pats = Vec::with_capacity(entries.len());
+                let mut type_imports: Vec<(String, String)> = Vec::new();
+                for (field_name, local_sym) in entries {
+                    let local_name = self
+                        .shared_names
+                        .get(&local_sym.item)
+                        .cloned()
+                        .unwrap_or_else(|| field_name.clone());
+                    if let Some(ref shape) = target_shape {
+                        let is_runtime = shape.has_runtime_export(&field_name);
+                        let is_type = shape.has_type_export(&field_name);
+                        if !is_runtime && !is_type {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Module `{}` does not export `{}`",
+                                    spec.root_name, field_name
+                                ),
+                                &local_sym.span,
+                            ));
+                        }
+                        if is_runtime {
+                            let unique = self.resolve_bind(local_sym.item, false, false);
+                            if let Some(sub) = shape.find_field(&field_name) {
+                                self.module_shapes.insert(unique, sub);
+                            }
+                            record_pats.push((
+                                field_name.clone(),
+                                Spanned::new(Pattern::Symbol(unique), local_sym.span.clone()),
+                            ));
+                        }
+                        if is_type {
+                            type_imports.push((field_name.clone(), local_name.clone()));
+                            if let Some(ctx) = self.module_pub_stack.last_mut() {
+                                if depth == ctx.scope_depth {
+                                    ctx.imported_types
+                                        .insert(local_name.clone(), field_name.clone());
+                                }
+                            }
+                        }
+                        if spec.is_pub {
+                            if let Some(ctx) = self.module_pub_stack.last_mut() {
+                                ctx.pub_entries.push((
+                                    Spanned::new(local_name.clone(), local_sym.span.clone()),
+                                    Spanned::new(local_name, local_sym.span.clone()),
+                                ));
+                            }
+                        }
+                    } else {
+                        let unique = self.resolve_bind(local_sym.item, false, false);
+                        record_pats.push((
+                            field_name,
+                            Spanned::new(Pattern::Symbol(unique), local_sym.span.clone()),
+                        ));
+                        if spec.is_pub {
+                            if let Some(ctx) = self.module_pub_stack.last_mut() {
+                                ctx.pub_entries.push((
+                                    Spanned::new(local_name.clone(), local_sym.span.clone()),
+                                    Spanned::new(local_name, local_sym.span.clone()),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if record_pats.is_empty() && !type_imports.is_empty() {
+                    return Ok(SST::Base(Base::TypeUse(Box::new((target, type_imports)))));
+                }
+                let assign = SST::Base(Base::assign(
                     Spanned::new(
                         Pattern::Record {
                             name: None,
                             fields: record_pats,
                             rest: None,
                         },
-                        span,
+                        span.clone(),
                     ),
-                    target,
-                )))
+                    target.clone(),
+                ));
+                if type_imports.is_empty() {
+                    Ok(assign)
+                } else {
+                    Ok(SST::Base(Base::Block(vec![
+                        Spanned::new(assign, span.clone()),
+                        Spanned::new(
+                            SST::Base(Base::TypeUse(Box::new((target, type_imports)))),
+                            span,
+                        ),
+                    ])))
+                }
             }
             UseItems::Wildcard => {
                 let shape = target_shape.ok_or_else(|| {
@@ -909,7 +1176,26 @@ impl Hoister {
                     )
                 })?;
 
+                let mut type_imports: Vec<(String, String)> = Vec::new();
+                for tname in &shape.type_exports {
+                    type_imports.push((tname.clone(), tname.clone()));
+                    if let Some(ctx) = self.module_pub_stack.last_mut() {
+                        if depth == ctx.scope_depth {
+                            ctx.imported_types.insert(tname.clone(), tname.clone());
+                        }
+                        if spec.is_pub {
+                            ctx.pub_entries.push((
+                                Spanned::new(tname.clone(), span.clone()),
+                                Spanned::new(tname.clone(), span.clone()),
+                            ));
+                        }
+                    }
+                }
+
                 if shape.exports.is_empty() {
+                    if !type_imports.is_empty() {
+                        return Ok(SST::Base(Base::TypeUse(Box::new((target, type_imports)))));
+                    }
                     return Ok(SST::Base(Base::assign(
                         Spanned::new(Pattern::Wildcard, span),
                         target,
@@ -917,59 +1203,167 @@ impl Hoister {
                 }
 
                 let mut record_pats = Vec::with_capacity(shape.exports.len());
-                for (field_name, shared, sub) in shape.exports {
+                for (field_name, _orig_shared, sub) in shape.exports {
+                    let shared = self.intern_shared_name(&field_name);
                     let unique = self.resolve_bind(shared, false, false);
                     if let Some(sub_shape) = sub {
                         self.module_shapes.insert(unique, sub_shape);
                     }
-                    record_pats.push((field_name, Spanned::new(Pattern::Symbol(unique), span.clone())));
+                    if spec.is_pub
+                        && !field_name.starts_with("__impl_")
+                        && !field_name.starts_with("__contract_")
+                    {
+                        if let Some(ctx) = self.module_pub_stack.last_mut() {
+                            ctx.pub_entries.push((
+                                Spanned::new(field_name.clone(), span.clone()),
+                                Spanned::new(field_name.clone(), span.clone()),
+                            ));
+                        }
+                    }
+                    record_pats.push((
+                        field_name,
+                        Spanned::new(Pattern::Symbol(unique), span.clone()),
+                    ));
                 }
-                Ok(SST::Base(Base::assign(
+                let assign = SST::Base(Base::assign(
                     Spanned::new(
                         Pattern::Record {
                             name: None,
                             fields: record_pats,
                             rest: None,
                         },
-                        span,
+                        span.clone(),
                     ),
-                    target,
-                )))
+                    target.clone(),
+                ));
+                if type_imports.is_empty() {
+                    Ok(assign)
+                } else {
+                    Ok(SST::Base(Base::Block(vec![
+                        Spanned::new(assign, span.clone()),
+                        Spanned::new(
+                            SST::Base(Base::TypeUse(Box::new((target, type_imports)))),
+                            span,
+                        ),
+                    ])))
+                }
             }
         }
     }
 
-    /// Hoists a `mod { ... }` block into an isolated [`ScopedModule`].
-    ///
-    /// Top-level `pattern = expr` bindings and `effect` declarations inside the
-    /// module body are bound module-locally and collected into `exports` (while
-    /// skipping transient `match`-arm bindings). Expressions inside the module
-    /// may still read and capture variables from enclosing lexical scopes,
-    /// enabling ML-style parameterized modules (functors).
-    fn module(&mut self, body: Spanned<CST>) -> Result<SST, Syntax> {
-        self.enter_scope();
-        let sst_body = self.walk(body)?;
-        let scope = self.exit_scope().unwrap();
-
-        let mut exports: Vec<(String, UniqueSymbol)> = Vec::new();
+    fn validate_module_pub_entries(
+        &self,
+        scope: &Scope,
+        ctx: &ModulePubContext,
+    ) -> Result<(Vec<(String, UniqueSymbol)>, Vec<(String, String)>), Syntax> {
+        let mut local_by_name: HashMap<String, UniqueSymbol> = HashMap::new();
         for local in scope.locals.items() {
             if scope.is_expired_arm_local(local) {
                 continue;
             }
             let shared = self.symbol_table.name(&local);
             if let Some(name) = self.shared_names.get(&shared) {
-                if let Some(existing) = exports.iter_mut().find(|(n, _)| n == name) {
-                    existing.1 = local;
-                } else {
-                    exports.push((name.clone(), local));
+                if !name.ends_with("#mod") {
+                    local_by_name.insert(name.clone(), local);
                 }
             }
         }
+
+        let mut exports: Vec<(String, UniqueSymbol)> = Vec::new();
+        let mut type_exports: Vec<(String, String)> = Vec::new();
+        let mut seen_exported: HashSet<String> = HashSet::new();
+
+        for (local_spanned, exported_spanned) in &ctx.pub_entries {
+            let local_name = &local_spanned.item;
+            let exported_name = &exported_spanned.item;
+            if !seen_exported.insert(exported_name.clone()) {
+                return Err(Syntax::error(
+                    &format!("Duplicate `@pub` export `{}`", exported_name),
+                    &exported_spanned.span,
+                ));
+            }
+            let mut found = false;
+            if let Some(&unique) = local_by_name.get(local_name) {
+                exports.push((exported_name.clone(), unique));
+                found = true;
+            }
+            if ctx.declared_types.contains(local_name) || ctx.imported_types.contains_key(local_name)
+            {
+                type_exports.push((exported_name.clone(), local_name.clone()));
+                if let Some((cfield, cunique)) = ctx.contract_fields.get(local_name) {
+                    if !exports.iter().any(|(n, _)| n == cfield) {
+                        exports.push((cfield.clone(), *cunique));
+                    }
+                }
+                found = true;
+            }
+            if !found {
+                return Err(Syntax::error(
+                    &format!("Cannot export `{}`: not defined in this module", local_name),
+                    &local_spanned.span,
+                ));
+            }
+        }
+
+        for (dict_field, dict_unique) in &ctx.impl_dicts {
+            if !exports.iter().any(|(n, _)| n == dict_field) {
+                exports.push((dict_field.clone(), *dict_unique));
+            }
+        }
+
+        Ok((exports, type_exports))
+    }
+
+    /// Hoists a `mod do ... end` block or file module into an isolated [`ScopedModule`].
+    ///
+    /// File modules (`private_by_default = true`) and inline `mod` blocks with
+    /// `@pub` directives export ONLY the bindings, types, effects, traits, and
+    /// submodules explicitly listed via `@pub { ... }` or `@pub use ...`.
+    /// Inline `mod do ... end` blocks without `@pub` retain all-local export
+    /// (skipping compiler-internal `#mod` slots) for functors and vaults.
+    #[inline(never)]
+    fn module(&mut self, body: Box<Spanned<CST>>, private_by_default: bool) -> Result<SST, Syntax> {
+        self.enter_scope();
+        let depth = self.scopes.len();
+        self.module_pub_stack.push(ModulePubContext {
+            scope_depth: depth,
+            ..ModulePubContext::default()
+        });
+        let walk_res = self.walk(*body);
+        let pub_ctx = self.module_pub_stack.pop().unwrap();
+        let scope = self.exit_scope().unwrap();
+        let sst_body = walk_res?;
+
+        let explicit_pub = private_by_default || pub_ctx.has_pub;
+        let (exports, type_exports) = if explicit_pub {
+            let (exp, texp) = self.validate_module_pub_entries(&scope, &pub_ctx)?;
+            (exp, Some(Box::new(texp)))
+        } else {
+            let mut exports: Vec<(String, UniqueSymbol)> = Vec::new();
+            for local in scope.locals.items() {
+                if scope.is_expired_arm_local(local) {
+                    continue;
+                }
+                let shared = self.symbol_table.name(&local);
+                if let Some(name) = self.shared_names.get(&shared) {
+                    if name.ends_with("#mod") {
+                        continue;
+                    }
+                    if let Some(existing) = exports.iter_mut().find(|(n, _)| n == name) {
+                        existing.1 = local;
+                    } else {
+                        exports.push((name.clone(), local));
+                    }
+                }
+            }
+            (exports, None)
+        };
 
         Ok(SST::ScopedModule(ScopedModule {
             body: Box::new(sst_body),
             scope,
             exports,
+            type_exports,
         }))
     }
 

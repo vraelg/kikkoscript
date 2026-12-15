@@ -65,7 +65,7 @@ do-twice do step-count = step-count + 1 end
 
     // Multi-file kebab-case module (`my-math.kk`) via `Module::from_parts`
     let child = Module::from_parts(
-        Source::new("double-it = n -> n * 2\n", &PathBuf::from("src/my-math.kk")),
+        Source::new("@pub { double-it }\ndouble-it = n -> n * 2\n", &PathBuf::from("src/my-math.kk")),
         vec![],
     );
     let root = Module::from_parts(
@@ -497,7 +497,7 @@ end
     );
 
     let child = Module::from_parts(
-        Source::new("double-all = map (x -> x * 2)\n", &PathBuf::from("src/m.kk")),
+        Source::new("@pub { double-all }\ndouble-all = map (x -> x * 2)\n", &PathBuf::from("src/m.kk")),
         vec![],
     );
     let root = Module::from_parts(

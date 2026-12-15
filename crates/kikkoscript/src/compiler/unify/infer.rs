@@ -528,8 +528,11 @@ impl Unifier {
                     self.infer_match_with_expected(scrutinee, arms, None, eff, span)
                 }
 
-                Base::Module(_)
+                Base::TypeUse(tu) => self.infer_type_use(&tu.0, &tu.1),
+
+                Base::Module(_, _)
                 | Base::Use(_)
+                | Base::Pub(_)
                 | Base::Handle { .. }
                 | Base::Restart { .. }
                 | Base::Defer(_) => {
@@ -546,6 +549,59 @@ impl Unifier {
                 Ok(Ty::Unit)
             }
         }
+    }
+
+    #[inline(never)]
+    fn infer_type_use(
+        &mut self,
+        module_expr: &Spanned<SST>,
+        imports: &[(String, String)],
+    ) -> Result<Ty, Syntax> {
+        if let Some(mt) = self.lookup_module_traits(module_expr) {
+            for (orig_name, local_name) in imports {
+                if let Some((tdef, ctors)) = mt.types.get(orig_name) {
+                    let mut imported_def = tdef.clone();
+                    if let Some((field_name, _kind)) = mt.contracts.get(orig_name) {
+                        let access = match &module_expr.item {
+                            SST::Base(Base::Symbol(mod_sym)) => Some(super::DictAccess::ModuleField(
+                                *mod_sym,
+                                field_name.clone(),
+                            )),
+                            SST::Base(Base::Field(outer, seg)) => {
+                                if let SST::Base(Base::Symbol(outer_sym)) = &outer.item {
+                                    Some(super::DictAccess::NestedModuleField(
+                                        *outer_sym,
+                                        seg.clone(),
+                                        field_name.clone(),
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(acc) = access {
+                            match &mut imported_def {
+                                super::TypeDef::Contract { check_access, .. } => {
+                                    *check_access = acc;
+                                }
+                                super::TypeDef::Record(rec) => {
+                                    if let Some((ref mut check_access, _)) = rec.contract {
+                                        *check_access = acc;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.type_defs.insert(local_name.clone(), imported_def);
+                    for (ctor, adt) in ctors {
+                        self.ctor_to_adt.insert(ctor.clone(), adt.clone());
+                    }
+                }
+            }
+        }
+        Ok(Ty::Unit)
     }
 
     pub(super) fn lookup_module_traits(
@@ -1126,6 +1182,23 @@ impl Unifier {
                         let mt = self.module_traits.get(other).cloned();
                         let nt = self.nested_module_traits.get(other).cloned();
                         (ty, ex, nx, mt, nt)
+                    }),
+                    SST::Base(Base::Field(outer, seg)) => self.infer(expr, eff).map(|ty| {
+                        if let SST::Base(Base::Symbol(other)) = &outer.item {
+                            let ex = self
+                                .nested_module_schemes
+                                .get(other)
+                                .and_then(|m| m.get(seg))
+                                .cloned();
+                            let mt = self
+                                .nested_module_traits
+                                .get(other)
+                                .and_then(|m| m.get(seg))
+                                .cloned();
+                            (ty, ex, None, mt, None)
+                        } else {
+                            (ty, None, None, None, None)
+                        }
                     }),
                     _ => self.infer(expr, eff).map(|ty| (ty, None, None, None, None)),
                 }
@@ -2116,6 +2189,7 @@ impl Unifier {
         Ok(ty)
     }
 
+    #[inline(never)]
     #[allow(clippy::type_complexity)]
     pub(super) fn infer_module_detailed(
         &mut self,
@@ -2235,6 +2309,73 @@ impl Unifier {
             }
             if let Some(sub_tr) = self.module_traits.get(unique) {
                 nested_traits.insert(name.clone(), sub_tr.clone());
+            }
+        }
+
+        if let Some(ref type_exports) = sm.type_exports {
+            // Filter exported traits to those explicitly exported via `@pub`
+            // (either by trait name or via an exported trait method).
+            let exported_names: HashSet<&str> =
+                sm.exports.iter().map(|(n, _)| n.as_str()).collect();
+            let exported_method_traits: HashSet<String> = mod_traits
+                .method_to_trait
+                .values()
+                .map(|(t, _)| t.clone())
+                .collect();
+            mod_traits.traits.retain(|tname, _| {
+                exported_names.contains(tname.as_str()) || exported_method_traits.contains(tname)
+            });
+
+            // Collect `@pub`-exported nominal types, records, opaque types, and contracts.
+            let mut keep_local_types: HashSet<String> = HashSet::new();
+            for (exported_name, local_name) in type_exports.iter() {
+                keep_local_types.insert(local_name.clone());
+                if let Some(tdef) = self.type_defs.get(local_name).cloned() {
+                    let ctors: Vec<(String, String)> = match &tdef {
+                        super::TypeDef::Adt(adt) if !adt.sealed => adt
+                            .constructors
+                            .keys()
+                            .map(|c| (c.clone(), local_name.clone()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    if let Some(contract_info) = mod_traits.contracts.get(local_name).cloned() {
+                        mod_traits
+                            .contracts
+                            .insert(exported_name.clone(), contract_info);
+                    }
+                    mod_traits
+                        .types
+                        .insert(exported_name.clone(), (tdef, ctors));
+                }
+            }
+
+            // Hide private types declared inside this file/`@pub` module from outer scopes.
+            let private_types: Vec<String> = self
+                .type_defs
+                .keys()
+                .filter(|k| !prev_type_defs.contains_key(*k) && !keep_local_types.contains(*k))
+                .cloned()
+                .collect();
+            for priv_name in private_types {
+                self.type_defs.remove(&priv_name);
+                self.ctor_to_adt.retain(|_, adt| adt != &priv_name);
+                mod_traits.contracts.remove(&priv_name);
+            }
+        } else {
+            // Inline `mod do ... end` without `@pub`: export all newly declared types.
+            for (tname, tdef) in &self.type_defs {
+                if !prev_type_defs.contains_key(tname) {
+                    let ctors: Vec<(String, String)> = match tdef {
+                        super::TypeDef::Adt(adt) if !adt.sealed => adt
+                            .constructors
+                            .keys()
+                            .map(|c| (c.clone(), tname.clone()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    mod_traits.types.insert(tname.clone(), (tdef.clone(), ctors));
+                }
             }
         }
 

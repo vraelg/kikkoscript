@@ -183,7 +183,9 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
-            | Base::Use(_) => {}
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
             Base::TypeDecl(td) => {
                 if let crate::construct::tree::TypeDeclBody::Contract { predicate, .. } = &td.body {
                     collect_captured_locals(predicate, captured);
@@ -211,7 +213,7 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
                 collect_captured_locals(base, captured);
             }
             Base::Field(r, _)
-            | Base::Module(r)
+            | Base::Module(r, _)
             | Base::UnaryOp(_, r)
             | Base::TypeAscribe(r, _)
             | Base::Raise(r)
@@ -286,7 +288,9 @@ fn number_symbol_sites(
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
-            | Base::Use(_) => {}
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
             Base::TypeDecl(td) => match &td.body {
                 crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
                     number_symbol_sites(predicate, site_ids, next_site);
@@ -352,7 +356,7 @@ fn number_symbol_sites(
                     number_symbol_sites(&arm.body, site_ids, next_site);
                 }
             }
-            Base::Module(_)
+            Base::Module(_, _)
             | Base::Handle { .. }
             | Base::Restart { .. }
             | Base::DeclareMut(_, _)
@@ -392,7 +396,9 @@ fn analyze_backward(
             | Base::Lit(_)
             | Base::Label(_, _)
             | Base::Builtin(_)
-            | Base::Use(_) => {}
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
             Base::TypeDecl(td) => match &td.body {
                 crate::construct::tree::TypeDeclBody::Contract {
                     predicate,
@@ -501,7 +507,7 @@ fn analyze_backward(
                 *live = merged;
                 analyze_backward(scrutinee, scope, captured, site_ids, live, move_sites);
             }
-            Base::Module(_)
+            Base::Module(_, _)
             | Base::Handle { .. }
             | Base::Restart { .. }
             | Base::DeclareMut(_, _)

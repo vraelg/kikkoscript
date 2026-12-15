@@ -1642,7 +1642,7 @@ fn collect_defs_and_symbols(
             }
             Base::Field(r, _)
             | Base::UnaryOp(_, r)
-            | Base::Module(r)
+            | Base::Module(r, _)
             | Base::Raise(r)
             | Base::Warn(r)
             | Base::Defer(r)
@@ -1828,7 +1828,9 @@ fn collect_defs_and_symbols(
             | Base::Symbol(_)
             | Base::Builtin(_)
             | Base::Label(_, _)
-            | Base::Use(_) => {}
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
         },
         SST::ScopedLambda(sl) => {
             collect_pattern_defs(&sl.arg, user_source, index, None);
@@ -2551,7 +2553,7 @@ fn collect_hovers_and_refs(
                 collect_type_expr_refs(ty_expr, user_source, index, hovers, definitions);
             }
             Base::UnaryOp(_, r)
-            | Base::Module(r)
+            | Base::Module(r, _)
             | Base::Raise(r)
             | Base::Warn(r)
             | Base::Defer(r) => {
@@ -2690,7 +2692,11 @@ fn collect_hovers_and_refs(
                     }
                 }
             }
-            Base::Lit(_) | Base::Wildcard | Base::Use(_) => {}
+            Base::Lit(_)
+            | Base::Wildcard
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
         },
         SST::ScopedLambda(sl) => {
             collect_pattern_hovers(

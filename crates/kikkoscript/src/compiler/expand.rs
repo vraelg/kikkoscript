@@ -119,14 +119,17 @@ pub struct MacroEntry {
     pub qualify_path: Vec<String>,
 }
 
-/// Compile-time macro exports produced by a `mod { ... }` block, a file module
-/// (`foo.kk` / `bar/main.kk`), or a prelude/REPL environment.
+/// Compile-time macro exports produced by a `mod do ... end` block, a file
+/// module (`foo.kk` / `bar/mod.kk`), or a prelude/REPL environment.
 #[derive(Debug, Clone, Default)]
 pub struct MacroModule {
     /// Macros directly declared at top level (`macro name = ...`).
     pub macros: HashMap<String, MacroEntry>,
-    /// Nested submodules exporting macros (`m = mod { ... }` or child `.kk` files).
+    /// Nested submodules exporting macros (`m = mod do ... end` or `@pub use` re-exports).
     pub submodules: HashMap<String, MacroModule>,
+    /// Compiled sibling/child file modules reachable ONLY through explicit `use`
+    /// (zero ambient sibling injection).
+    pub hidden_submodules: HashMap<String, MacroModule>,
 }
 
 impl MacroModule {
@@ -141,13 +144,24 @@ impl MacroModule {
         }
         Some(cur)
     }
+
+    pub(crate) fn clear_qualify_paths(&mut self) {
+        for entry in self.macros.values_mut() {
+            entry.qualify_path.clear();
+        }
+        for sub in self.submodules.values_mut() {
+            sub.clear_qualify_paths();
+        }
+    }
 }
 
 pub struct Expander {
     /// Stack of lexically scoped macro definitions (`macro name = fn`).
     scopes: Vec<HashMap<String, MacroEntry>>,
-    /// Stack of lexically scoped module macro tables (`m = mod { ... }` / siblings).
+    /// Stack of lexically scoped module macro tables (`m = mod do ... end` / explicit `use`).
     module_scopes: Vec<HashMap<String, MacroModule>>,
+    /// Hidden sibling file modules reachable only via explicit `use` / `@pub use`.
+    hidden_module_scopes: Vec<HashMap<String, MacroModule>>,
     /// Active defining-module stack `(module_id, runtime_exports)` for automatic
     /// module qualification of free macro-origin references inside `quote`.
     module_stack: Vec<(usize, Arc<HashSet<String>>)>,
@@ -213,6 +227,7 @@ impl Expander {
         let mut expander = Expander {
             scopes: vec![env.macros.clone()],
             module_scopes: vec![env.submodules.clone()],
+            hidden_module_scopes: vec![env.hidden_submodules.clone()],
             module_stack: Vec::new(),
             next_expansion_id: 1,
             total_expansions: 0,
@@ -229,11 +244,11 @@ impl Expander {
                     let mod_id = fresh_module_id();
                     let exports = Arc::new(collect_module_runtime_exports(&lines));
                     expander.module_stack.push((mod_id, exports));
-                    let res = expander.expand_scoped_block(lines, span, 0);
+                    let res = expander.expand_scoped_block(lines, span, 0, true);
                     expander.module_stack.pop();
                     res?
                 } else {
-                    expander.expand_scoped_block(lines, span, 0)?
+                    expander.expand_scoped_block(lines, span, 0, false)?
                 };
                 Ok((expanded, exported))
             }
@@ -262,6 +277,21 @@ impl Expander {
         None
     }
 
+    /// Resolves a module root for `use` / `@pub use`, returning both the
+    /// [`MacroModule`] and the runtime qualification root (`name` for user
+    /// bindings, or `<name>#mod` for hidden sibling file modules).
+    fn lookup_use_module(&self, name: &str) -> Option<(MacroModule, String)> {
+        if let Some(m) = self.lookup_module(name) {
+            return Some((m, name.to_string()));
+        }
+        for scope in self.hidden_module_scopes.iter().rev() {
+            if let Some(m) = scope.get(name) {
+                return Some((m.clone(), format!("{}#mod", name)));
+            }
+        }
+        None
+    }
+
     fn define(&mut self, name: String, entry: MacroEntry) {
         self.scopes
             .last_mut()
@@ -281,13 +311,30 @@ impl Expander {
         lines: Vec<Spanned<TokenTrees>>,
         block_span: Span,
         depth: usize,
+        private_by_default: bool,
     ) -> Result<(Spanned<TokenTree>, MacroModule), Syntax> {
         self.scopes.push(HashMap::new());
         self.module_scopes.push(HashMap::new());
-        let result = self.expand_block(lines, block_span, depth);
-        let macros = self.scopes.pop().unwrap_or_default();
-        let submodules = self.module_scopes.pop().unwrap_or_default();
-        Ok((result?, MacroModule { macros, submodules }))
+        let block_res = self.expand_block(lines, block_span, depth);
+        let raw_macros = self.scopes.pop().unwrap_or_default();
+        let raw_submodules = self.module_scopes.pop().unwrap_or_default();
+        let (mut out_lines, out_span, pub_state) = block_res?;
+
+        let exported = if private_by_default || pub_state.is_some() {
+            filter_pub_macro_exports(&mut out_lines, raw_macros, raw_submodules, pub_state)
+        } else {
+            let mut mm = MacroModule {
+                macros: raw_macros,
+                submodules: raw_submodules,
+                hidden_submodules: HashMap::new(),
+            };
+            if !self.module_stack.is_empty() {
+                mm.clear_qualify_paths();
+            }
+            mm
+        };
+
+        Ok((Spanned::new(TokenTree::Block(out_lines), out_span), exported))
     }
 
     fn walk(
@@ -316,7 +363,7 @@ impl Expander {
 
         match item {
             TokenTree::Block(lines) => {
-                let (expanded, _) = self.expand_scoped_block(lines, span, depth)?;
+                let (expanded, _) = self.expand_scoped_block(lines, span, depth, false)?;
                 Ok(expanded)
             }
             TokenTree::Brace(lines) => {
@@ -363,8 +410,9 @@ impl Expander {
         lines: Vec<Spanned<TokenTrees>>,
         block_span: Span,
         depth: usize,
-    ) -> Result<Spanned<TokenTree>, Syntax> {
+    ) -> Result<(Vec<Spanned<TokenTrees>>, Span, Option<Box<PubBlockState>>), Syntax> {
         let mut out_lines = Vec::with_capacity(lines.len());
+        let mut pub_state: Option<Box<PubBlockState>> = None;
 
         for line in lines {
             let Spanned {
@@ -388,10 +436,21 @@ impl Expander {
                 continue;
             }
 
-            // `use m.mac` / `use m.{mac, val}` / `use m.{..}`: import compile-time
-            // macros from known modules and strip macro-only items before parsing.
+            // `@pub { Name, local as exported, ... }` or `@pub use ...`
+            if tokens.len() >= 3
+                && matches!(&tokens[0].item, TokenTree::Op(op) if op == "@")
+                && matches!(&tokens[1].item, TokenTree::Iden(s) if s == "pub")
+            {
+                if self.process_pub_line(tokens, line_span, &mut out_lines, &mut pub_state)? {
+                    continue;
+                }
+                unreachable!("process_pub_line only returns false when line was pushed to out_lines");
+            }
+
+            // `use m`, `use m as alias`, `use m.mac`, `use m.{mac, val}`, `use m.{..}`:
+            // import compile-time macros from known modules and strip macro-only items.
             if matches!(&tokens[0].item, TokenTree::Iden(s) if s == "use") {
-                if let Some(remaining) = self.process_use_line(tokens, &line_span)? {
+                if let Some(remaining) = self.process_use_line(tokens, &line_span, None)? {
                     out_lines.push(Spanned::new(remaining, line_span));
                 }
                 continue;
@@ -418,7 +477,7 @@ impl Expander {
                     let exports = Arc::new(collect_module_runtime_exports(&inner_lines));
                     self.module_stack.push((mod_id, exports));
                     let expanded_res =
-                        self.expand_scoped_block(inner_lines, block_tok.span, depth);
+                        self.expand_scoped_block(inner_lines, block_tok.span, depth, false);
                     self.module_stack.pop();
                     let (expanded_block, exported) = expanded_res?;
                     if !exported.is_empty() {
@@ -474,7 +533,67 @@ impl Expander {
             out_lines.push(Spanned::new(walked, line_span));
         }
 
-        Ok(Spanned::new(TokenTree::Block(out_lines), block_span))
+        Ok((out_lines, block_span, pub_state))
+    }
+
+    #[inline(never)]
+    fn process_pub_line(
+        &mut self,
+        tokens: TokenTrees,
+        line_span: Span,
+        out_lines: &mut Vec<Spanned<TokenTrees>>,
+        pub_state: &mut Option<Box<PubBlockState>>,
+    ) -> Result<bool, Syntax> {
+        if matches!(&tokens[2].item, TokenTree::Iden(s) if s == "use") {
+            let state = pub_state.get_or_insert_with(|| Box::new(PubBlockState::default()));
+            let at_tok = tokens[0].clone();
+            let pub_tok = tokens[1].clone();
+            let use_tokens = tokens[2..].to_vec();
+            if let Some(remaining) =
+                self.process_use_line(use_tokens, &line_span, Some(&mut state.pub_entries))?
+            {
+                let mut rebuilt = Vec::with_capacity(2 + remaining.len());
+                rebuilt.push(at_tok);
+                rebuilt.push(pub_tok);
+                rebuilt.extend(remaining);
+                out_lines.push(Spanned::new(rebuilt, line_span));
+            } else {
+                let empty_brace = Spanned::new(TokenTree::Brace(Vec::new()), line_span.clone());
+                out_lines.push(Spanned::new(vec![at_tok, pub_tok, empty_brace], line_span));
+            }
+            return Ok(true);
+        }
+        if tokens.len() == 3 {
+            if let TokenTree::Brace(brace_lines) = &tokens[2].item {
+                let state = pub_state.get_or_insert_with(|| Box::new(PubBlockState::default()));
+                for entry in split_brace_entries(brace_lines) {
+                    match entry.as_slice() {
+                        [tok] => {
+                            if let TokenTree::Iden(s) | TokenTree::Label(s) = &tok.item {
+                                state.pub_entries.push((s.clone(), s.clone()));
+                            }
+                        }
+                        [orig, as_tok, alias]
+                            if matches!(&as_tok.item, TokenTree::Iden(kw) if kw == "as") =>
+                        {
+                            if let (
+                                TokenTree::Iden(o) | TokenTree::Label(o),
+                                TokenTree::Iden(a) | TokenTree::Label(a),
+                            ) = (&orig.item, &alias.item)
+                            {
+                                state.pub_entries.push((o.clone(), a.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                state.pub_line_indices.push(out_lines.len());
+                out_lines.push(Spanned::new(tokens, line_span));
+                return Ok(true);
+            }
+        }
+        out_lines.push(Spanned::new(tokens, line_span));
+        Ok(true)
     }
 
     /// Resolves a dotted module expression (`m` or `outer.inner`) against the
@@ -502,16 +621,18 @@ impl Expander {
         root.lookup_path(&path).cloned()
     }
 
-    /// Processes a `use <root>[.<seg>]*.(<item> | { ... })` line during macro
-    /// expansion. Imports any matching macros/submodules into the current
-    /// expander scope, and returns `None` when every imported entry was a
-    /// compile-time-only macro (or returns the filtered runtime `use` line).
+    /// Processes a `use <root>[.<seg>]*[ as <alias> | .{ ... }]` line during
+    /// macro expansion. Imports any matching macros/submodules into the current
+    /// expander scope, records re-exported names in `pub_exports` when
+    /// `Some` (`@pub use`), and returns `None` when every imported entry was a
+    /// compile-time-only macro.
     fn process_use_line(
         &mut self,
         tokens: TokenTrees,
         _line_span: &Span,
+        mut pub_exports: Option<&mut Vec<(String, String)>>,
     ) -> Result<Option<TokenTrees>, Syntax> {
-        if tokens.len() < 4 {
+        if tokens.len() < 2 {
             return Ok(Some(tokens));
         }
 
@@ -520,7 +641,7 @@ impl Expander {
             _ => return Ok(Some(tokens)),
         };
 
-        let Some(root_mod) = self.lookup_module(&root_name) else {
+        let Some((root_mod, qual_root)) = self.lookup_use_module(&root_name) else {
             return Ok(Some(tokens));
         };
 
@@ -546,6 +667,18 @@ impl Expander {
             }
         }
 
+        // Optional trailing `as <alias>` for `use db as database` or `use net.http as web`.
+        let mut trailing_alias: Option<String> = None;
+        if block_idx.is_none()
+            && idx + 1 < tokens.len()
+            && matches!(&tokens[idx].item, TokenTree::Iden(kw) if kw == "as")
+        {
+            if let TokenTree::Iden(alias) | TokenTree::Label(alias) = &tokens[idx + 1].item {
+                trailing_alias = Some(alias.clone());
+                idx += 2;
+            }
+        }
+
         // Trailing tokens after a valid `use` path — let Parser diagnose syntax errors.
         if idx != tokens.len() {
             return Ok(Some(tokens));
@@ -562,25 +695,10 @@ impl Expander {
                 _ => unreachable!(),
             };
 
-            // Flatten comma-separated entries inside `{ ... }`.
-            let mut entries: Vec<Vec<Spanned<TokenTree>>> = Vec::new();
-            for line in block_lines {
-                let mut start = 0;
-                for (i, tok) in line.item.iter().enumerate() {
-                    if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
-                        if i > start {
-                            entries.push(line.item[start..i].to_vec());
-                        }
-                        start = i + 1;
-                    }
-                }
-                if start < line.item.len() {
-                    entries.push(line.item[start..].to_vec());
-                }
-            }
+            let entries = split_brace_entries(block_lines);
 
             let mut qualify_path = Vec::with_capacity(1 + path.len());
-            qualify_path.push(root_name.clone());
+            qualify_path.push(qual_root);
             qualify_path.extend(path.iter().cloned());
 
             // Wildcard `use m.{..}`: import all compile-time macros & submodules,
@@ -593,9 +711,15 @@ impl Expander {
                     if v.qualify_path.is_empty() {
                         v.qualify_path = qualify_path.clone();
                     }
+                    if let Some(ref mut pe) = pub_exports {
+                        pe.push((k.clone(), k.clone()));
+                    }
                     self.define(k, v);
                 }
                 for (k, sub) in target_mod.submodules {
+                    if let Some(ref mut pe) = pub_exports {
+                        pe.push((k.clone(), k.clone()));
+                    }
                     self.define_module(k, sub);
                 }
                 return Ok(Some(tokens));
@@ -630,11 +754,17 @@ impl Expander {
                         if imported.qualify_path.is_empty() {
                             imported.qualify_path = qualify_path.clone();
                         }
+                        if let Some(ref mut pe) = pub_exports {
+                            pe.push((local.clone(), local.clone()));
+                        }
                         self.define(local, imported);
                         imported_any_macro = true;
                         continue;
                     }
                     if let Some(sub) = target_mod.submodules.get(&orig) {
+                        if let Some(ref mut pe) = pub_exports {
+                            pe.push((local.clone(), local.clone()));
+                        }
                         self.define_module(local, sub.clone());
                     }
                 }
@@ -663,22 +793,35 @@ impl Expander {
             let Some(target_mod) = root_mod.lookup_path(&path).cloned() else {
                 return Ok(Some(tokens));
             };
+            let local_name = trailing_alias.unwrap_or_else(|| leaf.clone());
             if let Some(mac) = target_mod.macros.get(&leaf) {
                 let mut imported = mac.clone();
                 if imported.qualify_path.is_empty() {
                     let mut qualify_path = Vec::with_capacity(1 + path.len());
-                    qualify_path.push(root_name);
+                    qualify_path.push(qual_root);
                     qualify_path.extend(path);
                     imported.qualify_path = qualify_path;
                 }
-                self.define(leaf, imported);
+                if let Some(ref mut pe) = pub_exports {
+                    pe.push((local_name.clone(), local_name.clone()));
+                }
+                self.define(local_name, imported);
                 return Ok(None);
             }
             if let Some(sub) = target_mod.submodules.get(&leaf) {
-                self.define_module(leaf, sub.clone());
+                if let Some(ref mut pe) = pub_exports {
+                    pe.push((local_name.clone(), local_name.clone()));
+                }
+                self.define_module(local_name, sub.clone());
             }
             Ok(Some(tokens))
         } else {
+            // Bare module import: `use db` or `use db as database`.
+            let local_name = trailing_alias.unwrap_or(root_name);
+            if let Some(ref mut pe) = pub_exports {
+                pe.push((local_name.clone(), local_name.clone()));
+            }
+            self.define_module(local_name, root_mod);
             Ok(Some(tokens))
         }
     }
@@ -1683,6 +1826,106 @@ fn find_op(seq: &[RawTree], target: &str) -> Option<usize> {
         .position(|tok| matches!(&tok.kind, RawKind::Op(op) if op == target))
 }
 
+#[derive(Default)]
+struct PubBlockState {
+    pub_entries: Vec<(String, String)>,
+    pub_line_indices: Vec<usize>,
+}
+
+#[inline(never)]
+fn filter_pub_macro_exports(
+    out_lines: &mut [Spanned<TokenTrees>],
+    raw_macros: HashMap<String, MacroEntry>,
+    raw_submodules: HashMap<String, MacroModule>,
+    pub_state: Option<Box<PubBlockState>>,
+) -> MacroModule {
+    let Some(state) = pub_state else {
+        return MacroModule::default();
+    };
+    let mut filtered_macros = HashMap::new();
+    let mut filtered_submodules = HashMap::new();
+    for (local, exported_name) in &state.pub_entries {
+        if let Some(mac) = raw_macros.get(local) {
+            filtered_macros.insert(exported_name.clone(), mac.clone());
+        }
+        if let Some(sub) = raw_submodules.get(local) {
+            filtered_submodules.insert(exported_name.clone(), sub.clone());
+        }
+    }
+    for line_idx in state.pub_line_indices {
+        if let Some(line) = out_lines.get_mut(line_idx) {
+            if line.item.len() == 3 {
+                if let TokenTree::Brace(brace_lines) = &line.item[2].item {
+                    let brace_span = line.item[2].span.clone();
+                    let entries = split_brace_entries(brace_lines);
+                    let mut kept = Vec::new();
+                    let mut stripped_any = false;
+                    for entry in entries {
+                        let local_name = match entry.as_slice() {
+                            [tok] => match &tok.item {
+                                TokenTree::Iden(s) | TokenTree::Label(s) => Some(s.as_str()),
+                                _ => None,
+                            },
+                            [orig, as_tok, _alias]
+                                if matches!(&as_tok.item, TokenTree::Iden(kw) if kw == "as") =>
+                            {
+                                match &orig.item {
+                                    TokenTree::Iden(s) | TokenTree::Label(s) => Some(s.as_str()),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(lname) = local_name {
+                            if raw_macros.contains_key(lname) {
+                                stripped_any = true;
+                                continue;
+                            }
+                        }
+                        kept.push(entry);
+                    }
+                    if stripped_any {
+                        let rebuilt: Vec<Spanned<TokenTrees>> = kept
+                            .into_iter()
+                            .map(|e| {
+                                let s = Spanned::build(&e).unwrap_or_else(|| brace_span.clone());
+                                Spanned::new(e, s)
+                            })
+                            .collect();
+                        line.item[2] = Spanned::new(TokenTree::Brace(rebuilt), brace_span);
+                    }
+                }
+            }
+        }
+    }
+    let mut mm = MacroModule {
+        macros: filtered_macros,
+        submodules: filtered_submodules,
+        hidden_submodules: HashMap::new(),
+    };
+    mm.clear_qualify_paths();
+    mm
+}
+
+fn split_brace_entries(block_lines: &[Spanned<TokenTrees>]) -> Vec<Vec<Spanned<TokenTree>>> {
+    let mut entries: Vec<Vec<Spanned<TokenTree>>> = Vec::new();
+    for line in block_lines {
+        let mut start = 0;
+        for (i, tok) in line.item.iter().enumerate() {
+            if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                if i > start {
+                    entries.push(line.item[start..i].to_vec());
+                }
+                start = i + 1;
+            }
+        }
+        if start < line.item.len() {
+            entries.push(line.item[start..].to_vec());
+        }
+    }
+    entries
+}
+
 /// Collects top-level runtime exports (`name = ...`, `mut name = ...`,
 /// `effect Name`, `trait` method names, and `use` bindings) declared in a
 /// module block so macros defined in the module can automatically qualify
@@ -1690,10 +1933,22 @@ fn find_op(seq: &[RawTree], target: &str) -> Option<usize> {
 fn collect_module_runtime_exports(lines: &[Spanned<TokenTrees>]) -> HashSet<String> {
     let mut exports = HashSet::new();
     for line in lines {
-        let toks = &line.item;
-        if toks.is_empty() {
+        let raw_toks = &line.item;
+        if raw_toks.is_empty() {
             continue;
         }
+        let toks: &[Spanned<TokenTree>] = if raw_toks.len() >= 3
+            && matches!(&raw_toks[0].item, TokenTree::Op(op) if op == "@")
+            && matches!(&raw_toks[1].item, TokenTree::Iden(s) if s == "pub")
+        {
+            if matches!(&raw_toks[2].item, TokenTree::Iden(s) if s == "use") {
+                &raw_toks[2..]
+            } else {
+                continue;
+            }
+        } else {
+            raw_toks
+        };
         match &toks[0].item {
             TokenTree::Iden(kw)
                 if matches!(kw.as_str(), "macro" | "type" | "record" | "opaque" | "impl") =>

@@ -663,15 +663,21 @@ impl Session {
                     introduced_decls = true;
                     prompt_has_traits = true;
                 }
-                AST::Base(Base::Use(spec)) => {
-                    if let UseItems::Named(entries) = &spec.items {
+                AST::Base(Base::Use(spec)) => match &spec.items {
+                    UseItems::Whole(local_sym) => {
+                        if let Some(name) = sym_to_name.get(&local_sym.item) {
+                            newly_bound.insert(name.clone(), false);
+                        }
+                    }
+                    UseItems::Named(entries) => {
                         for (_, local_sym) in entries {
                             if let Some(name) = sym_to_name.get(&local_sym.item) {
                                 newly_bound.insert(name.clone(), false);
                             }
                         }
                     }
-                }
+                    UseItems::Wildcard => {}
+                },
                 _ => {}
             }
         }
@@ -822,6 +828,8 @@ impl Session {
                     | Base::Trait(_)
                     | Base::Impl(_)
                     | Base::Use(_)
+                    | Base::Pub(_)
+                    | Base::TypeUse(_)
             )
         );
         if last_is_statement {

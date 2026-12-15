@@ -703,8 +703,18 @@ fn needs_space_between(
         return true;
     }
 
-    // Tight unary `-` (`-1`, `-x`, `(-42)`).
-    if prev_was_unary_minus {
+    // Tight unary `-` (`-1`, `-x`, `(-42)`), except before `:keyword` because
+    // `-:` would re-lex as a merged operator token.
+    if prev_was_unary_minus
+        && !matches!(&curr.token, Token::Lit(crate::common::lit::Lit::Keyword(_)))
+    {
+        return false;
+    }
+
+    // Tight directive prefix `@pub`.
+    if matches!(&prev.token, Token::Op(op) if op == "@")
+        && matches!(&curr.token, Token::Iden(s) if s == "pub")
+    {
         return false;
     }
 

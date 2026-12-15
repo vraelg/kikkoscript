@@ -230,7 +230,7 @@ pub(super) struct WantedConstraint {
     pub method_name: Option<String>,
 }
 
-/// Trait, impl, and boundary-contract exports collected when inferring a `mod { ... }` block.
+/// Trait, impl, type, and boundary-contract exports collected when inferring a `mod do ... end` or file module.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ModuleTraitExports {
     pub traits: HashMap<String, TraitDef>,
@@ -239,6 +239,9 @@ pub(super) struct ModuleTraitExports {
     pub impls: Vec<ImplDef>,
     /// Maps exported contract type name -> `(check_field_name, ContractKind)`.
     pub contracts: HashMap<String, (String, ContractKind)>,
+    /// Maps exported nominal type / record / opaque / contract name ->
+    /// `(TypeDef, [(ctor_name, adt_name)])`.
+    pub types: HashMap<String, (super::TypeDef, Vec<(String, String)>)>,
 }
 
 impl Unifier {

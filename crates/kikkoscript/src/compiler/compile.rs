@@ -207,6 +207,7 @@ impl Compiler {
                 body,
                 scope,
                 exports,
+                ..
             }) => self.module(*body, scope, exports, &sst.span),
             SST::ScopedHandle(handle) => self.handle(handle, &sst.span),
             SST::ScopedRestart(restart) => self.restart(restart, &sst.span),
@@ -226,11 +227,18 @@ impl Compiler {
             SST::Base(Base::Match(scrutinee, arms)) => {
                 self.match_expr(*scrutinee, arms, &sst.span)
             }
-            SST::Base(Base::Module(_)) => {
+            SST::Base(Base::Module(_, _)) => {
                 unreachable!("modules are lowered to ScopedModule during hoisting")
             }
             SST::Base(Base::Use(_)) => {
                 unreachable!("use imports are lowered to assignments during hoisting")
+            }
+            SST::Base(Base::Pub(_)) => {
+                unreachable!("@pub directives are lowered during hoisting")
+            }
+            SST::Base(Base::TypeUse(_)) => {
+                self.lit(Lit::Unit);
+                Ok(())
             }
             SST::Base(Base::Handle { .. }) => {
                 unreachable!("handle blocks are lowered to ScopedHandle during hoisting")
@@ -1466,7 +1474,9 @@ fn collect_writes_and_defs<'a>(
             | Base::Label(_, _)
             | Base::Lit(_)
             | Base::Builtin(_)
-            | Base::Use(_) => {}
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
             Base::TypeDecl(td) => {
                 match &td.body {
                     crate::construct::tree::TypeDeclBody::Contract {
@@ -1525,7 +1535,7 @@ fn collect_writes_and_defs<'a>(
                 collect_writes_and_defs(base, scope, in_this_scope, write_counts, lambda_defs);
             }
             Base::Field(rec, _)
-            | Base::Module(rec)
+            | Base::Module(rec, _)
             | Base::UnaryOp(_, rec)
             | Base::TypeAscribe(rec, _)
             | Base::Raise(rec)
@@ -1654,7 +1664,9 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
-            | Base::Use(_) => false,
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => false,
             Base::TypeDecl(td) => match &td.body {
                 crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
                     captures_in_nested_scopes(predicate, target)
@@ -1681,7 +1693,7 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
                         .any(|(_, v)| captures_in_nested_scopes(v, target))
             }
             Base::Field(rec, _)
-            | Base::Module(rec)
+            | Base::Module(rec, _)
             | Base::UnaryOp(_, rec)
             | Base::TypeAscribe(rec, _)
             | Base::Raise(rec)

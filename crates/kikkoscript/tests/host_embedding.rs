@@ -190,7 +190,7 @@ fn host_sandbox_typed_effects_kebab_records_and_restarts() {
 
     fs::write(
         pkg_dir.join("helpers.kk"),
-        "format-banner = name -> \"[\" + name + \"]\"\n",
+        "@pub { format-banner }\nformat-banner = name -> \"[\" + name + \"]\"\n",
     )
     .unwrap();
     fs::write(

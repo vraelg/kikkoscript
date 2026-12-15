@@ -989,10 +989,23 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
                 SST::Base(Base::Defer(Box::new(rewrite_sst(*e, plan, next_sym)))),
                 span,
             ),
-            Base::Module(e) => Spanned::new(
-                SST::Base(Base::Module(Box::new(rewrite_sst(*e, plan, next_sym)))),
+            Base::Module(e, private_by_default) => Spanned::new(
+                SST::Base(Base::Module(
+                    Box::new(rewrite_sst(*e, plan, next_sym)),
+                    private_by_default,
+                )),
                 span,
             ),
+            Base::TypeUse(tu) => {
+                let (module_expr, imports) = *tu;
+                Spanned::new(
+                    SST::Base(Base::TypeUse(Box::new((
+                        rewrite_sst(module_expr, plan, next_sym),
+                        imports,
+                    )))),
+                    span,
+                )
+            }
             Base::DeclareMut(p, e) => Spanned::new(
                 SST::Base(Base::declare_mut(p, rewrite_sst(*e, plan, next_sym))),
                 span,
@@ -1013,7 +1026,8 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
             | Base::Effect(_, _)
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
-            | Base::Use(_)) => Spanned::new(SST::Base(other), span),
+            | Base::Use(_)
+            | Base::Pub(_)) => Spanned::new(SST::Base(other), span),
         },
 
         SST::ScopedLambda(sl) => rewrite_lambda(sl, plan, next_sym, span),
@@ -1032,6 +1046,7 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
                 body: Box::new(rewrite_sst(*sm.body, plan, next_sym)),
                 scope: sm.scope,
                 exports: sm.exports,
+                type_exports: sm.type_exports,
             }),
             span,
         ),
@@ -1053,7 +1068,9 @@ fn sst_references_sym(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
-            | Base::Use(_) => false,
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => false,
             Base::TypeDecl(td) => match &td.body {
                 TypeDeclBody::Contract { predicate, .. } => sst_references_sym(predicate, target),
                 TypeDeclBody::Record {
@@ -1078,7 +1095,7 @@ fn sst_references_sym(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             | Base::Raise(e)
             | Base::Warn(e)
             | Base::Defer(e)
-            | Base::Module(e)
+            | Base::Module(e, _)
             | Base::Assign(_, e)
             | Base::DeclareMut(_, e)
             | Base::MutAssign(_, e) => sst_references_sym(e, target),
@@ -1144,7 +1161,9 @@ fn substitute_sym(sst: &mut Spanned<SST>, from: UniqueSymbol, to: UniqueSymbol) 
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
-            | Base::Use(_) => {}
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
             Base::TypeDecl(td) => match &mut td.body {
                 TypeDeclBody::Contract { predicate, .. } => {
                     substitute_sym(predicate, from, to);
@@ -1183,7 +1202,7 @@ fn substitute_sym(sst: &mut Spanned<SST>, from: UniqueSymbol, to: UniqueSymbol) 
             | Base::Raise(e)
             | Base::Warn(e)
             | Base::Defer(e)
-            | Base::Module(e)
+            | Base::Module(e, _)
             | Base::Assign(_, e)
             | Base::DeclareMut(_, e)
             | Base::MutAssign(_, e) => substitute_sym(e, from, to),
@@ -1381,7 +1400,9 @@ fn collect_scope_locals(
             | Base::Lit(_)
             | Base::Label(_, _)
             | Base::Builtin(_)
-            | Base::Use(_) => {}
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
             Base::TypeDecl(td) => match &td.body {
                 TypeDeclBody::Contract {
                     predicate,
@@ -1445,7 +1466,7 @@ fn collect_scope_locals(
             | Base::Raise(e)
             | Base::Warn(e)
             | Base::Defer(e)
-            | Base::Module(e) => collect_scope_locals(e, enclosing, scope),
+            | Base::Module(e, _) => collect_scope_locals(e, enclosing, scope),
             Base::Call(a, b) | Base::BinOp(_, a, b) => {
                 collect_scope_locals(a, enclosing, scope);
                 collect_scope_locals(b, enclosing, scope);
@@ -1680,7 +1701,9 @@ fn recompute_expr_refs(
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
             | Base::Trait(_)
-            | Base::Use(_) => {}
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
             Base::TypeDecl(td) => match &mut td.body {
                 TypeDeclBody::Contract { predicate, .. } => {
                     recompute_expr_refs(predicate, enclosing, child_enclosing, refs);
@@ -1725,7 +1748,7 @@ fn recompute_expr_refs(
             | Base::Raise(e)
             | Base::Warn(e)
             | Base::Defer(e)
-            | Base::Module(e) => recompute_expr_refs(e, enclosing, child_enclosing, refs),
+            | Base::Module(e, _) => recompute_expr_refs(e, enclosing, child_enclosing, refs),
             Base::Call(a, b) | Base::BinOp(_, a, b) => {
                 recompute_expr_refs(a, enclosing, child_enclosing, refs);
                 recompute_expr_refs(b, enclosing, child_enclosing, refs);

@@ -130,11 +130,11 @@ fn sst_contains_decimal(sst: &SST) -> bool {
                 } => sst_contains_decimal(&c.predicate.item),
                 _ => false,
             },
-            Base::Label(_, _) | Base::Use(_) => false,
+            Base::Label(_, _) | Base::Use(_) | Base::Pub(_) | Base::TypeUse(_) => false,
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => xs.iter().any(|x| sst_contains_decimal(&x.item)),
             Base::Record(fs) | Base::NominalRecord(_, fs) => fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
             Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => sst_contains_decimal(&b.item) || fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
-            Base::Field(r, _) | Base::UnaryOp(_, r) | Base::Module(r) | Base::Raise(r) | Base::Warn(r) | Base::Defer(r) | Base::TypeAscribe(r, _) => sst_contains_decimal(&r.item),
+            Base::Field(r, _) | Base::UnaryOp(_, r) | Base::Module(r, _) | Base::Raise(r) | Base::Warn(r) | Base::Defer(r) | Base::TypeAscribe(r, _) => sst_contains_decimal(&r.item),
             Base::Assign(p, rhs) | Base::DeclareMut(p, rhs) | Base::MutAssign(p, rhs) => pat_contains_decimal(&p.item) || sst_contains_decimal(&rhs.item),
             Base::BinOp(_, l, r) | Base::Call(l, r) => sst_contains_decimal(&l.item) || sst_contains_decimal(&r.item),
             Base::If(c, t, e) => sst_contains_decimal(&c.item) || sst_contains_decimal(&t.item) || sst_contains_decimal(&e.item),
@@ -190,7 +190,9 @@ pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
             | Base::Effect(_, _)
             | Base::EffectAlias(_, _)
             | Base::Label(_, _)
-            | Base::Use(_) => false,
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => false,
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 xs.iter().any(|x| sst_contains_trait_or_impl(&x.item))
             }
@@ -203,7 +205,7 @@ pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
             }
             Base::Field(r, _)
             | Base::UnaryOp(_, r)
-            | Base::Module(r)
+            | Base::Module(r, _)
             | Base::Raise(r)
             | Base::Warn(r)
             | Base::Defer(r)
@@ -451,7 +453,7 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             }
             Base::Field(e, _)
             | Base::UnaryOp(_, e)
-            | Base::Module(e)
+            | Base::Module(e, _)
             | Base::Raise(e)
             | Base::Warn(e)
             | Base::Defer(e)
@@ -497,7 +499,9 @@ fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             | Base::Effect(_, _)
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
-            | Base::Use(_) => false,
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => false,
         },
         AST::Lambda(l) => ast_contains_trait_or_impl(&l.body.item),
         AST::Sugar(s) => match s {
@@ -657,9 +661,14 @@ fn intern_shared(symbols: &mut HashMap<String, SharedSymbol>, name: &str) -> Sha
     }
 }
 
-/// Collects top-level `use <root>...` references directly from a `TokenTree`
-/// so sibling modules can be topologically sorted *before* macro expansion
-/// (allowing a module to expand macros imported from a sibling `.kk` file).
+pub(crate) fn hidden_mod_name(name: &str) -> String {
+    format!("{}#mod", name)
+}
+
+/// Collects top-level `use <root>...` and `@pub use <root>...` references
+/// directly from a `TokenTree` so sibling modules can be topologically sorted
+/// *before* macro expansion (allowing a module to expand macros imported from
+/// a sibling `.kk` file).
 fn collect_top_level_uses_from_tree(tree: &Spanned<TokenTree>) -> Vec<(String, Span)> {
     let mut uses = Vec::new();
     if let TokenTree::Block(lines) = &tree.item {
@@ -670,10 +679,37 @@ fn collect_top_level_uses_from_tree(tree: &Spanned<TokenTree>) -> Vec<(String, S
                 if let TokenTree::Iden(root) | TokenTree::Label(root) = &line.item[1].item {
                     uses.push((root.clone(), line.span.clone()));
                 }
+            } else if line.item.len() >= 4
+                && matches!(&line.item[0].item, TokenTree::Op(op) if op == "@")
+                && matches!(&line.item[1].item, TokenTree::Iden(s) if s == "pub")
+                && matches!(&line.item[2].item, TokenTree::Iden(s) if s == "use")
+            {
+                if let TokenTree::Iden(root) | TokenTree::Label(root) = &line.item[3].item {
+                    uses.push((root.clone(), line.span.clone()));
+                }
             }
         }
     }
     uses
+}
+
+/// Collects top-level `use` / `@pub use` roots from `tree` and transitively
+/// from all nested child modules of `module` so `src/`-rooted imports inside
+/// nested directories (`src/net/http.kk` importing `src/config.kk`) are
+/// topologically ordered before their consumers.
+fn collect_module_tree_uses(
+    module: &Module,
+    tree: &Spanned<TokenTree>,
+    out: &mut Vec<(String, Span)>,
+) {
+    out.extend(collect_top_level_uses_from_tree(tree));
+    for child in module.children() {
+        if let Ok(toks) = Lexer::lex(Arc::clone(child.source())) {
+            if let Ok(child_tree) = Reader::read(toks) {
+                collect_module_tree_uses(child, &child_tree, out);
+            }
+        }
+    }
 }
 
 pub(crate) fn build_module_block(
@@ -746,8 +782,10 @@ fn build_module_block_inner(
 
     for name in &child_names {
         let tree = &child_trees[name];
+        let mut all_uses = Vec::new();
+        collect_module_tree_uses(child_refs[name], tree, &mut all_uses);
         let mut seen_deps = BTreeSet::new();
-        for (dep, span) in collect_top_level_uses_from_tree(tree) {
+        for (dep, span) in all_uses {
             if dep != *name && sibling_set.contains(&dep) && seen_deps.insert(dep.clone()) {
                 *in_degree.get_mut(name).unwrap() += 1;
                 dependents.entry(dep).or_default().push(name.clone());
@@ -798,9 +836,9 @@ fn build_module_block_inner(
     }
 
     // Expand and parse children in topological order, threading exported macros
-    // forward to dependent siblings and the parent module.
+    // into hidden sibling slots (reachable ONLY via explicit `use` / `@pub use`,
+    // enforcing zero ambient sibling injection).
     let mut sibling_env = inherited_macros.clone();
-    let mut own_submodules: HashMap<String, MacroModule> = HashMap::new();
     let mut stmts = Vec::new();
 
     for name in ordered {
@@ -809,22 +847,18 @@ fn build_module_block_inner(
             build_module_block_inner(child, &sibling_env, symbols, true, allow_user_macros)?;
         if !child_macros.is_empty() {
             sibling_env
-                .submodules
-                .insert(name.clone(), child_macros.clone());
-            own_submodules.insert(name.clone(), child_macros);
+                .hidden_submodules
+                .insert(name.clone(), child_macros);
         }
         let span = child_ast.span.clone();
-        let sym = intern_shared(symbols, &name);
-        let mod_expr = Spanned::new(AST::Base(Base::module(child_ast)), span.clone());
+        let sym = intern_shared(symbols, &hidden_mod_name(&name));
+        let mod_expr = Spanned::new(AST::Base(Base::file_module(child_ast)), span.clone());
         let pat = Spanned::new(Pattern::Symbol(sym), span.clone());
         stmts.push(Spanned::new(AST::Base(Base::assign(pat, mod_expr)), span));
     }
 
-    let (expanded_root, mut root_macros) =
+    let (expanded_root, root_macros) =
         Expander::expand_with_options(root_tree, &sibling_env, as_module, allow_user_macros)?;
-    for (sub_name, sub_macros) in own_submodules {
-        root_macros.submodules.entry(sub_name).or_insert(sub_macros);
-    }
     let parsed = Parser::parse_with_symbols(expanded_root, symbols)?;
 
     let root_span = parsed.span.clone();

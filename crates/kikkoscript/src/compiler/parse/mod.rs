@@ -1425,6 +1425,36 @@ impl Parser {
             || (!self.in_type_expr && matches!(iden, "and" | "or" | "as"))
         {
             Err(Self::prefix_keyword_error(iden, &trees[*trees_idx].span))
+        } else if !self.in_type_expr
+            && iden == "pub"
+            && *trees_idx == 0
+            && (matches!(
+                trees.get(1).map(|t| &t.item),
+                Some(TokenTree::Brace(_))
+            ) || matches!(
+                trees.get(1).map(|t| &t.item),
+                Some(TokenTree::Iden(kw))
+                    if matches!(
+                        kw.as_str(),
+                        "use"
+                            | "record"
+                            | "type"
+                            | "opaque"
+                            | "effect"
+                            | "trait"
+                            | "impl"
+                            | "macro"
+                            | "grammar"
+                            | "mut"
+                            | "mod"
+                    )
+            ) || (matches!(trees.get(1).map(|t| &t.item), Some(TokenTree::Iden(_) | TokenTree::Label(_)))
+                && matches!(trees.get(2).map(|t| &t.item), Some(TokenTree::Op(op)) if op == "=" || op == "::")))
+        {
+            Err(Syntax::error(
+                "KikkoScript does not use a `pub` prefix on declarations; declare module exports with `@pub { Name, ... }` or `@pub use ...`",
+                &trees[*trees_idx].span,
+            ))
         } else if iden == "record"
             && matches!(trees.get(*trees_idx + 1).map(|t| &t.item), Some(TokenTree::Label(_)))
         {
@@ -1456,7 +1486,7 @@ impl Parser {
                 Some(ResIden::If) => self.parse_if(trees, trees_idx),
                 Some(ResIden::Match) => self.parse_match(trees, trees_idx),
                 Some(ResIden::Mod) => self.parse_mod(trees, trees_idx),
-                Some(ResIden::Use) => self.parse_use(trees, trees_idx),
+                Some(ResIden::Use) => self.parse_use(trees, trees_idx, false),
                 Some(ResIden::Macro) => Err(Syntax::error(
                     "Unexpected `macro` keyword; declare macros at statement level as `macro name = args -> body`",
                     &trees[*trees_idx].span,
@@ -1486,6 +1516,11 @@ impl Parser {
                 let full_span = Span::combine(&arrow_span, &body.span);
                 let unit_pat = Spanned::new(Pattern::Lit(Lit::Unit), arrow_span);
                 Spanned::new(AST::Lambda(Lambda::new(unit_pat, body)), full_span)
+            } else if !self.in_type_expr
+                && name == "@"
+                && matches!(trees.get(*trees_idx + 1).map(|t| &t.item), Some(TokenTree::Iden(s)) if s == "pub")
+            {
+                self.parse_pub(trees, trees_idx)?
             } else if let ResOp::Sub = Parser::to_op(name, &trees[*trees_idx].span)? {
                 let op_span = trees[*trees_idx].span.clone();
                 *trees_idx += 1;

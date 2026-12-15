@@ -301,8 +301,8 @@ impl Reader {
                 }
 
                 Token::Op(op) => {
-                    // Prefix quasiquote operators (`$`, `..$`, `$$`), leading
-                    // field-accessor sections (`.field`), spread (`..`),
+                    // Prefix directive (`@pub`), quasiquote operators (`$`, `..$`, `$$`),
+                    // leading field-accessor sections (`.field`), spread (`..`),
                     // parameterless thunk (`->`), and attached unary negation
                     // (`-5`, `-x`, `-(...)` with no space after `-`) begin a new
                     // statement/entry line rather than continuing a binary op.
@@ -317,7 +317,7 @@ impl Reader {
                         && !after_op
                         && !after_kw_cont
                         && !line.is_empty()
-                        && (matches!(op.as_str(), "$" | "..$" | "$$" | "." | ".." | "->")
+                        && (matches!(op.as_str(), "@" | "$" | "..$" | "$$" | "." | ".." | "->")
                             || is_attached_unary_minus)
                     {
                         let line_span = Spanned::build(&line).unwrap();
