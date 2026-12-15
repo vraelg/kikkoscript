@@ -581,9 +581,6 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     if needs.grammar {
         sources.push(STD_GRAMMAR_SOURCE);
     }
-    if needs.map {
-        sources.push(STD_MAP_SOURCE);
-    }
     if needs.supervisor {
         sources.push(STD_SUPERVISOR_SOURCE);
     }
@@ -598,6 +595,12 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     }
     if needs.path {
         sources.push(STD_PATH_SOURCE);
+    }
+    // Emit `std.map` last so `map = mod do ... end` inside the combined
+    // `std = mod do ... end` block never shadows the prelude's list `map`
+    // function for sibling stdlib modules compiled in the same block.
+    if needs.map {
+        sources.push(STD_MAP_SOURCE);
     }
     if sources.len() == 1 {
         if needs.concurrency {

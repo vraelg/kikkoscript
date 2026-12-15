@@ -74,46 +74,46 @@
 - [x] **Static Single-Parameter Traits (`trait` / `impl`) & Records-of-Functions Dictionaries (`51d76e0`)**: Deleted all dynamic mutable `protocol`/`extend`/`seal-protocol` runtime state and opcodes; replaced with statically coherent single-parameter traits elaborated into pure immutable records of functions (`compiler/unify/traits.rs` + `compiler/elaborate.rs`).
 - [x] **CFG Stack-Height Bytecode Verifier, Adversarial Async Closure Tests & QuickCheck Interpolation Suite (`8ff62ef`)**: Full 56-opcode CFG abstract-interpreting bytecode verifier (`Lambda::verify_detailed`), zero malformed-bytecode VM `unreachable!` panics, adversarial async/closure/cancellation/defer/budget tests, canonical `escape_kk_string`, and 128-case `proptest` interpolation/shell-quoting smoke suite.
 - [x] **`opaque type` Module Boundaries & Nickel-Style Boundary Contracts (`where`)**: Contextual `opaque type` sealing across `mod`/`use` (ADTs, zero-cost nominal aliases, parametric variance, distinct trait impls) and `[opaque] type Name = Base where pred-or-regex` (arbitrary `.kk` predicates + Raku `rx{...}` regexes including `\h`/`\H`/`\v`/`\V`, lowering to recoverable `Contract-Failed` + `use-value` restarts, keeping sealed opaque consumers pure `/ {}`).
-- [ ] **Optional Castagna Semantic-Subtyping Extensions**: Optional `not A`, singleton literal types, and function intersections `A & B` (gated on concrete real-program need).
+- [x] **Optional Castagna Semantic-Subtyping Extensions**: Shipped `not A`, singleton literal types, `A & B` function intersections, `[&]`/`[|]` type reductions, and `==`/`!=` singleton guard narrowing + homogeneous singleton-union widening.
 
 ---
 
 ## Tier 2 — Compounding Compiler, VM & Tooling Improvements
 
 ### VM Performance, Packaging & `no_std` Foundations (Completed)
-- [x] **Compact 24-byte `Data` & 32-byte `Slot` + O(1) `ListSlice` + iterative stack-safe `Drop`/`Eq`/`Ord`/`Display` + Perceus borrowed stack reads** — shrank `size_of::<Data>()` to 24 bytes (`SharedString`, `SharedTuple`, `ListSlice`, `SharedMap`, `SharedSet`), turning `UnListSlice` and prelude list ops from O(N²) to O(N) with DAG-bomb bounded `to-string` and sound `Closure` `Eq`/`Ord`.
-- [x] **Full Audit Security, Panic & Ergonomics Hardening** — iterative `Fiber` unwind + untrusted `defer` skip on budget exhaustion, complete `memory_budget` accounting, post-open `with_read_root` symlink TOCTOU check, cyclic directory symlink check, real UAX #29 extended grapheme cluster splitting (`vm/fiber/grapheme.rs`), `\xHH`/`\u{...}` escapes & scientific floats, formatter interpolation/heredoc fixes, macro punning/guard/quote-splice hygiene, `OnceLock` prelude AST cache, split `parse/` & `simplesub/`, Trio concurrency edge-case & real waiter-signal fixes (`make-queue`/`race`), bounded `Host::par_call` worker pool, static Host FFI typing + `HostBytecode` global fingerprint, `#[derive(Inject)]` generics & `Title-Kebab` support, async/`Session` `defer` unwinding, and `kk check --json`.
-- [x] **Single-stack segmented continuation frames for `handle` / `restart` / `defer`** — unified all delimited control onto a flat non-recursive interpreter loop with O(1) tail-resumptive effects (zero per-handle child `Fiber` allocation).
-- [x] **Hand-rolled zero-dep CLI parser (`crates/kikkoscript-cli/src/cli.rs`)** — removed legacy `structopt` + `clap` dependency tree.
-- [x] **`#![no_std]` + `alloc` compatibility invariant (`kikkoscript-common` & `kikkoscript`)** — `default = ["std"]`, pure-`core` fallback math (`vm/math.rs`), single-threaded `RefCell` `Lock` (`try_borrow_mut`) in `no_std` vs. `Mutex` in `std`, enforced in `flake.nix`.
-
-- [x] **Record pattern field punning & unambiguous inline macro expansion** — `{ target, amount }`, `{ target, .. }`, punned record updates `{ ..base, target }`, and inline macros after `if`, `else`, `defer`, `=`, `:=`, `->` (`if and a b { ... }`, `| n if and (n > 0) (n < 10) -> ...`).
+- [x] **Compact 24-byte `Data` & 24-byte `Slot` + O(1) `ListSlice` + iterative stack-safe `Drop`/`Eq`/`Ord`/`Display` + Perceus borrowed stack reads** — shrank `size_of::<Data>()` to 24 bytes (`SharedString`, `SharedTuple`, `ListSlice`, `SharedMap`, `SharedSet`), turning `UnListSlice` and prelude list ops from O(N²) to O(N) with DAG-bomb bounded `to-string` and sound `Closure` `Eq`/`Ord`.
+- [x] **Full Audit Security, Panic & Ergonomics Hardening** — iterative `Fiber` unwind + untrusted `defer` skip on budget exhaustion, complete `memory_budget` accounting, post-open `with_read_root` symlink TOCTOU check, cyclic directory symlink check, Unicode 15.1 UAX #29 extended grapheme cluster splitting + UAX #11 display width (`vm/fiber/grapheme.rs`), `\xHH`/`\u{...}` escapes & scientific floats, formatter interpolation/heredoc/shebang fixes, macro punning/guard/quote-splice hygiene, `OnceLock` prelude AST cache, split `parse/` & `unify/`, Trio concurrency edge-case & child-tree cancellation fixes (`make-queue`/`race`/`race-all`/`await-all`), pure zero-`mut` `std.supervisor`, bounded `Host::par_call` worker pool with atomic shared step budgets, static Host FFI typing + `HostBytecode` global fingerprint, `#[derive(Inject)]` generics & `Title-Kebab` support, async/`Session` `defer` unwinding, and `kk check --json`.
+- [x] **Single-stack segmented continuation frames for `handle` / `restart` / `defer`** — unified all delimited control onto a flat non-recursive interpreter loop with O(1) tail-resumptive effects (zero per-handle child `Fiber` allocation) plus LIFO `defer`-unwinding `Exit` (`Fiber::exit_with_defers`).
+- [x] **Zero external runtime dependencies across all 4 crates** — hand-rolled CLI parser (`crates/kikkoscript-cli/src/cli.rs`), zero-dep `NO_COLOR`/TTY-aware ANSI status formatting (dropped `colored`), zero-dep `PosixTermDriver` (`host_term.rs`), and zero-dep `kk lsp` JSON-RPC 2.0 server.
+- [x] **`#![no_std]` + `alloc` compatibility invariant (`kikkoscript-common` & `kikkoscript`)** — `default = ["std"]`, pure-`core` fallback math (`vm/math.rs`), native `#![no_std]` RFC 8259 JSON builtins, `#![no_std]` `.kkb` v1 bytecode codec, single-threaded `RefCell` `Lock` (`try_borrow_mut`) in `no_std` vs. `Mutex` in `std`, enforced in `flake.nix`.
+- [x] **Record pattern field punning & unambiguous inline macro expansion** — `{ target, amount }`, `{ target, .. }`, punned record updates `{ ..base, target }`, and inline macros after `if`, `else`, `defer`, `=`, `:=`, `->`.
+- [x] **Macro expansion stack traces & provenance diagnostics** (`MacroOrigin` frames on `Span`, `Display for Syntax`, `kk check --json`).
+- [x] **Zero-dependency LSP (`kk lsp`)** (diagnostics, unused-variable lint warnings, hover types/effects/docs, go-to-definition across sibling modules, completion, signature help, document symbols, format-on-save).
+- [x] **Live function redefinition in `kk repl`** (interactive patching mid-session without replaying side effects, plus `:type`, `:env`, `:reset`, `--sandbox`).
+- [x] **VM Self-Call Superinstructions & Verified `.kkb` Bytecode + `kk build`** (`Opcode::CallSelf`/`TailCallSelf`/`StrConcat`, deterministic `.kkb` v1 codec with constant-time SHA-256 + `Lambda::verify_detailed()`, `kk build` self-executing binaries, `--bytecode`, `--emit-rust`, `kk run app.kkb`, and `kikkoscript-static` musl Nix target).
+- [x] **Raku Completeness & CLI/TUI/OS Standard Library** (`~`, `~~`, callable `Regex`, S05 lookbehind/inline adverbs/`proto`/`multi` `:sym<...>`, overhauled `kk debug-grammar`, `#!` shebangs, `std.io`, `std.cli`, `std.term`, `std.path`, extended `std.os`/`Dir-Cap`, and full `kk run` confinement flags).
 
 ### Remaining Compiler, VM & Tooling Work
-- [ ] **Unsigned `u64` / arbitrary-precision `BigInt` numeric tower extension** *(deferred until binary storage / XitDB offsets > $2^{63}$ or crypto workloads require unsigned 64-bit / big integers)*.
+- [ ] **Arbitrary-precision `BigInt` numeric tower extension** *(deferred until workloads beyond signed `i64` / wrapping `u64` / `i128/u128` `Rat` require it)*.
 - [ ] **Polymorphic aborting custom effects** (`effect Parse-Error (String) -> Never`).
-- [ ] **Macro expansion stack traces & provenance diagnostics** (show both macro definition span and call-site expansion chain).
-- [ ] **Lightweight LSP** (building on shipped `kk check --json`: hover inferred types, go-to-definition, live diagnostics).
-- [ ] **Live function redefinition in `kk repl`** (Common Lisp-style interactive patching mid-session).
 - [ ] **Evaluate typed-AST macro introspection** (for ORM/serialization/DSL macros).
-- [ ] **Type-specialized bytecode (`AddInt`, `LessInt`)** *(after Tier 0 type-system decision)*.
+- [ ] **Type-specialized arithmetic opcodes (`AddInt`, `LessInt`)** *(optional future interpreter optimization)*.
 - [ ] **Inter-procedural `Opcode::Move` (`sink`) Vaporization** (extending intra-scope last-use moves across function call boundaries).
 - [ ] **Evaluate persistent HAMT / RRB-vector structural sharing** only if benchmarks on large *multi-version shared* maps/lists justify ~2k LOC complexity over `Arc::make_mut` Vaporization.
-- [ ] **Cross-platform CI matrix & versioned bytecode ABI** (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin` + microbenchmarks).
+- [ ] **External `v0.9` -> `v1.0` Release Bake**: Run the 6 `fuzz/` targets to `>= 10^8` corpus executions on CI hardware, conduct public RC soak period, sign reproducible release binaries, and publish to crates.io.
 
 ---
 
-## Tier 3 — Gated on Tier 0 (HM vs. Rich Hickey Type-System Decision)
+## Tier 3 — Gated on Tier 0 (Completed)
 
-- [ ] **Resolve dual prelude naming (`first`/`head`, `reduce`/`fold`, `count`/`length`)** into one canonical vocabulary.
+- [x] **Resolved dual prelude naming** into one canonical kebab-case vocabulary (`first`, `rest`, `count`, `nth`, `reduce`, `reduce-right`, `flat-map`, `any`, `all`, `compose`, `constantly`, `flip`).
 - [x] **Final `protocol` dispatch model** — retired dynamic mutable protocols in favor of static single-parameter traits (`trait` / `impl`) elaborated to plain immutable records of functions.
-- [x] **Module visibility & unforgeable invariants** — implemented `opaque type` module sealing (ADTs, zero-cost nominal aliases, and opaque `where` boundary contracts); optional/default record params remain open if needed.
-- [ ] **`Record` vs. `Map` deeper convergence** (map literal syntax `%{ ... }`, unified `Lookup` trait).
+- [x] **Module visibility & unforgeable invariants** — implemented `@pub { ... }` / `@pub use ...` private-by-default file modules, `opaque type` / `opaque record` module sealing, and `where` boundary contracts.
+- [x] **`Record` vs. `Map` separation** — nominal `record Name = { ... }` for fixed domain schemas, bare `{ :key val }` persistent maps + callable `:ns/name` keywords + `#{...}` callable sets + `std.map` selectors/nested paths.
 
 ---
 
 ## Tier 4 — Umibudo Package Manager & Long-Term Formalization
 
-- [ ] **Implement `umibudo` package manager (`Umibudo.toml` + `Umibudo.lock`)** *(after core concurrency & parsing)*
-  - Git-native, commit-pinned & local `path = "..."` dependencies (zero central registry server), cooperating with Nix flake inputs.
-- [ ] **Formal core language specification & mechanized soundness proof** *(deferred until syntax & type system stabilize)*.
+- [x] **Hardened `umibudo` package manager (`Umibudo.toml` + `Umibudo.lock`)** — Git-native, 40-hex commit-pinned & local `path = "..."` dependencies (zero central registry server), `--` flag-injection barriers, URL scheme allowlisting, symlink rejection, FIPS 180-4 SHA-256 content-tree lockfile verification, and `[package] edition = "2026"` validation cooperating with Nix flake inputs.
+- [ ] **Formal core language specification & mechanized soundness proof** *(deferred until syntax & type system freeze at `v1.0`)*.

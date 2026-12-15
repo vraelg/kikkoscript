@@ -1,50 +1,59 @@
-; KikkoScript Standard Prelude
-;
-; Pure KikkoScript core library built on universal kebab-case naming,
-; ML-style currying (operation and config first, data subject last),
-; immutable data, hygienic token-tree macros, algebraic effects, and
-; Lisp-grade conditions & restarts.
+;;;; KikkoScript Standard Prelude (`prelude.kk`).
+;;;;
+;;;; Pure zero-`mut` core library built on universal kebab-case naming,
+;;;; ML-style currying (operation and config first, data subject last),
+;;;; immutable data, hygienic token-tree macros, algebraic effects, and
+;;;; Lisp-grade conditions & restarts.
 
 ; --- Core Nominal Algebraic Data Types & Records -----------------------------
 
+;;; Optional value representing presence (`Some a`) or absence (`None`).
 type Option a =
     | Some a
     | None
 
+;;; Explicit success (`Ok a`) or failure (`Err e`) outcome.
 type Result a e =
     | Ok a
     | Err e
 
+;;; Condition payload carrying a human-readable message.
 record Cond-Msg = {
     message :: String,
 }
 
+;;; Condition payload for partial collection operations (`first`, `rest`).
 record Op-Cond = {
     op :: String,
     message :: String,
 }
 
+;;; Condition payload for out-of-bounds indexing (`nth`).
 record Index-Cond = {
     index :: Int,
     message :: String,
 }
 
+;;; Condition payload for failed `unwrap` / `ok-unwrap` on `Err`.
 record Unwrap-Err-Cond e = {
     error :: e,
     message :: String,
 }
 
+;;; Condition payload for failed `assert-eq` checks.
 record Assert-Eq-Cond a = {
     actual :: a,
     expected :: a,
     message :: String,
 }
 
+;;; Condition payload raised when a `where` boundary contract fails.
 record Contract-Fail a = {
     contract :: String,
     value :: a,
 }
 
+;;; Hygienic token-tree AST manipulated by compile-time `macro` functions.
 type Token-Tree =
     | Block [[Token-Tree]]
     | Brace [[Token-Tree]]
@@ -58,51 +67,68 @@ type Token-Tree =
 
 ; --- Standard Hygienic Control & Logic Macros --------------------------------
 
+;;; Evaluates `body` when `cond` is `True`, otherwise yields `()`.
 macro when = [cond, body] -> Form [
     Iden "if", cond, Iden "then", body, Iden "else", Lit (),
 ]
 
+;;; Evaluates `body` when `cond` is `False`, otherwise yields `()`.
 macro unless = [cond, body] -> Form [
     Iden "if", cond, Iden "then", Lit (), Iden "else", body,
 ]
 
+;;; Inverted conditional expression: evaluates `then-branch` when `cond` is `False`.
 macro if-not = [cond, then-branch, else-branch] -> Form [
     Iden "if", cond, Iden "then", else-branch, Iden "else", then-branch,
 ]
 
 ; --- Core Value Combinators & Numeric Helpers --------------------------------
 
+;;; Returns `value` unchanged.
 identity = value -> value
 
+;;; Returns a function that ignores its argument and yields `value`.
 constantly = value _ -> value
 
+;;; Reverses the first two curried arguments of `func`.
 flip = func first-arg second-arg -> func second-arg first-arg
 
+;;; Boolean negation.
 not = flag -> if flag then False else True
 
+;;; Negates a predicate function (`complement pred value == not (pred value)`).
 complement = pred value -> not (pred value)
 
+;;; Function composition (`compose outer inner value == outer (inner value)`).
 compose = outer inner value -> outer (inner value)
 
+;;; Adds `1` to `n`.
 inc = n -> n + 1
 
+;;; Subtracts `1` from `n`.
 dec = n -> n - 1
 
+;;; Returns `True` when `n` is divisible by `2`.
 is-even = n -> n % 2 == 0
 
+;;; Returns `True` when `n` is not divisible by `2`.
 is-odd = n -> n % 2 != 0
 
 ; --- Immutable Sequence Operations (Vaporized & Tail-Recursive) --------------
 
+;;; Returns `True` when list `coll` has zero elements.
 is-empty = coll -> match coll do
     | [] -> True
     | _  -> False
 end
 
+;;; Returns the length of list `coll` in O(1) time.
 count = coll -> list-len coll
 
+;;; Reverses list `coll` in O(N) time.
 reverse = coll -> list-reverse coll
 
+;;; Tail-recursive left fold over `coll` starting from `init`.
 reduce = step init coll -> do
     go = (acc, remaining) -> match remaining do
         | []                   -> acc
@@ -111,8 +137,10 @@ reduce = step init coll -> do
     go (init, coll)
 end
 
+;;; Tail-recursive right fold over `coll` starting from `init` (zero stack growth).
 reduce-right = step init coll -> reduce (acc item -> step item acc) init (list-reverse coll)
 
+;;; Maps `transform` over every element of `coll` in O(N) time.
 map = transform coll -> do
     go = (acc, remaining) -> match remaining do
         | []                   -> acc
@@ -121,6 +149,7 @@ map = transform coll -> do
     go ([], coll)
 end
 
+;;; Keeps only elements of `coll` satisfying `pred`.
 filter = pred coll -> do
     go = (acc, remaining) -> match remaining do
         | []                   -> acc
@@ -132,8 +161,10 @@ filter = pred coll -> do
     go ([], coll)
 end
 
+;;; Removes elements of `coll` satisfying `pred`.
 remove = pred coll -> filter (complement pred) coll
 
+;;; Maps `transform :: a -> Option b` over `coll`, keeping `Some` payloads.
 keep = transform coll -> do
     go = (acc, remaining) -> match remaining do
         | []                   -> acc
@@ -145,6 +176,7 @@ keep = transform coll -> do
     go ([], coll)
 end
 
+;;; Maps `transform :: a -> [b]` over `coll` and concatenates results.
 flat-map = transform coll -> do
     go = (acc, remaining) -> match remaining do
         | []                   -> acc
@@ -153,8 +185,10 @@ flat-map = transform coll -> do
     go ([], coll)
 end
 
+;;; Concatenates a list of lists into a single list.
 concat = colls -> reduce (acc coll -> acc + coll) [] colls
 
+;;; Inserts `sep` between adjacent elements of `coll`.
 interpose = sep coll -> match coll do
     | []                         -> []
     | [first-item, ..rest-items] -> do
@@ -166,6 +200,7 @@ interpose = sep coll -> match coll do
     end
 end
 
+;;; Returns `True` if any element of `coll` satisfies `pred` (short-circuiting).
 any = pred coll -> do
     go = remaining -> match remaining do
         | []                   -> False
@@ -174,6 +209,7 @@ any = pred coll -> do
     go coll
 end
 
+;;; Returns `True` if every element of `coll` satisfies `pred` (short-circuiting).
 all = pred coll -> do
     go = remaining -> match remaining do
         | []                   -> True
@@ -182,6 +218,7 @@ all = pred coll -> do
     go coll
 end
 
+;;; Returns `Some item` for the first element matching `pred`, or `None`.
 find = pred coll -> do
     go = remaining -> match remaining do
         | []                   -> None
@@ -190,6 +227,7 @@ find = pred coll -> do
     go coll
 end
 
+;;; Returns the first `limit` elements of `coll`.
 take = limit coll -> do
     go = (rem, acc, remaining) -> if rem <= 0 then
         acc
@@ -201,6 +239,7 @@ take = limit coll -> do
     go (limit, [], coll)
 end
 
+;;; Drops the first `limit` elements of `coll`.
 drop = limit coll -> do
     go = (rem, remaining) -> if rem <= 0 then
         remaining
@@ -212,6 +251,7 @@ drop = limit coll -> do
     go (limit, coll)
 end
 
+;;; Generates the half-open integer list `[start, start + 1, ..., stop - 1]`.
 range = start stop -> do
     go = (current, acc) -> if current >= stop then
         acc
@@ -220,6 +260,7 @@ range = start stop -> do
     go (start, [])
 end
 
+;;; Pairs corresponding elements of `left` and `right`, stopping at the shorter list.
 zip = left right -> do
     go = (acc, left-rem, right-rem) -> match (left-rem, right-rem) do
         | ([left-item, ..left-tail], [right-item, ..right-tail]) ->
@@ -229,12 +270,15 @@ zip = left right -> do
     go ([], left, right)
 end
 
+;;; Sums a list of integers (`0` for `[]`).
 sum = nums -> reduce (acc n -> acc + n) 0 nums
 
+;;; Multiplies a list of integers (`1` for `[]`).
 product = nums -> reduce (acc n -> acc * n) 1 nums
 
 ; --- Condition-First Partial Accessors (with Named Restarts) -----------------
 
+;;; Returns the first element of `coll`, raising `:std/empty-list` with `:use-value` restart if empty.
 first = coll -> do
     on-restart do
         | :use-value value -> value
@@ -248,6 +292,7 @@ first = coll -> do
     end
 end
 
+;;; Returns all elements of `coll` after the first, raising `:std/empty-list` with `:use-value` restart if empty.
 rest = coll -> do
     on-restart do
         | :use-value value -> value
@@ -261,6 +306,7 @@ rest = coll -> do
     end
 end
 
+;;; Returns the 0-based `index`-th element of `coll`, raising `:std/index-out-of-bounds` with `:use-value` restart.
 nth = index coll -> do
     on-restart do
         | :use-value value -> value
@@ -286,36 +332,43 @@ end
 
 ; --- Option & Result Predicates & Helpers ------------------------------------
 
+;;; Returns `True` when `opt` is `Some _`.
 is-some = opt -> match opt do
     | Some _ -> True
     | None   -> False
 end
 
+;;; Returns `True` when `opt` is `None`.
 is-none = opt -> match opt do
     | None   -> True
     | Some _ -> False
 end
 
+;;; Returns `True` when `res` is `Ok _`.
 is-ok = res -> match res do
     | Ok _  -> True
     | Err _ -> False
 end
 
+;;; Returns `True` when `res` is `Err _`.
 is-err = res -> match res do
     | Err _ -> True
     | Ok _  -> False
 end
 
+;;; Extracts the payload of `Some`, or returns `fallback` on `None`.
 option-or = fallback opt -> match opt do
     | Some inner -> inner
     | None       -> fallback
 end
 
+;;; Extracts the payload of `Ok`, or returns `fallback` on `Err`.
 ok-or = fallback res -> match res do
     | Ok inner -> inner
     | Err _    -> fallback
 end
 
+;;; Unwraps `Some`, raising `:std/unwrap-none` with `:use-value` restart on `None`.
 option-unwrap = opt -> do
     on-restart do
         | :use-value replacement -> replacement
@@ -328,6 +381,7 @@ option-unwrap = opt -> do
     end
 end
 
+;;; Unwraps `Ok`, raising `:std/unwrap-err` with `:use-value` restart on `Err`.
 ok-unwrap = res -> do
     on-restart do
         | :use-value replacement -> replacement
@@ -341,6 +395,7 @@ ok-unwrap = res -> do
     end
 end
 
+;;; Intersection-typed unwrap with fallback across both `Option a` and `Result a e`.
 unwrap-or :: a -> ([&] (Option a -> a) (Result a e -> a))
 unwrap-or = fallback value -> match value do
     | Some inner -> inner
@@ -349,6 +404,7 @@ unwrap-or = fallback value -> match value do
     | Err _      -> fallback
 end
 
+;;; Intersection-typed unwrap across `Option a` and `Result a e` with `:use-value` restart.
 unwrap :: ([&] (Option a -> a can raise :std/unwrap-none) (Result a e -> a can raise :std/unwrap-err))
 unwrap = value -> do
     on-restart do
@@ -367,27 +423,31 @@ unwrap = value -> do
     end
 end
 
+;;; Maps `transform` over the payload of `Some`, preserving `None`.
 map-option = transform opt -> match opt do
     | Some inner -> Some (transform inner)
     | None       -> None
 end
 
+;;; Flat-maps `transform :: a -> Option b` over `opt`.
 option-and-then = transform opt -> match opt do
     | Some inner -> transform inner
     | None       -> None
 end
 
+;;; Maps `transform` over the payload of `Ok`, preserving `Err`.
 map-ok = transform res -> match res do
     | Ok inner   -> Ok (transform inner)
     | Err reason -> Err reason
 end
 
+;;; Flat-maps `transform :: a -> Result b e` over `res`.
 result-and-then = transform res -> match res do
     | Ok inner   -> transform inner
     | Err reason -> Err reason
 end
 
-; Stable pure O(N log N) merge sort parameterized by a curried `<=` predicate `a -> a -> Bool`.
+;;; Stable pure O(N log N) merge sort parameterized by a curried `<=` predicate `a -> a -> Bool`.
 list-sort-by = lte coll -> do
     merge = (xs, ys, acc) -> match (xs, ys) do
         | ([], _)                -> acc + ys
@@ -409,13 +469,13 @@ list-sort-by = lte coll -> do
     sort coll
 end
 
-; Stable ascending sort over numeric lists (`Num a => [a] -> [a]`).
+;;; Stable ascending sort over numeric lists (`Num a => [a] -> [a]`).
 list-sort = coll -> list-sort-by (a b -> a <= b) coll
 
 ; --- Condition & Warning Combinators -----------------------------------------
 
-; Runs `thunk ()`; if any condition is signaled, invokes its `:use-value`
-; restart with `fallback` when available, or returns `fallback` directly.
+;;; Runs `thunk ()`; if any condition is signaled, invokes its `:use-value`
+;;; restart with `fallback` when available, or returns `fallback` directly.
 with-default = fallback thunk -> do
     on-raise err do
         | _ -> err.try-restart :use-value fallback fallback
@@ -423,7 +483,7 @@ with-default = fallback thunk -> do
     thunk ()
 end
 
-; Evaluates `thunk ()` and converts any signaled condition into `Err cond`.
+;;; Evaluates `thunk ()` and converts any signaled condition into `Err cond`.
 try-condition = thunk -> do
     on-raise do
         | cond -> Err cond
@@ -431,7 +491,7 @@ try-condition = thunk -> do
     Ok (thunk ())
 end
 
-; Silences advisory warnings without interfering with serious conditions.
+;;; Silences advisory warnings without interfering with serious conditions.
 ignore-warnings = thunk -> do
     on-warn w do
         | _ -> w.resume ()
@@ -439,7 +499,7 @@ ignore-warnings = thunk -> do
     thunk ()
 end
 
-; Promotes every advisory `warn` into a serious `raise` condition.
+;;; Promotes every advisory `warn` into a serious `raise` condition.
 strict-warnings = thunk -> do
     on-warn do
         | warning -> raise warning
@@ -447,12 +507,12 @@ strict-warnings = thunk -> do
     thunk ()
 end
 
-; Composes an inner handler with an outer handler in data-last pipeline order:
-; `inner |> then-handle outer` runs a thunk inside `inner`, wrapped by `outer`.
+;;; Composes an inner handler with an outer handler in data-last pipeline order:
+;;; `inner |> then-handle outer` runs a thunk inside `inner`, wrapped by `outer`.
 then-handle = outer inner thunk -> outer (-> inner thunk)
 
-; Evaluates `thunk ()`, returning `(result, collected-warnings)` purely with
-; zero mutable variables via delimited-continuation state passing.
+;;; Evaluates `thunk ()`, returning `(result, collected-warnings)` purely with
+;;; zero mutable variables via delimited-continuation state passing.
 collect-warnings = thunk -> do
     runner = do
         on-warn w do
@@ -469,12 +529,15 @@ end
 effect State-Get
 effect State-Put
 
+;;; Reads the current state value inside `run-state`.
 get-state = -> State-Get ()
+;;; Replaces the current state value inside `run-state`.
 put-state = next-state -> State-Put next-state
+;;; Transforms the current state value inside `run-state` via `update`.
 modify-state = update -> State-Put (update (State-Get ()))
 
-; Runs a pure stateful computation `run-state init thunk` with zero `mut`
-; bindings, returning `(result, final-state)`.
+;;; Runs a pure stateful computation `run-state init thunk` with zero `mut`
+;;; bindings, returning `(result, final-state)`.
 run-state = init thunk -> do
     runner = do
         on-effect k do
@@ -489,15 +552,20 @@ end
 
 ; --- Immutable Map & Set Helpers ---------------------------------------------
 
+;;; Looks up `key` in `coll`, returning `fallback` when absent.
 map-get-or = key fallback coll -> option-or fallback (map-get key coll)
 
+;;; Updates `key` in `coll` by applying `transform` to its current value (or `fallback`).
 map-update = key fallback transform coll ->
     map-assoc key (transform (map-get-or key fallback coll)) coll
 
+;;; Filters map entries by `pred key value`.
 map-filter = pred coll -> map-from (filter ((key, value) -> pred key value) (map-entries coll))
 
+;;; Maps `transform key value` over every value in `coll`, preserving keys.
 map-map = transform coll -> map-from (map ((key, value) -> (key, transform value)) (map-entries coll))
 
+;;; Returns a new map containing only keys from `keys` that exist in `coll`.
 map-select-keys = keys coll -> reduce (
     acc key -> match map-get key coll do
         | Some value -> map-assoc key value acc
@@ -505,22 +573,21 @@ map-select-keys = keys coll -> reduce (
     end
 ) {} keys
 
-; Returns True when every element of `candidate` is in `superset`
-; (`candidate |> set-is-subset superset`).
+;;; Returns `True` when every element of `candidate` is in `superset`
+;;; (`candidate |> set-is-subset superset`).
 set-is-subset = superset candidate -> all (item -> set-has item superset) (set-to-list candidate)
 
-; Data-driven boundary map selector (Clojure 1.13 `:select` / `:missing` / `:excess`):
-; `spec` is `Map-Select-Spec { required = [k], defaults = Map k v }` and `coll` is `Map k v`.
-; Returns `Map-Selected { selected, missing, excess }`.
 ; --- Pure UTF-8 String Helpers -----------------------------------------------
 
+;;; Returns `True` when `text` has zero Unicode scalar values.
 str-is-empty = text -> str-len text == 0
 
+;;; Splits `text` into lines, normalizing `\r\n` to `\n` and returning `[]` for `""`.
 str-lines = text -> if str-len text == 0 then [] else str-split "\n" (str-replace "\r\n" "\n" text)
 
 ; --- Condition-Powered Testing Assertions ------------------------------------
 
-; Signals `:std/assertion-failed` (with a `:continue` restart) if `cond` is `False`.
+;;; Signals `:std/assertion-failed` (with a `:continue` restart) if `cond` is `False`.
 assert = cond message -> when (not cond) do
     on-restart do
         | :continue -> ()
@@ -528,8 +595,8 @@ assert = cond message -> when (not cond) do
     raise :std/assertion-failed (Cond-Msg { message = message })
 end
 
-; Signals `:std/assertion-failed` with structured `actual` / `expected` fields when
-; `actual != expected`.
+;;; Signals `:std/assertion-failed` with structured `actual` / `expected` fields when
+;;; `actual != expected`.
 assert-eq = actual expected -> when (actual != expected) do
     on-restart do
         | :continue -> ()
@@ -541,8 +608,8 @@ assert-eq = actual expected -> when (actual != expected) do
     })
 end
 
-; Asserts that evaluating `thunk ()` signals a condition (useful for testing
-; custom conditions and error paths).
+;;; Asserts that evaluating `thunk ()` signals a condition (useful for testing
+;;; custom conditions and error paths).
 assert-raises = thunk message -> do
     caught = do
         on-raise do
@@ -554,9 +621,10 @@ assert-raises = thunk message -> do
     assert caught message
 end
 
-; --- Capability-Gated Subprocess Effects -------------------------------------
+; --- Capability-Gated Subprocess & Standard Library Modules ------------------
 ; Core KikkoScript is `#![no_std]` with zero ambient OS access. `Exec-Shell`
 ; and `Exec` stay sealed by default unless granted on `Host` or `kk run`.
 ; Domain-specific effects and helpers live in lazy `std.*` modules:
-; `std.net`, `std.os`, `std.grammar`, `std.map`, `std.stream`, `std.ord`,
-; `std.json`, `std.concurrency`, and `std.par`.
+; `std.net`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`,
+; `std.grammar`, `std.map`, `std.stream`, `std.ord`, `std.json`,
+; `std.concurrency`, `std.supervisor`, and `std.par`.

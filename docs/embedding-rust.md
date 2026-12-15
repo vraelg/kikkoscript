@@ -63,8 +63,8 @@ let sum: i64 = host.eval_str_as("crypto.xor-checksum \"kikko\"").unwrap();
 
 For polymorphic or low-level host primitives, use `with_raw_fn` (accepts and returns `Data`). For opaque Rust handles that scripts can pass around without inspecting internals, use `with_user_data` (`Arc<T>` wrapped in `Data::UserData`).
 
-> **Determinism & Replay Safety (`with_fn` / `with_raw_fn`)**:
-> Treat `Host::with_fn`, `Host::with_raw_fn`, `HostModule::with_fn`, and `HostModule::with_raw_fn` with the same discipline as Rust's `unsafe` boundary for memory safety. Native closures registered via `with_fn` execute inline without yielding an algebraic effect, so they are **invisible** to KikkoScript's static `can ...` effect rows and are **not captured** in `EffectTrace`. To preserve deterministic replay via `Host::replay_source`, every closure registered through `with_fn` must be referentially transparent (depending solely on its input argument, with no wall-clock reads, OS entropy, ambient IO, or interior-mutable host state such as `Atomic*` or `Mutex`). Any stateful or nondeterministic host capability should be registered via `Host::on_effect` instead.
+> **Determinism, Parallel Safety & Replay (`with_fn` vs. `with_impure_fn`)**:
+> Treat `Host::with_fn`, `Host::with_raw_fn`, `HostModule::with_fn`, and `HostModule::with_raw_fn` with the same discipline as Rust's `unsafe` boundary for determinism. Native closures registered via `with_fn` / `with_raw_fn` are treated as **referentially transparent**: they execute inline without yielding an algebraic effect, stay invisible to static `can ...` rows and `EffectTrace`, and are permitted inside `par_call` and `std.par` worker threads. When a native callback mutates host state or performs non-deterministic work that cannot yet be modeled as an effect, register it explicitly via `with_impure_fn` / `with_impure_raw_fn`, which refuses execution inside `par_call` / `std.par` worker threads. For replayable stateful or nondeterministic capabilities, prefer `Host::on_effect`.
 
 ## 4. Capability-Gated Effects (`#[derive(Effect)]`)
 
@@ -96,39 +96,51 @@ Every built-in kernel capability is opt-in and scoped:
 
 | Builder | Granted Effect(s) | Safety Boundary |
 | --- | --- | --- |
-| `with_io(&mut writer)` | `Write`, `Show`, `Choice` | Redirects script output to any `std::io::Write` sink |
+| `with_io(&mut writer)` | `Write`, `Flush`, `Show`, `Choice` | Redirects script stdout to any `std::io::Write` sink |
+| `with_stderr(&mut writer)` | `Write-Err`, `Flush` | Redirects script stderr to any `std::io::Write` sink |
+| `with_stdin(&mut reader)` / `with_stdin_max_bytes(reader, cap)` | `Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes` | Bounded UTF-8/binary stdin reader capped against unbounded allocations |
+| `with_exit()` | `Exit` | Cleanly unwinds every active `defer` frame in LIFO order and returns `Err(HostError::Exit(code))` |
+| `with_args(iter)` | `Os-Args` | Supplies explicit script argv to `std.os.args` and `std.cli.parse-env-args` |
+| `with_is_tty(in, out, err)` / `with_real_tty()` | `Is-Tty` | Synthetic or real TTY stream inspection (`std::io::IsTerminal`) |
+| `with_term_driver(Box<dyn TermDriver>)` / `with_posix_term()` | `std.term` `Term-*` | Zero-`unsafe` POSIX terminal/TUI driver (or deterministic `MockTermDriver` for headless tests) |
 | `with_seed(u64)` | `Random` | Deterministic SplitMix64 PRNG per host (not cryptographic) |
 | `with_csprng()` | `Csprng-Bytes` | Verified char-device `/dev/urandom` CSPRNG (capped at 64 KiB per call) |
-| `with_clock()` | `Clock-Now`, `Clock-Monotonic` | Wall-clock UTC epoch ms and monotonic ms |
+| `with_clock()` / `with_clock_sleep()` / `with_clock_sleep_max_ms(ms)` | `Clock-Now`, `Clock-Monotonic`, `Clock-Sleep` | Wall-clock UTC epoch ms, monotonic ms, and bounded sleep |
 | `with_fixed_clock(epoch_ms, mono_ms)` | `Clock-Now`, `Clock-Monotonic` | Deterministic offline clock for tests and replay |
 | `with_os_uid()` / `with_fixed_uid(uid, euid, umask)` | `Os-Uid`, `Os-Umask` | Fork-free Linux `/proc/self/status` identity/umask inspection (direct `/usr/bin/id` fallback on BSD/macOS without procfs) |
+| `with_os_pid()` / `with_os_cwd()` / `with_os_which()` | `Os-Pid`, `Os-Cwd`, `Os-Which` | Opt-in process ID, current working directory, and `PATH` executable lookup |
 | `with_env_map(BTreeMap)` | `Read-Env` | Explicit synthetic environment map (never reads process env) |
 | `with_read_root(dir)` / `with_read_root_max_bytes(dir, cap)` | `Read-File`, `Read-Bytes`, `Fs-Lstat` | Jailed root rejecting `..`, absolute paths, ancestor/final symlinks (`O_NOFOLLOW`), FIFOs (`O_NONBLOCK`), and oversized reads |
-| `with_ro_dir(name, dir)` / `with_ro_dir_max_bytes(name, dir, cap)` | `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Lstat`, `Dir-List` | Read-only jailed `Dir-Cap` handle bound as `name`; all mutating `Dir-*` effects fail closed |
-| `with_rw_dir(name, dir)` / `with_rw_dir_max_bytes(name, dir, rcap, wcap)` | All `std.os` `Dir-*` effects | Read-write jailed `Dir-Cap` with sibling `create_new` + `O_NOFOLLOW \| O_NONBLOCK` + fd-level `fchmod` atomic `Dir-Write-Bytes` (`0o600` default or explicit `0..=0o777`, setuid/setgid/sticky forbidden), `Dir-Mkdir`, fd-level `Dir-Chmod`, and non-recursive `Dir-Remove` |
+| `with_ro_dir(name, dir)` / `with_ro_dir_max_bytes(name, dir, cap)` | `Dir-Path-Query`, `Dir-Read-File`, `Dir-Read-Bytes`, `Dir-Lstat`, `Dir-List`, `Dir-Readlink` | Read-only jailed `Dir-Cap` handle bound as `name`; all mutating `Dir-*` effects fail closed |
+| `with_rw_dir(name, dir)` / `with_rw_dir_max_bytes(name, dir, rcap, wcap)` | All `std.os` `Dir-*` effects | Read-write jailed `Dir-Cap` with pinned root `(dev, ino)` verification, sibling `create_new` + `O_NOFOLLOW \| O_NONBLOCK` + fd-level `fchmod` atomic `Dir-Write-Bytes` (`0o600` default or explicit `0..=0o777`, setuid/setgid/sticky forbidden), `Dir-Mkdir`, `Dir-Mkdir-All`, fd-level `Dir-Chmod`, `Dir-Remove`, `Dir-Remove-All`, `Dir-Symlink`, `Dir-Readlink`, and `Dir-Rename` |
 | `with_mktemp_dir(base_dir)` | `Fs-Mktemp-Dir` + `Dir-*` | Atomically creates a `0o700` staging directory with 128-bit CSPRNG suffix under `base_dir`, returning `Mktemp-Dir { path, dir }` |
-| `with_tcp_allowlist(["host"])` | `std.net` `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts with DNS-rebinding SSRF checks and non-blocking cooperative polling (`std.net`: `Tcp-Target`, `Tcp-Write-Req`, `Tcp-Read-Req`, `Tcp-Read`) |
+| `with_tcp_allowlist(["host"])` / `with_tcp_host_port_allowlist(["host:port"])` | `std.net` `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts or `(host, port)` endpoints with DNS-rebinding SSRF checks and non-blocking cooperative polling (`std.net`: `Tcp-Target`, `Tcp-Write-Req`, `Tcp-Read-Req`, `Tcp-Read`) |
 | `with_forbid_net()` | Denies `Tcp-*` | Explicit fail-closed override blocking all TCP effects |
-| `with_exec_allowlist(["git"])` / `with_exec_proc_allowlist(["git"])` | `std.os` `Exec`, `Exec-Proc` | Shell-free direct `argv` execution backing both `std.os.exec-proc` and backtick `` `git status` `` syntax (`Proc-Req -> Result Proc-Output Proc-Error`, binary stdin/stdout/stderr, clean `env_clear()` by default, non-zero exit codes as `Ok Proc-Output`); `with_exec_proc_allowlist` explicitly forbids `Exec-Shell` |
-| `with_shell()` | `std.os` `Exec-Shell`, `Exec`, `Exec-Proc` | Explicitly enables legacy `Exec-Shell` and structured subprocesses |
+| `with_exec_allowlist(["git"])` / `with_exec_proc_allowlist(["git"])` | `std.os` `Exec`, `Exec-Proc`, `Exec-Interactive` | Shell-free direct `argv` execution backing `std.os.exec-proc`, `std.os.exec-interactive`, and backtick `` `git status` `` syntax (`Proc-Req -> Result Proc-Output Proc-Error`, binary stdin/stdout/stderr, clean `env_clear()` by default, per-call `timeout-ms`, non-zero exit codes as `Ok Proc-Output`); `with_exec_proc_allowlist` explicitly forbids `Exec-Shell` |
+| `with_exec_cwd_roots([dir])` | Subprocess `cwd` jail | Restricts guest `Proc-Req.cwd` / `Interactive-Proc-Req.cwd` to allowlisted directory roots (when configured) |
+| `with_shell()` | `std.os` `Exec-Shell`, `Exec`, `Exec-Proc`, `Exec-Interactive` | Explicitly enables legacy `Exec-Shell` and structured subprocesses |
 | `with_forbid_shell()` | Denies `Exec-Shell` | Explicit fail-closed override blocking `Exec-Shell` even if `with_shell()` was registered earlier (shell-free backticks and `std.os.exec-proc` stay governed by `with_exec_proc_allowlist`) |
 | `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline with concurrent deadlock-free 3-pipe streaming |
 | `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Scrubs inherited host env vars and acts as an upper bound over guest `Exec-Proc` `env` requests |
-| `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures |
+| `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures with shared atomic step/memory budgets |
 | `with_max_parallel_threads(n)` | Worker cap | Caps OS threads spawned by `Host::par_call` and `Host::with_par` (defaults to `available_parallelism()`) |
 
-## 6. Precompiled Bytecode (`HostBytecode`), Parallel Calls (`par_call` / `std.par`), and Replay (`EffectTrace`)
+## 6. Precompiled Bytecode (`HostBytecode`, `.kkb` v1), Parallel Calls (`par_call` / `std.par`), and Replay (`EffectTrace`)
 
-Compile once and execute repeatedly across many inputs or threads with zero recompilation:
+Compile once, optionally serialize to deterministic `.kkb` v1 bytes (checked via constant-time FIPS 180-4 SHA-256 and `Lambda::verify_detailed()` on load), and execute repeatedly across many inputs or threads with zero recompilation:
 
 ```rust
-use kikkoscript::{Host, Source};
+use kikkoscript::{Host, HostBytecode, Source};
 
 let mut host = Host::sandbox(200_000)
     .with_max_parallel_threads(4)
     .with_par();
 let compiled = host.compile_bytecode(Source::source("x -> x * 2")).unwrap();
-let func = host.run_bytecode(compiled).unwrap();
+
+// Serialize / deserialize verified `.kkb` v1 bytes (`#![no_std]` compatible):
+let kkb_bytes: Vec<u8> = compiled.to_bytes().unwrap();
+let verified = HostBytecode::from_bytes(&kkb_bytes).unwrap();
+let func = host.run_bytecode(verified).unwrap();
 
 // Parallel fan-out across bounded worker threads for pure functions:
 let inputs = vec![1i64, 2, 3, 4];
@@ -163,4 +175,4 @@ Disable default features in `Cargo.toml` for bare-metal, kernel, or `wasm32-unkn
 kikkoscript = { version = "0.1", default-features = false }
 ```
 
-In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `with_seed`, `with_fixed_clock`, `with_fixed_uid`, `with_env_map`, `on_effect`, `EffectTrace` replay, `inspect::analyze_document`, and `inspect::lint_module_with_prelude` remain available using only `core` and `alloc`.
+In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `HostBytecode::to_bytes`/`from_bytes`, `with_seed`, `with_fixed_clock`, `with_fixed_uid`, `with_env_map`, `with_args`, `with_exit`, `on_effect`, `EffectTrace` replay, `inspect::analyze_document`, and `inspect::lint_module_with_prelude` remain available using only `core` and `alloc`.

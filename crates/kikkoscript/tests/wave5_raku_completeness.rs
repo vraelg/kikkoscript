@@ -414,3 +414,21 @@ assert-eq (loop-parse (150, 0)) 150
     );
     assert_eq!(out, Data::keyword("ok"));
 }
+
+#[test]
+fn wave8_grammar_composite_char_class_subtraction_with_quote() {
+    let out = eval(
+        r#"
+grammar Nix-Str do
+    token:a str { '"' <[\x20..\x7E] - ["\\$]>* '"' }
+    rule:a  top { ^ <str> $ }
+end
+
+match grammar-parse-spans Nix-Str "top" "\"hello world\"" do
+    | Ok _  -> :ok
+    | Err _ -> :err
+end
+"#,
+    );
+    assert_eq!(out, Data::keyword("ok"));
+}

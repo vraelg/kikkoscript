@@ -1064,20 +1064,21 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in pure-by-default effect rows (`A -> B` vs. `A -> B can Eff`) + shell-free backticks |
 | **Polymorphism** | Multi-param `trait`, associated types, global coherence + orphan rules | First-class records of functions + lexical static single-parameter `trait`/`impl` |
 | **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | Private-by-default `.kk` files with `@pub { ... }` / `@pub use ...`, Rust-native `src/lib.kk` + `src/net.kk`/`src/net/http.kk`, zero ambient siblings, explicit `use`, plus inline `mod do ... end` for functors and single-file `opaque` vaults |
-| **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + host `par_call` |
+| **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + `std.supervisor` + host `par_call` |
 | **Macros** | `macro_rules!` + external proc-macro crates | Pure compile-time token-tree `macro` + hygienic `quote do ... end` (`$x`, `..$xs`) |
-| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` interpolation, explicit `str-bytes`/`str-scalars`/`str-graphemes` (UAX #29); built-in `/regex/` + `grammar Name do ... end` |
+| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` interpolation, Raku `~` / `~~` smartmatch, Unicode 15.1 `str-graphemes`/`str-display-width`; callable `/regex/` + `grammar Name do ... end` |
+| **CLI, TUI & Packaging** | `clap` / `ratatui` / `cargo build` | `#!` shebangs, lazy `std.io`/`std.cli`/`std.term`/`std.path`, and `kk build` standalone verified `.kkb` executables |
 | **Resource Sandboxing** | OS processes / cgroups / WASM | Built-in VM `step_budget`, `max_frames`, `memory_budget`, jailed `Host` capabilities |
 
 ---
 
 ## Where to Go Next
 
-- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and `std` module)
-- **Language Reference**: [`docs/reference.md`](./reference.md) (normative grammar, precedence, effects, stdlib)
-- **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `Inject`, `Effect`, replay, async, `par_call`)
-- **Stability Contract**: [`docs/stability.md`](./stability.md) (SemVer, editions, bytecode versioning, MSRV)
+- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and all 14 lazy `std.*` modules)
+- **Language Reference**: [`docs/reference.md`](./reference.md) (normative grammar, precedence, effects, stdlib, `kk run` & `kk build`)
+- **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `Inject`, `Effect`, `.kkb` v1 bytecode, replay, async, `par_call`)
+- **Stability Contract**: [`docs/stability.md`](./stability.md) (SemVer, editions, `.kkb` bytecode versioning, MSRV)
 - **Style & Naming**: [`docs/style-guide.md`](./style-guide.md) (kebab-case, Title-Kebab, `:keywords`, ML Curried Data-Last)
 - **Type System Spec**: [`docs/bidirectional-types.md`](./bidirectional-types.md) (1-page Hybrid B & Castagna reference)
 - **Standard Prelude**: [`crates/kikkoscript/src/prelude.kk`](../crates/kikkoscript/src/prelude.kk) (zero-`mut`, pure `.kk`)
-- **CLI**: `kk new`, `kk run`, `kk check --json`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`
+- **CLI**: `kk new`, `kk run`, `kk build`, `kk check --json`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`

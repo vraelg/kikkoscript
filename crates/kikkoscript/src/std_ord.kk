@@ -1,11 +1,11 @@
-; KikkoScript Comparator Combinators & Value-Level Functor (`std.ord`)
-;
-; Import with `use std.ord.{..}` or `use std.ord.{ compare-int, compare-str, compare-by, then-ord, reverse-ord, make-ops, sort-by }`.
-;
-; Composable total-order comparators (`a -> a -> Int`, returning `-1`, `0`, `1`)
-; and the value-level `make-ops` functor taking any `{ compare :: a -> a -> Int can e | r }`
-; record or `mod` and producing `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`.
+;;;; KikkoScript Comparator Combinators & Value-Level Functor (`std.ord`).
+;;;;
+;;;; Import with `use std.ord.{..}` or `use std.ord.{ compare-int, compare-str, compare-by, then-ord, reverse-ord, make-ops, sort-by }`.
+;;;; Composable total-order comparators (`a -> a -> Int`, returning `-1`, `0`, `1`)
+;;;; and the value-level `make-ops` functor taking any `{ compare :: a -> a -> Int can e | r }`
+;;;; record or `mod` and producing `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`.
 
+;;; Comparator specification record accepted by `make-ops`.
 record Ord-Spec c = {
     compare :: c,
 }
@@ -14,8 +14,8 @@ std = mod do
     ord = mod do
         ; --- Primitive Comparators -------------------------------------------
 
-        ; Polymorphic numeric comparator across `Int`, `Float`, and `Rat` with
-        ; IEEE-safe `NaN` total ordering (`NaN == NaN` and `NaN > +Inf`).
+        ;;; Polymorphic numeric comparator across `Int`, `Float`, and `Rat` with
+        ;;; IEEE-safe `NaN` total ordering (`NaN == NaN` and `NaN > +Inf`).
         compare-num = a b -> do
             a-nan = not (a <= a)
             b-nan = not (b <= b)
@@ -27,9 +27,11 @@ std = mod do
             else 0
         end
 
+        ;;; Total ordering comparator on `Int` values (`-1`, `0`, or `1`).
         compare-int :: Int -> Int -> Int
         compare-int = a b -> if a < b then -1 else if a > b then 1 else 0
 
+        ;;; IEEE-safe total ordering comparator on `Float` (`NaN == NaN`, `NaN > +Inf`).
         compare-float :: Float -> Float -> Int
         compare-float = a b -> do
             a-nan = not (a <= a)
@@ -42,9 +44,11 @@ std = mod do
             else 0
         end
 
+        ;;; Total ordering comparator on exact `Rat` rationals.
         compare-rat :: Rat -> Rat -> Int
         compare-rat = a b -> if a < b then -1 else if a > b then 1 else 0
 
+        ;;; Total ordering comparator on `Bool` (`False < True`).
         compare-bool :: Bool -> Bool -> Int
         compare-bool = a b -> match (a, b) do
             | (False, True) -> -1
@@ -52,37 +56,41 @@ std = mod do
             | _             -> 0
         end
 
+        ;;; Lexicographic UTF-8 comparator on `String`.
         compare-str :: String -> String -> Int
         compare-str = a b -> str-compare a b
 
+        ;;; Lexicographic comparator on interned `Keyword` values.
         compare-keyword :: Keyword -> Keyword -> Int
         compare-keyword = a b -> str-compare (to-string a) (to-string b)
 
         ; --- Comparator Combinators ------------------------------------------
 
-        ; Derives a comparator by projecting a key (works directly with `.field` sections,
-        ; e.g. `compare-by .port compare-int`).
+        ;;; Derives a comparator by projecting a key (works directly with `.field`
+        ;;; sections, e.g. `compare-by .port compare-int`).
         compare-by = key-fn cmp -> a b -> cmp (key-fn a) (key-fn b)
 
-        ; Inverts any comparator into descending order.
+        ;;; Inverts any comparator into descending order.
         reverse-ord = cmp -> a b -> cmp b a
 
-        ; Chains a secondary tie-breaker comparator in data-last pipeline order:
-        ; `compare-by .host compare-str |> then-ord (compare-by .port compare-int)`
+        ;;; Chains a secondary tie-breaker comparator in data-last pipeline order:
+        ;;; `compare-by .host compare-str |> then-ord (compare-by .port compare-int)`.
         then-ord = secondary primary -> a b -> do
             r = primary a b
             if r == 0 then secondary a b else r
         end
 
-        ; Direct sorting helpers backed by prelude's stable O(N log N) merge sort.
+        ;;; Stable O(N log N) merge sort parameterized by a 3-way comparator.
         sort-with = cmp coll -> list-sort-by (a b -> cmp a b <= 0) coll
 
+        ;;; Stable O(N log N) sort by projected key and comparator.
         sort-by = key-fn cmp coll -> sort-with (compare-by key-fn cmp) coll
 
         ; --- Value-Level Functor (`make-ops`) --------------------------------
-        ; Accepts any `{ compare :: a -> a -> Int can e | r }` (an `Ord-Spec` record
-        ; or a user `mod do compare = ... end`) and returns a first-class `mod` of
-        ; ordering operations, propagating any `can e` effect automatically.
+
+        ;;; Accepts any `{ compare :: a -> a -> Int can e | r }` (an `Ord-Spec` record
+        ;;; or a user `mod do compare = ... end`) and returns a first-class `mod` of
+        ;;; ordering operations, propagating any `can e` effect automatically.
         make-ops = spec -> mod do
             compare = spec.compare
 
@@ -139,9 +147,11 @@ std = mod do
             end
         end
 
-        ; Pre-instantiated standard ops modules.
+        ;;; Pre-instantiated standard `Int` ordering operations module.
         int-ops = make-ops (Ord-Spec { compare = compare-int })
+        ;;; Pre-instantiated standard `String` ordering operations module.
         str-ops = make-ops (Ord-Spec { compare = compare-str })
+        ;;; Pre-instantiated standard `Keyword` ordering operations module.
         keyword-ops = make-ops (Ord-Spec { compare = compare-keyword })
     end
 end

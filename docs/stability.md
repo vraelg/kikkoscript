@@ -20,20 +20,20 @@ Frozen across `1.x`:
 
 Following Isaac Clayton's Passerine minimalism, KikkoScript keeps its core standard library intentionally lean:
 - **`prelude.kk`**: Frozen signatures and zero-`mut` purity across `1.x`. Additive functions may appear in minor `1.x` releases, subject to shadowing immunity in user modules; existing names and curried data-last parameter orders will not change incompatibly.
-- **Lazy `std` modules (`std.concurrency`, `std.json`, `std.par`, `std.os`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`)**: Loaded on demand when referenced. Existing exports and return shapes (`Ok`/`Err`, `Some`/`None`) remain backwards-compatible across `1.x`.
+- **Lazy `std` modules (`std.concurrency`, `std.supervisor`, `std.json`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`)**: Loaded on demand when referenced. Existing exports and return shapes (`Ok`/`Err`, `Some`/`None`) remain backwards-compatible across `1.x`.
 - **Higher-level libraries**: Domain packages (HTTP, CSV, SQL, OS/hardware policy schemas) live outside core `kikkoscript` as Rust `HostModule` / `#[derive(Effect)]` adapters or commit-pinned `umibudo` packages.
 
 ## 4. Rust FFI and SemVer Policy
 
 `kikkoscript` and `kikkoscript-common` follow strict Rust Cargo Semantic Versioning (`MAJOR.MINOR.PATCH`):
-- **Public Stable API Surface**: `Host`, `HostModule`, `HostBytecode`, `HostError`, `EffectTrace`, `EffectEvent`, `Inject`, `#[derive(Inject)]`, `Effect`, `#[derive(Effect)]`, `Session`, `SessionError`, `Module`, `Source`, `Span`, `MacroOrigin`, `Data`, `Fiber`, `Step`, `ResumeSignal`, `kernel` effect structs/handlers, `inspect::analyze_document`, `format_source`, `compile_with_prelude`, `typecheck_with_prelude`.
-- **Default-Deny Security Invariant**: `Host::sandbox`, `kk run`, and `kk repl` remain default-deny for ambient OS capabilities (`Exec-Proc`, `Exec-Shell`, filesystem, network, env, clock). Security fixes that tighten validation of malformed or abusive inputs (e.g. path traversal, SSRF, budget bypasses) may ship in patch releases.
-- **Zero-Unsafe & `#![no_std]` Commitment**: `#![forbid(unsafe_code)]`, `#![no_std] + alloc` compilation (`--no-default-features`), and zero external runtime dependencies in `kikkoscript-common` and `kikkoscript` are permanent CI-enforced release gates.
+- **Public Stable API Surface**: `Host`, `HostModule`, `HostBytecode` (`to_bytes`, `from_bytes`), `HostError` (including `Exit(i32)`), `EffectTrace`, `EffectEvent`, `TermDriver`, `PosixTermDriver`, `MockTermDriver`, `Inject`, `#[derive(Inject)]`, `Effect`, `#[derive(Effect)]`, `Session`, `SessionError`, `Module`, `Source`, `Span`, `MacroOrigin`, `Data`, `Fiber`, `Step`, `ResumeSignal`, `kernel` effect structs/handlers, `inspect::analyze_document`, `format_source`, `compile_with_prelude`, `typecheck_with_prelude`.
+- **Default-Deny Security Invariant**: `Host::sandbox`, `kk run`, and `kk repl` remain default-deny for ambient OS capabilities (`Exec-Proc`, `Exec-Interactive`, `Exec-Shell`, filesystem, network, env, clock, stdin, term). Security fixes that tighten validation of malformed or abusive inputs (e.g. path traversal, SSRF, budget bypasses) may ship in patch releases.
+- **Zero-Unsafe & `#![no_std]` Commitment**: `#![forbid(unsafe_code)]`, `#![no_std] + alloc` compilation (`--no-default-features`), and zero external runtime dependencies across all four workspace crates (`kikkoscript-common`, `kikkoscript`, `kikkoscript-derive` runtime, and `kikkoscript-cli`) are permanent CI-enforced release gates.
 
-## 5. Bytecode (`Lambda` / `Opcode`) Stability
+## 5. Bytecode (`Lambda` / `.kkb` v1 / `Opcode`) Stability
 
-- In-memory `HostBytecode` is versioned to the exact `kikkoscript` crate version that produced it.
-- Individual `Opcode` discriminant encodings are **internal** to a given release and may evolve across minor releases to support new optimizations while preserving source-level compatibility. If a serialized on-disk bytecode format is introduced in a future `1.x` minor release, it will carry an explicit magic header and format version tag and undergo full `Lambda::verify_detailed` CFG verification on load.
+- On-disk `.kkb` v1 bytecode (`HostBytecode::to_bytes` / `HostBytecode::from_bytes`, `kk build --bytecode`, and `KKBEXEC1` standalone executables produced by `kk build`) carries an explicit `KKB\0` magic header, `u32` format version (`1`), constant-time FIPS 180-4 SHA-256 integrity trailer, strict preallocation/depth bounds, reserved `EffectId` cross-checking, and mandatory full `Lambda::verify_detailed` CFG stack-height verification on load.
+- Individual `Opcode` discriminant encodings are versioned with the `.kkb` format version tag; incompatible opcode changes bump `BYTECODE_VERSION` cleanly while preserving source-level compatibility across `1.x`.
 
 ## 6. Minimum Supported Rust Version (MSRV)
 

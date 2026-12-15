@@ -557,3 +557,43 @@ fn session_lazily_loads_path_io_cli_and_term_without_clobbering() {
         .expect("earlier std.path remains available");
     assert_eq!(still_path, Data::string("y.kk".to_string()));
 }
+
+#[test]
+fn all_fourteen_lazy_std_modules_compose_simultaneously() {
+    let ok: bool = Host::sandbox(5_000_000)
+        .with_memory_budget(32 * 1024 * 1024)
+        .eval_str_as(
+            r#"
+use std.concurrency.{ scope }
+use std.json.{ stringify }
+use std.par.{ par-map }
+use std.os.{ format-utc-iso8601 }
+use std.stream.{ collect, to-sum, mapping }
+use std.ord.{ str-ops }
+use std.net.{ tcp-open }
+use std.grammar.{ default-opts }
+use std.map.{ map-get-in }
+use std.supervisor.{ default-supervisor-opts }
+use std.io.{ with-io-buffer, println }
+use std.cli.{ default-cmd, format-help }
+use std.term.{ render-progress }
+use std.path.{ relative }
+
+_ = (par-map, tcp-open, default-opts, default-supervisor-opts)
+c-ok = scope (_ -> 42) == 42
+j-ok = stringify (Json-Int 7) == "7"
+o-ok = format-utc-iso8601 0 == "1970-01-01T00:00:00.000Z"
+s-ok = collect to-sum (mapping (n -> n * 2)) [1, 2, 3] == 12
+ord-ok = str-ops.sort ["b", "a"] == ["a", "b"]
+m-ok = map-get-in [:a] { :a 1 } == Some 1
+(_, out, _) = with-io-buffer [] (-> println "ok")
+io-ok = out == "ok\n"
+cli-ok = str-contains "demo" (format-help (default-cmd "demo" "help"))
+term-ok = render-progress 2 2 2 == "[██] 100%"
+path-ok = relative "/a/b" "/a/c/d" == "../c/d"
+c-ok and j-ok and o-ok and s-ok and ord-ok and m-ok and io-ok and cli-ok and term-ok and path-ok
+"#,
+        )
+        .expect("loading all 14 lazy std modules simultaneously must typecheck and run cleanly");
+    assert!(ok);
+}

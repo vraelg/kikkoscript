@@ -45,19 +45,22 @@ patterns, and discarding whatever doesn't survive scrutiny.
 
 > **Status**: Active (`0.1.0`). KikkoScript is a working, `#![forbid(unsafe_code)]`,
 > `#![no_std] + alloc`-compatible, zero-runtime-dependency compiler and bytecode VM
+> (zero external runtime crates across all four crates, including `kk`)
 > with **Hybrid B** static typing (Hindley-Milner + nominal `record`s + Leijen Scoped Labels + closed/open Koka effect rows
-> + Dotty-style opt-in `A | B` unions + occurrence typing + unified Maranget/Castagna
+> + Dotty-style opt-in `A | B` unions + occurrence typing + singleton guard narrowing + unified Maranget/Castagna
 > exhaustiveness + automatic ADT variance + static single-parameter `trait`/`impl` dictionaries
-> + `opaque type`/`opaque record` module sealing + Nickel-style `where` boundary contracts),
+> + `opaque type`/`opaque record` module sealing + Nickel-style `where` boundary contracts and inline `where` guards),
 > first-class `:keyword` / `:ns/name` atoms, bare `{ :k v }` persistent maps, `#{...}` callable sets,
 > postfix `pat as whole` aliases, point-free `match do | ... end`, multi-clause function equations,
 > private-by-default `@pub` modules with Rust-native `src/lib.kk` layout and zero ambient siblings,
-> zero-dep Raku regexes (`/regex/`) & composable `grammar Name do ... end`,
+> `#!` executable script shebangs, Raku `~` / `~~` operators, Unicode 15.1 graphemes & display width,
+> callable zero-dep Raku S05 regexes (`/regex/`) & composable `grammar Name do ... end` (`proto`/`multi` `:sym<...>`, lookbehind, inline adverbs),
 > shell-free backticks (`` `cmd ${arg}` `` via `Exec-Proc`),
 > hygienic token-tree macros (`quote do ... end` / `quote { ... }`), Lisp-grade `:keyword` conditions & restarts,
-> 9 lazy `std` modules (`std.concurrency`, `std.json`, `std.par`, `std.os`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`),
-> exact `Rat` / `Bytes` / `F64Array`, static last-use Vaporization, unused-variable linting, and the `kk` CLI
-> (`new`, `run`, `check`, `test`, `fmt`, `doc`, `repl`, `lsp`, `debug-grammar`, `fetch`, `lock`).
+> 14 lazy `std` modules (`std.concurrency`, `std.supervisor`, `std.json`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`),
+> exact `Rat` / `Bytes` / `F64Array`, static last-use Vaporization, verified `.kkb` bytecode serialization with SHA-256 integrity,
+> unused-variable linting, and the `kk` CLI
+> (`new`, `run`, `build`, `check`, `test`, `fmt`, `doc`, `repl`, `lsp`, `debug-grammar`, `fetch`, `lock`).
 
 ## Core Design Pillars
 
@@ -80,8 +83,8 @@ patterns, and discarding whatever doesn't survive scrutiny.
 
 | Element | Convention |
 |---|---|
-| Source file extension | `.kk` |
-| CLI binary | `kk` (`kk new`, `kk run`, `kk check`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`) |
+| Source / bytecode extensions | `.kk` (source), `.kkb` (verified SHA-256 bytecode) |
+| CLI binary | `kk` (`kk new`, `kk run`, `kk build`, `kk check`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`) |
 | Package manifest | `Umibudo.toml` |
 | Entrypoints | `src/lib.kk` (library `@pub` root) and `src/main.kk` (binary entrypoint) |
 | Naming style | `kebab-case` values/keys/files; `Title-Kebab` labels/types/effects; `:ns/name` keywords/conditions ([Style Guide](./docs/style-guide.md)) |
@@ -127,6 +130,10 @@ cargo test
   — Epic 0002: production hardening, Platinum Rust Host FFI, `no_std`, Hybrid B adoption, structured concurrency, and the 16-round audit.
 - [`docs/audits/16-round-rockstar-and-friends-audit.md`](./docs/audits/16-round-rockstar-and-friends-audit.md)
   — Verbatim record of the 16-round Rockstar Games & phone-a-friend audit dialogs and resulting commits.
+- [`docs/audits/2026-12-v2-1-16-round-sme-panel.md`](./docs/audits/2026-12-v2-1-16-round-sme-panel.md)
+  — 16-round v2.1–v2.2 SME panel report covering Raku completeness, VM performance, CLI/TUI/OS stdlib, and verified `.kkb` / `kk build`.
+- [`docs/audits/2026-12-v2-1-security-infra-audit.md`](./docs/audits/2026-12-v2-1-security-infra-audit.md)
+  — Simulated Trail of Bits, Colin Percival, and `tptacek` v2.1–v2.2 security & infrastructure audit ledger and Wave 1–7 remediations.
 - [`docs/upstream/passerine-vision-audit.md`](./docs/upstream/passerine-vision-audit.md)
   — Primary-source audit of Isaac Clayton’s essays, commits, and code.
 - [`docs/adr/0001-bootstrap-and-conventions.md`](./docs/adr/0001-bootstrap-and-conventions.md)

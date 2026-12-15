@@ -4,6 +4,7 @@ This manual is the concise, normative reference for KikkoScript syntax, static s
 
 ## 1. Lexical Structure
 
+- **Shebangs (`#!`)**: A Unix shebang on line 1 (such as `#!/usr/bin/env -S kk run`) is recognized as trivia by the lexer and preserved verbatim by `kk fmt`, enabling executable `.kk` scripts.
 - **Comments**: Line comments follow standard Lisp semicolon conventions: `;` for trailing end-of-line comments and `;;` for ordinary standalone line comments. Documentation comments use `;;;` (attached to the following declaration) and `;;;;` (file/module-level header comments); both may contain fenced `kk` doctests executed by `kk test`, are extracted alongside inferred/annotated signatures into Markdown by `kk doc`, and appear in `kk lsp` hovers and signature help.
 - **Identifiers**: Lowercase or Unicode kebab-case (`parse-json`, `user-id`, `max-retries`, `π`). Internal hyphens are part of an identifier when bordered by identifier characters (`a-b` is one identifier; `a - b` is subtraction).
 - **Nominal Labels, Records, Grammars & Type Names**: `Title-Kebab` identifiers beginning with an uppercase letter (`Ok`, `Err`, `Server-Cfg`, `Int`, `String`). Every `Title-Kebab` constructor must belong to a declared `type`, `record`, or `effect`.
@@ -16,14 +17,16 @@ This manual is the concise, normative reference for KikkoScript syntax, static s
   - Double-quoted strings `"hello ${name}"` support backslash escapes (`\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\$`, `\xHH`, `\u{...}`) and recursive `${expr}` or `${= expr =}` interpolation. Escape literal `${` as `\${`; bare `$5` stays literal.
   - Multi-quote interpolated strings `"""..."""`, `""""...""""` (`N >= 3`) auto-dedent lines by the closing delimiter's leading indentation and support escapes and `${expr}` interpolation.
   - Single-quoted strings `'raw text'` disable interpolation (`\'` and `\\` escapes only); multi-quote verbatim strings `'''...'''`, `''''...''''` (`N >= 3`) are strictly verbatim with zero escapes and auto-dedent by the closing delimiter's leading indentation.
-  - Ad-hoc Raku regex literals `/pattern/` (`/:i cat/`, `/^'/nix/store/' <[a..z0..9]>+/`) use Ruby-style whitespace disambiguation so `a / b` is division while `regex-match /pat/ s` is a regex.
-  - Shell-free backticks `` `rg ${pat} ${file}` `` desugar directly to `Exec-Proc (Proc-Req { argv = ["rg", to-string pat, to-string file], cwd = None, stdin = bytes-empty (), env = None })` with zero `/bin/sh -c` and 1 exact `argv` slot per `${expr}`.
+  - Ad-hoc Raku regex literals `/pattern/` (`/:i cat/`, `/^'/nix/store/' <[a..z0..9]>+/`) use Ruby-style whitespace disambiguation so `a / b` is division while `regex-match /pat/ s` is a regex. Regex values are also directly callable as predicates (`Regex <: String -> Bool`, e.g. `/:i cat/ 'CAT'` or `filter /^ 'foo' / xs`) and participate in Raku smartmatch (`'CAT' ~~ /:i cat/`).
+  - Raku string concatenation (`~`) coerces both operands via `to-string` and concatenates them (`"port=" ~ 443 == "port=443"`), while smartmatch (`~~`) matches a value against a `Regex`, `Set`, `Map` key, predicate function, or equality value.
+  - Shell-free backticks `` `rg ${pat} ${file}` `` desugar directly to `Exec-Proc (Proc-Req { argv = ["rg", to-string pat, to-string file], cwd = None, stdin = bytes-empty (), env = None, timeout-ms = None })` with zero `/bin/sh -c` and 1 exact `argv` slot per `${expr}`.
 
 ```kk
 assert-eq (0.1 + 0.2 == 0.3, is-rat 0.1, is-float 1.5e2) (True, True, True)
 assert-eq (is-keyword :dev, keyword-ns :dev, keyword-name :dev) (True, None, 'dev')
 assert-eq (keyword-ns :net.tls/verify, keyword-name :net.tls/verify) (Some 'net.tls', 'verify')
 assert-eq "val=${1 + 2} ($5)" "val=3 ($5)"
+assert-eq ("port=" ~ 443, 'CAT' ~~ /:i cat/, (/:i cat/ 'CAT')) ('port=443', True, True)
 assert-eq 'literal ${1 + 2}' "literal \${1 + 2}"
 doc = """
     line-1 = ${1 + 1}
@@ -48,8 +51,8 @@ Listed from **lowest** to **highest** precedence (matching the Pratt parser in `
 | 4 | `and` | Left | Short-circuiting logical conjunction |
 | 5 | `\|>`, `=>` (types) | Left | Pipeline application (`x \|> f` desugars to `f x`; curried multi-arg stages like `xs \|> map inc \|> take 3` desugar to `take 3 (map inc xs)`); trait constraints (`Show a => ...`) |
 | 6 | `->` | Right | Function abstraction (`x -> body`) and parameterless thunk (`-> expr`) |
-| 7 | `==`, `!=`, `<`, `<=`, `>`, `>=` | Left | Comparisons (with chained relational support) |
-| 8 | `+`, `-` | Left | Addition / string & list concatenation, subtraction |
+| 7 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `~~` | Left | Comparisons (with chained relational support) and Raku `~~` smartmatch |
+| 8 | `+`, `-`, `~` | Left | Addition / string & list concatenation, subtraction, Raku `~` string coercion & concatenation |
 | 9 | `*`, `/`, `%`, `can` (types) | Left | Multiplication, division, remainder; effect-row clause (`A -> B can Eff`) |
 | 10 | `**` | Right | Exponentiation |
 | 11 | `::` | Right | Type ascription (`expr :: Type`) and binding annotations |
@@ -125,7 +128,7 @@ KikkoScript combines strict Hindley-Milner inference with Rémy row polymorphism
 
 - Unannotated branches unify strictly (`if cond then 1 else "a"` is a compile-time error).
 - Annotated union/base return types widen cleanly (`x :: Int | String = if cond then 1 else "a"`).
-- Type aliases, nominal ADTs, nominal records, opaque types/records (`opaque type Token = String`, `opaque record Handle = { id :: Int }`), and `where` boundary contracts (`type Port = Int where p -> p >= 1 and p <= 65535`, `type Zip = String where /^ \d ** 5 $/`, `record Range = { lo :: Int, hi :: Int } where r -> r.lo <= r.hi`) enforce invariants across module boundaries.
+- Type aliases, nominal ADTs, nominal records, opaque types/records (`opaque type Token = String`, `opaque record Handle = { id :: Int }`), `where` boundary contracts (`type Port = Int where p -> p >= 1 and p <= 65535`, `type Zip = String where /^ \d ** 5 $/`, `record Range = { lo :: Int, hi :: Int } where r -> r.lo <= r.hi`), inline parameter guards (`n :: Int where n > 0 -> n`), and singleton equality guard narrowing (`if env == :prod then ...`) enforce invariants across module boundaries.
 
 ```kk
 type Port = Int where p -> p >= 1 and p <= 65535
@@ -261,12 +264,13 @@ assert-eq (swap-pair 1 2) (2, 1)
   - `include Base-Grammar` composes multiple base grammars and mixins cleanly; later rules override earlier ones.
 - **Ad-hoc `/regex/` literals**: `/pattern/` and `/:i:a pattern/` compile inline regexes (with Raku `'...'` string literals inside so `/^'/nix/store/' <[a..z0..9]>+/` needs zero `\/` escapes, and Ruby whitespace rules keeping `a / b` division unambiguous).
 - Supported Raku S05 constructs include:
-  - Longest-Token Matching `|` vs. ordered choice `||`, and cut/commit operators `::` (alternation cut) and `:::` (rule cut).
+  - Longest-Token Matching `|` vs. ordered choice `||`, `proto` / `multi` `:sym<...>` LTM rule dispatch, and cut/commit operators `::` (alternation cut) and `:::` (rule cut).
   - Custom `<ws>` and built-in rule overrides: defining `ws` (or `ident`, etc.) inside a `grammar` block overrides implicit `:s`/`rule` sigspace and `<ws>` calls throughout the grammar.
+  - Inline scoped adverbs (`[:i ...]`, `[:a ...]`, `[:s ...]`), capture markers `<( ... )>` trimming the returned match span, and numbered/named capture references (`$0`, `$<name>`).
   - Character classes, hex/Unicode escapes (`\xHH`, `\x[HHHH]`, `\0`, `\e`, `\f`), and composite set arithmetic (`<alpha + [_ -]>`, `<[\x20..\x7E] - ["\\]>`).
-  - Lookaheads and silent/negated calls: `<?before ...>`, `<!before ...>`, `<.rule>` (silent consuming), `<?rule>` / `<!rule>` (zero-width assertions).
-  - Pure parameterized rules (`<val('lambda')>`, `$0`, `<?eq($0, 'lambda')>`, `<!eq($0, 'lambda')>`).
-- Pure `Result`-returning parsers (`grammar-parse-result`, `grammar-parse-spans`, `grammar-parse-opts`, `grammar-parse-spans-opts`) track farthest-failure diagnostics (`Parse-Error`: `kind`, `offset`, `line`, `col`, `rule`, `expected`, `found`, `committed`, `message`) with `::` cut priority and configurable `Grammar-Opts { max-depth, max-steps, max-bytes }` resource bounds (default `std.grammar.default-grammar-opts`). Post-parse `Actions` and span helpers live in lazy `std.grammar` (`span-text`, `span-capture`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with` using `Action-Ctx`, `Span-Action-Ctx`, and `Action-Env-Ctx`), and grammars can be stepped interactively via `kk debug-grammar`.
+  - Lookaheads, lookbehinds, and silent/negated calls: `<?before ...>`, `<!before ...>`, `<?after ...>`, `<!after ...>`, `<.rule>` (silent consuming), `<?rule>` / `<!rule>` (zero-width assertions).
+  - Pure parameterized rules (`<val('lambda')>`, `$0`, `<?eq($0, 'lambda')>`, `<!eq($0, 'lambda')>`) and cached left-recursion detection.
+- Pure `Result`-returning parsers (`grammar-parse-result`, `grammar-parse-spans`, `grammar-parse-opts`, `grammar-parse-spans-opts`) track farthest-failure diagnostics (`Parse-Error`: `kind`, `offset`, `line`, `col`, `rule`, `expected`, `found`, `committed`, `message`) with `::` cut priority and configurable `Grammar-Opts { max-depth, max-steps, max-bytes }` resource bounds (default `std.grammar.default-grammar-opts`). Post-parse `Actions` and span helpers live in lazy `std.grammar` (`span-text`, `span-capture`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with` using `Action-Ctx`, `Span-Action-Ctx`, and `Action-Env-Ctx`), and grammars can be inspected interactively via `kk debug-grammar` (`--input-file`, `--why`, `--profile`, `--trace`, `--json`).
 
 ```kk
 grammar Nix-Tokens do
@@ -293,11 +297,16 @@ assert-eq (regex-match /:i cat/ 'CAT' |> map-option .text) (Some 'CAT')
 ## 11. Built-In Prelude and Lazy `std` Modules
 
 - **Always loaded**: `prelude.kk` provides core list/map/set/string/math combinators, `first`, `rest`, `nth`, `map`, `filter`, `reduce`, `range`, `assert`, `assert-eq`, `assert-raises`, `when`, `unless`, `if-not`, condition/restart & `State` helpers, `Option`/`Result`/`Token-Tree`, and condition payload records (`Contract-Fail`, `Op-Cond`, `Index-Cond`, `Cond-Msg`, `Unwrap-Err-Cond`, `Assert-Eq-Cond`) with zero `mut` bindings.
-- **Lazily loaded on reference**:
-  - `std.concurrency`: cooperative structured concurrency (`scope`, `fork`, `await`, `cancel-task`, `race`, `yield`), `Task-Handle`, `Scope-Handle`, and bounded queues (`make-queue` returning `Queue { send, recv, close }`).
-  - `std.json`: RFC 8259 JSON parser (`parse`), key-sorted serializers (`stringify`, `stringify-pretty`), and typed `Option` accessors (`get-field`, `get-in`, `get-index`, `as-string`, `as-num`, `as-bool`, `as-array`, `as-object`).
-  - `std.par`: opt-in host-backed bounded data parallelism (`par-map`, `par-filter`, `par-flat-map`).
-  - `std.os`: opt-in host-backed OS, filesystem, CSPRNG, jailed `Dir-Cap`, and subprocess capabilities (`exec-proc`, `default-proc`, `exec`, `exec-shell`, `Exec-Proc`, `Exec`, `Exec-Shell`, `read-file`, `read-bytes`, `lstat`, `csprng-bytes`, `uid`, `umask`, `mktemp-dir`, `dir-read-file`, `dir-read-bytes`, `dir-write-bytes`, `dir-write-bytes-mode`, `dir-lstat`, `dir-list`, `dir-mkdir`, `dir-chmod`, `dir-remove`) with Choice B records (`Proc-Req`, `Proc-Output`, `Fs-Stat`, `Os-Uid-Info`, `Mktemp-Dir`, `Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`).
+- **Lazily loaded on reference (14 modules)**:
+  - `std.concurrency`: cooperative structured concurrency (`scope`, `sub-scope`, `fork`, `await`, `await-all`, `cancel-task`, `race`, `race-all`, `yield`), `Task-Handle`, `Scope-Handle`, and bounded queues (`make-queue` returning `Queue { send, recv, close, try-send, try-recv }`, plus `try-send`/`try-recv` helpers) with isolated `race` loser cancellation.
+  - `std.supervisor`: pure zero-`mut` OTP-inspired supervision trees (`supervise`, `supervise-strict`, `default-supervisor-opts`, `child-spec`) built on `std.concurrency` with `One-For-One`, `One-For-All`, and `Rest-For-One` strategies, `Permanent`/`Transient`/`Temporary` child policies, and sliding-window restart-intensity circuit breaking.
+  - `std.json`: `#![no_std]` native RFC 8259 JSON parser (`parse`), deterministic key-sorted serializers (`stringify`, `stringify-pretty`), and typed `Option` accessors (`get-field`, `get-in`, `get-index`, `as-string`, `as-num`, `as-bool`, `as-array`, `as-object`).
+  - `std.par`: opt-in host-backed bounded data parallelism (`par-map`, `par-filter`, `par-flat-map`) with shared atomic step/memory budgets across worker threads.
+  - `std.io`: standard I/O streams, TTY queries, clean `defer`-unwinding `exit`, and pure zero-`mut` test capture (`print`, `println`, `eprint`, `eprintln`, `flush`, `read-line`, `read-stdin`, `read-stdin-bytes`, `is-tty`, `exit`, `with-io-buffer`).
+  - `std.cli`: pure zero-`mut` declarative CLI flag/option/subcommand parser and `--help`/`--version` generator (`Cmd-Spec`/`Cmd-Info`, `Flag-Spec`, `Opt-Spec`, `Arg-Spec`, `Parsed-Cli`, `Cli-Outcome`, `parse-args`, `parse-env-args`, `format-help`, `has-flag`, `get-opt`, `get-opt-or`, `get-opts`, `get-arg`).
+  - `std.term`: capability-gated zero-`mut` terminal & TUI toolkit (`Term-Key`, `Term-Event`, `with-tui`, `with-raw-term`, `with-alt-screen`, `with-hidden-cursor`, `run-app`, `draw-box`, `render-list`, `render-table`, `render-status-bar`, `render-progress`, ANSI styles honoring `NO_COLOR`, and `with-mock-term`).
+  - `std.path`: pure zero-`mut` lexical POSIX path utilities (`is-abs`, `normalize`, `join`, `join-all`, `split`, `dirname`, `basename`, `ext`, `stem`, `with-ext`, `relative`).
+  - `std.os`: opt-in host-backed OS, filesystem, clock, env, CSPRNG, jailed `Dir-Cap`, and subprocess capabilities (`exec-proc`, `default-proc`, `exec-interactive`, `default-interactive-proc`, `exec`, `exec-shell`, `env`, `clock-now`, `clock-monotonic`, `sleep-ms`, `format-utc-iso8601`, `args`, `pid`, `cwd`, `which`, `read-file`, `read-bytes`, `lstat`, `csprng-bytes`, `uid`, `umask`, `mktemp-dir`, `dir-path`, `dir-read-file`, `dir-read-bytes`, `dir-write-bytes`, `dir-write-bytes-mode`, `dir-write-file`, `dir-lstat`, `dir-list`, `dir-mkdir`, `dir-mkdir-all`, `dir-chmod`, `dir-remove`, `dir-remove-all`, `dir-symlink`, `dir-readlink`, `dir-rename`) with Choice B records (`Proc-Req` with `timeout-ms`, `Interactive-Proc-Req`, `Proc-Output`, `Fs-Stat` with `uid`/`gid`, `Os-Uid-Info`, `Mktemp-Dir`, `Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`, `Dir-Symlink-Req`, `Dir-Rename-Req`).
   - `std.net`: opt-in host-backed non-blocking TCP networking (`Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close`, curried `tcp-open`, `tcp-write`, `tcp-try-read`, `tcp-close`, and `Tcp-Read`, `Tcp-Target`, `Tcp-Write-Req`, `Tcp-Read-Req`).
   - `std.grammar`: grammar CST types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` reducers (`default-grammar-opts` / `default-opts`, `span-text`, `span-capture`, `grammar-parse-with` / `parse-with`, `grammar-parse-with-result` / `parse-with-result`, `grammar-reduce-spans` / `reduce-spans`, `grammar-walk-with` / `walk-with`).
   - `std.map`: open-map data selectors (`Map-Select-Spec`, `Map-Selected`, `Map-Selected-All`, `select-map`, `select-all-map`) and nested-path operations (`map-get-in`, `map-assoc-in`, `map-update-in`).
@@ -310,15 +319,25 @@ encoded = match std.json.parse "{\"ok\":true,\"items\":[1,2,3]}" do
     | Err msg -> msg
 end
 assert-eq encoded "{\"items\":[1,2,3],\"ok\":true}"
+assert-eq (std.path.join '/etc/kikko' '../kikko/config.kk') '/etc/kikko/config.kk'
+(io-res, io-out, io-err) = std.io.with-io-buffer ['hello'] (-> do
+    line = std.io.read-line () |> option-or ''
+    std.io.println ("got:" ~ line)
+    std.io.eprint 'warn'
+    'done'
+end)
+assert-eq (io-res, io-out, io-err) ('done', "got:hello\n", 'warn')
 ```
 
-## 12. Capability-Gated Host Effects (`std.os`), Shell-Free Backticks & `kk run` Confinement
+## 12. Capability-Gated Host Effects (`std.os`), `kk run` Confinement & `kk build`
 
-Core KikkoScript runs with zero ambient OS access (`#![forbid(unsafe_code)]`, `#![no_std] + alloc`). Scripts opt into OS resources explicitly via `std.os`, shell-free backticks (`` `prog ${arg}` ``), and capability-gated effects granted either on Rust [`Host`](embedding-rust.md) or via `kk run` CLI confinement flags (with `--` terminating flag parsing before the script path):
+Core KikkoScript runs with zero ambient OS access (`#![forbid(unsafe_code)]`, `#![no_std] + alloc`). Scripts opt into OS resources explicitly via `std.os`, `std.io`, `std.term`, shell-free backticks (`` `prog ${arg}` ``), and capability-gated effects granted either on Rust [`Host`](embedding-rust.md) or via `kk run` CLI confinement flags (running `.kk` sources, packages, or `.kkb` bytecode bundles, with `-- ARGS...` forwarding guest arguments to `Os-Args`):
 
-- `--forbid-root`: fails closed if real or effective UID is `0` or UID lookup fails.
-- `--forbid-shell`: explicitly forbids legacy `Exec-Shell`, rejecting conflicts with `--allow-shell` while keeping shell-free backticks and `std.os.exec-proc` governed by `--allow-exec`.
+- `--forbid-root`: fails closed if real, effective, saved, or filesystem UID is `0` or UID lookup fails.
+- `--forbid-shell`: explicitly forbids legacy `Exec-Shell`, rejecting conflicts with `--allow-shell` while keeping shell-free backticks, `std.os.exec-proc`, and `std.os.exec-interactive` governed by `--allow-exec`.
 - `--forbid-net`: forbids all `Tcp-*` effects and disables git dependency fetches for offline execution.
-- `--allow-exec PROG[,PROG...]`: permits shell-free `std.os.exec-proc` and backtick commands (`Exec-Proc`: `Proc-Req { argv, cwd, stdin, env } -> Result Proc-Output Proc-Error`, clean `env_clear()` by default, non-zero exit codes returned as `Ok Proc-Output`) and `Exec` for allowlisted executables only while keeping `Exec-Shell` forbidden.
-- `--ro-dir [NAME=]PATH` / `--rw-dir [NAME=]PATH`: validates directory existence at startup and binds jailed read-only or read-write `Dir-Cap` capabilities enforcing ancestor-symlink checks, kernel `O_NOFOLLOW | O_NONBLOCK`, atomic `dir-write-bytes` / `dir-write-bytes-mode` (`0..=0o777` via fd-level `fchmod`, setuid/setgid/sticky forbidden), and fd-level `dir-chmod` refusing symlinks.
-- `--allow-csprng`, `--allow-uid`, `--allow-mktemp DIR`: opt-in grants for `/dev/urandom` `std.os.csprng-bytes`, fork-free `std.os.uid`/`std.os.umask`, and atomic `0o700` `std.os.mktemp-dir` (returning `Mktemp-Dir { path, dir }`).
+- `--allow-exec PROG[,PROG...]`: permits shell-free `std.os.exec-proc`, `std.os.exec-interactive`, and backtick commands (`Exec-Proc`: `Proc-Req { argv, cwd, stdin, env, timeout-ms } -> Result Proc-Output Proc-Error`, clean `env_clear()` by default, non-zero exit codes returned as `Ok Proc-Output`) and `Exec` for allowlisted executables only while keeping `Exec-Shell` forbidden.
+- `--ro-dir [NAME=]PATH` / `--rw-dir [NAME=]PATH`: validates directory existence without following symlinks and binds jailed read-only or read-write `Dir-Cap` capabilities enforcing ancestor-symlink checks, kernel `O_NOFOLLOW | O_NONBLOCK`, atomic `dir-write-bytes` / `dir-write-bytes-mode` / `dir-write-file` (`0..=0o777` via fd-level `fchmod`, setuid/setgid/sticky forbidden), `dir-mkdir-all`, `dir-remove-all`, `dir-symlink`, `dir-readlink`, `dir-rename`, and fd-level `dir-chmod` refusing symlinks.
+- `--allow-csprng`, `--allow-uid`, `--allow-mktemp DIR`, `--allow-env KEY[,KEY...]`, `--allow-clock`, `--allow-tcp HOST:PORT[,...]`, `--allow-stdin`, `--allow-term`, `--allow-pid`, `--allow-cwd`, `--allow-which`, `--allow-par`, `--max-par-threads N`: granular opt-in grants for `/dev/urandom`, identity/umask, `0o700` staging directories, allowlisted environment variables, wall/monotonic clock + bounded sleep, `(host, port)` TCP endpoints, bounded stdin, zero-`unsafe` POSIX TUI driver, process metadata, and bounded multi-core parallelism.
+- `--step-budget N`, `--memory-budget BYTES`, `--max-frames N`: deterministic VM resource bounds.
+- **`kk build [OPTS] [PATH]`**: compiles a `.kk` script or package into a standalone self-executing binary (appending deterministic `.kkb` v1 bytecode verified by constant-time SHA-256 and `Lambda::verify_detailed()` via a `KKBEXEC1` footer), a standalone `.kkb` bundle (`--bytecode`, runnable via `kk run app.kkb` under the full confinement flag matrix), or an embeddable Rust source module (`--emit-rust`).

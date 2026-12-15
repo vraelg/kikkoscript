@@ -149,21 +149,22 @@ assert-eq (:cfg/c m |> option-or 0, :cfg/d m2, keyword-ns :cfg/c, keyword-name :
 
 ## 6. Strings, UTF-8 Layers, Ad-Hoc `/regex/` & `grammar` Blocks
 
-- **Strings**: `str-len`, `str-is-empty`, `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-compare a b`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-slice start end s`, `str-byte-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`, `to-string v`.
-- **Explicit UTF-8 layers**: `str-bytes s` (`[Int]`), `str-chars s` / `str-scalars s` (`[String]`), `str-graphemes s` (UAX #29 extended grapheme clusters `[String]`).
-- **Ad-hoc `/regex/` & Raku `grammar` builtins**: `regex-match rx s`, `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-trace g rule s`. CST/action types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` helpers (`default-grammar-opts`, `span-text`, `span-capture`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with`) live in lazy `std.grammar`.
+- **Strings**: `str-len`, `str-byte-len`, `str-is-empty`, `str-concat` (also `~`), `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-trim-start s`, `str-trim-end s`, `str-index-of needle s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-compare a b`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-fold-case s`, `str-scrub-ansi s`, `str-slice start end s`, `str-byte-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`, `to-string v`.
+- **Explicit UTF-8, Unicode 15.1 grapheme & display-width layers**: `str-bytes s` (`[Int]`), `str-codepoints s` (`[Int]`), `str-from-codepoints cps` (`Result String String`), `str-chars s` / `str-scalars s` (`[String]`), `str-graphemes s` (UAX #29 extended grapheme clusters `[String]`), `str-grapheme-len s`, `str-grapheme-at idx s`, `str-grapheme-slice start end s`, `str-display-width s` (UAX #11 terminal column width, ANSI-aware).
+- **Ad-hoc `/regex/` & Raku `grammar` builtins**: `regex-match rx s` (detailed match `Option`; `rx` is also directly callable as `String -> Bool` via `rx s` or `s ~~ rx`), `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-trace g rule s`. CST/action types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` helpers (`default-grammar-opts`, `span-text`, `span-capture`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with`) live in lazy `std.grammar`.
 
 ```kk
 assert-eq ('  a,b,c  ' |> str-trim |> str-split ',' |> str-join '-') 'a-b-c'
-assert-eq (count (str-graphemes "👨‍👩‍👧‍👦")) 1
-assert-eq (regex-match /:i cat/ 'CAT' |> map-option .text) (Some 'CAT')
+assert-eq (str-grapheme-len "👨‍👩‍👧‍👦", str-display-width "漢字") (1, 4)
+assert-eq (str-index-of 'ko' 'kikko', str-scrub-ansi "\x1b[31mred\x1b[0m") (Some 3, 'red')
+assert-eq (regex-match /:i cat/ 'CAT' |> map-option .text, 'CAT' ~~ /:i cat/) (Some 'CAT', True)
 ```
 
 ---
 
 ## 7. Numbers, Exact `Rat`, `u64`, `Bytes`, `FloatArray` & Type Predicates
 
-- **Math & conversions**: `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `round`, `sqrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `int-to-float`, `float-to-int`, `parse-int`, `parse-float`.
+- **Math & conversions**: `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `round`, `sqrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `int-to-float`, `float-to-int`, `int-to-hex`, `parse-int`, `parse-int-radix radix s`, `parse-float`.
 - **Bitwise**: `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `bit-shl`, `bit-shr`.
 - **Exact `Rat`**: `rat num den`, `rat-from-int n`, `rat-num r`, `rat-den r`, `rat-to-float r`.
 - **Wrapping `u64`**: `u64-add`, `u64-sub`, `u64-mul`, `u64-div`, `u64-rem`, `u64-lt`, `u64-le`, `u64-shr`, `u64-rotl`, `u64-rotr`, `u64-to-string`.
@@ -199,29 +200,45 @@ assert-eq (val, st) (20, 20)
 
 ---
 
-## 9. Lazy `std` Modules
+## 9. Lazy `std` Modules (14 Modules)
 
 Loaded automatically on first reference with zero startup cost when unused:
 
 - **`std.concurrency`**:
-  - `scope (s -> ...)` — lexical Trio-style nursery providing a `Scope-Handle`; waits for all children and propagates cancellation.
-  - `fork s thunk` (returns `Task-Handle`), `await s task`, `cancel-task s task`, `yield s`.
-  - `race branch-a branch-b` — runs both concurrently, cancels the loser (firing LIFO `defer`s), returns winner.
-  - `make-queue s capacity` — bounded backpressure channel returning `Queue { send, recv, close }`.
-- **`std.json`**:
+  - `scope (s -> ...)`, `sub-scope parent (s -> ...)` — lexical Trio-style nurseries providing a `Scope-Handle`; waits for all children and propagates cancellation.
+  - `fork s thunk` (returns `Task-Handle`), `await s task`, `await-all s tasks`, `cancel-task s task`, `yield s`.
+  - `race branch-a branch-b`, `race-all branches` — runs branches concurrently with isolated loser cancellation (firing LIFO `defer`s) and returns the winner.
+  - `make-queue s capacity` — bounded backpressure channel returning `Queue { send, recv, close, try-send, try-recv }`, plus `try-send q val` and `try-recv q`.
+- **`std.supervisor`** (pure zero-`mut` OTP-inspired supervision trees on top of `std.concurrency`):
+  - Types: `Restart-Strategy` (`One-For-One | One-For-All | Rest-For-One`), `Child-Policy` (`Permanent | Transient | Temporary`), `Child-Spec { id, policy, start }`, `Supervisor-Opts { strategy, max-restarts, window-ticks }`, `Child-Outcome a` (`Child-Ok a | Child-Failed String | Child-Cancelled`), `Supervisor-Report a { restarts, results, intensity-exceeded }`.
+  - Functions: `default-supervisor-opts`, `child-spec id policy start`, `supervise opts specs`, `supervise-strict opts specs`.
+- **`std.json`** (`#![no_std]` native RFC 8259 parser & deterministic serializer):
   - `parse input` — RFC 8259 JSON parser (`Result Json String`, depth cap 64).
   - `stringify doc`, `stringify-pretty doc` — deterministic key-sorted JSON serializers.
   - `get-field key doc`, `get-in path doc`, `get-index idx doc`, `as-string doc`, `as-num doc`, `as-bool doc`, `as-array doc`, `as-object doc` — pure typed `Option` accessors.
-- **`std.par`** (opt-in host capability via `Host::with_par()`, sealed by default in `Host::sandbox`):
+- **`std.par`** (opt-in host capability via `Host::with_par()` or `kk run --allow-par`, sealed by default in `Host::sandbox`, sharing atomic step & memory budgets across workers):
   - `par-map f xs` — `(a -> b) -> [a] -> [b] can Par-Map`; evaluates pure `f` across bounded worker threads in exact input order.
   - `par-filter pred xs` — `(a -> Bool) -> [a] -> [a] can Par-Map`.
   - `par-flat-map f xs` — `(a -> [b]) -> [a] -> [b] can Par-Map`.
-- **`std.os`** (opt-in host-backed OS, filesystem, CSPRNG, jailed `Dir-Cap`, and subprocess capabilities; sealed by default unless granted on `Host` or `kk run`; also auto-loaded by shell-free backticks `` `cmd ${arg}` ``):
-  - Subprocesses: `exec-proc` (`Exec-Proc`, shell-free `Proc-Req { argv, cwd, stdin, env } -> Result Proc-Output Proc-Error` with `default-proc`; clean `env_clear()` by default; non-zero exit codes return `Ok (Proc-Output { stdout, stderr, exit-code })`), plus legacy `exec` (`Exec`) and `exec-shell` (`Exec-Shell`). Backticks `` `rg ${pat} ${file}` `` desugar directly to `Exec-Proc (Proc-Req { ... })`.
-  - Jailed reads & `lstat`: `read-file`, `read-bytes`, `lstat` (`Fs-Stat { kind, mode, size }` with `Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other`).
-  - Jailed `Dir-Cap` operations (`Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`): `dir-read-file`, `dir-read-bytes`, `dir-write-bytes` (atomic `0o600`), `dir-write-bytes-mode` (atomic explicit `0..=0o777` via `fchmod` before `rename`, e.g. `420` = `0o644` or `493` = `0o755`; setuid/setgid/sticky forbidden), `dir-lstat`, `dir-list` (sorted, fails closed on non-UTF-8), `dir-mkdir`, `dir-chmod` (fd-level `fchmod`, refuses symlinks), `dir-remove`.
+- **`std.io`** (standard I/O streams, TTY queries, clean `defer`-unwinding `exit`, and pure zero-`mut` test harness):
+  - Effects: `Write`, `Write-Err`, `Flush`, `Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`, `Is-Tty`, `Exit`.
+  - Functions: `print`, `println`, `eprint`, `eprintln`, `flush`, `read-line`, `read-stdin`, `read-stdin-bytes`, `is-tty`, `exit`, `with-io-buffer stdin-lines thunk` (returns `(result, stdout, stderr)`).
+- **`std.cli`** (pure zero-`mut` declarative CLI parser & help/version generator):
+  - Types: `Flag-Spec`, `Opt-Spec`, `Arg-Spec`, `Cmd-Info`, `Cmd-Spec` (`Cmd-Spec Cmd-Info`), `Parsed-Cli`, `Cli-Outcome` (`Cli-Ok | Cli-Help | Cli-Version | Cli-Err`).
+  - Functions: `flag-spec`, `opt-spec`, `arg-spec`, `default-cmd`, `format-help`, `parse-args`, `parse-env-args`, `has-flag`, `get-opt`, `get-opt-or`, `get-opts`, `get-arg`.
+- **`std.term`** (capability-gated zero-`mut` terminal & TUI toolkit with LIFO `defer` cleanup):
+  - Types: `Term-Key`, `Term-Event` (`Ev-Key | Ev-Resize | Ev-Timeout | Ev-Eof`).
+  - Effects: `Term-Enter-Raw`, `Term-Exit-Raw`, `Term-Enter-Alt`, `Term-Exit-Alt`, `Term-Hide-Cursor`, `Term-Show-Cursor`, `Term-Size`, `Term-Write`, `Term-Read-Event`.
+  - Functions: `term-size`, `term-write`, `term-read-event`, `with-raw-term`, `with-alt-screen`, `with-hidden-cursor`, `with-tui`, `no-color-active`, `style-wrap`, `style-bold`, `style-dim`, `style-italic`, `style-underline`, `style-fg`, `style-bg`, `style-reset`, `move-to`, `clear-screen`, `clear-line`, `pad-right`, `pad-left`, `truncate-width`, `draw-box`, `render-list`, `render-table`, `render-status-bar`, `render-progress`, `run-app`, `with-mock-term`.
+- **`std.path`** (pure zero-`mut` lexical POSIX path manipulation):
+  - Functions (with `path-*` aliases): `is-abs`, `normalize`, `join`, `join-all`, `split`, `dirname`, `basename`, `ext`, `stem`, `with-ext`, `relative`.
+- **`std.os`** (opt-in host-backed OS, filesystem, clock, env, CSPRNG, jailed `Dir-Cap`, and subprocess capabilities; sealed by default unless granted on `Host` or `kk run`; also auto-loaded by shell-free backticks `` `cmd ${arg}` `` and `std.cli`):
+  - Subprocesses: `exec-proc` (`Exec-Proc`, shell-free `Proc-Req { argv, cwd, stdin, env, timeout-ms } -> Result Proc-Output Proc-Error` with `default-proc`; clean `env_clear()` by default; non-zero exit codes return `Ok (Proc-Output { stdout, stderr, exit-code })`), `exec-interactive` (`Exec-Interactive`, `Interactive-Proc-Req` with `default-interactive-proc` inheriting stdio for `$EDITOR`-style tools), plus legacy `exec` (`Exec`) and `exec-shell` (`Exec-Shell`). Backticks `` `rg ${pat} ${file}` `` desugar directly to `Exec-Proc (Proc-Req { ... })`.
+  - Process, env & time: `env` (`Read-Env`), `clock-now` (`Clock-Now`), `clock-monotonic` (`Clock-Monotonic`), `sleep-ms` (`Clock-Sleep`), `format-utc-iso8601` (pure UTC RFC 3339 formatter), `args` (`Os-Args`), `pid` (`Os-Pid`), `cwd` (`Os-Cwd`), `which` (`Os-Which`).
+  - Jailed reads & `lstat`: `read-file`, `read-bytes`, `lstat` (`Fs-Stat { kind, mode, size, uid, gid }` with `Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other`).
+  - Jailed `Dir-Cap` operations (`Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`, `Dir-Symlink-Req`, `Dir-Rename-Req`): `dir-path`, `dir-read-file`, `dir-read-bytes`, `dir-write-bytes` (atomic `0o600`), `dir-write-bytes-mode` (atomic explicit `0..=0o777` via `fchmod` before `rename`; setuid/setgid/sticky forbidden), `dir-write-file` (UTF-8 convenience wrapper), `dir-lstat`, `dir-list` (sorted, fails closed on non-UTF-8), `dir-mkdir`, `dir-mkdir-all`, `dir-chmod` (fd-level `fchmod`, refuses symlinks), `dir-remove`, `dir-remove-all` (jailed recursive remove), `dir-symlink`, `dir-readlink`, `dir-rename` (atomic rename inside jail).
   - Identity, CSPRNG & staging dirs: `csprng-bytes` (`/dev/urandom`, capped 64 KiB), `uid` (`Os-Uid-Info { uid, euid }`), `umask`, `mktemp-dir` (atomic `0o700` returning `Mktemp-Dir { path, dir }`).
-- **`std.net`** (opt-in host-backed non-blocking TCP networking via `Host::with_tcp_allowlist`, forbidden under `--forbid-net` / `Host::with_forbid_net()`):
+- **`std.net`** (opt-in host-backed non-blocking TCP networking via `Host::with_tcp_allowlist` / `Host::with_tcp_host_port_allowlist` / `kk run --allow-tcp`, forbidden under `--forbid-net` / `Host::with_forbid_net()`):
   - Effects & curried wrappers: `Tcp-Open` (`tcp-open host port`), `Tcp-Write` (`tcp-write data conn`), `Tcp-Try-Read` (`tcp-try-read max-bytes conn`), `Tcp-Close` (`tcp-close conn`).
   - Types: `Tcp-Read` (`Tcp-Data | Tcp-Eof | Tcp-Would-Block | Tcp-Err`), `Tcp-Target { host, port }`, `Tcp-Write-Req { handle, data }`, `Tcp-Read-Req { handle, max-bytes }`.
 - **`std.grammar`** (pure-KikkoScript grammar CST types and `Actions` reducers; auto-loaded whenever `std.grammar`, `grammar`, or grammar types/builtins are referenced):
@@ -245,6 +262,8 @@ use std.json.{ parse, get-field, get-in, get-index, as-string }
 use std.map.{ map-get-in, map-assoc-in, map-update-in }
 use std.stream.{ collect, then-flow, filtering, mapping, taking, sink-both, to-list, to-sum }
 use std.ord.{ compare-str, compare-int, compare-by, then-ord, make-ops, str-ops }
+use std.path.{ join, with-ext }
+use std.os.{ format-utc-iso8601 }
 
 doc = unwrap (parse '{"nodes":{"nixpkgs":{"locked":{"rev":"abc123"}}},"tags":["edge","prod"]}')
 rev = doc |> get-in ['nodes', 'nixpkgs', 'locked', 'rev'] |> option-and-then as-string |> option-or ''
@@ -262,4 +281,6 @@ record Host-Entry = { host :: String, port :: Int }
 entry-ops = make-ops (Ord-Spec { compare = compare-by .host compare-str |> then-ord (compare-by .port compare-int) })
 ordered = entry-ops.sort [Host-Entry { host = 'b', port = 80 }, Host-Entry { host = 'a', port = 443 }, Host-Entry { host = 'a', port = 80 }]
 assert-eq (ordered |> map .port, str-ops.sort ['c', 'a', 'b']) ([80, 443, 80], ['a', 'b', 'c'])
+assert-eq (join '/var/lib' 'kikko/app.kk' |> with-ext 'kkb', format-utc-iso8601 0) ('/var/lib/kikko/app.kkb', '1970-01-01T00:00:00.000Z')
+assert-eq (int-to-hex 255, parse-int-radix 16 'ff') ('ff', Ok 255)
 ```

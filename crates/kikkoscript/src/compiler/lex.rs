@@ -2013,7 +2013,8 @@ fn scan_grammar_brace_body(
     let body_start = open_pos + 1;
     let mut pos = body_start;
     let mut depth = 1usize;
-    let mut in_char_class = false;
+    let mut in_angle_cc = false;
+    let mut in_bracket = false;
     while pos < limit {
         let b = bytes[pos];
         if b == b'\\' {
@@ -2023,12 +2024,24 @@ fn scan_grammar_brace_body(
             }
             continue;
         }
-        if in_char_class {
+        if in_bracket {
             if b == b']' {
-                in_char_class = false;
+                in_bracket = false;
             }
             pos += contents[pos..limit].chars().next().unwrap().len_utf8();
             continue;
+        }
+        if in_angle_cc {
+            if b == b'[' {
+                in_bracket = true;
+                pos += 1;
+                continue;
+            }
+            if b == b'>' {
+                in_angle_cc = false;
+                pos += 1;
+                continue;
+            }
         }
         if b == b'\'' || b == b'"' {
             let q = b;
@@ -2053,13 +2066,24 @@ fn scan_grammar_brace_body(
             }
             continue;
         }
-        if b == b'<'
-            && ((pos + 1 < limit && bytes[pos + 1] == b'[')
-                || (pos + 2 < limit && bytes[pos + 1] == b'-' && bytes[pos + 2] == b'['))
-        {
-            in_char_class = true;
-            pos += if bytes[pos + 1] == b'-' { 3 } else { 2 };
-            continue;
+        if !in_angle_cc && b == b'<' {
+            if pos + 1 < limit && bytes[pos + 1] == b'[' {
+                in_angle_cc = true;
+                in_bracket = true;
+                pos += 2;
+                continue;
+            }
+            if pos + 2 < limit && bytes[pos + 1] == b'-' && bytes[pos + 2] == b'[' {
+                in_angle_cc = true;
+                in_bracket = true;
+                pos += 3;
+                continue;
+            }
+            if pos + 1 < limit && (bytes[pos + 1].is_ascii_alphabetic() || bytes[pos + 1] == b'_') {
+                in_angle_cc = true;
+                pos += 1;
+                continue;
+            }
         }
         if b == b'#' {
             // Raku `#` comment to end of line inside regex body.

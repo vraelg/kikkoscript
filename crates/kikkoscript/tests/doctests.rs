@@ -214,7 +214,15 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
         .expect("workspace root");
 
     for rel in [
+        "README.md",
+        "TODO.md",
+        "docs/api.md",
+        "docs/style-guide.md",
+        "docs/bidirectional-types.md",
         "docs/audits/16-round-rockstar-and-friends-audit.md",
+        "docs/audits/2026-12-security-audit-tob-percival-tptacek.md",
+        "docs/audits/2026-12-v2-1-16-round-sme-panel.md",
+        "docs/audits/2026-12-v2-1-security-infra-audit.md",
         "docs/epics/0002-hardening-types-and-structured-concurrency.md",
         "docs/reference.md",
         "docs/embedding-rust.md",
