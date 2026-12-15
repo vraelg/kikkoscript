@@ -276,7 +276,36 @@ pub fn run_with_streams<'a>(
 
     let allow_fetch = !opts.sandbox && !opts.forbid_net;
     let eval_res = if opts.path.is_file() {
-        host.eval_file(&opts.path)
+        let is_kkb_ext = opts
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("kkb"));
+        let mut head = [0u8; 4];
+        let has_magic = fs::File::open(&opts.path)
+            .and_then(|mut f| {
+                use std::io::Read as _;
+                f.read_exact(&mut head)
+            })
+            .is_ok()
+            && kikkoscript::common::bytecode::has_bytecode_magic(&head);
+        if is_kkb_ext || has_magic {
+            let meta = fs::metadata(&opts.path)
+                .map_err(|e| format!("Unable to inspect '{}': {}", opts.path.display(), e))?;
+            if meta.len() > kikkoscript::common::bytecode::MAX_BYTECODE_BYTES as u64 {
+                return Err(format!(
+                    "Bytecode file '{}' exceeds maximum limit of {} bytes",
+                    opts.path.display(),
+                    kikkoscript::common::bytecode::MAX_BYTECODE_BYTES
+                ));
+            }
+            let raw = fs::read(&opts.path)
+                .map_err(|e| format!("Unable to read '{}': {}", opts.path.display(), e))?;
+            let bc = kikkoscript::HostBytecode::from_bytes(&raw)?;
+            host.run_bytecode(bc)
+        } else {
+            host.eval_file(&opts.path)
+        }
     } else {
         let (manifest, root) = Manifest::package(&opts.path)?;
         if let Some(ref ed) = manifest.package.edition {

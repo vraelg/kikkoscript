@@ -15,6 +15,7 @@ pub mod alloc_export {
     pub use alloc::{collections::BTreeMap, string::String, vec};
 }
 
+pub mod bytecode;
 pub mod closure;
 pub mod data;
 pub mod effect;

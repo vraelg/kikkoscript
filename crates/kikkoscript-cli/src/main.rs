@@ -7,6 +7,7 @@ pub mod manifest;
 pub mod status;
 
 // command implementations
+pub mod build;
 pub mod check;
 pub mod debug_grammar;
 pub mod doc;
@@ -28,6 +29,10 @@ pub const SOURCE: &str = "src";
 pub const ENTRYPOINT: &str = "main.kk";
 
 fn main() {
+    if let Some(code) = build::try_run_embedded_executable() {
+        std::process::exit(code);
+    }
+
     let subcommand = match Cli::from_env() {
         Ok(cmd) => cmd,
         Err(err) => {
@@ -49,6 +54,7 @@ fn main() {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
         },
+        Cli::Build(opts) => build::build(opts),
         Cli::Repl(opts) => repl::repl(opts.sandbox, opts.allow_shell),
         Cli::Lsp => lsp::lsp(),
         Cli::DebugGrammar(opts) => debug_grammar::debug_grammar(opts),

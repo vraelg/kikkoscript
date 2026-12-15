@@ -65,10 +65,33 @@
               mainProgram = "kk";
             };
           };
+
+          kikkoscript-static = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
+            pname = "kikkoscript-static";
+            version = "0.1.0";
+            inherit src;
+
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+            };
+
+            cargoBuildFlags = [ "-p" "kikkoscript-cli" ];
+            doCheck = false;
+
+            meta = {
+              description = "Static-PIE musl build of the KikkoScript kk CLI";
+              homepage = "https://github.com/vraelg/kikkoscript";
+              license = pkgs.lib.licenses.mit;
+              mainProgram = "kk";
+            };
+          };
         in
         {
           default = kikkoscript;
           inherit kikkoscript;
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          inherit kikkoscript-static;
         });
 
       devShells = forAllSystems ({ pkgs, ... }: {

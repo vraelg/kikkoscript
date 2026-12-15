@@ -409,6 +409,15 @@ impl Builtin {
         })
     }
 
+    /// Resolves both public and internal VM primitive names during `.kkb`
+    /// bytecode decoding (including compiler-lowered `__smart-match`).
+    pub fn from_bytecode_name(name: &str) -> Option<Builtin> {
+        match name {
+            "__smart-match" => Some(Builtin::SmartMatch),
+            other => Builtin::from_name(other),
+        }
+    }
+
     /// Canonical kebab-case KikkoScript name of this built-in primitive.
     pub fn name(self) -> &'static str {
         match self {

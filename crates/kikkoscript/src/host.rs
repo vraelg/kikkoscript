@@ -142,6 +142,23 @@ impl HostBytecode {
     pub fn expected_globals(&self) -> &[String] {
         &self.expected_globals
     }
+
+    /// Serializes this verified [`HostBytecode`] (including its sorted
+    /// `expected_globals` fingerprint) into deterministic `.kkb` v1 bytes with
+    /// a 32-byte FIPS 180-4 SHA-256 integrity trailer.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        crate::common::bytecode::encode_host_bytecode(&self.lambda, &self.expected_globals)
+    }
+
+    /// Decodes, SHA-256 verifies, and runs full bytecode/CFG verification
+    /// (`Lambda::verify_detailed`) on `.kkb` v1 bytes into a [`HostBytecode`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let (lambda, expected_globals) = crate::common::bytecode::decode_host_bytecode(bytes)?;
+        Ok(HostBytecode {
+            lambda,
+            expected_globals,
+        })
+    }
 }
 
 /// A single recorded host interaction captured by [`Host::eval_source_recorded`].
@@ -2614,9 +2631,10 @@ impl<'a> Host<'a> {
         Ok(Closure::wrap(self.compile_bytecode(source)?.lambda))
     }
 
-    /// Compiles a multi-file [`Module`] tree according to this host's prelude,
-    /// type-checking, and registered global bindings.
-    pub fn compile_module(&self, module: &Module) -> Result<Closure, HostError> {
+    /// Compiles a multi-file [`Module`] tree into immutable, shareable
+    /// [`HostBytecode`] according to this host's prelude, type-checking, and
+    /// registered global bindings.
+    pub fn compile_module_bytecode(&self, module: &Module) -> Result<HostBytecode, HostError> {
         let names = self.global_names();
         let (ast, symbols) =
             build_module_ast_with_full_options(module, self.use_prelude, self.allow_macros, &names)?;
@@ -2632,7 +2650,16 @@ impl<'a> Host<'a> {
         } else {
             compile_ast(ast, symbols)?
         };
-        Ok(Closure::wrap(lambda))
+        Ok(HostBytecode {
+            lambda,
+            expected_globals: names,
+        })
+    }
+
+    /// Compiles a multi-file [`Module`] tree according to this host's prelude,
+    /// type-checking, and registered global bindings.
+    pub fn compile_module(&self, module: &Module) -> Result<Closure, HostError> {
+        Ok(Closure::wrap(self.compile_module_bytecode(module)?.lambda))
     }
 
     /// Executes pre-compiled immutable [`HostBytecode`] directly inside a fresh

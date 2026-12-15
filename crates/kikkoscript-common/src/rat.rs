@@ -90,6 +90,26 @@ impl Rat {
         })
     }
 
+    /// Constructs a normalized rational from raw `(num: i128, den: u128)`.
+    /// Returns `Err` if `den == 0`.
+    pub fn from_raw_parts(num: i128, den: u128) -> Result<Self, &'static str> {
+        if den == 0 {
+            return Err("Division by zero in Rat");
+        }
+        if num == 0 {
+            return Ok(Rat { num: 0, den: 1 });
+        }
+        let mag = num.unsigned_abs();
+        let g = gcd_u128(mag, den);
+        let red_mag = mag / g;
+        let red_den = den / g;
+        let red_num = signed_from_mag(red_mag, num < 0).ok_or("Rat numerator overflow")?;
+        Ok(Rat {
+            num: red_num,
+            den: red_den,
+        })
+    }
+
     /// Creates an exact rational from a 64-bit integer.
     #[inline]
     pub const fn from_int(n: i64) -> Self {

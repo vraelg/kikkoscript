@@ -67,6 +67,24 @@ pub struct DocOpts {
     pub output: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMode {
+    /// Standalone self-executing binary embedding verified `.kkb` bytecode
+    Standalone,
+    /// Standalone verified `.kkb` bytecode file
+    Bytecode,
+    /// Self-contained Rust source file embedding verified `.kkb` bytecode
+    EmitRust,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildOpts {
+    pub path: PathBuf,
+    pub output: Option<PathBuf>,
+    pub mode: BuildMode,
+    pub no_typecheck: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugGrammarOpts {
     pub path: PathBuf,
@@ -192,8 +210,10 @@ pub enum Cli {
     Doc(DocOpts),
     /// Runs KikkoScript tests & doctests in a `.kk` file, `.md` doc, or package
     Test(Package),
-    /// Runs the specified `.kk` file or package
+    /// Runs the specified `.kk` file, `.kkb` bytecode, or package
     Run(RunOpts),
+    /// Builds a verified `.kkb` bytecode artifact, standalone binary, or Rust wrapper
+    Build(BuildOpts),
     /// Starts an interactive KikkoScript REPL with condition debugging
     Repl(ReplOpts),
     /// Starts the zero-dependency JSON-RPC 2.0 Language Server Protocol server on stdio
@@ -220,7 +240,8 @@ SUBCOMMANDS:
     fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
     doc [--output FILE] [PATH]               Generates Markdown docs from `;;;`/`;;;;` comments & signatures
     test [PATH]                              Runs tests & doctests (`.kk`, `;;;` docs, `.md`, or package)
-    run [RUN-OPTIONS] [PATH] [-- ARGS...]    Runs the specified `.kk` file or package (shell off by default)
+    run [RUN-OPTIONS] [PATH] [-- ARGS...]    Runs a `.kk` file, `.kkb` bytecode, or package (shell off by default)
+    build [OPTS] [PATH]                      Builds a standalone binary (`-o`, `--bytecode`, `--emit-rust`)
     repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
     lsp                                      Starts the Language Server Protocol server on stdio
     debug-grammar [OPTS] FILE GRAMMAR RULE [INPUT]
@@ -287,6 +308,7 @@ impl Cli {
                 None => Ok(Cli::Help),
             },
             "run" => parse_run(rest),
+            "build" => parse_build(rest),
             "repl" => parse_repl(rest),
             "lsp" => {
                 if rest.iter().any(|a| a == "-h" || a == "--help") {
@@ -811,6 +833,69 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
     Ok(Cli::Run(opts))
 }
 
+fn parse_build(args: &[String]) -> Result<Cli, String> {
+    let mut output: Option<PathBuf> = None;
+    let mut mode: Option<BuildMode> = None;
+    let mut no_typecheck = false;
+    let mut path: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "--bytecode" => {
+                if mode.is_some() {
+                    return Err("Cannot combine `--bytecode` with `--emit-rust` on `kk build`".to_string());
+                }
+                mode = Some(BuildMode::Bytecode);
+            }
+            "--emit-rust" => {
+                if mode.is_some() {
+                    return Err("Cannot combine `--emit-rust` with `--bytecode` on `kk build`".to_string());
+                }
+                mode = Some(BuildMode::EmitRust);
+            }
+            "--no-typecheck" => no_typecheck = true,
+            "-o" | "--output" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err("Expected an output path after `-o` / `--output` for `kk build`".to_string());
+                };
+                if next.is_empty() || next.bytes().any(|b| b == 0) {
+                    return Err("Output path for `kk build` cannot be empty or contain NUL".to_string());
+                }
+                output = Some(PathBuf::from(next));
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--output=") => {
+                let val = &s["--output=".len()..];
+                if val.is_empty() || val.bytes().any(|b| b == 0) {
+                    return Err("Output path for `--output=` cannot be empty or contain NUL".to_string());
+                }
+                output = Some(PathBuf::from(val));
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("Unknown flag `{}` for `kk build`", s));
+            }
+            p => {
+                if p.bytes().any(|b| b == 0) {
+                    return Err("Target path for `kk build` contains NUL byte".to_string());
+                }
+                if path.is_some() {
+                    return Err(format!("Unexpected extra argument `{}` for `kk build`", p));
+                }
+                path = Some(p.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok(Cli::Build(BuildOpts {
+        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
+        output,
+        mode: mode.unwrap_or(BuildMode::Standalone),
+        no_typecheck,
+    }))
+}
+
 fn parse_repl(args: &[String]) -> Result<Cli, String> {
     let mut sandbox = false;
     let mut allow_shell = false;
@@ -1048,6 +1133,34 @@ mod tests {
         assert!(Cli::parse_args(&s(&["run", "--forbid-net", "--allow-tcp=127.0.0.1:80", "a.kk"])).is_err());
         assert!(Cli::parse_args(&s(&["run", "--allow-tcp=127.0.0.1:0", "a.kk"])).is_err());
         assert!(Cli::parse_args(&s(&["run", "--step-budget=0", "a.kk"])).is_err());
+        assert_eq!(
+            Cli::parse_args(&s(&["build", "app.kk"])).unwrap(),
+            Cli::Build(BuildOpts {
+                path: PathBuf::from("app.kk"),
+                output: None,
+                mode: BuildMode::Standalone,
+                no_typecheck: false,
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["build", "--bytecode", "-o", "out.kkb", "app.kk"])).unwrap(),
+            Cli::Build(BuildOpts {
+                path: PathBuf::from("app.kk"),
+                output: Some(PathBuf::from("out.kkb")),
+                mode: BuildMode::Bytecode,
+                no_typecheck: false,
+            })
+        );
+        assert_eq!(
+            Cli::parse_args(&s(&["build", "--emit-rust", "--output=gen.rs", "--no-typecheck", "pkg"])).unwrap(),
+            Cli::Build(BuildOpts {
+                path: PathBuf::from("pkg"),
+                output: Some(PathBuf::from("gen.rs")),
+                mode: BuildMode::EmitRust,
+                no_typecheck: true,
+            })
+        );
+        assert!(Cli::parse_args(&s(&["build", "--bytecode", "--emit-rust", "app.kk"])).is_err());
         assert_eq!(
             Cli::parse_args(&s(&["fmt", "--check", "src/main.kk"])).unwrap(),
             Cli::Fmt(FmtOpts {
