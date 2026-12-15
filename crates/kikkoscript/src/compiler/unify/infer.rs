@@ -645,16 +645,21 @@ impl Unifier {
     }
 
     pub(super) fn register_effect_decl(&mut self, sym: UniqueSymbol, name: &str, span: &Span) {
-        if self.env.contains_key(&sym) {
+        if let Some(existing) = self.env.get(&sym) {
+            if let Ty::EffectHandle { tag, .. } = &existing.ty {
+                self.effect_tags_by_name.insert(name.to_string(), tag.clone());
+            }
             return;
         }
         let tag = self.fresh_effect_tag(name.to_string());
         if let Some(scope) = self.effect_scope_stack.last_mut() {
             scope.push(tag.clone());
         }
-        self.effect_tags_by_name.insert(name.to_string(), tag.clone());
-        let is_std_par = name == "Par-Map"
-            && matches!(span.source().path_display().as_str(), "<std.par>" | "<std>");
+        self.effect_tags_by_name
+            .entry(name.to_string())
+            .or_insert_with(|| tag.clone());
+        let is_builtin = span.source().is_builtin_std();
+        let is_std_par = name == "Par-Map" && is_builtin;
         if is_std_par {
             // `std.par`'s `Par-Map` is parametrically polymorphic with a strictly
             // pure callback: `forall a b. ((a -> b), [a]) -> [b]`.
@@ -681,6 +686,10 @@ impl Unifier {
         }
         let arg = self.fresh_ty_var(VarKind::Any);
         let ret = self.fresh_ty_var(VarKind::Any);
+        if !is_builtin {
+            self.effect_tag_handles
+                .insert(tag.clone(), (arg.clone(), ret.clone(), span.clone()));
+        }
         let eff_ty = Ty::EffectHandle {
             tag,
             arg: Box::new(arg),
@@ -836,7 +845,19 @@ impl Unifier {
                                 self.infer(expr, eff)?
                             };
                             self.unify(&existing, &rhs_ty, &stmt.span)?;
-                            if is_non_expansive(expr) && !self.mutable_symbols.contains(&sym) {
+                            if pat.span.source().is_builtin_std() {
+                                if let Some(name) = self.symbol_names.get(&sym).map(|s| s.as_str())
+                                {
+                                    if name == "not" {
+                                        self.prelude_not_sym = Some(sym);
+                                    } else if name == "std" {
+                                        self.std_root_sym = Some(sym);
+                                    }
+                                }
+                            }
+                            if is_non_expansive(expr, &self.mutable_symbols)
+                                && !self.mutable_symbols.contains(&sym)
+                            {
                                 forward_pending_gen.push((sym, existing));
                             } else {
                                 self.clamp_levels(&existing, self.level - 1);
@@ -1100,8 +1121,9 @@ impl Unifier {
             let assign_contract_checks = ty_ann
                 .map(|ann| self.contract_chain_for_type_expr(&ann.item, true))
                 .unwrap_or_default();
-            let non_exp =
-                !is_mut && assign_contract_checks.is_empty() && is_non_expansive(expr);
+            let non_exp = !is_mut
+                && assign_contract_checks.is_empty()
+                && is_non_expansive(expr, &self.mutable_symbols);
 
             // Check for direct self-recursion (`f = pat -> ... f ...`).
             let mut rhs_refs = HashSet::new();
@@ -1322,6 +1344,18 @@ impl Unifier {
                 self.env.insert(sym, Scheme::mono(final_ty));
             }
 
+            if pat.span.source().is_builtin_std() {
+                if let Some(name) = self.symbol_names.get(&sym).map(|s| s.as_str()) {
+                    if name == "not" {
+                        self.prelude_not_sym = Some(sym);
+                    } else if name == "std" {
+                        self.std_root_sym = Some(sym);
+                    }
+                }
+            }
+            if self.is_std_map_module_expr(expr) {
+                self.std_map_mod_syms.insert(sym);
+            }
             if let Some(exports) = mod_exports {
                 self.module_schemes.insert(sym, exports);
             }
@@ -1377,7 +1411,8 @@ impl Unifier {
 
         // Case 2: Compound pattern destructuring (`(a, b) = expr`, `(a, b): T = expr`,
         // `(a: Int | String, b) = expr`, `[h, ..t] = xs`, etc.).
-        let non_exp = is_non_expansive(expr) && !pattern_has_mut(&pat.item, &self.mutable_symbols);
+        let non_exp = is_non_expansive(expr, &self.mutable_symbols)
+            && !pattern_has_mut(&pat.item, &self.mutable_symbols);
         if non_exp {
             self.level += 1;
         }
@@ -2425,16 +2460,12 @@ impl Unifier {
         match &expr.item {
             SST::Base(Base::Field(outer, seg)) if seg == "map" => {
                 if let SST::Base(Base::Symbol(sym)) = &outer.item {
-                    self.symbol_names.get(sym).is_some_and(|n| n == "std")
+                    self.std_root_sym == Some(*sym)
                 } else {
                     false
                 }
             }
-            SST::Base(Base::Symbol(sym)) => self.module_schemes.get(sym).is_some_and(|m| {
-                m.contains_key("map-get-in")
-                    && m.contains_key("map-assoc-in")
-                    && m.contains_key("map-update-in")
-            }),
+            SST::Base(Base::Symbol(sym)) => self.std_map_mod_syms.contains(sym),
             _ => false,
         }
     }
@@ -2518,7 +2549,7 @@ impl Unifier {
                     if !maps.is_empty() {
                         let mut next_vals = Vec::with_capacity(maps.len());
                         for (ki, vi) in maps {
-                            let _ = self.unify(&key_ty, &ki, span);
+                            self.unify(&key_ty, &ki, span)?;
                             key_ty = self.resolve_ty(&key_ty);
                             next_vals.push(self.resolve_ty(&vi));
                         }

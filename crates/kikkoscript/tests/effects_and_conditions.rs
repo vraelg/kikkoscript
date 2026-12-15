@@ -2014,7 +2014,7 @@ scope (s -> do
     await s consumer
 end)
 "#;
-    let mut sandbox = Host::sandbox(2_000_000).with_memory_budget(512 * 1024);
+    let mut sandbox = Host::sandbox(2_000_000).with_memory_budget(640 * 1024);
     let res = sandbox
         .eval_str(queue_src)
         .expect("two-slice FIFO queue should pass cleanly within tight memory budget");

@@ -19,6 +19,63 @@ pub const WARNING_EFFECT_ID: EffectId = EffectId(2);
 /// distinguishing it from any user-declared `effect Par-Map`.
 pub const PAR_MAP_EFFECT_ID: EffectId = EffectId(3);
 
+/// Reserved [`EffectId`]s for authenticated `std.os` and `std.net` built-in
+/// effects (only minted by [`Source::is_builtin_std`](crate::source::Source::is_builtin_std)).
+pub const EXEC_PROC_EFFECT_ID: EffectId = EffectId(4);
+pub const EXEC_SHELL_EFFECT_ID: EffectId = EffectId(5);
+pub const EXEC_EFFECT_ID: EffectId = EffectId(6);
+pub const READ_FILE_EFFECT_ID: EffectId = EffectId(7);
+pub const READ_BYTES_EFFECT_ID: EffectId = EffectId(8);
+pub const FS_LSTAT_EFFECT_ID: EffectId = EffectId(9);
+pub const CSPRNG_BYTES_EFFECT_ID: EffectId = EffectId(10);
+pub const OS_UID_EFFECT_ID: EffectId = EffectId(11);
+pub const OS_UMASK_EFFECT_ID: EffectId = EffectId(12);
+pub const FS_MKTEMP_DIR_EFFECT_ID: EffectId = EffectId(13);
+pub const DIR_READ_FILE_EFFECT_ID: EffectId = EffectId(14);
+pub const DIR_READ_BYTES_EFFECT_ID: EffectId = EffectId(15);
+pub const DIR_WRITE_BYTES_EFFECT_ID: EffectId = EffectId(16);
+pub const DIR_LSTAT_EFFECT_ID: EffectId = EffectId(17);
+pub const DIR_LIST_EFFECT_ID: EffectId = EffectId(18);
+pub const DIR_MKDIR_EFFECT_ID: EffectId = EffectId(19);
+pub const DIR_CHMOD_EFFECT_ID: EffectId = EffectId(20);
+pub const DIR_REMOVE_EFFECT_ID: EffectId = EffectId(21);
+pub const TCP_OPEN_EFFECT_ID: EffectId = EffectId(22);
+pub const TCP_WRITE_EFFECT_ID: EffectId = EffectId(23);
+pub const TCP_TRY_READ_EFFECT_ID: EffectId = EffectId(24);
+pub const TCP_CLOSE_EFFECT_ID: EffectId = EffectId(25);
+
+/// Maps a built-in `std.*` effect declaration name to its reserved [`EffectId`].
+/// Callers must only apply this to declarations originating from an authenticated
+/// [`Source::is_builtin_std`](crate::source::Source::is_builtin_std) source.
+pub fn builtin_std_effect_id(name: &str) -> Option<EffectId> {
+    Some(match name {
+        "Par-Map" => PAR_MAP_EFFECT_ID,
+        "Exec-Proc" => EXEC_PROC_EFFECT_ID,
+        "Exec-Shell" => EXEC_SHELL_EFFECT_ID,
+        "Exec" => EXEC_EFFECT_ID,
+        "Read-File" => READ_FILE_EFFECT_ID,
+        "Read-Bytes" => READ_BYTES_EFFECT_ID,
+        "Fs-Lstat" => FS_LSTAT_EFFECT_ID,
+        "Csprng-Bytes" => CSPRNG_BYTES_EFFECT_ID,
+        "Os-Uid" => OS_UID_EFFECT_ID,
+        "Os-Umask" => OS_UMASK_EFFECT_ID,
+        "Fs-Mktemp-Dir" => FS_MKTEMP_DIR_EFFECT_ID,
+        "Dir-Read-File" => DIR_READ_FILE_EFFECT_ID,
+        "Dir-Read-Bytes" => DIR_READ_BYTES_EFFECT_ID,
+        "Dir-Write-Bytes" => DIR_WRITE_BYTES_EFFECT_ID,
+        "Dir-Lstat" => DIR_LSTAT_EFFECT_ID,
+        "Dir-List" => DIR_LIST_EFFECT_ID,
+        "Dir-Mkdir" => DIR_MKDIR_EFFECT_ID,
+        "Dir-Chmod" => DIR_CHMOD_EFFECT_ID,
+        "Dir-Remove" => DIR_REMOVE_EFFECT_ID,
+        "Tcp-Open" => TCP_OPEN_EFFECT_ID,
+        "Tcp-Write" => TCP_WRITE_EFFECT_ID,
+        "Tcp-Try-Read" => TCP_TRY_READ_EFFECT_ID,
+        "Tcp-Close" => TCP_CLOSE_EFFECT_ID,
+        _ => return None,
+    })
+}
+
 static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(100);
 
 /// Generative nominal identity allocated whenever an `effect Name` declaration
@@ -140,6 +197,17 @@ impl Effect {
             }
             None => None,
         }
+    }
+
+    /// Like [`Effect::matches`], additionally requiring that the raised effect
+    /// carries the exact authenticated built-in [`EffectId`] `expected_id`.
+    /// Prevents user-declared effects with colliding names from triggering
+    /// privileged standard-library host capabilities.
+    pub fn matches_builtin<T: EffectType>(&mut self, expected_id: EffectId) -> Option<T> {
+        if self.id != expected_id || self.name != T::NAME {
+            return None;
+        }
+        self.matches::<T>()
     }
 
     /// Matches this effect by name without deserializing its payload.

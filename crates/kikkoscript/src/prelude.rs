@@ -73,55 +73,55 @@ pub const STD_MAP_SOURCE: &str = include_str!("std_map.kk");
 
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
-    Source::named(PRELUDE_SOURCE, "<prelude>")
+    Source::builtin_std(PRELUDE_SOURCE, "<prelude>")
 }
 
 /// Returns a [`Source`] pointing to `<std.concurrency>` containing
 /// [`STD_CONCURRENCY_SOURCE`].
 pub fn std_concurrency_source() -> Arc<Source> {
-    Source::named(STD_CONCURRENCY_SOURCE, "<std.concurrency>")
+    Source::builtin_std(STD_CONCURRENCY_SOURCE, "<std.concurrency>")
 }
 
 /// Returns a [`Source`] pointing to `<std.json>` containing
 /// [`STD_JSON_SOURCE`].
 pub fn std_json_source() -> Arc<Source> {
-    Source::named(STD_JSON_SOURCE, "<std.json>")
+    Source::builtin_std(STD_JSON_SOURCE, "<std.json>")
 }
 
 /// Returns a [`Source`] pointing to `<std.par>` containing [`STD_PAR_SOURCE`].
 pub fn std_par_source() -> Arc<Source> {
-    Source::named(STD_PAR_SOURCE, "<std.par>")
+    Source::builtin_std(STD_PAR_SOURCE, "<std.par>")
 }
 
 /// Returns a [`Source`] pointing to `<std.os>` containing [`STD_OS_SOURCE`].
 pub fn std_os_source() -> Arc<Source> {
-    Source::named(STD_OS_SOURCE, "<std.os>")
+    Source::builtin_std(STD_OS_SOURCE, "<std.os>")
 }
 
 /// Returns a [`Source`] pointing to `<std.stream>` containing
 /// [`STD_STREAM_SOURCE`].
 pub fn std_stream_source() -> Arc<Source> {
-    Source::named(STD_STREAM_SOURCE, "<std.stream>")
+    Source::builtin_std(STD_STREAM_SOURCE, "<std.stream>")
 }
 
 /// Returns a [`Source`] pointing to `<std.ord>` containing [`STD_ORD_SOURCE`].
 pub fn std_ord_source() -> Arc<Source> {
-    Source::named(STD_ORD_SOURCE, "<std.ord>")
+    Source::builtin_std(STD_ORD_SOURCE, "<std.ord>")
 }
 
 /// Returns a [`Source`] pointing to `<std.net>` containing [`STD_NET_SOURCE`].
 pub fn std_net_source() -> Arc<Source> {
-    Source::named(STD_NET_SOURCE, "<std.net>")
+    Source::builtin_std(STD_NET_SOURCE, "<std.net>")
 }
 
 /// Returns a [`Source`] pointing to `<std.grammar>` containing [`STD_GRAMMAR_SOURCE`].
 pub fn std_grammar_source() -> Arc<Source> {
-    Source::named(STD_GRAMMAR_SOURCE, "<std.grammar>")
+    Source::builtin_std(STD_GRAMMAR_SOURCE, "<std.grammar>")
 }
 
 /// Returns a [`Source`] pointing to `<std.map>` containing [`STD_MAP_SOURCE`].
 pub fn std_map_source() -> Arc<Source> {
-    Source::named(STD_MAP_SOURCE, "<std.map>")
+    Source::builtin_std(STD_MAP_SOURCE, "<std.map>")
 }
 
 /// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
@@ -441,7 +441,7 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     combined.push_str("\nstd = mod do\n");
     combined.push_str(&bodies);
     combined.push_str("\nend\n");
-    Source::named(&combined, "<std>")
+    Source::builtin_std(&combined, "<std>")
 }
 
 /// Parses and caches `prelude.kk` together with any requested lazy `std.*`
@@ -603,6 +603,7 @@ pub(crate) fn build_source_ast_with_full_options(
     let user_span = user_ast.span.clone();
 
     let combined = if use_prelude {
+        append_host_global_rebinds(&mut stmts, global_names, &mut symbols, &user_span);
         match user_ast.item {
             AST::Base(Base::Block(mut user_stmts)) => stmts.append(&mut user_stmts),
             other => stmts.push(Spanned::new(other, user_ast.span)),
@@ -613,7 +614,7 @@ pub(crate) fn build_source_ast_with_full_options(
     };
 
     Ok((
-        wrap_ast_with_globals(combined, global_names, &mut symbols),
+        wrap_ast_with_globals(combined, global_names, use_prelude, &mut symbols),
         symbols,
     ))
 }
@@ -651,6 +652,7 @@ pub(crate) fn build_module_ast_with_full_options(
     let mod_span = mod_ast.span.clone();
 
     let combined = if use_prelude {
+        append_host_global_rebinds(&mut stmts, global_names, &mut symbols, &mod_span);
         match mod_ast.item {
             AST::Base(Base::Block(mut mod_stmts)) => stmts.append(&mut mod_stmts),
             other => stmts.push(Spanned::new(other, mod_ast.span)),
@@ -661,36 +663,70 @@ pub(crate) fn build_module_ast_with_full_options(
     };
 
     Ok((
-        wrap_ast_with_globals(combined, global_names, &mut symbols),
+        wrap_ast_with_globals(combined, global_names, use_prelude, &mut symbols),
         symbols,
     ))
+}
+
+/// Synthetic outer-parameter prefix used when `use_prelude` is enabled so
+/// prelude bindings neither get broken by nor silently shadow host globals.
+pub(crate) const HOST_GLOBAL_PARAM_PREFIX: &str = "__kikko_host_global_";
+
+fn intern_ast_sym(syms: &mut HashMap<String, SharedSymbol>, name: &str) -> SharedSymbol {
+    if let Some(&s) = syms.get(name) {
+        s
+    } else {
+        let s = SharedSymbol(syms.len());
+        syms.insert(name.to_owned(), s);
+        s
+    }
+}
+
+fn append_host_global_rebinds(
+    stmts: &mut Vec<Spanned<AST>>,
+    global_names: &[String],
+    symbols: &mut HashMap<String, SharedSymbol>,
+    span: &crate::common::Span,
+) {
+    for name in global_names {
+        let param_name = format!("{}{}", HOST_GLOBAL_PARAM_PREFIX, name);
+        let param_sym = intern_ast_sym(symbols, &param_name);
+        let user_sym = intern_ast_sym(symbols, name);
+        stmts.push(Spanned::new(
+            AST::Base(Base::assign(
+                Spanned::new(Pattern::Symbol(user_sym), span.clone()),
+                Spanned::new(AST::Base(Base::Symbol(param_sym)), span.clone()),
+            )),
+            span.clone(),
+        ));
+    }
 }
 
 fn wrap_ast_with_globals(
     body: Spanned<AST>,
     global_names: &[String],
+    use_prelude: bool,
     symbols: &mut HashMap<String, SharedSymbol>,
 ) -> Spanned<AST> {
     if global_names.is_empty() {
         return body;
     }
     let span = body.span.clone();
-    let intern = |syms: &mut HashMap<String, SharedSymbol>, name: &str| {
-        if let Some(&s) = syms.get(name) {
-            s
+    let param_sym_for = |syms: &mut HashMap<String, SharedSymbol>, name: &str| {
+        if use_prelude {
+            let param_name = format!("{}{}", HOST_GLOBAL_PARAM_PREFIX, name);
+            intern_ast_sym(syms, &param_name)
         } else {
-            let s = SharedSymbol(syms.len());
-            syms.insert(name.to_owned(), s);
-            s
+            intern_ast_sym(syms, name)
         }
     };
     let pat = if global_names.len() == 1 {
-        let sym = intern(symbols, &global_names[0]);
+        let sym = param_sym_for(symbols, &global_names[0]);
         Spanned::new(Pattern::Symbol(sym), span.clone())
     } else {
         let pats = global_names
             .iter()
-            .map(|name| Spanned::new(Pattern::Symbol(intern(symbols, name)), span.clone()))
+            .map(|name| Spanned::new(Pattern::Symbol(param_sym_for(symbols, name)), span.clone()))
             .collect();
         Spanned::new(Pattern::Tuple(pats), span.clone())
     };

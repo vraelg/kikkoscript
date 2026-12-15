@@ -111,9 +111,11 @@ std = mod do
         exec-proc = req -> Exec-Proc req
 
         ;;; Runs a command via the host's explicit `Exec-Shell` handler (denied by default).
+        exec-shell :: String -> String can Exec-Shell
         exec-shell = cmd -> Exec-Shell cmd
 
         ;;; Runs an argv vector via the host's explicit `Exec` handler (denied by default).
+        exec :: [String] -> String can Exec
         exec = argv -> Exec argv
 
         ;;; Reads a UTF-8 file relative to the host's jailed `with_read_root`

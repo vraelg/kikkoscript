@@ -1070,42 +1070,58 @@ impl Unifier {
 }
 
 /// Syntactic Value Restriction check: returns `true` if evaluating `sst`
-/// cannot allocate mutable cells or raise algebraic effects.
-pub(super) fn is_non_expansive(sst: &Spanned<SST>) -> bool {
+/// cannot allocate mutable cells, fresh generative effects, or raise algebraic
+/// effects.
+pub(super) fn is_non_expansive(
+    sst: &Spanned<SST>,
+    mutable_symbols: &HashSet<UniqueSymbol>,
+) -> bool {
     match &sst.item {
         SST::ScopedLambda(_) => true,
-        SST::ScopedModule(sm) => is_non_expansive(&sm.body),
+        SST::ScopedModule(sm) => is_non_expansive(&sm.body, mutable_symbols),
         SST::ScopedHandle(_) | SST::ScopedRestart(_) | SST::ScopedDefer(_) => false,
         SST::Base(base) => match base {
             Base::Lit(_)
             | Base::Symbol(_)
             | Base::Label(_, _)
-            | Base::Effect(_, _)
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
-            | Base::Trait(_)
-            | Base::Impl(_) => true,
+            | Base::Trait(_) => true,
+            Base::Effect(_, _) | Base::DeclareMut(_, _) | Base::MutAssign(_, _) => false,
+            Base::Impl(decl) => decl
+                .methods
+                .iter()
+                .all(|(_, _, e)| is_non_expansive(e, mutable_symbols)),
             Base::TypeDecl(td) => match &td.body {
-                TypeDeclBody::Contract { predicate, .. } => is_non_expansive(predicate),
+                TypeDeclBody::Contract { predicate, .. } => {
+                    is_non_expansive(predicate, mutable_symbols)
+                }
                 TypeDeclBody::Record {
                     contract: Some(c), ..
-                } => is_non_expansive(&c.predicate),
+                } => is_non_expansive(&c.predicate, mutable_symbols),
                 _ => true,
             },
-            Base::TypeAscribe(e, _) => is_non_expansive(e),
-            Base::Tuple(xs) | Base::List(xs) => xs.iter().all(is_non_expansive),
+            Base::TypeAscribe(e, _) => is_non_expansive(e, mutable_symbols),
+            Base::Tuple(xs) | Base::List(xs) => {
+                xs.iter().all(|x| is_non_expansive(x, mutable_symbols))
+            }
             Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                fs.iter().all(|(_, v)| is_non_expansive(v))
+                fs.iter().all(|(_, v)| is_non_expansive(v, mutable_symbols))
             }
             Base::RecordUpdate(base, fs) | Base::NominalRecordUpdate(_, base, fs) => {
-                is_non_expansive(base) && fs.iter().all(|(_, v)| is_non_expansive(v))
+                is_non_expansive(base, mutable_symbols)
+                    && fs.iter().all(|(_, v)| is_non_expansive(v, mutable_symbols))
             }
             Base::Call(f, a) => {
-                matches!(&f.item, SST::Base(Base::Label(_, _))) && is_non_expansive(a)
+                matches!(&f.item, SST::Base(Base::Label(_, _)))
+                    && is_non_expansive(a, mutable_symbols)
             }
             Base::Block(stmts) => stmts.iter().all(|s| match &s.item {
-                SST::Base(Base::Assign(_, rhs)) => is_non_expansive(rhs),
-                _ => is_non_expansive(s),
+                SST::Base(Base::Assign(pat, rhs)) => {
+                    !pattern_has_mut(&pat.item, mutable_symbols)
+                        && is_non_expansive(rhs, mutable_symbols)
+                }
+                _ => is_non_expansive(s, mutable_symbols),
             }),
             _ => false,
         },

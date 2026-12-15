@@ -2,14 +2,14 @@ use alloc::sync::Weak;
 
 use crate::{
     common::{
-        closure::{Closure, Upvalue},
+        closure::{Closure, Upvalue, UpvalueCell},
         data::{drain_drop_stack, ContinuationHandle, Data},
         effect::Effect,
         lambda::{Captured, Lambda},
         number::{build_number, split_number},
         opcode::Opcode,
         span::Span,
-        sync::{lock_unpoisoned, Lock},
+        sync::lock_unpoisoned,
     },
     compat::*,
     vm::{slot::Slot, stack::Stack, trace::Trace},
@@ -23,6 +23,61 @@ mod ops;
 /// Default maximum non-tail call-frame depth before a [`Fiber`] raises a clean
 /// stack-overflow [`Trace`] instead of exhausting host memory.
 pub const DEFAULT_MAX_FRAMES: usize = 1024;
+
+/// Hard reentrancy cap across Rust `HostFn` callbacks <-> VM `Host::call_fn`
+/// invocations so mutually recursive host/guest callbacks raise a clean
+/// `StackOverflow` trace instead of overflowing the native Rust call stack.
+pub const MAX_HOST_CALLBACK_REENTRANCY: usize = 32;
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static HOST_CALLBACK_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+pub(crate) struct HostCallbackReentrancyGuard {
+    #[cfg(feature = "std")]
+    _active: (),
+}
+
+impl Drop for HostCallbackReentrancyGuard {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        HOST_CALLBACK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn enter_host_callback_reentrancy(
+    span: impl FnOnce() -> Span,
+) -> Result<HostCallbackReentrancyGuard, Trace> {
+    #[cfg(feature = "std")]
+    {
+        let next = HOST_CALLBACK_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur >= MAX_HOST_CALLBACK_REENTRANCY {
+                None
+            } else {
+                d.set(cur + 1);
+                Some(cur + 1)
+            }
+        });
+        if next.is_none() {
+            return Err(Trace::error(
+                "StackOverflow",
+                &format!(
+                    "Host callback reentrancy limit ({}) exceeded",
+                    MAX_HOST_CALLBACK_REENTRANCY
+                ),
+                vec![span()],
+            ));
+        }
+        Ok(HostCallbackReentrancyGuard { _active: () })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = span;
+        Ok(HostCallbackReentrancyGuard {})
+    }
+}
 
 /// Control signal fed into a suspended [`Fiber`] via [`Fiber::resume_signal`].
 #[derive(Debug, Clone, PartialEq)]
@@ -176,7 +231,10 @@ pub struct Fiber {
     /// Weak handles to every `Upvalue::Strong` cell allocated by this fiber so
     /// [`Drop`] can deterministically break and reclaim isolated `mut` closure
     /// `Arc` reference cycles without touching cells that escaped to the host.
-    allocated_upvalues: Vec<Weak<Lock<Option<Data>>>>,
+    allocated_upvalues: Vec<Weak<UpvalueCell>>,
+    /// Watermark triggering lazy compaction of dead `Weak<UpvalueCell>` entries
+    /// in `allocated_upvalues` so long-running fibers stay bounded in memory.
+    upvalue_compact_threshold: usize,
 }
 
 #[cfg(feature = "std")]
@@ -234,16 +292,27 @@ impl Fiber {
             #[cfg(feature = "std")]
             shared_cancel: None,
             allocated_upvalues: Vec::new(),
+            upvalue_compact_threshold: 256,
         };
         fiber.stack.declare(fiber.closure.lambda.decls);
         return fiber;
     }
 
     #[inline]
-    fn track_upvalue(&mut self, upvalue: &Upvalue) {
+    fn track_upvalue(&mut self, upvalue: &Upvalue, newly_allocated: bool) -> Result<(), Trace> {
+        if !newly_allocated {
+            return Ok(());
+        }
         if let Upvalue::Strong(cell) = upvalue {
+            self.charge_bytes(core::mem::size_of::<UpvalueCell>())?;
+            if self.allocated_upvalues.len() >= self.upvalue_compact_threshold {
+                self.allocated_upvalues.retain(|w| w.strong_count() > 0);
+                self.upvalue_compact_threshold =
+                    self.allocated_upvalues.len().saturating_mul(2).max(256);
+            }
             self.allocated_upvalues.push(Arc::downgrade(cell));
         }
+        Ok(())
     }
 
     /// Charges proportional VM step budget for `O(N)` / `O(N log N)` builtin
@@ -435,11 +504,21 @@ impl Fiber {
             return Ok(());
         };
         const MAX_HOST_VALUE_NODES: usize = 250_000;
+        enum Work<'a> {
+            Borrowed(&'a Data),
+            Owned(Data),
+        }
         let mut bytes: usize = 0;
-        let mut stack: Vec<&Data> = vec![val];
+        let mut stack: Vec<Work<'_>> = vec![Work::Borrowed(val)];
         let mut visited: usize = 0;
         let mut seen: Option<BTreeSet<(u8, usize, usize)>> = None;
-        while let Some(node) = stack.pop() {
+        let mut seen_cells: BTreeSet<u64> = BTreeSet::new();
+        let mut seen_groups: BTreeSet<u64> = BTreeSet::new();
+        while let Some(item) = stack.pop() {
+            let node: &Data = match &item {
+                Work::Borrowed(d) => d,
+                Work::Owned(d) => d,
+            };
             visited += 1;
             if visited > MAX_HOST_VALUE_NODES {
                 return Err(Trace::error(
@@ -459,49 +538,111 @@ impl Fiber {
                 }
             }
             match node {
-                Data::String(s) | Data::Keyword(s) | Data::Kind(s) => bytes = bytes.saturating_add(s.len()),
+                Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
+                    bytes = bytes.saturating_add(s.len())
+                }
                 Data::Bytes(b) => bytes = bytes.saturating_add(b.len()),
                 Data::FloatArray(v) => {
-                    bytes = bytes.saturating_add(v.len().saturating_mul(core::mem::size_of::<f64>()))
+                    bytes =
+                        bytes.saturating_add(v.len().saturating_mul(core::mem::size_of::<f64>()))
                 }
                 Data::Regex(rx) => {
                     bytes = bytes.saturating_add(rx.source.len() + core::mem::size_of::<Data>())
                 }
-                Data::Rat(_) => bytes = bytes.saturating_add(core::mem::size_of::<crate::common::rat::Rat>()),
+                Data::Rat(_) => {
+                    bytes = bytes.saturating_add(core::mem::size_of::<crate::common::rat::Rat>())
+                }
+                Data::UserData(_) | Data::HostFn(_) => {
+                    bytes = bytes.saturating_add(64);
+                }
+                Data::Closure(c) => {
+                    bytes = bytes.saturating_add(
+                        core::mem::size_of::<Closure>().saturating_add(
+                            c.captures
+                                .len()
+                                .saturating_mul(core::mem::size_of::<Upvalue>()),
+                        ),
+                    );
+                    for up in &c.captures {
+                        match up {
+                            Upvalue::Strong(cell) => {
+                                if seen_cells.insert(cell.id()) {
+                                    bytes = bytes.saturating_add(core::mem::size_of::<UpvalueCell>());
+                                    if let Some(v) = lock_unpoisoned(&cell.slot).clone() {
+                                        stack.push(Work::Owned(v));
+                                    }
+                                }
+                            }
+                            Upvalue::WeakGroup { group, .. } => {
+                                if let Some(strong) = group.upgrade() {
+                                    if seen_groups.insert(strong.id()) {
+                                        let vals: Vec<Data> = lock_unpoisoned(&strong.slots)
+                                            .iter()
+                                            .filter_map(|o| o.clone())
+                                            .collect();
+                                        for v in vals {
+                                            stack.push(Work::Owned(v));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for grp in &c.rec_groups {
+                        if seen_groups.insert(grp.id()) {
+                            let vals: Vec<Data> = lock_unpoisoned(&grp.slots)
+                                .iter()
+                                .filter_map(|o| o.clone())
+                                .collect();
+                            for v in vals {
+                                stack.push(Work::Owned(v));
+                            }
+                        }
+                    }
+                }
                 Data::Label(lbl) => {
                     bytes = bytes.saturating_add(lbl.0.len() + core::mem::size_of::<Data>());
-                    stack.push(&lbl.1);
+                    stack.push(Work::Owned(lbl.1.clone()));
                 }
                 Data::Tuple(t) => {
-                    bytes = bytes.saturating_add(t.len().saturating_mul(core::mem::size_of::<Data>()));
+                    bytes =
+                        bytes.saturating_add(t.len().saturating_mul(core::mem::size_of::<Data>()));
                     for item in t.iter() {
-                        stack.push(item);
+                        stack.push(Work::Owned(item.clone()));
                     }
                 }
                 Data::List(ls) => {
-                    bytes = bytes.saturating_add(ls.len().saturating_mul(core::mem::size_of::<Data>()));
+                    bytes =
+                        bytes.saturating_add(ls.len().saturating_mul(core::mem::size_of::<Data>()));
                     for item in ls.iter() {
-                        stack.push(item);
+                        stack.push(Work::Owned(item.clone()));
                     }
                 }
                 Data::Record(rec) => {
-                    bytes = bytes.saturating_add(rec.len().saturating_mul(core::mem::size_of::<Data>() + 24));
+                    bytes = bytes.saturating_add(
+                        rec.len().saturating_mul(core::mem::size_of::<Data>() + 24),
+                    );
                     for (k, v) in rec.iter() {
                         bytes = bytes.saturating_add(k.len());
-                        stack.push(v);
+                        stack.push(Work::Owned(v.clone()));
                     }
                 }
                 Data::Map(m) => {
-                    bytes = bytes.saturating_add(m.len().saturating_mul(core::mem::size_of::<Data>() * 2 + 24));
+                    bytes = bytes.saturating_add(
+                        m.len()
+                            .saturating_mul(core::mem::size_of::<Data>() * 2 + 24),
+                    );
                     for (k, v) in m.iter() {
-                        stack.push(k);
-                        stack.push(v);
+                        stack.push(Work::Owned(k.clone()));
+                        stack.push(Work::Owned(v.clone()));
                     }
                 }
                 Data::Set(s) => {
-                    bytes = bytes.saturating_add(s.len().saturating_mul(core::mem::size_of::<Data>() + 24));
+                    bytes = bytes.saturating_add(
+                        s.len().saturating_mul(core::mem::size_of::<Data>() + 24),
+                    );
                     for item in s.iter() {
-                        stack.push(item);
+                        stack.push(Work::Owned(item.clone()));
                     }
                 }
                 Data::PartialBuiltin(pb) => {
@@ -512,7 +653,7 @@ impl Fiber {
                             .saturating_mul(core::mem::size_of::<Data>()),
                     );
                     for item in &pb.0.args {
-                        stack.push(item);
+                        stack.push(Work::Owned(item.clone()));
                     }
                 }
                 _ => {}
@@ -1028,7 +1169,7 @@ impl Fiber {
                     // Only abort if no returned closure (such as `run-state` or a
                     // generator coroutine) still holds a live `resume` reference.
                     if Arc::strong_count(&handle.0) == 1 {
-                        if let Some(boxed) = lock_unpoisoned(&handle.0).take() {
+                        if let Some(boxed) = lock_unpoisoned(&handle.0.slot).take() {
                             let cont = *boxed
                                 .downcast::<Continuation>()
                                 .expect("ContinuationHandle must contain a Continuation");
@@ -1388,8 +1529,8 @@ impl Fiber {
     #[inline]
     fn capture(&mut self) -> Result<(), Trace> {
         let index = self.next_number();
-        let up = self.stack.local_upvalue(index);
-        self.track_upvalue(&up);
+        let (up, newly_allocated) = self.stack.local_upvalue(index);
+        self.track_upvalue(&up, newly_allocated)?;
         self.done()
     }
 
@@ -1526,8 +1667,8 @@ impl Fiber {
         for captured in lambda.captures.iter() {
             let reference = match captured {
                 Captured::Local(index) => {
-                    let up = self.stack.local_upvalue(*index);
-                    self.track_upvalue(&up);
+                    let (up, newly_allocated) = self.stack.local_upvalue(*index);
+                    self.track_upvalue(&up, newly_allocated)?;
                     up
                 }
                 Captured::Nonlocal(upvalue) => self.closure.captures[*upvalue].clone(),
@@ -1561,7 +1702,7 @@ impl Drop for Fiber {
 
         // 2. Collect every still-alive `Upvalue::Strong` cell allocated by this
         // fiber, deduplicated by heap pointer identity.
-        let mut cells: BTreeMap<usize, Arc<Lock<Option<Data>>>> = BTreeMap::new();
+        let mut cells: BTreeMap<usize, Arc<UpvalueCell>> = BTreeMap::new();
         for weak in core::mem::take(&mut self.allocated_upvalues) {
             if let Some(strong) = weak.upgrade() {
                 let id = Arc::as_ptr(&strong) as usize;
@@ -1610,12 +1751,13 @@ impl Drop for Fiber {
         // cell's value, never locking a second cell while one is locked.
         let cell_ids: Vec<usize> = cells.keys().copied().collect();
         for cid in cell_ids {
-            let guard = lock_unpoisoned(&cells[&cid]);
+            let guard = lock_unpoisoned(&cells[&cid].slot);
             let Some(root_val) = guard.as_ref() else {
                 continue;
             };
             let mut work: Vec<(Owner, &Data)> = vec![(Owner::Cell(cid), root_val)];
-            let mut rec_work: Vec<(Owner, &Arc<crate::common::closure::RecGroup>)> = Vec::new();
+            let mut rec_work: Vec<(Owner, Arc<crate::common::closure::RecGroup>)> = Vec::new();
+            let mut rec_pending_clones: BTreeMap<usize, usize> = BTreeMap::new();
 
             loop {
                 while let Some((owner, node)) = work.pop() {
@@ -1818,7 +1960,9 @@ impl Drop for Fiber {
                                 }
                             }
                             for grp in &c.rec_groups {
-                                rec_work.push((owner, grp));
+                                let ptr = Arc::as_ptr(grp) as usize;
+                                *rec_pending_clones.entry(ptr).or_insert(0) += 1;
+                                rec_work.push((owner, Arc::clone(grp)));
                             }
                         }
                         Data::Continuation(_) | Data::RestartInvoker(_) | Data::Decliner(_) => {
@@ -1843,8 +1987,10 @@ impl Drop for Fiber {
                 let Some((owner, grp)) = rec_work.pop() else {
                     break;
                 };
-                let key = ContainerKey(7, Arc::as_ptr(grp) as usize);
-                let sc = Arc::strong_count(grp);
+                let grp_ptr = Arc::as_ptr(&grp) as usize;
+                let key = ContainerKey(7, grp_ptr);
+                let temp_refs = rec_pending_clones.get(&grp_ptr).copied().unwrap_or(1);
+                let sc = Arc::strong_count(&grp).saturating_sub(temp_refs);
                 match owner {
                     Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
                     Owner::Container(p) => {
@@ -1872,11 +2018,9 @@ impl Drop for Fiber {
                         .iter()
                         .filter_map(|opt| opt.clone())
                         .collect();
-                    // Note: cloning `slot_vals` temporarily bumps refcounts on
-                    // `slot_vals` items; for simplicity and 100% soundness, mark
-                    // any `Upvalue::Strong` inside `slot_vals` directly reachable
-                    // from `RecGroup` `key` as externally live if `RecGroup` itself
-                    // is live, while still recording `internal_cell_refs`.
+                    // Walk every reachable value inside `slot_vals`, including
+                    // nested `RecGroup`s and opaque continuation handles so no
+                    // externally reachable cell is ever cleared prematurely.
                     let mut local_stack: Vec<&Data> = slot_vals.iter().collect();
                     let mut local_seen: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
                     while let Some(v) = local_stack.pop() {
@@ -1898,6 +2042,16 @@ impl Drop for Fiber {
                                         }
                                     }
                                 }
+                                for nested_grp in &c.rec_groups {
+                                    let nested_ptr = Arc::as_ptr(nested_grp) as usize;
+                                    *rec_pending_clones.entry(nested_ptr).or_insert(0) += 1;
+                                    rec_work.push((Owner::Container(key), Arc::clone(nested_grp)));
+                                }
+                            }
+                            Data::Continuation(_) | Data::RestartInvoker(_) | Data::Decliner(_) => {
+                                if let Some(info) = containers.get_mut(&key) {
+                                    info.force_live = true;
+                                }
                             }
                             Data::Label(lbl) => local_stack.push(&lbl.1),
                             Data::Tuple(t) => local_stack.extend(t.iter()),
@@ -1915,6 +2069,10 @@ impl Drop for Fiber {
                         }
                     }
                 }
+                if let Some(rem) = rec_pending_clones.get_mut(&grp_ptr) {
+                    *rem = rem.saturating_sub(1);
+                }
+                drop(grp);
             }
         }
 
@@ -1929,19 +2087,21 @@ impl Drop for Fiber {
             }
         }
 
+        let mut queued_cells: BTreeSet<usize> = BTreeSet::new();
         let mut cell_queue: Vec<usize> = Vec::new();
         for (&cid, cell) in &cells {
             let ext = Arc::strong_count(cell).saturating_sub(1);
             let internal = internal_cell_refs.get(&cid).copied().unwrap_or(0);
             if ext > internal || live_cells.contains(&cid) {
-                if live_cells.insert(cid) {
+                live_cells.insert(cid);
+                if queued_cells.insert(cid) {
                     cell_queue.push(cid);
                 }
             }
         }
-        // Also seed `cell_queue` with any cells already placed in `live_cells`.
+        // Also seed `cell_queue` with any cells already placed in `live_cells` in O(N log N).
         for &cid in &live_cells {
-            if !cell_queue.contains(&cid) {
+            if queued_cells.insert(cid) {
                 cell_queue.push(cid);
             }
         }
@@ -1985,7 +2145,7 @@ impl Drop for Fiber {
         let mut garbage: Vec<Data> = Vec::new();
         for (cid, cell) in cells {
             if !live_cells.contains(&cid) {
-                if let Some(val) = lock_unpoisoned(&cell).take() {
+                if let Some(val) = lock_unpoisoned(&cell.slot).take() {
                     garbage.push(val);
                 }
             }

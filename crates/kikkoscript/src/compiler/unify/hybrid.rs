@@ -194,12 +194,7 @@ impl Unifier {
                         None
                     }
                 }
-                SST::Base(Base::Symbol(fn_sym))
-                    if self
-                        .symbol_names
-                        .get(fn_sym)
-                        .is_some_and(|n| n == "not") =>
-                {
+                SST::Base(Base::Symbol(fn_sym)) if self.prelude_not_sym == Some(*fn_sym) => {
                     let (mut inner, span) = self.extract_atomic_guard(arg)?;
                     inner.negated = !inner.negated;
                     Some((inner, span))

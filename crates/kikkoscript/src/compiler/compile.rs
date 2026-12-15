@@ -28,7 +28,7 @@ use core::mem;
 // TODO: hoist and resolve types
 use crate::{
     common::{
-        effect::{PAR_MAP_EFFECT_ID, WARNING_EFFECT_ID},
+        effect::WARNING_EFFECT_ID,
         lambda::{Captured, Lambda},
         lit::Lit,
         number::split_number,
@@ -262,14 +262,19 @@ impl Compiler {
                 Ok(())
             }
             SST::Base(Base::Effect(symbol, name)) => {
-                if name == "Par-Map"
-                    && matches!(sst.span.source().path_display().as_str(), "<std.par>" | "<std>")
-                {
-                    let index = self
-                        .lambda
-                        .index_data(Data::effect(PAR_MAP_EFFECT_ID, name));
-                    self.lambda.emit(Opcode::Con);
-                    self.lambda.emit_bytes(&mut split_number(index));
+                if sst.span.source().is_builtin_std() {
+                    if let Some(reserved_id) =
+                        crate::common::effect::builtin_std_effect_id(&name)
+                    {
+                        let index = self.lambda.index_data(Data::effect(reserved_id, name));
+                        self.lambda.emit(Opcode::Con);
+                        self.lambda.emit_bytes(&mut split_number(index));
+                    } else {
+                        let index = self.lambda.index_data(Data::string(name));
+                        self.lambda.emit(Opcode::Con);
+                        self.lambda.emit_bytes(&mut split_number(index));
+                        self.lambda.emit(Opcode::Effect);
+                    }
                 } else {
                     let index = self.lambda.index_data(Data::string(name));
                     self.lambda.emit(Opcode::Con);

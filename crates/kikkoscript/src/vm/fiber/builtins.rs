@@ -2046,18 +2046,33 @@ impl Fiber {
                 let start = expect_int(start_data, "str-slice")?;
                 let end = expect_int(end_data, "str-slice")?;
                 let s = expect_str(s_data, "str-slice")?;
-                let char_len = s.chars().count();
+                self.charge_work_steps(s.len())?;
                 let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
-                let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX).min(char_len);
-                if lo >= hi || lo >= char_len {
+                let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
+                if lo >= hi {
                     Ok(Data::string(""))
                 } else {
-                    // Pre-charge exact slice byte length before allocating.
-                    let byte_lo = s.char_indices().nth(lo).map(|(b, _)| b).unwrap_or(s.len());
-                    let byte_hi = s.char_indices().nth(hi).map(|(b, _)| b).unwrap_or(s.len());
-                    let slice = &s[byte_lo..byte_hi];
-                    self.charge_bytes(slice.len())?;
-                    Ok(Data::string(slice))
+                    // Single pass over char_indices to locate exact [lo..hi) byte offsets.
+                    let mut byte_lo = s.len();
+                    let mut byte_hi = s.len();
+                    let mut found_lo = false;
+                    for (ci, (bi, _)) in s.char_indices().enumerate() {
+                        if ci == lo {
+                            byte_lo = bi;
+                            found_lo = true;
+                        }
+                        if ci == hi {
+                            byte_hi = bi;
+                            break;
+                        }
+                    }
+                    if !found_lo || byte_lo >= byte_hi {
+                        Ok(Data::string(""))
+                    } else {
+                        let slice = &s[byte_lo..byte_hi];
+                        self.charge_bytes(slice.len())?;
+                        Ok(Data::string(slice))
+                    }
                 }
             }
             Builtin::StrByteSlice => {
@@ -2270,6 +2285,7 @@ impl Fiber {
             }
             Builtin::RecordKeys => match arg {
                 Data::Record(rec) => {
+                    self.charge_work_steps(rec.len())?;
                     self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 16))?;
                     Ok(Data::list(rec.keys().cloned().map(Data::string).collect()))
                 }
@@ -2291,6 +2307,7 @@ impl Fiber {
             }
             Builtin::RecordToMap => match arg {
                 Data::Record(rec) => {
+                    self.charge_work_steps(rec.len())?;
                     self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 32))?;
                     let mut out = BTreeMap::new();
                     for (k, v) in rec.iter() {

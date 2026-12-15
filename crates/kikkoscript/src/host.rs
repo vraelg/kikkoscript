@@ -42,7 +42,7 @@ use crate::{
     common::{
         closure::Closure,
         data::Data,
-        effect::Effect as RaisedEffect,
+        effect::{Effect as RaisedEffect, EffectId},
         inject::Inject,
         lambda::Lambda,
         module::Module,
@@ -52,7 +52,9 @@ use crate::{
         EffectType,
     },
     compat::*,
-    compiler::{compile_ast, compile_ast_checked_with_globals, syntax::Syntax},
+    compiler::{
+        compile_ast, compile_ast_checked_with_globals_and_effects, syntax::Syntax,
+    },
     kernel::{ClockMonotonic, ClockNow, OsUid, OsUidInfo, OsUmask, Random, ReadEnv},
     prelude::{build_module_ast_with_full_options, build_source_ast_with_full_options},
     vm::{
@@ -221,7 +223,31 @@ impl HostModule {
     {
         let fn_name = name.into();
         let qualified = format!("{}.{}", self.name, fn_name);
-        let wrapped = wrap_typed_host_fn(qualified, func);
+        let wrapped = wrap_typed_host_fn(qualified, true, func);
+        self.exports.insert(fn_name.clone(), wrapped);
+        self.export_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(A::ty()),
+                ret: Box::new(R::ty()),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
+        self
+    }
+
+    /// Like [`HostModule::with_fn`], explicitly marking the callback as impure
+    /// (stateful or non-parallelizable) so `std.par` / `Host::par_call` reject
+    /// passing it across parallel worker threads.
+    pub fn with_impure_fn<A, R, F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        A: Inject,
+        R: Inject,
+        F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        let qualified = format!("{}.{}", self.name, fn_name);
+        let wrapped = wrap_typed_host_fn(qualified, false, func);
         self.exports.insert(fn_name.clone(), wrapped);
         self.export_tys.insert(
             fn_name,
@@ -254,7 +280,28 @@ impl HostModule {
             fn_name,
             Ty::Function {
                 arg: Box::new(Ty::Var(TyVarId(0))),
-                ret: Box::new(Ty::Var(TyVarId(1))),
+                ret: Box::new(Ty::Var(TyVarId(0))),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
+        self
+    }
+
+    /// Like [`HostModule::with_raw_fn`], marking the callback as impure so
+    /// `std.par` / `Host::par_call` refuse to invoke it across worker threads.
+    pub fn with_impure_raw_fn<F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        let qualified = format!("{}.{}", self.name, fn_name);
+        self.exports
+            .insert(fn_name.clone(), Data::impure_host_fn(qualified, func));
+        self.export_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(Ty::Var(TyVarId(0))),
+                ret: Box::new(Ty::Var(TyVarId(0))),
                 effect: EffectRow::Var(RowVarId(0)),
             },
         );
@@ -300,26 +347,33 @@ impl HostModule {
     }
 }
 
-fn wrap_typed_host_fn<A, R, F>(name: String, func: F) -> Data
+fn wrap_typed_host_fn<A, R, F>(name: String, is_pure: bool, func: F) -> Data
 where
     A: Inject,
     R: Inject,
     F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
 {
     let diag_name = name.clone();
-    Data::host_fn(name, move |raw| {
-        let preview = raw.clone();
+    let body = move |raw: Data| {
+        // Inspect the static type tag in O(1) without cloning `raw` so uniquely
+        // owned `Arc` containers move into `A::deserialize` with zero copies.
+        let kind_name = raw.kind_name();
         let arg = A::deserialize(raw).ok_or_else(|| {
             format!(
                 "Host function `{}` expected Rust `{}` argument, found `{}`",
                 diag_name,
                 type_name::<A>(),
-                preview.format_preview(256)
+                kind_name
             )
         })?;
         let ret = func(arg)?;
         Ok(R::serialize(ret))
-    })
+    };
+    if is_pure {
+        Data::host_fn(name, body)
+    } else {
+        Data::impure_host_fn(name, body)
+    }
 }
 
 impl fmt::Display for HostError {
@@ -589,6 +643,10 @@ pub struct Host<'a> {
     /// Static KikkoScript types for every registered global binding, enforced
     /// at compile time when `self.typecheck` is enabled.
     global_tys: BTreeMap<String, Ty>,
+    /// Static `(arg_ty, ret_ty)` signatures for registered host effect handlers,
+    /// enforced at compile time on unhandled user-declared effects escaping to
+    /// this host.
+    effect_sigs: BTreeMap<String, (Ty, Ty)>,
     /// O(1) direct dispatch table for typed `#[derive(Effect)]` handlers.
     named_effect_handlers: HashMap<&'static str, EffectHandler<'a>>,
     /// Fallback handlers covering multiple effects (e.g. `with_io`).
@@ -625,6 +683,7 @@ impl<'a> Host<'a> {
             exec_policy: Arc::new(std::sync::Mutex::new(ExecPolicy::default())),
             globals: BTreeMap::new(),
             global_tys: BTreeMap::new(),
+            effect_sigs: BTreeMap::new(),
             named_effect_handlers: HashMap::new(),
             fallback_effect_handlers: Vec::new(),
             condition_handlers: Vec::new(),
@@ -788,7 +847,30 @@ impl<'a> Host<'a> {
         F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
     {
         let fn_name = name.into();
-        let wrapped = wrap_typed_host_fn(fn_name.clone(), func);
+        let wrapped = wrap_typed_host_fn(fn_name.clone(), true, func);
+        self.globals.insert(fn_name.clone(), wrapped);
+        self.global_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(A::ty()),
+                ret: Box::new(R::ty()),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
+        self
+    }
+
+    /// Like [`Host::with_fn`], explicitly marking the callback as impure so
+    /// `std.par` / `Host::par_call` reject invoking it across parallel worker
+    /// threads.
+    pub fn with_impure_fn<A, R, F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        A: Inject,
+        R: Inject,
+        F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        let wrapped = wrap_typed_host_fn(fn_name.clone(), false, func);
         self.globals.insert(fn_name.clone(), wrapped);
         self.global_tys.insert(
             fn_name,
@@ -821,7 +903,27 @@ impl<'a> Host<'a> {
             fn_name,
             Ty::Function {
                 arg: Box::new(Ty::Var(TyVarId(0))),
-                ret: Box::new(Ty::Var(TyVarId(1))),
+                ret: Box::new(Ty::Var(TyVarId(0))),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
+        self
+    }
+
+    /// Like [`Host::with_raw_fn`], marking the callback as impure so `std.par`
+    /// and `Host::par_call` refuse to invoke it across parallel workers.
+    pub fn with_impure_raw_fn<F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        self.globals
+            .insert(fn_name.clone(), Data::impure_host_fn(fn_name.clone(), func));
+        self.global_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(Ty::Var(TyVarId(0))),
+                ret: Box::new(Ty::Var(TyVarId(0))),
                 effect: EffectRow::Var(RowVarId(0)),
             },
         );
@@ -871,6 +973,14 @@ impl<'a> Host<'a> {
     #[cfg(feature = "std")]
     pub fn with_io(mut self, writer: &'a mut dyn io::Write) -> Self {
         self.io_registered = true;
+        self.effect_sigs
+            .insert(String::from("Write"), (Data::ty(), Ty::Unit));
+        self.effect_sigs
+            .insert(String::from("Show"), (Data::ty(), Ty::Unit));
+        self.effect_sigs.insert(
+            String::from("Choice"),
+            (crate::kernel::Choice::ty(), Data::ty()),
+        );
         self.fallback_effect_handlers.push(Box::new(move |effect| {
             // Leave warnings to `warning_handler` so host warning hooks work
             // even when `with_io` is installed.
@@ -967,15 +1077,17 @@ impl<'a> Host<'a> {
                 Err(msg) => Ok(Err(msg)),
             }
         })
-        .on_effect::<ReadBytes, Result<crate::common::data::Bytes, String>, _>(
+        .on_builtin_effect::<ReadBytes, Result<crate::common::data::Bytes, String>, _>(
+            crate::common::effect::READ_BYTES_EFFECT_ID,
             move |ReadBytes(rel)| match host_os::read_jailed_bytes(&root_bytes, &rel, max_bytes) {
                 Ok(buf) => Ok(Ok(crate::common::data::Bytes(buf))),
                 Err(msg) => Ok(Err(msg)),
             },
         )
-        .on_effect::<FsLstat, Result<FsStat, String>, _>(move |FsLstat(rel)| {
-            Ok(host_os::lstat_jailed(&root_lstat, &rel))
-        })
+        .on_builtin_effect::<FsLstat, Result<FsStat, String>, _>(
+            crate::common::effect::FS_LSTAT_EFFECT_ID,
+            move |FsLstat(rel)| Ok(host_os::lstat_jailed(&root_lstat, &rel)),
+        )
     }
 
     /// Registers the jailed `Dir-Cap` effect handlers (`Dir-Read-File`,
@@ -984,20 +1096,25 @@ impl<'a> Host<'a> {
     /// [`Host::with_ro_dir`], [`Host::with_rw_dir`], and [`Host::with_mktemp_dir`].
     #[cfg(feature = "std")]
     pub fn with_dir_cap_handlers(self) -> Self {
-        self.on_effect::<DirReadFile, Result<String, String>, _>(|DirReadFile { dir, path }| {
-            let cap = match host_os::downcast_dir_cap(&dir) {
-                Ok(c) => c,
-                Err(e) => return Ok(Err(e)),
-            };
-            match host_os::read_jailed_bytes(&cap.root, &path, cap.max_read_bytes) {
-                Ok(buf) => match String::from_utf8(buf) {
-                    Ok(s) => Ok(Ok(s)),
-                    Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", path, err))),
-                },
-                Err(e) => Ok(Err(e)),
-            }
-        })
-        .on_effect::<DirReadBytes, Result<crate::common::data::Bytes, String>, _>(
+        use crate::common::effect as eff_ids;
+        self.on_builtin_effect::<DirReadFile, Result<String, String>, _>(
+            eff_ids::DIR_READ_FILE_EFFECT_ID,
+            |DirReadFile { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                match host_os::read_jailed_bytes(&cap.root, &path, cap.max_read_bytes) {
+                    Ok(buf) => match String::from_utf8(buf) {
+                        Ok(s) => Ok(Ok(s)),
+                        Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", path, err))),
+                    },
+                    Err(e) => Ok(Err(e)),
+                }
+            },
+        )
+        .on_builtin_effect::<DirReadBytes, Result<crate::common::data::Bytes, String>, _>(
+            eff_ids::DIR_READ_BYTES_EFFECT_ID,
             |DirReadBytes { dir, path }| {
                 let cap = match host_os::downcast_dir_cap(&dir) {
                     Ok(c) => c,
@@ -1009,7 +1126,8 @@ impl<'a> Host<'a> {
                 }
             },
         )
-        .on_effect::<DirWriteBytes, Result<(), String>, _>(
+        .on_builtin_effect::<DirWriteBytes, Result<(), String>, _>(
+            eff_ids::DIR_WRITE_BYTES_EFFECT_ID,
             |DirWriteBytes {
                  dir,
                  path,
@@ -1028,41 +1146,56 @@ impl<'a> Host<'a> {
                 ))
             },
         )
-        .on_effect::<DirLstat, Result<FsStat, String>, _>(|DirLstat { dir, path }| {
-            let cap = match host_os::downcast_dir_cap(&dir) {
-                Ok(c) => c,
-                Err(e) => return Ok(Err(e)),
-            };
-            Ok(host_os::lstat_jailed(&cap.root, &path))
-        })
-        .on_effect::<DirList, Result<Vec<String>, String>, _>(|DirList { dir, path }| {
-            let cap = match host_os::downcast_dir_cap(&dir) {
-                Ok(c) => c,
-                Err(e) => return Ok(Err(e)),
-            };
-            Ok(host_os::list_jailed_dir(&cap.root, &path))
-        })
-        .on_effect::<DirMkdir, Result<(), String>, _>(|DirMkdir { dir, path, mode }| {
-            let cap = match host_os::downcast_dir_cap(&dir) {
-                Ok(c) => c,
-                Err(e) => return Ok(Err(e)),
-            };
-            Ok(host_os::mkdir_jailed(cap, &path, mode))
-        })
-        .on_effect::<DirChmod, Result<(), String>, _>(|DirChmod { dir, path, mode }| {
-            let cap = match host_os::downcast_dir_cap(&dir) {
-                Ok(c) => c,
-                Err(e) => return Ok(Err(e)),
-            };
-            Ok(host_os::chmod_jailed(cap, &path, mode))
-        })
-        .on_effect::<DirRemove, Result<(), String>, _>(|DirRemove { dir, path }| {
-            let cap = match host_os::downcast_dir_cap(&dir) {
-                Ok(c) => c,
-                Err(e) => return Ok(Err(e)),
-            };
-            Ok(host_os::remove_jailed(cap, &path))
-        })
+        .on_builtin_effect::<DirLstat, Result<FsStat, String>, _>(
+            eff_ids::DIR_LSTAT_EFFECT_ID,
+            |DirLstat { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::lstat_jailed(&cap.root, &path))
+            },
+        )
+        .on_builtin_effect::<DirList, Result<Vec<String>, String>, _>(
+            eff_ids::DIR_LIST_EFFECT_ID,
+            |DirList { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::list_jailed_dir(&cap.root, &path))
+            },
+        )
+        .on_builtin_effect::<DirMkdir, Result<(), String>, _>(
+            eff_ids::DIR_MKDIR_EFFECT_ID,
+            |DirMkdir { dir, path, mode }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::mkdir_jailed(cap, &path, mode))
+            },
+        )
+        .on_builtin_effect::<DirChmod, Result<(), String>, _>(
+            eff_ids::DIR_CHMOD_EFFECT_ID,
+            |DirChmod { dir, path, mode }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::chmod_jailed(cap, &path, mode))
+            },
+        )
+        .on_builtin_effect::<DirRemove, Result<(), String>, _>(
+            eff_ids::DIR_REMOVE_EFFECT_ID,
+            |DirRemove { dir, path }| {
+                let cap = match host_os::downcast_dir_cap(&dir) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(host_os::remove_jailed(cap, &path))
+            },
+        )
     }
 
     /// Binds a jailed read-only directory capability (`Dir-Cap`) as lexical
@@ -1119,7 +1252,8 @@ impl<'a> Host<'a> {
     /// to 64 KiB per call. Strictly separate from deterministic SplitMix64 `Random`.
     #[cfg(feature = "std")]
     pub fn with_csprng(self) -> Self {
-        self.on_effect::<CsprngBytes, Result<crate::common::data::Bytes, String>, _>(
+        self.on_builtin_effect::<CsprngBytes, Result<crate::common::data::Bytes, String>, _>(
+            crate::common::effect::CSPRNG_BYTES_EFFECT_ID,
             |CsprngBytes(n)| Ok(host_os::read_os_csprng_bytes(n)),
         )
     }
@@ -1128,21 +1262,27 @@ impl<'a> Host<'a> {
     /// `{ uid, euid }` and `Os-Umask` returning octal umask bits).
     #[cfg(feature = "std")]
     pub fn with_os_uid(self) -> Self {
-        self.on_effect::<OsUid, Result<OsUidInfo, String>, _>(|OsUid(())| {
-            Ok(host_os::current_os_uid())
-        })
-        .on_effect::<OsUmask, Result<i64, String>, _>(|OsUmask(())| {
-            Ok(host_os::current_os_umask())
-        })
+        self.on_builtin_effect::<OsUid, Result<OsUidInfo, String>, _>(
+            crate::common::effect::OS_UID_EFFECT_ID,
+            |OsUid(())| Ok(host_os::current_os_uid()),
+        )
+        .on_builtin_effect::<OsUmask, Result<i64, String>, _>(
+            crate::common::effect::OS_UMASK_EFFECT_ID,
+            |OsUmask(())| Ok(host_os::current_os_umask()),
+        )
     }
 
     /// Grants deterministic fixed `Os-Uid` and `Os-Umask` values for testing
     /// non-root refusal logic offline.
     pub fn with_fixed_uid(self, uid: i64, euid: i64, umask: i64) -> Self {
-        self.on_effect::<OsUid, Result<OsUidInfo, String>, _>(move |OsUid(())| {
-            Ok(Ok(OsUidInfo { uid, euid }))
-        })
-        .on_effect::<OsUmask, Result<i64, String>, _>(move |OsUmask(())| Ok(Ok(umask)))
+        self.on_builtin_effect::<OsUid, Result<OsUidInfo, String>, _>(
+            crate::common::effect::OS_UID_EFFECT_ID,
+            move |OsUid(())| Ok(Ok(OsUidInfo { uid, euid })),
+        )
+        .on_builtin_effect::<OsUmask, Result<i64, String>, _>(
+            crate::common::effect::OS_UMASK_EFFECT_ID,
+            move |OsUmask(())| Ok(Ok(umask)),
+        )
     }
 
     /// Grants atomic `0o700` temporary directory creation (`Fs-Mktemp-Dir`)
@@ -1151,7 +1291,8 @@ impl<'a> Host<'a> {
     #[cfg(feature = "std")]
     pub fn with_mktemp_dir(self, base_dir: impl AsRef<Path>) -> Self {
         let base = base_dir.as_ref().to_path_buf();
-        self.on_effect::<FsMktempDir, Result<MktempDirResult, String>, _>(
+        self.on_builtin_effect::<FsMktempDir, Result<MktempDirResult, String>, _>(
+            crate::common::effect::FS_MKTEMP_DIR_EFFECT_ID,
             move |FsMktempDir(prefix)| {
                 Ok(host_os::create_mktemp_dir(
                     &base,
@@ -1316,7 +1457,8 @@ impl<'a> Host<'a> {
         let allow_open = Arc::clone(&allow);
         let active_open = Arc::clone(&active_sockets);
 
-        self.on_effect::<TcpOpen, Result<UserDataHandle, String>, _>(
+        let mut host = self
+            .on_effect::<TcpOpen, Result<UserDataHandle, String>, _>(
             move |TcpOpen { host, port }| {
                 let norm = host.trim().to_ascii_lowercase();
                 if !allow_open.contains(&norm) {
@@ -1418,7 +1560,12 @@ impl<'a> Host<'a> {
                 sock.close_now();
             }
             Ok(())
-        })
+        });
+        host.effect_sigs.insert(
+            String::from(TcpTryRead::NAME),
+            (TcpTryRead::ty(), Ty::Named(String::from("Tcp-Read"), Vec::new())),
+        );
+        host
     }
 
     /// Sets a wall-clock timeout applied to subprocesses spawned by
@@ -1497,10 +1644,13 @@ impl<'a> Host<'a> {
                 policy.timeout,
             )
         })
-        .on_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(move |req| {
-            let policy = pol_proc.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            Ok(exec_proc_with_policy(req, None, &policy))
-        })
+        .on_builtin_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(
+            crate::common::effect::EXEC_PROC_EFFECT_ID,
+            move |req| {
+                let policy = pol_proc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                Ok(exec_proc_with_policy(req, None, &policy))
+            },
+        )
     }
 
     /// Grants structured shell-free subprocess execution (`Exec` and
@@ -1547,10 +1697,13 @@ impl<'a> Host<'a> {
                 policy.timeout,
             )
         })
-        .on_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(move |req| {
-            let policy = pol_proc.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            Ok(exec_proc_with_policy(req, Some(&allow_proc), &policy))
-        })
+        .on_builtin_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(
+            crate::common::effect::EXEC_PROC_EFFECT_ID,
+            move |req| {
+                let policy = pol_proc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                Ok(exec_proc_with_policy(req, Some(&allow_proc), &policy))
+            },
+        )
     }
 
     /// Alias for [`Host::with_exec_allowlist`] highlighting structured
@@ -1566,8 +1719,31 @@ impl<'a> Host<'a> {
 
     /// Registers a typed O(1)-dispatched handler for an algebraic effect `E`
     /// derived via `#[derive(Effect)]`, automatically serializing the Rust
-    /// return value `R` back into KikkoScript via [`Inject`].
+    /// return value `R` back into KikkoScript via [`Inject`] and recording its
+    /// static `(E::ty(), R::ty())` signature for unhandled-effect verification.
     pub fn on_effect<E, R, F>(mut self, mut handler: F) -> Self
+    where
+        E: EffectType,
+        R: Inject,
+        F: FnMut(E) -> Result<R, String> + 'a,
+    {
+        self.effect_sigs
+            .insert(String::from(E::NAME), (E::ty(), R::ty()));
+        self.named_effect_handlers.insert(
+            E::NAME,
+            Box::new(move |effect| {
+                let payload = effect.matches::<E>()?;
+                Some(handler(payload).map(|ret| ResumeSignal::Value(R::serialize(ret))))
+            }),
+        );
+        self
+    }
+
+    /// Registers a typed handler gated strictly on an authenticated built-in
+    /// reserved [`EffectId`] (`Source::is_builtin_std`), preventing user-declared
+    /// effects with colliding names from triggering privileged `std.*` host
+    /// capabilities.
+    fn on_builtin_effect<E, R, F>(mut self, expected_id: EffectId, mut handler: F) -> Self
     where
         E: EffectType,
         R: Inject,
@@ -1576,7 +1752,7 @@ impl<'a> Host<'a> {
         self.named_effect_handlers.insert(
             E::NAME,
             Box::new(move |effect| {
-                let payload = effect.matches::<E>()?;
+                let payload = effect.matches_builtin::<E>(expected_id)?;
                 Some(handler(payload).map(|ret| ResumeSignal::Value(R::serialize(ret))))
             }),
         );
@@ -1694,7 +1870,12 @@ impl<'a> Host<'a> {
             &names,
         )?;
         let lambda = if self.typecheck {
-            let (lam, inferred) = compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?;
+            let (lam, inferred) = compile_ast_checked_with_globals_and_effects(
+                ast,
+                symbols,
+                &self.global_tys,
+                &self.effect_sigs,
+            )?;
             self.verify_strict_effects(&inferred, &source)?;
             lam
         } else {
@@ -1719,7 +1900,12 @@ impl<'a> Host<'a> {
             self.allow_macros,
             &names,
         )?;
-        let (_, inferred) = compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?;
+        let (_, inferred) = compile_ast_checked_with_globals_and_effects(
+            ast,
+            symbols,
+            &self.global_tys,
+            &self.effect_sigs,
+        )?;
         self.verify_strict_effects(&inferred, &source)?;
         Ok(inferred)
     }
@@ -1743,7 +1929,12 @@ impl<'a> Host<'a> {
         let (ast, symbols) =
             build_module_ast_with_full_options(module, self.use_prelude, self.allow_macros, &names)?;
         let lambda = if self.typecheck {
-            let (lam, inferred) = compile_ast_checked_with_globals(ast, symbols, &self.global_tys)?;
+            let (lam, inferred) = compile_ast_checked_with_globals_and_effects(
+                ast,
+                symbols,
+                &self.global_tys,
+                &self.effect_sigs,
+            )?;
             self.verify_strict_effects(&inferred, module.source())?;
             lam
         } else {
@@ -1793,6 +1984,9 @@ impl<'a> Host<'a> {
     pub fn call_fn(&mut self, func: &Data, arg: Data) -> Result<Data, HostError> {
         match func {
             Data::Closure(c) => {
+                if let Err(msg) = c.lambda.verify_callable_detailed(c.captures.len()) {
+                    return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
+                }
                 let span = c.lambda.index_span(0);
                 let mut fiber = Fiber::init_call((**c).clone(), arg, span)
                     .with_max_frames(self.max_frames);
@@ -1805,6 +1999,9 @@ impl<'a> Host<'a> {
                 self.run_fiber_inner(fiber, None)
             }
             Data::Lambda(l) if l.captures.is_empty() => {
+                if let Err(msg) = l.verify_callable_detailed(0) {
+                    return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
+                }
                 let span = l.index_span(0);
                 let mut fiber = Fiber::init_call(Closure::wrap(Arc::clone(l)), arg, span)
                     .with_max_frames(self.max_frames);
@@ -1816,7 +2013,11 @@ impl<'a> Host<'a> {
                 }
                 self.run_fiber_inner(fiber, None)
             }
-            Data::Builtin(_) | Data::PartialBuiltin(_) | Data::Keyword(_) | Data::Set(_) => {
+            Data::Builtin(_)
+            | Data::PartialBuiltin(_)
+            | Data::Keyword(_)
+            | Data::Set(_)
+            | Data::HostFn(_) => {
                 let span = Span::point(&Source::source("<host>"), 0);
                 let mut fiber = Fiber::init_call_value(func.clone(), arg, span)
                     .with_max_frames(self.max_frames);
@@ -1828,14 +2029,26 @@ impl<'a> Host<'a> {
                 }
                 self.run_fiber_inner(fiber, None)
             }
-            Data::HostFn(hf) => hf.invoke(arg).map_err(|msg| {
-                HostError::Runtime(Trace::error(
-                    "HostFn",
-                    &msg,
-                    vec![Span::point(&Source::source("<host>"), 0)],
-                ))
-            }),
-            Data::Label(lbl) if matches!(lbl.1, Data::Unit) => Ok(Data::label(lbl.0.clone(), arg)),
+            Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
+                if self.step_budget == Some(0) {
+                    return Err(HostError::Runtime(Trace::error(
+                        "Budget",
+                        "Fiber exceeded its configured instruction step budget",
+                        vec![],
+                    )));
+                }
+                if let Some(limit) = self.memory_budget {
+                    let cost = core::mem::size_of::<(String, Data)>().saturating_add(lbl.0.len());
+                    if cost > limit {
+                        return Err(HostError::Runtime(Trace::error(
+                            "Resource",
+                            "Memory budget exceeded constructing label",
+                            vec![],
+                        )));
+                    }
+                }
+                Ok(Data::label(lbl.0.clone(), arg))
+            }
             other => Err(HostError::TypeMismatch {
                 expected: "Function (Closure, HostFn, Builtin, or bare Label)",
                 actual: other.clone(),
@@ -2653,7 +2866,6 @@ fn is_primitive_scalar(d: &Data) -> bool {
             | Data::Kind(_)
             | Data::RestartChecker(_)
             | Data::UserData(_)
-            | Data::HostFn(_)
     )
 }
 
@@ -2666,11 +2878,11 @@ fn freeze_replay_data(root: &Data) -> Data {
     }
     use crate::common::{
         closure::Upvalue,
-        sync::{lock_unpoisoned, Lock},
+        sync::lock_unpoisoned,
     };
     fn freeze_inner(
         d: &Data,
-        cells: &mut HashMap<usize, Arc<Lock<Option<Data>>>>,
+        cells: &mut HashMap<usize, Arc<crate::common::closure::UpvalueCell>>,
         depth: usize,
     ) -> Data {
         if depth > 64 || is_primitive_scalar(d) {
@@ -2686,13 +2898,12 @@ fn freeze_replay_data(root: &Data) -> Data {
                             if let Some(existing) = cells.get(&ptr) {
                                 new_caps.push(Upvalue::Strong(Arc::clone(existing)));
                             } else {
-                                let frozen_cell: Arc<Lock<Option<Data>>> =
-                                    Arc::new(Lock::new(None));
+                                let frozen_cell = crate::common::closure::UpvalueCell::new(None);
                                 cells.insert(ptr, Arc::clone(&frozen_cell));
-                                let current = lock_unpoisoned(cell).clone();
+                                let current = lock_unpoisoned(&cell.slot).clone();
                                 let snapped = current
                                     .map(|inner| freeze_inner(&inner, cells, depth + 1));
-                                *lock_unpoisoned(&frozen_cell) = snapped;
+                                *lock_unpoisoned(&frozen_cell.slot) = snapped;
                                 new_caps.push(Upvalue::Strong(frozen_cell));
                             }
                         }
@@ -2784,8 +2995,8 @@ fn replay_data_eq(left: &Data, right: &Data) -> bool {
                             if pa == pb || !visited_cells.insert((pa, pb)) {
                                 continue;
                             }
-                            let va = lock_unpoisoned(xa).clone();
-                            let vb = lock_unpoisoned(xb).clone();
+                            let va = lock_unpoisoned(&xa.slot).clone();
+                            let vb = lock_unpoisoned(&xb.slot).clone();
                             match (va, vb) {
                                 (Some(da), Some(db)) => stack.push((da, db)),
                                 (None, None) => {}
@@ -2796,10 +3007,12 @@ fn replay_data_eq(left: &Data, right: &Data) -> bool {
                             Upvalue::WeakGroup {
                                 group: ga,
                                 slot: sa,
+                                ..
                             },
                             Upvalue::WeakGroup {
                                 group: gb,
                                 slot: sb,
+                                ..
                             },
                         ) => {
                             if sa != sb {
@@ -2950,6 +3163,11 @@ fn replay_data_eq(left: &Data, right: &Data) -> bool {
                     stack.push((xa.clone(), xb.clone()));
                 }
             }
+            (Data::HostFn(ha), Data::HostFn(hb)) => {
+                if ha.name() != hb.name() || ha.is_pure() != hb.is_pure() {
+                    return false;
+                }
+            }
             (x, y) => {
                 if x != y {
                     return false;
@@ -3012,23 +3230,40 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
             Data::Continuation(_) | Data::Decliner(_) | Data::RestartInvoker(_) => {
                 return true;
             }
+            Data::HostFn(hf) => {
+                if !hf.is_pure() {
+                    return true;
+                }
+            }
+            Data::Lambda(l) => {
+                for constant in &l.constants {
+                    if !is_primitive_scalar(constant) {
+                        work.push(WorkItem::Owned(constant.clone()));
+                    }
+                }
+            }
             Data::Closure(c) => {
                 if c.lambda.mutated_captures().into_iter().any(|m| m) {
                     return true;
+                }
+                for constant in &c.lambda.constants {
+                    if !is_primitive_scalar(constant) {
+                        work.push(WorkItem::Owned(constant.clone()));
+                    }
                 }
                 for up in &c.captures {
                     match up {
                         Upvalue::Strong(cell) => {
                             let ptr = Arc::as_ptr(cell) as usize;
                             if visited_cells.insert(ptr) {
-                                if let Some(val) = lock_unpoisoned(cell).clone() {
+                                if let Some(val) = lock_unpoisoned(&cell.slot).clone() {
                                     if !is_primitive_scalar(&val) {
                                         work.push(WorkItem::Owned(val));
                                     }
                                 }
                             }
                         }
-                        Upvalue::WeakGroup { group, slot } => {
+                        Upvalue::WeakGroup { group, slot, .. } => {
                             if let Some(strong) = group.upgrade() {
                                 let ptr = Arc::as_ptr(&strong) as usize;
                                 if visited_groups.insert((ptr, *slot)) {
@@ -3042,6 +3277,19 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                for grp in &c.rec_groups {
+                    let ptr = Arc::as_ptr(grp) as usize;
+                    let slot_vals: Vec<(usize, Data)> = lock_unpoisoned(&grp.slots)
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, o)| o.clone().map(|v| (i, v)))
+                        .collect();
+                    for (slot_idx, val) in slot_vals {
+                        if visited_groups.insert((ptr, slot_idx)) && !is_primitive_scalar(&val) {
+                            work.push(WorkItem::Owned(val));
                         }
                     }
                 }
@@ -3110,12 +3358,26 @@ fn charge_shared_data_bytes(
     val: &Data,
     shared_mem: &std::sync::atomic::AtomicUsize,
 ) -> Result<(), HostError> {
+    use crate::common::{
+        closure::{Upvalue, UpvalueCell},
+        sync::lock_unpoisoned,
+    };
     use std::sync::atomic::Ordering;
+    enum Work<'a> {
+        Borrowed(&'a Data),
+        Owned(Data),
+    }
     let mut visited: HashSet<(u8, usize, usize)> = HashSet::new();
+    let mut visited_cells: HashSet<u64> = HashSet::new();
+    let mut visited_groups: HashSet<u64> = HashSet::new();
     let mut bytes = 0usize;
     let mut visits = 0usize;
-    let mut stack = vec![val];
-    while let Some(d) = stack.pop() {
+    let mut stack: Vec<Work<'_>> = vec![Work::Borrowed(val)];
+    while let Some(item) = stack.pop() {
+        let d: &Data = match &item {
+            Work::Borrowed(x) => x,
+            Work::Owned(x) => x,
+        };
         bytes = bytes.saturating_add(core::mem::size_of::<Data>());
         if let Some(id) = d.heap_identity() {
             if !visited.insert(id) {
@@ -3137,48 +3399,90 @@ fn charge_shared_data_bytes(
             Data::FloatArray(f) => bytes = bytes.saturating_add(f.len().saturating_mul(8)),
             Data::Regex(rx) => bytes = bytes.saturating_add(rx.source.len()),
             Data::Kind(k) => bytes = bytes.saturating_add(k.len()),
+            Data::Rat(_) => {
+                bytes = bytes.saturating_add(core::mem::size_of::<crate::common::rat::Rat>())
+            }
+            Data::UserData(_) | Data::HostFn(_) => bytes = bytes.saturating_add(64),
             Data::Closure(c) => {
                 bytes = bytes.saturating_add(
-                    c.captures
-                        .len()
-                        .saturating_mul(core::mem::size_of::<crate::common::closure::Upvalue>()),
+                    core::mem::size_of::<Closure>().saturating_add(
+                        c.captures
+                            .len()
+                            .saturating_mul(core::mem::size_of::<Upvalue>()),
+                    ),
                 );
+                for up in &c.captures {
+                    match up {
+                        Upvalue::Strong(cell) => {
+                            if visited_cells.insert(cell.id()) {
+                                bytes = bytes.saturating_add(core::mem::size_of::<UpvalueCell>());
+                                if let Some(v) = lock_unpoisoned(&cell.slot).clone() {
+                                    stack.push(Work::Owned(v));
+                                }
+                            }
+                        }
+                        Upvalue::WeakGroup { group, .. } => {
+                            if let Some(strong) = group.upgrade() {
+                                if visited_groups.insert(strong.id()) {
+                                    let vals: Vec<Data> = lock_unpoisoned(&strong.slots)
+                                        .iter()
+                                        .filter_map(|o| o.clone())
+                                        .collect();
+                                    for v in vals {
+                                        stack.push(Work::Owned(v));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for grp in &c.rec_groups {
+                    if visited_groups.insert(grp.id()) {
+                        let vals: Vec<Data> = lock_unpoisoned(&grp.slots)
+                            .iter()
+                            .filter_map(|o| o.clone())
+                            .collect();
+                        for v in vals {
+                            stack.push(Work::Owned(v));
+                        }
+                    }
+                }
             }
             Data::PartialBuiltin(pb) => {
                 for arg in &pb.0.args {
-                    stack.push(arg);
+                    stack.push(Work::Owned(arg.clone()));
                 }
             }
             Data::List(xs) => {
                 for x in xs.iter() {
-                    stack.push(x);
+                    stack.push(Work::Owned(x.clone()));
                 }
             }
             Data::Tuple(xs) => {
                 for x in xs.iter() {
-                    stack.push(x);
+                    stack.push(Work::Owned(x.clone()));
                 }
             }
             Data::Record(r) => {
                 for (k, v) in r.iter() {
                     bytes = bytes.saturating_add(k.len());
-                    stack.push(v);
+                    stack.push(Work::Owned(v.clone()));
                 }
             }
             Data::Map(m) => {
                 for (k, v) in m.iter() {
-                    stack.push(k);
-                    stack.push(v);
+                    stack.push(Work::Owned(k.clone()));
+                    stack.push(Work::Owned(v.clone()));
                 }
             }
             Data::Set(s) => {
                 for x in s.iter() {
-                    stack.push(x);
+                    stack.push(Work::Owned(x.clone()));
                 }
             }
             Data::Label(l) => {
                 bytes = bytes.saturating_add(l.0.len());
-                stack.push(&l.1);
+                stack.push(Work::Owned(l.1.clone()));
             }
             _ => {}
         }

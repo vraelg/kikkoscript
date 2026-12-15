@@ -248,7 +248,10 @@ recovered-zip = handle do
     ("nope" :: Zip)
 end with k do
     | raise :std/contract-failed (Contract-Fail { contract, value }) ->
-        k.restart :use-value (contract + ":" + value)
+        if contract == "Zip" and value == "nope" then
+            k.restart :use-value "00000"
+        else
+            k.restart :use-value "99999"
 end
 
 (p + 1, z, c, rng.hi - rng.lo, recovered, recovered-zip)
@@ -267,7 +270,7 @@ end
             Data::string("   42."),
             Data::Integer(9),
             Data::Integer(443),
-            Data::string("Zip:nope"),
+            Data::string("00000"),
         ])
     );
 

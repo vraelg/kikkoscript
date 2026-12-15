@@ -7,7 +7,7 @@ use crate::{
         effect::{Effect, EffectId, CONDITION_EFFECT_ID},
         number::build_number,
         opcode::Opcode,
-        sync::{lock_unpoisoned, Lock},
+        sync::lock_unpoisoned,
     },
     compat::*,
     vm::{slot::Suspend, trace::Trace},
@@ -220,14 +220,12 @@ impl Fiber {
                         Data::list(restarts_vec.into_iter().map(Data::keyword).collect());
                     let raised_eff = Data::effect(effect.id(), effect.name().to_owned());
                     let payload = effect.into_data();
-                    let cont = ContinuationHandle(Arc::new(Lock::new(Some(Box::new(
-                        Continuation {
-                            segment,
-                            dispatch: dispatch.clone(),
-                            span,
-                            original_effect,
-                        },
-                    )))));
+                    let cont = ContinuationHandle::new(Box::new(Continuation {
+                        segment,
+                        dispatch: dispatch.clone(),
+                        span,
+                        original_effect,
+                    }));
                     let mut cap_fields = BTreeMap::new();
                     cap_fields.insert("decline".into(), Data::Decliner(cont.clone()));
                     cap_fields.insert("has-restart".into(), Data::RestartChecker(restarts_arc.clone()));
@@ -678,9 +676,11 @@ impl Fiber {
                 }
             }
                 Data::HostFn(hf) => {
+                    let _guard = super::enter_host_callback_reentrancy(|| self.current_span())?;
                     let res = hf.invoke(arg).map_err(|msg| {
                         Trace::error("HostFn", &msg, vec![self.current_span()])
                     })?;
+                    drop(_guard);
                     self.charge_host_value(&res)?;
                     self.stack.push_data(res);
                     self.next();
@@ -693,7 +693,7 @@ impl Fiber {
                     return Ok(Tick::Yield(Effect::new(eff.0, eff.1, arg)));
                 }
                 Data::Continuation(handle) => {
-                    let boxed = lock_unpoisoned(&handle.0).take().ok_or_else(|| {
+                    let boxed = lock_unpoisoned(&handle.0.slot).take().ok_or_else(|| {
                         Trace::error(
                             "Effect",
                             "One-shot continuation `resume` has already been invoked",
@@ -787,7 +787,7 @@ impl Fiber {
                     return Ok(Tick::Continue);
                 }
                 Data::Decliner(handle) => {
-                    let boxed = lock_unpoisoned(&handle.0).take().ok_or_else(|| {
+                    let boxed = lock_unpoisoned(&handle.0.slot).take().ok_or_else(|| {
                         Trace::error(
                             "Effect",
                             "Cannot `decline`: continuation has already been invoked",
@@ -996,7 +996,7 @@ impl Fiber {
         restart_name: String,
         restart_arg: Data,
     ) -> Result<Tick, Trace> {
-        let boxed = lock_unpoisoned(&handle.0).take().ok_or_else(|| {
+        let boxed = lock_unpoisoned(&handle.0.slot).take().ok_or_else(|| {
             Trace::error(
                 "Effect",
                 "One-shot continuation has already been invoked or declined",

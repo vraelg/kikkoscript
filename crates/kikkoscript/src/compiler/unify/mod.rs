@@ -188,6 +188,18 @@ pub struct Unifier {
     /// `std.map` nested-path combinator symbols (`1 = map-get-in`, `2 = map-assoc-in`,
     /// `3 = map-update-in`) for sound static nested-map peeling in `infer_call`.
     std_map_path_fns: HashMap<UniqueSymbol, u8>,
+    /// Exact `UniqueSymbol` bound to prelude's `not` (authenticated via
+    /// `Source::is_builtin_std()`), preventing user shadowing of `not` from
+    /// inverting occurrence-typing narrowing.
+    prelude_not_sym: Option<UniqueSymbol>,
+    /// Exact `UniqueSymbol` bound to built-in `std` root module (`Source::is_builtin_std()`).
+    std_root_sym: Option<UniqueSymbol>,
+    /// Exact `UniqueSymbol`s aliased directly to built-in `std.map`.
+    std_map_mod_syms: HashSet<UniqueSymbol>,
+    /// Non-builtin `effect Name` handle signatures `(arg_ty, ret_ty, span)` keyed
+    /// by generative `EffectTag` so residual unhandled host effects can be
+    /// statically verified against `Host`'s registered `on_effect` types.
+    effect_tag_handles: HashMap<EffectTag, (Ty, Ty, crate::common::span::Span)>,
     /// Symbols explicitly declared mutable with `mut` (never generalized).
     mutable_symbols: HashSet<UniqueSymbol>,
     /// Human-readable source names for diagnostics.
@@ -296,6 +308,10 @@ impl Unifier {
             module_schemes: HashMap::new(),
             nested_module_schemes: HashMap::new(),
             std_map_path_fns: HashMap::new(),
+            prelude_not_sym: None,
+            std_root_sym: None,
+            std_map_mod_syms: HashSet::new(),
+            effect_tag_handles: HashMap::new(),
             mutable_symbols: meta.mutable_symbols.clone(),
             symbol_names: meta.symbol_names.clone(),
             ann_var_scopes: vec![HashMap::new()],
@@ -381,6 +397,25 @@ impl Unifier {
         global_tys: &BTreeMap<String, Ty>,
         env_schemes: Option<(&str, &HashMap<String, Scheme>)>,
     ) -> Result<(InferredType, HashSet<(usize, usize, usize)>, TraitPlan, usize), Syntax> {
+        Self::check_with_globals_effects_and_env_schemes(
+            sst,
+            meta,
+            global_tys,
+            &BTreeMap::new(),
+            env_schemes,
+        )
+    }
+
+    /// Like [`Unifier::check_with_globals_and_env_schemes`], also checking any
+    /// residual (unhandled) user-declared effects escaping to the host against
+    /// `host_effect_sigs` (`effect_name -> (arg_ty, ret_ty)`).
+    pub(crate) fn check_with_globals_effects_and_env_schemes(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        global_tys: &BTreeMap<String, Ty>,
+        host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+        env_schemes: Option<(&str, &HashMap<String, Scheme>)>,
+    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>, TraitPlan, usize), Syntax> {
         let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
@@ -390,7 +425,10 @@ impl Unifier {
                 collect_wrapper_param_syms(&outer.arg.item, &mut param_syms);
                 for sym in param_syms {
                     if let Some(name) = meta.symbol_names.get(&sym) {
-                        if let Some(template_ty) = global_tys.get(name) {
+                        let lookup_name = name
+                            .strip_prefix(crate::prelude::HOST_GLOBAL_PARAM_PREFIX)
+                            .unwrap_or(name.as_str());
+                        if let Some(template_ty) = global_tys.get(lookup_name) {
                             // If this global is a HostModule record, register
                             // per-field polymorphic schemes so raw/polymorphic
                             // host methods can be instantiated at multiple types.
@@ -432,6 +470,22 @@ impl Unifier {
         unifier.level += 1;
         let ty = unifier.infer(target, &root_eff)?;
         unifier.level -= 1;
+
+        if !host_effect_sigs.is_empty() {
+            let residual_eff = unifier.resolve_effect_row(&root_eff);
+            let (residual_tags, _) = residual_eff.flatten();
+            for tag in residual_tags {
+                if let Some((exp_arg, exp_ret)) = host_effect_sigs.get(&tag.name) {
+                    if let Some((act_arg, act_ret, decl_span)) =
+                        unifier.effect_tag_handles.get(&tag).cloned()
+                    {
+                        unifier.verify_host_effect_signature(
+                            &act_arg, &act_ret, exp_arg, exp_ret, &decl_span,
+                        )?;
+                    }
+                }
+            }
+        }
 
         let scheme = unifier.generalize_checked(&ty, &target.span)?;
         unifier.default_fractional_vars_above(0);
@@ -753,6 +807,7 @@ impl Unifier {
     ) -> EffectRow {
         match row {
             EffectRow::Empty => EffectRow::Empty,
+            EffectRow::Var(RowVarId(0)) => self.fresh_effect_row(),
             EffectRow::Var(id) => {
                 let fresh = *eff_row_map
                     .entry(*id)
@@ -766,6 +821,173 @@ impl Unifier {
                 tag: tag.clone(),
                 tail: Box::new(self.refresh_template_effect_row(tail, eff_row_map)),
             },
+        }
+    }
+
+    fn refresh_host_effect_ty(&mut self, ty: &Ty, open_records: bool) -> Ty {
+        let mut ty_map = HashMap::new();
+        let mut field_row_map = HashMap::new();
+        let mut eff_row_map = HashMap::new();
+        self.refresh_host_effect_ty_inner(
+            ty,
+            open_records,
+            &mut ty_map,
+            &mut field_row_map,
+            &mut eff_row_map,
+        )
+    }
+
+    fn refresh_host_effect_ty_inner(
+        &mut self,
+        ty: &Ty,
+        open_records: bool,
+        ty_map: &mut HashMap<TyVarId, Ty>,
+        field_row_map: &mut HashMap<RowVarId, RowVarId>,
+        eff_row_map: &mut HashMap<RowVarId, RowVarId>,
+    ) -> Ty {
+        match ty {
+            Ty::Named(name, args) if name == "Option" && args.len() == 1 => {
+                let inner = self.refresh_host_effect_ty_inner(
+                    &args[0],
+                    open_records,
+                    ty_map,
+                    field_row_map,
+                    eff_row_map,
+                );
+                if self.type_defs.contains_key("Option") {
+                    Ty::Named(name.clone(), vec![inner])
+                } else {
+                    self.option_ty(inner)
+                }
+            }
+            Ty::Named(name, args) if name == "Result" && args.len() == 2 => {
+                let ok = self.refresh_host_effect_ty_inner(
+                    &args[0],
+                    open_records,
+                    ty_map,
+                    field_row_map,
+                    eff_row_map,
+                );
+                let err = self.refresh_host_effect_ty_inner(
+                    &args[1],
+                    open_records,
+                    ty_map,
+                    field_row_map,
+                    eff_row_map,
+                );
+                if self.type_defs.contains_key("Result") {
+                    Ty::Named(name.clone(), vec![ok, err])
+                } else {
+                    let mut variants = BTreeMap::new();
+                    variants.insert(String::from("Ok"), ok);
+                    variants.insert(String::from("Err"), err);
+                    Ty::Variant(FieldRow::from_fields(
+                        variants,
+                        Some(self.fresh_field_row_var()),
+                    ))
+                }
+            }
+            Ty::Named(name, args) if name == "Tcp-Read" && args.is_empty() => {
+                if self.type_defs.contains_key("Tcp-Read") {
+                    Ty::Named(name.clone(), Vec::new())
+                } else {
+                    let mut variants = BTreeMap::new();
+                    variants.insert(String::from("Tcp-Data"), Ty::String);
+                    variants.insert(String::from("Tcp-Eof"), Ty::Unit);
+                    variants.insert(String::from("Tcp-Would-Block"), Ty::Unit);
+                    variants.insert(String::from("Tcp-Err"), Ty::String);
+                    Ty::Variant(FieldRow::from_fields(
+                        variants,
+                        Some(self.fresh_field_row_var()),
+                    ))
+                }
+            }
+            Ty::Record(row) if open_records => {
+                let (fields, _) = row.flatten();
+                let mut out = BTreeMap::new();
+                for (k, v) in fields {
+                    out.insert(
+                        k,
+                        self.refresh_host_effect_ty_inner(
+                            &v,
+                            open_records,
+                            ty_map,
+                            field_row_map,
+                            eff_row_map,
+                        ),
+                    );
+                }
+                Ty::Record(FieldRow::from_fields(out, Some(self.fresh_field_row_var())))
+            }
+            other => self.refresh_template_ty(other, ty_map, field_row_map, eff_row_map),
+        }
+    }
+
+    fn verify_host_effect_signature(
+        &mut self,
+        act_arg: &Ty,
+        act_ret: &Ty,
+        exp_arg: &Ty,
+        exp_ret: &Ty,
+        span: &crate::common::span::Span,
+    ) -> Result<(), Syntax> {
+        let refreshed_ret = self.refresh_host_effect_ty(exp_ret, false);
+        let resolved_act_ret = self.resolve_ty(act_ret);
+        if self.ty_needs_bidirectional(&resolved_act_ret)
+            || self.ty_needs_bidirectional(&refreshed_ret)
+        {
+            self.check_subtype(&refreshed_ret, &resolved_act_ret, span)?;
+        } else {
+            self.unify(act_ret, &refreshed_ret, span)?;
+        }
+
+        let refreshed_arg = self.refresh_host_effect_ty(exp_arg, true);
+        let resolved_act_arg = self.resolve_ty(act_arg);
+        if let Ty::Record(exp_row) = &refreshed_arg {
+            let (exp_fields, _) = self.flatten_field_row(exp_row);
+            match resolved_act_arg {
+                Ty::Tuple(elems) => {
+                    if elems.len() != exp_fields.len() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Host effect argument arity mismatch: expected {} field(s), found tuple of length {}",
+                                exp_fields.len(),
+                                elems.len()
+                            ),
+                            span,
+                        ));
+                    }
+                    return Ok(());
+                }
+                Ty::Named(ref rname, ref rargs) => {
+                    if let Some(TypeDef::Record(rdef)) = self.type_defs.get(rname).cloned() {
+                        if rdef.params.len() == rargs.len() {
+                            let mut map = HashMap::new();
+                            for (p, a) in rdef.params.iter().zip(rargs.iter()) {
+                                map.insert(*p, a.clone());
+                            }
+                            self.push_ann_scope(map);
+                            let mut rec_fields = BTreeMap::new();
+                            for (fname, fte) in &rdef.fields {
+                                if let Ok(ft) = self.resolve_type_expr(fte) {
+                                    rec_fields.insert(fname.clone(), ft);
+                                }
+                            }
+                            self.pop_ann_scope();
+                            let expanded = Ty::Record(FieldRow::from_fields(rec_fields, None));
+                            return self.unify(&expanded, &refreshed_arg, span);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.ty_needs_bidirectional(&resolved_act_arg)
+            || self.ty_needs_bidirectional(&refreshed_arg)
+        {
+            self.check_subtype(&resolved_act_arg, &refreshed_arg, span)
+        } else {
+            self.unify(act_arg, &refreshed_arg, span)
         }
     }
 

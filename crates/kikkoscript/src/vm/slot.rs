@@ -2,9 +2,9 @@ use alloc::{boxed::Box, sync::Arc};
 use core::fmt::{Debug, Formatter, Result};
 
 use crate::common::{
-    closure::{Closure, RecGroup, Upvalue},
+    closure::{Closure, RecGroup, Upvalue, UpvalueCell},
     data::Data,
-    sync::{lock_unpoisoned, Lock},
+    sync::lock_unpoisoned,
 };
 
 /// Represents a suspended closure.
@@ -31,7 +31,7 @@ pub enum Slot {
     /// Refers to a captured variable stored on the heap.
     /// Uses `Option<Data>` so hoisted/forward-referenced locals can be captured
     /// before their assignment executes.
-    Ref(Arc<Lock<Option<Data>>>),
+    Ref(Arc<UpvalueCell>),
 
     /// Refers to a slot inside a cycle-free mutually recursive `RecGroup`.
     /// The stack frame owns a strong `Arc<RecGroup>`, while sibling closures
@@ -46,7 +46,7 @@ impl Slot {
     pub fn data(self) -> Data {
         match self {
             Slot::Data(d) => d,
-            Slot::Ref(r) => lock_unpoisoned(&r)
+            Slot::Ref(r) => lock_unpoisoned(&r.slot)
                 .clone()
                 .expect("expected initialized data in capture cell"),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(&group, slot)
@@ -60,7 +60,7 @@ impl Slot {
     pub fn try_data(self) -> Option<Data> {
         match self {
             Slot::Data(d) => Some(d),
-            Slot::Ref(r) => lock_unpoisoned(&r).clone(),
+            Slot::Ref(r) => lock_unpoisoned(&r.slot).clone(),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(&group, slot),
             Slot::NotInit => None,
             Slot::Frame | Slot::Suspend(_) => {
@@ -69,28 +69,32 @@ impl Slot {
         }
     }
 
-    pub fn into_upvalue(self) -> (Slot, Upvalue) {
+    /// Promotes this slot to a heap-captured [`Upvalue`], returning
+    /// `(preserved_slot, upvalue, newly_allocated)` where `newly_allocated` is
+    /// `true` iff a fresh [`UpvalueCell`] was heap-allocated.
+    pub fn into_upvalue(self) -> (Slot, Upvalue, bool) {
         match self {
             Slot::RecSlot { group, slot } => {
                 let upvalue = Upvalue::WeakGroup {
                     group: Arc::downgrade(&group),
+                    group_id: group.id(),
                     slot,
                 };
-                (Slot::RecSlot { group, slot }, upvalue)
+                (Slot::RecSlot { group, slot }, upvalue, false)
             }
             Slot::Ref(r) => {
                 let upvalue = Upvalue::Strong(Arc::clone(&r));
-                (Slot::Ref(r), upvalue)
+                (Slot::Ref(r), upvalue, false)
             }
             Slot::Data(d) => {
-                let r = Arc::new(Lock::new(Some(d)));
+                let r = UpvalueCell::new(Some(d));
                 let upvalue = Upvalue::Strong(Arc::clone(&r));
-                (Slot::Ref(r), upvalue)
+                (Slot::Ref(r), upvalue, true)
             }
             Slot::NotInit => {
-                let r = Arc::new(Lock::new(None));
+                let r = UpvalueCell::new(None);
                 let upvalue = Upvalue::Strong(Arc::clone(&r));
-                (Slot::Ref(r), upvalue)
+                (Slot::Ref(r), upvalue, true)
             }
             Slot::Frame | Slot::Suspend(_) => {
                 unreachable!("expected local slot to capture, found {:?}", self)

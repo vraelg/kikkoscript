@@ -567,10 +567,28 @@ pub fn compile_ast_checked_with_globals(
     symbols: HashMap<String, SharedSymbol>,
     global_tys: &BTreeMap<String, crate::common::ty::Ty>,
 ) -> Result<(Arc<Lambda>, InferredType), Syntax> {
+    compile_ast_checked_with_globals_and_effects(ast, symbols, global_tys, &BTreeMap::new())
+}
+
+/// Runs static type & effect inference with statically typed host globals and
+/// host effect handler signatures before compiling an [`AST`] into verified
+/// bytecode.
+pub fn compile_ast_checked_with_globals_and_effects(
+    ast: Spanned<AST>,
+    symbols: HashMap<String, SharedSymbol>,
+    global_tys: &BTreeMap<String, crate::common::ty::Ty>,
+    host_effect_sigs: &BTreeMap<String, (crate::common::ty::Ty, crate::common::ty::Ty)>,
+) -> Result<(Arc<Lambda>, InferredType), Syntax> {
     let cst = Desugarer::desugar(ast)?;
     let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
     let (inferred, float_spans, trait_plan, mut next_sym) =
-        Unifier::check_with_global_tys_and_resolutions(&sst, &meta, global_tys)?;
+        Unifier::check_with_globals_effects_and_env_schemes(
+            &sst,
+            &meta,
+            global_tys,
+            host_effect_sigs,
+            None,
+        )?;
     let (sst, scope) = if !trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
         elaborate::elaborate_traits(sst, scope, &trait_plan, &mut next_sym)
     } else {

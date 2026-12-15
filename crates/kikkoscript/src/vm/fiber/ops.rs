@@ -8,21 +8,27 @@ use super::{Fiber, Tick};
 
 impl Fiber {
     /// Bounded iterative equality check (`Arc::ptr_eq` O(1) short-circuit,
-    /// stack-safe, DAG-bomb resistant).
+    /// stack-safe, DAG-bomb resistant, and step-budget metered).
     #[inline]
-    fn eq_bounded(&self, lhs: &Data, rhs: &Data) -> Result<bool, Trace> {
+    fn eq_bounded(&mut self, lhs: &Data, rhs: &Data) -> Result<bool, Trace> {
         let limit = self
-            .step_budget
-            .map(|b| b.saturating_mul(16).max(64))
+            .remaining_step_budget()
+            .map(|b| b.saturating_mul(64).max(64))
             .unwrap_or(4_000_000);
-        match Data::cmp_bounded(lhs, rhs, Some(limit)) {
-            Ok(ord) => Ok(ord == core::cmp::Ordering::Equal),
-            Err(()) => Err(Trace::error(
-                "Budget",
-                "Value equality comparison exceeded maximum structural comparison budget",
-                vec![self.current_span()],
-            )),
+        let (ord, work) = match Data::cmp_bounded_with_work(lhs, rhs, Some(limit)) {
+            Ok(pair) => pair,
+            Err(()) => {
+                return Err(Trace::error(
+                    "Budget",
+                    "Value equality comparison exceeded maximum structural comparison budget",
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        if work > 1 {
+            self.charge_work_steps(work)?;
         }
+        Ok(ord == core::cmp::Ordering::Equal)
     }
 
     #[inline]
@@ -524,17 +530,18 @@ impl Fiber {
     }
 
     pub(super) fn equal(&mut self) -> Result<(), Trace> {
-        // Perceus borrowed read: compare operands directly on the stack before discarding.
-        let eq = self.eq_bounded(self.stack.peek_at(1), self.stack.peek_at(0))?;
-        self.stack.discard(1);
-        self.stack.replace_top_data(Data::Boolean(eq));
+        let rhs = self.stack.pop_data();
+        let lhs = self.stack.pop_data();
+        let eq = self.eq_bounded(&lhs, &rhs)?;
+        self.stack.push_data(Data::Boolean(eq));
         self.done()
     }
 
     pub(super) fn not_equal(&mut self) -> Result<(), Trace> {
-        let neq = !self.eq_bounded(self.stack.peek_at(1), self.stack.peek_at(0))?;
-        self.stack.discard(1);
-        self.stack.replace_top_data(Data::Boolean(neq));
+        let rhs = self.stack.pop_data();
+        let lhs = self.stack.pop_data();
+        let neq = !self.eq_bounded(&lhs, &rhs)?;
+        self.stack.push_data(Data::Boolean(neq));
         self.done()
     }
 

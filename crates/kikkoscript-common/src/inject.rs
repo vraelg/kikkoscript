@@ -13,6 +13,11 @@ use crate::{
     ty::{EffectRow, RowVarId, Ty, TyVarId},
 };
 
+/// Maximum nested recursion depth permitted while deserializing arbitrary
+/// KikkoScript [`Data`] across the Rust [`Inject`] boundary. Prevents hostile
+/// deeply nested values from exhausting the native Rust call stack.
+pub const MAX_INJECT_DEPTH: usize = 128;
+
 /// Indicates that a Rust data structure can be serialized to KikkoScript data,
 /// and that KikkoScript data can be deserialized into that datastructure.
 /// The conversion should be round-trip such that `T ==
@@ -26,6 +31,16 @@ where
     /// A potentially fallible conversion (due to malformed `Data`) that creates
     /// `Self` by deserializing some `Data`.
     fn deserialize(data: Data) -> Option<Self>;
+    /// Depth-bounded deserialization hook preventing native stack overflow on
+    /// adversarially nested [`Data`] graphs. Container and derived `Inject`
+    /// implementations decrement `depth` on every recursive step and return
+    /// `None` once `depth == 0`.
+    fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
+        Self::deserialize(data)
+    }
     /// Static KikkoScript [`Ty`] corresponding to this Rust type.
     ///
     /// Type variables (`Ty::Var(_)`) and row variables (`RowVarId(_)`) inside
@@ -81,7 +96,7 @@ impl_inject! {
     into => Data::HostFn(into),
     ty => Ty::Function {
         arg: Box::new(Ty::Var(TyVarId(0))),
-        ret: Box::new(Ty::Var(TyVarId(1))),
+        ret: Box::new(Ty::Var(TyVarId(0))),
         effect: EffectRow::Var(RowVarId(0)),
     },
 }
@@ -154,8 +169,19 @@ impl<T: Inject> Inject for Vec<T> {
     }
 
     fn deserialize(data: Data) -> Option<Self> {
+        Self::deserialize_bounded(data, MAX_INJECT_DEPTH)
+    }
+
+    fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
         match data {
-            Data::List(items) => items.into_vec().into_iter().map(T::deserialize).collect(),
+            Data::List(items) => items
+                .into_vec()
+                .into_iter()
+                .map(|x| T::deserialize_bounded(x, depth - 1))
+                .collect(),
             _ => None,
         }
     }
@@ -165,18 +191,25 @@ impl<T: Inject> Inject for Vec<T> {
     }
 }
 
-// Open Records & String-keyed Maps (`BTreeMap<String, T>`)
+// String-keyed Maps & Open Records (`BTreeMap<String, T>`)
 
 impl<T: Inject> Inject for BTreeMap<String, T> {
     fn serialize(fields: Self) -> Data {
         let map = fields
             .into_iter()
-            .map(|(k, v)| (k, T::serialize(v)))
+            .map(|(k, v)| (Data::string(k), T::serialize(v)))
             .collect();
-        Data::record(map)
+        Data::map(map)
     }
 
     fn deserialize(data: Data) -> Option<Self> {
+        Self::deserialize_bounded(data, MAX_INJECT_DEPTH)
+    }
+
+    fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
         match data {
             Data::Record(fields) => {
                 let raw = match Arc::try_unwrap(fields) {
@@ -185,7 +218,7 @@ impl<T: Inject> Inject for BTreeMap<String, T> {
                 };
                 let mut out = BTreeMap::new();
                 for (k, v) in raw {
-                    out.insert(k, T::deserialize(v)?);
+                    out.insert(k, T::deserialize_bounded(v, depth - 1)?);
                 }
                 Some(out)
             }
@@ -193,13 +226,17 @@ impl<T: Inject> Inject for BTreeMap<String, T> {
                 let raw = entries.into_btree_map();
                 let mut out = BTreeMap::new();
                 for (k, v) in raw {
-                    let key = String::deserialize(k)?;
-                    out.insert(key, T::deserialize(v)?);
+                    let key = String::deserialize_bounded(k, depth - 1)?;
+                    out.insert(key, T::deserialize_bounded(v, depth - 1)?);
                 }
                 Some(out)
             }
             _ => None,
         }
+    }
+
+    fn ty() -> Ty {
+        Ty::Map(Box::new(Ty::String), Box::new(T::ty()))
     }
 }
 
@@ -212,12 +249,19 @@ impl<T: Inject + Ord> Inject for BTreeSet<T> {
     }
 
     fn deserialize(data: Data) -> Option<Self> {
+        Self::deserialize_bounded(data, MAX_INJECT_DEPTH)
+    }
+
+    fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
         match data {
             Data::Set(items) => {
                 let raw = items.into_btree_set();
                 let mut out = BTreeSet::new();
                 for item in raw {
-                    out.insert(T::deserialize(item)?);
+                    out.insert(T::deserialize_bounded(item, depth - 1)?);
                 }
                 Some(out)
             }
@@ -241,11 +285,18 @@ impl<T: Inject> Inject for Option<T> {
     }
 
     fn deserialize(data: Data) -> Option<Self> {
+        Self::deserialize_bounded(data, MAX_INJECT_DEPTH)
+    }
+
+    fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
         match data {
             Data::Label(lbl) => {
                 let (tag, inner) = lbl.into_parts();
                 if tag == "Some" {
-                    T::deserialize(inner).map(Some)
+                    T::deserialize_bounded(inner, depth - 1).map(Some)
                 } else if tag == "None" && inner == Data::Unit {
                     Some(None)
                 } else {
@@ -272,13 +323,20 @@ impl<T: Inject, E: Inject> Inject for Result<T, E> {
     }
 
     fn deserialize(data: Data) -> Option<Self> {
+        Self::deserialize_bounded(data, MAX_INJECT_DEPTH)
+    }
+
+    fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
         match data {
             Data::Label(lbl) => {
                 let (tag, inner) = lbl.into_parts();
                 if tag == "Ok" {
-                    T::deserialize(inner).map(Ok)
+                    T::deserialize_bounded(inner, depth - 1).map(Ok)
                 } else if tag == "Err" {
-                    E::deserialize(inner).map(Err)
+                    E::deserialize_bounded(inner, depth - 1).map(Err)
                 } else {
                     None
                 }
@@ -359,11 +417,18 @@ impl<A: Inject, B: Inject> Inject for (A, B) {
     }
 
     fn deserialize(data: Data) -> Option<Self> {
+        Self::deserialize_bounded(data, MAX_INJECT_DEPTH)
+    }
+
+    fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
         match data {
             Data::Tuple(items) if items.len() == 2 => {
                 let mut v = items.into_vec();
-                let b = B::deserialize(v.pop()?)?;
-                let a = A::deserialize(v.pop()?)?;
+                let b = B::deserialize_bounded(v.pop()?, depth - 1)?;
+                let a = A::deserialize_bounded(v.pop()?, depth - 1)?;
                 Some((a, b))
             }
             _ => None,
@@ -381,12 +446,19 @@ impl<A: Inject, B: Inject, C: Inject> Inject for (A, B, C) {
     }
 
     fn deserialize(data: Data) -> Option<Self> {
+        Self::deserialize_bounded(data, MAX_INJECT_DEPTH)
+    }
+
+    fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
         match data {
             Data::Tuple(items) if items.len() == 3 => {
                 let mut v = items.into_vec();
-                let c = C::deserialize(v.pop()?)?;
-                let b = B::deserialize(v.pop()?)?;
-                let a = A::deserialize(v.pop()?)?;
+                let c = C::deserialize_bounded(v.pop()?, depth - 1)?;
+                let b = B::deserialize_bounded(v.pop()?, depth - 1)?;
+                let a = A::deserialize_bounded(v.pop()?, depth - 1)?;
                 Some((a, b, c))
             }
             _ => None,
@@ -409,13 +481,20 @@ impl<A: Inject, B: Inject, C: Inject, D: Inject> Inject for (A, B, C, D) {
     }
 
     fn deserialize(data: Data) -> Option<Self> {
+        Self::deserialize_bounded(data, MAX_INJECT_DEPTH)
+    }
+
+    fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
         match data {
             Data::Tuple(items) if items.len() == 4 => {
                 let mut v = items.into_vec();
-                let d = D::deserialize(v.pop()?)?;
-                let c = C::deserialize(v.pop()?)?;
-                let b = B::deserialize(v.pop()?)?;
-                let a = A::deserialize(v.pop()?)?;
+                let d = D::deserialize_bounded(v.pop()?, depth - 1)?;
+                let c = C::deserialize_bounded(v.pop()?, depth - 1)?;
+                let b = B::deserialize_bounded(v.pop()?, depth - 1)?;
+                let a = A::deserialize_bounded(v.pop()?, depth - 1)?;
                 Some((a, b, c, d))
             }
             _ => None,

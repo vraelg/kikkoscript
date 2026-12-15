@@ -186,11 +186,17 @@ fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymb
             | Base::Use(_)
             | Base::Pub(_)
             | Base::TypeUse(_) => {}
-            Base::TypeDecl(td) => {
-                if let crate::construct::tree::TypeDeclBody::Contract { predicate, .. } = &td.body {
+            Base::TypeDecl(td) => match &td.body {
+                crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
                     collect_captured_locals(predicate, captured);
                 }
-            }
+                crate::construct::tree::TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    collect_captured_locals(&c.predicate, captured);
+                }
+                _ => {}
+            },
             Base::Impl(decl) => {
                 for (_, _, expr) in &decl.methods {
                     collect_captured_locals(expr, captured);
@@ -291,17 +297,10 @@ fn number_symbol_sites(
             | Base::Use(_)
             | Base::Pub(_)
             | Base::TypeUse(_) => {}
-            Base::TypeDecl(td) => match &td.body {
-                crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
-                    number_symbol_sites(predicate, site_ids, next_site);
-                }
-                crate::construct::tree::TypeDeclBody::Record {
-                    contract: Some(c), ..
-                } => {
-                    number_symbol_sites(&c.predicate, site_ids, next_site);
-                }
-                _ => {}
-            },
+            // `Compiler::walk` erases any remaining `Base::TypeDecl` to `Lit::Unit`
+            // (contracts are already lowered to `Base::Assign` by `elaborate.rs`),
+            // so `number_symbol_sites` must NOT walk `TypeDecl` predicates.
+            Base::TypeDecl(_) => {}
             Base::Impl(decl) => {
                 for (_, _, expr) in &decl.methods {
                     number_symbol_sites(expr, site_ids, next_site);

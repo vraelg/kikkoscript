@@ -238,11 +238,12 @@ impl Stack {
         }
     }
 
-    pub fn local_upvalue(&mut self, index: usize) -> Upvalue {
+    pub fn local_upvalue(&mut self, index: usize) -> (Upvalue, bool) {
         let local_index = self.frame_index() + index + 1;
-        let (preserved_slot, upvalue) = self.swap(local_index, Slot::NotInit).into_upvalue();
+        let (preserved_slot, upvalue, newly_allocated) =
+            self.swap(local_index, Slot::NotInit).into_upvalue();
         self.stack[local_index] = preserved_slot;
-        upvalue
+        (upvalue, newly_allocated)
     }
 
     /// Returns a copy of the `Data` stored in a local variable on the stack,
@@ -251,7 +252,7 @@ impl Stack {
         let local_index = self.frame_index() + index + 1;
         match &self.stack[local_index] {
             Slot::Data(d) => Some(d.clone()),
-            Slot::Ref(r) => lock_unpoisoned(r).clone(),
+            Slot::Ref(r) => lock_unpoisoned(&r.slot).clone(),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(group, *slot),
             Slot::NotInit => None,
             Slot::Frame | Slot::Suspend(_) => {
@@ -271,7 +272,7 @@ impl Stack {
                 Slot::Data(d) => Some(d),
                 _ => unreachable!(),
             },
-            Slot::Ref(r) => lock_unpoisoned(r).clone(),
+            Slot::Ref(r) => lock_unpoisoned(&r.slot).clone(),
             Slot::RecSlot { group, slot } => RecGroup::load_with_owner(group, *slot),
             Slot::NotInit => None,
             Slot::Frame | Slot::Suspend(_) => {
@@ -297,7 +298,7 @@ impl Stack {
         let replacement = match slot {
             Slot::NotInit | Slot::Data(_) => self.pop(),
             Slot::Ref(ref cell) => {
-                *lock_unpoisoned(cell) = Some(self.pop_data());
+                *lock_unpoisoned(&cell.slot) = Some(self.pop_data());
                 slot
             }
             Slot::RecSlot {

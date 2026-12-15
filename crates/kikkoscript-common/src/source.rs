@@ -12,6 +12,18 @@ use std::{
 // TODO: make path optional
 // TODO: represent a hierarchy of sources
 
+/// Private provenance tag distinguishing trusted built-in standard-library
+/// sources compiled into KikkoScript from caller-supplied user sources.
+///
+/// Prevents untrusted callers from forging reserved built-in effect identities
+/// (such as `PAR_MAP_EFFECT_ID` or `std.os` effects) by passing synthetic names
+/// like `"<std.par>"` to [`Source::named`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceOrigin {
+    User,
+    BuiltinStd,
+}
+
 /// `Source` represents some literal source code.
 /// Whether a repl session, a file on disk, or some library
 /// code. It's essentially a string with a path, the path
@@ -25,6 +37,7 @@ pub struct Source {
     pub path: PathBuf,
     #[cfg(not(feature = "std"))]
     pub path: String,
+    origin: SourceOrigin,
 }
 
 impl Source {
@@ -39,11 +52,12 @@ impl Source {
         Arc::new(Source {
             contents: source.to_string(),
             path: path.to_owned(),
+            origin: SourceOrigin::User,
         })
     }
 
     /// Creates a new `Source` with a logical name (works in both `std` and
-    /// `no_std + alloc` environments).
+    /// `no_std + alloc` environments). Always tagged as user provenance.
     pub fn named(source: &str, name: &str) -> Arc<Source> {
         Arc::new(Source {
             contents: source.to_string(),
@@ -51,7 +65,30 @@ impl Source {
             path: PathBuf::from(name),
             #[cfg(not(feature = "std"))]
             path: name.to_string(),
+            origin: SourceOrigin::User,
         })
+    }
+
+    /// Internal constructor for built-in KikkoScript prelude and `std.*`
+    /// modules bundled into the compiler crate.
+    #[doc(hidden)]
+    pub fn builtin_std(source: &str, name: &str) -> Arc<Source> {
+        Arc::new(Source {
+            contents: source.to_string(),
+            #[cfg(feature = "std")]
+            path: PathBuf::from(name),
+            #[cfg(not(feature = "std"))]
+            path: name.to_string(),
+            origin: SourceOrigin::BuiltinStd,
+        })
+    }
+
+    /// Returns `true` iff this [`Source`] was created as an authenticated
+    /// built-in KikkoScript standard-library source (never by spoofing a path
+    /// string through [`Source::named`] or [`Source::new`]).
+    #[inline]
+    pub fn is_builtin_std(&self) -> bool {
+        self.origin == SourceOrigin::BuiltinStd
     }
 
     /// Returns a human-readable display string for this source's path/name.

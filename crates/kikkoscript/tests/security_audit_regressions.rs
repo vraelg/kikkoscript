@@ -1658,3 +1658,327 @@ x
         quant_res
     );
 }
+
+#[test]
+fn wave_1_security_and_type_soundness_audit_regressions() {
+    use kikkoscript::{
+        common::{
+            closure::Closure,
+            data::{HostFnHandle, UserDataHandle},
+            inject::Inject,
+            lambda::Lambda,
+            opcode::Opcode,
+        },
+        Host, HostError, Source,
+    };
+    use kikkoscript_derive::Inject as DeriveInject;
+
+    // 1. CRIT-4: `Source::named(evil, "<std.par>")` cannot forge `PAR_MAP_EFFECT_ID`.
+    let forged = Source::named(
+        "effect Par-Map\nx :: Int = Par-Map (n -> n + 1, [1, 2])\nx\n",
+        "<std.par>",
+    );
+    let err = Host::new()
+        .with_par()
+        .eval_source(forged)
+        .expect_err("Source::named('<std.par>') must not forge reserved PAR_MAP_EFFECT_ID");
+    assert!(
+        err.to_string().contains("Unhandled effect `Par-Map`"),
+        "expected Unhandled effect `Par-Map`, got: {}",
+        err
+    );
+
+    // 2. CRIT-4: User-declared `effect Dir-Read-File` cannot hijack `Host::with_ro_dir`.
+    let tmp = std::env::temp_dir().join(format!("kk-wave1-crit4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("ok.txt"), "hello").unwrap();
+    let dir_hijack = Host::sandbox(200_000)
+        .with_ro_dir("ro", &tmp)
+        .eval_str(
+            r#"
+effect Dir-Read-File
+record Fake-Dir-Path = { dir :: UserData, path :: String }
+Dir-Read-File (Fake-Dir-Path { dir = ro, path = "ok.txt" })
+"#,
+        )
+        .expect_err("user-declared effect Dir-Read-File must not hijack std.os Dir-Read-File");
+    assert!(
+        dir_hijack.to_string().contains("Unhandled effect `Dir-Read-File`"),
+        "expected Unhandled effect `Dir-Read-File`, got: {}",
+        dir_hijack
+    );
+
+    // 3. CRIT-4: User-declared `effect Read-File` escaping to `Host::with_read_root`
+    //    must fail static typechecking when claimed to return `Int`.
+    let read_type_err = Host::sandbox(200_000)
+        .with_read_root(&tmp)
+        .check_str(
+            r#"
+effect Read-File
+x :: Int = Read-File "ok.txt"
+x + 1
+"#,
+        )
+        .expect_err("Read-File returning Int must be statically rejected against Host::with_read_root");
+    assert!(
+        matches!(read_type_err, HostError::Syntax(_)),
+        "expected static Syntax error, got: {:?}",
+        read_type_err
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 4. CRIT-5: Value restriction rejects generalizing `mut` wrapped in `do` or `mod`.
+    let block_mut_poly = Host::new()
+        .check_str(
+            r#"
+pair = do
+    mut cell = []
+    (x -> do cell := [x] end, () -> cell)
+end
+(set, get) = pair
+_ = set 1
+bad :: [String] = get ()
+bad
+"#,
+        )
+        .expect_err("mut inside do-block must stay monomorphic (Value Restriction)");
+    assert!(
+        matches!(block_mut_poly, HostError::Syntax(_)),
+        "expected static type error, got: {:?}",
+        block_mut_poly
+    );
+
+    let mod_mut_poly = Host::new()
+        .check_str(
+            r#"
+m = mod do
+    mut cell = []
+    set = x -> do cell := [x] end
+    get = () -> cell
+end
+_ = m.set 1
+bad :: [String] = m.get ()
+bad
+"#,
+        )
+        .expect_err("mut inside mod-block must stay monomorphic (Value Restriction)");
+    assert!(
+        matches!(mod_mut_poly, HostError::Syntax(_)),
+        "expected static type error, got: {:?}",
+        mod_mut_poly
+    );
+
+    // 5. CRIT-6: `:use-value` on `:std/contract-failed` re-validates replacement and
+    //    rejects invalid values without infinite-looping.
+    let bad_restart = Host::new()
+        .eval_str(
+            r#"
+type Zip = String where /^ \d ** 5 $/
+handle do
+    z :: Zip = "abc"
+    z
+end with k do
+    | raise :std/contract-failed _ -> k.restart :use-value "still-bad"
+end
+"#,
+        )
+        .expect_err("invalid :use-value replacement must fail contract re-validation");
+    assert!(
+        bad_restart.to_string().contains(":std/contract-failed"),
+        "expected :std/contract-failed, got: {}",
+        bad_restart
+    );
+
+    // 6. CRIT-6: Shadowing `not` must NOT invert occurrence typing.
+    let shadow_not_err = Host::new()
+        .check_str(
+            r#"
+not = b -> b
+f = (v :: Int | String) ->
+    if not (is-string v) then v + 1 else 0
+f "boom"
+"#,
+        )
+        .expect_err("shadowed `not` must not narrow `v :: Int | String` to Int");
+    assert!(
+        matches!(shadow_not_err, HostError::Syntax(_)),
+        "expected static type error, got: {:?}",
+        shadow_not_err
+    );
+
+    // 7. CRIT-6: Shadowing `std` must NOT hijack `std.map` nested-path inference.
+    let shadow_std_err = Host::new()
+        .check_str(
+            r#"
+std = mod do
+    map = mod do
+        map-get-in = p m -> 123
+        map-assoc-in = p v m -> m
+        map-update-in = p fb f m -> m
+    end
+end
+x :: Option Int = std.map.map-get-in [:a] %{ :a => 1 }
+x
+"#,
+        )
+        .expect_err("shadowed `std.map` must not bypass callee return type Int vs Option Int");
+    assert!(
+        matches!(shadow_std_err, HostError::Syntax(_)),
+        "expected static type error, got: {:?}",
+        shadow_std_err
+    );
+
+    // 8. HIGH-6: Bytecode verifier rejects unverified nested Lambda inside compound constant.
+    let mut inner_bad = Lambda::empty();
+    inner_bad.emit(Opcode::NotInit);
+    let mut outer = Lambda::empty();
+    outer.constants.push(Data::list(vec![Data::Lambda(Arc::new(inner_bad))]));
+    outer.emit(Opcode::Con);
+    outer.emit_bytes(&mut kikkoscript::common::number::split_number(0));
+    assert!(
+        outer.verify_detailed().is_err(),
+        "verify_detailed must reject invalid Lambda hidden inside Data::List constant"
+    );
+
+    // 9. HIGH-6: `Host::call_fn` rejects crafted unverified Closure and enforces step budget on HostFn.
+    let mut bad_callable = Lambda::empty();
+    bad_callable.emit(Opcode::NotInit);
+    let mut host = Host::sandbox(10_000);
+    let bad_call = host
+        .call_fn(&Data::Closure(Box::new(Closure::wrap(Arc::new(bad_callable)))), Data::Unit)
+        .expect_err("call_fn must verify Closure bytecode before execution");
+    assert!(
+        matches!(bad_call, HostError::Runtime(ref t) if t.kind() == "Bytecode"),
+        "expected Bytecode error, got: {:?}",
+        bad_call
+    );
+
+    let mut zero_step_host = Host::sandbox(0);
+    let hf = Data::host_fn("noop", |x| Ok(x));
+    let hf_budget = zero_step_host
+        .call_fn(&hf, Data::Integer(1))
+        .expect_err("call_fn on HostFn must enforce step budget");
+    assert!(
+        matches!(hf_budget, HostError::Runtime(ref t) if t.kind() == "Budget"),
+        "expected Budget error on HostFn, got: {:?}",
+        hf_budget
+    );
+
+    // 10. HIGH-9: `charge_host_value` accounts for Closure captures returned from HostFn.
+    let big_str = "A".repeat(128 * 1024);
+    let closure_val = Host::new()
+        .with_value("big", big_str)
+        .eval_str("() -> big")
+        .unwrap();
+    let closure_for_fn = closure_val.clone();
+    let mem_err = Host::sandbox(50_000)
+        .with_memory_budget(64 * 1024)
+        .with_raw_fn("make-big-closure", move |_| Ok(closure_for_fn.clone()))
+        .eval_str("make-big-closure ()")
+        .expect_err("HostFn returning Closure capturing 128 KiB must exceed 64 KiB budget");
+    assert!(
+        matches!(mem_err, HostError::Runtime(ref t) if t.kind() == "Resource"),
+        "expected Resource error, got: {:?}",
+        mem_err
+    );
+
+    // 11. HIGH-9: Reentrant HostFn <-> Host::call_fn hits clean StackOverflow cap.
+    let reentrant_err = Host::sandbox(100_000)
+        .with_raw_fn("bounce", |f| {
+            let mut h = Host::sandbox(100_000);
+            h.call_fn(&f, f.clone()).map_err(|e| e.to_string())
+        })
+        .eval_str("f = x -> bounce x\nf f")
+        .expect_err("unbounded HostFn <-> call_fn reentrancy must stop cleanly");
+    assert!(
+        reentrant_err.to_string().contains("reentrancy"),
+        "expected reentrancy limit error, got: {}",
+        reentrant_err
+    );
+
+    // 12. MED-4: Deeply nested Data (> 128 levels) fails Inject::deserialize cleanly without overflow.
+    let mut deep = Data::Integer(1);
+    for _ in 0..300 {
+        deep = Data::label("Some", deep);
+    }
+    #[derive(DeriveInject, Debug, PartialEq)]
+    enum DeepOpt {
+        Some(Box<DeepOpt>),
+        None,
+    }
+    impl Inject for Box<DeepOpt> {
+        fn serialize(item: Self) -> Data {
+            DeepOpt::serialize(*item)
+        }
+        fn deserialize(data: Data) -> Option<Self> {
+            DeepOpt::deserialize(data).map(Box::new)
+        }
+        fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+            DeepOpt::deserialize_bounded(data, depth).map(Box::new)
+        }
+    }
+    assert!(
+        DeepOpt::deserialize(deep).is_none(),
+        "deeply nested Inject value (>128) must return None cleanly"
+    );
+
+    // 13. MED-4: Derive Inject with raw Rust identifier `r#type` strips `r#` in `ty()`.
+    #[derive(DeriveInject, Debug, PartialEq)]
+    enum RawFieldEnum {
+        Tagged { r#type: String },
+    }
+    let raw_ty = RawFieldEnum::ty().to_string();
+    assert!(
+        raw_ty.contains("type") && !raw_ty.contains("r#type"),
+        "expected stripped `type` in derived ty(), got: {}",
+        raw_ty
+    );
+
+    // 14. MED-4: `BTreeMap<String, i64>::ty()` is `Map String Int` and works with Host::with_value.
+    let mut sample_map = std::collections::BTreeMap::new();
+    sample_map.insert("a".to_string(), 7_i64);
+    let map_val: Option<i64> = Host::new()
+        .with_value("m", sample_map)
+        .eval_str_as("map-get \"a\" m")
+        .expect("BTreeMap host value must typecheck as Map String Int");
+    assert_eq!(map_val, Some(7));
+
+    // 15. MED-5: Impure HostFn rejected in `par_call`; host global wins over prelude `id`.
+    let mut impure_host = Host::new().with_impure_fn("impure-inc", |x: i64| Ok(x + 1));
+    let impure_closure = impure_host.eval_str("x -> impure-inc x").unwrap();
+    let par_err = impure_host
+        .par_call::<i64, i64>(&impure_closure, vec![1, 2, 3])
+        .expect_err("impure HostFn must be rejected by par_call");
+    assert!(
+        par_err.to_string().contains("Concurrency") && par_err.to_string().contains("parallel"),
+        "expected Concurrency/parallel rejection, got: {}",
+        par_err
+    );
+
+    let host_global_wins: i64 = Host::new()
+        .with_value("id", 42_i64)
+        .eval_str_as("id")
+        .expect("host global `id` must not be shadowed by prelude `id`");
+    assert_eq!(host_global_wins, 42);
+
+    // 16. MED-6: Deterministic creation-order Ord on HostFnHandle & UserDataHandle.
+    let h1 = HostFnHandle::new("a", Ok);
+    let h2 = HostFnHandle::new("b", Ok);
+    assert!(h1 < h2);
+    let u1 = UserDataHandle::new(1_i64);
+    let u2 = UserDataHandle::new(2_i64);
+    assert!(u1 < u2);
+
+    // 17. MED-7: Large string equality charges proportional step budget.
+    let eq_budget_err = Host::sandbox(200)
+        .with_value("a", "x".repeat(40_000))
+        .with_value("b", "x".repeat(40_000))
+        .eval_str("a == b")
+        .expect_err("comparing two 40 KiB unshared strings under 200-step budget must fail Budget");
+    assert!(
+        matches!(eq_budget_err, HostError::Runtime(ref t) if t.kind() == "Budget"),
+        "expected Budget error, got: {:?}",
+        eq_budget_err
+    );
+}

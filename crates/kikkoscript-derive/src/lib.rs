@@ -45,7 +45,15 @@ pub fn derive_inject(input: TokenStream) -> TokenStream {
     let expanded = quote! {
         impl #impl_generics #krate::Inject for #type_name #ty_generics #where_clause {
             fn serialize(param: Self) -> #krate::Data { #into }
-            fn deserialize(param: #krate::Data) -> Option<Self> { #from }
+            fn deserialize(param: #krate::Data) -> Option<Self> {
+                Self::deserialize_bounded(param, #krate::inject::MAX_INJECT_DEPTH)
+            }
+            fn deserialize_bounded(param: #krate::Data, __depth: usize) -> Option<Self> {
+                if __depth == 0 {
+                    return None;
+                }
+                #from
+            }
             fn ty() -> #krate::ty::Ty { #ty_body }
         }
     };
@@ -85,7 +93,15 @@ pub fn derive_effect(input: TokenStream) -> TokenStream {
     let expanded = quote! {
         impl #impl_generics #krate::Inject for #type_name #ty_generics #where_clause {
             fn serialize(param: Self) -> #krate::Data { #into }
-            fn deserialize(param: #krate::Data) -> Option<Self> { #from }
+            fn deserialize(param: #krate::Data) -> Option<Self> {
+                Self::deserialize_bounded(param, #krate::inject::MAX_INJECT_DEPTH)
+            }
+            fn deserialize_bounded(param: #krate::Data, __depth: usize) -> Option<Self> {
+                if __depth == 0 {
+                    return None;
+                }
+                #from
+            }
             fn ty() -> #krate::ty::Ty { #ty_body }
         }
 
@@ -252,7 +268,7 @@ fn derive_enum(
                         )
                     });
                     from_arms.push(quote_spanned! { variant.span() =>
-                        #tag_pat => #krate::Inject::deserialize(inner)
+                        #tag_pat => #krate::Inject::deserialize_bounded(inner, __depth - 1)
                             .map(#type_name::#v_ident)
                     });
                     ty_inserts.push(quote_spanned! { variant.span() =>
@@ -267,7 +283,7 @@ fn derive_enum(
                     });
                     let deser_elems = fields.unnamed.iter().map(|f| {
                         quote_spanned! { f.span() =>
-                            #krate::Inject::deserialize(__it.next()?)?
+                            #krate::Inject::deserialize_bounded(__it.next()?, __depth - 1)?
                         }
                     });
                     let ty_elems = fields.unnamed.iter().map(|f| {
@@ -323,13 +339,13 @@ fn derive_enum(
                                 .get(#kebab_key)
                                 .or_else(|| __map.get(#raw_key))?
                                 .clone();
-                            #krate::Inject::deserialize(__raw)?
+                            #krate::Inject::deserialize_bounded(__raw, __depth - 1)?
                         }
                     }
                 });
                 let rec_ty_inserts = fields.named.iter().map(|f| {
                     let name = f.ident.as_ref().expect("named field");
-                    let kebab = name.to_string().replace('_', "-");
+                    let kebab = ident_raw_name(name).replace('_', "-");
                     let fty = &f.ty;
                     quote_spanned! { f.span() =>
                         __rec_fields.insert(
@@ -500,7 +516,7 @@ fn derive_struct_named(
     let from_tuple = fields.named.iter().map(|f| {
         let name = &f.ident;
         quote_spanned! { f.span() =>
-            #name: #krate::Inject::deserialize(__it.next()?)?
+            #name: #krate::Inject::deserialize_bounded(__it.next()?, __depth - 1)?
         }
     });
     let from_record = fields.named.iter().map(|f| {
@@ -513,7 +529,7 @@ fn derive_struct_named(
                     .get(#kebab_key)
                     .or_else(|| map.get(#raw_key))?
                     .clone();
-                #krate::Inject::deserialize(raw)?
+                #krate::Inject::deserialize_bounded(raw, __depth - 1)?
             }
         }
     });
@@ -595,7 +611,7 @@ fn derive_struct_unnamed(
     if num_fields == 1 {
         let fty = &fields.unnamed[0].ty;
         let from = quote! {
-            #krate::Inject::deserialize(param).map(#type_name)
+            #krate::Inject::deserialize_bounded(param, __depth - 1).map(#type_name)
         };
         let into = quote! {
             #krate::Inject::serialize(param.0)
@@ -606,7 +622,7 @@ fn derive_struct_unnamed(
 
     let from = fields.unnamed.iter().map(|f| {
         quote_spanned! { f.span() =>
-            #krate::Inject::deserialize(__it.next()?)?
+            #krate::Inject::deserialize_bounded(__it.next()?, __depth - 1)?
         }
     });
     let into = fields.unnamed.iter().enumerate().map(|(index, f)| {

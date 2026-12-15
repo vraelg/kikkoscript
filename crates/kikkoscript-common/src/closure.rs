@@ -3,12 +3,38 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::{
     data::Data,
     lambda::Lambda,
     sync::{lock_unpoisoned, Lock},
 };
+
+static NEXT_UPVALUE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_REC_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Heap-allocated capture cell carrying a deterministic monotonic [`u64`] ID
+/// so [`Upvalue`] ordering never depends on ASLR heap addresses.
+#[derive(Debug)]
+pub struct UpvalueCell {
+    id: u64,
+    pub slot: Lock<Option<Data>>,
+}
+
+impl UpvalueCell {
+    pub fn new(initial: Option<Data>) -> Arc<Self> {
+        Arc::new(UpvalueCell {
+            id: NEXT_UPVALUE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            slot: Lock::new(initial),
+        })
+    }
+
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
 
 /// Shared slot table owning a set of mutually recursive closures (e.g.
 /// `even`/`odd`).
@@ -21,14 +47,21 @@ use crate::{
 /// deterministically with zero leaked memory.
 #[derive(Debug)]
 pub struct RecGroup {
+    id: u64,
     pub slots: Lock<Vec<Option<Data>>>,
 }
 
 impl RecGroup {
     pub fn new(size: usize) -> Arc<RecGroup> {
         Arc::new(RecGroup {
+            id: NEXT_REC_GROUP_ID.fetch_add(1, AtomicOrdering::Relaxed),
             slots: Lock::new(vec![None; size]),
         })
+    }
+
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Stores `data` into `slot`, recursively stripping any strong reference
@@ -208,9 +241,13 @@ impl RecGroup {
 #[derive(Debug, Clone)]
 pub enum Upvalue {
     /// Standard mutable/immutable capture cell.
-    Strong(Arc<Lock<Option<Data>>>),
+    Strong(Arc<UpvalueCell>),
     /// Cycle-free weak back-edge into a mutually recursive [`RecGroup`].
-    WeakGroup { group: Weak<RecGroup>, slot: usize },
+    WeakGroup {
+        group: Weak<RecGroup>,
+        group_id: u64,
+        slot: usize,
+    },
 }
 
 impl Upvalue {
@@ -219,8 +256,8 @@ impl Upvalue {
     /// dropped.
     pub fn load(&self) -> Option<Data> {
         match self {
-            Upvalue::Strong(cell) => lock_unpoisoned(cell).clone(),
-            Upvalue::WeakGroup { group, slot } => {
+            Upvalue::Strong(cell) => lock_unpoisoned(&cell.slot).clone(),
+            Upvalue::WeakGroup { group, slot, .. } => {
                 let strong = group.upgrade()?;
                 RecGroup::load_with_owner(&strong, *slot)
             }
@@ -233,12 +270,12 @@ impl Upvalue {
         match self {
             Upvalue::Strong(cell) => {
                 let old = {
-                    let mut guard = lock_unpoisoned(cell);
+                    let mut guard = lock_unpoisoned(&cell.slot);
                     guard.replace(data)
                 };
                 drop(old);
             }
-            Upvalue::WeakGroup { group, slot } => {
+            Upvalue::WeakGroup { group, slot, .. } => {
                 if let Some(strong) = group.upgrade() {
                     RecGroup::store_stripped(&strong, *slot, data);
                 }
@@ -259,17 +296,21 @@ impl Ord for Upvalue {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         use core::cmp::Ordering;
         match (self, other) {
-            (Upvalue::Strong(a), Upvalue::Strong(b)) => {
-                (Arc::as_ptr(a) as usize).cmp(&(Arc::as_ptr(b) as usize))
-            }
+            (Upvalue::Strong(a), Upvalue::Strong(b)) => a.id().cmp(&b.id()),
             (Upvalue::Strong(_), Upvalue::WeakGroup { .. }) => Ordering::Less,
             (Upvalue::WeakGroup { .. }, Upvalue::Strong(_)) => Ordering::Greater,
             (
-                Upvalue::WeakGroup { group: ga, slot: sa },
-                Upvalue::WeakGroup { group: gb, slot: sb },
-            ) => (Weak::as_ptr(ga) as usize)
-                .cmp(&(Weak::as_ptr(gb) as usize))
-                .then_with(|| sa.cmp(sb)),
+                Upvalue::WeakGroup {
+                    group_id: ga,
+                    slot: sa,
+                    ..
+                },
+                Upvalue::WeakGroup {
+                    group_id: gb,
+                    slot: sb,
+                    ..
+                },
+            ) => ga.cmp(gb).then_with(|| sa.cmp(sb)),
         }
     }
 }
@@ -345,7 +386,7 @@ impl Drop for Closure {
         for up in core::mem::take(&mut self.captures) {
             if let Upvalue::Strong(cell) = up {
                 if Arc::strong_count(&cell) == 1 {
-                    if let Some(inner) = lock_unpoisoned(&cell).take() {
+                    if let Some(inner) = lock_unpoisoned(&cell.slot).take() {
                         pending.push(inner);
                     }
                 }
@@ -382,11 +423,13 @@ mod tests {
         let mut c1 = Closure::wrap(l1);
         c1.captures.push(Upvalue::WeakGroup {
             group: Arc::downgrade(&group),
+            group_id: group.id(),
             slot: 1,
         });
         let mut c2 = Closure::wrap(l2);
         c2.captures.push(Upvalue::WeakGroup {
             group: Arc::downgrade(&group),
+            group_id: group.id(),
             slot: 0,
         });
 

@@ -140,16 +140,28 @@ fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>
     }
 }
 
-/// Builds an in-place validation statement for `val_sym`:
+/// Builds an in-place validation statement for `val_sym` that re-validates
+/// any replacement supplied via `:use-value` restart so handlers can never
+/// smuggle an unvalidated value past a boundary `where` contract (and fails
+/// closed with a non-restartable `:std/contract-failed` if the replacement
+/// still violates the predicate, preventing unbounded retry loops):
 /// ```kk
 /// val_sym = if (check val_sym) then
 ///   val_sym
 /// else
-///   restart {
-///     raise (Contract-Failed { contract: "<name>", value: val_sym })
-///   } with {
-///     | Use-Value __fixed -> __fixed
-///   }
+///   restart do
+///     raise (:std/contract-failed, { contract = "<name>", value = val_sym })
+///   end with do
+///     | :use-value __fixed ->
+///       if (check __fixed) then
+///         __fixed
+///       else
+///         raise (:std/contract-failed, {
+///           contract = "<name>",
+///           value = __fixed,
+///           message = "Contract `:use-value` replacement failed `<name>`",
+///         })
+///   end
 /// ```
 fn build_contract_check_stmt(
     val_sym: UniqueSymbol,
@@ -199,6 +211,59 @@ fn build_contract_check_stmt(
     let name_sym = alloc_sym(next_sym);
     let arg_sym = alloc_sym(next_sym);
     let fixed_sym = alloc_sym(next_sym);
+
+    let recheck_cond = Spanned::new(
+        SST::Base(Base::call(
+            build_access_sst(check_access, span),
+            Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
+        )),
+        span.clone(),
+    );
+    let reject_rec = Spanned::new(
+        SST::Base(Base::Record(vec![
+            (
+                "contract".to_string(),
+                Spanned::new(
+                    SST::Base(Base::Lit(Lit::String(contract_name.to_string()))),
+                    span.clone(),
+                ),
+            ),
+            (
+                "value".to_string(),
+                Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
+            ),
+            (
+                "message".to_string(),
+                Spanned::new(
+                    SST::Base(Base::Lit(Lit::String(format!(
+                        "Contract `:use-value` replacement failed `{}`",
+                        contract_name
+                    )))),
+                    span.clone(),
+                ),
+            ),
+        ])),
+        span.clone(),
+    );
+    let reject_cond_val = Spanned::new(
+        SST::Base(Base::Tuple(vec![
+            Spanned::new(
+                SST::Base(Base::Lit(Lit::Keyword("std/contract-failed".to_string()))),
+                span.clone(),
+            ),
+            reject_rec,
+        ])),
+        span.clone(),
+    );
+    let verified_fixed = Spanned::new(
+        SST::Base(Base::if_expr(
+            recheck_cond,
+            Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
+            Spanned::new(SST::Base(Base::Raise(Box::new(reject_cond_val))), span.clone()),
+        )),
+        span.clone(),
+    );
+
     let restart_expr = Spanned::new(
         SST::ScopedRestart(ScopedRestart {
             body: Box::new(raise_body),
@@ -206,7 +271,7 @@ fn build_contract_check_stmt(
             arms: vec![RestartArm {
                 name: "use-value".to_string(),
                 pattern: Spanned::new(Pattern::Symbol(fixed_sym), span.clone()),
-                body: Spanned::new(SST::Base(Base::Symbol(fixed_sym)), span.clone()),
+                body: verified_fixed,
             }],
             dispatch_scope: Scope::new(),
             name_sym,

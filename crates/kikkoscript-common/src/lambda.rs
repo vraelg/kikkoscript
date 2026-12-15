@@ -1,5 +1,6 @@
 use alloc::{
     string::{String, ToString},
+    sync::Arc,
     vec,
     vec::Vec,
 };
@@ -182,25 +183,32 @@ impl Lambda {
 
     fn verify_graph(&self, root_is_script: bool) -> Result<usize, String> {
         use alloc::collections::BTreeSet;
-        let mut worklist: Vec<(&Lambda, bool, Option<(usize, usize)>)> =
-            vec![(self, root_is_script, None)];
+        let mut worklist: Vec<(Arc<Lambda>, bool, Option<(usize, usize)>)> = Vec::new();
         let mut seen: BTreeSet<(usize, bool, Option<(usize, usize)>)> = BTreeSet::new();
-        let mut root_max = 0usize;
-        let mut is_first = true;
+
+        let (root_max, root_closure_kids, root_standalone_kids) =
+            self.verify_single_frame(root_is_script, None)?;
+        seen.insert((core::ptr::from_ref(self) as usize, root_is_script, None));
+        let root_parent = Some((self.decls, self.captures.len()));
+        for child in root_closure_kids {
+            worklist.push((child, false, root_parent));
+        }
+        for child in root_standalone_kids {
+            worklist.push((child, false, None));
+        }
 
         while let Some((frame, is_root, parent)) = worklist.pop() {
-            let key = (core::ptr::from_ref(frame) as usize, is_root, parent);
+            let key = (Arc::as_ptr(&frame) as usize, is_root, parent);
             if !seen.insert(key) {
                 continue;
             }
-            let (max_h, children) = frame.verify_single_frame(is_root, parent)?;
-            if is_first {
-                root_max = max_h;
-                is_first = false;
-            }
+            let (_, closure_kids, standalone_kids) = frame.verify_single_frame(is_root, parent)?;
             let next_parent = Some((frame.decls, frame.captures.len()));
-            for child in children {
+            for child in closure_kids {
                 worklist.push((child, false, next_parent));
+            }
+            for child in standalone_kids {
+                worklist.push((child, false, None));
             }
         }
         Ok(root_max)
@@ -211,11 +219,11 @@ impl Lambda {
         self.verify_detailed().is_ok()
     }
 
-    fn verify_single_frame<'a>(
-        &'a self,
+    fn verify_single_frame(
+        &self,
         is_root: bool,
         parent: Option<(usize, usize)>,
-    ) -> Result<(usize, Vec<&'a Lambda>), String> {
+    ) -> Result<(usize, Vec<Arc<Lambda>>, Vec<Arc<Lambda>>), String> {
         use alloc::collections::{BTreeMap, BTreeSet};
 
         const MAX_LAMBDA_DECLS: usize = 65_536;
@@ -742,25 +750,112 @@ impl Lambda {
             }
         }
 
-        // Pass 3: Collect every child Lambda constant for iterative verification.
+        // Pass 3: Collect every child Lambda (direct `Closure` children AND
+        // recursively any `Data::Lambda` / `Data::Closure` embedded inside
+        // compound constants or captured cells) for iterative verification.
         let mut verified_consts: BTreeSet<usize> = BTreeSet::new();
-        let mut child_lambdas: Vec<&'a Lambda> = Vec::new();
+        let mut closure_lambdas: Vec<Arc<Lambda>> = Vec::new();
+        let mut standalone_lambdas: Vec<Arc<Lambda>> = Vec::new();
         for c_idx in closure_children {
             if verified_consts.insert(c_idx) {
                 if let Some(Data::Lambda(inner)) = self.constants.get(c_idx) {
-                    child_lambdas.push(inner.as_ref());
+                    closure_lambdas.push(Arc::clone(inner));
                 }
             }
         }
+        let mut scan_stack: Vec<Data> = Vec::new();
         for (c_idx, constant) in self.constants.iter().enumerate() {
             if !verified_consts.contains(&c_idx) {
-                if let Data::Lambda(inner) = constant {
-                    child_lambdas.push(inner.as_ref());
+                scan_stack.push(constant.clone());
+            }
+        }
+        let mut seen_nodes: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
+        let mut seen_cells: BTreeSet<u64> = BTreeSet::new();
+        let mut seen_groups: BTreeSet<u64> = BTreeSet::new();
+        let mut scan_visits = 0usize;
+        const MAX_CONST_SCAN_VISITS: usize = 250_000;
+        while let Some(item) = scan_stack.pop() {
+            if let Some(id) = item.heap_identity() {
+                if !seen_nodes.insert(id) {
+                    continue;
                 }
+            }
+            scan_visits += 1;
+            if scan_visits > MAX_CONST_SCAN_VISITS {
+                return Err(String::from(
+                    "bytecode constant graph exceeded verification node budget",
+                ));
+            }
+            match item {
+                Data::Lambda(inner) => {
+                    if !inner.captures.is_empty() {
+                        return Err(alloc::format!(
+                            "nested constant Data::Lambda has {} unbound capture(s)",
+                            inner.captures.len()
+                        ));
+                    }
+                    standalone_lambdas.push(inner);
+                }
+                Data::Closure(c) => {
+                    if c.lambda.captures.len() != c.captures.len() {
+                        return Err(alloc::format!(
+                            "embedded Data::Closure expects {} capture(s), found {}",
+                            c.lambda.captures.len(),
+                            c.captures.len()
+                        ));
+                    }
+                    standalone_lambdas.push(Arc::clone(&c.lambda));
+                    for up in &c.captures {
+                        match up {
+                            crate::closure::Upvalue::Strong(cell) => {
+                                if seen_cells.insert(cell.id()) {
+                                    if let Some(v) = crate::sync::lock_unpoisoned(&cell.slot).clone()
+                                    {
+                                        scan_stack.push(v);
+                                    }
+                                }
+                            }
+                            crate::closure::Upvalue::WeakGroup { group, .. } => {
+                                if let Some(strong) = group.upgrade() {
+                                    if seen_groups.insert(strong.id()) {
+                                        let vals: Vec<Data> =
+                                            crate::sync::lock_unpoisoned(&strong.slots)
+                                                .iter()
+                                                .filter_map(|o| o.clone())
+                                                .collect();
+                                        scan_stack.extend(vals);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for grp in &c.rec_groups {
+                        if seen_groups.insert(grp.id()) {
+                            let vals: Vec<Data> = crate::sync::lock_unpoisoned(&grp.slots)
+                                .iter()
+                                .filter_map(|o| o.clone())
+                                .collect();
+                            scan_stack.extend(vals);
+                        }
+                    }
+                }
+                Data::List(xs) => scan_stack.extend(xs.iter().cloned()),
+                Data::Tuple(xs) => scan_stack.extend(xs.iter().cloned()),
+                Data::Record(rec) => scan_stack.extend(rec.iter().map(|(_, v)| v.clone())),
+                Data::Map(m) => {
+                    for (k, v) in m.iter() {
+                        scan_stack.push(k.clone());
+                        scan_stack.push(v.clone());
+                    }
+                }
+                Data::Set(s) => scan_stack.extend(s.iter().cloned()),
+                Data::Label(lbl) => scan_stack.push(lbl.1.clone()),
+                Data::PartialBuiltin(pb) => scan_stack.extend(pb.0.args.iter().cloned()),
+                _ => {}
             }
         }
 
-        Ok((max_height, child_lambdas))
+        Ok((max_height, closure_lambdas, standalone_lambdas))
     }
 
     /// Recursively counts occurrences of `target` opcode across this `Lambda`
@@ -1004,19 +1099,55 @@ impl Lambda {
             }
             index += consumed;
         }
-        for constant in &self.constants {
-            if let Data::Lambda(child) = constant {
-                let child_mut = child.mutated_captures_bounded(depth + 1);
-                for (child_idx, is_mut) in child_mut.into_iter().enumerate() {
-                    if is_mut {
-                        if let Some(Captured::Nonlocal(parent_idx)) = child.captures.get(child_idx)
-                        {
-                            if let Some(slot) = mutated.get_mut(*parent_idx) {
-                                *slot = true;
+        let mut const_stack: Vec<&Data> = self.constants.iter().collect();
+        let mut const_visits = 0usize;
+        while let Some(constant) = const_stack.pop() {
+            const_visits += 1;
+            if const_visits > 65_536 {
+                return vec![true; self.captures.len()];
+            }
+            match constant {
+                Data::Lambda(child) => {
+                    let child_mut = child.mutated_captures_bounded(depth + 1);
+                    for (child_idx, is_mut) in child_mut.into_iter().enumerate() {
+                        if is_mut {
+                            if let Some(Captured::Nonlocal(parent_idx)) =
+                                child.captures.get(child_idx)
+                            {
+                                if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                    *slot = true;
+                                }
                             }
                         }
                     }
                 }
+                Data::Closure(c) => {
+                    let child_mut = c.lambda.mutated_captures_bounded(depth + 1);
+                    for (child_idx, is_mut) in child_mut.into_iter().enumerate() {
+                        if is_mut {
+                            if let Some(Captured::Nonlocal(parent_idx)) =
+                                c.lambda.captures.get(child_idx)
+                            {
+                                if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                    *slot = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Data::List(xs) => const_stack.extend(xs.iter()),
+                Data::Tuple(xs) => const_stack.extend(xs.iter()),
+                Data::Record(rec) => const_stack.extend(rec.iter().map(|(_, v)| v)),
+                Data::Map(m) => {
+                    for (k, v) in m.iter() {
+                        const_stack.push(k);
+                        const_stack.push(v);
+                    }
+                }
+                Data::Set(s) => const_stack.extend(s.iter()),
+                Data::Label(lbl) => const_stack.push(&lbl.1),
+                Data::PartialBuiltin(pb) => const_stack.extend(pb.0.args.iter()),
+                _ => {}
             }
         }
         mutated

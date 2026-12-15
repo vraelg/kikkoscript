@@ -13,7 +13,10 @@ use core::{
     fmt::{Debug, Display, Formatter, Result, Write as FmtWrite},
     hash::Hash,
     ops::Deref,
+    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
 };
+
+static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::{
     closure::Closure,
@@ -718,17 +721,48 @@ impl Drop for PartialBuiltin {
     }
 }
 
-/// Opaque, pointer-identity handle to a one-shot delimited continuation
-/// captured by an in-language `handle` block (downcast inside `Fiber`).
+/// Inner storage for [`ContinuationHandle`], pairing the one-shot slot with a
+/// deterministic monotonic ID so `Ord` never depends on ASLR heap addresses.
 #[cfg(feature = "std")]
-#[derive(Clone)]
-pub struct ContinuationHandle(pub Arc<Lock<Option<Box<dyn Any + Send>>>>);
+pub struct ContinuationInner {
+    id: u64,
+    pub slot: Lock<Option<Box<dyn Any + Send>>>,
+}
 
-/// Opaque, pointer-identity handle to a one-shot delimited continuation
-/// captured by an in-language `handle` block (single-threaded in `no_std`).
+/// Inner storage for [`ContinuationHandle`] in single-threaded `no_std`.
 #[cfg(not(feature = "std"))]
+pub struct ContinuationInner {
+    id: u64,
+    pub slot: Lock<Option<Box<dyn Any>>>,
+}
+
+/// Opaque handle to a one-shot delimited continuation captured by an
+/// in-language `handle` block (downcast inside `Fiber`).
 #[derive(Clone)]
-pub struct ContinuationHandle(pub Arc<Lock<Option<Box<dyn Any>>>>);
+pub struct ContinuationHandle(pub Arc<ContinuationInner>);
+
+impl ContinuationHandle {
+    #[cfg(feature = "std")]
+    pub fn new(value: Box<dyn Any + Send>) -> Self {
+        ContinuationHandle(Arc::new(ContinuationInner {
+            id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            slot: Lock::new(Some(value)),
+        }))
+    }
+
+    #[cfg(not(feature = "std"))]
+    pub fn new(value: Box<dyn Any>) -> Self {
+        ContinuationHandle(Arc::new(ContinuationInner {
+            id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            slot: Lock::new(Some(value)),
+        }))
+    }
+
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+}
 
 impl Debug for ContinuationHandle {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
@@ -738,7 +772,7 @@ impl Debug for ContinuationHandle {
 
 impl PartialEq for ContinuationHandle {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.0.id == other.0.id
     }
 }
 
@@ -746,7 +780,7 @@ impl Eq for ContinuationHandle {}
 
 impl Ord for ContinuationHandle {
     fn cmp(&self, other: &Self) -> Ordering {
-        (Arc::as_ptr(&self.0) as usize).cmp(&(Arc::as_ptr(&other.0) as usize))
+        self.0.id.cmp(&other.0.id)
     }
 }
 
@@ -759,6 +793,7 @@ impl PartialOrd for ContinuationHandle {
 /// Inner storage for [`UserDataHandle`], boxed behind a thin `Arc` pointer so
 /// [`Data::UserData`] occupies only 8 bytes inside [`Data`].
 pub struct UserDataInner {
+    id: u64,
     type_name: &'static str,
     value: Box<dyn Any + Send + Sync>,
 }
@@ -773,9 +808,16 @@ impl UserDataHandle {
     /// Wraps any `Send + Sync + 'static` Rust value into an opaque handle.
     pub fn new<T: Any + Send + Sync + 'static>(value: T) -> Self {
         UserDataHandle(Arc::new(UserDataInner {
+            id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
             type_name: core::any::type_name::<T>(),
             value: Box::new(value),
         }))
+    }
+
+    /// Returns the deterministic monotonic creation ID of this handle.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.0.id
     }
 
     /// Returns the Rust `type_name` recorded when this handle was created.
@@ -797,7 +839,7 @@ impl Debug for UserDataHandle {
 
 impl PartialEq for UserDataHandle {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.0.id == other.0.id
     }
 }
 
@@ -805,7 +847,7 @@ impl Eq for UserDataHandle {}
 
 impl Ord for UserDataHandle {
     fn cmp(&self, other: &Self) -> Ordering {
-        (Arc::as_ptr(&self.0) as usize).cmp(&(Arc::as_ptr(&other.0) as usize))
+        self.0.id.cmp(&other.0.id)
     }
 }
 
@@ -818,7 +860,9 @@ impl PartialOrd for UserDataHandle {
 /// Inner storage for [`HostFnHandle`], boxed behind a thin `Arc` pointer so
 /// [`Data::HostFn`] occupies only 8 bytes inside [`Data`].
 pub struct HostFnInner {
+    id: u64,
     name: String,
+    is_pure: bool,
     func: Box<dyn Fn(Data) -> core::result::Result<Data, String> + Send + Sync>,
 }
 
@@ -828,15 +872,44 @@ pub struct HostFnInner {
 pub struct HostFnHandle(pub Arc<HostFnInner>);
 
 impl HostFnHandle {
-    /// Wraps a `Send + Sync + 'static` Rust callback into a callable handle.
+    /// Wraps a pure deterministic `Send + Sync + 'static` Rust callback into a
+    /// callable handle.
     pub fn new<F>(name: impl Into<String>, func: F) -> Self
     where
         F: Fn(Data) -> core::result::Result<Data, String> + Send + Sync + 'static,
     {
         HostFnHandle(Arc::new(HostFnInner {
+            id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
             name: name.into(),
+            is_pure: true,
             func: Box::new(func),
         }))
+    }
+
+    /// Wraps a stateful or non-parallelizable `Send + Sync + 'static` Rust
+    /// callback into a callable handle rejected by `std.par` / `Host::par_call`.
+    pub fn new_impure<F>(name: impl Into<String>, func: F) -> Self
+    where
+        F: Fn(Data) -> core::result::Result<Data, String> + Send + Sync + 'static,
+    {
+        HostFnHandle(Arc::new(HostFnInner {
+            id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            name: name.into(),
+            is_pure: false,
+            func: Box::new(func),
+        }))
+    }
+
+    /// Returns the deterministic monotonic creation ID of this handle.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// Returns whether this native callback is marked pure/parallel-safe.
+    #[inline]
+    pub fn is_pure(&self) -> bool {
+        self.0.is_pure
     }
 
     /// Returns the diagnostic name of this native host function.
@@ -859,7 +932,7 @@ impl Debug for HostFnHandle {
 
 impl PartialEq for HostFnHandle {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.0.id == other.0.id
     }
 }
 
@@ -867,7 +940,7 @@ impl Eq for HostFnHandle {}
 
 impl Ord for HostFnHandle {
     fn cmp(&self, other: &Self) -> Ordering {
-        (Arc::as_ptr(&self.0) as usize).cmp(&(Arc::as_ptr(&other.0) as usize))
+        self.0.id.cmp(&other.0.id)
     }
 }
 
@@ -1732,7 +1805,7 @@ pub fn drain_drop_stack(mut stack: Vec<Data>) {
                 for up in core::mem::take(&mut c.captures) {
                     if let crate::closure::Upvalue::Strong(cell) = up {
                         if Arc::strong_count(&cell) == 1 {
-                            if let Some(inner) = crate::sync::lock_unpoisoned(&cell).take() {
+                            if let Some(inner) = crate::sync::lock_unpoisoned(&cell.slot).take() {
                                 stack.push(inner);
                             }
                         }
@@ -1862,12 +1935,55 @@ impl Data {
         Data::PartialBuiltin(PartialBuiltin::new(builtin, args))
     }
 
+    /// Returns a static diagnostic type tag for this value in O(1) without cloning.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Data::Float(_) => "Float",
+            Data::Integer(_) => "Int",
+            Data::Rat(_) => "Rat",
+            Data::Boolean(_) => "Bool",
+            Data::String(_) => "String",
+            Data::Keyword(_) => "Keyword",
+            Data::Bytes(_) => "Bytes",
+            Data::FloatArray(_) => "F64Array",
+            Data::Regex(_) => "Regex",
+            Data::Lambda(_) => "Lambda",
+            Data::Closure(_) => "Closure",
+            Data::Builtin(_) => "Builtin",
+            Data::PartialBuiltin(_) => "PartialBuiltin",
+            Data::Effect(_) => "Effect",
+            Data::Continuation(_) => "Continuation",
+            Data::RestartInvoker(_) => "RestartInvoker",
+            Data::RestartChecker(_) => "RestartChecker",
+            Data::Decliner(_) => "Decliner",
+            Data::Kind(_) => "Kind",
+            Data::Label(_) => "Label",
+            Data::Unit => "Unit",
+            Data::Tuple(_) => "Tuple",
+            Data::List(_) => "List",
+            Data::Record(_) => "Record",
+            Data::Map(_) => "Map",
+            Data::Set(_) => "Set",
+            Data::UserData(_) => "UserData",
+            Data::HostFn(_) => "HostFn",
+        }
+    }
+
     /// Convenience constructor for a first-class native Rust [`Data::HostFn`].
     pub fn host_fn<F>(name: impl Into<String>, func: F) -> Data
     where
         F: Fn(Data) -> core::result::Result<Data, String> + Send + Sync + 'static,
     {
         Data::HostFn(HostFnHandle::new(name, func))
+    }
+
+    /// Convenience constructor for a stateful/impure native Rust [`Data::HostFn`]
+    /// rejected by `std.par` / `Host::par_call`.
+    pub fn impure_host_fn<F>(name: impl Into<String>, func: F) -> Data
+    where
+        F: Fn(Data) -> core::result::Result<Data, String> + Send + Sync + 'static,
+    {
+        Data::HostFn(HostFnHandle::new_impure(name, func))
     }
 
     /// Convenience constructor for a nominal `Data::Label`.
@@ -2175,6 +2291,18 @@ impl Data {
     /// short-circuiting and an optional node-visit budget (returns `Err(())`
     /// when a hostile unshared or DAG comparison exceeds `max_nodes`).
     pub fn cmp_bounded(&self, other: &Self, max_nodes: Option<usize>) -> core::result::Result<Ordering, ()> {
+        self.cmp_bounded_with_work(other, max_nodes).map(|(ord, _)| ord)
+    }
+
+    /// Like [`Data::cmp_bounded`], also returning the total structural work
+    /// units consumed (counting node visits plus proportional leaf length for
+    /// long strings, byte buffers, and `FloatArray`s) so VM comparison opcodes
+    /// can charge proportional step budget.
+    pub fn cmp_bounded_with_work(
+        &self,
+        other: &Self,
+        max_work: Option<usize>,
+    ) -> core::result::Result<(Ordering, usize), ()> {
         enum CmpTask<'a> {
             Data(&'a Data, &'a Data),
             Str(&'a str, &'a str),
@@ -2182,6 +2310,7 @@ impl Data {
         }
 
         let mut visits = 0usize;
+        let mut work = 0usize;
         let mut seen_pairs: Option<BTreeSet<(u8, usize, usize, usize)>> = None;
         let mut stack = vec![CmpTask::Data(self, other)];
 
@@ -2196,22 +2325,29 @@ impl Data {
 
         while let Some(task) = stack.pop() {
             visits = visits.saturating_add(1);
-            if let Some(limit) = max_nodes {
-                if visits > limit {
+            work = work.saturating_add(1);
+            if let Some(limit) = max_work {
+                if work > limit {
                     return Err(());
                 }
             }
             match task {
                 CmpTask::Str(a, b) => {
+                    work = work.saturating_add(a.len().min(b.len()) / 32);
+                    if let Some(limit) = max_work {
+                        if work > limit {
+                            return Err(());
+                        }
+                    }
                     let ord = a.cmp(b);
                     if ord != Ordering::Equal {
-                        return Ok(ord);
+                        return Ok((ord, work));
                     }
                 }
                 CmpTask::Usize(a, b) => {
                     let ord = a.cmp(&b);
                     if ord != Ordering::Equal {
-                        return Ok(ord);
+                        return Ok((ord, work));
                     }
                 }
                 CmpTask::Data(lhs, rhs) => {
@@ -2220,7 +2356,7 @@ impl Data {
                     }
                     let rank_cmp = lhs.discriminant_rank().cmp(&rhs.discriminant_rank());
                     if rank_cmp != Ordering::Equal {
-                        return Ok(rank_cmp);
+                        return Ok((rank_cmp, work));
                     }
                     let leaf_ord = match (lhs, rhs) {
                         (Data::Unit, Data::Unit) => Ordering::Equal,
@@ -2232,6 +2368,12 @@ impl Data {
                             if a.ptr_eq(b) {
                                 Ordering::Equal
                             } else {
+                                work = work.saturating_add(a.len().min(b.len()) / 32);
+                                if let Some(limit) = max_work {
+                                    if work > limit {
+                                        return Err(());
+                                    }
+                                }
                                 a.as_str().cmp(b.as_str())
                             }
                         }
@@ -2239,6 +2381,12 @@ impl Data {
                             if a.ptr_eq(b) {
                                 Ordering::Equal
                             } else {
+                                work = work.saturating_add(a.len().min(b.len()) / 32);
+                                if let Some(limit) = max_work {
+                                    if work > limit {
+                                        return Err(());
+                                    }
+                                }
                                 a.as_str().cmp(b.as_str())
                             }
                         }
@@ -2246,6 +2394,12 @@ impl Data {
                             if Arc::ptr_eq(a, b) {
                                 Ordering::Equal
                             } else {
+                                work = work.saturating_add(a.len().min(b.len()) / 32);
+                                if let Some(limit) = max_work {
+                                    if work > limit {
+                                        return Err(());
+                                    }
+                                }
                                 a.as_slice().cmp(b.as_slice())
                             }
                         }
@@ -2253,6 +2407,12 @@ impl Data {
                             if Arc::ptr_eq(a, b) {
                                 Ordering::Equal
                             } else {
+                                work = work.saturating_add(a.len().min(b.len()) / 8);
+                                if let Some(limit) = max_work {
+                                    if work > limit {
+                                        return Err(());
+                                    }
+                                }
                                 let mut ord = Ordering::Equal;
                                 for (x, y) in a.iter().zip(b.iter()) {
                                     ord = cmp_f64_canonical(*x, *y);
@@ -2417,12 +2577,12 @@ impl Data {
                         _ => unreachable!("discriminant_rank matched identically"),
                     };
                     if leaf_ord != Ordering::Equal {
-                        return Ok(leaf_ord);
+                        return Ok((leaf_ord, work));
                     }
                 }
             }
         }
-        Ok(Ordering::Equal)
+        Ok((Ordering::Equal, work))
     }
 
     /// Returns a stable `(kind_tag, ptr_addr, len)` identity for heap-allocated
