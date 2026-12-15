@@ -1527,6 +1527,7 @@ impl Unifier {
             Builtin::StrContains | Builtin::StrStartsWith | Builtin::StrEndsWith => {
                 curried_fn(self, vec![Ty::String, Ty::String], Ty::Bool, None)
             }
+            Builtin::StrCompare => curried_fn(self, vec![Ty::String, Ty::String], Ty::Int, None),
             Builtin::StrReplace => curried_fn(
                 self,
                 vec![Ty::String, Ty::String, Ty::String],

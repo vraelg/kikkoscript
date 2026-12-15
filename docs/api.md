@@ -151,7 +151,7 @@ assert-eq (:c m |> option-or 0, :d m2, keyword-name :c, set-count s) (30, Some 4
 
 ## 6. Strings, UTF-8 Layers, Ad-Hoc `/regex/` & `grammar` Blocks
 
-- **Strings**: `str-len`, `str-is-empty`, `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-slice start end s`, `str-byte-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`, `to-string v`.
+- **Strings**: `str-len`, `str-is-empty`, `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-compare a b`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-slice start end s`, `str-byte-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`, `to-string v`.
 - **Explicit UTF-8 layers**: `str-bytes s` (`[Int]`), `str-chars s` / `str-scalars s` (`[String]`), `str-graphemes s` (UAX #29 extended grapheme clusters `[String]`).
 - **Ad-hoc `/regex/` & Raku `grammar` blocks**: `regex-match rx s`, `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `default-grammar-opts` / `grammar-default-opts` (`Grammar-Opts { max-depth, max-steps, max-bytes }`), `Parse-Error`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`, `span-text s node`, `span-capture s key node`, `grammar-parse-with g rule actions fallback s`, `grammar-parse-with-result g rule actions fallback s`, `grammar-reduce-spans actions fallback root`, `grammar-walk-with env0 enter actions fallback root`, `grammar-trace g rule s`.
 
@@ -223,11 +223,31 @@ Loaded automatically on first reference with zero startup cost when unused:
   - Jailed reads & `lstat`: `read-file`, `read-bytes`, `lstat` (`Fs-Stat { kind, mode, size }` with `Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other`).
   - Jailed `Dir-Cap` operations (`Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`): `dir-read-file`, `dir-read-bytes`, `dir-write-bytes` (atomic `0o600`), `dir-write-bytes-mode` (atomic explicit `0..=0o777` via `fchmod` before `rename`, e.g. `420` = `0o644` or `493` = `0o755`; setuid/setgid/sticky forbidden), `dir-lstat`, `dir-list` (sorted, fails closed on non-UTF-8), `dir-mkdir`, `dir-chmod` (fd-level `fchmod`, refuses symlinks), `dir-remove`.
   - Identity, CSPRNG & staging dirs: `csprng-bytes` (`/dev/urandom`, capped 64 KiB), `uid` (`Os-Uid-Info { uid, euid }`), `umask`, `mktemp-dir` (atomic `0o700` returning `Mktemp-Dir { path, dir }`).
+- **`std.stream`** (pure zero-allocation push-fold transducers & composable `Sink` records; zero `mut`, zero lazy thunks, works across lists and `std.concurrency` queues):
+  - Step & composition: `Stream-Step` (`Continue a | Reduced a`), `reduced`, `is-reduced`, `unreduced`, `then-flow`.
+  - Transducers: `mapping`, `filtering`, `keeping`, `flat-mapping`, `taking`, `dropping`, `taking-while`, `dropping-while`, `dedupe`, `chunk`.
+  - Sinks (`Sink { init, step, complete }`): `to-list`, `to-set`, `to-map`, `to-map-by`, `to-joined`, `to-sum`, `to-count`, `to-first`, `to-last`, `to-any`, `to-all`, `sink-map`, `sink-both` (single-pass dual aggregation with independent early stop).
+  - Drivers: `collect`, `collect-raw`, `into-list`, `into-set`, `into-map`, `transduce`, `run-stream`, `collect-queue`.
+- **`std.ord`** (comparator combinators & value-level `make-ops` functor):
+  - Primitive comparators (`a -> a -> Int`): `compare-num`, `compare-int`, `compare-float`, `compare-rat`, `compare-bool`, `compare-str`, `compare-keyword`.
+  - Combinators: `compare-by key-fn cmp`, `reverse-ord cmp`, `then-ord secondary primary`, `sort-with cmp xs`, `sort-by key-fn cmp xs`.
+  - Functor (`Ord-Spec { compare }` or any `{ compare :: a -> a -> Int can e | r }` `mod`): `make-ops spec` returning `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`, plus pre-built `int-ops`, `str-ops`, and `keyword-ops`.
 
 ```kk
 use std.json.{ parse, stringify, get-field, get-in, get-index, as-string }
+use std.stream.{ collect, then-flow, filtering, mapping, taking, sink-both, to-list, to-sum }
+use std.ord.{ compare-str, compare-int, compare-by, then-ord, make-ops, str-ops }
+
 doc = unwrap (parse '{"nodes":{"nixpkgs":{"locked":{"rev":"abc123"}}},"tags":["edge","prod"]}')
 rev = doc |> get-in ['nodes', 'nixpkgs', 'locked', 'rev'] |> option-and-then as-string |> option-or ''
 tag1 = doc |> get-field 'tags' |> option-and-then (get-index 1) |> option-and-then as-string |> option-or ''
 assert-eq (rev, tag1) ('abc123', 'prod')
+
+pipe = filtering is-even |> then-flow (mapping (n -> n * 10)) |> then-flow (taking 3)
+assert-eq (collect (sink-both to-list to-sum) pipe (range 1 50)) ([20, 40, 60], 120)
+
+record Host-Entry = { host :: String, port :: Int }
+entry-ops = make-ops (Ord-Spec { compare = compare-by .host compare-str |> then-ord (compare-by .port compare-int) })
+ordered = entry-ops.sort [Host-Entry { host = 'b', port = 80 }, Host-Entry { host = 'a', port = 443 }, Host-Entry { host = 'a', port = 80 }]
+assert-eq (ordered |> map .port, str-ops.sort ['c', 'a', 'b']) ([80, 443, 80], ['a', 'b', 'c'])
 ```

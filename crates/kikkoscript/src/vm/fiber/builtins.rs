@@ -1870,6 +1870,18 @@ impl Fiber {
                 self.charge_work_steps(s.len())?;
                 Ok(Data::Boolean(s.contains(&sub)))
             }
+            Builtin::StrCompare => {
+                let (a_data, b_data) = expect_tuple2(arg, "str-compare")?;
+                let a = expect_str(a_data, "str-compare")?;
+                let b = expect_str(b_data, "str-compare")?;
+                self.charge_work_steps(a.len().min(b.len()))?;
+                let ord = match a.cmp(&b) {
+                    core::cmp::Ordering::Less => -1,
+                    core::cmp::Ordering::Equal => 0,
+                    core::cmp::Ordering::Greater => 1,
+                };
+                Ok(Data::Integer(ord))
+            }
             Builtin::StrStartsWith => {
                 let (pre_data, s_data) = expect_tuple2(arg, "str-starts-with")?;
                 let pre = expect_str(pre_data, "str-starts-with")?;

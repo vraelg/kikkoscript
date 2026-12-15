@@ -68,6 +68,7 @@ pub enum Builtin {
     StrContains,
     StrStartsWith,
     StrEndsWith,
+    StrCompare,
     StrReplace,
     StrUpper,
     StrLower,
@@ -232,6 +233,7 @@ impl Builtin {
             "str-contains" => Builtin::StrContains,
             "str-starts-with" => Builtin::StrStartsWith,
             "str-ends-with" => Builtin::StrEndsWith,
+            "str-compare" => Builtin::StrCompare,
             "str-replace" => Builtin::StrReplace,
             "str-upper" => Builtin::StrUpper,
             "str-lower" => Builtin::StrLower,
@@ -377,6 +379,7 @@ impl Builtin {
             Builtin::StrContains => "str-contains",
             Builtin::StrStartsWith => "str-starts-with",
             Builtin::StrEndsWith => "str-ends-with",
+            Builtin::StrCompare => "str-compare",
             Builtin::StrReplace => "str-replace",
             Builtin::StrUpper => "str-upper",
             Builtin::StrLower => "str-lower",
@@ -535,6 +538,7 @@ impl Builtin {
             | Builtin::StrContains
             | Builtin::StrStartsWith
             | Builtin::StrEndsWith
+            | Builtin::StrCompare
             | Builtin::Min
             | Builtin::Max
             | Builtin::BitAnd

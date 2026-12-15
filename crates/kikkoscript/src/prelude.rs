@@ -47,6 +47,16 @@ pub const STD_PAR_SOURCE: &str = include_str!("std_par.kk");
 /// lazily loaded when a script explicitly references `std.os`.
 pub const STD_OS_SOURCE: &str = include_str!("std_os.kk");
 
+/// Source code of KikkoScript's built-in pure-KikkoScript zero-allocation
+/// push-fold streaming and composable `Sink` module (`std.stream`),
+/// lazily loaded when a script references `std.stream`.
+pub const STD_STREAM_SOURCE: &str = include_str!("std_stream.kk");
+
+/// Source code of KikkoScript's built-in pure-KikkoScript comparator
+/// combinator and value-level functor module (`std.ord`), lazily loaded when
+/// a script references `std.ord`.
+pub const STD_ORD_SOURCE: &str = include_str!("std_ord.kk");
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
     Source::named(PRELUDE_SOURCE, "<prelude>")
@@ -74,6 +84,22 @@ pub fn std_os_source() -> Arc<Source> {
     Source::named(STD_OS_SOURCE, "<std.os>")
 }
 
+/// Returns a [`Source`] pointing to `<std.stream>` containing
+/// [`STD_STREAM_SOURCE`].
+pub fn std_stream_source() -> Arc<Source> {
+    Source::named(STD_STREAM_SOURCE, "<std.stream>")
+}
+
+/// Returns a [`Source`] pointing to `<std.ord>` containing [`STD_ORD_SOURCE`].
+pub fn std_ord_source() -> Arc<Source> {
+    Source::named(STD_ORD_SOURCE, "<std.ord>")
+}
+
+/// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
+pub(crate) fn is_std_source_path(path: &str) -> bool {
+    path == "<std>" || (path.starts_with("<std.") && path.ends_with('>'))
+}
+
 /// Lazily selected built-in `std.*` submodules referenced by a script or module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct StdNeeds {
@@ -81,19 +107,56 @@ pub(crate) struct StdNeeds {
     pub json: bool,
     pub par: bool,
     pub os: bool,
+    pub stream: bool,
+    pub ord: bool,
 }
 
 impl StdNeeds {
     pub(crate) fn any(self) -> bool {
-        self.concurrency || self.json || self.par || self.os
+        self.concurrency || self.json || self.par || self.os || self.stream || self.ord
+    }
+
+    pub(crate) fn difference(self, loaded: Self) -> Self {
+        Self {
+            concurrency: self.concurrency && !loaded.concurrency,
+            json: self.json && !loaded.json,
+            par: self.par && !loaded.par,
+            os: self.os && !loaded.os,
+            stream: self.stream && !loaded.stream,
+            ord: self.ord && !loaded.ord,
+        }
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            concurrency: self.concurrency || other.concurrency,
+            json: self.json || other.json,
+            par: self.par || other.par,
+            os: self.os || other.os,
+            stream: self.stream || other.stream,
+            ord: self.ord || other.ord,
+        }
+    }
+
+    pub(crate) fn singles(self) -> [(bool, Self); 6] {
+        [
+            (self.concurrency, Self { concurrency: true, ..Self::default() }),
+            (self.json, Self { json: true, ..Self::default() }),
+            (self.par, Self { par: true, ..Self::default() }),
+            (self.os, Self { os: true, ..Self::default() }),
+            (self.stream, Self { stream: true, ..Self::default() }),
+            (self.ord, Self { ord: true, ..Self::default() }),
+        ]
     }
 
     #[cfg(feature = "std")]
-    pub(crate) fn cache_slot(self) -> usize {
-        (usize::from(self.concurrency))
-            | (usize::from(self.json) << 1)
-            | (usize::from(self.par) << 2)
-            | (usize::from(self.os) << 3)
+    pub(crate) fn cache_key(self) -> u32 {
+        (u32::from(self.concurrency))
+            | (u32::from(self.json) << 1)
+            | (u32::from(self.par) << 2)
+            | (u32::from(self.os) << 3)
+            | (u32::from(self.stream) << 4)
+            | (u32::from(self.ord) << 5)
     }
 }
 
@@ -132,11 +195,23 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 )
         )
     });
+    let uses_stream_type = tokens.item.iter().any(|t| {
+        matches!(
+            &t.item,
+            Token::Label(l) if matches!(l.as_str(), "Stream-Step" | "Sink")
+        )
+    });
+    let uses_ord_type = tokens
+        .item
+        .iter()
+        .any(|t| matches!(&t.item, Token::Label(l) if l == "Ord-Spec"));
     StdNeeds {
         concurrency: tokens_reference_std_submod(tokens, "concurrency"),
         json: tokens_reference_std_submod(tokens, "json"),
         par: tokens_reference_std_submod(tokens, "par"),
         os: tokens_reference_std_submod(tokens, "os") || uses_os_type_or_effect,
+        stream: tokens_reference_std_submod(tokens, "stream") || uses_stream_type,
+        ord: tokens_reference_std_submod(tokens, "ord") || uses_ord_type,
     }
 }
 
@@ -149,13 +224,11 @@ fn module_std_needs(module: &Module) -> StdNeeds {
         os: contents.contains("std.os")
             || contents.contains('`')
             || contents.contains("Exec-Proc"),
+        stream: contents.contains("std.stream"),
+        ord: contents.contains("std.ord"),
     };
     for child in module.children() {
-        let c = module_std_needs(child);
-        needs.concurrency |= c.concurrency;
-        needs.json |= c.json;
-        needs.par |= c.par;
-        needs.os |= c.os;
+        needs = needs.union(module_std_needs(child));
     }
     needs
 }
@@ -190,6 +263,12 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     if needs.os {
         sources.push(STD_OS_SOURCE);
     }
+    if needs.stream {
+        sources.push(STD_STREAM_SOURCE);
+    }
+    if needs.ord {
+        sources.push(STD_ORD_SOURCE);
+    }
     if sources.len() == 1 {
         if needs.concurrency {
             return std_concurrency_source();
@@ -200,7 +279,13 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
         if needs.par {
             return std_par_source();
         }
-        return std_os_source();
+        if needs.os {
+            return std_os_source();
+        }
+        if needs.stream {
+            return std_stream_source();
+        }
+        return std_ord_source();
     }
     let mut prefixes = String::new();
     let mut bodies = String::new();
@@ -220,8 +305,8 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
 }
 
 /// Parses and caches `prelude.kk` together with any requested lazy `std.*`
-/// submodules so scripts referencing `std.concurrency`, `std.json`, or `std.par`
-/// pay zero repeated parse/expand cost.
+/// submodules so scripts referencing `std.concurrency`, `std.json`, `std.par`,
+/// `std.os`, `std.stream`, or `std.ord` pay zero repeated parse/expand cost.
 pub(crate) fn parse_prelude_with_std(
     needs: StdNeeds,
     symbols: &mut HashMap<String, SharedSymbol>,
@@ -232,31 +317,23 @@ pub(crate) fn parse_prelude_with_std(
 
     #[cfg(feature = "std")]
     if symbols.is_empty() {
-        use std::sync::OnceLock;
+        use std::sync::{Mutex, OnceLock};
         struct CachedPreludeWithStd {
             stmts: Vec<Spanned<AST>>,
             macros: MacroModule,
             symbols: HashMap<String, SharedSymbol>,
         }
-        static CACHES: [OnceLock<CachedPreludeWithStd>; 16] = [
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-        ];
-        let cached = CACHES[needs.cache_slot()].get_or_init(|| {
+        static CACHES: OnceLock<Mutex<BTreeMap<u32, Arc<CachedPreludeWithStd>>>> = OnceLock::new();
+        let cache = CACHES.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let key = needs.cache_key();
+        let existing = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        let cached = if let Some(hit) = existing {
+            hit
+        } else {
             let mut syms = HashMap::new();
             let (mut stmts, macros) = parse_prelude(&mut syms)
                 .expect("built-in prelude.kk must always lex, expand, and parse cleanly");
@@ -273,12 +350,14 @@ pub(crate) fn parse_prelude_with_std(
                 AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
                 other => stmts.push(Spanned::new(other, std_parsed.span)),
             }
-            CachedPreludeWithStd {
+            let built = Arc::new(CachedPreludeWithStd {
                 stmts,
                 macros,
                 symbols: syms,
-            }
-        });
+            });
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(guard.entry(key).or_insert(built))
+        };
         *symbols = cached.symbols.clone();
         return Ok((cached.stmts.clone(), cached.macros.clone()));
     }
@@ -536,27 +615,17 @@ fn build_prelude_type_baseline(needs: StdNeeds) -> Box<PreludeTypeBaseline> {
 }
 
 #[cfg(feature = "std")]
-fn cached_prelude_type_baseline(needs: StdNeeds) -> &'static PreludeTypeBaseline {
-    use std::sync::OnceLock;
-    static CACHES: [OnceLock<Box<PreludeTypeBaseline>>; 16] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
-    CACHES[needs.cache_slot()].get_or_init(|| build_prelude_type_baseline(needs))
+fn cached_prelude_type_baseline(needs: StdNeeds) -> Arc<PreludeTypeBaseline> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHES: OnceLock<Mutex<BTreeMap<u32, Arc<PreludeTypeBaseline>>>> = OnceLock::new();
+    let cache = CACHES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let key = needs.cache_key();
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Arc::clone(hit);
+    }
+    let built = Arc::new(*build_prelude_type_baseline(needs));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(key).or_insert(built))
 }
 
 /// Infers the exact polymorphic [`Scheme`](crate::common::ty::Scheme) of every

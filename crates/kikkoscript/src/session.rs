@@ -28,7 +28,9 @@ use crate::{
         symbol::SharedSymbol,
         tree::{Base, Pattern, TypeDeclBody, UseItems, AST},
     },
-    prelude::{build_combined_std_source, prelude_source, tokens_std_needs, StdNeeds},
+    prelude::{
+        build_combined_std_source, is_std_source_path, prelude_source, tokens_std_needs, StdNeeds,
+    },
     vm::{
         fiber::{Fiber, ResumeSignal, Step},
         trace::Trace,
@@ -157,46 +159,34 @@ impl Session {
     }
 
     #[cfg(feature = "std")]
-    fn cached_std_session(needs: StdNeeds) -> &'static Session {
-        use std::sync::OnceLock;
-        static STD_SESSIONS: [OnceLock<Box<Session>>; 16] = [
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-        ];
-        STD_SESSIONS[needs.cache_slot()].get_or_init(|| {
-            let mut session = Session::with_prelude()
-                .expect("built-in prelude.kk must evaluate cleanly into Session");
-            if needs.any() {
-                let std_src = build_combined_std_source(needs);
-                let std_tokens = Lexer::lex(Arc::clone(&std_src))
-                    .expect("built-in std module must lex cleanly");
-                let mut default_handler = |eff: RaisedEffect, _: &Session| {
-                    if eff.is_warning() {
-                        Ok(ResumeSignal::Value(Data::Unit))
-                    } else {
-                        Err(eff.format_unhandled())
-                    }
-                };
-                session
-                    .eval_tokens_inner(std_src, std_tokens, None, None, &mut default_handler)
-                    .expect("built-in std module must evaluate cleanly into Session");
-            }
-            Box::new(session)
-        })
+    fn cached_std_session(needs: StdNeeds) -> Arc<Session> {
+        use std::sync::{Mutex, OnceLock};
+        static STD_SESSIONS: OnceLock<Mutex<BTreeMap<u32, Arc<Session>>>> = OnceLock::new();
+        let cache = STD_SESSIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let key = needs.cache_key();
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Arc::clone(hit);
+        }
+        let mut session = Session::with_prelude()
+            .expect("built-in prelude.kk must evaluate cleanly into Session");
+        if needs.any() {
+            let std_src = build_combined_std_source(needs);
+            let std_tokens = Lexer::lex(Arc::clone(&std_src))
+                .expect("built-in std module must lex cleanly");
+            let mut default_handler = |eff: RaisedEffect, _: &Session| {
+                if eff.is_warning() {
+                    Ok(ResumeSignal::Value(Data::Unit))
+                } else {
+                    Err(eff.format_unhandled())
+                }
+            };
+            session
+                .eval_tokens_inner(std_src, std_tokens, None, None, &mut default_handler)
+                .expect("built-in std module must evaluate cleanly into Session");
+        }
+        let built = Arc::new(session);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(guard.entry(key).or_insert(built))
     }
 
     fn loaded_std_needs(&self) -> StdNeeds {
@@ -206,6 +196,8 @@ impl Session {
                 json: rec.contains_key("json"),
                 par: rec.contains_key("par"),
                 os: rec.contains_key("os"),
+                stream: rec.contains_key("stream"),
+                ord: rec.contains_key("ord"),
             },
             _ => StdNeeds::default(),
         }
@@ -296,18 +288,8 @@ impl Session {
         let expr_toks = Lexer::lex(tail_src)?;
         let req_std = tokens_std_needs(&expr_toks);
         let cur_std = self.loaded_std_needs();
-        let added_std = StdNeeds {
-            concurrency: req_std.concurrency && !cur_std.concurrency,
-            json: req_std.json && !cur_std.json,
-            par: req_std.par && !cur_std.par,
-            os: req_std.os && !cur_std.os,
-        };
-        let combined_std = StdNeeds {
-            concurrency: req_std.concurrency || cur_std.concurrency,
-            json: req_std.json || cur_std.json,
-            par: req_std.par || cur_std.par,
-            os: req_std.os || cur_std.os,
-        };
+        let added_std = req_std.difference(cur_std);
+        let combined_std = req_std.union(cur_std);
 
         let mut symbols: HashMap<String, SharedSymbol> = HashMap::new();
         let mut macro_env = MacroModule::default();
@@ -316,10 +298,7 @@ impl Session {
         let mut injected_std = false;
 
         for (live_fn_name, hist_src) in &self.type_history {
-            let is_std_hist = matches!(
-                hist_src.path_display().as_str(),
-                "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>" | "<std.os>"
-            );
+            let is_std_hist = is_std_source_path(&hist_src.path_display());
             if added_std.any() && is_std_hist {
                 if !injected_std {
                     injected_std = true;
@@ -420,72 +399,23 @@ impl Session {
         on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     ) -> Result<Data, SessionError> {
         let tokens = Lexer::lex(Arc::clone(&source))?;
-        let is_builtin_std = matches!(
-            source.path_display().as_str(),
-            "<prelude>" | "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>" | "<std.os>"
-        );
+        let path_disp = source.path_display();
+        let is_builtin_std = path_disp == "<prelude>" || is_std_source_path(&path_disp);
         let req_std = if is_builtin_std {
             StdNeeds::default()
         } else {
             tokens_std_needs(&tokens)
         };
         let cur_std = self.loaded_std_needs();
-        let added_std = StdNeeds {
-            concurrency: req_std.concurrency && !cur_std.concurrency,
-            json: req_std.json && !cur_std.json,
-            par: req_std.par && !cur_std.par,
-            os: req_std.os && !cur_std.os,
-        };
+        let added_std = req_std.difference(cur_std);
         let rollback_snapshot = if added_std.any() {
             Some(self.clone())
         } else {
             None
         };
         if added_std.any() {
-            let target_std = StdNeeds {
-                concurrency: req_std.concurrency || cur_std.concurrency,
-                json: req_std.json || cur_std.json,
-                par: req_std.par || cur_std.par,
-                os: req_std.os || cur_std.os,
-            };
-            let singles = [
-                (
-                    added_std.concurrency,
-                    StdNeeds {
-                        concurrency: true,
-                        json: false,
-                        par: false,
-                        os: false,
-                    },
-                ),
-                (
-                    added_std.json,
-                    StdNeeds {
-                        concurrency: false,
-                        json: true,
-                        par: false,
-                        os: false,
-                    },
-                ),
-                (
-                    added_std.par,
-                    StdNeeds {
-                        concurrency: false,
-                        json: false,
-                        par: true,
-                        os: false,
-                    },
-                ),
-                (
-                    added_std.os,
-                    StdNeeds {
-                        concurrency: false,
-                        json: false,
-                        par: false,
-                        os: true,
-                    },
-                ),
-            ];
+            let target_std = req_std.union(cur_std);
+            let singles = added_std.singles();
             let mut merged_std_fields: BTreeMap<String, Data> = match self.values.get("std") {
                 Some(Data::Record(rec)) => {
                     rec.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -606,19 +536,10 @@ impl Session {
             let insert_idx = self
                 .type_history
                 .iter()
-                .position(|(_, src)| {
-                    matches!(
-                        src.path_display().as_str(),
-                        "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>" | "<std.os>"
-                    )
-                })
+                .position(|(_, src)| is_std_source_path(&src.path_display()))
                 .unwrap_or(self.type_history.len());
-            self.type_history.retain(|(_, src)| {
-                !matches!(
-                    src.path_display().as_str(),
-                    "<std>" | "<std.concurrency>" | "<std.json>" | "<std.par>" | "<std.os>"
-                )
-            });
+            self.type_history
+                .retain(|(_, src)| !is_std_source_path(&src.path_display()));
             let clamped = insert_idx.min(self.type_history.len());
             self.type_history
                 .insert(clamped, (None, build_combined_std_source(target_std)));
