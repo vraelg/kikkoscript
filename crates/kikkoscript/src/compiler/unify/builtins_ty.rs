@@ -1,0 +1,809 @@
+use crate::{
+    common::{
+        data::Builtin,
+        ty::{EffectRow, EffectTag, FieldRow, Ty, VarKind},
+    },
+    compat::*,
+};
+
+use super::Unifier;
+
+impl Unifier {
+    /// Instantiates a fresh polymorphic curried function type for a built-in
+    /// VM primitive. Multi-argument primitives take operation/config parameters
+    /// first and the data subject last, with any `Condition` effect attached to
+    /// the final arrow so partial application remains pure.
+    pub(super) fn infer_builtin(&mut self, builtin: Builtin) -> Ty {
+        let pure_fn = |u: &mut Self, arg: Ty, ret: Ty| Ty::Function {
+            arg: Box::new(arg),
+            ret: Box::new(ret),
+            effect: u.fresh_effect_row(),
+        };
+        let curried_fn = |u: &mut Self, args: Vec<Ty>, ret: Ty, final_eff: Option<EffectRow>| {
+            let mut result = ret;
+            let mut eff = final_eff;
+            for arg in args.into_iter().rev() {
+                let effect = eff.take().unwrap_or_else(|| u.fresh_effect_row());
+                result = Ty::Function {
+                    arg: Box::new(arg),
+                    ret: Box::new(result),
+                    effect,
+                };
+            }
+            result
+        };
+        match builtin {
+            Builtin::MapEmpty => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Unit, Ty::Map(Box::new(k), Box::new(v)))
+            }
+            Builtin::MapFrom => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let arg = Ty::List(Box::new(Ty::Tuple(vec![k.clone(), v.clone()])));
+                pure_fn(self, arg, Ty::Map(Box::new(k), Box::new(v)))
+            }
+            Builtin::MapGet => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let opt = self.option_ty(v.clone());
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
+                curried_fn(self, vec![k, map_ty], opt, None)
+            }
+            Builtin::MapGetIn => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let r = self.fresh_ty_var(VarKind::Any);
+                let opt = self.option_ty(r);
+                let path_ty = Ty::List(Box::new(k.clone()));
+                let map_ty = Ty::Map(Box::new(k), Box::new(v));
+                curried_fn(self, vec![path_ty, map_ty], opt, None)
+            }
+            Builtin::MapAssoc => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v.clone()));
+                curried_fn(self, vec![k, v, map_ty.clone()], map_ty, None)
+            }
+            Builtin::MapAssocIn => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v_in = self.fresh_ty_var(VarKind::Any);
+                let v_val = self.fresh_ty_var(VarKind::Any);
+                let v_out = self.fresh_ty_var(VarKind::Any);
+                let path_ty = Ty::List(Box::new(k.clone()));
+                let in_map = Ty::Map(Box::new(k.clone()), Box::new(v_in));
+                let out_map = Ty::Map(Box::new(k), Box::new(v_out));
+                curried_fn(self, vec![path_ty, v_val, in_map], out_map, None)
+            }
+            Builtin::MapDissoc => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
+                curried_fn(self, vec![k, map_ty.clone()], map_ty, None)
+            }
+            Builtin::MapMerge => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k), Box::new(v));
+                curried_fn(self, vec![map_ty.clone(), map_ty.clone()], map_ty, None)
+            }
+            Builtin::MapHas => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                let map_ty = Ty::Map(Box::new(k.clone()), Box::new(v));
+                curried_fn(self, vec![k, map_ty], Ty::Bool, None)
+            }
+            Builtin::MapCount => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Map(Box::new(k), Box::new(v)), Ty::Int)
+            }
+            Builtin::MapKeys => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(
+                    self,
+                    Ty::Map(Box::new(k.clone()), Box::new(v)),
+                    Ty::List(Box::new(k)),
+                )
+            }
+            Builtin::MapVals => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(
+                    self,
+                    Ty::Map(Box::new(k), Box::new(v.clone())),
+                    Ty::List(Box::new(v)),
+                )
+            }
+            Builtin::MapEntries => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::Any);
+                pure_fn(
+                    self,
+                    Ty::Map(Box::new(k.clone()), Box::new(v.clone())),
+                    Ty::List(Box::new(Ty::Tuple(vec![k, v]))),
+                )
+            }
+            Builtin::SetEmpty => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Unit, Ty::Set(Box::new(a)))
+            }
+            Builtin::SetFrom => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::List(Box::new(a.clone())), Ty::Set(Box::new(a)))
+            }
+            Builtin::SetConj | Builtin::SetDisj => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let set_ty = Ty::Set(Box::new(a.clone()));
+                curried_fn(self, vec![a, set_ty.clone()], set_ty, None)
+            }
+            Builtin::SetHas => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let set_ty = Ty::Set(Box::new(a.clone()));
+                curried_fn(self, vec![a, set_ty], Ty::Bool, None)
+            }
+            Builtin::SetCount => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Set(Box::new(a)), Ty::Int)
+            }
+            Builtin::SetUnion | Builtin::SetIntersect | Builtin::SetDiff => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let set_ty = Ty::Set(Box::new(a));
+                curried_fn(self, vec![set_ty.clone(), set_ty.clone()], set_ty, None)
+            }
+            Builtin::SetToList => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Set(Box::new(a.clone())), Ty::List(Box::new(a)))
+            }
+            Builtin::StrLen
+            | Builtin::StrByteLen
+            | Builtin::StrGraphemeLen
+            | Builtin::StrDisplayWidth => pure_fn(self, Ty::String, Ty::Int),
+            Builtin::StrSplit => curried_fn(
+                self,
+                vec![Ty::String, Ty::String],
+                Ty::List(Box::new(Ty::String)),
+                None,
+            ),
+            Builtin::StrJoin => curried_fn(
+                self,
+                vec![Ty::String, Ty::List(Box::new(Ty::String))],
+                Ty::String,
+                None,
+            ),
+            Builtin::StrTrim
+            | Builtin::StrTrimStart
+            | Builtin::StrTrimEnd
+            | Builtin::StrUpper
+            | Builtin::StrLower
+            | Builtin::StrFoldCase
+            | Builtin::StrScrubAnsi => pure_fn(self, Ty::String, Ty::String),
+            Builtin::StrContains | Builtin::StrStartsWith | Builtin::StrEndsWith => {
+                curried_fn(self, vec![Ty::String, Ty::String], Ty::Bool, None)
+            }
+            Builtin::StrCompare => curried_fn(self, vec![Ty::String, Ty::String], Ty::Int, None),
+            Builtin::StrIndexOf => {
+                let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::String, Ty::String], opt, None)
+            }
+            Builtin::StrGraphemeAt => {
+                let opt = self.option_ty(Ty::String);
+                curried_fn(self, vec![Ty::Int, Ty::String], opt, None)
+            }
+            Builtin::StrReplace => curried_fn(
+                self,
+                vec![Ty::String, Ty::String, Ty::String],
+                Ty::String,
+                None,
+            ),
+            Builtin::StrChars
+            | Builtin::StrScalars
+            | Builtin::StrGraphemes
+            | Builtin::StrWords => pure_fn(self, Ty::String, Ty::List(Box::new(Ty::String))),
+            Builtin::StrBytes | Builtin::StrCodepoints => {
+                pure_fn(self, Ty::String, Ty::List(Box::new(Ty::Int)))
+            }
+            Builtin::StrFromCodepoints => {
+                let res = self.result_ty(Ty::String, Ty::String);
+                pure_fn(self, Ty::List(Box::new(Ty::Int)), res)
+            }
+            Builtin::StrSlice | Builtin::StrByteSlice | Builtin::StrGraphemeSlice => {
+                curried_fn(self, vec![Ty::Int, Ty::Int, Ty::String], Ty::String, None)
+            }
+            Builtin::StrRepeat => curried_fn(self, vec![Ty::Int, Ty::String], Ty::String, None),
+            Builtin::IntToHex => pure_fn(self, Ty::Int, Ty::String),
+            Builtin::ParseIntRadix => {
+                let res = self.result_ty(Ty::Int, Ty::String);
+                curried_fn(self, vec![Ty::Int, Ty::String], res, None)
+            }
+            Builtin::StrConcat => {
+                pure_fn(self, Ty::List(Box::new(Ty::String)), Ty::String)
+            }
+            Builtin::SmartMatch => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::Tuple(vec![a.clone(), a]), Ty::Bool)
+            }
+            Builtin::ToString => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, a, Ty::String)
+            }
+            Builtin::Abs => {
+                let n = self.fresh_ty_var(VarKind::Numeric);
+                pure_fn(self, n.clone(), n)
+            }
+            Builtin::Min | Builtin::Max => {
+                let n = self.fresh_ty_var(VarKind::Numeric);
+                curried_fn(self, vec![n.clone(), n.clone()], n, None)
+            }
+            Builtin::Clamp => {
+                let n = self.fresh_ty_var(VarKind::Numeric);
+                curried_fn(self, vec![n.clone(), n.clone(), n.clone()], n, None)
+            }
+            Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::FloatToInt => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Float),
+                    ret: Box::new(Ty::Int),
+                    effect: eff,
+                }
+            }
+            Builtin::Sqrt
+            | Builtin::Exp
+            | Builtin::Ln
+            | Builtin::Sin
+            | Builtin::Cos
+            | Builtin::Tan => pure_fn(self, Ty::Float, Ty::Float),
+            Builtin::IntToFloat => pure_fn(self, Ty::Int, Ty::Float),
+            Builtin::ParseInt => {
+                let res = self.result_ty(Ty::Int, Ty::String);
+                pure_fn(self, Ty::String, res)
+            }
+            Builtin::ParseFloat => {
+                let res = self.result_ty(Ty::Float, Ty::String);
+                pure_fn(self, Ty::String, res)
+            }
+            Builtin::BitAnd
+            | Builtin::BitOr
+            | Builtin::BitXor
+            | Builtin::BitShl
+            | Builtin::BitShr => curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Int, None),
+            Builtin::BitNot => pure_fn(self, Ty::Int, Ty::Int),
+            Builtin::RecordKeys => {
+                let row = self.fresh_field_row();
+                pure_fn(self, Ty::Record(row), Ty::List(Box::new(Ty::String)))
+            }
+            Builtin::RecordHas => {
+                let row = self.fresh_field_row();
+                curried_fn(self, vec![Ty::String, Ty::Record(row)], Ty::Bool, None)
+            }
+            Builtin::RecordToMap => {
+                let v = self.fresh_ty_var(VarKind::Any);
+                let row_var = self.fresh_homogeneous_field_row_var(v.clone());
+                pure_fn(
+                    self,
+                    Ty::Record(FieldRow::Var(row_var)),
+                    Ty::Map(Box::new(Ty::String), Box::new(v)),
+                )
+            }
+            Builtin::RatNew => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Rat, Some(eff))
+            }
+            Builtin::RatFromInt => pure_fn(self, Ty::Int, Ty::Rat),
+            Builtin::RatNum | Builtin::RatDen => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Rat),
+                    ret: Box::new(Ty::Int),
+                    effect: eff,
+                }
+            }
+            Builtin::RatToFloat => pure_fn(self, Ty::Rat, Ty::Float),
+            Builtin::BytesEmpty => pure_fn(self, Ty::Unit, Ty::Bytes),
+            Builtin::BytesFromList => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::List(Box::new(Ty::Int))),
+                    ret: Box::new(Ty::Bytes),
+                    effect: eff,
+                }
+            }
+            Builtin::BytesToList => pure_fn(self, Ty::Bytes, Ty::List(Box::new(Ty::Int))),
+            Builtin::BytesFromStr => pure_fn(self, Ty::String, Ty::Bytes),
+            Builtin::BytesToStr => {
+                let res = self.result_ty(Ty::String, Ty::String);
+                pure_fn(self, Ty::Bytes, res)
+            }
+            Builtin::BytesLen => pure_fn(self, Ty::Bytes, Ty::Int),
+            Builtin::BytesGet => {
+                let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::Int, Ty::Bytes], opt, None)
+            }
+            Builtin::BytesSet => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(
+                    self,
+                    vec![Ty::Int, Ty::Int, Ty::Bytes],
+                    Ty::Bytes,
+                    Some(eff),
+                )
+            }
+            Builtin::BytesPush => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(self, vec![Ty::Int, Ty::Bytes], Ty::Bytes, Some(eff))
+            }
+            Builtin::BytesSlice => {
+                curried_fn(self, vec![Ty::Int, Ty::Int, Ty::Bytes], Ty::Bytes, None)
+            }
+            Builtin::BytesXor => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(self, vec![Ty::Bytes, Ty::Bytes], Ty::Bytes, Some(eff))
+            }
+            Builtin::BytesToHex => pure_fn(self, Ty::Bytes, Ty::String),
+            Builtin::BytesFromHex => {
+                let res = self.result_ty(Ty::Bytes, Ty::String);
+                pure_fn(self, Ty::String, res)
+            }
+            Builtin::BytesReadU32Be | Builtin::BytesReadU64Be => {
+                let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::Int, Ty::Bytes], opt, None)
+            }
+            Builtin::BytesWriteU32Be => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Int),
+                    ret: Box::new(Ty::Bytes),
+                    effect: eff,
+                }
+            }
+            Builtin::BytesWriteU64Be => pure_fn(self, Ty::Int, Ty::Bytes),
+            Builtin::Sha256Bytes => pure_fn(self, Ty::Bytes, Ty::Bytes),
+            Builtin::Sha256Hex => pure_fn(self, Ty::Bytes, Ty::String),
+            Builtin::F64Zeros => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                Ty::Function {
+                    arg: Box::new(Ty::Int),
+                    ret: Box::new(Ty::FloatArray),
+                    effect: eff,
+                }
+            }
+            Builtin::F64FromList => pure_fn(self, Ty::List(Box::new(Ty::Float)), Ty::FloatArray),
+            Builtin::F64ToList => pure_fn(self, Ty::FloatArray, Ty::List(Box::new(Ty::Float))),
+            Builtin::F64Len => pure_fn(self, Ty::FloatArray, Ty::Int),
+            Builtin::F64Get => {
+                let opt = self.option_ty(Ty::Float);
+                curried_fn(self, vec![Ty::Int, Ty::FloatArray], opt, None)
+            }
+            Builtin::F64Set => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(
+                    self,
+                    vec![Ty::Int, Ty::Float, Ty::FloatArray],
+                    Ty::FloatArray,
+                    Some(eff),
+                )
+            }
+            Builtin::F64Push => {
+                curried_fn(self, vec![Ty::Float, Ty::FloatArray], Ty::FloatArray, None)
+            }
+            Builtin::F64Slice => curried_fn(
+                self,
+                vec![Ty::Int, Ty::Int, Ty::FloatArray],
+                Ty::FloatArray,
+                None,
+            ),
+            Builtin::F64Sum => pure_fn(self, Ty::FloatArray, Ty::Float),
+            Builtin::F64Dot => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(
+                    self,
+                    vec![Ty::FloatArray, Ty::FloatArray],
+                    Ty::Float,
+                    Some(eff),
+                )
+            }
+            Builtin::F64Add => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(
+                    self,
+                    vec![Ty::FloatArray, Ty::FloatArray],
+                    Ty::FloatArray,
+                    Some(eff),
+                )
+            }
+            Builtin::F64Scale => {
+                curried_fn(self, vec![Ty::Float, Ty::FloatArray], Ty::FloatArray, None)
+            }
+            Builtin::ListReverse => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let list = Ty::List(Box::new(a));
+                pure_fn(self, list.clone(), list)
+            }
+            Builtin::ListLen => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, Ty::List(Box::new(a)), Ty::Int)
+            }
+            Builtin::JsonParse | Builtin::JsonParseExact => {
+                let json_ty = if self.type_defs.contains_key("Json") {
+                    Ty::Named("Json".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                let res = self.result_ty(json_ty, Ty::String);
+                pure_fn(self, Ty::String, res)
+            }
+            Builtin::JsonStringify | Builtin::JsonStringifyPretty => {
+                let json_ty = if self.type_defs.contains_key("Json") {
+                    Ty::Named("Json".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                pure_fn(self, json_ty, Ty::String)
+            }
+            Builtin::U64Add
+            | Builtin::U64Sub
+            | Builtin::U64Mul
+            | Builtin::U64Shr
+            | Builtin::U64Rotl
+            | Builtin::U64Rotr => curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Int, None),
+            Builtin::U64Div | Builtin::U64Rem => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Int, Some(eff))
+            }
+            Builtin::U64Lt | Builtin::U64Le => {
+                curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Bool, None)
+            }
+            Builtin::U64ToString => pure_fn(self, Ty::Int, Ty::String),
+            Builtin::RegexMatch => {
+                let mut m_fields = BTreeMap::new();
+                m_fields.insert("text".to_string(), Ty::String);
+                m_fields.insert("start".to_string(), Ty::Int);
+                m_fields.insert("end".to_string(), Ty::Int);
+                m_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
+                m_fields.insert("pos".to_string(), Ty::List(Box::new(Ty::String)));
+                let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
+                let opt = self.option_ty(match_rec);
+                curried_fn(self, vec![Ty::Regex, Ty::String], opt, None)
+            }
+            Builtin::RegexFindAll => {
+                let mut m_fields = BTreeMap::new();
+                m_fields.insert("text".to_string(), Ty::String);
+                m_fields.insert("start".to_string(), Ty::Int);
+                m_fields.insert("end".to_string(), Ty::Int);
+                m_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
+                m_fields.insert("pos".to_string(), Ty::List(Box::new(Ty::String)));
+                let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
+                curried_fn(
+                    self,
+                    vec![Ty::Regex, Ty::String],
+                    Ty::List(Box::new(match_rec)),
+                    None,
+                )
+            }
+            Builtin::RegexReplace => curried_fn(
+                self,
+                vec![Ty::Regex, Ty::String, Ty::String],
+                Ty::String,
+                None,
+            ),
+            Builtin::GrammarParse => {
+                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let mut s_fields = BTreeMap::new();
+                s_fields.insert("rule".to_string(), Ty::String);
+                s_fields.insert("text".to_string(), Ty::String);
+                s_fields.insert("start".to_string(), Ty::Int);
+                s_fields.insert("end".to_string(), Ty::Int);
+                s_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
+                s_fields.insert(
+                    "subrules".to_string(),
+                    Ty::Map(
+                        Box::new(Ty::String),
+                        Box::new(Ty::List(Box::new(Ty::String))),
+                    ),
+                );
+                let summary_rec = Ty::Record(FieldRow::from_fields(s_fields, None));
+                let opt = self.option_ty(summary_rec);
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(
+                    self,
+                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    opt,
+                    Some(eff),
+                )
+            }
+            Builtin::GrammarParseTree => {
+                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let node_ty = if self.type_defs.contains_key("Parse-Node") {
+                    Ty::Named("Parse-Node".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                let opt = self.option_ty(node_ty);
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(
+                    self,
+                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    opt,
+                    Some(eff),
+                )
+            }
+            Builtin::GrammarParseResult => {
+                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let node_ty = if self.type_defs.contains_key("Parse-Node") {
+                    Ty::Named("Parse-Node".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                let mut err_fields = BTreeMap::new();
+                err_fields.insert("kind".to_string(), Ty::String);
+                err_fields.insert("offset".to_string(), Ty::Int);
+                err_fields.insert("line".to_string(), Ty::Int);
+                err_fields.insert("col".to_string(), Ty::Int);
+                err_fields.insert("rule".to_string(), Ty::String);
+                err_fields.insert("expected".to_string(), Ty::List(Box::new(Ty::String)));
+                err_fields.insert("found".to_string(), Ty::String);
+                err_fields.insert("committed".to_string(), Ty::Bool);
+                err_fields.insert("message".to_string(), Ty::String);
+                let res = self.result_ty(node_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
+                curried_fn(
+                    self,
+                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    res,
+                    None,
+                )
+            }
+            Builtin::GrammarParseSpans => {
+                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let span_ty = if self.type_defs.contains_key("Span-Node") {
+                    Ty::Named("Span-Node".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                let mut err_fields = BTreeMap::new();
+                err_fields.insert("kind".to_string(), Ty::String);
+                err_fields.insert("offset".to_string(), Ty::Int);
+                err_fields.insert("line".to_string(), Ty::Int);
+                err_fields.insert("col".to_string(), Ty::Int);
+                err_fields.insert("rule".to_string(), Ty::String);
+                err_fields.insert("expected".to_string(), Ty::List(Box::new(Ty::String)));
+                err_fields.insert("found".to_string(), Ty::String);
+                err_fields.insert("committed".to_string(), Ty::Bool);
+                err_fields.insert("message".to_string(), Ty::String);
+                let res = self.result_ty(span_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
+                curried_fn(
+                    self,
+                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    res,
+                    None,
+                )
+            }
+            Builtin::GrammarParseOpts => {
+                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let mut opt_fields = BTreeMap::new();
+                opt_fields.insert("max-depth".to_string(), Ty::Int);
+                opt_fields.insert("max-steps".to_string(), Ty::Int);
+                opt_fields.insert("max-bytes".to_string(), Ty::Int);
+                let opts_rec = Ty::Record(FieldRow::from_fields(opt_fields, None));
+                let node_ty = if self.type_defs.contains_key("Parse-Node") {
+                    Ty::Named("Parse-Node".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                let mut err_fields = BTreeMap::new();
+                err_fields.insert("kind".to_string(), Ty::String);
+                err_fields.insert("offset".to_string(), Ty::Int);
+                err_fields.insert("line".to_string(), Ty::Int);
+                err_fields.insert("col".to_string(), Ty::Int);
+                err_fields.insert("rule".to_string(), Ty::String);
+                err_fields.insert("expected".to_string(), Ty::List(Box::new(Ty::String)));
+                err_fields.insert("found".to_string(), Ty::String);
+                err_fields.insert("committed".to_string(), Ty::Bool);
+                err_fields.insert("message".to_string(), Ty::String);
+                let res = self.result_ty(node_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
+                curried_fn(
+                    self,
+                    vec![opts_rec, Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    res,
+                    None,
+                )
+            }
+            Builtin::GrammarParseSpansOpts => {
+                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let mut opt_fields = BTreeMap::new();
+                opt_fields.insert("max-depth".to_string(), Ty::Int);
+                opt_fields.insert("max-steps".to_string(), Ty::Int);
+                opt_fields.insert("max-bytes".to_string(), Ty::Int);
+                let opts_rec = Ty::Record(FieldRow::from_fields(opt_fields, None));
+                let span_ty = if self.type_defs.contains_key("Span-Node") {
+                    Ty::Named("Span-Node".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                let mut err_fields = BTreeMap::new();
+                err_fields.insert("kind".to_string(), Ty::String);
+                err_fields.insert("offset".to_string(), Ty::Int);
+                err_fields.insert("line".to_string(), Ty::Int);
+                err_fields.insert("col".to_string(), Ty::Int);
+                err_fields.insert("rule".to_string(), Ty::String);
+                err_fields.insert("expected".to_string(), Ty::List(Box::new(Ty::String)));
+                err_fields.insert("found".to_string(), Ty::String);
+                err_fields.insert("committed".to_string(), Ty::Bool);
+                err_fields.insert("message".to_string(), Ty::String);
+                let res = self.result_ty(span_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
+                curried_fn(
+                    self,
+                    vec![opts_rec, Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    res,
+                    None,
+                )
+            }
+            Builtin::RecordMerge => {
+                // Unreachable when reached via `infer` (blocked at `Base::Builtin(RecordMerge)`);
+                // handled directly in `infer_call` with Leijen Scoped Labels row merging.
+                let r1 = self.fresh_field_row();
+                let r2 = self.fresh_field_row();
+                let ro = self.fresh_field_row();
+                curried_fn(self, vec![Ty::Record(r1), Ty::Record(r2)], Ty::Record(ro), None)
+            }
+            Builtin::GrammarTrace => {
+                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let mut s_fields = BTreeMap::new();
+                s_fields.insert("rule".to_string(), Ty::String);
+                s_fields.insert("text".to_string(), Ty::String);
+                s_fields.insert("start".to_string(), Ty::Int);
+                s_fields.insert("end".to_string(), Ty::Int);
+                s_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
+                s_fields.insert(
+                    "subrules".to_string(),
+                    Ty::Map(
+                        Box::new(Ty::String),
+                        Box::new(Ty::List(Box::new(Ty::String))),
+                    ),
+                );
+                let summary_rec = Ty::Record(FieldRow::from_fields(s_fields, None));
+                let opt = self.option_ty(summary_rec);
+                let mut ev_fields = BTreeMap::new();
+                ev_fields.insert("kind".to_string(), Ty::String);
+                ev_fields.insert("rule".to_string(), Ty::String);
+                ev_fields.insert("depth".to_string(), Ty::Int);
+                ev_fields.insert("offset".to_string(), Ty::Int);
+                ev_fields.insert("end".to_string(), Ty::Int);
+                ev_fields.insert("detail".to_string(), Ty::String);
+                ev_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
+                let ev_rec = Ty::Record(FieldRow::from_fields(ev_fields, None));
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(
+                    self,
+                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    Ty::Tuple(vec![opt, Ty::List(Box::new(ev_rec))]),
+                    Some(eff),
+                )
+            }
+            Builtin::IsUnit
+            | Builtin::IsInt
+            | Builtin::IsFloat
+            | Builtin::IsRat
+            | Builtin::IsBool
+            | Builtin::IsString
+            | Builtin::IsKeyword
+            | Builtin::IsList
+            | Builtin::IsRecord
+            | Builtin::IsMap
+            | Builtin::IsSet
+            | Builtin::IsBytes
+            | Builtin::IsFloatArray
+            | Builtin::IsRegex => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                pure_fn(self, a, Ty::Bool)
+            }
+            Builtin::KeywordName => pure_fn(self, Ty::Keyword, Ty::String),
+            Builtin::KeywordNs => {
+                let opt_str = self.option_ty(Ty::String);
+                pure_fn(self, Ty::Keyword, opt_str)
+            }
+            Builtin::InvokeRestart => {
+                let arg = self.fresh_ty_var(VarKind::Any);
+                let ret = self.fresh_ty_var(VarKind::Any);
+                curried_fn(self, vec![Ty::Keyword, arg], ret, None)
+            }
+            Builtin::TryRestart => {
+                let arg = self.fresh_ty_var(VarKind::Any);
+                let ret = self.fresh_ty_var(VarKind::Any);
+                curried_fn(self, vec![Ty::Keyword, arg, ret.clone()], ret, None)
+            }
+        }
+    }
+
+    /// Nominal `Option a` when declared in scope (standard prelude), falling back
+    /// to a structural variant only for bare prelude-less compiler unit tests.
+    pub(super) fn option_ty(&mut self, inner: Ty) -> Ty {
+        if self.type_defs.contains_key("Option") {
+            Ty::Named("Option".to_string(), vec![inner])
+        } else {
+            let mut fields = BTreeMap::new();
+            fields.insert("Some".to_string(), inner);
+            fields.insert("None".to_string(), Ty::Unit);
+            let tail = Some(self.fresh_field_row_var());
+            Ty::Variant(FieldRow::from_fields(fields, tail))
+        }
+    }
+
+    /// Nominal `Result a e` when declared in scope (standard prelude), falling back
+    /// to a structural variant only for bare prelude-less compiler unit tests.
+    fn result_ty(&mut self, ok: Ty, err: Ty) -> Ty {
+        if self.type_defs.contains_key("Result") {
+            Ty::Named("Result".to_string(), vec![ok, err])
+        } else {
+            let mut fields = BTreeMap::new();
+            fields.insert("Ok".to_string(), ok);
+            fields.insert("Err".to_string(), err);
+            let tail = Some(self.fresh_field_row_var());
+            Ty::Variant(FieldRow::from_fields(fields, tail))
+        }
+    }
+}

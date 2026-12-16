@@ -1,0 +1,322 @@
+//! Single declarative registry for all built-in Vaporized VM primitives.
+//!
+//! Every built-in primitive's enum variant, canonical kebab-case name, curried
+//! arity, and visibility tier is declared once in [`define_builtins!`], keeping
+//! compiler resolution, `.kkb` bytecode serialization, VM dispatch, and LSP
+//! completions strictly synchronized.
+
+/// Visibility tier of a built-in VM primitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinVisibility {
+    /// Ordinary public built-in primitive callable from user KikkoScript code
+    /// and surfaced in `kk lsp` / `inspect` completions.
+    Public,
+    /// Compiler-accessible internal helper resolved by name during lowering
+    /// (such as `__map-get-in` / `__map-assoc-in`), omitted from public LSP
+    /// completion lists.
+    CompilerInternal,
+    /// Compiler-lowered internal primitive accepted during `.kkb` bytecode
+    /// decoding (`__smart-match`), not directly resolvable by source identifier.
+    BytecodeInternal,
+    /// Runtime-only VM helper constructed inside capability records (`restart` /
+    /// `try-restart`), never resolvable by name or bytecode string.
+    VmInternal,
+}
+
+/// Static metadata entry for a built-in primitive in [`Builtin::ALL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinSpec {
+    pub builtin: Builtin,
+    pub name: &'static str,
+    pub arity: usize,
+    pub visibility: BuiltinVisibility,
+}
+
+macro_rules! define_builtins {
+    (
+        $(
+            $(#[$meta:meta])*
+            $variant:ident => ($name:literal, $arity:literal, $vis:ident)
+        ),* $(,)?
+    ) => {
+        /// Built-in Vaporized pure VM primitives (first-class callable values).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum Builtin {
+            $(
+                $(#[$meta])*
+                $variant,
+            )*
+        }
+
+        impl Builtin {
+            /// Exhaustive table of every built-in primitive and its metadata.
+            pub const ALL: &'static [BuiltinSpec] = &[
+                $(
+                    BuiltinSpec {
+                        builtin: Builtin::$variant,
+                        name: $name,
+                        arity: $arity,
+                        visibility: BuiltinVisibility::$vis,
+                    },
+                )*
+            ];
+
+            /// Resolves a KikkoScript kebab-case primitive name to its [`Builtin`] ID.
+            pub fn from_name(name: &str) -> Option<Builtin> {
+                match name {
+                    $(
+                        $name if matches!(
+                            BuiltinVisibility::$vis,
+                            BuiltinVisibility::Public | BuiltinVisibility::CompilerInternal
+                        ) => Some(Builtin::$variant),
+                    )*
+                    _ => None,
+                }
+            }
+
+            /// Resolves both public and compiler-lowered internal VM primitive names
+            /// during `.kkb` bytecode decoding (including `__smart-match`).
+            pub fn from_bytecode_name(name: &str) -> Option<Builtin> {
+                match name {
+                    $(
+                        $name if matches!(
+                            BuiltinVisibility::$vis,
+                            BuiltinVisibility::Public
+                                | BuiltinVisibility::CompilerInternal
+                                | BuiltinVisibility::BytecodeInternal
+                        ) => Some(Builtin::$variant),
+                    )*
+                    _ => None,
+                }
+            }
+
+            /// Canonical kebab-case KikkoScript name of this built-in primitive.
+            #[inline]
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Builtin::$variant => $name,)*
+                }
+            }
+
+            /// Number of curried arguments expected by this [`Builtin`].
+            #[inline]
+            pub const fn arity(self) -> usize {
+                match self {
+                    $(Builtin::$variant => $arity,)*
+                }
+            }
+
+            /// Visibility tier of this [`Builtin`].
+            #[inline]
+            pub const fn visibility(self) -> BuiltinVisibility {
+                match self {
+                    $(Builtin::$variant => BuiltinVisibility::$vis,)*
+                }
+            }
+
+            /// Iterates over every user-facing public built-in primitive.
+            pub fn public_specs() -> impl Iterator<Item = &'static BuiltinSpec> {
+                Self::ALL
+                    .iter()
+                    .filter(|s| s.visibility == BuiltinVisibility::Public)
+            }
+        }
+    };
+}
+
+define_builtins! {
+    // Immutable Map primitives (Copy-on-Write / Vaporized in-place via `Arc::make_mut`)
+    MapEmpty => ("map-empty", 1, Public),
+    MapFrom => ("map-from", 1, Public),
+    MapGet => ("map-get", 2, Public),
+    MapGetIn => ("__map-get-in", 2, CompilerInternal),
+    MapAssoc => ("map-assoc", 3, Public),
+    MapAssocIn => ("__map-assoc-in", 3, CompilerInternal),
+    MapDissoc => ("map-dissoc", 2, Public),
+    MapMerge => ("map-merge", 2, Public),
+    MapHas => ("map-has", 2, Public),
+    MapCount => ("map-count", 1, Public),
+    MapKeys => ("map-keys", 1, Public),
+    MapVals => ("map-vals", 1, Public),
+    MapEntries => ("map-entries", 1, Public),
+    // Immutable Set primitives (Copy-on-Write / Vaporized in-place via `Arc::make_mut`)
+    SetEmpty => ("set-empty", 1, Public),
+    SetFrom => ("set-from", 1, Public),
+    SetConj => ("set-conj", 2, Public),
+    SetDisj => ("set-disj", 2, Public),
+    SetHas => ("set-has", 2, Public),
+    SetCount => ("set-count", 1, Public),
+    SetUnion => ("set-union", 2, Public),
+    SetIntersect => ("set-intersect", 2, Public),
+    SetDiff => ("set-diff", 2, Public),
+    SetToList => ("set-to-list", 1, Public),
+    // Pure UTF-8 String & formatting primitives
+    StrLen => ("str-len", 1, Public),
+    StrSplit => ("str-split", 2, Public),
+    StrJoin => ("str-join", 2, Public),
+    StrTrim => ("str-trim", 1, Public),
+    StrContains => ("str-contains", 2, Public),
+    StrStartsWith => ("str-starts-with", 2, Public),
+    StrEndsWith => ("str-ends-with", 2, Public),
+    StrCompare => ("str-compare", 2, Public),
+    StrReplace => ("str-replace", 3, Public),
+    StrUpper => ("str-upper", 1, Public),
+    StrLower => ("str-lower", 1, Public),
+    StrChars => ("str-chars", 1, Public),
+    StrBytes => ("str-bytes", 1, Public),
+    StrScalars => ("str-scalars", 1, Public),
+    StrGraphemes => ("str-graphemes", 1, Public),
+    StrSlice => ("str-slice", 3, Public),
+    ToString => ("to-string", 1, Public),
+    // Core math, numeric conversion & bitwise primitives
+    Abs => ("abs", 1, Public),
+    Min => ("min", 2, Public),
+    Max => ("max", 2, Public),
+    Clamp => ("clamp", 3, Public),
+    Floor => ("floor", 1, Public),
+    Ceil => ("ceil", 1, Public),
+    Round => ("round", 1, Public),
+    Sqrt => ("sqrt", 1, Public),
+    Exp => ("exp", 1, Public),
+    Ln => ("ln", 1, Public),
+    Sin => ("sin", 1, Public),
+    Cos => ("cos", 1, Public),
+    Tan => ("tan", 1, Public),
+    IntToFloat => ("int-to-float", 1, Public),
+    FloatToInt => ("float-to-int", 1, Public),
+    ParseInt => ("parse-int", 1, Public),
+    ParseFloat => ("parse-float", 1, Public),
+    BitAnd => ("bit-and", 2, Public),
+    BitOr => ("bit-or", 2, Public),
+    BitXor => ("bit-xor", 2, Public),
+    BitNot => ("bit-not", 1, Public),
+    BitShl => ("bit-shl", 2, Public),
+    BitShr => ("bit-shr", 2, Public),
+    // Record/Map interoperability
+    RecordKeys => ("record-keys", 1, Public),
+    RecordHas => ("record-has", 2, Public),
+    RecordToMap => ("record-to-map", 1, Public),
+    // Exact 128-bit rational helpers (`Rat`; decimal literals use `0.1`, constructor `rat n d`)
+    RatNew => ("rat", 2, Public),
+    RatFromInt => ("rat-from-int", 1, Public),
+    RatNum => ("rat-num", 1, Public),
+    RatDen => ("rat-den", 1, Public),
+    RatToFloat => ("rat-to-float", 1, Public),
+    // Immutable byte buffers (`Bytes`)
+    BytesEmpty => ("bytes-empty", 1, Public),
+    BytesFromList => ("bytes-from-list", 1, Public),
+    BytesToList => ("bytes-to-list", 1, Public),
+    BytesFromStr => ("bytes-from-str", 1, Public),
+    BytesToStr => ("bytes-to-str", 1, Public),
+    BytesLen => ("bytes-len", 1, Public),
+    BytesGet => ("bytes-get", 2, Public),
+    BytesSet => ("bytes-set", 3, Public),
+    BytesPush => ("bytes-push", 2, Public),
+    BytesSlice => ("bytes-slice", 3, Public),
+    BytesXor => ("bytes-xor", 2, Public),
+    BytesToHex => ("bytes-to-hex", 1, Public),
+    BytesFromHex => ("bytes-from-hex", 1, Public),
+    BytesReadU32Be => ("bytes-read-u32-be", 2, Public),
+    BytesWriteU32Be => ("bytes-write-u32-be", 1, Public),
+    BytesReadU64Be => ("bytes-read-u64-be", 2, Public),
+    BytesWriteU64Be => ("bytes-write-u64-be", 1, Public),
+    // Pure-Rust FIPS 180-4 SHA-256 over raw `Bytes`
+    Sha256Bytes => ("sha256-bytes", 1, Public),
+    Sha256Hex => ("sha256-hex", 1, Public),
+    // Dense contiguous f64 arrays (`F64Array`)
+    F64Zeros => ("f64-zeros", 1, Public),
+    F64FromList => ("f64-from-list", 1, Public),
+    F64ToList => ("f64-to-list", 1, Public),
+    F64Len => ("f64-len", 1, Public),
+    F64Get => ("f64-get", 2, Public),
+    F64Set => ("f64-set", 3, Public),
+    F64Push => ("f64-push", 2, Public),
+    F64Slice => ("f64-slice", 3, Public),
+    F64Sum => ("f64-sum", 1, Public),
+    F64Dot => ("f64-dot", 2, Public),
+    F64Add => ("f64-add", 2, Public),
+    F64Scale => ("f64-scale", 2, Public),
+    // O(N) Vaporized list reversal and O(1) list length
+    ListReverse => ("list-reverse", 1, Public),
+    ListLen => ("list-len", 1, Public),
+    // RFC 8259 native no_std JSON parser and serializer
+    JsonParse => ("json-parse", 1, Public),
+    JsonParseExact => ("json-parse-exact", 1, Public),
+    JsonStringify => ("json-stringify", 1, Public),
+    JsonStringifyPretty => ("json-stringify-pretty", 1, Public),
+    // Wrapping unsigned 64-bit (`u64`) arithmetic & bit rotation over `Int` bit patterns
+    U64Add => ("u64-add", 2, Public),
+    U64Sub => ("u64-sub", 2, Public),
+    U64Mul => ("u64-mul", 2, Public),
+    U64Div => ("u64-div", 2, Public),
+    U64Rem => ("u64-rem", 2, Public),
+    U64Lt => ("u64-lt", 2, Public),
+    U64Le => ("u64-le", 2, Public),
+    U64Shr => ("u64-shr", 2, Public),
+    U64Rotl => ("u64-rotl", 2, Public),
+    U64Rotr => ("u64-rotr", 2, Public),
+    U64ToString => ("u64-to-string", 1, Public),
+    // Raku-style regex & composable grammar builtins
+    RegexMatch => ("regex-match", 2, Public),
+    RegexFindAll => ("regex-find-all", 2, Public),
+    RegexReplace => ("regex-replace", 3, Public),
+    GrammarParse => ("grammar-parse", 3, Public),
+    GrammarParseTree => ("grammar-parse-tree", 3, Public),
+    GrammarParseResult => ("grammar-parse-result", 3, Public),
+    GrammarParseSpans => ("grammar-parse-spans", 3, Public),
+    GrammarParseOpts => ("grammar-parse-opts", 4, Public),
+    GrammarParseSpansOpts => ("grammar-parse-spans-opts", 4, Public),
+    GrammarTrace => ("grammar-trace", 3, Public),
+    // O(1) UTF-8-boundary-safe byte-offset string slicing (pairs with `Span-Node`)
+    StrByteSlice => ("str-byte-slice", 3, Public),
+    // Complete UTF-8 / UAX #29 grapheme / UAX #11 display-width / Unicode helpers
+    StrByteLen => ("str-byte-len", 1, Public),
+    StrGraphemeLen => ("str-grapheme-len", 1, Public),
+    StrGraphemeAt => ("str-grapheme-at", 2, Public),
+    StrGraphemeSlice => ("str-grapheme-slice", 3, Public),
+    StrDisplayWidth => ("str-display-width", 1, Public),
+    StrIndexOf => ("str-index-of", 2, Public),
+    StrTrimStart => ("str-trim-start", 1, Public),
+    StrTrimEnd => ("str-trim-end", 1, Public),
+    StrCodepoints => ("str-codepoints", 1, Public),
+    StrFromCodepoints => ("str-from-codepoints", 1, Public),
+    StrFoldCase => ("str-fold-case", 1, Public),
+    StrScrubAnsi => ("str-scrub-ansi", 1, Public),
+    StrRepeat => ("str-repeat", 2, Public),
+    StrWords => ("str-words", 1, Public),
+    IntToHex => ("int-to-hex", 1, Public),
+    ParseIntRadix => ("parse-int-radix", 2, Public),
+    /// Strict single-pass concatenation of a list of UTF-8 strings (`[String] -> String`).
+    StrConcat => ("str-concat", 1, Public),
+    /// Internal target for typed smartmatch (`lhs ~~ rhs`).
+    SmartMatch => ("__smart-match", 1, BytecodeInternal),
+    // Static Leijen Scoped Labels multi-mixin record merge (`{ ..a, ..b, k: v }`)
+    RecordMerge => ("record-merge", 2, Public),
+    // Runtime type predicates (enabling flow-sensitive occurrence typing)
+    IsUnit => ("is-unit", 1, Public),
+    IsInt => ("is-int", 1, Public),
+    IsFloat => ("is-float", 1, Public),
+    IsRat => ("is-rat", 1, Public),
+    IsBool => ("is-bool", 1, Public),
+    IsString => ("is-string", 1, Public),
+    IsList => ("is-list", 1, Public),
+    IsRecord => ("is-record", 1, Public),
+    IsMap => ("is-map", 1, Public),
+    IsSet => ("is-set", 1, Public),
+    IsBytes => ("is-bytes", 1, Public),
+    IsFloatArray => ("is-f64-array", 1, Public),
+    IsRegex => ("is-regex", 1, Public),
+    IsKeyword => ("is-keyword", 1, Public),
+    /// Returns the local name of a `:keyword` atom as a `String`
+    /// (`keyword-name :host` -> `"host"`, `keyword-name :db/host` -> `"host"`).
+    KeywordName => ("keyword-name", 1, Public),
+    /// Returns the optional namespace prefix of a `:keyword` atom as `Option String`
+    /// (`keyword-ns :db/host` -> `Some "db"`, `keyword-ns :host` -> `None`).
+    KeywordNs => ("keyword-ns", 1, Public),
+    /// Internal curried helper backing `err.restart :name payload` on
+    /// handler capability records (pre-bound with invoker handle).
+    InvokeRestart => ("restart", 3, VmInternal),
+    /// Internal curried helper backing `err.try-restart :name payload fallback` on
+    /// handler capability records (pre-bound with invoker + restart checker).
+    TryRestart => ("try-restart", 5, VmInternal),
+}

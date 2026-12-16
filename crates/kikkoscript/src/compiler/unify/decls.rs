@@ -107,42 +107,28 @@ impl Unifier {
                     effect: eff_row,
                 })
             }
-            TypeExpr::Named(name, args) if name == "Rat" && args.is_empty() => Ok(Ty::Rat),
-            TypeExpr::Named(name, args) if name == "Keyword" && args.is_empty() => Ok(Ty::Keyword),
-            TypeExpr::Named(name, args) if name == "Bytes" && args.is_empty() => Ok(Ty::Bytes),
-            TypeExpr::Named(name, args) if name == "F64Array" && args.is_empty() => {
-                Ok(Ty::FloatArray)
-            }
-            TypeExpr::Named(name, args) if name == "Regex" && args.is_empty() => Ok(Ty::Regex),
-            TypeExpr::Named(name, args) if name == "UserData" && args.is_empty() => {
-                Ok(Ty::Named(String::from("UserData"), Vec::new()))
-            }
-            TypeExpr::Named(name, args) if name == "Map" => {
-                if args.len() != 2 {
+            TypeExpr::Named(name, args)
+                if crate::common::ty::builtin_type_arity(name).is_some() =>
+            {
+                let expected = crate::common::ty::builtin_type_arity(name).unwrap_or(0);
+                if args.len() != expected {
                     return Err(Syntax::error(
                         &format!(
-                            "Built-in type `Map` expects 2 type arguments (`Map k v`), found {}",
+                            "Built-in type `{}` expects {} type argument(s), found {}",
+                            name,
+                            expected,
                             args.len()
                         ),
                         &te.span,
                     ));
                 }
-                let k = self.resolve_type_expr(&args[0])?;
-                let v = self.resolve_type_expr(&args[1])?;
-                Ok(Ty::Map(Box::new(k), Box::new(v)))
-            }
-            TypeExpr::Named(name, args) if name == "Set" => {
-                if args.len() != 1 {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Built-in type `Set` expects 1 type argument (`Set a`), found {}",
-                            args.len()
-                        ),
-                        &te.span,
-                    ));
+                let mut resolved = Vec::with_capacity(args.len());
+                for a in args {
+                    resolved.push(self.resolve_type_expr(a)?);
                 }
-                let e = self.resolve_type_expr(&args[0])?;
-                Ok(Ty::Set(Box::new(e)))
+                crate::common::ty::builtin_type_from_name(name, resolved).ok_or_else(|| {
+                    Syntax::error(&format!("Unknown built-in type `{}`", name), &te.span)
+                })
             }
             TypeExpr::Named(name, args) => {
                 let def = self.type_defs.get(name).cloned().ok_or_else(|| {
@@ -542,10 +528,7 @@ impl Unifier {
         td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if matches!(
-            td.name.as_str(),
-            "Int" | "Float" | "Rat" | "Bool" | "String" | "Keyword" | "Bytes" | "F64Array" | "Regex" | "UserData" | "Map" | "Set"
-        ) {
+        if crate::common::ty::is_reserved_builtin_type_name(&td.name) {
             return Err(Syntax::error(
                 &format!("Cannot redefine built-in primitive type `{}`", td.name),
                 span,

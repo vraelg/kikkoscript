@@ -1,0 +1,560 @@
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
+use super::{
+    ast::{describe_expected_atom, Anchor, BuiltinClass, RegexFlags, RegexProgram, RxNode},
+    types::{format_found_at, line_col_at, ParseError, RegexRuntimeError, SpanNode, TraceEvent},
+    unicode::{eq_char, is_word_char, is_ws_char, push_unicode_casefold},
+};
+
+mod engine;
+mod ltm;
+mod quant;
+
+pub const DEFAULT_MAX_RULE_DEPTH: usize = 96;
+
+/// O(1) Copy backtrack checkpoint into `Matcher`'s flat trails (24 bytes, zero heap allocs).
+#[derive(Debug, Clone, Copy)]
+pub(self) struct Mark {
+    cap_len: usize,
+    pos_len: usize,
+    child_len: usize,
+    pub(super) cap_start_override: Option<usize>,
+    pub(super) cap_end_override: Option<usize>,
+}
+
+/// Control-flow signal returned by matcher operations so `::` and `:::` cut
+/// cleanly across sequences, alternations, quantifiers, and subrules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MatchSignal {
+    Matched(usize),
+    Fail,
+    CutAlt,
+    CutRule,
+}
+
+/// Hard ceiling on cumulative CPS recursion frames inside `Matcher` so neither
+/// flat `Seq`s nor nested compound quantifiers can ever overflow the Rust stack
+/// (even on 2 MiB unoptimized debug thread stacks).
+const MAX_CPS_DEPTH: usize = 128;
+
+/// Declarative prefix score for Raku S05 Longest-Token Matching (`|`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LtmScore {
+    decl_len: usize,
+    lit_prefix: usize,
+    still_lit: bool,
+    /// `true` once probing hits a procedural barrier (`::`, `:::`, lazy quant,
+    /// `||`, or a backtracking sub-construct) so outer `Seq` probing stops here.
+    terminated: bool,
+}
+
+impl LtmScore {
+    const fn zero() -> Self {
+        LtmScore {
+            decl_len: 0,
+            lit_prefix: 0,
+            still_lit: true,
+            terminated: false,
+        }
+    }
+
+    fn key(self) -> (usize, usize) {
+        (self.decl_len, self.lit_prefix)
+    }
+}
+
+
+pub(super) struct Matcher<'a> {
+    pub(super) input: &'a str,
+    pub(super) grammar: &'a BTreeMap<String, Arc<RegexProgram>>,
+    pub(super) flags: RegexFlags,
+    pub(super) step_budget: &'a mut usize,
+    pub(super) max_depth: usize,
+    /// Cumulative CPS call depth guard preventing Rust stack overflow.
+    pub(super) cps_depth: usize,
+    /// Hard byte budget bounding trail, checkpoint, and trace allocations.
+    pub(super) alloc_budget: usize,
+    pub(super) alloc_used: usize,
+    pub(super) record_trace: bool,
+    pub(super) trace: Vec<TraceEvent>,
+    /// Flat zero-copy span trails (rolled back in O(1) via `Mark`).
+    pub(super) cap_trail: Vec<(String, usize, usize)>,
+    pub(super) pos_trail: Vec<(usize, usize)>,
+    pub(super) child_trail: Vec<SpanNode>,
+    /// Optional `<(` / `)>` capture boundary overrides for the active rule.
+    pub(super) cap_start_override: Option<usize>,
+    pub(super) cap_end_override: Option<usize>,
+    /// Active rule parameter stack (for parameterized rules `<val('lambda')>`).
+    pub(super) param_stack: Vec<Vec<String>>,
+    /// Always-on farthest-failure diagnostic tracking.
+    pub(super) current_rule: String,
+    pub(super) furthest_pos: usize,
+    pub(super) furthest_rule: String,
+    pub(super) furthest_expected: Vec<String>,
+    /// Highest committed (`::` / `:::`) failure, taking precedence over non-committed misses.
+    pub(super) committed_fail: Option<(usize, String, Vec<String>)>,
+    /// Non-zero inside negative lookahead (`<!before>` / `<!rule>`) or `<ws>` so
+    /// rejected speculative probes never pollute expected tokens or committed cuts.
+    pub(super) suppress_failures: usize,
+}
+
+impl<'a> Matcher<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        input: &'a str,
+        grammar: &'a BTreeMap<String, Arc<RegexProgram>>,
+        flags: RegexFlags,
+        step_budget: &'a mut usize,
+        max_depth: usize,
+        alloc_budget: usize,
+        record_trace: bool,
+        start_rule: &str,
+    ) -> Self {
+        Matcher {
+            input,
+            grammar,
+            flags,
+            step_budget,
+            max_depth,
+            cps_depth: 0,
+            alloc_budget,
+            alloc_used: 0,
+            record_trace,
+            trace: Vec::new(),
+            cap_trail: Vec::new(),
+            pos_trail: Vec::new(),
+            child_trail: Vec::new(),
+            cap_start_override: None,
+            cap_end_override: None,
+            param_stack: Vec::new(),
+            current_rule: start_rule.to_string(),
+            furthest_pos: 0,
+            furthest_rule: start_rule.to_string(),
+            furthest_expected: Vec::new(),
+            committed_fail: None,
+            suppress_failures: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn charge_alloc(&mut self, bytes: usize) -> Result<(), RegexRuntimeError> {
+        let next = self.alloc_used.saturating_add(bytes);
+        if next > self.alloc_budget {
+            return Err(RegexRuntimeError::OutputLimitExceeded(self.alloc_budget));
+        }
+        self.alloc_used = next;
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn push_cap(&mut self, name: String, start: usize, end: usize) -> Result<(), RegexRuntimeError> {
+        self.charge_alloc(name.len().saturating_add(48))?;
+        self.cap_trail.push((name, start, end));
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn push_pos(&mut self, start: usize, end: usize) -> Result<(), RegexRuntimeError> {
+        self.charge_alloc(24)?;
+        self.pos_trail.push((start, end));
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn push_child(&mut self, node: SpanNode) -> Result<(), RegexRuntimeError> {
+        let est = node
+            .rule
+            .len()
+            .saturating_add(node.captures.len().saturating_mul(48))
+            .saturating_add(128);
+        self.charge_alloc(est)?;
+        self.child_trail.push(node);
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn push_trace(&mut self, ev: TraceEvent) -> Result<(), RegexRuntimeError> {
+        let est = ev
+            .rule
+            .len()
+            .saturating_add(ev.detail.len())
+            .saturating_add(ev.captures.len().saturating_mul(48))
+            .saturating_add(96);
+        self.charge_alloc(est)?;
+        self.trace.push(ev);
+        Ok(())
+    }
+
+    #[inline]
+    fn mark(&self) -> Mark {
+        Mark {
+            cap_len: self.cap_trail.len(),
+            pos_len: self.pos_trail.len(),
+            child_len: self.child_trail.len(),
+            cap_start_override: self.cap_start_override,
+            cap_end_override: self.cap_end_override,
+        }
+    }
+
+    #[inline]
+    fn rewind(&mut self, m: Mark) {
+        self.cap_trail.truncate(m.cap_len);
+        self.pos_trail.truncate(m.pos_len);
+        self.child_trail.truncate(m.child_len);
+        self.cap_start_override = m.cap_start_override;
+        self.cap_end_override = m.cap_end_override;
+    }
+
+    #[inline]
+    pub(super) fn effective_match_bounds(&self, start: usize, end: usize) -> (usize, usize) {
+        let s = self.cap_start_override.unwrap_or(start).clamp(start, end);
+        let e = self.cap_end_override.unwrap_or(end).clamp(s, end);
+        (s, e)
+    }
+
+    /// Evaluates a zero-width lookbehind `<?after body>` / `<!after body>` at `pos`
+    /// by checking whether `body` matches any suffix of `&self.input[..pos]`.
+
+    pub(super) fn proto_candidates(&self) -> Vec<String> {
+        let prefix = format!("{}:sym<", self.current_rule);
+        self.grammar
+            .keys()
+            .filter(|k| k.starts_with(&prefix) && k.ends_with('>'))
+            .cloned()
+            .collect()
+    }
+
+    #[inline]
+    pub(super) fn current_param(&self, index: usize) -> Option<&str> {
+        self.param_stack
+            .last()
+            .and_then(|frame| frame.get(index))
+            .map(String::as_str)
+    }
+
+    #[inline]
+    pub(super) fn tick(&mut self) -> Result<(), RegexRuntimeError> {
+        if *self.step_budget == 0 {
+            return Err(RegexRuntimeError::StepBudgetExceeded);
+        }
+        *self.step_budget -= 1;
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn note_failure(&mut self, pos: usize, node: &RxNode) {
+        if self.suppress_failures > 0 || pos < self.furthest_pos {
+            return;
+        }
+        let Some(desc) = describe_expected_atom(node) else {
+            return;
+        };
+        if pos > self.furthest_pos {
+            self.furthest_pos = pos;
+            self.furthest_rule.clone_from(&self.current_rule);
+            self.furthest_expected.clear();
+            self.furthest_expected.push(desc);
+        } else if self.furthest_expected.len() < 12 && !self.furthest_expected.contains(&desc) {
+            self.furthest_expected.push(desc);
+        }
+    }
+
+    pub(super) fn note_failure_desc(&mut self, pos: usize, desc: String) {
+        if self.suppress_failures > 0 || pos < self.furthest_pos {
+            return;
+        }
+        if pos > self.furthest_pos {
+            self.furthest_pos = pos;
+            self.furthest_rule.clone_from(&self.current_rule);
+            self.furthest_expected.clear();
+            self.furthest_expected.push(desc);
+        } else if self.furthest_expected.len() < 12 && !self.furthest_expected.contains(&desc) {
+            self.furthest_expected.push(desc);
+        }
+    }
+
+    pub(super) fn record_committed_cand(&mut self, pos: usize, rule: String, expected: Vec<String>) {
+        if self.suppress_failures > 0 {
+            return;
+        }
+        let cand = (pos, rule, expected);
+        match &self.committed_fail {
+            None => self.committed_fail = Some(cand),
+            Some((prev_pos, _, _)) if cand.0 >= *prev_pos => self.committed_fail = Some(cand),
+            _ => {}
+        }
+    }
+
+    pub(super) fn build_parse_error(&self, start_rule: &str) -> ParseError {
+        let (offset, rule, expected, committed) = if let Some((p, r, exp)) = &self.committed_fail {
+            (*p, r.clone(), exp.clone(), true)
+        } else {
+            let r = if self.furthest_rule.is_empty() {
+                start_rule.to_string()
+            } else {
+                self.furthest_rule.clone()
+            };
+            (self.furthest_pos, r, self.furthest_expected.clone(), false)
+        };
+        let (line, col) = line_col_at(self.input, offset);
+        let found = format_found_at(self.input, offset);
+        let message = if expected.is_empty() {
+            format!(
+                "Parse failed in <{}> at line {}:{} (found {})",
+                rule, line, col, found
+            )
+        } else {
+            format!(
+                "Expected {} in <{}> at line {}:{} (found {})",
+                expected.join(" or "),
+                rule,
+                line,
+                col,
+                found
+            )
+        };
+        ParseError {
+            kind: "Parse-Error",
+            offset,
+            line,
+            col,
+            rule,
+            expected,
+            found,
+            committed,
+            message,
+        }
+    }
+
+    pub(super) fn current_trace_captures(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (k, s, e) in &self.cap_trail {
+            out.insert(k.clone(), self.input[*s..*e].to_string());
+        }
+        out
+    }
+
+    pub(super) fn match_top(
+        &mut self,
+        node: &RxNode,
+        pos: usize,
+    ) -> Result<MatchSignal, RegexRuntimeError> {
+        self.match_node(node, pos, 0)
+    }
+
+
+
+    #[inline]
+    pub(super) fn match_literal(&mut self, lit: &str, pos: usize) -> Result<Option<usize>, RegexRuntimeError> {
+        let rest = &self.input[pos..];
+        if !self.flags.ignore_case {
+            if rest.len() < lit.len() {
+                return Ok(None);
+            }
+            let rb = rest.as_bytes();
+            let lb = lit.as_bytes();
+            let mut i = 0usize;
+            while i < lb.len() {
+                let end = (i + 64).min(lb.len());
+                if i > 0 {
+                    self.tick()?;
+                }
+                if rb[i..end] != lb[i..end] {
+                    return Ok(None);
+                }
+                i = end;
+            }
+            Ok(Some(pos + lit.len()))
+        } else if self.flags.ascii {
+            let mut r_chars = rest.chars();
+            let mut consumed = 0usize;
+            let mut checked = 0usize;
+            for lc in lit.chars() {
+                checked += 1;
+                if checked & 63 == 0 {
+                    self.tick()?;
+                }
+                let Some(rc) = r_chars.next() else {
+                    return Ok(None);
+                };
+                if !eq_char(rc, lc, true, true) {
+                    return Ok(None);
+                }
+                consumed += rc.len_utf8();
+            }
+            Ok(Some(pos + consumed))
+        } else {
+            // Full Unicode multi-scalar case folding (`ß` <-> `ss`, `ﬁ` <-> `fi`, etc.).
+            let mut folded_lit = String::with_capacity(lit.len());
+            for lc in lit.chars() {
+                push_unicode_casefold(lc, &mut folded_lit);
+            }
+            let target = folded_lit.as_str();
+            if target.is_empty() {
+                return Ok(Some(pos));
+            }
+            let mut matched = 0usize;
+            let mut consumed = 0usize;
+            let mut checked = 0usize;
+            let mut ch_buf = String::with_capacity(8);
+            for rc in rest.chars() {
+                checked += 1;
+                if checked & 63 == 0 {
+                    self.tick()?;
+                }
+                ch_buf.clear();
+                push_unicode_casefold(rc, &mut ch_buf);
+                let rem = &target[matched..];
+                if !rem.starts_with(ch_buf.as_str()) {
+                    return Ok(None);
+                }
+                matched += ch_buf.len();
+                consumed += rc.len_utf8();
+                if matched == target.len() {
+                    return Ok(Some(pos + consumed));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    pub(super) fn check_anchor(&self, anchor: Anchor, pos: usize) -> bool {
+        match anchor {
+            Anchor::StartOfString => pos == 0,
+            Anchor::EndOfString => pos == self.input.len(),
+            Anchor::StartOfLine => pos == 0 || self.input.as_bytes()[pos - 1] == b'\n',
+            Anchor::EndOfLine => pos == self.input.len() || self.input.as_bytes()[pos] == b'\n',
+            Anchor::WordBoundary => {
+                let before = self.input[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                let after = self.input[pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                before != after
+            }
+            Anchor::NonWordBoundary => {
+                let before = self.input[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                let after = self.input[pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                before == after
+            }
+            Anchor::LeftWordBoundary => {
+                let before = self.input[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                let after = self.input[pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                !before && after
+            }
+            Anchor::RightWordBoundary => {
+                let before = self.input[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                let after = self.input[pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| is_word_char(c, self.flags.ascii));
+                before && !after
+            }
+        }
+    }
+
+    pub(super) fn match_default_ws(&mut self, pos: usize) -> Result<Option<usize>, RegexRuntimeError> {
+        let input = self.input;
+        let ascii = self.flags.ascii;
+        let before_word = input[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_word_char(c, ascii));
+        let after_word = input[pos..]
+            .chars()
+            .next()
+            .is_some_and(|c| is_word_char(c, ascii));
+        // Raku `<ws>`: fails between two adjacent word characters without whitespace;
+        // otherwise consumes `\s*`.
+        if before_word && after_word {
+            return Ok(None);
+        }
+        let mut cur = pos;
+        let mut scanned = 0usize;
+        for ch in input[cur..].chars() {
+            if is_ws_char(ch, ascii) {
+                cur += ch.len_utf8();
+                scanned += 1;
+                if scanned & 63 == 0 {
+                    self.tick()?;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(Some(cur))
+    }
+
+    pub(super) fn match_builtin(
+        &mut self,
+        cls: BuiltinClass,
+        pos: usize,
+    ) -> Result<Option<usize>, RegexRuntimeError> {
+        let input = self.input;
+        let ascii = self.flags.ascii;
+        match cls {
+            BuiltinClass::Ws => self.match_default_ws(pos),
+            BuiltinClass::Ident => {
+                let mut chars = input[pos..].chars();
+                let Some(first) = chars.next() else {
+                    return Ok(None);
+                };
+                let valid_first = if ascii {
+                    first.is_ascii_alphabetic() || first == '_'
+                } else {
+                    first.is_alphabetic() || first == '_'
+                };
+                if !valid_first {
+                    return Ok(None);
+                }
+                let mut cur = pos + first.len_utf8();
+                let mut scanned = 1usize;
+                for ch in chars {
+                    if is_word_char(ch, ascii) {
+                        cur += ch.len_utf8();
+                        scanned += 1;
+                        if scanned & 63 == 0 {
+                            self.tick()?;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Ok(Some(cur))
+            }
+            other => {
+                let Some(ch) = input[pos..].chars().next() else {
+                    return Ok(None);
+                };
+                if other.matches_char(ch, self.flags.ignore_case, ascii) {
+                    Ok(Some(pos + ch.len_utf8()))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,514 @@
+use crate::{
+    common::{
+        data::{Builtin, Data},
+        span::Span,
+    },
+    compat::*,
+    vm::trace::Trace,
+};
+
+use super::helpers::{expect_int, expect_str_ref, expect_tuple2, expect_tuple3, type_err};
+use crate::vm::fiber::Fiber;
+
+impl Fiber {
+    pub(super) fn call_builtin_strings(
+        &mut self,
+        builtin: Builtin,
+        arg: Data,
+        span: &Span,
+    ) -> Result<Data, Trace> {
+        match builtin {
+            Builtin::StrLen => {
+                let s = expect_str_ref(span, &arg, "str-len")?;
+                self.charge_work_steps(s.len())?;
+                Ok(Data::Integer(s.chars().count() as i64))
+            }
+            Builtin::StrSplit => {
+                let (delim_data, s_data) = expect_tuple2(span, arg, "str-split")?;
+                let delim = expect_str_ref(span, &delim_data, "str-split")?;
+                let s = expect_str_ref(span, &s_data, "str-split")?;
+                self.charge_work_steps(s.len())?;
+                let count = if delim.is_empty() {
+                    s.chars().count()
+                } else {
+                    s.matches(delim).count() + 1
+                };
+                self.charge_bytes(
+                    s.len()
+                        .saturating_add(count.saturating_mul(core::mem::size_of::<Data>())),
+                )?;
+                let parts: Vec<Data> = if delim.is_empty() {
+                    s.chars().map(|c| Data::string(c.to_string())).collect()
+                } else {
+                    s.split(delim)
+                        .map(|part| Data::string(part))
+                        .collect()
+                };
+                Ok(Data::list(parts))
+            }
+            Builtin::StrJoin => {
+                let (sep_data, list_data) = expect_tuple2(span, arg, "str-join")?;
+                let sep = expect_str_ref(span, &sep_data, "str-join")?;
+                let items = match list_data {
+                    Data::List(items) => items,
+                    other => {
+                        return Err(type_err(span, &format!(
+                            "`str-join` expects a List of Strings, found '{}'",
+                            other.format_preview(256)
+                        )))
+                    }
+                };
+                let mut parts = Vec::with_capacity(items.len());
+                let mut total_bytes: usize = 0;
+                for item in items.iter() {
+                    match item {
+                        Data::String(s) => {
+                            total_bytes = total_bytes.saturating_add(s.len());
+                            parts.push(s.as_str());
+                        }
+                        other => {
+                            return Err(type_err(span, &format!(
+                                "`str-join` expects a List of Strings, found element '{}'",
+                                other.format_preview(256)
+                            )))
+                        }
+                    }
+                }
+                if parts.len() > 1 {
+                    total_bytes =
+                        total_bytes.saturating_add(sep.len().saturating_mul(parts.len() - 1));
+                }
+                self.charge_work_steps(total_bytes)?;
+                self.charge_bytes(total_bytes)?;
+                Ok(Data::string(parts.join(sep)))
+            }
+            Builtin::StrTrim => {
+                let s = expect_str_ref(span, &arg, "str-trim")?;
+                let trimmed = s.trim();
+                self.charge_work_steps(s.len())?;
+                self.charge_bytes(trimmed.len())?;
+                Ok(Data::string(trimmed))
+            }
+            Builtin::StrContains => {
+                let (sub_data, s_data) = expect_tuple2(span, arg, "str-contains")?;
+                let sub = expect_str_ref(span, &sub_data, "str-contains")?;
+                let s = expect_str_ref(span, &s_data, "str-contains")?;
+                self.charge_work_steps(s.len())?;
+                Ok(Data::Boolean(s.contains(sub)))
+            }
+            Builtin::StrCompare => {
+                let (a_data, b_data) = expect_tuple2(span, arg, "str-compare")?;
+                let a = expect_str_ref(span, &a_data, "str-compare")?;
+                let b = expect_str_ref(span, &b_data, "str-compare")?;
+                self.charge_work_steps(a.len().min(b.len()))?;
+                let ord = match a.cmp(b) {
+                    core::cmp::Ordering::Less => -1,
+                    core::cmp::Ordering::Equal => 0,
+                    core::cmp::Ordering::Greater => 1,
+                };
+                Ok(Data::Integer(ord))
+            }
+            Builtin::StrStartsWith => {
+                let (pre_data, s_data) = expect_tuple2(span, arg, "str-starts-with")?;
+                let pre = expect_str_ref(span, &pre_data, "str-starts-with")?;
+                let s = expect_str_ref(span, &s_data, "str-starts-with")?;
+                Ok(Data::Boolean(s.starts_with(pre)))
+            }
+            Builtin::StrEndsWith => {
+                let (suf_data, s_data) = expect_tuple2(span, arg, "str-ends-with")?;
+                let suf = expect_str_ref(span, &suf_data, "str-ends-with")?;
+                let s = expect_str_ref(span, &s_data, "str-ends-with")?;
+                Ok(Data::Boolean(s.ends_with(suf)))
+            }
+            Builtin::StrReplace => {
+                let (from_data, to_data, s_data) = expect_tuple3(span, arg, "str-replace")?;
+                let from = expect_str_ref(span, &from_data, "str-replace")?;
+                let to = expect_str_ref(span, &to_data, "str-replace")?;
+                let s = expect_str_ref(span, &s_data, "str-replace")?;
+                self.charge_work_steps(s.len())?;
+                let matches = if from.is_empty() {
+                    s.chars().count().saturating_add(1)
+                } else {
+                    s.matches(from).count()
+                };
+                let out_bytes = s
+                    .len()
+                    .saturating_sub(matches.saturating_mul(from.len()))
+                    .saturating_add(matches.saturating_mul(to.len()));
+                self.charge_work_steps(out_bytes)?;
+                self.charge_bytes(out_bytes)?;
+                Ok(Data::string(s.replace(from, to)))
+            }
+            Builtin::StrUpper => {
+                let s = expect_str_ref(span, &arg, "str-upper")?;
+                self.charge_work_steps(s.len())?;
+                self.charge_bytes(s.len())?;
+                Ok(Data::string(s.to_uppercase()))
+            }
+            Builtin::StrLower => {
+                let s = expect_str_ref(span, &arg, "str-lower")?;
+                self.charge_work_steps(s.len())?;
+                self.charge_bytes(s.len())?;
+                Ok(Data::string(s.to_lowercase()))
+            }
+            Builtin::StrChars | Builtin::StrScalars => {
+                let name = if builtin == Builtin::StrChars {
+                    "str-chars"
+                } else {
+                    "str-scalars"
+                };
+                let s = expect_str_ref(span, &arg, name)?;
+                self.charge_work_steps(s.len())?;
+                let n = s.chars().count();
+                self.charge_bytes(s.len().saturating_add(n.saturating_mul(core::mem::size_of::<Data>())))?;
+                let chars: Vec<Data> = s.chars().map(|c| Data::string(c.to_string())).collect();
+                Ok(Data::list(chars))
+            }
+            Builtin::StrBytes => {
+                let s = expect_str_ref(span, &arg, "str-bytes")?;
+                self.charge_work_steps(s.len())?;
+                self.charge_bytes(s.len().saturating_mul(core::mem::size_of::<Data>()))?;
+                let bytes: Vec<Data> = s.bytes().map(|b| Data::Integer(b as i64)).collect();
+                Ok(Data::list(bytes))
+            }
+            Builtin::StrGraphemes => {
+                let s = expect_str_ref(span, &arg, "str-graphemes")?;
+                self.charge_work_steps(s.len())?;
+                // Pre-charge input bytes before running UAX #29 segmentation.
+                self.charge_bytes(s.len())?;
+                let clusters = super::super::grapheme::split_graphemes(s);
+                self.charge_bytes(clusters.len().saturating_mul(core::mem::size_of::<Data>()))?;
+                Ok(Data::list(clusters.into_iter().map(Data::string).collect()))
+            }
+            Builtin::StrSlice => {
+                let (start_data, end_data, s_data) = expect_tuple3(span, arg, "str-slice")?;
+                let start = expect_int(span, start_data, "str-slice")?;
+                let end = expect_int(span, end_data, "str-slice")?;
+                let s = expect_str_ref(span, &s_data, "str-slice")?;
+                self.charge_work_steps(s.len())?;
+                let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
+                let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
+                if lo >= hi {
+                    Ok(Data::string(""))
+                } else {
+                    // Single pass over char_indices to locate exact [lo..hi) byte offsets.
+                    let mut byte_lo = s.len();
+                    let mut byte_hi = s.len();
+                    let mut found_lo = false;
+                    for (ci, (bi, _)) in s.char_indices().enumerate() {
+                        if ci == lo {
+                            byte_lo = bi;
+                            found_lo = true;
+                        }
+                        if ci == hi {
+                            byte_hi = bi;
+                            break;
+                        }
+                    }
+                    if !found_lo || byte_lo >= byte_hi {
+                        Ok(Data::string(""))
+                    } else {
+                        let slice = &s[byte_lo..byte_hi];
+                        self.charge_bytes(slice.len())?;
+                        Ok(Data::string(slice))
+                    }
+                }
+            }
+            Builtin::StrByteSlice => {
+                let (start_data, end_data, s_data) = expect_tuple3(span, arg, "str-byte-slice")?;
+                let start = expect_int(span, start_data, "str-byte-slice")?;
+                let end = expect_int(span, end_data, "str-byte-slice")?;
+                let s = expect_str_ref(span, &s_data, "str-byte-slice")?;
+                let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX).min(s.len());
+                let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX).min(s.len());
+                if lo >= hi || !s.is_char_boundary(lo) || !s.is_char_boundary(hi) {
+                    Ok(Data::string(""))
+                } else {
+                    let slice = &s[lo..hi];
+                    self.charge_bytes(slice.len())?;
+                    Ok(Data::string(slice))
+                }
+            }
+            Builtin::StrByteLen => {
+                let s = expect_str_ref(span, &arg, "str-byte-len")?;
+                Ok(Data::Integer(s.len() as i64))
+            }
+            Builtin::StrGraphemeLen => {
+                let s = expect_str_ref(span, &arg, "str-grapheme-len")?;
+                self.charge_work_steps(s.len())?;
+                Ok(Data::Integer(super::super::grapheme::grapheme_len(s) as i64))
+            }
+            Builtin::StrGraphemeAt => {
+                let (idx_data, s_data) = expect_tuple2(span, arg, "str-grapheme-at")?;
+                let idx = expect_int(span, idx_data, "str-grapheme-at")?;
+                let s = expect_str_ref(span, &s_data, "str-grapheme-at")?;
+                self.charge_work_steps(s.len())?;
+                if idx < 0 {
+                    Ok(Data::label("None", Data::Unit))
+                } else {
+                    match super::super::grapheme::grapheme_at(s, idx as usize) {
+                        Some(g) => {
+                            self.charge_bytes(g.len())?;
+                            Ok(Data::label("Some", Data::string(g)))
+                        }
+                        None => Ok(Data::label("None", Data::Unit)),
+                    }
+                }
+            }
+            Builtin::StrGraphemeSlice => {
+                let (start_data, end_data, s_data) = expect_tuple3(span, arg, "str-grapheme-slice")?;
+                let start = expect_int(span, start_data, "str-grapheme-slice")?;
+                let end = expect_int(span, end_data, "str-grapheme-slice")?;
+                let s = expect_str_ref(span, &s_data, "str-grapheme-slice")?;
+                self.charge_work_steps(s.len())?;
+                let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
+                let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
+                let slice = super::super::grapheme::grapheme_slice(s, lo, hi);
+                self.charge_bytes(slice.len())?;
+                Ok(Data::string(slice))
+            }
+            Builtin::StrDisplayWidth => {
+                let s = expect_str_ref(span, &arg, "str-display-width")?;
+                self.charge_work_steps(s.len())?;
+                Ok(Data::Integer(super::super::grapheme::display_width(s) as i64))
+            }
+            Builtin::StrIndexOf => {
+                let (needle_data, hay_data) = expect_tuple2(span, arg, "str-index-of")?;
+                let needle = expect_str_ref(span, &needle_data, "str-index-of")?;
+                let hay = expect_str_ref(span, &hay_data, "str-index-of")?;
+                self.charge_work_steps(hay.len())?;
+                match hay.find(needle) {
+                    Some(byte_idx) => {
+                        let scalar_idx = hay[..byte_idx].chars().count() as i64;
+                        Ok(Data::label("Some", Data::Integer(scalar_idx)))
+                    }
+                    None => Ok(Data::label("None", Data::Unit)),
+                }
+            }
+            Builtin::StrTrimStart => {
+                let s = expect_str_ref(span, &arg, "str-trim-start")?;
+                let trimmed = s.trim_start();
+                self.charge_work_steps(s.len())?;
+                self.charge_bytes(trimmed.len())?;
+                Ok(Data::string(trimmed))
+            }
+            Builtin::StrTrimEnd => {
+                let s = expect_str_ref(span, &arg, "str-trim-end")?;
+                let trimmed = s.trim_end();
+                self.charge_work_steps(s.len())?;
+                self.charge_bytes(trimmed.len())?;
+                Ok(Data::string(trimmed))
+            }
+            Builtin::StrCodepoints => {
+                let s = expect_str_ref(span, &arg, "str-codepoints")?;
+                self.charge_work_steps(s.len())?;
+                let n = s.chars().count();
+                self.charge_bytes(n.saturating_mul(core::mem::size_of::<Data>()))?;
+                let cps: Vec<Data> = s.chars().map(|c| Data::Integer(c as u32 as i64)).collect();
+                Ok(Data::list(cps))
+            }
+            Builtin::StrFromCodepoints => {
+                let items = match arg {
+                    Data::List(items) => items,
+                    other => {
+                        return Err(type_err(span, &format!(
+                            "`str-from-codepoints` expects a List of Ints, found '{}'",
+                            other.format_preview(256)
+                        )))
+                    }
+                };
+                self.charge_work_steps(items.len())?;
+                // Worst-case 4 UTF-8 bytes per scalar value; pre-charge exact needed bytes.
+                let mut total_utf8 = 0usize;
+                for item in items.iter() {
+                    let Data::Integer(n) = item else {
+                        return Err(type_err(span, &format!(
+                            "`str-from-codepoints` expects Int elements, found '{}'",
+                            item.format_preview(256)
+                        )));
+                    };
+                    if *n < 0 || *n > 0x10FFFF {
+                        return Ok(Data::label(
+                            "Err",
+                            Data::string(format!("Invalid Unicode code point: {}", n)),
+                        ));
+                    }
+                    match char::from_u32(*n as u32) {
+                        Some(ch) => total_utf8 = total_utf8.saturating_add(ch.len_utf8()),
+                        None => {
+                            return Ok(Data::label(
+                                "Err",
+                                Data::string(format!("Invalid Unicode surrogate code point: 0x{:X}", n)),
+                            ));
+                        }
+                    }
+                }
+                self.charge_bytes(total_utf8)?;
+                let mut out = String::with_capacity(total_utf8);
+                for item in items.iter() {
+                    if let Data::Integer(n) = item {
+                        if let Some(ch) = char::from_u32(*n as u32) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                Ok(Data::label("Ok", Data::string(out)))
+            }
+            Builtin::StrFoldCase => {
+                let s = expect_str_ref(span, &arg, "str-fold-case")?;
+                self.charge_work_steps(s.len())?;
+                // Worst-case multi-scalar fold expands up to 3x; pre-charge input size, then delta.
+                self.charge_bytes(s.len())?;
+                let folded = super::super::grapheme::fold_case_unicode(s);
+                if folded.len() > s.len() {
+                    self.charge_bytes(folded.len() - s.len())?;
+                }
+                Ok(Data::string(folded))
+            }
+            Builtin::StrScrubAnsi => {
+                let s = expect_str_ref(span, &arg, "str-scrub-ansi")?;
+                self.charge_work_steps(s.len())?;
+                let clean = super::super::grapheme::scrub_ansi(s);
+                self.charge_bytes(clean.len())?;
+                Ok(Data::string(clean))
+            }
+            Builtin::StrRepeat => {
+                let (count_data, s_data) = expect_tuple2(span, arg, "str-repeat")?;
+                let count = expect_int(span, count_data, "str-repeat")?;
+                let s = expect_str_ref(span, &s_data, "str-repeat")?;
+                if count <= 0 || s.is_empty() {
+                    Ok(Data::string(""))
+                } else {
+                    let count_usize = usize::try_from(count).unwrap_or(usize::MAX);
+                    let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                    let total_bytes = count_usize.checked_mul(s.len());
+                    match total_bytes {
+                        Some(n) if n <= max_bytes => {
+                            self.charge_work_steps(n)?;
+                            self.charge_bytes(n)?;
+                            Ok(Data::string(s.repeat(count_usize)))
+                        }
+                        _ => {
+                            if let Some(limit) = self.memory_budget {
+                                self.charge_bytes(limit.saturating_add(1))?;
+                            }
+                            Err(Trace::error(
+                                "Resource",
+                                &format!(
+                                    "`str-repeat` result size exceeds maximum memory limit ({} bytes)",
+                                    max_bytes
+                                ),
+                                vec![span.clone()],
+                            ))
+                        }
+                    }
+                }
+            }
+            Builtin::StrWords => {
+                let s = expect_str_ref(span, &arg, "str-words")?;
+                self.charge_work_steps(s.len())?;
+                let word_count = s.split_whitespace().count();
+                self.charge_bytes(
+                    s.len()
+                        .saturating_add(word_count.saturating_mul(core::mem::size_of::<Data>())),
+                )?;
+                let words: Vec<Data> = s.split_whitespace().map(Data::string).collect();
+                Ok(Data::list(words))
+            }
+            Builtin::IntToHex => {
+                let n = expect_int(span, arg, "int-to-hex")?;
+                let rendered = if n < 0 {
+                    format!("-{:x}", n.unsigned_abs())
+                } else {
+                    format!("{:x}", n)
+                };
+                self.charge_bytes(rendered.len())?;
+                Ok(Data::string(rendered))
+            }
+            Builtin::ParseIntRadix => {
+                let (radix_data, s_data) = expect_tuple2(span, arg, "parse-int-radix")?;
+                let radix = expect_int(span, radix_data, "parse-int-radix")?;
+                let s = expect_str_ref(span, &s_data, "parse-int-radix")?;
+                if !(2..=36).contains(&radix) {
+                    return Ok(Data::label(
+                        "Err",
+                        Data::string(format!(
+                            "parse-int-radix expects radix between 2 and 36, got {}",
+                            radix
+                        )),
+                    ));
+                }
+                match i64::from_str_radix(s.trim(), radix as u32) {
+                    Ok(n) => Ok(Data::label("Ok", Data::Integer(n))),
+                    Err(e) => Ok(Data::label("Err", Data::string(e.to_string()))),
+                }
+            }
+            Builtin::StrConcat => {
+                let xs = match arg {
+                    Data::List(items) => items,
+                    other => {
+                        return Err(type_err(span, &format!(
+                            "`str-concat` expects a list of strings, found '{}'",
+                            other.kind_name()
+                        )));
+                    }
+                };
+                let slice = xs.as_slice();
+                self.charge_work_steps(slice.len())?;
+                let mut total_bytes: usize = 0;
+                for item in slice {
+                    let Data::String(s) = item else {
+                        return Err(type_err(span, &format!(
+                            "`str-concat` expects string elements, found '{}'",
+                            item.kind_name()
+                        )));
+                    };
+                    total_bytes = total_bytes.checked_add(s.len()).ok_or_else(|| {
+                        Trace::error(
+                            "Resource",
+                            "`str-concat` result length overflow",
+                            vec![span.clone()],
+                        )
+                    })?;
+                }
+                self.charge_work_steps(total_bytes)?;
+                self.charge_bytes(total_bytes)?;
+                let mut out = String::with_capacity(total_bytes);
+                for item in slice {
+                    if let Data::String(s) = item {
+                        out.push_str(s.as_str());
+                    }
+                }
+                Ok(Data::string(out))
+            }
+            Builtin::ToString => match arg {
+                Data::String(s) => Ok(Data::String(s)),
+                other => {
+                    // Format with a hard byte bound BEFORE allocating unbounded
+                    // output so shared DAG bombs cannot OOM the host.
+                    let max_bytes = self.remaining_memory_budget().unwrap_or(16 * 1024 * 1024);
+                    match other.format_bounded(max_bytes) {
+                        Ok(rendered) => {
+                            self.charge_bytes(rendered.len())?;
+                            Ok(Data::string(rendered))
+                        }
+                        Err(_) => {
+                            if let Some(limit) = self.memory_budget {
+                                self.charge_bytes(limit.saturating_add(1))?;
+                            }
+                            Err(Trace::error(
+                                "Resource",
+                                &format!(
+                                    "`to-string` output exceeded maximum formatting limit ({} bytes)",
+                                    max_bytes
+                                ),
+                                vec![span.clone()],
+                            ))
+                        }
+                    }
+                }
+            },
+            _ => unreachable!("non-string builtin routed to strings"),
+        }
+    }
+}

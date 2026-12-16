@@ -149,28 +149,28 @@ pub fn analyze_restart_dispatch_moves(
 fn collect_captured_locals(sst: &Spanned<SST>, captured: &mut HashSet<UniqueSymbol>) {
     match &sst.item {
         SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
-            for sym in sl.scope.nonlocals.items() {
+            for &sym in sl.scope.nonlocals.as_slice() {
                 captured.insert(sym);
             }
         }
         SST::ScopedModule(sm) => {
-            for sym in sm.scope.nonlocals.items() {
+            for &sym in sm.scope.nonlocals.as_slice() {
                 captured.insert(sym);
             }
         }
         SST::ScopedHandle(sh) => {
-            for sym in sh.body_scope.nonlocals.items() {
+            for &sym in sh.body_scope.nonlocals.as_slice() {
                 captured.insert(sym);
             }
-            for sym in sh.dispatch_scope.nonlocals.items() {
+            for &sym in sh.dispatch_scope.nonlocals.as_slice() {
                 captured.insert(sym);
             }
         }
         SST::ScopedRestart(sr) => {
-            for sym in sr.body_scope.nonlocals.items() {
+            for &sym in sr.body_scope.nonlocals.as_slice() {
                 captured.insert(sym);
             }
-            for sym in sr.dispatch_scope.nonlocals.items() {
+            for &sym in sr.dispatch_scope.nonlocals.as_slice() {
                 captured.insert(sym);
             }
         }

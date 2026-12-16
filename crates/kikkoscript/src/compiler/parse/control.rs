@@ -12,7 +12,7 @@ use crate::{
     },
 };
 
-use super::{Parser, Prec};
+use super::{Cursor, Parser, Prec};
 
 /// Splits a `match` / `handle` / `restart` arm line on top-level `|` arm
 /// delimiters while preserving `|` inside inline union type annotations
@@ -51,25 +51,24 @@ impl Parser {
     /// Parses ML-style `if <cond> then <then-expr> [else <else-expr>]`.
     pub(super) fn parse_if(
         &mut self,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let kw_span = trees[*trees_idx].span.clone();
-        *trees_idx += 1; // consume `if`
+        let kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1; // consume `if`
 
-        if *trees_idx >= trees.len()
-            || matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "then" || s == "else")
+        if cur.idx >= cur.trees.len()
+            || matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "then" || s == "else")
         {
             return Err(Syntax::error("Expected a condition after `if`", &kw_span));
         }
 
-        let cond = self.expr(trees, trees_idx, Prec::Or)?;
+        let cond = self.expr(cur, Prec::Or)?;
 
-        if *trees_idx >= trees.len()
-            || !matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "then")
+        if cur.idx >= cur.trees.len()
+            || !matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "then")
         {
-            let err_span = trees
-                .get(*trees_idx)
+            let err_span = cur.trees
+                .get(cur.idx)
                 .map(|t| t.span.clone())
                 .unwrap_or_else(|| cond.span.clone());
             return Err(Syntax::error(
@@ -77,11 +76,11 @@ impl Parser {
                 &err_span,
             ));
         }
-        let then_kw_span = trees[*trees_idx].span.clone();
-        *trees_idx += 1; // consume `then`
+        let then_kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1; // consume `then`
 
-        if *trees_idx >= trees.len()
-            || matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "else")
+        if cur.idx >= cur.trees.len()
+            || matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "else")
         {
             return Err(Syntax::error(
                 "Expected an expression after `then`",
@@ -89,20 +88,20 @@ impl Parser {
             ));
         }
 
-        let then_branch = self.expr(trees, trees_idx, Prec::Or)?;
+        let then_branch = self.expr(cur, Prec::Or)?;
 
-        let (else_branch, end_span) = if *trees_idx < trees.len()
-            && matches!(&trees[*trees_idx].item, TokenTree::Iden(s) if s == "else")
+        let (else_branch, end_span) = if cur.idx < cur.trees.len()
+            && matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "else")
         {
-            let else_kw_span = trees[*trees_idx].span.clone();
-            *trees_idx += 1; // consume `else`
-            if *trees_idx >= trees.len() {
+            let else_kw_span = cur.trees[cur.idx].span.clone();
+            cur.idx += 1; // consume `else`
+            if cur.idx >= cur.trees.len() {
                 return Err(Syntax::error(
                     "Expected an expression after `else`",
                     &else_kw_span,
                 ));
             }
-            let branch = self.expr(trees, trees_idx, Prec::Or)?;
+            let branch = self.expr(cur, Prec::Or)?;
             let span = branch.span.clone();
             (branch, span)
         } else {
@@ -125,25 +124,24 @@ impl Parser {
     /// trailing/inline commas between arms.
     pub(super) fn parse_match(
         &mut self,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let kw_span = trees[*trees_idx].span.clone();
-        *trees_idx += 1; // consume `match`
+        let kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1; // consume `match`
 
-        let scrut_start = *trees_idx;
+        let scrut_start = cur.idx;
         let mut scrut_end = scrut_start;
-        while scrut_end < trees.len() {
-            if matches!(trees[scrut_end].item, TokenTree::Block(_)) {
+        while scrut_end < cur.trees.len() {
+            if matches!(cur.trees[scrut_end].item, TokenTree::Block(_)) {
                 break;
             }
             scrut_end += 1;
         }
-        if scrut_end >= trees.len() {
+        if scrut_end >= cur.trees.len() {
             let err_span = if scrut_end == scrut_start {
                 &kw_span
             } else {
-                &trees[scrut_end - 1].span
+                &cur.trees[scrut_end - 1].span
             };
             return Err(Syntax::error(
                 "Expected a `do ... end` block of match arms",
@@ -155,15 +153,15 @@ impl Parser {
         let scrutinee_opt = if is_point_free {
             None
         } else {
-            Some(self.expr(&trees[scrut_start..scrut_end], &mut 0, Prec::None)?)
+            Some(self.expr(&mut Cursor::new(&cur.trees[scrut_start..scrut_end]), Prec::None)?)
         };
-        let block_tree = &trees[scrut_end];
+        let block_tree = &cur.trees[scrut_end];
         let block_span = block_tree.span.clone();
         let lines = match &block_tree.item {
             TokenTree::Block(lines) => lines,
             _ => unreachable!(),
         };
-        *trees_idx = scrut_end + 1;
+        cur.idx = scrut_end + 1;
 
         let mut arms = Vec::new();
         for line in lines {
@@ -210,10 +208,10 @@ impl Parser {
                             &slice[arrow_idx].span,
                         ));
                     }
-                    let pat_ast = self.expr(&slice[..if_idx], &mut 0, Prec::None)?;
+                    let pat_ast = self.expr(&mut Cursor::new(&slice[..if_idx]), Prec::None)?;
                     let pattern = self.ast_to_pattern(pat_ast)?;
-                    let guard = self.expr(&slice[if_idx + 1..arrow_idx], &mut 0, Prec::None)?;
-                    let body = self.expr(&slice[arrow_idx + 1..], &mut 0, Prec::None)?;
+                    let guard = self.expr(&mut Cursor::new(&slice[if_idx + 1..arrow_idx]), Prec::None)?;
+                    let body = self.expr(&mut Cursor::new(&slice[arrow_idx + 1..]), Prec::None)?;
                     arms.push(MatchArm {
                         pattern,
                         guard: Some(guard),
@@ -222,7 +220,7 @@ impl Parser {
                     continue;
                 }
 
-                let arm_ast = self.expr(slice, &mut 0, Prec::None)?;
+                let arm_ast = self.expr(&mut Cursor::new(slice), Prec::None)?;
                 let arm_span = arm_ast.span.clone();
                 match arm_ast.item {
                     AST::Lambda(Lambda { arg, body }) => {
@@ -288,13 +286,12 @@ impl Parser {
     /// desugaring directly to `__thunk -> handle (__thunk ()) with [k] do | ... end`.
     pub(super) fn parse_handler(
         &mut self,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let kw_span = trees[*trees_idx].span.clone();
-        *trees_idx += 1; // consume `handler`
+        let kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1; // consume `handler`
 
-        let (cap_binding, arms, block_span) = self.parse_with_cap_and_handle_arms(trees, trees_idx, &kw_span, "handler")?;
+        let (cap_binding, arms, block_span) = self.parse_with_cap_and_handle_arms(cur, &kw_span, "handler")?;
         let full_span = Span::combine(&kw_span, &block_span);
         let thunk_sym = self.intern_symbol("__handler_thunk");
         let thunk_pat = Spanned::new(Pattern::Symbol(thunk_sym), kw_span.clone());
@@ -342,8 +339,7 @@ impl Parser {
     /// handler arms for `handle ... with [k] { ... }` and `handler [k] { ... }`.
     fn parse_with_cap_and_handle_arms(
         &mut self,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
         head_span: &Span,
         form_name: &str,
     ) -> Result<
@@ -354,7 +350,7 @@ impl Parser {
         ),
         Syntax,
     > {
-        if *trees_idx >= trees.len() {
+        if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 &format!(
                     "Expected a `{{ ... }}` handler block (or `k {{ ... }}`) in `{}`",
@@ -364,7 +360,7 @@ impl Parser {
             ));
         }
 
-        let cap_binding = if let TokenTree::Iden(cap_name) = &trees[*trees_idx].item {
+        let cap_binding = if let TokenTree::Iden(cap_name) = &cur.trees[cur.idx].item {
             if ResIden::try_new(cap_name).is_some()
                 || matches!(
                     cap_name.as_str(),
@@ -376,20 +372,20 @@ impl Parser {
                         "Cannot use keyword `{}` as handler capability name (e.g. `with k {{ ... }}`)",
                         cap_name
                     ),
-                    &trees[*trees_idx].span,
+                    &cur.trees[cur.idx].span,
                 ));
             }
-            let cap_span = trees[*trees_idx].span.clone();
+            let cap_span = cur.trees[cur.idx].span.clone();
             let cap_sym = self.intern_symbol(cap_name);
-            *trees_idx += 1;
+            cur.idx += 1;
             Some(Spanned::new(cap_sym, cap_span))
         } else {
             None
         };
 
-        if *trees_idx >= trees.len() || !matches!(trees[*trees_idx].item, TokenTree::Block(_)) {
-            let err_span = trees
-                .get(*trees_idx)
+        if cur.idx >= cur.trees.len() || !matches!(cur.trees[cur.idx].item, TokenTree::Block(_)) {
+            let err_span = cur.trees
+                .get(cur.idx)
                 .map(|t| t.span.clone())
                 .unwrap_or_else(|| head_span.clone());
             return Err(Syntax::error(
@@ -401,13 +397,13 @@ impl Parser {
             ));
         }
 
-        let block_tree = &trees[*trees_idx];
+        let block_tree = &cur.trees[cur.idx];
         let block_span = block_tree.span.clone();
         let lines = match &block_tree.item {
             TokenTree::Block(lines) => lines,
             _ => unreachable!(),
         };
-        *trees_idx += 1;
+        cur.idx += 1;
 
         let arms = self.parse_handle_arms(lines, &block_span)?;
         Ok((cap_binding, arms, block_span))
@@ -468,7 +464,7 @@ impl Parser {
                             &lhs[if_idx].span,
                         ));
                     }
-                    let g = self.expr(&lhs[if_idx + 1..], &mut 0, Prec::None)?;
+                    let g = self.expr(&mut Cursor::new(&lhs[if_idx + 1..]), Prec::None)?;
                     (&lhs[..if_idx], Some(g))
                 } else {
                     (lhs, None)
@@ -515,7 +511,7 @@ impl Parser {
                         let pattern = if pat_start >= head_slice.len() {
                             Spanned::new(Pattern::Wildcard, eff.span.clone())
                         } else {
-                            let pat_ast = self.expr(&head_slice[pat_start..], &mut 0, Prec::None)?;
+                            let pat_ast = self.expr(&mut Cursor::new(&head_slice[pat_start..]), Prec::None)?;
                             self.ast_to_pattern(pat_ast)?
                         };
                         (HandleArmKind::Effect(eff), pattern)
@@ -531,7 +527,7 @@ impl Parser {
                     }
                 };
 
-                let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
+                let arm_body = self.expr(&mut Cursor::new(rhs), Prec::None)?;
                 arms.push(HandleArm {
                     kind,
                     pattern,
@@ -554,22 +550,21 @@ impl Parser {
     /// Parses `handle <expr> with [k] { | <arm> [if <guard>] -> <body> }`.
     pub(super) fn parse_handle(
         &mut self,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let kw_span = trees[*trees_idx].span.clone();
-        *trees_idx += 1;
+        let kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1;
 
-        let body_start = *trees_idx;
-        if body_start >= trees.len() {
+        let body_start = cur.idx;
+        if body_start >= cur.trees.len() {
             return Err(Syntax::error(
                 "Expected an expression and `with [k] { ... }` handler block after `handle`",
                 &kw_span,
             ));
         }
 
-        let Some(with_idx) = Self::find_matching_with(trees, body_start) else {
-            let err_span = trees
+        let Some(with_idx) = Self::find_matching_with(cur.trees, body_start) else {
+            let err_span = cur.trees
                 .get(body_start)
                 .map(|t| t.span.clone())
                 .unwrap_or_else(|| kw_span.clone());
@@ -581,27 +576,27 @@ impl Parser {
         if with_idx == body_start {
             return Err(Syntax::error(
                 "Expected an expression between `handle` and `with`",
-                &trees[with_idx].span,
+                &cur.trees[with_idx].span,
             ));
         }
 
         let body = if with_idx == body_start + 1
-            && matches!(trees[body_start].item, TokenTree::Block(_))
+            && matches!(cur.trees[body_start].item, TokenTree::Block(_))
         {
-            let lines = match &trees[body_start].item {
+            let lines = match &cur.trees[body_start].item {
                 TokenTree::Block(lines) => lines,
                 _ => unreachable!(),
             };
-            self.parse_block(lines, &trees[body_start].span)?
+            self.parse_block(lines, &cur.trees[body_start].span)?
         } else {
-            self.expr(&trees[body_start..with_idx], &mut 0, Prec::None)?
+            self.expr(&mut Cursor::new(&cur.trees[body_start..with_idx]), Prec::None)?
         };
 
-        let with_span = trees[with_idx].span.clone();
-        *trees_idx = with_idx + 1; // consume `with`
+        let with_span = cur.trees[with_idx].span.clone();
+        cur.idx = with_idx + 1; // consume `with`
 
         let (cap_binding, arms, block_span) =
-            self.parse_with_cap_and_handle_arms(trees, trees_idx, &with_span, "handle")?;
+            self.parse_with_cap_and_handle_arms(cur, &with_span, "handle")?;
 
         Ok(Spanned::new(
             AST::Base(Base::Handle {
@@ -628,12 +623,12 @@ impl Parser {
                 let wild = Spanned::new(Pattern::Wildcard, tag_span.clone());
                 return Ok(Spanned::new(Pattern::Tuple(vec![tag_pat, wild]), tag_span));
             }
-            let mut idx = 0;
-            let payload_ast = self.expr(&pat_slice[1..], &mut idx, Prec::None)?;
-            if idx < pat_slice.len() - 1 {
+            let mut pat_cur = Cursor::new(&pat_slice[1..]);
+            let payload_ast = self.expr(&mut pat_cur, Prec::None)?;
+            if !pat_cur.is_eof() {
                 return Err(Syntax::error(
                     "Unexpected trailing token in condition pattern",
-                    &pat_slice[1 + idx].span,
+                    &pat_slice[1 + pat_cur.idx].span,
                 ));
             }
             let payload_pat = self.ast_to_pattern(payload_ast)?;
@@ -643,34 +638,33 @@ impl Parser {
                 full_span,
             ));
         }
-        let pat_ast = self.expr(pat_slice, &mut 0, Prec::None)?;
+        let pat_ast = self.expr(&mut Cursor::new(pat_slice), Prec::None)?;
         self.ast_to_pattern(pat_ast)
     }
 
     /// Parses `raise :tag [payload]` / `raise <expr>` or `warn :tag [payload]` / `warn <expr>`.
     pub(super) fn parse_raise(
         &mut self,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
         is_warning: bool,
     ) -> Result<Spanned<AST>, Syntax> {
-        let kw_span = trees[*trees_idx].span.clone();
-        *trees_idx += 1;
-        if *trees_idx >= trees.len() {
+        let kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1;
+        if cur.idx >= cur.trees.len() {
             let kw = if is_warning { "warn" } else { "raise" };
             return Err(Syntax::error(
                 &format!("Expected a condition expression after `{}`", kw),
                 &kw_span,
             ));
         }
-        let expr = if let TokenTree::Lit(Lit::Keyword(tag)) = &trees[*trees_idx].item {
-            let tag_span = trees[*trees_idx].span.clone();
+        let expr = if let TokenTree::Lit(Lit::Keyword(tag)) = &cur.trees[cur.idx].item {
+            let tag_span = cur.trees[cur.idx].span.clone();
             let tag_ast = Spanned::new(
                 AST::Base(Base::Lit(Lit::Keyword(tag.clone()))),
                 tag_span.clone(),
             );
-            *trees_idx += 1;
-            let has_payload = trees.get(*trees_idx).is_some_and(|next| match &next.item {
+            cur.idx += 1;
+            let has_payload = cur.trees.get(cur.idx).is_some_and(|next| match &next.item {
                 TokenTree::Lit(_)
                 | TokenTree::Label(_)
                 | TokenTree::Form(_)
@@ -684,7 +678,7 @@ impl Parser {
                 TokenTree::Op(op) => op == "-" || op == ".",
             });
             if has_payload {
-                let payload = self.expr(trees, trees_idx, Prec::Lambda)?;
+                let payload = self.expr(cur, Prec::Lambda)?;
                 let tuple_span = Span::combine(&tag_span, &payload.span);
                 Spanned::new(AST::Base(Base::Tuple(vec![tag_ast, payload])), tuple_span)
             } else {
@@ -692,7 +686,7 @@ impl Parser {
                 Spanned::new(AST::Base(Base::Tuple(vec![tag_ast, unit])), tag_span)
             }
         } else {
-            self.expr(trees, trees_idx, Prec::Lambda)?
+            self.expr(cur, Prec::Lambda)?
         };
         let span = Span::combine(&kw_span, &expr.span);
         let node = if is_warning {
@@ -706,18 +700,17 @@ impl Parser {
     /// Parses `defer <cleanup-expr>`.
     pub(super) fn parse_defer(
         &mut self,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let kw_span = trees[*trees_idx].span.clone();
-        *trees_idx += 1;
-        if *trees_idx >= trees.len() {
+        let kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1;
+        if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 "Expected a cleanup expression after `defer` (e.g. `defer (Close h)` or `defer { ... }`)",
                 &kw_span,
             ));
         }
-        let expr = self.expr(trees, trees_idx, Prec::None)?;
+        let expr = self.expr(cur, Prec::None)?;
         let span = Span::combine(&kw_span, &expr.span);
         Ok(Spanned::new(AST::Base(Base::Defer(Box::new(expr))), span))
     }
@@ -832,8 +825,10 @@ impl Parser {
                 })
             }
             "on-raise" | "on-warn" => {
+                let mut line_cur = Cursor::at(line, idx);
                 let (cap_binding, block_lines, block_span) =
-                    self.parse_phaser_cap_and_block(line, &mut idx, &kw_span, kw_name)?;
+                    self.parse_phaser_cap_and_block(&mut line_cur, &kw_span, kw_name)?;
+                idx = line_cur.idx;
                 if idx < line.len() {
                     return Err(Syntax::error(
                         &format!(
@@ -854,8 +849,10 @@ impl Parser {
                 })
             }
             "on-effect" => {
+                let mut line_cur = Cursor::at(line, idx);
                 let (cap_binding, block_lines, block_span) =
-                    self.parse_phaser_cap_and_block(line, &mut idx, &kw_span, kw_name)?;
+                    self.parse_phaser_cap_and_block(&mut line_cur, &kw_span, kw_name)?;
+                idx = line_cur.idx;
                 if idx < line.len() {
                     return Err(Syntax::error(
                         "Place the protected body on the lines following `on-effect { ... }`",
@@ -876,8 +873,7 @@ impl Parser {
 
     fn parse_phaser_cap_and_block<'a>(
         &mut self,
-        trees: &'a [Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'a>,
         head_span: &Span,
         form_name: &str,
     ) -> Result<
@@ -888,7 +884,7 @@ impl Parser {
         ),
         Syntax,
     > {
-        if *trees_idx >= trees.len() {
+        if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 &format!(
                     "Expected a `{{ ... }}` handler block (or `err {{ ... }}`) after `{}`",
@@ -898,7 +894,7 @@ impl Parser {
             ));
         }
 
-        let cap_binding = if let TokenTree::Iden(cap_name) = &trees[*trees_idx].item {
+        let cap_binding = if let TokenTree::Iden(cap_name) = &cur.trees[cur.idx].item {
             if ResIden::try_new(cap_name).is_some()
                 || matches!(
                     cap_name.as_str(),
@@ -910,20 +906,20 @@ impl Parser {
                         "Cannot use keyword `{}` as handler capability name (e.g. `{} err {{ ... }}`)",
                         cap_name, form_name
                     ),
-                    &trees[*trees_idx].span,
+                    &cur.trees[cur.idx].span,
                 ));
             }
-            let cap_span = trees[*trees_idx].span.clone();
+            let cap_span = cur.trees[cur.idx].span.clone();
             let cap_sym = self.intern_symbol(cap_name);
-            *trees_idx += 1;
+            cur.idx += 1;
             Some(Spanned::new(cap_sym, cap_span))
         } else {
             None
         };
 
-        if *trees_idx >= trees.len() || !matches!(trees[*trees_idx].item, TokenTree::Block(_)) {
-            let err_span = trees
-                .get(*trees_idx)
+        if cur.idx >= cur.trees.len() || !matches!(cur.trees[cur.idx].item, TokenTree::Block(_)) {
+            let err_span = cur.trees
+                .get(cur.idx)
                 .map(|t| t.span.clone())
                 .unwrap_or_else(|| head_span.clone());
             return Err(Syntax::error(
@@ -935,12 +931,12 @@ impl Parser {
             ));
         }
 
-        let block_span = trees[*trees_idx].span.clone();
-        let lines = match &trees[*trees_idx].item {
+        let block_span = cur.trees[cur.idx].span.clone();
+        let lines = match &cur.trees[cur.idx].item {
             TokenTree::Block(lines) => lines.as_slice(),
             _ => unreachable!(),
         };
-        *trees_idx += 1;
+        cur.idx += 1;
         Ok((cap_binding, lines, block_span))
     }
 
@@ -1005,7 +1001,7 @@ impl Parser {
                             &lhs[if_idx].span,
                         ));
                     }
-                    let g = self.expr(&lhs[if_idx + 1..], &mut 0, Prec::None)?;
+                    let g = self.expr(&mut Cursor::new(&lhs[if_idx + 1..]), Prec::None)?;
                     (&lhs[..if_idx], Some(g))
                 } else {
                     (lhs, None)
@@ -1023,7 +1019,7 @@ impl Parser {
 
                 let pattern = self.parse_condition_pattern(pat_slice)?;
 
-                let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
+                let arm_body = self.expr(&mut Cursor::new(rhs), Prec::None)?;
                 arms.push(HandleArm {
                     kind: if is_warn {
                         HandleArmKind::Warn
@@ -1108,11 +1104,11 @@ impl Parser {
                 let pattern = if lhs.len() == 1 {
                     Spanned::new(Pattern::Wildcard, lhs[0].span.clone())
                 } else {
-                    let pat_ast = self.expr(&lhs[1..], &mut 0, Prec::None)?;
+                    let pat_ast = self.expr(&mut Cursor::new(&lhs[1..]), Prec::None)?;
                     self.ast_to_pattern(pat_ast)?
                 };
 
-                let arm_body = self.expr(rhs, &mut 0, Prec::None)?;
+                let arm_body = self.expr(&mut Cursor::new(rhs), Prec::None)?;
                 arms.push(RestartArm {
                     name,
                     pattern,
@@ -1134,22 +1130,21 @@ impl Parser {
     /// Parses `restart <body> with { | <Title-Kebab> [<pattern>] -> <recovery> }`.
     pub(super) fn parse_restart(
         &mut self,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let kw_span = trees[*trees_idx].span.clone();
-        *trees_idx += 1;
+        let kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1;
 
-        let body_start = *trees_idx;
-        if body_start >= trees.len() {
+        let body_start = cur.idx;
+        if body_start >= cur.trees.len() {
             return Err(Syntax::error(
                 "Expected an expression and `with { ... }` restart block after `restart`",
                 &kw_span,
             ));
         }
 
-        let Some(with_idx) = Self::find_matching_with(trees, body_start) else {
-            let err_span = trees
+        let Some(with_idx) = Self::find_matching_with(cur.trees, body_start) else {
+            let err_span = cur.trees
                 .get(body_start)
                 .map(|t| t.span.clone())
                 .unwrap_or_else(|| kw_span.clone());
@@ -1161,43 +1156,43 @@ impl Parser {
         if with_idx == body_start {
             return Err(Syntax::error(
                 "Expected an expression between `restart` and `with`",
-                &trees[with_idx].span,
+                &cur.trees[with_idx].span,
             ));
         }
 
         let body = if with_idx == body_start + 1
-            && matches!(trees[body_start].item, TokenTree::Block(_))
+            && matches!(cur.trees[body_start].item, TokenTree::Block(_))
         {
-            let lines = match &trees[body_start].item {
+            let lines = match &cur.trees[body_start].item {
                 TokenTree::Block(lines) => lines,
                 _ => unreachable!(),
             };
-            self.parse_block(lines, &trees[body_start].span)?
+            self.parse_block(lines, &cur.trees[body_start].span)?
         } else {
-            self.expr(&trees[body_start..with_idx], &mut 0, Prec::None)?
+            self.expr(&mut Cursor::new(&cur.trees[body_start..with_idx]), Prec::None)?
         };
 
         let arms_block_idx = with_idx + 1;
-        if arms_block_idx >= trees.len()
-            || !matches!(trees[arms_block_idx].item, TokenTree::Block(_))
+        if arms_block_idx >= cur.trees.len()
+            || !matches!(cur.trees[arms_block_idx].item, TokenTree::Block(_))
         {
-            let err_span = trees
+            let err_span = cur.trees
                 .get(arms_block_idx)
                 .map(|t| t.span.clone())
-                .unwrap_or_else(|| trees[with_idx].span.clone());
+                .unwrap_or_else(|| cur.trees[with_idx].span.clone());
             return Err(Syntax::error(
                 "Expected a `{ ... }` restart block after `with`",
                 &err_span,
             ));
         }
 
-        let block_tree = &trees[arms_block_idx];
+        let block_tree = &cur.trees[arms_block_idx];
         let block_span = block_tree.span.clone();
         let lines = match &block_tree.item {
             TokenTree::Block(lines) => lines,
             _ => unreachable!(),
         };
-        *trees_idx = arms_block_idx + 1;
+        cur.idx = arms_block_idx + 1;
 
         let arms = self.parse_restart_arms(lines, &block_span, "restart")?;
 

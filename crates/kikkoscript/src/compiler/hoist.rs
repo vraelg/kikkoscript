@@ -82,6 +82,52 @@ pub struct HoistMeta {
     pub next_unique_id: usize,
 }
 
+/// Transient O(1) lexical name index maintained per active scope on [`Hoister`]
+/// (never stored on [`Scope`] or [`SST`], keeping `SST` compact).
+#[derive(Clone, Default)]
+struct ScopeNameIndex {
+    locals_by_name: HashMap<SharedSymbol, Vec<UniqueSymbol>>,
+    nonlocals_by_name: HashMap<SharedSymbol, Vec<UniqueSymbol>>,
+}
+
+impl ScopeNameIndex {
+    fn insert_local(&mut self, shared: SharedSymbol, unique: UniqueSymbol) {
+        self.locals_by_name.entry(shared).or_default().push(unique);
+    }
+
+    fn insert_nonlocal(&mut self, shared: SharedSymbol, unique: UniqueSymbol) {
+        self.nonlocals_by_name.entry(shared).or_default().push(unique);
+    }
+
+    fn remove_nonlocal(&mut self, shared: SharedSymbol, unique: UniqueSymbol) {
+        if let Some(stack) = self.nonlocals_by_name.get_mut(&shared) {
+            stack.retain(|u| *u != unique);
+            if stack.is_empty() {
+                self.nonlocals_by_name.remove(&shared);
+            }
+        }
+    }
+
+    fn lookup_local(&self, scope: &Scope, shared: SharedSymbol) -> Option<UniqueSymbol> {
+        if let Some(unique) = scope.lookup_arm_shadow(shared) {
+            return Some(unique);
+        }
+        self.locals_by_name.get(&shared).and_then(|stack| {
+            stack
+                .iter()
+                .rev()
+                .find(|u| !scope.is_expired_arm_local(**u))
+                .copied()
+        })
+    }
+
+    fn lookup_nonlocal(&self, shared: SharedSymbol) -> Option<UniqueSymbol> {
+        self.nonlocals_by_name
+            .get(&shared)
+            .and_then(|stack| stack.last().copied())
+    }
+}
+
 /// Keeps track of:
 /// 1. Local and nonlocal variables in each scope.
 /// 2. All variables declared.
@@ -90,6 +136,8 @@ pub struct HoistMeta {
 pub struct Hoister {
     /// The unique local symbols in the current scope.
     scopes: Vec<Scope>,
+    /// Transient O(1) per-scope name indices pushed/popped in lockstep with `scopes`.
+    scope_indices: Vec<ScopeNameIndex>,
     /// Maps integers (index in vector) to string
     /// representation of symbol.
     symbol_table: SymbolTable,
@@ -122,6 +170,7 @@ impl Hoister {
         };
         Hoister {
             scopes: vec![Scope::new()],
+            scope_indices: vec![ScopeNameIndex::default()],
             symbol_table: SymbolTable::new(),
             shared_names,
             name_to_shared,
@@ -295,11 +344,7 @@ impl Hoister {
     /// function.
     fn enter_scope(&mut self) {
         self.scopes.push(Scope::new());
-    }
-    /// Enters an existing scope, called when resolving
-    /// variables.
-    fn reenter_scope(&mut self, scope: Scope) {
-        self.scopes.push(scope)
+        self.scope_indices.push(ScopeNameIndex::default());
     }
 
     /// Exits the current scope, returning it.
@@ -308,12 +353,20 @@ impl Hoister {
         if self.scopes.len() == 1 {
             return None;
         }
+        self.scope_indices.pop();
         if let Some(mut scope) = self.scopes.pop() {
-            for local in scope.locals.items() {
-                let name = self.symbol_table.name(&local);
-                if self.unresolved_hoists.get(&name).map(|s| s.item) == Some(local) {
-                    scope.locals.remove(&local);
-                }
+            let to_remove: Vec<UniqueSymbol> = scope
+                .locals
+                .as_slice()
+                .iter()
+                .copied()
+                .filter(|&local| {
+                    let name = self.symbol_table.name(&local);
+                    self.unresolved_hoists.get(&name).map(|s| s.item) == Some(local)
+                })
+                .collect();
+            for local in to_remove {
+                scope.locals.remove(&local);
             }
             Some(scope)
         } else {
@@ -325,12 +378,6 @@ impl Hoister {
     fn local_scope(&mut self) -> &mut Scope {
         let last = self.scopes.len() - 1;
         &mut self.scopes[last]
-    }
-
-    /// Returns the topmost scope immutably.
-    fn borrow_local_scope(&self) -> &Scope {
-        let last = self.scopes.len() - 1;
-        &self.scopes[last]
     }
 
     /// Walks a `CST` to produce an `SST`.
@@ -890,21 +937,12 @@ impl Hoister {
         }
     }
 
-    /// Checks whether `name` is currently bound in `scope` (ignoring expired
-    /// match-arm locals).
-    fn scope_has_symbol(&self, scope: &Scope, name: SharedSymbol) -> bool {
-        if scope.lookup_arm_shadow(name).is_some() {
-            return true;
-        }
-        for local in scope.locals.items().iter().rev() {
-            if scope.is_expired_arm_local(*local) {
-                continue;
-            }
-            if self.symbol_table.name(local) == name {
-                return true;
-            }
-        }
-        false
+    /// Checks whether `name` is currently bound in scope at `depth` (ignoring
+    /// expired match-arm locals) in O(1) time.
+    fn scope_has_symbol_at(&self, depth: usize, name: SharedSymbol) -> bool {
+        self.scope_indices[depth]
+            .lookup_local(&self.scopes[depth], name)
+            .is_some()
     }
 
     /// Resolves the root identifier of a `use` import. Walks lexical scopes
@@ -921,11 +959,11 @@ impl Hoister {
             .get(&crate::compiler::hidden_mod_name(root_name))
             .copied();
         if let Some(hs) = hidden_shared {
-            for scope in self.scopes.iter().rev() {
-                if self.scope_has_symbol(scope, root_shared) {
+            for depth in (0..self.scopes.len()).rev() {
+                if self.scope_has_symbol_at(depth, root_shared) {
                     return self.resolve_symbol(root_shared, span);
                 }
-                if self.scope_has_symbol(scope, hs) {
+                if self.scope_has_symbol_at(depth, hs) {
                     return self.resolve_symbol(hs, span);
                 }
             }
@@ -1248,7 +1286,7 @@ impl Hoister {
         ctx: &ModulePubContext,
     ) -> Result<(Vec<(String, UniqueSymbol)>, Vec<(String, String)>), Syntax> {
         let mut local_by_name: HashMap<String, UniqueSymbol> = HashMap::new();
-        for local in scope.locals.items() {
+        for &local in scope.locals.as_slice() {
             if scope.is_expired_arm_local(local) {
                 continue;
             }
@@ -1331,7 +1369,7 @@ impl Hoister {
             (exp, Some(Box::new(texp)))
         } else {
             let mut exports: Vec<(String, UniqueSymbol)> = Vec::new();
-            for local in scope.locals.items() {
+            for &local in scope.locals.as_slice() {
                 if scope.is_expired_arm_local(local) {
                     continue;
                 }
@@ -1490,85 +1528,77 @@ impl Hoister {
         }))
     }
 
-    // TODO: local_symbol and nonlocal_symbol are so bad, I can't even.
-
-    /// Looks to see whether a name is defined as a local in
-    /// the current scope (checking active `match`-arm shadows first and
-    /// skipping expired bindings from finished sibling arms).
-    fn local_symbol(&self, name: SharedSymbol) -> Option<UniqueSymbol> {
-        let scope = self.borrow_local_scope();
-        if let Some(unique) = scope.lookup_arm_shadow(name) {
-            return Some(unique);
+    /// Binds a non-arm local symbol in the innermost scope and indexes it for
+    /// O(1) lookup by name.
+    fn bind_local_current(&mut self, name: SharedSymbol, unique: UniqueSymbol) {
+        let top = self.scopes.len() - 1;
+        if !self.scopes[top].locals.contains(&unique) {
+            self.scopes[top].locals.push(unique);
+            self.scope_indices[top].insert_local(name, unique);
         }
-        for local in scope.locals.items().iter().rev() {
-            if scope.is_expired_arm_local(*local) {
-                continue;
-            }
-            let local_name = self.symbol_table.name(local);
-            if local_name == name {
-                return Some(*local);
-            }
-        }
-
-        return None;
     }
 
-    /// Looks to see whether a name is used as a nonlocal in
-    /// the current scope.
-    fn nonlocal_symbol(&self, name: SharedSymbol) -> Option<UniqueSymbol> {
-        for nonlocal in self.borrow_local_scope().nonlocals.items().iter() {
-            let nonlocal_name = self.symbol_table.name(nonlocal);
-            if nonlocal_name == name {
-                return Some(*nonlocal);
-            }
-        }
-
-        return None;
+    /// Looks to see whether a name is defined as a local in
+    /// the current scope in O(1) time (checking active `match`-arm shadows
+    /// first and skipping expired bindings from finished sibling arms).
+    fn local_symbol(&self, name: SharedSymbol) -> Option<UniqueSymbol> {
+        let top = self.scopes.len() - 1;
+        self.scope_indices[top].lookup_local(&self.scopes[top], name)
     }
 
     /// Adds a symbol as a captured variable in all scopes.
     /// Used in conjunction with `uncapture_all` to build
     /// hoisting chains.
-    fn capture_all(&mut self, unique_symbol: UniqueSymbol) {
-        for scope in self.scopes.iter_mut() {
-            scope.nonlocals.push(unique_symbol);
+    fn capture_all(&mut self, name: SharedSymbol, unique_symbol: UniqueSymbol) {
+        for (scope, index) in self.scopes.iter_mut().zip(self.scope_indices.iter_mut()) {
+            if !scope.nonlocals.contains(&unique_symbol) {
+                scope.nonlocals.push(unique_symbol);
+                index.insert_nonlocal(name, unique_symbol);
+            }
         }
     }
 
     /// Removes a symbol as a captured variable in all
     /// scopes. This ensures that the hoisting chain
     /// only goes back to the most recent declaration.
-    fn uncapture_all(&mut self, unique_symbol: UniqueSymbol) {
-        for scope in self.scopes.iter_mut() {
-            scope.nonlocals.remove(&unique_symbol);
+    fn uncapture_all(&mut self, name: SharedSymbol, unique_symbol: UniqueSymbol) {
+        for (scope, index) in self.scopes.iter_mut().zip(self.scope_indices.iter_mut()) {
+            if scope.nonlocals.remove(&unique_symbol) {
+                index.remove_nonlocal(name, unique_symbol);
+            }
         }
     }
 
-    /// Tries to resolve a variable lookup:
-    /// 1. If this variable is local or nonlocal to this
-    /// scope, use it. 2. If this variable is defined in
-    /// an enclosing scope, capture it and use it. 3. If
-    /// this variable is not defined, return `None`.
+    /// Tries to resolve a variable lookup in O(depth) time:
+    /// 1. If this variable is local or nonlocal to this scope, use it.
+    /// 2. If this variable is defined in an enclosing scope, capture it in
+    ///    every intermediate scope down to the current scope and use it.
+    /// 3. If this variable is not defined, return `None`.
     fn try_resolve(&mut self, name: SharedSymbol) -> Option<UniqueSymbol> {
-        if let Some(unique_symbol) = self.local_symbol(name) {
+        let top = self.scopes.len() - 1;
+        if let Some(unique_symbol) = self.scope_indices[top].lookup_local(&self.scopes[top], name) {
             return Some(unique_symbol);
         }
-        if let Some(unique_symbol) = self.nonlocal_symbol(name) {
+        if let Some(unique_symbol) = self.scope_indices[top].lookup_nonlocal(name) {
             return Some(unique_symbol);
         }
 
-        if self.scopes.len() > 1 {
-            let scope = self.scopes.pop().unwrap();
-            let resolved = self.try_resolve(name);
-            self.reenter_scope(scope);
-            if let Some(unique_symbol) = resolved {
-                self.local_scope().nonlocals.push(unique_symbol);
+        for depth in (0..top).rev() {
+            if let Some(unique_symbol) = self.scope_indices[depth]
+                .lookup_local(&self.scopes[depth], name)
+                .or_else(|| self.scope_indices[depth].lookup_nonlocal(name))
+            {
+                for inner in (depth + 1)..=top {
+                    if !self.scopes[inner].nonlocals.contains(&unique_symbol) {
+                        self.scopes[inner].nonlocals.push(unique_symbol);
+                        self.scope_indices[inner].insert_nonlocal(name, unique_symbol);
+                    }
+                }
                 return Some(unique_symbol);
             }
         }
 
-        // variable is not defined in this or enclosing scopes
-        return None;
+        None
     }
 
     /// Binds a fresh local variable in the current scope (immutable unless
@@ -1589,12 +1619,12 @@ impl Hoister {
             if let Some(unique_symbol) = self.unresolved_hoists.get(&name) {
                 if self.local_symbol(name).is_none() {
                     let unique_symbol = unique_symbol.item;
-                    self.uncapture_all(unique_symbol);
+                    self.uncapture_all(name, unique_symbol);
                     self.unresolved_hoists.remove(&name);
                     if self.local_scope().is_in_arm() {
                         self.local_scope().bind_arm_local(name, unique_symbol);
                     } else {
-                        self.local_scope().locals.push(unique_symbol);
+                        self.bind_local_current(name, unique_symbol);
                     }
                     if is_mut {
                         self.mutable_symbols.insert(unique_symbol);
@@ -1608,7 +1638,7 @@ impl Hoister {
         if self.local_scope().is_in_arm() {
             self.local_scope().bind_arm_local(name, unique_symbol);
         } else {
-            self.local_scope().locals.push(unique_symbol);
+            self.bind_local_current(name, unique_symbol);
         }
         if is_mut {
             self.mutable_symbols.insert(unique_symbol);
@@ -1623,7 +1653,7 @@ impl Hoister {
         // defined, make sure the current (possibly sibling/nested) closure
         // scope chain captures it too.
         if let Some(unique_symbol) = self.unresolved_hoists.get(&name).map(|u| u.item) {
-            self.capture_all(unique_symbol);
+            self.capture_all(name, unique_symbol);
             return unique_symbol;
         }
 
@@ -1637,12 +1667,12 @@ impl Hoister {
         // if we didn't find it by searching backwards, we mark it
         // as unresolved
         let unique_symbol = self.symbol_table.push(name);
-        self.capture_all(unique_symbol);
+        self.capture_all(name, unique_symbol);
         self.unresolved_hoists
             .insert(name, Spanned::new(unique_symbol, span));
 
         // put it in the local scope so we can check for use before
-        self.local_scope().locals.push(unique_symbol);
+        self.bind_local_current(name, unique_symbol);
         return unique_symbol;
     }
 

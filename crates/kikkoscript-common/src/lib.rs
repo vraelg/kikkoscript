@@ -15,6 +15,7 @@ pub mod alloc_export {
     pub use alloc::{collections::BTreeMap, string::String, vec};
 }
 
+pub mod builtins;
 pub mod bytecode;
 pub mod closure;
 pub mod data;
@@ -33,9 +34,10 @@ pub mod span;
 pub mod sync;
 pub mod ty;
 
+pub use builtins::{Builtin, BuiltinSpec, BuiltinVisibility};
 pub use closure::Closure;
 pub use data::{
-    Builtin, Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle, LabelBox, ListSlice,
+    Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle, LabelBox, ListSlice,
     RecordData, SharedMap, SharedSet, SharedString, SharedTuple, UserDataHandle,
     SMALL_RECORD_LIMIT,
 };

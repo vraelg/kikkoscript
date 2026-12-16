@@ -1,0 +1,1071 @@
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use super::ast::{
+    node_has_internal_backtracking, Anchor, BuiltinClass, CharAtom, CharSet, CompositeCharClass,
+    QuantMode, RegexFlags, RuleArg, RxNode,
+};
+
+// -----------------------------------------------------------------------------
+// Parser
+// -----------------------------------------------------------------------------
+
+const MAX_RX_PARSE_DEPTH: usize = 64;
+
+pub(super) struct RxParser<'a> {
+    pub(super) src: &'a str,
+    pub(super) pos: usize,
+    pub(super) flags: RegexFlags,
+    pub(super) depth: usize,
+    pub(super) sym_literal: Option<&'a str>,
+    pub(super) in_capture_markers: usize,
+}
+
+impl<'a> RxParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    pub(super) fn skip_ws_and_comments(&mut self) -> bool {
+        let start = self.pos;
+        loop {
+            while let Some(c) = self.peek() {
+                if c.is_whitespace() {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if self.peek() == Some('#') {
+                while let Some(c) = self.bump() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        self.pos > start
+    }
+
+    pub(super) fn parse_alt(&mut self, stop: Option<char>) -> Result<RxNode, String> {
+        if self.depth >= MAX_RX_PARSE_DEPTH {
+            return Err("Regex nesting exceeded maximum parser depth".to_string());
+        }
+        self.depth += 1;
+        let res = (|| {
+            // Parse `||` (lowest precedence, ordered) over `|` (longest-match).
+            let mut ordered = vec![self.parse_ltm_alt(stop)?];
+            while self.rest().starts_with("||") {
+                self.pos += 2;
+                ordered.push(self.parse_ltm_alt(stop)?);
+            }
+            if ordered.len() == 1 {
+                Ok(ordered.pop().unwrap())
+            } else {
+                Ok(RxNode::AltOrdered(ordered))
+            }
+        })();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_ltm_alt(&mut self, stop: Option<char>) -> Result<RxNode, String> {
+        let mut branches = vec![self.parse_seq(stop)?];
+        loop {
+            self.skip_ws_and_comments();
+            if self.rest().starts_with('|') && !self.rest().starts_with("||") {
+                self.pos += 1;
+                branches.push(self.parse_seq(stop)?);
+            } else {
+                break;
+            }
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(RxNode::AltLongest(branches))
+        }
+    }
+
+    fn parse_seq(&mut self, stop: Option<char>) -> Result<RxNode, String> {
+        let mut items: Vec<RxNode> = Vec::new();
+        let mut had_leading_ws = self.skip_ws_and_comments();
+
+        loop {
+            let Some(ch) = self.peek() else {
+                break;
+            };
+            if Some(ch) == stop {
+                if ch == ')' && self.in_capture_markers > 0 && self.rest().starts_with(")>") {
+                    // `)>` closes a `<( ... )>` capture marker, not an enclosing `(...)`.
+                } else if ch == '>'
+                    && self.rest().starts_with(">>")
+                    && self.rest()[2..].trim_start().starts_with('>')
+                {
+                    // `>>` is a right word boundary before the closing `>` of `<?before ...>`.
+                } else {
+                    break;
+                }
+            }
+            if ch == '|' {
+                break;
+            }
+            // In `:s` / `:rule` mode, whitespace between items inserts `SigSpace`.
+            if self.flags.sigspace && had_leading_ws && !items.is_empty() {
+                items.push(RxNode::SigSpace);
+            }
+            let atom = self.parse_quantified()?;
+            items.push(atom);
+            had_leading_ws = self.skip_ws_and_comments();
+        }
+
+        // In `:s` / `:rule` mode, trailing whitespace after an atom inside a
+        // rule or group also inserts `SigSpace` (matching Raku `rule` semantics
+        // so `<pair>+` automatically skips inter-item whitespace and comments).
+        if self.flags.sigspace && had_leading_ws && !items.is_empty() {
+            items.push(RxNode::SigSpace);
+        }
+
+        match items.len() {
+            0 => Ok(RxNode::Empty),
+            1 => Ok(items.pop().unwrap()),
+            _ => Ok(RxNode::Seq(items)),
+        }
+    }
+
+    fn parse_quantified(&mut self) -> Result<RxNode, String> {
+        let atom = self.parse_atom()?;
+        if matches!(atom, RxNode::Commit | RxNode::CommitRule) {
+            return Ok(atom);
+        }
+        // Quantifiers attach directly (or after whitespace only for `**`, `%`, `%%`).
+        let saved = self.pos;
+        self.skip_ws_and_comments();
+        let (min, max) = if self.rest().starts_with("**") {
+            self.pos += 2;
+            self.skip_ws_and_comments();
+            self.parse_range_quant()?
+        } else {
+            self.pos = saved;
+            match self.peek() {
+                Some('+') => {
+                    self.bump();
+                    (1, None)
+                }
+                Some('*') => {
+                    self.bump();
+                    (0, None)
+                }
+                Some('?') => {
+                    self.bump();
+                    (0, Some(1))
+                }
+                _ => return Ok(atom),
+            }
+        };
+
+        let mode = match self.peek() {
+            Some('?') => {
+                self.bump();
+                QuantMode::Lazy
+            }
+            // Distinguish postfix ratchet modifier `:` from cut operator `::`.
+            Some(':') if !self.rest().starts_with("::") => {
+                self.bump();
+                QuantMode::Ratchet
+            }
+            _ if self.flags.ratchet => QuantMode::Ratchet,
+            _ => QuantMode::Greedy,
+        };
+
+        // Optional Raku separator `%` or `%%`
+        let sep_saved = self.pos;
+        self.skip_ws_and_comments();
+        let (sep, trailing_sep) = if self.rest().starts_with("%%") {
+            self.pos += 2;
+            self.skip_ws_and_comments();
+            let raw_sep = self.parse_atom()?;
+            let s = if self.flags.sigspace {
+                RxNode::Seq(vec![RxNode::SigSpace, raw_sep, RxNode::SigSpace])
+            } else {
+                raw_sep
+            };
+            (Some(Box::new(s)), true)
+        } else if self.rest().starts_with('%') {
+            self.pos += 1;
+            self.skip_ws_and_comments();
+            let raw_sep = self.parse_atom()?;
+            let s = if self.flags.sigspace {
+                RxNode::Seq(vec![RxNode::SigSpace, raw_sep, RxNode::SigSpace])
+            } else {
+                raw_sep
+            };
+            (Some(Box::new(s)), false)
+        } else {
+            self.pos = sep_saved;
+            (None, false)
+        };
+
+        let body_backtracks = node_has_internal_backtracking(&atom);
+        let sep_backtracks = sep
+            .as_deref()
+            .is_some_and(node_has_internal_backtracking);
+        Ok(RxNode::Quant {
+            body: Box::new(atom),
+            min,
+            max,
+            mode,
+            sep,
+            trailing_sep,
+            body_backtracks,
+            sep_backtracks,
+        })
+    }
+
+    fn parse_range_quant(&mut self) -> Result<(usize, Option<usize>), String> {
+        let min = self.parse_usize()?;
+        self.skip_ws_and_comments();
+        if self.rest().starts_with("..") {
+            self.pos += 2;
+            self.skip_ws_and_comments();
+            if self.peek() == Some('*') {
+                self.bump();
+                Ok((min, None))
+            } else {
+                let max = self.parse_usize()?;
+                if max < min {
+                    return Err(format!("Quantifier range `{}..{}` has max < min", min, max));
+                }
+                Ok((min, Some(max)))
+            }
+        } else {
+            Ok((min, Some(min)))
+        }
+    }
+
+    fn parse_usize(&mut self) -> Result<usize, String> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(format!(
+                "Expected integer count at byte {}",
+                self.pos
+            ));
+        }
+        self.src[start..self.pos]
+            .parse::<usize>()
+            .map_err(|_| "Quantifier count overflow".to_string())
+    }
+
+    fn parse_atom(&mut self) -> Result<RxNode, String> {
+        let Some(ch) = self.peek() else {
+            return Err("Unexpected end of regex".to_string());
+        };
+        match ch {
+            '\'' | '"' => self.parse_quoted_literal(ch),
+            '.' => {
+                self.bump();
+                Ok(RxNode::AnyChar)
+            }
+            ':' => {
+                if self.rest().starts_with(":::") {
+                    self.pos += 3;
+                    Ok(RxNode::CommitRule)
+                } else if self.rest().starts_with("::") {
+                    self.pos += 2;
+                    Ok(RxNode::Commit)
+                } else {
+                    Err("Unexpected `:` in regex (use `::` for alternation cut, `:::` for rule cut, or `':'` for literal)".to_string())
+                }
+            }
+            '^' => {
+                self.bump();
+                if self.peek() == Some('^') {
+                    self.bump();
+                    Ok(RxNode::Anchor(Anchor::StartOfLine))
+                } else {
+                    Ok(RxNode::Anchor(Anchor::StartOfString))
+                }
+            }
+            '$' => {
+                if self.rest().starts_with("$<") {
+                    self.parse_named_capture()
+                } else if self
+                    .rest()
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(|b| b.is_ascii_digit())
+                {
+                    self.bump(); // '$'
+                    let idx = self.parse_usize()?;
+                    Ok(RxNode::ParamRef(idx))
+                } else {
+                    self.bump();
+                    if self.peek() == Some('$') {
+                        self.bump();
+                        Ok(RxNode::Anchor(Anchor::EndOfLine))
+                    } else {
+                        Ok(RxNode::Anchor(Anchor::EndOfString))
+                    }
+                }
+            }
+            '\\' => self.parse_escape_atom(),
+            '[' => {
+                self.bump();
+                let saved_flags = self.flags;
+                let mut group_flags = saved_flags;
+                let mut had_inline_adverb = false;
+                loop {
+                    let save_pos = self.pos;
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(':') && !self.rest().starts_with("::") {
+                        self.bump(); // ':'
+                        let negated = if self.peek() == Some('!') {
+                            self.bump();
+                            true
+                        } else {
+                            false
+                        };
+                        let name_start = self.pos;
+                        while let Some(c) = self.peek() {
+                            if c.is_ascii_alphabetic() {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        let adv = &self.src[name_start..self.pos];
+                        match adv {
+                            "i" | "ignorecase" => group_flags.ignore_case = !negated,
+                            "r" | "ratchet" | "token" => group_flags.ratchet = !negated,
+                            "s" | "sigspace" => group_flags.sigspace = !negated,
+                            "a" | "ascii" => group_flags.ascii = !negated,
+                            "rule" => {
+                                group_flags.ratchet = !negated;
+                                group_flags.sigspace = !negated;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "Unknown inline regex adverb `:{}{}` inside `[...]` group",
+                                    if negated { "!" } else { "" },
+                                    other
+                                ));
+                            }
+                        }
+                        had_inline_adverb = true;
+                    } else {
+                        self.pos = save_pos;
+                        break;
+                    }
+                }
+                self.flags = group_flags;
+                let inner_res = self.parse_alt(Some(']'));
+                self.flags = saved_flags;
+                let inner = inner_res?;
+                if self.bump() != Some(']') {
+                    return Err("Unclosed `[` group in regex".to_string());
+                }
+                if had_inline_adverb && group_flags != saved_flags {
+                    Ok(RxNode::WithFlags {
+                        flags: group_flags,
+                        body: Box::new(inner),
+                    })
+                } else {
+                    Ok(inner)
+                }
+            }
+            '(' => {
+                self.bump();
+                let inner = self.parse_alt(Some(')'))?;
+                if self.bump() != Some(')') {
+                    return Err("Unclosed `(` capture group in regex".to_string());
+                }
+                Ok(RxNode::PosCapture(Box::new(inner)))
+            }
+            ')' if self.in_capture_markers > 0 && self.rest().starts_with(")>") => {
+                self.pos += 2;
+                self.in_capture_markers -= 1;
+                Ok(RxNode::CaptureEnd)
+            }
+            '>' if self.rest().starts_with(">>") => {
+                self.pos += 2;
+                Ok(RxNode::Anchor(Anchor::RightWordBoundary))
+            }
+            '<' if self.rest().starts_with("<<") => {
+                self.pos += 2;
+                Ok(RxNode::Anchor(Anchor::LeftWordBoundary))
+            }
+            '<' => self.parse_angle_assertion(),
+            c if c.is_alphanumeric() || c == '_' => {
+                let mut lit = String::new();
+                while let Some(nc) = self.peek() {
+                    if nc.is_alphanumeric() || nc == '_' {
+                        // Stop before a quantified last character so `ab+` quantifies only `b`.
+                        let next_pos = self.pos + nc.len_utf8();
+                        let next_ch = self.src[next_pos..].chars().next();
+                        if !lit.is_empty() && matches!(next_ch, Some('+' | '*' | '?')) {
+                            break;
+                        }
+                        self.bump();
+                        lit.push(nc);
+                    } else {
+                        break;
+                    }
+                }
+                Ok(RxNode::Literal(lit))
+            }
+            other => Err(format!(
+                "Unexpected character `{}` in regex (quote literal punctuation with `'{}'`)",
+                other, other
+            )),
+        }
+    }
+
+    fn parse_hex_escape(&mut self) -> Result<char, String> {
+        if self.peek() == Some('[') {
+            self.bump(); // '['
+            let start = self.pos;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_hexdigit() {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            let hex = &self.src[start..self.pos];
+            if hex.is_empty() || hex.len() > 6 {
+                return Err(format!("Invalid Unicode hex escape `\\x[{}]`", hex));
+            }
+            if self.bump() != Some(']') {
+                return Err("Expected closing `]` in `\\x[...]` hex escape".to_string());
+            }
+            let code = u32::from_str_radix(hex, 16)
+                .map_err(|_| format!("Invalid hex code point `{}`", hex))?;
+            char::from_u32(code)
+                .ok_or_else(|| format!("Invalid Unicode scalar value `U+{:04X}`", code))
+        } else {
+            let start = self.pos;
+            for _ in 0..2 {
+                match self.bump() {
+                    Some(c) if c.is_ascii_hexdigit() => {}
+                    _ => {
+                        return Err(
+                            "Expected two hex digits after `\\x` (or `\\x[HHHH]` for Unicode)"
+                                .to_string(),
+                        )
+                    }
+                }
+            }
+            let hex = &self.src[start..self.pos];
+            let code = u32::from_str_radix(hex, 16)
+                .map_err(|_| format!("Invalid hex escape `\\x{}`", hex))?;
+            char::from_u32(code).ok_or_else(|| format!("Invalid char `\\x{}`", hex))
+        }
+    }
+
+    fn parse_quoted_string_raw(&mut self, quote: char) -> Result<String, String> {
+        self.bump(); // opening quote
+        let mut out = String::new();
+        while let Some(c) = self.bump() {
+            if c == quote {
+                return Ok(out);
+            }
+            if c == '\\' {
+                let Some(esc) = self.bump() else {
+                    return Err("Unterminated escape inside quoted regex literal".to_string());
+                };
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    'e' => out.push('\x1B'),
+                    'f' => out.push('\x0C'),
+                    'x' => out.push(self.parse_hex_escape()?),
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Err(format!("Unterminated `{}` literal in regex", quote))
+    }
+
+    fn parse_quoted_literal(&mut self, quote: char) -> Result<RxNode, String> {
+        Ok(RxNode::Literal(self.parse_quoted_string_raw(quote)?))
+    }
+
+    fn parse_escape_atom(&mut self) -> Result<RxNode, String> {
+        self.bump(); // '\'
+        let Some(c) = self.bump() else {
+            return Err("Trailing backslash in regex".to_string());
+        };
+        Ok(match c {
+            'd' => RxNode::CharBuiltin(BuiltinClass::Digit),
+            'D' => RxNode::NegBuiltin(BuiltinClass::Digit),
+            'w' => RxNode::CharBuiltin(BuiltinClass::Word),
+            'W' => RxNode::NegBuiltin(BuiltinClass::Word),
+            's' => RxNode::CharBuiltin(BuiltinClass::Space),
+            'S' => RxNode::NegBuiltin(BuiltinClass::Space),
+            'h' => RxNode::CharBuiltin(BuiltinClass::HSpace),
+            'H' => RxNode::NegBuiltin(BuiltinClass::HSpace),
+            'v' => RxNode::CharBuiltin(BuiltinClass::VSpace),
+            'V' => RxNode::NegBuiltin(BuiltinClass::VSpace),
+            'b' => RxNode::Anchor(Anchor::WordBoundary),
+            'B' => RxNode::Anchor(Anchor::NonWordBoundary),
+            'N' => RxNode::NotNewline,
+            'R' => RxNode::LogicalNewline,
+            'n' => RxNode::Literal("\n".to_string()),
+            'r' => RxNode::Literal("\r".to_string()),
+            't' => RxNode::Literal("\t".to_string()),
+            '0' => RxNode::Literal("\0".to_string()),
+            'e' => RxNode::Literal("\x1B".to_string()),
+            'f' => RxNode::Literal("\x0C".to_string()),
+            'x' => RxNode::Literal(self.parse_hex_escape()?.to_string()),
+            other => RxNode::Literal(other.to_string()),
+        })
+    }
+
+    fn parse_named_capture(&mut self) -> Result<RxNode, String> {
+        if self.depth >= MAX_RX_PARSE_DEPTH {
+            return Err("Regex nesting exceeded maximum parser depth".to_string());
+        }
+        self.depth += 1;
+        let res = (|| {
+            self.pos += 2; // "$<"
+            let start = self.pos;
+            while let Some(c) = self.peek() {
+                if c == '>' {
+                    break;
+                }
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    self.bump();
+                } else {
+                    return Err(format!("Invalid character `{}` in `$<name>` capture", c));
+                }
+            }
+            let name = self.src[start..self.pos].to_string();
+            if name.is_empty() {
+                return Err("Empty capture name in `$<>`".to_string());
+            }
+            if self.bump() != Some('>') {
+                return Err("Expected `>` closing `$<name>` capture".to_string());
+            }
+            self.skip_ws_and_comments();
+            if self.bump() != Some('=') {
+                return Err(format!("Expected `=` after `$<{}>` capture", name));
+            }
+            self.skip_ws_and_comments();
+            let body = self.parse_quantified()?;
+            Ok(RxNode::NamedCapture(name, Box::new(body)))
+        })();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_angle_assertion(&mut self) -> Result<RxNode, String> {
+        if self.depth >= MAX_RX_PARSE_DEPTH {
+            return Err("Regex nesting exceeded maximum parser depth".to_string());
+        }
+        self.depth += 1;
+        let res = self.parse_angle_assertion_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_angle_assertion_inner(&mut self) -> Result<RxNode, String> {
+        self.bump(); // '<'
+
+        // Raku capture-start marker `<(`
+        if self.peek() == Some('(') {
+            self.bump();
+            self.in_capture_markers += 1;
+            return Ok(RxNode::CaptureStart);
+        }
+
+        self.skip_ws_and_comments();
+
+        // Raku proto dispatch `<*>`
+        if self.peek() == Some('*') {
+            self.bump();
+            self.skip_ws_and_comments();
+            if self.bump() != Some('>') {
+                return Err("Expected closing `>` in `<*>` proto dispatch".to_string());
+            }
+            return Ok(RxNode::ProtoDispatch);
+        }
+
+        // Zero-width assertions & silent/negated subrules: `<?...>`, `<!...>`
+        if matches!(self.peek(), Some('?' | '!')) {
+            let positive = self.bump() == Some('?');
+            self.skip_ws_and_comments();
+            let name_start = self.pos;
+            while let Some(c) = self.peek() {
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            let kw = self.src[name_start..self.pos].to_string();
+            if kw.is_empty() {
+                return Err("Expected assertion or rule name after `<?` or `<!`".to_string());
+            }
+            if kw == "before" {
+                self.skip_ws_and_comments();
+                let prev_sigspace = self.flags.sigspace;
+                // Lookahead inherits current flags cleanly.
+                let body = self.parse_alt(Some('>'))?;
+                self.flags.sigspace = prev_sigspace;
+                if self.bump() != Some('>') {
+                    return Err("Expected closing `>` in `<?before ...>` / `<!before ...>`".to_string());
+                }
+                return Ok(RxNode::Lookahead {
+                    positive,
+                    body: Box::new(body),
+                });
+            }
+            if kw == "after" {
+                self.skip_ws_and_comments();
+                let prev_sigspace = self.flags.sigspace;
+                let body = self.parse_alt(Some('>'))?;
+                self.flags.sigspace = prev_sigspace;
+                if self.bump() != Some('>') {
+                    return Err("Expected closing `>` in `<?after ...>` / `<!after ...>`".to_string());
+                }
+                return Ok(RxNode::Lookbehind {
+                    positive,
+                    body: Box::new(body),
+                });
+            }
+            if kw == "eq" {
+                self.skip_ws_and_comments();
+                if self.bump() != Some('(') {
+                    return Err("Expected `($0, 'value')` after `<?eq` / `<!eq`".to_string());
+                }
+                self.skip_ws_and_comments();
+                if self.bump() != Some('$') {
+                    return Err("Expected `$0` parameter reference as first argument of `<?eq(...)>`".to_string());
+                }
+                let index = self.parse_usize()?;
+                self.skip_ws_and_comments();
+                if self.bump() != Some(',') {
+                    return Err("Expected `,` in `<?eq($n, 'value')>`".to_string());
+                }
+                self.skip_ws_and_comments();
+                let quote = match self.peek() {
+                    Some(q @ ('\'' | '"')) => q,
+                    _ => {
+                        return Err("Expected quoted string literal as second argument of `<?eq($n, 'value')>`".to_string())
+                    }
+                };
+                let value = self.parse_quoted_string_raw(quote)?;
+                self.skip_ws_and_comments();
+                if self.bump() != Some(')') {
+                    return Err("Expected closing `)` in `<?eq(...)>`".to_string());
+                }
+                self.skip_ws_and_comments();
+                if self.bump() != Some('>') {
+                    return Err("Expected closing `>` in `<?eq(...)>`".to_string());
+                }
+                return Ok(RxNode::ParamEq {
+                    index,
+                    value,
+                    positive,
+                });
+            }
+            let args = self.parse_optional_rule_args()?;
+            self.skip_ws_and_comments();
+            if self.bump() != Some('>') {
+                return Err(format!("Expected closing `>` after `<{}{}`", if positive { "?" } else { "!" }, kw));
+            }
+            if args.is_empty() {
+                if let Some(cls) = BuiltinClass::from_name(&kw) {
+                    let node = RxNode::Builtin(cls);
+                    return Ok(RxNode::Lookahead {
+                        positive,
+                        body: Box::new(node),
+                    });
+                }
+            }
+            return Ok(RxNode::Subrule {
+                name: kw,
+                silent: true,
+                zero_width: true,
+                negated: !positive,
+                args,
+            });
+        }
+
+        // Silent (non-capturing) consuming subrule `<.rule>` / `<.ws>` (Raku S05).
+        if self.peek() == Some('.') {
+            self.bump();
+            self.skip_ws_and_comments();
+            let name_start = self.pos;
+            while let Some(c) = self.peek() {
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            let name = self.src[name_start..self.pos].to_string();
+            if name.is_empty() {
+                return Err("Expected rule name after `<.`".to_string());
+            }
+            let args = self.parse_optional_rule_args()?;
+            self.skip_ws_and_comments();
+            if self.bump() != Some('>') {
+                return Err(format!("Expected closing `>` after `<.{}`", name));
+            }
+            if name == "ws" && args.is_empty() {
+                return Ok(RxNode::SigSpace);
+            }
+            return Ok(RxNode::Subrule {
+                name,
+                silent: true,
+                zero_width: false,
+                negated: false,
+                args,
+            });
+        }
+
+        let negated = if self.peek() == Some('-') {
+            self.bump();
+            self.skip_ws_and_comments();
+            true
+        } else if self.peek() == Some('+') {
+            self.bump();
+            self.skip_ws_and_comments();
+            false
+        } else {
+            false
+        };
+
+        // Custom or composite character class `<[a..z _]>`, `<-[\n]>`, `<[\x20..\x7E] - ["\\]>`
+        if self.peek() == Some('[') {
+            let first = self.parse_bracket_char_set()?;
+            return self.finish_char_class(negated, CharAtom::Set(first));
+        }
+
+        // Named built-in class or grammar subrule `<ident>`, `<digit>`, `<alpha + [_]>`, `<alpha-[a]>`, `<val('lambda')>`
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c == '-' {
+                // Stop before `-` when the prefix is already a single-char builtin
+                // and `-` introduces composite class subtraction (e.g., `<alpha-[a]>` or `<alnum-digit>`).
+                let prefix = &self.src[start..self.pos];
+                if BuiltinClass::from_name(prefix).is_some_and(BuiltinClass::is_single_char) {
+                    let after_dash = &self.src[self.pos + 1..];
+                    if after_dash.starts_with('[')
+                        || after_dash.starts_with(|ch: char| ch.is_whitespace())
+                        || after_dash.starts_with(|ch: char| ch.is_ascii_alphabetic())
+                            && BuiltinClass::from_name(
+                                after_dash
+                                    .split(|ch: char| !ch.is_ascii_alphanumeric())
+                                    .next()
+                                    .unwrap_or(""),
+                            )
+                            .is_some_and(BuiltinClass::is_single_char)
+                    {
+                        break;
+                    }
+                }
+                self.bump();
+            } else if c.is_alphanumeric() || c == '_' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let name = self.src[start..self.pos].to_string();
+        if name.is_empty() {
+            return Err("Empty `<...>` assertion in regex".to_string());
+        }
+
+        // Check for composite character class arithmetic (`<alpha + [_ -]>`, `<space - [\r]>`).
+        let saved = self.pos;
+        self.skip_ws_and_comments();
+        if matches!(self.peek(), Some('+' | '-')) {
+            let Some(cls) = BuiltinClass::from_name(&name) else {
+                return Err(format!(
+                    "Cannot use character-class arithmetic on non-builtin `{}`",
+                    name
+                ));
+            };
+            if !cls.is_single_char() {
+                return Err(format!(
+                    "Cannot use multi-character class `<{}>` inside composite character class",
+                    name
+                ));
+            }
+            return self.finish_char_class(negated, CharAtom::Builtin(cls));
+        }
+        self.pos = saved;
+
+        let args = self.parse_optional_rule_args()?;
+        self.skip_ws_and_comments();
+        if self.bump() != Some('>') {
+            return Err(format!("Expected closing `>` after `<{}`", name));
+        }
+
+        if args.is_empty() && name == "sym" && !negated {
+            if let Some(sym_lit) = self.sym_literal {
+                return Ok(RxNode::NamedCapture(
+                    "sym".to_string(),
+                    Box::new(RxNode::Literal(sym_lit.to_string())),
+                ));
+            }
+        }
+        if args.is_empty() {
+            if let Some(cls) = BuiltinClass::from_name(&name) {
+                if negated {
+                    if !cls.is_single_char() {
+                        return Err(format!("Cannot negate multi-character class `<-{}>`", name));
+                    }
+                    return Ok(RxNode::NegBuiltin(cls));
+                } else {
+                    return Ok(RxNode::Builtin(cls));
+                }
+            }
+        }
+        if negated {
+            return Err(format!("Negated subrule `<-{}>` is not supported (use `<!{}>` for negative assertion)", name, name));
+        }
+        Ok(RxNode::Subrule {
+            name,
+            silent: false,
+            zero_width: false,
+            negated: false,
+            args,
+        })
+    }
+
+    fn parse_optional_rule_args(&mut self) -> Result<Vec<RuleArg>, String> {
+        if self.peek() != Some('(') {
+            return Ok(Vec::new());
+        }
+        self.bump(); // '('
+        let mut args = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.peek() == Some(')') {
+                self.bump();
+                break;
+            }
+            let arg = match self.peek() {
+                Some(q @ ('\'' | '"')) => RuleArg::Lit(self.parse_quoted_string_raw(q)?),
+                Some('$') => {
+                    self.bump();
+                    RuleArg::Param(self.parse_usize()?)
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "Expected quoted literal or `$n` parameter in subrule arguments, found `{}`",
+                        other
+                    ))
+                }
+                None => return Err("Unterminated subrule argument list `(`".to_string()),
+            };
+            args.push(arg);
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(',') => {
+                    self.bump();
+                }
+                Some(')') => {
+                    self.bump();
+                    break;
+                }
+                other => {
+                    return Err(format!(
+                        "Expected `,` or `)` in subrule argument list, found `{:?}`",
+                        other
+                    ))
+                }
+            }
+        }
+        Ok(args)
+    }
+
+    fn finish_char_class(&mut self, negated: bool, first: CharAtom) -> Result<RxNode, String> {
+        let mut terms = vec![(true, first)];
+        loop {
+            self.skip_ws_and_comments();
+            let is_add = match self.peek() {
+                Some('+') => {
+                    self.bump();
+                    true
+                }
+                Some('-') => {
+                    self.bump();
+                    false
+                }
+                Some('>') => {
+                    self.bump();
+                    break;
+                }
+                other => {
+                    return Err(format!(
+                        "Expected `+`, `-`, or `>` in character class, found `{:?}`",
+                        other
+                    ))
+                }
+            };
+            self.skip_ws_and_comments();
+            let atom = if self.peek() == Some('[') {
+                CharAtom::Set(self.parse_bracket_char_set()?)
+            } else {
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if c.is_alphanumeric() || c == '_' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let bname = &self.src[start..self.pos];
+                let Some(cls) = BuiltinClass::from_name(bname) else {
+                    return Err(format!(
+                        "Unknown built-in class `{}` inside composite character class",
+                        bname
+                    ));
+                };
+                if !cls.is_single_char() {
+                    return Err(format!(
+                        "Multi-character class `<{}>` cannot be combined inside composite character class",
+                        bname
+                    ));
+                }
+                CharAtom::Builtin(cls)
+            };
+            terms.push((is_add, atom));
+        }
+
+        if terms.len() == 1 {
+            if let (_, CharAtom::Set(mut set)) = terms.pop().unwrap() {
+                set.negated = negated;
+                return Ok(RxNode::Class(set));
+            }
+        }
+        Ok(RxNode::CompositeClass(CompositeCharClass {
+            negated,
+            terms,
+        }))
+    }
+
+    fn parse_bracket_char_set(&mut self) -> Result<CharSet, String> {
+        self.bump(); // '['
+        let mut chars = Vec::new();
+        let mut ranges = Vec::new();
+
+        loop {
+            // In Raku `<[ ... ]>`, unescaped spaces/tabs/newlines are ignored.
+            while let Some(c) = self.peek() {
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            let Some(ch) = self.peek() else {
+                return Err("Unterminated `<[...]` character class in regex".to_string());
+            };
+            if ch == ']' {
+                self.bump();
+                break;
+            }
+            let first = self.parse_class_char()?;
+            // Skip insignificant whitespace before `..` so `<[a .. z]>` and
+            // `<[\x20 .. \x7E]>` work just like `<[a..z]>`.
+            let saved_ws_pos = self.pos;
+            while let Some(c) = self.peek() {
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if self.rest().starts_with("..") {
+                self.pos += 2;
+                while let Some(c) = self.peek() {
+                    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                if self.peek() == Some(']') {
+                    return Err("Missing range end before `]` in character class".to_string());
+                }
+                let end = self.parse_class_char()?;
+                if end < first {
+                    return Err(format!(
+                        "Character range `{}..{}` is reversed in character class",
+                        first, end
+                    ));
+                }
+                ranges.push((first, end));
+            } else {
+                self.pos = saved_ws_pos;
+                chars.push(first);
+            }
+        }
+
+        Ok(CharSet {
+            negated: false,
+            chars,
+            ranges,
+        })
+    }
+
+    fn parse_class_char(&mut self) -> Result<char, String> {
+        let Some(c) = self.bump() else {
+            return Err("Unexpected end inside character class".to_string());
+        };
+        if c == '\\' {
+            let Some(esc) = self.bump() else {
+                return Err("Trailing backslash inside character class".to_string());
+            };
+            Ok(match esc {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                's' => ' ',
+                '0' => '\0',
+                'e' => '\x1B',
+                'f' => '\x0C',
+                'x' => self.parse_hex_escape()?,
+                other => other,
+            })
+        } else {
+            Ok(c)
+        }
+    }
+}
+

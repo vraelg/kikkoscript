@@ -1,0 +1,356 @@
+use crate::{
+    common::{
+        data::{Builtin, Data},
+        rat::Rat,
+        span::Span,
+    },
+    compat::*,
+    vm::{math, trace::Trace},
+};
+
+use super::{
+    helpers::{expect_float, expect_int, expect_rat, expect_str_ref, expect_tuple2, expect_tuple3, simple_condition, type_err},
+    BuiltinOutcome,
+};
+use crate::vm::fiber::Fiber;
+
+impl Fiber {
+    pub(super) fn call_builtin_numeric_tick(
+        &mut self,
+        builtin: Builtin,
+        arg: Data,
+        span: &Span,
+    ) -> Result<BuiltinOutcome, Trace> {
+        match builtin {
+            Builtin::RatNew => {
+                let (a, b) = expect_tuple2(span, arg, "rat")?;
+                let num = expect_int(span, a, "rat")?;
+                let den = expect_int(span, b, "rat")?;
+                match Rat::new(num as i128, den as i128) {
+                    Ok(r) => {
+                        self.charge_bytes(core::mem::size_of::<Rat>())?;
+                        Ok(BuiltinOutcome::Value(Data::rat(r)))
+                    }
+                    Err(msg) => Ok(BuiltinOutcome::Condition(simple_condition(
+                        "std/zero-div",
+                        "rat",
+                        msg.to_string(),
+                    ))),
+                }
+            }
+            Builtin::RatFromInt => {
+                let n = expect_int(span, arg, "rat-from-int")?;
+                self.charge_bytes(core::mem::size_of::<Rat>())?;
+                Ok(BuiltinOutcome::Value(Data::rat(Rat::from_int(n))))
+            }
+            Builtin::RatNum => {
+                let r = expect_rat(span, arg, "rat-num")?;
+                match i64::try_from(r.num()) {
+                    Ok(n) => Ok(BuiltinOutcome::Value(Data::Integer(n))),
+                    Err(_) => Ok(BuiltinOutcome::Condition(simple_condition(
+                        "std/arithmetic-overflow",
+                        "rat-num",
+                        format!("Rational numerator {} does not fit in Int (i64)", r.num()),
+                    ))),
+                }
+            }
+            Builtin::RatDen => {
+                let r = expect_rat(span, arg, "rat-den")?;
+                match i64::try_from(r.den()) {
+                    Ok(d) => Ok(BuiltinOutcome::Value(Data::Integer(d))),
+                    Err(_) => Ok(BuiltinOutcome::Condition(simple_condition(
+                        "std/arithmetic-overflow",
+                        "rat-den",
+                        format!("Rational denominator {} does not fit in Int (i64)", r.den()),
+                    ))),
+                }
+            }
+            Builtin::RatToFloat => {
+                let r = expect_rat(span, arg, "rat-to-float")?;
+                Ok(BuiltinOutcome::Value(Data::Float(r.to_f64())))
+            }
+            Builtin::U64Div => {
+                let (a_data, b_data) = expect_tuple2(span, arg, "u64-div")?;
+                let a = expect_int(span, a_data, "u64-div")? as u64;
+                let b = expect_int(span, b_data, "u64-div")? as u64;
+                if b == 0 {
+                    return Ok(BuiltinOutcome::Condition(Fiber::zero_div_condition(
+                        Data::Integer(a as i64),
+                        Data::Integer(0),
+                        "u64-div",
+                    )));
+                }
+                Ok(BuiltinOutcome::Value(Data::Integer((a / b) as i64)))
+            }
+            Builtin::U64Rem => {
+                let (a_data, b_data) = expect_tuple2(span, arg, "u64-rem")?;
+                let a = expect_int(span, a_data, "u64-rem")? as u64;
+                let b = expect_int(span, b_data, "u64-rem")? as u64;
+                if b == 0 {
+                    return Ok(BuiltinOutcome::Condition(Fiber::zero_div_condition(
+                        Data::Integer(a as i64),
+                        Data::Integer(0),
+                        "u64-rem",
+                    )));
+                }
+                Ok(BuiltinOutcome::Value(Data::Integer((a % b) as i64)))
+            }
+            Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::FloatToInt => {
+                let op = builtin.name();
+                let f = expect_float(span, arg, op)?;
+                let v = match builtin {
+                    Builtin::Floor => math::floor(f),
+                    Builtin::Ceil => math::ceil(f),
+                    Builtin::Round => math::round(f),
+                    Builtin::FloatToInt => f,
+                    _ => unreachable!(),
+                };
+                // `i64::MIN as f64 == -2^63` (exact); `i64::MAX as f64` rounds up to `2^63`.
+                const TWO_POW_63: f64 = 9223372036854775808.0;
+                if !v.is_finite() || v < (i64::MIN as f64) || v >= TWO_POW_63 {
+                    return Ok(BuiltinOutcome::Condition(simple_condition(
+                        "std/invalid-float",
+                        op,
+                        format!(
+                            "`{}` cannot convert non-finite or out-of-range Float '{}' to Int (i64)",
+                            op, f
+                        ),
+                    )));
+                }
+                Ok(BuiltinOutcome::Value(Data::Integer(v as i64)))
+            }
+            _ => unreachable!("non-tick numeric builtin routed to numeric_tick"),
+        }
+    }
+
+    pub(super) fn call_builtin_numeric_pure(
+        &mut self,
+        builtin: Builtin,
+        arg: Data,
+        span: &Span,
+    ) -> Result<Data, Trace> {
+        match builtin {
+            Builtin::Abs => match arg {
+                Data::Integer(n) => n.checked_abs().map(Data::Integer).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in `abs`",
+                        vec![span.clone()],
+                    )
+                }),
+                Data::Float(f) => Ok(Data::Float(f.abs())),
+                Data::Rat(r) => r.checked_abs().map(Data::rat).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Rational overflow in `abs`",
+                        vec![span.clone()],
+                    )
+                }),
+                other => Err(type_err(span, &format!(
+                    "`abs` expects an Int, Float, or Rat, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::Min => {
+                let (a, b) = expect_tuple2(span, arg, "min")?;
+                match (a, b) {
+                    (Data::Integer(x), Data::Integer(y)) => Ok(Data::Integer(x.min(y))),
+                    (Data::Float(x), Data::Float(y)) => Ok(Data::Float(x.min(y))),
+                    (Data::Rat(x), Data::Rat(y)) => Ok(Data::rat((*x).min(*y))),
+                    (x, y) => Err(type_err(span, &format!(
+                        "`min` expects matching Int, Float, or Rat pair, found '{}' and '{}'",
+                        x.format_preview(128),
+                        y.format_preview(128)
+                    ))),
+                }
+            }
+            Builtin::Max => {
+                let (a, b) = expect_tuple2(span, arg, "max")?;
+                match (a, b) {
+                    (Data::Integer(x), Data::Integer(y)) => Ok(Data::Integer(x.max(y))),
+                    (Data::Float(x), Data::Float(y)) => Ok(Data::Float(x.max(y))),
+                    (Data::Rat(x), Data::Rat(y)) => Ok(Data::rat((*x).max(*y))),
+                    (x, y) => Err(type_err(span, &format!(
+                        "`max` expects matching Int, Float, or Rat pair, found '{}' and '{}'",
+                        x.format_preview(128),
+                        y.format_preview(128)
+                    ))),
+                }
+            }
+            Builtin::Clamp => {
+                let (lo, hi, v) = expect_tuple3(span, arg, "clamp")?;
+                match (v, lo, hi) {
+                    (Data::Integer(x), Data::Integer(a), Data::Integer(b)) => {
+                        let (min_b, max_b) = if a <= b { (a, b) } else { (b, a) };
+                        Ok(Data::Integer(x.clamp(min_b, max_b)))
+                    }
+                    (Data::Float(x), Data::Float(a), Data::Float(b)) => {
+                        if x.is_nan() || a.is_nan() || b.is_nan() {
+                            Ok(Data::Float(f64::NAN))
+                        } else {
+                            let (min_b, max_b) = if a <= b { (a, b) } else { (b, a) };
+                            Ok(Data::Float(x.clamp(min_b, max_b)))
+                        }
+                    }
+                    (Data::Rat(x), Data::Rat(a), Data::Rat(b)) => {
+                        let (min_b, max_b) = if *a <= *b { (*a, *b) } else { (*b, *a) };
+                        Ok(Data::rat((*x).clamp(min_b, max_b)))
+                    }
+                    (x, a, b) => Err(type_err(span, &format!(
+                        "`clamp` expects 3 matching numbers, found '{}', '{}', '{}'",
+                        x.format_preview(96),
+                        a.format_preview(96),
+                        b.format_preview(96)
+                    ))),
+                }
+            }
+            Builtin::Sqrt => match arg {
+                Data::Float(f) => Ok(Data::Float(math::sqrt(f))),
+                other => Err(type_err(span, &format!(
+                    "`sqrt` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::Exp => match arg {
+                Data::Float(f) => Ok(Data::Float(math::exp(f))),
+                other => Err(type_err(span, &format!(
+                    "`exp` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::Ln => match arg {
+                Data::Float(f) => Ok(Data::Float(math::ln(f))),
+                other => Err(type_err(span, &format!(
+                    "`ln` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::Sin => match arg {
+                Data::Float(f) => Ok(Data::Float(math::sin(f))),
+                other => Err(type_err(span, &format!(
+                    "`sin` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::Cos => match arg {
+                Data::Float(f) => Ok(Data::Float(math::cos(f))),
+                other => Err(type_err(span, &format!(
+                    "`cos` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::Tan => match arg {
+                Data::Float(f) => Ok(Data::Float(math::tan(f))),
+                other => Err(type_err(span, &format!(
+                    "`tan` expects a Float, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::IntToFloat => match arg {
+                Data::Integer(n) => Ok(Data::Float(n as f64)),
+                other => Err(type_err(span, &format!(
+                    "`int-to-float` expects an Int, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::ParseInt => {
+                let s = expect_str_ref(span, &arg, "parse-int")?;
+                match s.trim().parse::<i64>() {
+                    Ok(n) => Ok(Data::label("Ok", Data::Integer(n))),
+                    Err(e) => Ok(Data::label("Err", Data::string(e.to_string()))),
+                }
+            }
+            Builtin::ParseFloat => {
+                let s = expect_str_ref(span, &arg, "parse-float")?;
+                match s.trim().parse::<f64>() {
+                    Ok(f) if f.is_finite() => Ok(Data::label("Ok", Data::Float(f))),
+                    Ok(_) => Ok(Data::label(
+                        "Err",
+                        Data::string("non-finite float literal"),
+                    )),
+                    Err(e) => Ok(Data::label("Err", Data::string(e.to_string()))),
+                }
+            }
+            Builtin::BitAnd => {
+                let (a, b) = expect_tuple2(span, arg, "bit-and")?;
+                Ok(Data::Integer(expect_int(span, a, "bit-and")? & expect_int(span, b, "bit-and")?))
+            }
+            Builtin::BitOr => {
+                let (a, b) = expect_tuple2(span, arg, "bit-or")?;
+                Ok(Data::Integer(expect_int(span, a, "bit-or")? | expect_int(span, b, "bit-or")?))
+            }
+            Builtin::BitXor => {
+                let (a, b) = expect_tuple2(span, arg, "bit-xor")?;
+                Ok(Data::Integer(expect_int(span, a, "bit-xor")? ^ expect_int(span, b, "bit-xor")?))
+            }
+            Builtin::BitNot => Ok(Data::Integer(!expect_int(span, arg, "bit-not")?)),
+            Builtin::BitShl => {
+                let (a, b) = expect_tuple2(span, arg, "bit-shl")?;
+                let lhs = expect_int(span, a, "bit-shl")?;
+                let shift = (expect_int(span, b, "bit-shl")? as u32) & 63;
+                Ok(Data::Integer(lhs.wrapping_shl(shift)))
+            }
+            Builtin::BitShr => {
+                let (a, b) = expect_tuple2(span, arg, "bit-shr")?;
+                let lhs = expect_int(span, a, "bit-shr")?;
+                let shift = (expect_int(span, b, "bit-shr")? as u32) & 63;
+                Ok(Data::Integer(lhs.wrapping_shr(shift)))
+            }
+            Builtin::U64Add => {
+                let (a, b) = expect_tuple2(span, arg, "u64-add")?;
+                let x = expect_int(span, a, "u64-add")? as u64;
+                let y = expect_int(span, b, "u64-add")? as u64;
+                Ok(Data::Integer(x.wrapping_add(y) as i64))
+            }
+            Builtin::U64Sub => {
+                let (a, b) = expect_tuple2(span, arg, "u64-sub")?;
+                let x = expect_int(span, a, "u64-sub")? as u64;
+                let y = expect_int(span, b, "u64-sub")? as u64;
+                Ok(Data::Integer(x.wrapping_sub(y) as i64))
+            }
+            Builtin::U64Mul => {
+                let (a, b) = expect_tuple2(span, arg, "u64-mul")?;
+                let x = expect_int(span, a, "u64-mul")? as u64;
+                let y = expect_int(span, b, "u64-mul")? as u64;
+                Ok(Data::Integer(x.wrapping_mul(y) as i64))
+            }
+            Builtin::U64Lt => {
+                let (a, b) = expect_tuple2(span, arg, "u64-lt")?;
+                let x = expect_int(span, a, "u64-lt")? as u64;
+                let y = expect_int(span, b, "u64-lt")? as u64;
+                Ok(Data::Boolean(x < y))
+            }
+            Builtin::U64Le => {
+                let (a, b) = expect_tuple2(span, arg, "u64-le")?;
+                let x = expect_int(span, a, "u64-le")? as u64;
+                let y = expect_int(span, b, "u64-le")? as u64;
+                Ok(Data::Boolean(x <= y))
+            }
+            Builtin::U64Shr => {
+                let (a, b) = expect_tuple2(span, arg, "u64-shr")?;
+                let x = expect_int(span, a, "u64-shr")? as u64;
+                let s = (expect_int(span, b, "u64-shr")? as u32) & 63;
+                Ok(Data::Integer(x.wrapping_shr(s) as i64))
+            }
+            Builtin::U64Rotl => {
+                let (a, b) = expect_tuple2(span, arg, "u64-rotl")?;
+                let x = expect_int(span, a, "u64-rotl")? as u64;
+                let s = (expect_int(span, b, "u64-rotl")? as u32) & 63;
+                Ok(Data::Integer(x.rotate_left(s) as i64))
+            }
+            Builtin::U64Rotr => {
+                let (a, b) = expect_tuple2(span, arg, "u64-rotr")?;
+                let x = expect_int(span, a, "u64-rotr")? as u64;
+                let s = (expect_int(span, b, "u64-rotr")? as u32) & 63;
+                Ok(Data::Integer(x.rotate_right(s) as i64))
+            }
+            Builtin::U64ToString => {
+                let x = expect_int(span, arg, "u64-to-string")? as u64;
+                let s = format!("{}", x);
+                self.charge_bytes(s.len())?;
+                Ok(Data::string(s))
+            }
+            _ => unreachable!("non-pure numeric builtin routed to numeric_pure"),
+        }
+    }
+}

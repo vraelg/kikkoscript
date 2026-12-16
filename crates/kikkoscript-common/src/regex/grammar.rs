@@ -1,0 +1,647 @@
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
+use super::{
+    ast::{builtin_class_name, BuiltinClass, RegexProgram, RuleArg, RxNode},
+    matcher::{MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
+    types::{
+        runtime_err_to_parse_error, GrammarOptions, ParseError, ParseNode, RegexRuntimeError,
+        SpanNode, TraceEvent,
+    },
+};
+
+/// Checks the grammar's static left-call graph for zero-consumption left-recursion
+/// cycles iteratively (safe against deep rule chains with zero stack recursion).
+pub fn check_grammar_left_recursion(
+    grammar: &BTreeMap<String, Arc<RegexProgram>>,
+) -> Result<(), RegexRuntimeError> {
+    let mut budget = 5_000_000usize;
+    check_grammar_left_recursion_budgeted(grammar, &mut budget)
+}
+
+/// Budgeted static left-recursion check charging `step_budget` on every AST node
+/// visit and deduplicating shared `Arc<RegexProgram>` pointers across passes.
+pub fn check_grammar_left_recursion_budgeted(
+    grammar: &BTreeMap<String, Arc<RegexProgram>>,
+    step_budget: &mut usize,
+) -> Result<(), RegexRuntimeError> {
+    let defined: BTreeSet<&str> = grammar.keys().map(String::as_str).collect();
+    // Detect whether any subrule call in the grammar passes an empty literal `""`
+    // argument; otherwise `$0` is treated as non-nullable for recursive delimiters.
+    let mut has_empty_arg = false;
+    let mut seen_ptrs: BTreeSet<usize> = BTreeSet::new();
+    for prog in grammar.values() {
+        let ptr = Arc::as_ptr(prog) as usize;
+        if seen_ptrs.insert(ptr) && node_has_empty_arg(&prog.root, step_budget)? {
+            has_empty_arg = true;
+            break;
+        }
+    }
+
+    let mut nullable: BTreeSet<String> = BTreeSet::new();
+    // Bounded fixed-point nullability over grammar rules with per-pass Arc dedup.
+    for _ in 0..=grammar.len() {
+        let mut changed = false;
+        let mut pass_cache: BTreeMap<usize, bool> = BTreeMap::new();
+        for (name, prog) in grammar {
+            if nullable.contains(name) {
+                continue;
+            }
+            let ptr = Arc::as_ptr(prog) as usize;
+            let is_null = if let Some(&cached) = pass_cache.get(&ptr) {
+                cached
+            } else {
+                let v = node_nullable(
+                    &prog.root,
+                    &nullable,
+                    &defined,
+                    has_empty_arg,
+                    step_budget,
+                )?;
+                pass_cache.insert(ptr, v);
+                v
+            };
+            if is_null {
+                nullable.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, prog) in grammar {
+        let mut targets = BTreeSet::new();
+        collect_left_calls(
+            name,
+            &prog.root,
+            &nullable,
+            &defined,
+            has_empty_arg,
+            None,
+            &mut targets,
+            step_budget,
+        )?;
+        edges.insert(name.clone(), targets.into_iter().collect());
+    }
+
+    // Iterative DFS cycle check over the left-call graph.
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut on_stack: BTreeSet<&str> = BTreeSet::new();
+    let mut path: Vec<&str> = Vec::new();
+    let mut frames: Vec<(&str, usize)> = Vec::new();
+
+    for rule in grammar.keys() {
+        let start = rule.as_str();
+        if visited.contains(start) {
+            continue;
+        }
+        visited.insert(start);
+        on_stack.insert(start);
+        path.push(start);
+        frames.push((start, 0));
+
+        while let Some((node, next_idx)) = frames.last_mut() {
+            if *step_budget == 0 {
+                return Err(RegexRuntimeError::StepBudgetExceeded);
+            }
+            *step_budget -= 1;
+            let cur_node = *node;
+            let idx = *next_idx;
+            let nexts = edges.get(cur_node);
+            if let Some(target) = nexts.and_then(|v| v.get(idx)) {
+                *next_idx += 1;
+                let t = target.as_str();
+                if on_stack.contains(t) {
+                    let pos = path.iter().position(|x| *x == t).unwrap_or(0);
+                    let mut cycle: Vec<String> =
+                        path[pos..].iter().map(|s| (*s).to_string()).collect();
+                    cycle.push(t.to_string());
+                    return Err(RegexRuntimeError::LeftRecursion(cycle));
+                }
+                if !visited.contains(t) && edges.contains_key(t) {
+                    visited.insert(t);
+                    on_stack.insert(t);
+                    path.push(t);
+                    frames.push((t, 0));
+                }
+            } else {
+                frames.pop();
+                path.pop();
+                on_stack.remove(cur_node);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn charge_static_step(step_budget: &mut usize) -> Result<(), RegexRuntimeError> {
+    if *step_budget == 0 {
+        return Err(RegexRuntimeError::StepBudgetExceeded);
+    }
+    *step_budget -= 1;
+    Ok(())
+}
+
+fn node_has_empty_arg(node: &RxNode, step_budget: &mut usize) -> Result<bool, RegexRuntimeError> {
+    charge_static_step(step_budget)?;
+    Ok(match node {
+        RxNode::Subrule { args, .. } => args
+            .iter()
+            .any(|a| matches!(a, RuleArg::Lit(s) if s.is_empty())),
+        RxNode::Seq(xs) | RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => {
+            for x in xs {
+                if node_has_empty_arg(x, step_budget)? {
+                    return Ok(true);
+                }
+            }
+            false
+        }
+        RxNode::Quant { body, sep, .. } => {
+            node_has_empty_arg(body, step_budget)?
+                || match sep {
+                    Some(s) => node_has_empty_arg(s, step_budget)?,
+                    None => false,
+                }
+        }
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookahead { body: inner, .. }
+        | RxNode::Lookbehind { body: inner, .. } => node_has_empty_arg(inner, step_budget)?,
+        _ => false,
+    })
+}
+
+fn node_nullable(
+    node: &RxNode,
+    nullable_rules: &BTreeSet<String>,
+    defined_rules: &BTreeSet<&str>,
+    has_empty_arg: bool,
+    step_budget: &mut usize,
+) -> Result<bool, RegexRuntimeError> {
+    charge_static_step(step_budget)?;
+    Ok(match node {
+        RxNode::Empty
+        | RxNode::Anchor(_)
+        | RxNode::Commit
+        | RxNode::CommitRule
+        | RxNode::CaptureStart
+        | RxNode::CaptureEnd
+        | RxNode::Lookahead { .. }
+        | RxNode::Lookbehind { .. }
+        | RxNode::ParamEq { .. } => true,
+        RxNode::ParamRef(_) => has_empty_arg,
+        RxNode::Literal(s) => s.is_empty(),
+        RxNode::SigSpace | RxNode::Builtin(BuiltinClass::Ws) => {
+            if defined_rules.contains("ws") {
+                nullable_rules.contains("ws")
+            } else {
+                true
+            }
+        }
+        RxNode::Builtin(cls) => {
+            let name = builtin_class_name(*cls);
+            if defined_rules.contains(name) {
+                nullable_rules.contains(name)
+            } else {
+                false
+            }
+        }
+        RxNode::AnyChar
+        | RxNode::LogicalNewline
+        | RxNode::NotNewline
+        | RxNode::CharBuiltin(_)
+        | RxNode::NegBuiltin(_)
+        | RxNode::Class(_)
+        | RxNode::CompositeClass(_) => false,
+        RxNode::ProtoDispatch => false,
+        RxNode::Seq(xs) => {
+            for x in xs {
+                if !node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => {
+            for x in xs {
+                if node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                    return Ok(true);
+                }
+            }
+            false
+        }
+        RxNode::Quant { body, min, sep, .. } => {
+            if *min == 0 {
+                true
+            } else if !node_nullable(body, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                false
+            } else if *min >= 2 {
+                match sep {
+                    Some(s) => node_nullable(s, nullable_rules, defined_rules, has_empty_arg, step_budget)?,
+                    None => true,
+                }
+            } else {
+                true
+            }
+        }
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. } => {
+            node_nullable(inner, nullable_rules, defined_rules, has_empty_arg, step_budget)?
+        }
+        RxNode::Subrule {
+            name,
+            zero_width,
+            negated,
+            ..
+        } => *zero_width || *negated || nullable_rules.contains(name),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_left_calls(
+    current_rule: &str,
+    node: &RxNode,
+    nullable_rules: &BTreeSet<String>,
+    defined_rules: &BTreeSet<&str>,
+    has_empty_arg: bool,
+    param_guard: Option<(usize, &str)>,
+    out: &mut BTreeSet<String>,
+    step_budget: &mut usize,
+) -> Result<(), RegexRuntimeError> {
+    charge_static_step(step_budget)?;
+    match node {
+        RxNode::Subrule { name, args, .. } => {
+            // Skip terminating parameterized mode transitions such as
+            // `<?eq($0, 'a')> <val('b')>` where the called arg differs from the guard.
+            if name == current_rule {
+                if let Some((idx, expected)) = param_guard {
+                    if let Some(RuleArg::Lit(arg_lit)) = args.get(idx) {
+                        if arg_lit.as_str() != expected {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            if defined_rules.contains(name.as_str()) {
+                out.insert(name.clone());
+            }
+        }
+        RxNode::SigSpace | RxNode::Builtin(BuiltinClass::Ws) => {
+            if defined_rules.contains("ws") {
+                out.insert("ws".to_string());
+            }
+        }
+        RxNode::Builtin(cls) => {
+            let name = builtin_class_name(*cls);
+            if defined_rules.contains(name) {
+                out.insert(name.to_string());
+            }
+        }
+        RxNode::Lookahead { body, .. } => {
+            collect_left_calls(
+                current_rule,
+                body,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                param_guard,
+                out,
+                step_budget,
+            )?;
+        }
+        RxNode::Seq(xs) => {
+            let mut active_guard = param_guard;
+            for x in xs {
+                if let RxNode::ParamEq {
+                    index,
+                    value,
+                    positive: true,
+                } = x
+                {
+                    active_guard = Some((*index, value.as_str()));
+                }
+                collect_left_calls(
+                    current_rule,
+                    x,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    active_guard,
+                    out,
+                    step_budget,
+                )?;
+                if !node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                    break;
+                }
+            }
+        }
+        RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => {
+            for x in xs {
+                collect_left_calls(
+                    current_rule,
+                    x,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    param_guard,
+                    out,
+                    step_budget,
+                )?;
+            }
+        }
+        RxNode::Quant { body, max, sep, .. } => {
+            if *max == Some(0) {
+                return Ok(());
+            }
+            collect_left_calls(
+                current_rule,
+                body,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                param_guard,
+                out,
+                step_budget,
+            )?;
+            if node_nullable(body, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                if let Some(s) = sep {
+                    collect_left_calls(
+                        current_rule,
+                        s,
+                        nullable_rules,
+                        defined_rules,
+                        has_empty_arg,
+                        param_guard,
+                        out,
+                        step_budget,
+                    )?;
+                }
+            }
+        }
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. } => {
+            collect_left_calls(
+                current_rule,
+                inner,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                param_guard,
+                out,
+                step_budget,
+            )?;
+        }
+        RxNode::ProtoDispatch => {
+            let prefix = format!("{}:sym<", current_rule);
+            for &name in defined_rules {
+                if name.starts_with(&prefix) && name.ends_with('>') {
+                    out.insert(name.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Parses `input` against a composable record grammar starting at `start_rule`
+/// (anchored at offset 0), returning zero-copy [`SpanNode`]s or a detailed
+/// [`ParseError`] (plus optional [`TraceEvent`] log), while enforcing
+/// [`GrammarOptions`].
+pub fn parse_grammar_spans(
+    grammar: &BTreeMap<String, Arc<RegexProgram>>,
+    start_rule: &str,
+    input: &str,
+    options: GrammarOptions,
+    step_budget: &mut usize,
+    record_trace: bool,
+) -> (Result<SpanNode, ParseError>, Vec<TraceEvent>) {
+    parse_grammar_spans_inner(
+        grammar,
+        start_rule,
+        input,
+        options,
+        step_budget,
+        record_trace,
+        false,
+    )
+}
+
+/// Same as [`parse_grammar_spans`], skipping the static left-recursion pass
+/// when the caller has already verified and cached `check_grammar_left_recursion_budgeted`
+/// for this immutable grammar instance.
+pub fn parse_grammar_spans_prechecked(
+    grammar: &BTreeMap<String, Arc<RegexProgram>>,
+    start_rule: &str,
+    input: &str,
+    options: GrammarOptions,
+    step_budget: &mut usize,
+    record_trace: bool,
+) -> (Result<SpanNode, ParseError>, Vec<TraceEvent>) {
+    parse_grammar_spans_inner(
+        grammar,
+        start_rule,
+        input,
+        options,
+        step_budget,
+        record_trace,
+        true,
+    )
+}
+
+fn parse_grammar_spans_inner(
+    grammar: &BTreeMap<String, Arc<RegexProgram>>,
+    start_rule: &str,
+    input: &str,
+    options: GrammarOptions,
+    step_budget: &mut usize,
+    record_trace: bool,
+    lr_prechecked: bool,
+) -> (Result<SpanNode, ParseError>, Vec<TraceEvent>) {
+    if input.len() > options.max_bytes {
+        return (
+            Err(ParseError {
+                kind: "Input-Too-Large",
+                offset: 0,
+                line: 1,
+                col: 1,
+                rule: start_rule.to_string(),
+                expected: Vec::new(),
+                found: format!("{} bytes", input.len()),
+                committed: false,
+                message: format!(
+                    "Input length ({} bytes) exceeds grammar max_bytes limit ({} bytes)",
+                    input.len(),
+                    options.max_bytes
+                ),
+            }),
+            Vec::new(),
+        );
+    }
+
+    // Enforce the stricter of caller's `options.max_steps` and fiber's remaining `step_budget`
+    // BEFORE running static left-recursion analysis (blocking unbudgeted CPU DoS).
+    let initial_outer = *step_budget;
+    let mut effective_budget = initial_outer.min(options.max_steps);
+
+    if !lr_prechecked {
+        if let Err(err) = check_grammar_left_recursion_budgeted(grammar, &mut effective_budget) {
+            let consumed = initial_outer
+                .min(options.max_steps)
+                .saturating_sub(effective_budget);
+            *step_budget = initial_outer.saturating_sub(consumed);
+            return (
+                Err(runtime_err_to_parse_error(&err, start_rule, input, 0)),
+                Vec::new(),
+            );
+        }
+    }
+    let Some(root_prog) = grammar.get(start_rule) else {
+        let consumed = initial_outer
+            .min(options.max_steps)
+            .saturating_sub(effective_budget);
+        *step_budget = initial_outer.saturating_sub(consumed);
+        let err = RegexRuntimeError::MissingRule(start_rule.to_string());
+        return (
+            Err(runtime_err_to_parse_error(&err, start_rule, input, 0)),
+            Vec::new(),
+        );
+    };
+
+    let mut matcher = Matcher::new(
+        input,
+        grammar,
+        root_prog.flags,
+        &mut effective_budget,
+        options.max_depth.max(1),
+        options.max_alloc_bytes,
+        record_trace,
+        start_rule,
+    );
+    if record_trace {
+        matcher.trace.push(TraceEvent {
+            kind: "enter",
+            rule: start_rule.to_string(),
+            depth: 0,
+            offset: 0,
+            end: 0,
+            detail: root_prog.source.clone(),
+            captures: BTreeMap::new(),
+        });
+    }
+
+    let res = matcher.match_top(&root_prog.root, 0);
+    let remaining_budget = *matcher.step_budget;
+    let consumed = initial_outer
+        .min(options.max_steps)
+        .saturating_sub(remaining_budget);
+    *step_budget = initial_outer.saturating_sub(consumed);
+
+    match res {
+        Ok(MatchSignal::Matched(end)) => {
+            let (m_start, m_end) = matcher.effective_match_bounds(0, end);
+            let mut captures = BTreeMap::new();
+            let mut captures_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+            for (k, s, e) in matcher.cap_trail {
+                captures_all.entry(k.clone()).or_default().push((s, e));
+                captures.insert(k, (s, e));
+            }
+            if record_trace {
+                let mat_caps: BTreeMap<String, String> = captures
+                    .iter()
+                    .map(|(k, &(s, e))| (k.clone(), input[s..e].to_string()))
+                    .collect();
+                matcher.trace.push(TraceEvent {
+                    kind: "match",
+                    rule: start_rule.to_string(),
+                    depth: 0,
+                    offset: m_start,
+                    end: m_end,
+                    detail: input[m_start..m_end].to_string(),
+                    captures: mat_caps,
+                });
+            }
+            let node = SpanNode {
+                rule: start_rule.to_string(),
+                alias: None,
+                start: m_start,
+                end: m_end,
+                captures,
+                captures_all,
+                children: matcher.child_trail,
+            };
+            (Ok(node), matcher.trace)
+        }
+        Ok(MatchSignal::Fail | MatchSignal::CutAlt | MatchSignal::CutRule) => {
+            let err = matcher.build_parse_error(start_rule);
+            if record_trace {
+                matcher.trace.push(TraceEvent {
+                    kind: "fail",
+                    rule: start_rule.to_string(),
+                    depth: 0,
+                    offset: 0,
+                    end: err.offset,
+                    detail: err.message.clone(),
+                    captures: BTreeMap::new(),
+                });
+            }
+            (Err(err), matcher.trace)
+        }
+        Err(rt_err) => {
+            let pos = matcher.furthest_pos;
+            let err = runtime_err_to_parse_error(&rt_err, start_rule, input, pos);
+            (Err(err), matcher.trace)
+        }
+    }
+}
+
+/// Parses `input` against a composable record grammar starting at `start_rule`
+/// (anchored at offset 0), returning the materialized [`ParseNode`] tree and
+/// optional [`TraceEvent`] log (backward-compatible `Option` API).
+pub fn parse_grammar(
+    grammar: &BTreeMap<String, Arc<RegexProgram>>,
+    start_rule: &str,
+    input: &str,
+    step_budget: &mut usize,
+    record_trace: bool,
+) -> Result<(Option<ParseNode>, Vec<TraceEvent>), RegexRuntimeError> {
+    let opts = GrammarOptions {
+        max_depth: DEFAULT_MAX_RULE_DEPTH,
+        max_steps: *step_budget,
+        max_bytes: usize::MAX,
+        max_alloc_bytes: 64 * 1024 * 1024,
+    };
+    let (res, trace) = parse_grammar_spans(grammar, start_rule, input, opts, step_budget, record_trace);
+    match res {
+        Ok(span_node) => Ok((Some(span_node.materialize(input)), trace)),
+        Err(err) => match err.kind {
+            "Step-Budget" => Err(RegexRuntimeError::StepBudgetExceeded),
+            "Output-Limit" => Err(RegexRuntimeError::OutputLimitExceeded(opts.max_alloc_bytes)),
+            "Max-Depth" => Err(RegexRuntimeError::MaxDepthExceeded),
+            "Input-Too-Large" => Err(RegexRuntimeError::InputTooLarge(opts.max_bytes)),
+            "Missing-Rule" => Err(RegexRuntimeError::MissingRule(err.rule)),
+            "Left-Recursion" => {
+                // Re-extract cycle list from formatted message cleanly.
+                let cycle = err
+                    .message
+                    .strip_prefix("Left-recursive grammar cycle detected: ")
+                    .unwrap_or(&err.message)
+                    .split(" -> ")
+                    .map(str::to_string)
+                    .collect();
+                Err(RegexRuntimeError::LeftRecursion(cycle))
+            }
+            _ => Ok((None, trace)),
+        },
+    }
+}

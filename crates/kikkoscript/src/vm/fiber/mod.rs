@@ -917,7 +917,7 @@ impl Fiber {
     /// which case untrusted user `defer` bodies must NOT run.
     #[inline]
     fn is_budget_exhausted(&self, trace: &Trace) -> bool {
-        if matches!(trace.kind(), "Budget" | "Resource") {
+        if trace.is_uncatchable() {
             return true;
         }
         #[cfg(feature = "std")]
@@ -1351,7 +1351,7 @@ impl Fiber {
                 // If the error occurred on the final step of a local quantum,
                 // refill before `prepare_error_with_defers` so worker `defer`
                 // cleanups still execute whenever shared steps remain.
-                if !matches!(trace.kind(), "Budget" | "Resource") && self.step_budget == Some(0) {
+                if !trace.is_uncatchable() && self.step_budget == Some(0) {
                     if let Some(ref ss) = shared_steps {
                         let claimed = claim_atomic_steps(ss, STEP_QUANTUM);
                         if claimed > 0 {

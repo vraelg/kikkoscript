@@ -140,7 +140,7 @@ static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(100);
 /// Two unrelated `effect Read` declarations in different modules (or different
 /// instantiations of a parameterized module) receive distinct `EffectId`s and
 /// never collide when matched by an in-language `handle` block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EffectId(pub u64);
 
 impl EffectId {

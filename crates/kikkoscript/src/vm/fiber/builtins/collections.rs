@@ -1,0 +1,437 @@
+use crate::{
+    common::{
+        data::{Builtin, Data, SharedMap},
+        span::Span,
+    },
+    compat::*,
+    vm::trace::Trace,
+};
+
+use super::helpers::{expect_map, expect_set, expect_str_ref, expect_tuple2, expect_tuple3, type_err};
+use crate::vm::fiber::Fiber;
+
+impl Fiber {
+    pub(super) fn call_builtin_collections(
+        &mut self,
+        builtin: Builtin,
+        arg: Data,
+        span: &Span,
+    ) -> Result<Data, Trace> {
+        match builtin {
+            Builtin::MapEmpty => match arg {
+                Data::Unit => Ok(Data::map(BTreeMap::new())),
+                other => Err(type_err(span, &format!(
+                    "`map-empty` expects `()`, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::MapFrom => match arg {
+                Data::List(items) => {
+                    self.charge_work_steps(items.len())?;
+                    self.charge_bytes(
+                        items
+                            .len()
+                            .saturating_mul(core::mem::size_of::<Data>() * 2 + 24),
+                    )?;
+                    let raw = items.into_vec();
+                    let mut out = BTreeMap::new();
+                    for item in raw {
+                        let (k, v) = expect_tuple2(span, item, "map-from")?;
+                        out.insert(k, v);
+                    }
+                    Ok(Data::map(out))
+                }
+                other => Err(type_err(span, &format!(
+                    "`map-from` expects a list of `(key, value)` pairs, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::MapGet => {
+                let (key, m_data) = expect_tuple2(span, arg, "map-get")?;
+                let m = expect_map(span, m_data, "map-get")?;
+                match m.get(&key).cloned() {
+                    Some(v) => Ok(Data::label("Some", v)),
+                    None => Ok(Data::label("None", Data::Unit)),
+                }
+            }
+            Builtin::MapGetIn => {
+                let (path_data, m_data) = expect_tuple2(span, arg, "map-get-in")?;
+                let path = match path_data {
+                    Data::List(xs) => xs,
+                    other => {
+                        return Err(type_err(span, &format!(
+                            "`map-get-in` expects a key path list, found '{}'",
+                            other.format_preview(256)
+                        )))
+                    }
+                };
+                let m = expect_map(span, m_data, "map-get-in")?;
+                self.charge_work_steps(path.len())?;
+                let mut cur = Data::Map(m);
+                for key in path.iter() {
+                    match cur {
+                        Data::Map(ref inner) => match inner.get(key) {
+                            Some(next) => cur = next.clone(),
+                            None => return Ok(Data::label("None", Data::Unit)),
+                        },
+                        _ => return Ok(Data::label("None", Data::Unit)),
+                    }
+                }
+                Ok(Data::label("Some", cur))
+            }
+            Builtin::MapAssoc => {
+                let (key, val, m_data) = expect_tuple3(span, arg, "map-assoc")?;
+                let mut m = expect_map(span, m_data, "map-assoc")?;
+                let entry_bytes = core::mem::size_of::<Data>() * 2 + 24;
+                let needed = if m.strong_count() == 1 {
+                    entry_bytes
+                } else {
+                    m.len().saturating_add(1).saturating_mul(entry_bytes)
+                };
+                self.charge_bytes(needed)?;
+                m.make_mut().insert(key, val);
+                Ok(Data::Map(m))
+            }
+            Builtin::MapAssocIn => {
+                const MAX_ASSOC_IN_DEPTH: usize = 256;
+                let (path_data, val, m_data) = expect_tuple3(span, arg, "map-assoc-in")?;
+                let path = match path_data {
+                    Data::List(xs) => xs,
+                    other => {
+                        return Err(type_err(span, &format!(
+                            "`map-assoc-in` expects a key path list, found '{}'",
+                            other.format_preview(256)
+                        )))
+                    }
+                };
+                let root = expect_map(span, m_data, "map-assoc-in")?;
+                if path.is_empty() {
+                    return Ok(Data::Map(root));
+                }
+                if path.len() > MAX_ASSOC_IN_DEPTH {
+                    return Err(type_err(span, &format!(
+                        "`map-assoc-in` path depth {} exceeds maximum {}",
+                        path.len(),
+                        MAX_ASSOC_IN_DEPTH
+                    )));
+                }
+                self.charge_work_steps(path.len())?;
+                let entry_bytes = core::mem::size_of::<Data>() * 2 + 24;
+                let mut trail: Vec<(SharedMap, Data)> = Vec::with_capacity(path.len() - 1);
+                let mut cur = root;
+                for key in &path[..path.len() - 1] {
+                    let next = match cur.get(key) {
+                        Some(Data::Map(sub)) => sub.clone(),
+                        None => SharedMap::new(BTreeMap::new()),
+                        Some(other) => {
+                            return Err(type_err(span, &format!(
+                                "`map-assoc-in` cannot traverse through non-map value '{}' at key '{}'",
+                                other.format_preview(128),
+                                key.format_preview(64)
+                            )));
+                        }
+                    };
+                    trail.push((cur, key.clone()));
+                    cur = next;
+                }
+                let leaf_key = path[path.len() - 1].clone();
+                let needed = if cur.strong_count() == 1 {
+                    entry_bytes
+                } else {
+                    cur.len().saturating_add(1).saturating_mul(entry_bytes)
+                };
+                self.charge_bytes(needed)?;
+                cur.make_mut().insert(leaf_key, val);
+                while let Some((mut parent, key)) = trail.pop() {
+                    let needed = if parent.strong_count() == 1 {
+                        entry_bytes
+                    } else {
+                        parent.len().saturating_add(1).saturating_mul(entry_bytes)
+                    };
+                    self.charge_bytes(needed)?;
+                    parent.make_mut().insert(key, Data::Map(cur));
+                    cur = parent;
+                }
+                Ok(Data::Map(cur))
+            }
+            Builtin::MapDissoc => {
+                let (key, m_data) = expect_tuple2(span, arg, "map-dissoc")?;
+                let mut m = expect_map(span, m_data, "map-dissoc")?;
+                if m.contains_key(&key) {
+                    if m.strong_count() > 1 {
+                        self.charge_bytes(
+                            m.len()
+                                .saturating_mul(core::mem::size_of::<Data>() * 2 + 24),
+                        )?;
+                    }
+                    m.make_mut().remove(&key);
+                }
+                Ok(Data::Map(m))
+            }
+            Builtin::MapMerge => {
+                let (r_data, l_data) = expect_tuple2(span, arg, "map-merge")?;
+                let mut left = expect_map(span, l_data, "map-merge")?;
+                let right = expect_map(span, r_data, "map-merge")?;
+                if !right.is_empty() {
+                    self.charge_work_steps(left.len().saturating_add(right.len()))?;
+                    let entry_bytes = core::mem::size_of::<Data>() * 2 + 24;
+                    let needed = if left.strong_count() == 1 {
+                        right.len().saturating_mul(entry_bytes)
+                    } else {
+                        left.len()
+                            .saturating_add(right.len())
+                            .saturating_mul(entry_bytes)
+                    };
+                    self.charge_bytes(needed)?;
+                    let target = left.make_mut();
+                    if right.strong_count() == 1 {
+                        for (k, v) in right.into_btree_map() {
+                            target.insert(k, v);
+                        }
+                    } else {
+                        for (k, v) in right.iter() {
+                            target.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                Ok(Data::Map(left))
+            }
+            Builtin::MapHas => {
+                let (key, m_data) = expect_tuple2(span, arg, "map-has")?;
+                let m = expect_map(span, m_data, "map-has")?;
+                Ok(Data::Boolean(m.contains_key(&key)))
+            }
+            Builtin::MapCount => {
+                let m = expect_map(span, arg, "map-count")?;
+                Ok(Data::Integer(m.len() as i64))
+            }
+            Builtin::MapKeys => {
+                let m = expect_map(span, arg, "map-keys")?;
+                self.charge_work_steps(m.len())?;
+                self.charge_bytes(m.len().saturating_mul(core::mem::size_of::<Data>()))?;
+                Ok(Data::list(m.keys().cloned().collect()))
+            }
+            Builtin::MapVals => {
+                let m = expect_map(span, arg, "map-vals")?;
+                self.charge_work_steps(m.len())?;
+                self.charge_bytes(m.len().saturating_mul(core::mem::size_of::<Data>()))?;
+                Ok(Data::list(m.values().cloned().collect()))
+            }
+            Builtin::MapEntries => {
+                let m = expect_map(span, arg, "map-entries")?;
+                self.charge_work_steps(m.len())?;
+                self.charge_bytes(m.len().saturating_mul(core::mem::size_of::<Data>() * 3))?;
+                Ok(Data::list(
+                    m.iter()
+                        .map(|(k, v)| Data::tuple(vec![k.clone(), v.clone()]))
+                        .collect(),
+                ))
+            }
+            Builtin::SetEmpty => match arg {
+                Data::Unit => Ok(Data::set(BTreeSet::new())),
+                other => Err(type_err(span, &format!(
+                    "`set-empty` expects `()`, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::SetFrom => match arg {
+                Data::List(items) => {
+                    self.charge_work_steps(items.len())?;
+                    self.charge_bytes(
+                        items
+                            .len()
+                            .saturating_mul(core::mem::size_of::<Data>() + 24),
+                    )?;
+                    let out: BTreeSet<Data> = items.into_vec().into_iter().collect();
+                    Ok(Data::set(out))
+                }
+                other => Err(type_err(span, &format!(
+                    "`set-from` expects a List, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::SetConj => {
+                let (item, s_data) = expect_tuple2(span, arg, "set-conj")?;
+                let mut s = expect_set(span, s_data, "set-conj")?;
+                if !s.contains(&item) {
+                    let entry_bytes = core::mem::size_of::<Data>() + 24;
+                    let needed = if s.strong_count() == 1 {
+                        entry_bytes
+                    } else {
+                        s.len().saturating_add(1).saturating_mul(entry_bytes)
+                    };
+                    self.charge_bytes(needed)?;
+                    s.make_mut().insert(item);
+                }
+                Ok(Data::Set(s))
+            }
+            Builtin::SetDisj => {
+                let (item, s_data) = expect_tuple2(span, arg, "set-disj")?;
+                let mut s = expect_set(span, s_data, "set-disj")?;
+                if s.contains(&item) {
+                    if s.strong_count() > 1 {
+                        self.charge_bytes(
+                            s.len().saturating_mul(core::mem::size_of::<Data>() + 24),
+                        )?;
+                    }
+                    s.make_mut().remove(&item);
+                }
+                Ok(Data::Set(s))
+            }
+            Builtin::SetHas => {
+                let (item, s_data) = expect_tuple2(span, arg, "set-has")?;
+                let s = expect_set(span, s_data, "set-has")?;
+                Ok(Data::Boolean(s.contains(&item)))
+            }
+            Builtin::SetCount => {
+                let s = expect_set(span, arg, "set-count")?;
+                Ok(Data::Integer(s.len() as i64))
+            }
+            Builtin::SetUnion => {
+                let (r_data, l_data) = expect_tuple2(span, arg, "set-union")?;
+                let mut left = expect_set(span, l_data, "set-union")?;
+                let right = expect_set(span, r_data, "set-union")?;
+                if !right.is_empty() {
+                    self.charge_work_steps(left.len().saturating_add(right.len()))?;
+                    let entry_bytes = core::mem::size_of::<Data>() + 24;
+                    let needed = if left.strong_count() == 1 {
+                        right.len().saturating_mul(entry_bytes)
+                    } else {
+                        left.len()
+                            .saturating_add(right.len())
+                            .saturating_mul(entry_bytes)
+                    };
+                    self.charge_bytes(needed)?;
+                    let target = left.make_mut();
+                    if right.strong_count() == 1 {
+                        for item in right.into_btree_set() {
+                            target.insert(item);
+                        }
+                    } else {
+                        for item in right.iter() {
+                            target.insert(item.clone());
+                        }
+                    }
+                }
+                Ok(Data::Set(left))
+            }
+            Builtin::SetIntersect => {
+                let (l_data, r_data) = expect_tuple2(span, arg, "set-intersect")?;
+                let left = expect_set(span, l_data, "set-intersect")?;
+                let right = expect_set(span, r_data, "set-intersect")?;
+                self.charge_work_steps(left.len().saturating_add(right.len()))?;
+                let cap = left.len().min(right.len());
+                self.charge_bytes(cap.saturating_mul(core::mem::size_of::<Data>() + 24))?;
+                let out: BTreeSet<Data> = left.intersection(&right).cloned().collect();
+                Ok(Data::set(out))
+            }
+            Builtin::SetDiff => {
+                let (r_data, l_data) = expect_tuple2(span, arg, "set-diff")?;
+                let mut left = expect_set(span, l_data, "set-diff")?;
+                let right = expect_set(span, r_data, "set-diff")?;
+                if !right.is_empty() && !left.is_empty() {
+                    self.charge_work_steps(left.len().saturating_add(right.len()))?;
+                    if left.strong_count() > 1 {
+                        self.charge_bytes(
+                            left.len()
+                                .saturating_mul(core::mem::size_of::<Data>() + 24),
+                        )?;
+                    }
+                    let target = left.make_mut();
+                    for item in right.iter() {
+                        target.remove(item);
+                    }
+                }
+                Ok(Data::Set(left))
+            }
+            Builtin::SetToList => {
+                let s = expect_set(span, arg, "set-to-list")?;
+                self.charge_work_steps(s.len())?;
+                self.charge_bytes(s.len().saturating_mul(core::mem::size_of::<Data>()))?;
+                Ok(Data::list(s.iter().cloned().collect()))
+            }
+            Builtin::RecordKeys => match arg {
+                Data::Record(rec) => {
+                    self.charge_work_steps(rec.len())?;
+                    self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 16))?;
+                    Ok(Data::list(rec.keys().cloned().map(Data::string).collect()))
+                }
+                other => Err(type_err(span, &format!(
+                    "`record-keys` expects a Record, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::RecordHas => {
+                let (k_data, r_data) = expect_tuple2(span, arg, "record-has")?;
+                let key = expect_str_ref(span, &k_data, "record-has")?;
+                match r_data {
+                    Data::Record(rec) => Ok(Data::Boolean(rec.contains_key(key))),
+                    other => Err(type_err(span, &format!(
+                        "`record-has` expects a Record, found '{}'",
+                        other.format_preview(256)
+                    ))),
+                }
+            }
+            Builtin::RecordToMap => match arg {
+                Data::Record(rec) => {
+                    self.charge_work_steps(rec.len())?;
+                    self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 32))?;
+                    let mut out = BTreeMap::new();
+                    for (k, v) in rec.iter() {
+                        out.insert(Data::string(k.clone()), v.clone());
+                    }
+                    Ok(Data::map(out))
+                }
+                other => Err(type_err(span, &format!(
+                    "`record-to-map` expects a Record, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::RecordMerge => {
+                let (lhs_data, rhs_data) = expect_tuple2(span, arg, "record-merge")?;
+                match (lhs_data, rhs_data) {
+                    (Data::Record(lhs), Data::Record(rhs)) => {
+                        let total = lhs.len().saturating_add(rhs.len());
+                        self.charge_work_steps(total)?;
+                        self.charge_bytes(total.saturating_mul(core::mem::size_of::<Data>() + 24))?;
+                        let mut out = BTreeMap::new();
+                        for (k, v) in lhs.iter() {
+                            out.insert(k.clone(), v.clone());
+                        }
+                        for (k, v) in rhs.iter() {
+                            out.insert(k.clone(), v.clone());
+                        }
+                        Ok(Data::record(out))
+                    }
+                    (lhs, rhs) => Err(type_err(span, &format!(
+                        "`record-merge` expects two Records, found '{}' and '{}'",
+                        lhs.format_preview(128),
+                        rhs.format_preview(128)
+                    ))),
+                }
+            }
+            Builtin::ListReverse => match arg {
+                Data::List(mut list) => {
+                    self.charge_work_steps(list.len())?;
+                    if list.offset() > 0 || list.strong_count() > 1 {
+                        self.charge_bytes(list.len().saturating_mul(core::mem::size_of::<Data>()))?;
+                    }
+                    list.reverse_in_place();
+                    Ok(Data::List(list))
+                }
+                other => Err(type_err(span, &format!(
+                    "`list-reverse` expects a List, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            Builtin::ListLen => match arg {
+                Data::List(list) => Ok(Data::Integer(list.len() as i64)),
+                other => Err(type_err(span, &format!(
+                    "`list-len` expects a List, found '{}'",
+                    other.format_preview(256)
+                ))),
+            },
+            _ => unreachable!("non-collection builtin routed to collections"),
+        }
+    }
+}

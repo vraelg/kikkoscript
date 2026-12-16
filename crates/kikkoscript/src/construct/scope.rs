@@ -37,7 +37,7 @@ where
     T: Eq + Ord + Hash + Clone + Debug,
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{:?}", self.items())
+        write!(f, "{:?}", self.order)
     }
 }
 
@@ -78,12 +78,23 @@ impl<T: Eq + Ord + Hash + Clone + Debug> VecSet<T> {
         }
     }
 
+    /// Zero-allocation slice view over the set in insertion order.
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        &self.order
+    }
+
     pub fn items(&self) -> Vec<T> {
         self.order.clone()
     }
 
     pub fn len(&self) -> usize {
         self.members.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 }
 
@@ -159,6 +170,18 @@ impl Scope {
     }
 }
 
+impl Default for VecSet<UniqueSymbol> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +199,6 @@ mod tests {
         assert_eq!(set.index_of(&30), Some(1));
         set.push(40);
         assert_eq!(set.index_of(&40), Some(2));
-        assert_eq!(set.items(), vec![10, 30, 40]);
+        assert_eq!(set.as_slice(), &[10, 30, 40]);
     }
 }

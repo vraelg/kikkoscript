@@ -1,0 +1,982 @@
+use crate::{
+    common::{
+        lit::Lit,
+        span::{Span, Spanned},
+        ty::{EffectRow, EffectTag, FieldRow, Scheme, SingletonTy, Ty, VarKind},
+    },
+    compat::*,
+    compiler::{exhaust, syntax::Syntax},
+    construct::{
+        symbol::UniqueSymbol,
+        tree::{Base, HandleArmMatch, MatchArm, Pattern, ScopedHandle, ScopedRestart, TypeExpr, SST},
+    },
+};
+
+use super::Unifier;
+
+impl Unifier {
+    pub(super) fn infer_match_with_expected(
+        &mut self,
+        scrutinee: &Spanned<SST>,
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let scrut_ty = self.infer(scrutinee, eff)?;
+        let scrut_unsealed = match self.prune_ty(&scrut_ty) {
+            Ty::Named(ref n, ref a) => self
+                .unseal_opaque_alias_ty(n, a)
+                .unwrap_or_else(|| scrut_ty.clone()),
+            _ => scrut_ty.clone(),
+        };
+
+        // Castagna set-theoretic match narrowing when inside an active
+        // function-intersection arm or matching directly on a singleton,
+        // negated, intersection, or `Never` scrutinee.
+        let pruned_scrut = self.prune_ty(&scrut_unsealed);
+        let union_has_set_atoms = matches!(
+            &pruned_scrut,
+            Ty::Union(ms) if ms.iter().any(|m| matches!(
+                self.prune_ty(m),
+                Ty::Singleton(_) | Ty::Neg(_) | Ty::Intersection(_) | Ty::Never
+            ))
+        );
+        if self.intersection_arm_ctx.is_some()
+            || union_has_set_atoms
+            || matches!(
+                pruned_scrut,
+                Ty::Singleton(_) | Ty::Neg(_) | Ty::Intersection(_) | Ty::Never
+            )
+        {
+            return self.infer_set_match_hybrid(pruned_scrut, arms, expected, eff, span);
+        }
+
+        // Flow-sensitively narrow explicit `Ty::Union` scrutinees across
+        // guarded `is-*` match arms and verify Castagna union exhaustiveness.
+        if let Ty::Union(members) = pruned_scrut {
+            return self.infer_union_match_hybrid(members, arms, expected, eff, span);
+        }
+
+        let result_ty = match expected {
+            Some(exp) => exp.clone(),
+            None => self.fresh_ty_var(VarKind::Any),
+        };
+
+        for arm in arms {
+            let mut bound = Vec::new();
+            self.bind_pattern(&arm.pattern, &scrut_ty, &mut bound, true)?;
+            for (sym, ty) in bound {
+                self.env.insert(sym, Scheme::mono(ty));
+            }
+            let mut narrowed = Vec::new();
+            if let Some(guard) = &arm.guard {
+                let g_ty = self.infer(guard, eff)?;
+                self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                narrowed = self.apply_guard_narrowing_for_arm(guard)?;
+            }
+            let arm_res = if let Some(exp) = expected {
+                self.check_expr(&arm.body, exp, eff)
+            } else {
+                let body_ty = self.infer(&arm.body, eff)?;
+                self.unify(&result_ty, &body_ty, &arm.body.span)
+            };
+            for (sym, old) in narrowed.into_iter().rev() {
+                self.env.insert(sym, old);
+            }
+            arm_res?;
+        }
+
+        let resolved_scrut = self.resolve_ty(&scrut_ty);
+        exhaust::check_match(arms, &resolved_scrut, span, &mut |name, args| {
+            self.resolve_adt_ctors_for_exhaust(name, args)
+        })?;
+
+        Ok(result_ty)
+    }
+
+    pub(super) fn infer_restart(
+        &mut self,
+        sr: &ScopedRestart<Spanned<SST>>,
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        self.infer_restart_with_expected(sr, None, eff)
+    }
+
+    pub(super) fn infer_restart_with_expected(
+        &mut self,
+        sr: &ScopedRestart<Spanned<SST>>,
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        let body_ty = match expected {
+            Some(exp) => {
+                self.check_expr(&sr.body, exp, eff)?;
+                exp.clone()
+            }
+            None => self.infer(&sr.body, eff)?,
+        };
+        for arm in &sr.arms {
+            let arg_ty = self.fresh_ty_var(VarKind::Any);
+            let mut bound = Vec::new();
+            self.bind_pattern(&arm.pattern, &arg_ty, &mut bound, true)?;
+            let mut saved = Vec::with_capacity(bound.len());
+            for (sym, ty) in bound {
+                saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+            }
+            let arm_res = match expected {
+                Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
+                None => self.infer(&arm.body, eff),
+            };
+            for (sym, prev) in saved {
+                match prev {
+                    Some(old) => {
+                        self.env.insert(sym, old);
+                    }
+                    None => {
+                        self.env.remove(&sym);
+                    }
+                }
+            }
+            let arm_ty = arm_res?;
+            if expected.is_none() {
+                self.unify(&body_ty, &arm_ty, &arm.body.span)?;
+            }
+        }
+        Ok(body_ty)
+    }
+
+    pub(super) fn infer_handle(
+        &mut self,
+        sh: &ScopedHandle<Spanned<SST>>,
+        outer_eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        self.infer_handle_with_expected(sh, None, outer_eff, span)
+    }
+
+    /// Extracts static named condition/warning tags (`raise :tag` / `warn :tag`)
+    /// when a `raise` or `warn` expression statically constructs a `(:tag, payload)`
+    /// pair or has a singleton keyword-tagged tuple type, falling back to the broad
+    /// `Condition` / `Warning` supertag for dynamic values.
+    pub(super) fn infer_signal_tags(
+        &self,
+        expr: &Spanned<SST>,
+        expr_ty: &Ty,
+        is_warn: bool,
+    ) -> Vec<EffectTag> {
+        let make_named = |kw: &str| {
+            let formatted = format!(":{}", kw);
+            if is_warn {
+                EffectTag::warning_named(formatted)
+            } else {
+                EffectTag::condition_named(formatted)
+            }
+        };
+        let make_broad = || {
+            if is_warn {
+                EffectTag::warning()
+            } else {
+                EffectTag::condition()
+            }
+        };
+
+        let mut cur = expr;
+        while let SST::Base(Base::TypeAscribe(inner, _)) = &cur.item {
+            cur = inner;
+        }
+        if let SST::Base(Base::Tuple(elems)) = &cur.item {
+            if elems.len() == 2 {
+                if let SST::Base(Base::Lit(Lit::Keyword(tag))) = &elems[0].item {
+                    return vec![make_named(tag)];
+                }
+            }
+        }
+        if let Ty::Tuple(elems) = self.prune_ty(expr_ty) {
+            if elems.len() == 2 {
+                if let Ty::Singleton(SingletonTy::Keyword(tag)) = self.prune_ty(&elems[0]) {
+                    return vec![make_named(&tag)];
+                }
+            }
+        }
+        vec![make_broad()]
+    }
+
+    pub(super) fn infer_handle_with_expected(
+        &mut self,
+        sh: &ScopedHandle<Spanned<SST>>,
+        expected: Option<&Ty>,
+        outer_eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let body_eff = self.fresh_effect_row();
+        let handle_ret = match expected {
+            Some(exp) => {
+                self.check_expr(&sh.body, exp, &body_eff)?;
+                exp.clone()
+            }
+            None => self.infer(&sh.body, &body_eff)?,
+        };
+
+        let mut discharged: BTreeSet<EffectTag> = BTreeSet::new();
+
+        for arm in &sh.arms {
+            let mut arm_skolems: HashSet<u64> = HashSet::new();
+            let mut entered_skolem_level = false;
+            let (resume_arg_ty, decline_eff, bound) = match &arm.matcher {
+                HandleArmMatch::Effect(eff_expr) => {
+                    let raw_handle_ty = self.infer(eff_expr, outer_eff)?;
+                    // Soundness: look up polymorphic effect schemes by generative
+                    // `EffectTag` (never by syntactic `Base::Symbol`), so record
+                    // projections `m.p`, non-generalized bindings `p = id Par-Map`,
+                    // and `mut p = Par-Map` are ALWAYS instantiated with rigid
+                    // scoped Skolems at `self.level + 1`.
+                    let eff_handle_ty = match self.prune_ty(&raw_handle_ty) {
+                        Ty::EffectHandle { ref tag, .. } => {
+                            if let Some(sch) = self.poly_effect_schemes.get(tag).cloned() {
+                                self.level += 1;
+                                entered_skolem_level = true;
+                                let mut subst = HashMap::new();
+                                for (idx, &(vid, _)) in sch.ty_vars.iter().enumerate() {
+                                    let sk = self.fresh_skolem(&format!("pe{}", idx));
+                                    if let Ty::Skolem(id, _) = sk {
+                                        arm_skolems.insert(id);
+                                    }
+                                    subst.insert(vid, sk);
+                                }
+                                let mut budget = super::MAX_RESOLVE_NODES;
+                                self.apply_subst(&sch.ty, &subst, &HashMap::new(), &mut budget)
+                                    .unwrap_or(sch.ty)
+                            } else {
+                                raw_handle_ty
+                            }
+                        }
+                        _ => raw_handle_ty,
+                    };
+                    match self.prune_ty(&eff_handle_ty) {
+                        Ty::EffectHandle { tag, arg, ret } => {
+                            let mut bound = Vec::new();
+                            if let Err(err) = self.bind_pattern(&arm.pattern, &arg, &mut bound, true) {
+                                if entered_skolem_level {
+                                    self.level -= 1;
+                                }
+                                return Err(err);
+                            }
+                            if arm.guard.is_none()
+                                && self.is_irrefutable_for_ty(&arm.pattern.item, &arg)
+                            {
+                                discharged.insert(tag.clone());
+                            }
+                            let decline_eff = EffectRow::Extend {
+                                tag,
+                                tail: Box::new(self.fresh_effect_row()),
+                            };
+                            (*ret, decline_eff, bound)
+                        }
+                        other => {
+                            if entered_skolem_level {
+                                self.level -= 1;
+                            }
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected an algebraic effect handle in `handle` arm, found `{}` (to catch a condition raised with `raise`, write `| raise <pattern> -> ...`)",
+                                    self.resolve_ty(&other)
+                                ),
+                                &eff_expr.span,
+                            ))
+                        }
+                    }
+                }
+                HandleArmMatch::Raise => {
+                    let cond_ty = self.fresh_ty_var(VarKind::Any);
+                    let mut bound = Vec::new();
+                    self.bind_pattern(&arm.pattern, &cond_ty, &mut bound, true)?;
+                    let decline_tag = match unwrap_as_typed(&arm.pattern.item) {
+                        Pattern::Tuple(elems)
+                            if elems.len() == 2
+                                && matches!(
+                                    unwrap_as_typed(&elems[0].item),
+                                    Pattern::Lit(Lit::Keyword(_))
+                                ) =>
+                        {
+                            let Pattern::Lit(Lit::Keyword(tag_name)) =
+                                unwrap_as_typed(&elems[0].item)
+                            else {
+                                unreachable!()
+                            };
+                            let named = EffectTag::condition_named(format!(":{}", tag_name));
+                            if arm.guard.is_none() && is_unconditional_wildcard(&elems[1].item) {
+                                discharged.insert(named.clone());
+                            }
+                            named
+                        }
+                        other => {
+                            if arm.guard.is_none() && is_unconditional_wildcard(other) {
+                                discharged.insert(EffectTag::condition());
+                            }
+                            EffectTag::condition()
+                        }
+                    };
+                    let decline_eff = EffectRow::Extend {
+                        tag: decline_tag,
+                        tail: Box::new(self.fresh_effect_row()),
+                    };
+                    (self.fresh_ty_var(VarKind::Any), decline_eff, bound)
+                }
+                HandleArmMatch::Warn => {
+                    let warn_ty = self.fresh_ty_var(VarKind::Any);
+                    let mut bound = Vec::new();
+                    self.bind_pattern(&arm.pattern, &warn_ty, &mut bound, true)?;
+                    let decline_tag = match unwrap_as_typed(&arm.pattern.item) {
+                        Pattern::Tuple(elems)
+                            if elems.len() == 2
+                                && matches!(
+                                    unwrap_as_typed(&elems[0].item),
+                                    Pattern::Lit(Lit::Keyword(_))
+                                ) =>
+                        {
+                            let Pattern::Lit(Lit::Keyword(tag_name)) =
+                                unwrap_as_typed(&elems[0].item)
+                            else {
+                                unreachable!()
+                            };
+                            let named = EffectTag::warning_named(format!(":{}", tag_name));
+                            if arm.guard.is_none() && is_unconditional_wildcard(&elems[1].item) {
+                                discharged.insert(named.clone());
+                            }
+                            named
+                        }
+                        other => {
+                            if arm.guard.is_none() && is_unconditional_wildcard(other) {
+                                discharged.insert(EffectTag::warning());
+                            }
+                            EffectTag::warning()
+                        }
+                    };
+                    let decline_eff = EffectRow::Extend {
+                        tag: decline_tag,
+                        tail: Box::new(self.fresh_effect_row()),
+                    };
+                    (Ty::Unit, decline_eff, bound)
+                }
+            };
+
+            let mut saved = Vec::with_capacity(bound.len() + 1);
+            for (sym, ty) in bound {
+                saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+            }
+
+            let mut saved_cap_schemes: Option<(UniqueSymbol, Option<HashMap<String, Scheme>>)> = None;
+            if let Some(cap_sym) = sh.cap_sym {
+                let mut cap_fields = BTreeMap::new();
+                let mut cap_schemes = HashMap::new();
+                cap_fields.insert(
+                    "decline".to_string(),
+                    Ty::Function {
+                        arg: Box::new(Ty::Unit),
+                        ret: Box::new(handle_ret.clone()),
+                        effect: decline_eff,
+                    },
+                );
+                cap_fields.insert(
+                    "has-restart".to_string(),
+                    Ty::Function {
+                        arg: Box::new(Ty::Keyword),
+                        ret: Box::new(Ty::Bool),
+                        effect: self.fresh_effect_row(),
+                    },
+                );
+                let restart_arg_ty = self.fresh_ty_var(VarKind::Any);
+                cap_fields.insert(
+                    "restart".to_string(),
+                    Ty::Function {
+                        arg: Box::new(Ty::Keyword),
+                        ret: Box::new(Ty::Function {
+                            arg: Box::new(restart_arg_ty),
+                            ret: Box::new(handle_ret.clone()),
+                            effect: outer_eff.clone(),
+                        }),
+                        effect: self.fresh_effect_row(),
+                    },
+                );
+                let poly_restart_arg_id = match self.fresh_ty_var(VarKind::Any) {
+                    Ty::Var(id) => id,
+                    _ => unreachable!(),
+                };
+                let poly_restart_eff_id = self.fresh_effect_row_var();
+                cap_schemes.insert(
+                    "restart".to_string(),
+                    Scheme {
+                        ty_vars: vec![(poly_restart_arg_id, VarKind::Any)],
+                        row_vars: vec![poly_restart_eff_id],
+                        homogeneous_rows: Vec::new(),
+                        lacks_rows: Vec::new(),
+                        trait_bounds: Vec::new(),
+                        ty: Ty::Function {
+                            arg: Box::new(Ty::Keyword),
+                            ret: Box::new(Ty::Function {
+                                arg: Box::new(Ty::Var(poly_restart_arg_id)),
+                                ret: Box::new(handle_ret.clone()),
+                                effect: outer_eff.clone(),
+                            }),
+                            effect: EffectRow::Var(poly_restart_eff_id),
+                        },
+                    },
+                );
+                cap_fields.insert("restarts".to_string(), Ty::List(Box::new(Ty::Keyword)));
+                cap_fields.insert(
+                    "resume".to_string(),
+                    Ty::Function {
+                        arg: Box::new(resume_arg_ty),
+                        ret: Box::new(handle_ret.clone()),
+                        effect: self.fresh_effect_row(),
+                    },
+                );
+                let try_restart_arg_ty = self.fresh_ty_var(VarKind::Any);
+                cap_fields.insert(
+                    "try-restart".to_string(),
+                    Ty::Function {
+                        arg: Box::new(Ty::Keyword),
+                        ret: Box::new(Ty::Function {
+                            arg: Box::new(try_restart_arg_ty),
+                            ret: Box::new(Ty::Function {
+                                arg: Box::new(handle_ret.clone()),
+                                ret: Box::new(handle_ret.clone()),
+                                effect: outer_eff.clone(),
+                            }),
+                            effect: self.fresh_effect_row(),
+                        }),
+                        effect: self.fresh_effect_row(),
+                    },
+                );
+                let poly_try_arg_id = match self.fresh_ty_var(VarKind::Any) {
+                    Ty::Var(id) => id,
+                    _ => unreachable!(),
+                };
+                let poly_try_eff1 = self.fresh_effect_row_var();
+                let poly_try_eff2 = self.fresh_effect_row_var();
+                cap_schemes.insert(
+                    "try-restart".to_string(),
+                    Scheme {
+                        ty_vars: vec![(poly_try_arg_id, VarKind::Any)],
+                        row_vars: vec![poly_try_eff1, poly_try_eff2],
+                        homogeneous_rows: Vec::new(),
+                        lacks_rows: Vec::new(),
+                        trait_bounds: Vec::new(),
+                        ty: Ty::Function {
+                            arg: Box::new(Ty::Keyword),
+                            ret: Box::new(Ty::Function {
+                                arg: Box::new(Ty::Var(poly_try_arg_id)),
+                                ret: Box::new(Ty::Function {
+                                    arg: Box::new(handle_ret.clone()),
+                                    ret: Box::new(handle_ret.clone()),
+                                    effect: outer_eff.clone(),
+                                }),
+                                effect: EffectRow::Var(poly_try_eff2),
+                            }),
+                            effect: EffectRow::Var(poly_try_eff1),
+                        },
+                    },
+                );
+                let cap_record = Ty::Record(FieldRow::from_fields(cap_fields, None));
+                saved.push((cap_sym, self.env.insert(cap_sym, Scheme::mono(cap_record))));
+                saved_cap_schemes = Some((cap_sym, self.module_schemes.insert(cap_sym, cap_schemes)));
+            }
+
+            let arm_res = (|| -> Result<(), Syntax> {
+                let mut narrowed = Vec::new();
+                if let Some(guard) = &arm.guard {
+                    let g_ty = self.infer(guard, outer_eff)?;
+                    self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                    narrowed = self.apply_guard_narrowing_for_arm(guard)?;
+                }
+                let res = match expected {
+                    Some(exp) => self.check_expr(&arm.body, exp, outer_eff),
+                    None => {
+                        let arm_ty = self.infer(&arm.body, outer_eff)?;
+                        self.unify(&handle_ret, &arm_ty, &arm.body.span)
+                    }
+                };
+                for (sym, old) in narrowed.into_iter().rev() {
+                    self.env.insert(sym, old);
+                }
+                res
+            })();
+
+            if let Some((cap_sym, prev_schemes)) = saved_cap_schemes {
+                match prev_schemes {
+                    Some(old) => {
+                        self.module_schemes.insert(cap_sym, old);
+                    }
+                    None => {
+                        self.module_schemes.remove(&cap_sym);
+                    }
+                }
+            }
+
+            for (sym, prev) in saved.into_iter().rev() {
+                match prev {
+                    Some(old) => {
+                        self.env.insert(sym, old);
+                    }
+                    None => {
+                        self.env.remove(&sym);
+                    }
+                }
+            }
+            if entered_skolem_level {
+                self.level -= 1;
+            }
+            arm_res?;
+            if let Some(escaped) = self.find_escaped_skolem(&handle_ret, &arm_skolems) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Rigid polymorphic type variable `{}` cannot escape its `handle` arm into the handler return type",
+                        escaped
+                    ),
+                    &arm.body.span,
+                ));
+            }
+        }
+
+        // Discharge all fully handled effects from `body_eff` and forward any
+        // remaining effects into `outer_eff`:
+        //   body_eff ~ <discharged... | outer_eff>
+        let mut expected_body_eff = outer_eff.clone();
+        for tag in discharged.into_iter().rev() {
+            expected_body_eff = EffectRow::Extend {
+                tag,
+                tail: Box::new(expected_body_eff),
+            };
+        }
+        self.unify_effect_row(&body_eff, &expected_body_eff, span)?;
+
+        Ok(handle_ret)
+    }
+
+    pub(super) fn bind_pattern(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expected: &Ty,
+        out: &mut Vec<(UniqueSymbol, Ty)>,
+        allow_open_label: bool,
+    ) -> Result<(), Syntax> {
+        let span = &pat.span;
+        // In fallible pattern positions (`match` / `handle` arms), nested union
+        // slots such as `(Int | (), Int)` or `Maybe (Bool | ())` narrow to the
+        // member(s) compatible with the concrete subpattern.
+        if allow_open_label {
+            if let Ty::Union(members) = self.prune_ty(expected) {
+                if !matches!(
+                    &pat.item,
+                    Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Typed(_, _)
+                ) {
+                    if let Some(matched) = self.filter_union_for_pattern(&members, &pat.item) {
+                        if matched.is_empty() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Pattern does not match any member of union `{}`",
+                                    self.resolve_ty(&Ty::Union(members))
+                                ),
+                                span,
+                            ));
+                        }
+                        let narrowed = self.synthesize_pattern_target_ty(&matched, &pat.item);
+                        if !matches!(self.prune_ty(&narrowed), Ty::Union(_)) {
+                            return self.bind_pattern(pat, &narrowed, out, allow_open_label);
+                        }
+                    }
+                }
+            }
+        }
+        match &pat.item {
+            Pattern::Wildcard => Ok(()),
+            Pattern::Symbol(sym) => {
+                out.push((*sym, expected.clone()));
+                Ok(())
+            }
+            Pattern::Lit(lit) => {
+                let exact_ty = match lit {
+                    Lit::Unit => Some(Ty::Unit),
+                    Lit::Integer(n) => Some(Ty::singleton_int(*n)),
+                    Lit::Boolean(b) => Some(Ty::singleton_bool(*b)),
+                    Lit::String(s) => Some(Ty::singleton_str(s.clone())),
+                    Lit::Keyword(k) => Some(Ty::singleton_keyword(k.clone())),
+                    _ => None,
+                };
+                if let Some(ex) = exact_ty {
+                    if matches!(
+                        self.prune_ty(expected),
+                        Ty::Singleton(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Never
+                    ) {
+                        let res_exp = self.resolve_ty(expected);
+                        if !matches!(Ty::intersection(vec![res_exp.clone(), ex.clone()]), Ty::Never) {
+                            return Ok(());
+                        }
+                        return Err(Syntax::error(
+                            &format!("Pattern `{}` cannot match type `{}`", ex, res_exp),
+                            span,
+                        ));
+                    }
+                }
+                let lit_ty = match lit {
+                    Lit::Unit => Ty::Unit,
+                    Lit::Integer(_) => Ty::Int,
+                    Lit::Float(_) => Ty::Float,
+                    Lit::Rat(_) => Ty::Rat,
+                    Lit::Regex(_) => Ty::Regex,
+                    Lit::Decimal(_) => {
+                        let ty = self.fresh_ty_var(VarKind::Fractional);
+                        if let Ty::Var(id) = ty {
+                            self.decimal_lit_vars.push((span.key(), id));
+                        }
+                        ty
+                    }
+                    Lit::Boolean(_) => Ty::Bool,
+                    Lit::String(_) => Ty::String,
+                    Lit::Keyword(_) => Ty::Keyword,
+                };
+                self.unify(expected, &lit_ty, span)
+            }
+            Pattern::Label(tag, inner) => {
+                if let Some((payload_ty, adt_ty, is_nullary)) =
+                    self.instantiate_adt_ctor(tag, span)?
+                {
+                    self.unify(expected, &adt_ty, span)?;
+                    if is_nullary {
+                        self.bind_pattern(inner, &Ty::Unit, out, allow_open_label)
+                    } else {
+                        self.bind_pattern(inner, &payload_ty, out, allow_open_label)
+                    }
+                } else {
+                    Err(Syntax::error(
+                        &format!(
+                            "Unknown constructor `{}` in pattern: declare it with `type Name = | {} ...`",
+                            tag, tag
+                        ),
+                        span,
+                    ))
+                }
+            }
+            Pattern::Tuple(elems) => {
+                let mut elem_tys = Vec::with_capacity(elems.len());
+                for _ in elems {
+                    elem_tys.push(self.fresh_ty_var(VarKind::Any));
+                }
+                self.unify(expected, &Ty::Tuple(elem_tys.clone()), span)?;
+                for (sub, ty) in elems.iter().zip(elem_tys.iter()) {
+                    self.bind_pattern(sub, ty, out, allow_open_label)?;
+                }
+                Ok(())
+            }
+            Pattern::List { head, rest } => {
+                let elem_ty = self.fresh_ty_var(VarKind::Any);
+                let list_ty = Ty::List(Box::new(elem_ty.clone()));
+                self.unify(expected, &list_ty, span)?;
+                for sub in head {
+                    self.bind_pattern(sub, &elem_ty, out, allow_open_label)?;
+                }
+                if let Some(rest_pat) = rest {
+                    self.bind_pattern(rest_pat, &list_ty, out, allow_open_label)?;
+                }
+                Ok(())
+            }
+            Pattern::Record { name, fields } => {
+                if let Some(rec_name) = name {
+                    let (expected_fields, _struct_ty, rec_ty, _checks) =
+                        self.instantiate_record_def(rec_name, span)?;
+                    if self.ty_needs_bidirectional(expected) || self.ty_needs_bidirectional(&rec_ty)
+                    {
+                        self.check_subtype(expected, &rec_ty, span)?;
+                    } else {
+                        self.unify(expected, &rec_ty, span)?;
+                    }
+                    let mut pairs = Vec::with_capacity(fields.len());
+                    for (fname, sub) in fields {
+                        let Some(fty) = expected_fields.get(fname) else {
+                            let declared: Vec<&str> =
+                                expected_fields.keys().map(|s| s.as_str()).collect();
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Unknown field `{}` in record pattern `{}` (declared fields: {})",
+                                    fname,
+                                    rec_name,
+                                    declared.join(", ")
+                                ),
+                                &sub.span,
+                            ));
+                        };
+                        pairs.push((sub, fty.clone()));
+                    }
+                    for (sub, ty) in pairs {
+                        self.bind_pattern(sub, &ty, out, allow_open_label)?;
+                    }
+                    return Ok(());
+                }
+                let mut field_tys = BTreeMap::new();
+                let mut pairs = Vec::with_capacity(fields.len());
+                for (name, sub) in fields {
+                    let fty = self.fresh_ty_var(VarKind::Any);
+                    field_tys.insert(name.clone(), fty.clone());
+                    pairs.push((sub, fty));
+                }
+                let tail_var = self.fresh_field_row_var();
+                let rec_ty = Ty::Record(FieldRow::from_fields(field_tys, Some(tail_var)));
+                self.unify(expected, &rec_ty, span)?;
+                for (sub, ty) in pairs {
+                    self.bind_pattern(sub, &ty, out, allow_open_label)?;
+                }
+                Ok(())
+            }
+            Pattern::Typed(inner, ty_expr) => {
+                let ann_ty = self.resolve_type_expr(ty_expr)?;
+                if self.ty_needs_bidirectional(expected) || self.ty_needs_bidirectional(&ann_ty) {
+                    self.check_subtype(expected, &ann_ty, &ty_expr.span)?;
+                } else {
+                    self.unify(expected, &ann_ty, &ty_expr.span)?;
+                }
+                self.bind_pattern(inner, &ann_ty, out, allow_open_label)
+            }
+            Pattern::As(alias, inner) => {
+                out.push((alias.item, expected.clone()));
+                self.bind_pattern(inner, expected, out, allow_open_label)
+            }
+        }
+    }
+
+    /// Extracts an expected type from a compound destructuring pattern if it
+    /// carries an explicit Hybrid B union or closed-effect annotation.
+    pub(super) fn pattern_union_hint(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+    ) -> Result<Option<Ty>, Syntax> {
+        match &pat.item {
+            Pattern::Typed(_, ty_expr) => {
+                let ann_ty = self.resolve_type_expr(ty_expr)?;
+                if self.ty_needs_bidirectional(&ann_ty) {
+                    Ok(Some(ann_ty))
+                } else {
+                    Ok(None)
+                }
+            }
+            Pattern::As(_, inner) => self.pattern_union_hint(inner),
+            Pattern::Tuple(elems) => {
+                let mut any_union = false;
+                let mut hints = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    let h = self.pattern_union_hint(elem)?;
+                    if h.is_some() {
+                        any_union = true;
+                    }
+                    hints.push(h);
+                }
+                if !any_union {
+                    return Ok(None);
+                }
+                let tys = hints
+                    .into_iter()
+                    .map(|h| h.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
+                    .collect();
+                Ok(Some(Ty::Tuple(tys)))
+            }
+            Pattern::Record { fields, .. } => {
+                let mut any_union = false;
+                let mut field_hints = Vec::with_capacity(fields.len());
+                for (name, sub) in fields {
+                    let h = self.pattern_union_hint(sub)?;
+                    if h.is_some() {
+                        any_union = true;
+                    }
+                    field_hints.push((name.clone(), h));
+                }
+                if !any_union {
+                    return Ok(None);
+                }
+                let mut field_tys = BTreeMap::new();
+                for (name, h) in field_hints {
+                    let ty = h.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any));
+                    field_tys.insert(name, ty);
+                }
+                let tail = Some(self.fresh_field_row_var());
+                Ok(Some(Ty::Record(FieldRow::from_fields(field_tys, tail))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn push_param_contract_checks(
+        &mut self,
+        sym: UniqueSymbol,
+        checks: &[(String, super::DictAccess)],
+    ) {
+        let entry = self.trait_plan.contract_param_checks.entry(sym).or_default();
+        for c in checks {
+            if !entry.iter().any(|(n, _)| n == &c.0) {
+                entry.push(c.clone());
+            }
+        }
+    }
+
+    /// Walks a pattern and registers any inline `Pattern::Typed(_, Contract)`
+    /// boundary checks onto the bound parameter symbols (and adds `Condition`
+    /// to `eff`).
+    pub(super) fn attach_pattern_typed_contracts(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        eff: &EffectRow,
+    ) -> Result<(), Syntax> {
+        match &pat.item {
+            Pattern::Typed(inner, ty_expr) => {
+                let checks = self.contract_chain_for_type_expr(&ty_expr.item, false);
+                if !checks.is_empty() {
+                    if let Some(sym) = single_pattern_sym(&inner.item) {
+                        self.add_effect_tag(eff, EffectTag::condition(), &ty_expr.span)?;
+                        self.push_param_contract_checks(sym, &checks);
+                        if self.mutable_symbols.contains(&sym) {
+                            let entry = self.mut_sym_contracts.entry(sym).or_default();
+                            for c in &checks {
+                                if !entry.iter().any(|(n, _)| n == &c.0) {
+                                    entry.push(c.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                self.attach_pattern_typed_contracts(inner, eff)
+            }
+            Pattern::Label(_, inner) | Pattern::As(_, inner) => {
+                self.attach_pattern_typed_contracts(inner, eff)
+            }
+            Pattern::Tuple(elems) => {
+                for e in elems {
+                    self.attach_pattern_typed_contracts(e, eff)?;
+                }
+                Ok(())
+            }
+            Pattern::List { head, rest } => {
+                for e in head {
+                    self.attach_pattern_typed_contracts(e, eff)?;
+                }
+                if let Some(r) = rest {
+                    self.attach_pattern_typed_contracts(r, eff)?;
+                }
+                Ok(())
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, p) in fields {
+                    self.attach_pattern_typed_contracts(p, eff)?;
+                }
+                Ok(())
+            }
+            Pattern::Symbol(_) | Pattern::Wildcard | Pattern::Lit(_) => Ok(()),
+        }
+    }
+
+    /// Attaches boundary contract checks from an explicit function type
+    /// annotation (`f: (Port -> Zip -> String) = p -> z -> ...`,
+    /// `make-port: (Int -> Port) = n -> n`) onto the lambda's parameter symbols
+    /// and return expression.
+    pub(super) fn attach_fn_type_contracts(
+        &mut self,
+        expr: &Spanned<SST>,
+        te: &TypeExpr,
+        fn_ty: &Ty,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let te = match te {
+            TypeExpr::Constrained { ty, .. } => &ty.item,
+            other => other,
+        };
+        let (
+            SST::ScopedLambda(sl),
+            TypeExpr::Function { arg, ret, .. },
+            Ty::Function {
+                ret: fn_ret,
+                effect: fn_eff,
+                ..
+            },
+        ) = (&expr.item, te, self.prune_ty(fn_ty))
+        else {
+            return Ok(());
+        };
+
+        self.attach_pattern_type_expr_contracts(&sl.arg, &arg.item, &fn_eff, &arg.span)?;
+
+        let ret_checks = self.contract_chain_for_type_expr(&ret.item, true);
+        if !ret_checks.is_empty() {
+            self.add_effect_tag(&fn_eff, EffectTag::condition(), &ret.span)?;
+            self.trait_plan
+                .contract_return_sites
+                .insert(expr.span.key(), ret_checks);
+        } else if matches!(&sl.body.item, SST::ScopedLambda(_)) {
+            self.attach_fn_type_contracts(&sl.body, &ret.item, &fn_ret, span)?;
+        }
+        Ok(())
+    }
+
+    fn attach_pattern_type_expr_contracts(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        te: &TypeExpr,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let te = match te {
+            TypeExpr::Constrained { ty, .. } => &ty.item,
+            other => other,
+        };
+        let checks = self.contract_chain_for_type_expr(te, false);
+        if !checks.is_empty() {
+            if let Some(sym) = single_pattern_sym(&pat.item) {
+                self.add_effect_tag(eff, EffectTag::condition(), span)?;
+                self.push_param_contract_checks(sym, &checks);
+                return Ok(());
+            }
+        }
+        match (&pat.item, te) {
+            (Pattern::Typed(inner, _), _) | (Pattern::As(_, inner), _) => {
+                self.attach_pattern_type_expr_contracts(inner, te, eff, span)
+            }
+            (Pattern::Tuple(ps), TypeExpr::Tuple(tes)) if ps.len() == tes.len() => {
+                for (p, t) in ps.iter().zip(tes.iter()) {
+                    self.attach_pattern_type_expr_contracts(p, &t.item, eff, &t.span)?;
+                }
+                Ok(())
+            }
+            (Pattern::Record { fields: pfs, .. }, TypeExpr::Record { fields: tfs, .. }) => {
+                for (name, p) in pfs {
+                    if let Some((_, t)) = tfs.iter().find(|(k, _)| k == name) {
+                        self.attach_pattern_type_expr_contracts(p, &t.item, eff, &t.span)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+pub(super) fn single_pattern_sym(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
+    match pat {
+        Pattern::Symbol(sym) => Some(*sym),
+        Pattern::Typed(inner, _) => single_pattern_sym(&inner.item),
+        _ => None,
+    }
+}
+
+pub(super) fn unwrap_as_typed(mut pat: &Pattern<UniqueSymbol>) -> &Pattern<UniqueSymbol> {
+    loop {
+        match pat {
+            Pattern::Typed(inner, _) | Pattern::As(_, inner) => pat = &inner.item,
+            _ => return pat,
+        }
+    }
+}
+
+pub(super) fn is_unconditional_wildcard(pat: &Pattern<UniqueSymbol>) -> bool {
+    match pat {
+        Pattern::Wildcard | Pattern::Symbol(_) => true,
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => is_unconditional_wildcard(&inner.item),
+        _ => false,
+    }
+}

@@ -1,0 +1,661 @@
+//! Ergonomic, capability-based Rust embedding & sandboxing API for KikkoScript.
+//!
+//! [`Host`] provides a 100%-safe-Rust, zero-ambient-IO execution host designed
+//! for embedding KikkoScript inside Rust applications (such as Kikko and NixOS
+//! tooling):
+//!
+//! - **Static type & effect verification on by default** (can be toggled via
+//!   [`Host::with_typecheck`]).
+//! - **Inline native Rust functions & typed module bundles**: Register fast
+//!   native Rust callbacks ([`Host::with_fn`], [`Host::with_raw_fn`]), opaque
+//!   `Send + Sync` handles ([`Host::with_user_data`]), and grouped
+//!   [`HostModule`] namespaces ([`Host::with_module`]) callable with zero
+//!   suspension overhead.
+//! - **Bidirectional Rust ↔ KikkoScript calls**: Compile once via
+//!   [`Host::compile_bytecode`] / [`Host::run_bytecode`] or evaluate exported
+//!   functions/modules and call them repeatedly via [`Host::call_fn`] and
+//!   [`Host::call_method`].
+//! - **O(1) capability-based effects & runtime-agnostic async**: Register typed
+//!   `#[derive(Effect)]` handlers ([`Host::on_effect`], [`Host::with_io`],
+//!   [`Host::with_env_map`], [`Host::with_read_root`]) or drive async effects
+//!   via [`Host::eval_str_async`] / [`Host::run_closure_async`] on any executor
+//!   (Tokio, async-std, smol, or a custom poll loop) with zero runtime deps.
+//! - **First-class Lisp-grade condition & restart hooks**: Register Rust-side
+//!   policies via [`Host::on_condition`] and [`Host::on_warning`].
+//! - **Deterministic resource sandboxing & record/replay**: [`Host::sandbox`]
+//!   caps steps, call frames, and cumulative heap growth; [`EffectTrace`]
+//!   records and replays effectful runs offline.
+
+
+use core::any::Any;
+
+use crate::{
+    common::{
+        data::Data,
+        effect::{Effect as RaisedEffect, EffectId},
+        inject::Inject,
+        source::Source,
+        span::Span,
+        ty::{EffectRow, RowVarId, Ty, TyVarId},
+        EffectType,
+    },
+    compat::*,
+    compiler::syntax::Syntax,
+    kernel::{
+        ClockMonotonic, ClockNow, IsTty, OsArgs, OsUid, OsUidInfo, OsUmask, Random, ReadEnv,
+    },
+    vm::fiber::{ResumeSignal, DEFAULT_MAX_FRAMES},
+};
+
+#[cfg(feature = "std")]
+pub use crate::host_os::{
+    current_os_all_uids, current_os_uid, current_os_umask, read_os_csprng_bytes, JailedDirCap,
+    MAX_CSPRNG_BYTES,
+};
+
+#[cfg(feature = "std")]
+mod dir;
+#[cfg(feature = "std")]
+mod exec;
+mod module;
+#[cfg(feature = "std")]
+mod net;
+#[cfg(feature = "std")]
+mod par;
+mod replay;
+mod runtime;
+#[cfg(feature = "std")]
+mod streams;
+mod types;
+
+pub use module::HostModule;
+pub use types::{
+    Edition, EffectEvent, EffectTrace, HostBytecode, HostError, SANDBOX_MAX_FRAMES,
+    SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
+};
+
+#[cfg(feature = "std")]
+use exec::ExecPolicy;
+use module::wrap_typed_host_fn;
+#[cfg(feature = "std")]
+use par::ParPolicy;
+#[cfg(feature = "std")]
+use streams::HostStreams;
+use types::{ConditionHandler, EffectHandler, WarningHandler};
+
+/// Capability-based KikkoScript embedding host and sandbox.
+pub struct Host<'a> {
+    edition: Edition,
+    use_prelude: bool,
+    typecheck: bool,
+    strict_effects: bool,
+    io_registered: bool,
+    stderr_registered: bool,
+    stdin_registered: bool,
+    term_registered: bool,
+    exit_registered: bool,
+    allow_macros: bool,
+    max_frames: usize,
+    step_budget: Option<usize>,
+    memory_budget: Option<usize>,
+    #[cfg(feature = "std")]
+    max_parallel_threads: Option<usize>,
+    #[cfg(feature = "std")]
+    par_policy: Arc<std::sync::Mutex<ParPolicy>>,
+    #[cfg(feature = "std")]
+    exec_policy: Arc<std::sync::Mutex<ExecPolicy>>,
+    #[cfg(feature = "std")]
+    streams: Option<Box<HostStreams<'a>>>,
+    /// Native host functions, values, `UserData`, and `HostModule`s bound in
+    /// lexical scope for every compiled script (sorted deterministically).
+    globals: BTreeMap<String, Data>,
+    /// Static KikkoScript types for every registered global binding, enforced
+    /// at compile time when `self.typecheck` is enabled.
+    global_tys: BTreeMap<String, Ty>,
+    /// Static `(arg_ty, ret_ty)` signatures for registered host effect handlers,
+    /// enforced at compile time on unhandled user-declared effects escaping to
+    /// this host.
+    effect_sigs: BTreeMap<String, (Ty, Ty)>,
+    /// O(1) direct dispatch table for typed `#[derive(Effect)]` handlers.
+    named_effect_handlers: HashMap<&'static str, EffectHandler<'a>>,
+    /// Fallback handlers covering multiple effects.
+    fallback_effect_handlers: Vec<EffectHandler<'a>>,
+    condition_handlers: Vec<ConditionHandler<'a>>,
+    warning_handler: Option<WarningHandler<'a>>,
+}
+
+impl<'a> Default for Host<'a> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a> Host<'a> {
+    /// Creates a new [`Host`] with the standard prelude enabled, static
+    /// Hindley-Milner + effect-row type checking enabled, and zero ambient
+    /// host capabilities.
+    pub fn new() -> Self {
+        Host {
+            edition: Edition::default(),
+            use_prelude: true,
+            typecheck: true,
+            strict_effects: false,
+            io_registered: false,
+            stderr_registered: false,
+            stdin_registered: false,
+            term_registered: false,
+            exit_registered: false,
+            allow_macros: true,
+            max_frames: DEFAULT_MAX_FRAMES,
+            step_budget: None,
+            memory_budget: None,
+            #[cfg(feature = "std")]
+            max_parallel_threads: None,
+            #[cfg(feature = "std")]
+            par_policy: Arc::new(std::sync::Mutex::new(ParPolicy::default())),
+            #[cfg(feature = "std")]
+            exec_policy: Arc::new(std::sync::Mutex::new(ExecPolicy::default())),
+            #[cfg(feature = "std")]
+            streams: None,
+            globals: BTreeMap::new(),
+            global_tys: BTreeMap::new(),
+            effect_sigs: BTreeMap::new(),
+            named_effect_handlers: HashMap::new(),
+            fallback_effect_handlers: Vec::new(),
+            condition_handlers: Vec::new(),
+            warning_handler: None,
+        }
+    }
+
+
+    /// Creates a resource-bounded [`Host`] suitable for running untrusted or
+    /// plugin scripts, capping VM steps to `step_budget`, call frames to
+    /// [`SANDBOX_MAX_FRAMES`], and heap growth to [`SANDBOX_MEMORY_BUDGET`].
+    pub fn sandbox(step_budget: usize) -> Self {
+        Host::new()
+            .with_max_frames(SANDBOX_MAX_FRAMES)
+            .with_step_budget(step_budget)
+            .with_memory_budget(SANDBOX_MEMORY_BUDGET)
+    }
+
+    /// Selects the KikkoScript language [`Edition`] used by this host.
+    pub fn with_edition(mut self, edition: Edition) -> Self {
+        self.edition = edition;
+        self
+    }
+
+    /// Returns the currently configured KikkoScript [`Edition`].
+    pub fn edition(&self) -> Edition {
+        self.edition
+    }
+
+    /// Enables or disables automatic injection of KikkoScript's standard
+    /// prelude (`prelude.kk`). Enabled by default.
+    pub fn with_prelude(mut self, enabled: bool) -> Self {
+        self.use_prelude = enabled;
+        self
+    }
+
+    /// Enables or disables static Hindley-Milner + row + effect type checking
+    /// prior to bytecode generation. Enabled by default.
+    pub fn with_typecheck(mut self, enabled: bool) -> Self {
+        self.typecheck = enabled;
+        self
+    }
+
+    /// When enabled, rejects scripts at compile time if they leave any
+    /// algebraic `effect` unhandled at top level that is not registered on this
+    /// [`Host`] (via `with_io`, `with_clock`, `on_effect`, etc.).
+    pub fn with_strict_effects(mut self, enabled: bool) -> Self {
+        self.strict_effects = enabled;
+        self
+    }
+
+    /// Returns the set of algebraic effect names currently registered on this
+    /// [`Host`].
+    pub fn registered_effect_names(&self) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = self
+            .named_effect_handlers
+            .keys()
+            .map(|k| (*k).to_string())
+            .collect();
+        if self.io_registered {
+            out.insert("Show".to_string());
+            out.insert("Write".to_string());
+            out.insert("Flush".to_string());
+            out.insert("Exit".to_string());
+        }
+        if self.stderr_registered {
+            out.insert("Write-Err".to_string());
+            out.insert("Flush".to_string());
+        }
+        if self.stdin_registered {
+            out.insert("Read-Line".to_string());
+            out.insert("Read-Stdin".to_string());
+            out.insert("Read-Stdin-Bytes".to_string());
+        }
+        if self.term_registered {
+            for name in [
+                "Term-Enter-Raw",
+                "Term-Exit-Raw",
+                "Term-Enter-Alt",
+                "Term-Exit-Alt",
+                "Term-Hide-Cursor",
+                "Term-Show-Cursor",
+                "Term-Size",
+                "Term-Write",
+                "Term-Read-Event",
+            ] {
+                out.insert(name.to_string());
+            }
+        }
+        if self.exit_registered {
+            out.insert("Exit".to_string());
+        }
+        out
+    }
+
+    pub(super) fn verify_strict_effects(
+        &self,
+        inferred: &crate::common::ty::InferredType,
+        source: &Arc<Source>,
+    ) -> Result<(), HostError> {
+        if !self.strict_effects {
+            return Ok(());
+        }
+        let registered = self.registered_effect_names();
+        let mut missing: Vec<&str> = Vec::new();
+        for tag in &inferred.effects {
+            if tag.is_condition() || tag.is_warning() {
+                continue;
+            }
+            if !registered.contains(&tag.name) {
+                missing.push(tag.name.as_str());
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(HostError::Syntax(Syntax::error(
+                &format!(
+                    "Unhandled top-level effect(s) not registered on Host: {}",
+                    missing.join(", ")
+                ),
+                &Span::point(source, 0),
+            )))
+        }
+    }
+
+    /// Enables or disables user-defined compile-time `macro` declarations in
+    /// guest scripts (built-in prelude macros remain available when prelude is
+    /// enabled). Set `false` for untrusted configuration or rule workloads that
+    /// should never execute compile-time macro code.
+    pub fn with_macros(mut self, enabled: bool) -> Self {
+        self.allow_macros = enabled;
+        self
+    }
+
+    /// Sets the maximum non-tail call-frame depth for executed fibers.
+    pub fn with_max_frames(mut self, max_frames: usize) -> Self {
+        self.max_frames = max_frames;
+        #[cfg(feature = "std")]
+        if let Ok(mut p) = self.par_policy.lock() {
+            p.max_frames = max_frames;
+        }
+        self
+    }
+
+    /// Sets a deterministic VM instruction step budget per script invocation.
+    pub fn with_step_budget(mut self, step_budget: usize) -> Self {
+        self.step_budget = Some(step_budget);
+        #[cfg(feature = "std")]
+        if let Ok(mut p) = self.par_policy.lock() {
+            p.step_budget = Some(step_budget);
+        }
+        self
+    }
+
+    /// Sets a cumulative heap allocation budget (in bytes) per script invocation.
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget = Some(bytes);
+        #[cfg(feature = "std")]
+        if let Ok(mut p) = self.par_policy.lock() {
+            p.memory_budget = Some(bytes);
+        }
+        self
+    }
+
+
+    /// Registers a typed native Rust function callable directly inline from
+    /// KikkoScript (`name arg`) with zero effect-suspension overhead.
+    ///
+    /// # Determinism & Replay Safety
+    ///
+    /// `with_fn` is a **trusted determinism escape hatch**, analogous in discipline
+    /// to Rust's `unsafe` boundary for memory safety:
+    ///
+    /// - Calls to `func` execute directly in Rust without yielding an algebraic
+    ///   effect, so they are **not recorded** in [`EffectTrace`] and **not
+    ///   tracked** in KikkoScript's static `can ...` effect rows.
+    /// - If `func` reads wall-clock time, OS randomness, environment variables,
+    ///   filesystem/network state, or interior-mutable host state (`Atomic*`,
+    ///   `Mutex`), deterministic replay via [`Host::replay_source`] is silently
+    ///   broken.
+    /// - Only register **pure, referentially transparent** Rust functions here
+    ///   (math, hashing, compression, parsing). Register any IO, time, RNG, or
+    ///   stateful host capability as an algebraic effect via [`Host::on_effect`].
+    pub fn with_fn<A, R, F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        A: Inject,
+        R: Inject,
+        F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        let wrapped = wrap_typed_host_fn(fn_name.clone(), true, func);
+        self.globals.insert(fn_name.clone(), wrapped);
+        self.global_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(A::ty()),
+                ret: Box::new(R::ty()),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
+        self
+    }
+
+    /// Like [`Host::with_fn`], explicitly marking the callback as impure so
+    /// `std.par` / `Host::par_call` reject invoking it across parallel worker
+    /// threads.
+    pub fn with_impure_fn<A, R, F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        A: Inject,
+        R: Inject,
+        F: Fn(A) -> Result<R, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        let wrapped = wrap_typed_host_fn(fn_name.clone(), false, func);
+        self.globals.insert(fn_name.clone(), wrapped);
+        self.global_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(A::ty()),
+                ret: Box::new(R::ty()),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
+        self
+    }
+
+    /// Registers a raw `Data -> Result<Data, String>` native Rust callback
+    /// callable inline from KikkoScript.
+    ///
+    /// # Determinism & Replay Safety
+    ///
+    /// Same trusted determinism escape-hatch contract as [`Host::with_fn`]:
+    /// `func` bypasses [`EffectTrace`] and static effect rows. Register only
+    /// pure deterministic helpers here; use [`Host::on_effect`] for any
+    /// stateful or nondeterministic host capability.
+    pub fn with_raw_fn<F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        self.globals
+            .insert(fn_name.clone(), Data::host_fn(fn_name.clone(), func));
+        self.global_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(Ty::Var(TyVarId(0))),
+                ret: Box::new(Ty::Var(TyVarId(0))),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
+        self
+    }
+
+    /// Like [`Host::with_raw_fn`], marking the callback as impure so `std.par`
+    /// and `Host::par_call` refuse to invoke it across parallel workers.
+    pub fn with_impure_raw_fn<F>(mut self, name: impl Into<String>, func: F) -> Self
+    where
+        F: Fn(Data) -> Result<Data, String> + Send + Sync + 'static,
+    {
+        let fn_name = name.into();
+        self.globals
+            .insert(fn_name.clone(), Data::impure_host_fn(fn_name.clone(), func));
+        self.global_tys.insert(
+            fn_name,
+            Ty::Function {
+                arg: Box::new(Ty::Var(TyVarId(0))),
+                ret: Box::new(Ty::Var(TyVarId(0))),
+                effect: EffectRow::Var(RowVarId(0)),
+            },
+        );
+        self
+    }
+
+    /// Injects a serialized Rust value as a lexical global binding visible to
+    /// scripts compiled by this host.
+    pub fn with_value<T: Inject>(mut self, name: impl Into<String>, value: T) -> Self {
+        let key = name.into();
+        self.globals.insert(key.clone(), T::serialize(value));
+        self.global_tys.insert(key, T::ty());
+        self
+    }
+
+    /// Injects an opaque `Send + Sync` Rust object (`DBPool`, `Regex`, etc.)
+    /// as a lexical global binding visible to scripts compiled by this host.
+    ///
+    /// # Cross-Process Replay Disclaimer
+    ///
+    /// Opaque `UserData` handles are process-local `Arc<dyn Any>` pointers:
+    /// in-process [`Host::replay_source`] works cleanly, but traces containing
+    /// `UserData` cannot be serialized and replayed in a different OS process.
+    pub fn with_user_data<T: Any + Send + Sync + 'static>(
+        mut self,
+        name: impl Into<String>,
+        value: T,
+    ) -> Self {
+        let key = name.into();
+        self.globals.insert(key.clone(), Data::user_data(value));
+        self.global_tys
+            .insert(key, Ty::Named(String::from("UserData"), Vec::new()));
+        self
+    }
+
+    /// Registers a grouped [`HostModule`] bundle, exposing its native functions
+    /// and values as `<module-name>.<item-name>` in KikkoScript.
+    pub fn with_module(mut self, module: HostModule) -> Self {
+        let (name, record, ty) = module.into_binding_with_ty();
+        self.globals.insert(name.clone(), record);
+        self.global_tys.insert(name, ty);
+        self
+    }
+
+
+    /// Explicitly marks `Exit` as an allowed top-level effect when
+    /// `with_strict_effects(true)` is enabled.
+    pub fn with_exit(mut self) -> Self {
+        self.exit_registered = true;
+        self
+    }
+
+    /// Grants the script argument vector (`Os-Args`, backing `std.os.args` and
+    /// `std.cli.parse-env-args`). Works in both `std` and `#![no_std]` hosts.
+    pub fn with_args<I, S>(self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let argv: Vec<String> = args.into_iter().map(Into::into).collect();
+        self.on_builtin_effect::<OsArgs, Vec<String>, _>(
+            crate::common::effect::OS_ARGS_EFFECT_ID,
+            move |OsArgs(())| Ok(argv.clone()),
+        )
+    }
+
+    /// Grants deterministic `Is-Tty` responses (`:stdin`, `:stdout`, `:stderr`)
+    /// for offline CLI/TUI testing (works in both `std` and `#![no_std]`).
+    pub fn with_is_tty(self, stdin: bool, stdout: bool, stderr: bool) -> Self {
+        self.on_builtin_effect::<IsTty, bool, _>(
+            crate::common::effect::IS_TTY_EFFECT_ID,
+            move |IsTty(stream)| match stream {
+                Data::Keyword(ref k) if k.as_str() == "stdin" => Ok(stdin),
+                Data::Keyword(ref k) if k.as_str() == "stdout" => Ok(stdout),
+                Data::Keyword(ref k) if k.as_str() == "stderr" => Ok(stderr),
+                other => Err(format!(
+                    "Is-Tty expects `:stdin`, `:stdout`, or `:stderr`, found `{}`",
+                    other.format_preview(64)
+                )),
+            },
+        )
+    }
+
+
+    /// Grants a deterministic seedable `Random` host capability (`effect Random`;
+    /// calling `Random ()` yields repeatable non-negative `Int`s via SplitMix64).
+    ///
+    /// Security note: SplitMix64 is deterministic and **not** cryptographically
+    /// secure. Never use `Random` backed by `with_seed` for session tokens,
+    /// nonces, secret keys, or security-sensitive identifiers.
+    pub fn with_seed(self, seed: u64) -> Self {
+        let mut state = seed;
+        self.on_effect::<Random, i64, _>(move |Random(())| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            Ok((z & (i64::MAX as u64)) as i64)
+        })
+    }
+
+
+    /// Grants deterministic, replayable `Clock-Now` and `Clock-Monotonic`
+    /// capabilities returning fixed millisecond timestamps (works in `#![no_std]`).
+    pub fn with_fixed_clock(self, epoch_ms: i64, mono_ms: i64) -> Self {
+        self.on_effect::<ClockNow, i64, _>(move |ClockNow(())| Ok(epoch_ms))
+            .on_effect::<ClockMonotonic, i64, _>(move |ClockMonotonic(())| Ok(mono_ms))
+    }
+
+    /// Grants sandboxed, read-only `Read-Env` lookups backed strictly by the
+    /// explicit `env` allowlist map (returns `Some value` or `None` to scripts;
+    /// never reads ambient process environment variables).
+    pub fn with_env_map(self, env: BTreeMap<String, String>) -> Self {
+        self.on_effect::<ReadEnv, Option<String>, _>(move |ReadEnv(key)| {
+            Ok(env.get(&key).cloned())
+        })
+    }
+
+
+    /// Grants deterministic fixed `Os-Uid` and `Os-Umask` values for testing
+    /// non-root refusal logic offline.
+    pub fn with_fixed_uid(self, uid: i64, euid: i64, umask: i64) -> Self {
+        self.on_builtin_effect::<OsUid, Result<OsUidInfo, String>, _>(
+            crate::common::effect::OS_UID_EFFECT_ID,
+            move |OsUid(())| Ok(Ok(OsUidInfo { uid, euid })),
+        )
+        .on_builtin_effect::<OsUmask, Result<i64, String>, _>(
+            crate::common::effect::OS_UMASK_EFFECT_ID,
+            move |OsUmask(())| Ok(Ok(umask)),
+        )
+    }
+
+
+    /// Registers a typed O(1)-dispatched handler for an algebraic effect `E`
+    /// derived via `#[derive(Effect)]`, automatically serializing the Rust
+    /// return value `R` back into KikkoScript via [`Inject`] and recording its
+    /// static `(E::ty(), R::ty())` signature for unhandled-effect verification.
+    pub fn on_effect<E, R, F>(mut self, mut handler: F) -> Self
+    where
+        E: EffectType,
+        R: Inject,
+        F: FnMut(E) -> Result<R, String> + 'a,
+    {
+        self.effect_sigs
+            .insert(String::from(E::NAME), (E::ty(), R::ty()));
+        self.named_effect_handlers.insert(
+            E::NAME,
+            Box::new(move |effect| {
+                let payload = effect.matches::<E>()?;
+                Some(handler(payload).map(|ret| ResumeSignal::Value(R::serialize(ret))))
+            }),
+        );
+        self
+    }
+
+    /// Registers a typed handler gated strictly on an authenticated built-in
+    /// reserved [`EffectId`] (`Source::is_builtin_std`), preventing user-declared
+    /// effects with colliding names from triggering privileged `std.*` host
+    /// capabilities.
+    pub(super) fn on_builtin_effect<E, R, F>(mut self, expected_id: EffectId, mut handler: F) -> Self
+    where
+        E: EffectType,
+        R: Inject,
+        F: FnMut(E) -> Result<R, String> + 'a,
+    {
+        self.named_effect_handlers.insert(
+            E::NAME,
+            Box::new(move |effect| {
+                let payload = effect.matches_builtin::<E>(expected_id)?;
+                Some(handler(payload).map(|ret| ResumeSignal::Value(R::serialize(ret))))
+            }),
+        );
+        self
+    }
+
+    /// Registers a typed O(1)-dispatched effect handler returning a full
+    /// [`ResumeSignal`] (allowing the handler to invoke active restarts as well
+    /// as return values).
+    pub fn on_effect_signal<E, F>(mut self, mut handler: F) -> Self
+    where
+        E: EffectType,
+        F: FnMut(E) -> Result<ResumeSignal, String> + 'a,
+    {
+        self.named_effect_handlers.insert(
+            E::NAME,
+            Box::new(move |effect| {
+                let payload = effect.matches::<E>()?;
+                Some(handler(payload))
+            }),
+        );
+        self
+    }
+
+    /// Registers a Rust-side condition policy for serious conditions (`raise`).
+    ///
+    /// Return `Some(Ok(ResumeSignal::InvokeRestart(name, val)))` to invoke an
+    /// active restart, `Some(Ok(ResumeSignal::Value(val)))` to resume directly,
+    /// `Some(Err(msg))` to fail with a custom error, or `None` to decline to
+    /// the next registered condition policy.
+    pub fn on_condition<F>(mut self, handler: F) -> Self
+    where
+        F: FnMut(&RaisedEffect) -> Option<Result<ResumeSignal, String>> + 'a,
+    {
+        self.condition_handlers.push(Box::new(handler));
+        self
+    }
+
+    /// Registers a Rust-side handler for advisory warnings (`warn`).
+    /// When omitted, unhandled warnings automatically resume with `()`.
+    pub fn on_warning<F>(mut self, handler: F) -> Self
+    where
+        F: FnMut(&RaisedEffect) -> Result<ResumeSignal, String> + 'a,
+    {
+        self.warning_handler = Some(Box::new(handler));
+        self
+    }
+
+    pub(super) fn global_names(&self) -> Vec<String> {
+        self.globals.keys().cloned().collect()
+    }
+
+    pub(super) fn globals_arg(&self) -> Option<Data> {
+        match self.globals.len() {
+            0 => None,
+            1 => self.globals.values().next().cloned(),
+            _ => Some(Data::Tuple(self.globals.values().cloned().collect())),
+        }
+    }
+
+}

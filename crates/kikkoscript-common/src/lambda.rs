@@ -1059,20 +1059,17 @@ impl Lambda {
     }
 
     /// Look up the nearest span at or before the index of a specific bytecode
-    /// op. Falls back gracefully to the first span or an empty span so callers
-    /// never panic on synthetic or offset-0 lambdas.
+    /// op in O(log N) time via binary search (`self.spans` is monotonically
+    /// sorted by bytecode offset). Falls back gracefully to the first span or
+    /// an empty span so callers never panic on synthetic or offset-0 lambdas.
     pub fn index_span(&self, index: usize) -> Span {
-        let mut best = None;
-
-        for (i, span) in self.spans.iter() {
-            if *i > index {
-                break;
-            }
-            best = Some(span);
-        }
-
-        best.or_else(|| self.spans.first().map(|(_, s)| s))
-            .cloned()
+        let pos = self.spans.partition_point(|(i, _)| *i <= index);
+        let best = if pos > 0 {
+            self.spans.get(pos - 1).map(|(_, s)| s)
+        } else {
+            self.spans.first().map(|(_, s)| s)
+        };
+        best.cloned()
             .unwrap_or_else(|| Span::point(&crate::source::Source::source(""), 0))
     }
 

@@ -25,7 +25,6 @@
 
 use core::mem;
 
-// TODO: hoist and resolve types
 use crate::{
     common::{
         effect::WARNING_EFFECT_ID,
@@ -55,15 +54,55 @@ use crate::{
     },
 };
 
+/// Hashable deduplication key for O(1) constant-pool interning during bytecode
+/// compilation (never stored on the resulting [`Lambda`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ConstKey {
+    Unit,
+    Bool(bool),
+    Int(i64),
+    FloatBits(u64),
+    Rat(crate::common::rat::Rat),
+    String(String),
+    Keyword(String),
+    Kind(String),
+    Builtin(Builtin),
+    Effect(crate::common::effect::EffectId, String),
+    UnitLabel(String),
+}
+
+impl ConstKey {
+    fn from_data(data: &Data) -> Option<Self> {
+        match data {
+            Data::Unit => Some(Self::Unit),
+            Data::Boolean(b) => Some(Self::Bool(*b)),
+            Data::Integer(n) => Some(Self::Int(*n)),
+            Data::Float(f) => Some(Self::FloatBits(f.to_bits())),
+            Data::Rat(r) => Some(Self::Rat(**r)),
+            Data::String(s) => Some(Self::String(s.as_str().to_string())),
+            Data::Keyword(k) => Some(Self::Keyword(k.as_str().to_string())),
+            Data::Kind(k) => Some(Self::Kind(k.as_str().to_string())),
+            Data::Builtin(b) => Some(Self::Builtin(*b)),
+            Data::Effect(e) => Some(Self::Effect(e.0, e.1.clone())),
+            Data::Label(lb) if matches!(lb.1, Data::Unit) => {
+                Some(Self::UnitLabel(lb.0.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Compiler is a bytecode generator that walks an SST and produces
-/// (unoptimized) Bytecode. There are plans to add a bytecode optimizer in the
-/// future. Note that this struct should not be controlled manually,
+/// verified bytecode. Note that this struct should not be controlled manually;
 /// use the `gen` function instead.
 pub struct Compiler {
     /// The previous compiler (when compiling nested scopes).
     enclosing: Option<Box<Compiler>>,
     /// The current bytecode emission target.
     lambda: Lambda,
+    /// Compile-time O(1) interning table for scalar/string/symbol constants in
+    /// `self.lambda.constants`.
+    const_index: HashMap<ConstKey, usize>,
     /// Determined in hoisting.
     scope: Scope,
     /// If compiling a directly self-recursive lambda (`f = pat -> ... f ...`),
@@ -115,12 +154,34 @@ impl Compiler {
         Compiler {
             enclosing: None,
             lambda,
+            const_index: HashMap::new(),
             scope,
             self_symbol: None,
             load_self_candidates: HashSet::new(),
             move_plan: MovePlan::default(),
             sym_visit_count: 0,
             decimal_float_spans,
+        }
+    }
+
+    /// Interns `data` into `self.lambda.constants` in O(1) amortized time for
+    /// hashable scalars/strings/labels/builtins and appends unique child
+    /// `Data::Lambda` values directly without O(K) deep bytecode comparisons.
+    fn intern_const(&mut self, data: Data) -> usize {
+        if let Some(key) = ConstKey::from_data(&data) {
+            if let Some(&idx) = self.const_index.get(&key) {
+                return idx;
+            }
+            let idx = self.lambda.constants.len();
+            self.lambda.constants.push(data);
+            self.const_index.insert(key, idx);
+            idx
+        } else if matches!(data, Data::Lambda(_)) {
+            let idx = self.lambda.constants.len();
+            self.lambda.constants.push(data);
+            idx
+        } else {
+            self.lambda.index_data(data)
         }
     }
 
@@ -177,9 +238,6 @@ impl Compiler {
     /// Walks an SST to generate bytecode, emitting static `TailCall` /
     /// `TailCallSelf` opcodes when `in_tail` is `true` inside a callable frame.
     fn walk_expr(&mut self, sst: &Spanned<SST>, in_tail: bool) -> Result<(), Syntax> {
-        // TODO: move this to a better spot
-        self.lambda.decls = self.scope.locals.len();
-
         // the entire span of the current node
         self.lambda.emit_span(&sst.span);
 
@@ -190,7 +248,7 @@ impl Compiler {
             SST::Base(Base::Symbol(unique)) => Ok(self.symbol_from_walk(*unique)),
             SST::Base(Base::Block(block)) => self.block(block, in_tail),
             SST::Base(Base::Label(_, name)) => {
-                let index = self.lambda.index_data(Data::label(name.clone(), Data::Unit));
+                let index = self.intern_const(Data::label(name.clone(), Data::Unit));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(index));
                 Ok(())
@@ -278,13 +336,13 @@ impl Compiler {
                         self.lambda.emit(Opcode::Con);
                         self.lambda.emit_bytes(&mut split_number(index));
                     } else {
-                        let index = self.lambda.index_data(Data::string(name.clone()));
+                        let index = self.intern_const(Data::string(name.clone()));
                         self.lambda.emit(Opcode::Con);
                         self.lambda.emit_bytes(&mut split_number(index));
                         self.lambda.emit(Opcode::Effect);
                     }
                 } else {
-                    let index = self.lambda.index_data(Data::string(name.clone()));
+                    let index = self.intern_const(Data::string(name.clone()));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(index));
                     self.lambda.emit(Opcode::Effect);
@@ -294,7 +352,7 @@ impl Compiler {
                 Ok(())
             }
             SST::Base(Base::Builtin(builtin)) => {
-                let index = self.lambda.index_data(Data::Builtin(*builtin));
+                let index = self.intern_const(Data::Builtin(*builtin));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(index));
                 Ok(())
@@ -365,7 +423,7 @@ impl Compiler {
     /// Takes a `Data` leaf and produces bytecode to load the constant.
     fn lit(&mut self, lit: Lit) {
         self.lambda.emit(Opcode::Con);
-        let mut split = split_number(self.lambda.index_data(lit.to_data()));
+        let mut split = split_number(self.intern_const(lit.to_data()));
         self.lambda.emit_bytes(&mut split);
     }
 
@@ -384,7 +442,7 @@ impl Compiler {
             other => other.clone().to_data(),
         };
         self.lambda.emit(Opcode::Con);
-        let mut split = split_number(self.lambda.index_data(data));
+        let mut split = split_number(self.intern_const(data));
         self.lambda.emit_bytes(&mut split);
     }
 
@@ -435,7 +493,7 @@ impl Compiler {
     fn record(&mut self, fields: &[(String, Spanned<SST>)]) -> Result<(), Syntax> {
         let count = fields.len();
         for (name, value) in fields {
-            let key_index = self.lambda.index_data(Data::string(name.clone()));
+            let key_index = self.intern_const(Data::string(name.clone()));
             self.lambda.emit(Opcode::Con);
             self.lambda.emit_bytes(&mut split_number(key_index));
             self.walk(value)?;
@@ -456,7 +514,7 @@ impl Compiler {
     ) -> Result<(), Syntax> {
         let count = fields.len();
         for (name, value) in fields {
-            let key_index = self.lambda.index_data(Data::string(name.clone()));
+            let key_index = self.intern_const(Data::string(name.clone()));
             self.lambda.emit(Opcode::Con);
             self.lambda.emit_bytes(&mut split_number(key_index));
             self.walk(value)?;
@@ -470,7 +528,7 @@ impl Compiler {
 
     fn field(&mut self, record: &Spanned<SST>, name: &str, span: &Span) -> Result<(), Syntax> {
         self.walk(record)?;
-        let key_index = self.lambda.index_data(Data::string(name));
+        let key_index = self.intern_const(Data::string(name));
         self.lambda.emit(Opcode::Con);
         self.lambda.emit_bytes(&mut split_number(key_index));
         self.lambda.emit_span(span);
@@ -489,7 +547,7 @@ impl Compiler {
         span: &Span,
     ) -> Result<(), Syntax> {
         let mut captures = vec![];
-        for nonlocal in scope.nonlocals.items().iter() {
+        for nonlocal in scope.nonlocals.as_slice().iter() {
             let captured = if self.scope.is_local(*nonlocal) {
                 let index = self.scope.local_index(*nonlocal).unwrap();
                 self.lambda.emit(Opcode::Capture);
@@ -516,7 +574,7 @@ impl Compiler {
 
             let export_count = exports.len();
             for (name, unique) in exports {
-                let key_index = self.lambda.index_data(Data::string(name.clone()));
+                let key_index = self.intern_const(Data::string(name.clone()));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(key_index));
                 self.symbol(*unique);
@@ -533,7 +591,7 @@ impl Compiler {
         // Immediately call the module closure with `()`.
         self.lit(Lit::Unit);
         let is_zero_cap = lambda.captures.is_empty();
-        let lambda_index = self.lambda.index_data(Data::Lambda(Arc::new(lambda)));
+        let lambda_index = self.intern_const(Data::Lambda(Arc::new(lambda)));
         if is_zero_cap {
             self.lambda.emit(Opcode::Con);
         } else {
@@ -547,7 +605,7 @@ impl Compiler {
 
     fn capture_nonlocals(&mut self, scope: &Scope) -> Vec<Captured> {
         let mut captures = Vec::with_capacity(scope.nonlocals.len());
-        for nonlocal in scope.nonlocals.items().iter() {
+        for nonlocal in scope.nonlocals.as_slice().iter() {
             let captured = if self.scope.is_local(*nonlocal) {
                 let index = self.scope.local_index(*nonlocal).unwrap();
                 self.lambda.emit(Opcode::Capture);
@@ -588,7 +646,7 @@ impl Compiler {
                 .emit_bytes(&mut split_number(self.scope.locals.len()));
         }
         let body_lambda = self.exit_scope().lambda;
-        let body_idx = self.lambda.index_data(Data::Lambda(Arc::new(body_lambda)));
+        let body_idx = self.intern_const(Data::Lambda(Arc::new(body_lambda)));
         self.lambda.emit(Opcode::Closure);
         self.lambda.emit_bytes(&mut split_number(body_idx));
 
@@ -692,7 +750,7 @@ impl Compiler {
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
         }
         let dispatch_lambda = self.exit_scope().lambda;
-        let dispatch_idx = self.lambda.index_data(Data::Lambda(Arc::new(dispatch_lambda)));
+        let dispatch_idx = self.intern_const(Data::Lambda(Arc::new(dispatch_lambda)));
         self.lambda.emit(Opcode::Closure);
         self.lambda.emit_bytes(&mut split_number(dispatch_idx));
 
@@ -725,7 +783,7 @@ impl Compiler {
                 .emit_bytes(&mut split_number(self.scope.locals.len()));
         }
         let body_lambda = self.exit_scope().lambda;
-        let body_idx = self.lambda.index_data(Data::Lambda(Arc::new(body_lambda)));
+        let body_idx = self.intern_const(Data::Lambda(Arc::new(body_lambda)));
         self.lambda.emit(Opcode::Closure);
         self.lambda.emit_bytes(&mut split_number(body_idx));
 
@@ -737,7 +795,7 @@ impl Compiler {
             }
         }
         let names_data = Data::list(names.into_iter().map(Data::string).collect());
-        let names_idx = self.lambda.index_data(names_data);
+        let names_idx = self.intern_const(names_data);
         self.lambda.emit(Opcode::Con);
         self.lambda.emit_bytes(&mut split_number(names_idx));
 
@@ -761,7 +819,7 @@ impl Compiler {
 
             for arm in &restart.arms {
                 self.symbol(restart.name_sym);
-                let name_idx = self.lambda.index_data(Data::string(arm.name.clone()));
+                let name_idx = self.intern_const(Data::string(arm.name.clone()));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(name_idx));
                 self.lambda.emit(Opcode::Equal);
@@ -789,7 +847,7 @@ impl Compiler {
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
         }
         let dispatch_lambda = self.exit_scope().lambda;
-        let dispatch_idx = self.lambda.index_data(Data::Lambda(Arc::new(dispatch_lambda)));
+        let dispatch_idx = self.intern_const(Data::Lambda(Arc::new(dispatch_lambda)));
         self.lambda.emit(Opcode::Closure);
         self.lambda.emit_bytes(&mut split_number(dispatch_idx));
 
@@ -830,7 +888,7 @@ impl Compiler {
                 self.lambda.emit(Opcode::UnData);
             }
             Pattern::Label(name, inner) => {
-                let kind_index = self.lambda.index_data(Data::kind(name.clone()));
+                let kind_index = self.intern_const(Data::kind(name.clone()));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(kind_index));
                 self.lambda.emit(Opcode::UnLabel);
@@ -884,7 +942,7 @@ impl Compiler {
             }
             Pattern::Record { fields, .. } => {
                 for (name, sub_pattern) in fields {
-                    let key_index = self.lambda.index_data(Data::string(name.clone()));
+                    let key_index = self.intern_const(Data::string(name.clone()));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(key_index));
                     self.lambda.emit(Opcode::UnRecord);
@@ -924,7 +982,7 @@ impl Compiler {
                 fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnData));
             }
             Pattern::Label(name, inner) => {
-                let kind_index = self.lambda.index_data(Data::kind(name.clone()));
+                let kind_index = self.intern_const(Data::kind(name.clone()));
                 self.lambda.emit(Opcode::Con);
                 self.lambda.emit_bytes(&mut split_number(kind_index));
                 fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnLabel));
@@ -996,7 +1054,7 @@ impl Compiler {
                     inner_fails.push(self.lambda.emit_jump(Opcode::JumpIfFalse));
                 }
                 for (name, sub_pattern) in fields {
-                    let key_index = self.lambda.index_data(Data::string(name.clone()));
+                    let key_index = self.intern_const(Data::string(name.clone()));
                     self.lambda.emit(Opcode::Con);
                     self.lambda.emit_bytes(&mut split_number(key_index));
                     inner_fails.push(self.lambda.emit_jump(Opcode::TryRecordField));
@@ -1149,7 +1207,7 @@ impl Compiler {
         let lambda = self.exit_scope().lambda;
 
         let is_zero_cap = lambda.captures.is_empty();
-        let lambda_index = self.lambda.index_data(Data::Lambda(Arc::new(lambda)));
+        let lambda_index = self.intern_const(Data::Lambda(Arc::new(lambda)));
         if is_zero_cap {
             self.lambda.emit(Opcode::Con);
         } else {
@@ -1210,7 +1268,7 @@ impl Compiler {
             self.lambda.emit_span(&span);
             self.lambda.emit(Opcode::Tuple);
             self.lambda.emit_bytes(&mut split_number(2));
-            let idx = self.lambda.index_data(Data::Builtin(Builtin::SmartMatch));
+            let idx = self.intern_const(Data::Builtin(Builtin::SmartMatch));
             self.lambda.emit(Opcode::Con);
             self.lambda.emit_bytes(&mut split_number(idx));
             if in_tail {
@@ -1317,7 +1375,7 @@ fn analyze_scope_cycles(body: &Spanned<SST>, scope: &Scope) -> ScopeRecursion {
     let mut has_self_loop: Vec<bool> = vec![false; n];
     for (u, (_, sl)) in candidates.iter().enumerate() {
         let mut targets = Vec::new();
-        for nonlocal in sl.scope.nonlocals.items() {
+        for &nonlocal in sl.scope.nonlocals.as_slice() {
             if let Some(&v) = sym_to_idx.get(&nonlocal) {
                 if v == u {
                     has_self_loop[u] = true;

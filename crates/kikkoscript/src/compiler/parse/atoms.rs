@@ -9,7 +9,7 @@ use crate::{
     },
 };
 
-use super::{Parser, Prec};
+use super::{Cursor, Parser, Prec};
 
 impl Parser {
     /// Constructs the AST for a literal, such as a number
@@ -36,6 +36,7 @@ impl Parser {
         } else {
             let symbol = SharedSymbol(self.symbols.len());
             self.symbols.insert(name.to_string(), symbol);
+            self.symbol_names.push(name.to_string());
             symbol
         }
     }
@@ -108,10 +109,9 @@ impl Parser {
     pub(super) fn call(
         &mut self,
         left: Spanned<AST>,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let argument = self.expr(trees, trees_idx, Prec::Call.left())?;
+        let argument = self.expr(cur, Prec::Call.left())?;
         let combined = Span::combine(&left.span, &argument.span);
 
         let mut form = match left.item {
@@ -131,16 +131,15 @@ impl Parser {
     pub(super) fn binop<T>(
         &mut self,
         left: Spanned<T>,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
         is_left: bool,
         op: ResOp,
         make_ast: impl Fn(Spanned<T>, Spanned<AST>) -> AST,
     ) -> Result<Spanned<AST>, Syntax> {
         let prec = Parser::op_prec(op);
         let prec = if is_left { prec.left() } else { prec };
-        *trees_idx += 1; // move on from operator
-        let right = self.expr(trees, trees_idx, prec)?;
+        cur.idx += 1; // move on from operator
+        let right = self.expr(cur, prec)?;
 
         let combined = Span::combine(&left.span, &right.span);
         Ok(Spanned::new(make_ast(left, right), combined))
@@ -195,20 +194,19 @@ impl Parser {
     pub(super) fn lambda(
         &mut self,
         left: Spanned<AST>,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
         if self.in_type_expr {
-            return self.binop(left, trees, trees_idx, false, ResOp::Lambda, |l, r| {
+            return self.binop(left, cur, false, ResOp::Lambda, |l, r| {
                 AST::Sugar(Sugar::Arrow(Box::new(l), Box::new(r)))
             });
         }
         let params = self.extract_lambda_params(left)?;
-        *trees_idx += 1; // move past `->`
+        cur.idx += 1; // move past `->`
         // Allow boolean chains and pipelines inside unparenthesized lambda bodies
         // (`n -> n >= 1 and n <= 65535`, `x -> x |> f |> g`) while still terminating
         // before `,` (`Prec::Pair`) so `(x -> x |> f, y)` works.
-        let mut body = self.expr(trees, trees_idx, Prec::Or)?;
+        let mut body = self.expr(cur, Prec::Or)?;
         for pat in params.into_iter().rev() {
             let combined = Span::combine(&pat.span, &body.span);
             body = Spanned::new(AST::Lambda(Lambda::new(pat, body)), combined);
@@ -220,11 +218,10 @@ impl Parser {
     pub(super) fn assign(
         &mut self,
         left: Spanned<AST>,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
         let pattern = self.ast_to_pattern(left)?;
-        self.binop(pattern, trees, trees_idx, false, ResOp::Assign, |l, r| {
+        self.binop(pattern, cur, false, ResOp::Assign, |l, r| {
             AST::Base(Base::assign(l, r))
         })
     }
@@ -233,11 +230,10 @@ impl Parser {
     pub(super) fn mut_assign(
         &mut self,
         left: Spanned<AST>,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
         let pattern = self.ast_to_pattern(left)?;
-        self.binop(pattern, trees, trees_idx, false, ResOp::MutAssign, |l, r| {
+        self.binop(pattern, cur, false, ResOp::MutAssign, |l, r| {
             AST::Base(Base::mut_assign(l, r))
         })
     }
@@ -245,20 +241,19 @@ impl Parser {
     /// Parses an explicit mutable declaration (`mut <pattern> = <expr>`).
     pub(super) fn parse_mut(
         &mut self,
-        trees: &[Spanned<TokenTree>],
-        trees_idx: &mut usize,
+        cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let kw_span = trees[*trees_idx].span.clone();
-        *trees_idx += 1; // consume `mut`
+        let kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1; // consume `mut`
 
-        if *trees_idx >= trees.len() {
+        if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 "Expected a binding pattern after `mut` (e.g. `mut count = 0`)",
                 &kw_span,
             ));
         }
 
-        let lhs = self.expr(trees, trees_idx, Prec::Assign.left())?;
+        let lhs = self.expr(cur, Prec::Assign.left())?;
         let pattern = self.ast_to_pattern(lhs)?;
         if !pattern_binds_symbol(&pattern.item) {
             return Err(Syntax::error(
@@ -267,11 +262,11 @@ impl Parser {
             ));
         }
 
-        if *trees_idx >= trees.len()
-            || !matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == "=")
+        if cur.idx >= cur.trees.len()
+            || !matches!(&cur.trees[cur.idx].item, TokenTree::Op(op) if op == "=")
         {
-            let err_span = trees
-                .get(*trees_idx)
+            let err_span = cur.trees
+                .get(cur.idx)
                 .map(|t| t.span.clone())
                 .unwrap_or_else(|| pattern.span.clone());
             return Err(Syntax::error(
@@ -279,9 +274,9 @@ impl Parser {
                 &err_span,
             ));
         }
-        *trees_idx += 1; // consume `=`
+        cur.idx += 1; // consume `=`
 
-        let rhs = self.expr(trees, trees_idx, Prec::Assign)?;
+        let rhs = self.expr(cur, Prec::Assign)?;
         let span = Span::combine(&kw_span, &rhs.span);
         Ok(Spanned::new(
             AST::Base(Base::declare_mut(pattern, rhs)),

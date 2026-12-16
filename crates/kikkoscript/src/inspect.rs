@@ -706,31 +706,6 @@ pub fn builtin_condition_hover(name: &str) -> Option<String> {
     })
 }
 
-const PUBLIC_BUILTIN_NAMES: &[&str] = &[
-    "map-empty", "map-from", "map-get", "map-assoc", "map-dissoc", "map-merge", "map-has",
-    "map-count", "map-keys", "map-vals", "map-entries", "set-empty", "set-from", "set-conj",
-    "set-disj", "set-has", "set-count", "set-union", "set-intersect", "set-diff", "set-to-list",
-    "str-len", "str-split", "str-join", "str-trim", "str-contains", "str-starts-with",
-    "str-ends-with", "str-compare", "str-replace", "str-upper", "str-lower", "str-chars",
-    "str-bytes", "str-scalars", "str-graphemes", "str-slice", "str-byte-slice", "to-string",
-    "abs", "min", "max", "clamp", "floor", "ceil", "round", "sqrt", "exp", "ln", "sin", "cos",
-    "tan", "int-to-float", "float-to-int", "parse-int", "parse-float", "bit-and", "bit-or",
-    "bit-xor", "bit-not", "bit-shl", "bit-shr", "record-keys", "record-has", "record-to-map",
-    "rat", "rat-from-int", "rat-num", "rat-den", "rat-to-float", "bytes-empty", "bytes-from-list",
-    "bytes-to-list", "bytes-from-str", "bytes-to-str", "bytes-len", "bytes-get", "bytes-set",
-    "bytes-push", "bytes-slice", "bytes-xor", "bytes-to-hex", "bytes-from-hex",
-    "bytes-read-u32-be", "bytes-write-u32-be", "bytes-read-u64-be", "bytes-write-u64-be",
-    "sha256-bytes", "sha256-hex", "f64-zeros", "f64-from-list", "f64-to-list", "f64-len",
-    "f64-get", "f64-set", "f64-push", "f64-slice", "f64-sum", "f64-dot", "f64-add", "f64-scale",
-    "list-reverse", "u64-add", "u64-sub", "u64-mul", "u64-div", "u64-rem", "u64-lt", "u64-le",
-    "u64-shr", "u64-rotl", "u64-rotr", "u64-to-string", "regex-match", "regex-find-all",
-    "regex-replace", "grammar-parse", "grammar-parse-tree", "grammar-parse-result",
-    "grammar-parse-spans", "grammar-parse-opts", "grammar-parse-spans-opts", "grammar-trace",
-    "is-unit", "is-int", "is-float", "is-rat", "is-bool", "is-string", "is-list", "is-record",
-    "is-map", "is-set", "is-bytes", "is-f64-array", "is-regex", "is-keyword", "keyword-name",
-    "keyword-ns",
-];
-
 /// Returns static completion candidates for built-in conditions, restarts,
 /// keywords, and VM primitives (used even when a document fails to parse).
 pub fn static_completion_entries() -> Vec<CompletionEntry> {
@@ -743,19 +718,17 @@ pub fn static_completion_entries() -> Vec<CompletionEntry> {
             documentation: Some(format!("```kk\n{}\n```\n\n{}", sig, doc)),
         });
     }
-    for &bname in PUBLIC_BUILTIN_NAMES {
-        if let Some(b) = Builtin::from_name(bname) {
-            let sig = Unifier::builtin_signature(b);
-            out.push(CompletionEntry {
-                label: bname.to_string(),
-                kind: CompletionKind::Function,
-                detail: Some(sig.clone()),
-                documentation: Some(format!(
-                    "```kk\n{} :: {}\n```\n\nBuilt-in VM primitive.",
-                    bname, sig
-                )),
-            });
-        }
+    for spec in Builtin::public_specs() {
+        let sig = Unifier::builtin_signature(spec.builtin);
+        out.push(CompletionEntry {
+            label: spec.name.to_string(),
+            kind: CompletionKind::Function,
+            detail: Some(sig.clone()),
+            documentation: Some(format!(
+                "```kk\n{} :: {}\n```\n\nBuilt-in VM primitive.",
+                spec.name, sig
+            )),
+        });
     }
     for kw in [
         "if", "then", "else", "match", "type", "record", "opaque", "trait", "impl", "for", "where",
@@ -784,14 +757,12 @@ pub fn static_signature_entries() -> Vec<SignatureEntry> {
             documentation: Some(doc.to_string()),
         });
     }
-    for &bname in PUBLIC_BUILTIN_NAMES {
-        if let Some(b) = Builtin::from_name(bname) {
-            out.push(SignatureEntry {
-                name: bname.to_string(),
-                signature: Unifier::builtin_signature(b),
-                documentation: Some("Built-in VM primitive.".to_string()),
-            });
-        }
+    for spec in Builtin::public_specs() {
+        out.push(SignatureEntry {
+            name: spec.name.to_string(),
+            signature: Unifier::builtin_signature(spec.builtin),
+            documentation: Some("Built-in VM primitive.".to_string()),
+        });
     }
     out
 }

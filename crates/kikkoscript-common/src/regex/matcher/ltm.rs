@@ -1,0 +1,462 @@
+use alloc::{format, string::ToString, vec::Vec};
+use super::{LtmScore, MatchSignal, Matcher, MAX_CPS_DEPTH};
+use crate::regex::{
+    ast::{builtin_class_name, BuiltinClass, QuantMode, RuleArg, RxNode},
+    types::RegexRuntimeError,
+};
+
+impl<'a> Matcher<'a> {
+    /// Probes the Raku S05 declarative prefix of `node` starting at `pos`
+    /// without emitting trace events, returning the best reachable
+    /// `(end_pos, LtmScore)` before any frugal/lazy quantifier or cut barrier.
+    pub(super) fn probe_declarative_prefix(
+        &mut self,
+        node: &RxNode,
+        pos: usize,
+        depth: usize,
+        score: LtmScore,
+    ) -> Result<Option<(usize, LtmScore)>, RegexRuntimeError> {
+        self.tick()?;
+        match node {
+            RxNode::Empty | RxNode::CaptureStart | RxNode::CaptureEnd => Ok(Some((pos, score))),
+            RxNode::Commit | RxNode::CommitRule => Ok(Some((
+                pos,
+                LtmScore {
+                    terminated: true,
+                    ..score
+                },
+            ))),
+            RxNode::Anchor(anchor) => {
+                if self.check_anchor(*anchor, pos) {
+                    Ok(Some((pos, score)))
+                } else {
+                    self.note_failure(pos, node);
+                    Ok(None)
+                }
+            }
+            RxNode::ParamEq {
+                index,
+                value,
+                positive,
+            } => {
+                let eq = self.current_param(*index) == Some(value.as_str());
+                if eq == *positive {
+                    Ok(Some((pos, score)))
+                } else {
+                    Ok(None)
+                }
+            }
+            RxNode::Lookahead { positive, body } => {
+                let m = self.mark();
+                let saved_committed = self.committed_fail.clone();
+                self.suppress_failures += 1;
+                let res = self.match_node(body, pos, depth);
+                self.suppress_failures -= 1;
+                self.rewind(m);
+                self.committed_fail = saved_committed;
+                let matched = matches!(res?, MatchSignal::Matched(_));
+                if matched == *positive {
+                    Ok(Some((pos, score)))
+                } else {
+                    Ok(None)
+                }
+            }
+            RxNode::Lookbehind { positive, body } => {
+                let matched = self.match_lookbehind(body, pos, depth)?;
+                if matched == *positive {
+                    Ok(Some((pos, score)))
+                } else {
+                    Ok(None)
+                }
+            }
+            RxNode::WithFlags { flags, body } => {
+                let prev = self.flags;
+                self.flags = *flags;
+                let res = self.probe_declarative_prefix(body, pos, depth, score);
+                self.flags = prev;
+                res
+            }
+            RxNode::ProtoDispatch => {
+                let cands = self.proto_candidates();
+                let mut best: Option<(usize, LtmScore)> = None;
+                let mut match_count = 0usize;
+                for cname in &cands {
+                    let Some(prog) = self.grammar.get(cname).cloned() else {
+                        continue;
+                    };
+                    let prev_flags = self.flags;
+                    let prev_rule =
+                        core::mem::replace(&mut self.current_rule, cname.clone());
+                    self.flags = prog.flags;
+                    self.param_stack.push(Vec::new());
+                    let cand = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
+                    self.param_stack.pop();
+                    self.flags = prev_flags;
+                    self.current_rule = prev_rule;
+                    if let Some(c) = cand? {
+                        match_count += 1;
+                        if best.is_none_or(|(_, cur)| c.1.key() > cur.key()) {
+                            best = Some(c);
+                        }
+                    }
+                }
+                if match_count > 1 {
+                    if let Some((end, mut s)) = best {
+                        s.terminated = true;
+                        return Ok(Some((end, s)));
+                    }
+                }
+                Ok(best)
+            }
+            RxNode::Literal(lit) => match self.match_literal(lit, pos)? {
+                Some(end) => {
+                    let consumed = end - pos;
+                    let mut next_score = score;
+                    next_score.decl_len += consumed;
+                    if next_score.still_lit {
+                        next_score.lit_prefix += consumed;
+                    }
+                    Ok(Some((end, next_score)))
+                }
+                None => {
+                    self.note_failure(pos, node);
+                    Ok(None)
+                }
+            },
+            RxNode::ParamRef(idx) => {
+                let Some(lit) = self.current_param(*idx).map(str::to_string) else {
+                    return Ok(None);
+                };
+                match self.match_literal(&lit, pos)? {
+                    Some(end) => {
+                        let consumed = end - pos;
+                        let mut next_score = score;
+                        next_score.decl_len += consumed;
+                        if next_score.still_lit {
+                            next_score.lit_prefix += consumed;
+                        }
+                        Ok(Some((end, next_score)))
+                    }
+                    None => {
+                        self.note_failure_desc(pos, format!("'{}'", lit));
+                        Ok(None)
+                    }
+                }
+            }
+            RxNode::Builtin(cls)
+                if *cls != BuiltinClass::Ws && self.grammar.contains_key(builtin_class_name(*cls)) =>
+            {
+                let name = builtin_class_name(*cls);
+                if depth >= self.max_depth {
+                    return Err(RegexRuntimeError::MaxDepthExceeded);
+                }
+                let prog = self.grammar.get(name).unwrap().clone();
+                let prev_flags = self.flags;
+                self.flags = prog.flags;
+                self.param_stack.push(Vec::new());
+                let res = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
+                self.param_stack.pop();
+                self.flags = prev_flags;
+                res
+            }
+            RxNode::AnyChar
+            | RxNode::LogicalNewline
+            | RxNode::NotNewline
+            | RxNode::Builtin(_)
+            | RxNode::CharBuiltin(_)
+            | RxNode::NegBuiltin(_)
+            | RxNode::Class(_)
+            | RxNode::CompositeClass(_)
+            | RxNode::SigSpace => {
+                let m = self.mark();
+                let sig = self.match_node(node, pos, depth)?;
+                self.rewind(m);
+                match sig {
+                    MatchSignal::Matched(end) => {
+                        let consumed = end - pos;
+                        Ok(Some((
+                            end,
+                            LtmScore {
+                                decl_len: score.decl_len + consumed,
+                                lit_prefix: score.lit_prefix,
+                                still_lit: false,
+                                terminated: score.terminated,
+                            },
+                        )))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
+                self.probe_declarative_prefix(inner, pos, depth, score)
+            }
+            RxNode::Seq(items) => self.probe_seq_declarative(items, 0, pos, depth, score),
+            RxNode::AltOrdered(branches) => {
+                // Raku S05: `||` is procedural (first matching branch wins and
+                // terminates the declarative prefix so outer `Seq` probing never
+                // over-scores later branches or drops backtracking alternatives).
+                for b in branches {
+                    if let Some((end, mut cand)) =
+                        self.probe_declarative_prefix(b, pos, depth, score)?
+                    {
+                        cand.terminated = true;
+                        return Ok(Some((end, cand)));
+                    }
+                }
+                Ok(None)
+            }
+            RxNode::AltLongest(branches) => {
+                let mut best: Option<(usize, LtmScore)> = None;
+                let mut match_count = 0usize;
+                for b in branches {
+                    if let Some(cand) = self.probe_declarative_prefix(b, pos, depth, score)? {
+                        match_count += 1;
+                        let better = match best {
+                            None => true,
+                            Some((_, cur)) => cand.1.key() > cur.key(),
+                        };
+                        if better {
+                            best = Some(cand);
+                        }
+                    }
+                }
+                // If multiple branches matched (potential backtracking across
+                // alternatives for an outer `Seq`), terminate declarative probing
+                // here so an outer item never drops a valid shorter alternative.
+                if match_count > 1 {
+                    if let Some((end, mut s)) = best {
+                        s.terminated = true;
+                        return Ok(Some((end, s)));
+                    }
+                }
+                Ok(best)
+            }
+            RxNode::Quant {
+                mode: QuantMode::Lazy,
+                ..
+            } => Ok(Some((
+                pos,
+                LtmScore {
+                    terminated: true,
+                    ..score
+                },
+            ))),
+            RxNode::Quant {
+                body,
+                min,
+                max,
+                mode,
+                sep,
+                trailing_sep,
+                body_backtracks,
+                sep_backtracks,
+            } => {
+                let is_fixed_lit = matches!(body.as_ref(), RxNode::Literal(_))
+                    && sep.is_none()
+                    && *max == Some(*min);
+                let mut best: Option<(usize, LtmScore)> = None;
+                let mut yields = 0usize;
+                let m = self.mark();
+                let _ = self.match_quant_with_k(
+                    body,
+                    *min,
+                    *max,
+                    *mode,
+                    sep.as_deref(),
+                    *trailing_sep,
+                    *body_backtracks,
+                    *sep_backtracks,
+                    pos,
+                    depth,
+                    &mut |_, mid| {
+                        yields += 1;
+                        let consumed = mid - pos;
+                        let cand_score = LtmScore {
+                            decl_len: score.decl_len + consumed,
+                            lit_prefix: if score.still_lit && is_fixed_lit {
+                                score.lit_prefix + consumed
+                            } else {
+                                score.lit_prefix
+                            },
+                            still_lit: score.still_lit && is_fixed_lit,
+                            terminated: score.terminated,
+                        };
+                        if best.is_none_or(|(_, cur)| cand_score.key() > cur.key()) {
+                            best = Some((mid, cand_score));
+                        }
+                        Ok(MatchSignal::Fail)
+                    },
+                )?;
+                self.rewind(m);
+                if yields > 1 {
+                    if let Some((end, mut s)) = best {
+                        s.terminated = true;
+                        return Ok(Some((end, s)));
+                    }
+                }
+                Ok(best)
+            }
+            RxNode::Subrule {
+                name,
+                zero_width,
+                negated,
+                args,
+                ..
+            } => {
+                if *zero_width {
+                    let m = self.mark();
+                    let sig = self.match_subrule(name, true, true, *negated, args, pos, depth)?;
+                    self.rewind(m);
+                    return if matches!(sig, MatchSignal::Matched(_)) {
+                        Ok(Some((pos, score)))
+                    } else {
+                        Ok(None)
+                    };
+                }
+                if depth >= self.max_depth {
+                    return Err(RegexRuntimeError::MaxDepthExceeded);
+                }
+                let Some(prog) = self.grammar.get(name).cloned() else {
+                    if args.is_empty() {
+                        if let Some(cls) = BuiltinClass::from_name(name) {
+                            let m = self.mark();
+                            let matched = self.match_builtin(cls, pos)?;
+                            self.rewind(m);
+                            return Ok(matched.map(|end| {
+                                let consumed = end - pos;
+                                (
+                                    end,
+                                    LtmScore {
+                                        decl_len: score.decl_len + consumed,
+                                        lit_prefix: score.lit_prefix,
+                                        still_lit: false,
+                                        terminated: score.terminated,
+                                    },
+                                )
+                            }));
+                        }
+                    }
+                    return Err(RegexRuntimeError::MissingRule(name.clone()));
+                };
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    match a {
+                        RuleArg::Lit(s) => eval_args.push(s.clone()),
+                        RuleArg::Param(i) => {
+                            eval_args.push(self.current_param(*i).unwrap_or("").to_string());
+                        }
+                    }
+                }
+                let prev_flags = self.flags;
+                let prev_rule = core::mem::replace(&mut self.current_rule, name.clone());
+                self.flags = prog.flags;
+                self.param_stack.push(eval_args);
+                let res = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
+                self.param_stack.pop();
+                self.flags = prev_flags;
+                self.current_rule = prev_rule;
+                res
+            }
+        }
+    }
+
+    pub(super) fn probe_seq_declarative(
+        &mut self,
+        items: &[RxNode],
+        start_idx: usize,
+        start_pos: usize,
+        depth: usize,
+        start_score: LtmScore,
+    ) -> Result<Option<(usize, LtmScore)>, RegexRuntimeError> {
+        let mut idx = start_idx;
+        let mut pos = start_pos;
+        let mut score = start_score;
+        while idx < items.len() {
+            if score.terminated {
+                return Ok(Some((pos, score)));
+            }
+            match &items[idx] {
+                // Raku S05: cut/commit (`::` / `:::`) and frugal/lazy quantifiers end the declarative prefix.
+                RxNode::Commit | RxNode::CommitRule => {
+                    score.terminated = true;
+                    return Ok(Some((pos, score)));
+                }
+                RxNode::Quant {
+                    mode: QuantMode::Lazy,
+                    ..
+                } => {
+                    score.terminated = true;
+                    return Ok(Some((pos, score)));
+                }
+                RxNode::Quant {
+                    body,
+                    min,
+                    max,
+                    mode,
+                    sep,
+                    trailing_sep,
+                    body_backtracks,
+                    sep_backtracks,
+                } => {
+                    if self.cps_depth >= MAX_CPS_DEPTH {
+                        return Err(RegexRuntimeError::MaxDepthExceeded);
+                    }
+                    let is_fixed_lit = matches!(body.as_ref(), RxNode::Literal(_))
+                        && sep.is_none()
+                        && *max == Some(*min);
+                    let mut best: Option<(usize, LtmScore)> = None;
+                    let m = self.mark();
+                    self.cps_depth += 1;
+                    let quant_res = self.match_quant_with_k(
+                        body,
+                        *min,
+                        *max,
+                        *mode,
+                        sep.as_deref(),
+                        *trailing_sep,
+                        *body_backtracks,
+                        *sep_backtracks,
+                        pos,
+                        depth,
+                        &mut |eng, mid| {
+                            let consumed = mid - pos;
+                            let mid_score = LtmScore {
+                                decl_len: score.decl_len + consumed,
+                                lit_prefix: if score.still_lit && is_fixed_lit {
+                                    score.lit_prefix + consumed
+                                } else {
+                                    score.lit_prefix
+                                },
+                                still_lit: score.still_lit && is_fixed_lit,
+                                terminated: score.terminated,
+                            };
+                            if let Some(done) =
+                                eng.probe_seq_declarative(items, idx + 1, mid, depth, mid_score)?
+                            {
+                                if best.is_none_or(|(_, cur)| done.1.key() > cur.key()) {
+                                    best = Some(done);
+                                }
+                            }
+                            Ok(MatchSignal::Fail)
+                        },
+                    );
+                    self.cps_depth -= 1;
+                    let _ = quant_res?;
+                    self.rewind(m);
+                    return Ok(best);
+                }
+                other => {
+                    let Some((mid_pos, mid_score)) =
+                        self.probe_declarative_prefix(other, pos, depth, score)?
+                    else {
+                        return Ok(None);
+                    };
+                    pos = mid_pos;
+                    score = mid_score;
+                    idx += 1;
+                }
+            }
+        }
+        Ok(Some((pos, score)))
+    }
+}

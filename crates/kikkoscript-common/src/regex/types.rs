@@ -1,0 +1,360 @@
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::fmt;
+
+use super::matcher::DEFAULT_MAX_RULE_DEPTH;
+
+/// Match result for a single regex match (`regex-match` / `regex-find-all`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegexMatch {
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+    pub captures: BTreeMap<String, String>,
+    pub pos: Vec<String>,
+}
+
+/// Zero-copy span-only parse tree node produced internally and returned by
+/// `grammar-parse-spans`. Stores byte offsets `(start, end)` with zero
+/// substring allocation during parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanNode {
+    pub rule: String,
+    pub alias: Option<String>,
+    pub start: usize,
+    pub end: usize,
+    pub captures: BTreeMap<String, (usize, usize)>,
+    pub captures_all: BTreeMap<String, Vec<(usize, usize)>>,
+    pub children: Vec<SpanNode>,
+}
+
+impl Drop for SpanNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = core::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.extend(core::mem::take(&mut node.children));
+        }
+    }
+}
+
+impl SpanNode {
+    /// Iterative post-order materialization of string slices from `input`
+    /// (zero Rust stack recursion, safe on deep CSTs).
+    pub fn materialize(self, input: &str) -> ParseNode {
+        struct Frame {
+            rule: String,
+            alias: Option<String>,
+            start: usize,
+            end: usize,
+            captures: BTreeMap<String, (usize, usize)>,
+            captures_all: BTreeMap<String, Vec<(usize, usize)>>,
+            pending: Vec<SpanNode>,
+            built: Vec<ParseNode>,
+        }
+        let make_frame = |mut node: SpanNode| {
+            let mut kids = core::mem::take(&mut node.children);
+            kids.reverse();
+            Frame {
+                rule: core::mem::take(&mut node.rule),
+                alias: node.alias.take(),
+                start: node.start,
+                end: node.end,
+                captures: core::mem::take(&mut node.captures),
+                captures_all: core::mem::take(&mut node.captures_all),
+                pending: kids,
+                built: Vec::new(),
+            }
+        };
+        let mut stack = vec![make_frame(self)];
+        while let Some(top) = stack.last_mut() {
+            if let Some(child) = top.pending.pop() {
+                stack.push(make_frame(child));
+                continue;
+            }
+            let frame = stack.pop().unwrap();
+            let text = input
+                .get(frame.start..frame.end)
+                .unwrap_or("")
+                .to_string();
+            let captures = frame
+                .captures
+                .into_iter()
+                .map(|(k, (s, e))| (k, input.get(s..e).unwrap_or("").to_string()))
+                .collect();
+            let captures_all = frame
+                .captures_all
+                .into_iter()
+                .map(|(k, spans)| {
+                    (
+                        k,
+                        spans
+                            .into_iter()
+                            .map(|(s, e)| input.get(s..e).unwrap_or("").to_string())
+                            .collect(),
+                    )
+                })
+                .collect();
+            let built = ParseNode {
+                rule: frame.rule,
+                alias: frame.alias,
+                text,
+                start: frame.start,
+                end: frame.end,
+                captures,
+                captures_all,
+                children: frame.built,
+            };
+            if let Some(parent) = stack.last_mut() {
+                parent.built.push(built);
+            } else {
+                return built;
+            }
+        }
+        unreachable!("SpanNode::materialize stack starts with root")
+    }
+}
+
+/// Structured parse tree node produced by `grammar-parse` / `grammar-parse-tree`
+/// / `grammar-parse-result`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseNode {
+    pub rule: String,
+    pub alias: Option<String>,
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+    pub captures: BTreeMap<String, String>,
+    pub captures_all: BTreeMap<String, Vec<String>>,
+    pub children: Vec<ParseNode>,
+}
+
+impl Drop for ParseNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = core::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.extend(core::mem::take(&mut node.children));
+        }
+    }
+}
+
+/// Resource limits for [`parse_grammar_spans`] / [`parse_grammar_result`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrammarOptions {
+    /// Maximum rule call nesting depth (default `96`).
+    pub max_depth: usize,
+    /// Maximum matcher step budget (default `5_000_000`).
+    pub max_steps: usize,
+    /// Maximum input length in bytes (default `16 MiB`, matching `grammar-default-opts`).
+    pub max_bytes: usize,
+    /// Maximum internal matcher trail & CST allocation budget in bytes (default `64 MiB`).
+    pub max_alloc_bytes: usize,
+}
+
+impl Default for GrammarOptions {
+    fn default() -> Self {
+        GrammarOptions {
+            max_depth: DEFAULT_MAX_RULE_DEPTH,
+            max_steps: 5_000_000,
+            max_bytes: 16 * 1024 * 1024,
+            max_alloc_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// Structured diagnostic returned on grammar parse failure or resource limit hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    /// Machine-readable error category (`"Parse-Error"`, `"Max-Depth"`,
+    /// `"Step-Budget"`, `"Input-Too-Large"`, `"Missing-Rule"`, `"Left-Recursion"`).
+    pub kind: &'static str,
+    /// 0-based byte offset of the deepest (or committed) failure.
+    pub offset: usize,
+    /// 1-based line number at `offset`.
+    pub line: usize,
+    /// 1-based column (UTF-8 scalar count) at `offset`.
+    pub col: usize,
+    /// Innermost grammar rule active at `offset`.
+    pub rule: String,
+    /// Expected tokens/classes collected at `offset`.
+    pub expected: Vec<String>,
+    /// Concise description of what was found at `offset` (highlighting control/BiDi chars).
+    pub found: String,
+    /// `true` when failure occurred after a `::` or `:::` cut/commit point.
+    pub committed: bool,
+    /// Human-readable single-line error message.
+    pub message: String,
+}
+
+/// Single trace event recorded by `grammar-trace` (backing `@jnthn`-style TUI
+/// step-through debugging in `kk debug-grammar`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceEvent {
+    pub kind: &'static str,
+    pub rule: String,
+    pub depth: usize,
+    pub offset: usize,
+    pub end: usize,
+    pub detail: String,
+    pub captures: BTreeMap<String, String>,
+}
+
+/// Runtime failure while executing a regex or grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegexRuntimeError {
+    StepBudgetExceeded,
+    OutputLimitExceeded(usize),
+    MaxDepthExceeded,
+    InputTooLarge(usize),
+    MissingRule(String),
+    LeftRecursion(Vec<String>),
+}
+
+impl fmt::Display for RegexRuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegexRuntimeError::StepBudgetExceeded => {
+                write!(f, "Regex matching exceeded execution step budget")
+            }
+            RegexRuntimeError::OutputLimitExceeded(limit) => {
+                write!(
+                    f,
+                    "Regex output exceeded maximum memory limit ({} bytes)",
+                    limit
+                )
+            }
+            RegexRuntimeError::MaxDepthExceeded => {
+                write!(f, "Grammar recursion exceeded maximum rule call depth")
+            }
+            RegexRuntimeError::InputTooLarge(limit) => {
+                write!(
+                    f,
+                    "Grammar input exceeded maximum byte limit ({} bytes)",
+                    limit
+                )
+            }
+            RegexRuntimeError::MissingRule(r) => {
+                write!(f, "Grammar has no rule named `{}`", r)
+            }
+            RegexRuntimeError::LeftRecursion(cycle) => write!(
+                f,
+                "Left-recursive grammar cycle detected: {}",
+                cycle.join(" -> ")
+            ),
+        }
+    }
+}
+
+
+pub(super) fn line_col_at(input: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(input.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for ch in input[..clamped].chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+#[inline]
+pub(super) fn is_invisible_or_bidi(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00A0}'
+                | '\u{061C}'
+                | '\u{200B}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{FEFF}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+pub(super) fn format_found_at(input: &str, offset: usize) -> String {
+    if offset >= input.len() {
+        return "end of input".to_string();
+    }
+    let rest = &input[offset..];
+    let Some(first) = rest.chars().next() else {
+        return "end of input".to_string();
+    };
+    match first {
+        '\r' => "'\\r' (U+000D)".to_string(),
+        '\n' => "'\\n'".to_string(),
+        '\0' => "'\\0' (U+0000)".to_string(),
+        '\u{00A0}' => "NBSP (U+00A0)".to_string(),
+        '\u{200B}' => "ZWSP (U+200B)".to_string(),
+        '\u{2028}' => "LS (U+2028)".to_string(),
+        '\u{2029}' => "PS (U+2029)".to_string(),
+        '\u{FEFF}' => "BOM (U+FEFF)".to_string(),
+        c if matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) =>
+        {
+            format!("BiDi override (U+{:04X})", c as u32)
+        }
+        c if c.is_control() => format!("control char (U+{:04X})", c as u32),
+        _ => {
+            let mut snippet = String::new();
+            for ch in rest.chars().take(16) {
+                if is_invisible_or_bidi(ch) {
+                    break;
+                }
+                snippet.push(ch);
+            }
+            format!("'{}'", snippet)
+        }
+    }
+}
+
+pub(super) fn runtime_err_to_parse_error(
+    err: &RegexRuntimeError,
+    start_rule: &str,
+    input: &str,
+    offset: usize,
+) -> ParseError {
+    let (line, col) = line_col_at(input, offset);
+    let kind = match err {
+        RegexRuntimeError::StepBudgetExceeded => "Step-Budget",
+        RegexRuntimeError::OutputLimitExceeded(_) => "Output-Limit",
+        RegexRuntimeError::MaxDepthExceeded => "Max-Depth",
+        RegexRuntimeError::InputTooLarge(_) => "Input-Too-Large",
+        RegexRuntimeError::MissingRule(_) => "Missing-Rule",
+        RegexRuntimeError::LeftRecursion(_) => "Left-Recursion",
+    };
+    let rule = match err {
+        RegexRuntimeError::MissingRule(r) => r.clone(),
+        _ => start_rule.to_string(),
+    };
+    ParseError {
+        kind,
+        offset,
+        line,
+        col,
+        rule,
+        expected: Vec::new(),
+        found: format_found_at(input, offset),
+        committed: false,
+        message: err.to_string(),
+    }
+}

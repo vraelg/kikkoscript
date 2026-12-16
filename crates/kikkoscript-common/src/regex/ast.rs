@@ -1,0 +1,510 @@
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+use core::fmt;
+
+use super::unicode::{eq_char, is_unicode_blank, is_unicode_decimal_digit, is_unicode_punct};
+
+/// Adverbs controlling matching behavior (`rx:i:r:s:a{...}`, `rx:token:a{...}`, `rx:rule:a{...}`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RegexFlags {
+    /// `:i` — case-insensitive matching (ASCII-only when `ascii` is also set).
+    pub ignore_case: bool,
+    /// `:r` / `:token` — ratchet mode (disable quantifier/alternation backtracking).
+    pub ratchet: bool,
+    /// `:s` — sigspace mode (significant whitespace inserts `<ws>`).
+    pub sigspace: bool,
+    /// `:a` / `:ascii` — restrict `\d`, `\s`, `\w`, `\h`, `\v`, `<alpha>`,
+    /// `<alnum>`, `<space>`, `<word>`, `<ident>`, `<upper>`, `<lower>`,
+    /// `<print>`, `<graph>`, `\b`, and `:i` folding strictly to ASCII.
+    pub ascii: bool,
+}
+
+impl RegexFlags {
+    pub fn parse_adverbs(adverbs: &str) -> Result<Self, String> {
+        let mut flags = RegexFlags::default();
+        for part in adverbs.split(':').filter(|s| !s.is_empty()) {
+            match part {
+                "i" | "ignorecase" => flags.ignore_case = true,
+                "r" | "ratchet" | "token" => flags.ratchet = true,
+                "s" | "sigspace" => flags.sigspace = true,
+                "rule" => {
+                    flags.ratchet = true;
+                    flags.sigspace = true;
+                }
+                "a" | "ascii" => flags.ascii = true,
+                other => {
+                    return Err(format!(
+                        "Unknown regex adverb `:{}` (expected `:i`, `:r`, `:s`, `:a`, `:ascii`, `:token`, or `:rule`)",
+                        other
+                    ))
+                }
+            }
+        }
+        Ok(flags)
+    }
+
+    pub fn format_adverbs(self) -> String {
+        let mut out = String::new();
+        if self.ignore_case {
+            out.push_str(":i");
+        }
+        if self.ratchet {
+            out.push_str(":r");
+        }
+        if self.sigspace {
+            out.push_str(":s");
+        }
+        if self.ascii {
+            out.push_str(":a");
+        }
+        out
+    }
+}
+
+/// Built-in Raku character/assertion classes (`<digit>`, `<ws>`, `<ident>`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinClass {
+    Alpha,
+    Digit,
+    Alnum,
+    XDigit,
+    Space,
+    HSpace,
+    VSpace,
+    Blank,
+    Upper,
+    Lower,
+    Word,
+    Print,
+    Graph,
+    Punct,
+    Cntrl,
+    /// Raku smart word-boundary whitespace (`\s+` between word chars, `\s*` otherwise),
+    /// or the grammar's custom `ws` rule when defined.
+    Ws,
+    /// Raku identifier (`<[a..z A..Z _]><[a..z A..Z 0..9 _]>*` under `:a`).
+    Ident,
+}
+
+impl BuiltinClass {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "alpha" => BuiltinClass::Alpha,
+            "digit" => BuiltinClass::Digit,
+            "alnum" => BuiltinClass::Alnum,
+            "xdigit" => BuiltinClass::XDigit,
+            "space" => BuiltinClass::Space,
+            "hspace" => BuiltinClass::HSpace,
+            "vspace" => BuiltinClass::VSpace,
+            "blank" => BuiltinClass::Blank,
+            "upper" => BuiltinClass::Upper,
+            "lower" => BuiltinClass::Lower,
+            "word" => BuiltinClass::Word,
+            "print" => BuiltinClass::Print,
+            "graph" => BuiltinClass::Graph,
+            "punct" => BuiltinClass::Punct,
+            "cntrl" => BuiltinClass::Cntrl,
+            "ws" => BuiltinClass::Ws,
+            "ident" => BuiltinClass::Ident,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn is_single_char(self) -> bool {
+        !matches!(self, BuiltinClass::Ws | BuiltinClass::Ident)
+    }
+
+    pub(super) fn matches_char(self, ch: char, ignore_case: bool, ascii: bool) -> bool {
+        let eff = if ignore_case && matches!(self, BuiltinClass::Upper | BuiltinClass::Lower) {
+            BuiltinClass::Alpha
+        } else {
+            self
+        };
+        if ascii {
+            return match eff {
+                BuiltinClass::Alpha => ch.is_ascii_alphabetic(),
+                BuiltinClass::Digit => ch.is_ascii_digit(),
+                BuiltinClass::Alnum => ch.is_ascii_alphanumeric(),
+                BuiltinClass::XDigit => ch.is_ascii_hexdigit(),
+                BuiltinClass::Space => {
+                    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C')
+                }
+                BuiltinClass::HSpace | BuiltinClass::Blank => ch == ' ' || ch == '\t',
+                BuiltinClass::VSpace => matches!(ch, '\n' | '\r' | '\x0B' | '\x0C'),
+                BuiltinClass::Upper => ch.is_ascii_uppercase(),
+                BuiltinClass::Lower => ch.is_ascii_lowercase(),
+                BuiltinClass::Word => ch.is_ascii_alphanumeric() || ch == '_',
+                BuiltinClass::Print => ('\x20'..='\x7E').contains(&ch),
+                BuiltinClass::Graph => ('\x21'..='\x7E').contains(&ch),
+                BuiltinClass::Punct => ch.is_ascii_punctuation(),
+                BuiltinClass::Cntrl => ch.is_ascii_control(),
+                BuiltinClass::Ws | BuiltinClass::Ident => false,
+            };
+        }
+        match eff {
+            BuiltinClass::Alpha => ch.is_alphabetic(),
+            BuiltinClass::Digit => is_unicode_decimal_digit(ch),
+            BuiltinClass::Alnum => ch.is_alphanumeric(),
+            BuiltinClass::XDigit => ch.is_ascii_hexdigit(),
+            BuiltinClass::Space => ch.is_whitespace(),
+            BuiltinClass::HSpace => {
+                ch.is_whitespace()
+                    && !matches!(
+                        ch,
+                        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+                    )
+            }
+            BuiltinClass::VSpace => matches!(
+                ch,
+                '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+            ),
+            BuiltinClass::Blank => is_unicode_blank(ch),
+            BuiltinClass::Upper => ch.is_uppercase(),
+            BuiltinClass::Lower => ch.is_lowercase(),
+            BuiltinClass::Word => ch.is_alphanumeric() || ch == '_',
+            BuiltinClass::Print => !ch.is_control(),
+            BuiltinClass::Graph => !ch.is_control() && !ch.is_whitespace(),
+            BuiltinClass::Punct => is_unicode_punct(ch),
+            BuiltinClass::Cntrl => ch.is_control(),
+            BuiltinClass::Ws | BuiltinClass::Ident => false,
+        }
+    }
+}
+
+/// Custom Raku character class `<[a..z _]>` or negated `<-[\n]>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CharSet {
+    pub negated: bool,
+    pub chars: Vec<char>,
+    pub ranges: Vec<(char, char)>,
+}
+
+impl CharSet {
+    pub(super) fn matches(&self, ch: char, ignore_case: bool, ascii: bool) -> bool {
+        let mut hit = self
+            .chars
+            .iter()
+            .any(|&c| eq_char(ch, c, ignore_case, ascii));
+        if !hit {
+            hit = self.ranges.iter().any(|&(lo, hi)| {
+                if ignore_case {
+                    if ascii {
+                        (ch >= lo && ch <= hi)
+                            || (ch.is_ascii() && {
+                                let l = ch.to_ascii_lowercase();
+                                let u = ch.to_ascii_uppercase();
+                                (l >= lo && l <= hi) || (u >= lo && u <= hi)
+                            })
+                    } else {
+                        // Single-char case folding only (consistent with `eq_char`;
+                        // prevents multi-char expansions like `'ß'` -> `"SS"` or
+                        // `'ﬁ'` -> `"FI"` from matching ASCII `<[A..Z]>` ranges).
+                        let single_lo = {
+                            let mut it = ch.to_lowercase();
+                            match (it.next(), it.next()) {
+                                (Some(c), None) => Some(c),
+                                _ => None,
+                            }
+                        };
+                        let single_hi = {
+                            let mut it = ch.to_uppercase();
+                            match (it.next(), it.next()) {
+                                (Some(c), None) => Some(c),
+                                _ => None,
+                            }
+                        };
+                        (ch >= lo && ch <= hi)
+                            || single_lo.is_some_and(|c| c >= lo && c <= hi)
+                            || single_hi.is_some_and(|c| c >= lo && c <= hi)
+                    }
+                } else {
+                    ch >= lo && ch <= hi
+                }
+            });
+        }
+        if self.negated {
+            !hit
+        } else {
+            hit
+        }
+    }
+}
+
+/// Single operand inside a Raku composite character class (`<alpha + [_ -]>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CharAtom {
+    Builtin(BuiltinClass),
+    Set(CharSet),
+}
+
+/// Composite Raku character class supporting union (`+`) and set difference (`-`),
+/// e.g. `<[\x20..\x7E] - ["\\]>` or `<alpha + [_ -]>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompositeCharClass {
+    pub negated: bool,
+    /// `(is_add, atom)`: first entry is always added (`true`); subsequent entries
+    /// are union (`true`, `+`) or difference (`false`, `-`).
+    pub terms: Vec<(bool, CharAtom)>,
+}
+
+impl CompositeCharClass {
+    pub(super) fn matches(&self, ch: char, ignore_case: bool, ascii: bool) -> bool {
+        let mut acc = false;
+        for (is_add, atom) in &self.terms {
+            let hit = match atom {
+                CharAtom::Builtin(cls) => cls.matches_char(ch, ignore_case, ascii),
+                CharAtom::Set(set) => set.matches(ch, ignore_case, ascii),
+            };
+            if *is_add {
+                acc |= hit;
+            } else {
+                acc &= !hit;
+            }
+        }
+        if self.negated {
+            !acc
+        } else {
+            acc
+        }
+    }
+}
+
+/// Anchor assertions (`^`, `$`, `^^`, `$$`, `\b`, `\B`, `<<`, `>>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Anchor {
+    StartOfString,
+    EndOfString,
+    StartOfLine,
+    EndOfLine,
+    WordBoundary,
+    NonWordBoundary,
+    LeftWordBoundary,
+    RightWordBoundary,
+}
+
+/// Quantifier greediness / backtracking mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuantMode {
+    Greedy,
+    Lazy,
+    Ratchet,
+}
+
+/// Argument passed to a parameterized grammar subrule (`<val('lambda')>` or `<list($0)>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RuleArg {
+    Lit(String),
+    Param(usize),
+}
+
+/// Compiled Raku regex node.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RxNode {
+    Empty,
+    Literal(String),
+    AnyChar,
+    Anchor(Anchor),
+    /// Named angle-bracket builtin (`<digit>`, `<ident>`, `<ws>`, etc.) —
+    /// overridable by a same-named rule in a record grammar.
+    Builtin(BuiltinClass),
+    /// Backslash character-class escape (`\d`, `\w`, `\s`, `\h`, `\v`) —
+    /// never hijacked by user grammar rules of the same name.
+    CharBuiltin(BuiltinClass),
+    NegBuiltin(BuiltinClass),
+    Class(CharSet),
+    CompositeClass(CompositeCharClass),
+    /// Implicit sigspace boundary inserted by `:s` / `:rule`; dispatches
+    /// silently to `grammar["ws"]` if defined, else smart Raku `<ws>`.
+    SigSpace,
+    /// Raku alternation cut / commit (`::`).
+    Commit,
+    /// Raku rule-level cut / commit (`:::`).
+    CommitRule,
+    /// Zero-width positive (`<?before ...>`) or negative (`<!before ...>`) lookahead.
+    Lookahead {
+        positive: bool,
+        body: Box<RxNode>,
+    },
+    /// Zero-width positive (`<?after ...>`) or negative (`<!after ...>`) lookbehind.
+    Lookbehind {
+        positive: bool,
+        body: Box<RxNode>,
+    },
+    /// Logical newline (`\R`: `\r\n` or single vertical whitespace char).
+    LogicalNewline,
+    /// Non-newline (`\N`: any scalar except vertical whitespace).
+    NotNewline,
+    /// Inline flag override group (`[:i ...]`, `[:!i ...]`, `[:s ...]`, `[:r ...]`, `[:a ...]`).
+    WithFlags {
+        flags: RegexFlags,
+        body: Box<RxNode>,
+    },
+    /// Raku capture-start marker `<(` overriding returned match start offset.
+    CaptureStart,
+    /// Raku capture-end marker `)>` overriding returned match end offset.
+    CaptureEnd,
+    /// Raku proto dispatch placeholder `<*>` invoking all `<rule>:sym<...>`
+    /// candidates in the grammar ranked by Longest-Token Matching.
+    ProtoDispatch,
+    /// Matches the literal string passed as rule parameter `$0`, `$1`, ...
+    ParamRef(usize),
+    /// Pure zero-width equality guard `<?eq($0, 'val')>` / `<!eq($0, 'val')>`.
+    ParamEq {
+        index: usize,
+        value: String,
+        positive: bool,
+    },
+    Seq(Vec<RxNode>),
+    /// Strictly ordered alternation (`||`): first succeeding branch wins.
+    AltOrdered(Vec<RxNode>),
+    /// Raku S05 Longest-Token Matching alternation (`|`): ranks branches by
+    /// declarative prefix length, then exact literal prefix specificity, then
+    /// declaration order, with full CPS backtracking (or ratchet cut under `:r`).
+    AltLongest(Vec<RxNode>),
+    Quant {
+        body: Box<RxNode>,
+        min: usize,
+        max: Option<usize>,
+        mode: QuantMode,
+        /// Optional Raku separator (`%` / `%%`).
+        sep: Option<Box<RxNode>>,
+        trailing_sep: bool,
+        /// Precomputed at compile time so `match_quant_with_k` never walks ASTs.
+        body_backtracks: bool,
+        sep_backtracks: bool,
+    },
+    PosCapture(Box<RxNode>),
+    NamedCapture(String, Box<RxNode>),
+    /// Named subrule call (`<rule>`, `<.rule>`, `<?rule>`, `<!rule>`, `<rule('a', $0)>`).
+    Subrule {
+        name: String,
+        silent: bool,
+        zero_width: bool,
+        negated: bool,
+        args: Vec<RuleArg>,
+    },
+}
+
+/// Immutable compiled Raku-style regular expression (`Data::Regex`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RegexProgram {
+    pub source: String,
+    pub flags: RegexFlags,
+    pub root: RxNode,
+}
+
+impl fmt::Display for RegexProgram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let adv = self.flags.format_adverbs();
+        if adv.is_empty() {
+            write!(f, "/{}/", self.source)
+        } else {
+            write!(f, "/{} {}/", adv, self.source)
+        }
+    }
+}
+
+#[cfg(feature = "proptest")]
+impl proptest::arbitrary::Arbitrary for RegexProgram {
+    type Parameters = ();
+    type Strategy = proptest::strategy::BoxedStrategy<Self>;
+
+    fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
+        use proptest::prelude::*;
+        prop_oneof![
+            Just(RegexProgram::compile("<digit>+", RegexFlags::default()).unwrap()),
+            Just(RegexProgram::compile("<ident>", RegexFlags::default()).unwrap()),
+            Just(RegexProgram::compile("'abc'", RegexFlags::default()).unwrap()),
+        ]
+        .boxed()
+    }
+}
+
+/// Precomputed at compile time on `RxNode::Quant` and used by `match_seq_with_k`
+/// so matching never walks ASTs dynamically.
+pub(super) fn node_has_internal_backtracking(node: &RxNode) -> bool {
+    match node {
+        RxNode::AltOrdered(_) | RxNode::AltLongest(_) | RxNode::ProtoDispatch => true,
+        RxNode::Quant {
+            mode,
+            body_backtracks,
+            sep_backtracks,
+            ..
+        } => *mode != QuantMode::Ratchet || *body_backtracks || *sep_backtracks,
+        RxNode::Seq(xs) => xs.iter().any(node_has_internal_backtracking),
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. } => node_has_internal_backtracking(inner),
+        _ => false,
+    }
+}
+
+pub(super) fn describe_expected_atom(node: &RxNode) -> Option<String> {
+    match node {
+        RxNode::Literal(s) => Some(format!("'{}'", s)),
+        RxNode::AnyChar => Some(".".to_string()),
+        RxNode::LogicalNewline => Some("\\R".to_string()),
+        RxNode::NotNewline => Some("\\N".to_string()),
+        RxNode::Anchor(a) => Some(
+            match a {
+                Anchor::StartOfString => "^",
+                Anchor::EndOfString => "$",
+                Anchor::StartOfLine => "^^",
+                Anchor::EndOfLine => "$$",
+                Anchor::WordBoundary => "\\b",
+                Anchor::NonWordBoundary => "\\B",
+                Anchor::LeftWordBoundary => "<<",
+                Anchor::RightWordBoundary => ">>",
+            }
+            .to_string(),
+        ),
+        RxNode::Builtin(c) | RxNode::CharBuiltin(c) => Some(format!("<{}>", builtin_class_name(*c))),
+        RxNode::NegBuiltin(c) => Some(format!("<-{}>", builtin_class_name(*c))),
+        RxNode::Class(cs) => {
+            if cs.negated {
+                Some("<-[...]>".to_string())
+            } else {
+                Some("<[...]>".to_string())
+            }
+        }
+        RxNode::CompositeClass(cc) => {
+            if cc.negated {
+                Some("<-[...]>".to_string())
+            } else {
+                Some("<[...]>".to_string())
+            }
+        }
+        RxNode::Subrule {
+            name,
+            negated: false,
+            ..
+        } => Some(format!("<{}>", name)),
+        _ => None,
+    }
+}
+
+pub(super) fn builtin_class_name(cls: BuiltinClass) -> &'static str {
+    match cls {
+        BuiltinClass::Alpha => "alpha",
+        BuiltinClass::Digit => "digit",
+        BuiltinClass::Alnum => "alnum",
+        BuiltinClass::XDigit => "xdigit",
+        BuiltinClass::Space => "space",
+        BuiltinClass::HSpace => "hspace",
+        BuiltinClass::VSpace => "vspace",
+        BuiltinClass::Blank => "blank",
+        BuiltinClass::Upper => "upper",
+        BuiltinClass::Lower => "lower",
+        BuiltinClass::Word => "word",
+        BuiltinClass::Print => "print",
+        BuiltinClass::Graph => "graph",
+        BuiltinClass::Punct => "punct",
+        BuiltinClass::Cntrl => "cntrl",
+        BuiltinClass::Ws => "ws",
+        BuiltinClass::Ident => "ident",
+    }
+}

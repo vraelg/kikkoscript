@@ -37,9 +37,11 @@ use crate::{
     },
 };
 
+mod builtins_ty;
 mod decls;
 mod hybrid;
 mod infer;
+mod infer_effects;
 mod solve;
 mod traits;
 
@@ -348,6 +350,27 @@ impl Unifier {
     /// Formats the canonical polymorphic Hindley-Milner signature of a built-in
     /// VM primitive (used by LSP hovers, completions, and signature help).
     pub(crate) fn builtin_signature(builtin: crate::common::data::Builtin) -> String {
+        #[cfg(feature = "std")]
+        {
+            static CACHE: std::sync::OnceLock<
+                HashMap<crate::common::data::Builtin, String>,
+            > = std::sync::OnceLock::new();
+            let map = CACHE.get_or_init(|| {
+                let meta = HoistMeta::default();
+                let mut unifier = Unifier::new(&meta);
+                let mut table = HashMap::with_capacity(crate::common::builtins::Builtin::ALL.len());
+                for spec in crate::common::builtins::Builtin::ALL {
+                    unifier.level += 1;
+                    let ty = unifier.infer_builtin(spec.builtin);
+                    unifier.level -= 1;
+                    table.insert(spec.builtin, unifier.generalize_unbounded(&ty).to_string());
+                }
+                table
+            });
+            if let Some(sig) = map.get(&builtin) {
+                return sig.clone();
+            }
+        }
         let meta = HoistMeta::default();
         let mut unifier = Unifier::new(&meta);
         unifier.level += 1;

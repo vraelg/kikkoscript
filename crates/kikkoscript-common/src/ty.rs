@@ -944,6 +944,67 @@ pub fn ty_canonical_cmp(a: &Ty, b: &Ty) -> core::cmp::Ordering {
     }
 }
 
+/// Declarative registry of reserved built-in type names and their type arities.
+pub const BUILTIN_TYPE_NAMES: &[(&str, usize)] = &[
+    ("Int", 0),
+    ("Float", 0),
+    ("Rat", 0),
+    ("Bool", 0),
+    ("String", 0),
+    ("Keyword", 0),
+    ("Bytes", 0),
+    ("F64Array", 0),
+    ("Regex", 0),
+    ("UserData", 0),
+    ("Never", 0),
+    ("Set", 1),
+    ("Map", 2),
+];
+
+/// Returns `true` if `name` is a reserved built-in type name that cannot be
+/// shadowed by user `type`, `record`, or `trait` declarations.
+#[inline]
+pub fn is_reserved_builtin_type_name(name: &str) -> bool {
+    builtin_type_arity(name).is_some()
+}
+
+/// Returns the expected type-argument arity if `name` is a reserved built-in
+/// type name.
+#[inline]
+pub fn builtin_type_arity(name: &str) -> Option<usize> {
+    BUILTIN_TYPE_NAMES
+        .iter()
+        .find_map(|&(n, arity)| (n == name).then_some(arity))
+}
+
+/// Constructs a built-in [`Ty`] from its canonical type name and already-resolved
+/// type arguments. Returns `None` if `name` is not a built-in type or the
+/// argument count does not match [`builtin_type_arity`].
+pub fn builtin_type_from_name(name: &str, args: Vec<Ty>) -> Option<Ty> {
+    match (name, args.len()) {
+        ("Int", 0) => Some(Ty::Int),
+        ("Float", 0) => Some(Ty::Float),
+        ("Rat", 0) => Some(Ty::Rat),
+        ("Bool", 0) => Some(Ty::Bool),
+        ("String", 0) => Some(Ty::String),
+        ("Keyword", 0) => Some(Ty::Keyword),
+        ("Bytes", 0) => Some(Ty::Bytes),
+        ("F64Array", 0) => Some(Ty::FloatArray),
+        ("Regex", 0) => Some(Ty::Regex),
+        ("UserData", 0) => Some(Ty::Named(String::from("UserData"), Vec::new())),
+        ("Never", 0) => Some(Ty::Never),
+        ("Set", 1) => {
+            let mut it = args.into_iter();
+            Some(Ty::Set(Box::new(it.next()?)))
+        }
+        ("Map", 2) => {
+            let mut it = args.into_iter();
+            Some(Ty::Map(Box::new(it.next()?), Box::new(it.next()?)))
+        }
+        _ => None,
+    }
+}
+
 /// A static single- or multi-parameter trait bound in a polymorphic [`Scheme`],
 /// optionally parameterized by an effect row variable (`Render a can e => ...`
 /// or `Accepts pat val can e => ...`).
