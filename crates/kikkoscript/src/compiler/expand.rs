@@ -82,6 +82,8 @@ const MAX_TOTAL_MACRO_STEPS: usize = 2_000_000;
 /// Maximum cumulative heap allocation bytes permitted per macro invocation.
 const MAX_MACRO_MEMORY_BYTES: usize = 8 * 1024 * 1024;
 
+type ExpandedBlock = (Vec<Spanned<TokenTrees>>, Span, Option<Box<PubBlockState>>);
+
 /// Intermediate expanded token tree carrying provenance (`is_macro_origin`) on
 /// every identifier and label so hygiene can distinguish caller-supplied tokens
 /// from macro-synthesized temporaries and module-qualified helper references.
@@ -401,7 +403,7 @@ impl Expander {
         lines: Vec<Spanned<TokenTrees>>,
         block_span: Span,
         depth: usize,
-    ) -> Result<(Vec<Spanned<TokenTrees>>, Span, Option<Box<PubBlockState>>), Syntax> {
+    ) -> Result<ExpandedBlock, Syntax> {
         let mut out_lines = Vec::with_capacity(lines.len());
         let mut pub_state: Option<Box<PubBlockState>> = None;
 
@@ -2612,7 +2614,7 @@ fn lower_quote_root(arg: &Spanned<TokenTree>, span: &Span) -> Result<Spanned<Tok
 }
 
 fn quote_is_prefix_dot(dot_span: &Span) -> bool {
-    if dot_span.len() == 0 {
+    if dot_span.is_empty() {
         return false;
     }
     let start = dot_span.start();

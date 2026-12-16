@@ -17,6 +17,8 @@ use crate::{
 
 use super::{Cursor, Parser, Prec};
 
+type PubExportEntries = Vec<(Spanned<String>, Spanned<String>)>;
+
 impl Parser {
     /// Parses `[opaque] type Name [a b ...] = | Ctor1 Payload | Ctor2` (closed ADT),
     /// `[opaque] type Name [a ...] = TypeExpr` (alias), or
@@ -886,10 +888,10 @@ impl Parser {
         let where_pos = header
             .iter()
             .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "where"));
-        if fat_arrow_pos.is_some() && where_pos.is_some() {
+        if let (Some(_), Some(wp)) = (fat_arrow_pos, where_pos) {
             return Err(Syntax::error(
                 "Use either `impl Constraint => Trait for Type { ... }` or `impl Trait for Type where Constraint { ... }`, not both",
-                &header[where_pos.unwrap()].span,
+                &header[wp].span,
             ));
         }
         let (constraints, head_slice) = match (fat_arrow_pos, where_pos) {
@@ -1284,7 +1286,7 @@ impl Parser {
         &mut self,
         lines: &[Spanned<Vec<Spanned<TokenTree>>>],
         block_span: &Span,
-    ) -> Result<Vec<(Spanned<String>, Spanned<String>)>, Syntax> {
+    ) -> Result<PubExportEntries, Syntax> {
         let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
         for line in lines {
             let tokens = &line.item;

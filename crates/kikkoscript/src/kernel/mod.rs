@@ -1314,6 +1314,7 @@ pub(crate) fn run_proc_bounded_with_timeout(
 /// Thin, boxed `Send + Sync` error returned by [`handle_shell`] and
 /// [`handle_io`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::box_collection)] // Keeps `KernelError` thin (<= 8 bytes).
 pub struct KernelError(alloc::boxed::Box<String>);
 
 const _: () = assert!(core::mem::size_of::<KernelError>() <= 8);

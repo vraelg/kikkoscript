@@ -2,6 +2,7 @@
 name = "kikkoscript"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -13,14 +14,17 @@ std = ["kikkoscript-common/std"]
 derive = ["dep:kikkoscript-derive"]
 
 [dependencies]
-kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common", default-features = false }
-kikkoscript-derive = { version = "0.1.0", path = "../kikkoscript-derive", optional = true }
+kikkoscript-common = { workspace = true }
+kikkoscript-derive = { workspace = true, optional = true }
 
 [dev-dependencies]
-kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common", features = ["proptest"] }
-proptest = "1.0.0"
-proptest-derive = "0.3.0"
+kikkoscript-common = { workspace = true, features = ["std", "proptest"] }
+proptest = { workspace = true }
+proptest-derive = { workspace = true }
 
 [[bench]]
 name = "vm_bench"
 harness = false
+
+[lints]
+workspace = true

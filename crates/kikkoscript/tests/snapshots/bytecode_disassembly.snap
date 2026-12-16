@@ -1,0 +1,18 @@
+Dumping Constants:
+Function(...)
+Unit
+Integer(0)
+Integer(10)
+Dumping Captures:
+Dumping Arity: 0
+Dumping Variables: 1
+Dumping Bytecode:
+Inst	Args
+Con	0
+Save	0
+Con	1
+Del	
+Con	2
+Con	3
+Load	0
+CallN	2

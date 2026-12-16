@@ -410,7 +410,7 @@ fn run_test_source_with_siblings(
             }
         };
         let mut ran_any = false;
-        for (fn_name, val) in test_names.into_iter().zip(collected.into_iter()) {
+        for (fn_name, val) in test_names.into_iter().zip(collected) {
             let closure = match val {
                 Data::Closure(c) => Some((*c).clone()),
                 Data::Lambda(l) if l.captures.is_empty() => Some(Closure::wrap(l)),

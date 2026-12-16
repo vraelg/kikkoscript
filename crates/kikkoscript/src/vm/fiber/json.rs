@@ -742,3 +742,255 @@ pub(super) fn stringify_json(
     let total_steps = steps.max(out.len());
     Ok((out, total_steps))
 }
+
+/// Pure `#![no_std]` + `alloc` RFC 8259 JSON value backed by the same verified
+/// parser and string escaper used by `std.json`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    /// Looks up a field when `self` is a [`JsonValue::Object`].
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Object(map) => map.get(key),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner string slice when `self` is a [`JsonValue::Str`].
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner slice when `self` is a [`JsonValue::Array`].
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(xs) => Some(xs.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a non-negative integer as `usize` when `self` is a [`JsonValue::Int`].
+    pub fn as_usize(&self) -> Option<usize> {
+        match self {
+            JsonValue::Int(n) if *n >= 0 => Some(*n as usize),
+            _ => None,
+        }
+    }
+
+    /// Serializes `self` into compact RFC 8259 JSON (iteratively, zero stack overflow).
+    pub fn to_string_compact(&self) -> String {
+        stringify_value(self)
+    }
+
+    /// Serializes `self` into pretty-printed RFC 8259 JSON.
+    pub fn to_string_pretty(&self) -> String {
+        stringify_value_pretty(self)
+    }
+}
+
+fn data_to_json_value(val: &Data) -> Result<JsonValue, JsonError> {
+    let Data::Label(lbl) = val else {
+        return Err(JsonError::type_error(
+            "Internal JSON AST expected a `Json` ADT value".into(),
+        ));
+    };
+    match lbl.0.as_str() {
+        "Json-Null" => Ok(JsonValue::Null),
+        "Json-Bool" => match lbl.1 {
+            Data::Boolean(b) => Ok(JsonValue::Bool(b)),
+            _ => Err(JsonError::type_error("Invalid `Json-Bool` payload".into())),
+        },
+        "Json-Int" => match lbl.1 {
+            Data::Integer(n) => Ok(JsonValue::Int(n)),
+            _ => Err(JsonError::type_error("Invalid `Json-Int` payload".into())),
+        },
+        "Json-Num" => match lbl.1 {
+            Data::Float(f) => Ok(JsonValue::Float(f)),
+            Data::Integer(n) => Ok(JsonValue::Int(n)),
+            _ => Err(JsonError::type_error("Invalid `Json-Num` payload".into())),
+        },
+        "Json-Str" => match &lbl.1 {
+            Data::String(s) => Ok(JsonValue::Str(s.as_str().to_string())),
+            _ => Err(JsonError::type_error("Invalid `Json-Str` payload".into())),
+        },
+        "Json-Arr" => match &lbl.1 {
+            Data::List(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for item in xs.iter() {
+                    out.push(data_to_json_value(item)?);
+                }
+                Ok(JsonValue::Array(out))
+            }
+            _ => Err(JsonError::type_error("Invalid `Json-Arr` payload".into())),
+        },
+        "Json-Obj" => match &lbl.1 {
+            Data::Map(m) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in m.iter() {
+                    let Data::String(ks) = k else {
+                        return Err(JsonError::type_error("Invalid `Json-Obj` key".into()));
+                    };
+                    out.insert(ks.as_str().to_string(), data_to_json_value(v)?);
+                }
+                Ok(JsonValue::Object(out))
+            }
+            _ => Err(JsonError::type_error("Invalid `Json-Obj` payload".into())),
+        },
+        _ => Err(JsonError::type_error("Unknown `Json` variant".into())),
+    }
+}
+
+/// Parses an RFC 8259 JSON document into a [`JsonValue`] with lossless 64-bit
+/// integer support (`MAX_JSON_DEPTH` depth limit, 64 MiB default allocation cap).
+pub fn parse_value(input: &str) -> Result<JsonValue, JsonError> {
+    parse_value_with_limits(input, MAX_JSON_DEPTH, 64 * 1024 * 1024)
+}
+
+/// Parses an RFC 8259 JSON document into a [`JsonValue`] with explicit nesting
+/// depth and memory caps.
+pub fn parse_value_with_limits(
+    input: &str,
+    max_depth: usize,
+    max_bytes: usize,
+) -> Result<JsonValue, JsonError> {
+    let (data, _, _) = parse_json(input, true, max_depth, max_bytes)?;
+    data_to_json_value(&data)
+}
+
+/// Escapes `s` as a quoted RFC 8259 JSON string literal.
+pub fn escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    let _ = push_escaped_json_str(&mut out, s, usize::MAX);
+    out
+}
+
+fn stringify_value_inner(val: &JsonValue, pretty: bool) -> String {
+    enum Task<'a> {
+        Val(&'a JsonValue, usize),
+        Literal(&'static str),
+        NewlineIndent(usize),
+        KeyPrefix(&'a str, usize),
+    }
+
+    let mut out = String::new();
+    let mut stack: Vec<Task<'_>> = vec![Task::Val(val, 0)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Literal(lit) => out.push_str(lit),
+            Task::NewlineIndent(level) => {
+                out.push('\n');
+                for _ in 0..level {
+                    out.push_str("  ");
+                }
+            }
+            Task::KeyPrefix(key, level) => {
+                if pretty {
+                    for _ in 0..level {
+                        out.push_str("  ");
+                    }
+                }
+                let _ = push_escaped_json_str(&mut out, key, usize::MAX);
+                out.push_str(if pretty { ": " } else { ":" });
+            }
+            Task::Val(node, level) => match node {
+                JsonValue::Null => out.push_str("null"),
+                JsonValue::Bool(true) => out.push_str("true"),
+                JsonValue::Bool(false) => out.push_str("false"),
+                JsonValue::Int(n) => {
+                    let _ = write!(out, "{}", n);
+                }
+                JsonValue::Float(f) => {
+                    if f.is_finite() {
+                        let _ = write!(out, "{}", f);
+                    } else {
+                        out.push_str("null");
+                    }
+                }
+                JsonValue::Str(s) => {
+                    let _ = push_escaped_json_str(&mut out, s, usize::MAX);
+                }
+                JsonValue::Array(xs) => {
+                    if xs.is_empty() {
+                        out.push_str("[]");
+                    } else if pretty {
+                        out.push_str("[\n");
+                        stack.push(Task::Literal("]"));
+                        stack.push(Task::NewlineIndent(level));
+                        for (idx, item) in xs.iter().enumerate().rev() {
+                            stack.push(Task::Val(item, level + 1));
+                            if idx > 0 {
+                                stack.push(Task::Literal(",\n"));
+                            }
+                            for _ in 0..=level {
+                                stack.push(Task::Literal("  "));
+                            }
+                        }
+                    } else {
+                        out.push('[');
+                        stack.push(Task::Literal("]"));
+                        for (idx, item) in xs.iter().enumerate().rev() {
+                            stack.push(Task::Val(item, level + 1));
+                            if idx > 0 {
+                                stack.push(Task::Literal(","));
+                            }
+                        }
+                    }
+                }
+                JsonValue::Object(map) => {
+                    if map.is_empty() {
+                        out.push_str("{}");
+                    } else if pretty {
+                        out.push_str("{\n");
+                        stack.push(Task::Literal("}"));
+                        stack.push(Task::NewlineIndent(level));
+                        let entries: Vec<(&str, &JsonValue)> =
+                            map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                        for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
+                            stack.push(Task::Val(v, level + 1));
+                            stack.push(Task::KeyPrefix(k, level + 1));
+                            if idx > 0 {
+                                stack.push(Task::Literal(",\n"));
+                            }
+                        }
+                    } else {
+                        out.push('{');
+                        stack.push(Task::Literal("}"));
+                        let entries: Vec<(&str, &JsonValue)> =
+                            map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                        for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
+                            stack.push(Task::Val(v, level + 1));
+                            stack.push(Task::KeyPrefix(k, level + 1));
+                            if idx > 0 {
+                                stack.push(Task::Literal(","));
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Serializes a [`JsonValue`] into compact RFC 8259 JSON.
+pub fn stringify_value(val: &JsonValue) -> String {
+    stringify_value_inner(val, false)
+}
+
+/// Serializes a [`JsonValue`] into pretty-printed RFC 8259 JSON.
+pub fn stringify_value_pretty(val: &JsonValue) -> String {
+    stringify_value_inner(val, true)
+}

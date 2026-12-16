@@ -13,6 +13,8 @@ use crate::{
     span::Span,
 };
 
+type FrameVerifyResult = (usize, Vec<Arc<Lambda>>, Vec<Arc<Lambda>>);
+
 /// Maximum number of local slots, constants, captures, or collection elements
 /// addressable by 16-bit fixed-width bytecode operands (`u16::MAX`).
 pub const MAX_LAMBDA_DECLS: usize = u16::MAX as usize;
@@ -192,8 +194,11 @@ impl Lambda {
 
     fn verify_graph(&self, root_is_script: bool) -> Result<usize, String> {
         use alloc::collections::BTreeSet;
-        let mut worklist: Vec<(Arc<Lambda>, bool, Option<(usize, usize)>)> = Vec::new();
-        let mut seen: BTreeSet<(usize, bool, Option<(usize, usize)>)> = BTreeSet::new();
+        type ParentShape = Option<(usize, usize)>;
+        type WorkItem = (Arc<Lambda>, bool, ParentShape);
+        type SeenKey = (usize, bool, ParentShape);
+        let mut worklist: Vec<WorkItem> = Vec::new();
+        let mut seen: BTreeSet<SeenKey> = BTreeSet::new();
 
         let (root_max, root_closure_kids, root_standalone_kids) =
             self.verify_single_frame(root_is_script, None)?;
@@ -232,7 +237,7 @@ impl Lambda {
         &self,
         is_root: bool,
         parent: Option<(usize, usize)>,
-    ) -> Result<(usize, Vec<Arc<Lambda>>, Vec<Arc<Lambda>>), String> {
+    ) -> Result<FrameVerifyResult, String> {
         use alloc::collections::{BTreeMap, BTreeSet};
 
         if self.decls > MAX_LAMBDA_DECLS {

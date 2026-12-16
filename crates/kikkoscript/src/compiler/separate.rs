@@ -728,6 +728,8 @@ fn intern_const_u16(lam: &mut Lambda, data: Data, span: &Span) -> Result<u16, Sy
         .map_err(|_| Syntax::error("Linked lambda constant pool exceeds u16::MAX", span))
 }
 
+type DepLinkBuilder<'a> = &'a dyn Fn(&[usize]) -> Result<(Vec<LinkNode>, Vec<u16>), Syntax>;
+
 /// Compiles or type-checks a user `AST` against pre-compiled [`CompiledModule`]
 /// dependencies (`prelude`, requested `std.*`, optional sibling modules) and
 /// optional host globals.
@@ -737,7 +739,7 @@ pub(crate) fn compile_unit_with_deps<'a>(
     user_ast: Spanned<AST>,
     mut symbols: HashMap<String, SharedSymbol>,
     deps: &'a [DepInput<'a>],
-    dep_link_builder: &dyn Fn(&[usize]) -> Result<(Vec<LinkNode>, Vec<u16>), Syntax>,
+    dep_link_builder: DepLinkBuilder<'_>,
     host_global_names: &[String],
     global_tys: &BTreeMap<String, Ty>,
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
@@ -1257,7 +1259,7 @@ pub(crate) fn compile_module_tree_separate(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::only_used_in_recursion)]
 fn compile_children_separate(
     children: &[(String, PreReadModule<'_>)],
     path_prefix: &str,

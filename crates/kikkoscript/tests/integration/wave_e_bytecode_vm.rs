@@ -107,7 +107,7 @@ g = sum-to 5
 
     // Impure HostFn smuggled in `partial_args` must be rejected by `Host::par_call`.
     let apply2 = host.eval_str("f x -> f x").expect("eval apply2");
-    let impure_cb = Data::impure_host_fn("impure", |x| Ok(x));
+    let impure_cb = Data::impure_host_fn("impure", Ok);
     let tainted_pap = host.call_fn(&apply2, impure_cb).expect("tainted pap");
     let par_err = host
         .par_call::<i64, i64>(&tainted_pap, vec![1, 2, 3])

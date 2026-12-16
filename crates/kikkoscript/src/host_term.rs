@@ -21,6 +21,7 @@ use crate::kernel::{TermEvent, TermKey};
 
 /// Thin, boxed `Send + Sync` error returned by [`TermDriver`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::box_collection)] // Keeps `TermError` thin (<= 8 bytes).
 pub struct TermError(Box<String>);
 
 const _: () = assert!(core::mem::size_of::<TermError>() <= 8);

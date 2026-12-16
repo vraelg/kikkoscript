@@ -193,14 +193,13 @@ impl Lexer {
                     self.grammar_depths.push(self.do_depth);
                 }
             }
-            Token::Iden(s) if s == "end" => {
-                if self.do_depth > 0 {
+            Token::Iden(s) if s == "end"
+                && self.do_depth > 0 => {
                     if self.grammar_depths.last() == Some(&self.do_depth) {
                         self.grammar_depths.pop();
                     }
                     self.do_depth -= 1;
                 }
-            }
             _ => {}
         }
     }
@@ -458,7 +457,7 @@ impl Lexer {
         let Some((body_end, close_end)) =
             find_multi_quote_close(&self.source.contents, open_end, self.end, b'\'', qcount, false)
         else {
-            let quotes: String = core::iter::repeat('\'').take(qcount).collect();
+            let quotes: String = core::iter::repeat_n('\'', qcount).collect();
             return Err(Syntax::error(
                 &format!(
                     "Unterminated multi-quote string literal: expected closing `{}`",
@@ -484,7 +483,7 @@ impl Lexer {
         let Some((body_end, close_end)) =
             find_multi_quote_close(&self.source.contents, open_end, self.end, b'"', qcount, true)
         else {
-            let quotes: String = core::iter::repeat('"').take(qcount).collect();
+            let quotes: String = core::iter::repeat_n('"', qcount).collect();
             return Err(Syntax::error(
                 &format!(
                     "Unterminated multi-quote string literal: expected closing `{}`",
@@ -674,7 +673,7 @@ impl Lexer {
                             &Span::new(&self.source, splice_start, open_len),
                         ));
                     } else {
-                        let eqs: String = core::iter::repeat('=').take(eq_count).collect();
+                        let eqs: String = core::iter::repeat_n('=', eq_count).collect();
                         return Err(Syntax::error(
                             &format!(
                                 "Unclosed `${{{} ... {}}}` interpolation inside string literal",
@@ -1433,7 +1432,7 @@ impl Lexer {
 
     fn decimal_literal(&self, mut remaining: RemainingIter!()) -> Result<(Token, usize), Syntax> {
         let mut len = self
-            .take_while(&mut remaining, |_| (), |n| n.is_digit(10))
+            .take_while(&mut remaining, |_| (), |n| n.is_ascii_digit())
             .1;
 
         let mut has_dot = false;
@@ -1448,7 +1447,7 @@ impl Lexer {
                 remaining.next(); // consume '.'
                 len += 1;
                 len += self
-                    .take_while(&mut remaining, |_| (), |n| n.is_digit(10))
+                    .take_while(&mut remaining, |_| (), |n| n.is_ascii_digit())
                     .1;
                 has_dot = true;
             }
@@ -1462,7 +1461,7 @@ impl Lexer {
                 len += 1;
             }
             let exp_digits = self
-                .take_while(&mut remaining, |_| (), |n| n.is_digit(10))
+                .take_while(&mut remaining, |_| (), |n| n.is_ascii_digit())
                 .1;
             if exp_digits == 0 {
                 return Err(Syntax::error(
@@ -2506,7 +2505,7 @@ mod test {
     #[test]
     fn escape_code() {
         let s = "\"\\᪠\u{16f4f}";
-        let result = Lexer::lex(Source::source(&s));
+        let result = Lexer::lex(Source::source(s));
         let _ = format!("{:?}", result);
     }
 

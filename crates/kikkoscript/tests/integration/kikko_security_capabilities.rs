@@ -233,7 +233,7 @@ fn read_bytes_and_lstat_handle_binary_files_symlinks_and_fifos_safely() {
 
     let root = unique_temp_dir("read_bytes_lstat");
     let bin_bytes: [u8; 8] = [0xff, 0x00, 0xfe, 0x01, 0xde, 0xad, 0xbe, 0xef];
-    fs::write(root.join("baseline.bin"), &bin_bytes).unwrap();
+    fs::write(root.join("baseline.bin"), bin_bytes).unwrap();
     fs::create_dir(root.join("subdir")).unwrap();
     symlink(root.join("baseline.bin"), root.join("link.bin")).unwrap();
 

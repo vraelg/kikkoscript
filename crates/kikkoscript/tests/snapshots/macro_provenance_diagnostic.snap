@@ -1,0 +1,7 @@
+In macro_trace.kk:8:1
+  |
+8 | outer-wrap 42
+  | ^^^^^^^^^^^^^
+note: in expansion of macro `inner-bad` at macro_trace.kk:8:1
+note: in expansion of macro `outer-wrap` at macro_trace.kk:8:1
+Syntax Error: Type mismatch: cannot unify `String` with `Int`

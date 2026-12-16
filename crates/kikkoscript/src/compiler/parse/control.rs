@@ -14,6 +14,17 @@ use crate::{
 
 use super::{Cursor, Parser, Prec};
 
+type HandleCapArms = (
+    Option<Spanned<SharedSymbol>>,
+    Vec<HandleArm<Spanned<AST>, SharedSymbol>>,
+    Span,
+);
+type PhaserCapBlock<'a> = (
+    Option<Spanned<SharedSymbol>>,
+    &'a [Spanned<Vec<Spanned<TokenTree>>>],
+    Span,
+);
+
 /// Splits a `match` / `handle` / `restart` arm line on top-level `|` arm
 /// delimiters while preserving `|` inside inline union type annotations
 /// (`| x :: Int | String -> ...`) before `->`.
@@ -342,14 +353,7 @@ impl Parser {
         cur: &mut Cursor<'_>,
         head_span: &Span,
         form_name: &str,
-    ) -> Result<
-        (
-            Option<Spanned<SharedSymbol>>,
-            Vec<HandleArm<Spanned<AST>, SharedSymbol>>,
-            Span,
-        ),
-        Syntax,
-    > {
+    ) -> Result<HandleCapArms, Syntax> {
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 &format!(
@@ -876,14 +880,7 @@ impl Parser {
         cur: &mut Cursor<'a>,
         head_span: &Span,
         form_name: &str,
-    ) -> Result<
-        (
-            Option<Spanned<SharedSymbol>>,
-            &'a [Spanned<Vec<Spanned<TokenTree>>>],
-            Span,
-        ),
-        Syntax,
-    > {
+    ) -> Result<PhaserCapBlock<'a>, Syntax> {
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 &format!(

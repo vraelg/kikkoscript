@@ -850,6 +850,7 @@ impl Compiler {
 
     /// Destructures an irrefutable pattern into a series of unpack and assign
     /// instructions. Consumes the topmost stack value.
+    #[allow(clippy::only_used_in_recursion)]
     fn destructure(
         &mut self,
         pattern: &Spanned<Pattern<UniqueSymbol>>,

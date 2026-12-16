@@ -597,9 +597,13 @@ impl<'a> Host<'a> {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        let allow: BTreeSet<String> = allowed_programs.into_iter().map(Into::into).collect();
+        self.with_exec_allowlist_set(allow)
+    }
+
+    fn with_exec_allowlist_set(self, allow: BTreeSet<String>) -> Self {
         use std::process::Command;
 
-        let allow: BTreeSet<String> = allowed_programs.into_iter().map(Into::into).collect();
         let allow_proc = allow.clone();
         let pol_exec = Arc::clone(&self.exec_policy);
         let pol_proc = Arc::clone(&self.exec_policy);
@@ -652,6 +656,10 @@ impl<'a> Host<'a> {
     {
         let allow_inter: BTreeSet<String> =
             allowed_programs.into_iter().map(Into::into).collect();
+        self.with_exec_interactive_allowlist_set(allow_inter)
+    }
+
+    fn with_exec_interactive_allowlist_set(self, allow_inter: BTreeSet<String>) -> Self {
         let pol_inter = Arc::clone(&self.exec_policy);
         self.on_builtin_effect::<ExecInteractive, Result<i64, ProcError>, _>(
             crate::common::effect::EXEC_INTERACTIVE_EFFECT_ID,

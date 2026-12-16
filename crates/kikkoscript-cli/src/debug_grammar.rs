@@ -20,23 +20,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, Read, Write},
     path::Path,
+    sync::Arc,
 };
 
-use kikkoscript::{Data, Host, Source};
+use kikkoscript::{
+    common::regex::{parse_grammar_spans, GrammarOptions, RegexProgram},
+    json::escape_string as json_escape,
+    Data, Host, Source, TraceEvent, TraceEventKind,
+};
 
 use crate::{cli::DebugGrammarOpts, status};
-
-/// Single decoded trace event returned by `grammar-trace`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DebugEvent {
-    pub kind: String,
-    pub rule: String,
-    pub depth: usize,
-    pub offset: usize,
-    pub end: usize,
-    pub detail: String,
-    pub captures: BTreeMap<String, String>,
-}
 
 /// Aggregated per-rule profile statistics with LTM / backtrack attribution
 /// charged to the enclosing grammar rule on the call stack.
@@ -127,7 +120,7 @@ fn viewport_slices(
 /// colorized input cursor view.
 pub fn render_debug_frame_with_stack(
     input: &str,
-    ev: &DebugEvent,
+    ev: &TraceEvent,
     step_idx: usize,
     total: usize,
     call_stack: &[String],
@@ -135,10 +128,12 @@ pub fn render_debug_frame_with_stack(
     let indent = "  ".repeat(ev.depth.min(64));
     let safe_rule = sanitize_terminal_text(&ev.rule);
     let safe_detail = sanitize_terminal_text(&ev.detail);
-    let badge = match ev.kind.as_str() {
-        "enter" => status::yellow_bold(&format!("-> {}", safe_rule)),
-        "match" => status::green_bold(&format!("OK {} [{}..{}]", safe_rule, ev.offset, ev.end)),
-        "fail" => {
+    let badge = match ev.kind {
+        TraceEventKind::Enter => status::yellow_bold(&format!("-> {}", safe_rule)),
+        TraceEventKind::Match => {
+            status::green_bold(&format!("OK {} [{}..{}]", safe_rule, ev.offset, ev.end))
+        }
+        TraceEventKind::Fail => {
             if safe_detail.is_empty() {
                 status::red_bold(&format!("FAIL {} @ {}..{}", safe_rule, ev.offset, ev.end))
             } else {
@@ -148,18 +143,18 @@ pub fn render_debug_frame_with_stack(
                 ))
             }
         }
-        "ltm" => status::cyan_bold(&format!("LTM {} ({})", safe_rule, safe_detail)),
-        "backtrack" => status::red(&format!("BACKTRACK {} ({})", safe_rule, safe_detail)),
-        other => format!("{} {}", sanitize_terminal_text(other), safe_rule),
+        TraceEventKind::Ltm => status::cyan_bold(&format!("LTM {} ({})", safe_rule, safe_detail)),
+        TraceEventKind::Backtrack => status::red(&format!("BACKTRACK {} ({})", safe_rule, safe_detail)),
+        other => format!("{} {}", sanitize_terminal_text(other.as_str()), safe_rule),
     };
 
-    let cursor_off = if ev.kind == "fail" && ev.end > ev.offset {
+    let cursor_off = if ev.kind == TraceEventKind::Fail && ev.end > ev.offset {
         ev.end
     } else {
         ev.offset
     };
     let safe_off = clamp_char_boundary(input, cursor_off);
-    let safe_end = if ev.kind == "fail" {
+    let safe_end = if ev.kind == TraceEventKind::Fail {
         safe_off
     } else {
         clamp_char_boundary(input, ev.end.max(safe_off))
@@ -177,9 +172,9 @@ pub fn render_debug_frame_with_stack(
     let cursor_line = format!(
         "{}{}{}",
         status::green(&matched_prefix),
-        if ev.kind == "fail" || ev.kind == "backtrack" {
+        if matches!(ev.kind, TraceEventKind::Fail | TraceEventKind::Backtrack) {
             status::red_underline_bold(&active_span)
-        } else if ev.kind == "ltm" {
+        } else if ev.kind == TraceEventKind::Ltm {
             status::cyan_underline_bold(&active_span)
         } else {
             status::yellow_underline_bold(&active_span)
@@ -210,7 +205,7 @@ pub fn render_debug_frame_with_stack(
             status::dimmed(&safe_stack.join(" > "))
         ));
     }
-    if ev.kind == "enter" && !safe_detail.is_empty() {
+    if ev.kind == TraceEventKind::Enter && !safe_detail.is_empty() {
         out.push_str(&format!(
             "  pattern:  {}\n",
             status::dimmed(&truncate_chars(&safe_detail, 72))
@@ -239,21 +234,21 @@ pub fn render_debug_frame_with_stack(
 
 /// Renders one `@jnthn`-style dual-color frame without an explicit stack breadcrumb.
 #[cfg(test)]
-pub fn render_debug_frame(input: &str, ev: &DebugEvent, step_idx: usize, total: usize) -> String {
+pub fn render_debug_frame(input: &str, ev: &TraceEvent, step_idx: usize, total: usize) -> String {
     render_debug_frame_with_stack(input, ev, step_idx, total, &[])
 }
 
 /// Precomputes the live rule call-stack snapshot at every trace event so
 /// forward/backward time-travel, `goto`, and `info` are always O(1) and exact.
-pub fn compute_event_stacks(events: &[DebugEvent]) -> Vec<Vec<String>> {
+pub fn compute_event_stacks(events: &[TraceEvent]) -> Vec<Vec<String>> {
     let mut out = Vec::with_capacity(events.len());
     let mut stack: Vec<String> = Vec::new();
     for ev in events {
-        if ev.kind == "enter" {
+        if ev.kind == TraceEventKind::Enter {
             stack.truncate(ev.depth);
             stack.push(ev.rule.clone());
             out.push(stack.clone());
-        } else if ev.kind == "match" || ev.kind == "fail" {
+        } else if matches!(ev.kind, TraceEventKind::Match | TraceEventKind::Fail) {
             stack.truncate(ev.depth + 1);
             if stack.last().map(String::as_str) != Some(ev.rule.as_str()) {
                 stack.truncate(ev.depth);
@@ -269,10 +264,10 @@ pub fn compute_event_stacks(events: &[DebugEvent]) -> Vec<Vec<String>> {
 }
 
 /// Computes deepest-offset failure information (`(byte_offset, line, col, failed_rules)`).
-fn analyze_failure(input: &str, events: &[DebugEvent]) -> (usize, usize, usize, Vec<String>) {
+fn analyze_failure(input: &str, events: &[TraceEvent]) -> (usize, usize, usize, Vec<String>) {
     let mut deepest_fail: Option<usize> = None;
     for ev in events {
-        if ev.kind == "fail" {
+        if ev.kind == TraceEventKind::Fail {
             let reach = ev.end.max(ev.offset);
             deepest_fail = Some(deepest_fail.map_or(reach, |d| d.max(reach)));
         }
@@ -293,7 +288,7 @@ fn analyze_failure(input: &str, events: &[DebugEvent]) -> (usize, usize, usize, 
 
     let mut failed_rules: Vec<String> = Vec::new();
     for ev in events {
-        if ev.kind == "fail" && ev.end.max(ev.offset) == deepest {
+        if ev.kind == TraceEventKind::Fail && ev.end.max(ev.offset) == deepest {
             let safe_rule = sanitize_terminal_text(&ev.rule);
             let safe_detail = sanitize_terminal_text(&ev.detail);
             let entry = if safe_detail.is_empty() {
@@ -312,7 +307,7 @@ fn analyze_failure(input: &str, events: &[DebugEvent]) -> (usize, usize, usize, 
 /// Computes and renders a `@jnthn`-style deepest-offset failure diagnosis
 /// ("why did my parse fail?"), pointing to the exact line/column and rules
 /// that failed at the furthest failing byte offset reached.
-pub fn render_failure_diagnosis(input: &str, events: &[DebugEvent]) -> String {
+pub fn render_failure_diagnosis(input: &str, events: &[TraceEvent]) -> String {
     let (safe_pos, line_no, col_chars, failed_rules) = analyze_failure(input, events);
     let prefix = &input[..safe_pos];
     let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -343,29 +338,29 @@ pub fn render_failure_diagnosis(input: &str, events: &[DebugEvent]) -> String {
 
 /// Computes per-rule enter/match/fail/backtrack/ltm counts attributing
 /// `<ltm>` and `<quant>` events to the enclosing grammar rule on the stack.
-pub fn compute_rule_profile(events: &[DebugEvent]) -> Vec<(String, RuleStats)> {
+pub fn compute_rule_profile(events: &[TraceEvent]) -> Vec<(String, RuleStats)> {
     let mut stats: BTreeMap<String, RuleStats> = BTreeMap::new();
     let mut stack: Vec<String> = Vec::new();
     for ev in events {
-        match ev.kind.as_str() {
-            "enter" => {
+        match ev.kind {
+            TraceEventKind::Enter => {
                 stack.truncate(ev.depth);
                 stack.push(ev.rule.clone());
                 stats.entry(ev.rule.clone()).or_default().enters += 1;
             }
-            "match" => {
+            TraceEventKind::Match => {
                 stats.entry(ev.rule.clone()).or_default().matches += 1;
                 stack.truncate(ev.depth);
             }
-            "fail" => {
+            TraceEventKind::Fail => {
                 stats.entry(ev.rule.clone()).or_default().fails += 1;
                 stack.truncate(ev.depth);
             }
-            "backtrack" => {
+            TraceEventKind::Backtrack => {
                 let owner = stack.last().cloned().unwrap_or_else(|| ev.rule.clone());
                 stats.entry(owner).or_default().backtracks += 1;
             }
-            "ltm" => {
+            TraceEventKind::Ltm => {
                 let owner = stack.last().cloned().unwrap_or_else(|| ev.rule.clone());
                 stats.entry(owner).or_default().ltm += 1;
             }
@@ -386,7 +381,7 @@ pub fn compute_rule_profile(events: &[DebugEvent]) -> Vec<(String, RuleStats)> {
 
 /// Aggregates per-rule enter/match/fail/backtrack/ltm counts sorted by
 /// backtracks descending to surface grammar performance hotspots.
-pub fn render_rule_profile(events: &[DebugEvent]) -> String {
+pub fn render_rule_profile(events: &[TraceEvent]) -> String {
     let rows = compute_rule_profile(events);
     let mut out = String::from("Rule & Backtrack Profile:\n");
     out.push_str("  rule                 enter  match  fail   backtrack  ltm\n");
@@ -405,11 +400,11 @@ pub fn render_rule_profile(events: &[DebugEvent]) -> String {
 }
 
 /// Renders an indented trace tree of matched rules up through `upto_idx` (inclusive).
-pub fn render_match_tree(input: &str, events: &[DebugEvent], upto_idx: usize) -> String {
+pub fn render_match_tree(input: &str, events: &[TraceEvent], upto_idx: usize) -> String {
     let mut out = String::from("Matched Rules Tree:\n");
     let mut any = false;
     for ev in events.iter().take(upto_idx.saturating_add(1)) {
-        if ev.kind == "match" {
+        if ev.kind == TraceEventKind::Match {
             any = true;
             let indent = "  ".repeat(ev.depth.min(64) + 1);
             let s = clamp_char_boundary(input, ev.offset);
@@ -431,26 +426,8 @@ pub fn render_match_tree(input: &str, events: &[DebugEvent], upto_idx: usize) ->
     out
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// Renders a zero-dependency machine-readable JSON report for `--json` mode.
-pub fn render_json_report(input: &str, events: &[DebugEvent], matched: bool) -> String {
+pub fn render_json_report(input: &str, events: &[TraceEvent], matched: bool) -> String {
     let profile = compute_rule_profile(events);
     let (fail_off, fail_line, fail_col, fail_rules) = analyze_failure(input, events);
     let mut out = String::from("{\n");
@@ -486,7 +463,7 @@ pub fn render_json_report(input: &str, events: &[DebugEvent], matched: bool) -> 
         out.push_str(&format!(
             "    {{\"step\": {}, \"kind\": {}, \"rule\": {}, \"depth\": {}, \"offset\": {}, \"end\": {}, \"detail\": {}, \"captures\": {{",
             i + 1,
-            json_escape(&ev.kind),
+            json_escape(ev.kind.as_str()),
             json_escape(&ev.rule),
             ev.depth,
             ev.offset,
@@ -531,7 +508,7 @@ enum StepMode {
 /// `Write` pair (enabling deterministic unit testing as well as live TTY usage).
 pub fn run_debugger_loop<R: BufRead, W: Write>(
     input: &str,
-    events: &[DebugEvent],
+    events: &[TraceEvent],
     matched: bool,
     reader: &mut R,
     writer: &mut W,
@@ -552,8 +529,8 @@ pub fn run_debugger_loop<R: BufRead, W: Write>(
     let mut idx = 0usize;
     while idx < events.len() {
         let ev = &events[idx];
-        let hit_bp = ev.kind == "enter" && breakpoints.contains(&ev.rule);
-        let hit_fail = break_on_fail && ev.kind == "fail";
+        let hit_bp = ev.kind == TraceEventKind::Enter && breakpoints.contains(&ev.rule);
+        let hit_fail = break_on_fail && ev.kind == TraceEventKind::Fail;
         let is_ignored = ignored.contains(&ev.rule);
 
         let should_stop = if hit_bp || hit_fail {
@@ -566,11 +543,15 @@ pub fn run_debugger_loop<R: BufRead, W: Write>(
                 StepMode::Continue => false,
                 StepMode::Next { target_depth } => {
                     ev.depth <= target_depth
-                        && matches!(ev.kind.as_str(), "enter" | "match" | "fail")
+                        && matches!(
+                            ev.kind,
+                            TraceEventKind::Enter | TraceEventKind::Match | TraceEventKind::Fail
+                        )
                 }
                 StepMode::StepOut { target_depth } => {
                     if target_depth == 0 {
-                        ev.depth == 0 && matches!(ev.kind.as_str(), "match" | "fail")
+                        ev.depth == 0
+                            && matches!(ev.kind, TraceEventKind::Match | TraceEventKind::Fail)
                     } else {
                         ev.depth < target_depth
                     }
@@ -783,28 +764,67 @@ fn load_input_text(opts: &DebugGrammarOpts) -> Result<String, String> {
     }
 }
 
-/// Evaluates `file` inside a resource-bounded `Host` (no ambient OS/shell/IO),
-/// runs `grammar-trace grammar_expr start_rule input`, and dispatches either
+fn extract_grammar_rules(val: &Data) -> Result<BTreeMap<String, Arc<RegexProgram>>, String> {
+    let Data::Record(rec) = val else {
+        return Err(format!(
+            "Expected a grammar Record of Regex rules, found `{}`",
+            val.format_preview(128)
+        ));
+    };
+    let mut rules = BTreeMap::new();
+    for (name, rule_val) in rec.iter() {
+        match rule_val {
+            Data::Regex(rx) => {
+                rules.insert(name.clone(), Arc::clone(rx));
+            }
+            other => {
+                return Err(format!(
+                    "Grammar rule `{}` must be a Regex, found `{}`",
+                    name,
+                    other.format_preview(128)
+                ));
+            }
+        }
+    }
+    Ok(rules)
+}
+
+fn trace_grammar_data(
+    grammar_val: &Data,
+    start_rule: &str,
+    input: &str,
+) -> Result<(bool, Vec<TraceEvent>), String> {
+    let rules = extract_grammar_rules(grammar_val)?;
+    let mut step_budget = 10_000_000usize;
+    let (res, events) = parse_grammar_spans(
+        &rules,
+        start_rule,
+        input,
+        GrammarOptions::default(),
+        &mut step_budget,
+        true,
+    );
+    Ok((res.is_ok(), events))
+}
+
+/// Evaluates `file` inside a resource-bounded `Host` (no ambient OS/shell/IO)
+/// to obtain the compiled grammar record, then traces it directly via
+/// `kikkoscript::common::regex::parse_grammar_spans`, dispatching either
 /// non-interactive report modes (`--json`, `--why`, `--profile`, `--trace`) or
 /// the interactive `@jnthn`-style TUI step debugger.
 pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
     let file_src = std::fs::read_to_string(&opts.path)
         .map_err(|e| format!("Could not read '{}': {}", opts.path.display(), e))?;
     let input = load_input_text(&opts)?;
-    let escaped_rule = escape_kk_string(&opts.start_rule);
-    let escaped_input = escape_kk_string(&input);
-    let driver = format!(
-        "{}\ngrammar-trace ({}) \"{}\" \"{}\"\n",
-        file_src, opts.grammar_expr, escaped_rule, escaped_input
-    );
+    let driver = format!("{}\n({})\n", file_src, opts.grammar_expr);
 
     let mut host = Host::sandbox(10_000_000)
         .with_memory_budget(64 * 1024 * 1024)
         .with_max_frames(1024);
-    let val = host
+    let grammar_val = host
         .eval_source(Source::named(&driver, &opts.path.display().to_string()))
         .map_err(|e| e.to_string())?;
-    let (matched, events) = decode_trace_tuple(&val)?;
+    let (matched, events) = trace_grammar_data(&grammar_val, &opts.start_rule, &input)?;
 
     if opts.json {
         print!("{}", render_json_report(&input, &events, matched));
@@ -837,62 +857,13 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
         .map_err(|e| format!("Debugger I/O error: {}", e))
 }
 
-fn decode_trace_tuple(val: &Data) -> Result<(bool, Vec<DebugEvent>), String> {
-    let Data::Tuple(elems) = val else {
-        return Err(format!("Expected `(Option Match, [TraceEvent])`, found `{}`", val));
-    };
-    if elems.len() != 2 {
-        return Err("Expected 2-tuple from `grammar-trace`".to_string());
-    }
-    let matched = matches!(&elems[0], Data::Label(lbl) if lbl.0 == "Some");
-    let Data::List(items) = &elems[1] else {
-        return Err("Expected trace event list from `grammar-trace`".to_string());
-    };
-    let mut events = Vec::with_capacity(items.len());
-    for item in items.iter() {
-        let Data::Record(rec) = item else {
-            return Err("Expected trace event record".to_string());
-        };
-        let get_str = |k: &str| match rec.get(k) {
-            Some(Data::String(s)) => s.as_str().to_string(),
-            _ => String::new(),
-        };
-        let get_usize = |k: &str| match rec.get(k) {
-            Some(Data::Integer(n)) => (*n).max(0) as usize,
-            _ => 0,
-        };
-        let captures = match rec.get("captures") {
-            Some(Data::Map(m)) => m
-                .iter()
-                .filter_map(|(k, v)| match (k, v) {
-                    (Data::String(ks), Data::String(vs)) => {
-                        Some((ks.as_str().to_string(), vs.as_str().to_string()))
-                    }
-                    _ => None,
-                })
-                .collect(),
-            _ => BTreeMap::new(),
-        };
-        events.push(DebugEvent {
-            kind: get_str("kind"),
-            rule: get_str("rule"),
-            depth: get_usize("depth"),
-            offset: get_usize("offset"),
-            end: get_usize("end"),
-            detail: get_str("detail"),
-            captures,
-        });
-    }
-    Ok((matched, events))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn run_trace(src: &str) -> (bool, Vec<DebugEvent>) {
-        let val = Host::sandbox(5_000_000).eval_str(src).unwrap();
-        decode_trace_tuple(&val).unwrap()
+    fn run_trace(grammar_src: &str, start_rule: &str, input: &str) -> (bool, Vec<TraceEvent>) {
+        let grammar_val = Host::sandbox(5_000_000).eval_str(grammar_src).unwrap();
+        trace_grammar_data(&grammar_val, start_rule, input).unwrap()
     }
 
     #[test]
@@ -902,9 +873,9 @@ grammar G do
     rule top { <pair>+ }
     rule pair { $<k>=<ident> '=' $<v>=<digit>+ }
 end
-grammar-trace G "top" "port = 8080"
+G
 "#;
-        let (matched, events) = run_trace(src);
+        let (matched, events) = run_trace(src, "top", "port = 8080");
         assert!(matched);
         assert!(events.len() >= 4);
 
@@ -928,8 +899,8 @@ grammar-trace G "top" "port = 8080"
 
         // Exercise `n` / `next` stepping over nested child rule events.
         let events = vec![
-            DebugEvent {
-                kind: "enter".into(),
+            TraceEvent {
+                kind: TraceEventKind::Enter,
                 rule: "top".into(),
                 depth: 0,
                 offset: 0,
@@ -937,8 +908,8 @@ grammar-trace G "top" "port = 8080"
                 detail: String::new(),
                 captures: BTreeMap::new(),
             },
-            DebugEvent {
-                kind: "enter".into(),
+            TraceEvent {
+                kind: TraceEventKind::Enter,
                 rule: "child".into(),
                 depth: 1,
                 offset: 0,
@@ -946,8 +917,8 @@ grammar-trace G "top" "port = 8080"
                 detail: String::new(),
                 captures: BTreeMap::new(),
             },
-            DebugEvent {
-                kind: "match".into(),
+            TraceEvent {
+                kind: TraceEventKind::Match,
                 rule: "child".into(),
                 depth: 1,
                 offset: 0,
@@ -955,8 +926,8 @@ grammar-trace G "top" "port = 8080"
                 detail: String::new(),
                 captures: BTreeMap::new(),
             },
-            DebugEvent {
-                kind: "enter".into(),
+            TraceEvent {
+                kind: TraceEventKind::Enter,
                 rule: "sibling".into(),
                 depth: 0,
                 offset: 1,
@@ -981,9 +952,9 @@ grammar G do
     rule top { <pair>+ }
     rule pair { $<k>=<ident> '=' $<v>=<digit>+ }
 end
-grammar-trace G "top" "port = 8080\nhost = 443"
+G
 "#;
-        let (matched, events) = run_trace(src_ok);
+        let (matched, events) = run_trace(src_ok, "top", "port = 8080\nhost = 443");
         assert!(matched);
         let mut reader = io::Cursor::new(b"s\ns\nu\nf 12\nr\nc\n");
         let mut out = Vec::new();
@@ -1000,9 +971,9 @@ grammar G do
     rule top { ^ <pair> $ }
     rule pair { $<k>=<ident> '=' $<v>=<digit>+ }
 end
-grammar-trace G "top" "port = oops"
+G
 "#;
-        let (matched2, events2) = run_trace(src_fail);
+        let (matched2, events2) = run_trace(src_fail, "top", "port = oops");
         assert!(!matched2);
         let mut reader2 = io::Cursor::new(b"w\nc\n");
         let mut out2 = Vec::new();
@@ -1029,9 +1000,9 @@ grammar G do
     token ws { \s* }
     regex item { 'ab' 'c' | 'a' 'x' }
 end
-grammar-trace G "top" "ax"
+G
 "#;
-        let (matched, events) = run_trace(src);
+        let (matched, events) = run_trace(src, "top", "ax");
         assert!(matched);
 
         // LTM/backtrack attribution must credit `item` rather than `<ltm>`.
@@ -1054,8 +1025,8 @@ grammar-trace G "top" "ax"
 
         // Long input must be windowed to an 80-char viewport with `...`.
         let long_input = format!("{}TARGET{}", "a".repeat(120), "z".repeat(120));
-        let ev = DebugEvent {
-            kind: "match".into(),
+        let ev = TraceEvent {
+            kind: TraceEventKind::Match,
             rule: "tok".into(),
             depth: 1,
             offset: 120,

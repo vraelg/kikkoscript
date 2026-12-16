@@ -31,7 +31,7 @@ use super::Unifier;
 
 /// Parameter variance for declared algebraic data types (`type Foo a = ...`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(self) enum Variance {
+ enum Variance {
     /// Type parameter never appears (phantom): both `Foo A <: Foo B` and `Foo B <: Foo A`.
     Bivariant,
     /// Type parameter appears only in positive/output positions (`Foo A <: Foo B` iff `A <: B`).

@@ -4,6 +4,7 @@ use alloc::{boxed::Box, string::String};
 use core::fmt::{self, Display, Formatter};
 
 /// Failure encoding or decoding `.kkb` v2 bytecode.
+#[allow(clippy::box_collection)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BytecodeError(Box<String>);
 
@@ -44,6 +45,7 @@ impl From<VerifyError> for BytecodeError {
 }
 
 /// Failure verifying a compiled [`crate::lambda::Lambda`] bytecode stream.
+#[allow(clippy::box_collection)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyError(Box<String>);
 
@@ -139,6 +141,7 @@ impl From<String> for ModuleLoadError {
 }
 
 /// Failure compiling a Raku-style regular expression or grammar rule.
+#[allow(clippy::box_collection)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegexCompileError(Box<String>);
 

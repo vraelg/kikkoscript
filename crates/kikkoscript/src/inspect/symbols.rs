@@ -15,6 +15,12 @@ use super::{
     HoverEntry, TextRange,
 };
 
+pub(super) type ModuleMemberEntry = (TextRange, Option<String>, Option<String>);
+pub(super) type RawMacroSymbols = (
+    Vec<DocumentSymbolInfo>,
+    Vec<(String, TextRange, Option<String>)>,
+);
+
 #[derive(Default)]
 pub(super) struct DefIndex {
     pub(super) sym_defs: HashMap<UniqueSymbol, TextRange>,
@@ -22,7 +28,7 @@ pub(super) struct DefIndex {
     pub(super) sym_docs: HashMap<UniqueSymbol, String>,
     pub(super) type_defs: HashMap<String, (TextRange, String, Option<String>)>,
     pub(super) trait_defs: HashMap<String, (TextRange, String, Option<String>)>,
-    pub(super) module_members: HashMap<(UniqueSymbol, String), (TextRange, Option<String>, Option<String>)>,
+    pub(super) module_members: HashMap<(UniqueSymbol, String), ModuleMemberEntry>,
     pub(super) module_member_paths: HashMap<(UniqueSymbol, String), String>,
     pub(super) module_aliases: HashMap<UniqueSymbol, UniqueSymbol>,
     pub(super) doc_by_target_line: HashMap<usize, String>,
@@ -41,6 +47,7 @@ fn is_sibling_module_source(src: &Arc<Source>, user_source: &Arc<Source>) -> boo
 /// Indexes top-level sibling module declarations (e.g. `math = mod do ... end`
 /// lowered from `src/math.kk`) into `index` so `use math.{...}` and `math.fn`
 /// in `user_source` resolve hover docs and cross-file go-to-definition links.
+#[allow(clippy::only_used_in_recursion)]
 pub(super) fn index_sibling_module_defs(
     node: &Spanned<SST>,
     user_source: &Arc<Source>,
@@ -224,10 +231,7 @@ pub(super) fn extract_raw_macro_symbols(
     tree: &Spanned<TokenTree>,
     user_source: &Arc<Source>,
     doc_by_target_line: &HashMap<usize, String>,
-) -> (
-    Vec<DocumentSymbolInfo>,
-    Vec<(String, TextRange, Option<String>)>,
-) {
+) -> RawMacroSymbols {
     let mut symbols = Vec::new();
     let mut defs = Vec::new();
     if let TokenTree::Block(lines) = &tree.item {

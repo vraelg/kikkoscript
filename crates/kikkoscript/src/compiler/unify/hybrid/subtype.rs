@@ -578,7 +578,7 @@ impl Unifier {
             }
             (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
                 let variances = self.adt_param_variances(&n1);
-                for ((x, y), var) in a1.iter().zip(a2.iter()).zip(variances.into_iter()) {
+                for ((x, y), var) in a1.iter().zip(a2.iter()).zip(variances) {
                     match var {
                         Variance::Bivariant => {}
                         Variance::Covariant => self.check_subtype(x, y, span)?,
@@ -832,7 +832,7 @@ impl Unifier {
                             depth + 1,
                         );
                     }
-                    for (arg, v) in args.iter().zip(rec_vars.into_iter()) {
+                    for (arg, v) in args.iter().zip(rec_vars) {
                         let composed = Variance::compose(polarity, v);
                         if composed != Variance::Bivariant {
                             self.collect_portable_type_expr_variance(
@@ -863,7 +863,7 @@ impl Unifier {
                         &mut alias_vars,
                         depth + 1,
                     );
-                    for (arg, v) in args.iter().zip(alias_vars.into_iter()) {
+                    for (arg, v) in args.iter().zip(alias_vars) {
                         let composed = Variance::compose(polarity, v);
                         if composed != Variance::Bivariant {
                             self.collect_portable_type_expr_variance(

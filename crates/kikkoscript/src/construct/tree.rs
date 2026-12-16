@@ -366,6 +366,7 @@ pub enum Base<T, S> {
     Module(Box<T>, ModuleVisibility),
     Use(Box<UseImport<S>>),
     /// Explicit module export directive: `@pub { Name, local as exported, ... }`.
+    #[allow(clippy::box_collection)] // Keeps `SST` compact (<= 64 bytes).
     Pub(Box<Vec<(Spanned<String>, Spanned<String>)>>),
     /// Lowered compile-time type/record/opaque/contract import emitted by `Hoister`
     /// for `use m.{ User, Conn-Token as Token }` so `Unifier` brings exported types
@@ -520,6 +521,7 @@ impl<T> Lambda<T> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::upper_case_acronyms)]
 pub enum AST {
     Base(Base<Spanned<AST>, SharedSymbol>),
     Sugar(Sugar<Spanned<AST>>),
@@ -1231,6 +1233,7 @@ fn parse_effect_list(ast: Spanned<AST>) -> Result<TypeEffectRow, (String, Span)>
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::upper_case_acronyms)]
 pub enum CST {
     Base(Base<Spanned<CST>, SharedSymbol>),
     Lambda(Lambda<Spanned<CST>>),
@@ -1266,6 +1269,7 @@ pub struct ScopedModule<T> {
     /// Exported type/record/opaque/contract declarations `(exported_name, local_name)`.
     /// `Some` when `@pub` encapsulation is active (file modules or inline `mod`
     /// blocks using `@pub`); `None` for legacy inline `mod do ... end` blocks.
+    #[allow(clippy::box_collection)] // Keeps `ScopedModule` compact when `None`.
     pub type_exports: Option<Box<Vec<(String, String)>>>,
 }
 
@@ -1320,6 +1324,7 @@ pub struct ScopedRestart<T> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::upper_case_acronyms)]
 pub enum SST {
     Base(Base<Spanned<SST>, UniqueSymbol>),
     ScopedLambda(Box<ScopedLambda<Spanned<SST>>>),

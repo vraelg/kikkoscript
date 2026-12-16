@@ -14,9 +14,9 @@ pub enum Outcome {
 impl Outcome {
     pub fn parse(outcome: &str) -> Outcome {
         match outcome {
-            s if s == "success" => Outcome::Success,
-            s if s == "syntax" => Outcome::Syntax,
-            t if t == "trace" => Outcome::Trace,
+            "success" => Outcome::Success,
+            "syntax" => Outcome::Syntax,
+            "trace" => Outcome::Trace,
             invalid => {
                 println!("invalid: '{}'", invalid);
                 panic!("invalid outcome in strat heading");
@@ -40,13 +40,13 @@ pub enum Action {
 impl Action {
     pub fn parse(action: &str) -> Action {
         match action {
-            l if l == "lex" => Action::Lex,
-            p if p == "parse" => Action::Parse,
-            r if r == "read" => Action::Read,
-            d if d == "desugar" => Action::Desugar,
-            d if d == "hoist" => Action::Hoist,
-            g if g == "gen" => Action::Gen,
-            r if r == "run" => Action::Run,
+            "lex" => Action::Lex,
+            "parse" => Action::Parse,
+            "read" => Action::Read,
+            "desugar" => Action::Desugar,
+            "hoist" => Action::Hoist,
+            "gen" => Action::Gen,
+            "run" => Action::Run,
             invalid => {
                 println!("invalid: '{}'", invalid);
                 panic!("invalid action in strat heading");
@@ -126,7 +126,7 @@ impl TestStrat {
             }
         }
 
-        return TestStrat::heading(heading);
+        TestStrat::heading(heading)
     }
 }
 
@@ -195,21 +195,19 @@ fn snippets(dir: &str) {
     }
     to_run.sort();
 
-    let mut counter = 0;
     println!("\nRunning {} snippet test(s)...", to_run.len());
 
     // TODO: subdirectories of tests
-    for path in to_run {
+    for (counter, path) in to_run.into_iter().enumerate() {
         println!("test {}: {}...", counter, path.display());
 
         let source = Source::path(&path).expect("Could not get snippet source");
         let test_strat = TestStrat::snippet(&source);
 
         test_snippet(source, &test_strat);
-        counter += 1;
     }
 
-    println!("All tests passed!\n");
+    println!("All tests passed.\n");
 }
 
 #[test]

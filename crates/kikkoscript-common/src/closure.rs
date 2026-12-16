@@ -78,7 +78,7 @@ impl RecGroup {
         let old = {
             let mut guard = lock_unpoisoned(&self_arc.slots);
             if let Some(entry) = guard.get_mut(slot) {
-                core::mem::replace(entry, Some(data))
+                entry.replace(data)
             } else {
                 None
             }

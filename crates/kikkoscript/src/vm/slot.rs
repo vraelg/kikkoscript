@@ -36,6 +36,7 @@ pub enum Slot {
     /// The stack frame owns a strong `Arc<RecGroup>`, while sibling closures
     /// capture `Upvalue::WeakGroup` back-edges so dropping the last external
     /// closure frees the entire cycle cleanly.
+    #[allow(clippy::enum_variant_names)]
     RecSlot { group: Arc<RecGroup>, slot: usize },
 }
 

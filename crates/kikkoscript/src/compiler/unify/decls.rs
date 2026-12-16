@@ -16,6 +16,8 @@ use crate::{
 
 use super::{AdtDef, ContractKind, DictAccess, TypeDef, Unifier};
 
+type InstantiatedRecord = (BTreeMap<String, Ty>, Ty, Ty, Vec<(String, DictAccess)>);
+
 impl Unifier {
     /// Lowers a surface [`TypeExpr`] annotation into a unification [`Ty`],
     /// sharing lowercase type variables (`a`, `b`) within the current lexical
@@ -1291,7 +1293,7 @@ impl Unifier {
         &mut self,
         name: &str,
         span: &Span,
-    ) -> Result<(BTreeMap<String, Ty>, Ty, Ty, Vec<(String, DictAccess)>), Syntax> {
+    ) -> Result<InstantiatedRecord, Syntax> {
         let rec = match self.scopes.type_defs.get(name) {
             Some(TypeDef::Record(def)) => def.clone(),
             _ => {

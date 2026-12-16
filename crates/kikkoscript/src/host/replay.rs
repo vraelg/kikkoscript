@@ -406,8 +406,9 @@ fn replay_data_eq_budgeted(
     if fallback_depth > MAX_FALLBACK_DEPTH {
         return false;
     }
+    type HeapIdentity = (u8, usize, usize);
     let mut visited_cells: HashSet<(usize, usize)> = HashSet::new();
-    let mut visited_heaps: HashSet<((u8, usize, usize), (u8, usize, usize))> = HashSet::new();
+    let mut visited_heaps: HashSet<(HeapIdentity, HeapIdentity)> = HashSet::new();
     let mut stack: Vec<(Data, Data)> = vec![(left.clone(), right.clone())];
 
     while let Some((a, b)) = stack.pop() {

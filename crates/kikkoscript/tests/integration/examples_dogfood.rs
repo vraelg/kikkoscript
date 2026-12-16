@@ -123,7 +123,7 @@ fn example_1_config_transformer_runs_end_to_end() {
         replicas: i64,
     }
 
-    let src = include_str!("../../../examples/config-transformer.kk");
+    let src = include_str!("../../../../examples/config-transformer.kk");
     let out: Transformed = Host::sandbox(2_000_000).eval_str_as(src).unwrap();
     assert_eq!(out.service_count, 2);
     assert_eq!(out.replicas, 3);
@@ -150,7 +150,7 @@ fn example_2_tcp_health_cli_checks_concurrent_endpoints_with_clock_and_json() {
         }
     });
 
-    let src = include_str!("../../../examples/tcp-health-cli.kk");
+    let src = include_str!("../../../../examples/tcp-health-cli.kk");
     let mut host = Host::sandbox(2_000_000)
         .with_tcp_allowlist(["127.0.0.1"])
         .with_clock();
@@ -193,7 +193,7 @@ fn example_3_kikko_privacy_policy_enforces_contracts_effects_bytecode_and_replay
     #[effect(name = "Apply-Privacy-Policy")]
     struct ApplyPrivacyPolicy(String);
 
-    let src = include_str!("../../../examples/kikko-privacy-policy.kk");
+    let src = include_str!("../../../../examples/kikko-privacy-policy.kk");
     let mut pledged: Vec<Vec<String>> = Vec::new();
     let mut applied: Vec<String> = Vec::new();
 

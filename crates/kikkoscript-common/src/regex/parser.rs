@@ -107,10 +107,7 @@ impl<'a> RxParser<'a> {
         let mut items: Vec<RxNode> = Vec::new();
         let mut had_leading_ws = self.skip_ws_and_comments();
 
-        loop {
-            let Some(ch) = self.peek() else {
-                break;
-            };
+        while let Some(ch) = self.peek() {
             if Some(ch) == stop {
                 if ch == ')' && self.in_capture_markers > 0 && self.rest().starts_with(")>") {
                     // `)>` closes a `<( ... )>` capture marker, not an enclosing `(...)`.

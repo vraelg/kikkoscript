@@ -334,6 +334,7 @@ impl Ty {
     }
 
     /// Constructs a canonical set-theoretic negation `not inner`.
+    #[allow(clippy::should_implement_trait)]
     pub fn neg(inner: Ty) -> Ty {
         match inner {
             Ty::Neg(x) => *x,
@@ -545,7 +546,7 @@ impl Ty {
                             }
                             let combined: Vec<Ty> = acc
                                 .into_iter()
-                                .zip(xs.into_iter())
+                                .zip(xs)
                                 .map(|(x, y)| {
                                     Self::intersection_depth(alloc::vec![x, y], depth + 1, budget)
                                 })
@@ -1382,7 +1383,7 @@ impl PrettyPrinter {
                         if parts.is_empty() {
                             "{}".to_string()
                         } else {
-                            let joined = parts.drain(..).collect::<Vec<_>>().join(", ");
+                            let joined = core::mem::take(&mut parts).join(", ");
                             format!("{{ {} }}", joined)
                         }
                     }

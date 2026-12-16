@@ -883,13 +883,13 @@ impl Unifier {
                 (Some(v1), Some(v2)) => {
                     match (self.is_skolem_field(v1), self.is_skolem_field(v2)) {
                         (Some(n1), Some(n2)) => {
-                            return Err(Syntax::error(
+                            Err(Syntax::error(
                                 &format!(
                                     "Cannot unify distinct abstract record rows `{}` and `{}`",
                                     n1, n2
                                 ),
                                 span,
-                            ));
+                            ))
                         }
                         (Some(_), None) => {
                             if let Some(hom2) = self.field_row_homogeneous(v2) {

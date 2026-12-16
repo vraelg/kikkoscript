@@ -2,6 +2,7 @@
 name = "kikkoscript-common"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -13,5 +14,8 @@ std = []
 proptest = ["dep:proptest", "dep:proptest-derive"]
 
 [dependencies]
-proptest = { version = "1.0.0", optional = true }
-proptest-derive = { version = "0.3.0", optional = true }
+proptest = { workspace = true, optional = true }
+proptest-derive = { workspace = true, optional = true }
+
+[lints]
+workspace = true

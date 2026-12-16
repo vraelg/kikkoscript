@@ -19,7 +19,7 @@ impl Parser {
             AST::Base(Base::Lit(lit.clone()))
         } else {
             return Err(Syntax::error(
-                &format!("Expected a literal, found {}", &tree.item),
+                &format!("Expected a literal, found {}", tree.item),
                 &tree.span,
             ));
         };
@@ -47,7 +47,7 @@ impl Parser {
             (self.intern_symbol(label), label.clone())
         } else {
             return Err(Syntax::error(
-                &format!("Expected a label, found {}", &tree.item),
+                &format!("Expected a label, found {}", tree.item),
                 &tree.span,
             ));
         };
@@ -97,7 +97,7 @@ impl Parser {
             self.intern_symbol(iden)
         } else {
             return Err(Syntax::error(
-                &format!("Expected an identifier, found {}", &tree.item),
+                &format!("Expected an identifier, found {}", tree.item),
                 &tree.span,
             ));
         };
@@ -128,7 +128,7 @@ impl Parser {
             _ => vec![left],
         };
         form.push(argument);
-        return Ok(Spanned::new(AST::Sugar(Sugar::Form(form)), combined));
+        Ok(Spanned::new(AST::Sugar(Sugar::Form(form)), combined))
     }
 
     /// TODO: just specify precedence directly?

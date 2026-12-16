@@ -1872,13 +1872,13 @@ impl Unifier {
 pub(super) fn instantiate_bound_target(bound: &TraitBound, ty_subst: &HashMap<TyVarId, Ty>) -> Ty {
     if bound.ty_vars.len() == 1 {
         let tv = bound.ty_vars[0];
-        ty_subst.get(&tv).cloned().unwrap_or_else(|| Ty::Var(tv))
+        ty_subst.get(&tv).cloned().unwrap_or(Ty::Var(tv))
     } else {
         Ty::Tuple(
             bound
                 .ty_vars
                 .iter()
-                .map(|&tv| ty_subst.get(&tv).cloned().unwrap_or_else(|| Ty::Var(tv)))
+                .map(|&tv| ty_subst.get(&tv).cloned().unwrap_or(Ty::Var(tv)))
                 .collect(),
         )
     }
@@ -2050,13 +2050,7 @@ fn match_impl_target(
 /// (allows unreferenced parameters from other components to stay `None`).
 fn match_impl_partial(template: &Ty, param_count: usize, target: &Ty) -> Option<Vec<Option<Ty>>> {
     let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
-    let mut dummy_effs: Vec<Option<EffectRow>> = Vec::new();
-    fn go(
-        tmpl: &Ty,
-        target: &Ty,
-        bindings: &mut [Option<Ty>],
-        eff_bindings: &mut [Option<EffectRow>],
-    ) -> bool {
+    fn go(tmpl: &Ty, target: &Ty, bindings: &mut [Option<Ty>]) -> bool {
         match (tmpl, target) {
             (Ty::Var(id), actual) if id.0 < bindings.len() => match &bindings[id.0] {
                 Some(prev) => prev == actual,
@@ -2075,20 +2069,14 @@ fn match_impl_partial(template: &Ty, param_count: usize, target: &Ty) -> Option<
             | (Ty::Bytes, Ty::Bytes)
             | (Ty::FloatArray, Ty::FloatArray)
             | (Ty::Regex, Ty::Regex) => true,
-            (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => {
-                go(a, b, bindings, eff_bindings)
+            (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => go(a, b, bindings),
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => go(k1, k2, bindings) && go(v1, v2, bindings),
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                xs.iter().zip(ys.iter()).all(|(x, y)| go(x, y, bindings))
             }
-            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
-                go(k1, k2, bindings, eff_bindings) && go(v1, v2, bindings, eff_bindings)
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
+                a1.iter().zip(a2.iter()).all(|(x, y)| go(x, y, bindings))
             }
-            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
-                .iter()
-                .zip(ys.iter())
-                .all(|(x, y)| go(x, y, bindings, eff_bindings)),
-            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => a1
-                .iter()
-                .zip(a2.iter())
-                .all(|(x, y)| go(x, y, bindings, eff_bindings)),
             (Ty::Record(r1), Ty::Record(r2)) => {
                 let (f1, t1) = r1.flatten();
                 let (f2, t2) = r2.flatten();
@@ -2099,7 +2087,7 @@ fn match_impl_partial(template: &Ty, param_count: usize, target: &Ty) -> Option<
                     let Some(v2) = f2.get(k) else {
                         return false;
                     };
-                    if !go(v1, v2, bindings, eff_bindings) {
+                    if !go(v1, v2, bindings) {
                         return false;
                     }
                 }
@@ -2112,11 +2100,11 @@ fn match_impl_partial(template: &Ty, param_count: usize, target: &Ty) -> Option<
                 Ty::Function {
                     arg: a2, ret: r2, ..
                 },
-            ) => go(a1, a2, bindings, eff_bindings) && go(r1, r2, bindings, eff_bindings),
+            ) => go(a1, a2, bindings) && go(r1, r2, bindings),
             _ => false,
         }
     }
-    go(template, target, &mut bindings, &mut dummy_effs).then_some(bindings)
+    go(template, target, &mut bindings).then_some(bindings)
 }
 
 /// Coherence overlap check: returns `true` if there exists ANY substitution of

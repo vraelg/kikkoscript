@@ -244,6 +244,7 @@ pub(super) type WarningHandler<'a> = Box<dyn FnMut(&RaisedEffect) -> Result<Resu
 
 /// Failure parsing a KikkoScript language edition string.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::box_collection)] // Keeps `EditionError` thin (<= 8 bytes).
 pub struct EditionError(Box<String>);
 
 const _: () = assert!(core::mem::size_of::<EditionError>() <= 8);

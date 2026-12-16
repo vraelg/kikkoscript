@@ -63,8 +63,6 @@ impl<'a> Matcher<'a> {
         Ok(false)
     }
 
-    /// Collects all `<current_rule>:sym<...>` candidate rule names in the grammar.
-
     pub(super) fn match_node(
         &mut self,
         node: &RxNode,

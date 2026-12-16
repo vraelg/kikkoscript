@@ -18,7 +18,7 @@ struct CheckSuccess {
     warnings: Vec<(String, DiagnosticInfo)>,
 }
 
-fn run_check(path: &PathBuf, strict_effects: bool) -> Result<CheckSuccess, CheckFailure> {
+fn run_check(path: &std::path::Path, strict_effects: bool) -> Result<CheckSuccess, CheckFailure> {
     if !path.exists() {
         return Err(CheckFailure::Io(format!(
             "Path '{}' does not exist",

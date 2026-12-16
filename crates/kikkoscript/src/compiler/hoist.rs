@@ -19,8 +19,7 @@ use crate::{
     },
 };
 
-/// Hoists lexically scoped symbols in a [`CST`] to globally unique IDs
-/// ([`SST`]), building per-scope local/capture tables and module export layouts.
+type ModulePubExports = (Vec<(String, UniqueSymbol)>, Vec<(String, String)>);
 
 /// Compile-time export layout of a statically known `mod do ... end` or file
 /// module binding, enabling wildcard imports (`use math.{..}`), type-only
@@ -457,11 +456,11 @@ impl Hoister {
             }
             CST::Base(Base::Match(scrutinee, arms)) => self.match_expr(*scrutinee, arms)?,
             CST::Base(Base::Module(body, visibility)) => {
-                self.module(body, visibility)?
+                self.module(*body, visibility)?
             }
-            CST::Base(Base::Use(spec)) => self.use_import(spec, tree.span.clone())?,
-            CST::Base(Base::Pub(entries)) => self.pub_decl(entries, tree.span.clone())?,
-            CST::Base(Base::TypeUse(tu)) => self.hoist_type_use(tu)?,
+            CST::Base(Base::Use(spec)) => self.use_import(*spec, tree.span.clone())?,
+            CST::Base(Base::Pub(entries)) => self.pub_decl(*entries, tree.span.clone())?,
+            CST::Base(Base::TypeUse(tu)) => self.hoist_type_use(*tu)?,
             CST::Base(Base::Effect(symbol, name)) => {
                 let unique = self.resolve_bind(symbol, false, false);
                 SST::Base(Base::Effect(unique, name))
@@ -483,7 +482,7 @@ impl Hoister {
             }) => self.handle_expr(*body, arms, cap_binding.map(|b| *b))?,
         };
 
-        return Ok(Spanned::new(sst, tree.span));
+        Ok(Spanned::new(sst, tree.span))
     }
 
     #[inline(never)]
@@ -1058,9 +1057,9 @@ impl Hoister {
     #[inline(never)]
     fn hoist_type_use(
         &mut self,
-        tu: Box<(Spanned<CST>, Vec<(String, String)>)>,
+        tu: (Spanned<CST>, Vec<(String, String)>),
     ) -> Result<SST, Syntax> {
-        let (module_expr, imports) = *tu;
+        let (module_expr, imports) = tu;
         Ok(SST::Base(Base::TypeUse(Box::new((
             self.walk(module_expr)?,
             imports,
@@ -1070,7 +1069,7 @@ impl Hoister {
     #[inline(never)]
     fn pub_decl(
         &mut self,
-        entries: Box<Vec<(Spanned<String>, Spanned<String>)>>,
+        entries: Vec<(Spanned<String>, Spanned<String>)>,
         span: Span,
     ) -> Result<SST, Syntax> {
         let depth = self.scopes.len();
@@ -1084,15 +1083,14 @@ impl Hoister {
             ));
         }
         ctx.has_pub = true;
-        ctx.pub_entries.extend(*entries);
+        ctx.pub_entries.extend(entries);
         Ok(SST::Base(Base::Lit(crate::common::Lit::Unit)))
     }
 
     /// Lowers a `use` (or `@pub use`) import into a local lexical binding,
     /// structural record destructuring, and/or compile-time [`Base::TypeUse`].
     #[inline(never)]
-    fn use_import(&mut self, spec: Box<UseImport<SharedSymbol>>, span: Span) -> Result<SST, Syntax> {
-        let spec = *spec;
+    fn use_import(&mut self, spec: UseImport<SharedSymbol>, span: Span) -> Result<SST, Syntax> {
         if spec.is_pub {
             let depth = self.scopes.len();
             let valid_depth = self
@@ -1363,7 +1361,7 @@ impl Hoister {
         &self,
         scope: &Scope,
         ctx: &ModulePubContext,
-    ) -> Result<(Vec<(String, UniqueSymbol)>, Vec<(String, String)>), Syntax> {
+    ) -> Result<ModulePubExports, Syntax> {
         let mut local_by_name: HashMap<String, UniqueSymbol> = HashMap::new();
         for &local in scope.locals.as_slice() {
             if scope.is_expired_arm_local(local) {
@@ -1432,7 +1430,7 @@ impl Hoister {
     #[inline(never)]
     fn module(
         &mut self,
-        body: Box<Spanned<CST>>,
+        body: Spanned<CST>,
         visibility: crate::construct::tree::ModuleVisibility,
     ) -> Result<SST, Syntax> {
         let private_by_default =
@@ -1443,7 +1441,7 @@ impl Hoister {
             scope_depth: depth,
             ..ModulePubContext::default()
         });
-        let walk_res = self.walk(*body);
+        let walk_res = self.walk(body);
         let pub_ctx = self.module_pub_stack.pop().unwrap();
         let scope = self.exit_scope().unwrap();
         let sst_body = walk_res?;
@@ -1492,10 +1490,7 @@ impl Hoister {
         for arm in arms {
             self.local_scope().enter_arm();
             let pattern = self.walk_match_pattern(arm.pattern);
-            let guard = match arm.guard {
-                Some(g) => Some(self.walk(g)),
-                None => None,
-            };
+            let guard = arm.guard.map(|g| self.walk(g));
             let body = self.walk(arm.body);
             self.local_scope().exit_arm();
             sst_arms.push(MatchArm {
@@ -1544,10 +1539,7 @@ impl Hoister {
             };
             self.local_scope().enter_arm();
             let pattern = self.walk_match_pattern(arm.pattern);
-            let guard = match arm.guard {
-                Some(g) => Some(self.walk(g)),
-                None => None,
-            };
+            let guard = arm.guard.map(|g| self.walk(g));
             let arm_body = self.walk(arm.body);
             self.local_scope().exit_arm();
             sst_arms.push(ScopedHandleArm {
@@ -1758,7 +1750,7 @@ impl Hoister {
 
         // put it in the local scope so we can check for use before
         self.bind_local_current(name, unique_symbol);
-        return unique_symbol;
+        unique_symbol
     }
 
     /// Replaces a symbol name with a unique identifier for
@@ -1776,7 +1768,7 @@ impl Hoister {
         // if we are hoisting the variable,
         // mark the variable as being used before its lexical
         // definition
-        return SST::Base(Base::Symbol(self.resolve_symbol(name, span)));
+        SST::Base(Base::Symbol(self.resolve_symbol(name, span)))
     }
 
     /// Walks a block, nothing fancy here.
@@ -1889,17 +1881,17 @@ impl Hoister {
             }
         }
 
-        return Ok(SST::ScopedLambda(Box::new(ScopedLambda {
+        Ok(SST::ScopedLambda(Box::new(ScopedLambda {
             arg,
             extra_args: Vec::new(),
             body,
             scope,
-        })));
+        })))
     }
 
     /// Walks a function call.
     fn call(&mut self, fun: Spanned<CST>, arg: Spanned<CST>) -> Result<SST, Syntax> {
-        return Ok(SST::Base(Base::call(self.walk(fun)?, self.walk(arg)?)));
+        Ok(SST::Base(Base::call(self.walk(fun)?, self.walk(arg)?)))
     }
 }
 

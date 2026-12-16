@@ -28,6 +28,7 @@
           src = fs.toSource {
             root = ./.;
             fileset = fs.unions [
+              ./ARCHITECTURE.md
               ./Cargo.toml
               ./Cargo.lock
               ./README.md
@@ -49,18 +50,19 @@
               lockFile = ./Cargo.lock;
             };
 
-            nativeCheckInputs = [ pkgs.git ];
+            nativeCheckInputs = [ pkgs.git pkgs.clippy ];
 
             cargoBuildFlags = [ "-p" "kikkoscript-cli" ];
             # Run workspace tests in debug profile (enabling overflow/debug assertions
-            # while avoiding redundant ThinLTO across 15+ test binaries; `buildPhase`
-            # still builds the ThinLTO stripped release `kk` binary).
+            # across consolidated integration binaries; `buildPhase` still builds the
+            # ThinLTO stripped release `kk` binary).
             checkType = "debug";
             cargoTestFlags = [ "--workspace" ];
 
             postCheck = ''
-              RUSTFLAGS="-D warnings" cargo check --offline -p kikkoscript-common --no-default-features
-              RUSTFLAGS="-D warnings" cargo check --offline -p kikkoscript --no-default-features
+              RUSTFLAGS="-D warnings" cargo clippy --offline --workspace --all-targets -- -D warnings
+              RUSTFLAGS="-D warnings" cargo test --offline -p kikkoscript-common --no-default-features --lib
+              RUSTFLAGS="-D warnings" cargo test --offline -p kikkoscript --no-default-features --lib
               RUSTFLAGS="-D warnings" cargo check --offline --benches -p kikkoscript
             '';
 

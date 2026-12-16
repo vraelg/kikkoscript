@@ -684,7 +684,7 @@ fn resolve_children_recursive(
         children.push(dep_mod);
     }
 
-    children.sort_by(|a, b| a.name().cmp(&b.name()));
+    children.sort_by_key(|a| a.name());
     Ok(Module::from_parts(base.source().clone(), children))
 }
 
@@ -1016,7 +1016,7 @@ fn resolve_in_memory_children(
         }
     }
 
-    children.sort_by(|a, b| a.name().cmp(&b.name()));
+    children.sort_by_key(|a| a.name());
     Ok(children)
 }
 

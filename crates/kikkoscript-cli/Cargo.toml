@@ -2,13 +2,14 @@
 name = "kikkoscript-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
 description = "The KikkoScript CLI (`kk`) and Umibudo package manager."
 
 [dependencies]
-kikkoscript = { version = "0.1.0", path = "../kikkoscript" }
+kikkoscript = { workspace = true }
 
 [features]
 default = ["color"]
@@ -17,3 +18,6 @@ color = []
 [[bin]]
 name = "kk"
 path = "src/main.rs"
+
+[lints]
+workspace = true

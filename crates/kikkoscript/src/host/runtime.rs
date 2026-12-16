@@ -765,7 +765,7 @@ impl<'a> Host<'a> {
     /// Loads, compiles, and executes a single `.kk` file from disk.
     #[cfg(feature = "std")]
     pub fn eval_file(&mut self, path: impl AsRef<Path>) -> Result<Data, HostError> {
-        let source = Source::path(&path.as_ref().to_path_buf())?;
+        let source = Source::path(path.as_ref())?;
         self.eval_source(source)
     }
 

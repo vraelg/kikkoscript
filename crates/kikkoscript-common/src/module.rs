@@ -19,6 +19,9 @@ use std::{
 use crate::error::ModuleLoadError;
 use crate::source::Source;
 
+#[cfg(feature = "std")]
+type ScannedDirEntries = (Option<(PathBuf, Arc<Source>)>, Vec<Module>);
+
 /// Selects which package entrypoint is preferred when loading a directory
 /// package via [`Module::new_package_from_dir`].
 #[non_exhaustive]
@@ -204,7 +207,7 @@ impl Module {
         visited: &mut BTreeSet<PathBuf>,
         total_dirs: &mut usize,
         allow_entry_points: bool,
-    ) -> Result<(Option<(PathBuf, Arc<Source>)>, Vec<Module>), ModuleLoadError> {
+    ) -> Result<ScannedDirEntries, ModuleLoadError> {
         let paths = fs::read_dir(dir_path).map_err(|err| {
             ModuleLoadError::with_io(
                 format!(
@@ -313,7 +316,7 @@ impl Module {
             }
         }
 
-        children.sort_by(|a, b| a.name().cmp(&b.name()));
+        children.sort_by_key(|a| a.name());
         for pair in children.windows(2) {
             if let (Some(left_name), Some(right_name)) = (pair[0].name(), pair[1].name()) {
                 if left_name == right_name {
@@ -448,7 +451,7 @@ impl Module {
                     child.name_override = Some(LIB_ENTRY_POINT.to_owned());
                 }
             }
-            children.sort_by(|a, b| a.name().cmp(&b.name()));
+            children.sort_by_key(|a| a.name());
             Ok(Module {
                 source,
                 children,

@@ -19,6 +19,13 @@ use crate::{
     },
 };
 
+type FnClauseParts<'a> = (
+    &'a str,
+    &'a [Spanned<TokenTree>],
+    Option<&'a [Spanned<TokenTree>]>,
+    &'a [Spanned<TokenTree>],
+);
+
 /// Zero-cost borrowed token-tree cursor passed through recursive Pratt parsing
 /// methods, cleanly composing with sub-slices (`Cursor::new(slice)`).
 #[derive(Debug, Clone, Copy)]
@@ -406,9 +413,9 @@ impl Parser {
         Ok(wrapped)
     }
 
-    fn as_standalone_sig_line<'a>(
-        tokens: &'a [Spanned<TokenTree>],
-    ) -> Option<(&'a str, &'a [Spanned<TokenTree>])> {
+    fn as_standalone_sig_line(
+        tokens: &[Spanned<TokenTree>],
+    ) -> Option<(&str, &[Spanned<TokenTree>])> {
         if tokens.len() < 3 {
             return None;
         }
@@ -455,14 +462,7 @@ impl Parser {
 
     /// Detects a function equation line of the form:
     /// `name pat1 [pat2 ...] [if guard] = body`
-    fn as_fn_clause_line<'a>(
-        tokens: &'a [Spanned<TokenTree>],
-    ) -> Option<(
-        &'a str,
-        &'a [Spanned<TokenTree>],
-        Option<&'a [Spanned<TokenTree>]>,
-        &'a [Spanned<TokenTree>],
-    )> {
+    fn as_fn_clause_line(tokens: &[Spanned<TokenTree>]) -> Option<FnClauseParts<'_>> {
         if tokens.len() < 4 {
             return None;
         }
@@ -672,10 +672,10 @@ impl Parser {
     }
 
     /// Splits `tokens` on top-level `,` separators.
-    pub(super) fn split_top_level_commas<'a>(
-        tokens: &'a [Spanned<TokenTree>],
+    pub(super) fn split_top_level_commas(
+        tokens: &[Spanned<TokenTree>],
         _in_type_expr: bool,
-    ) -> Vec<&'a [Spanned<TokenTree>]> {
+    ) -> Vec<&[Spanned<TokenTree>]> {
         let mut entries = Vec::new();
         let mut start = 0;
         for (idx, tok) in tokens.iter().enumerate() {
@@ -1292,7 +1292,7 @@ impl Parser {
         let had_literals = !pending.is_empty();
         flush(&mut acc, &mut pending, span);
         let result = acc.unwrap();
-        if spread_count == 1 && !had_literals && matches!(&result.item, AST::Base(Base::Call(..))) == false {
+        if spread_count == 1 && !had_literals && !matches!(&result.item, AST::Base(Base::Call(..))) {
             let empty_fn = Spanned::new(
                 AST::Base(Base::Builtin(crate::common::Builtin::SetEmpty)),
                 span.clone(),
@@ -2350,7 +2350,7 @@ impl Parser {
 /// section (preceded by start-of-source, whitespace, or an opening delimiter/comma)
 /// rather than postfix field projection (`rec.field`, `(f x).field`, `$rec.field`).
 fn is_prefix_dot(dot_span: &Span) -> bool {
-    if dot_span.len() == 0 || dot_span.macro_origin().is_some() {
+    if dot_span.is_empty() || dot_span.macro_origin().is_some() {
         return false;
     }
     let start = dot_span.start();

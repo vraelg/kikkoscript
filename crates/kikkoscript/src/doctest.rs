@@ -154,13 +154,11 @@ fn is_closing_fence(trimmed: &str, fence_char: char, min_len: usize) -> bool {
 
 /// Strips up to `max_strip` leading whitespace characters (preserving relative indentation).
 fn strip_leading_indent(line: &str, max_strip: usize) -> &str {
-    let mut removed = 0;
     let mut byte_idx = 0;
-    for (idx, ch) in line.char_indices() {
+    for (removed, (idx, ch)) in line.char_indices().enumerate() {
         if removed >= max_strip || (ch != ' ' && ch != '\t') {
             break;
         }
-        removed += 1;
         byte_idx = idx + ch.len_utf8();
     }
     &line[byte_idx..]

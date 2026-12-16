@@ -489,7 +489,7 @@ impl RecordData {
     pub fn without_keys(&self, excluded: &[&str]) -> RecordData {
         let mut kept: Vec<(String, Data)> = Vec::with_capacity(self.len());
         for (k, v) in self.iter() {
-            if !excluded.iter().any(|ex| *ex == k.as_str()) {
+            if !excluded.contains(&k.as_str()) {
                 kept.push((k.clone(), v.clone()));
             }
         }
@@ -1953,6 +1953,7 @@ impl Data {
     /// Iterative, streaming, memory-bounded formatter used by `to-string` so
     /// deeply nested trees or shared `Arc` DAGs never overflow the Rust stack
     /// or allocate gigabytes before hitting a sandbox `memory_budget`.
+    #[allow(clippy::result_unit_err)]
     pub fn format_bounded(&self, max_bytes: usize) -> core::result::Result<String, ()> {
         let mut out = String::new();
         self.write_iterative(&mut out, Some(max_bytes))?;
@@ -2158,6 +2159,7 @@ impl Data {
     /// Compares two [`Data`] values iteratively with `Arc::ptr_eq`
     /// short-circuiting and an optional node-visit budget (returns `Err(())`
     /// when a hostile unshared or DAG comparison exceeds `max_nodes`).
+    #[allow(clippy::result_unit_err)]
     pub fn cmp_bounded(&self, other: &Self, max_nodes: Option<usize>) -> core::result::Result<Ordering, ()> {
         self.cmp_bounded_with_work(other, max_nodes).map(|(ord, _)| ord)
     }
@@ -2166,6 +2168,7 @@ impl Data {
     /// units consumed (counting node visits plus proportional leaf length for
     /// long strings, byte buffers, and `FloatArray`s) so VM comparison opcodes
     /// can charge proportional step budget.
+    #[allow(clippy::result_unit_err)]
     pub fn cmp_bounded_with_work(
         &self,
         other: &Self,
@@ -2576,6 +2579,7 @@ impl Data {
     /// Returns `Ok(0)` in O(1) for small scalars (`Integer`, `Boolean`, inline
     /// `KkStr`, etc.) and `Err(())` immediately if the key's structural cost
     /// exceeds `max_work`.
+    #[allow(clippy::result_unit_err)]
     pub fn key_structural_cost_bounded(&self, max_work: usize) -> core::result::Result<usize, ()> {
         match self {
             Data::Unit

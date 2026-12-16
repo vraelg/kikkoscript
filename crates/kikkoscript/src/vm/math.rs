@@ -488,7 +488,7 @@ mod tests {
         for x in [-20.0, -1.5, 0.0, 0.7, 10.0, 50.0] {
             assert_close(pure_core::exp(x), x.exp(), 1e-13, "exp");
         }
-        for x in [1e-310, 1e-9, 0.5, 1.0, 2.718281828459045, 1e12] {
+        for x in [1e-310, 1e-9, 0.5, 1.0, core::f64::consts::E, 1e12] {
             assert_close(pure_core::ln(x), x.ln(), 1e-13, "ln");
         }
         for (b, e) in [(2.0, 10.0), (9.0, 0.5), (-2.0, 3.0), (-2.0, 4.0), (5.0, 0.0)] {
@@ -520,7 +520,7 @@ mod tests {
             0.0,
             0.5,
             1.0,
-            3.141592653589793,
+            core::f64::consts::PI,
             25.0,
             1e7,
             1e20,

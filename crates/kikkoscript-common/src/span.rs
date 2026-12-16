@@ -236,7 +236,7 @@ impl Span {
             .collect();
         // dbg!(start_line);
         // dbg!(end_line);
-        return slice;
+        slice
     }
 
     pub fn path(&self) -> String {
@@ -261,7 +261,7 @@ impl Span {
         let idx = self.clamp_index(index);
         self.source.contents[..idx]
             .split('\n')
-            .last()
+            .next_back()
             .unwrap_or("")
             .chars()
             .count()

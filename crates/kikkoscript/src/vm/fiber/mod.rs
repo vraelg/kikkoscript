@@ -270,12 +270,14 @@ pub struct Fiber {
     upvalue_compact_threshold: usize,
     /// Bounded per-fiber weak cache of verified immutable grammar records ->
     /// extracted rule maps + left-recursion check results (O(1) hit, zero ABA).
-    grammar_lr_cache: VecDeque<(
-        Weak<RecordData>,
-        Arc<BTreeMap<String, Arc<RegexProgram>>>,
-        Result<(), RegexRuntimeError>,
-    )>,
+    grammar_lr_cache: VecDeque<GrammarLrCacheEntry>,
 }
+
+type GrammarLrCacheEntry = (
+    Weak<RecordData>,
+    Arc<BTreeMap<String, Arc<RegexProgram>>>,
+    Result<(), RegexRuntimeError>,
+);
 
 #[cfg(feature = "std")]
 fn claim_atomic_steps(budget: &std::sync::atomic::AtomicUsize, want: usize) -> usize {
@@ -313,7 +315,7 @@ impl Fiber {
             grammar_lr_cache: VecDeque::new(),
         };
         fiber.stack.declare(fiber.closure.lambda.decls);
-        return fiber;
+        fiber
     }
 
     #[cfg(feature = "std")]
@@ -355,7 +357,7 @@ impl Fiber {
         if let Some(ref mut remaining) = self.budgets.step_budget {
             if *remaining < cost {
                 #[cfg(feature = "std")]
-                if let Some(ref shared) = self
+                if let Some(shared) = self
                     .parallel
                     .as_deref()
                     .and_then(|p| p.shared_step_budget.as_ref())
@@ -394,7 +396,7 @@ impl Fiber {
     /// Returns the remaining instruction step budget, if one was configured.
     pub fn remaining_step_budget(&self) -> Option<usize> {
         #[cfg(feature = "std")]
-        if let Some(ref shared) = self
+        if let Some(shared) = self
             .parallel
             .as_deref()
             .and_then(|p| p.shared_step_budget.as_ref())
@@ -469,7 +471,7 @@ impl Fiber {
     /// Returns the remaining heap allocation budget in bytes, if one was configured.
     pub fn remaining_memory_budget(&self) -> Option<usize> {
         #[cfg(feature = "std")]
-        if let Some(ref shared) = self
+        if let Some(shared) = self
             .parallel
             .as_deref()
             .and_then(|p| p.shared_mem_budget.as_ref())
@@ -518,7 +520,7 @@ impl Fiber {
             return Ok(());
         }
         #[cfg(feature = "std")]
-        if let Some(ref shared) = self
+        if let Some(shared) = self
             .parallel
             .as_deref()
             .and_then(|p| p.shared_mem_budget.as_ref())
@@ -1129,7 +1131,7 @@ impl Fiber {
             return true;
         }
         #[cfg(feature = "std")]
-        if let Some(ref shared_mem) = self
+        if let Some(shared_mem) = self
             .parallel
             .as_deref()
             .and_then(|p| p.shared_mem_budget.as_ref())
@@ -1721,6 +1723,13 @@ impl Fiber {
     where
         F: FnMut(&mut Effect) -> Option<Result<ResumeSignal, String>>,
     {
+        self.eval_with_signal_handler_dyn(&mut handler)
+    }
+
+    fn eval_with_signal_handler_dyn(
+        &mut self,
+        handler: &mut dyn FnMut(&mut Effect) -> Option<Result<ResumeSignal, String>>,
+    ) -> Result<Data, Trace> {
         let mut step = self.resume_signal(None)?;
         loop {
             match step {
@@ -2330,11 +2339,10 @@ impl Drop for Fiber {
         let mut live_containers: BTreeSet<ContainerKey> = BTreeSet::new();
         let mut container_queue: Vec<ContainerKey> = Vec::new();
         for (&k, info) in &containers {
-            if info.force_live || info.strong_count > info.seen_refs {
-                if live_containers.insert(k) {
+            if (info.force_live || info.strong_count > info.seen_refs)
+                && live_containers.insert(k) {
                     container_queue.push(k);
                 }
-            }
         }
 
         let mut queued_cells: BTreeSet<usize> = BTreeSet::new();

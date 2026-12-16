@@ -367,7 +367,7 @@ impl Session {
                 session.live_fn_defs.clear();
                 Box::new(session)
             });
-            return Ok((**cached).clone());
+            Ok((**cached).clone())
         }
 
         #[cfg(not(feature = "std"))]

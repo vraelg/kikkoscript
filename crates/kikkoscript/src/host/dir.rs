@@ -29,7 +29,11 @@ impl<'a> Host<'a> {
         root_dir: impl AsRef<Path>,
         max_bytes: usize,
     ) -> Self {
-        let root_str: PathBuf = root_dir.as_ref().to_path_buf();
+        self.with_read_root_max_bytes_path(root_dir.as_ref(), max_bytes)
+    }
+
+    fn with_read_root_max_bytes_path(self, root_dir: &Path, max_bytes: usize) -> Self {
+        let root_str: PathBuf = root_dir.to_path_buf();
         let pinned_root = host_os::pin_root_dev_ino(&root_str);
         let root_bytes: PathBuf = root_str.clone();
         let root_lstat: PathBuf = root_str.clone();
@@ -303,9 +307,13 @@ impl<'a> Host<'a> {
     /// live jailed read-write `Dir-Cap` handle. Capped at 64 created temp dirs
     /// per [`Host`] to prevent disk/inode exhaustion.
     pub fn with_mktemp_dir(self, base_dir: impl AsRef<Path>) -> Self {
+        self.with_mktemp_dir_path(base_dir.as_ref())
+    }
+
+    fn with_mktemp_dir_path(self, base_dir: &Path) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         const MAX_MKTEMP_DIRS_PER_HOST: usize = 64;
-        let base = base_dir.as_ref().to_path_buf();
+        let base = base_dir.to_path_buf();
         let pinned_base = host_os::pin_root_dev_ino(&base);
         let created = Arc::new(AtomicUsize::new(0));
         self.on_builtin_effect::<FsMktempDir, Result<MktempDirResult, String>, _>(

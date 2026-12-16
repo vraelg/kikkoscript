@@ -885,6 +885,7 @@ impl Unifier {
     /// annotation (`f: (Port -> Zip -> String) = p -> z -> ...`,
     /// `make-port: (Int -> Port) = n -> n`) onto the lambda's parameter symbols
     /// and return expression.
+    #[allow(clippy::only_used_in_recursion)]
     pub(super) fn attach_fn_type_contracts(
         &mut self,
         expr: &Spanned<SST>,

@@ -1050,7 +1050,7 @@ fn static_host_ffi_typing_bytecode_fingerprint_async_defers_bounded_par_call_and
         .with_value("version", 3_i64);
     let mut host = Host::new()
         .with_fn("slugify", |s: String| Ok(s.to_lowercase()))
-        .with_raw_fn("id-raw", |d| Ok(d))
+        .with_raw_fn("id-raw", Ok)
         .with_module(metrics);
 
     assert_eq!(
@@ -1327,7 +1327,7 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
             }
         }
     });
-    let waker = std::task::Waker::noop();
+    let waker = noop_waker();
     let mut cx = std::task::Context::from_waker(&waker);
     let mut pinned = std::pin::pin!(fut);
     match pinned.as_mut().poll(&mut cx) {
@@ -1342,6 +1342,14 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
     );
 }
 
+fn noop_waker() -> std::task::Waker {
+    struct NoopWake;
+    impl std::task::Wake for NoopWake {
+        fn wake(self: std::sync::Arc<Self>) {}
+    }
+    std::task::Waker::from(std::sync::Arc::new(NoopWake))
+}
+
 #[test]
 fn adversarial_async_closures_cancellation_defer_restarts_and_budgets() {
     use kikkoscript::{Data, Host, HostError, ResumeSignal};
@@ -1351,7 +1359,7 @@ fn adversarial_async_closures_cancellation_defer_restarts_and_budgets() {
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     };
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Poll};
 
     // Custom multi-poll Future that yields `Poll::Pending` `remaining` times
     // before resolving, proving `run_closure_async` survives real suspension.
@@ -1372,7 +1380,7 @@ fn adversarial_async_closures_cancellation_defer_restarts_and_budgets() {
     }
 
     fn drive_to_ready<F: Future>(fut: F) -> (F::Output, usize) {
-        let waker = Waker::noop();
+        let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut pinned = std::pin::pin!(fut);
         let mut polls = 0usize;
@@ -1541,14 +1549,11 @@ raise :trigger 1
         .unwrap();
     let weak_lambda = Arc::downgrade(&compiled.lambda);
     {
-        let fut = cancel_host.run_closure_async(compiled, |_eff| async move {
-            YieldTimes {
+        let fut = cancel_host.run_closure_async(compiled, |_eff| YieldTimes {
                 remaining: 5,
                 value: Some(Some(Ok(ResumeSignal::Value(Data::Unit)))),
-            }
-            .await
-        });
-        let waker = Waker::noop();
+            });
+        let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut pinned = std::pin::pin!(fut);
         assert!(matches!(pinned.as_mut().poll(&mut cx), Poll::Pending));
@@ -1606,7 +1611,7 @@ fn multithreaded_send_closure_per_task_hosts_and_multi_hop_fiber_migration() {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Poll};
 
     fn assert_send<T: Send>() {}
     fn assert_sync<T: Sync>() {}
@@ -1635,7 +1640,7 @@ fn multithreaded_send_closure_per_task_hosts_and_multi_hop_fiber_migration() {
     }
 
     fn poll_ready<F: Future>(fut: F) -> F::Output {
-        let waker = Waker::noop();
+        let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut pinned = std::pin::pin!(fut);
         loop {

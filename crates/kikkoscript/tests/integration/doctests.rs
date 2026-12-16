@@ -8,7 +8,7 @@ use kikkoscript::doctest::{run_markdown_doctests, DocTestOutcome};
 
 #[test]
 fn learn_kikkoscript_in_y_minutes_doctests_all_pass() {
-    let md = include_str!("../../../docs/learn-kikkoscript-in-y-minutes.md");
+    let md = include_str!("../../../../docs/learn-kikkoscript-in-y-minutes.md");
     let results = run_markdown_doctests("docs/learn-kikkoscript-in-y-minutes.md", md);
     assert!(
         results.len() >= 18,
@@ -31,7 +31,7 @@ fn learn_kikkoscript_in_y_minutes_doctests_all_pass() {
         failures.join("\n\n---\n\n")
     );
 
-    let spec_md = include_str!("../../../docs/bidirectional-types.md");
+    let spec_md = include_str!("../../../../docs/bidirectional-types.md");
     let spec_results = run_markdown_doctests("docs/bidirectional-types.md", spec_md);
     assert!(
         !spec_results.is_empty(),
@@ -45,7 +45,7 @@ fn learn_kikkoscript_in_y_minutes_doctests_all_pass() {
         );
     }
 
-    let ref_md = include_str!("../../../docs/reference.md");
+    let ref_md = include_str!("../../../../docs/reference.md");
     let ref_results = run_markdown_doctests("docs/reference.md", ref_md);
     assert!(
         ref_results.len() >= 8,
@@ -60,7 +60,7 @@ fn learn_kikkoscript_in_y_minutes_doctests_all_pass() {
         );
     }
 
-    let api_md = include_str!("../../../docs/api.md");
+    let api_md = include_str!("../../../../docs/api.md");
     let api_results = run_markdown_doctests("docs/api.md", api_md);
     assert!(
         api_results.len() >= 8,
@@ -205,7 +205,7 @@ fn check_source_dir_comments(dir: &Path, violations: &mut Vec<String>) {
 fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
     let mut violations = Vec::new();
 
-    let tour = include_str!("../../../docs/learn-kikkoscript-in-y-minutes.md");
+    let tour = include_str!("../../../../docs/learn-kikkoscript-in-y-minutes.md");
     check_markdown_no_exclamations("docs/learn-kikkoscript-in-y-minutes.md", tour, &mut violations);
 
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -214,6 +214,7 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
         .expect("workspace root");
 
     for rel in [
+        "ARCHITECTURE.md",
         "README.md",
         "TODO.md",
         "docs/api.md",

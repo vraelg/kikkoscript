@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
-#![allow(clippy::needless_return)]
 
 //! # KikkoScript
 //! Core compiler, bytecode VM, and Rust embedding interface for the
@@ -21,7 +20,7 @@
 //!
 //! ## Overview of the compilation process
 //! > NOTE: For more detail, read through the documentation
-//! for any of the components mentioned.
+//! > for any of the components mentioned.
 //!
 //! Within the compiler pipeline, source code is represented as a `Source`
 //! object. A source is a reference to some code, with an associated path
@@ -86,6 +85,15 @@ pub(crate) mod host_os;
 #[cfg(feature = "std")]
 pub mod host_term;
 pub mod inspect;
+/// Zero-dependency `#![no_std]` + `alloc` RFC 8259 JSON codec shared across
+/// `std.json` and external tooling (such as `kk lsp` and `kk debug-grammar`).
+pub mod json {
+    pub use crate::vm::fiber::json::{
+        escape_string, parse_value as parse, parse_value_with_limits as parse_with_limits,
+        stringify_value as stringify, stringify_value_pretty as stringify_pretty, JsonError,
+        JsonValue, MAX_JSON_DEPTH,
+    };
+}
 pub mod kernel;
 pub mod prelude;
 pub mod session;
@@ -155,7 +163,7 @@ pub const VM_SLOT_SIZE: usize = core::mem::size_of::<vm::slot::Slot>();
 /// Compiles a [`Source`] to some bytecode.
 pub fn compile(source: Arc<Source>) -> Result<Closure, Syntax> {
     let bytecode = compile_source(source)?;
-    return Ok(Closure::wrap(bytecode));
+    Ok(Closure::wrap(bytecode))
 }
 
 /// Lexes `source` and returns the number of emitted tokens without exposing
@@ -257,6 +265,7 @@ const _: () = {
     assert_send_sync::<Edition>();
     assert_send_sync::<ModuleInterface>();
     assert_send_sync::<CompiledModule>();
+    assert_send_sync::<json::JsonValue>();
 
     assert_error::<Syntax>();
     assert_error::<Trace>();

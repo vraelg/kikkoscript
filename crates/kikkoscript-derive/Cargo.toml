@@ -2,6 +2,7 @@
 name = "kikkoscript-derive"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -10,7 +11,10 @@ description = "Zero-dependency procedural macros for KikkoScript Rust FFI and al
 [dependencies]
 
 [dev-dependencies]
-kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common" }
+kikkoscript-common = { workspace = true, features = ["std"] }
 
 [lib]
 proc-macro = true
+
+[lints]
+workspace = true

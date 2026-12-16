@@ -353,7 +353,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         }
                         GapEvent::Comment(c) => {
                             push_indent(&mut out, comment_indent);
-                            out.push_str(&c);
+                            out.push_str(c);
                             out.push('\n');
                         }
                     }

@@ -938,9 +938,7 @@ impl Fiber {
                     callee = res;
                     argc -= 1;
                 }
-                Data::Builtin(builtin)
-                    if builtin == crate::common::Builtin::SmartMatch =>
-                {
+                Data::Builtin(crate::common::Builtin::SmartMatch) => {
                     let arg = self.stack.pop_data();
                     let (lhs, rhs) = match arg {
                         Data::Tuple(elems) if elems.len() == 2 => {

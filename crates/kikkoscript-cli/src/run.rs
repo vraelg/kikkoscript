@@ -31,7 +31,7 @@ fn enforce_forbid_root(uids_res: Result<[i64; 4], String>) -> Result<(), String>
             err
         )
     })?;
-    if uids.iter().any(|&u| u == 0) {
+    if uids.contains(&0) {
         return Err(
             "Refusing to execute as root (real, effective, saved, or filesystem UID is 0 under `--forbid-root`)"
                 .to_string(),

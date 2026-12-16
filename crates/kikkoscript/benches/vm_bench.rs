@@ -13,42 +13,64 @@ use std::{
 };
 
 use kikkoscript::{
-    common::Data, compile_with_prelude, prelude::typecheck_with_prelude, Host, Source,
-    VM_SLOT_SIZE,
+    common::Data, compile_with_prelude, parse_syntax, prelude::typecheck_with_prelude,
+    typecheck_source, Host, Source, VM_SLOT_SIZE,
 };
 
 struct BenchResult {
     name: &'static str,
     iters: u32,
-    total: Duration,
+    min_us: f64,
+    median_us: f64,
+    p95_us: f64,
     note: String,
 }
 
 impl BenchResult {
-    fn per_iter_us(&self) -> f64 {
-        (self.total.as_secs_f64() * 1_000_000.0) / (self.iters as f64)
+    fn from_samples(name: &'static str, mut samples: Vec<Duration>, note: impl Into<String>) -> Self {
+        samples.sort_unstable();
+        let n = samples.len().max(1);
+        let us = |d: Duration| d.as_secs_f64() * 1_000_000.0;
+        let min_us = us(samples[0]);
+        let median_us = if n % 2 == 1 {
+            us(samples[n / 2])
+        } else {
+            (us(samples[n / 2 - 1]) + us(samples[n / 2])) * 0.5
+        };
+        let p95_idx = ((n * 95).saturating_sub(1)) / 100;
+        let p95_us = us(samples[p95_idx.min(n - 1)]);
+        BenchResult {
+            name,
+            iters: samples.len() as u32,
+            min_us,
+            median_us,
+            p95_us,
+            note: note.into(),
+        }
     }
 
     fn ops_per_sec(&self) -> f64 {
-        (self.iters as f64) / self.total.as_secs_f64().max(1e-12)
+        1_000_000.0 / self.median_us.max(1e-6)
     }
 }
 
-fn bench<F: FnMut()>(name: &'static str, warmup: u32, iters: u32, note: impl Into<String>, mut f: F) -> BenchResult {
+fn bench<F: FnMut()>(
+    name: &'static str,
+    warmup: u32,
+    iters: u32,
+    note: impl Into<String>,
+    mut f: F,
+) -> BenchResult {
     for _ in 0..warmup {
         f();
     }
-    let start = Instant::now();
+    let mut samples = Vec::with_capacity(iters as usize);
     for _ in 0..iters {
+        let start = Instant::now();
         f();
+        samples.push(start.elapsed());
     }
-    let total = start.elapsed();
-    BenchResult {
-        name,
-        iters,
-        total,
-        note: note.into(),
-    }
+    BenchResult::from_samples(name, samples, note)
 }
 
 fn main() {
@@ -59,8 +81,8 @@ fn main() {
         size_of::<Data>(),
         VM_SLOT_SIZE
     );
-    assert!(size_of::<Data>() <= 24, "Data exceeded 24-byte layout budget");
-    assert!(VM_SLOT_SIZE <= 32, "Slot exceeded 32-byte layout budget");
+    const _: () = assert!(size_of::<Data>() <= 24);
+    const _: () = assert!(VM_SLOT_SIZE <= 32);
 
     let mut results = Vec::new();
 
@@ -68,12 +90,87 @@ fn main() {
     let cold_start = Instant::now();
     let _ = black_box(typecheck_with_prelude(Source::source("x = 1 + 2\nx")).unwrap());
     let cold_dur = cold_start.elapsed();
-    results.push(BenchResult {
-        name: "prelude_cold_typecheck",
-        iters: 1,
-        total: cold_dur,
-        note: "first-touch prelude baseline init".to_string(),
-    });
+    results.push(BenchResult::from_samples(
+        "prelude_cold_typecheck",
+        vec![cold_dur],
+        "first-touch prelude baseline init",
+    ));
+
+    // 1b. Pure frontend lex + read + parse on a 1,000-line module.
+    let mut large_mod = String::with_capacity(32_000);
+    for i in 0..250 {
+        large_mod.push_str(&format!(
+            "fn-{} :: (Int, Int) -> Int\nfn-{} = (a, b) -> if a > b then a + {} else b * 2\nval-{} = fn-{} ({}, {})\n\n",
+            i,
+            i,
+            i,
+            i,
+            i,
+            i + 1,
+            i + 2
+        ));
+    }
+    let large_src = Source::named(&large_mod, "bench_1k.kk");
+    results.push(bench(
+        "frontend_lex_read_parse_1k_lines",
+        3,
+        30,
+        "lex + read + expand + parse (1,000 lines)",
+        || {
+            parse_syntax(large_src.clone()).unwrap();
+        },
+    ));
+
+    // 1c. Complex Unifier type-checking benchmark (ADTs, traits, unions, effects).
+    let complex_src = Source::named(
+        r#"
+type Shape = | Circle Float | Rect (Float, Float) | Point
+record Config = { host :: String, port :: Int, retries :: Int }
+effect Audit
+trait Describe a = do describe :: a -> String end
+impl Describe for Shape do
+    describe = s -> match s do
+        | Circle r -> "circle:" + to-string r
+        | Rect (w, h) -> "rect:" + to-string w + "x" + to-string h
+        | Point -> "point"
+    end
+end
+inspect-val :: Int | String -> String
+inspect-val = v -> if is-int v then to-string (v + 1) else v
+run-check :: Config -> String can Audit
+run-check = cfg -> do
+    Audit (cfg.host + ":" + to-string cfg.port)
+    s = describe (Rect (3.0, 4.0))
+    s + "/" + inspect-val cfg.retries
+end
+run-check (Config { host = "127.0.0.1", port = 8443, retries = 3 })
+"#,
+        "complex_unifier.kk",
+    );
+    results.push(bench(
+        "unifier_complex_typed_module",
+        5,
+        50,
+        "Hybrid-B Unifier (ADT + record + trait + union + effect)",
+        || {
+            let ty = typecheck_with_prelude(complex_src.clone()).unwrap();
+            black_box(ty);
+        },
+    ));
+
+    // 1d. Span formatting and Syntax diagnostic rendering on multi-byte UTF-8 source.
+    let err_src = Source::named("αβγ = \"héllo\"\nδ = αβγ + 42\n", "utf8_err.kk");
+    let sample_err = typecheck_source(err_src).unwrap_err();
+    results.push(bench(
+        "span_format_syntax_diagnostic",
+        20,
+        500,
+        "Syntax Display + UTF-8 line/caret Span formatting",
+        || {
+            let rendered = sample_err.to_string();
+            black_box(rendered);
+        },
+    ));
 
     results.push(bench(
         "prelude_warm_typecheck",
@@ -331,16 +428,18 @@ end)
 
     println!();
     println!(
-        "{:<34} {:>8} {:>12} {:>12}  {}",
-        "Benchmark", "Iters", "us / iter", "iters / sec", "Notes"
+        "{:<34} {:>6} {:>10} {:>10} {:>10} {:>12}  Notes",
+        "Benchmark", "Iters", "min us", "median us", "p95 us", "iters / sec"
     );
-    println!("{}", "-".repeat(100));
+    println!("{}", "-".repeat(122));
     for r in &results {
         println!(
-            "{:<34} {:>8} {:>12.1} {:>12.1}  {}",
+            "{:<34} {:>6} {:>10.1} {:>10.1} {:>10.1} {:>12.1}  {}",
             r.name,
             r.iters,
-            r.per_iter_us(),
+            r.min_us,
+            r.median_us,
+            r.p95_us,
             r.ops_per_sec(),
             r.note
         );

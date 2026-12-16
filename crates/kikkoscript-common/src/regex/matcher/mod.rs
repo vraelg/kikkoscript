@@ -22,7 +22,7 @@ pub const DEFAULT_MAX_RULE_DEPTH: usize = 96;
 
 /// O(1) Copy backtrack checkpoint into `Matcher`'s flat trails (24 bytes, zero heap allocs).
 #[derive(Debug, Clone, Copy)]
-pub(self) struct Mark {
+ struct Mark {
     cap_len: usize,
     pos_len: usize,
     child_len: usize,
@@ -220,9 +220,7 @@ impl<'a> Matcher<'a> {
         (s, e)
     }
 
-    /// Evaluates a zero-width lookbehind `<?after body>` / `<!after body>` at `pos`
-    /// by checking whether `body` matches any suffix of `&self.input[..pos]`.
-
+    /// Collects all `<current_rule>:sym<...>` candidate rule names in the grammar.
     pub(super) fn proto_candidates(&self) -> Vec<String> {
         let prefix = format!("{}:sym<", self.current_rule);
         self.grammar

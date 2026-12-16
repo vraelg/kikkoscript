@@ -102,7 +102,7 @@ impl<'a> Host<'a> {
                 });
                 let eff_steps = snap.active_step_budget.unwrap_or(snap.step_budget);
                 let eff_mem = snap.active_memory_budget.unwrap_or(snap.memory_budget);
-                let (res, used_steps, used_bytes) = run_par_call_with_usage::<Data, Data>(
+                let (res, used_steps, used_bytes) = run_par_call_data(
                     &func,
                     items,
                     max_threads,
@@ -547,9 +547,42 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
 ) -> (Result<Vec<R>, HostError>, usize, usize) {
+    if inputs.is_empty() {
+        return (Ok(Vec::new()), 0, 0);
+    }
+    let serialized: Vec<Data> = inputs.into_iter().map(A::serialize).collect();
+    let (res, used_steps, used_bytes) = run_par_call_data(
+        func,
+        serialized,
+        max_threads,
+        max_frames,
+        step_budget,
+        memory_budget,
+    );
+    let converted = res.and_then(|vals| {
+        let mut out = Vec::with_capacity(vals.len());
+        for raw in vals {
+            out.push(deserialize_as::<R>(raw)?);
+        }
+        Ok(out)
+    });
+    (converted, used_steps, used_bytes)
+}
+
+/// Non-generic core for `Host::par_call` and `Par-Map`, keeping bytecode
+/// verification, shared-mut scanning, atomic budget accounting, and worker
+/// thread management compiled once regardless of `(A, R)` monomorphizations.
+fn run_par_call_data(
+    func: &Data,
+    serialized: Vec<Data>,
+    max_threads: usize,
+    max_frames: usize,
+    step_budget: Option<usize>,
+    memory_budget: Option<usize>,
+) -> (Result<Vec<Data>, HostError>, usize, usize) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    if inputs.is_empty() {
+    if serialized.is_empty() {
         return (Ok(Vec::new()), 0, 0);
     }
     match func {
@@ -611,7 +644,6 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
         }
     }
 
-    let serialized: Vec<Data> = inputs.into_iter().map(A::serialize).collect();
     if data_has_shared_mut_or_continuation(func, &serialized) {
         return (
             Err(HostError::Runtime(Trace::error(
@@ -655,7 +687,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                      s_mem: Option<&Arc<AtomicUsize>>,
                      cancel_flag: &Arc<AtomicBool>,
                      worker_count: usize|
-     -> Result<Vec<R>, HostError> {
+     -> Result<Vec<Data>, HostError> {
         let mut local_out = Vec::with_capacity(chunk.len());
         for arg in chunk {
             if cancel_flag.load(Ordering::Acquire) {
@@ -754,7 +786,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                 }
                 _ => unreachable!(),
             };
-            local_out.push(deserialize_as::<R>(raw)?);
+            local_out.push(raw);
         }
         Ok(local_out)
     };
@@ -764,7 +796,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
     // MED-1: Charge an explicit step penalty per spawned OS worker thread so
     // repeated tiny `Par-Map` loops cannot amplify OS thread-creation CPU cost.
     const THREAD_SPAWN_STEP_PENALTY: usize = 256;
-    let res: Result<Vec<R>, HostError> = if workers == 1 {
+    let res: Result<Vec<Data>, HostError> = if workers == 1 {
         run_chunk(
             func,
             serialized,
@@ -813,13 +845,13 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
             }
             let actual_workers = chunks.len().max(1);
 
-            enum ChunkTask<'s, R> {
-                Spawned(std::thread::ScopedJoinHandle<'s, Result<Vec<R>, HostError>>),
-                Inline(Result<Vec<R>, HostError>),
+            enum ChunkTask<'s> {
+                Spawned(std::thread::ScopedJoinHandle<'s, Result<Vec<Data>, HostError>>),
+                Inline(Result<Vec<Data>, HostError>),
             }
 
             std::thread::scope(|s| {
-                let mut tasks: Vec<ChunkTask<'_, R>> = Vec::with_capacity(chunks.len());
+                let mut tasks: Vec<ChunkTask<'_>> = Vec::with_capacity(chunks.len());
                 for chunk in chunks {
                     let func_clone = func.clone();
                     let s_steps = shared_steps.clone();

@@ -69,8 +69,7 @@ fn find_cap_ident_subrange(span: &Span, ident: &str) -> TextRange {
                 if before_ok && ws_len > 0 {
                     let candidate_start = after_kw + ws_len;
                     let after_ws = &slice[candidate_start..];
-                    if after_ws.starts_with(ident) {
-                        let after_ident = &after_ws[ident.len()..];
+                    if let Some(after_ident) = after_ws.strip_prefix(ident) {
                         let after_ok = !after_ident
                             .chars()
                             .next()

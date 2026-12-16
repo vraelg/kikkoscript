@@ -31,6 +31,12 @@ use super::{
     TyVarState, TypeDef, TypedSideTable, Unifier,
 };
 
+type ExternalCheckRaw = (
+    Result<ExternalCheckOutput, Syntax>,
+    Option<HashMap<UniqueSymbol, Scheme>>,
+    Option<TypedSideTable>,
+);
+
 /// A pre-compiled dependency module bound in the synthetic outer wrapper of a
 /// separately compiled unit.
 pub(crate) struct ExternalDep<'a> {
@@ -306,11 +312,7 @@ impl Unifier {
         sst: &Spanned<SST>,
         meta: &HoistMeta,
         opts: ExternalCheckOptions<'_>,
-    ) -> (
-        Result<ExternalCheckOutput, Syntax>,
-        Option<HashMap<UniqueSymbol, Scheme>>,
-        Option<TypedSideTable>,
-    ) {
+    ) -> ExternalCheckRaw {
         let mut unifier = Unifier::new(meta);
         unifier.effects.module_id = opts.module_id;
         if opts.enable_side_table {

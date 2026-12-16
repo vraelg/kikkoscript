@@ -1852,7 +1852,7 @@ x
     );
 
     let mut zero_step_host = Host::sandbox(0);
-    let hf = Data::host_fn("noop", |x| Ok(x));
+    let hf = Data::host_fn("noop", Ok);
     let hf_budget = zero_step_host
         .call_fn(&hf, Data::Integer(1))
         .expect_err("call_fn on HostFn must enforce step budget");

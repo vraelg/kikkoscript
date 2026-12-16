@@ -111,6 +111,7 @@ impl Source {
 
     /// Build an empty `Source` containing just a string.
     /// Note that this source will point towards `./source`.
+    #[allow(clippy::self_named_constructors)]
     pub fn source(source: &str) -> Arc<Source> {
         Source::named(source, "./source")
     }

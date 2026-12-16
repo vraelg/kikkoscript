@@ -459,6 +459,7 @@ impl Fiber {
     /// Extracts a grammar record and caches its static left-recursion check
     /// keyed by the live immutable `Weak<RecordData>` pointer (zero ABA, zero
     /// memory leak, skips re-extracting and re-checking on repeated parses).
+    #[allow(clippy::too_many_arguments)]
     fn parse_grammar_spans_cached(
         &mut self,
         g_data: Data,
@@ -753,7 +754,7 @@ impl Fiber {
                             text,
                             max_out,
                             "grammar-parse-tree",
-                            &span,
+                            span,
                         )?;
                         let out = Data::label("Some", adt);
                         self.charge_host_value(&out)?;
