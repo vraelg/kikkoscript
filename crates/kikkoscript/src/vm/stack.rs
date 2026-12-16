@@ -218,10 +218,16 @@ impl Stack {
     }
 
     /// Installs a cycle-free [`RecGroup`] across the given local indices in
-    /// the active stack frame.
-    pub fn init_rec_group(&mut self, local_indices: &[usize]) {
-        let group = RecGroup::new(local_indices.len());
+    /// the active stack frame. Returns `Err(())` if any index is out of bounds.
+    pub fn init_rec_group(&mut self, local_indices: &[usize]) -> Result<(), ()> {
         let frame = self.frame_index();
+        for &index in local_indices {
+            let local_index = frame.checked_add(index).and_then(|n| n.checked_add(1)).ok_or(())?;
+            if local_index >= self.stack.len() {
+                return Err(());
+            }
+        }
+        let group = RecGroup::new(local_indices.len());
         for (slot, &index) in local_indices.iter().enumerate() {
             let local_index = frame + index + 1;
             self.stack[local_index] = Slot::RecSlot {
@@ -229,28 +235,47 @@ impl Stack {
                 slot,
             };
         }
+        Ok(())
     }
 
-    pub fn local_upvalue(&mut self, index: usize) -> (Upvalue, bool) {
-        let local_index = self.frame_index() + index + 1;
+    /// Checked Perceus borrowed read of a local slot (`None` if out of bounds).
+    #[inline]
+    pub fn get_local_slot(&self, index: usize) -> Option<&Slot> {
+        let local_index = self.frame_index().checked_add(index)?.checked_add(1)?;
+        self.stack.get(local_index)
+    }
+
+    pub fn local_upvalue(&mut self, index: usize) -> Result<(Upvalue, bool), ()> {
+        let local_index = self
+            .frame_index()
+            .checked_add(index)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(())?;
+        if local_index >= self.stack.len() || matches!(self.stack[local_index], Slot::Frame) {
+            return Err(());
+        }
         let (preserved_slot, upvalue, newly_allocated) =
             self.swap(local_index, Slot::NotInit).into_upvalue();
         self.stack[local_index] = preserved_slot;
-        (upvalue, newly_allocated)
+        Ok((upvalue, newly_allocated))
     }
 
     /// Returns a copy of the `Data` stored in a local variable on the stack,
     /// without disturbing `Slot::Ref` or `Slot::RecSlot` cells.
-    pub fn local_data(&self, index: usize) -> Option<Data> {
-        let local_index = self.frame_index() + index + 1;
-        match &self.stack[local_index] {
-            Slot::Data(d) => Some(d.clone()),
-            Slot::Ref(r) => lock_unpoisoned(&r.slot).clone(),
-            Slot::RecSlot { group, slot } => RecGroup::load_with_owner(group, *slot),
-            Slot::NotInit => None,
-            Slot::Frame => {
-                unreachable!("expected data slot at local index {}", index)
-            }
+    /// Returns `Err(())` if `index` is out of bounds or points at a `Frame`.
+    #[inline]
+    pub fn local_data(&self, index: usize) -> Result<Option<Data>, ()> {
+        let local_index = self
+            .frame_index()
+            .checked_add(index)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(())?;
+        match self.stack.get(local_index).ok_or(())? {
+            Slot::Data(d) => Ok(Some(d.clone())),
+            Slot::Ref(r) => Ok(lock_unpoisoned(&r.slot).clone()),
+            Slot::RecSlot { group, slot } => Ok(RecGroup::load_with_owner(group, *slot)),
+            Slot::NotInit => Ok(None),
+            Slot::Frame => Err(()),
         }
     }
 
@@ -258,32 +283,40 @@ impl Stack {
     /// stack, replacing it with `Slot::NotInit` so uniquely owned `Arc`
     /// collections keep `Arc::strong_count == 1` for in-place CoW reuse
     /// (Vaporization / FbiP). Safely falls back to cloning for shared cells.
-    pub fn move_local_data(&mut self, index: usize) -> Option<Data> {
-        let local_index = self.frame_index() + index + 1;
-        match &self.stack[local_index] {
+    #[inline]
+    pub fn move_local_data(&mut self, index: usize) -> Result<Option<Data>, ()> {
+        let local_index = self
+            .frame_index()
+            .checked_add(index)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(())?;
+        match self.stack.get(local_index).ok_or(())? {
             Slot::Data(_) => match mem::replace(&mut self.stack[local_index], Slot::NotInit) {
-                Slot::Data(d) => Some(d),
+                Slot::Data(d) => Ok(Some(d)),
                 _ => unreachable!(),
             },
-            Slot::Ref(r) => lock_unpoisoned(&r.slot).clone(),
-            Slot::RecSlot { group, slot } => RecGroup::load_with_owner(group, *slot),
-            Slot::NotInit => None,
-            Slot::Frame => {
-                unreachable!("expected data slot at local index {}", index)
-            }
+            Slot::Ref(r) => Ok(lock_unpoisoned(&r.slot).clone()),
+            Slot::RecSlot { group, slot } => Ok(RecGroup::load_with_owner(group, *slot)),
+            Slot::NotInit => Ok(None),
+            Slot::Frame => Err(()),
         }
     }
 
     /// Sets a local variable from the topmost value on the stack.
-    pub fn set_local(&mut self, index: usize) {
-        let local_index = self.frame_index() + index + 1;
+    #[inline]
+    pub fn set_local(&mut self, index: usize) -> Result<(), ()> {
+        let local_index = self
+            .frame_index()
+            .checked_add(index)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(())?;
 
-        match self.stack.len() - 1 {
-            n if n == local_index => return,
-            n if n < local_index => {
-                unreachable!("Can not set local that is not yet on stack");
-            }
-            _ => (),
+        let last = self.stack.len().checked_sub(1).ok_or(())?;
+        if last == local_index {
+            return Ok(());
+        }
+        if last < local_index {
+            return Err(());
         }
 
         let slot = self.swap(local_index, Slot::NotInit);
@@ -301,9 +334,13 @@ impl Stack {
                 RecGroup::store_stripped(group, rec_slot, self.pop_data());
                 slot
             }
-            Slot::Frame => unreachable!("Expected data, found frame"),
+            Slot::Frame => {
+                self.stack[local_index] = Slot::Frame;
+                return Err(());
+            }
         };
 
         self.stack[local_index] = replacement;
+        Ok(())
     }
 }

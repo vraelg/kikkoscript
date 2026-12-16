@@ -261,10 +261,16 @@ pub(super) fn freeze_replay_data(root: &Data) -> Data {
                         other => new_caps.push(other.clone()),
                     }
                 }
+                let new_partial_args = c
+                    .partial_args
+                    .iter()
+                    .map(|arg| freeze_inner(arg, cells, depth + 1))
+                    .collect();
                 Data::Closure(Box::new(Closure {
                     lambda: Arc::clone(&c.lambda),
                     captures: new_caps,
                     rec_groups: c.rec_groups.clone(),
+                    partial_args: new_partial_args,
                 }))
             }
             Data::List(xs) => Data::list(
@@ -335,8 +341,14 @@ pub(super) fn replay_data_eq(left: &Data, right: &Data) -> bool {
                 }
             }
             (Data::Closure(ca), Data::Closure(cb)) => {
-                if ca.lambda != cb.lambda || ca.captures.len() != cb.captures.len() {
+                if ca.lambda != cb.lambda
+                    || ca.captures.len() != cb.captures.len()
+                    || ca.partial_args.len() != cb.partial_args.len()
+                {
                     return false;
+                }
+                for (pa, pb) in ca.partial_args.iter().zip(cb.partial_args.iter()) {
+                    stack.push((pa.clone(), pb.clone()));
                 }
                 for (ua, ub) in ca.captures.iter().zip(cb.captures.iter()) {
                     match (ua, ub) {

@@ -113,7 +113,7 @@ proptest! {
     #[test]
     fn fuzz_smoke_4_bytecode_verifier_and_vm_never_panic(
         decls in 0usize..8,
-        ops in prop::collection::vec(0u8..80, 0..64),
+        ops in prop::collection::vec(0u8..90, 0..64),
     ) {
         let mut lambda = Lambda::empty();
         lambda.decls = decls;
@@ -216,7 +216,7 @@ fn fuzz_smoke_structured_verified_bytecode_sequences_never_panic_vm() {
             let mut lam = Lambda::empty();
             lam.constants = constants.clone();
             lam.emit(Opcode::Con);
-            lam.emit_bytes(&mut vec![ci as u8]);
+            lam.emit_u16(ci as u16);
             lam.emit(op);
             if op == Opcode::Copy {
                 lam.emit(Opcode::Del);
@@ -233,9 +233,9 @@ fn fuzz_smoke_structured_verified_bytecode_sequences_never_panic_vm() {
                 let mut lam = Lambda::empty();
                 lam.constants = constants.clone();
                 lam.emit(Opcode::Con);
-                lam.emit_bytes(&mut vec![ci as u8]);
+                lam.emit_u16(ci as u16);
                 lam.emit(Opcode::Con);
-                lam.emit_bytes(&mut vec![cj as u8]);
+                lam.emit_u16(cj as u16);
                 lam.emit(op);
                 if lam.verify_detailed().is_ok() {
                     let mut f = Fiber::init(Closure::wrap(Arc::new(lam)))

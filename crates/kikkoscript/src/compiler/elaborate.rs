@@ -679,6 +679,7 @@ fn rewrite_lambda(
     Spanned::new(
         SST::ScopedLambda(Box::new(ScopedLambda {
             arg: sl.arg,
+            extra_args: sl.extra_args,
             body: Box::new(final_body),
             scope: sl.scope,
         })),
@@ -1132,6 +1133,7 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
         SST::ScopedDefer(sd) => Spanned::new(
             SST::ScopedDefer(Box::new(ScopedLambda {
                 arg: sd.arg,
+                extra_args: sd.extra_args,
                 body: Box::new(rewrite_sst(*sd.body, plan, next_sym)),
                 scope: sd.scope,
             })),

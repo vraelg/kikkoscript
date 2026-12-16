@@ -27,18 +27,18 @@ use core::mem;
 
 use crate::{
     common::{
-        effect::WARNING_EFFECT_ID,
-        lambda::{Captured, Lambda},
-        lit::Lit,
-        number::split_number,
-        opcode::Opcode,
-        span::{Span, Spanned},
         data::Builtin,
+        effect::WARNING_EFFECT_ID,
+        lambda::{Captured, Lambda, MAX_LAMBDA_DECLS},
+        lit::Lit,
+        span::{Span, Spanned},
         Data,
     },
     compat::*,
     compiler::{
+        peephole::{CodeBuf, IrOp, LabelId},
         syntax::Syntax,
+        uncurry::uncurry_sst,
         vaporize::{
             analyze_handle_dispatch_moves, analyze_restart_dispatch_moves, analyze_scope_moves,
             MovePlan,
@@ -53,6 +53,20 @@ use crate::{
         },
     },
 };
+
+#[inline]
+fn checked_u16(val: usize, what: &str, span: Option<&Span>) -> Result<u16, Syntax> {
+    u16::try_from(val).map_err(|_| {
+        let msg = format!(
+            "{} ({}) exceeds bytecode u16 limit ({})",
+            what, val, MAX_LAMBDA_DECLS
+        );
+        match span {
+            Some(sp) => Syntax::error(&msg, sp),
+            None => Syntax::error_no_note(&msg),
+        }
+    })
+}
 
 /// Hashable deduplication key for O(1) constant-pool interning during bytecode
 /// compilation (never stored on the resulting [`Lambda`]).
@@ -93,23 +107,24 @@ impl ConstKey {
 }
 
 /// Compiler is a bytecode generator that walks an SST and produces
-/// verified bytecode. Note that this struct should not be controlled manually;
-/// use the `gen` function instead.
+/// verified fixed-width bytecode with Vaporization-safe peephole fusion.
 pub struct Compiler {
     /// The previous compiler (when compiling nested scopes).
     enclosing: Option<Box<Compiler>>,
     /// The current bytecode emission target.
     lambda: Lambda,
+    /// Symbolic instruction stream lowered after peephole optimization.
+    code_buf: CodeBuf,
     /// Compile-time O(1) interning table for scalar/string/symbol constants in
     /// `self.lambda.constants`.
     const_index: HashMap<ConstKey, usize>,
     /// Determined in hoisting.
     scope: Scope,
     /// If compiling a directly self-recursive lambda (`f = pat -> ... f ...`),
-    /// references to this symbol emit `Opcode::LoadSelf` instead of capturing.
+    /// references to this symbol emit `LoadSelf`/`CallSelf*`/`TailCallSelf*`.
     self_symbol: Option<UniqueSymbol>,
     /// Single-definition self-recursive local bindings in the current scope
-    /// eligible for `Opcode::LoadSelf`.
+    /// eligible for Tier-1 self-recursion.
     load_self_candidates: HashSet<UniqueSymbol>,
     /// Static last-use Vaporization move plan for the current scope (ADR-0007).
     move_plan: MovePlan,
@@ -118,11 +133,19 @@ pub struct Compiler {
     /// Span keys `(source_ptr, offset, len)` of `Lit::Decimal` literals that
     /// type-inference constrained to `Ty::Float` (all others lower to exact `Rat`).
     decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
+    /// Statically verified closed/nominal record field slots (`span_key -> slot`)
+    /// for guarded `FieldAt` / `LoadFieldAt` emission.
+    field_slots: Arc<HashMap<(usize, usize, usize), u16>>,
 }
 
 impl Compiler {
     pub fn compile(tree: Spanned<SST>, scope: Scope) -> Result<Arc<Lambda>, Syntax> {
-        Self::compile_with_float_spans(tree, scope, Arc::new(HashSet::new()))
+        Self::compile_with_hints(
+            tree,
+            scope,
+            Arc::new(HashSet::new()),
+            Arc::new(HashMap::new()),
+        )
     }
 
     pub fn compile_with_float_spans(
@@ -130,30 +153,45 @@ impl Compiler {
         scope: Scope,
         decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
     ) -> Result<Arc<Lambda>, Syntax> {
-        let mut compiler = Compiler::base_with_floats(scope, decimal_float_spans);
-        compiler.setup_scope_recursion(&tree);
+        Self::compile_with_hints(tree, scope, decimal_float_spans, Arc::new(HashMap::new()))
+    }
+
+    pub fn compile_with_hints(
+        mut tree: Spanned<SST>,
+        scope: Scope,
+        decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
+        field_slots: Arc<HashMap<(usize, usize, usize), u16>>,
+    ) -> Result<Arc<Lambda>, Syntax> {
+        uncurry_sst(&mut tree);
+        let mut compiler = Compiler::base_with_hints(scope, decimal_float_spans, field_slots)?;
+        compiler.setup_scope_recursion(&tree)?;
         compiler.move_plan = analyze_scope_moves(&tree, &compiler.scope, &[]);
         compiler.walk(&tree)?;
         debug_assert_eq!(compiler.sym_visit_count, compiler.move_plan.total_sites);
+        compiler.finish_lambda()?;
         debug_assert_eq!(
             compiler.lambda.verify_detailed().err(),
             None,
             "compiled bytecode failed CFG stack-height verifier:\n{}",
             compiler.lambda
         );
-        return Ok(Arc::new(compiler.lambda));
+        Ok(Arc::new(compiler.lambda))
     }
 
     /// Construct a new `Compiler`.
-    fn base_with_floats(
+    fn base_with_hints(
         scope: Scope,
         decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
-    ) -> Compiler {
+        field_slots: Arc<HashMap<(usize, usize, usize), u16>>,
+    ) -> Result<Compiler, Syntax> {
+        let decls = scope.locals.len();
+        let _ = checked_u16(decls, "Local variable count", None)?;
         let mut lambda = Lambda::empty();
-        lambda.decls = scope.locals.len();
-        Compiler {
+        lambda.decls = decls;
+        Ok(Compiler {
             enclosing: None,
             lambda,
+            code_buf: CodeBuf::new(),
             const_index: HashMap::new(),
             scope,
             self_symbol: None,
@@ -161,72 +199,82 @@ impl Compiler {
             move_plan: MovePlan::default(),
             sym_visit_count: 0,
             decimal_float_spans,
-        }
+            field_slots,
+        })
+    }
+
+    /// Optimizes the symbolic instruction stream with Vaporization-safe
+    /// superinstructions and lowers it into fixed-width LE bytes on `self.lambda`.
+    fn finish_lambda(&mut self) -> Result<(), Syntax> {
+        let mut buf = mem::take(&mut self.code_buf);
+        buf.optimize(&self.lambda.constants);
+        buf.lower_into(&mut self.lambda)
+    }
+
+    #[inline]
+    fn locals_u16(&self) -> Result<u16, Syntax> {
+        checked_u16(self.scope.locals.len(), "Local variable count", None)
     }
 
     /// Interns `data` into `self.lambda.constants` in O(1) amortized time for
     /// hashable scalars/strings/labels/builtins and appends unique child
     /// `Data::Lambda` values directly without O(K) deep bytecode comparisons.
-    fn intern_const(&mut self, data: Data) -> usize {
-        if let Some(key) = ConstKey::from_data(&data) {
+    fn intern_const(&mut self, data: Data) -> Result<u16, Syntax> {
+        let idx = if let Some(key) = ConstKey::from_data(&data) {
             if let Some(&idx) = self.const_index.get(&key) {
-                return idx;
+                idx
+            } else {
+                let idx = self.lambda.constants.len();
+                self.lambda.constants.push(data);
+                self.const_index.insert(key, idx);
+                idx
             }
-            let idx = self.lambda.constants.len();
-            self.lambda.constants.push(data);
-            self.const_index.insert(key, idx);
-            idx
         } else if matches!(data, Data::Lambda(_)) {
             let idx = self.lambda.constants.len();
             self.lambda.constants.push(data);
             idx
         } else {
             self.lambda.index_data(data)
-        }
+        };
+        checked_u16(idx, "Constant pool index", None)
     }
 
-    /// Analyzes the current scope's `SST` for recursive closure cycles (ADR-0003):
-    /// - Direct self-recursive bindings (`f = pat -> ... f ...`, never mutated
-    ///   and not captured by nested child closures) use `Opcode::LoadSelf`
-    ///   with zero heap capture cells.
-    /// - Mutually recursive or nested-capture cyclic bindings (`even`/`odd`)
-    ///   emit `Opcode::InitRecGroup` so sibling captures hold cycle-free
-    ///   `Weak<RecGroup>` back-edges.
-    fn setup_scope_recursion(&mut self, body: &Spanned<SST>) {
+    /// Analyzes the current scope's `SST` for recursive closure cycles (ADR-0003).
+    fn setup_scope_recursion(&mut self, body: &Spanned<SST>) -> Result<(), Syntax> {
         let analysis = analyze_scope_cycles(body, &self.scope);
         self.load_self_candidates = analysis.load_self;
         if !analysis.rec_group_locals.is_empty() {
-            self.lambda.emit(Opcode::InitRecGroup);
-            self.lambda
-                .emit_bytes(&mut split_number(analysis.rec_group_locals.len()));
+            let mut locals_u16 = Vec::with_capacity(analysis.rec_group_locals.len());
             for local_idx in analysis.rec_group_locals {
-                self.lambda.emit_bytes(&mut split_number(local_idx));
+                locals_u16.push(checked_u16(local_idx, "RecGroup local slot", None)?);
             }
+            let _ = checked_u16(locals_u16.len(), "RecGroup size", None)?;
+            self.code_buf.push(IrOp::InitRecGroup(locals_u16));
         }
+        Ok(())
     }
 
     /// Replace the current compiler with a fresh one,
-    /// keeping a reference to the old one in `self.enclosing`,
-    /// and moving the FFI into the current compiler.
-    fn enter_scope(&mut self, scope: Scope) {
-        // let ffi = mem::replace(&mut self.ffi, FFI::new());
-        let nested = Compiler::base_with_floats(scope, Arc::clone(&self.decimal_float_spans));
+    /// keeping a reference to the old one in `self.enclosing`.
+    fn enter_scope(&mut self, scope: Scope, arity: u16) -> Result<(), Syntax> {
+        let mut nested = Compiler::base_with_hints(
+            scope,
+            Arc::clone(&self.decimal_float_spans),
+            Arc::clone(&self.field_slots),
+        )?;
+        nested.lambda.arity = arity;
         let enclosing = mem::replace(self, nested);
         self.enclosing = Some(Box::new(enclosing));
+        Ok(())
     }
 
-    /// Restore the enclosing compiler,
-    /// returning the nested one for data (Lambda) extraction,
-    /// and moving the FFI mappings back into the enclosing compiler.
+    /// Restore the enclosing compiler, returning the nested one for `Lambda` extraction.
     fn exit_scope(&mut self) -> Compiler {
-        // let ffi = mem::replace(&mut self.ffi, FFI::new());
-        let enclosing = mem::replace(&mut self.enclosing, None);
-        let nested = match enclosing {
+        let enclosing = self.enclosing.take();
+        match enclosing {
             Some(compiler) => mem::replace(self, *compiler),
-            None => unreachable!("Can not go back past root copiler"),
-        };
-        // self.ffi = ffi;
-        return nested;
+            None => unreachable!("Can not go back past root compiler"),
+        }
     }
 
     /// Walks an SST to generate bytecode in non-tail position.
@@ -235,27 +283,26 @@ impl Compiler {
         self.walk_expr(sst, false)
     }
 
-    /// Walks an SST to generate bytecode, emitting static `TailCall` /
-    /// `TailCallSelf` opcodes when `in_tail` is `true` inside a callable frame.
+    /// Walks an SST to generate bytecode, emitting static `TailCall*` /
+    /// `TailCallSelf*` opcodes when `in_tail` is `true` inside a callable frame.
     fn walk_expr(&mut self, sst: &Spanned<SST>, in_tail: bool) -> Result<(), Syntax> {
-        // the entire span of the current node
-        self.lambda.emit_span(&sst.span);
+        self.code_buf.mark_span(&sst.span);
 
-        // push left, push right, push center (borrow `&sst.item` with zero AST cloning)
         match &sst.item {
             SST::Base(Base::Wildcard) => unreachable!("wildcards are rejected during hoisting"),
-            SST::Base(Base::Lit(lit)) => Ok(self.lit_spanned(lit, &sst.span)),
-            SST::Base(Base::Symbol(unique)) => Ok(self.symbol_from_walk(*unique)),
+            SST::Base(Base::Lit(lit)) => self.lit_spanned(lit, &sst.span),
+            SST::Base(Base::Symbol(unique)) => self.symbol_from_walk(*unique),
             SST::Base(Base::Block(block)) => self.block(block, in_tail),
             SST::Base(Base::Label(_, name)) => {
-                let index = self.intern_const(Data::label(name.clone(), Data::Unit));
-                self.lambda.emit(Opcode::Con);
-                self.lambda.emit_bytes(&mut split_number(index));
+                let index = self.intern_const(Data::label(name.clone(), Data::Unit))?;
+                self.code_buf.push(IrOp::Con(index));
                 Ok(())
             }
-            SST::Base(Base::Tuple(tuple)) => self.tuple(tuple),
-            SST::Base(Base::List(items)) => self.list(items),
-            SST::Base(Base::Record(fields) | Base::NominalRecord(_, fields)) => self.record(fields),
+            SST::Base(Base::Tuple(tuple)) => self.tuple(tuple, &sst.span),
+            SST::Base(Base::List(items)) => self.list(items, &sst.span),
+            SST::Base(Base::Record(fields) | Base::NominalRecord(_, fields)) => {
+                self.record(fields, &sst.span)
+            }
             SST::Base(
                 Base::RecordUpdate(base, fields) | Base::NominalRecordUpdate(_, base, fields),
             ) => self.record_update(base, fields, &sst.span),
@@ -264,17 +311,25 @@ impl Compiler {
             SST::Base(Base::DeclareMut(_, _) | Base::MutAssign(_, _)) => {
                 unreachable!("mutable declarations and mutations are lowered to Assign during hoisting")
             }
-            SST::ScopedLambda(sl) => self.lambda(&sl.arg, &sl.body, sl.scope.clone()),
+            SST::ScopedLambda(sl) => {
+                self.lambda_with_self(&sl.arg, &sl.extra_args, &sl.body, sl.scope.clone(), None)
+            }
             SST::ScopedModule(sm) => {
                 self.module(&sm.body, sm.scope.clone(), &sm.exports, &sst.span)
             }
             SST::ScopedHandle(handle) => self.handle(handle, &sst.span),
             SST::ScopedRestart(restart) => self.restart(restart, &sst.span),
             SST::ScopedDefer(defer_thunk) => {
-                self.lambda(&defer_thunk.arg, &defer_thunk.body, defer_thunk.scope.clone())?;
-                self.lambda.emit_span(&sst.span);
-                self.lambda.emit(Opcode::Defer);
-                self.lit(Lit::Unit);
+                self.lambda_with_self(
+                    &defer_thunk.arg,
+                    &[],
+                    &defer_thunk.body,
+                    defer_thunk.scope.clone(),
+                    None,
+                )?;
+                self.code_buf.mark_span(&sst.span);
+                self.code_buf.push(IrOp::Defer);
+                self.lit(Lit::Unit)?;
                 Ok(())
             }
             SST::Base(Base::Call(fun, arg)) => self.call(fun, arg, in_tail),
@@ -295,10 +350,7 @@ impl Compiler {
             SST::Base(Base::Pub(_)) => {
                 unreachable!("@pub directives are lowered during hoisting")
             }
-            SST::Base(Base::TypeUse(_)) => {
-                self.lit(Lit::Unit);
-                Ok(())
-            }
+            SST::Base(Base::TypeUse(_)) => self.lit(Lit::Unit),
             SST::Base(Base::Handle { .. }) => {
                 unreachable!("handle blocks are lowered to ScopedHandle during hoisting")
             }
@@ -310,14 +362,14 @@ impl Compiler {
             }
             SST::Base(Base::Raise(expr)) => {
                 self.walk(expr)?;
-                self.lambda.emit_span(&sst.span);
-                self.lambda.emit(Opcode::Raise);
+                self.code_buf.mark_span(&sst.span);
+                self.code_buf.push(IrOp::Raise);
                 Ok(())
             }
             SST::Base(Base::Warn(expr)) => {
                 self.walk(expr)?;
-                self.lambda.emit_span(&sst.span);
-                self.lambda.emit(Opcode::Warn);
+                self.code_buf.mark_span(&sst.span);
+                self.code_buf.push(IrOp::Warn);
                 Ok(())
             }
             SST::Base(Base::Effect(symbol, name)) => {
@@ -325,39 +377,27 @@ impl Compiler {
                     if let Some(reserved_id) =
                         crate::common::effect::builtin_std_effect_id(name)
                     {
-                        let index = self
-                            .lambda
-                            .index_data(Data::effect(reserved_id, name.clone()));
-                        self.lambda.emit(Opcode::Con);
-                        self.lambda.emit_bytes(&mut split_number(index));
+                        let index = self.intern_const(Data::effect(reserved_id, name.clone()))?;
+                        self.code_buf.push(IrOp::Con(index));
                     } else {
-                        let index = self.intern_const(Data::string(name.clone()));
-                        self.lambda.emit(Opcode::Con);
-                        self.lambda.emit_bytes(&mut split_number(index));
-                        self.lambda.emit(Opcode::Effect);
+                        let index = self.intern_const(Data::string(name.clone()))?;
+                        self.code_buf.push(IrOp::Con(index));
+                        self.code_buf.push(IrOp::Effect);
                     }
                 } else {
-                    let index = self.intern_const(Data::string(name.clone()));
-                    self.lambda.emit(Opcode::Con);
-                    self.lambda.emit_bytes(&mut split_number(index));
-                    self.lambda.emit(Opcode::Effect);
+                    let index = self.intern_const(Data::string(name.clone()))?;
+                    self.code_buf.push(IrOp::Con(index));
+                    self.code_buf.push(IrOp::Effect);
                 }
-                self.resolve_assign(*symbol);
-                self.lit(Lit::Unit);
-                Ok(())
+                self.resolve_assign(*symbol)?;
+                self.lit(Lit::Unit)
             }
             SST::Base(Base::Builtin(builtin)) => {
-                let index = self.intern_const(Data::Builtin(*builtin));
-                self.lambda.emit(Opcode::Con);
-                self.lambda.emit_bytes(&mut split_number(index));
+                let index = self.intern_const(Data::Builtin(*builtin))?;
+                self.code_buf.push(IrOp::Con(index));
                 Ok(())
             }
-            // Type declarations and ascriptions are statically verified in `Unifier`
-            // and erased here with zero runtime overhead.
-            SST::Base(Base::TypeDecl(_) | Base::EffectAlias(_, _)) => {
-                self.lit(Lit::Unit);
-                Ok(())
-            }
+            SST::Base(Base::TypeDecl(_) | Base::EffectAlias(_, _)) => self.lit(Lit::Unit),
             SST::Base(Base::Trait(_) | Base::Impl(_)) => {
                 unreachable!("trait and impl declarations are elaborated before bytecode compilation")
             }
@@ -365,67 +405,65 @@ impl Compiler {
         }
     }
 
-    // TODO: closures are just lambdas + records
-    // refactor as such?
-
-    /// Resolves a `Base::Symbol` visited via `walk`, emitting `Opcode::Move`
+    /// Resolves a `Base::Symbol` visited via `walk`, emitting `IrOp::Move`
     /// when static last-use Vaporization proves the local slot is dead after
     /// this read.
-    fn symbol_from_walk(&mut self, unique_symbol: UniqueSymbol) {
+    fn symbol_from_walk(&mut self, unique_symbol: UniqueSymbol) -> Result<(), Syntax> {
         let site = self.sym_visit_count;
         self.sym_visit_count += 1;
 
         if self.self_symbol == Some(unique_symbol) {
-            self.lambda.emit(Opcode::LoadSelf);
-            return;
+            self.code_buf.push(IrOp::LoadSelf);
+            return Ok(());
         }
 
         if let Some(i) = self.scope.local_index(unique_symbol) {
+            let idx = checked_u16(i, "Local variable index", None)?;
             if self.move_plan.should_move(site) {
-                self.lambda.emit(Opcode::Move);
+                self.code_buf.push(IrOp::Move(idx));
             } else {
-                self.lambda.emit(Opcode::Load);
+                self.code_buf.push(IrOp::Load(idx));
             }
-            self.lambda.emit_bytes(&mut split_number(i));
+            Ok(())
         } else if let Some(i) = self.scope.nonlocal_index(unique_symbol) {
-            self.lambda.emit(Opcode::LoadCap);
-            self.lambda.emit_bytes(&mut split_number(i));
+            let idx = checked_u16(i, "Capture index", None)?;
+            self.code_buf.push(IrOp::LoadCap(idx));
+            Ok(())
         } else {
             unreachable!("Hoister guarantees every referenced symbol is local or captured")
         }
     }
 
     /// Resolves a synthetic symbol lookup (never increments `sym_visit_count`).
-    fn symbol(&mut self, unique_symbol: UniqueSymbol) {
+    fn symbol(&mut self, unique_symbol: UniqueSymbol) -> Result<(), Syntax> {
         if self.self_symbol == Some(unique_symbol) {
-            self.lambda.emit(Opcode::LoadSelf);
-            return;
+            self.code_buf.push(IrOp::LoadSelf);
+            return Ok(());
         }
 
-        let index = if let Some(i) = self.scope.local_index(unique_symbol) {
-            self.lambda.emit(Opcode::Load);
-            i
+        if let Some(i) = self.scope.local_index(unique_symbol) {
+            let idx = checked_u16(i, "Local variable index", None)?;
+            self.code_buf.push(IrOp::Load(idx));
+            Ok(())
         } else if let Some(i) = self.scope.nonlocal_index(unique_symbol) {
-            self.lambda.emit(Opcode::LoadCap);
-            i
+            let idx = checked_u16(i, "Capture index", None)?;
+            self.code_buf.push(IrOp::LoadCap(idx));
+            Ok(())
         } else {
             unreachable!("Hoister guarantees every referenced symbol is local or captured")
-        };
-
-        self.lambda.emit_bytes(&mut split_number(index));
+        }
     }
 
-    /// Takes a `Data` leaf and produces bytecode to load the constant.
-    fn lit(&mut self, lit: Lit) {
-        self.lambda.emit(Opcode::Con);
-        let mut split = split_number(self.intern_const(lit.to_data()));
-        self.lambda.emit_bytes(&mut split);
+    /// Takes a `Lit` leaf and produces bytecode to load the constant.
+    fn lit(&mut self, lit: Lit) -> Result<(), Syntax> {
+        let idx = self.intern_const(lit.to_data())?;
+        self.code_buf.push(IrOp::Con(idx));
+        Ok(())
     }
 
-    /// Lowers a spanned literal, honoring Option B `VarKind::Fractional`
-    /// resolution for `Lit::Decimal` (`Data::Float` when float-constrained,
-    /// exact `Data::Rat` otherwise).
-    fn lit_spanned(&mut self, lit: &Lit, span: &Span) {
+    /// Lowers a spanned literal, honoring `VarKind::Fractional` resolution for
+    /// `Lit::Decimal` (`Data::Float` when float-constrained, exact `Data::Rat` otherwise).
+    fn lit_spanned(&mut self, lit: &Lit, span: &Span) -> Result<(), Syntax> {
         let data = match lit {
             Lit::Decimal(pair) => {
                 if self.decimal_float_spans.contains(&span.key()) {
@@ -436,17 +474,15 @@ impl Compiler {
             }
             other => other.clone().to_data(),
         };
-        self.lambda.emit(Opcode::Con);
-        let mut split = split_number(self.intern_const(data));
-        self.lambda.emit_bytes(&mut split);
+        let idx = self.intern_const(data)?;
+        self.code_buf.push(IrOp::Con(idx));
+        Ok(())
     }
 
     /// A block is a series of expressions where the last is returned.
-    /// Each sub-expression is walked, the last value is left on the stack.
     fn block(&mut self, children: &[Spanned<SST>], in_tail: bool) -> Result<(), Syntax> {
         if children.is_empty() {
-            self.lit(Lit::Unit);
-            return Ok(());
+            return self.lit(Lit::Unit);
         }
 
         let last_idx = children.len() - 1;
@@ -454,47 +490,38 @@ impl Compiler {
             let is_last = idx == last_idx;
             self.walk_expr(child, is_last && in_tail)?;
             if !is_last {
-                self.lambda.emit(Opcode::Del);
+                self.code_buf.push(IrOp::Del);
             }
         }
         Ok(())
     }
 
-    /// Generates a Tuple construction
-    /// that loads all fields in the tuple
-    /// then rips them off the stack into a vec.
-    fn tuple(&mut self, tuple: &[Spanned<SST>]) -> Result<(), Syntax> {
-        let length = tuple.len();
-
+    fn tuple(&mut self, tuple: &[Spanned<SST>], span: &Span) -> Result<(), Syntax> {
+        let length = checked_u16(tuple.len(), "Tuple length", Some(span))?;
         for item in tuple.iter() {
             self.walk(item)?;
         }
-
-        self.lambda.emit(Opcode::Tuple);
-        self.lambda.emit_bytes(&mut split_number(length));
+        self.code_buf.push(IrOp::Tuple(length));
         Ok(())
     }
 
-    fn list(&mut self, items: &[Spanned<SST>]) -> Result<(), Syntax> {
-        let length = items.len();
+    fn list(&mut self, items: &[Spanned<SST>], span: &Span) -> Result<(), Syntax> {
+        let length = checked_u16(items.len(), "List length", Some(span))?;
         for item in items {
             self.walk(item)?;
         }
-        self.lambda.emit(Opcode::List);
-        self.lambda.emit_bytes(&mut split_number(length));
+        self.code_buf.push(IrOp::List(length));
         Ok(())
     }
 
-    fn record(&mut self, fields: &[(String, Spanned<SST>)]) -> Result<(), Syntax> {
-        let count = fields.len();
+    fn record(&mut self, fields: &[(String, Spanned<SST>)], span: &Span) -> Result<(), Syntax> {
+        let count = checked_u16(fields.len(), "Record field count", Some(span))?;
         for (name, value) in fields {
-            let key_index = self.intern_const(Data::string(name.clone()));
-            self.lambda.emit(Opcode::Con);
-            self.lambda.emit_bytes(&mut split_number(key_index));
+            let key_index = self.intern_const(Data::string(name.clone()))?;
+            self.code_buf.push(IrOp::Con(key_index));
             self.walk(value)?;
         }
-        self.lambda.emit(Opcode::Record);
-        self.lambda.emit_bytes(&mut split_number(count));
+        self.code_buf.push(IrOp::Record(count));
         Ok(())
     }
 
@@ -507,27 +534,29 @@ impl Compiler {
         fields: &[(String, Spanned<SST>)],
         span: &Span,
     ) -> Result<(), Syntax> {
-        let count = fields.len();
+        let count = checked_u16(fields.len(), "RecordUpdate field count", Some(span))?;
         for (name, value) in fields {
-            let key_index = self.intern_const(Data::string(name.clone()));
-            self.lambda.emit(Opcode::Con);
-            self.lambda.emit_bytes(&mut split_number(key_index));
+            let key_index = self.intern_const(Data::string(name.clone()))?;
+            self.code_buf.push(IrOp::Con(key_index));
             self.walk(value)?;
         }
         self.walk(base)?;
-        self.lambda.emit_span(span);
-        self.lambda.emit(Opcode::RecordUpdate);
-        self.lambda.emit_bytes(&mut split_number(count));
+        self.code_buf.mark_span(span);
+        self.code_buf.push(IrOp::RecordUpdate(count));
         Ok(())
     }
 
     fn field(&mut self, record: &Spanned<SST>, name: &str, span: &Span) -> Result<(), Syntax> {
         self.walk(record)?;
-        let key_index = self.intern_const(Data::string(name));
-        self.lambda.emit(Opcode::Con);
-        self.lambda.emit_bytes(&mut split_number(key_index));
-        self.lambda.emit_span(span);
-        self.lambda.emit(Opcode::Field);
+        let key_index = self.intern_const(Data::string(name))?;
+        if let Some(&slot) = self.field_slots.get(&span.key()) {
+            self.code_buf.mark_span(span);
+            self.code_buf.push(IrOp::FieldAt(slot, key_index));
+        } else {
+            self.code_buf.push(IrOp::Con(key_index));
+            self.code_buf.mark_span(span);
+            self.code_buf.push(IrOp::Field);
+        }
         Ok(())
     }
 
@@ -541,114 +570,90 @@ impl Compiler {
         exports: &[(String, UniqueSymbol)],
         span: &Span,
     ) -> Result<(), Syntax> {
-        let mut captures = vec![];
-        for nonlocal in scope.nonlocals.as_slice().iter() {
-            let captured = if self.scope.is_local(*nonlocal) {
-                let index = self.scope.local_index(*nonlocal).unwrap();
-                self.lambda.emit(Opcode::Capture);
-                self.lambda.emit_bytes(&mut split_number(index));
-                Captured::Local(index)
-            } else {
-                Captured::Nonlocal(self.scope.nonlocal_index(*nonlocal).unwrap())
-            };
-            captures.push(captured);
-        }
+        let captures = self.capture_nonlocals(&scope)?;
 
-        self.enter_scope(scope);
+        self.enter_scope(scope, 1)?;
         {
             self.lambda.captures = captures;
             // Discard unit arg passed to module thunk.
-            self.lambda.emit(Opcode::Del);
-            self.setup_scope_recursion(body);
+            self.code_buf.push(IrOp::Del);
+            self.setup_scope_recursion(body)?;
             let export_syms: Vec<UniqueSymbol> = exports.iter().map(|(_, u)| *u).collect();
             self.move_plan = analyze_scope_moves(body, &self.scope, &export_syms);
             self.walk(body)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             // Discard body's final value; module evaluates to its export record.
-            self.lambda.emit(Opcode::Del);
+            self.code_buf.push(IrOp::Del);
 
-            let export_count = exports.len();
+            let export_count = checked_u16(exports.len(), "Module export count", Some(span))?;
             for (name, unique) in exports {
-                let key_index = self.intern_const(Data::string(name.clone()));
-                self.lambda.emit(Opcode::Con);
-                self.lambda.emit_bytes(&mut split_number(key_index));
-                self.symbol(*unique);
+                let key_index = self.intern_const(Data::string(name.clone()))?;
+                self.code_buf.push(IrOp::Con(key_index));
+                self.symbol(*unique)?;
             }
-            self.lambda.emit(Opcode::Record);
-            self.lambda.emit_bytes(&mut split_number(export_count));
+            self.code_buf.push(IrOp::Record(export_count));
 
-            self.lambda.emit(Opcode::Return);
-            self.lambda
-                .emit_bytes(&mut split_number(self.scope.locals.len()));
+            let locals = self.locals_u16()?;
+            self.code_buf.push(IrOp::Return(locals));
+            self.finish_lambda()?;
         }
         let lambda = self.exit_scope().lambda;
 
         // Immediately call the module closure with `()`.
-        self.lit(Lit::Unit);
+        self.lit(Lit::Unit)?;
         let is_zero_cap = lambda.captures.is_empty();
-        let lambda_index = self.intern_const(Data::Lambda(Arc::new(lambda)));
+        let lambda_index = self.intern_const(Data::Lambda(Arc::new(lambda)))?;
         if is_zero_cap {
-            self.lambda.emit(Opcode::Con);
+            self.code_buf.push(IrOp::Con(lambda_index));
         } else {
-            self.lambda.emit(Opcode::Closure);
+            self.code_buf.push(IrOp::Closure(lambda_index));
         }
-        self.lambda.emit_bytes(&mut split_number(lambda_index));
-        self.lambda.emit_span(span);
-        self.lambda.emit(Opcode::Call);
+        self.code_buf.mark_span(span);
+        self.code_buf.push(IrOp::Call);
         Ok(())
     }
 
-    fn capture_nonlocals(&mut self, scope: &Scope) -> Vec<Captured> {
+    fn capture_nonlocals(&mut self, scope: &Scope) -> Result<Vec<Captured>, Syntax> {
+        let _ = checked_u16(scope.nonlocals.len(), "Closure capture count", None)?;
         let mut captures = Vec::with_capacity(scope.nonlocals.len());
         for nonlocal in scope.nonlocals.as_slice().iter() {
             let captured = if self.scope.is_local(*nonlocal) {
                 let index = self.scope.local_index(*nonlocal).unwrap();
-                self.lambda.emit(Opcode::Capture);
-                self.lambda.emit_bytes(&mut split_number(index));
+                let idx_u16 = checked_u16(index, "Captured local slot", None)?;
+                self.code_buf.push(IrOp::Capture(idx_u16));
                 Captured::Local(index)
             } else {
                 Captured::Nonlocal(self.scope.nonlocal_index(*nonlocal).unwrap())
             };
             captures.push(captured);
         }
-        captures
+        Ok(captures)
     }
 
     /// Compiles an in-language `handle <body> { | Eff pat -> arm_body }` block.
-    ///
-    /// Emits two closures onto the stack followed by `Opcode::Handler`:
-    /// 1. `body_thunk = () -> <body>`, executed inside a child [`Fiber`].
-    /// 2. `dispatch_fn = (raised_eff, payload, resume) -> ...`, which matches
-    ///    the raised nominal `EffectId` and payload pattern, binds `resume` to
-    ///    the one-shot delimited continuation, and directly tail-returns from
-    ///    every arm so tail-resumptive handlers run in O(1) stack space. If no
-    ///    arm matches, the fallthrough emits `resume (raised_eff payload)`,
-    ///    transparently forwarding the effect to any enclosing `handle` block
-    ///    or Rust host scheduler.
     fn handle(&mut self, handle: &ScopedHandle<Spanned<SST>>, span: &Span) -> Result<(), Syntax> {
         // 1. Compile body thunk: `() -> <body>`
-        let body_captures = self.capture_nonlocals(&handle.body_scope);
-        self.enter_scope(handle.body_scope.clone());
+        let body_captures = self.capture_nonlocals(&handle.body_scope)?;
+        self.enter_scope(handle.body_scope.clone(), 1)?;
         {
             self.lambda.captures = body_captures;
-            self.lambda.emit(Opcode::Del); // discard unit arg
-            self.setup_scope_recursion(&handle.body);
+            self.code_buf.push(IrOp::Del); // discard unit arg
+            self.setup_scope_recursion(&handle.body)?;
             self.move_plan = analyze_scope_moves(&handle.body, &self.scope, &[]);
             self.walk_expr(&handle.body, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
-            self.lambda.emit(Opcode::Return);
-            self.lambda
-                .emit_bytes(&mut split_number(self.scope.locals.len()));
+            let locals = self.locals_u16()?;
+            self.code_buf.push(IrOp::Return(locals));
+            self.finish_lambda()?;
         }
         let body_lambda = self.exit_scope().lambda;
-        let body_idx = self.intern_const(Data::Lambda(Arc::new(body_lambda)));
-        self.lambda.emit(Opcode::Closure);
-        self.lambda.emit_bytes(&mut split_number(body_idx));
+        let body_idx = self.intern_const(Data::Lambda(Arc::new(body_lambda)))?;
+        self.code_buf.push(IrOp::Closure(body_idx));
 
         // 2. Compile dispatch closure:
         //    `(raised_eff, payload, cap_record, internal_decline) -> ...`
-        let dispatch_captures = self.capture_nonlocals(&handle.dispatch_scope);
-        self.enter_scope(handle.dispatch_scope.clone());
+        let dispatch_captures = self.capture_nonlocals(&handle.dispatch_scope)?;
+        self.enter_scope(handle.dispatch_scope.clone(), 1)?;
         {
             self.lambda.captures = dispatch_captures;
             let mut arm_exprs: Vec<Spanned<SST>> = Vec::with_capacity(handle.arms.len() * 2);
@@ -658,129 +663,110 @@ impl Compiler {
                 }
                 arm_exprs.push(a.body.clone());
             }
-            self.setup_scope_recursion(&Spanned::new(SST::Base(Base::Block(arm_exprs)), span.clone()));
+            self.setup_scope_recursion(&Spanned::new(
+                SST::Base(Base::Block(arm_exprs)),
+                span.clone(),
+            ))?;
             self.move_plan = analyze_handle_dispatch_moves(&handle.arms, &self.scope);
-            let locals_count = self.scope.locals.len();
+            let locals_count = self.locals_u16()?;
 
             // Unpack the 4-tuple passed by `Fiber::dispatch_yield`
-            self.lambda.emit(Opcode::UnTuple);
-            self.lambda.emit_bytes(&mut split_number(0));
-            self.resolve_assign(handle.raised_eff_sym);
+            self.code_buf.push(IrOp::UnTuple(0));
+            self.resolve_assign(handle.raised_eff_sym)?;
 
-            self.lambda.emit(Opcode::UnTuple);
-            self.lambda.emit_bytes(&mut split_number(1));
-            self.resolve_assign(handle.payload_sym);
+            self.code_buf.push(IrOp::UnTuple(1));
+            self.resolve_assign(handle.payload_sym)?;
 
             if let Some(cap_sym) = handle.cap_sym {
-                self.lambda.emit(Opcode::UnTuple);
-                self.lambda.emit_bytes(&mut split_number(2));
-                self.resolve_assign(cap_sym);
+                self.code_buf.push(IrOp::UnTuple(2));
+                self.resolve_assign(cap_sym)?;
             }
 
-            self.lambda.emit(Opcode::UnTuple);
-            self.lambda.emit_bytes(&mut split_number(3));
-            self.resolve_assign(handle.decline_sym);
+            self.code_buf.push(IrOp::UnTuple(3));
+            self.resolve_assign(handle.decline_sym)?;
 
-            self.lambda.emit(Opcode::Del);
+            self.code_buf.push(IrOp::Del);
 
             for arm in &handle.arms {
-                let eff_mismatch = match &arm.matcher {
+                let arm_next = self.code_buf.new_label();
+                match &arm.matcher {
                     HandleArmMatch::Effect(eff_expr) => {
-                        self.symbol(handle.raised_eff_sym);
+                        self.symbol(handle.raised_eff_sym)?;
                         self.walk(eff_expr)?;
-                        self.lambda.emit(Opcode::Equal);
-                        self.lambda.emit_jump(Opcode::JumpIfFalse)
+                        self.code_buf.push(IrOp::Equal);
+                        self.code_buf.push(IrOp::JumpIfFalse(arm_next));
                     }
                     HandleArmMatch::Raise => {
-                        self.symbol(handle.raised_eff_sym);
-                        self.lambda.emit(Opcode::IsCondition);
-                        self.lambda.emit_jump(Opcode::JumpIfFalse)
+                        self.symbol(handle.raised_eff_sym)?;
+                        self.code_buf.push(IrOp::IsCondition);
+                        self.code_buf.push(IrOp::JumpIfFalse(arm_next));
                     }
                     HandleArmMatch::Warn => {
-                        self.symbol(handle.raised_eff_sym);
-                        let warn_idx = self
-                            .lambda
-                            .index_data(Data::effect(WARNING_EFFECT_ID, "Warning"));
-                        self.lambda.emit(Opcode::Con);
-                        self.lambda.emit_bytes(&mut split_number(warn_idx));
-                        self.lambda.emit(Opcode::Equal);
-                        self.lambda.emit_jump(Opcode::JumpIfFalse)
+                        self.symbol(handle.raised_eff_sym)?;
+                        let warn_idx =
+                            self.intern_const(Data::effect(WARNING_EFFECT_ID, "Warning"))?;
+                        self.code_buf.push(IrOp::Con(warn_idx));
+                        self.code_buf.push(IrOp::Equal);
+                        self.code_buf.push(IrOp::JumpIfFalse(arm_next));
                     }
                 };
 
-                self.symbol(handle.payload_sym);
-                let mut pat_fails = Vec::new();
-                self.destructure_fallible(&arm.pattern, &mut pat_fails);
+                self.symbol(handle.payload_sym)?;
+                self.destructure_fallible(&arm.pattern, arm_next)?;
 
-                let guard_fail = if let Some(guard_expr) = &arm.guard {
+                if let Some(guard_expr) = &arm.guard {
                     self.walk(guard_expr)?;
-                    Some(self.lambda.emit_jump(Opcode::JumpIfFalse))
-                } else {
-                    None
-                };
+                    self.code_buf.push(IrOp::JumpIfFalse(arm_next));
+                }
 
                 // Matched. Evaluate arm body and tail-return directly.
                 self.walk_expr(&arm.body, true)?;
-                self.lambda.emit(Opcode::Return);
-                self.lambda.emit_bytes(&mut split_number(locals_count));
+                self.code_buf.push(IrOp::Return(locals_count));
 
-                self.lambda.patch_jump(eff_mismatch);
-                for patch in pat_fails {
-                    self.lambda.patch_jump(patch);
-                }
-                if let Some(gf) = guard_fail {
-                    self.lambda.patch_jump(gf);
-                }
+                self.code_buf.bind_label(arm_next);
             }
 
-            // Fallthrough: no arm matched -> invoke internal `decline ()` in tail position,
-            // forwarding the original effect (with all live restarts intact) to
-            // enclosing handlers / host and forwarding their ResumeSignal back.
-            self.lit(Lit::Unit);
-            self.symbol(handle.decline_sym);
-            self.lambda.emit_span(span);
-            self.lambda.emit(Opcode::Call);
-            self.lambda.emit(Opcode::Return);
-            self.lambda.emit_bytes(&mut split_number(locals_count));
+            // Fallthrough: no arm matched -> invoke internal `decline ()` in tail position.
+            self.lit(Lit::Unit)?;
+            self.symbol(handle.decline_sym)?;
+            self.code_buf.mark_span(span);
+            self.code_buf.push(IrOp::Call);
+            self.code_buf.push(IrOp::Return(locals_count));
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
+            self.finish_lambda()?;
         }
         let dispatch_lambda = self.exit_scope().lambda;
-        let dispatch_idx = self.intern_const(Data::Lambda(Arc::new(dispatch_lambda)));
-        self.lambda.emit(Opcode::Closure);
-        self.lambda.emit_bytes(&mut split_number(dispatch_idx));
+        let dispatch_idx = self.intern_const(Data::Lambda(Arc::new(dispatch_lambda)))?;
+        self.code_buf.push(IrOp::Closure(dispatch_idx));
 
-        self.lambda.emit_span(span);
-        self.lambda.emit(Opcode::Handler);
+        self.code_buf.mark_span(span);
+        self.code_buf.push(IrOp::Handler);
         Ok(())
     }
 
     /// Compiles `restart <body> { | <name> <pat> -> <recovery> }`.
-    ///
-    /// Emits `body_thunk`, the offered restart names list, and the `(name, arg)`
-    /// recovery dispatch closure onto the stack, followed by `Opcode::Restart`.
     fn restart(
         &mut self,
         restart: &ScopedRestart<Spanned<SST>>,
         span: &Span,
     ) -> Result<(), Syntax> {
         // 1. Body thunk: `() -> <body>`
-        let body_captures = self.capture_nonlocals(&restart.body_scope);
-        self.enter_scope(restart.body_scope.clone());
+        let body_captures = self.capture_nonlocals(&restart.body_scope)?;
+        self.enter_scope(restart.body_scope.clone(), 1)?;
         {
             self.lambda.captures = body_captures;
-            self.lambda.emit(Opcode::Del);
-            self.setup_scope_recursion(&restart.body);
+            self.code_buf.push(IrOp::Del);
+            self.setup_scope_recursion(&restart.body)?;
             self.move_plan = analyze_scope_moves(&restart.body, &self.scope, &[]);
             self.walk_expr(&restart.body, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
-            self.lambda.emit(Opcode::Return);
-            self.lambda
-                .emit_bytes(&mut split_number(self.scope.locals.len()));
+            let locals = self.locals_u16()?;
+            self.code_buf.push(IrOp::Return(locals));
+            self.finish_lambda()?;
         }
         let body_lambda = self.exit_scope().lambda;
-        let body_idx = self.intern_const(Data::Lambda(Arc::new(body_lambda)));
-        self.lambda.emit(Opcode::Closure);
-        self.lambda.emit_bytes(&mut split_number(body_idx));
+        let body_idx = self.intern_const(Data::Lambda(Arc::new(body_lambda)))?;
+        self.code_buf.push(IrOp::Closure(body_idx));
 
         // 2. Ordered, deduplicated restart names offered by this scope
         let mut names = Vec::new();
@@ -790,290 +776,277 @@ impl Compiler {
             }
         }
         let names_data = Data::list(names.into_iter().map(Data::string).collect());
-        let names_idx = self.intern_const(names_data);
-        self.lambda.emit(Opcode::Con);
-        self.lambda.emit_bytes(&mut split_number(names_idx));
+        let names_idx = self.intern_const(names_data)?;
+        self.code_buf.push(IrOp::Con(names_idx));
 
         // 3. Recovery dispatch closure: `(name, arg) -> ...`
-        let dispatch_captures = self.capture_nonlocals(&restart.dispatch_scope);
-        self.enter_scope(restart.dispatch_scope.clone());
+        let dispatch_captures = self.capture_nonlocals(&restart.dispatch_scope)?;
+        self.enter_scope(restart.dispatch_scope.clone(), 1)?;
         {
             self.lambda.captures = dispatch_captures;
-            let arm_bodies: Vec<Spanned<SST>> = restart.arms.iter().map(|a| a.body.clone()).collect();
-            self.setup_scope_recursion(&Spanned::new(SST::Base(Base::Block(arm_bodies)), span.clone()));
+            let arm_bodies: Vec<Spanned<SST>> =
+                restart.arms.iter().map(|a| a.body.clone()).collect();
+            self.setup_scope_recursion(&Spanned::new(
+                SST::Base(Base::Block(arm_bodies)),
+                span.clone(),
+            ))?;
             self.move_plan = analyze_restart_dispatch_moves(&restart.arms, &self.scope);
-            let locals_count = self.scope.locals.len();
+            let locals_count = self.locals_u16()?;
 
-            self.lambda.emit(Opcode::UnTuple);
-            self.lambda.emit_bytes(&mut split_number(0));
-            self.resolve_assign(restart.name_sym);
-            self.lambda.emit(Opcode::UnTuple);
-            self.lambda.emit_bytes(&mut split_number(1));
-            self.resolve_assign(restart.arg_sym);
-            self.lambda.emit(Opcode::Del);
+            self.code_buf.push(IrOp::UnTuple(0));
+            self.resolve_assign(restart.name_sym)?;
+            self.code_buf.push(IrOp::UnTuple(1));
+            self.resolve_assign(restart.arg_sym)?;
+            self.code_buf.push(IrOp::Del);
 
             for arm in &restart.arms {
-                self.symbol(restart.name_sym);
-                let name_idx = self.intern_const(Data::string(arm.name.clone()));
-                self.lambda.emit(Opcode::Con);
-                self.lambda.emit_bytes(&mut split_number(name_idx));
-                self.lambda.emit(Opcode::Equal);
-                let name_mismatch = self.lambda.emit_jump(Opcode::JumpIfFalse);
+                let arm_next = self.code_buf.new_label();
+                self.symbol(restart.name_sym)?;
+                let name_idx = self.intern_const(Data::string(arm.name.clone()))?;
+                self.code_buf.push(IrOp::Con(name_idx));
+                self.code_buf.push(IrOp::Equal);
+                self.code_buf.push(IrOp::JumpIfFalse(arm_next));
 
-                self.symbol(restart.arg_sym);
-                let mut pat_fails = Vec::new();
-                self.destructure_fallible(&arm.pattern, &mut pat_fails);
+                self.symbol(restart.arg_sym)?;
+                self.destructure_fallible(&arm.pattern, arm_next)?;
 
                 self.walk_expr(&arm.body, true)?;
-                self.lambda.emit(Opcode::Return);
-                self.lambda.emit_bytes(&mut split_number(locals_count));
+                self.code_buf.push(IrOp::Return(locals_count));
 
-                self.lambda.patch_jump(name_mismatch);
-                for patch in pat_fails {
-                    self.lambda.patch_jump(patch);
-                }
+                self.code_buf.bind_label(arm_next);
             }
 
-            self.symbol(restart.arg_sym);
-            self.lambda.emit_span(span);
-            self.lambda.emit(Opcode::MatchFail);
-            self.lambda.emit(Opcode::Return);
-            self.lambda.emit_bytes(&mut split_number(locals_count));
+            self.symbol(restart.arg_sym)?;
+            self.code_buf.mark_span(span);
+            self.code_buf.push(IrOp::MatchFail);
+            self.code_buf.push(IrOp::Return(locals_count));
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
+            self.finish_lambda()?;
         }
         let dispatch_lambda = self.exit_scope().lambda;
-        let dispatch_idx = self.intern_const(Data::Lambda(Arc::new(dispatch_lambda)));
-        self.lambda.emit(Opcode::Closure);
-        self.lambda.emit_bytes(&mut split_number(dispatch_idx));
+        let dispatch_idx = self.intern_const(Data::Lambda(Arc::new(dispatch_lambda)))?;
+        self.code_buf.push(IrOp::Closure(dispatch_idx));
 
-        self.lambda.emit_span(span);
-        self.lambda.emit(Opcode::Restart);
+        self.code_buf.mark_span(span);
+        self.code_buf.push(IrOp::Restart);
         Ok(())
     }
 
     /// Resolves the assignment of a variable.
-    fn resolve_assign(&mut self, unique_symbol: UniqueSymbol) {
-        let index = if let Some(i) = self.scope.local_index(unique_symbol) {
-            self.lambda.emit(Opcode::Save);
-            i
+    fn resolve_assign(&mut self, unique_symbol: UniqueSymbol) -> Result<(), Syntax> {
+        if let Some(i) = self.scope.local_index(unique_symbol) {
+            let idx = checked_u16(i, "Local variable index", None)?;
+            self.code_buf.push(IrOp::Save(idx));
+            Ok(())
         } else if let Some(i) = self.scope.nonlocal_index(unique_symbol) {
-            self.lambda.emit(Opcode::SaveCap);
-            i
+            let idx = checked_u16(i, "Capture index", None)?;
+            self.code_buf.push(IrOp::SaveCap(idx));
+            Ok(())
         } else {
             unreachable!("Hoister guarantees every assigned symbol is local or captured")
-        };
-
-        self.lambda.emit_bytes(&mut split_number(index));
+        }
     }
 
     /// Destructures an irrefutable pattern into a series of unpack and assign
     /// instructions. Consumes the topmost stack value.
-    fn destructure(&mut self, pattern: &Spanned<Pattern<UniqueSymbol>>, redeclare: bool) {
-        self.lambda.emit_span(&pattern.span);
+    fn destructure(
+        &mut self,
+        pattern: &Spanned<Pattern<UniqueSymbol>>,
+        redeclare: bool,
+    ) -> Result<(), Syntax> {
+        self.code_buf.mark_span(&pattern.span);
 
         match &pattern.item {
             Pattern::Wildcard => {
-                self.lambda.emit(Opcode::Del);
+                self.code_buf.push(IrOp::Del);
             }
             Pattern::Symbol(unique_symbol) => {
-                self.resolve_assign(*unique_symbol);
+                self.resolve_assign(*unique_symbol)?;
             }
             Pattern::Lit(expected) => {
-                self.lit_spanned(expected, &pattern.span);
-                self.lambda.emit(Opcode::UnData);
+                self.lit_spanned(expected, &pattern.span)?;
+                self.code_buf.push(IrOp::UnData);
             }
             Pattern::Label(name, inner) => {
-                let kind_index = self.intern_const(Data::kind(name.clone()));
-                self.lambda.emit(Opcode::Con);
-                self.lambda.emit_bytes(&mut split_number(kind_index));
-                self.lambda.emit(Opcode::UnLabel);
-                self.destructure(inner, redeclare);
+                let kind_index = self.intern_const(Data::kind(name.clone()))?;
+                self.code_buf.push(IrOp::Con(kind_index));
+                self.code_buf.push(IrOp::UnLabel);
+                self.destructure(inner, redeclare)?;
             }
             Pattern::Tuple(tuple) => {
-                // Verify exact tuple arity so `(a, b) = (1, 2, 3)` raises
-                // `Match-Fail` instead of silently discarding trailing elements.
-                self.lambda.emit(Opcode::Copy);
-                let fail = self.lambda.emit_try_tuple_len(tuple.len());
-                self.lambda.emit(Opcode::Del);
-                let ok = self.lambda.emit_jump(Opcode::Jump);
-                self.lambda.patch_jump(fail);
-                self.lambda.emit(Opcode::MatchFail);
-                self.lambda.patch_jump(ok);
+                let tuple_len = checked_u16(tuple.len(), "Tuple pattern length", Some(&pattern.span))?;
+                let fail_lbl = self.code_buf.new_label();
+                let ok_lbl = self.code_buf.new_label();
+                self.code_buf.push(IrOp::Copy);
+                self.code_buf.push(IrOp::TryTupleLen(tuple_len, fail_lbl));
+                self.code_buf.push(IrOp::Del);
+                self.code_buf.push(IrOp::Jump(ok_lbl));
+                self.code_buf.bind_label(fail_lbl);
+                self.code_buf.push(IrOp::MatchFail);
+                self.code_buf.bind_label(ok_lbl);
 
                 for (index, sub_pattern) in tuple.iter().enumerate() {
-                    self.lambda.emit(Opcode::UnTuple);
-                    self.lambda.emit_bytes(&mut split_number(index));
-                    self.destructure(sub_pattern, redeclare);
+                    self.code_buf.push(IrOp::UnTuple(index as u16));
+                    self.destructure(sub_pattern, redeclare)?;
                 }
-                // Delete the tuple moved to the top of the stack.
-                self.lambda.emit(Opcode::Del);
+                self.code_buf.push(IrOp::Del);
             }
             Pattern::List { head, rest } => {
-                let head_len = head.len();
+                let head_len = checked_u16(head.len(), "List pattern length", Some(&pattern.span))?;
                 let exact = rest.is_none();
-                // Verify the scrutinee is a list with exact length (no `..rest`)
-                // or at least `head_len` elements (with `..rest`) before unpacking.
-                // `Del` MUST run before `Jump ok` so resuming `Match-Fail` with
-                // a replacement list keeps the resumed value on the stack.
-                self.lambda.emit(Opcode::Copy);
-                let fail = self.lambda.emit_try_list_len(head_len, exact);
-                self.lambda.emit(Opcode::Del);
-                let ok = self.lambda.emit_jump(Opcode::Jump);
-                self.lambda.patch_jump(fail);
-                self.lambda.emit(Opcode::MatchFail);
-                self.lambda.patch_jump(ok);
+                let fail_lbl = self.code_buf.new_label();
+                let ok_lbl = self.code_buf.new_label();
+                self.code_buf.push(IrOp::Copy);
+                self.code_buf
+                    .push(IrOp::TryListLen(head_len, exact, fail_lbl));
+                self.code_buf.push(IrOp::Del);
+                self.code_buf.push(IrOp::Jump(ok_lbl));
+                self.code_buf.bind_label(fail_lbl);
+                self.code_buf.push(IrOp::MatchFail);
+                self.code_buf.bind_label(ok_lbl);
 
                 for (index, sub_pattern) in head.iter().enumerate() {
-                    self.lambda.emit(Opcode::UnList);
-                    self.lambda.emit_bytes(&mut split_number(index));
-                    self.destructure(sub_pattern, redeclare);
+                    self.code_buf.push(IrOp::UnList(index as u16));
+                    self.destructure(sub_pattern, redeclare)?;
                 }
                 if let Some(rest_pat) = rest {
-                    self.lambda.emit(Opcode::UnListSlice);
-                    self.lambda.emit_bytes(&mut split_number(head_len));
-                    self.destructure(rest_pat, redeclare);
+                    self.code_buf.push(IrOp::UnListSlice(head_len));
+                    self.destructure(rest_pat, redeclare)?;
                 }
-                self.lambda.emit(Opcode::Del);
+                self.code_buf.push(IrOp::Del);
             }
             Pattern::Record { fields, .. } => {
                 for (name, sub_pattern) in fields {
-                    let key_index = self.intern_const(Data::string(name.clone()));
-                    self.lambda.emit(Opcode::Con);
-                    self.lambda.emit_bytes(&mut split_number(key_index));
-                    self.lambda.emit(Opcode::UnRecord);
-                    self.destructure(sub_pattern, redeclare);
+                    let key_index = self.intern_const(Data::string(name.clone()))?;
+                    self.code_buf.push(IrOp::Con(key_index));
+                    self.code_buf.push(IrOp::UnRecord);
+                    self.destructure(sub_pattern, redeclare)?;
                 }
-                self.lambda.emit(Opcode::Del);
+                self.code_buf.push(IrOp::Del);
             }
-            Pattern::Typed(inner, _) => self.destructure(inner, redeclare),
+            Pattern::Typed(inner, _) => self.destructure(inner, redeclare)?,
             Pattern::As(alias, inner) => {
-                self.lambda.emit(Opcode::Copy);
-                self.resolve_assign(alias.item);
-                self.destructure(inner, redeclare);
+                self.code_buf.push(IrOp::Copy);
+                self.resolve_assign(alias.item)?;
+                self.destructure(inner, redeclare)?;
             }
         }
+        Ok(())
     }
 
     /// Destructures a fallible `match`-arm pattern against the top-of-stack
     /// value. On match, consumes the tested value and falls through; on
-    /// mismatch, consumes the tested value and appends a jump patch offset to
-    /// `fail_jumps` targeting the caller's failure handler.
+    /// mismatch, consumes the tested value and jumps to `fail_label`.
     fn destructure_fallible(
         &mut self,
         pattern: &Spanned<Pattern<UniqueSymbol>>,
-        fail_jumps: &mut Vec<usize>,
-    ) {
-        self.lambda.emit_span(&pattern.span);
+        fail_label: LabelId,
+    ) -> Result<(), Syntax> {
+        self.code_buf.mark_span(&pattern.span);
 
         match &pattern.item {
             Pattern::Wildcard => {
-                self.lambda.emit(Opcode::Del);
+                self.code_buf.push(IrOp::Del);
             }
             Pattern::Symbol(unique_symbol) => {
-                self.resolve_assign(*unique_symbol);
+                self.resolve_assign(*unique_symbol)?;
             }
             Pattern::Lit(expected) => {
-                self.lit_spanned(expected, &pattern.span);
-                fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnData));
+                self.lit_spanned(expected, &pattern.span)?;
+                self.code_buf.push(IrOp::TryUnData(fail_label));
             }
             Pattern::Label(name, inner) => {
-                let kind_index = self.intern_const(Data::kind(name.clone()));
-                self.lambda.emit(Opcode::Con);
-                self.lambda.emit_bytes(&mut split_number(kind_index));
-                fail_jumps.push(self.lambda.emit_jump(Opcode::TryUnLabel));
-                self.destructure_fallible(inner, fail_jumps);
+                let kind_index = self.intern_const(Data::kind(name.clone()))?;
+                self.code_buf.push(IrOp::Con(kind_index));
+                self.code_buf.push(IrOp::TryUnLabel(fail_label));
+                self.destructure_fallible(inner, fail_label)?;
             }
             Pattern::Tuple(elems) => {
-                let len = elems.len();
-                fail_jumps.push(self.lambda.emit_try_tuple_len(len));
+                let len = checked_u16(elems.len(), "Tuple pattern length", Some(&pattern.span))?;
+                self.code_buf.push(IrOp::TryTupleLen(len, fail_label));
 
-                let mut inner_fails = Vec::new();
+                let inner_fail = self.code_buf.new_label();
+                let mut has_inner = false;
                 for (index, sub_pattern) in elems.iter().enumerate() {
-                    self.lambda.emit(Opcode::UnTuple);
-                    self.lambda.emit_bytes(&mut split_number(index));
-                    self.destructure_fallible(sub_pattern, &mut inner_fails);
+                    self.code_buf.push(IrOp::UnTuple(index as u16));
+                    self.destructure_fallible(sub_pattern, inner_fail)?;
+                    has_inner = true;
                 }
                 // Matched every element: pop the parent tuple.
-                self.lambda.emit(Opcode::Del);
+                self.code_buf.push(IrOp::Del);
 
-                if !inner_fails.is_empty() {
-                    let skip_cleanup = self.lambda.emit_jump(Opcode::Jump);
-                    for patch in inner_fails {
-                        self.lambda.patch_jump(patch);
-                    }
+                if has_inner {
+                    let skip_cleanup = self.code_buf.new_label();
+                    self.code_buf.push(IrOp::Jump(skip_cleanup));
+                    self.code_buf.bind_label(inner_fail);
                     // Cleanup trampoline: pop parent tuple before jumping to outer failure target.
-                    self.lambda.emit(Opcode::Del);
-                    fail_jumps.push(self.lambda.emit_jump(Opcode::Jump));
-                    self.lambda.patch_jump(skip_cleanup);
+                    self.code_buf.push(IrOp::Del);
+                    self.code_buf.push(IrOp::Jump(fail_label));
+                    self.code_buf.bind_label(skip_cleanup);
                 }
             }
             Pattern::List { head, rest } => {
-                let head_len = head.len();
+                let head_len = checked_u16(head.len(), "List pattern length", Some(&pattern.span))?;
                 let exact = rest.is_none();
-                fail_jumps.push(self.lambda.emit_try_list_len(head_len, exact));
+                self.code_buf
+                    .push(IrOp::TryListLen(head_len, exact, fail_label));
 
-                let mut inner_fails = Vec::new();
+                let inner_fail = self.code_buf.new_label();
+                let mut has_inner = false;
                 for (index, sub_pattern) in head.iter().enumerate() {
-                    self.lambda.emit(Opcode::UnList);
-                    self.lambda.emit_bytes(&mut split_number(index));
-                    self.destructure_fallible(sub_pattern, &mut inner_fails);
+                    self.code_buf.push(IrOp::UnList(index as u16));
+                    self.destructure_fallible(sub_pattern, inner_fail)?;
+                    has_inner = true;
                 }
                 if let Some(rest_pat) = rest {
-                    self.lambda.emit(Opcode::UnListSlice);
-                    self.lambda.emit_bytes(&mut split_number(head_len));
-                    self.destructure_fallible(rest_pat, &mut inner_fails);
+                    self.code_buf.push(IrOp::UnListSlice(head_len));
+                    self.destructure_fallible(rest_pat, inner_fail)?;
+                    has_inner = true;
                 }
-                self.lambda.emit(Opcode::Del);
+                self.code_buf.push(IrOp::Del);
 
-                if !inner_fails.is_empty() {
-                    let skip_cleanup = self.lambda.emit_jump(Opcode::Jump);
-                    for patch in inner_fails {
-                        self.lambda.patch_jump(patch);
-                    }
-                    self.lambda.emit(Opcode::Del);
-                    fail_jumps.push(self.lambda.emit_jump(Opcode::Jump));
-                    self.lambda.patch_jump(skip_cleanup);
+                if has_inner {
+                    let skip_cleanup = self.code_buf.new_label();
+                    self.code_buf.push(IrOp::Jump(skip_cleanup));
+                    self.code_buf.bind_label(inner_fail);
+                    self.code_buf.push(IrOp::Del);
+                    self.code_buf.push(IrOp::Jump(fail_label));
+                    self.code_buf.bind_label(skip_cleanup);
                 }
             }
             Pattern::Record { fields, .. } => {
-                let mut inner_fails = Vec::new();
+                let inner_fail = self.code_buf.new_label();
                 if fields.is_empty() {
                     // Verify top-of-stack is a Record before matching `{}`.
-                    self.lambda.emit(Opcode::Copy);
-                    let is_rec_idx = self
-                        .lambda
-                        .index_data(Data::Builtin(crate::common::data::Builtin::IsRecord));
-                    self.lambda.emit(Opcode::Con);
-                    self.lambda.emit_bytes(&mut split_number(is_rec_idx));
-                    self.lambda.emit(Opcode::Call);
-                    inner_fails.push(self.lambda.emit_jump(Opcode::JumpIfFalse));
+                    self.code_buf.push(IrOp::Copy);
+                    let is_rec_idx = self.intern_const(Data::Builtin(Builtin::IsRecord))?;
+                    self.code_buf.push(IrOp::Con(is_rec_idx));
+                    self.code_buf.push(IrOp::Call);
+                    self.code_buf.push(IrOp::JumpIfFalse(inner_fail));
                 }
                 for (name, sub_pattern) in fields {
-                    let key_index = self.intern_const(Data::string(name.clone()));
-                    self.lambda.emit(Opcode::Con);
-                    self.lambda.emit_bytes(&mut split_number(key_index));
-                    inner_fails.push(self.lambda.emit_jump(Opcode::TryRecordField));
-                    self.destructure_fallible(sub_pattern, &mut inner_fails);
+                    let key_index = self.intern_const(Data::string(name.clone()))?;
+                    self.code_buf.push(IrOp::Con(key_index));
+                    self.code_buf.push(IrOp::TryRecordField(inner_fail));
+                    self.destructure_fallible(sub_pattern, inner_fail)?;
                 }
-                self.lambda.emit(Opcode::Del);
+                self.code_buf.push(IrOp::Del);
 
-                if !inner_fails.is_empty() {
-                    let skip_cleanup = self.lambda.emit_jump(Opcode::Jump);
-                    for patch in inner_fails {
-                        self.lambda.patch_jump(patch);
-                    }
-                    self.lambda.emit(Opcode::Del);
-                    fail_jumps.push(self.lambda.emit_jump(Opcode::Jump));
-                    self.lambda.patch_jump(skip_cleanup);
-                }
+                let skip_cleanup = self.code_buf.new_label();
+                self.code_buf.push(IrOp::Jump(skip_cleanup));
+                self.code_buf.bind_label(inner_fail);
+                self.code_buf.push(IrOp::Del);
+                self.code_buf.push(IrOp::Jump(fail_label));
+                self.code_buf.bind_label(skip_cleanup);
             }
-            Pattern::Typed(inner, _) => self.destructure_fallible(inner, fail_jumps),
+            Pattern::Typed(inner, _) => self.destructure_fallible(inner, fail_label)?,
             Pattern::As(alias, inner) => {
-                self.lambda.emit(Opcode::Copy);
-                self.resolve_assign(alias.item);
-                self.destructure_fallible(inner, fail_jumps);
+                self.code_buf.push(IrOp::Copy);
+                self.resolve_assign(alias.item)?;
+                self.destructure_fallible(inner, fail_label)?;
             }
         }
+        Ok(())
     }
 
     fn match_expr(
@@ -1085,41 +1058,29 @@ impl Compiler {
     ) -> Result<(), Syntax> {
         self.walk(scrutinee)?;
 
-        let mut end_jumps = Vec::with_capacity(arms.len());
+        let match_end = self.code_buf.new_label();
 
         for arm in arms {
-            self.lambda.emit(Opcode::Copy);
-            let mut fail_jumps = Vec::new();
-            self.destructure_fallible(&arm.pattern, &mut fail_jumps);
+            let next_arm = self.code_buf.new_label();
+            self.code_buf.push(IrOp::Copy);
+            self.destructure_fallible(&arm.pattern, next_arm)?;
 
-            // Optional boolean guard (`| pat if cond -> body`): if False,
-            // fall through to the next arm with the preserved scrutinee intact.
             if let Some(guard) = &arm.guard {
                 self.walk(guard)?;
-                self.lambda.emit_span(&guard.span);
-                fail_jumps.push(self.lambda.emit_jump(Opcode::JumpIfFalse));
+                self.code_buf.mark_span(&guard.span);
+                self.code_buf.push(IrOp::JumpIfFalse(next_arm));
             }
 
-            // Pattern (and optional guard) succeeded: drop the preserved
-            // scrutinee and evaluate the arm body.
-            self.lambda.emit(Opcode::Del);
+            self.code_buf.push(IrOp::Del);
             self.walk_expr(&arm.body, in_tail)?;
-            end_jumps.push(self.lambda.emit_jump(Opcode::Jump));
+            self.code_buf.push(IrOp::Jump(match_end));
 
-            // Pattern failed: stack still holds `[..., scrutinee]` for the next arm.
-            for patch in fail_jumps {
-                self.lambda.patch_jump(patch);
-            }
+            self.code_buf.bind_label(next_arm);
         }
 
-        // Fallthrough: no arm matched.
-        self.lambda.emit_span(match_span);
-        self.lambda.emit(Opcode::MatchFail);
-
-        for patch in end_jumps {
-            self.lambda.patch_jump(patch);
-        }
-
+        self.code_buf.mark_span(match_span);
+        self.code_buf.push(IrOp::MatchFail);
+        self.code_buf.bind_label(match_end);
         Ok(())
     }
 
@@ -1136,116 +1097,146 @@ impl Compiler {
                     unwrapped = inner;
                 }
                 if let SST::ScopedLambda(sl) = &unwrapped.item {
-                    let ScopedLambda { arg, body, scope } = &**sl;
+                    let ScopedLambda {
+                        arg,
+                        extra_args,
+                        body,
+                        scope,
+                    } = &**sl;
                     // Tier 1 cycle elimination: drop self from captures and
-                    // emit `Opcode::LoadSelf`/`CallSelf`/`TailCallSelf` inside the lambda body.
+                    // emit `LoadSelf`/`CallSelf*`/`TailCallSelf*` inside the lambda body.
                     let mut trimmed_scope = scope.clone();
                     trimmed_scope.nonlocals.remove(&target_sym);
-                    self.lambda_with_self(arg, body, trimmed_scope, Some(target_sym))?;
-                    self.destructure(pattern, false);
-                    self.lit(Lit::Unit);
-                    return Ok(());
+                    self.lambda_with_self(arg, extra_args, body, trimmed_scope, Some(target_sym))?;
+                    self.destructure(pattern, false)?;
+                    return self.lit(Lit::Unit);
                 }
                 self.walk(unwrapped)?;
-                self.destructure(pattern, false);
-                self.lit(Lit::Unit);
-                return Ok(());
+                self.destructure(pattern, false)?;
+                return self.lit(Lit::Unit);
             }
         }
 
-        // eval the expression
         self.walk(expression)?;
-        self.destructure(pattern, false);
-        self.lit(Lit::Unit);
-        Ok(())
-    }
-
-    /// Recursively compiles a lambda declaration in a new scope.
-    fn lambda(
-        &mut self,
-        pattern: &Spanned<Pattern<UniqueSymbol>>,
-        expression: &Spanned<SST>,
-        scope: Scope,
-    ) -> Result<(), Syntax> {
-        self.lambda_with_self(pattern, expression, scope, None)
+        self.destructure(pattern, false)?;
+        self.lit(Lit::Unit)
     }
 
     fn lambda_with_self(
         &mut self,
         pattern: &Spanned<Pattern<UniqueSymbol>>,
+        extra_args: &[Spanned<Pattern<UniqueSymbol>>],
         expression: &Spanned<SST>,
         scope: Scope,
         self_symbol: Option<UniqueSymbol>,
     ) -> Result<(), Syntax> {
-        let captures = self.capture_nonlocals(&scope);
+        let arity = u16::try_from(1 + extra_args.len()).map_err(|_| {
+            Syntax::error("Function arity exceeds maximum (255)", &pattern.span)
+        })?;
+        let captures = self.capture_nonlocals(&scope)?;
 
-        self.enter_scope(scope);
+        self.enter_scope(scope, arity)?;
         {
             self.self_symbol = self_symbol;
             self.lambda.captures = captures;
 
-            // Match the argument against the pattern, binding parameters
-            self.destructure(pattern, true);
+            // Match arguments in order (`arg_0` is on top of stack, followed by
+            // `arg_1`, ..., `arg_{arity-1}`).
+            self.destructure(pattern, true)?;
+            for extra in extra_args {
+                self.destructure(extra, true)?;
+            }
 
             // Analyze nested recursive closures and last-use move sites
-            self.setup_scope_recursion(expression);
+            self.setup_scope_recursion(expression)?;
             self.move_plan = analyze_scope_moves(expression, &self.scope, &[]);
 
             // Walk the function body in tail position
             self.walk_expr(expression, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
 
-            // Return the result
-            self.lambda.emit(Opcode::Return);
-            self.lambda
-                .emit_bytes(&mut split_number(self.scope.locals.len()));
+            let locals = self.locals_u16()?;
+            self.code_buf.push(IrOp::Return(locals));
+            self.finish_lambda()?;
         }
         let lambda = self.exit_scope().lambda;
 
         let is_zero_cap = lambda.captures.is_empty();
-        let lambda_index = self.intern_const(Data::Lambda(Arc::new(lambda)));
+        let lambda_index = self.intern_const(Data::Lambda(Arc::new(lambda)))?;
         if is_zero_cap {
-            self.lambda.emit(Opcode::Con);
+            self.code_buf.push(IrOp::Con(lambda_index));
         } else {
-            self.lambda.emit(Opcode::Closure);
+            self.code_buf.push(IrOp::Closure(lambda_index));
         }
-        self.lambda.emit_bytes(&mut split_number(lambda_index));
 
         Ok(())
     }
 
-    /// When a function is called, the top two items are taken off the stack,
-    /// The topmost item is expected to be a function. Emits static
-    /// `CallSelf` / `TailCallSelf` for direct self-recursion and `TailCall`
-    /// for general tail calls.
+    /// Flattens nested `Base::Call` chains up to 255 arguments and emits
+    /// `Call`/`TailCall`/`CallN`/`TailCallN` or Tier-1 direct self-recursion
+    /// `CallSelf`/`TailCallSelf`/`CallSelfN`/`TailCallSelfN`.
+    ///
+    /// Arguments are evaluated from outermost to innermost (`arg_{n-1}` down
+    /// to `arg_0`), preserving exact `vaporize.rs` visit order and leaving
+    /// `arg_0` directly below `callee` on the stack.
     fn call(&mut self, fun: &Spanned<SST>, arg: &Spanned<SST>, in_tail: bool) -> Result<(), Syntax> {
-        if let SST::Base(Base::Symbol(sym)) = &fun.item {
-            if self.self_symbol == Some(*sym) {
-                self.walk(arg)?;
+        // Collect call chain arguments in outer-to-inner evaluation order:
+        // `((f a0) a1)` yields `args_rev = [a1, a0]` and `head = f`.
+        let mut args_rev: Vec<&Spanned<SST>> = vec![arg];
+        let mut head = fun;
+        while args_rev.len() < 255 {
+            if let SST::Base(Base::Call(inner_fun, inner_arg)) = &head.item {
+                args_rev.push(inner_arg);
+                head = inner_fun;
+            } else {
+                break;
+            }
+        }
+        let argc = args_rev.len();
+        let full_span = Span::combine(&head.span, &arg.span);
+
+        // Tier-1 direct self-recursive call (only when `argc == self.lambda.arity`).
+        if let SST::Base(Base::Symbol(sym)) = &head.item {
+            if self.self_symbol == Some(*sym) && argc == self.lambda.arity as usize {
+                for a in &args_rev {
+                    self.walk(a)?;
+                }
                 // Preserve exact preorder `Base::Symbol` site index parity with `vaporize.rs`.
                 self.sym_visit_count += 1;
-                self.lambda.emit_span(&Span::combine(&fun.span, &arg.span));
+                self.code_buf.mark_span(&full_span);
                 if in_tail {
-                    self.lambda.emit(Opcode::TailCallSelf);
-                    self.lambda
-                        .emit_bytes(&mut split_number(self.scope.locals.len()));
+                    let locals = self.locals_u16()?;
+                    if argc == 1 {
+                        self.code_buf.push(IrOp::TailCallSelf(locals));
+                    } else {
+                        self.code_buf.push(IrOp::TailCallSelfN(argc as u8, locals));
+                    }
+                } else if argc == 1 {
+                    self.code_buf.push(IrOp::CallSelf);
                 } else {
-                    self.lambda.emit(Opcode::CallSelf);
+                    self.code_buf.push(IrOp::CallSelfN(argc as u8));
                 }
                 return Ok(());
             }
         }
 
-        self.walk(arg)?;
-        self.walk(fun)?;
+        for a in &args_rev {
+            self.walk(a)?;
+        }
+        self.walk(head)?;
 
-        self.lambda.emit_span(&Span::combine(&fun.span, &arg.span));
+        self.code_buf.mark_span(&full_span);
         if in_tail {
-            self.lambda.emit(Opcode::TailCall);
-            self.lambda
-                .emit_bytes(&mut split_number(self.scope.locals.len()));
+            let locals = self.locals_u16()?;
+            if argc == 1 {
+                self.code_buf.push(IrOp::TailCall(locals));
+            } else {
+                self.code_buf.push(IrOp::TailCallN(argc as u8, locals));
+            }
+        } else if argc == 1 {
+            self.code_buf.push(IrOp::Call);
         } else {
-            self.lambda.emit(Opcode::Call);
+            self.code_buf.push(IrOp::CallN(argc as u8));
         }
         Ok(())
     }
@@ -1261,48 +1252,45 @@ impl Compiler {
         if op == BinOp::SmartMatch {
             self.walk(left)?;
             self.walk(right)?;
-            self.lambda.emit_span(&span);
-            self.lambda.emit(Opcode::Tuple);
-            self.lambda.emit_bytes(&mut split_number(2));
-            let idx = self.intern_const(Data::Builtin(Builtin::SmartMatch));
-            self.lambda.emit(Opcode::Con);
-            self.lambda.emit_bytes(&mut split_number(idx));
+            self.code_buf.mark_span(&span);
+            self.code_buf.push(IrOp::Tuple(2));
+            let idx = self.intern_const(Data::Builtin(Builtin::SmartMatch))?;
+            self.code_buf.push(IrOp::Con(idx));
             if in_tail {
-                self.lambda.emit(Opcode::TailCall);
-                self.lambda
-                    .emit_bytes(&mut split_number(self.scope.locals.len()));
+                let locals = self.locals_u16()?;
+                self.code_buf.push(IrOp::TailCall(locals));
             } else {
-                self.lambda.emit(Opcode::Call);
+                self.code_buf.push(IrOp::Call);
             }
             return Ok(());
         }
         self.walk(left)?;
         self.walk(right)?;
-        self.lambda.emit_span(&span);
-        let opcode = match op {
-            BinOp::Add => Opcode::Add,
-            BinOp::Sub => Opcode::Sub,
-            BinOp::Mul => Opcode::Mul,
-            BinOp::Div => Opcode::Div,
-            BinOp::Rem => Opcode::Rem,
-            BinOp::Pow => Opcode::Pow,
-            BinOp::Equal => Opcode::Equal,
-            BinOp::NotEqual => Opcode::NotEqual,
-            BinOp::Less => Opcode::Less,
-            BinOp::Greater => Opcode::Greater,
-            BinOp::LessEqual => Opcode::LessEqual,
-            BinOp::GreaterEqual => Opcode::GreaterEqual,
+        self.code_buf.mark_span(&span);
+        let ir = match op {
+            BinOp::Add => IrOp::Add,
+            BinOp::Sub => IrOp::Sub,
+            BinOp::Mul => IrOp::Mul,
+            BinOp::Div => IrOp::Div,
+            BinOp::Rem => IrOp::Rem,
+            BinOp::Pow => IrOp::Pow,
+            BinOp::Equal => IrOp::Equal,
+            BinOp::NotEqual => IrOp::NotEqual,
+            BinOp::Less => IrOp::Less,
+            BinOp::Greater => IrOp::Greater,
+            BinOp::LessEqual => IrOp::LessEqual,
+            BinOp::GreaterEqual => IrOp::GreaterEqual,
             BinOp::SmartMatch => unreachable!(),
         };
-        self.lambda.emit(opcode);
+        self.code_buf.push(ir);
         Ok(())
     }
 
     fn unary_op(&mut self, op: UnaryOp, expr: &Spanned<SST>) -> Result<(), Syntax> {
         self.walk(expr)?;
-        self.lambda.emit_span(&expr.span);
+        self.code_buf.mark_span(&expr.span);
         match op {
-            UnaryOp::Neg => self.lambda.emit(Opcode::Neg),
+            UnaryOp::Neg => self.code_buf.push(IrOp::Neg),
         }
         Ok(())
     }
@@ -1314,16 +1302,19 @@ impl Compiler {
         else_branch: &Spanned<SST>,
         in_tail: bool,
     ) -> Result<(), Syntax> {
+        let else_lbl = self.code_buf.new_label();
+        let end_lbl = self.code_buf.new_label();
+
         self.walk(cond)?;
-        self.lambda.emit_span(&cond.span);
-        let jump_to_else = self.lambda.emit_jump(Opcode::JumpIfFalse);
+        self.code_buf.mark_span(&cond.span);
+        self.code_buf.push(IrOp::JumpIfFalse(else_lbl));
 
         self.walk_expr(then_branch, in_tail)?;
-        let jump_to_end = self.lambda.emit_jump(Opcode::Jump);
+        self.code_buf.push(IrOp::Jump(end_lbl));
 
-        self.lambda.patch_jump(jump_to_else);
+        self.code_buf.bind_label(else_lbl);
         self.walk_expr(else_branch, in_tail)?;
-        self.lambda.patch_jump(jump_to_end);
+        self.code_buf.bind_label(end_lbl);
         Ok(())
     }
 }
@@ -1667,6 +1658,9 @@ fn collect_writes_and_defs<'a>(
         },
         SST::ScopedLambda(sl) => {
             count_pattern_writes(&sl.arg.item, write_counts);
+            for extra in &sl.extra_args {
+                count_pattern_writes(&extra.item, write_counts);
+            }
             collect_writes_and_defs(&sl.body, scope, false, write_counts, lambda_defs);
         }
         SST::ScopedModule(sm) => {

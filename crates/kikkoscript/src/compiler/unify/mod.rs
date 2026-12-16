@@ -141,6 +141,7 @@ pub(super) struct TrailMark {
     ty_vars_len: usize,
     row_vars_len: usize,
     decimal_lit_vars_len: usize,
+    field_access_sites_len: usize,
     wanted_top_len: usize,
     level: usize,
 }
@@ -264,6 +265,9 @@ pub struct Unifier {
     /// unconstrained fractionals default cleanly to `Rat` while float-constrained
     /// decimals lower to `Data::Float`.
     decimal_lit_vars: Vec<((usize, usize, usize), TyVarId)>,
+    /// Tracks non-module `Base::Field(rec, field)` sites so closed/nominal
+    /// records with `<= SMALL_RECORD_LIMIT` fields can emit guarded `FieldAt`.
+    field_access_sites: Vec<((usize, usize, usize), Ty, String)>,
     /// Tracks boundary contracts attached to `mut` bindings so later `x := ...`
     /// mutations enforce the same contract as the initial declaration.
     mut_sym_contracts: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
@@ -376,6 +380,7 @@ impl Unifier {
             module_traits: HashMap::new(),
             nested_module_traits: HashMap::new(),
             decimal_lit_vars: Vec::new(),
+            field_access_sites: Vec::new(),
             mut_sym_contracts: HashMap::new(),
             intersection_arm_ctx: None,
             pending_inter_arm_spans: None,
@@ -600,6 +605,7 @@ impl Unifier {
             }
         }
         let float_spans = unifier.collect_decimal_float_spans();
+        unifier.trait_plan.field_slots = unifier.collect_field_slots();
         let resolved_eff = unifier.resolve_effect_row(&root_eff);
         let (effects, _) = resolved_eff.flatten();
 
@@ -647,6 +653,7 @@ impl Unifier {
         // starts with a full step budget and clean span set.
         unifier.unify_steps = 0;
         unifier.decimal_lit_vars.clear();
+        unifier.field_access_sites.clear();
         unifier.in_root_block = true;
         Ok((unifier, root_eff))
     }
@@ -1727,6 +1734,7 @@ impl Unifier {
             ty_vars_len: self.ty_vars.len(),
             row_vars_len: self.row_vars.len(),
             decimal_lit_vars_len: self.decimal_lit_vars.len(),
+            field_access_sites_len: self.field_access_sites.len(),
             wanted_top_len: self.wanted_stack.last().map_or(0, Vec::len),
             level: self.level,
         }
@@ -1756,6 +1764,7 @@ impl Unifier {
         self.ty_vars.truncate(mark.ty_vars_len);
         self.row_vars.truncate(mark.row_vars_len);
         self.decimal_lit_vars.truncate(mark.decimal_lit_vars_len);
+        self.field_access_sites.truncate(mark.field_access_sites_len);
         if let Some(top) = self.wanted_stack.last_mut() {
             top.truncate(mark.wanted_top_len);
         }
@@ -1794,6 +1803,69 @@ impl Unifier {
             }
         }
         out
+    }
+
+    /// Resolves statically closed/nominal record field accesses to exact
+    /// alphabetical `RecordData::Small` slot indices (`<= SMALL_RECORD_LIMIT`),
+    /// failing closed (omitting the span) on open rows, unions, intersections,
+    /// large records, or conflicting duplicate span keys.
+    fn collect_field_slots(&self) -> HashMap<(usize, usize, usize), u16> {
+        let mut out: HashMap<(usize, usize, usize), u16> = HashMap::new();
+        let mut conflicts: HashSet<(usize, usize, usize)> = HashSet::new();
+        for (span_key, rec_ty, field_name) in &self.field_access_sites {
+            if conflicts.contains(span_key) {
+                continue;
+            }
+            match self.resolve_closed_record_field_slot(rec_ty, field_name) {
+                Some(slot) => {
+                    if let Some(&prev) = out.get(span_key) {
+                        if prev != slot {
+                            out.remove(span_key);
+                            conflicts.insert(*span_key);
+                        }
+                    } else {
+                        out.insert(*span_key, slot);
+                    }
+                }
+                None => {
+                    if out.remove(span_key).is_some() {
+                        conflicts.insert(*span_key);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_closed_record_field_slot(&self, rec_ty: &Ty, field_name: &str) -> Option<u16> {
+        use crate::common::data::SMALL_RECORD_LIMIT;
+        match self.prune_ty(rec_ty) {
+            Ty::Record(row) => {
+                let (fields, tail) = self.flatten_field_row(&row);
+                if tail.is_some() || fields.len() > SMALL_RECORD_LIMIT {
+                    return None;
+                }
+                let pos = fields.keys().position(|k| k == field_name)?;
+                u16::try_from(pos).ok()
+            }
+            Ty::Named(name, _) => {
+                let TypeDef::Record(rdef) = self.type_defs.get(&name)? else {
+                    return None;
+                };
+                if rdef.fields.len() > SMALL_RECORD_LIMIT {
+                    return None;
+                }
+                let mut names: Vec<&str> = rdef.fields.iter().map(|(k, _)| k.as_str()).collect();
+                names.sort_unstable();
+                names.dedup();
+                if names.len() > SMALL_RECORD_LIMIT {
+                    return None;
+                }
+                let pos = names.iter().position(|&k| k == field_name)?;
+                u16::try_from(pos).ok()
+            }
+            _ => None,
+        }
     }
 
     fn generalize_checked(

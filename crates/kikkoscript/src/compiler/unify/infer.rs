@@ -582,6 +582,8 @@ impl Unifier {
             tail: Box::new(tail),
         });
         self.unify(&rec_ty, &expected, span)?;
+        self.field_access_sites
+            .push((span.key(), rec_ty, field.to_string()));
         if let Some(ref mut st) = self.side_table {
             st.field_resolutions.insert(
                 span.key(),

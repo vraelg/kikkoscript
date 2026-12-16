@@ -316,11 +316,11 @@ impl PartialOrd for HostFnHandle {
 
 /// Maximum number of fields stored in a cache-friendly flat sorted array inside
 /// [`RecordData::Small`] before automatically promoting to a [`BTreeMap`].
-pub const SMALL_RECORD_LIMIT: usize = 8;
+pub const SMALL_RECORD_LIMIT: usize = 16;
 
 /// Copy-on-write storage backing [`Data::Record`].
 ///
-/// Small records (`<= 8` fields, the overwhelming majority of KikkoScript
+/// Small records (`<= 16` fields, the overwhelming majority of KikkoScript
 /// records, config entries, and condition payloads) live in a single flat
 /// sorted `Vec<(String, Data)>` with zero B-tree node allocations; wider
 /// records promote transparently to a [`BTreeMap`] while preserving identical
@@ -393,6 +393,21 @@ impl RecordData {
                 .map(|i| &v[i].1),
             RecordData::Large(m) => m.get(key),
         }
+    }
+
+    /// Guarded O(1) slot lookup used by `Opcode::FieldAt` and `Opcode::LoadFieldAt`.
+    /// Checks `Small[slot].0 == expected_key` first, falling back transparently
+    /// to `self.get(expected_key)` on slot mismatch or `RecordData::Large`.
+    #[inline]
+    pub fn get_at_guarded(&self, slot: usize, expected_key: &str) -> Option<&Data> {
+        if let RecordData::Small(v) = self {
+            if let Some((k, val)) = v.get(slot) {
+                if k.as_bytes() == expected_key.as_bytes() {
+                    return Some(val);
+                }
+            }
+        }
+        self.get(expected_key)
     }
 
     /// Returns whether `key` is present in this record.
@@ -1544,6 +1559,7 @@ pub fn drain_drop_stack(mut stack: Vec<Data>) {
                 }
             }
             Data::Closure(c) => {
+                stack.extend(core::mem::take(&mut c.partial_args));
                 for up in core::mem::take(&mut c.captures) {
                     if let crate::closure::Upvalue::Strong(cell) = up {
                         if Arc::strong_count(&cell) == 1 {
@@ -2303,7 +2319,34 @@ impl Data {
                                 a.cmp(b)
                             }
                         }
-                        (Data::Closure(a), Data::Closure(b)) => a.cmp(b),
+                        (Data::Closure(a), Data::Closure(b)) => {
+                            let pa = core::ptr::from_ref(a.as_ref()) as usize;
+                            let pb = core::ptr::from_ref(b.as_ref()) as usize;
+                            if pa == pb || already_proved_equal(visits, 8, pa, pb, 0) {
+                                Ordering::Equal
+                            } else {
+                                let lam_ord = if Arc::ptr_eq(&a.lambda, &b.lambda) {
+                                    Ordering::Equal
+                                } else {
+                                    a.lambda.cmp(&b.lambda)
+                                };
+                                let head_ord = lam_ord.then_with(|| a.captures.cmp(&b.captures));
+                                if head_ord != Ordering::Equal {
+                                    head_ord
+                                } else {
+                                    stack.push(CmpTask::Usize(
+                                        a.partial_args.len(),
+                                        b.partial_args.len(),
+                                    ));
+                                    for (xa, xb) in
+                                        a.partial_args.iter().zip(b.partial_args.iter()).rev()
+                                    {
+                                        stack.push(CmpTask::Data(xa, xb));
+                                    }
+                                    Ordering::Equal
+                                }
+                            }
+                        }
                         (Data::Continuation(a), Data::Continuation(b))
                         | (Data::RestartInvoker(a), Data::RestartInvoker(b))
                         | (Data::Decliner(a), Data::Decliner(b)) => a.cmp(b),
@@ -2547,13 +2590,13 @@ mod tests {
         let mut expected = BTreeMap::new();
         expected.insert("a".into(), Data::Integer(1));
         expected.insert("b".into(), Data::Integer(2));
-        for i in 0..10 {
+        for i in 0..16 {
             let k = format!("k{:02}", i);
             rec.insert(k.clone(), Data::Integer(i));
             expected.insert(k, Data::Integer(i));
         }
         assert!(matches!(rec, RecordData::Large(_)));
-        assert_eq!(rec.len(), 12);
+        assert_eq!(rec.len(), 18);
         let keys: Vec<String> = rec.keys().cloned().collect();
         let expected_keys: Vec<String> = expected.keys().cloned().collect();
         assert_eq!(keys, expected_keys);

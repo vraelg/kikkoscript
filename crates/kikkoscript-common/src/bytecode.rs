@@ -1,16 +1,16 @@
 //! Deterministic, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`,
-//! zero-dependency binary bytecode codec (`.kkb` v1) for verified KikkoScript
+//! zero-dependency binary bytecode codec (`.kkb` v2) for verified KikkoScript
 //! [`Lambda`] chunks.
 //!
-//! ## Wire Format (`.kkb` v1, big-endian)
+//! ## Wire Format (`.kkb` v2, big-endian container + fixed-width LE instruction stream)
 //! - `0..4`: magic bytes `b"KKB\0"`
-//! - `4..8`: format version `u32` (`1`)
+//! - `4..8`: format version `u32` (`2`)
 //! - `8..12`: reserved flags `u32` (`0`; non-zero rejected)
 //! - `12..16`: payload length `u32` (`<= MAX_BYTECODE_BYTES`)
 //! - `16..16+payload_len`: deterministic big-endian payload:
 //!   - `expected_globals: Vec<String>` (host lexical globals fingerprint)
 //!   - interned `sources: Vec<(path, contents)>` table (user-provenance only)
-//!   - root [`Lambda`] tree (code, captures, spans, constants)
+//!   - root [`Lambda`] tree (decls, arity, fixed-width LE code, captures, spans, constants)
 //! - final 32 bytes: FIPS 180-4 SHA-256 digest over `header || payload`
 //!
 //! ## Security Guarantees
@@ -47,7 +47,7 @@ use crate::{
 /// 4-byte `.kkb` magic prefix.
 pub const BYTECODE_MAGIC: [u8; 4] = *b"KKB\0";
 /// Current `.kkb` wire format version.
-pub const BYTECODE_VERSION: u32 = 1;
+pub const BYTECODE_VERSION: u32 = 2;
 const HEADER_LEN: usize = 16;
 const SHA256_LEN: usize = 32;
 
@@ -56,10 +56,10 @@ pub const MAX_BYTECODE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 const MAX_SOURCES: usize = 4_096;
 const MAX_GLOBALS: usize = 4_096;
-const MAX_CONSTANTS: usize = 65_536;
-const MAX_CAPTURES: usize = 65_536;
+const MAX_CONSTANTS: usize = u16::MAX as usize;
+const MAX_CAPTURES: usize = u16::MAX as usize;
 const MAX_SPANS: usize = 262_144;
-const MAX_COLLECTION_ELEMS: usize = 65_536;
+const MAX_COLLECTION_ELEMS: usize = u16::MAX as usize;
 const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CODE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREALLOC: usize = 1_024;
@@ -363,6 +363,10 @@ fn collect_sources_data(
     }
 }
 
+fn write_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
 fn write_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
@@ -423,6 +427,7 @@ fn encode_lambda_body(
     }
 
     write_u32(out, lambda.decls as u32);
+    write_u16(out, lambda.arity);
     write_u32(out, lambda.code.len() as u32);
     out.extend_from_slice(&lambda.code);
 
@@ -665,6 +670,11 @@ impl<'a> Cursor<'a> {
         Ok(self.read_bytes(1)?[0])
     }
 
+    fn read_u16(&mut self) -> Result<u16, String> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
     fn read_u32(&mut self) -> Result<u32, String> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
@@ -722,6 +732,7 @@ fn decode_lambda_body(
         return Err("Bytecode lambda nesting depth exceeds maximum".to_string());
     }
     let decls = cur.read_u32()? as usize;
+    let arity = cur.read_u16()?;
     let code_len = cur.read_u32()? as usize;
     if code_len > MAX_CODE_BYTES {
         return Err(format!(
@@ -791,6 +802,7 @@ fn decode_lambda_body(
 
     Ok(Lambda {
         decls,
+        arity,
         code,
         spans,
         constants,
@@ -976,23 +988,23 @@ fn decode_data(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{effect::OS_ARGS_EFFECT_ID, number::split_number, opcode::Opcode};
+    use crate::{effect::OS_ARGS_EFFECT_ID, opcode::Opcode};
 
     fn sample_verified_lambda() -> Lambda {
         let src = Source::named("x = 42\nx", "sample.kk");
-        let mut child = Lambda::empty();
+        let mut child = Lambda::with_arity(1);
         child.decls = 1;
         child.captures = alloc::vec![Captured::Local(0)];
         child.constants.push(Data::Integer(7));
         child.emit(Opcode::Save);
-        child.emit_bytes(&mut split_number(0));
+        child.emit_u16(0);
         child.emit(Opcode::Load);
-        child.emit_bytes(&mut split_number(0));
+        child.emit_u16(0);
         child.emit(Opcode::LoadCap);
-        child.emit_bytes(&mut split_number(0));
+        child.emit_u16(0);
         child.emit(Opcode::Add);
         child.emit(Opcode::Return);
-        child.emit_bytes(&mut split_number(1));
+        child.emit_u16(1);
         child.spans.push((0, Span::new(&src, 0, 6)));
 
         let mut root = Lambda::empty();
@@ -1029,14 +1041,14 @@ mod tests {
         root.constants.push(Data::Lambda(Arc::new(child)));
 
         root.emit(Opcode::Con);
-        root.emit_bytes(&mut split_number(2));
+        root.emit_u16(2);
         root.emit(Opcode::Save);
-        root.emit_bytes(&mut split_number(0));
+        root.emit_u16(0);
         root.emit(Opcode::Closure);
-        root.emit_bytes(&mut split_number(20));
+        root.emit_u16(20);
         root.emit(Opcode::Del);
         root.emit(Opcode::Load);
-        root.emit_bytes(&mut split_number(0));
+        root.emit_u16(0);
         root.spans.push((0, Span::new(&src, 0, 6)));
         root
     }
@@ -1054,6 +1066,13 @@ mod tests {
             decode_host_bytecode(&bytes_a).expect("decode_host_bytecode");
         assert_eq!(dec_globals, globals);
         assert_eq!(*decoded, lam);
+
+        // Reject legacy v1 version header cleanly even with valid SHA-256.
+        let mut v1_frame = bytes_a[..bytes_a.len() - SHA256_LEN].to_vec();
+        v1_frame[4..8].copy_from_slice(&1u32.to_be_bytes());
+        v1_frame.extend_from_slice(&Sha256::digest_bytes(&v1_frame));
+        let v1_err = decode_host_bytecode(&v1_frame).expect_err("v1 .kkb must be rejected");
+        assert!(v1_err.contains("Unsupported .kkb bytecode version 1"));
 
         // Flip 1 bit anywhere in header, payload, or digest -> SHA-256 must reject.
         for idx in [0, 4, 15, 20, bytes_a.len() / 2, bytes_a.len() - 1] {
@@ -1079,8 +1098,10 @@ mod tests {
         write_u32(&mut payload, 0); // 0 globals
         write_u32(&mut payload, 0); // 0 sources
         write_u32(&mut payload, 0); // decls
-        write_u32(&mut payload, 2); // code len
-        payload.extend_from_slice(&[Opcode::Con as u8, 0]);
+        write_u16(&mut payload, 0); // arity
+        write_u32(&mut payload, 3); // code len
+        payload.push(Opcode::Con as u8);
+        payload.extend_from_slice(&0u16.to_le_bytes());
         write_u32(&mut payload, 0); // captures
         write_u32(&mut payload, 0); // spans
         write_u32(&mut payload, 1); // 1 constant
@@ -1104,6 +1125,7 @@ mod tests {
         write_u32(&mut bomb, 0);
         write_u32(&mut bomb, 0);
         write_u32(&mut bomb, 0);
+        write_u16(&mut bomb, 0);
         write_u32(&mut bomb, 0);
         write_u32(&mut bomb, 0);
         write_u32(&mut bomb, 0);

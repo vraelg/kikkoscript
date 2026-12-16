@@ -5,7 +5,6 @@ use crate::{
         closure::Closure,
         data::{ContinuationHandle, Data},
         effect::{Effect, EffectId, CONDITION_EFFECT_ID},
-        number::build_number,
         opcode::Opcode,
         sync::lock_unpoisoned,
     },
@@ -171,7 +170,9 @@ impl Fiber {
                         effect.add_restarts(names);
                     }
                 }
-                PromptKind::Handler { declined: true, .. } | PromptKind::Cleanup { .. } => {}
+                PromptKind::Handler { declined: true, .. }
+                | PromptKind::Cleanup { .. }
+                | PromptKind::OverApply { .. } => {}
                 PromptKind::Handler {
                     declined: false, ..
                 } => {
@@ -487,30 +488,16 @@ impl Fiber {
         if !self.can_tail_reuse_current_frame() {
             return None;
         }
-        let code = &self.closure.lambda.code;
+        let lambda = &self.closure.lambda;
         let mut pc = self.ip;
         for _ in 0..64 {
-            if pc >= code.len() {
-                return None;
-            }
-            match Opcode::from_byte_safe(code[pc])? {
+            let (opcode, _) = lambda.decode_instr_at(pc)?;
+            match opcode {
                 Opcode::Return => {
-                    if pc + 1 >= code.len() {
-                        return None;
-                    }
-                    let (locals, _) = build_number(&code[pc + 1..]);
-                    return Some(locals);
+                    return Some(lambda.read_u16_at(pc + 1)? as usize);
                 }
                 Opcode::Jump => {
-                    if pc + 5 > code.len() {
-                        return None;
-                    }
-                    pc = u32::from_le_bytes([
-                        code[pc + 1],
-                        code[pc + 2],
-                        code[pc + 3],
-                        code[pc + 4],
-                    ]) as usize;
+                    pc = lambda.read_u32_at(pc + 1)? as usize;
                 }
                 _ => return None,
             }
@@ -518,16 +505,18 @@ impl Fiber {
         None
     }
 
-    /// Transitions this fiber into calling `fun(arg)`, reusing the current
-    /// frame when `tail_locals` is `Some(locals)`. Expects `self.ip` to already
-    /// point past the invoking opcode.
+    /// Transitions this fiber into calling a unary `fun(arg)` (e.g. handler /
+    /// restart / defer thunks), reusing the current frame when `tail_locals`
+    /// is `Some(locals)`. Expects `self.ip` to already point past the invoking
+    /// opcode.
     #[inline]
     pub(super) fn enter_closure(
         &mut self,
-        fun: Closure,
+        mut fun: Closure,
         arg: Data,
         tail_locals: Option<usize>,
     ) -> Result<(), Trace> {
+        let partial = mem::take(&mut fun.partial_args);
         if let Some(locals) = tail_locals {
             self.stack.discard(locals);
             self.closure = fun;
@@ -551,31 +540,114 @@ impl Fiber {
             });
         }
 
-        // set up the stack for the function call
+        // Set up frame locals and push arguments so `arg_0` is on top of stack.
         self.stack.declare(self.closure.lambda.decls);
         self.stack.push_data(arg);
+        for p in partial.into_iter().rev() {
+            self.stack.push_data(p);
+        }
         Ok(())
     }
 
-    /// Non-tail call (`Opcode::Call`).
+    /// Transitions this fiber into calling a multi-argument `fun` with
+    /// `incoming` arguments (in call order `[arg_0, ..., arg_{k-1}]`) appended
+    /// after `fun.partial_args`. Always clears `fun.partial_args` on entry so
+    /// `self.closure` inside the frame represents the un-applied function.
+    fn enter_closure_n(
+        &mut self,
+        mut fun: Closure,
+        incoming_inline: &mut [Data; 8],
+        incoming_overflow: Vec<Data>,
+        incoming_len: usize,
+        tail_locals: Option<usize>,
+    ) -> Result<(), Trace> {
+        let partial = mem::take(&mut fun.partial_args);
+        if let Some(locals) = tail_locals {
+            self.stack.discard(locals);
+            self.closure = fun;
+            self.ip = 0;
+        } else {
+            if self.stack.frame_depth() >= self.max_frames {
+                return Err(Trace::error(
+                    "StackOverflow",
+                    &format!(
+                        "Maximum call stack depth ({}) exceeded",
+                        self.max_frames
+                    ),
+                    vec![self.current_span()],
+                ));
+            }
+            let old_closure = mem::replace(&mut self.closure, fun);
+            let old_ip = mem::replace(&mut self.ip, 0);
+            self.stack.push_frame(Suspend {
+                ip: old_ip,
+                closure: old_closure,
+            });
+        }
+
+        self.stack.declare(self.closure.lambda.decls);
+        // Push incoming args in reverse, then partial args in reverse so
+        // `arg_0` (first parameter) sits on top of the stack for the prologue.
+        if incoming_len <= 8 {
+            for slot in incoming_inline.iter_mut().take(incoming_len).rev() {
+                self.stack.push_data(mem::replace(slot, Data::Unit));
+            }
+        } else {
+            for arg in incoming_overflow.into_iter().rev() {
+                self.stack.push_data(arg);
+            }
+        }
+        for p in partial.into_iter().rev() {
+            self.stack.push_data(p);
+        }
+        Ok(())
+    }
+
+    /// Non-tail unary call (`Opcode::Call`).
     #[inline]
     pub(super) fn call(&mut self) -> Result<Tick, Trace> {
-        self.call_impl(None)
+        let callee = self.stack.pop_data();
+        self.call_callee_n(callee, 1, None, 1)
     }
 
-    /// Static tail-position call (`Opcode::TailCall <locals>`).
+    /// Static tail-position unary call (`Opcode::TailCall <locals: u16>`).
     #[inline]
     pub(super) fn tail_call(&mut self) -> Result<Tick, Trace> {
-        let locals = self.next_number();
-        self.call_impl(Some(locals))
+        let locals = self.read_u16(self.ip + 1)? as usize;
+        let callee = self.stack.pop_data();
+        self.call_callee_n(callee, 1, Some(locals), 3)
     }
 
-    /// Direct non-tail self-recursive call (`Opcode::CallSelf`): avoids
+    /// Non-tail multi-argument call (`Opcode::CallN <argc: u8>`).
+    #[inline]
+    pub(super) fn call_n(&mut self) -> Result<Tick, Trace> {
+        let argc = self.read_u8(self.ip + 1)?;
+        if argc == 0 {
+            return Err(self.bytecode_err("CallN argc must be >= 1"));
+        }
+        let callee = self.stack.pop_data();
+        self.call_callee_n(callee, argc, None, 2)
+    }
+
+    /// Static tail-position multi-argument call
+    /// (`Opcode::TailCallN <argc: u8> <locals: u16>`).
+    #[inline]
+    pub(super) fn tail_call_n(&mut self) -> Result<Tick, Trace> {
+        let argc = self.read_u8(self.ip + 1)?;
+        if argc == 0 {
+            return Err(self.bytecode_err("TailCallN argc must be >= 1"));
+        }
+        let locals = self.read_u16(self.ip + 2)? as usize;
+        let callee = self.stack.pop_data();
+        self.call_callee_n(callee, argc, Some(locals), 4)
+    }
+
+    /// Direct non-tail unary self-recursive call (`Opcode::CallSelf`): avoids
     /// `LoadSelf` + `Box<Closure>` allocation completely.
     #[inline]
     pub(super) fn call_self(&mut self) -> Result<Tick, Trace> {
         let arg = self.stack.pop_data();
-        self.next();
+        self.ip += 1;
         if self.stack.frame_depth() >= self.max_frames {
             return Err(Trace::error(
                 "StackOverflow",
@@ -597,12 +669,12 @@ impl Fiber {
         Ok(Tick::Continue)
     }
 
-    /// Direct tail-position self-recursive call (`Opcode::TailCallSelf <locals>`):
+    /// Direct tail-position unary self-recursive call (`Opcode::TailCallSelf <locals: u16>`):
     /// reuses both the active frame and `self.closure` in place with zero
     /// cloning or allocation when no `defer` or prompt is anchored on the frame.
     #[inline]
     pub(super) fn tail_call_self(&mut self) -> Result<Tick, Trace> {
-        let locals = self.next_number();
+        let locals = self.read_u16(self.ip + 1)? as usize;
         let arg = self.stack.pop_data();
         if self.can_tail_reuse_current_frame() {
             self.stack.discard(locals);
@@ -611,39 +683,236 @@ impl Fiber {
             self.stack.push_data(arg);
             return Ok(Tick::Continue);
         }
-        self.next();
+        self.ip += 3;
         let fun = self.closure.clone();
         self.enter_closure(fun, arg, None)?;
         Ok(Tick::Continue)
     }
 
-    /// Call a function, label constructor, algebraic effect, or delimited
-    /// continuation on the top of the stack, passing the next value as an
-    /// argument.
-    fn call_impl(&mut self, static_tail_locals: Option<usize>) -> Result<Tick, Trace> {
-        // get the callable and argument
-        let callee = self.stack.pop_data();
-        let arg = self.stack.pop_data();
-        self.call_callee_arg(callee, arg, static_tail_locals)
+    /// Direct non-tail multi-argument self-recursive call
+    /// (`Opcode::CallSelfN <argc: u8>`).
+    #[inline]
+    pub(super) fn call_self_n(&mut self) -> Result<Tick, Trace> {
+        let argc = self.read_u8(self.ip + 1)? as usize;
+        if argc == 0 || argc != self.closure.lambda.arity as usize {
+            return Err(self.bytecode_err("CallSelfN argc does not match active lambda arity"));
+        }
+        let (mut inline, overflow) = self.pop_small_args(argc);
+        self.ip += 2;
+        if self.stack.frame_depth() >= self.max_frames {
+            return Err(Trace::error(
+                "StackOverflow",
+                &format!(
+                    "Maximum call stack depth ({}) exceeded",
+                    self.max_frames
+                ),
+                vec![self.current_span()],
+            ));
+        }
+        let suspend = Suspend {
+            ip: self.ip,
+            closure: self.closure.clone(),
+        };
+        self.stack.push_frame(suspend);
+        self.ip = 0;
+        self.stack.declare(self.closure.lambda.decls);
+        self.push_small_args_rev(&mut inline, overflow, argc);
+        Ok(Tick::Continue)
     }
 
-    fn call_callee_arg(
-        &mut self,
-        callee: Data,
-        arg: Data,
-        static_tail_locals: Option<usize>,
-    ) -> Result<Tick, Trace> {
-        let fun = match callee {
-            Data::Closure(c) => *c,
-            Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
-            Data::Label(lbl) if lbl.1 == Data::Unit => {
-                // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
-                self.stack.push_data(Data::label(lbl.into_parts().0, arg));
-                self.next();
-                return Ok(Tick::Continue);
+    /// Direct tail-position multi-argument self-recursive call
+    /// (`Opcode::TailCallSelfN <argc: u8> <locals: u16>`): reuses active frame
+    /// and `self.closure` in place with zero cloning or heap allocation.
+    #[inline]
+    pub(super) fn tail_call_self_n(&mut self) -> Result<Tick, Trace> {
+        let argc = self.read_u8(self.ip + 1)? as usize;
+        if argc == 0 || argc != self.closure.lambda.arity as usize {
+            return Err(self.bytecode_err("TailCallSelfN argc does not match active lambda arity"));
+        }
+        let locals = self.read_u16(self.ip + 2)? as usize;
+        let (mut inline, overflow) = self.pop_small_args(argc);
+        if self.can_tail_reuse_current_frame() {
+            self.stack.discard(locals);
+            self.ip = 0;
+            self.stack.declare(self.closure.lambda.decls);
+            self.push_small_args_rev(&mut inline, overflow, argc);
+            return Ok(Tick::Continue);
+        }
+        self.ip += 4;
+        let fun = self.closure.clone();
+        self.enter_closure_n(fun, &mut inline, overflow, argc, None)?;
+        Ok(Tick::Continue)
+    }
+
+    #[inline]
+    fn pop_small_args(&mut self, count: usize) -> ([Data; 8], Vec<Data>) {
+        let mut inline = [
+            Data::Unit,
+            Data::Unit,
+            Data::Unit,
+            Data::Unit,
+            Data::Unit,
+            Data::Unit,
+            Data::Unit,
+            Data::Unit,
+        ];
+        if count <= 8 {
+            for slot in inline.iter_mut().take(count) {
+                *slot = self.stack.pop_data();
             }
-            Data::Builtin(builtin) => {
-                if builtin == crate::common::data::Builtin::SmartMatch {
+            (inline, Vec::new())
+        } else {
+            let mut overflow = Vec::with_capacity(count);
+            for _ in 0..count {
+                overflow.push(self.stack.pop_data());
+            }
+            (inline, overflow)
+        }
+    }
+
+    #[inline]
+    fn push_small_args_rev(
+        &mut self,
+        inline: &mut [Data; 8],
+        overflow: Vec<Data>,
+        count: usize,
+    ) {
+        if count <= 8 {
+            for slot in inline.iter_mut().take(count).rev() {
+                self.stack.push_data(mem::replace(slot, Data::Unit));
+            }
+        } else {
+            for arg in overflow.into_iter().rev() {
+                self.stack.push_data(arg);
+            }
+        }
+    }
+
+    /// Delivers a resumed value (`resume` or host `resume_signal`) into the
+    /// active frame, immediately dispatching any pending `PromptKind::OverApply`
+    /// anchored at the current frame.
+    pub(super) fn deliver_resume_value(&mut self, val: Data) -> Result<Tick, Trace> {
+        let cur_frame = self.stack.frame_depth() - 1;
+        if self.prompts.last().is_some_and(|p| {
+            p.base_frame == cur_frame && matches!(p.kind, PromptKind::OverApply { .. })
+        }) {
+            let prompt = self.prompts.pop().unwrap();
+            let PromptKind::OverApply {
+                remaining_argc,
+                tail_locals,
+            } = prompt.kind
+            else {
+                unreachable!()
+            };
+            return self.call_callee_n(val, remaining_argc, tail_locals, 0);
+        }
+        self.stack.push_data(val);
+        Ok(Tick::Continue)
+    }
+
+    /// Unified iterative multi-argument call dispatcher handling saturated,
+    /// partially applied, and over-applied calls across closures, builtins,
+    /// host functions, effects, continuations, restarts, labels, keywords,
+    /// sets, and regex predicates with zero Rust recursion.
+    fn call_callee_n(
+        &mut self,
+        mut callee: Data,
+        mut argc: u8,
+        static_tail_locals: Option<usize>,
+        mut ip_advance: usize,
+    ) -> Result<Tick, Trace> {
+        loop {
+            let n = argc as usize;
+            match callee {
+                Data::Closure(_) | Data::Lambda(_) => {
+                    let mut fun = match callee {
+                        Data::Closure(c) => *c,
+                        Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
+                        other => {
+                            return Err(Trace::error(
+                                "Call",
+                                &format!(
+                                    "The data '{}' is not a function and can not be called",
+                                    other.format_preview(256)
+                                ),
+                                vec![self.current_span()],
+                            ))
+                        }
+                    };
+                    let arity = fun.lambda.arity as usize;
+                    if arity == 0 || fun.partial_args.len() >= arity {
+                        return Err(self.bytecode_err("Invalid closure arity or partial_args count"));
+                    }
+                    let need = arity - fun.partial_args.len();
+                    if n == need {
+                        if n == 1 {
+                            let arg = self.stack.pop_data();
+                            self.ip += ip_advance;
+                            let tail_locals =
+                                static_tail_locals.filter(|_| self.can_tail_reuse_current_frame());
+                            self.enter_closure(fun, arg, tail_locals)?;
+                            return Ok(Tick::Continue);
+                        }
+                        let (mut inline, overflow) = self.pop_small_args(n);
+                        self.ip += ip_advance;
+                        let tail_locals =
+                            static_tail_locals.filter(|_| self.can_tail_reuse_current_frame());
+                        self.enter_closure_n(fun, &mut inline, overflow, n, tail_locals)?;
+                        return Ok(Tick::Continue);
+                    } else if n < need {
+                        self.charge_bytes(
+                            core::mem::size_of::<Closure>()
+                                .saturating_add(n.saturating_mul(core::mem::size_of::<Data>())),
+                        )?;
+                        fun.partial_args.reserve(n);
+                        for _ in 0..n {
+                            fun.partial_args.push(self.stack.pop_data());
+                        }
+                        self.stack.push_data(Data::Closure(Box::new(fun)));
+                        self.ip += ip_advance;
+                        return Ok(Tick::Continue);
+                    } else {
+                        // Over-application (`n > need`): leave `n - need`
+                        // trailing args on the caller stack and install an
+                        // `OverApply` prompt at the caller's frame.
+                        let rem = (n - need) as u8;
+                        let (mut inline, overflow) = self.pop_small_args(need);
+                        self.ip += ip_advance;
+                        let cur_frame = self.stack.frame_depth() - 1;
+                        self.prompts.push(Prompt {
+                            base_frame: cur_frame,
+                            kind: PromptKind::OverApply {
+                                remaining_argc: rem,
+                                tail_locals: static_tail_locals,
+                            },
+                        });
+                        if need == 1 {
+                            let arg = mem::replace(&mut inline[0], Data::Unit);
+                            self.enter_closure(fun, arg, None)?;
+                        } else {
+                            self.enter_closure_n(fun, &mut inline, overflow, need, None)?;
+                        }
+                        return Ok(Tick::Continue);
+                    }
+                }
+                Data::Label(lbl) if lbl.1 == Data::Unit => {
+                    // First-class label constructor: `Some 7` constructs `Label("Some", 7)`.
+                    let arg = self.stack.pop_data();
+                    let res = Data::label(lbl.into_parts().0, arg);
+                    if n == 1 {
+                        self.stack.push_data(res);
+                        self.ip += ip_advance;
+                        return Ok(Tick::Continue);
+                    }
+                    self.ip += ip_advance;
+                    ip_advance = 0;
+                    callee = res;
+                    argc -= 1;
+                }
+                Data::Builtin(builtin)
+                    if builtin == crate::common::data::Builtin::SmartMatch =>
+                {
+                    let arg = self.stack.pop_data();
                     let (lhs, rhs) = match arg {
                         Data::Tuple(elems) if elems.len() == 2 => {
                             let mut elems = elems.into_vec();
@@ -668,22 +937,46 @@ impl Fiber {
                                 Data::String(s) => {
                                     let (_, init_budget) = self.take_op_step_budget(5_000_000);
                                     let mut budget = init_budget;
-                                    let max_out =
-                                        self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-                                    let res = rx.find_first_bounded(s.as_str(), &mut budget, max_out);
+                                    let max_out = self
+                                        .remaining_memory_budget()
+                                        .unwrap_or(64 * 1024 * 1024);
+                                    let res =
+                                        rx.find_first_bounded(s.as_str(), &mut budget, max_out);
                                     self.commit_op_step_budget(init_budget, budget);
                                     match res {
                                         Ok(opt) => opt.is_some(),
                                         Err(e) => {
                                             let span = self.current_span();
-                                            match super::builtins::regex_err_to_outcome(e, "~~", &span)? {
+                                            match super::builtins::regex_err_to_outcome(
+                                                e, "~~", &span,
+                                            )? {
                                                 super::builtins::BuiltinOutcome::Value(v) => {
-                                                    self.stack.push_data(v);
-                                                    self.next();
-                                                    return Ok(Tick::Continue);
+                                                    if n == 1 {
+                                                        self.stack.push_data(v);
+                                                        self.ip += ip_advance;
+                                                        return Ok(Tick::Continue);
+                                                    }
+                                                    self.ip += ip_advance;
+                                                    ip_advance = 0;
+                                                    callee = v;
+                                                    argc -= 1;
+                                                    continue;
                                                 }
-                                                super::builtins::BuiltinOutcome::Condition(cond) => {
-                                                    self.next();
+                                                super::builtins::BuiltinOutcome::Condition(
+                                                    cond,
+                                                ) => {
+                                                    self.ip += ip_advance;
+                                                    if n > 1 {
+                                                        let cur_frame =
+                                                            self.stack.frame_depth() - 1;
+                                                        self.prompts.push(Prompt {
+                                                            base_frame: cur_frame,
+                                                            kind: PromptKind::OverApply {
+                                                                remaining_argc: argc - 1,
+                                                                tail_locals: static_tail_locals,
+                                                            },
+                                                        });
+                                                    }
                                                     return Ok(Tick::Yield(cond));
                                                 }
                                             }
@@ -692,9 +985,16 @@ impl Fiber {
                                 }
                                 _ => false,
                             };
-                            self.stack.push_data(Data::Boolean(matched));
-                            self.next();
-                            return Ok(Tick::Continue);
+                            let res = Data::Boolean(matched);
+                            if n == 1 {
+                                self.stack.push_data(res);
+                                self.ip += ip_advance;
+                                return Ok(Tick::Continue);
+                            }
+                            self.ip += ip_advance;
+                            ip_advance = 0;
+                            callee = res;
+                            argc -= 1;
                         }
                         Data::Closure(_)
                         | Data::Lambda(_)
@@ -703,152 +1003,258 @@ impl Fiber {
                         | Data::PartialBuiltin(_)
                         | Data::Continuation(_)
                         | Data::Effect(_) => {
-                            return self.call_callee_arg(rhs, lhs, static_tail_locals);
+                            self.stack.push_data(lhs);
+                            callee = rhs;
                         }
                         Data::Set(set) => {
-                            let found = set.0.contains(&lhs);
-                            self.stack.push_data(Data::Boolean(found));
-                            self.next();
-                            return Ok(Tick::Continue);
+                            let res = Data::Boolean(set.0.contains(&lhs));
+                            if n == 1 {
+                                self.stack.push_data(res);
+                                self.ip += ip_advance;
+                                return Ok(Tick::Continue);
+                            }
+                            self.ip += ip_advance;
+                            ip_advance = 0;
+                            callee = res;
+                            argc -= 1;
                         }
                         Data::Map(map) => {
-                            let found = map.0.contains_key(&lhs);
-                            self.stack.push_data(Data::Boolean(found));
-                            self.next();
-                            return Ok(Tick::Continue);
+                            let res = Data::Boolean(map.0.contains_key(&lhs));
+                            if n == 1 {
+                                self.stack.push_data(res);
+                                self.ip += ip_advance;
+                                return Ok(Tick::Continue);
+                            }
+                            self.ip += ip_advance;
+                            ip_advance = 0;
+                            callee = res;
+                            argc -= 1;
                         }
                         other_rhs => {
-                            let eq = self.eq_bounded(&lhs, &other_rhs)?;
-                            self.stack.push_data(Data::Boolean(eq));
-                            self.next();
-                            return Ok(Tick::Continue);
+                            let res = Data::Boolean(self.eq_bounded(&lhs, &other_rhs)?);
+                            if n == 1 {
+                                self.stack.push_data(res);
+                                self.ip += ip_advance;
+                                return Ok(Tick::Continue);
+                            }
+                            self.ip += ip_advance;
+                            ip_advance = 0;
+                            callee = res;
+                            argc -= 1;
                         }
                     }
                 }
-                let arity = builtin.arity();
-                if arity > 1 {
-                    self.charge_bytes(core::mem::size_of::<Data>())?;
-                    let mut args = Vec::with_capacity(arity);
-                    args.push(arg);
-                    self.stack.push_data(Data::partial_builtin(builtin, args));
-                    self.next();
-                    return Ok(Tick::Continue);
-                }
-                match self.call_builtin_tick(builtin, arg)? {
-                    super::builtins::BuiltinOutcome::Value(res) => {
-                        self.stack.push_data(res);
-                        self.next();
+                Data::Builtin(builtin) => {
+                    let arity = builtin.arity();
+                    if n < arity {
+                        self.charge_bytes(n.saturating_mul(core::mem::size_of::<Data>()))?;
+                        let mut args = Vec::with_capacity(arity);
+                        for _ in 0..n {
+                            args.push(self.stack.pop_data());
+                        }
+                        self.stack.push_data(Data::partial_builtin(builtin, args));
+                        self.ip += ip_advance;
                         return Ok(Tick::Continue);
                     }
-                    super::builtins::BuiltinOutcome::Condition(cond) => {
-                        self.next();
-                        return Ok(Tick::Yield(cond));
+                    let call_arg = if arity == 1 {
+                        self.stack.pop_data()
+                    } else {
+                        let mut args = Vec::with_capacity(arity);
+                        for _ in 0..arity {
+                            args.push(self.stack.pop_data());
+                        }
+                        Data::tuple(args)
+                    };
+                    match self.call_builtin_tick(builtin, call_arg)? {
+                        super::builtins::BuiltinOutcome::Value(res) => {
+                            if n == arity {
+                                self.stack.push_data(res);
+                                self.ip += ip_advance;
+                                return Ok(Tick::Continue);
+                            }
+                            self.ip += ip_advance;
+                            ip_advance = 0;
+                            callee = res;
+                            argc = (n - arity) as u8;
+                        }
+                        super::builtins::BuiltinOutcome::Condition(cond) => {
+                            self.ip += ip_advance;
+                            if n > arity {
+                                let cur_frame = self.stack.frame_depth() - 1;
+                                self.prompts.push(Prompt {
+                                    base_frame: cur_frame,
+                                    kind: PromptKind::OverApply {
+                                        remaining_argc: (n - arity) as u8,
+                                        tail_locals: static_tail_locals,
+                                    },
+                                });
+                            }
+                            return Ok(Tick::Yield(cond));
+                        }
                     }
                 }
-            }
-            Data::PartialBuiltin(pb) => {
-                let (builtin, mut args, cloned) = pb.into_parts();
-                args.push(arg);
-                if args.len() < builtin.arity() {
-                    let charge_elems = if cloned { args.len() } else { 1 };
-                    self.charge_bytes(core::mem::size_of::<Data>() * charge_elems)?;
-                    self.stack.push_data(Data::partial_builtin(builtin, args));
-                    self.next();
-                    return Ok(Tick::Continue);
-                }
-                if builtin == crate::common::data::Builtin::InvokeRestart {
-                    let restart_arg = args.pop().unwrap();
-                    let tag_arg = args.pop().unwrap();
-                    let invoker = args.pop().unwrap();
-                    let restart_name = match tag_arg {
-                        Data::Keyword(k) => k.into_string(),
-                        other => {
+                Data::PartialBuiltin(pb) => {
+                    let (builtin, mut args, cloned) = pb.into_parts();
+                    let arity = builtin.arity();
+                    let need = arity.saturating_sub(args.len());
+                    if n < need {
+                        for _ in 0..n {
+                            args.push(self.stack.pop_data());
+                        }
+                        let charge_elems = if cloned { args.len() } else { n };
+                        self.charge_bytes(core::mem::size_of::<Data>() * charge_elems)?;
+                        self.stack.push_data(Data::partial_builtin(builtin, args));
+                        self.ip += ip_advance;
+                        return Ok(Tick::Continue);
+                    }
+                    for _ in 0..need {
+                        args.push(self.stack.pop_data());
+                    }
+                    if builtin == crate::common::data::Builtin::InvokeRestart {
+                        let restart_arg = args.pop().unwrap();
+                        let tag_arg = args.pop().unwrap();
+                        let invoker = args.pop().unwrap();
+                        let restart_name = match tag_arg {
+                            Data::Keyword(k) => k.into_string(),
+                            other => {
+                                return Err(Trace::error(
+                                    "Restart",
+                                    &format!(
+                                        "`restart` expects a `:keyword` restart name (e.g. `:use-value`, `:skip`), found '{}'",
+                                        other.format_preview(256)
+                                    ),
+                                    vec![self.current_span()],
+                                ))
+                            }
+                        };
+                        let Data::RestartInvoker(handle) = invoker else {
                             return Err(Trace::error(
                                 "Restart",
-                                &format!(
-                                    "`restart` expects a `:keyword` restart name (e.g. `:use-value`, `:skip`), found '{}'",
-                                    other.format_preview(256)
-                                ),
+                                "Internal `restart` missing restart invoker handle",
                                 vec![self.current_span()],
-                            ))
+                            ));
+                        };
+                        return self.invoke_restart_handle(
+                            handle,
+                            restart_name,
+                            restart_arg,
+                            ip_advance,
+                        );
+                    }
+                    if builtin == crate::common::data::Builtin::TryRestart {
+                        let fallback = args.pop().unwrap();
+                        let restart_arg = args.pop().unwrap();
+                        let tag_arg = args.pop().unwrap();
+                        let checker = args.pop().unwrap();
+                        let invoker = args.pop().unwrap();
+                        let restart_name = match tag_arg {
+                            Data::Keyword(k) => k.into_string(),
+                            other => {
+                                return Err(Trace::error(
+                                    "Restart",
+                                    &format!(
+                                        "`try-restart` expects a `:keyword` restart name (e.g. `:use-value`, `:skip`), found '{}'",
+                                        other.format_preview(256)
+                                    ),
+                                    vec![self.current_span()],
+                                ))
+                            }
+                        };
+                        let has_match = match checker {
+                            Data::RestartChecker(names) => names.iter().any(|n| n == &restart_name),
+                            _ => false,
+                        };
+                        if !has_match {
+                            if n == need {
+                                self.stack.push_data(fallback);
+                                self.ip += ip_advance;
+                                return Ok(Tick::Continue);
+                            }
+                            self.ip += ip_advance;
+                            ip_advance = 0;
+                            callee = fallback;
+                            argc = (n - need) as u8;
+                            continue;
                         }
-                    };
-                    let Data::RestartInvoker(handle) = invoker else {
-                        return Err(Trace::error(
-                            "Restart",
-                            "Internal `restart` missing restart invoker handle",
-                            vec![self.current_span()],
-                        ));
-                    };
-                    return self.invoke_restart_handle(handle, restart_name, restart_arg);
-                }
-                if builtin == crate::common::data::Builtin::TryRestart {
-                    let fallback = args.pop().unwrap();
-                    let restart_arg = args.pop().unwrap();
-                    let tag_arg = args.pop().unwrap();
-                    let checker = args.pop().unwrap();
-                    let invoker = args.pop().unwrap();
-                    let restart_name = match tag_arg {
-                        Data::Keyword(k) => k.into_string(),
-                        other => {
+                        let Data::RestartInvoker(handle) = invoker else {
                             return Err(Trace::error(
                                 "Restart",
-                                &format!(
-                                    "`try-restart` expects a `:keyword` restart name (e.g. `:use-value`, `:skip`), found '{}'",
-                                    other.format_preview(256)
-                                ),
+                                "Internal `try-restart` missing restart invoker handle",
                                 vec![self.current_span()],
-                            ))
+                            ));
+                        };
+                        return self.invoke_restart_handle(
+                            handle,
+                            restart_name,
+                            restart_arg,
+                            ip_advance,
+                        );
+                    }
+                    match self.call_builtin_tick(builtin, Data::tuple(args))? {
+                        super::builtins::BuiltinOutcome::Value(res) => {
+                            if n == need {
+                                self.stack.push_data(res);
+                                self.ip += ip_advance;
+                                return Ok(Tick::Continue);
+                            }
+                            self.ip += ip_advance;
+                            ip_advance = 0;
+                            callee = res;
+                            argc = (n - need) as u8;
                         }
-                    };
-                    let has_match = match checker {
-                        Data::RestartChecker(names) => names.iter().any(|n| n == &restart_name),
-                        _ => false,
-                    };
-                    if !has_match {
-                        self.stack.push_data(fallback);
-                        self.next();
-                        return Ok(Tick::Continue);
-                    }
-                    let Data::RestartInvoker(handle) = invoker else {
-                        return Err(Trace::error(
-                            "Restart",
-                            "Internal `try-restart` missing restart invoker handle",
-                            vec![self.current_span()],
-                        ));
-                    };
-                    return self.invoke_restart_handle(handle, restart_name, restart_arg);
-                }
-                match self.call_builtin_tick(builtin, Data::tuple(args))? {
-                    super::builtins::BuiltinOutcome::Value(res) => {
-                        self.stack.push_data(res);
-                        self.next();
-                        return Ok(Tick::Continue);
-                    }
-                    super::builtins::BuiltinOutcome::Condition(cond) => {
-                        self.next();
-                        return Ok(Tick::Yield(cond));
+                        super::builtins::BuiltinOutcome::Condition(cond) => {
+                            self.ip += ip_advance;
+                            if n > need {
+                                let cur_frame = self.stack.frame_depth() - 1;
+                                self.prompts.push(Prompt {
+                                    base_frame: cur_frame,
+                                    kind: PromptKind::OverApply {
+                                        remaining_argc: (n - need) as u8,
+                                        tail_locals: static_tail_locals,
+                                    },
+                                });
+                            }
+                            return Ok(Tick::Yield(cond));
+                        }
                     }
                 }
-            }
                 Data::HostFn(hf) => {
+                    let arg = self.stack.pop_data();
                     let _guard = super::enter_host_callback_reentrancy(|| self.current_span())?;
                     let res = hf.invoke(arg).map_err(|msg| {
                         Trace::error("HostFn", &msg, vec![self.current_span()])
                     })?;
                     drop(_guard);
                     self.charge_host_value(&res)?;
-                    self.stack.push_data(res);
-                    self.next();
-                    return Ok(Tick::Continue);
+                    if n == 1 {
+                        self.stack.push_data(res);
+                        self.ip += ip_advance;
+                        return Ok(Tick::Continue);
+                    }
+                    self.ip += ip_advance;
+                    ip_advance = 0;
+                    callee = res;
+                    argc -= 1;
                 }
                 Data::Effect(eff) => {
-                    // Advance past `Opcode::Call` so resuming continues cleanly
-                    // with the handler's return value pushed onto the stack.
-                    self.next();
+                    let arg = self.stack.pop_data();
+                    // Advance past invoking call opcode so resuming continues
+                    // cleanly (and dispatches `OverApply` if `n > 1`).
+                    self.ip += ip_advance;
+                    if n > 1 {
+                        let cur_frame = self.stack.frame_depth() - 1;
+                        self.prompts.push(Prompt {
+                            base_frame: cur_frame,
+                            kind: PromptKind::OverApply {
+                                remaining_argc: argc - 1,
+                                tail_locals: static_tail_locals,
+                            },
+                        });
+                    }
                     return Ok(Tick::Yield(Effect::new(eff.0, eff.1, arg)));
                 }
                 Data::Continuation(handle) => {
+                    let arg = self.stack.pop_data();
                     let boxed = lock_unpoisoned(&handle.0.slot).take().ok_or_else(|| {
                         Trace::error(
                             "Effect",
@@ -861,7 +1267,17 @@ impl Fiber {
                         .expect("ContinuationHandle must contain a Continuation");
 
                     self.clear_current_owned_cont(&handle);
-                    self.next();
+                    self.ip += ip_advance;
+                    if n > 1 {
+                        let cur_frame = self.stack.frame_depth() - 1;
+                        self.prompts.push(Prompt {
+                            base_frame: cur_frame,
+                            kind: PromptKind::OverApply {
+                                remaining_argc: argc - 1,
+                                tail_locals: static_tail_locals,
+                            },
+                        });
+                    }
 
                     // Re-arm any previously declined prompts inside the resumed segment.
                     for p in &mut cont.segment.prompts {
@@ -888,10 +1304,10 @@ impl Fiber {
                         },
                     });
                     self.splice_segment(cont.segment)?;
-                    self.stack.push_data(arg);
-                    return Ok(Tick::Continue);
+                    return self.deliver_resume_value(arg);
                 }
                 Data::RestartInvoker(handle) => {
+                    let arg = self.stack.pop_data();
                     let (restart_name, restart_arg) = match arg {
                         Data::Tuple(elems) if elems.len() == 2 => {
                             let mut v = elems.into_vec();
@@ -921,9 +1337,15 @@ impl Fiber {
                             ))
                         }
                     };
-                    return self.invoke_restart_handle(handle, restart_name, restart_arg);
+                    return self.invoke_restart_handle(
+                        handle,
+                        restart_name,
+                        restart_arg,
+                        ip_advance,
+                    );
                 }
                 Data::RestartChecker(names) => {
+                    let arg = self.stack.pop_data();
                     let name = match arg {
                         Data::Keyword(k) => k,
                         other => {
@@ -937,12 +1359,19 @@ impl Fiber {
                             ))
                         }
                     };
-                    self.stack
-                        .push_data(Data::Boolean(names.iter().any(|n| n.as_str() == name.as_str())));
-                    self.next();
-                    return Ok(Tick::Continue);
+                    let res = Data::Boolean(names.iter().any(|n| n.as_str() == name.as_str()));
+                    if n == 1 {
+                        self.stack.push_data(res);
+                        self.ip += ip_advance;
+                        return Ok(Tick::Continue);
+                    }
+                    self.ip += ip_advance;
+                    ip_advance = 0;
+                    callee = res;
+                    argc -= 1;
                 }
                 Data::Decliner(handle) => {
+                    let _arg = self.stack.pop_data();
                     let boxed = lock_unpoisoned(&handle.0.slot).take().ok_or_else(|| {
                         Trace::error(
                             "Effect",
@@ -955,7 +1384,17 @@ impl Fiber {
                         .expect("ContinuationHandle must contain a Continuation");
 
                     self.clear_current_owned_cont(&handle);
-                    self.next();
+                    self.ip += ip_advance;
+                    if n > 1 {
+                        let cur_frame = self.stack.frame_depth() - 1;
+                        self.prompts.push(Prompt {
+                            base_frame: cur_frame,
+                            kind: PromptKind::OverApply {
+                                remaining_argc: argc - 1,
+                                tail_locals: static_tail_locals,
+                            },
+                        });
+                    }
 
                     if let Some(locals) = self.tail_resumptive_locals() {
                         self.stack.discard(locals);
@@ -977,6 +1416,7 @@ impl Fiber {
                     return self.dispatch_yield(cont.original_effect, declined_prompt_idx);
                 }
                 Data::Keyword(kw) => {
+                    let arg = self.stack.pop_data();
                     let Data::Map(m) = arg else {
                         return Err(Trace::error(
                             "Type",
@@ -993,17 +1433,31 @@ impl Fiber {
                         Some(v) => Data::label("Some", v.clone()),
                         None => Data::label("None", Data::Unit),
                     };
-                    self.stack.push_data(res);
-                    self.next();
-                    return Ok(Tick::Continue);
+                    if n == 1 {
+                        self.stack.push_data(res);
+                        self.ip += ip_advance;
+                        return Ok(Tick::Continue);
+                    }
+                    self.ip += ip_advance;
+                    ip_advance = 0;
+                    callee = res;
+                    argc -= 1;
                 }
                 Data::Set(set) => {
-                    let found = set.0.contains(&arg);
-                    self.stack.push_data(Data::Boolean(found));
-                    self.next();
-                    return Ok(Tick::Continue);
+                    let arg = self.stack.pop_data();
+                    let res = Data::Boolean(set.0.contains(&arg));
+                    if n == 1 {
+                        self.stack.push_data(res);
+                        self.ip += ip_advance;
+                        return Ok(Tick::Continue);
+                    }
+                    self.ip += ip_advance;
+                    ip_advance = 0;
+                    callee = res;
+                    argc -= 1;
                 }
                 Data::Regex(rx) => {
+                    let arg = self.stack.pop_data();
                     let Data::String(s) = arg else {
                         return Err(Trace::error(
                             "Type",
@@ -1021,20 +1475,43 @@ impl Fiber {
                     self.commit_op_step_budget(init_budget, budget);
                     match res {
                         Ok(opt) => {
-                            self.stack.push_data(Data::Boolean(opt.is_some()));
-                            self.next();
-                            return Ok(Tick::Continue);
+                            let val = Data::Boolean(opt.is_some());
+                            if n == 1 {
+                                self.stack.push_data(val);
+                                self.ip += ip_advance;
+                                return Ok(Tick::Continue);
+                            }
+                            self.ip += ip_advance;
+                            ip_advance = 0;
+                            callee = val;
+                            argc -= 1;
                         }
                         Err(e) => {
                             let span = self.current_span();
                             match super::builtins::regex_err_to_outcome(e, "regex-call", &span)? {
                                 super::builtins::BuiltinOutcome::Value(v) => {
-                                    self.stack.push_data(v);
-                                    self.next();
-                                    return Ok(Tick::Continue);
+                                    if n == 1 {
+                                        self.stack.push_data(v);
+                                        self.ip += ip_advance;
+                                        return Ok(Tick::Continue);
+                                    }
+                                    self.ip += ip_advance;
+                                    ip_advance = 0;
+                                    callee = v;
+                                    argc -= 1;
                                 }
                                 super::builtins::BuiltinOutcome::Condition(cond) => {
-                                    self.next();
+                                    self.ip += ip_advance;
+                                    if n > 1 {
+                                        let cur_frame = self.stack.frame_depth() - 1;
+                                        self.prompts.push(Prompt {
+                                            base_frame: cur_frame,
+                                            kind: PromptKind::OverApply {
+                                                remaining_argc: argc - 1,
+                                                tail_locals: static_tail_locals,
+                                            },
+                                        });
+                                    }
                                     return Ok(Tick::Yield(cond));
                                 }
                             }
@@ -1051,13 +1528,8 @@ impl Fiber {
                         vec![self.current_span()],
                     ))
                 }
-        };
-
-        self.next();
-        let tail_locals = static_tail_locals.filter(|_| self.can_tail_reuse_current_frame());
-
-        self.enter_closure(fun, arg, tail_locals)?;
-        Ok(Tick::Continue)
+            }
+        }
     }
 
     /// Registers a zero-arg cleanup closure (`defer <expr>`) to execute LIFO
@@ -1083,21 +1555,18 @@ impl Fiber {
         self.done()
     }
 
-    /// Return a value from a function.
+    /// Return a value from a function (`Return <locals: u16>`).
     /// End the execution of the current lambda.
-    /// Takes the number of locals on the stack
     /// Replaces the last frame with the value on the top of the stack.
     /// Expects the stack to be a `[..., Frame, Local 1, ..., Local N, Data]`
     pub(super) fn return_val(&mut self) -> Result<Tick, Trace> {
+        let locals = self.read_u16(self.ip + 1)? as usize;
         // the value to be returned
         let val = self.stack.pop_data();
 
         // Discard this frame's local slots immediately so uncaptured handler
         // capabilities (`resume`/`invoke-restart`/`decline`) drop their strong
         // `Arc` refs before we check whether `owned_cont` was aborted.
-        // (Captured variables live in heap `Upvalue` cells and stay alive for
-        // any `defer` closures that captured them.)
-        let locals = self.next_number();
         self.stack.discard(locals);
 
         // Sparse fast path: 99%+ of calls register neither `defer` nor a
@@ -1130,8 +1599,9 @@ impl Fiber {
     }
 
     /// Completes returning `val` into the now-restored caller frame, popping
-    /// any completed `Handler` / `Restart` prompt or advancing an active
-    /// `Cleanup` prompt anchored at this frame.
+    /// any completed `Handler` / `Restart` prompt, advancing an active
+    /// `Cleanup` prompt, or dispatching a pending `OverApply` prompt anchored
+    /// at this frame.
     #[inline]
     pub(super) fn finish_return_to_frame(&mut self, val: Data) -> Result<Tick, Trace> {
         if !self.prompts.is_empty() {
@@ -1141,13 +1611,23 @@ impl Fiber {
                 .last()
                 .is_some_and(|p| p.base_frame == restored_frame)
             {
-                let is_cleanup = matches!(
-                    self.prompts.last().unwrap().kind,
-                    PromptKind::Cleanup { .. }
-                );
-                if !is_cleanup {
-                    self.prompts.pop();
-                    continue;
+                match &self.prompts.last().unwrap().kind {
+                    PromptKind::Handler { .. } | PromptKind::Restart { .. } => {
+                        self.prompts.pop();
+                        continue;
+                    }
+                    PromptKind::OverApply { .. } => {
+                        let prompt = self.prompts.pop().unwrap();
+                        let PromptKind::OverApply {
+                            remaining_argc,
+                            tail_locals,
+                        } = prompt.kind
+                        else {
+                            unreachable!()
+                        };
+                        return self.call_callee_n(val, remaining_argc, tail_locals, 0);
+                    }
+                    PromptKind::Cleanup { .. } => {}
                 }
                 let frame_depth = self.stack.frame_depth();
                 let max_frames = self.max_frames;
@@ -1187,6 +1667,7 @@ impl Fiber {
         handle: ContinuationHandle,
         restart_name: String,
         restart_arg: Data,
+        ip_advance: usize,
     ) -> Result<Tick, Trace> {
         let boxed = lock_unpoisoned(&handle.0.slot).take().ok_or_else(|| {
             Trace::error(
@@ -1200,7 +1681,7 @@ impl Fiber {
             .expect("ContinuationHandle must contain a Continuation");
 
         self.clear_current_owned_cont(&handle);
-        self.next();
+        self.ip += ip_advance;
 
         if let Some(locals) = self.tail_resumptive_locals() {
             self.stack.discard(locals);

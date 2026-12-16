@@ -6,7 +6,11 @@ use alloc::{
 };
 use core::fmt;
 
-use crate::{data::Data, number::build_number_safe, opcode::Opcode, span::Span};
+use crate::{data::Data, opcode::Opcode, span::Span};
+
+/// Maximum number of local slots, constants, captures, or collection elements
+/// addressable by 16-bit fixed-width bytecode operands (`u16::MAX`).
+pub const MAX_LAMBDA_DECLS: usize = u16::MAX as usize;
 
 /// Represents a variable visible in the current scope.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,11 +27,13 @@ pub enum Captured {
 pub struct Lambda {
     /// Number of variables declared in this scope.
     pub decls: usize,
-    /// Each byte is an opcode or a number-stream.
+    /// Calling arity: `0` for root script chunks, `1..=255` for callable lambdas.
+    pub arity: u16,
+    /// Fixed-width little-endian bytecode stream.
     pub code: Vec<u8>,
     /// Each usize indexes the bytecode op that begins each line.
     pub spans: Vec<(usize, Span)>,
-    /// Number-stream indexed, used to load constants.
+    /// Constant pool indexed by `u16` operands.
     pub constants: Vec<Data>,
     /// List of positions of locals in the scope where this lambda is defined,
     /// indexes must be guaranteed to be data on the heap.
@@ -37,6 +43,7 @@ pub struct Lambda {
 impl PartialEq for Lambda {
     fn eq(&self, other: &Self) -> bool {
         self.decls == other.decls
+            && self.arity == other.arity
             && self.code == other.code
             && self.captures == other.captures
             && self.constants == other.constants
@@ -49,6 +56,7 @@ impl Ord for Lambda {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.decls
             .cmp(&other.decls)
+            .then_with(|| self.arity.cmp(&other.arity))
             .then_with(|| self.code.cmp(&other.code))
             .then_with(|| self.captures.cmp(&other.captures))
             .then_with(|| self.constants.cmp(&other.constants))
@@ -62,98 +70,76 @@ impl PartialOrd for Lambda {
 }
 
 impl Lambda {
-    /// Creates a new empty `Lambda` to be filled.
+    /// Creates a new empty root `Lambda` (`arity = 0`) to be filled.
     pub fn empty() -> Lambda {
         Lambda {
             decls: 0,
+            arity: 0,
             code: vec![],
             spans: vec![],
             constants: vec![],
             captures: vec![],
-            // ffi:       vec![],
         }
     }
 
-    /// Constructs a number of bytecode arguments,
-    /// ensuring each is a complete terminated varint within a specific bound.
-    /// If any bounds are violated or bytes are truncated, we return `None`.
-    pub fn args_safe(&self, index: usize, within: &[usize]) -> Option<(Vec<usize>, usize)> {
-        let mut offset = 0;
-        let mut numbers = Vec::with_capacity(within.len());
+    /// Creates a new empty callable `Lambda` with the given calling `arity`
+    /// (`1..=255`).
+    pub fn with_arity(arity: u16) -> Lambda {
+        Lambda {
+            decls: 0,
+            arity,
+            code: vec![],
+            spans: vec![],
+            constants: vec![],
+            captures: vec![],
+        }
+    }
 
-        for bound in within.iter() {
-            let slice = self.code.get(index + offset..)?;
-            let (arg, consumed) = build_number_safe(slice)?;
-            if arg >= *bound {
+    /// Safely reads a `u8` operand at byte `offset`.
+    #[inline]
+    pub fn read_u8_at(&self, offset: usize) -> Option<u8> {
+        self.code.get(offset).copied()
+    }
+
+    /// Safely reads a little-endian `u16` operand at byte `offset`.
+    #[inline]
+    pub fn read_u16_at(&self, offset: usize) -> Option<u16> {
+        let end = offset.checked_add(2)?;
+        let s = self.code.get(offset..end)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    /// Safely reads a little-endian `u32` operand at byte `offset`.
+    #[inline]
+    pub fn read_u32_at(&self, offset: usize) -> Option<u32> {
+        let end = offset.checked_add(4)?;
+        let s = self.code.get(offset..end)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    /// Single-source instruction decoder: decodes the opcode at `pc` and
+    /// computes `next_pc` in O(1) time, returning `None` if `pc` is out of
+    /// bounds, the opcode byte is invalid, or the instruction's fixed/variable
+    /// operand bytes extend past `self.code.len()`.
+    #[inline]
+    pub fn decode_instr_at(&self, pc: usize) -> Option<(Opcode, usize)> {
+        let byte = *self.code.get(pc)?;
+        let opcode = Opcode::from_byte_safe(byte)?;
+        if let Some(op_bytes) = opcode.fixed_operand_bytes() {
+            let next_pc = pc.checked_add(1)?.checked_add(op_bytes)?;
+            if next_pc > self.code.len() {
                 return None;
             }
-            numbers.push(arg);
-            offset += consumed;
-        }
-
-        Some((numbers, offset))
-    }
-
-    pub fn bounds(&self, opcode: Opcode) -> Vec<usize> {
-        match opcode {
-            Opcode::Con => vec![self.constants.len()],
-            Opcode::NotInit => vec![],
-            Opcode::Del => vec![],
-            Opcode::Copy => vec![],
-            Opcode::Capture => vec![self.decls],
-            Opcode::Save => vec![self.decls],
-            Opcode::SaveCap => vec![self.captures.len()],
-            Opcode::Load => vec![self.decls],
-            Opcode::Move => vec![self.decls],
-            Opcode::LoadCap => vec![self.captures.len()],
-            Opcode::Call => vec![],
-            Opcode::TailCall => vec![self.decls + 1],
-            Opcode::CallSelf => vec![],
-            Opcode::TailCallSelf => vec![self.decls + 1],
-            Opcode::Return => vec![self.decls + 1],
-            Opcode::Closure => vec![self.constants.len()],
-            Opcode::Handler => vec![],
-            Opcode::Effect => vec![],
-            Opcode::Tuple => vec![usize::MAX], // TODO: stricter bounds
-            Opcode::List => vec![usize::MAX],
-            Opcode::Record => vec![usize::MAX],
-            Opcode::RecordUpdate => vec![usize::MAX],
-            Opcode::UnData => vec![],
-            Opcode::UnLabel => vec![],
-            Opcode::UnTuple => vec![usize::MAX], // TODO: stricter bounds
-            Opcode::UnList => vec![usize::MAX],
-            Opcode::UnListSlice => vec![usize::MAX],
-            Opcode::Field => vec![],
-            Opcode::UnRecord => vec![],
-            Opcode::Jump
-            | Opcode::JumpIfFalse
-            | Opcode::TryUnData
-            | Opcode::TryUnLabel
-            | Opcode::TryTupleLen
-            | Opcode::TryListLen
-            | Opcode::TryRecordField
-            | Opcode::MatchFail => vec![],
-            Opcode::Add
-            | Opcode::Sub
-            | Opcode::Neg
-            | Opcode::Mul
-            | Opcode::Div
-            | Opcode::Rem
-            | Opcode::Pow
-            | Opcode::Equal
-            | Opcode::NotEqual
-            | Opcode::Less
-            | Opcode::Greater
-            | Opcode::LessEqual
-            | Opcode::GreaterEqual
-            | Opcode::LoadSelf
-            | Opcode::InitRecGroup
-            | Opcode::Raise
-            | Opcode::Warn
-            | Opcode::Restart
-            | Opcode::IsCondition
-            | Opcode::Defer
-            | Opcode::Noop => vec![],
+            Some((opcode, next_pc))
+        } else {
+            // Sole variable-length opcode: InitRecGroup(count: u16, locals: [u16; count]).
+            let count = self.read_u16_at(pc.checked_add(1)?)? as usize;
+            let payload = count.checked_mul(2)?;
+            let next_pc = pc.checked_add(3)?.checked_add(payload)?;
+            if next_pc > self.code.len() {
+                return None;
+            }
+            Some((opcode, next_pc))
         }
     }
 
@@ -170,8 +156,8 @@ impl Lambda {
     }
 
     /// Verifies a standalone callable [`Closure`](crate::closure::Closure)'s
-    /// bytecode (entry stack height 1 for its argument, matching captured
-    /// upvalue count `captures_len`, plus all nested child lambdas).
+    /// bytecode (entry stack height `self.arity`, matching captured upvalue
+    /// count `captures_len`, plus all nested child lambdas).
     pub fn verify_callable_detailed(&self, captures_len: usize) -> Result<usize, String> {
         if self.captures.len() != captures_len {
             return Err(alloc::format!(
@@ -181,6 +167,22 @@ impl Lambda {
             ));
         }
         self.verify_graph(false)
+    }
+
+    /// Verifies a standalone callable [`Closure`](crate::closure::Closure)'s
+    /// bytecode together with its runtime `partial_args` count.
+    pub fn verify_closure_detailed(
+        &self,
+        captures_len: usize,
+        partial_args_len: usize,
+    ) -> Result<usize, String> {
+        if self.arity == 0 || partial_args_len >= self.arity as usize {
+            return Err(alloc::format!(
+                "closure holds {} partial arg(s), which must be strictly less than arity {}",
+                partial_args_len, self.arity
+            ));
+        }
+        self.verify_callable_detailed(captures_len)
     }
 
     fn verify_graph(&self, root_is_script: bool) -> Result<usize, String> {
@@ -228,11 +230,37 @@ impl Lambda {
     ) -> Result<(usize, Vec<Arc<Lambda>>, Vec<Arc<Lambda>>), String> {
         use alloc::collections::{BTreeMap, BTreeSet};
 
-        const MAX_LAMBDA_DECLS: usize = 65_536;
         if self.decls > MAX_LAMBDA_DECLS {
             return Err(alloc::format!(
                 "lambda declares {} local slots, exceeding maximum {}",
                 self.decls, MAX_LAMBDA_DECLS
+            ));
+        }
+        if self.constants.len() > MAX_LAMBDA_DECLS {
+            return Err(alloc::format!(
+                "lambda declares {} constants, exceeding maximum {}",
+                self.constants.len(),
+                MAX_LAMBDA_DECLS
+            ));
+        }
+        if self.captures.len() > MAX_LAMBDA_DECLS {
+            return Err(alloc::format!(
+                "lambda declares {} captures, exceeding maximum {}",
+                self.captures.len(),
+                MAX_LAMBDA_DECLS
+            ));
+        }
+        if is_root {
+            if self.arity != 0 {
+                return Err(alloc::format!(
+                    "root lambda must have arity 0, found {}",
+                    self.arity
+                ));
+            }
+        } else if self.arity == 0 || self.arity > 255 {
+            return Err(alloc::format!(
+                "callable lambda must have arity in 1..=255, found {}",
+                self.arity
             ));
         }
 
@@ -265,13 +293,15 @@ impl Lambda {
             ));
         }
 
-        // Pass 1: Decode every instruction, verify operand bounds, record valid
-        // instruction boundaries, and collect CFG edges.
+        // Pass 1: Decode every instruction via the single-source decoder,
+        // verify operand bounds, record valid instruction boundaries, and
+        // collect CFG edges.
         #[derive(Clone, Copy)]
         struct DecodedOp {
             opcode: Opcode,
             next_pc: usize,
-            operand: usize,
+            op1: usize,
+            op2: usize,
             jump_target: Option<usize>,
         }
 
@@ -280,194 +310,320 @@ impl Lambda {
         let mut jump_targets: Vec<(usize, usize)> = Vec::new();
         let mut closure_children: Vec<usize> = Vec::new();
 
+        let check_local = |slot: usize, opcode: Opcode, op_pc: usize| -> Result<(), String> {
+            if slot >= self.decls {
+                Err(alloc::format!(
+                    "local operand {} out of bounds (decls {}) for {:?} at pc {}",
+                    slot, self.decls, opcode, op_pc
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let check_const = |idx: usize, opcode: Opcode, op_pc: usize| -> Result<(), String> {
+            if idx >= self.constants.len() {
+                Err(alloc::format!(
+                    "constant operand {} out of bounds (len {}) for {:?} at pc {}",
+                    idx,
+                    self.constants.len(),
+                    opcode,
+                    op_pc
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let check_str_const = |idx: usize, opcode: Opcode, op_pc: usize| -> Result<(), String> {
+            if !matches!(self.constants.get(idx), Some(Data::String(_))) {
+                Err(alloc::format!(
+                    "{:?} key constant {} at pc {} does not point to Data::String",
+                    opcode, idx, op_pc
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let check_target = |target: usize, opcode: Opcode, op_pc: usize| -> Result<(), String> {
+            if target > self.code.len() {
+                Err(alloc::format!(
+                    "out-of-bounds jump target {} for {:?} at pc {}",
+                    target, opcode, op_pc
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
         let mut index = 0usize;
         while index < self.code.len() {
             let op_pc = index;
             valid_offsets.insert(op_pc);
-            let opcode = Opcode::from_byte_safe(self.code[index]).ok_or_else(|| {
-                alloc::format!("invalid opcode byte {} at pc {}", self.code[index], op_pc)
-            })?;
-            index += 1;
-
-            if matches!(
-                opcode,
-                Opcode::Jump
-                    | Opcode::JumpIfFalse
-                    | Opcode::TryUnData
-                    | Opcode::TryUnLabel
-                    | Opcode::TryRecordField
-            ) {
-                if index + 4 > self.code.len() {
-                    return Err(alloc::format!(
-                        "truncated 4-byte jump target for {:?} at pc {}",
-                        opcode, op_pc
-                    ));
-                }
-                let target = u32::from_le_bytes([
-                    self.code[index],
-                    self.code[index + 1],
-                    self.code[index + 2],
-                    self.code[index + 3],
-                ]) as usize;
-                if target > self.code.len() {
-                    return Err(alloc::format!(
-                        "out-of-bounds jump target {} for {:?} at pc {}",
-                        target, opcode, op_pc
-                    ));
-                }
-                jump_targets.push((op_pc, target));
-                index += 4;
-                decoded.insert(
-                    op_pc,
-                    DecodedOp {
-                        opcode,
-                        next_pc: index,
-                        operand: 0,
-                        jump_target: Some(target),
-                    },
-                );
-                continue;
-            }
-            if opcode == Opcode::TryTupleLen {
-                if index + 8 > self.code.len() {
-                    return Err(alloc::format!(
-                        "truncated TryTupleLen operands at pc {}",
-                        op_pc
-                    ));
-                }
-                let target = u32::from_le_bytes([
-                    self.code[index + 4],
-                    self.code[index + 5],
-                    self.code[index + 6],
-                    self.code[index + 7],
-                ]) as usize;
-                if target > self.code.len() {
-                    return Err(alloc::format!(
-                        "out-of-bounds TryTupleLen target {} at pc {}",
-                        target, op_pc
-                    ));
-                }
-                jump_targets.push((op_pc, target));
-                index += 8;
-                decoded.insert(
-                    op_pc,
-                    DecodedOp {
-                        opcode,
-                        next_pc: index,
-                        operand: 0,
-                        jump_target: Some(target),
-                    },
-                );
-                continue;
-            }
-            if opcode == Opcode::TryListLen {
-                if index + 9 > self.code.len() {
-                    return Err(alloc::format!(
-                        "truncated TryListLen operands at pc {}",
-                        op_pc
-                    ));
-                }
-                let target = u32::from_le_bytes([
-                    self.code[index + 5],
-                    self.code[index + 6],
-                    self.code[index + 7],
-                    self.code[index + 8],
-                ]) as usize;
-                if target > self.code.len() {
-                    return Err(alloc::format!(
-                        "out-of-bounds TryListLen target {} at pc {}",
-                        target, op_pc
-                    ));
-                }
-                jump_targets.push((op_pc, target));
-                index += 9;
-                decoded.insert(
-                    op_pc,
-                    DecodedOp {
-                        opcode,
-                        next_pc: index,
-                        operand: 0,
-                        jump_target: Some(target),
-                    },
-                );
-                continue;
-            }
-            if opcode == Opcode::InitRecGroup {
-                let Some((count_args, consumed)) = self.args_safe(index, &[usize::MAX]) else {
-                    return Err(alloc::format!(
-                        "invalid InitRecGroup count varint at pc {}",
-                        op_pc
-                    ));
-                };
-                index += consumed;
-                let count = count_args[0];
-                // Each slot requires at least 1 byte; validate in-place with zero OOM allocation.
-                if count > self.code.len().saturating_sub(index) {
-                    return Err(alloc::format!(
-                        "InitRecGroup count {} exceeds remaining code at pc {}",
-                        count, op_pc
-                    ));
-                }
-                for _ in 0..count {
-                    let Some((_slot, c)) = self.args_safe(index, &[self.decls]) else {
-                        return Err(alloc::format!(
-                            "out-of-bounds InitRecGroup slot at pc {}",
-                            op_pc
-                        ));
-                    };
-                    index += c;
-                }
-                decoded.insert(
-                    op_pc,
-                    DecodedOp {
-                        opcode,
-                        next_pc: index,
-                        operand: count,
-                        jump_target: None,
-                    },
-                );
-                continue;
-            }
-
-            let bounds = self.bounds(opcode);
-            let Some((args, consumed)) = self.args_safe(index, &bounds) else {
+            let Some((opcode, next_pc)) = self.decode_instr_at(op_pc) else {
                 return Err(alloc::format!(
-                    "out-of-bounds or truncated operand for {:?} at pc {}",
-                    opcode, op_pc
+                    "invalid or truncated instruction (byte {}) at pc {}",
+                    self.code[op_pc], op_pc
                 ));
             };
-            let operand = args.first().copied().unwrap_or(0);
-            if opcode == Opcode::Closure {
-                if !matches!(self.constants.get(operand), Some(Data::Lambda(_))) {
-                    return Err(alloc::format!(
-                        "Closure operand {} at pc {} does not point to Data::Lambda",
-                        operand, op_pc
-                    ));
-                }
-                closure_children.push(operand);
-            } else if opcode == Opcode::Con {
-                if let Some(Data::Lambda(child)) = self.constants.get(operand) {
-                    if !child.captures.is_empty() {
+
+            let mut op1 = 0usize;
+            let mut op2 = 0usize;
+            let mut jump_target = None;
+
+            match opcode {
+                // 0-byte operands
+                Opcode::NotInit
+                | Opcode::Del
+                | Opcode::Copy
+                | Opcode::Call
+                | Opcode::CallSelf
+                | Opcode::Handler
+                | Opcode::Effect
+                | Opcode::UnData
+                | Opcode::UnLabel
+                | Opcode::Field
+                | Opcode::UnRecord
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::Neg
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Rem
+                | Opcode::Pow
+                | Opcode::Equal
+                | Opcode::NotEqual
+                | Opcode::Less
+                | Opcode::Greater
+                | Opcode::LessEqual
+                | Opcode::GreaterEqual
+                | Opcode::MatchFail
+                | Opcode::LoadSelf
+                | Opcode::Raise
+                | Opcode::Warn
+                | Opcode::Restart
+                | Opcode::IsCondition
+                | Opcode::Defer
+                | Opcode::Noop => {}
+
+                // 1-byte u8 argc
+                Opcode::CallN | Opcode::CallSelfN => {
+                    let argc = self.read_u8_at(op_pc + 1).unwrap() as usize;
+                    if argc == 0 {
                         return Err(alloc::format!(
-                            "Con operand {} at pc {} references a Data::Lambda with {} captures",
-                            operand,
-                            op_pc,
-                            child.captures.len()
+                            "{:?} argc must be >= 1 at pc {}",
+                            opcode, op_pc
                         ));
                     }
-                    closure_children.push(operand);
+                    op1 = argc;
+                }
+
+                // 2-byte u16 LE operand
+                Opcode::Con => {
+                    let c = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    check_const(c, opcode, op_pc)?;
+                    if let Some(Data::Lambda(child)) = self.constants.get(c) {
+                        if !child.captures.is_empty() {
+                            return Err(alloc::format!(
+                                "Con operand {} at pc {} references a Data::Lambda with {} captures",
+                                c,
+                                op_pc,
+                                child.captures.len()
+                            ));
+                        }
+                        closure_children.push(c);
+                    }
+                    op1 = c;
+                }
+                Opcode::Closure => {
+                    let c = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    if !matches!(self.constants.get(c), Some(Data::Lambda(_))) {
+                        return Err(alloc::format!(
+                            "Closure operand {} at pc {} does not point to Data::Lambda",
+                            c, op_pc
+                        ));
+                    }
+                    closure_children.push(c);
+                    op1 = c;
+                }
+                Opcode::Capture | Opcode::Save | Opcode::Load | Opcode::Move => {
+                    let slot = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    check_local(slot, opcode, op_pc)?;
+                    op1 = slot;
+                }
+                Opcode::SaveCap | Opcode::LoadCap => {
+                    let cap = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    if cap >= self.captures.len() {
+                        return Err(alloc::format!(
+                            "capture operand {} out of bounds (len {}) for {:?} at pc {}",
+                            cap,
+                            self.captures.len(),
+                            opcode,
+                            op_pc
+                        ));
+                    }
+                    op1 = cap;
+                }
+                Opcode::Return | Opcode::TailCall | Opcode::TailCallSelf => {
+                    let locals = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    op1 = locals;
+                }
+                Opcode::Tuple
+                | Opcode::List
+                | Opcode::Record
+                | Opcode::RecordUpdate
+                | Opcode::UnTuple
+                | Opcode::UnList
+                | Opcode::UnListSlice => {
+                    op1 = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                }
+
+                // 3-byte (argc: u8, locals: u16)
+                Opcode::TailCallN | Opcode::TailCallSelfN => {
+                    let argc = self.read_u8_at(op_pc + 1).unwrap() as usize;
+                    if argc == 0 {
+                        return Err(alloc::format!(
+                            "{:?} argc must be >= 1 at pc {}",
+                            opcode, op_pc
+                        ));
+                    }
+                    let locals = self.read_u16_at(op_pc + 2).unwrap() as usize;
+                    op1 = argc;
+                    op2 = locals;
+                }
+
+                // 4-byte u32 jump target
+                Opcode::Jump
+                | Opcode::JumpIfFalse
+                | Opcode::TryUnData
+                | Opcode::TryUnLabel
+                | Opcode::TryRecordField => {
+                    let target = self.read_u32_at(op_pc + 1).unwrap() as usize;
+                    check_target(target, opcode, op_pc)?;
+                    jump_targets.push((op_pc, target));
+                    jump_target = Some(target);
+                }
+
+                // 4-byte (u16, u16)
+                Opcode::FieldAt => {
+                    let slot = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let key_con = self.read_u16_at(op_pc + 3).unwrap() as usize;
+                    check_str_const(key_con, opcode, op_pc)?;
+                    op1 = slot;
+                    op2 = key_con;
+                }
+                Opcode::LoadAdd | Opcode::LoadSub => {
+                    let a = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let b = self.read_u16_at(op_pc + 3).unwrap() as usize;
+                    check_local(a, opcode, op_pc)?;
+                    check_local(b, opcode, op_pc)?;
+                    op1 = a;
+                    op2 = b;
+                }
+                Opcode::LoadAddCon
+                | Opcode::LoadSubCon
+                | Opcode::MoveAddCon
+                | Opcode::MoveSubCon => {
+                    let local = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let con = self.read_u16_at(op_pc + 3).unwrap() as usize;
+                    check_local(local, opcode, op_pc)?;
+                    check_const(con, opcode, op_pc)?;
+                    op1 = local;
+                    op2 = con;
+                }
+                Opcode::LoadField => {
+                    let local = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let key_con = self.read_u16_at(op_pc + 3).unwrap() as usize;
+                    check_local(local, opcode, op_pc)?;
+                    check_str_const(key_con, opcode, op_pc)?;
+                    op1 = local;
+                    op2 = key_con;
+                }
+
+                // 6-byte operands
+                Opcode::TryTupleLen => {
+                    let target = self.read_u32_at(op_pc + 3).unwrap() as usize;
+                    check_target(target, opcode, op_pc)?;
+                    jump_targets.push((op_pc, target));
+                    jump_target = Some(target);
+                }
+                Opcode::LoadJumpIfFalse => {
+                    let local = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let target = self.read_u32_at(op_pc + 3).unwrap() as usize;
+                    check_local(local, opcode, op_pc)?;
+                    check_target(target, opcode, op_pc)?;
+                    jump_targets.push((op_pc, target));
+                    op1 = local;
+                    jump_target = Some(target);
+                }
+                Opcode::LoadFieldAt => {
+                    let local = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let slot = self.read_u16_at(op_pc + 3).unwrap() as usize;
+                    let key_con = self.read_u16_at(op_pc + 5).unwrap() as usize;
+                    check_local(local, opcode, op_pc)?;
+                    check_str_const(key_con, opcode, op_pc)?;
+                    op1 = local;
+                    op2 = slot;
+                }
+
+                // 7-byte operands
+                Opcode::TryListLen => {
+                    let exact = self.read_u8_at(op_pc + 3).unwrap();
+                    if exact > 1 {
+                        return Err(alloc::format!(
+                            "invalid TryListLen exact flag {} at pc {}",
+                            exact, op_pc
+                        ));
+                    }
+                    let target = self.read_u32_at(op_pc + 4).unwrap() as usize;
+                    check_target(target, opcode, op_pc)?;
+                    jump_targets.push((op_pc, target));
+                    jump_target = Some(target);
+                }
+
+                // 8-byte operands
+                Opcode::LoadConEqJump
+                | Opcode::LoadConLtJump
+                | Opcode::LoadConLeJump
+                | Opcode::LoadConGtJump
+                | Opcode::LoadConGeJump => {
+                    let local = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let con = self.read_u16_at(op_pc + 3).unwrap() as usize;
+                    let target = self.read_u32_at(op_pc + 5).unwrap() as usize;
+                    check_local(local, opcode, op_pc)?;
+                    check_const(con, opcode, op_pc)?;
+                    check_target(target, opcode, op_pc)?;
+                    jump_targets.push((op_pc, target));
+                    op1 = local;
+                    op2 = con;
+                    jump_target = Some(target);
+                }
+
+                // Variable-length InitRecGroup(count: u16, locals: [u16; count])
+                Opcode::InitRecGroup => {
+                    let count = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    for i in 0..count {
+                        let slot = self.read_u16_at(op_pc + 3 + i * 2).unwrap() as usize;
+                        if slot >= self.decls {
+                            return Err(alloc::format!(
+                                "out-of-bounds InitRecGroup slot {} at pc {}",
+                                slot, op_pc
+                            ));
+                        }
+                    }
+                    op1 = count;
                 }
             }
-            index += consumed;
+
             decoded.insert(
                 op_pc,
                 DecodedOp {
                     opcode,
-                    next_pc: index,
-                    operand,
-                    jump_target: None,
+                    next_pc,
+                    op1,
+                    op2,
+                    jump_target,
                 },
             );
+            index = next_pc;
         }
 
         // Every jump target must land on a real instruction boundary (or EOF for root).
@@ -484,7 +640,7 @@ impl Lambda {
         // Pass 2: Abstract-interpreting CFG stack-height verification.
         let mut heights: BTreeMap<usize, usize> = BTreeMap::new();
         let mut worklist: Vec<usize> = Vec::new();
-        let entry_height = if is_root { 0 } else { 1 };
+        let entry_height = if is_root { 0 } else { self.arity as usize };
         let mut max_height = entry_height;
 
         if self.code.is_empty() {
@@ -560,7 +716,15 @@ impl Lambda {
                 | Opcode::Move
                 | Opcode::LoadCap
                 | Opcode::LoadSelf
-                | Opcode::Closure => {
+                | Opcode::Closure
+                | Opcode::LoadAdd
+                | Opcode::LoadSub
+                | Opcode::LoadAddCon
+                | Opcode::LoadSubCon
+                | Opcode::MoveAddCon
+                | Opcode::MoveSubCon
+                | Opcode::LoadField
+                | Opcode::LoadFieldAt => {
                     push_edge(op.next_pc, h + 1, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // +1 (requires 1 peek)
@@ -580,7 +744,8 @@ impl Lambda {
                 | Opcode::IsCondition
                 | Opcode::Raise
                 | Opcode::Warn
-                | Opcode::MatchFail => {
+                | Opcode::MatchFail
+                | Opcode::FieldAt => {
                     if h < 1 {
                         return underflow(1);
                     }
@@ -638,7 +803,7 @@ impl Lambda {
                 }
                 // Variable-arity constructors
                 Opcode::Tuple | Opcode::List => {
-                    let n = op.operand;
+                    let n = op.op1;
                     if h < n {
                         return underflow(n);
                     }
@@ -651,7 +816,7 @@ impl Lambda {
                     )?;
                 }
                 Opcode::Record => {
-                    let Some(need) = op.operand.checked_mul(2) else {
+                    let Some(need) = op.op1.checked_mul(2) else {
                         return Err(alloc::format!("Record arity overflow at pc {}", pc));
                     };
                     if h < need {
@@ -666,7 +831,7 @@ impl Lambda {
                     )?;
                 }
                 Opcode::RecordUpdate => {
-                    let Some(pairs) = op.operand.checked_mul(2) else {
+                    let Some(pairs) = op.op1.checked_mul(2) else {
                         return Err(alloc::format!("RecordUpdate arity overflow at pc {}", pc));
                     };
                     let Some(need) = pairs.checked_add(1) else {
@@ -683,6 +848,14 @@ impl Lambda {
                         &mut max_height,
                     )?;
                 }
+                // Multi-arg non-tail call
+                Opcode::CallN => {
+                    let n = op.op1;
+                    if h < n + 1 {
+                        return underflow(n + 1);
+                    }
+                    push_edge(op.next_pc, h - n, &mut heights, &mut worklist, &mut max_height)?;
+                }
                 // Control-flow branches
                 Opcode::Jump => {
                     let target = op.jump_target.unwrap();
@@ -695,6 +868,16 @@ impl Lambda {
                     let target = op.jump_target.unwrap();
                     push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
                     push_edge(target, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::LoadJumpIfFalse
+                | Opcode::LoadConEqJump
+                | Opcode::LoadConLtJump
+                | Opcode::LoadConLeJump
+                | Opcode::LoadConGtJump
+                | Opcode::LoadConGeJump => {
+                    let target = op.jump_target.unwrap();
+                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::TryUnData => {
                     if h < 2 {
@@ -735,10 +918,10 @@ impl Lambda {
                             pc
                         ));
                     }
-                    if op.operand != self.decls {
+                    if op.op1 != self.decls {
                         return Err(alloc::format!(
                             "Return at pc {} discards {} locals but frame declares {}",
-                            pc, op.operand, self.decls
+                            pc, op.op1, self.decls
                         ));
                     }
                     if h != 1 {
@@ -755,10 +938,10 @@ impl Lambda {
                             pc
                         ));
                     }
-                    if op.operand != self.decls {
+                    if op.op1 != self.decls {
                         return Err(alloc::format!(
                             "TailCall at pc {} discards {} locals but frame declares {}",
-                            pc, op.operand, self.decls
+                            pc, op.op1, self.decls
                         ));
                     }
                     if h != 2 {
@@ -769,11 +952,39 @@ impl Lambda {
                     }
                     push_edge(op.next_pc, 1, &mut heights, &mut worklist, &mut max_height)?;
                 }
+                Opcode::TailCallN => {
+                    if is_root {
+                        return Err(alloc::format!(
+                            "Opcode::TailCallN is not permitted in root lambda at pc {}",
+                            pc
+                        ));
+                    }
+                    if op.op2 != self.decls {
+                        return Err(alloc::format!(
+                            "TailCallN at pc {} discards {} locals but frame declares {}",
+                            pc, op.op2, self.decls
+                        ));
+                    }
+                    let need = op.op1 + 1;
+                    if h != need {
+                        return Err(alloc::format!(
+                            "TailCallN({}) at pc {} has stack height {} (expected {})",
+                            op.op1, pc, h, need
+                        ));
+                    }
+                    push_edge(op.next_pc, 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
                 Opcode::CallSelf => {
                     if is_root {
                         return Err(alloc::format!(
                             "Opcode::CallSelf is not permitted in root lambda at pc {}",
                             pc
+                        ));
+                    }
+                    if self.arity != 1 {
+                        return Err(alloc::format!(
+                            "Opcode::CallSelf at pc {} requires arity 1, found {}",
+                            pc, self.arity
                         ));
                     }
                     if h < 1 {
@@ -788,16 +999,75 @@ impl Lambda {
                             pc
                         ));
                     }
-                    if op.operand != self.decls {
+                    if self.arity != 1 {
+                        return Err(alloc::format!(
+                            "Opcode::TailCallSelf at pc {} requires arity 1, found {}",
+                            pc, self.arity
+                        ));
+                    }
+                    if op.op1 != self.decls {
                         return Err(alloc::format!(
                             "TailCallSelf at pc {} discards {} locals but frame declares {}",
-                            pc, op.operand, self.decls
+                            pc, op.op1, self.decls
                         ));
                     }
                     if h != 1 {
                         return Err(alloc::format!(
                             "TailCallSelf at pc {} has stack height {} (expected 1)",
                             pc, h
+                        ));
+                    }
+                    push_edge(op.next_pc, 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::CallSelfN => {
+                    if is_root {
+                        return Err(alloc::format!(
+                            "Opcode::CallSelfN is not permitted in root lambda at pc {}",
+                            pc
+                        ));
+                    }
+                    let n = op.op1;
+                    if n != self.arity as usize {
+                        return Err(alloc::format!(
+                            "Opcode::CallSelfN({}) at pc {} does not match lambda arity {}",
+                            n, pc, self.arity
+                        ));
+                    }
+                    if h < n {
+                        return underflow(n);
+                    }
+                    push_edge(
+                        op.next_pc,
+                        h - n + 1,
+                        &mut heights,
+                        &mut worklist,
+                        &mut max_height,
+                    )?;
+                }
+                Opcode::TailCallSelfN => {
+                    if is_root {
+                        return Err(alloc::format!(
+                            "Opcode::TailCallSelfN is not permitted in root lambda at pc {}",
+                            pc
+                        ));
+                    }
+                    let n = op.op1;
+                    if n != self.arity as usize {
+                        return Err(alloc::format!(
+                            "Opcode::TailCallSelfN({}) at pc {} does not match lambda arity {}",
+                            n, pc, self.arity
+                        ));
+                    }
+                    if op.op2 != self.decls {
+                        return Err(alloc::format!(
+                            "TailCallSelfN at pc {} discards {} locals but frame declares {}",
+                            pc, op.op2, self.decls
+                        ));
+                    }
+                    if h != n {
+                        return Err(alloc::format!(
+                            "TailCallSelfN({}) at pc {} has stack height {} (expected {})",
+                            n, pc, h, n
                         ));
                     }
                     push_edge(op.next_pc, 1, &mut heights, &mut worklist, &mut max_height)?;
@@ -859,7 +1129,15 @@ impl Lambda {
                             c.captures.len()
                         ));
                     }
+                    if c.lambda.arity == 0 || c.partial_args.len() >= c.lambda.arity as usize {
+                        return Err(alloc::format!(
+                            "embedded Data::Closure holds {} partial arg(s) for arity {}",
+                            c.partial_args.len(),
+                            c.lambda.arity
+                        ));
+                    }
                     standalone_lambdas.push(Arc::clone(&c.lambda));
+                    scan_stack.extend(c.partial_args.iter().cloned());
                     for up in &c.captures {
                         match up {
                             crate::closure::Upvalue::Strong(cell) => {
@@ -919,62 +1197,13 @@ impl Lambda {
         let mut count = 0usize;
         let mut index = 0usize;
         while index < self.code.len() {
-            let Some(opcode) = Opcode::from_byte_safe(self.code[index]) else {
+            let Some((opcode, next_pc)) = self.decode_instr_at(index) else {
                 break;
             };
             if opcode == target {
                 count += 1;
             }
-            index += 1;
-            if matches!(
-                opcode,
-                Opcode::Jump
-                    | Opcode::JumpIfFalse
-                    | Opcode::TryUnData
-                    | Opcode::TryUnLabel
-                    | Opcode::TryRecordField
-            ) {
-                index += 4;
-                continue;
-            }
-            if opcode == Opcode::TryTupleLen {
-                index += 8;
-                continue;
-            }
-            if opcode == Opcode::TryListLen {
-                index += 9;
-                continue;
-            }
-            if opcode == Opcode::InitRecGroup {
-                if let Some((count_args, consumed)) = self.args_safe(index, &[usize::MAX]) {
-                    index += consumed;
-                    let count = count_args[0];
-                    if count > self.code.len().saturating_sub(index) {
-                        break;
-                    }
-                    let mut ok = true;
-                    for _ in 0..count {
-                        if let Some((_, c)) = self.args_safe(index, &[self.decls]) {
-                            index += c;
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-                continue;
-            }
-            let bounds = self.bounds(opcode);
-            if let Some((_, consumed)) = self.args_safe(index, &bounds) {
-                index += consumed;
-            } else {
-                break;
-            }
+            index = next_pc;
         }
         for constant in &self.constants {
             if let Data::Lambda(inner) = constant {
@@ -989,6 +1218,21 @@ impl Lambda {
         self.code.push(op as u8)
     }
 
+    /// Emits a `u8` operand.
+    pub fn emit_u8(&mut self, v: u8) {
+        self.code.push(v);
+    }
+
+    /// Emits a little-endian `u16` operand.
+    pub fn emit_u16(&mut self, v: u16) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// Emits a little-endian `u32` operand.
+    pub fn emit_u32(&mut self, v: u32) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
     /// Emits a placeholder 4-byte jump target and returns its patch offset.
     pub fn emit_jump(&mut self, op: Opcode) -> usize {
         self.emit(op);
@@ -997,23 +1241,23 @@ impl Lambda {
         patch_offset
     }
 
-    /// Emits `TryTupleLen <expected_len: u32> <fail_target: u32>` and returns
+    /// Emits `TryTupleLen <expected_len: u16> <fail_target: u32>` and returns
     /// the patch offset of `<fail_target>`.
     pub fn emit_try_tuple_len(&mut self, expected_len: usize) -> usize {
         self.emit(Opcode::TryTupleLen);
-        let len = u32::try_from(expected_len).expect("tuple pattern length exceeds u32");
-        self.code.extend_from_slice(&len.to_le_bytes());
+        let len = u16::try_from(expected_len).expect("tuple pattern length exceeds u16");
+        self.emit_u16(len);
         let patch_offset = self.code.len();
         self.code.extend_from_slice(&0u32.to_le_bytes());
         patch_offset
     }
 
-    /// Emits `TryListLen <expected_len: u32> <exact: u8> <fail_target: u32>`
+    /// Emits `TryListLen <expected_len: u16> <exact: u8> <fail_target: u32>`
     /// and returns the patch offset of `<fail_target>`.
     pub fn emit_try_list_len(&mut self, expected_len: usize, exact: bool) -> usize {
         self.emit(Opcode::TryListLen);
-        let len = u32::try_from(expected_len).expect("list pattern length exceeds u32");
-        self.code.extend_from_slice(&len.to_le_bytes());
+        let len = u16::try_from(expected_len).expect("list pattern length exceeds u16");
+        self.emit_u16(len);
         self.code.push(u8::from(exact));
         let patch_offset = self.code.len();
         self.code.extend_from_slice(&0u32.to_le_bytes());
@@ -1031,7 +1275,7 @@ impl Lambda {
         self.code.append(bytes)
     }
 
-    /// Emits a span, should be called before an opcode is emmited.
+    /// Emits a span, should be called before an opcode is emitted.
     /// This function ties opcodes to spans in source.
     /// See index_span as well.
     pub fn emit_span(&mut self, span: &Span) {
@@ -1045,9 +1289,6 @@ impl Lambda {
 
     /// Given some data, this function adds it to the constants table,
     /// and returns the data's index.
-    /// The constants table is push only, so constants are identified by their
-    /// index. The resulting usize can be split up into a number byte
-    /// stream, and be inserted into the bytecode.
     pub fn index_data(&mut self, data: Data) -> usize {
         match self.constants.iter().position(|d| d == &data) {
             Some(d) => d,
@@ -1089,67 +1330,17 @@ impl Lambda {
         let mut mutated = vec![false; self.captures.len()];
         let mut index = 0usize;
         while index < self.code.len() {
-            let Some(opcode) = Opcode::from_byte_safe(self.code[index]) else {
-                return vec![true; self.captures.len()];
-            };
-            index += 1;
-            if matches!(
-                opcode,
-                Opcode::Jump
-                    | Opcode::JumpIfFalse
-                    | Opcode::TryUnData
-                    | Opcode::TryUnLabel
-                    | Opcode::TryRecordField
-            ) {
-                if index + 4 > self.code.len() {
-                    return vec![true; self.captures.len()];
-                }
-                index += 4;
-                continue;
-            }
-            if opcode == Opcode::TryTupleLen {
-                if index + 8 > self.code.len() {
-                    return vec![true; self.captures.len()];
-                }
-                index += 8;
-                continue;
-            }
-            if opcode == Opcode::TryListLen {
-                if index + 9 > self.code.len() {
-                    return vec![true; self.captures.len()];
-                }
-                index += 9;
-                continue;
-            }
-            if opcode == Opcode::InitRecGroup {
-                let Some((count_args, consumed)) = self.args_safe(index, &[usize::MAX]) else {
-                    return vec![true; self.captures.len()];
-                };
-                index += consumed;
-                let count = count_args[0];
-                if count > self.code.len().saturating_sub(index) {
-                    return vec![true; self.captures.len()];
-                }
-                for _ in 0..count {
-                    let Some((_, c)) = self.args_safe(index, &[self.decls]) else {
-                        return vec![true; self.captures.len()];
-                    };
-                    index += c;
-                }
-                continue;
-            }
-            let bounds = self.bounds(opcode);
-            let Some((args, consumed)) = self.args_safe(index, &bounds) else {
+            let Some((opcode, next_pc)) = self.decode_instr_at(index) else {
                 return vec![true; self.captures.len()];
             };
             if opcode == Opcode::SaveCap {
-                if let Some(&cap_idx) = args.first() {
-                    if let Some(slot) = mutated.get_mut(cap_idx) {
+                if let Some(cap_idx) = self.read_u16_at(index + 1) {
+                    if let Some(slot) = mutated.get_mut(cap_idx as usize) {
                         *slot = true;
                     }
                 }
             }
-            index += consumed;
+            index = next_pc;
         }
         let mut const_stack: Vec<&Data> = self.constants.iter().collect();
         let mut const_visits = 0usize;
@@ -1186,6 +1377,7 @@ impl Lambda {
                             }
                         }
                     }
+                    const_stack.extend(c.partial_args.iter());
                 }
                 Data::List(xs) => const_stack.extend(xs.iter()),
                 Data::Tuple(xs) => const_stack.extend(xs.iter()),
@@ -1208,7 +1400,7 @@ impl Lambda {
 
 impl fmt::Display for Lambda {
     /// Dump a human-readable breakdown of a `Lambda`'s bytecode.
-    /// Including constants, captures, and variables declared.
+    /// Including constants, captures, arity, and variables declared.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Dumping Constants:")?;
         for constant in self.constants.iter() {
@@ -1220,195 +1412,189 @@ impl fmt::Display for Lambda {
             writeln!(f, "{:?}", capture)?;
         }
 
+        writeln!(f, "Dumping Arity: {}", self.arity)?;
         writeln!(f, "Dumping Variables: {:?}", self.decls)?;
 
         writeln!(f, "Dumping Bytecode:")?;
         writeln!(f, "Inst\tArgs")?;
 
-        let mut index = 0;
+        let mut index = 0usize;
 
         while index < self.code.len() {
-            // safely decode an opcode
-            let opcode = match Opcode::from_byte_safe(self.code[index]) {
-                Some(o) => o,
-                None => {
-                    writeln!(f, "Invalid Opcode at index {}", index)?;
-                    break;
-                }
+            let Some((opcode, next_pc)) = self.decode_instr_at(index) else {
+                writeln!(f, "Invalid Opcode or truncated operand at index {}", index)?;
+                break;
             };
 
             write!(f, "{:?}\t", opcode)?;
 
-            index += 1;
-            if matches!(
-                opcode,
+            match opcode {
+                Opcode::NotInit
+                | Opcode::Del
+                | Opcode::Copy
+                | Opcode::Call
+                | Opcode::CallSelf
+                | Opcode::Handler
+                | Opcode::Effect
+                | Opcode::UnData
+                | Opcode::UnLabel
+                | Opcode::Field
+                | Opcode::UnRecord
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::Neg
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Rem
+                | Opcode::Pow
+                | Opcode::Equal
+                | Opcode::NotEqual
+                | Opcode::Less
+                | Opcode::Greater
+                | Opcode::LessEqual
+                | Opcode::GreaterEqual
+                | Opcode::MatchFail
+                | Opcode::LoadSelf
+                | Opcode::Raise
+                | Opcode::Warn
+                | Opcode::Restart
+                | Opcode::IsCondition
+                | Opcode::Defer
+                | Opcode::Noop => writeln!(f)?,
+
+                Opcode::CallN | Opcode::CallSelfN => {
+                    writeln!(f, "{}", self.read_u8_at(index + 1).unwrap())?;
+                }
+
+                Opcode::Con
+                | Opcode::Closure
+                | Opcode::Capture
+                | Opcode::Save
+                | Opcode::SaveCap
+                | Opcode::Load
+                | Opcode::Move
+                | Opcode::LoadCap
+                | Opcode::Tuple
+                | Opcode::List
+                | Opcode::Record
+                | Opcode::RecordUpdate
+                | Opcode::UnTuple
+                | Opcode::UnList
+                | Opcode::UnListSlice
+                | Opcode::Return
+                | Opcode::TailCall
+                | Opcode::TailCallSelf => {
+                    writeln!(f, "{}", self.read_u16_at(index + 1).unwrap())?;
+                }
+
+                Opcode::TailCallN | Opcode::TailCallSelfN => {
+                    let argc = self.read_u8_at(index + 1).unwrap();
+                    let locals = self.read_u16_at(index + 2).unwrap();
+                    writeln!(f, "{}\t{}", argc, locals)?;
+                }
+
                 Opcode::Jump
-                    | Opcode::JumpIfFalse
-                    | Opcode::TryUnData
-                    | Opcode::TryUnLabel
-                    | Opcode::TryRecordField
-            ) {
-                if index + 4 > self.code.len() {
-                    writeln!(f, "\nInvalid Jump target at index {}", index)?;
-                    break;
+                | Opcode::JumpIfFalse
+                | Opcode::TryUnData
+                | Opcode::TryUnLabel
+                | Opcode::TryRecordField => {
+                    writeln!(f, "{}", self.read_u32_at(index + 1).unwrap())?;
                 }
-                let target = u32::from_le_bytes([
-                    self.code[index],
-                    self.code[index + 1],
-                    self.code[index + 2],
-                    self.code[index + 3],
-                ]);
-                index += 4;
-                writeln!(f, "{}", target)?;
-                continue;
-            }
-            if opcode == Opcode::TryTupleLen {
-                if index + 8 > self.code.len() {
-                    writeln!(f, "\nInvalid TryTupleLen operand at index {}", index)?;
-                    break;
-                }
-                let len = u32::from_le_bytes([
-                    self.code[index],
-                    self.code[index + 1],
-                    self.code[index + 2],
-                    self.code[index + 3],
-                ]);
-                let target = u32::from_le_bytes([
-                    self.code[index + 4],
-                    self.code[index + 5],
-                    self.code[index + 6],
-                    self.code[index + 7],
-                ]);
-                index += 8;
-                writeln!(f, "{}\t{}", len, target)?;
-                continue;
-            }
-            if opcode == Opcode::TryListLen {
-                if index + 9 > self.code.len() {
-                    writeln!(f, "\nInvalid TryListLen operand at index {}", index)?;
-                    break;
-                }
-                let len = u32::from_le_bytes([
-                    self.code[index],
-                    self.code[index + 1],
-                    self.code[index + 2],
-                    self.code[index + 3],
-                ]);
-                let exact = self.code[index + 4];
-                let target = u32::from_le_bytes([
-                    self.code[index + 5],
-                    self.code[index + 6],
-                    self.code[index + 7],
-                    self.code[index + 8],
-                ]);
-                index += 9;
-                writeln!(f, "{}\t{}\t{}", len, exact, target)?;
-                continue;
-            }
-            if opcode == Opcode::InitRecGroup {
-                let (count_args, consumed) = match self.args_safe(index, &[usize::MAX]) {
-                    Some(v) => v,
-                    None => {
-                        writeln!(f, "\nInvalid InitRecGroup count at index {}", index)?;
-                        break;
-                    }
-                };
-                index += consumed;
-                let count = count_args[0];
-                if count > self.code.len().saturating_sub(index) {
-                    writeln!(f, "\nInvalid InitRecGroup count {} at index {}", count, index)?;
-                    break;
-                }
-                let mut slots = Vec::with_capacity(count);
-                let mut ok = true;
-                for _ in 0..count {
-                    match self.args_safe(index, &[self.decls]) {
-                        Some((s, c)) => {
-                            slots.push(s[0]);
-                            index += c;
-                        }
-                        None => {
-                            writeln!(f, "\nInvalid InitRecGroup slots at index {}", index)?;
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !ok {
-                    break;
-                }
-                writeln!(
-                    f,
-                    "{}\t[{}]",
-                    count,
-                    slots
-                        .iter()
-                        .map(|n| n.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )?;
-                continue;
-            }
-            let bounds = self.bounds(opcode);
-            let args_result = self.args_safe(index, &bounds);
 
-            let (args, consumed) = match args_result {
-                Some((a, c)) => (a, c),
-                None => {
-                    writeln!(f, "\nInvalid Opcode argument at index {}", index)?;
-                    break;
+                Opcode::FieldAt
+                | Opcode::LoadAdd
+                | Opcode::LoadSub
+                | Opcode::LoadAddCon
+                | Opcode::LoadSubCon
+                | Opcode::MoveAddCon
+                | Opcode::MoveSubCon
+                | Opcode::LoadField => {
+                    let a = self.read_u16_at(index + 1).unwrap();
+                    let b = self.read_u16_at(index + 3).unwrap();
+                    writeln!(f, "{}\t{}", a, b)?;
                 }
-            };
 
-            index += consumed;
-            writeln!(
-                f,
-                "{}",
-                args.iter()
-                    .map(|n| n.to_string())
-                    .collect::<Vec<String>>()
-                    .join("\t")
-            )?;
+                Opcode::TryTupleLen | Opcode::LoadJumpIfFalse => {
+                    let a = self.read_u16_at(index + 1).unwrap();
+                    let target = self.read_u32_at(index + 3).unwrap();
+                    writeln!(f, "{}\t{}", a, target)?;
+                }
+
+                Opcode::LoadFieldAt => {
+                    let local = self.read_u16_at(index + 1).unwrap();
+                    let slot = self.read_u16_at(index + 3).unwrap();
+                    let key_con = self.read_u16_at(index + 5).unwrap();
+                    writeln!(f, "{}\t{}\t{}", local, slot, key_con)?;
+                }
+
+                Opcode::TryListLen => {
+                    let len = self.read_u16_at(index + 1).unwrap();
+                    let exact = self.read_u8_at(index + 3).unwrap();
+                    let target = self.read_u32_at(index + 4).unwrap();
+                    writeln!(f, "{}\t{}\t{}", len, exact, target)?;
+                }
+
+                Opcode::LoadConEqJump
+                | Opcode::LoadConLtJump
+                | Opcode::LoadConLeJump
+                | Opcode::LoadConGtJump
+                | Opcode::LoadConGeJump => {
+                    let local = self.read_u16_at(index + 1).unwrap();
+                    let con = self.read_u16_at(index + 3).unwrap();
+                    let target = self.read_u32_at(index + 5).unwrap();
+                    writeln!(f, "{}\t{}\t{}", local, con, target)?;
+                }
+
+                Opcode::InitRecGroup => {
+                    let count = self.read_u16_at(index + 1).unwrap() as usize;
+                    let mut slots = Vec::with_capacity(count);
+                    for i in 0..count {
+                        slots.push(self.read_u16_at(index + 3 + i * 2).unwrap().to_string());
+                    }
+                    writeln!(f, "{}\t[{}]", count, slots.join(", "))?;
+                }
+            }
+
+            index = next_pc;
         }
 
-        return fmt::Result::Ok(());
+        fmt::Result::Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::number::split_number;
 
     #[test]
-    fn verify_rejects_crafted_init_rec_group_truncated_varints_bad_closure_and_mid_instr_jumps() {
+    fn verify_rejects_crafted_init_rec_group_truncated_operands_bad_closure_and_mid_instr_jumps() {
         // 1. Crafted InitRecGroup claiming huge count must fail cleanly (no OOM panic).
         let mut l = Lambda::empty();
         l.decls = 1;
         l.emit(Opcode::InitRecGroup);
-        l.code.extend(split_number(10_000_000));
+        l.emit_u16(50_000);
         assert!(!l.verify(), "huge InitRecGroup count must fail verification");
 
-        // 2. Truncated / unterminated varint at EOF must fail verification.
+        // 2. Truncated u16 operand at EOF must fail verification.
         let mut l2 = Lambda::empty();
         l2.constants.push(Data::Integer(1));
         l2.emit(Opcode::Con);
-        // No varint operand bytes at all:
-        assert!(!l2.verify(), "missing varint at EOF must fail");
-        l2.code.push(0x01); // continue bit clear -> unterminated varint
-        assert!(!l2.verify(), "unterminated varint must fail");
+        // No operand bytes at all:
+        assert!(!l2.verify(), "missing u16 operand at EOF must fail");
+        l2.emit_u8(0x00); // only 1 byte of 2-byte u16 operand
+        assert!(!l2.verify(), "truncated u16 operand must fail");
 
         // 3. Opcode::Closure referencing a non-Lambda constant must fail.
         let mut l3 = Lambda::empty();
         l3.constants.push(Data::Integer(42));
         l3.emit(Opcode::Closure);
-        l3.code.extend(split_number(0));
+        l3.emit_u16(0);
         assert!(!l3.verify(), "Closure pointing at Int constant must fail");
 
         // 4. Jump landing in the middle of a multi-byte Jump instruction must fail.
         let mut l4 = Lambda::empty();
         l4.emit(Opcode::Jump);
-        l4.code.extend(&2u32.to_le_bytes()); // offset 2 is mid-instruction of Jump at 0..5
+        l4.emit_u32(2); // offset 2 is mid-instruction of Jump at 0..5
         assert!(!l4.verify(), "mid-instruction jump target must fail");
 
         // 5. Stack underflow at entry must fail CFG verification.
@@ -1426,18 +1612,18 @@ mod tests {
         l6.constants.push(Data::Boolean(true));
         l6.constants.push(Data::Integer(1));
         l6.emit(Opcode::Con);
-        l6.code.extend(split_number(0)); // h = 1
+        l6.emit_u16(0); // h = 1
         let j_else = l6.emit_jump(Opcode::JumpIfFalse); // both arms h = 0
         // then branch pushes 2 values (h = 2)
         l6.emit(Opcode::Con);
-        l6.code.extend(split_number(1));
+        l6.emit_u16(1);
         l6.emit(Opcode::Con);
-        l6.code.extend(split_number(1));
+        l6.emit_u16(1);
         let j_end = l6.emit_jump(Opcode::Jump);
         // else branch pushes 1 value (h = 1)
         l6.patch_jump(j_else);
         l6.emit(Opcode::Con);
-        l6.code.extend(split_number(1));
+        l6.emit_u16(1);
         l6.patch_jump(j_end); // merge mismatch: 2 vs 1
         l6.emit(Opcode::Noop);
         assert!(
@@ -1451,9 +1637,9 @@ mod tests {
         let mut l7 = Lambda::empty();
         l7.constants.push(Data::Integer(1));
         l7.emit(Opcode::Con);
-        l7.code.extend(split_number(0));
+        l7.emit_u16(0);
         l7.emit(Opcode::Con);
-        l7.code.extend(split_number(0));
+        l7.emit_u16(0);
         assert!(
             l7.verify_detailed()
                 .unwrap_err()
@@ -1465,25 +1651,25 @@ mod tests {
         let mut l8 = Lambda::empty();
         l8.constants.push(Data::Unit);
         l8.emit(Opcode::Con);
-        l8.code.extend(split_number(0));
+        l8.emit_u16(0);
         l8.emit(Opcode::Return);
-        l8.code.extend(split_number(0));
+        l8.emit_u16(0);
         assert!(
             l8.verify_detailed().unwrap_err().contains("root lambda"),
             "Return inside root lambda must fail"
         );
 
         // 9. Child closure with out-of-bounds Captured::Local or falling off EOF must fail.
-        let mut bad_cap_child = Lambda::empty();
+        let mut bad_cap_child = Lambda::with_arity(1);
         bad_cap_child.captures.push(Captured::Local(5));
         bad_cap_child.emit(Opcode::Return);
-        bad_cap_child.code.extend(split_number(0));
+        bad_cap_child.emit_u16(0);
         let mut l9 = Lambda::empty();
         l9.decls = 1;
         l9.constants
             .push(Data::Lambda(alloc::sync::Arc::new(bad_cap_child)));
         l9.emit(Opcode::Closure);
-        l9.code.extend(split_number(0));
+        l9.emit_u16(0);
         assert!(
             l9.verify_detailed()
                 .unwrap_err()
@@ -1491,34 +1677,70 @@ mod tests {
             "out-of-bounds closure capture must fail"
         );
 
-        let mut eof_child = Lambda::empty();
+        let mut eof_child = Lambda::with_arity(1);
         eof_child.emit(Opcode::Noop); // falls off EOF without Return
         let mut l10 = Lambda::empty();
         l10.constants
             .push(Data::Lambda(alloc::sync::Arc::new(eof_child)));
         l10.emit(Opcode::Closure);
-        l10.code.extend(split_number(0));
+        l10.emit_u16(0);
         assert!(
             l10.verify_detailed().unwrap_err().contains("falls off EOF"),
             "callable lambda falling off EOF without Return must fail"
         );
 
         // 10. Child closure with Return discarding wrong local count must fail.
-        let mut bad_ret_child = Lambda::empty();
+        let mut bad_ret_child = Lambda::with_arity(1);
         bad_ret_child.decls = 2;
         bad_ret_child.emit(Opcode::Return);
-        bad_ret_child.code.extend(split_number(1)); // mismatch: 1 != 2
+        bad_ret_child.emit_u16(1); // mismatch: 1 != 2
         let mut l11 = Lambda::empty();
         l11.constants
             .push(Data::Lambda(alloc::sync::Arc::new(bad_ret_child)));
         l11.emit(Opcode::Closure);
-        l11.code.extend(split_number(0));
+        l11.emit_u16(0);
         assert!(
             l11.verify_detailed()
                 .unwrap_err()
                 .contains("discards 1 locals"),
             "Return discarding wrong local count must fail"
         );
+
+        // 11. FieldAt / LoadFieldAt referencing a non-String constant must fail.
+        let mut l12 = Lambda::empty();
+        l12.constants.push(Data::Integer(99));
+        l12.emit(Opcode::Con);
+        l12.emit_u16(0);
+        l12.emit(Opcode::FieldAt);
+        l12.emit_u16(0);
+        l12.emit_u16(0);
+        assert!(
+            l12.verify_detailed()
+                .unwrap_err()
+                .contains("does not point to Data::String"),
+            "FieldAt with Int key constant must fail"
+        );
+
+        // 12. CallSelfN with mismatched arity must fail, while matching arity passes.
+        let mut bad_self_n = Lambda::with_arity(2);
+        bad_self_n.emit(Opcode::CallSelfN);
+        bad_self_n.emit_u8(1); // mismatch: lambda arity is 2
+        bad_self_n.emit(Opcode::Return);
+        bad_self_n.emit_u16(0);
+        assert!(
+            bad_self_n
+                .verify_callable_detailed(0)
+                .unwrap_err()
+                .contains("does not match lambda arity 2")
+        );
+
+        let mut ok_self_n = Lambda::with_arity(2);
+        ok_self_n.emit(Opcode::TailCallSelfN);
+        ok_self_n.emit_u8(2);
+        ok_self_n.emit_u16(0);
+        ok_self_n.emit(Opcode::Return);
+        ok_self_n.emit_u16(0);
+        assert!(ok_self_n.verify_callable_detailed(0).is_ok());
     }
 
     #[test]
@@ -1529,9 +1751,9 @@ mod tests {
         let mut loop_leak = Lambda::empty();
         loop_leak.constants.push(Data::Integer(1));
         loop_leak.emit(Opcode::Con);
-        loop_leak.code.extend(split_number(0)); // pc 0: h=0 -> h=1
+        loop_leak.emit_u16(0); // pc 0: h=0 -> h=1
         loop_leak.emit(Opcode::Jump);
-        loop_leak.code.extend(&0u32.to_le_bytes()); // back-edge to pc 0 with h=1 != 0
+        loop_leak.emit_u32(0); // back-edge to pc 0 with h=1 != 0
         assert!(
             loop_leak
                 .verify_detailed()
@@ -1546,13 +1768,13 @@ mod tests {
         loop_ok.constants.push(Data::Integer(42));
         let loop_head = loop_ok.code.len();
         loop_ok.emit(Opcode::Con);
-        loop_ok.code.extend(split_number(0)); // h = 1
+        loop_ok.emit_u16(0); // h = 1
         let j_exit = loop_ok.emit_jump(Opcode::JumpIfFalse); // both arms h = 0
         loop_ok.emit(Opcode::Jump);
-        loop_ok.code.extend(&(loop_head as u32).to_le_bytes()); // back-edge h = 0 == 0
+        loop_ok.emit_u32(loop_head as u32); // back-edge h = 0 == 0
         loop_ok.patch_jump(j_exit);
         loop_ok.emit(Opcode::Con);
-        loop_ok.code.extend(split_number(1)); // exit h = 1
+        loop_ok.emit_u16(1); // exit h = 1
         assert!(loop_ok.verify_detailed().is_ok());
 
         // A3. TryUnLabel match-vs-fail diamond with wrong fail-path height must fail.
@@ -1560,9 +1782,9 @@ mod tests {
         bad_try_label.constants.push(Data::label("Some", Data::Integer(1)));
         bad_try_label.constants.push(Data::string("Some"));
         bad_try_label.emit(Opcode::Con);
-        bad_try_label.code.extend(split_number(0)); // h = 1
+        bad_try_label.emit_u16(0); // h = 1
         bad_try_label.emit(Opcode::Con);
-        bad_try_label.code.extend(split_number(1)); // h = 2
+        bad_try_label.emit_u16(1); // h = 2
         let j_fail = bad_try_label.emit_jump(Opcode::TryUnLabel);
         // match path: h = 1; jump to merge
         let j_merge = bad_try_label.emit_jump(Opcode::Jump);
@@ -1570,7 +1792,7 @@ mod tests {
         bad_try_label.patch_jump(j_fail);
         bad_try_label.patch_jump(j_merge);
         bad_try_label.emit(Opcode::Con);
-        bad_try_label.code.extend(split_number(0)); // h=0 path reaches EOF at 1, so j_merge triggers merge mismatch
+        bad_try_label.emit_u16(0);
         assert!(
             bad_try_label
                 .verify_detailed()
@@ -1583,14 +1805,10 @@ mod tests {
         let mut bad_tuple_len = Lambda::empty();
         bad_tuple_len.constants.push(Data::Unit);
         bad_tuple_len.emit(Opcode::Con);
-        bad_tuple_len.code.extend(split_number(0)); // h = 1
-        bad_tuple_len.emit(Opcode::TryTupleLen);
-        bad_tuple_len.code.extend(&2u32.to_le_bytes());
-        let patch_tl = bad_tuple_len.code.len();
-        bad_tuple_len.code.extend(&0u32.to_le_bytes());
+        bad_tuple_len.emit_u16(0); // h = 1
+        let patch_tl = bad_tuple_len.emit_try_tuple_len(2);
         // fallthrough h = 1, fail target h = 0 -> landing at same instruction mismatches
-        let target_pc = bad_tuple_len.code.len() as u32;
-        bad_tuple_len.code[patch_tl..patch_tl + 4].copy_from_slice(&target_pc.to_le_bytes());
+        bad_tuple_len.patch_jump(patch_tl);
         bad_tuple_len.emit(Opcode::Noop);
         assert!(
             bad_tuple_len
@@ -1603,14 +1821,9 @@ mod tests {
         let mut bad_list_len = Lambda::empty();
         bad_list_len.constants.push(Data::Unit);
         bad_list_len.emit(Opcode::Con);
-        bad_list_len.code.extend(split_number(0)); // h = 1
-        bad_list_len.emit(Opcode::TryListLen);
-        bad_list_len.code.extend(&1u32.to_le_bytes());
-        bad_list_len.code.push(1u8); // exact
-        let patch_ll = bad_list_len.code.len();
-        bad_list_len.code.extend(&0u32.to_le_bytes());
-        let target_ll = bad_list_len.code.len() as u32;
-        bad_list_len.code[patch_ll..patch_ll + 4].copy_from_slice(&target_ll.to_le_bytes());
+        bad_list_len.emit_u16(0); // h = 1
+        let patch_ll = bad_list_len.emit_try_list_len(1, true);
+        bad_list_len.patch_jump(patch_ll);
         bad_list_len.emit(Opcode::Noop);
         assert!(
             bad_list_len
@@ -1624,9 +1837,9 @@ mod tests {
         bad_rec_field.constants.push(Data::Unit);
         bad_rec_field.constants.push(Data::string("x"));
         bad_rec_field.emit(Opcode::Con);
-        bad_rec_field.code.extend(split_number(0)); // h = 1
+        bad_rec_field.emit_u16(0); // h = 1
         bad_rec_field.emit(Opcode::Con);
-        bad_rec_field.code.extend(split_number(1)); // h = 2
+        bad_rec_field.emit_u16(1); // h = 2
         let j_rf = bad_rec_field.emit_jump(Opcode::TryRecordField); // match h = 2, fail h = 1
         bad_rec_field.patch_jump(j_rf);
         bad_rec_field.emit(Opcode::Del); // merge sees 2 vs 1
@@ -1659,22 +1872,33 @@ mod tests {
             ("UnTuple at h=0", {
                 let mut l = Lambda::empty();
                 l.emit(Opcode::UnTuple);
-                l.code.extend(split_number(0));
+                l.emit_u16(0);
                 l
             }),
             ("Call at h=1 (needs 2)", {
                 let mut l = Lambda::empty();
                 l.constants.push(Data::Unit);
                 l.emit(Opcode::Con);
-                l.code.extend(split_number(0));
+                l.emit_u16(0);
                 l.emit(Opcode::Call);
+                l
+            }),
+            ("CallN(2) at h=2 (needs 3)", {
+                let mut l = Lambda::empty();
+                l.constants.push(Data::Unit);
+                l.emit(Opcode::Con);
+                l.emit_u16(0);
+                l.emit(Opcode::Con);
+                l.emit_u16(0);
+                l.emit(Opcode::CallN);
+                l.emit_u8(2);
                 l
             }),
             ("UnRecord at h=1 (needs 2)", {
                 let mut l = Lambda::empty();
                 l.constants.push(Data::Unit);
                 l.emit(Opcode::Con);
-                l.code.extend(split_number(0));
+                l.emit_u16(0);
                 l.emit(Opcode::UnRecord);
                 l
             }),
@@ -1682,9 +1906,9 @@ mod tests {
                 let mut l = Lambda::empty();
                 l.constants.push(Data::Unit);
                 l.emit(Opcode::Con);
-                l.code.extend(split_number(0));
+                l.emit_u16(0);
                 l.emit(Opcode::Con);
-                l.code.extend(split_number(0));
+                l.emit_u16(0);
                 l.emit(Opcode::Restart);
                 l
             }),
@@ -1692,11 +1916,11 @@ mod tests {
                 let mut l = Lambda::empty();
                 l.constants.push(Data::Integer(1));
                 l.emit(Opcode::Con);
-                l.code.extend(split_number(0));
+                l.emit_u16(0);
                 l.emit(Opcode::Con);
-                l.code.extend(split_number(0));
+                l.emit_u16(0);
                 l.emit(Opcode::Tuple);
-                l.code.extend(split_number(3));
+                l.emit_u16(3);
                 l
             }),
             ("Record(2) at h=3 (needs 4)", {
@@ -1704,10 +1928,10 @@ mod tests {
                 l.constants.push(Data::Integer(1));
                 for _ in 0..3 {
                     l.emit(Opcode::Con);
-                    l.code.extend(split_number(0));
+                    l.emit_u16(0);
                 }
                 l.emit(Opcode::Record);
-                l.code.extend(split_number(2));
+                l.emit_u16(2);
                 l
             }),
             ("RecordUpdate(1) at h=2 (needs 3)", {
@@ -1715,30 +1939,30 @@ mod tests {
                 l.constants.push(Data::Integer(1));
                 for _ in 0..2 {
                     l.emit(Opcode::Con);
-                    l.code.extend(split_number(0));
+                    l.emit_u16(0);
                 }
                 l.emit(Opcode::RecordUpdate);
-                l.code.extend(split_number(1));
+                l.emit_u16(1);
                 l
             }),
             ("TryUnData at h=1 (needs 2)", {
                 let mut l = Lambda::empty();
                 l.constants.push(Data::Unit);
                 l.emit(Opcode::Con);
-                l.code.extend(split_number(0));
+                l.emit_u16(0);
                 let j = l.emit_jump(Opcode::TryUnData);
                 l.patch_jump(j);
                 l
             }),
             ("Return at h=0 in callable after Del", {
-                let mut child = Lambda::empty();
+                let mut child = Lambda::with_arity(1);
                 child.emit(Opcode::Del); // entry h=1 -> h=0
                 child.emit(Opcode::Return);
-                child.code.extend(split_number(0));
+                child.emit_u16(0);
                 let mut root = Lambda::empty();
                 root.constants.push(Data::Lambda(alloc::sync::Arc::new(child)));
                 root.emit(Opcode::Closure);
-                root.code.extend(split_number(0));
+                root.emit_u16(0);
                 root
             }),
         ];
@@ -1757,17 +1981,17 @@ mod tests {
         // --- Part C: Child & grandchild closure capture bounds ---
 
         // C1. Child capturing Nonlocal(0) when root has 0 captures must fail.
-        let mut bad_nonlocal = Lambda::empty();
+        let mut bad_nonlocal = Lambda::with_arity(1);
         bad_nonlocal.captures.push(Captured::Nonlocal(0));
         bad_nonlocal.emit(Opcode::Return);
-        bad_nonlocal.code.extend(split_number(0));
+        bad_nonlocal.emit_u16(0);
         let mut root_c1 = Lambda::empty();
         root_c1.decls = 1;
         root_c1
             .constants
             .push(Data::Lambda(alloc::sync::Arc::new(bad_nonlocal)));
         root_c1.emit(Opcode::Closure);
-        root_c1.code.extend(split_number(0));
+        root_c1.emit_u16(0);
         assert!(
             root_c1
                 .verify_detailed()
@@ -1777,12 +2001,12 @@ mod tests {
         );
 
         // C2. 3-level nested grandchild closure with out-of-bounds Nonlocal(1) against 1-capture child.
-        let mut bad_grandchild = Lambda::empty();
+        let mut bad_grandchild = Lambda::with_arity(1);
         bad_grandchild.captures.push(Captured::Nonlocal(1)); // child only has 1 capture (idx 0)
         bad_grandchild.emit(Opcode::Return);
-        bad_grandchild.code.extend(split_number(0));
+        bad_grandchild.emit_u16(0);
 
-        let mut mid_child = Lambda::empty();
+        let mut mid_child = Lambda::with_arity(1);
         mid_child.decls = 1;
         mid_child.captures.push(Captured::Local(0)); // valid against root.decls = 1
         mid_child
@@ -1790,9 +2014,9 @@ mod tests {
             .push(Data::Lambda(alloc::sync::Arc::new(bad_grandchild)));
         mid_child.emit(Opcode::Del); // drop arg
         mid_child.emit(Opcode::Closure);
-        mid_child.code.extend(split_number(0));
+        mid_child.emit_u16(0);
         mid_child.emit(Opcode::Return);
-        mid_child.code.extend(split_number(1));
+        mid_child.emit_u16(1);
 
         let mut root_c2 = Lambda::empty();
         root_c2.decls = 1;
@@ -1800,7 +2024,7 @@ mod tests {
             .constants
             .push(Data::Lambda(alloc::sync::Arc::new(mid_child)));
         root_c2.emit(Opcode::Closure);
-        root_c2.code.extend(split_number(0));
+        root_c2.emit_u16(0);
         assert!(
             root_c2
                 .verify_detailed()
@@ -1810,16 +2034,16 @@ mod tests {
         );
 
         // C3. Valid 3-level nested closure (root -> child -> grandchild) passes cleanly.
-        let mut ok_grandchild = Lambda::empty();
+        let mut ok_grandchild = Lambda::with_arity(1);
         ok_grandchild.captures.push(Captured::Nonlocal(0));
         ok_grandchild.captures.push(Captured::Local(0));
         ok_grandchild.emit(Opcode::Del);
         ok_grandchild.emit(Opcode::LoadCap);
-        ok_grandchild.code.extend(split_number(0));
+        ok_grandchild.emit_u16(0);
         ok_grandchild.emit(Opcode::Return);
-        ok_grandchild.code.extend(split_number(0));
+        ok_grandchild.emit_u16(0);
 
-        let mut ok_child = Lambda::empty();
+        let mut ok_child = Lambda::with_arity(1);
         ok_child.decls = 1;
         ok_child.captures.push(Captured::Local(0));
         ok_child
@@ -1827,9 +2051,9 @@ mod tests {
             .push(Data::Lambda(alloc::sync::Arc::new(ok_grandchild)));
         ok_child.emit(Opcode::Del);
         ok_child.emit(Opcode::Closure);
-        ok_child.code.extend(split_number(0));
+        ok_child.emit_u16(0);
         ok_child.emit(Opcode::Return);
-        ok_child.code.extend(split_number(1));
+        ok_child.emit_u16(1);
 
         let mut root_c3 = Lambda::empty();
         root_c3.decls = 1;
@@ -1837,24 +2061,24 @@ mod tests {
             .constants
             .push(Data::Lambda(alloc::sync::Arc::new(ok_child)));
         root_c3.emit(Opcode::Closure);
-        root_c3.code.extend(split_number(0));
+        root_c3.emit_u16(0);
         assert!(root_c3.verify_detailed().is_ok());
 
         // C4. LoadCap out of lambda's own captures bounds must fail.
-        let mut bad_loadcap = Lambda::empty();
+        let mut bad_loadcap = Lambda::with_arity(1);
         bad_loadcap.captures.push(Captured::Local(0));
         bad_loadcap.emit(Opcode::Del);
         bad_loadcap.emit(Opcode::LoadCap);
-        bad_loadcap.code.extend(split_number(1)); // only 1 capture (idx 0)
+        bad_loadcap.emit_u16(1); // only 1 capture (idx 0)
         bad_loadcap.emit(Opcode::Return);
-        bad_loadcap.code.extend(split_number(0));
+        bad_loadcap.emit_u16(0);
         let mut root_c4 = Lambda::empty();
         root_c4.decls = 1;
         root_c4
             .constants
             .push(Data::Lambda(alloc::sync::Arc::new(bad_loadcap)));
         root_c4.emit(Opcode::Closure);
-        root_c4.code.extend(split_number(0));
+        root_c4.emit_u16(0);
         assert!(
             !root_c4.verify(),
             "LoadCap referencing capture idx >= captures.len() must fail"

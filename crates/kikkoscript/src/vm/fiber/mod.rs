@@ -6,7 +6,6 @@ use crate::{
         data::{drain_drop_stack, ContinuationHandle, Data, RecordData},
         effect::Effect,
         lambda::{Captured, Lambda},
-        number::{build_number, split_number},
         opcode::Opcode,
         regex::{RegexProgram, RegexRuntimeError},
         span::Span,
@@ -184,6 +183,14 @@ enum PromptKind {
         /// Remaining cleanups in pop order (next to execute is at `.last()`).
         remaining: Vec<CleanupItem>,
         finish: CleanupFinish,
+    },
+    /// Pending trailing arguments for an over-applied `CallN` / `TailCallN`.
+    /// When the intermediate call returns (or a yielded effect resumes) with a
+    /// callable value, this prompt pops and iteratively dispatches the
+    /// remaining arguments onto that returned callable.
+    OverApply {
+        remaining_argc: u8,
+        tail_locals: Option<usize>,
     },
 }
 
@@ -586,12 +593,21 @@ impl Fiber {
                 }
                 Data::Closure(c) => {
                     bytes = bytes.saturating_add(
-                        core::mem::size_of::<Closure>().saturating_add(
-                            c.captures
-                                .len()
-                                .saturating_mul(core::mem::size_of::<Upvalue>()),
-                        ),
+                        core::mem::size_of::<Closure>()
+                            .saturating_add(
+                                c.captures
+                                    .len()
+                                    .saturating_mul(core::mem::size_of::<Upvalue>()),
+                            )
+                            .saturating_add(
+                                c.partial_args
+                                    .len()
+                                    .saturating_mul(core::mem::size_of::<Data>()),
+                            ),
                     );
+                    for arg in &c.partial_args {
+                        stack.push(Work::Owned(arg.clone()));
+                    }
                     for up in &c.captures {
                         match up {
                             Upvalue::Strong(cell) => {
@@ -711,9 +727,9 @@ impl Fiber {
 
         trampoline.emit_span(&call_span);
         trampoline.emit(Opcode::Con);
-        trampoline.emit_bytes(&mut split_number(arg_idx));
+        trampoline.emit_u16(arg_idx as u16);
         trampoline.emit(Opcode::Con);
-        trampoline.emit_bytes(&mut split_number(callee_idx));
+        trampoline.emit_u16(callee_idx as u16);
         trampoline.emit(Opcode::Call);
 
         Fiber::init(Closure::wrap(Arc::new(trampoline)))
@@ -738,43 +754,118 @@ impl Fiber {
         Ok((val, used))
     }
 
-    /// Advances to the next instruction.
+    /// Cold bytecode error constructor shared by all zero-panic checked readers.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn bytecode_err(&self, msg: &str) -> Trace {
+        Trace::error("Bytecode", msg, vec![self.current_span()])
+    }
+
+    /// Checked `u8` operand read (zero panics even on unverified bytecode).
+    #[inline(always)]
+    pub(super) fn read_u8(&self, offset: usize) -> Result<u8, Trace> {
+        self.closure
+            .lambda
+            .code
+            .get(offset)
+            .copied()
+            .ok_or_else(|| self.bytecode_err("Unexpected end of bytecode stream"))
+    }
+
+    /// Checked little-endian `u16` operand read.
+    #[inline(always)]
+    pub(super) fn read_u16(&self, offset: usize) -> Result<u16, Trace> {
+        let end = offset
+            .checked_add(2)
+            .ok_or_else(|| self.bytecode_err("Bytecode offset overflow"))?;
+        let b = self
+            .closure
+            .lambda
+            .code
+            .get(offset..end)
+            .ok_or_else(|| self.bytecode_err("Unexpected end of bytecode stream"))?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    /// Checked little-endian `u32` operand read.
+    #[inline(always)]
+    pub(super) fn read_u32(&self, offset: usize) -> Result<u32, Trace> {
+        let end = offset
+            .checked_add(4)
+            .ok_or_else(|| self.bytecode_err("Bytecode offset overflow"))?;
+        let b = self
+            .closure
+            .lambda
+            .code
+            .get(offset..end)
+            .ok_or_else(|| self.bytecode_err("Unexpected end of bytecode stream"))?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Checked constant pool access.
+    #[inline(always)]
+    pub(super) fn const_at(&self, index: usize) -> Result<&Data, Trace> {
+        self.closure
+            .lambda
+            .constants
+            .get(index)
+            .ok_or_else(|| self.bytecode_err("Constant index out of bounds"))
+    }
+
+    /// Checked capture upvalue access.
+    #[inline(always)]
+    pub(super) fn capture_at(&self, index: usize) -> Result<&Upvalue, Trace> {
+        self.closure
+            .captures
+            .get(index)
+            .ok_or_else(|| self.bytecode_err("Capture index out of bounds"))
+    }
+
+    /// Checked local variable load.
+    #[inline(always)]
+    pub(super) fn load_local_val(&self, index: usize) -> Result<Data, Trace> {
+        match self.stack.local_data(index) {
+            Ok(Some(data)) => Ok(data),
+            Ok(None) => Err(Trace::error(
+                "Reference",
+                "Variable accessed before initialization",
+                vec![self.current_span()],
+            )),
+            Err(()) => Err(self.bytecode_err("Local index out of bounds")),
+        }
+    }
+
+    /// Checked local variable move (Vaporization FBIP CoW preservation).
+    #[inline(always)]
+    pub(super) fn move_local_val(&mut self, index: usize) -> Result<Data, Trace> {
+        match self.stack.move_local_data(index) {
+            Ok(Some(data)) => Ok(data),
+            Ok(None) => Err(Trace::error(
+                "Reference",
+                "Variable accessed before initialization",
+                vec![self.current_span()],
+            )),
+            Err(()) => Err(self.bytecode_err("Local index out of bounds")),
+        }
+    }
+
+    /// Advances to the next instruction (for 1-byte zero-operand opcodes).
     #[inline]
     fn next(&mut self) {
         self.ip += 1;
     }
 
-    /// Advances IP, returns `Ok`. Used in Bytecode implementations.
+    /// Advances IP by 1, returns `Ok`. Used in 1-byte Bytecode implementations.
     #[inline]
     fn done(&mut self) -> Result<(), Trace> {
         self.next();
         Ok(())
     }
 
-    /// Returns the current instruction as a byte.
-    #[inline]
-    fn peek_byte(&mut self) -> u8 {
-        self.closure.lambda.code[self.ip]
-    }
-
-    /// Returns whether the program has terminated
+    /// Returns whether the program has terminated.
     #[inline]
     fn is_terminated(&mut self) -> bool {
         self.ip >= self.closure.lambda.code.len()
-    }
-
-    /// Builds the next number in the bytecode stream (with inline 1-byte fast path).
-    #[inline]
-    fn next_number(&mut self) -> usize {
-        self.ip += 1;
-        let code = &self.closure.lambda.code;
-        let b = code[self.ip];
-        if b >= 0b1000_0000 {
-            return (b & 0b0111_1111) as usize;
-        }
-        let (index, eaten) = build_number(&code[self.ip..]);
-        self.ip += eaten - 1; // ip left on next op
-        index
     }
 
     #[inline]
@@ -785,10 +876,11 @@ impl Fiber {
     // core interpreter loop
 
     /// Disassembles and interprets a single (potentially fallible) bytecode op.
-    /// The op definitions follow in the next `impl` block.
     /// To see what each op does, check `common::opcode::Opcode`.
     fn step(&mut self) -> Result<Tick, Trace> {
-        let opcode = Opcode::from_byte(self.peek_byte());
+        let raw = self.read_u8(self.ip)?;
+        let opcode = Opcode::from_byte_safe(raw)
+            .ok_or_else(|| self.bytecode_err("Invalid opcode byte in bytecode stream"))?;
 
         match opcode {
             Opcode::Con => self.con().map(|()| Tick::Continue),
@@ -805,6 +897,10 @@ impl Fiber {
             Opcode::TailCall => self.tail_call(),
             Opcode::CallSelf => self.call_self(),
             Opcode::TailCallSelf => self.tail_call_self(),
+            Opcode::CallN => self.call_n(),
+            Opcode::TailCallN => self.tail_call_n(),
+            Opcode::CallSelfN => self.call_self_n(),
+            Opcode::TailCallSelfN => self.tail_call_self_n(),
             Opcode::Return => self.return_val(),
             Opcode::Closure => self.closure().map(|()| Tick::Continue),
             Opcode::Tuple => self.tuple().map(|()| Tick::Continue),
@@ -814,6 +910,7 @@ impl Fiber {
             Opcode::Record => self.record().map(|()| Tick::Continue),
             Opcode::RecordUpdate => self.record_update().map(|()| Tick::Continue),
             Opcode::Field => self.field(),
+            Opcode::FieldAt => self.field_at(),
             Opcode::UnData => self.un_data().map(|()| Tick::Continue),
             Opcode::UnLabel => self.un_label().map(|()| Tick::Continue),
             Opcode::UnTuple => self.un_tuple().map(|()| Tick::Continue),
@@ -848,6 +945,32 @@ impl Fiber {
             Opcode::Restart => self.restart(),
             Opcode::IsCondition => self.is_condition().map(|()| Tick::Continue),
             Opcode::Defer => self.register_defer().map(|()| Tick::Continue),
+            Opcode::LoadAdd => self.load_add().map(|()| Tick::Continue),
+            Opcode::LoadSub => self.load_sub().map(|()| Tick::Continue),
+            Opcode::LoadAddCon => self.load_add_con().map(|()| Tick::Continue),
+            Opcode::LoadSubCon => self.load_sub_con().map(|()| Tick::Continue),
+            Opcode::MoveAddCon => self.move_add_con().map(|()| Tick::Continue),
+            Opcode::MoveSubCon => self.move_sub_con().map(|()| Tick::Continue),
+            Opcode::LoadJumpIfFalse => self.load_jump_if_false().map(|()| Tick::Continue),
+            Opcode::LoadConEqJump => self.load_con_eq_jump().map(|()| Tick::Continue),
+            Opcode::LoadConLtJump => {
+                self.load_con_cmp_jump(|l, r| l < r, |l, r| l < r, |l, r| l < r)
+                    .map(|()| Tick::Continue)
+            }
+            Opcode::LoadConLeJump => {
+                self.load_con_cmp_jump(|l, r| l <= r, |l, r| l <= r, |l, r| l <= r)
+                    .map(|()| Tick::Continue)
+            }
+            Opcode::LoadConGtJump => {
+                self.load_con_cmp_jump(|l, r| l > r, |l, r| l > r, |l, r| l > r)
+                    .map(|()| Tick::Continue)
+            }
+            Opcode::LoadConGeJump => {
+                self.load_con_cmp_jump(|l, r| l >= r, |l, r| l >= r, |l, r| l >= r)
+                    .map(|()| Tick::Continue)
+            }
+            Opcode::LoadField => self.load_field(),
+            Opcode::LoadFieldAt => self.load_field_at(),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
         }
     }
@@ -894,7 +1017,23 @@ impl Fiber {
                     if let Err(trace) = self.charge_host_value(&val) {
                         pending_error = Some(trace);
                     } else {
-                        self.stack.push_data(val);
+                        match self.deliver_resume_value(val) {
+                            Ok(Tick::Continue) => {}
+                            Ok(Tick::Yield(effect)) => {
+                                let start = self.prompts.len();
+                                match self.dispatch_yield(effect, start) {
+                                    Ok(Tick::Continue) => {}
+                                    Ok(Tick::Yield(escaped)) => {
+                                        self.awaiting_effect = true;
+                                        return Ok(Step::Effect(escaped));
+                                    }
+                                    Ok(Tick::Done(v)) => return Ok(Step::Done(v)),
+                                    Err(trace) => pending_error = Some(trace),
+                                }
+                            }
+                            Ok(Tick::Done(v)) => return Ok(Step::Done(v)),
+                            Err(trace) => pending_error = Some(trace),
+                        }
                     }
                 }
                 ResumeSignal::InvokeRestart(name, arg) => match self.dispatch_restart(name, arg) {
@@ -1539,15 +1678,14 @@ impl Fiber {
         }
     }
 
-    /// Load a constant and push it onto the stack.
+    /// Load a constant and push it onto the stack (`Con <idx: u16>`).
     #[inline]
     fn con(&mut self) -> Result<(), Trace> {
-        // get the constant index
-        let index = self.next_number();
-
-        self.stack
-            .push_data(self.closure.lambda.constants[index].clone());
-        self.done()
+        let index = self.read_u16(self.ip + 1)? as usize;
+        let data = self.const_at(index)?.clone();
+        self.stack.push_data(data);
+        self.ip += 3;
+        Ok(())
     }
 
     #[inline]
@@ -1559,27 +1697,38 @@ impl Fiber {
         ))
     }
 
-    /// Moves the top value on the stack to the heap,
-    /// replacing it with a reference to the heapified value (preserving
-    /// existing `Slot::RecSlot` cells intact).
+    /// Moves a local slot onto the heap (`Capture <local: u16>`).
     #[inline]
     fn capture(&mut self) -> Result<(), Trace> {
-        let index = self.next_number();
-        let (up, newly_allocated) = self.stack.local_upvalue(index);
+        let index = self.read_u16(self.ip + 1)? as usize;
+        let (up, newly_allocated) = self
+            .stack
+            .local_upvalue(index)
+            .map_err(|()| self.bytecode_err("Capture local index out of bounds"))?;
         self.track_upvalue(&up, newly_allocated)?;
-        self.done()
+        self.ip += 3;
+        Ok(())
     }
 
-    /// Initializes a cycle-free [`RecGroup`] across `count` local slots in the
-    /// current stack frame.
+    /// Initializes a cycle-free [`RecGroup`] across `count` local slots
+    /// (`InitRecGroup <count: u16> <local_0: u16> ...`).
     fn init_rec_group(&mut self) -> Result<(), Trace> {
-        let count = self.next_number();
-        let mut locals = Vec::with_capacity(count);
-        for _ in 0..count {
-            locals.push(self.next_number());
+        let count = self.read_u16(self.ip + 1)? as usize;
+        let total = 3usize
+            .checked_add(count.saturating_mul(2))
+            .ok_or_else(|| self.bytecode_err("InitRecGroup length overflow"))?;
+        if self.ip.saturating_add(total) > self.closure.lambda.code.len() {
+            return Err(self.bytecode_err("Truncated InitRecGroup instruction"));
         }
-        self.stack.init_rec_group(&locals);
-        self.done()
+        let mut locals = Vec::with_capacity(count);
+        for i in 0..count {
+            locals.push(self.read_u16(self.ip + 3 + i * 2)? as usize);
+        }
+        self.stack
+            .init_rec_group(&locals)
+            .map_err(|()| self.bytecode_err("InitRecGroup local index out of bounds"))?;
+        self.ip += total;
+        Ok(())
     }
 
     /// Pushes a clone of the currently executing closure onto the stack
@@ -1591,65 +1740,54 @@ impl Fiber {
         self.done()
     }
 
-    /// Save the topmost value on the stack into a variable.
+    /// Save the topmost value on the stack into a variable (`Save <local: u16>`).
     #[inline]
     fn save(&mut self) -> Result<(), Trace> {
-        let index = self.next_number();
-        self.stack.set_local(index);
-        self.done()
+        let index = self.read_u16(self.ip + 1)? as usize;
+        self.stack
+            .set_local(index)
+            .map_err(|()| self.bytecode_err("Save local index out of bounds"))?;
+        self.ip += 3;
+        Ok(())
     }
 
-    /// Save the topmost value on the stack into a captured variable.
+    /// Save the topmost value on the stack into a captured variable (`SaveCap <cap: u16>`).
     #[inline]
     fn save_cap(&mut self) -> Result<(), Trace> {
-        let index = self.next_number();
+        let index = self.read_u16(self.ip + 1)? as usize;
+        let cap = self.capture_at(index)?.clone();
         let data = self.stack.pop_data();
-        self.closure.captures[index].store(data);
-        self.done()
+        cap.store(data);
+        self.ip += 3;
+        Ok(())
     }
 
-    /// Push a copy of a variable's value onto the stack.
+    /// Push a copy of a variable's value onto the stack (`Load <local: u16>`).
     #[inline]
     fn load(&mut self) -> Result<(), Trace> {
-        let index = self.next_number();
-        let data = match self.stack.local_data(index) {
-            Some(data) => data,
-            None => {
-                return Err(Trace::error(
-                    "Reference",
-                    "Variable accessed before initialization",
-                    vec![self.current_span()],
-                ))
-            }
-        };
+        let index = self.read_u16(self.ip + 1)? as usize;
+        let data = self.load_local_val(index)?;
         self.stack.push_data(data);
-        self.done()
+        self.ip += 3;
+        Ok(())
     }
 
-    /// Moves a local variable's value onto the stack at its static last use,
-    /// preserving `Arc::strong_count == 1` for Functional-but-in-Place CoW reuse.
+    /// Moves a local variable's value onto the stack at its static last use
+    /// (`Move <local: u16>`), preserving `Arc::strong_count == 1` for CoW reuse.
     #[inline]
     fn move_local(&mut self) -> Result<(), Trace> {
-        let index = self.next_number();
-        let data = match self.stack.move_local_data(index) {
-            Some(data) => data,
-            None => {
-                return Err(Trace::error(
-                    "Reference",
-                    "Variable accessed before initialization",
-                    vec![self.current_span()],
-                ))
-            }
-        };
+        let index = self.read_u16(self.ip + 1)? as usize;
+        let data = self.move_local_val(index)?;
         self.stack.push_data(data);
-        self.done()
+        self.ip += 3;
+        Ok(())
     }
 
-    /// Load a captured variable from the current closure.
+    /// Load a captured variable from the current closure (`LoadCap <cap: u16>`).
     #[inline]
     fn load_cap(&mut self) -> Result<(), Trace> {
-        let index = self.next_number();
-        let data = match self.closure.captures[index].load() {
+        let index = self.read_u16(self.ip + 1)? as usize;
+        let data = match self.capture_at(index)?.load() {
             Some(data) => data,
             None => {
                 return Err(Trace::error(
@@ -1660,7 +1798,8 @@ impl Fiber {
             }
         };
         self.stack.push_data(data);
-        self.done()
+        self.ip += 3;
+        Ok(())
     }
 
     /// Delete the top item of the stack.
@@ -1680,9 +1819,9 @@ impl Fiber {
     }
 
     fn closure(&mut self) -> Result<(), Trace> {
-        let index = self.next_number();
+        let index = self.read_u16(self.ip + 1)? as usize;
 
-        let lambda = match self.closure.lambda.constants[index].clone() {
+        let lambda = match self.const_at(index)?.clone() {
             Data::Lambda(lambda) => lambda,
             other => {
                 return Err(Trace::error(
@@ -1702,12 +1841,15 @@ impl Fiber {
 
         for captured in lambda.captures.iter() {
             let reference = match captured {
-                Captured::Local(index) => {
-                    let (up, newly_allocated) = self.stack.local_upvalue(*index);
+                Captured::Local(local_idx) => {
+                    let (up, newly_allocated) = self
+                        .stack
+                        .local_upvalue(*local_idx)
+                        .map_err(|()| self.bytecode_err("Closure capture local out of bounds"))?;
                     self.track_upvalue(&up, newly_allocated)?;
                     up
                 }
-                Captured::Nonlocal(upvalue) => self.closure.captures[*upvalue].clone(),
+                Captured::Nonlocal(upvalue) => self.capture_at(*upvalue)?.clone(),
             };
             if let Upvalue::WeakGroup { ref group, .. } = reference {
                 if let Some(strong) = group.upgrade() {
@@ -1718,7 +1860,8 @@ impl Fiber {
         }
 
         self.stack.push_data(Data::Closure(Box::new(closure)));
-        self.done()
+        self.ip += 3;
+        Ok(())
     }
 }
 
@@ -1984,6 +2127,9 @@ impl Drop for Fiber {
                             }
                         }
                         Data::Closure(c) => {
+                            for arg in &c.partial_args {
+                                work.push((owner, arg));
+                            }
                             for up in &c.captures {
                                 if let Upvalue::Strong(target_cell) = up {
                                     let tid = Arc::as_ptr(target_cell) as usize;
@@ -2074,6 +2220,7 @@ impl Drop for Fiber {
                         }
                         match v {
                             Data::Closure(c) => {
+                                local_stack.extend(c.partial_args.iter());
                                 for up in &c.captures {
                                     if let Upvalue::Strong(target_cell) = up {
                                         let tid = Arc::as_ptr(target_cell) as usize;

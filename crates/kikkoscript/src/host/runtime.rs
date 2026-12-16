@@ -210,7 +210,10 @@ impl<'a> Host<'a> {
     pub fn call_fn(&mut self, func: &Data, arg: Data) -> Result<Data, HostError> {
         match func {
             Data::Closure(c) => {
-                if let Err(msg) = c.lambda.verify_callable_detailed(c.captures.len()) {
+                if let Err(msg) = c
+                    .lambda
+                    .verify_closure_detailed(c.captures.len(), c.partial_args.len())
+                {
                     return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
                 }
                 let span = c.lambda.index_span(0);

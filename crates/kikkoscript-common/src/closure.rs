@@ -92,6 +92,9 @@ impl RecGroup {
         match data {
             Data::Closure(closure) => {
                 closure.rec_groups.retain(|g| !Arc::ptr_eq(g, self_arc));
+                for arg in &mut closure.partial_args {
+                    Self::strip_rec_group(arg, self_arc, depth + 1, budget);
+                }
             }
             Data::Label(lbl) => {
                 let mut inner = lbl.1.clone();
@@ -176,6 +179,9 @@ impl RecGroup {
         match data {
             Data::Closure(closure) => {
                 closure.retain_rec_group(Arc::clone(self_arc));
+                for arg in &mut closure.partial_args {
+                    Self::retain_rec_group_in_data(arg, self_arc, depth + 1, budget);
+                }
             }
             Data::Label(lbl) => {
                 let mut inner = lbl.1.clone();
@@ -332,12 +338,17 @@ pub struct Closure {
     /// Strong ownership handles to any [`RecGroup`]s referenced weakly by this
     /// closure (empty for non-recursive closures, so zero allocation overhead).
     pub rec_groups: Vec<Arc<RecGroup>>,
+    /// Arguments accumulated by partial application of a multi-argument lambda
+    /// (`partial_args.len() < lambda.arity`). Empty for normal closures (zero
+    /// heap allocation).
+    pub partial_args: Vec<Data>,
 }
 
 impl PartialEq for Closure {
     fn eq(&self, other: &Self) -> bool {
         (Arc::ptr_eq(&self.lambda, &other.lambda) || *self.lambda == *other.lambda)
             && self.captures == other.captures
+            && self.partial_args == other.partial_args
     }
 }
 
@@ -350,7 +361,9 @@ impl Ord for Closure {
         } else {
             self.lambda.cmp(&other.lambda)
         };
-        lam_cmp.then_with(|| self.captures.cmp(&other.captures))
+        lam_cmp
+            .then_with(|| self.captures.cmp(&other.captures))
+            .then_with(|| self.partial_args.cmp(&other.partial_args))
     }
 }
 
@@ -368,6 +381,7 @@ impl Closure {
             lambda,
             captures: vec![],
             rec_groups: vec![],
+            partial_args: vec![],
         }
     }
 
@@ -382,7 +396,7 @@ impl Closure {
 
 impl Drop for Closure {
     fn drop(&mut self) {
-        let mut pending = Vec::new();
+        let mut pending = core::mem::take(&mut self.partial_args);
         for up in core::mem::take(&mut self.captures) {
             if let Upvalue::Strong(cell) = up {
                 if Arc::strong_count(&cell) == 1 {

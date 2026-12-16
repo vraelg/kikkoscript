@@ -126,12 +126,62 @@ pub enum Opcode {
     /// Direct non-tail self-recursive call (`CallSelf`): calls `self.closure`
     /// with top-of-stack argument without allocating a `Box<Closure>` via `LoadSelf`.
     CallSelf = 55,
-    /// Direct tail-position self-recursive call (`TailCallSelf <locals>`):
+    /// Direct tail-position self-recursive call (`TailCallSelf <locals: u16>`):
     /// reuses the active frame and `self.closure` in place with zero cloning or
     /// frame allocation when no `defer` or prompt is anchored on the current frame.
     TailCallSelf = 56,
+    /// Guarded static record field lookup (`FieldAt <slot: u16> <key_con: u16>`):
+    /// pops a record, checks `Small[slot].0 == constants[key_con]` in O(1), and
+    /// falls back transparently to `rec.get(key)` on slot mismatch or `Large`.
+    FieldAt = 57,
+    /// Multi-argument call (`CallN <argc: u8>`): pops callee and `argc` arguments
+    /// (`arg_0` immediately below callee), dispatching saturated, partial, or
+    /// over-applied calls directly without intermediate closure allocations.
+    CallN = 58,
+    /// Static tail-position multi-argument call (`TailCallN <argc: u8> <locals: u16>`).
+    TailCallN = 59,
+    /// Direct non-tail multi-argument self-recursive call (`CallSelfN <argc: u8>`).
+    CallSelfN = 60,
+    /// Direct tail-position multi-argument self-recursive call
+    /// (`TailCallSelfN <argc: u8> <locals: u16>`).
+    TailCallSelfN = 61,
+    /// Superinstruction: `Load a; Load b; Add` (`<a: u16> <b: u16>`).
+    LoadAdd = 62,
+    /// Superinstruction: `Load a; Load b; Sub` (`<a: u16> <b: u16>`).
+    LoadSub = 63,
+    /// Superinstruction: `Load local; Con con; Add` (`<local: u16> <con: u16>`).
+    LoadAddCon = 64,
+    /// Superinstruction: `Load local; Con con; Sub` (`<local: u16> <con: u16>`).
+    LoadSubCon = 65,
+    /// Superinstruction: `Move local; Con con; Add` (`<local: u16> <con: u16>`),
+    /// preserving Vaporization FBIP copy-on-write unique ownership.
+    MoveAddCon = 66,
+    /// Superinstruction: `Move local; Con con; Sub` (`<local: u16> <con: u16>`).
+    MoveSubCon = 67,
+    /// Superinstruction: `Load local; JumpIfFalse target` (`<local: u16> <target: u32>`).
+    LoadJumpIfFalse = 68,
+    /// Superinstruction: `Load local; Con con; Equal; JumpIfFalse target`
+    /// (`<local: u16> <con: u16> <target: u32>`).
+    LoadConEqJump = 69,
+    /// Superinstruction: `Load local; Con con; Less; JumpIfFalse target`
+    /// (`<local: u16> <con: u16> <target: u32>`).
+    LoadConLtJump = 70,
+    /// Superinstruction: `Load local; Con con; LessEqual; JumpIfFalse target`
+    /// (`<local: u16> <con: u16> <target: u32>`).
+    LoadConLeJump = 71,
+    /// Superinstruction: `Load local; Con con; Greater; JumpIfFalse target`
+    /// (`<local: u16> <con: u16> <target: u32>`).
+    LoadConGtJump = 72,
+    /// Superinstruction: `Load local; Con con; GreaterEqual; JumpIfFalse target`
+    /// (`<local: u16> <con: u16> <target: u32>`).
+    LoadConGeJump = 73,
+    /// Superinstruction: `Load local; Con key_con; Field` (`<local: u16> <key_con: u16>`).
+    LoadField = 74,
+    /// Superinstruction: `Load local; FieldAt(slot, key_con)`
+    /// (`<local: u16> <slot: u16> <key_con: u16>`).
+    LoadFieldAt = 75,
     /// Does nothing. Must always be last.
-    Noop = 57,
+    Noop = 76,
 }
 
 impl Opcode {
@@ -204,9 +254,118 @@ impl Opcode {
             54 => Opcode::TailCall,
             55 => Opcode::CallSelf,
             56 => Opcode::TailCallSelf,
-            57 => Opcode::Noop,
+            57 => Opcode::FieldAt,
+            58 => Opcode::CallN,
+            59 => Opcode::TailCallN,
+            60 => Opcode::CallSelfN,
+            61 => Opcode::TailCallSelfN,
+            62 => Opcode::LoadAdd,
+            63 => Opcode::LoadSub,
+            64 => Opcode::LoadAddCon,
+            65 => Opcode::LoadSubCon,
+            66 => Opcode::MoveAddCon,
+            67 => Opcode::MoveSubCon,
+            68 => Opcode::LoadJumpIfFalse,
+            69 => Opcode::LoadConEqJump,
+            70 => Opcode::LoadConLtJump,
+            71 => Opcode::LoadConLeJump,
+            72 => Opcode::LoadConGtJump,
+            73 => Opcode::LoadConGeJump,
+            74 => Opcode::LoadField,
+            75 => Opcode::LoadFieldAt,
+            76 => Opcode::Noop,
             _ => return None,
         })
+    }
+
+    /// Returns the fixed byte width of this opcode's little-endian operands
+    /// (excluding the 1-byte opcode itself), or `None` for the sole
+    /// variable-length opcode ([`Opcode::InitRecGroup`]).
+    #[inline]
+    pub const fn fixed_operand_bytes(self) -> Option<usize> {
+        match self {
+            Opcode::NotInit
+            | Opcode::Del
+            | Opcode::Copy
+            | Opcode::Call
+            | Opcode::CallSelf
+            | Opcode::Handler
+            | Opcode::Effect
+            | Opcode::UnData
+            | Opcode::UnLabel
+            | Opcode::Field
+            | Opcode::UnRecord
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::Neg
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Rem
+            | Opcode::Pow
+            | Opcode::Equal
+            | Opcode::NotEqual
+            | Opcode::Less
+            | Opcode::Greater
+            | Opcode::LessEqual
+            | Opcode::GreaterEqual
+            | Opcode::MatchFail
+            | Opcode::LoadSelf
+            | Opcode::Raise
+            | Opcode::Warn
+            | Opcode::Restart
+            | Opcode::IsCondition
+            | Opcode::Defer
+            | Opcode::Noop => Some(0),
+
+            Opcode::CallN | Opcode::CallSelfN => Some(1),
+
+            Opcode::Con
+            | Opcode::Closure
+            | Opcode::Capture
+            | Opcode::Save
+            | Opcode::SaveCap
+            | Opcode::Load
+            | Opcode::Move
+            | Opcode::LoadCap
+            | Opcode::Tuple
+            | Opcode::List
+            | Opcode::Record
+            | Opcode::RecordUpdate
+            | Opcode::UnTuple
+            | Opcode::UnList
+            | Opcode::UnListSlice
+            | Opcode::Return
+            | Opcode::TailCall
+            | Opcode::TailCallSelf => Some(2),
+
+            Opcode::TailCallN | Opcode::TailCallSelfN => Some(3),
+
+            Opcode::Jump
+            | Opcode::JumpIfFalse
+            | Opcode::TryUnData
+            | Opcode::TryUnLabel
+            | Opcode::TryRecordField
+            | Opcode::FieldAt
+            | Opcode::LoadAdd
+            | Opcode::LoadSub
+            | Opcode::LoadAddCon
+            | Opcode::LoadSubCon
+            | Opcode::MoveAddCon
+            | Opcode::MoveSubCon
+            | Opcode::LoadField => Some(4),
+
+            Opcode::TryTupleLen | Opcode::LoadJumpIfFalse | Opcode::LoadFieldAt => Some(6),
+
+            Opcode::TryListLen => Some(7),
+
+            Opcode::LoadConEqJump
+            | Opcode::LoadConLtJump
+            | Opcode::LoadConLeJump
+            | Opcode::LoadConGtJump
+            | Opcode::LoadConGeJump => Some(8),
+
+            Opcode::InitRecGroup => None,
+        }
     }
 }
 
@@ -221,5 +380,14 @@ mod tests {
             Some(Opcode::Noop),
             Opcode::from_byte_safe(Opcode::Noop as u8)
         );
+        for b in 0..=(Opcode::Noop as u8) {
+            let op = Opcode::from_byte_safe(b).expect("every discriminant up to Noop is valid");
+            assert_eq!(op as u8, b);
+            if op == Opcode::InitRecGroup {
+                assert_eq!(op.fixed_operand_bytes(), None);
+            } else {
+                assert!(op.fixed_operand_bytes().is_some());
+            }
+        }
     }
 }

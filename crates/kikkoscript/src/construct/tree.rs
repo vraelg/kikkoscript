@@ -1203,6 +1203,10 @@ pub enum CST {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopedLambda<T> {
     pub arg: Spanned<Pattern<UniqueSymbol>>,
+    /// Additional parameter patterns collapsed by post-elaboration uncurrying
+    /// (`compiler::uncurry`). Always empty during hoisting, type-checking,
+    /// elaboration, and inspection.
+    pub extra_args: Vec<Spanned<Pattern<UniqueSymbol>>>,
     pub body: Box<T>,
     pub scope: Scope,
 }
@@ -1211,6 +1215,7 @@ impl<T> ScopedLambda<T> {
     pub fn new(arg: Spanned<Pattern<UniqueSymbol>>, tree: T, scope: Scope) -> Self {
         ScopedLambda {
             arg,
+            extra_args: Vec::new(),
             body: Box::new(tree),
             scope,
         }

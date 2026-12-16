@@ -1839,7 +1839,12 @@ impl Hoister {
             }
         }
 
-        return Ok(SST::ScopedLambda(Box::new(ScopedLambda { arg, body, scope })));
+        return Ok(SST::ScopedLambda(Box::new(ScopedLambda {
+            arg,
+            extra_args: Vec::new(),
+            body,
+            scope,
+        })));
     }
 
     /// Walks a function call.

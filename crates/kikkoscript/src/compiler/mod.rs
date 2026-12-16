@@ -29,6 +29,9 @@ pub use unify::Unifier;
 
 pub mod elaborate;
 
+pub(crate) mod peephole;
+pub(crate) mod uncurry;
+
 pub mod vaporize;
 pub use vaporize::MovePlan;
 
@@ -273,8 +276,9 @@ pub fn compile_cst(
     if sst_contains_trait_or_impl(&sst.item) {
         let (_inferred, float_spans, trait_plan, mut next_sym) =
             Unifier::check_with_global_tys_and_resolutions(&sst, &meta, &BTreeMap::new())?;
+        let field_slots = Arc::new(trait_plan.field_slots.clone());
         let (sst, scope) = elaborate::elaborate_traits(sst, scope, &trait_plan, &mut next_sym);
-        Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))
+        Compiler::compile_with_hints(sst, scope, Arc::new(float_spans), field_slots)
     } else if sst_contains_decimal(&sst.item) {
         let float_spans = Unifier::resolve_decimal_float_spans(&sst, &meta);
         Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))
@@ -419,9 +423,15 @@ pub(crate) fn compile_session_wrapper(
         )?;
     let mut combined = float_spans.map(|s| (*s).clone()).unwrap_or_default();
     combined.extend(resolved_floats);
+    let field_slots = Arc::new(trait_plan.field_slots.clone());
     let (final_sst, final_scope) =
         elaborate::elaborate_traits(final_sst, final_scope, &trait_plan, &mut next_sym);
-    let lambda = Compiler::compile_with_float_spans(final_sst, final_scope, Arc::new(combined))?;
+    let lambda = Compiler::compile_with_hints(
+        final_sst,
+        final_scope,
+        Arc::new(combined),
+        field_slots,
+    )?;
     Ok((lambda, constrained_names))
 }
 
@@ -582,12 +592,13 @@ pub fn compile_ast_checked_with_globals_and_effects(
             host_effect_sigs,
             None,
         )?;
+    let field_slots = Arc::new(trait_plan.field_slots.clone());
     let (sst, scope) = if !trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
         elaborate::elaborate_traits(sst, scope, &trait_plan, &mut next_sym)
     } else {
         (sst, scope)
     };
-    let lambda = Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))?;
+    let lambda = Compiler::compile_with_hints(sst, scope, Arc::new(float_spans), field_slots)?;
     Ok((lambda, inferred))
 }
 

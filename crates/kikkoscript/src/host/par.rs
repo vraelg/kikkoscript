@@ -240,6 +240,11 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
                 if c.lambda.mutated_captures().into_iter().any(|m| m) {
                     return true;
                 }
+                for arg in &c.partial_args {
+                    if !is_primitive_scalar(arg) {
+                        work.push(WorkItem::Owned(arg.clone()));
+                    }
+                }
                 for constant in &c.lambda.constants {
                     if !is_primitive_scalar(constant) {
                         work.push(WorkItem::Owned(constant.clone()));
@@ -398,12 +403,21 @@ fn charge_shared_data_bytes(
             Data::UserData(_) | Data::HostFn(_) => bytes = bytes.saturating_add(64),
             Data::Closure(c) => {
                 bytes = bytes.saturating_add(
-                    core::mem::size_of::<Closure>().saturating_add(
-                        c.captures
-                            .len()
-                            .saturating_mul(core::mem::size_of::<Upvalue>()),
-                    ),
+                    core::mem::size_of::<Closure>()
+                        .saturating_add(
+                            c.captures
+                                .len()
+                                .saturating_mul(core::mem::size_of::<Upvalue>()),
+                        )
+                        .saturating_add(
+                            c.partial_args
+                                .len()
+                                .saturating_mul(core::mem::size_of::<Data>()),
+                        ),
                 );
+                for arg in &c.partial_args {
+                    stack.push(Work::Owned(arg.clone()));
+                }
                 for up in &c.captures {
                     match up {
                         Upvalue::Strong(cell) => {
@@ -538,7 +552,10 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
     }
     match func {
         Data::Closure(c) => {
-            if let Err(msg) = c.lambda.verify_callable_detailed(c.captures.len()) {
+            if let Err(msg) = c
+                .lambda
+                .verify_closure_detailed(c.captures.len(), c.partial_args.len())
+            {
                 return (Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![]))), 0, 0);
             }
         }

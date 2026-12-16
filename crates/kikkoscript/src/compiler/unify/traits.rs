@@ -114,6 +114,10 @@ pub struct TraitPlan {
     /// Maps `span.key()` of a `lhs ~~ rhs` smartmatch expression dispatched through
     /// the static `Accepts` trait to its resolved dictionary expression.
     pub smartmatch_sites: HashMap<(usize, usize, usize), DictExpr>,
+    /// Statically verified alphabetical slot indices (`RecordData::Small`
+    /// index) for closed/nominal record field accesses (`Base::Field`), used
+    /// by `Compiler` to emit guarded `Opcode::FieldAt` / `Opcode::LoadFieldAt`.
+    pub field_slots: HashMap<(usize, usize, usize), u16>,
 }
 
 impl TraitPlan {

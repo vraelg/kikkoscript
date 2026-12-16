@@ -1830,19 +1830,19 @@ x
     );
 
     // 8. HIGH-6: Bytecode verifier rejects unverified nested Lambda inside compound constant.
-    let mut inner_bad = Lambda::empty();
+    let mut inner_bad = Lambda::with_arity(1);
     inner_bad.emit(Opcode::NotInit);
     let mut outer = Lambda::empty();
     outer.constants.push(Data::list(vec![Data::Lambda(Arc::new(inner_bad))]));
     outer.emit(Opcode::Con);
-    outer.emit_bytes(&mut kikkoscript::common::number::split_number(0));
+    outer.emit_u16(0);
     assert!(
         outer.verify_detailed().is_err(),
         "verify_detailed must reject invalid Lambda hidden inside Data::List constant"
     );
 
     // 9. HIGH-6: `Host::call_fn` rejects crafted unverified Closure and enforces step budget on HostFn.
-    let mut bad_callable = Lambda::empty();
+    let mut bad_callable = Lambda::with_arity(1);
     bad_callable.emit(Opcode::NotInit);
     let mut host = Host::sandbox(10_000);
     let bad_call = host
@@ -2316,11 +2316,11 @@ sum-down = (n, acc) -> if n == 0 then acc else sum-down (n - 1, acc + n)
     let mut bad_root = Lambda::empty();
     bad_root.constants.push(Data::Integer(1));
     bad_root.emit(Opcode::Con);
-    bad_root.emit_bytes(&mut kikkoscript::common::number::split_number(0));
+    bad_root.emit_u16(0);
     bad_root.emit(Opcode::Con);
-    bad_root.emit_bytes(&mut kikkoscript::common::number::split_number(0));
+    bad_root.emit_u16(0);
     bad_root.emit(Opcode::TailCall);
-    bad_root.emit_bytes(&mut kikkoscript::common::number::split_number(0));
+    bad_root.emit_u16(0);
     assert!(
         bad_root.verify_detailed().is_err(),
         "TailCall in root lambda must be rejected by verifier"
