@@ -1,13 +1,18 @@
 # KikkoScript
 
-A small, concise, extensible functional programming language deeply integrated
-into Rust—embeddable in-process like Lua and runnable standalone via `kk`.
+A Passerine-derived functional scripting language deeply integrated into Rust —
+embeddable in-process like Lua and runnable standalone via `kk` — blending
+Raku-inspired regexes, composable grammars, and scripting ergonomics with
+Clojure's immutable value/data model, Common Lisp's conditions and restarts,
+Koka's algebraic effects, and a strict static type system on a fast, safe Rust VM.
 
 ## Disclaimer & Authorship (Read This First)
 
 KikkoScript is a bikeshed. Take it no more seriously than the average Vim
 plugin hosted on GitHub — or even less seriously than that. Treat it as having
-no more import than a kitchen recipe.
+no more import than a kitchen recipe. Support expectations are strictly
+**"Works On My Machine"** — anticipate that as the wry default response to any
+issue rather than formal production maintenance.
 
 It exists alongside Kikko, a NixOS flake written entirely by Gemini inside
 Google's Antigravity whose stated purpose is to build a contained, VM-isolated
@@ -23,6 +28,16 @@ opt-in unions, zero-dep `no_std` Raku regexes and composable record grammars,
 `no_std` exact rationals or UAX #29 grapheme tables, and Rust `Host` FFI
 patterns, and discarding whatever doesn't survive scrutiny.
 
+- **Departure from Passerine**: KikkoScript started as a fork of
+  [Passerine](https://github.com/vrtbl/passerine) at base commit
+  (`2336b6e744bd787b89aac15eb15cef5a3d306675`, tagged `passerine-base`), but
+  has intentionally departed well past Passerine's original ~8k LOC minimalist
+  core — adding Hybrid B + Castagna set-theoretic types, zero-dep Raku S05
+  regexes and grammars, multi-parameter static traits, `where` contracts,
+  Lisp-grade conditions and restarts, and 16 lazy `std.*` modules. Anyone
+  looking for Isaac Clayton's minimalist Passerine vision should inspect
+  `passerine-base` directly; see [`ATTRIBUTION.md`](./ATTRIBUTION.md) for full
+  upstream credit to Isaac Clayton and the Passerine community.
 - **AI-Generated Works — Gavriel Aela (`<aela@tuta.com>`)**: A house pen name
   credited for all AI-generated code, documentation, and even the Git commit
   messages. None of those artifacts are hand-written by a human.
@@ -34,11 +49,6 @@ patterns, and discarding whatever doesn't survive scrutiny.
   Fennel/Lua in Rust, and those efforts have been informative here.
   KikkoScript does not seek to compete with or outdo Lua at what Lua does best
   (`K < L`, so it all sorts out in Lua's favor).
-- **Open Fork**: Anyone can make a project similar to KikkoScript by starting
-  from the same [Passerine](https://github.com/vrtbl/passerine) base commit
-  (`2336b6e744bd787b89aac15eb15cef5a3d306675`, tagged `passerine-base`). See
-  [`ATTRIBUTION.md`](./ATTRIBUTION.md) for provenance and full upstream credit
-  to original Passerine creator Isaac Clayton and the Passerine community.
 - **Why `.kk`?**: The `.kk` file extension was chosen knowing full well that it
   conflicts with [Koka](https://koka-lang.github.io/), simply because Andrew is
   a command-line aficionado who prefers `kk run hello.kk` to any other form.
