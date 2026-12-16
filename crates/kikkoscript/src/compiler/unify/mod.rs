@@ -671,7 +671,7 @@ impl Unifier {
         let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
-        let target = if !global_tys.is_empty() {
+        let target = if !global_tys.is_empty() || env_schemes.is_some_and(|(_, m)| !m.is_empty()) {
             if let SST::ScopedLambda(outer) = &sst.item {
                 let mut param_syms = Vec::new();
                 collect_wrapper_param_syms(&outer.arg.item, &mut param_syms);
@@ -706,6 +706,10 @@ impl Unifier {
                         }
                         if let Some((env_param_name, scheme_map)) = env_schemes {
                             if name == env_param_name && !scheme_map.is_empty() {
+                                if !unifier.scopes.env.contains_key(&sym) {
+                                    let fresh = unifier.fresh_ty_var(VarKind::Any);
+                                    unifier.scopes.env.insert(sym, Scheme::mono(fresh));
+                                }
                                 let mut import_ctx = ModuleImportCtx::default();
                                 let imported: Vec<(String, Scheme)> = scheme_map
                                     .iter()

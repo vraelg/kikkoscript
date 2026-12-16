@@ -1062,22 +1062,23 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` / `opaque record` + Nickel/Raku `where` boundary contracts (predicates or `/regex/`) |
 | **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`on-restart`/`on-raise` (`:ns/name` conditions, `:keyword` restarts, row-typed `can raise :tag`) |
 | **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in pure-by-default effect rows (`A -> B` vs. `A -> B can Eff`) + shell-free backticks |
-| **Polymorphism** | Multi-param `trait`, associated types, global coherence + orphan rules | First-class records of functions + lexical static single-parameter `trait`/`impl` |
+| **Polymorphism** | Multi-param `trait`, associated types, global coherence + orphan rules | First-class records of functions + lexical static single- and multi-parameter `trait`/`impl` with effect-row capture |
 | **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | Private-by-default `.kk` files with `@pub { ... }` / `@pub use ...`, Rust-native `src/lib.kk` + `src/net.kk`/`src/net/http.kk`, zero ambient siblings, explicit `use`, plus inline `mod do ... end` for functors and single-file `opaque` vaults |
 | **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + `std.supervisor` + host `par_call` |
 | **Macros** | `macro_rules!` + external proc-macro crates | Pure compile-time token-tree `macro` + hygienic `quote do ... end` (`$x`, `..$xs`) |
-| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` interpolation, strict `+` & `str-concat`, `std.fmt` (`Show`), trait-extensible `~~` & `std.match`, Unicode 15.1 `str-graphemes`/`str-display-width`; callable `/regex/` + `grammar Name do ... end` |
-| **CLI, TUI & Packaging** | `clap` / `ratatui` / `cargo build` | `#!` shebangs, lazy `std.io`/`std.cli`/`std.term`/`std.path`, and `kk build` standalone verified `.kkb` executables |
+| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` interpolation, strict `+` & `str-concat`, `std.fmt` (`Show`), trait-extensible `~~` & `std.pred` (`Accepts`), Unicode 15.1 `str-graphemes`/`str-display-width`; callable `/regex/` (`Regex <: String -> Bool`) + `grammar Name do ... end` |
+| **CLI, TUI & Packaging** | `clap` / `ratatui` / `cargo build` | `#!` shebangs, lazy `std.io`/`std.cli`/`std.term`/`std.path`, and `kk build` standalone verified `.kkb` v2 executables |
 | **Resource Sandboxing** | OS processes / cgroups / WASM | Built-in VM `step_budget`, `max_frames`, `memory_budget`, jailed `Host` capabilities |
 
 ---
 
 ## Where to Go Next
 
-- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and all 14 lazy `std.*` modules)
+- **Architecture & Invariants**: [`ARCHITECTURE.md`](../ARCHITECTURE.md) (crate DAG, compiler pipeline, layout and safety invariants)
+- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and all 16 lazy `std.*` modules)
 - **Language Reference**: [`docs/reference.md`](./reference.md) (normative grammar, precedence, effects, stdlib, `kk run` & `kk build`)
-- **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `Inject`, `Effect`, `.kkb` v1 bytecode, replay, async, `par_call`)
-- **Stability Contract**: [`docs/stability.md`](./stability.md) (SemVer, editions, `.kkb` bytecode versioning, MSRV)
+- **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `CompileConfig`, `SandboxConfig`, `Inject`, `Effect`, `.kkb` v2 bytecode, `kikkoscript::json`, replay, async, `par_call`)
+- **Stability Contract**: [`docs/stability.md`](./stability.md) (SemVer, editions, `.kkb` v2 bytecode versioning, MSRV `1.82`)
 - **Style & Naming**: [`docs/style-guide.md`](./style-guide.md) (kebab-case, Title-Kebab, `:keywords`, ML Curried Data-Last)
 - **Type System Spec**: [`docs/bidirectional-types.md`](./bidirectional-types.md) (1-page Hybrid B & Castagna reference)
 - **Standard Prelude**: [`crates/kikkoscript/src/prelude.kk`](../crates/kikkoscript/src/prelude.kk) (zero-`mut`, pure `.kk`)

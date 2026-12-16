@@ -224,6 +224,8 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
         "docs/audits/2026-12-security-audit-tob-percival-tptacek.md",
         "docs/audits/2026-12-v2-1-16-round-sme-panel.md",
         "docs/audits/2026-12-v2-1-security-infra-audit.md",
+        "docs/audits/2026-12-v2-2-security-infra-reaudit.md",
+        "docs/audits/2026-12-v2-2-rust-critic-review.md",
         "docs/epics/0002-hardening-types-and-structured-concurrency.md",
         "docs/reference.md",
         "docs/embedding-rust.md",

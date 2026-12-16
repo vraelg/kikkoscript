@@ -43,23 +43,24 @@ patterns, and discarding whatever doesn't survive scrutiny.
   conflicts with [Koka](https://koka-lang.github.io/), simply because Andrew is
   a command-line aficionado who prefers `kk run hello.kk` to any other form.
 
-> **Status**: Active (`0.1.0`). KikkoScript is a working, `#![forbid(unsafe_code)]`,
+> **Status**: Active (`0.1.0`, MSRV Rust `1.82`). KikkoScript is a working, `#![forbid(unsafe_code)]`,
 > `#![no_std] + alloc`-compatible, zero-runtime-dependency compiler and bytecode VM
-> (zero external runtime crates across all four crates, including `kk`)
+> (zero external normal, build, or proc-macro crates across all four workspace crates, including `kikkoscript-derive` and `kk`)
 > with **Hybrid B** static typing (Hindley-Milner + nominal `record`s + Leijen Scoped Labels + closed/open Koka effect rows
 > + Dotty-style opt-in `A | B` unions + occurrence typing + singleton guard narrowing + unified Maranget/Castagna
-> exhaustiveness + automatic ADT variance + static single-parameter `trait`/`impl` dictionaries
+> exhaustiveness + automatic ADT variance + static multi-parameter `trait`/`impl` dictionaries with effect-row capture
 > + `opaque type`/`opaque record` module sealing + Nickel-style `where` boundary contracts and inline `where` guards),
-> first-class `:keyword` / `:ns/name` atoms, bare `{ :k v }` persistent maps, `#{...}` callable sets,
+> first-class `:keyword` / `:ns/name` atoms, bare `{ :k v }` persistent maps, `#{...}` callable sets (`Set a <: a -> Bool`),
 > postfix `pat as whole` aliases, point-free `match do | ... end`, multi-clause function equations,
 > private-by-default `@pub` modules with Rust-native `src/lib.kk` layout and zero ambient siblings,
-> `#!` executable script shebangs, Raku `~` / `~~` operators, Unicode 15.1 graphemes & display width,
-> callable zero-dep Raku S05 regexes (`/regex/`) & composable `grammar Name do ... end` (`proto`/`multi` `:sym<...>`, lookbehind, inline adverbs),
+> `#!` executable script shebangs, trait-extensible `~~` smartmatch (`Accepts`), explicit `std.fmt` (`Show`), Unicode 15.1 graphemes & display width,
+> callable zero-dep Raku S05 regexes (`/regex/`, `Regex <: String -> Bool`) & composable `grammar Name do ... end` (`proto`/`multi` `:sym<...>`, lookbehind, inline adverbs),
 > shell-free backticks (`` `cmd ${arg}` `` via `Exec-Proc`),
 > hygienic token-tree macros (`quote do ... end` / `quote { ... }`), Lisp-grade `:keyword` conditions & restarts,
-> 14 lazy `std` modules (`std.concurrency`, `std.supervisor`, `std.json`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`),
-> exact `Rat` / `Bytes` / `F64Array`, static last-use Vaporization, verified `.kkb` bytecode serialization with SHA-256 integrity,
-> unused-variable linting, and the `kk` CLI
+> 16 lazy `std` modules (`std.concurrency`, `std.supervisor`, `std.json`, `std.fmt`, `std.pred`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`),
+> compact 16-byte SSO `KkStr`, exact `Rat` / `Bytes` / `F64Array`, separate compilation with cached `PreludeSnapshot`,
+> static last-use Vaporization, fixed-width `.kkb` v2 verified bytecode serialization with SHA-256 integrity,
+> shared `#![no_std]` `kikkoscript::json` codec, unused-variable linting, and the `kk` CLI
 > (`new`, `run`, `build`, `check`, `test`, `fmt`, `doc`, `repl`, `lsp`, `debug-grammar`, `fetch`, `lock`).
 
 ## Core Design Pillars
@@ -94,10 +95,10 @@ patterns, and discarding whatever doesn't survive scrutiny.
 
 ```text
 crates/
-├── kikkoscript-common/   # Shared IR, runtime Data, Rat/Bytes/FloatArray, Effect/Inject traits, spans
-├── kikkoscript-derive/   # #[derive(Effect)] and #[derive(Inject)] proc-macros for Rust FFI
-├── kikkoscript/          # Core compiler pipeline, bytecode VM, prelude, Host embedding API
-└── kikkoscript-cli/      # `kk` CLI
+├── kikkoscript-common/   # Shared IR, compact 16B KkStr / 24B Data, Rat/Bytes/FloatArray, Effect/Inject, .kkb v2, Raku regex
+├── kikkoscript-derive/   # Zero-dep hygienic #[derive(Effect)] and #[derive(Inject)] proc-macros (optional `derive` feature)
+├── kikkoscript/          # Core compiler pipeline, separate compilation, bytecode VM, prelude + 16 std modules, Host & json API
+└── kikkoscript-cli/      # `kk` CLI, LSP, formatter, docgen, debug-grammar, umibudo resolver
 docs/
 ├── adr/                  # Architecture Decision Records
 ├── audits/               # Multi-round adversarial audit records & dialogs
@@ -116,6 +117,8 @@ cargo test
 
 ## Documentation
 
+- [`ARCHITECTURE.md`](./ARCHITECTURE.md)
+  — High-level codebase map, crate dependency DAG, compiler pipeline, and 9 cross-cutting engineering invariants.
 - [`docs/learn-kikkoscript-in-y-minutes.md`](./docs/learn-kikkoscript-in-y-minutes.md)
   — Full-sized, live-doctested **Learn KikkoScript in Y Minutes** language tour (run `kk test docs/learn-kikkoscript-in-y-minutes.md`).
 - [`docs/reference.md`](./docs/reference.md)
@@ -134,6 +137,10 @@ cargo test
   — 16-round v2.1–v2.2 SME panel report covering Raku completeness, VM performance, CLI/TUI/OS stdlib, and verified `.kkb` / `kk build`.
 - [`docs/audits/2026-12-v2-1-security-infra-audit.md`](./docs/audits/2026-12-v2-1-security-infra-audit.md)
   — Simulated Trail of Bits, Colin Percival, and `tptacek` v2.1–v2.2 security & infrastructure audit ledger and Wave 1–7 remediations.
+- [`docs/audits/2026-12-v2-2-security-infra-reaudit.md`](./docs/audits/2026-12-v2-2-security-infra-reaudit.md)
+  — Independent post-overhaul Security & Infrastructure Re-Audit ledger (`SEC-01`–`SEC-20`, `H-01`, `M-01`–`M-05`, final `VERDICT: PASS`).
+- [`docs/audits/2026-12-v2-2-rust-critic-review.md`](./docs/audits/2026-12-v2-2-rust-critic-review.md)
+  — 14-point Rust FOSS Critic Review (`R01`–`R14`: `dtolnay`, `BurntSushi`, `matklad`, `jonhoo`, `m-ou-se`, `carllerche`; final `VERDICT: PASS`, `9.61 / 10`).
 - [`docs/upstream/passerine-vision-audit.md`](./docs/upstream/passerine-vision-audit.md)
   — Primary-source audit of Isaac Clayton’s essays, commits, and code.
 - [`docs/adr/0001-bootstrap-and-conventions.md`](./docs/adr/0001-bootstrap-and-conventions.md)

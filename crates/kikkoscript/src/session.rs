@@ -621,20 +621,6 @@ impl Session {
         self.eval_source_entry(source, None, None, &mut on_effect)
     }
 
-    pub(crate) fn eval_source_with_limits_and_floats<F>(
-        &mut self,
-        source: Arc<Source>,
-        step_budget: usize,
-        max_frames: usize,
-        float_spans: Option<Arc<HashSet<crate::common::SpanKey>>>,
-        mut on_effect: F,
-    ) -> Result<Data, SessionError>
-    where
-        F: FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
-    {
-        self.eval_source_entry(source, Some((step_budget, max_frames)), float_spans, &mut on_effect)
-    }
-
     fn eval_source_entry(
         &mut self,
         source: Arc<Source>,
@@ -858,6 +844,9 @@ impl Session {
         let mut prompt_has_contracts = false;
 
         for stmt in &stmts {
+            if crate::compiler::ast_contains_trait_or_impl(&stmt.item) {
+                prompt_has_traits = true;
+            }
             match &stmt.item {
                 AST::Base(Base::Assign(pat, rhs)) => {
                     let mut unwrapped = &pat.item;

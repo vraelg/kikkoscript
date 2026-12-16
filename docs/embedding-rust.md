@@ -1,10 +1,10 @@
 # Embedding KikkoScript in Rust
 
-KikkoScript is designed as a `#![forbid(unsafe_code)]`, `#![no_std] + alloc` scripting engine with zero external runtime dependencies. Every host interaction passes through typed Rust traits (`Inject`, `Effect`) and capability builders on [`Host`](../crates/kikkoscript/src/host.rs).
+KikkoScript is designed as a `#![forbid(unsafe_code)]`, `#![no_std] + alloc` scripting engine (MSRV Rust `1.82`) with zero external normal, build, or proc-macro dependencies. Every host interaction passes through typed Rust traits (`Inject`, `Effect`), thin boxed `Send + Sync` error types (`<= 8` / `<= 16` bytes), and capability builders on [`Host`](../crates/kikkoscript/src/host/mod.rs).
 
 ## 1. Quick Start: Default-Deny Sandbox
 
-`Host::sandbox(step_budget)` starts with zero ambient OS capabilities (no filesystem, no network, no subprocesses, no environment variables, no wall clock, and user compile-time macros disabled), plus hard instruction, call-frame, and heap-memory budgets:
+`Host::sandbox(step_budget)` starts with zero ambient OS capabilities (no filesystem, no network, no subprocesses, no `Exit`, no environment variables, no wall clock, and user compile-time macros disabled), plus hard instruction, call-frame, and heap-memory budgets:
 
 ```rust
 use kikkoscript::{Host, HostError};
@@ -15,14 +15,14 @@ fn run_untrusted(script: &str) -> Result<i64, HostError> {
 }
 ```
 
-Customize budgets and compiler gates explicitly:
+Customize budgets and compiler gates explicitly (or share reusable `Send + Sync` `CompileConfig` and `SandboxConfig` structs across per-request hosts via `Host::with_compile_config` and `Host::with_sandbox_config`):
 - `Host::with_typecheck(true)` (default `true`): run static Hindley-Milner + Castagna + effect-row checking before bytecode execution.
 - `Host::with_macros(false)`: disable user `macro` declarations while keeping prelude macros (`when`, `unless`, `if-not`) active.
 - `Host::with_step_budget(n)`, `Host::with_max_frames(n)`, `Host::with_memory_budget(bytes)`: enforce deterministic resource bounds.
 
 ## 2. Typed Rust/KikkoScript Values (`#[derive(Inject)]`)
 
-`Inject` maps between Rust types and KikkoScript `Data` with automatic static type signatures for the type-checker. Rust `struct` fields are automatically kebab-cased to match declared KikkoScript `record`s (e.g., `record Service-Config = { host :: String, port :: Int, tls :: Bool }`), while Rust maps (`BTreeMap`) correspond to persistent KikkoScript `{ ... }` maps:
+`Inject` maps between Rust types and KikkoScript `Data` with automatic static type signatures for the type-checker. The zero-dependency hygienic `kikkoscript-derive` proc-macro crate is enabled by default via the optional `derive` Cargo feature (disable it with `default-features = false, features = ["std"]` if you only need manual `Inject` impls). Rust `struct` fields are automatically kebab-cased to match declared KikkoScript `record`s (e.g., `record Service-Config = { host :: String, port :: Int, tls :: Bool }`), while Rust maps (`BTreeMap`) correspond to persistent KikkoScript `{ ... }` maps:
 
 ```rust
 use kikkoscript::{Host, Inject};
@@ -96,10 +96,10 @@ Every built-in kernel capability is opt-in and scoped:
 
 | Builder | Granted Effect(s) | Safety Boundary |
 | --- | --- | --- |
-| `with_io(&mut writer)` | `Write`, `Flush`, `Show`, `Choice` | Redirects script stdout to any `std::io::Write` sink |
+| `with_io(&mut writer)` | `Write`, `Flush`, `Show`, `Choice` | Redirects script stdout to any `std::io::Write` sink (does not grant `Exit`; opt into `Exit` explicitly via `with_exit()`) |
 | `with_stderr(&mut writer)` | `Write-Err`, `Flush` | Redirects script stderr to any `std::io::Write` sink |
 | `with_stdin(&mut reader)` / `with_stdin_max_bytes(reader, cap)` | `Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes` | Bounded UTF-8/binary stdin reader capped against unbounded allocations |
-| `with_exit()` | `Exit` | Cleanly unwinds every active `defer` frame in LIFO order and returns `Err(HostError::Exit(code))` |
+| `with_exit()` | `Exit` | Explicitly grants `Exit`, cleanly unwinding every active `defer` frame in LIFO order and returning `Err(HostError::Exit(code))` |
 | `with_args(iter)` | `Os-Args` | Supplies explicit script argv to `std.os.args` and `std.cli.parse-env-args` |
 | `with_is_tty(in, out, err)` / `with_real_tty()` | `Is-Tty` | Synthetic or real TTY stream inspection (`std::io::IsTerminal`) |
 | `with_term_driver(Box<dyn TermDriver>)` / `with_posix_term()` | `std.term` `Term-*` | Zero-`unsafe` POSIX terminal/TUI driver (or deterministic `MockTermDriver` for headless tests) |
@@ -116,18 +116,19 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_mktemp_dir(base_dir)` | `Fs-Mktemp-Dir` + `Dir-*` | Atomically creates a `0o700` staging directory with 128-bit CSPRNG suffix under `base_dir`, returning `Mktemp-Dir { path, dir }` |
 | `with_tcp_allowlist(["host"])` / `with_tcp_host_port_allowlist(["host:port"])` | `std.net` `Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close` | Allowlisted hosts or `(host, port)` endpoints with DNS-rebinding SSRF checks and non-blocking cooperative polling (`std.net`: `Tcp-Target`, `Tcp-Write-Req`, `Tcp-Read-Req`, `Tcp-Read`) |
 | `with_forbid_net()` | Denies `Tcp-*` | Explicit fail-closed override blocking all TCP effects |
-| `with_exec_allowlist(["git"])` / `with_exec_proc_allowlist(["git"])` | `std.os` `Exec`, `Exec-Proc`, `Exec-Interactive` | Shell-free direct `argv` execution backing `std.os.exec-proc`, `std.os.exec-interactive`, and backtick `` `git status` `` syntax (`Proc-Req -> Result Proc-Output Proc-Error`, binary stdin/stdout/stderr, clean `env_clear()` by default, per-call `timeout-ms`, non-zero exit codes as `Ok Proc-Output`); `with_exec_proc_allowlist` explicitly forbids `Exec-Shell` |
+| `with_exec_allowlist(["git"])` | `std.os` `Exec`, `Exec-Proc` | Shell-free direct `argv` execution backing `std.os.exec-proc` and backtick `` `git status` `` syntax (`Proc-Req -> Result Proc-Output Proc-Error`, binary stdin/stdout/stderr, clean `env_clear()` by default, per-call `timeout-ms`, non-zero exit codes as `Ok Proc-Output`); revokes both `Exec-Shell` and any prior `Exec-Interactive` handler |
+| `with_exec_interactive_allowlist(["vim"])` | `std.os` `Exec-Interactive` | Explicit opt-in for stdio-inheriting `std.os.exec-interactive` restricted to allowlisted executables, honoring host `exec_policy` (`timeout`, `env`, and `allowed_cwd_roots`) |
 | `with_exec_cwd_roots([dir])` | Subprocess `cwd` jail | Restricts guest `Proc-Req.cwd` / `Interactive-Proc-Req.cwd` to allowlisted directory roots (when configured) |
 | `with_shell()` | `std.os` `Exec-Shell`, `Exec`, `Exec-Proc`, `Exec-Interactive` | Explicitly enables legacy `Exec-Shell` and structured subprocesses |
-| `with_forbid_shell()` | Denies `Exec-Shell` | Explicit fail-closed override blocking `Exec-Shell` even if `with_shell()` was registered earlier (shell-free backticks and `std.os.exec-proc` stay governed by `with_exec_proc_allowlist`) |
-| `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline with concurrent deadlock-free 3-pipe streaming |
-| `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Scrubs inherited host env vars and acts as an upper bound over guest `Exec-Proc` `env` requests |
+| `with_forbid_shell()` | Denies `Exec-Shell` | Explicit fail-closed override blocking `Exec-Shell` even if `with_shell()` was registered earlier |
+| `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline (including `Exec-Interactive`) with concurrent deadlock-free 3-pipe streaming |
+| `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Default policy (`Clear`) rejects guest env overrides; `with_exec_env_allowlist` grants allowlisted guest env keys while blocking forbidden loader/interpreter vars |
 | `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures with shared atomic step/memory budgets |
 | `with_max_parallel_threads(n)` | Worker cap | Caps OS threads spawned by `Host::par_call` and `Host::with_par` (defaults to `available_parallelism()`) |
 
-## 6. Precompiled Bytecode (`HostBytecode`, `.kkb` v1), Parallel Calls (`par_call` / `std.par`), and Replay (`EffectTrace`)
+## 6. Precompiled Bytecode (`HostBytecode`, `.kkb` v2), Parallel Calls (`par_call` / `std.par`), and Replay (`EffectTrace`)
 
-Compile once, optionally serialize to deterministic `.kkb` v1 bytes (checked via constant-time FIPS 180-4 SHA-256 and `Lambda::verify_detailed()` on load), and execute repeatedly across many inputs or threads with zero recompilation:
+Compile once, optionally serialize to deterministic `.kkb` v2 bytes (checked via constant-time FIPS 180-4 SHA-256 and `Lambda::verify_detailed()` on load), and execute repeatedly across many inputs or threads with zero recompilation. For untrusted third-party `.kkb` files, use `HostBytecode::from_bytes_untrusted(&kkb_bytes)` to reject reserved `std.*` `EffectId` forgery and remap user effect IDs:
 
 ```rust
 use kikkoscript::{Host, HostBytecode, Source};
@@ -137,10 +138,13 @@ let mut host = Host::sandbox(200_000)
     .with_par();
 let compiled = host.compile_bytecode(Source::source("x -> x * 2")).unwrap();
 
-// Serialize / deserialize verified `.kkb` v1 bytes (`#![no_std]` compatible):
+// Serialize / deserialize verified `.kkb` v2 bytes (`#![no_std]` compatible):
 let kkb_bytes: Vec<u8> = compiled.to_bytes().unwrap();
 let verified = HostBytecode::from_bytes(&kkb_bytes).unwrap();
+// Or for untrusted third-party bundles (rejects forged reserved std EffectIds):
+let untrusted_ok = HostBytecode::from_bytes_untrusted(&kkb_bytes).unwrap();
 let func = host.run_bytecode(verified).unwrap();
+let _ = untrusted_ok;
 
 // Parallel fan-out across bounded worker threads for pure functions:
 let inputs = vec![1i64, 2, 3, 4];
@@ -175,4 +179,4 @@ Disable default features in `Cargo.toml` for bare-metal, kernel, or `wasm32-unkn
 kikkoscript = { version = "0.1", default-features = false }
 ```
 
-In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `HostBytecode::to_bytes`/`from_bytes`, `with_seed`, `with_fixed_clock`, `with_fixed_uid`, `with_env_map`, `with_args`, `with_exit`, `on_effect`, `EffectTrace` replay, `inspect::analyze_document`, and `inspect::lint_module_with_prelude` remain available using only `core` and `alloc`.
+In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `CompileConfig`, `SandboxConfig`, `HostBytecode::to_bytes`/`from_bytes`/`from_bytes_untrusted`, `kikkoscript::json` (`parse`, `parse_with_limits`, `stringify`, `stringify_pretty`, `escape_string`), `with_seed`, `with_fixed_clock`, `with_fixed_uid`, `with_env_map`, `with_args`, `with_exit`, `on_effect`, `EffectTrace` replay, `inspect::analyze_document`, and `inspect::lint_module_with_prelude` remain available using only `core` and `alloc`. Optional `#[derive(Inject)]`/`#[derive(Effect)]` macros can be combined additively with `no_std` via `default-features = false, features = ["derive"]`.

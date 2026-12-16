@@ -22,12 +22,10 @@ use alloc::{
 use core::fmt::Write as _;
 
 use crate::{
-    common::{Data, effect::Effect as RaisedEffect, Source},
-    compat::HashSet,
+    common::{effect::Effect as RaisedEffect, Closure, Data, Source},
     kernel::{Choice, Show, Write},
-    prelude::{typecheck_with_prelude, typecheck_with_prelude_and_floats},
-    session::Session,
-    vm::fiber::ResumeSignal,
+    prelude::{compile_with_prelude_checked, typecheck_with_prelude},
+    vm::fiber::{Fiber, ResumeSignal, Step},
 };
 
 /// Default VM step budget per doctest to prevent runaway loops in docs.
@@ -499,34 +497,31 @@ fn handle_doctest_effect(effect: &mut RaisedEffect, out: &mut String) -> Option<
     None
 }
 
-fn check_doctest(
-    source: alloc::sync::Arc<Source>,
-) -> Result<Option<HashSet<crate::common::SpanKey>>, String> {
-    let (_, float_spans) =
-        typecheck_with_prelude_and_floats(source).map_err(|e| e.to_string())?;
-    Ok(Some(float_spans))
+fn compile_doctest(source: alloc::sync::Arc<Source>) -> Result<Closure, String> {
+    let (closure, _) = compile_with_prelude_checked(source).map_err(|e| e.to_string())?;
+    Ok(closure)
 }
 
-fn execute_doctest_source(
-    source: alloc::sync::Arc<Source>,
-    float_spans: Option<HashSet<crate::common::SpanKey>>,
-) -> Result<Data, String> {
-    let mut session = Session::with_prelude().map_err(|e| e.to_string())?;
+fn execute_doctest_closure(closure: Closure) -> Result<Data, String> {
+    let mut fiber = Fiber::init(closure)
+        .with_step_budget(DOCTEST_STEP_BUDGET)
+        .with_max_frames(DOCTEST_MAX_FRAMES);
     let mut captured = String::new();
-    session
-        .eval_source_with_limits_and_floats(
-            source,
-            DOCTEST_STEP_BUDGET,
-            DOCTEST_MAX_FRAMES,
-            float_spans.map(alloc::sync::Arc::new),
-            |mut eff, _| {
+    let mut step = fiber.resume_signal(None).map_err(|e| e.to_string())?;
+    loop {
+        match step {
+            Step::Done(val) => return Ok(val),
+            Step::Effect(mut eff) => {
                 if let Some(val) = handle_doctest_effect(&mut eff, &mut captured) {
-                    return Ok(ResumeSignal::Value(val));
+                    step = fiber
+                        .resume_signal(Some(ResumeSignal::Value(val)))
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    return Err(format_condition_failure(&eff));
                 }
-                Err(format_condition_failure(&eff))
-            },
-        )
-        .map_err(|e| e.to_string())
+            }
+        }
+    }
 }
 
 /// Runs a single [`DocTest`], optionally preceded by `preamble` (for `;;`
@@ -548,10 +543,10 @@ pub fn run_doctest(label: &str, test: &DocTest, preamble: Option<&str>) -> DocTe
     };
     let source = Source::named(&combined, &format!("{}:line {}", label, test.line));
 
-    let checked = check_doctest(alloc::sync::Arc::clone(&source));
+    let compiled = compile_doctest(source);
 
     if test.mode.compile_fail {
-        let outcome = match checked {
+        let outcome = match compiled {
             Err(_) => DocTestOutcome::Passed,
             Ok(_) => DocTestOutcome::Failed(
                 "doctest marked `compile_fail` unexpectedly compiled and type-checked".to_string(),
@@ -564,8 +559,8 @@ pub fn run_doctest(label: &str, test: &DocTest, preamble: Option<&str>) -> DocTe
         };
     }
 
-    let float_spans = match checked {
-        Ok(fs) => fs,
+    let lambda = match compiled {
+        Ok(l) => l,
         Err(err) => {
             let outcome = if test.mode.should_fail {
                 DocTestOutcome::Passed
@@ -596,7 +591,7 @@ pub fn run_doctest(label: &str, test: &DocTest, preamble: Option<&str>) -> DocTe
         };
     }
 
-    let outcome = match execute_doctest_source(source, float_spans) {
+    let outcome = match execute_doctest_closure(lambda) {
         Ok(_) if test.mode.should_fail => DocTestOutcome::Failed(
             "doctest marked `should_fail` unexpectedly succeeded without error".to_string(),
         ),

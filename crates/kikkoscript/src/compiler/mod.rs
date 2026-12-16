@@ -411,7 +411,7 @@ pub(crate) fn compile_session_wrapper(
     Ok((lambda, constrained_names))
 }
 
-fn ast_contains_trait_or_impl(ast: &AST) -> bool {
+pub(crate) fn ast_contains_trait_or_impl(ast: &AST) -> bool {
     match ast {
         AST::Base(base) => match base {
             Base::Trait(_) | Base::Impl(_) => true,

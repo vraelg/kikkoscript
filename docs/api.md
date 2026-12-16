@@ -200,10 +200,16 @@ assert-eq (val, st) (20, 20)
 
 ---
 
-## 9. Lazy `std` Modules (14 Modules)
+## 9. Lazy `std` Modules (16 Modules)
 
-Loaded automatically on first reference with zero startup cost when unused:
+Individually compiled and cached automatically on first reference with zero startup cost when unused:
 
+- **`std.fmt`** (pure zero-`mut` explicit formatting and static `Show` trait):
+  - Trait & method: `trait Show a = do show :: a -> String end` with built-in impls for `()`, `Bool`, `Int`, `Float`, `Rat`, `String`, `Keyword`, `[a]`, `Option a`, and `Result a e`.
+  - Functions: `show`, `show-join sep xs`, `show-concat xs`, `fmt-concat parts`, `fmt-join sep parts`, `fmt-lines lines`, `fmt-bracket open close body`, `fmt-kv key val`, `fmt-indent spaces text`, `fmt-pad-left width text`, `fmt-pad-right width text`.
+- **`std.pred`** (pure zero-`mut` multi-parameter `Accepts` smartmatch protocol & predicate combinators):
+  - Trait & range type: `trait Accepts pat val can e = do accepts :: pat -> val -> Bool can e end` (built-in impls for `(Regex, String)`, `(Set a, a)`, `(Map k v, k)`, `(a -> Bool can e, a)`, and `(Int-Range, Int)` — also dispatched directly by `val ~~ pat`), plus `record Int-Range = { lo :: Int, hi :: Int }` and `in-range lo hi`.
+  - Combinators: `accepts`, `matches pat val`, `eq-to expected`, `not-eq unexpected`, `one-of allowed`, `pred-and p q`, `pred-or p q`, `pred-not p`, `pred-all preds`, `pred-any preds`, `by proj pred`.
 - **`std.concurrency`**:
   - `scope (s -> ...)`, `sub-scope parent (s -> ...)` — lexical Trio-style nurseries providing a `Scope-Handle`; waits for all children and propagates cancellation.
   - `fork s thunk` (returns `Task-Handle`), `await s task`, `await-all s tasks`, `cancel-task s task`, `yield s`.
@@ -258,12 +264,17 @@ Loaded automatically on first reference with zero startup cost when unused:
   - Functor (`Ord-Spec { compare }` or any `{ compare :: a -> a -> Int can e | r }` `mod`): `make-ops spec` returning `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`, plus pre-built `int-ops`, `str-ops`, and `keyword-ops`.
 
 ```kk
+use std.fmt.{ show, fmt-kv, fmt-bracket }
+use std.pred.{ matches, in-range, pred-and, by }
 use std.json.{ parse, get-field, get-in, get-index, as-string }
 use std.map.{ map-get-in, map-assoc-in, map-update-in }
 use std.stream.{ collect, then-flow, filtering, mapping, taking, sink-both, to-list, to-sum }
 use std.ord.{ compare-str, compare-int, compare-by, then-ord, make-ops, str-ops }
 use std.path.{ join, with-ext }
 use std.os.{ format-utc-iso8601 }
+
+assert-eq (fmt-kv 'port' 443, fmt-bracket '[' ']' (show [1, 2])) ('port = 443', '[[1, 2]]')
+assert-eq (42 ~~ in-range 1 100, matches (pred-and (matches (in-range 10 50)) is-even) 42) (True, True)
 
 doc = unwrap (parse '{"nodes":{"nixpkgs":{"locked":{"rev":"abc123"}}},"tags":["edge","prod"]}')
 rev = doc |> get-in ['nodes', 'nixpkgs', 'locked', 'rev'] |> option-and-then as-string |> option-or ''
@@ -280,7 +291,7 @@ assert-eq (collect (sink-both to-list to-sum) pipe (range 1 50)) ([20, 40, 60], 
 record Host-Entry = { host :: String, port :: Int }
 entry-ops = make-ops (Ord-Spec { compare = compare-by .host compare-str |> then-ord (compare-by .port compare-int) })
 ordered = entry-ops.sort [Host-Entry { host = 'b', port = 80 }, Host-Entry { host = 'a', port = 443 }, Host-Entry { host = 'a', port = 80 }]
-assert-eq (ordered |> map .port, str-ops.sort ['c', 'a', 'b']) ([80, 443, 80], ['a', 'b', 'c'])
+assert-eq (ordered |> filter (by .port (matches (in-range 100 500))) |> map .port, str-ops.sort ['c', 'a', 'b']) ([443], ['a', 'b', 'c'])
 assert-eq (join '/var/lib' 'kikko/app.kk' |> with-ext 'kkb', format-utc-iso8601 0) ('/var/lib/kikko/app.kkb', '1970-01-01T00:00:00.000Z')
 assert-eq (int-to-hex 255, parse-int-radix 16 'ff') ('ff', Ok 255)
 ```
